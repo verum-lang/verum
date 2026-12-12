@@ -7,10 +7,9 @@ use verum_types::{TypeChecker, core_metadata::CoreMetadata};
 
 #[test]
 fn shared_atomic_methods_resolve_from_the_embedded_metadata() {
-    let metadata: CoreMetadata = verum_compiler::embedded_stdlib_metadata::decode_metadata(include_bytes!(concat!(
-        env!("OUT_DIR"),
-        "/stdlib_runtime.core_metadata"
-    )))
+    let metadata: CoreMetadata = verum_compiler::embedded_stdlib_metadata::decode_metadata(
+        verum_compiler::embedded_stdlib_metadata::runtime_metadata_bytes(),
+    )
     .expect("coherent embedded metadata");
     let module = Parser::new(
         r#"

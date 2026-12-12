@@ -23,117 +23,53 @@ mod stdlib_cache;
 #[path = "build_support/bake_receipt.rs"]
 mod bake_receipt;
 
+/// Keep the inode stable. The OS releases this lock on close or process exit,
+/// including a failed bake. A slow publisher cannot lose its lock to a timer.
+pub(crate) fn acquire_bake_lock(path: &Path) -> fs::File {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .unwrap_or_else(|error| panic!("open {}: {error}", path.display()));
+    file.lock().unwrap_or_else(|error| panic!("lock {}: {error}", path.display()));
+    file
+}
 
-/// BAKE-RACE-LOCK-1 (task #44): advisory inter-process lock for the stdlib
-/// precompile refresh.  O_EXCL lockfile carrying `pid@unix-seconds`; waits
-/// up to ~10 minutes for a live holder (a real bake takes ~7), steals locks
-/// older than 30 minutes (crashed holder).  Returns true when THIS process
-/// owns the lock (and must remove it); false when we proceeded lockless
-/// after exhausting the wait (never wedge a build forever on lock trouble —
-/// the double-checked checksum still bounds the damage to the pre-fix
-/// behaviour).
-fn acquire_bake_lock(lock_path: &std::path::Path) -> bool {
-    use std::io::Write;
-    let now_secs = || {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0)
-    };
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
-    loop {
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(lock_path)
-        {
-            Ok(mut f) => {
-                let _ = write!(f, "{}@{}", std::process::id(), now_secs());
-                return true;
-            }
-            Err(_) => {
-                // Stale-steal: a lock is stale when its holder PID is no
-                // longer alive, OR (fallback) when it is older than 8
-                // minutes. The lock records `{pid}@{secs}`.
-                //
-                // PID-liveness matters because a killed/crashed bake (the
-                // common case — T0536) otherwise blocks every other build.
-                // We probe the PID with the portable `kill -0` shell builtin
-                // (exit 0 → alive, non-zero → dead/ours-not) rather than
-                // linking libc into this build script (build.rs has no libc
-                // build-dependency, and the no-libc invariant discourages
-                // adding one for a liveness poke).
-                //
-                // The 8-minute age fallback is deliberately BELOW the 600s
-                // (10-minute) wait below, so a genuinely-abandoned lock whose
-                // writer left no reachable PID is still reclaimed within one
-                // wait cycle instead of the old 30-minute floor that the wait
-                // could never reach.
-                let contents = std::fs::read_to_string(lock_path).ok();
-                let holder_pid: Option<u32> = contents.as_deref().and_then(|s| {
-                    s.trim().split('@').next().and_then(|p| p.parse::<u32>().ok())
-                });
-                let held_at: Option<u64> = contents.as_deref().and_then(|s| {
-                    s.trim().rsplit('@').next().and_then(|t| t.parse::<u64>().ok())
-                });
-                let holder_dead = holder_pid
-                    .filter(|p| *p > 1)
-                    .map(|pid| {
-                        !std::process::Command::new("kill")
-                            .arg("-0")
-                            .arg(pid.to_string())
-                            .stderr(std::process::Stdio::null())
-                            .status()
-                            .map(|s| s.success())
-                            .unwrap_or(false) // probe failed → don't claim dead
-                    })
-                    .unwrap_or(false);
-                // A CONFIRMED-LIVE holder is never stolen from, at any age.
-                //
-                // Measured 2026-08-11: with the age rule applied
-                // unconditionally, two `verum_stdlib_precompiler` processes
-                // ran CONCURRENTLY against the shared
-                // `target/precompiled-stdlib/` — one from each of two
-                // sessions, with different parents, both at ~100% CPU. The
-                // second had waited out the 8-minute window and removed a
-                // lock whose owner (a live pid, `kill -0` succeeding) was
-                // still baking.
-                //
-                // The window could never have been safe: this file's own
-                // notes record real bakes at 36 and 50 minutes, and a CLI
-                // precompile measured 42 minutes the same day. So an
-                // 8-minute staleness rule guaranteed lock theft on every
-                // overlapping build, not merely on an abandoned one — two
-                // 40-minute bakes burned in parallel, both writing the same
-                // artefacts.
-                //
-                // The age fallback keeps its original purpose and only that:
-                // reclaiming a lock we cannot ATTRIBUTE to a live process —
-                // an unreadable/empty file, or a pid that no longer answers.
-                // `holder_dead` stays false when the liveness probe itself
-                // fails (another user's process, EPERM), which is exactly
-                // the unattributable case the age rule is for.
-                let holder_known_alive =
-                    holder_pid.filter(|p| *p > 1).is_some() && !holder_dead;
-                let too_old = !holder_known_alive
-                    && held_at
-                        .map(|t| now_secs().saturating_sub(t) > 8 * 60)
-                        .unwrap_or(true); // unreadable/empty lock counts as stale
-                if holder_dead || too_old {
-                    let _ = std::fs::remove_file(lock_path);
-                    continue;
-                }
-                if std::time::Instant::now() >= deadline {
-                    println!(
-                        "cargo:warning=Stdlib precompile: bake lock at {} held past the 10-minute wait — proceeding WITHOUT the lock (double-checked checksum still applies)",
-                        lock_path.display()
-                    );
-                    return false;
-                }
-                std::thread::sleep(std::time::Duration::from_secs(2));
-            }
-        }
-    }
+/// Keep the compressed copy byte-for-byte equivalent to the sidecar covered
+/// by the bake receipt. Verify the file that rustc will actually embed.
+fn compress_metadata_for_embed(raw_path: &Path, zst_path: &Path) -> (u64, u64) {
+    let source = fs::File::open(raw_path).expect("open stdlib metadata for embedding");
+    let compressed = fs::File::create(zst_path).expect("create compressed stdlib metadata");
+    zstd::stream::copy_encode(source, compressed, 3).expect("compress stdlib metadata");
+    let embedded = fs::File::open(zst_path).expect("reopen compressed stdlib metadata");
+    let decoded = zstd::Decoder::new(embedded).expect("read compressed stdlib metadata");
+    let digest = blake3::Hasher::new()
+        .update_reader(decoded)
+        .expect("decompress stdlib metadata")
+        .finalize();
+    assert_eq!(
+        digest,
+        bake_receipt::file_digest(raw_path).expect("hash stdlib metadata"),
+        "compressed metadata differs from the verified sidecar",
+    );
+    (artifact_size(raw_path), artifact_size(zst_path))
+}
+
+fn artifact_size(path: &Path) -> u64 {
+    fs::metadata(path).unwrap_or_else(|e| panic!("stat {}: {e}", path.display())).len()
+}
+
+fn assert_embedded_budget(vbc_len: u64, meta_len: u64, sym_len: u64) {
+    // Leave room for the rest of the binary on platforms with 32-bit file offsets.
+    const MAX_EMBEDDED_STDLIB_BYTES: u64 = 1_500_000_000;
+    let total = vbc_len.saturating_add(meta_len).saturating_add(sym_len);
+    assert!(
+        total <= MAX_EMBEDDED_STDLIB_BYTES,
+        "embedded stdlib exceeds {MAX_EMBEDDED_STDLIB_BYTES} bytes \
+         (archive={vbc_len}, metadata={meta_len}, symbols={sym_len})",
+    );
 }
 
 pub(crate) fn main() {
@@ -141,6 +77,7 @@ pub(crate) fn main() {
     // source, output paths and archive checksum are unchanged.
     println!("cargo:rerun-if-env-changed=VERUM_NO_AUTO_PRECOMPILE");
     println!("cargo:rerun-if-env-changed=VERUM_PRECOMPILE_THREADS");
+    println!("cargo:rerun-if-env-changed=VERUM_ALLOW_STALE_STDLIB");
     println!("cargo:rerun-if-env-changed=DOCS_RS");
     let out_dir = env::var("OUT_DIR").unwrap();
     let manifest_dir = env::var("CARGO_MANIFEST_DIR").unwrap();
@@ -237,7 +174,7 @@ pub(crate) fn main() {
     // grammar is constrained enough that this avoids dragging the full
     // verum_fast_parser into the build script (which would create a build
     // cycle since this script *belongs* to verum_compiler).
-    let dep_archive = build_dep_graph(&files);
+    let (dep_archive, edge_count) = build_dep_graph(&files);
     let dep_compressed = zstd::encode_all(dep_archive.as_slice(), 19).unwrap();
     let dep_path = Path::new(&out_dir).join("stdlib_dep_graph.zst");
     fs::write(&dep_path, &dep_compressed).unwrap();
@@ -246,8 +183,8 @@ pub(crate) fn main() {
         dep_path.display()
     );
     println!(
-        "cargo:warning=Stdlib mount graph: {} edges, {:.1}KB compressed (from {:.1}KB)",
-        dep_edge_count(&files),
+        "cargo:warning=Stdlib dependency graph: {} edges, {:.1}KB compressed (from {:.1}KB)",
+        edge_count,
         dep_compressed.len() as f64 / 1024.0,
         dep_archive.len() as f64 / 1024.0,
     );
@@ -419,38 +356,14 @@ pub(crate) fn main() {
             && inputs.verify_file(&precompile_archive).is_ok()
     };
 
+    // Keep the lock beside the watched directory. Creating it inside a
+    // populated cache would invalidate even the first read-only cache hit.
+    // Hold it through publication and the verified private copy.
+    let _publication = (!auto_precompile_disabled)
+        .then(|| acquire_bake_lock(&precompile_dir.with_extension("lock")));
+    let mut previous_bake = false;
     if !auto_precompile_disabled {
-        let needs_refresh = !cache_matches();
-        if needs_refresh {
-            // ── BAKE-RACE-LOCK-1 (task #44) ──────────────────────────────
-            // Two hazards observed live (2026-07-11): (a) CONCURRENT builds
-            // (this build + a workspace `cargo check` + peer sessions) each
-            // saw the missing/stale checksum and spawned their own
-            // precompiler into the SAME output dir — last-writer-wins
-            // decided the artifact, and one racer running a stale
-            // precompiler image silently discarded a format bump while the
-            // checksum recorded success; (b) the precompiler writes the two
-            // artifacts IN PLACE over ~seconds, so a concurrent build.rs
-            // embed step could read a torn/partial archive.
-            //
-            // Fix: (1) an advisory inter-process lock via O_EXCL lockfile
-            // with stale-steal (a crashed holder can't wedge builds
-            // forever); (2) DOUBLE-CHECK the checksum after acquiring —
-            // if another process finished the bake while we waited, reuse
-            // its result; (3) the bake writes into a per-PID STAGING dir
-            // and the artifacts move into place via atomic rename, so
-            // readers only ever observe a complete pair.
-            let lock_path = precompile_dir.join(".bake.lock");
-            let _ = std::fs::create_dir_all(&precompile_dir);
-            let lock_acquired = acquire_bake_lock(&lock_path);
-            // Double-checked refresh decision under the lock.
-            let still_needs_refresh = !cache_matches();
-            if !still_needs_refresh {
-                println!(
-                    "cargo:warning=Stdlib precompile: another build refreshed the artefacts while we waited on the bake lock (blake3 {}) — reusing",
-                    &current_hash[..16]
-                );
-            } else {
+        if !cache_matches() {
             println!(
                 "cargo:warning=Refreshing stdlib precompile artefacts (blake3 changed or archive missing)"
             );
@@ -492,8 +405,10 @@ pub(crate) fn main() {
                 .join("precompile-bootstrap");
             // BAKE-RACE-LOCK-1(3): stage, then atomically publish.
             let staging_dir = precompile_dir.join(format!(".staging-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&staging_dir);
-            let _ = std::fs::create_dir_all(&staging_dir);
+            if staging_dir.exists() {
+                fs::remove_dir_all(&staging_dir).expect("clear abandoned stdlib staging directory");
+            }
+            fs::create_dir(&staging_dir).expect("create stdlib staging directory");
             let status = std::process::Command::new("cargo")
                 .args([
                     "run",
@@ -526,71 +441,49 @@ pub(crate) fn main() {
                 .env("VERUM_PRECOMPILE_OUT_DIR", &staging_dir)
                 .status();
             match status {
-                Ok(s) if s.success() => {
-                    let staged_vbca = staging_dir.join("runtime.vbca");
-                    let staged_meta = staging_dir.join("runtime.core_metadata");
-                    let staged_graph = staging_dir.join("runtime.symbol_graph");
-                    let publish_meta = precompile_dir.join("runtime.core_metadata");
-                    let publish_graph = precompile_dir.join("runtime.symbol_graph");
-                    // EVERY artefact the bake produces must be published,
-                    // and the list is here rather than in the baker: the
-                    // staging directory is deleted below, so an artefact
-                    // missing from this list is silently discarded and the
-                    // only symptom is a slower compiler.  That is exactly
-                    // how the symbol-graph sidecar was lost on its first
-                    // run (T0753) — the baker wrote it, the publish step
-                    // did not know about it.
-                    let staged_receipt = bake_receipt::path(&staged_vbca);
-                    let published = inputs.verify_file(&staged_vbca).is_ok()
-                        && std::fs::rename(&staged_meta, &publish_meta).is_ok()
-                        && std::fs::rename(&staged_vbca, &precompile_archive).is_ok()
-                        && std::fs::rename(&staged_graph, &publish_graph).is_ok()
-                        && std::fs::rename(staged_receipt, bake_receipt::path(&precompile_archive)).is_ok();
-                    if published {
-                        let _ = std::fs::create_dir_all(checksum_path.parent().unwrap());
-                        let _ = std::fs::write(&checksum_path, &current_hash);
-                        // T0219: record WHICH wire schema produced the
-                        // published pair so a later failed rebake can
-                        // tell "stale but compatible" from "stale and
-                        // wire-incompatible".
-                        let _ = std::fs::write(
-                            checksum_path.with_extension("schema"),
-                            PRECOMPILE_SCHEMA_VERSION,
-                        );
-                        println!(
-                            "cargo:warning=Stdlib precompile refreshed; checksum updated to {}",
-                            &current_hash[..16]
-                        );
-                    } else {
-                        assert_last_good_schema_compatible(&checksum_path);
-                        reject_stale_stdlib_or_warn(
-                            "Stdlib precompile staging publish FAILED (missing \
-                             or unrenameable staged artefacts)",
-                            &staging_dir,
-                        );
+                Ok(status) if status.success() => {
+                    let staged = staging_dir.join("runtime.vbca");
+                    inputs.verify_file(&staged).unwrap_or_else(|error| {
+                        panic!("refusing to publish an inconsistent stdlib bake: {error}")
+                    });
+                    // Publish the receipt last. Readers must reject a partial
+                    // update even if interrupted between two file renames.
+                    for source in [
+                        staged.with_extension("core_metadata"),
+                        staged.with_extension("symbol_graph"),
+                        staged.clone(),
+                        bake_receipt::path(&staged),
+                    ] {
+                        let destination = precompile_dir.join(source.file_name().unwrap());
+                        fs::rename(&source, &destination).unwrap_or_else(|error| {
+                            panic!("publish {}: {error}", destination.display())
+                        });
                     }
-                    let _ = std::fs::remove_dir_all(&staging_dir);
-                }
-                Ok(s) => {
-                    let _ = std::fs::remove_dir_all(&staging_dir);
-                    assert_last_good_schema_compatible(&checksum_path);
-                    reject_stale_stdlib_or_warn(
-                        &format!("verum_stdlib_precompiler exited with {s}"),
-                        &staging_dir,
+                    let _ = fs::remove_dir_all(&staging_dir);
+                    fs::write(checksum_path.with_extension("schema"), PRECOMPILE_SCHEMA_VERSION)
+                        .expect("write published stdlib schema");
+                    fs::write(&checksum_path, &current_hash).expect("write published stdlib checksum");
+                    println!(
+                        "cargo:warning=Stdlib precompile refreshed; checksum updated to {}",
+                        &current_hash[..16]
                     );
                 }
-                Err(e) => {
-                    let _ = std::fs::remove_dir_all(&staging_dir);
-                    assert_last_good_schema_compatible(&checksum_path);
-                    reject_stale_stdlib_or_warn(
-                        &format!("verum_stdlib_precompiler invocation failed: {e}"),
-                        &staging_dir,
-                    );
+                failed => {
+                    let _ = fs::remove_dir_all(&staging_dir);
+                    let reason = match failed {
+                        Ok(status) => format!("verum_stdlib_precompiler exited with {status}"),
+                        Err(error) => format!("verum_stdlib_precompiler invocation failed: {error}"),
+                    };
+                    if !stale_stdlib_fallback_allowed() {
+                        panic!("stdlib precompile FAILED: {reason}. Refusing to embed stale artefacts.");
+                    }
+                    let schema = fs::read_to_string(checksum_path.with_extension("schema"));
+                    if !schema.is_ok_and(|s| s.trim() == PRECOMPILE_SCHEMA_VERSION) {
+                        panic!("stdlib precompile FAILED: {reason}. No previous bake with compatible schema.");
+                    }
+                    println!("cargo:warning={reason}. Using STALE stdlib because VERUM_ALLOW_STALE_STDLIB is set.");
+                    previous_bake = true;
                 }
-            }
-            }
-            if lock_acquired {
-                let _ = std::fs::remove_file(&lock_path);
             }
         } else {
             println!(
@@ -603,6 +496,7 @@ pub(crate) fn main() {
     let precompile_symbol_graph = precompile_dir.join("runtime.symbol_graph");
     let runtime_vbc_path = Path::new(&out_dir).join("stdlib_runtime.vbca");
     let runtime_metadata_path = Path::new(&out_dir).join("stdlib_runtime.core_metadata");
+    let runtime_metadata_zst_path = Path::new(&out_dir).join("stdlib_runtime.core_metadata.zst");
     let runtime_symbol_graph_path = Path::new(&out_dir).join("stdlib_runtime.symbol_graph");
     let artifacts = [
         (&precompile_archive, &runtime_vbc_path, "STDLIB_RUNTIME_VBC_PATH"),
@@ -612,6 +506,7 @@ pub(crate) fn main() {
     if auto_precompile_disabled && !cache_matches() {
         // A bootstrap build must be able to produce the next archive even if
         // its target directory still contains a previous compiler's files.
+        fs::write(&runtime_metadata_zst_path, []).expect("clear stale compressed stdlib metadata");
         for (_, destination, variable) in artifacts {
             fs::write(destination, []).unwrap_or_else(|e| panic!("clear {}: {e}", destination.display()));
             println!("cargo:rustc-env={variable}={}", destination.display());
@@ -619,136 +514,33 @@ pub(crate) fn main() {
         println!("cargo:warning=Source-only stdlib bootstrap: automatic refresh disabled and no matching stdlib receipt and checksum");
         return;
     }
-    if auto_precompile_disabled || !stale_stdlib_fallback_allowed() {
-        // Verify the exact private OUT_DIR copy consumed by include_bytes!.
-        // A concurrent cache replacement cannot substitute an index after this check.
-        for (source, destination, variable) in artifacts {
-            fs::copy(source, destination).unwrap_or_else(|e| panic!("copy {}: {e}", source.display()));
-            println!("cargo:rustc-env={variable}={}", destination.display());
-        }
+    // Verify the exact private OUT_DIR copy consumed by include_bytes!.
+    // A concurrent cache replacement cannot substitute an index after this check.
+    for (source, destination, _) in artifacts {
+        fs::copy(source, destination).unwrap_or_else(|e| panic!("copy {}: {e}", source.display()));
+    }
+    if previous_bake {
+        bake_receipt::verify_previous_copy(&precompile_archive, &runtime_vbc_path, &target)
+    } else {
         inputs.verify_copy(&precompile_archive, &runtime_vbc_path)
-            .expect("copied stdlib archive, metadata and symbol graph must match one bake");
-        return;
     }
-    if precompile_archive.is_file() {
-        match fs::read(&precompile_archive) {
-            Ok(bytes) => {
-                fs::write(&runtime_vbc_path, &bytes).expect("write verified stdlib archive");
-                println!(
-                    "cargo:rustc-env=STDLIB_RUNTIME_VBC_PATH={}",
-                    runtime_vbc_path.display()
-                );
-                println!(
-                    "cargo:warning=Embedded precompiled stdlib VBC: {:.1}KB ({})",
-                    bytes.len() as f64 / 1024.0,
-                    precompile_archive.display()
-                );
-            }
-            Err(e) => {
-                let _ = fs::write(&runtime_vbc_path, &[] as &[u8]);
-                println!(
-                    "cargo:rustc-env=STDLIB_RUNTIME_VBC_PATH={}",
-                    runtime_vbc_path.display()
-                );
-                println!(
-                    "cargo:warning=precompiled stdlib archive at {} failed to read: {} — embedding placeholder, runtime will fall back to source compile",
-                    precompile_archive.display(),
-                    e
-                );
-            }
-        }
-    } else {
-        // No precompiled archive — embed an empty placeholder. Phase
-        // 6 detects empty bytes and falls back to source compile.
-        let _ = fs::write(&runtime_vbc_path, &[] as &[u8]);
-        println!(
-            "cargo:rustc-env=STDLIB_RUNTIME_VBC_PATH={}",
-            runtime_vbc_path.display()
-        );
-        println!(
-            "cargo:warning=No precompiled stdlib archive at {} — runtime will fall back to source compile. Run `verum stdlib precompile` to refresh.",
-            precompile_archive.display()
-        );
-    }
-
-    // T2-extended: embed runtime.core_metadata sidecar produced by
-    // `verum stdlib precompile` alongside the VBCA.  Carries the
-    // typecheck-ready CoreMetadata that lets pipeline init bypass
-    // the slow `load_stdlib_modules` path entirely.  Empty
-    // placeholder when the sidecar is missing — runtime detects the
-    // empty case and re-falls-through to legacy source-driven
-    // typecheck (only relevant on freshly-built compilers before
-    // the first `stdlib precompile` run).
-    if precompile_metadata.is_file() {
-        match fs::read(&precompile_metadata) {
-            Ok(bytes) => {
-                let _ = fs::write(&runtime_metadata_path, &bytes);
-                println!(
-                    "cargo:rustc-env=STDLIB_RUNTIME_CORE_METADATA_PATH={}",
-                    runtime_metadata_path.display()
-                );
-                println!(
-                    "cargo:warning=Embedded precompiled stdlib core metadata: {:.1}KB ({})",
-                    bytes.len() as f64 / 1024.0,
-                    precompile_metadata.display()
-                );
-            }
-            Err(e) => {
-                let _ = fs::write(&runtime_metadata_path, &[] as &[u8]);
-                println!(
-                    "cargo:rustc-env=STDLIB_RUNTIME_CORE_METADATA_PATH={}",
-                    runtime_metadata_path.display()
-                );
-                println!(
-                    "cargo:warning=precompiled stdlib metadata at {} failed to read: {} — embedding placeholder",
-                    precompile_metadata.display(),
-                    e
-                );
-            }
-        }
-    } else {
-        let _ = fs::write(&runtime_metadata_path, &[] as &[u8]);
-        println!(
-            "cargo:rustc-env=STDLIB_RUNTIME_CORE_METADATA_PATH={}",
-            runtime_metadata_path.display()
-        );
-        println!(
-            "cargo:warning=No precompiled stdlib metadata at {} — typecheck will fall back to source-driven path.  Run `verum stdlib precompile` to refresh.",
-            precompile_metadata.display()
-        );
-    }
-
-    // T0753: the archive's call-graph index, baked by
-    // `precompile::write_symbol_graph_alongside_archive`.  An empty
-    // placeholder is a WORKING build, not a broken one — the loader
-    // scans the archive instead, which is what every build did before
-    // this sidecar existed.  It is slower, so say so loudly enough to
-    // be noticed in a build log.
-    match fs::read(&precompile_symbol_graph) {
-        Ok(bytes) if !bytes.is_empty() => {
-            let _ = fs::write(&runtime_symbol_graph_path, &bytes);
-            println!(
-                "cargo:rustc-env=STDLIB_SYMBOL_GRAPH_PATH={}",
-                runtime_symbol_graph_path.display()
-            );
-            println!(
-                "cargo:warning=Embedded stdlib symbol graph: {:.1}KB ({})",
-                bytes.len() as f64 / 1024.0,
-                precompile_symbol_graph.display()
-            );
-        }
-        _ => {
-            let _ = fs::write(&runtime_symbol_graph_path, &[] as &[u8]);
-            println!(
-                "cargo:rustc-env=STDLIB_SYMBOL_GRAPH_PATH={}",
-                runtime_symbol_graph_path.display()
-            );
-            println!(
-                "cargo:warning=No stdlib symbol graph at {} — every compiler start will rebuild it by decoding the whole archive (~0.4-0.8s).  Run `verum stdlib precompile` to refresh.",
-                precompile_symbol_graph.display()
-            );
-        }
-    }
+    .expect("copied stdlib archive, metadata and symbol graph must match one bake");
+    let (raw_meta_len, zst_meta_len) =
+        compress_metadata_for_embed(&runtime_metadata_path, &runtime_metadata_zst_path);
+    fs::remove_file(&runtime_metadata_path).expect("remove temporary raw metadata copy");
+    let vbc_len = artifact_size(&runtime_vbc_path);
+    let sym_len = artifact_size(&runtime_symbol_graph_path);
+    assert_embedded_budget(vbc_len, zst_meta_len, sym_len);
+    println!("cargo:rustc-env=STDLIB_RUNTIME_VBC_PATH={}", runtime_vbc_path.display());
+    println!("cargo:rustc-env=STDLIB_RUNTIME_CORE_METADATA_PATH={}", runtime_metadata_zst_path.display());
+    println!("cargo:rustc-env=STDLIB_SYMBOL_GRAPH_PATH={}", runtime_symbol_graph_path.display());
+    println!(
+        "cargo:warning=Embedded precompiled stdlib: vbca={:.1} MiB, core_metadata={:.1} MiB (zstd from {:.1} MiB), symbol_graph={:.1} MiB",
+        vbc_len as f64 / (1024.0 * 1024.0),
+        zst_meta_len as f64 / (1024.0 * 1024.0),
+        raw_meta_len as f64 / (1024.0 * 1024.0),
+        sym_len as f64 / (1024.0 * 1024.0),
+    );
 }
 
 // =============================================================================
@@ -982,17 +774,20 @@ fn extract_dotted_call_edges(src: &str, current_module: &str, edges: &mut Edges)
         }
         // Walk the dotted path.
         let start = i;
+        // The root's dot is already consumed. One further dot is enough:
+        // core.io.read_text() targets module core.io, but core.read() has
+        // no intervening module. Require nonempty segments on both sides.
         let mut j = i + head_len;
-        let mut segments = 1usize; // the head itself
-        let mut last_dot = 0usize;
+        let mut segment_start = j;
+        let mut last_dot = None;
         while j < bytes.len() {
             let c = bytes[j];
             if c.is_ascii_alphanumeric() || c == b'_' {
                 j += 1;
-            } else if c == b'.' {
-                last_dot = j;
-                segments += 1;
+            } else if c == b'.' && j > segment_start {
+                last_dot = Some(j);
                 j += 1;
+                segment_start = j;
             } else {
                 break;
             }
@@ -1000,8 +795,8 @@ fn extract_dotted_call_edges(src: &str, current_module: &str, edges: &mut Edges)
         // A call: the path is immediately followed by `(`.
         let is_call = bytes.get(j) == Some(&b'(');
         if is_call
-            && segments >= 3
-            && last_dot > start
+            && j > segment_start
+            && let Some(last_dot) = last_dot
             && let Ok(module_part) = std::str::from_utf8(&bytes[start..last_dot])
             && let Ok(whole) = std::str::from_utf8(&bytes[start..j])
         {
@@ -1193,7 +988,7 @@ fn is_prelude_glob(p: &str) -> bool {
     matches!(p, "core" | "super" | "")
 }
 
-fn build_dep_graph(files: &[(String, Vec<u8>)]) -> Vec<u8> {
+pub(crate) fn build_dep_graph(files: &[(String, Vec<u8>)]) -> (Vec<u8>, usize) {
     // Build module path → edges
     let mut entries: Vec<(String, Edges)> = Vec::with_capacity(files.len());
     for (rel, bytes) in files {
@@ -1210,12 +1005,12 @@ fn build_dep_graph(files: &[(String, Vec<u8>)]) -> Vec<u8> {
     let module_count: u32 = entries.len().try_into().expect("too many modules for u32");
     out.extend_from_slice(&module_count.to_le_bytes());
 
+    let mut edge_count = 0usize;
     for (module, edges) in &entries {
         write_str(&mut out, module);
-        let total: u32 =
-            (edges.path.len() + edges.glob.len() + edges.nested.len() + edges.call.len()) as u32;
-        // u16 should suffice — clamp defensively
-        let total: u16 = total.try_into().expect("module has too many mount edges");
+        let total = edges.path.len() + edges.glob.len() + edges.nested.len() + edges.call.len();
+        let total: u16 = total.try_into().expect("module has too many dependency edges");
+        edge_count += usize::from(total);
         out.extend_from_slice(&total.to_le_bytes());
         for p in &edges.path {
             out.push(EDGE_PATH);
@@ -1234,19 +1029,7 @@ fn build_dep_graph(files: &[(String, Vec<u8>)]) -> Vec<u8> {
             write_str(&mut out, p);
         }
     }
-    out
-}
-
-fn dep_edge_count(files: &[(String, Vec<u8>)]) -> usize {
-    let mut total = 0;
-    for (rel, bytes) in files {
-        let module = file_to_module(rel);
-        let src = std::str::from_utf8(bytes).unwrap_or("");
-        let mut e = extract_mounts(src, &module);
-        extract_dotted_call_edges(src, &module, &mut e);
-        total += e.path.len() + e.glob.len() + e.nested.len();
-    }
-    total
+    (out, edge_count)
 }
 
 /// #102 — Extract the prelude seed module-paths from `core/mod.vr`.
@@ -1976,80 +1759,8 @@ fn is_target_triple_dir(name: &str) -> bool {
     )
 }
 
-/// Used as the cache key for the `runtime.vbca` +
-/// `runtime.core_metadata` artefact pair — when this digest matches
-/// the stored value beside the archive, the artefacts are reused
-/// without invoking `verum_stdlib_precompiler`.
-/// T0219 — a FAILED rebake may only fall back to the last-good
-/// archive when that archive was produced under the CURRENT wire
-/// schema. Falling back across a schema change embeds bytecode the
-/// new decoder mis-parses (the 2026-07-16 incident: a flaky bake —
-/// T0170 — silently reused a pre-re-point archive; the mounted
-/// tensor_broadcast wrapper then round-tripped corrupt and returned
-/// nil while locally-compiled code worked). Loud build failure beats
-/// a silently wrong stdlib.
-/// Whether a failed bake may silently fall back to the last-good archive.
-///
-/// Default: NO. A precompiler failure used to surface as a `cargo:warning`
-/// and a green build, so the resulting binary embedded a stdlib that did not
-/// correspond to `core/` — every downstream test then measured the OLD
-/// stdlib while reading as a pass. That is the expensive failure mode: a
-/// wrong green costs more than a red build, because it is not looked at.
-///
-/// `assert_last_good_schema_compatible` only rules out a *wire-format* skew.
-/// It cannot detect a same-schema stale archive, which is the common case —
-/// the stdlib source changed, the bake failed, and the previous archive is
-/// still perfectly loadable and perfectly wrong.
-///
-/// Set `VERUM_ALLOW_STALE_STDLIB=1` to opt back into the old behaviour when
-/// the staleness is understood and acceptable (e.g. iterating on Rust-side
-/// code while a known-broken `core/` change is parked in the tree).
+/// An explicit development override may relax freshness only. The target,
+/// schema and all three payloads must still agree with a single receipt.
 fn stale_stdlib_fallback_allowed() -> bool {
     std::env::var("VERUM_ALLOW_STALE_STDLIB").is_ok_and(|v| v != "0")
-}
-
-/// Fail the build on a bake failure unless the fallback was explicitly
-/// requested. `what` describes the failure in one clause.
-fn reject_stale_stdlib_or_warn(what: &str, staging_dir: &Path) {
-    if stale_stdlib_fallback_allowed() {
-        println!(
-            "cargo:warning={what} — continuing with STALE artefacts because \
-             VERUM_ALLOW_STALE_STDLIB is set; the embedded stdlib does NOT \
-             correspond to core/"
-        );
-        return;
-    }
-    panic!(
-        "{what}.\n\n\
-         Refusing to embed the previous archive: it is loadable and \
-         same-wire-schema, but it was baked from a DIFFERENT core/ tree, so \
-         the build would be green while every stdlib-dependent test silently \
-         measured the old stdlib.\n\n\
-         Fix the bake failure reported above. Staging dir: {}\n\
-         To continue anyway with a knowingly stale stdlib, set \
-         VERUM_ALLOW_STALE_STDLIB=1.",
-        staging_dir.display()
-    );
-}
-
-fn assert_last_good_schema_compatible(checksum_path: &Path) {
-    let schema_path = checksum_path.with_extension("schema");
-    let last_good = std::fs::read_to_string(&schema_path).unwrap_or_default();
-    let last_good = last_good.trim();
-    if !last_good.is_empty() && last_good == PRECOMPILE_SCHEMA_VERSION {
-        // Wire-compatible, so the archive will LOAD. That is all this check
-        // establishes — it says nothing about whether the archive matches
-        // the current core/. Freshness is `reject_stale_stdlib_or_warn`'s
-        // job, and it is the one that decides whether to continue.
-        return;
-    }
-    panic!(
-        "stdlib precompile FAILED and the last-good archive was baked under \
-         schema '{}' (current: '{}'). Continuing would embed a wire-\
-         incompatible stdlib (silent bytecode corruption at runtime). \
-         Fix the bake failure above (registration-order flake? see T0170) \
-         or clear target/precompiled-stdlib and rebuild.",
-        if last_good.is_empty() { "<unrecorded>" } else { last_good },
-        PRECOMPILE_SCHEMA_VERSION,
-    );
 }

@@ -1,37 +1,42 @@
-//! Embedded precompiled stdlib `CoreMetadata`.
-//!
-//! T2-extended of the single-path archive-driven epic.  At build
-//! time, `verum stdlib precompile` writes
-//! `target/precompiled-stdlib/runtime.core_metadata` (bincode-
-//! serialised [`CoreMetadata`]); `build.rs` embeds those bytes via
-//! `STDLIB_RUNTIME_CORE_METADATA_PATH` env-var.  At runtime this
-//! module decodes the bytes once into a process-wide
-//! `Arc<CoreMetadata>` and feeds the typechecker via
-//! `pipeline.set_stdlib_metadata`.
-//!
-//! Replaces the slow `load_stdlib_modules` path (parsed 2444 stdlib
-//! ASTs from disk cache, ~9.6s) with a single bincode decode
-//! (typically <50 ms for a few-MB metadata blob).
+//! The compiler embeds the compressed copy of the verified metadata sidecar.
+//! Type checking retains only the decoded declarations. Consumers of the
+//! original wire bytes, such as the language server, request them separately.
 
+use std::io::Read;
 use std::sync::{Arc, OnceLock};
+use verum_common::List;
+use verum_types::core_metadata::{CoreMetadata, MAX_CORE_METADATA_BYTES};
 
-use verum_types::core_metadata::CoreMetadata;
-
-/// Bincode-serialised `CoreMetadata` bytes embedded at build time.
-/// Empty when the precompile sidecar wasn't available — the runtime
-/// detects this and falls through to the legacy source-driven
-/// typecheck stdlib registration.
-static EMBEDDED_RUNTIME_METADATA: &[u8] =
-    include_bytes!(env!("STDLIB_RUNTIME_CORE_METADATA_PATH"));
+static EMBEDDED_RUNTIME_METADATA: &[u8] = include_bytes!(env!("STDLIB_RUNTIME_CORE_METADATA_PATH"));
+static DECOMPRESSED_RUNTIME_METADATA: OnceLock<List<u8>> = OnceLock::new();
 
 /// Lazily decoded metadata.  First reader pays the bincode decode
 /// cost; every subsequent reader gets `Arc::clone`.
 static RUNTIME_METADATA: OnceLock<Option<Arc<CoreMetadata>>> = OnceLock::new();
 
-/// Exact release artifact for consumers that do not depend on LLVM/compiler
-/// internals. Empty means this compiler was built without library metadata.
+fn decompress_metadata() -> List<u8> {
+    // The wire envelope adds eight magic bytes and a four-byte version.
+    const MAX_WIRE_BYTES: u64 = MAX_CORE_METADATA_BYTES as u64 + 12;
+    let mut bytes = Default::default();
+    zstd::Decoder::with_buffer(EMBEDDED_RUNTIME_METADATA)
+        .and_then(|decoder| decoder.take(MAX_WIRE_BYTES + 1).read_to_end(&mut bytes))
+        .unwrap_or_else(|error| panic!("failed to decompress embedded stdlib metadata: {error}"));
+    assert!(
+        !bytes.is_empty() && bytes.len() as u64 <= MAX_WIRE_BYTES,
+        "invalid uncompressed stdlib metadata size: {}",
+        bytes.len()
+    );
+    bytes.into()
+}
+
+/// Original versioned sidecar bytes. Bootstrap compilers have no sidecar.
 pub fn runtime_metadata_bytes() -> &'static [u8] {
-    EMBEDDED_RUNTIME_METADATA
+    if EMBEDDED_RUNTIME_METADATA.is_empty() {
+        return &[];
+    }
+    DECOMPRESSED_RUNTIME_METADATA
+        .get_or_init(decompress_metadata)
+        .as_slice()
 }
 
 pub use verum_types::core_metadata::{decode_metadata, encode_metadata};
@@ -48,15 +53,24 @@ pub fn get_runtime_metadata() -> Option<Arc<CoreMetadata>> {
                 );
                 return None;
             }
-            match decode_metadata(EMBEDDED_RUNTIME_METADATA) {
+            let unpacked;
+            let wire_bytes = match DECOMPRESSED_RUNTIME_METADATA.get() {
+                Some(bytes) => bytes.as_slice(),
+                None => {
+                    unpacked = decompress_metadata();
+                    unpacked.as_slice()
+                }
+            };
+            match decode_metadata(wire_bytes) {
                 Ok(meta) => {
                     tracing::info!(
                         target: "embedded_stdlib_metadata",
-                        "loaded precompiled stdlib metadata ({} types, {} functions, {} protocols, {:.1} KB)",
+                        "loaded precompiled stdlib metadata ({} types, {} functions, {} protocols, {:.1} KB embedded / {:.1} KB wire)",
                         meta.types.len(),
                         meta.functions.len(),
                         meta.protocols.len(),
-                        EMBEDDED_RUNTIME_METADATA.len() as f64 / 1024.0
+                        EMBEDDED_RUNTIME_METADATA.len() as f64 / 1024.0,
+                        wire_bytes.len() as f64 / 1024.0
                     );
                     Some(Arc::new(meta))
                 }
@@ -103,9 +117,7 @@ pub fn has_runtime_metadata() -> bool {
     !EMBEDDED_RUNTIME_METADATA.is_empty()
 }
 
-/// Size in bytes of the embedded metadata sidecar (bincode bytes,
-/// pre-decode).  Useful for telemetry / `verum --version`-style
-/// output without paying the deserialise cost.
+/// Stored size in the executable, without decompressing the sidecar.
 pub fn embedded_metadata_size_bytes() -> usize {
     EMBEDDED_RUNTIME_METADATA.len()
 }

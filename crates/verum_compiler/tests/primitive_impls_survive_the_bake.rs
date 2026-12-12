@@ -18,6 +18,7 @@
 //! rather than leaving a language-level symptom to be re-diagnosed.
 
 use std::path::{Path, PathBuf};
+use verum_common::{List, Text};
 
 /// `<target_root>/precompiled-stdlib/runtime.vbca`, derived the same way
 /// `verum_compiler`'s build script derives it (`derive_target_root`):
@@ -46,25 +47,26 @@ fn primitive_impls_survive_the_bake() {
          verum_compiler's build script (`derive_target_root`)",
         path.display()
     );
-    let archive =
-        verum_vbc::archive::read_archive_from_file(&path).expect("archive reads");
+    let archive = verum_vbc::archive::read_archive_from_file(&path).expect("archive reads");
+    assert!(archive.is_compressed(), "expected the compressed stdlib");
 
-    let mut carried: Vec<(String, usize)> = Vec::new();
+    let mut carried: List<(Text, usize)> = List::new();
     let mut total_impls = 0usize;
-    for raw in archive.module_data.iter() {
-        let Ok(m) = verum_vbc::deserialize::deserialize_module(raw) else {
-            continue;
-        };
+    for (idx, entry) in archive.index.iter().enumerate() {
+        let m = archive
+            .load_module_by_index(idx)
+            .unwrap_or_else(|e| panic!("unreadable module {}: {e}", entry.name));
         for td in m.types.iter() {
             total_impls += td.protocols.len();
             if td.kind != verum_vbc::types::TypeKind::Primitive {
                 continue;
             }
-            let Some(name) = m.strings.get(td.name) else {
-                continue;
-            };
+            let name = m
+                .strings
+                .get(td.name)
+                .unwrap_or_else(|| panic!("invalid primitive name in module {}", entry.name));
             if !td.protocols.is_empty() {
-                carried.push((name.to_string(), td.protocols.len()));
+                carried.push((name.into(), td.protocols.len()));
             }
         }
     }

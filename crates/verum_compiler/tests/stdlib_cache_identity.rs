@@ -24,6 +24,23 @@ const PARSER_DECLARATIONS: &str = "crates/verum_fast_parser/src/decl.rs";
 const PARSER_MANIFEST: &str = "crates/verum_fast_parser/Cargo.toml";
 const PARSER_SOURCE: &str = include_str!("../../verum_fast_parser/src/decl.rs");
 
+#[test]
+fn dependency_graph_reports_every_serialized_edge() {
+    // One module. The dotted call adds both its module and the full function.
+    let expected = b"\x01\0\0\0\x09\0core.demo\x03\0\
+                     \x00\x0a\0core.other\
+                     \x01\x09\0core.data\
+                     \x03\x0f\0core.other.read";
+    for root in ["core", "super"] {
+        let source = format!(
+            "mount core.data.*;\nfn probe() -> Int {{ {root}.read(); {root}.other.read() }}\n"
+        );
+        let (graph, count) = build_script::build_dep_graph(&[("demo.vr".into(), source.into_bytes())]);
+        assert_eq!(graph.as_slice(), expected, "root {root}");
+        assert_eq!(count, 3);
+    }
+}
+
 fn write(root: &Path, relative: &str, bytes: impl AsRef<[u8]>) {
     let path = root.join(relative);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -126,7 +143,7 @@ fn forward_declaration_witnesses_invalidate_the_archive_without_schema_changes()
     const PATH: &str = "crates/verum_vbc/src/codegen/declaration_interface.rs";
     const SOURCE: &str = include_str!("../../verum_vbc/src/codegen/declaration_interface.rs");
     let root = producer_fixture();
-    let preserved = "descriptor.semantic_params = Some(semantic.clone());";
+    let preserved = "descriptor.semantic_params = Some(semantic);";
     assert_eq!(SOURCE.matches(preserved).count(), 1);
     write(root.path(), PATH, SOURCE.replace(preserved, "descriptor.semantic_params = None;"));
     let before = key(root.path(), SCHEMA, CORE).0;
@@ -563,14 +580,18 @@ fn main() {{
                 command.env(flag, value);
             }
             let mut child = OwnedChild(command.spawn().unwrap());
-            let deadline = Instant::now() + Duration::from_secs(45);
+            // Only the first invocation compiles and launches a fresh wrapper
+            // executable. Leave room for cold executable startup on busy hosts.
+            // Every subsequent cache transition retains the short watchdog.
+            let seconds = if step == 0 && repeat == 0 { 420 } else { 45 };
+            let deadline = Instant::now() + Duration::from_secs(seconds);
             let status = loop {
                 if let Some(status) = child.0.try_wait().unwrap() {
                     break status;
                 }
                 assert!(
                     Instant::now() < deadline,
-                    "{label}: Cargo policy control exceeded 45 seconds"
+                    "{label}: Cargo policy control exceeded {seconds} seconds"
                 );
                 std::thread::sleep(Duration::from_millis(10));
             };
@@ -630,9 +651,29 @@ fn main() {{
                 !target.join("precompile-bootstrap").exists(),
                 "no nested baker target may be created"
             );
+            let private_raw = output.join("stdlib_runtime.core_metadata");
+            let private_zst = output.join("stdlib_runtime.core_metadata.zst");
+            let packed = fs::read(&private_zst).unwrap();
+            let embedded = if cache_state == CacheState::Present {
+                assert_eq!(
+                    zstd::decode_all(packed.as_slice()).unwrap(),
+                    fs::read(cache.join("runtime.core_metadata")).unwrap(),
+                    "{label}: embedded declarations must match the verified sidecar"
+                );
+                assert!(!private_raw.exists(), "{label}: duplicate raw copy");
+                private_zst
+            } else {
+                assert!(packed.is_empty(), "{label}: stale compressed metadata");
+                assert!(fs::read(&private_raw).unwrap().is_empty());
+                private_raw
+            };
+            let selection = format!(
+                "cargo:rustc-env=STDLIB_RUNTIME_CORE_METADATA_PATH={}", embedded.display()
+            );
+            assert!(policy.as_str().lines().any(|line| line == selection),
+                "{label}: wrong metadata selected for embedding");
             for (private, cached) in [
                 ("stdlib_runtime.vbca", "runtime.vbca"),
-                ("stdlib_runtime.core_metadata", "runtime.core_metadata"),
                 ("stdlib_runtime.symbol_graph", "runtime.symbol_graph"),
             ] {
                 if cache_state == CacheState::Present {
@@ -667,12 +708,19 @@ fn main() {{
     let bootstrap = build(true);
     assert!(bootstrap.status.success());
     assert!(String::from_utf8(bootstrap.stdout).unwrap().contains("Source-only stdlib bootstrap"));
-    for file in ["stdlib_runtime.vbca", "stdlib_runtime.core_metadata", "stdlib_runtime.symbol_graph"] {
+    for file in [
+        "stdlib_runtime.vbca",
+        "stdlib_runtime.core_metadata",
+        "stdlib_runtime.core_metadata.zst",
+        "stdlib_runtime.symbol_graph",
+    ] {
         assert!(fs::read(output.join(file)).unwrap().is_empty(), "stale {file} survived");
     }
     assert_eq!(fs::read(cache.join("runtime.core_metadata")).unwrap(), b"another producer's metadata");
     let rejected = build(false);
     assert!(!rejected.status.success());
+    let failure = String::from_utf8_lossy(&rejected.stderr);
+    assert!(failure.contains("verum_stdlib_precompiler invocation failed"), "{failure}");
     let log = String::from_utf8(rejected.stdout).unwrap();
     assert!(log.contains("Refreshing stdlib precompile artefacts"), "{log}");
     assert!(!log.contains("Stdlib precompile cache HIT"), "{log}");
@@ -712,12 +760,25 @@ fn receipt_requires_the_producer_target_and_unambiguous_source_boundaries() {
 }
 
 #[test]
+fn publication_excludes_other_writers_and_releases_the_lock_on_failure() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join(".bake.lock");
+    fs::write(&path, "abandoned marker").unwrap();
+    let owner = build_script::acquire_bake_lock(&path);
+    let waiter = fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+    assert!(matches!(waiter.try_lock(), Err(fs::TryLockError::WouldBlock)));
+    drop(owner);
+    waiter.try_lock().expect("lock must be reusable without deleting the marker");
+}
+
+#[test]
 fn sidecar_replacement_cannot_pass_cache_or_embedding_verification() {
     let root = tempfile::tempdir().unwrap();
     let source = root.path().join("runtime.vbca");
     let copy = root.path().join("embedded.vbca");
+    let producer = blake3::hash(b"producer").to_hex();
     let inputs = bake_receipt::Inputs {
-        producer: "producer",
+        producer: producer.as_str(),
         target: "target",
         source: bake_receipt::source_digests(CORE.iter().copied()),
     };
@@ -728,10 +789,13 @@ fn sidecar_replacement_cannot_pass_cache_or_embedding_verification() {
     }
     inputs.record(&source, blake3::hash(b"bytecode")).unwrap();
     inputs.verify_copy(&source, &copy).unwrap();
+    bake_receipt::verify_previous_copy(&source, &copy, "target").unwrap();
+    assert!(bake_receipt::verify_previous_copy(&source, &copy, "another-target").is_err());
     for (ext, valid) in [("core_metadata", b"metadata".as_slice()), ("symbol_graph", b"graph")] {
         for path in [&source, &copy] {
             fs::write(path.with_extension(ext), b"from a different build").unwrap();
             assert!(inputs.verify_copy(&source, path).is_err());
+            assert!(bake_receipt::verify_previous_copy(&source, path, "target").is_err());
             fs::write(path.with_extension(ext), b"").unwrap();
             assert!(inputs.verify_copy(&source, path).is_err());
             fs::write(path.with_extension(ext), valid).unwrap();

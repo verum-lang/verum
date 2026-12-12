@@ -15,6 +15,32 @@ pub(crate) struct SourceDigests {
     pub sdk: blake3::Hash,
 }
 
+/// Read the previous producer and source identity only for the explicit stale
+/// development override. Reuse normal verification for the target, complete
+/// receipt format and exact bytes that are about to be embedded.
+pub(crate) fn verify_previous_copy(archive: &Path, copy: &Path, target: &str) -> io::Result<()> {
+    let receipt = fs::read_to_string(path(archive))?;
+    let digest = |field: &str| {
+        receipt
+            .lines()
+            .find_map(|line| line.strip_prefix(field))
+            .and_then(|hex| blake3::Hash::from_hex(hex).ok())
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, format!("invalid receipt field {field}"))
+            })
+    };
+    let producer = digest("producer=")?.to_hex();
+    Inputs {
+        producer: producer.as_str(),
+        target,
+        source: SourceDigests {
+            fingerprint: digest("source=")?,
+            sdk: digest("sdk=")?,
+        },
+    }
+    .verify_copy(archive, copy)
+}
+
 /// Read the exact sorted source set, excluding generated test programs.
 pub(crate) fn source_files(root: &Path) -> io::Result<Vec<(String, Vec<u8>)>> {
     fn collect(root: &Path, dir: &Path, files: &mut Vec<(String, Vec<u8>)>) -> io::Result<()> {
