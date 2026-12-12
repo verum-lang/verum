@@ -7,7 +7,7 @@ import './style.css';
 import { runtimeSourceLine, runtimeSourceRange } from './runtime';
 import { diagnosticCopyButton, diagnosticRow, moduleDiagnosticFilters } from './diagnostics';
 import { lintPage, type LintFile, type LintFinding, type LintReport } from './lint';
-import { diagnosticCodeButton, diagnosticContext, formatRelatedLocation, renderDiagnosticExplanation, textEditChanges, type DiagnosticExplanation } from './language';
+import { diagnosticsAt, documentEditChanges, diagnosticCodeButton, diagnosticContext, formatRelatedLocation, renderDiagnosticExplanation, textEditChanges, type DiagnosticExplanation } from './language';
 import { proofSourceRange } from './proof';
 import { ProofTargets, declarationProfile, type ProofProfile } from './proof-targets';
 import { sourceHash as sha256, sourceRevision } from './source';
@@ -749,20 +749,14 @@ function showDiagnosticScope(project: boolean) {
   $('inspect-project').hidden = !project; $('lint-filter').hidden = !project;
   updateFindingCount();
 }
-async function openFinding(file: LintFile, finding: LintFinding | null, review = false) {
-  if (!(await openFile(file.path))) return;
-  const revision = documentRevision(), source = editor.source();
-  const current = () => isConnected() && sameDocumentRevision(revision, documentRevision());
-  const stale = () => new Error(t(m('Source changed since inspection. Run project lint again.')));
-  if (await sha256(editor.fileSource()) !== file.source_hash || !current()) throw stale();
-  if (finding?.position) showRange({ start: finding.position, end: finding.position });
-  if (!review || !finding) return;
-  const changes = textEditChanges(source, finding.edits);
-  if (!changes?.length) throw new Error(t(m('Invalid lint edit range')));
+async function reviewEdits(title: Content, path: string, message: Content, source: string,
+  changes: NonNullable<ReturnType<typeof textEditChanges>>) {
   const preview = node('div', 'lint-preview');
-  preview.append(node('code', 'muted', file.path), node('p', '', finding.message));
+  preview.append(node('code', 'muted', path), node('p', '', message));
   for (const change of changes) {
     const fragment = node('div', 'lint-patch');
+    const start = positionAt(source, change.from);
+    fragment.append(node('code', 'muted', String(start.line + 1) + ':' + String(start.character + 1)));
     if (change.to > change.from) {
       const remove = node('pre', 'lint-remove', source.slice(change.from, change.to));
       setAttribute(remove, 'aria-label', m('Removed text')); fragment.append(remove);
@@ -773,8 +767,20 @@ async function openFinding(file: LintFile, finding: LintFinding | null, review =
     }
     preview.append(fragment);
   }
-  if (await dialog(finding.rule, preview, [{ value: 'cancel', label: m('Cancel') },
-    { value: 'apply', label: m('Apply to editor'), primary: true }]) !== 'apply') return;
+  return await dialog(title, preview, [{ value: 'cancel', label: m('Cancel') },
+    { value: 'apply', label: m('Apply to editor'), primary: true }]) === 'apply';
+}
+async function openFinding(file: LintFile, finding: LintFinding | null, review = false) {
+  if (!(await openFile(file.path))) return;
+  const revision = documentRevision(), source = editor.source();
+  const current = () => isConnected() && sameDocumentRevision(revision, documentRevision());
+  const stale = () => new Error(t(m('Source changed since inspection. Run project lint again.')));
+  if (await sha256(editor.fileSource()) !== file.source_hash || !current()) throw stale();
+  if (finding?.position) showRange({ start: finding.position, end: finding.position });
+  if (!review || !finding) return;
+  const changes = textEditChanges(source, finding.edits);
+  if (!changes?.length) throw new Error(t(m('Invalid lint edit range')));
+  if (!await reviewEdits(finding.rule, file.path, finding.message, source, changes)) return;
   if (!current() || editor.source() !== source) throw stale();
   editor.applyLintFix(changes);
 }
@@ -2045,15 +2051,43 @@ async function showDocumentSymbols() {
   const res = await dialog(m('Go to symbol · {path}', { path: currentPath }), box, [{ value: 'cancel', label: m('Close') }]);
   if (res === 'select' && chosen) showRange(chosen);
 }
+function editSession() {
+  const revision = languageRevision(), document = documentRevision();
+  const root = $('workspace-root').dataset.root || '';
+  function check() {
+    if (!isConnected() || !sameDocumentRevision(document, documentRevision()) ||
+        !sameRevision(revision, languageRevision()) || root !== ($('workspace-root').dataset.root || '')) {
+      throw new Error(t(m('The document changed. Request the edit again.')));
+    }
+  }
+  async function checkResponse(hash: string) {
+    if (await sha256(revision.source) !== hash) throw new Error(t(m('The document changed. Request the edit again.')));
+    check();
+  }
+  async function apply(edit: unknown, title: Content, message: Content, event: string) {
+    check();
+    const changes = documentEditChanges(revision, root, edit);
+    if (!changes?.length) {
+      notice(m('Studio can only apply a complete edit for the current file. Nothing changed.'));
+      return 0;
+    }
+    if (!await reviewEdits(title, revision.path, message, revision.source, changes)) return 0;
+    check();
+    editor.applyEdits(changes, event);
+    return changes.length;
+  }
+  return { revision, check, checkResponse, apply };
+}
 async function showCodeActions() {
   if (!currentPath.endsWith('.vr')) return;
-  const revision = languageRevision();
+  const session = editSession(), { revision } = session;
   const sel = editor.selection();
   const from = Math.min(sel.anchor, sel.head), to = Math.max(sel.anchor, sel.head);
   const range: Range = { start: positionAt(revision.source, from), end: positionAt(revision.source, to) };
-  type CodeActionItem = { title: string; kind?: string; edit?: { changes?: Record<string, unknown[]> } };
-  const reply = await languageRequest<CodeActionItem[] | null>(revision, 'textDocument/codeAction', { range, diagnostics: currentAnalysis?.diagnostics || [] });
-  if (!sameRevision(revision, languageRevision())) return;
+  type CodeActionItem = { title: string; kind?: string; edit?: unknown; command?: unknown; disabled?: unknown };
+  const diagnostics = diagnosticsAt(currentAnalysis?.diagnostics ?? [], range);
+  const reply = await languageRequest<CodeActionItem[] | null>(revision, 'textDocument/codeAction', { range, diagnostics });
+  await session.checkResponse(reply.source_hash);
   const items = Array.isArray(reply.result) ? reply.result : [];
   if (!items.length) { announce(m('No code actions available at cursor.')); return; }
   const box = node('div', 'studio-picker');
@@ -2071,11 +2105,12 @@ async function showCodeActions() {
   box.append(list);
   const res = await dialog(m('Code actions'), box, [{ value: 'cancel', label: m('Cancel') }]);
   const chosen = picked.value;
-  if (res !== 'apply' || !chosen?.edit?.changes) return;
-  const edits = Object.values(chosen.edit.changes).flat();
-  const changes = textEditChanges(revision.source, edits);
-  if (changes?.length && sameRevision(revision, languageRevision())) {
-    editor.applyEdits(changes, 'input.codeAction');
+  if (res !== 'apply' || !chosen) return;
+  if (chosen.command != null || chosen.disabled != null || !chosen.edit) {
+    notice(m('This action cannot be applied as a text edit.'));
+    return;
+  }
+  if (await session.apply(chosen.edit, m('Code actions'), chosen.title, 'input.codeAction')) {
     announce(m('Applied: {title}', { title: chosen.title }));
   }
 }
@@ -2111,7 +2146,7 @@ async function showReferences() {
 }
 async function renameSymbol() {
   if (!currentPath.endsWith('.vr')) return;
-  const revision = languageRevision();
+  const session = editSession(), { revision } = session;
   const pos = positionAt(revision.source, editor.selection().head);
   const box = node('div');
   const label = node('label', '', m('New symbol name'));
@@ -2120,18 +2155,12 @@ async function renameSymbol() {
   const res = await dialog(m('Rename symbol'), box, [{ value: 'cancel', label: m('Cancel') }, { value: 'rename', label: m('Rename'), primary: true }]);
   const newName = field.value.trim();
   if (res !== 'rename' || !newName) return;
-  const reply = await languageRequest<{ changes?: Record<string, unknown[]> } | null>(revision, 'textDocument/rename', { position: pos, newName });
-  if (!sameRevision(revision, languageRevision()) || !reply.result?.changes) return;
-  const root = $('workspace-root').dataset.root || '';
-  let applied = 0;
-  for (const [uri, rawEdits] of Object.entries(reply.result.changes)) {
-    const rel = workspaceFilePath(uri, root);
-    if (rel === currentPath) {
-      const changes = textEditChanges(revision.source, rawEdits);
-      if (changes?.length) { editor.applyEdits(changes, 'input.rename'); applied += changes.length; }
-    }
-  }
-  announce(applied > 0 ? m('Renamed {count} occurrences to {name}.', { count: applied, name: newName }) : m('No editable occurrences found in current file.'));
+  session.check();
+  const reply = await languageRequest<unknown>(revision, 'textDocument/rename', { position: pos, newName });
+  await session.checkResponse(reply.source_hash);
+  if (reply.result == null) { announce(m('No editable occurrences found in current file.')); return; }
+  const applied = await session.apply(reply.result, m('Rename symbol'), m('New name · {name}', { name: newName }), 'input.rename');
+  if (applied) announce(m('Renamed {count} occurrences to {name}.', { count: applied, name: newName }));
 }
 async function inspectCbgrEscapeAnalysis() {
   if (!currentPath.endsWith('.vr')) return;

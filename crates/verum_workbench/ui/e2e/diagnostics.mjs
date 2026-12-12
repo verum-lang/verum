@@ -19,6 +19,7 @@ const requirements = [
   'context KnownService {}',
   'fn first() using [/* Я🙂 */ UnknownService] {}',
   'fn second() using [UnknownService] {}',
+  'fn identity(x: Int) -> Int { x }',
 ];
 const source = 'mount dependency.Broken;\nfn bad() {' + missing + '}\nfn main(value: Broken) -> Int { value.value }\n' + requirements.join('\n');
 const dependency = '// distinct dependency revision\npublic type Broken is { public value: /* Ω🙂 */ MissingType };';
@@ -66,13 +67,17 @@ try {
   // page so this test never alters the developer's desktop clipboard.
   await rpc('Page.addScriptToEvaluateOnNewDocument', {source: [
     "localStorage.setItem('verum.studio.language', 'en');",
-    "window.writes = []; window.analyses = []; window.explanations = [];",
+    "window.writes = []; window.analyses = []; window.explanations = []; window.editRequests = [];",
     "Object.defineProperty(navigator, 'clipboard', {value:{async writeText(value) { writes.push(value); }}});",
     "const send = window.fetch.bind(window);",
     "window.fetch = async (url, options) => {",
     "  const request = options?.body && new URL(url, location.href).pathname === '/api' ? JSON.parse(options.body) : null;",
     "  if (request?.method === 'diagnostic.explain') explanations.push(request.params.code);",
+    "  if (request?.method === 'language.request' && ['textDocument/codeAction','textDocument/rename'].includes(request.params.method)) editRequests.push(request.params);",
     "  const response = await send(url, options);",
+    "  if (window.holdAction && request?.params?.method === 'textDocument/codeAction') {",
+    "    await new Promise(resolve => { window.releaseAction = resolve; });",
+    "  }",
     "  if (request?.method === 'language.request' && request.params.method === 'analyze') {",
     "    const snapshot = (await response.clone().json()).result?.result;",
     "    if (snapshot) analyses.push({snapshot, source:request.params.source, path:request.params.path});",
@@ -191,9 +196,32 @@ try {
   assert.deepEqual(errors(second.snapshot), ranges(second.source));
   await evaluate("byId('notice-close').click(); filter('E605 UnknownService')");
   assert.equal(await evaluate('findings().length'), 2);
+  async function key(code, key, windowsVirtualKeyCode, modifiers = 0) {
+    for (const type of ['keyDown','keyUp']) {
+      await rpc('Input.dispatchKeyEvent', {type, code, key, windowsVirtualKeyCode, modifiers}, sessionId);
+    }
+  }
   let current = second;
   for (const remaining of [1, 0]) {
     assert.equal(await next(), unknown);
+    if (remaining === 1) {
+      // Only the first missing context belongs to this selection.
+      await key('Period', '.', 190, await evaluate('/Mac|iPhone|iPad/.test(navigator.platform)') ? 4 : 2);
+      await wait("editRequests.length === 1 && byId('dialog').open", 30000);
+      const request = await evaluate('editRequests[0]');
+      assert.equal(request.method, 'textDocument/codeAction');
+      assert.deepEqual(request.range, ranges(second.source)[0]);
+      assert.deepEqual(request.diagnostics.map(d => d.range), [request.range]);
+      await evaluate("byId('dialog-actions').querySelector('[value=cancel]').click(); editor().focus()");
+      await wait("!byId('dialog').open");
+      assert.equal(await evaluate('getSelection().toString()'), unknown);
+    } else {
+      // Hold a real response until the diagnostic is gone. It cannot open
+      // the picker or edit a newer revision even when its offsets still fit.
+      await evaluate("window.holdAction = true");
+      await key('Period', '.', 190, await evaluate('/Mac|iPhone|iPad/.test(navigator.platform)') ? 4 : 2);
+      await wait("window.releaseAction && editRequests.length === 2", 30000);
+    }
     await rpc('Input.insertText', {text:'KnownService'}, sessionId);
     const expected = current.source.replace(unknown, 'KnownService');
     await wait("analyses.at(-1)?.source === " + JSON.stringify(expected) +
@@ -206,13 +234,46 @@ try {
     current = updated;
   }
   assert.ok(!current.snapshot.diagnostics.some(d => d.code === 'E605'));
+  await evaluate("releaseAction()");
+  await wait("byId('notice-text').textContent.includes('The document changed.') && !byId('notice').hidden");
+  assert.equal(await evaluate("byId('dialog').open"), false);
   await evaluate("filter('dependency.vr MissingType')");
   assert.equal(await evaluate('findings().length'), 1);
   console.log('Passed duplicate context, Unicode range and F8 correction checks.');
   await evaluate("byId('notice-close').click(); findings()[0].querySelector('.diagnostic-code-button').click()");
   await wait("byId('explain-dialog').open && explanations.length === 1");
   assert.deepEqual(await evaluate('explanations'), [foreign.diagnostic.code]);
+  await evaluate("byId('explain-dialog').close()");
+  const renamed = current.source.replace('identity(x: Int) -> Int { x }', 'identity(amount: Int) -> Int { amount }');
+  for (const choice of ['cancel', 'apply']) {
+    await evaluate([
+      "{ editor().focus();",
+      "const line = [...editor().querySelectorAll('.cm-line')].at(-1);",
+      "const nodes = document.createTreeWalker(line, NodeFilter.SHOW_TEXT);",
+      "let offset = line.textContent.indexOf('x: Int');",
+      "while (nodes.nextNode()) {",
+      "  if (offset < nodes.currentNode.length) { getSelection().collapse(nodes.currentNode, offset); break; }",
+      "  offset -= nodes.currentNode.length;",
+      "} }",
+    ].join('\n'));
+    await rpc('Runtime.evaluate', {expression:'new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))', awaitPromise:true}, sessionId);
+    await key('F2', 'F2', 113);
+    await wait("byId('dialog').open && byId('dialog-body').querySelector('input')");
+    await evaluate("byId('dialog-body').querySelector('input').value = 'amount'; byId('dialog-actions').querySelector('[value=rename]').click()");
+    await wait("byId('dialog').open && byId('dialog-body').querySelector('.lint-preview')", 30000);
+    const line = current.source.split('\n').at(-1);
+    const number = current.source.split('\n').length;
+    assert.deepEqual(await evaluate("[...byId('dialog-body').querySelectorAll('.lint-patch code')].map(e => e.textContent)"),
+      [line.indexOf('x:'), line.lastIndexOf('x')].map(column => number + ':' + (column + 1)));
+    assert.deepEqual(await evaluate("[...byId('dialog-body').querySelectorAll('.lint-remove')].map(e => e.textContent)"), ['x', 'x']);
+    assert.deepEqual(await evaluate("[...byId('dialog-body').querySelectorAll('.lint-add')].map(e => e.textContent)"), ['amount', 'amount']);
+    assert.equal(await evaluate("editor().querySelector('.cm-line:last-child').textContent"), 'fn identity(x: Int) -> Int { x }');
+    await evaluate("byId('dialog-actions').querySelector('[value=" + choice + "]').click()");
+    await wait("!byId('dialog').open");
+  }
+  await wait("analyses.at(-1)?.source === " + JSON.stringify(renamed), 60000);
   assert.equal(await readFile(join(workspace, 'experiment.vr'), 'utf8'), source);
+  console.log('Passed code action context, cancel and atomic rename preview checks.');
   console.log('Passed Studio diagnostic revision, navigation, copy and stale action checks with ' +
     (mode ? 'local dist assets.' : 'embedded assets.'));
 } finally {

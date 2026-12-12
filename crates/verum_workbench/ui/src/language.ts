@@ -318,6 +318,36 @@ export function textEditChanges(source: string, edits: unknown): Array<{ from: n
   }
   return changes;
 }
+// The editor can commit one buffer atomically. Never flatten a workspace
+// edit or discard other files, resource operations or required annotations.
+export function documentEditChanges(revision: DocumentRevision, root: string, edit: unknown) {
+  if (!edit || typeof edit !== 'object' || !('changes' in edit) ||
+      'documentChanges' in edit || 'changeAnnotations' in edit) return null;
+  const { changes } = edit;
+  if (!changes || typeof changes !== 'object' || Array.isArray(changes)) return null;
+  const entries = Object.entries(changes);
+  if (entries.length !== 1) return null;
+  const [uri, edits] = entries[0];
+  if (!uri.startsWith('file://') || /[?#]/.test(uri) || workspaceFilePath(uri, root) !== revision.path ||
+      !Array.isArray(edits) || edits.some(e => e && typeof e === 'object' && 'annotationId' in e)) return null;
+  return textEditChanges(revision.source, edits);
+}
+
+// Use LSP coordinates directly. Treat a caret and a zero-width diagnostic
+// as points, including a point at the beginning of a nonempty selection.
+export function diagnosticsAt(diagnostics: Diagnostic[], selection: Range) {
+  const compare = (a: Position, b: Position) => a.line - b.line || a.character - b.character;
+  return diagnostics.filter(({ range }) => {
+    if (compare(selection.start, selection.end) === 0) {
+      return compare(range.start, selection.start) <= 0 && compare(selection.start, range.end) <= 0;
+    }
+    if (compare(range.start, range.end) === 0) {
+      return compare(selection.start, range.start) <= 0 && compare(range.start, selection.end) < 0;
+    }
+    return compare(range.start, selection.end) < 0 && compare(selection.start, range.end) < 0;
+  });
+}
+
 const TOP_LEVEL_METHODS = new Set([
   'textDocument/codeAction',
   'textDocument/references',
