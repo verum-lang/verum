@@ -1586,6 +1586,8 @@ pub enum OpcodeType {    ByteArray32,
     FloatList,
     BorrowedFloatList,
     RawBytePointer,
+    /// A raw address of any element type with the specified access.
+    PrefetchPointer { mutable: bool },
 }
 
 pub(crate) enum SignaturePart {
@@ -1618,6 +1620,9 @@ impl OpcodeType {
             (Self::BorrowedFloatList, Some(TypeRef::Reference {
                 inner, mutability: Mutability::Immutable, tier: CbgrTier::Tier0,
             })) => Self::FloatList.accepts(Some(inner), carrier),
+            (Self::PrefetchPointer { mutable }, Some(TypeRef::Reference {
+                tier: CbgrTier::Tier2, mutability, ..
+            })) => *mutability == if mutable { Mutability::Mutable } else { Mutability::Immutable },
             (Self::RawBytePointer, Some(TypeRef::Reference {
                 inner, mutability: Mutability::Immutable, tier: CbgrTier::Tier2,
             })) => **inner == TypeRef::Concrete(TypeId::BYTE),
@@ -1638,6 +1643,8 @@ impl OpcodeType {
             Self::FloatList => "List<Float>",
             Self::BorrowedFloatList => "&List<Float>",
             Self::RawBytePointer => "&unsafe Byte",
+            Self::PrefetchPointer { mutable: false } => "*const T",
+            Self::PrefetchPointer { mutable: true } => "*mut T",
         }
     }
 }
@@ -1649,7 +1656,18 @@ impl Intrinsic {
         use crate::types::TypeId;
         use OpcodeType::{ByteList, ByteSlice, RawBytePointer, Scalar};
         const INT: OpcodeType = Scalar(TypeId::INT);
+        const UNIT: OpcodeType = Scalar(TypeId::UNIT);
+        use crate::instruction::ExtendedSubOpcode as Ext;
         match self.strategy {
+            CodegenStrategy::DirectOpcode(Opcode::Nop) if matches!(self.category, IntrinsicCategory::Control) =>
+                Some((&[], UNIT)),
+            CodegenStrategy::ExtendedSubOp(Ext::Trap) => Some((&[], Scalar(TypeId::NEVER))),
+            CodegenStrategy::ExtendedSubOp(Ext::DebugTrap) => Some((&[], UNIT)),
+            CodegenStrategy::ExtendedSubOp(Ext::Assume) => Some((&[Scalar(TypeId::BOOL)], UNIT)),
+            CodegenStrategy::ExtendedSubOp(Ext::PrefetchRead) =>
+                Some((&[OpcodeType::PrefetchPointer { mutable: false }, Scalar(TypeId::U32)], UNIT)),
+            CodegenStrategy::ExtendedSubOp(Ext::PrefetchWrite) =>
+                Some((&[OpcodeType::PrefetchPointer { mutable: true }, Scalar(TypeId::U32)], UNIT)),
             CodegenStrategy::X25519ScalarMult =>
                 Some((&[Scalar(TypeId::U32); crate::encoding::X25519_INPUT_WORDS], OpcodeType::ByteArray32)),
             CodegenStrategy::MlExtendedOpcode(MlSubOpcode::HessianBegin) => Some((&[OpcodeType::BorrowedFloatList], INT)),
@@ -5576,6 +5594,66 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
         strategy: CodegenStrategy::InlineSequence(InlineSequenceId::PanicAt),
         mlir_op: Some("verum.panic_at"),
         doc: "Raise a panic with its message, source file, line and column",
+    },
+    Intrinsic {
+        name: "trap",
+        category: IntrinsicCategory::Control,
+        hints: &[IntrinsicHint::Cold, IntrinsicHint::MayTrap],
+        param_count: 0,
+        return_count: 0,
+        strategy: CodegenStrategy::ExtendedSubOp(crate::instruction::ExtendedSubOpcode::Trap),
+        mlir_op: Some("llvm.trap"),
+        doc: "Stop execution immediately without unwinding",
+    },
+    Intrinsic {
+        name: "debugtrap",
+        category: IntrinsicCategory::Control,
+        hints: &[IntrinsicHint::Cold, IntrinsicHint::MayTrap],
+        param_count: 0,
+        return_count: 0,
+        strategy: CodegenStrategy::ExtendedSubOp(crate::instruction::ExtendedSubOpcode::DebugTrap),
+        mlir_op: Some("llvm.debugtrap"),
+        doc: "Break into a debugger",
+    },
+    Intrinsic {
+        name: "assume",
+        category: IntrinsicCategory::Control,
+        hints: &[IntrinsicHint::Unsafe],
+        param_count: 1,
+        return_count: 0,
+        strategy: CodegenStrategy::ExtendedSubOp(crate::instruction::ExtendedSubOpcode::Assume),
+        mlir_op: Some("llvm.assume"),
+        doc: "Require a true condition at this point",
+    },
+    Intrinsic {
+        name: "prefetch_read",
+        category: IntrinsicCategory::Control,
+        hints: &[],
+        param_count: 2,
+        return_count: 0,
+        strategy: CodegenStrategy::ExtendedSubOp(crate::instruction::ExtendedSubOpcode::PrefetchRead),
+        mlir_op: Some("llvm.prefetch"),
+        doc: "Hint a future data read",
+    },
+    Intrinsic {
+        name: "prefetch_write",
+        category: IntrinsicCategory::Control,
+        hints: &[],
+        param_count: 2,
+        return_count: 0,
+        strategy: CodegenStrategy::ExtendedSubOp(crate::instruction::ExtendedSubOpcode::PrefetchWrite),
+        mlir_op: Some("llvm.prefetch"),
+        doc: "Hint a future data write",
+    },
+    Intrinsic {
+        name: "nop",
+        category: IntrinsicCategory::Control,
+        hints: &[],
+        param_count: 0,
+        return_count: 0,
+        strategy: CodegenStrategy::DirectOpcode(Opcode::Nop),
+        mlir_op: None,
+        doc: "No operation",
     },
     Intrinsic {
         name: "unreachable",

@@ -880,7 +880,7 @@ impl<'a> Validator<'a> {
             }
             falls_through = !matches!(instr, Instruction::Jmp { .. } | Instruction::Switch { .. }
                 | Instruction::Ret { .. } | Instruction::RetV | Instruction::TailCall { .. }
-                | Instruction::Panic { .. } | Instruction::PanicValue { .. } | Instruction::PanicAt { .. } | Instruction::Unreachable
+                | Instruction::Panic { .. } | Instruction::PanicValue { .. } | Instruction::PanicAt { .. } | Instruction::Trap | Instruction::Unreachable
                 | Instruction::Throw { .. } | Instruction::RethrowException);
             self.validate_instruction(
                 &instr,
@@ -1769,6 +1769,23 @@ impl<'a> Validator<'a> {
             // -----------------------------------------------------------
             // Panic — message_id references the string table.
             // -----------------------------------------------------------
+            Instruction::Trap | Instruction::DebugTrap
+            | Instruction::Assume { .. } | Instruction::Prefetch { .. } => {
+                if self.module.header.version_minor < crate::format::CONTROL_HINTS_VERSION {
+                    self.errors.push(VbcError::InvalidInstructionEncoding {
+                        offset: instr_start,
+                        reason: "control operation requires VBC 2.136 or newer".into(),
+                    });
+                }
+                match instr {
+                    Instruction::Assume { cond } => self.check_reg(*cond, max_reg, &func_name),
+                    Instruction::Prefetch { addr, locality, .. } => {
+                        self.check_reg(*addr, max_reg, &func_name);
+                        self.check_reg(*locality, max_reg, &func_name);
+                    }
+                    _ => {}
+                }
+            }
             Instruction::PanicValue { message } => self.check_reg(*message, max_reg, &func_name),
             Instruction::Panic { message_id } if *message_id >= string_count => {
                 self.errors.push(VbcError::InvalidStringId(*message_id));

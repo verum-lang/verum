@@ -38399,6 +38399,7 @@ impl VbcCodegen {
         declared_return: Option<&crate::types::TypeRef>,
     ) -> CodegenResult<()> {
         use crate::intrinsics::registry::CodegenStrategy;
+        use crate::instruction::ExtendedSubOpcode as Ext;
 
         let intrinsic = info.intrinsic;
 
@@ -38493,6 +38494,25 @@ impl VbcCodegen {
             }
             CodegenStrategy::MathExtendedOpcode(sub_op) => {
                 self.emit_intrinsic_math_extended(*sub_op, args, dest);
+            }
+            CodegenStrategy::ExtendedSubOp(op @ (
+                Ext::Trap | Ext::DebugTrap | Ext::Assume | Ext::PrefetchRead | Ext::PrefetchWrite
+            )) => {
+                let operation = match (op, args) {
+                    (Ext::Trap, []) => Instruction::Trap,
+                    (Ext::DebugTrap, []) => Instruction::DebugTrap,
+                    (Ext::Assume, [cond]) => Instruction::Assume { cond: *cond },
+                    (Ext::PrefetchRead | Ext::PrefetchWrite, [addr, locality]) => Instruction::Prefetch {
+                        addr: *addr,
+                        is_read: *op == Ext::PrefetchRead,
+                        locality: *locality,
+                    },
+                    _ => return Err(CodegenError::internal("invalid control operands")),
+                };
+                self.ctx.emit(operation);
+                if *op != Ext::Trap {
+                    self.ctx.emit(Instruction::LoadUnit { dst: dest });
+                }
             }
             CodegenStrategy::ExtendedSubOp(sub_op) => {
                 // `[0x1F][sub_op:u8][operand_regs…]` — operand bytes are the
@@ -38851,6 +38871,10 @@ impl VbcCodegen {
                     return Err(CodegenError::internal("panic requires one Text argument"));
                 };
                 self.ctx.emit(Instruction::PanicValue { message: *message });
+            }
+            Opcode::Nop if args.is_empty() => {
+                self.ctx.emit(Instruction::Nop);
+                self.ctx.emit(Instruction::LoadUnit { dst: dest });
             }
             Opcode::Unreachable => {
                 self.ctx.emit(Instruction::Unreachable);

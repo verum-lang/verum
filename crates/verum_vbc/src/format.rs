@@ -226,7 +226,9 @@ pub const VERSION_MAJOR: u16 = 2;
 /// VBC 2.133 retains named inputs in tuple declarations.
 /// VBC 2.134 enforces storage requirements on values returned by pure callbacks.
 /// VBC 2.135 records checked purity after resolving projected writes.
-pub const VERSION_MINOR: u16 = 135;
+/// VBC 2.136 adds synchronous traps, explicit assumptions and register prefetch hints.
+pub const VERSION_MINOR: u16 = 136;
+pub const CONTROL_HINTS_VERSION: u16 = 136;
 pub const CHECKED_PURE_WRITES_VERSION: u16 = 135;
 pub const PURE_CALLABLE_RESULTS_VERSION: u16 = 134;
 pub const DEPENDENT_TUPLE_INPUTS_VERSION: u16 = 133;

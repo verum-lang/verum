@@ -887,6 +887,29 @@ pub fn encode_instruction(instr: &Instruction, output: &mut Vec<u8>) -> usize {
             output.push(ExtendedSubOpcode::TakePanic.to_byte());
             for register in [message, file, line, column] { encode_reg(*register, output); }
         }
+        Instruction::Trap | Instruction::DebugTrap => {
+            output.push(Opcode::Extended.to_byte());
+            output.push(if matches!(instr, Instruction::Trap) {
+                ExtendedSubOpcode::Trap
+            } else {
+                ExtendedSubOpcode::DebugTrap
+            }.to_byte());
+        }
+        Instruction::Assume { cond } => {
+            output.push(Opcode::Extended.to_byte());
+            output.push(ExtendedSubOpcode::Assume.to_byte());
+            encode_reg(*cond, output);
+        }
+        Instruction::Prefetch { addr, is_read, locality } => {
+            output.push(Opcode::Extended.to_byte());
+            output.push(if *is_read {
+                ExtendedSubOpcode::PrefetchRead
+            } else {
+                ExtendedSubOpcode::PrefetchWrite
+            }.to_byte());
+            encode_reg(*addr, output);
+            encode_reg(*locality, output);
+        }
         Instruction::PanicValue { message } => {
             output.push(Opcode::Extended.to_byte());
             output.push(ExtendedSubOpcode::PanicValue.to_byte());
@@ -5600,6 +5623,18 @@ pub fn decode_instruction(data: &[u8], offset: &mut usize) -> VbcResult<Instruct
                 Some(ExtendedSubOpcode::TakePanic) => Ok(Instruction::TakePanic {
                     message: decode_reg(data, offset)?, file: decode_reg(data, offset)?, line: decode_reg(data, offset)?, column: decode_reg(data, offset)?,
                 }),
+                Some(ExtendedSubOpcode::Trap) => Ok(Instruction::Trap),
+                Some(ExtendedSubOpcode::DebugTrap) => Ok(Instruction::DebugTrap),
+                Some(ExtendedSubOpcode::Assume) => Ok(Instruction::Assume {
+                    cond: decode_reg(data, offset)?,
+                }),
+                Some(op @ (ExtendedSubOpcode::PrefetchRead | ExtendedSubOpcode::PrefetchWrite)) => {
+                    Ok(Instruction::Prefetch {
+                        addr: decode_reg(data, offset)?,
+                        is_read: op == ExtendedSubOpcode::PrefetchRead,
+                        locality: decode_reg(data, offset)?,
+                    })
+                }
                 Some(ExtendedSubOpcode::PanicValue) => Ok(Instruction::PanicValue {
                     message: decode_reg(data, offset)?,
                 }),

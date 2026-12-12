@@ -10213,6 +10213,17 @@ pub enum ExtendedSubOpcode {    /// Reserved no-op — forward-compat anchor. Al
     /// Host: set ANY value (List/Map/nested/scalar) as a global.
     /// `[0x1F][0x60][reg:engine][reg:name][reg:value]`.
     ScriptEngineSetGlobalValue = 0x60,
+    /// Stop execution immediately without unwinding.
+    Trap = 0x61,
+    /// Break into a debugger.
+    DebugTrap = 0x62,
+    /// Require a true condition at this point.
+    Assume = 0x63,
+    /// Hint a future data read.
+    PrefetchRead = 0x64,
+    /// Hint a future data write.
+    PrefetchWrite = 0x65,
+
     /// Discard the pending exception according to its issuer and write Unit to dst.
     DiscardException = 0x13,
     /// Forward the pending exception with its original ownership.
@@ -10347,6 +10358,12 @@ impl ExtendedSubOpcode {
             0x5E => Some(Self::ScriptEngineLastError),
             0x5F => Some(Self::ScriptEngineLastErrorKind),
             0x60 => Some(Self::ScriptEngineSetGlobalValue),
+            0x61 => Some(Self::Trap),
+            0x62 => Some(Self::DebugTrap),
+            0x63 => Some(Self::Assume),
+            0x64 => Some(Self::PrefetchRead),
+            0x65 => Some(Self::PrefetchWrite),
+
             _ => None,
         }
     }
@@ -10386,6 +10403,12 @@ impl ExtendedSubOpcode {
             Self::GetFieldNamed => "EXT_GET_FIELD_NAMED",
             Self::SetFieldNamed => "EXT_SET_FIELD_NAMED",
             Self::ProcessExit => "EXT_PROCESS_EXIT",
+            Self::Trap => "EXT_TRAP",
+            Self::DebugTrap => "EXT_DEBUGTRAP",
+            Self::Assume => "EXT_ASSUME",
+            Self::PrefetchRead => "EXT_PREFETCH_READ",
+            Self::PrefetchWrite => "EXT_PREFETCH_WRITE",
+
             Self::PanicValue => "EXT_PANIC_VALUE",
             Self::PanicAt => "EXT_PANIC_AT",
             Self::TakePanic => "EXT_TAKE_PANIC",
@@ -12018,6 +12041,24 @@ pub enum Instruction {    // ===================================================
     /// Transfer the pending panic's message and source site. An empty file means
     /// that its issuer supplied no site. A language throw continues unwinding.
     TakePanic { message: Reg, file: Reg, line: Reg, column: Reg },
+    /// Stop immediately, outside language exception handling.
+    Trap,
+    /// Break into a debugger. The native debugger may resume this instruction.
+    DebugTrap,
+    /// The caller guarantees that the condition holds.
+    Assume {
+        /// Boolean condition.
+        cond: Reg,
+    },
+    /// A source-level prefetch with a runtime locality operand.
+    Prefetch {
+        /// Address hint. The operation never reads the referenced value.
+        addr: Reg,
+        /// Read for true, write for false.
+        is_read: bool,
+        /// Unsigned locality in 0..=3. Other values issue no hint.
+        locality: Reg,
+    },
     /// Unreachable marker.
     Unreachable,
     /// Debug print value.

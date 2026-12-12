@@ -146,6 +146,39 @@ pub(in super::super) fn handle_extended(
 ) -> InterpreterResult<DispatchResult> {
     let sub_op_byte = read_u8(state)?;
     match ExtendedSubOpcode::from_byte(sub_op_byte) {
+        Some(op @ (ExtendedSubOpcode::Trap | ExtendedSubOpcode::DebugTrap)) => {
+            Err(InterpreterError::ControlTrap {
+                operation: if op == ExtendedSubOpcode::Trap { "trap" } else { "debugtrap" },
+                pc: state.pc() as usize,
+            })
+        }
+        Some(ExtendedSubOpcode::Assume) => {
+            let condition = read_reg(state)?;
+            match state.get_reg(condition).try_as_bool() {
+                Some(true) => Ok(DispatchResult::Continue),
+                Some(false) => Err(InterpreterError::ControlTrap {
+                    operation: "assume(false)",
+                    pc: state.pc() as usize,
+                }),
+                None => Err(InterpreterError::InvalidBytecode {
+                    pc: state.pc() as usize,
+                    message: "assume requires Bool".into(),
+                }),
+            }
+        }
+        Some(ExtendedSubOpcode::PrefetchRead | ExtendedSubOpcode::PrefetchWrite) => {
+            // A cache hint has no observable memory access. Consume both
+            // operands and never dereference an untrusted guest address.
+            let _address = read_reg(state)?;
+            let locality = read_reg(state)?;
+            if !state.get_reg(locality).try_as_i64().is_some_and(|n| u32::try_from(n).is_ok()) {
+                return Err(InterpreterError::InvalidBytecode {
+                    pc: state.pc() as usize,
+                    message: "prefetch locality requires UInt32".into(),
+                });
+            }
+            Ok(DispatchResult::Continue)
+        }
         Some(ExtendedSubOpcode::PanicAt) => {
             let message = read_reg(state)?;
             let file = read_reg(state)?;

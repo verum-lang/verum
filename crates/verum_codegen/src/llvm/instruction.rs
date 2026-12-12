@@ -7,6 +7,7 @@ use verum_llvm::module::Module;
 mod ffi_callback;
 mod x25519;
 mod structural_context;
+mod control_hint;
 mod ranked_closure;
 use verum_llvm::types::{BasicMetadataTypeEnum, BasicType, BasicTypeEnum};
 use verum_llvm::values::{BasicMetadataValueEnum, BasicValue, BasicValueEnum, FunctionValue, IntValue, PointerValue};
@@ -8806,43 +8807,15 @@ fn lower_instruction_impl<'ctx>(
             Ok(())
         }
 
-        Instruction::PrefetchHint {
-            addr,
-            is_read,
-            locality,
-        } => {
-            // Emit llvm.prefetch(ptr, rw, locality, cache_type) intrinsic.
-            use verum_llvm::AddressSpace;
-            use verum_llvm::intrinsics::Intrinsic;
-            let addr_val = ctx.get_register(addr.0)?;
-            let ptr_type = ctx.types().ptr_type();
-            if let Some(prefetch_intrinsic) = Intrinsic::find("llvm.prefetch") {
-                if let Some(prefetch_fn) =
-                    prefetch_intrinsic.get_declaration(ctx.get_module(), &[ptr_type.into()])
-                {
-                    let ptr_val = ctx
-                        .builder()
-                        .build_int_to_ptr(
-                            as_i64(ctx, addr_val, "prefetch_addr")?,
-                            ctx.llvm_context().ptr_type(AddressSpace::default()),
-                            "prefetch_ptr",
-                        )
-                        .or_llvm_err()?;
-                    let i32_type = ctx.llvm_context().i32_type();
-                    let rw = i32_type.const_int(if *is_read { 0 } else { 1 }, false);
-                    let loc = i32_type.const_int(*locality as u64, false);
-                    let cache_type = i32_type.const_int(1, false); // 1 = data cache
-                    let _ = ctx
-                        .builder()
-                        .build_call(
-                            prefetch_fn,
-                            &[ptr_val.into(), rw.into(), loc.into(), cache_type.into()],
-                            "",
-                        )
-                        .or_llvm_err()?;
-                }
-            }
-            Ok(())
+        Instruction::Trap => control_hint::trap(ctx, false),
+        Instruction::DebugTrap => control_hint::trap(ctx, true),
+        Instruction::Assume { cond } => control_hint::assume(ctx, *cond),
+        Instruction::Prefetch { addr, is_read, locality } => {
+            let level = as_i64(ctx, ctx.get_register(locality.0)?, "prefetch_locality")?;
+            control_hint::prefetch(ctx, *addr, *is_read, control_hint::Locality::Register(level))
+        }
+        Instruction::PrefetchHint { addr, is_read, locality } => {
+            control_hint::prefetch(ctx, *addr, *is_read, control_hint::Locality::Immediate(*locality))
         }
 
         Instruction::OptBarrier { reg } => {
@@ -30305,6 +30278,9 @@ fn lower_extended<'ctx>(
     use verum_vbc::instruction::ExtendedSubOpcode;
 
     match ExtendedSubOpcode::from_byte(sub_op) {
+        Some(ExtendedSubOpcode::Trap | ExtendedSubOpcode::DebugTrap
+            | ExtendedSubOpcode::Assume | ExtendedSubOpcode::PrefetchRead | ExtendedSubOpcode::PrefetchWrite) =>
+            Err(LlvmLoweringError::unsupported("control operation requires structural decoding")),
         Some(ExtendedSubOpcode::SpawnWitnessed) => Err(LlvmLoweringError::unsupported(
             "generic spawn requires its decoded target and type arguments",
         )),

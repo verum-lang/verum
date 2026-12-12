@@ -103,6 +103,14 @@ pub enum InterpreterError {
     /// after housekeeping.
     ProcessExit(i32),
 
+    /// Explicit non-unwinding stop requested by a control operation.
+    ControlTrap {
+        /// Operation that stopped the interpreter.
+        operation: &'static str,
+        /// Bytecode location at the stop.
+        pc: usize,
+    },
+
     /// Type mismatch in operation.
     TypeMismatch {
         /// Expected type name.
@@ -452,6 +460,9 @@ impl fmt::Display for InterpreterError {
             }
             Self::StackUnderflow => {
                 write!(f, "Stack underflow: cannot pop from empty call stack")
+            }
+            Self::ControlTrap { operation, pc } => {
+                write!(f, "execution stopped by {operation} at bytecode offset {pc}")
             }
             Self::ProcessExit(code) => {
                 write!(f, "Process exit requested with code {}", code)
