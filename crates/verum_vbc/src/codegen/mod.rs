@@ -6345,7 +6345,11 @@ impl VbcCodegen {
             shape.name = StringId::EMPTY;
             shape.origin_module = None;
             shape.source_declaration = None;
+            // Implementation rows are additive across scalar spellings.
+            // Compare the entire remaining ABI, including lifecycle glue.
             shape.protocols.clear();
+            shape.blanket_implementations.clear();
+            shape.source_inherent_implementations.clear();
             shape
         }
 
@@ -6376,6 +6380,7 @@ impl VbcCodegen {
                     if (!has_source || same_owner)
                         && runtime_shape(&self.types[slot]) == runtime_shape(&ty)
                     {
+                        self.types[slot].merge_implementations(&ty);
                         if self.types[slot].source_declaration.is_none()
                             && let Some(source) = ty.source_declaration
                         {
@@ -6383,11 +6388,6 @@ impl VbcCodegen {
                         }
                         if carrier_ineligible {
                             self.ineligible_record_carriers.insert(slot);
-                        }
-                        for implementation in ty.protocols {
-                            if !self.types[slot].protocols.contains(&implementation) {
-                                self.types[slot].protocols.push(implementation);
-                            }
                         }
                         continue;
                     }
