@@ -143,3 +143,140 @@ fn inline_refinements_keep_their_own_constants() {
     );
     assert!(found.is_empty(), "{found:#?}");
 }
+
+mod archived {
+    use super::*;
+    use std::sync::Arc;
+    use verum_types::core_metadata::{
+        CORE_METADATA_VERSION, CoreMetadata, FunctionDescriptor, TypeDescriptor,
+        TypeDescriptorKind, decode_metadata, encode_metadata,
+    };
+
+    const OWNER: &str = "bundle.bounds";
+    const KEY: &str = "bundle.bounds.LIMIT";
+
+    fn metadata() -> CoreMetadata {
+        let ast = VerumParser::new()
+            .parse_module_str("public type Bounded is Float{it < LIMIT};", FileId::new(1))
+            .unwrap();
+        let verum_ast::ItemKind::Type(declaration) = &ast.items[0].kind else {
+            panic!("expected a type alias");
+        };
+        let mut metadata = CoreMetadata {
+            version: CORE_METADATA_VERSION,
+            ..CoreMetadata::default()
+        };
+        let ty = TypeDescriptor {
+            name: declaration.name.name.clone(),
+            module_path: "bundle".into(),
+            origin_module_path: Some(OWNER.into()),
+            source_declaration: Some(
+                verum_ast::source_signature::source_type_declaration(declaration)
+                    .unwrap()
+                    .expect("refined alias has a semantic declaration"),
+            ),
+            generic_params: List::new(),
+            kind: TypeDescriptorKind::Alias {
+                target: "Float".into(),
+            },
+            size: None,
+            alignment: None,
+            methods: List::new(),
+            implements: List::new(),
+            decl_span: None,
+            is_public: true,
+            is_transparent_wrapper: false,
+            resource_discipline: verum_common::ResourceDiscipline::Unrestricted,
+        };
+        metadata.types.insert("bundle.bounds.Bounded".into(), ty);
+        metadata.functions.insert(
+            KEY.into(),
+            FunctionDescriptor {
+                name: KEY.into(),
+                module_path: "bundle".into(),
+                origin_module_path: Some(OWNER.into()),
+                source_signature: None,
+                generic_params: List::new(),
+                params: List::new(),
+                return_type: "Float".into(),
+                contexts: List::new(),
+                is_async: false,
+                is_unsafe: false,
+                intrinsic_id: None,
+                parent_type: None,
+                impl_generic_names: List::new(),
+                is_const: true,
+                decl_span: None,
+                is_public: false,
+                explicit_type_param_ids: None,
+            },
+        );
+        metadata
+    }
+
+    fn check(metadata: CoreMetadata, projected: bool) -> List<Text> {
+        let mut checker = TypeChecker::new_with_core(Arc::new(metadata));
+        checker.set_current_module_path("consumer");
+        if projected {
+            let mut registry = ModuleRegistry::new();
+            let id = registry.allocate_id();
+            let file = FileId::new(1);
+            let empty = VerumParser::new().parse_module_str("", file).unwrap();
+            registry.register(ModuleInfo::new(
+                id,
+                ModulePath::from_str(OWNER),
+                empty,
+                file,
+                Text::new(),
+            ));
+            checker.set_module_registry_direct(registry);
+        }
+        let client = VerumParser::new()
+            .parse_module_str("const LIMIT: Float = 2.0; fn main() {}", FileId::new(2))
+            .unwrap();
+        checker.register_stdlib_types_for_module(&client);
+        let mut errors = checker.prepare_module_declarations(&client);
+        errors.extend(checker.take_deferred_errors());
+        errors
+            .iter()
+            .chain(checker.diagnostic_sources())
+            .map(|error| Text::from(format!("{error:?}")))
+            .collect()
+    }
+
+    #[test]
+    fn archived_alias_sees_its_own_constant_with_or_without_a_registry_projection() {
+        let bytes = encode_metadata(&metadata()).unwrap();
+        for projected in [false, true] {
+            let errors = check(decode_metadata(&bytes).unwrap(), projected);
+            assert!(errors.is_empty(), "projected={projected}: {errors:?}");
+        }
+    }
+
+    #[test]
+    fn an_importer_or_inexact_descriptor_cannot_supply_a_missing_refinement_constant() {
+        for case in ["missing", "foreign", "renamed", "associated", "function"] {
+            let mut metadata = metadata();
+            let key = Text::from(KEY);
+            let mut entry = metadata.functions.remove(&key).unwrap();
+            match case {
+                "missing" => {}
+                "foreign" => entry.origin_module_path = Some("bundle.other".into()),
+                "renamed" => entry.name = "OTHER".into(),
+                "associated" => entry.parent_type = Some("Carrier".into()),
+                "function" => entry.is_const = false,
+                _ => unreachable!(),
+            }
+            if case != "missing" {
+                metadata.functions.insert(key, entry);
+            }
+            let errors = check(metadata, true);
+            assert!(
+                errors.iter().any(
+                    |error| error.contains("unbound variable in refinement predicate: `LIMIT`")
+                ),
+                "{case}: {errors:?}"
+            );
+        }
+    }
+}

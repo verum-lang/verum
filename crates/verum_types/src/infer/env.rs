@@ -2879,6 +2879,29 @@ impl TypeChecker {
     pub fn verify_all_negative_contexts(&self) -> Result<()> {
         self.context_checker.verify_all_negative_contexts()
     }
+
+    /// An archive projection can lack both the owner AST and a registry entry.
+    /// Its module constants are zero-argument functions indexed by declaration
+    /// name. A bundle alias, an associated constant or a caller binding cannot
+    /// supply a free name in a different module's refinement.
+    fn archived_refinement_constant(&self, owner: &Text, name: &Text) -> bool {
+        use verum_common::qualified_name::qualify_module_name;
+
+        let Some(metadata) = &self.core_metadata else { return false };
+        if owner.is_empty() || name.contains(".") {
+            return false;
+        }
+        let key = qualify_module_name(owner.as_str(), name.as_str());
+        metadata.functions.get(&key).is_some_and(|descriptor| {
+            let origin = descriptor.origin_module_path.as_ref().unwrap_or(&descriptor.module_path);
+            descriptor.is_const
+                && descriptor.parent_type.is_none()
+                && descriptor.params.is_empty()
+                && origin == owner
+                && qualify_module_name(origin.as_str(), descriptor.name.as_str()) == key
+        })
+    }
+
     /// Drain the soundness-critical errors stashed during declaration
     /// registration, plus any refinement-predicate name that is STILL
     /// unresolved now that the whole module is registered.
@@ -2901,9 +2924,11 @@ impl TypeChecker {
                 Some(names) => names.contains(&name),
                 // Standalone checker clients may have no source registry. Only
                 // their own lexical environment is relevant, never an importer.
-                None => owner == self.current_module_path
-                    && (self.ctx.env.lookup(name.as_str()).is_some()
-                        || self.ctx.lookup_type(name.as_str()).is_some()),
+                None if owner == self.current_module_path => {
+                    self.ctx.env.lookup(name.as_str()).is_some()
+                        || self.ctx.lookup_type(name.as_str()).is_some()
+                }
+                None => self.archived_refinement_constant(&owner, &name),
             };
             if !bound {
                 out.push(TypeError::OtherWithCodeSpanned {
