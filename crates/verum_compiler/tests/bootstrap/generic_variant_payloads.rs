@@ -2,11 +2,14 @@
 //! No embedded archive or hand-built type descriptor supplies the expected identity.
 use super::*;
 use crate::Session;
-use verum_common::{List, Maybe, Set, Shared, Text};
+use verum_common::{List, Maybe, Shared, Text};
 use verum_fast_parser::Parser;
 use verum_types::{
     TypeChecker,
-    core_metadata::{CoreMetadata, TypeDescriptorKind, VariantPayload},
+    core_metadata::{
+        CoreMetadata, TypeDescriptorKind, VariantPayload, decode_metadata, encode_metadata,
+    },
+    module_projection::project_modules,
 };
 use verum_vbc::{
     VbcModule,
@@ -36,6 +39,10 @@ fn parse(owner: &str, source: &str) -> verum_ast::Module {
 }
 
 fn bootstrap(prior: &[(&str, &str)], source: &str) -> (VbcModule, VbcArchive) {
+    try_bootstrap(prior, source).expect("the real bootstrap producer accepts the source units")
+}
+
+fn try_bootstrap(prior: &[(&str, &str)], source: &str) -> Result<(VbcModule, VbcArchive)> {
     let mut session = Session::new(Default::default());
     let config = CoreConfig::new(".");
     let sources: List<_> = prior
@@ -68,15 +75,17 @@ fn bootstrap(prior: &[(&str, &str)], source: &str) -> (VbcModule, VbcArchive) {
             source_files: List::new().into(),
             dependencies: List::new().into(),
         };
-        let (module, _) = pipeline
-            .compile_core_module_from_ast(
-                &unit,
-                &[(*owner, ast)],
-                &config,
-                &verum_ast::cfg::TargetConfig::host(),
-                &[],
-            )
-            .expect("the real bootstrap producer accepts the source unit");
+        let (module, _, unavailable) = pipeline.compile_core_module_from_ast(
+            &unit,
+            &[(*owner, ast)],
+            &config,
+            &verum_ast::cfg::TargetConfig::host(),
+            &[],
+        )?;
+        assert!(
+            unavailable.is_empty(),
+            "unexpected operations: {unavailable:?}"
+        );
         builder.add_module(owner, &module, &[]).unwrap();
         // This is the publication performed by compile_core between units.
         pipeline
@@ -87,7 +96,21 @@ fn bootstrap(prior: &[(&str, &str)], source: &str) -> (VbcModule, VbcArchive) {
     let mut bytes = List::new();
     verum_vbc::archive::write_archive(&builder.finish(), &mut bytes).unwrap();
     let archive = verum_vbc::archive::read_archive(std::io::Cursor::new(bytes.as_slice())).unwrap();
-    (produced.unwrap(), archive)
+    Ok((produced.unwrap(), archive))
+}
+
+fn assert_unresolved(prior: &[(&str, &str)], source: &str, name: &str) {
+    let error = try_bootstrap(prior, source)
+        .err()
+        .unwrap_or_else(|| panic!("published an unresolved {name} in {source}"));
+    let message = error.to_string();
+    assert!(
+        message.contains("collecting declarations for core.encoding.json")
+            && message.contains(&format!(
+                "unresolved nominal type '{name}' in declaration scope 'core.encoding.json'"
+            )),
+        "unexpected refusal for {source}: {message}"
+    );
 }
 
 fn json(mounts: &str, list: &str, map: &str) -> Text {
@@ -129,12 +152,21 @@ fn assert_payload(module: &VbcModule, name: &str, expected: TypeRef) {
 }
 
 fn assert_collections(module: &VbcModule) {
+    // A source record keeps its own allocation and cleanup. Resolve both IDs
+    // in the consumer's pool, independently of the payloads being tested.
+    let list = ty(module, "core.collections.list", "List");
+    let map = ty(module, "core.collections.map", "Map");
+    assert_ne!(list.id, TypeId::LIST);
+    assert_ne!(map.id, TypeId::MAP);
+    assert_ne!(list.id, map.id);
+    assert_eq!(list.type_params.len(), 1);
+    assert_eq!(map.type_params.len(), 2);
     let json = ty(module, "core.encoding.json", "JsonValue").id;
     assert_payload(
         module,
         "JsonArray",
         TypeRef::Instantiated {
-            base: TypeId::LIST,
+            base: list.id,
             args: List::from_iter([TypeRef::Concrete(json)]).into(),
         },
     );
@@ -142,7 +174,7 @@ fn assert_collections(module: &VbcModule) {
         module,
         "JsonObject",
         TypeRef::Instantiated {
-            base: TypeId::MAP,
+            base: map.id,
             args: List::from_iter([TypeRef::Concrete(TypeId::TEXT), TypeRef::Concrete(json)])
                 .into(),
         },
@@ -150,8 +182,9 @@ fn assert_collections(module: &VbcModule) {
 }
 
 fn metadata(archive: &VbcArchive) -> CoreMetadata {
-    let metadata = crate::archive_metadata::archive_to_core_metadata(archive).expect("valid archive metadata");
-    bincode::deserialize(&bincode::serialize(&metadata).unwrap()).unwrap()
+    let metadata =
+        crate::archive_metadata::archive_to_core_metadata(archive).expect("valid archive metadata");
+    decode_metadata(&encode_metadata(&metadata).unwrap()).unwrap()
 }
 
 fn payload(metadata: &CoreMetadata, name: &str) -> List<Text> {
@@ -172,57 +205,44 @@ fn payload(metadata: &CoreMetadata, name: &str) -> List<Text> {
 fn errors(archive: &VbcArchive, source: &str, eager: bool) -> List<Text> {
     let metadata = metadata(archive);
     let mut registry = verum_modules::ModuleRegistry::new();
-    let owners: Set<Text> = metadata
-        .types
-        .values()
-        .map(|ty| ty.module_path.clone())
-        .collect();
-    for owner in &owners {
-        let id = registry.allocate_id();
-        registry.register(ModuleInfo::new(
-            id,
-            ModulePath::from_str(owner),
-            Parser::new("").parse_module().unwrap(),
-            verum_ast::FileId::new(id.as_u32()),
-            Text::new(),
-        ));
+    // Reconstruct visibility and constructor exports from the wire only.
+    for info in project_modules(&metadata, None, |_| registry.allocate_id()).unwrap() {
+        registry.register(info);
     }
     let metadata = Shared::new(metadata).into_arc();
-    let mut checker = if eager {
-        TypeChecker::new_with_core_eager(metadata)
-    } else {
-        TypeChecker::new_with_core(metadata)
-    };
-    checker.register_primitives();
-    checker.set_current_module_path("consumer");
+    let mut checker = TypeChecker::with_minimal_context();
     checker.set_module_registry_direct(registry);
+    checker.set_current_module_path("consumer");
+    if eager {
+        checker.load_core_eager(metadata);
+    } else {
+        checker.register_primitives();
+        checker.set_core_metadata(metadata);
+    }
     let ast = Parser::new(source)
         .parse_module()
         .expect("consumer grammar");
     checker.register_stdlib_types_for_module(&ast);
-    let mut errors: List<Text> = ast
-        .items
-        .iter()
-        .filter_map(|item| {
-            checker
-                .check_item(item)
-                .err()
-                .map(|error| format!("{error:?}").into())
-        })
-        .collect();
-    errors.extend(
-        checker
-            .take_deferred_errors()
-            .into_iter()
-            .map(|error| format!("{error:?}").into()),
+    let mut errors = List::new();
+    let preparation = checker.with_prepared_module(&ast, |checker| {
+        errors.extend(checker.check_prepared_module_bodies(&ast));
+    });
+    assert!(
+        preparation.is_empty(),
+        "consumer declarations must resolve even for bad calls, eager={eager}: {source}: {preparation:?}"
     );
-    errors.extend(
-        checker
-            .diagnostic_sources()
-            .iter()
-            .map(|error| format!("{error:?}").into()),
-    );
+    errors.extend(checker.take_deferred_errors());
     errors
+        .iter()
+        .chain(checker.diagnostic_sources())
+        .map(|error| {
+            assert!(
+                matches!(error, verum_types::TypeError::Mismatch { .. }),
+                "unexpected error eager={eager}: {source}: {error:?}"
+            );
+            Text::from(error.to_string())
+        })
+        .collect()
 }
 
 #[test]
@@ -283,18 +303,6 @@ fn declared_generic_variant_foreign_same_leaf_is_not_a_builtin() {
         TypeId::LIST
     );
     assert_ne!(ty(&declared, "foreign.collections", "Map").id, TypeId::MAP);
-    for (owner, leaf) in [
-        ("core.collections.list", "List"),
-        ("core.collections.map", "Map"),
-        ("foreign.collections", "List"),
-        ("foreign.collections", "Map"),
-    ] {
-        let declared = archive.load_module(owner).unwrap();
-        eprintln!(
-            "source descriptor {owner}.{leaf}: {:?}",
-            ty(&declared, owner, leaf).id
-        );
-    }
     for module in [&module, &archive.load_module("core.encoding.json").unwrap()] {
         let list = ty(module, "foreign.collections", "List").id;
         let map = ty(module, "foreign.collections", "Map").id;
@@ -332,30 +340,28 @@ fn declared_generic_variant_foreign_same_leaf_is_not_a_builtin() {
 #[test]
 fn declared_generic_variant_local_shadow_and_missing_owner_never_select_a_stranger() {
     let source = json(
-        "mount collections.List; type List<T> is { local: T };",
+        "mount collections.{List, Map}; type List<T> is { local: T };",
         "List",
         "Map",
     );
-    let (module, _) = bootstrap(COLLECTIONS, &source);
-    let local = ty(&module, "core.encoding.json", "List").id;
-    assert_ne!(local, TypeId::LIST);
-    let json_id = ty(&module, "core.encoding.json", "JsonValue").id;
-    assert_payload(
-        &module,
-        "JsonArray",
-        TypeRef::Instantiated {
-            base: local,
-            args: List::from_iter([TypeRef::Concrete(json_id)]).into(),
-        },
-    );
-    let source = json("mount absent.collections.{List, Map};", "List", "Map");
-    let (module, _) = bootstrap(COLLECTIONS, &source);
-    for (name, canonical) in [("JsonArray", TypeId::LIST), ("JsonObject", TypeId::MAP)] {
-        assert!(
-            !matches!(field(&module, name).declaration_type,
-            Some(TypeRef::Instantiated { base, .. }) if base == canonical),
-            "a missing owner must not use an unrelated simple-name binding"
+    let (module, archive) = bootstrap(COLLECTIONS, &source);
+    for module in [&module, &archive.load_module("core.encoding.json").unwrap()] {
+        let local = ty(module, "core.encoding.json", "List").id;
+        assert_ne!(local, TypeId::LIST);
+        let json_id = ty(module, "core.encoding.json", "JsonValue").id;
+        assert_payload(
+            module,
+            "JsonArray",
+            TypeRef::Instantiated {
+                base: local,
+                args: List::from_iter([TypeRef::Concrete(json_id)]).into(),
+            },
         );
+    }
+    // Isolate each missing import so the first rejection cannot mask the other.
+    for (missing, present) in [("List", "Map"), ("Map", "List")] {
+        let mounts = format!("mount absent.collections.{missing}; mount collections.{present};");
+        assert_unresolved(COLLECTIONS, &json(&mounts, "List", "Map"), missing);
     }
 }
 
@@ -364,7 +370,7 @@ fn checker_contract(mounts: &str) {
     let (_, archive) = bootstrap(COLLECTIONS, &source);
     for eager in [false, true] {
         for (variant, value_type, wrong_types) in [
-            ("JsonArray", "List<JsonValue>", &["Bool"][..]),
+            ("JsonArray", "List<JsonValue>", &["Bool", "List<Bool>"][..]),
             (
                 "JsonObject",
                 "Map<Text, JsonValue>",
@@ -372,7 +378,9 @@ fn checker_contract(mounts: &str) {
             ),
         ] {
             let source = format!(
-                "mount core.encoding.json.{{JsonValue, {variant}}}; fn wrap(value: {value_type})->JsonValue {{ {variant}(value) }}"
+                "mount core.collections.list.List; mount core.collections.map.Map; \
+                 mount core.encoding.json.{{JsonValue, {variant}}}; \
+                 fn wrap(value: {value_type})->JsonValue {{ {variant}(value) }}"
             );
             // Keep the consumer spelling identical for direct and umbrella
             // producer mounts. T1212's checker authority resolves the nominal
@@ -397,19 +405,24 @@ fn declared_generic_variant_genuine_usize_payload_remains_usize() {
         "core.base.primitives",
         "public type ScalarMarker is protocol {}; implement ScalarMarker for USize {}",
     ));
-    let (module, archive) = bootstrap(&prior, &json("", "List", "Map"));
-    assert_payload(&module, "JsonCount", TypeRef::Concrete(TypeId::PTR));
+    let source = json("mount collections.{List, Map};", "List", "Map");
+    let (module, archive) = bootstrap(&prior, &source);
     let decoded = archive.load_module("core.encoding.json").unwrap();
-    assert_payload(&decoded, "JsonCount", TypeRef::Concrete(TypeId::PTR));
+    // USize shares the pointer-width ABI carrier. Its semantic declaration
+    // uses the unsigned integer identity, and its source spelling survives.
+    for module in [&module, &decoded] {
+        let count = field(module, "JsonCount");
+        assert_eq!(count.type_ref, TypeRef::Concrete(TypeId::USIZE));
+        assert_eq!(count.declaration_type, Some(TypeRef::Concrete(TypeId::U64)));
+        assert_eq!(module.get_string(count.type_name), Some("USize"));
+    }
+    // Ordinary sums publish their cases directly. The optional source AST
+    // is reserved for semantics that cannot be carried by the descriptor.
+    let types = payload(&metadata(&archive), "JsonCount");
+    assert_eq!(types.as_slice(), &["UInt64"]);
     assert_eq!(
-        decoded.get_string(field(&decoded, "JsonCount").type_name),
-        Some("USize")
-    );
-    // A real source protocol impl emits the scalar descriptor; no hand-built
-    // descriptor or carried-name override supplies this metadata expectation.
-    assert_eq!(
-        payload(&metadata(&archive), "JsonCount").as_slice(),
-        &["USize"]
+        TypeId::from_well_known_scalar_name(&types[0]),
+        Some(TypeId::U64)
     );
 }
 
@@ -425,31 +438,34 @@ fn declared_generic_variant_umbrella_metadata_drives_checker_acceptance_and_refu
 
 #[test]
 fn declared_generic_variant_broken_or_private_reexport_never_borrows_parent_identity() {
-    for declarations in [
-        [
-            ("broken", "public type List<T> is { parent: T };"),
-            ("broken.exports", "public mount broken.missing.List;"),
-        ],
-        [
-            ("broken", "type List<T> is { hidden: T };"),
-            ("broken.exports", "public mount broken.List;"),
-        ],
-    ] {
-        let mut prior: List<_> = COLLECTIONS.iter().copied().collect();
-        prior.extend(declarations);
-        let source = json("mount broken.exports.List;", "List", "Map");
-        let (module, _) = bootstrap(&prior, &source);
-        assert!(
-            matches!(
-                field(&module, "JsonArray").declaration_type,
-                Some(TypeRef::Instantiated {
-                    base: TypeId::PTR,
-                    ..
-                })
-            ),
-            "an invalid re-export must stay unresolved, not select a parent or private declaration"
-        );
-    }
+    let source = json(
+        "mount broken.exports.List; mount collections.Map;",
+        "List",
+        "Map",
+    );
+    let mut broken: List<_> = COLLECTIONS.iter().copied().collect();
+    broken.extend([
+        ("broken", "public type List<T> is { parent: T };"),
+        ("broken.exports", "public mount broken.missing.List;"),
+    ]);
+    assert_unresolved(&broken, &source, "List");
+
+    // Visibility is checked in the exporting module before JsonValue can
+    // reference the declaration. Reject the specific private target there.
+    let mut private: List<_> = COLLECTIONS.iter().copied().collect();
+    private.extend([
+        ("broken", "type List<T> is { hidden: T };"),
+        ("broken.exports", "public mount broken.List;"),
+    ]);
+    let error = try_bootstrap(&private, &source)
+        .err()
+        .expect("a private declaration cannot be re-exported");
+    let message = error.to_string();
+    assert!(
+        message.contains("compiling stdlib bodies for broken.exports")
+            && message.contains("invalid source mount: type mount `broken.List` is inaccessible from `broken.exports`"),
+        "unexpected private re-export refusal: {message}"
+    );
 }
 
 #[test]
@@ -515,7 +531,7 @@ fn declared_generic_variant_map_head_with_primitive_arguments_checks() {
         "mount collections.Map; public type JsonValue is JsonObject(Map<Text, Int>);",
     );
     for eager in [false, true] {
-        let source = "mount core.encoding.json.{JsonValue, JsonObject}; fn wrap(value: Map<Text, Int>)->JsonValue { JsonObject(value) }";
+        let source = "mount core.collections.map.Map; mount core.encoding.json.{JsonValue, JsonObject}; fn wrap(value: Map<Text, Int>)->JsonValue { JsonObject(value) }";
         let diagnostics = errors(&archive, source, eager);
         assert!(
             diagnostics.is_empty(),

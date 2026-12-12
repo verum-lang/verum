@@ -2,8 +2,8 @@
 use super::*;
 use crate::Session;
 use std::sync::Arc;
-use verum_ast::{FileId, ItemKind};
-use verum_common::{List, Set, Text};
+use verum_ast::ItemKind;
+use verum_common::{List, Text};
 use verum_fast_parser::FastParser;
 use verum_types::{
     TypeChecker,
@@ -25,9 +25,12 @@ const SOURCES: [(&str, &str); 2] = [
     ),
 ];
 
-fn parse(source: &str, file: u32) -> verum_ast::Module {
+fn parse(session: &Session, source: &str, path: PathBuf) -> verum_ast::Module {
+    let file = session
+        .load_source_string(source, path)
+        .expect("register fixture source");
     FastParser::new()
-        .parse_module_str(source, FileId::new(file))
+        .parse_module_str(source, file)
         .expect("fixture grammar")
 }
 
@@ -36,25 +39,28 @@ fn archive(reverse: bool) -> VbcArchive {
     if reverse {
         sources.reverse();
     }
+    let mut session = Session::new(Default::default());
     let sources: List<_> = sources
         .into_iter()
-        .enumerate()
-        .map(|(index, (owner, source))| {
-            (
-                owner,
-                parse(&format!("module {owner}; {source}"), index as u32),
-            )
+        .map(|(group, source)| {
+            let path = PathBuf::from(group.replace('.', "/")).join("mod.vr");
+            let ast = parse(&session, &format!("module {group}; {source}"), path.clone());
+            let owner = module_utils::source_file_module_path(group, &path, &ast);
+            assert_eq!(owner, group);
+            OwnedSourceFile { owner, path, ast }
         })
         .collect();
-    let mut session = Session::new(Default::default());
     let config = CoreConfig::new(".");
     {
         let registry = session.module_registry();
         let mut registry = registry.write();
-        for (owner, ast) in &sources {
+        for OwnedSourceFile { owner, ast, .. } in &sources {
             let id = registry.allocate_id();
             let path = ModulePath::from_str(owner);
-            let mut info = ModuleInfo::new(id, path.clone(), ast.clone(), ast.file_id, Text::new());
+            let source = session
+                .source_content(ast.file_id)
+                .expect("registered source");
+            let mut info = ModuleInfo::new(id, path.clone(), ast.clone(), ast.file_id, source);
             info.exports = extract_exports_from_module(ast, id, &path).expect("source exports");
             registry.register(info);
         }
@@ -63,27 +69,31 @@ fn archive(reverse: bool) -> VbcArchive {
     }
     let mut pipeline = CompilationPipeline::new_core(&mut session, config.clone());
     let mut builder = ArchiveBuilder::new();
-    for (owner, ast) in &sources {
+    for OwnedSourceFile { owner, path, ast } in &sources {
         let unit = StdlibModule {
-            name: (*owner).into(),
-            source_files: List::new().into(),
+            name: owner.clone(),
+            source_files: List::from_iter([path.clone()]).into(),
             dependencies: List::new().into(),
         };
-        let (module, _) = pipeline
+        let (module, _, unavailable) = pipeline
             .compile_core_module_from_ast(
                 &unit,
-                &[(*owner, ast)],
+                &[(owner.as_str(), ast)],
                 &config,
                 &verum_ast::cfg::TargetConfig::host(),
                 &[],
             )
             .expect("actual bootstrap accepts fixture source");
+        assert!(
+            unavailable.is_empty(),
+            "unexpected operations: {unavailable:?}"
+        );
         builder
             .add_module(owner, &module, &[])
             .expect("archive publication");
         pipeline
             .compiled_stdlib_modules
-            .insert((*owner).into(), module);
+            .insert(owner.as_str().into(), module);
     }
     let mut bytes = List::new();
     verum_vbc::archive::write_archive(&builder.finish(), &mut bytes)
@@ -93,7 +103,8 @@ fn archive(reverse: bool) -> VbcArchive {
 }
 
 fn metadata(archive: &VbcArchive) -> CoreMetadata {
-    let metadata = crate::archive_metadata::archive_to_core_metadata(archive).expect("valid archive metadata");
+    let metadata =
+        crate::archive_metadata::archive_to_core_metadata(archive).expect("valid archive metadata");
     bincode::deserialize(&bincode::serialize(&metadata).expect("metadata serialization"))
         .expect("metadata decoding")
 }
@@ -155,45 +166,38 @@ fn assert_producer_fields(archive: &VbcArchive, metadata: &CoreMetadata) {
 }
 
 fn check(metadata: CoreMetadata, source: &str, eager: bool) -> (TypeChecker, List<Text>) {
-    let mut registry = verum_modules::ModuleRegistry::new();
-    let mut owners = Set::new();
-    for descriptor in metadata.types.values() {
-        owners.insert(descriptor.module_path.clone());
-        if let Some(owner) = &descriptor.origin_module_path {
-            owners.insert(owner.clone());
-        }
-    }
-    // No source type AST survives on this path. Public metadata is the only
-    // authority available for the consumed declarations and field maps.
-    for owner in &owners {
-        let id = registry.allocate_id();
-        registry.register(ModuleInfo::new(
-            id,
-            ModulePath::from_str(owner),
-            parse("", id.as_u32()),
-            FileId::new(id.as_u32()),
-            Text::new(),
-        ));
+    let session = Session::new(Default::default());
+    let ast = parse(&session, source, "consumer.vr".into());
+    let registry = session.module_registry();
+    // Load only the decoded archive's public surfaces. Eager elaboration
+    // records registry dependencies, so it must see the same graph as mounts.
+    let projected = verum_types::module_projection::project_modules(&metadata, None, |_| {
+        registry.read().allocate_id()
+    })
+    .expect("project archived declarations");
+    for module in projected {
+        registry.write().register(module);
     }
     let metadata = Arc::new(metadata);
-    let mut checker = if eager {
-        TypeChecker::new_with_core_eager(metadata)
-    } else {
-        TypeChecker::new_with_core(metadata)
-    };
-    checker.register_primitives();
+    let mut checker = TypeChecker::with_minimal_context();
+    checker.set_module_registry(registry.clone());
     checker.set_current_module_path("consumer");
-    checker.set_module_registry_direct(registry.clone());
-    let ast = parse(source, owners.len() as u32);
+    if eager {
+        checker.load_core_eager(metadata);
+    } else {
+        checker.register_primitives();
+        checker.set_core_metadata(metadata);
+    }
     checker.register_stdlib_types_for_module(&ast);
-    let mut errors = List::new();
+    let registry = registry.read().clone();
     for item in &ast.items {
         if let ItemKind::Mount(import) = &item.kind {
-            if let Err(error) = checker.process_import(import, "consumer", &registry) {
-                errors.push(format!("{error:?}").into());
-            }
+            checker
+                .process_import(import, "consumer", &registry)
+                .expect("both Packet aliases must resolve before testing field access");
         }
     }
+    let mut errors = List::new();
     for item in &ast.items {
         if let ItemKind::Function(function) = &item.kind {
             if let Err(error) = checker.register_function_signature(function) {
