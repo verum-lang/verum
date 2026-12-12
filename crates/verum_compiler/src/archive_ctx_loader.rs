@@ -128,8 +128,8 @@ pub(crate) mod loadcost {
     }
 }
 
-/// A required archive module could not be decoded. The original decoder error
-/// and both wire schemas remain available to compiler and IDE diagnostics.
+/// A required archive module could not be decoded or imported. Keep the
+/// original typed error available to compiler and IDE diagnostics.
 #[derive(Debug, Clone)]
 pub enum CtxLoadError {
     ModuleDecode {
@@ -137,6 +137,10 @@ pub enum CtxLoadError {
         archive_schema: (u16, u16),
         module_schema: Option<(u16, u16)>,
         source: std::sync::Arc<verum_vbc::VbcError>,
+    },
+    ModuleImport {
+        module: String,
+        source: std::sync::Arc<verum_vbc::codegen::CodegenError>,
     },
 }
 
@@ -150,14 +154,51 @@ impl std::fmt::Display for CtxLoadError {
                 }
                 write!(f, "): {source}")
             }
+            Self::ModuleImport { module, source } => {
+                write!(f, "archive module `{module}` import failed: {source}")
+            }
         }
     }
 }
 
 impl std::error::Error for CtxLoadError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self { Self::ModuleDecode { source, .. } => Some(source.as_ref()) }
+        match self {
+            Self::ModuleDecode { source, .. } => Some(source.as_ref()),
+            Self::ModuleImport { source, .. } => Some(source.as_ref()),
+        }
     }
+}
+
+// Codegen retains the first source error for finalization. Surface it at
+// the producing entry, before counting the import or starting another
+// wave whose type registrations would be skipped on the failed codegen.
+fn check_module_import(
+    codegen: &verum_vbc::codegen::VbcCodegen,
+    module: &VbcModule,
+) -> Result<(), CtxLoadError> {
+    codegen.check_source_declaration_error().map_err(|source| CtxLoadError::ModuleImport {
+        module: module.name.clone(),
+        source: std::sync::Arc::new(source),
+    })
+}
+
+fn import_module_types(
+    codegen: &mut verum_vbc::codegen::VbcCodegen,
+    module: &VbcModule,
+) -> Result<(), CtxLoadError> {
+    codegen.import_archive_module_types(module);
+    check_module_import(codegen, module)
+}
+
+fn merge_module_bodies(
+    codegen: &mut verum_vbc::codegen::VbcCodegen,
+    module: &VbcModule,
+    remap: &HashMap<u32, verum_vbc::module::FunctionId>,
+) -> Result<usize, CtxLoadError> {
+    let count = codegen.merge_archive_function_bodies(module, remap);
+    check_module_import(codegen, module)?;
+    Ok(count)
 }
 
 /// Every decode route uses the same fallible boundary. Header inspection is
@@ -2719,7 +2760,7 @@ impl<'a> ArchiveCtxCache<'a> {
             if module.types.is_empty() {
                 continue;
             }
-            codegen.import_archive_module_types(&module);
+            import_module_types(codegen, &module)?;
             imported += 1;
         }
         Ok(imported)
@@ -2829,13 +2870,13 @@ impl<'a> ArchiveCtxCache<'a> {
                 next_id_ref,
             );
             if !module.types.is_empty() {
-                codegen.import_archive_module_types(module);
+                import_module_types(codegen, module)?;
             }
             // Keep the total call-target map, including already-emitted
             // callees. The merger always remaps signatures before its
             // codegen-owned emitted-body check; names can be new even when
             // all bodies from this entry were loaded by an earlier wave.
-            if codegen.merge_archive_function_bodies(module, &func_id_remap) > 0 {
+            if merge_module_bodies(codegen, module, &func_id_remap)? > 0 {
                 merged_entries += 1;
             }
         }
@@ -3368,7 +3409,7 @@ impl<'a> ArchiveCtxCache<'a> {
         // codegen merger translates them once, alongside the function bodies.
         for (_, module) in &decoded {
             if !module.types.is_empty() {
-                codegen.import_archive_module_types(module);
+                import_module_types(codegen, module)?;
                 type_modules += 1;
             }
         }
@@ -3500,7 +3541,7 @@ impl<'a> ArchiveCtxCache<'a> {
         let t_merge = std::time::Instant::now();
         for (entry_name, pruned_remap) in &pruned_remaps {
             if let Some(module) = module_by_name.get(entry_name.as_str()).copied() {
-                codegen.merge_archive_function_bodies(module, pruned_remap);
+                merge_module_bodies(codegen, module, pruned_remap)?;
             }
         }
         loadcost::record("merge_bodies", t_merge.elapsed());
@@ -3709,7 +3750,7 @@ impl<'a> ArchiveCtxCache<'a> {
                 // tagged with Maybe's TypeId and the runtime
                 // resolves the variant name correctly.
                 if !module.types.is_empty() {
-                    codegen.import_archive_module_types(module);
+                    import_module_types(codegen, module)?;
                     type_modules += 1;
                 }
                 // Populate archive-wide name → user_fid index for THIS
@@ -3836,7 +3877,7 @@ impl<'a> ArchiveCtxCache<'a> {
                 // Body merge for the unqualified-wanted second pass —
                 // same Phase 2 path as the primary pass above. See
                 // that site for rationale.
-                codegen.merge_archive_function_bodies(module, &pass2_remaps[i]);
+                merge_module_bodies(codegen, module, &pass2_remaps[i])?;
             }
             let mut upgraded_fns = 0usize;
             for (entry_name, supplement) in &supplemental_merges {
@@ -3844,7 +3885,7 @@ impl<'a> ArchiveCtxCache<'a> {
                 else {
                     continue;
                 };
-                codegen.merge_archive_function_bodies(module, supplement);
+                merge_module_bodies(codegen, module, supplement)?;
                 upgraded_fns += supplement.len();
             }
             if !supplemental_merges.is_empty()

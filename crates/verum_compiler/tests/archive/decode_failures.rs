@@ -79,7 +79,9 @@ fn check_error(error: CtxLoadError, damage: Damage) {
         archive_schema,
         module_schema,
         ref source,
-    } = error;
+    } = error else {
+        panic!("expected a decode failure, got {error}");
+    };
     assert_eq!(module, "broken");
     assert_eq!(archive_schema, (1, 0));
     assert_eq!(module_schema, Some((2, 34)));
@@ -187,4 +189,70 @@ fn valid_scoped_modules_keep_the_cached_fast_path() {
         let graph = cache.graph().unwrap();
         assert!(std::ptr::eq(graph, cache.graph().unwrap()));
     }
+}
+
+#[test]
+fn a_declaration_conflict_is_an_import_failure_in_every_typed_route() {
+    let mut builder = ArchiveBuilder::new();
+    builder.add_module("good", &good_module("good"), &[]).unwrap();
+    let archive = builder.finish();
+    let cache = ArchiveCtxCache::new(&archive);
+    let user = Parser::new("mount good.value; fn main()->Int { good.value() }")
+        .parse_module()
+        .unwrap();
+    let ast = Parser::new("public type Token is { text: Text };")
+        .parse_module()
+        .unwrap();
+    let conflicting = VbcCodegen::with_config(CodegenConfig::new("good"))
+        .compile_module(&ast)
+        .unwrap();
+    for route in ["types", "combined", "supplemental"] {
+        let mut codegen = VbcCodegen::new();
+        codegen.import_archive_module_types(&conflicting);
+        codegen.check_source_declaration_error().unwrap();
+        let error = match route {
+            "types" => cache.import_types_for_module(&mut codegen, &user).unwrap_err(),
+            "combined" => cache.apply_lazy_with_types(&mut codegen, &user, &[]).unwrap_err(),
+            _ => cache.apply_lazy_supplemental(
+                &mut codegen,
+                ["good.value".to_owned()].into_iter().collect(),
+            ).unwrap_err(),
+        };
+        let CtxLoadError::ModuleImport { module, source } = &error else {
+            panic!("{route}: expected an import failure, got {error}");
+        };
+        assert_eq!(module, "good");
+        let primary = codegen.check_source_declaration_error().unwrap_err();
+        assert_eq!(source.to_string(), primary.to_string());
+        assert!(source.to_string().contains("good.Token"), "{route}: {error}");
+        assert!(std::error::Error::source(&error).unwrap()
+            .is::<verum_vbc::codegen::CodegenError>());
+        assert_eq!(codegen.function_count(), 0);
+    }
+
+    // Only the rejected consumer failed. A fresh consumer of the same cache
+    // must be able to import the actual owner and its definitions.
+    let mut clean = VbcCodegen::new();
+    assert_eq!(cache.import_types_for_module(&mut clean, &user).unwrap(), 1);
+    clean.check_source_declaration_error().unwrap();
+}
+
+#[test]
+fn a_failed_body_import_keeps_the_callable_error_at_its_producing_entry() {
+    let mut entry = good_module("publisher");
+    let mut codegen = VbcCodegen::new();
+    codegen.import_archive_module_types(&entry);
+    codegen.check_source_declaration_error().unwrap();
+    // Invalidate only the source owner between type registration and merge.
+    let f = entry.functions.iter_mut().find(|f| f.source_signature.is_some()).unwrap();
+    f.origin_module = Some(verum_vbc::types::StringId(u32::MAX));
+    let remap = [(f.id.0, verum_vbc::module::FunctionId(91))].into_iter().collect();
+    let error = super::merge_module_bodies(&mut codegen, &entry, &remap).unwrap_err();
+    let CtxLoadError::ModuleImport { module, source } = &error else {
+        panic!("expected a body import failure, got {error}");
+    };
+    assert_eq!(module, "publisher");
+    assert!(source.to_string().contains("owner"), "{error}");
+    assert_eq!(source.to_string(), codegen.finalize_module_from_state().unwrap_err().to_string());
+    assert_eq!(codegen.function_count(), 0);
 }
