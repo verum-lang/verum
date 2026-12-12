@@ -24393,13 +24393,19 @@ impl TypeChecker {
         let path = verum_ast::Path::new(segments.iter()
             .map(|name| verum_ast::PathSegment::Name(Ident::new(*name, span)))
             .chain(std::iter::once(verum_ast::PathSegment::Name(method.clone()))).collect(), span);
-        if self.qualified_static_method(&path, span)?.is_some() {
+        if self.declared_constructor_owner(&path, span)?.is_some()
+            || self.qualified_static_method(&path, span)?.is_some()
+        {
             return self.infer_namespace_callable(path, type_args, args, span).map(Some);
         }
         let mut candidates: Vec<String> = vec![format!("{}.{}", joined, method.name)];
         let mut rest = joined.as_str();
         while let Some((_, tail)) = rest.split_once('.') {
-            candidates.push(format!("{}.{}", tail, method.name));
+            // Namespace suffixes are a lookup aid for free functions. A
+            // cached sum case never authorizes removing its written owner.
+            if !self.owner_declares_constructor(&Text::from(tail), &method.name) {
+                candidates.push(format!("{}.{}", tail, method.name));
+            }
             rest = tail;
         }
         // …and the MIRROR: the call may have omitted the root the

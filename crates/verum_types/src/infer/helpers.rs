@@ -1926,6 +1926,28 @@ fn split_top_level(s: &str, separator: char) -> Vec<&str> {
 /// Reuse its exact ordered slots regardless of which producer runs first;
 /// freshening belongs to constructor/application use sites.
 pub(crate) fn metadata_variant_parameters(
+    checker: &mut TypeChecker,
+    name: &Text,
+    descriptor: &crate::core_metadata::TypeDescriptor,
+) -> indexmap::IndexMap<Text, crate::ty::TypeVar> {
+    let owner = TypeChecker::metadata_declaring_key(descriptor);
+    let variables = declared_variant_parameters(checker, &owner, descriptor);
+    // Construction and mounting can use different lookup spellings. The
+    // declaration needs the exact same slots, including unused parameters,
+    // even when the variant template is installed only under a short name.
+    if owner != *name && !variables.is_empty() {
+        let key = format!("__type_params_{owner}");
+        if checker.ctx.lookup_type(&key).is_none() {
+            let parameters = variables.iter()
+                .map(|(name, variable)| (name.clone(), Type::Var(*variable)))
+                .collect();
+            checker.ctx.define_type(key, Type::Record(parameters));
+        }
+    }
+    variables
+}
+
+fn declared_variant_parameters(
     checker: &TypeChecker,
     name: &Text,
     descriptor: &crate::core_metadata::TypeDescriptor,
@@ -2094,10 +2116,21 @@ pub(crate) fn register_variant_signature_for_lazy(
         }
     }
 
-    // Archive and source sums share the same owner-keyed declaration telescope.
-    for key in [name.clone(), TypeChecker::metadata_declaring_key(type_desc)] {
+    // A mount can replace the short name with a reference to the owner.
+    // Publish the template and its own ordered slots together under both
+    // spellings so a later lookup cannot rebuild a rigid payload from text.
+    let owner = TypeChecker::metadata_declaring_key(type_desc);
+    for key in std::iter::once(name).chain((&owner != name).then_some(&owner)) {
         checker.unifier.register_original_variant_type(key.clone(), variant_type.clone());
-        checker.unifier.register_type_var_order(key, param_to_var.values().copied().collect());
+        checker.unifier.register_type_var_order(key.clone(), param_to_var.values().copied().collect());
+        if !param_to_var.is_empty() {
+            checker.ctx.define_type(key.clone(), variant_type.clone());
+            checker.ctx.define_type(
+                format!("__type_var_order_{key}"),
+                Type::Tuple(param_to_var.values().copied().map(Type::Var).collect()),
+            );
+            checker.register_metadata_parameters(key, type_desc);
+        }
     }
 
     // Variant constructor parent mappings.
@@ -2176,35 +2209,4 @@ pub(crate) fn register_variant_signature_for_lazy(
     // (`list.len()`, `maybe.unwrap_or(0)`, …) because the
     // constructor's typed shape interfered with the type-method
     // resolution path.
-    //
-    // Task #26 — overwrite the rigid `Type::Variant` that
-    // `type_descriptor_to_type` (called earlier in
-    // `ensure_stdlib_type_loaded`) stored with the polymorphic
-    // form built here (payloads carry `Type::Var(fresh)` instead
-    // of rigid `Type::Named { "T" }`).  Register the parent's
-    // generic-param TypeVars under `__type_var_order_<name>` so
-    // `ast_to_generic_type::Type::Variant` substitution at use
-    // sites (line ~1573 of types.rs) can recover the declaration-
-    // order var list and substitute `Result<Int, Int>`'s args
-    // positionally into the variant payloads.
-    //
-    // Pre-fix `let r: Result<Int, Int> = Err(7)` failed typecheck
-    // with `expected 'E', found 'Int'` because the stored
-    // variant kept the rigid `Type::Named { "E" }` payload — the
-    // substitution loop at types.rs:1573 found no `Type::Var`s
-    // (the fallback `collect_type_vars_ordered` only finds vars,
-    // not rigid named placeholders), so `subst_map` stayed empty
-    // and the literal `7` was checked against rigid `"E"`.
-    if !param_to_var.is_empty() {
-        checker.ctx.define_type(name.clone(), variant_type.clone());
-        let var_order_key: Text = format!("__type_var_order_{}", name).into();
-        let tvars_in_order: List<Type> = type_desc
-            .generic_params
-            .iter()
-            .filter_map(|gp| param_to_var.get(&gp.name).map(|tv| Type::Var(*tv)))
-            .collect();
-        checker
-            .ctx
-            .define_type(var_order_key, Type::Tuple(tvars_in_order));
-    }
 }

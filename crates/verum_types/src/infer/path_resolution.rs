@@ -571,13 +571,14 @@ impl TypeChecker {
         {
             return Ok((ty, Some(key)));
         }
-        // A metadata-only provider may have no module registry entry. Its
-        // semantic declaration must still replay before an uppercase forward
-        // reference or a cached ABI template can answer for the same name.
+        // A projected module can have no AST. Its exact declaration must
+        // precede cached leaf types. Legacy sums also carry a nominal owner
+        // and cases, even when only their short-name sibling was preloaded.
         if let Some((owner, name)) = qualified.as_str().rsplit_once('.')
             && let Some(descriptor) = self.core_metadata.as_ref().and_then(|metadata|
                 Self::metadata_type_with_declaring_key(metadata, &qualified))
-            && descriptor.source_declaration.is_some()
+            && (descriptor.source_declaration.is_some()
+                || matches!(descriptor.kind, crate::core_metadata::TypeDescriptorKind::Variant { .. }))
         {
             self.check_archived_type_visibility(descriptor, &owner.into(), &name.into(), span)?;
             return self.ensure_mounted_type_loaded_with_parameter_key(name, owner)
@@ -1554,9 +1555,12 @@ impl TypeChecker {
     pub(super) fn declared_constructor_owner(&mut self, path: &Path, span: Span) -> Result<Option<Text>> {
         let Some(verum_ast::PathSegment::Name(case)) = path.segments.last() else { return Ok(None); };
         let Some(owner) = self.qualified_member_type(path, span)? else { return Ok(None); };
-        let declared_case = self.unifier.declared_variant_template(&owner)
-            .is_some_and(|(_, body)| matches!(body, Type::Variant(cases) if cases.contains_key(&case.name)));
-        Ok(declared_case.then_some(owner))
+        Ok(self.owner_declares_constructor(&owner, &case.name).then_some(owner))
+    }
+
+    pub(super) fn owner_declares_constructor(&self, owner: &Text, case: &Text) -> bool {
+        self.unifier.declared_variant_template(owner)
+            .is_some_and(|(_, body)| matches!(body, Type::Variant(cases) if cases.contains_key(case)))
     }
 
     pub(super) fn qualified_static_method(
@@ -1564,6 +1568,12 @@ impl TypeChecker {
     ) -> Result<Option<(Text, TypeScheme)>> {
         let Some(verum_ast::PathSegment::Name(member)) = path.segments.last() else { return Ok(None); };
         let Some(owner) = self.qualified_member_type(path, span)? else { return Ok(None); };
+        // A lazy archive can cache the sum body under the qualified case.
+        // Its value is never a static method signature. Constructor lookup
+        // instantiates the declaring sum and its payload together.
+        if self.owner_declares_constructor(&owner, &member.name) {
+            return Ok(None);
+        }
         let receiver = Type::Named { path: Self::text_to_path(&owner), args: List::new() };
         self.load_source_receiver_methods(&receiver)?;
         self.check_source_method_visibility(&receiver, member.name.as_str(), span)?;

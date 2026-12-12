@@ -2037,7 +2037,7 @@ impl TypeChecker {
 
     /// Parameter names/defaults belong to the selected descriptor key, even
     /// when another declaring owner occupies its simple-name registration.
-    fn register_metadata_parameters(
+    pub(super) fn register_metadata_parameters(
         &mut self,
         key: &Text,
         descriptor: &crate::core_metadata::TypeDescriptor,

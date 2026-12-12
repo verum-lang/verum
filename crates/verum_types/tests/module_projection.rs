@@ -511,3 +511,174 @@ fn ambiguous_reexports_refuse_instead_of_choosing_a_same_spelled_declaration() {
         .is_err()
     );
 }
+
+#[test]
+fn short_archive_variant_and_mounted_owner_share_ordered_parameters() {
+    use std::sync::Arc;
+    use verum_ast::FileId;
+    use verum_fast_parser::VerumParser;
+    use verum_modules::ModuleRegistry;
+    use verum_types::{Type, TypeChecker};
+
+    let owner = "core.demo.bounds";
+    let key = "core.demo.bounds.Packet";
+    let mut packet = ty("Packet", "core.demo", Some(owner), true);
+    packet.generic_params = ["Unused", "Payload"]
+        .into_iter()
+        .enumerate()
+        .map(|(index, name)| GenericParam {
+            name: name.into(),
+            bounds: List::new(),
+            default: None,
+            type_bounds: List::new(),
+            pid: Some(index as u16),
+        })
+        .collect();
+    packet.kind = TypeDescriptorKind::Variant {
+        cases: [
+            VariantCase {
+                name: "Reply".into(),
+                payload: Some(VariantPayload::Tuple(List::from_single("Payload".into()))),
+            },
+            VariantCase {
+                name: "Empty".into(),
+                payload: None,
+            },
+        ]
+        .into_iter()
+        .collect(),
+    };
+    let mut metadata = CoreMetadata::default();
+    metadata.type_declaration_order.push("Packet".into());
+    metadata.types.insert(key.into(), packet.clone());
+    let mut foreign = packet.clone();
+    foreign.origin_module_path = Some("core.demo.foreign".into());
+    metadata
+        .types
+        .insert("core.demo.foreign.Packet".into(), foreign);
+    metadata.types.insert("Packet".into(), packet);
+    let metadata = Arc::new(metadata);
+
+    for eager in [false, true] {
+        for (case, source, accepts) in [
+            (
+                "valid",
+                r#"mount core.demo.bounds.Packet; fn ok() -> Packet<Int, Text> { Packet.Reply("ok") }"#,
+                true,
+            ),
+            (
+                "payload",
+                "mount core.demo.bounds.Packet; fn wrong() -> Packet<Int, Text> { Packet.Reply(15) }",
+                false,
+            ),
+            (
+                "arity",
+                r#"mount core.demo.bounds.Packet; fn extra() -> Packet<Int, Text, Bool> { Packet.Reply("ok") }"#,
+                false,
+            ),
+            (
+                "renamed",
+                r#"mount core.demo.bounds.{Packet as Answer}; fn ok(p: Answer<Int, Text>) -> Answer<Int, Text> { p }"#,
+                true,
+            ),
+            (
+                "qualified",
+                r#"fn ok() -> core.demo.bounds.Packet<Int, Text> { core.demo.bounds.Packet.Reply("ok") }"#,
+                true,
+            ),
+            (
+                "qualified-payload",
+                "fn wrong() -> core.demo.bounds.Packet<Int, Text> { core.demo.bounds.Packet.Reply(15) }",
+                false,
+            ),
+            (
+                "foreign-owner",
+                r#"fn wrong() -> core.demo.bounds.Packet<Int, Text> { core.demo.foreign.Packet.Reply("ok") }"#,
+                false,
+            ),
+            (
+                "missing-owner",
+                r#"fn wrong() -> core.demo.bounds.Packet<Int, Text> { core.demo.missing.Packet.Reply("ok") }"#,
+                false,
+            ),
+            (
+                "distinct-owners",
+                r#"fn ok() -> core.demo.bounds.Packet<Int, Text> {
+                    let other: core.demo.foreign.Packet<Text, Int> = core.demo.foreign.Packet.Reply(42);
+                    core.demo.bounds.Packet.Reply("ok")
+                }"#,
+                true,
+            ),
+        ] {
+            let ast = VerumParser::new()
+                .parse_module_str(source, FileId::new(1))
+                .unwrap();
+            let mut registry = ModuleRegistry::new();
+            for projected in project(&metadata, None) {
+                registry.register(projected);
+            }
+            let mut checker = if eager {
+                TypeChecker::new_with_core_eager(metadata.clone())
+            } else {
+                TypeChecker::new_with_core(metadata.clone())
+            };
+            checker.set_current_module_path("outside");
+            checker.set_module_registry_direct(registry);
+            checker.register_builtins();
+            checker.register_stdlib_types_for_module(&ast);
+            let mut body_errors = List::new();
+            let mut issues = checker.with_prepared_module(&ast, |checker| {
+                body_errors = checker.check_prepared_module_bodies(&ast);
+            });
+            issues.extend(body_errors);
+            issues.extend(checker.take_deferred_errors());
+            let errors: List<_> = issues.iter().chain(checker.diagnostic_sources()).collect();
+            assert_eq!(
+                errors.is_empty(),
+                accepts,
+                "{case} eager={eager}: {errors:?}"
+            );
+            let Some(Type::Record(slots)) = checker.resolved_type(&format!("__type_params_{key}"))
+            else {
+                panic!("missing declaration parameters for {case}, eager={eager}");
+            };
+            assert_eq!(
+                slots
+                    .keys()
+                    .map(Text::as_str)
+                    .collect::<List<_>>()
+                    .as_slice(),
+                ["Unused", "Payload"]
+            );
+            let Some(Type::Variant(cases)) = checker.resolved_type(key) else {
+                panic!("missing declaration template for {case}, eager={eager}");
+            };
+            assert_eq!(
+                cases.get(&Text::from("Reply")),
+                slots.get(&Text::from("Payload")),
+                "{case} eager={eager}"
+            );
+            assert_eq!(
+                checker.resolved_type(&format!("__type_var_order_{key}")),
+                Some(&Type::Tuple(slots.values().cloned().collect())),
+                "{case} eager={eager}"
+            );
+            if source.starts_with("mount") {
+                assert_eq!(
+                    checker.resolved_type("__type_params_Packet"),
+                    checker.resolved_type(&format!("__type_params_{key}"))
+                );
+            }
+            if !accepts {
+                assert!(
+                    !errors.iter().any(|error| {
+                        let msg = error.to_diagnostic();
+                        msg.message().contains("missing declaration-owned")
+                            || msg.message().contains("not a function")
+                    }),
+                    "{case}: {errors:?}"
+                );
+            }
+        }
+    }
+}
