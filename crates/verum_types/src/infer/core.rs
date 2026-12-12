@@ -2118,6 +2118,32 @@ impl TypeChecker {
             .iter()
             .map(|parameter| parameter.name.clone())
             .collect();
+        // A type-only archive alias has no source registration transaction.
+        // Give protocol selection the same ordered substitution as unification
+        // before it indexes implementations by receiver head. Only an exact
+        // declared target can authorize the alias, never a lookup spelling.
+        if descriptor.source_declaration.is_none()
+            && self.ctx.type_aliases.get(&canonical_key) != Some(&target_ty)
+            && (canonical_key.contains(".") || !self.current_module_declared_types.contains(canonical_key.as_str()))
+            && let Some((head, arguments)) = self.conversion_nominal_head(&target_ty)
+            && let Some(metadata) = &self.core_metadata
+            && Self::metadata_type_with_declaring_key(metadata, &head)
+                .is_some_and(|target| target.generic_params.len() == arguments.len())
+            && !target_ty.contains_type(|ty| matches!(ty, Type::Unknown | Type::Var(_) | Type::Placeholder { .. }))
+        {
+            let slots: List<_> = parameters.iter().map(|_| crate::ty::TypeVar::fresh()).collect();
+            let named: indexmap::IndexMap<_, _> = parameters.iter().cloned()
+                .zip(slots.iter().copied().map(Type::Var)).collect();
+            if named.len() == parameters.len()
+                && let Ok(body) = self.substitute_declared_named_slots(&target_ty, &named)
+                && let Ok(alias) = crate::protocol::AssociatedTypeAssignment::family(slots, body)
+            {
+                self.protocol_checker.write().register_type_declaration_kind(
+                    canonical_key.clone(), verum_ast::decl::TypeDeclBodyKind::Alias,
+                    Some(parameters.len()), Some(alias),
+                );
+            }
+        }
         let mut publish = |alias_key: Text| {
             self.ctx.define_alias(alias_key.clone(), target_ty.clone());
             self.unifier
@@ -2232,8 +2258,8 @@ impl TypeChecker {
                     .check_archived_type_visibility(type_desc, &owner, &type_desc.name, Span::dummy())
                     .is_ok()
         };
-        let type_desc = if type_desc.is_public || declared_here {
-            type_desc
+        let (descriptor_key, type_desc) = if type_desc.is_public || declared_here {
+            (name, type_desc)
         } else {
             let suffix = format!(".{}", name.as_str());
             match metadata
@@ -2253,7 +2279,7 @@ impl TypeChecker {
                             name, key
                         );
                     }
-                    public_td
+                    (key, public_td)
                 }
                 None => {
                     if crate::ctor_trace_enabled() {
@@ -2267,12 +2293,8 @@ impl TypeChecker {
         let name = declaring_key.as_ref().unwrap_or(name);
         self.register_metadata_resource_discipline(type_desc);
         if type_desc.source_declaration.is_some() {
-            if self.register_metadata_source_type(name, type_desc).is_some()
-                && self.source_type_registration.depth == 0
-                && self.stdlib_tail_registered.insert(name.clone())
-            {
-                pending.extend(self.register_inherent_methods_from_metadata(name, type_desc, &metadata));
-                pending.extend(self.register_stdlib_impls_for_target(name));
+            if self.register_metadata_source_type(name, type_desc).is_some() {
+                self.load_metadata_members(name, descriptor_key, &metadata, pending);
             }
             return;
         }
@@ -2549,46 +2571,51 @@ impl TypeChecker {
             self.register_stdlib_protocol_for_name(name, &metadata);
         }
 
-        // Never admit inherent methods or protocol implementations while a
-        // `with_source_type_registration` transaction is still active (`depth != 0`):
-        // mutually recursive protocols (e.g. `Iterator` <-> `IntoIterator`) are
-        // not yet committed to `protocol_checker`, and tail admissions are not
-        // journaled for rollback. Leaving `name` out of `stdlib_tail_registered`
-        // ensures the tail runs cleanly once the outer transaction commits.
-        if self.source_type_registration.depth != 0 {
+        self.load_metadata_members(name, descriptor_key, &metadata, pending);
+    }
+
+    fn load_metadata_members(
+        &mut self,
+        name: &Text,
+        descriptor_key: &Text,
+        metadata: &crate::core_metadata::CoreMetadata,
+        pending: &mut impl Extend<Text>,
+    ) {
+        // Tail admissions have no rollback journal. A provisional source
+        // declaration must finish its transaction before admitting members.
+        if self.source_type_registration.depth != 0 || self.stdlib_tail_registered.contains(name) {
             return;
         }
-
-        let referenced = self.register_inherent_methods_from_metadata(name, &type_desc, &metadata);
-        for r in referenced {
-            pending.push(r);
+        if let Some(queue) = &mut self.source_type_registration.metadata_members {
+            queue.schedule(name, descriptor_key, &self.current_module_path);
+            return;
         }
-
-        // #130 — register protocol implementations that target this
-        // type.  Pre-fix the lazy loader registered the type
-        // definition + inherent methods but NOT the protocol impls
-        // recorded in `metadata.implementations`, so
-        // `protocol_checker.get_implementations(IntoList<_>)` returned
-        // empty — the canonical `xs.into_iter().map(f).collect()`
-        // chain failed at type-check because the dispatcher had no
-        // impl to walk for `IntoList<_>`.
-        //
-        // Pairs with the archive_metadata fix that populates
-        // `ImplementationDescriptor.protocol` from the VBC type
-        // table's `ProtocolId` field (was hardcoded `Text::default()`).
-        //
-        // Stdlib-agnostic per `crates/verum_types/src/AGENTS.md`:
-        // the impl list comes from `metadata.implementations`, not a
-        // hardcoded mapping.  Adding `Foldable` / `Functor` / etc.
-        // implementations to a stdlib type works identically.
-        let proto_deps = self.register_stdlib_impls_for_target(name);
-        for proto_name in proto_deps {
-            pending.push(proto_name);
+        let ambient = self.current_module_path.clone();
+        let mut queue = super::source_type_registration::MetadataMemberQueue::default();
+        queue.schedule(name, descriptor_key, &ambient);
+        self.source_type_registration.metadata_members = Some(queue);
+        let mut admitted_owners = Set::new();
+        while let Some(job) = self.source_type_registration.metadata_members.as_mut().and_then(|q| q.pop()) {
+            // Preserve the original visibility decision, including a public
+            // descriptor reached through a private simple-name collision.
+            let descriptor = metadata.types.get(&job.descriptor_key).expect("scheduled metadata descriptor");
+            self.current_module_path = job.module;
+            let errors = self.deferred_soundness_errors.len();
+            pending.extend(self.register_inherent_methods_from_metadata(&job.name, descriptor, metadata));
+            // Inherent methods bind each spelling. Implementations attach to
+            // their declaring owner, even if a signature reached it again via
+            // a second spelling during this drain. Failed owners remain retryable.
+            let owner = Self::metadata_impl_owner(&job.name, metadata);
+            if !admitted_owners.contains(&owner) {
+                pending.extend(self.register_stdlib_impls_for_target(&job.name));
+            }
+            if self.deferred_soundness_errors.len() == errors {
+                admitted_owners.insert(owner);
+                self.stdlib_tail_registered.insert(job.name);
+            }
         }
-
-        // Recorded HERE and nowhere earlier: a name marked before its
-        // registration finished would freeze a half-built type.
-        self.stdlib_tail_registered.insert(name.clone());
+        self.current_module_path = ambient;
+        self.source_type_registration.metadata_members = None;
     }
 
     /// Bounded-drain wrapper over [`Self::ensure_stdlib_type_loaded`]:
@@ -3350,6 +3377,15 @@ impl TypeChecker {
         Ok(())
     }
 
+    fn metadata_impl_owner(
+        name: &Text,
+        metadata: &crate::core_metadata::CoreMetadata,
+    ) -> Text {
+        metadata.types.get(name)
+            .map(Self::metadata_declaring_key)
+            .unwrap_or_else(|| name.clone())
+    }
+
     pub(super) fn register_stdlib_impls_for_target(&mut self, type_name: &Text) -> Vec<Text> {
         use crate::protocol::ProtocolImpl;
         let mut proto_deps: Vec<Text> = Vec::new();
@@ -3358,11 +3394,7 @@ impl TypeChecker {
         let Maybe::Some(metadata) = self.core_metadata.clone() else {
             return proto_deps;
         };
-        let requested_owner = metadata
-            .types
-            .get(type_name)
-            .map(Self::metadata_declaring_key)
-            .unwrap_or_else(|| type_name.clone());
+        let requested_owner = Self::metadata_impl_owner(type_name, &metadata);
         if self.metadata_impls_by_owner.is_none() {
             let index = crate::metadata_snapshot::implementation_index(
                 &metadata,
@@ -5255,9 +5287,7 @@ impl TypeChecker {
         // from runtime strings after admitting its declaration-owned telescope.
         let mut admitted_owners = verum_common::Set::new();
         for implementation in metadata.implementations.iter() {
-            let owner = metadata.types.get(implementation.attachment_owner())
-                .map(Self::metadata_declaring_key)
-                .unwrap_or_else(|| implementation.attachment_owner().clone());
+            let owner = Self::metadata_impl_owner(implementation.attachment_owner(), metadata);
             if admitted_owners.insert(owner) {
                 self.register_stdlib_impls_for_target(implementation.attachment_owner());
             }

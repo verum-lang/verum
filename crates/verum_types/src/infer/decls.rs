@@ -4546,8 +4546,16 @@ impl TypeChecker {
             _ => return Err(TypeError::OtherWithCodeSpanned { code: "E405".into(),
                 msg: "source implementation metadata requires a declared target identity".into(), span }),
         };
-        if self.protocol_checker.read().types_structurally_equal(&target, expected) {
-            return Ok(());
+        // Metadata carries just the declaring owner. Validate the complete
+        // receiver before comparing owner keys. Expanding a generic alias
+        // after erasing its arguments would manufacture an invalid application.
+        {
+            let registry = self.protocol_checker.read();
+            if registry.resolved_heads_equal(&target, expected)
+                && registry.resolve_alias_head(attachment).is_some()
+            {
+                return Ok(());
+            }
         }
         if expanded_expected != *expected {
             let expanded_head = match Self::implementation_attachment_type(&expanded_expected) {
@@ -6924,11 +6932,17 @@ impl TypeChecker {
             }
         };
 
+        let binders = Self::implementation_receiver_binders(impl_decl, owner)?;
+        let previous_binders = std::mem::replace(
+            &mut self.source_type_registration.implementation_receiver_binders,
+            binders,
+        );
         let previous_self = self.current_self_type.clone();
         let previous_mode = (self.in_impl_block, self.in_inherent_impl);
         self.set_current_self_type(Some(receiver));
         (self.in_impl_block, self.in_inherent_impl) = (true, inherent);
         let result = self.check_method_sequence(impl_decl, owner, selected, protocol.as_ref());
+        self.source_type_registration.implementation_receiver_binders = previous_binders;
         self.set_current_self_type(previous_self);
         (self.in_impl_block, self.in_inherent_impl) = previous_mode;
         result

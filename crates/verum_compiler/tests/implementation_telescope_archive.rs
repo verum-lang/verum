@@ -108,6 +108,41 @@ fn consumer_errors(metadata: &CoreMetadata, source: &str, eager: bool) -> Vec<St
 }
 
 #[test]
+fn cyclic_member_signatures_load_on_an_ordinary_stack_and_reject_a_missing_owner() {
+    const COUNT: usize = 48;
+    let mut source = Text::from("module core.impl_telescope;\n");
+    for i in 0..COUNT {
+        source.push_str(&format!("public type Link{i} is {{ public value: Int }};\n"));
+    }
+    for i in 0..COUNT {
+        let next = (i + 1) % COUNT;
+        source.push_str(&format!(
+            "implement Link{i} {{ public fn read(&self, x: Link{next}) -> Int {{ x.value }} }}\n"
+        ));
+    }
+    let mut metadata = publish(&source_module(source.as_str())).expect("cyclic signatures");
+    let client = "mount core.impl_telescope.{Link0, Link1, Link2};";
+    for eager in [false, true] {
+        let good = format!("{client} fn test(a: Link0, b: Link1) -> Int {{ a.read(b) }}");
+        let errors = consumer_errors(&metadata, &good, eager);
+        assert!(errors.is_empty(), "eager={eager}: {errors:?}");
+        let bad = format!("{client} fn test(a: Link0, b: Link2) -> Int {{ a.read(b) }}");
+        assert!(!consumer_errors(&metadata, &bad, eager).is_empty());
+    }
+
+    // The last member must be admitted, even though its parameter closes
+    // the cycle. Removing its owned method cannot silently cut the walk.
+    let method = format!("Link{}.read", COUNT - 1);
+    let qualified = format!("{OWNER}.{method}");
+    let removed = metadata.functions.remove(&Text::from(qualified.as_str()));
+    let alias = metadata.functions.remove(&Text::from(method.as_str()));
+    assert!(removed.is_some() || alias.is_some());
+    let error = TypeChecker::validate_source_implementation_metadata(Arc::new(metadata))
+        .expect_err("missing owned descriptor must fail");
+    assert!(error.to_string().contains(&qualified), "{error}");
+}
+
+#[test]
 fn value_implementation_telescope_survives_publication_and_both_consumers() {
     let module = source_module(GENERIC);
     let original = module

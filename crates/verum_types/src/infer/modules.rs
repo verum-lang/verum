@@ -9514,8 +9514,11 @@ impl TypeChecker {
                         let callable_forwarder = checker.source_type_registration.callable_result_forwarder.take();
                         let enclosing_callable_scope = checker.source_type_registration.enclosing_callable_result_scope.take();
                         let owner_params = checker.impl_owner_type_params(func);
+                        let sites_for_body = super::borrowed_callback_results::BorrowedCallbackSites::for_function_with_owner(
+                            checker, func, &owner_params,
+                        );
                         let borrowed_sites = std::mem::replace(&mut checker.source_type_registration.borrowed_callback_sites,
-                            super::borrowed_callback_results::BorrowedCallbackSites::for_function_with_owner(func, &owner_params));
+                            sites_for_body);
                         let owned_site = super::owned_parameter_results::OwnedParameterResultSite::for_function(func);
                         let owned_site = std::mem::replace(&mut checker.source_type_registration.owned_parameter_result_site, owned_site);
                         let owned_scope = checker.source_type_registration.owned_parameter_scope.take();

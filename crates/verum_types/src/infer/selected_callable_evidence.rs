@@ -1788,7 +1788,7 @@ impl TypeChecker {
             let Some(expression) = Self::source_forwarding_expression(&declaration) else { break };
             let captures = super::captured_result_conditions::captured_result_calls(&declaration);
             let captured_call = crate::infer::callable_result_conditions::CaptureResultSites::for_function(&declaration).has_sites();
-            let borrowed_call = super::borrowed_callback_results::BorrowedCallbackSites::for_function(&declaration).conditions().next().is_some();
+            let borrowed_call = super::borrowed_callback_results::BorrowedCallbackSites::for_function(self, &declaration).conditions().next().is_some();
             if (!captured_call && !borrowed_call && captures.is_empty() && !matches!(expression.kind, ExprKind::MethodCall { .. } | ExprKind::Call { .. }))
                 || !visited.insert((owner.clone(), declaration.span))
             { break }

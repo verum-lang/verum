@@ -101,6 +101,7 @@ pub(super) fn retained_calls<'a>(
     body: &'a FunctionBody,
     callback: &Text,
     argument: usize,
+    builtin_drop: bool,
     remaining: &mut usize,
     captured: &mut Set<verum_ast::Span>,
 ) -> Option<List<&'a Expr>> {
@@ -257,6 +258,13 @@ pub(super) fn retained_calls<'a>(
                         required |= source > destination.depth;
                     }
                 }
+                // Disposing a key in its own scope does not retain it. Keep
+                // checking nested calls and any shadowing local conservatively.
+                ExprKind::Call { func, args, .. }
+                    if builtin_drop
+                        && args.len() == 1
+                        && name(&args[0]).is_some()
+                        && name(func).is_some_and(|n| n.as_str() == "drop" && local(&locals, n).is_none()) => {}
                 ExprKind::Call { .. } | ExprKind::MethodCall { .. } => {
                     required |= returns_scoped_payload(value, &locals, remaining)?;
                 }

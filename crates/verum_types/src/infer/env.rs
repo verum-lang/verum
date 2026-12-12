@@ -4702,6 +4702,7 @@ impl TypeChecker {
 
     fn define_builtin_value(&mut self, name: impl Into<Text>, mut scheme: TypeScheme) {
         let name = name.into();
+        scheme.builtin_drop = name.as_str() == "drop";
         if matches!(name.as_str(), "panic" | "unreachable")
             && let Some(operation) = verum_vbc::intrinsics::lookup_intrinsic(&name)
             && matches!(operation.intrinsic.strategy,

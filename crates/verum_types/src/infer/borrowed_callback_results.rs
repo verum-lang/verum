@@ -155,19 +155,20 @@ pub(super) struct BorrowedCallbackSite {
 }
 
 impl BorrowedCallbackSites {
-    pub(super) fn for_function(function: &FunctionDecl) -> Self {
-        Self::for_body_with_owner(function, function.body.as_ref(), &[])
+    pub(super) fn for_function(checker: &TypeChecker, function: &FunctionDecl) -> Self {
+        Self::for_body_with_owner(checker, function, function.body.as_ref(), &[])
     }
 
-    pub(super) fn for_function_with_owner(function: &FunctionDecl, owner_params: &[Text]) -> Self {
-        Self::for_body_with_owner(function, function.body.as_ref(), owner_params)
+    pub(super) fn for_function_with_owner(checker: &TypeChecker, function: &FunctionDecl, owner_params: &[Text]) -> Self {
+        Self::for_body_with_owner(checker, function, function.body.as_ref(), owner_params)
     }
 
-    pub(super) fn for_body(function: &FunctionDecl, body: Option<&FunctionBody>) -> Self {
-        Self::for_body_with_owner(function, body, &[])
+    pub(super) fn for_body(checker: &TypeChecker, function: &FunctionDecl, body: Option<&FunctionBody>) -> Self {
+        Self::for_body_with_owner(checker, function, body, &[])
     }
 
     pub(super) fn for_body_with_owner(
+        checker: &TypeChecker,
         function: &FunctionDecl,
         body: Option<&FunctionBody>,
         owner_params: &[Text],
@@ -195,6 +196,11 @@ impl BorrowedCallbackSites {
             })
             .collect();
         let nested = nested_callback_parameters_with_owner(function, owner_params.iter());
+        // A protocol default is inspected before its parameters have been
+        // installed in the body scope. Check those names independently.
+        let builtin_drop = checker.ctx.env.lookup("drop").is_some_and(|scheme| scheme.builtin_drop)
+            && !checker.explicit_imports.contains("drop")
+            && !parameters.iter().any(|pattern| pattern.binds_name("drop"));
         for condition in borrowed_callback_parameters_with_owner(function, owner_params.iter()) {
             let Some(callback) = parameters
                 .get(usize::from(condition.callback))
@@ -224,7 +230,7 @@ impl BorrowedCallbackSites {
                 }
             } else { List::new() };
             let mut captured = verum_common::Set::new();
-            if let Some(retained) = scoped_cache::retained_calls(body, callback, usize::from(condition.argument), &mut remaining, &mut captured) {
+            if let Some(retained) = scoped_cache::retained_calls(body, callback, usize::from(condition.argument), builtin_drop, &mut remaining, &mut captured) {
                 work.extend(retained);
             }
             while let Some(value) = work.pop() {
@@ -405,7 +411,7 @@ impl TypeChecker {
             conditions.extend(possible.iter().copied());
         }
         if function.body.is_some() {
-            let sites = BorrowedCallbackSites::for_function_with_owner(function, owner_params);
+            let sites = BorrowedCallbackSites::for_function_with_owner(self, function, owner_params);
             conditions.extend(sites.conditions());
             captured.extend(sites.calls.values().flatten().filter(|site| site.captured).map(|site| site.condition));
             captured.extend(self.type_registry.captured_callback_results(function.span).iter().copied());

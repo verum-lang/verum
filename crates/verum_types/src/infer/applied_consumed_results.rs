@@ -55,6 +55,37 @@ impl TypeChecker {
         Some((scope.function, *scope.binders.get(binder)?))
     }
 
+    /// A receiver packet addresses the declaration, even when the method
+    /// body sees an expanded alias with reordered or fixed arguments.
+    pub(super) fn implementation_receiver_binders(
+        block: &verum_ast::decl::ImplDecl,
+        owner: &indexmap::IndexMap<Text, Type>,
+    ) -> crate::Result<Option<Map<TypeVar, u16>>> {
+        use verum_ast::decl::ImplKind;
+        use verum_ast::ty::TypeKind;
+
+        let ImplKind::Protocol { for_type, .. } = &block.kind else { return Ok(None) };
+        let TypeKind::Generic { args, .. } = &for_type.kind else { return Ok(None) };
+        let Some(slots) = verum_ast::source_signature::implementation_receiver_slots(block)
+        else { return Ok(None) };
+
+        let missing = || invalid(for_type.span, "invalid declared receiver parameter slot");
+        let mut binders = Map::new();
+        for index in slots {
+            let argument = args.get(index)
+                .and_then(|argument| argument.type_for_declared_slot())
+                .ok_or_else(missing)?;
+            let TypeKind::Path(path) = argument.kind else { return Err(missing()) };
+            let name = &path.as_ident().ok_or_else(missing)?.name;
+            let Some(Type::Var(variable)) = owner.get(name) else { return Err(missing()) };
+            let slot = u16::try_from(index).map_err(|_| missing())?;
+            if binders.insert(*variable, slot).is_some() {
+                return Err(missing());
+            }
+        }
+        Ok(Some(binders))
+    }
+
     pub(in crate::infer) fn applied_consumption_scope(
         &self,
         function: &FunctionDecl,
@@ -95,6 +126,13 @@ impl TypeChecker {
             if self.in_inherent_impl || (delegated_call.is_none() && (!function.generics.is_empty()
                 || !function.params.first().is_some_and(|p| matches!(p.kind, verum_ast::FunctionParamKind::SelfRefMut)))) {
                 return None;
+            }
+            if let Some(binders) = &self.source_type_registration.implementation_receiver_binders {
+                return Some(AppliedConsumptionScope {
+                    function: function.span,
+                    binders: binders.clone(),
+                    delegated_call,
+                });
             }
             let (Type::Named { args, .. } | Type::Generic { args, .. }) = self.current_self_type.as_ref()? else {
                 return None;

@@ -2327,6 +2327,16 @@ fn a_generic_receiver_application_remains_a_condition_in_a_body_free_import() {
             })
             .unwrap();
         assert_eq!(checked_consumed_applications(finish), Some([].as_slice()));
+        // Both producers register the selected default header. Only the
+        // executable producer lowers the inherited body.
+        let inherited = body.functions.iter().find(|method| {
+            method.parent_type
+                .and_then(|id| body.get_type(id))
+                .and_then(|owner| body.get_string(owner.name))
+                .is_some_and(|name| name.rsplit('.').next() == Some("Both"))
+                && method.source_signature.as_ref() == Some(&*finish)
+        }).expect("Both.finish must retain the declaration of Driver.finish");
+        assert_eq!(inherited.bytecode_length == 0, interface);
         finish
             .generic_where_clause
             .as_mut()
@@ -2346,12 +2356,10 @@ fn a_generic_receiver_application_remains_a_condition_in_a_body_free_import() {
         let archive = verum_vbc::serialize::serialize_archive_member(&unchecked_default).unwrap();
         let incomplete = verum_vbc::deserialize::deserialize_module_validated(&archive).unwrap();
         let error = publish(&incomplete).expect_err("the older consuming default requires source validation");
-        // An executable producer also emits the selected default's concrete
-        // method. Its original implementation header no longer matches the
-        // edited protocol declaration, which can be detected before publication.
+        // Removing the proof only from Driver.finish separates its header
+        // from the inherited declaration before the interface is published.
         assert!(
-            error.contains("mutating consumed-receiver")
-                || (!interface && error.contains("archive.equalities.Both.finish lacks its declaration-owned implementation header")),
+            error.contains("archive.equalities.Both.finish lacks its declaration-owned implementation header"),
             "interface={interface}: {error}"
         );
 
@@ -2670,11 +2678,11 @@ fn non_declaration_static_init_spawn_and_proof_items_publish_and_preserve_contro
         .expect("generic spawn helper");
     assert!(!generic_spawn.type_params.is_empty());
     generic_spawn.type_params.clear();
+    // The archive loader verifies this linkage before source publication.
+    let error = publish(&bad_spawn).expect_err("spawn with a missing lexical parameter");
     assert!(
-        publish(&bad_spawn)
-            .unwrap_err()
-            .contains("declaration-owned source signature"),
-        "generic spawn helper with mismatched lexical type_params must be rejected"
+        error.contains("spawn witness count differs from target declaration"),
+        "wrong rejection for a mismatched spawn helper: {error}"
     );
 }
 

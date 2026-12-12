@@ -194,7 +194,7 @@ impl TypeChecker {
         let borrowed_callback_results = if let Some(header) = verum_ast::source_signature::checked_borrowed_callback_results(method) {
             List::from(header)
         } else if let Some(body) = method.body.as_ref().or(default_body) {
-            super::borrowed_callback_results::BorrowedCallbackSites::for_body(method, Some(body)).conditions().collect()
+            super::borrowed_callback_results::BorrowedCallbackSites::for_body(self, method, Some(body)).conditions().collect()
         } else {
             // An abstract method does not identify a particular implementation.
             verum_ast::source_signature::borrowed_callback_parameters(method)

@@ -4,6 +4,40 @@ use verum_ast::TypeDecl;
 use verum_common::{List, Map, Shared, Text};
 use verum_modules::ModuleDependencies;
 
+/// Resolving a bound can load another type while we are admitting an
+/// implementation. Its nominal declaration is needed immediately, but its
+/// members can be admitted after leaving the current implementation scope.
+#[derive(Debug, Default)]
+pub(super) struct MetadataMemberQueue {
+    scheduled: verum_common::Set<Text>,
+    pending: List<MetadataMemberLoad>,
+}
+
+#[derive(Debug)]
+pub(super) struct MetadataMemberLoad {
+    pub name: Text,
+    pub descriptor_key: Text,
+    pub module: Text,
+}
+
+impl MetadataMemberQueue {
+    pub fn schedule(&mut self, name: &Text, descriptor_key: &Text, module: &Text) {
+        // Each name comes from the installed metadata or its declaring key.
+        // Retain completed names until the drain ends so cycles stay bounded.
+        if self.scheduled.insert(name.clone()) {
+            self.pending.push(MetadataMemberLoad {
+                name: name.clone(),
+                descriptor_key: descriptor_key.clone(),
+                module: module.clone(),
+            });
+        }
+    }
+
+    pub fn pop(&mut self) -> Option<MetadataMemberLoad> {
+        self.pending.pop()
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct CapturedResultSite {
     pub function: verum_ast::Span,
@@ -26,6 +60,7 @@ pub(super) struct ReceiverResultForwarder {
 
 #[derive(Debug, Default)]
 pub(crate) struct SourceTypeRegistration {
+    pub(super) metadata_members: Option<MetadataMemberQueue>,
     pub(super) prelude: super::source_declarations::SourcePrelude,
     pub(super) evidence_declarations: Option<verum_common::Heap<super::callable_properties::EvidenceDeclarations>>,
     /// Function and output spans of the owning protocol default under its selected-method assumptions.
@@ -49,6 +84,7 @@ pub(crate) struct SourceTypeRegistration {
     pub(super) enclosing_callable_result_scope:
         Option<(verum_ast::Span, Map<crate::ty::TypeVar, u16>)>,
     pub(super) receiver_result_forwarder: Option<ReceiverResultForwarder>,
+    pub(super) implementation_receiver_binders: Option<Map<crate::ty::TypeVar, u16>>,
     pub(super) applied_consumption:
         Option<super::applied_consumed_results::AppliedConsumptionScope>,
     pub(super) concrete_consuming_result: bool,

@@ -365,6 +365,9 @@ pub struct TypeScheme {
     /// Installed only by the language registrar for a direct terminating
     /// operation. A source function returning Never has its own write footprint.
     pub(crate) builtin_trap_arity: Option<usize>,
+    /// Only the registered drop operation consumes its input without storing it.
+    /// A source function with the same name or signature has no such proof.
+    pub(crate) builtin_drop: bool,
     /// Declared implementation receiver using this scheme's type variables.
     /// This preserves reordered, nested and fixed receiver arguments without
     /// inferring the implementation relationship from a method's return type.
@@ -762,6 +765,7 @@ impl TypeScheme {
             payload_only_callback_inputs: List::new(),
             readonly_callback_captures: false,
             builtin_trap_arity: None,
+            builtin_drop: false,
             explicit_method_vars: None,
             value_parameters: List::new(),
             universe_params: List::new(),

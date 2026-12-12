@@ -387,12 +387,36 @@ fn receiver_aliases_restore_the_implementation_arguments_in_declaration_order() 
         }
     "#;
     let ast = checked_producer_with(true, false, &format!("{IMPLEMENTATIONS}\n{through}"));
+    let mut through_condition = cursor_condition();
+    through_condition.receiver[0] = ConsumedApplicationPart::Parameter(0);
+    let conditions: List<_> = ast.items.iter().filter_map(|item| match &item.kind {
+        ItemKind::Impl(block) => checked_implementation_applications(block),
+        _ => None,
+    }).collect();
+    assert!(conditions.contains(&std::slice::from_ref(&through_condition)),
+        "the alias owns F in slot 0, not the expanded record's slot 1: {conditions:#?}");
     let mut generator = VbcCodegen::with_config(CodegenConfig::new(OWNER));
     let interface = generator.collect_declaration_interface(&[&ast]).unwrap();
     let bytes = verum_vbc::serialize::serialize_module(&interface).unwrap();
     let reopened = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
     let metadata = publish(&reopened).unwrap();
 
+    // The alias is transparent for dispatch, but the encoded implementation
+    // must still belong to its own declaration and not to the underlying record.
+    let mut misplaced = metadata.clone();
+    misplaced.implementations.iter_mut()
+        .find(|implementation| implementation.target_type.as_str() == "Through")
+        .expect("aliased Pull implementation")
+        .target_type = "Local".into();
+    for eager in [false, true] {
+        let diagnostics = consumer_errors(&misplaced, r#"
+            mount archive.equalities.{Local, Through, Pull};
+            fn inspect(source: &Local<Int, Int>) {}
+        "#, eager);
+        assert!(diagnostics.iter().any(|d| d.starts_with("E405 ")
+            && d.contains("source implementation differs from its metadata protocol or target owner")),
+            "misplaced owner, eager={eager}: {diagnostics:#?}");
+    }
     for (receiver, allowed) in [
         ("External", true),
         ("Inner", false),
@@ -404,7 +428,9 @@ fn receiver_aliases_restore_the_implementation_arguments_in_declaration_order() 
         ("Identity<Identity<Inner>>", false),
         // An imported implementation written on the reordered alias must
         // also refuse the inline child when dispatch uses the nominal target.
+        ("Local<Inline, Saved>", true),
         ("Local<Saved, Inline>", false),
+        ("Through<Saved, Inline>", true),
         ("Through<Inline, Saved>", false),
     ] {
         let client = format!(r#"

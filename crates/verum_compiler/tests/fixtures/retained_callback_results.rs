@@ -304,6 +304,16 @@ fn an_override_cannot_keep_a_callback_key_longer_than_its_default() {
             "let first=a; let mut chosen=key(&first); {let current=b; chosen=key(&current);} drop(chosen); 73",
             false,
         ),
+        // This local callable stores the mapped value in an outer slot. It
+        // shadows the disposal operation even though the call looks identical.
+        (
+            "let first=a; let mut chosen=key(&first); {
+                let current=b; let seen=key(&current);
+                let drop:fn(K)=|candidate| {chosen=candidate;};
+                drop(seen);
+            } drop(chosen); 73",
+            false,
+        ),
     ] {
         let source = format!(
             "{prefix} implement Scan for Product {{fn observe<X,K,F:fn(&X)->K>(self, a:X, b:X, key:F)->Int {{{body}}}}}"
