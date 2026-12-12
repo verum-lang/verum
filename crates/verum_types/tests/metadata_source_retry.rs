@@ -18,8 +18,8 @@ fn metadata(source: &str) -> CoreMetadata {
     let field = |field: &verum_ast::decl::RecordField| FieldDescriptor {
         name: field.name.name.clone(),
         ty: "__opaque_src".into(),
-        is_public: true,
-        declared_visibility: Some(verum_ast::Visibility::Public),
+        is_public: field.visibility.is_public(),
+        declared_visibility: Some(field.visibility.clone()),
     };
     for item in &ast.items {
         let ItemKind::Type(declaration) = &item.kind else {
@@ -135,8 +135,19 @@ fn check_source(checker: &mut TypeChecker, source: &str) -> Vec<String> {
 }
 
 #[test]
-fn semantic_variant_constructors_use_checked_payloads() {
+fn private_variant_payload_cannot_be_constructed_by_another_module() {
     let data = Arc::new(metadata("public type Choice is Ready { value: Type(1) } | Empty;"));
+    for eager in [false, true] {
+        let errors = check_source(&mut checker(data.clone(), eager),
+            "fn wrap(value: Type(1)) -> owner.Choice { owner.Choice.Ready { value: value } }");
+        assert!(errors.iter().any(|message| message.contains("private") && message.contains("value")),
+            "eager={eager}: {errors:?}");
+    }
+}
+
+#[test]
+fn semantic_variant_constructors_use_checked_payloads() {
+    let data = Arc::new(metadata("public type Choice is Ready { public value: Type(1) } | Empty;"));
     for eager in [false, true] {
         let mut checker = checker(data.clone(), eager);
         let errors = check_source(&mut checker,

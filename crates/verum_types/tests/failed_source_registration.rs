@@ -108,12 +108,14 @@ fn failed_declaration_does_not_replace_other_owner_binding() {
     let mut c = checker();
     c.set_current_module_path("foreign");
     accept(&mut c, "type Input is {value:Int};");
+    let original = c.resolved_type("foreign.Input").expect("accepted input").clone();
     c.set_current_module_path("demo");
     assert!(!check(&mut c, BROKEN).is_empty());
     c.set_current_module_path("foreign");
+    assert_eq!(c.resolved_type("foreign.Input"), Some(&original));
     accept(
         &mut c,
-        "type ForeignDriver is protocol {fn apply(&self,arg:Input)->Int;};fn take(value:Input)->Int{value.value}",
+        "type Input is {value:Int};type ForeignDriver is protocol {fn apply(&self,arg:Input)->Int;};fn take(value:Input)->Int{value.value}",
     );
 }
 #[test]
@@ -196,7 +198,7 @@ fn failed_protocol_does_not_publish_partial_method_evidence() {
     );
     accept(
         &mut c,
-        "type Valid is protocol {fn first(&self)->Int;};implement Valid for Model {fn first(&self)->Int{1}}",
+        "type Model is ();type Valid is protocol {fn first(&self)->Int;};implement Valid for Model {fn first(&self)->Int{1}}",
     );
 }
 
@@ -211,10 +213,15 @@ fn failed_replacement(c: &mut TypeChecker) {
 fn failed_replacement_preserves_original_accepted_authority() {
     let mut c = checker();
     accept(&mut c, "type Input is {value:Int};");
+    let original = c.resolved_type("demo.Input").expect("accepted input").clone();
     failed_replacement(&mut c);
+    // Inspect the rollback before preparing another file. Protocol signatures
+    // use only declarations and imports in the selected source snapshot.
+    assert_eq!(c.resolved_type("demo.Input"), Some(&original));
+    accept(&mut c, "fn read_input(input:Input)->Int{input.value}");
     accept(
         &mut c,
-        "type Read is protocol {fn read(&self,input:Input)->Int;};fn take(input:Input)->Int{input.value}",
+        "type Input is {value:Int};type Read is protocol {fn read(&self,input:Input)->Int;};fn take(input:Input)->Int{input.value}",
     );
     assert!(!check(&mut c, "fn wrong(input:Input)->Bool{input.value}").is_empty());
 }
@@ -243,10 +250,13 @@ fn changed_valid_declaration_can_replace_after_failure() {
 fn unrelated_failed_declaration_preserves_completed_dependency() {
     let mut c = checker();
     accept(&mut c, "type Input is {value:Int};");
-    assert!(!check(&mut c, "type Broken is {input:Input,missing:Missing};").is_empty());
+    let original = c.resolved_type("demo.Input").expect("accepted input").clone();
+    let errors = check(&mut c, "type Input is {value:Int};type Broken is {input:Input,missing:Missing};");
+    assert!(errors.iter().any(|error| error.contains("Missing")), "{errors:?}");
+    assert_eq!(c.resolved_type("demo.Input"), Some(&original));
     accept(
         &mut c,
-        "type Read is protocol {fn read(&self,input:Input)->Int;};",
+        "type Input is {value:Int};type Read is protocol {fn read(&self,input:Input)->Int;};",
     );
 }
 #[test]

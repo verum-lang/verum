@@ -270,9 +270,20 @@ fn constructed_public_value_can_be_destructured() {
     );
 }
 #[test]
+fn optional_projection_requires_its_result_family() {
+    for input in inputs() {
+        for reverse in [false, true] {
+            let (_, errors) = check("fn a(value: A) { let selected = value?.body; }", input, reverse, false, false);
+            assert!(errors.iter().any(|message| message.contains("TypeNotFound") && message.contains("Maybe")),
+                "{input:?}, reverse={reverse}: {errors:?}");
+        }
+    }
+}
+
+#[test]
 fn optional_public_projection_keeps_both_owners() {
     accepted(
-        "fn a(value: A) { let selected = value?.body; } fn b(value: B) { let selected = value?.body; }",
+        "type Maybe<T> is None | Some(T); fn a(value: A) { let selected: Maybe<Int> = value?.body; } fn b(value: B) { let selected: Maybe<Bool> = value?.body; }",
         false,
         false,
     );
