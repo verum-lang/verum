@@ -555,6 +555,9 @@ impl TypeChecker {
                         Type::Tuple(items) if !items.is_empty() => Some(
                             verum_ast::source_implementation::product_method_catalogue(items.len()),
                         ),
+                        Type::Function { params, .. } => Some(
+                            verum_ast::source_implementation::function_method_catalogue(params.len()),
+                        ),
                         _ => None,
                     };
                     if let Some(owner) = owner

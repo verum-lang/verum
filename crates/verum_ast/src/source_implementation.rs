@@ -20,6 +20,31 @@ pub fn product_method_catalogue(arity: usize) -> Text {
     name
 }
 
+/// Function signatures share a method catalogue by arity. Only the retained
+/// receiver declaration, including argument and result types, proves a match.
+pub fn function_method_catalogue(arity: usize) -> Text {
+    let mut name = Text::from("fn(");
+    for index in 0..arity {
+        if index > 0 { name.push_str(", "); }
+        name.push('_');
+    }
+    name.push_str(") -> _");
+    name
+}
+
+/// Accept only a canonical, anonymous catalogue key. A rendered function
+/// type containing a real parameter or a result is never a catalogue.
+pub fn function_method_arity(name: &str) -> Option<usize> {
+    let params = name.strip_prefix("fn(")?.strip_suffix(") -> _")?;
+    if params.is_empty() { return Some(0); }
+    let mut arity = 0u16;
+    for param in params.split(", ") {
+        if param != "_" { return None; }
+        arity = arity.checked_add(1)?;
+    }
+    Some(usize::from(arity))
+}
+
 pub fn product_method_arity(name: &str) -> Option<usize> {
     let parts = name.strip_prefix('(')?.strip_suffix(')')?;
     if parts == "_," { return Some(1); }
@@ -44,6 +69,8 @@ pub struct AssociatedImplementationSource {
     open_receiver: Option<(usize, Text)>,
     #[serde(skip)]
     blanket_receiver: Option<(usize, Text)>,
+    #[serde(skip)]
+    borrowed_receiver: Option<(usize, bool, Text)>,
 }
 
 /// A nominal head covering every receiver argument exactly once. Requirements
@@ -96,8 +123,26 @@ pub fn unconstrained_receiver(declaration: &ImplDecl) -> Option<(usize, &str)> {
 /// Its slot ordinal matches `with_impl_parameter_scope`'s binder frame
 /// (counting `Type`, `Meta`, and `Const` parameters in declaration order).
 pub fn blanket_receiver(declaration: &ImplDecl) -> Option<(usize, &str)> {
-    use crate::ty::{GenericParamKind, PathSegment, TypeKind};
     let ImplKind::Protocol { for_type, .. } = &declaration.kind else { return None; };
+    parameter_receiver(declaration, for_type)
+}
+
+/// The binder slot, mutability, and canonical spelling of a reference to
+/// exactly one declared type parameter. A nominal reference or a nested
+/// reference is not this template, even if it mentions a parameter.
+pub fn borrowed_receiver(declaration: &ImplDecl) -> Option<(usize, bool, Text)> {
+    let ImplKind::Protocol { for_type, .. } = &declaration.kind else { return None; };
+    let crate::ty::TypeKind::Reference { mutable, inner } = &for_type.kind else { return None; };
+    let (slot, name) = parameter_receiver(declaration, inner)?;
+    let prefix = if *mutable { "&mut " } else { "&" };
+    Some((slot, *mutable, format!("{prefix}{name}").into()))
+}
+
+fn parameter_receiver<'a>(
+    declaration: &'a ImplDecl,
+    for_type: &crate::ty::Type,
+) -> Option<(usize, &'a str)> {
+    use crate::ty::{GenericParamKind, PathSegment, TypeKind};
     let TypeKind::Path(path) = &for_type.kind else { return None; };
     let [PathSegment::Name(receiver)] = path.segments.as_slice() else { return None; };
     let mut seen = verum_common::Set::new();
@@ -175,6 +220,7 @@ impl AssociatedImplementationSource {
             uniform_head: Self::uniform_head(declaration),
             open_receiver: unconstrained_receiver(declaration).map(|(index, name)| (index, name.into())),
             blanket_receiver: blanket_receiver(declaration).map(|(index, name)| (index, name.into())),
+            borrowed_receiver: borrowed_receiver(declaration),
         })
     }
 
@@ -188,6 +234,11 @@ impl AssociatedImplementationSource {
     /// for any blanket protocol implementation (unconstrained or constrained).
     pub fn blanket_receiver(&self) -> Option<(usize, &str)> {
         self.blanket_receiver.as_ref().map(|(index, name)| (*index, name.as_str()))
+    }
+
+    /// Recomputed from the checked declaration on deserialization.
+    pub fn borrowed_receiver(&self) -> Option<(usize, bool, &str)> {
+        self.borrowed_receiver.as_ref().map(|(slot, mutable, key)| (*slot, *mutable, key.as_str()))
     }
 
     pub fn origin_module(&self) -> &str {

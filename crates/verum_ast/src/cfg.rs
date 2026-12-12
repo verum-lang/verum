@@ -666,6 +666,33 @@ impl CfgEvaluator {
             _ => true,
         }
     }
+
+    /// Select the same declaration members for code generation and for
+    /// archived source evidence. Check malformed gates even after a false one.
+    pub fn selected_impl_items<'a>(
+        &self,
+        declaration: &'a crate::decl::ImplDecl,
+    ) -> Result<List<&'a crate::decl::ImplItem>, Span> {
+        let mut selected = List::new();
+        for item in &declaration.items {
+            let attributes: &[crate::attr::Attribute] = match &item.kind {
+                crate::decl::ImplItemKind::Function(function) => &function.attributes,
+                _ => &[],
+            };
+            let mut active = true;
+            for attribute in item.attributes.iter().chain(attributes) {
+                let (include, failures) = self.should_include_with_failures(std::slice::from_ref(attribute));
+                if !failures.is_empty() {
+                    return Err(attribute.span);
+                }
+                active &= include;
+            }
+            if active {
+                selected.push(item);
+            }
+        }
+        Ok(selected)
+    }
 }
 
 impl Default for CfgEvaluator {

@@ -174,8 +174,8 @@ fn function_identity(module: &VbcModule, function: &FunctionDescriptor) -> Optio
 
 struct SourceNames<'a> {
     names: BTreeSet<String>,
-    /// Tracks structural types referenced in source AST: `[Slice, Array, Tuple]`.
-    structural_kinds: [bool; 3],
+    /// Structural method families referenced by the source declarations.
+    structural_kinds: Set<TypeKind>,
     /// Tracks built-in scalar `TypeId` raw values referenced in source AST.
     scalar_ids: BTreeSet<u32>,
     codegen: Option<&'a VbcCodegen>,
@@ -209,11 +209,12 @@ impl Visitor for SourceNames<'_> {
             verum_ast::TypeKind::Text => {
                 self.scalar_ids.insert(TypeId::TEXT.0);
             }
-            verum_ast::TypeKind::Slice(_) => self.structural_kinds[0] = true,
-            verum_ast::TypeKind::Array { .. } => self.structural_kinds[1] = true,
+            verum_ast::TypeKind::Slice(_) => { self.structural_kinds.insert(TypeKind::Slice); }
+            verum_ast::TypeKind::Array { .. } => { self.structural_kinds.insert(TypeKind::Array); }
             verum_ast::TypeKind::Tuple(elements) if !elements.is_empty() => {
-                self.structural_kinds[2] = true;
+                self.structural_kinds.insert(TypeKind::Tuple);
             }
+            verum_ast::TypeKind::Function { .. } => { self.structural_kinds.insert(TypeKind::Function); }
             _ => {}
         }
         verum_ast::visitor::walk_type(self, ty);
@@ -464,7 +465,7 @@ impl VbcCodegen {
         let mut scoped_value_names: BTreeSet<(String, String)> = BTreeSet::new();
         let mut local_owners: BTreeSet<String> = BTreeSet::new();
         let mut local_free_fns: BTreeSet<(String, String)> = BTreeSet::new();
-        let mut structural_kinds = [false; 3];
+        let mut structural_kinds = Set::new();
         let mut scalar_ids: BTreeSet<u32> = BTreeSet::new();
         let mut scopes: Vec<_> = sources.iter().map(|(parent, source)| {
             let owner = self.source_file_owner(source, parent);
@@ -485,7 +486,7 @@ impl VbcCodegen {
             let previous_source_module = self.ctx.current_source_module.replace(owner.clone());
             let mut paths = SourceNames {
                 names: BTreeSet::new(),
-                structural_kinds: [false; 3],
+                structural_kinds: Set::new(),
                 scalar_ids: BTreeSet::new(),
                 codegen: Some(self),
             };
@@ -518,9 +519,7 @@ impl VbcCodegen {
                 }
             }
             let discovered_names = paths.names;
-            for i in 0..3 {
-                structural_kinds[i] |= paths.structural_kinds[i];
-            }
+            structural_kinds.extend(paths.structural_kinds);
             scalar_ids.extend(paths.scalar_ids);
             self.ctx.current_source_module = previous_source_module;
             for target in bindings.values().chain(body_mount_targets.iter()) {
@@ -610,16 +609,10 @@ impl VbcCodegen {
         }
 
         for (key, &(mi, ti)) in &catalog {
-            if let Some(kind) = available[mi].types[ti].structural_method_kind() {
-                let wanted = match kind {
-                    TypeKind::Slice => structural_kinds[0],
-                    TypeKind::Array => structural_kinds[1],
-                    TypeKind::Tuple => structural_kinds[2],
-                    _ => false,
-                };
-                if wanted {
-                    selected.insert(key.clone());
-                }
+            if let Some(kind) = available[mi].types[ti].structural_method_kind()
+                && structural_kinds.contains(&kind)
+            {
+                selected.insert(key.clone());
             }
         }
         // Built-in scalar types (Int, Float, Bool, Char, ...) and their
@@ -827,7 +820,7 @@ impl VbcCodegen {
                 let mounts = module.declaration_type_bindings.get(&Text::from(owner));
                 let mut paths = SourceNames {
                     names: BTreeSet::new(),
-                    structural_kinds: [false; 3],
+                    structural_kinds: Set::new(),
                     scalar_ids: BTreeSet::new(),
                     codegen: None,
                 };

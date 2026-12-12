@@ -101,6 +101,9 @@ impl TypeChecker {
             if let Some(arity) = verum_ast::source_implementation::product_method_arity(&descriptor.name) {
                 return Type::Tuple(std::iter::repeat_n(Type::Unknown, arity).collect());
             }
+            if let Some(arity) = verum_ast::source_implementation::function_method_arity(&descriptor.name) {
+                return Type::function(std::iter::repeat_n(Type::Unknown, arity).collect(), Type::Unknown);
+            }
             match descriptor.name.as_str() {
                 "Slice" => return Type::Slice { element: Box::new(Type::Unknown) },
                 "Array" => return Type::Array { element: Box::new(Type::Unknown), size: None },
@@ -226,6 +229,8 @@ impl TypeChecker {
             let family: Text = match target.kind {
                 TypeKind::Array { .. } => "Array".into(),
                 TypeKind::Slice(_) => "Slice".into(),
+                TypeKind::Function { ref params, .. } =>
+                    verum_ast::source_implementation::function_method_catalogue(params.len()),
                 _ => continue,
             };
             if !self.cfg_evaluator.should_include_item(item) {

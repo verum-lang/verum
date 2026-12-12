@@ -928,6 +928,7 @@ impl TypeRef {
         match self {
             Self::Slice(_) => Some(TypeKind::Slice),
             Self::Tuple(items) if !items.is_empty() => Some(TypeKind::Tuple),
+            Self::Function { .. } => Some(TypeKind::Function),
             array => array.fixed_array_parts().map(|_| TypeKind::Array),
         }
     }
@@ -1344,6 +1345,8 @@ pub enum TypeKind {
     Alias = 9,
     /// Method owner for the structural slice type `[T]`.
     Slice = 10,
+    /// Method catalogue for structural function receivers. VBC 2.138.
+    Function = 11,
 }
 
 impl TryFrom<u8> for TypeKind {
@@ -1362,6 +1365,7 @@ impl TryFrom<u8> for TypeKind {
             8 => Ok(TypeKind::Tensor),
             9 => Ok(TypeKind::Alias),
             10 => Ok(TypeKind::Slice),
+            11 => Ok(TypeKind::Function),
             _ => Err(value),
         }
     }
@@ -1573,7 +1577,7 @@ impl TypeDescriptor {
     /// underlying layout happens to be a product.
     pub fn structural_method_kind(&self) -> Option<TypeKind> {
         match self.kind {
-            kind @ (TypeKind::Array | TypeKind::Slice | TypeKind::Tuple)
+            kind @ (TypeKind::Array | TypeKind::Slice | TypeKind::Tuple | TypeKind::Function)
                 if self.source_declaration.is_none() => Some(kind),
             _ => None,
         }
@@ -2596,6 +2600,7 @@ mod tests {
         assert_eq!(TypeKind::Tensor as u8, 8);
         assert_eq!(TypeKind::Alias as u8, 9);
         assert_eq!(TypeKind::Slice as u8, 10);
+        assert_eq!(TypeKind::Function as u8, 11);
     }
 
     #[test]
@@ -2616,11 +2621,12 @@ mod tests {
         assert_eq!(TypeKind::try_from(8), Ok(TypeKind::Tensor));
         assert_eq!(TypeKind::try_from(9), Ok(TypeKind::Alias));
         assert_eq!(TypeKind::try_from(10), Ok(TypeKind::Slice));
+        assert_eq!(TypeKind::try_from(11), Ok(TypeKind::Function));
     }
 
     #[test]
     fn test_type_kind_try_from_invalid() {
-        assert_eq!(TypeKind::try_from(11), Err(11));
+        assert_eq!(TypeKind::try_from(12), Err(12));
         assert_eq!(TypeKind::try_from(100), Err(100));
         assert_eq!(TypeKind::try_from(255), Err(255));
     }
@@ -3357,6 +3363,7 @@ mod tests {
             TypeKind::Tensor,
             TypeKind::Alias,
             TypeKind::Slice,
+            TypeKind::Function,
         ] {
             let json = serde_json::to_string(&kind).unwrap();
             let deserialized: TypeKind = serde_json::from_str(&json).unwrap();

@@ -66,6 +66,7 @@ use verum_modules::{ModulePath, ModuleRegistry, NameResolver, resolve_import, re
 pub(super) enum ImplementationReceiver<'a> {
     Attached(&'a Type),
     Parameter(usize),
+    BorrowedParameter { slot: usize, mutable: bool },
 }
 
 #[derive(Clone, Copy)]
@@ -4476,6 +4477,8 @@ impl TypeChecker {
             Type::Generic { name, .. } => Some(name.clone()),
             Type::Tuple(items) if matches!(source.kind, verum_ast::TypeKind::Tuple(_)) =>
                 Some(verum_ast::source_implementation::product_method_catalogue(items.len())),
+            Type::Function { params, .. } if matches!(source.kind, verum_ast::TypeKind::Function { .. }) =>
+                Some(verum_ast::source_implementation::function_method_catalogue(params.len())),
             Type::Array { .. } | Type::Slice { .. } => self.get_exact_type_name(target),
             _ => target.primitive_name().filter(|_| !matches!(target, Type::Unknown)).map(Text::from),
         }.or_else(|| {
@@ -4504,6 +4507,20 @@ impl TypeChecker {
         }
         match expected.1 {
             ImplementationReceiver::Attached(target) => self.validate_impl_target(&implementation.for_type, target, implementation.span),
+            ImplementationReceiver::BorrowedParameter { slot, mutable } => {
+                if let Some(crate::context::GenericBinder::Type(variable)) = implementation.parameters.get(slot)
+                    && let Type::Reference { mutable: actual, inner } = &implementation.for_type
+                    && *actual == mutable
+                    && **inner == Type::Var(*variable)
+                {
+                    return Ok(());
+                }
+                Err(TypeError::OtherWithCodeSpanned {
+                    code: "E405".into(),
+                    msg: "borrowed implementation receiver differs from its declared parameter".into(),
+                    span: implementation.span,
+                })
+            }
             ImplementationReceiver::Parameter(slot) => {
                 if let Some(crate::context::GenericBinder::Type(variable)) = implementation.parameters.get(slot)
                     && implementation.for_type == Type::Var(*variable)
@@ -4521,6 +4538,13 @@ impl TypeChecker {
         let attachment = Self::implementation_attachment_type(actual);
         if let (Type::Tuple(actual), Type::Tuple(expected)) = (attachment, expected)
             && actual.len() == expected.len()
+        {
+            return Ok(());
+        }
+        // This verifies the structural catalogue only. Registration retains
+        // the complete declared receiver for subsequent method selection.
+        if let (Type::Function { params, .. }, Type::Function { params: slots, .. }) = (attachment, expected)
+            && params.len() == slots.len()
         {
             return Ok(());
         }
@@ -5513,6 +5537,11 @@ impl TypeChecker {
                     .map(|id| id.name.as_str())
                     .unwrap_or("?");
 
+                // All checked receivers supply protocol evidence. Only a nominal
+                // or structural catalogue owner can also accept attached methods.
+                let previous_self_type = self.current_self_type.clone();
+                self.set_current_self_type(Some(resolved_self_type));
+                let preparation = (|| -> Result<()> {
                 if let Some(type_name_str) = type_name_opt {
                     // COERCION MARKERS FROM USER CODE (T0725).
                     //
@@ -5554,13 +5583,6 @@ impl TypeChecker {
                             _ => {}
                         }
                     }
-                    // Set current_self_type for Self resolution in method signatures
-                    let self_type = resolved_self_type;
-                    let previous_self_type = self.current_self_type.clone();
-                    self.set_current_self_type(Maybe::Some(self_type));
-                    let preparation = (|| -> Result<()> {
-
-
                     for item in &impl_decl.items {
                         if let ImplItemKind::Function(func) = &item.kind {
                             // Check if this is a static method (no self parameter)
@@ -5963,12 +5985,7 @@ impl TypeChecker {
                     for (name, scheme, checks_consumed_result) in defaults {
                         self.register_inherited_method(&type_name_str.as_str().into(), &name, scheme, checks_consumed_result);
                     }
-
-                    // ═══════════════════════════════════════════════════════════════
-                    // CRITICAL FIX: Register ProtocolImpl EARLY in register phase
-                    // This enables blanket impls like `implement<S: Stream> StreamExt for S {}`
-                    // to be available when type-checking method calls that need to find them.
-                    // ═══════════════════════════════════════════════════════════════
+                }
 
                     // Collect methods from impl items
                     let mut methods: Map<Text, Type> = Map::new();
@@ -6080,15 +6097,12 @@ impl TypeChecker {
                         }
                     }
                     self.check_source_impl_signatures(impl_decl, &protocol_impl, owner_frame)?;
-                    let publication = self.protocol_checker.write().register_source_impl(
+                    self.protocol_checker.write().register_source_impl(
                         &self.current_module_path, impl_decl, protocol_impl,
-                    );
-                    publication
-                    })();
-                    self.set_current_self_type(previous_self_type);
-                    preparation?;
-                }
-        Ok(())
+                    )
+                })();
+                self.set_current_self_type(previous_self_type);
+                preparation
     }
 
     pub fn pre_register_const(&mut self, const_decl: &verum_ast::decl::ConstDecl) {

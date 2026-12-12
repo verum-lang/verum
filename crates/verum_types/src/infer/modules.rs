@@ -14076,6 +14076,8 @@ impl TypeChecker {
             Type::Record(_) => None, // Anonymous records don't have names
             Type::Tuple(items) if !items.is_empty() =>
                 Some(verum_ast::source_implementation::product_method_catalogue(items.len())),
+            Type::Function { params, .. } =>
+                Some(verum_ast::source_implementation::function_method_catalogue(params.len())),
             Type::Variant(_) => {
                 // Look up the variant type in our mapping to find its declared name
                 // Uses ProtocolChecker as the authoritative source, with local fallback
@@ -19940,6 +19942,7 @@ impl TypeChecker {
 
         let (premises, callables) = self.method_dispatch_premises(span)?;
         let mut loaded_conditions = false;
+        let mut selected_by_result = false;
         loop {
             let environment = self.source_type_registration.proof_environment(&premises, &callables);
             let protocol_checker_guard = self.protocol_checker.read();
@@ -20361,6 +20364,16 @@ impl TypeChecker {
                 .map_err(|msg| TypeError::OtherWithCodeSpanned { code: "E405".into(), msg, span })?;
             drop(protocol_checker_guard);
             if bounds.is_empty() {
+                if let Some(selected) = self.select_by_method_result(
+                    &resolved_ty, &method_name, span, &premises, &callables,
+                )? {
+                    selected_by_result = true;
+                    if let Some(source) = selected.source {
+                        own_method_ordinal = 1;
+                        source_methods.insert(1, source);
+                    }
+                    candidates.push((selected.protocol, selected.method.ty.clone(), Some(selected.method)));
+                }
                 break;
             }
             // A receiver-owned conditional declaration reserves this operation.
@@ -20728,7 +20741,7 @@ impl TypeChecker {
             && let Some(kind) = selected_kind
             && kind == crate::core_metadata::ReceiverKind::from_declaration(source)
         {
-            if (selected_by_operands || inherited_kind.is_some()) && let Some(receiver_name) = self.get_exact_type_name(&resolved_ty)
+            if (selected_by_operands || selected_by_result || inherited_kind.is_some()) && let Some(receiver_name) = self.get_exact_type_name(&resolved_ty)
                 .or_else(|| self.get_type_name(&resolved_ty))
             {
                 self.resolved_call_targets.insert(span, verum_ast::expr::ResolvedCallTarget::StaticCall {

@@ -2740,3 +2740,103 @@ fn projected_metadata_modules_use_dummy_file_id_and_do_not_collide_with_user_fil
         assert!(owner.file_id.is_dummy(), "{path} claimed a real source");
     }
 }
+
+#[test]
+fn borrowed_templates_are_owned_by_the_protocol_and_preserve_the_bound() {
+    let source = r#"
+        module core.impl_telescope;
+        public type ShowProto is protocol { fn show(&self) -> Int; };
+        public type OtherProto is protocol { fn show(&self) -> Int; };
+        implement<T: ShowProto> ShowProto for &T {
+            fn show(&self) -> Int { (*self).show() }
+        }
+        implement<T: ShowProto> ShowProto for &mut T {
+            fn show(&self) -> Int { (*self).show() }
+        }
+    "#;
+    let root = tempfile::tempdir().unwrap();
+    let core = root.path().join("core");
+    std::fs::create_dir(&core).unwrap();
+    std::fs::write(
+        core.join("mod.vr"),
+        "module core;\npublic module impl_telescope;\n",
+    )
+    .unwrap();
+    std::fs::write(core.join("impl_telescope.vr"), source).unwrap();
+    let mut builder = ArchiveBuilder::new();
+    builder
+        .add_module(OWNER, &source_module(source), &[])
+        .unwrap();
+    let metadata = verum_compiler::precompile::build_core_metadata_for_archive(
+        &builder.finish(),
+        &core,
+        blake3::hash(source.as_bytes()),
+        false,
+    )
+    .expect("build source-attested sidecar");
+    assert!(
+        metadata.blanket_impls.is_empty(),
+        "a reference cannot imply conformance for all bare receivers"
+    );
+    let bytes = verum_types::core_metadata::encode_metadata(&metadata).unwrap();
+    let restored = verum_types::core_metadata::decode_metadata(&bytes).unwrap();
+    let mut templates = List::new();
+    for (index, descriptor) in restored.implementations.iter().enumerate() {
+        let Some(source) = &descriptor.source_implementation else {
+            continue;
+        };
+        let Some((slot, mutable, spelling)) = source.borrowed_receiver() else {
+            continue;
+        };
+        assert_eq!(source.origin_module(), OWNER);
+        assert_eq!(
+            descriptor.protocol.as_str(),
+            "core.impl_telescope.ShowProto"
+        );
+        assert_eq!(descriptor.target_type.as_str(), spelling);
+        assert_eq!(spelling, if mutable { "&mut T" } else { "&T" });
+        assert_eq!(slot, 0);
+        assert!(descriptor.methods.is_empty());
+        templates.push((mutable, index));
+    }
+    templates.sort();
+    assert_eq!(templates.len(), 2);
+    assert!(!templates[0].0 && templates[1].0);
+    TypeChecker::validate_source_implementation_metadata(Arc::new(restored.clone())).unwrap();
+
+    let client = r#"
+        mount core.impl_telescope.{ShowProto};
+        type Marker is { raw: Int };
+        fn render<T: ShowProto>(value: T) -> Int { value.show() }
+        fn verify(value: Marker) -> Int { render<&Marker>(&value) }
+    "#;
+    let valid = format!(
+        "{client} implement ShowProto for Marker {{ fn show(&self) -> Int {{ self.raw }} }}"
+    );
+    for eager in [false, true] {
+        let errors = consumer_errors(&restored, &valid, eager);
+        assert!(errors.is_empty(), "eager={eager}: {errors:?}");
+        let errors = consumer_errors(&restored, client, eager);
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("E405") || e.contains("cannot establish call requirement")),
+            "eager={eager}: {errors:?}"
+        );
+    }
+    for mutation in ["mutability", "protocol", "method", "bound"] {
+        let mut bad = restored.clone();
+        let altered = &mut bad.implementations[templates[0].1];
+        match mutation {
+            "mutability" => altered.target_type = "&mut T".into(),
+            "protocol" => altered.protocol = "core.impl_telescope.OtherProto".into(),
+            "method" => altered.methods.push("show".into()),
+            "bound" => altered.where_clause.push("T: OtherProto".into()),
+            _ => unreachable!(),
+        }
+        assert!(
+            TypeChecker::validate_source_implementation_metadata(Arc::new(bad)).is_err(),
+            "accepted forged {mutation}"
+        );
+    }
+}

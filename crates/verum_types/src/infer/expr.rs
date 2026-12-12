@@ -2359,6 +2359,11 @@ impl TypeChecker {
             let inferred = self.synth_expr(expr);
             self.source_type_registration.expected_callable = previous;
             inferred?
+        } else if matches!(operand.kind, ExprKind::MethodCall { .. }) {
+            let previous = self.source_type_registration.expected_method_result.replace((operand.span, expected.clone()));
+            let inferred = self.synth_expr(expr);
+            self.source_type_registration.expected_method_result = previous;
+            inferred?
         } else {
             self.synth_expr(expr)?
         };

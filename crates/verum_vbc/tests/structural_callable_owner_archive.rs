@@ -131,6 +131,54 @@ fn verify_roundtrips(source: &str, expected_receiver: TypeRef, expected_kind: Ty
     }
 }
 
+const FUNCTION_RECEIVER: &str = r#"
+module api;
+implement fn(Int) -> Int {
+    public fn marker(&self) -> Int { (*self)(71) }
+}
+fn plus_two(n: Int) -> Int { n + 2 }
+fn main() -> Int {
+    let rule: fn(Int) -> Int = plus_two;
+    rule.marker()
+}
+"#;
+
+#[test]
+fn function_receiver_keeps_its_signature_during_wire_and_archive_body_merge() {
+    verify_roundtrips(
+        FUNCTION_RECEIVER,
+        TypeRef::Function {
+            is_async: false,
+            params: vec![TypeRef::Concrete(TypeId::INT)],
+            return_type: Box::new(TypeRef::Concrete(TypeId::INT)),
+            contexts: Default::default(),
+        },
+        TypeKind::Function,
+    );
+}
+
+#[test]
+fn function_catalogue_requires_a_supporting_wire_version() {
+    let mut bytes = verum_vbc::serialize::serialize_module(&compile(FUNCTION_RECEIVER)).unwrap();
+    let prior = verum_vbc::format::FUNCTION_RECEIVER_VERSION - 1;
+    bytes[6..8].copy_from_slice(&prior.to_le_bytes());
+    assert!(matches!(
+        verum_vbc::deserialize::deserialize_module(&bytes),
+        Err(verum_vbc::error::VbcError::InvalidTypeKind(11))
+    ));
+}
+
+#[test]
+fn function_catalogue_keys_are_anonymous_and_arity_specific() {
+    use verum_ast::source_implementation::{function_method_arity, function_method_catalogue};
+    for arity in [0, 1, 2, 5] {
+        assert_eq!(function_method_arity(&function_method_catalogue(arity)), Some(arity));
+    }
+    for bad in ["fn(,) -> _", "fn(_) -> Bool", "fn(Int) -> _", "fn(_, ) -> _", "fn(_)", "(_, _)"] {
+        assert_eq!(function_method_arity(bad), None, "{bad}");
+    }
+}
+
 #[test]
 fn slice_receiver_binders_survive_source_wire_and_archive_body_merge() {
     verify_roundtrips(

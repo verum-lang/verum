@@ -53,6 +53,7 @@ fn is_structural_method_owner(ty: &verum_vbc::types::TypeDescriptor, name: &str)
         Some(TypeKind::Slice) => name == "Slice",
         Some(TypeKind::Array) => name == "Array",
         Some(TypeKind::Tuple) => verum_ast::source_implementation::product_method_arity(name).is_some(),
+        Some(TypeKind::Function) => verum_ast::source_implementation::function_method_arity(name).is_some(),
         _ => false,
     }
 }
@@ -1872,7 +1873,7 @@ fn register_module_metadata(
                     default_methods: default_method_names,
                 }
             }
-            TypeKind::Newtype | TypeKind::Tuple | TypeKind::Unit
+            TypeKind::Newtype | TypeKind::Tuple | TypeKind::Unit | TypeKind::Function
             | TypeKind::Primitive | TypeKind::Array | TypeKind::Slice | TypeKind::Tensor => {
                 TypeDescriptorKind::Opaque
             }

@@ -753,6 +753,7 @@ fn test_roundtrip_all_type_kinds() {
         TypeKind::Array,
         TypeKind::Tensor,
         TypeKind::Slice,
+        TypeKind::Function,
     ];
 
     for (i, kind) in kinds.iter().enumerate() {

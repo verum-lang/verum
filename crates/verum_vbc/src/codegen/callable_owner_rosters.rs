@@ -456,6 +456,11 @@ impl VbcCodegen {
                     self.collect_receiver_value_roles(element, owned, roles, depth + 1, budget)?;
                 }
             }
+            TypeRef::Function { params, return_type, .. } => {
+                for component in params.iter().chain(std::iter::once(return_type.as_ref())) {
+                    self.collect_receiver_value_roles(component, owned, roles, depth + 1, budget)?;
+                }
+            }
             _ => (),
         }
         Ok(())

@@ -426,11 +426,60 @@ fn removing_a_concrete_telescope_does_not_create_an_inheritance_edge() {
 }
 
 #[test]
+fn function_receiver_protocol_is_selected_by_signature_not_only_arity() {
+    let module = source_module(
+        r#"
+        module core.family_archive;
+        public type Predicate is protocol { fn passes(&self, n: Int) -> Bool; };
+        implement Predicate for fn(Int) -> Bool {
+            fn passes(&self, n: Int) -> Bool { (*self)(n) }
+        }
+        "#,
+    );
+    let metadata = publish(&module).expect("function receiver publication");
+    let implementation = metadata
+        .implementations
+        .iter()
+        .find(|row| row.protocol == "Predicate" || row.protocol == "core.family_archive.Predicate")
+        .expect("declaration-owned protocol implementation");
+    assert_eq!(implementation.target_type, "fn(_) -> _");
+    let retained = implementation.source_implementation.as_ref().unwrap();
+    assert_eq!(retained.origin_module(), OWNER);
+    assert!(!metadata.functions.contains_key(&Text::from("core.family_archive.passes")));
+    for eager in [false, true] {
+        for signature in [
+            "fn(Int) -> Bool",
+            "fn(Int) -> Int",
+            "fn(Bool) -> Bool",
+            "fn(Int, Int) -> Bool",
+            "async fn(Int) -> Bool",
+        ] {
+            for call in ["rule.passes(17)", "evaluate(rule)"] {
+                let client = format!(
+                    "mount core.family_archive.Predicate;
+                     fn evaluate<P: Predicate>(item: P) -> Bool {{ item.passes(17) }}
+                     fn check_rule(rule: {signature}) -> Bool {{ {call} }}"
+                );
+                let errors = consumer_errors(&metadata, &client, eager);
+                if signature == "fn(Int) -> Bool" {
+                    assert!(errors.is_empty(), "{eager} {call}: {errors:?}");
+                } else {
+                    assert!(errors.iter().any(|message| {
+                        message.contains("Predicate") || message.contains("passes")
+                    }), "{eager} {signature} {call}: {errors:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn structural_methods_retain_their_own_catalogue_and_receiver_shape() {
     for (name, target, other) in [
         ("Slice", "[Int]", "[Int; 4]"),
         ("Array", "[Int; 4]", "[Int]"),
         ("(_, _)", "(Int,Int)", "(Int,Int,Int)"),
+        ("fn(_) -> _", "fn(Int) -> Bool", "fn(Int, Int) -> Bool"),
     ] {
         let source = format!(
             "module {OWNER}; implement {target} {{ public fn archived_marker(&self)->Bool {{ true }} }}"

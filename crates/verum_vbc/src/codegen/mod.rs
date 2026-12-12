@@ -13170,6 +13170,7 @@ impl VbcCodegen {
             verum_ast::ty::TypeKind::Slice(_) => crate::types::TypeKind::Slice,
             verum_ast::ty::TypeKind::Array { .. } => crate::types::TypeKind::Array,
             verum_ast::ty::TypeKind::Tuple(items) if !items.is_empty() => crate::types::TypeKind::Tuple,
+            verum_ast::ty::TypeKind::Function { .. } => crate::types::TypeKind::Function,
             _ => return,
         };
         let type_id = match self.type_name_to_id.get(type_name).copied() {
@@ -13226,6 +13227,8 @@ impl VbcCodegen {
             TypeKind::Array { .. } => Some("Array".to_string()),
             TypeKind::Tuple(items) if !items.is_empty() =>
                 Some(verum_ast::source_implementation::product_method_catalogue(items.len()).to_string()),
+            TypeKind::Function { params, .. } =>
+                Some(verum_ast::source_implementation::function_method_catalogue(params.len()).to_string()),
             TypeKind::Tuple(_) => Some("Unit".to_string()),
             // Reference types - extract the inner type name
             TypeKind::Reference { inner, .. } => self.extract_impl_type_name_from_type(inner),

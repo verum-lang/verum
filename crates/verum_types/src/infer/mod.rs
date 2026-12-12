@@ -21,6 +21,7 @@ mod source_declarations;
 mod source_payloads;
 mod protocol_arguments;
 mod protocol_methods;
+mod method_result_selection;
 mod protocol_default_bodies;
 mod function_body_scope;
 mod source_impl_signatures;

@@ -878,6 +878,10 @@ impl<'a> Deserializer<'a> {
  let name = StringId(decode_u32(self.data, &mut self.offset)?);
  let kind = TypeKind::try_from(decode_u8(self.data, &mut self.offset)?)
  .map_err(VbcError::InvalidTypeKind)?;
+ if kind == TypeKind::Function
+     && !self.header.as_ref().is_some_and(|header| header.version_minor >= crate::format::FUNCTION_RECEIVER_VERSION) {
+     return Err(VbcError::InvalidTypeKind(kind as u8));
+ }
  let visibility =
  Visibility::try_from(decode_u8(self.data, &mut self.offset)?).map_err(|_| {
  VbcError::InvalidHeader {

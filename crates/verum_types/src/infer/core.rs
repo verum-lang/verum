@@ -3284,6 +3284,19 @@ impl TypeChecker {
                 return Err(TypeError::Other("open implementation target differs from its declaration".into()));
             }
             ImplementationReceiver::Parameter(slot)
+        } else if let Some((slot, mutable, name)) = source.borrowed_receiver() {
+            // The retained declaration is the only evidence for a template.
+            // No executable slots or independent bounds may be smuggled in.
+            if name != descriptor.target_type.as_str()
+                || !descriptor.methods.is_empty()
+                || !descriptor.associated_types.is_empty()
+                || !descriptor.generic_params.is_empty()
+                || !descriptor.where_clause.is_empty()
+                || !descriptor.protocol_args.is_empty()
+            {
+                return Err(TypeError::Other("borrowed implementation differs from its declaration".into()));
+            }
+            ImplementationReceiver::BorrowedParameter { slot, mutable }
         } else {
             let descriptor = metadata.types.get(&descriptor.target_type)
                 .ok_or_else(|| TypeError::Other("source implementation has no declared target owner".into()))?;
@@ -3639,6 +3652,11 @@ impl TypeChecker {
         }
         let mut names: Vec<Text> = Vec::new();
         Self::push_referenced_type_names(recv_ty, &mut names);
+        // The component types of a function do not own methods on the function.
+        // Load the structural catalogue only for a receiver lookup.
+        if let Type::Function { params, .. } = self.unwrap_reference_type(recv_ty) {
+            names.push(verum_ast::source_implementation::function_method_catalogue(params.len()));
+        }
         if names.is_empty() {
             return;
         }

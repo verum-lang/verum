@@ -228,7 +228,9 @@ pub const VERSION_MAJOR: u16 = 2;
 /// VBC 2.135 records checked purity after resolving projected writes.
 /// VBC 2.136 adds synchronous traps, explicit assumptions and register prefetch hints.
 /// VBC 2.137 adds signed and unsigned atomic extrema, NAND and declared RMW cell formats.
-pub const VERSION_MINOR: u16 = 137;
+/// VBC 2.138 adds structural method catalogues for function receivers.
+pub const VERSION_MINOR: u16 = 138;
+pub const FUNCTION_RECEIVER_VERSION: u16 = 138;
 pub const DECLARED_ATOMIC_RMW_VERSION: u16 = 137;
 pub const CONTROL_HINTS_VERSION: u16 = 136;
 pub const CHECKED_PURE_WRITES_VERSION: u16 = 135;
