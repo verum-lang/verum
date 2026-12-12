@@ -9,6 +9,117 @@ use super::{BuildMode, CompilationPipeline};
 
 const PROTOCOLS: &str = "core.base.protocols";
 
+enum ProtocolSource {
+    Session,
+    Embedded,
+}
+
+/// The companion contains executable defaults. Its parser-local file IDs and
+/// bodies are not declaration identities. The type checker must see exactly
+/// the same body-free headers here and when a client mounts these protocols.
+fn archived_headers(
+    companion: &Module,
+    metadata: &verum_types::core_metadata::CoreMetadata,
+) -> anyhow::Result<Module> {
+    use verum_ast::{ItemKind, TypeDeclBody};
+    use verum_common::Text;
+
+    let mut headers = Module::empty(verum_ast::FileId::dummy());
+    for item in &companion.items {
+        let ItemKind::Type(source) = &item.kind else {
+            continue;
+        };
+        if !matches!(source.body, TypeDeclBody::Protocol(_)) {
+            continue;
+        }
+        let key = Text::from(format!("{PROTOCOLS}.{}", source.name.name));
+        let declaration = metadata
+            .types
+            .get(&key)
+            .filter(|ty| {
+                let owner = ty
+                    .origin_module_path
+                    .as_ref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&ty.module_path);
+                owner.as_str() == PROTOCOLS && ty.name == source.name.name
+            })
+            .and_then(|ty| ty.source_declaration.as_ref())
+            .filter(|decl| {
+                decl.name.name == source.name.name && matches!(decl.body, TypeDeclBody::Protocol(_))
+            })
+            .ok_or_else(|| anyhow::anyhow!("missing owned protocol declaration for {key}"))?;
+        headers.items.push(verum_ast::Item::new_with_attrs(
+            ItemKind::Type(declaration.clone()),
+            item.attributes.clone(),
+            declaration.span,
+        ));
+    }
+    Ok(headers)
+}
+
+/// A declaration with a concrete target belongs to that target. Open and
+/// receiver-bounded impls in the archive belong to the protocol instead.
+/// Only blanket templates absent from both catalogues need the companion
+/// AST here. Executable defaults still come from the complete source module.
+fn companion_templates(
+    companion: &Module,
+    metadata: &verum_types::core_metadata::CoreMetadata,
+) -> anyhow::Result<Module> {
+    use verum_ast::{ItemKind, decl::ImplKind, source_implementation::blanket_receiver};
+    use verum_common::{Map, Text};
+
+    // Both inputs are from one verified SDK snapshot. File IDs are local to
+    // the two parses, so identify a source range within its declaring module.
+    let mut retained = Map::new();
+    for row in &metadata.implementations {
+        let Some(source) = &row.source_implementation else {
+            continue;
+        };
+        if source.origin_module() != PROTOCOLS || source.blanket_receiver().is_none() {
+            continue;
+        }
+        let declaration = source
+            .declaration()
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        let ImplKind::Protocol { protocol, .. } = &declaration.kind else {
+            anyhow::bail!("expected an archived protocol implementation in {PROTOCOLS}");
+        };
+        let key = (declaration.span.start, declaration.span.end);
+        let head = (Text::from(protocol.to_string()), source.blanket_receiver());
+        if let Some(previous) = retained.insert(key, head.clone()) {
+            anyhow::ensure!(
+                previous == head,
+                "ambiguous protocol implementation in {PROTOCOLS}"
+            );
+        }
+    }
+
+    let mut templates = Module::empty(companion.file_id);
+    for item in &companion.items {
+        let ItemKind::Impl(declaration) = &item.kind else {
+            continue;
+        };
+        let ImplKind::Protocol { protocol, .. } = &declaration.kind else {
+            continue;
+        };
+        let Some(receiver) = blanket_receiver(declaration) else {
+            continue;
+        };
+        let key = (declaration.span.start, declaration.span.end);
+        if let Some((name, slot)) = retained.get(&key) {
+            anyhow::ensure!(
+                name.as_str() == protocol.to_string() && *slot == Some(receiver),
+                "archived protocol head disagrees with {PROTOCOLS} at byte {}",
+                key.0
+            );
+        } else {
+            templates.items.push(item.clone());
+        }
+    }
+    Ok(templates)
+}
+
 impl CompilationPipeline<'_> {
     pub(super) fn stdlib_source_root(&self) -> Option<PathBuf> {
         match &self.build_mode {
@@ -19,11 +130,30 @@ impl CompilationPipeline<'_> {
         }
     }
 
-    pub(super) fn seed_typechecker_protocols(&self, checker: &mut verum_types::TypeChecker) {
-        self.with_stdlib_protocols(|module| {
-            checker.register_module_protocols(module, PROTOCOLS);
-            checker.register_module_blanket_impls(module, PROTOCOLS);
-        });
+    pub(super) fn seed_typechecker_protocols(
+        &self,
+        checker: &mut verum_types::TypeChecker,
+    ) -> anyhow::Result<()> {
+        self.with_stdlib_protocols(|module, origin| {
+            match origin {
+                ProtocolSource::Session => {
+                    checker.register_module_protocols(module, PROTOCOLS);
+                    checker.register_module_blanket_impls(module, PROTOCOLS);
+                }
+                ProtocolSource::Embedded => {
+                    let metadata = self
+                        .stdlib_metadata
+                        .get()
+                        .ok_or_else(|| anyhow::anyhow!("missing embedded protocol metadata"))?;
+                    let headers = archived_headers(module, metadata)?;
+                    let templates = companion_templates(module, metadata)?;
+                    checker.register_module_protocols(&headers, PROTOCOLS);
+                    checker.register_module_blanket_impls(&templates, PROTOCOLS);
+                }
+            }
+            Ok(())
+        })
+        .unwrap_or(Ok(()))
     }
 
     pub(super) fn seed_codegen_sources(
@@ -34,31 +164,67 @@ impl CompilationPipeline<'_> {
     ) -> anyhow::Result<()> {
         use verum_vbc::codegen::{CodegenError, SourceMountSession};
         let Some(root) = self.stdlib_source_root() else {
-            self.with_stdlib_protocols(|module| codegen.collect_protocol_definitions(module));
+            self.with_stdlib_protocols(|module, _| codegen.collect_protocol_definitions(module));
             return Ok(());
         };
-        let root = root.to_str().ok_or_else(|| anyhow::anyhow!("invalid stdlib source path"))?;
-        let protocols = self.with_stdlib_protocols(Module::clone).filter(|module|
-            entry.file_id != module.file_id && siblings.iter().all(|sibling| sibling.file_id != module.file_id));
+        let root = root
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("invalid stdlib source path"))?;
+        let protocols = self
+            .with_stdlib_protocols(|module, _| module.clone())
+            .filter(|module| {
+                entry.file_id != module.file_id
+                    && siblings
+                        .iter()
+                        .all(|sibling| sibling.file_id != module.file_id)
+            });
         let mut roots = Vec::new();
-        for module in protocols.iter().chain(std::iter::once(entry)).chain(siblings.iter().map(Arc::as_ref)) {
-            let source = self.session.get_source(module.file_id)
-                .ok_or_else(|| anyhow::anyhow!("selected declaration has no session source: {:?}", module.file_id))?;
-            let path = source.path.as_ref().and_then(|path| path.to_str())
-                .ok_or_else(|| anyhow::anyhow!("selected declaration requires a source path: {}", source.name))?;
+        for module in protocols
+            .iter()
+            .chain(std::iter::once(entry))
+            .chain(siblings.iter().map(Arc::as_ref))
+        {
+            let source = self.session.get_source(module.file_id).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "selected declaration has no session source: {:?}",
+                    module.file_id
+                )
+            })?;
+            let path = source
+                .path
+                .as_ref()
+                .and_then(|path| path.to_str())
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "selected declaration requires a source path: {}",
+                        source.name
+                    )
+                })?;
             let mut selected = module.clone();
             verum_ast::prelude::inject_implicit_prelude_mount(&mut selected);
             roots.push((selected, path.to_owned()));
         }
-        let files: Vec<_> = roots.iter().map(|(module, path)| (module, path.as_str())).collect();
+        let files: Vec<_> = roots
+            .iter()
+            .map(|(module, path)| (module, path.as_str()))
+            .collect();
         let open = |path: &std::path::Path| {
-            let id = self.session.load_file(path).map_err(|error| CodegenError::internal(error.to_string()))?;
-            self.session.get_source(id).ok_or_else(|| CodegenError::internal(
-                format!("missing selected source for {}", path.display())))
+            let id = self
+                .session
+                .load_file(path)
+                .map_err(|error| CodegenError::internal(error.to_string()))?;
+            self.session.get_source(id).ok_or_else(|| {
+                CodegenError::internal(format!("missing selected source for {}", path.display()))
+            })
         };
-        codegen.resolve_unit_mounts(&files, root, Some(SourceMountSession {
-            open: &open, allocate_id: &|| self.session.allocate_file_id(),
-        }))?;
+        codegen.resolve_unit_mounts(
+            &files,
+            root,
+            Some(SourceMountSession {
+                open: &open,
+                allocate_id: &|| self.session.allocate_file_id(),
+            }),
+        )?;
         if protocols.is_some() {
             // Root bodies are owned by the caller. Only the ambient protocol
             // root is contributed by this phase, including its runtime slots.
@@ -69,21 +235,20 @@ impl CompilationPipeline<'_> {
 
     fn with_stdlib_protocols<R>(
         &self,
-        seed: impl FnOnce(&Module) -> R,
+        seed: impl FnOnce(&Module, ProtocolSource) -> R,
     ) -> Option<R> {
         let registered = self.session.module_registry().read().get_by_path(PROTOCOLS);
         let from_source = self.stdlib_source_root().is_some();
-        let source = if let Some(module) = registered.as_ref()
+        if let Some(module) = registered.as_ref()
             && (from_source || !module.source.is_empty())
         {
-            Some(&module.ast)
+            Some(seed(&module.ast, ProtocolSource::Session))
         } else if !from_source && self.stdlib_metadata.is_embedded() {
             // Only the embedded archive has this matching source companion.
-            embedded_protocols()
+            embedded_protocols().map(|module| seed(module, ProtocolSource::Embedded))
         } else {
             None
-        };
-        source.map(seed)
+        }
     }
 }
 
@@ -105,6 +270,10 @@ pub(crate) fn embedded_protocols() -> Option<&'static Module> {
         })
         .as_ref()
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/protocol_companion_templates.rs"]
+mod template_tests;
 
 #[cfg(test)]
 mod tests {
@@ -148,22 +317,23 @@ mod tests {
             let mut checker = verum_types::TypeChecker::with_minimal_context();
             checker.set_module_registry(pipeline.session.module_registry());
             checker.set_lazy_resolver(pipeline.lazy_resolver.clone());
-            pipeline.seed_typechecker_protocols(&mut checker);
+            pipeline.seed_typechecker_protocols(&mut checker).unwrap();
             assert!(
                 checker.diagnostics().is_empty(),
                 "{:?}",
                 checker.diagnostics()
             );
             let mut codegen = VbcCodegen::with_config(CodegenConfig::new("probe"));
-            pipeline
-                .with_stdlib_protocols(|protocols| codegen.collect_protocol_definitions(protocols));
+            pipeline.with_stdlib_protocols(|protocols, _| {
+                codegen.collect_protocol_definitions(protocols)
+            });
             assert!(
                 codegen.export_protocols()["Default"]
                     .default_methods
                     .contains_key(method)
             );
             let mut seen = false;
-            pipeline.with_stdlib_protocols(|module| {
+            pipeline.with_stdlib_protocols(|module, _| {
                 let selected = pipeline.session.get_source(module.file_id).unwrap();
                 assert_eq!(selected.path.as_ref(), Some(&file));
                 assert_eq!(selected.source.as_str(), source);
@@ -194,10 +364,40 @@ mod tests {
         if crate::embedded_stdlib::get_embedded_stdlib().is_none() {
             return;
         }
+        let module = embedded_protocols().unwrap();
         let mut codegen = VbcCodegen::with_config(CodegenConfig::new("probe"));
-        codegen.collect_protocol_definitions(embedded_protocols().unwrap());
+        codegen.collect_protocol_definitions(module);
         let declared = codegen.export_protocols();
         assert!(declared["PartialEq"].default_methods.contains_key("ne"));
         assert!(declared["Hash"].default_methods.contains_key("hash_value"));
+        // The bootstrap compiler embeds the source SDK before the first
+        // runtime archive exists. That source alone cannot authorize headers.
+        assert!(archived_headers(module, &Default::default()).is_err());
+        assert_eq!(
+            crate::embedded_stdlib_metadata::has_runtime_metadata(),
+            crate::embedded_stdlib_vbc::has_runtime_archive()
+        );
+        if !crate::embedded_stdlib_vbc::has_runtime_archive() {
+            return;
+        }
+        let metadata = crate::embedded_stdlib_metadata::get_runtime_metadata()
+            .expect("an embedded archive requires its matching declaration metadata");
+        let headers = archived_headers(module, &metadata).unwrap();
+        let mut projected = verum_types::core_metadata::CoreMetadata::default();
+        for item in &headers.items {
+            let ItemKind::Type(ty) = &item.kind else {
+                panic!("expected protocol")
+            };
+            let key = verum_common::Text::from(format!("{PROTOCOLS}.{}", ty.name.name));
+            let descriptor = metadata.types.get(&key).unwrap();
+            assert_eq!(descriptor.source_declaration.as_ref(), Some(ty));
+            verum_ast::source_signature::validate_source_type_declaration(ty).unwrap();
+            projected.types.insert(key, descriptor.clone());
+        }
+        let key = verum_common::Text::from("core.base.protocols.PartialEq");
+        projected.types.get_mut(&key).unwrap().origin_module_path = Some("foreign".into());
+        assert!(archived_headers(module, &projected).is_err());
+        projected.types.remove(&key);
+        assert!(archived_headers(module, &projected).is_err());
     }
 }

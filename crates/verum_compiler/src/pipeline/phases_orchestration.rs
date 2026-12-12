@@ -45,6 +45,63 @@ use crate::phases::type_error_to_diagnostic;
 use super::CompilationPipeline;
 
 impl<'s> CompilationPipeline<'s> {
+    /// Source registration records both successful and failed lookups. Install
+    /// the session's registry before the first declaration can be elaborated,
+    /// including declarations reached through builtins and archive aliases.
+    pub(super) fn configure_checker_inputs(
+        &self,
+        checker: &mut TypeChecker,
+    ) -> crate::owned_source_semantics::SourceRegistry {
+        let registry = self.session.module_registry();
+        checker.set_cfg_target(self.session.cfg_evaluator().config().clone());
+        checker.set_module_registry(registry.clone());
+        checker.set_lazy_resolver(self.lazy_resolver.clone());
+
+        // The manifest governs registration, including the first declaration
+        // reached via a builtin. Use the same policy for check and build.
+        let protocols = &self.session.language_features().protocols;
+        checker.set_protocol_coherence_mode(
+            verum_types::protocol::CoherenceMode::from_manifest_str(protocols.coherence.as_str()),
+        );
+        checker.set_higher_kinded_protocols_enabled(protocols.higher_kinded_protocols);
+        checker.set_generic_associated_types_enabled(protocols.generic_associated_types);
+
+        // A signature loaded through a type alias can already refer to a
+        // context. Declare names before elaborating any of those signatures.
+        for name in &self.collected_contexts {
+            checker.register_protocol_as_context(name.clone());
+        }
+        if let Some(metadata) = self.stdlib_metadata.get() {
+            for name in metadata.context_decl_nodes.keys().chain(&metadata.context_declarations) {
+                checker.register_protocol_as_context(name.clone());
+            }
+        }
+        registry
+    }
+
+    /// Keep the file, project check and multi-file compile paths in step.
+    /// The caller has installed the registry, builtins and metadata snapshot.
+    pub(super) fn register_checker_declarations(
+        &self,
+        checker: &mut TypeChecker,
+        module: &Module,
+    ) -> Result<()> {
+        let Some(metadata) = self.stdlib_metadata.get() else {
+            return Ok(());
+        };
+        // Include constructors in value position and lazy receiver lookup.
+        crate::archive_ctx_loader::loadcost::timed("tc_stdlib_types_for_module", || {
+            checker.register_stdlib_types_for_module(module)
+        });
+        crate::archive_ctx_loader::loadcost::timed("tc_blanket_impls", || {
+            self.seed_typechecker_protocols(checker)
+        })?;
+        for (name, decl) in &metadata.context_decl_nodes {
+            checker.register_stdlib_context_full(name.clone(), decl.clone());
+        }
+        Ok(())
+    }
+
     /// Phase 2.9: Safety feature gates (unsafe blocks, unsafe fn,
     /// `@ffi` / extern fn, per `[safety]` in verum.toml).
     ///
@@ -206,7 +263,7 @@ impl<'s> CompilationPipeline<'s> {
             }
         });
 
-        checker.set_cfg_target(self.session.cfg_evaluator().config().clone());
+        let registry = self.configure_checker_inputs(&mut checker);
 
         // Computational properties for the whole module, seeded BEFORE
         // passes 0-4 — those register function signatures, and
@@ -218,60 +275,6 @@ impl<'s> CompilationPipeline<'s> {
         // NOTE: In NormalBuild mode, these may already be loaded from stdlib metadata,
         // but register_builtins() is idempotent and ensures core intrinsics are available.
         crate::archive_ctx_loader::loadcost::timed("tc_register_builtins", || checker.register_builtins());
-
-        // T2-extended-perf: lazy stdlib type registration.  The
-        // `new_with_core` constructor stores `core_metadata` but
-        // doesn't pre-register anything.  Scan the user module for
-        // every named-type reference and pull each from metadata —
-        // O(types_used_by_user) instead of O(stdlib_total ≈ 1000+).
-        // For a hello.vr touching ~5 stdlib symbols this drops the
-        // typecheck from 3.8s to ~50ms.
-        if self.stdlib_metadata.is_some() {
-            crate::archive_ctx_loader::loadcost::timed("tc_stdlib_types_for_module", || {
-                checker.register_stdlib_types_for_module(module)
-            });
-
-        }
-
-        // Apply `[protocols].coherence` from manifest. Closes the
-        // inert-defense pattern at session.rs:587 — pre-fix the CLI
-        // build path bypassed the field entirely (it only flowed
-        // through `run_common_pipeline` from api.rs). Now both
-        // entry points consume the manifest value and gate
-        // `register_impl`'s orphan-rule + overlap checks.
-        {
-            let coherence = &self.session.language_features().protocols.coherence;
-            checker.set_protocol_coherence_mode(
-                verum_types::protocol::CoherenceMode::from_manifest_str(coherence.as_str()),
-            );
-        }
-
-        // Apply `[protocols].higher_kinded_protocols` from manifest.
-        // Closes the inert-defense pattern at session.rs:590.
-        // Default false: a protocol declaring an HKT generic
-        // parameter (e.g. `protocol Functor<F<_>>`) is rejected at
-        // registration time. Manifest validation enforces that
-        // this flag can be true only when [types].higher_kinded
-        // is also true.
-        checker.set_higher_kinded_protocols_enabled(
-            self.session
-                .language_features()
-                .protocols
-                .higher_kinded_protocols,
-        );
-
-        // Apply `[protocols].generic_associated_types` from manifest.
-        // Closes #265. Default false: a protocol declaring an
-        // associated type with non-empty type_params (`type Item<T>`)
-        // is rejected at registration time. Manifest validation
-        // enforces that this flag can be true only when
-        // [protocols].associated_types is also true.
-        checker.set_generic_associated_types_enabled(
-            self.session
-                .language_features()
-                .protocols
-                .generic_associated_types,
-        );
 
         // Post-cycle-break (2026-04-24): `RefinementChecker` no longer
         // auto-constructs a Z3 backend. Install the concrete bridge from
@@ -373,84 +376,7 @@ impl<'s> CompilationPipeline<'s> {
             ));
         }
 
-        // Configure type checker with module registry for cross-file resolution
-        let registry = self.session.module_registry();
-        checker.set_module_registry(registry.clone());
-
-        // Configure lazy resolver for on-demand module loading
-        // This enables imports to trigger module loading if not already loaded
-        checker.set_lazy_resolver(self.lazy_resolver.clone());
-
-        // The protocol signatures may mount types such as Ordering and Maybe.
-        // Install the session registry and resolver before elaborating those signatures.
-        if self.stdlib_metadata.is_some() {
-            crate::archive_ctx_loader::loadcost::timed("tc_blanket_impls", || {
-                self.seed_typechecker_protocols(&mut checker)
-            });
-        }
-
-        // Register cross-file contexts (protocols and contexts from other modules)
-        // This enables `using [Database, Auth]` to work when these are defined elsewhere
-        for context_name in &self.collected_contexts {
-            checker.register_protocol_as_context(context_name.clone());
-        }
-
-        // Pre-register stdlib context declarations from CoreMetadata.
-        // This enables `using [ComputeDevice]` etc. to resolve even
-        // in single-file compilation where the declaring module
-        // (gpu.vr) isn't explicitly loaded.
-        //
-        // **Cold-start fast-path**: when the metadata sidecar embeds
-        // full `ContextDecl` AST nodes (newer precompile output),
-        // register them via `register_stdlib_context_full` so method
-        // signatures land at typecheck-ready depth — equivalent to
-        // the legacy fallback's full-parse loop, but without re-
-        // parsing 568 stdlib `.vr` files at runtime.  Sidecars built
-        // by older precompile runs only have the names list; the
-        // legacy fallback below still fires in that case.
-        if let Some(metadata) = self.stdlib_metadata.get() {
-            for (ctx_name, ctx_decl) in metadata.context_decl_nodes.iter() {
-                if !self.collected_contexts.contains(ctx_name) {
-                    checker.register_protocol_as_context(ctx_name.clone());
-                }
-                checker.register_stdlib_context_full(
-                    ctx_name.clone(),
-                    ctx_decl.clone(),
-                );
-            }
-            // Fall back to name-only registration for any context
-            // that's listed in `context_declarations` but didn't make
-            // it into `context_decl_nodes` (e.g. a parse error during
-            // precompile dropped the AST while the line-scan still
-            // caught the name).
-            for ctx_name in &metadata.context_declarations {
-                if metadata.context_decl_nodes.contains_key(ctx_name) {
-                    continue;
-                }
-                if !self.collected_contexts.contains(ctx_name) {
-                    checker.register_protocol_as_context(ctx_name.clone());
-                }
-            }
-        }
-
-        // #102 — embedded source-archive fallback for context
-        // declarations REMOVED.  Pre-fix this branch ran when
-        // `stdlib_metadata.context_declarations` was empty (the
-        // "old metadata cache format" case) and reparsed every
-        // `core/**/*.vr` looking for `public context …` patterns.
-        // That path was the last consumer of `embedded_stdlib`'s
-        // gzipped .vr sources for production typecheck — keeping it
-        // forced the binary to embed the full source archive.
-        //
-        // Post-fix: `CoreMetadata.context_declarations` /
-        // `context_decl_nodes` are populated unconditionally during
-        // precompile (`scan_context_declarations` in
-        // `precompile.rs::write_core_metadata_alongside_archive`)
-        // and the schema-version cache key (#97) invalidates any
-        // stale precompile that pre-dates that field.  An empty
-        // contexts list now indicates a real bug — re-precompile
-        // (`verum stdlib precompile`) is the correct remediation,
-        // not silent reparse-from-source.
+        self.register_checker_declarations(&mut checker, module)?;
 
         // Compute the current module path for resolving relative imports (self, super)
         // For single-file checking, we need to find the project's src root by looking

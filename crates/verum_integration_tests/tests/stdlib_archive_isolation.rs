@@ -8,7 +8,9 @@ use verum_compiler::{
     CompilationPipeline, CompilerOptions, Session,
     core_compiler::StdlibModuleResolver,
     embedded_stdlib::get_embedded_stdlib,
-    embedded_stdlib_metadata::{decode_metadata, get_runtime_metadata},
+    embedded_stdlib_metadata::{
+        decode_metadata, encode_metadata, get_runtime_metadata, runtime_metadata_bytes,
+    },
     embedded_stdlib_vbc::get_runtime_archive,
     embedded_symbol_graph,
     pipeline::get_cached_stdlib_registry,
@@ -79,11 +81,106 @@ fn embedded_archive_covers_target_sources_and_has_a_matching_symbol_index() {
     }
     let metadata = get_runtime_metadata().expect("embedded type information");
     assert!(!metadata.types.is_empty() && !metadata.functions.is_empty());
+    // Declaration carriers contain JSON inside the binary sidecar. A valid
+    // envelope alone cannot detect rounding introduced by a decoder.
+    let restored = encode_metadata(&metadata).expect("re-encode the embedded declarations");
+    let original = runtime_metadata_bytes();
+    assert!(
+        restored.as_slice() == original,
+        "metadata round trip changed the sidecar ({} to {} bytes, first mismatch at {:?})",
+        original.len(),
+        restored.len(),
+        original.iter().zip(&restored).position(|(a, b)| a != b),
+    );
     eprintln!(
         "Verified {files} selected sources, {} bytecode modules and {} indexed functions",
         archive.index.len(),
         graph.function_count()
     );
+}
+
+#[test]
+fn embedded_declarations_survive_file_and_project_registration() {
+    // Both paths start with the implicit prelude. A registry change after
+    // alias elaboration used to invalidate even a program with one print.
+    get_runtime_metadata().expect("this gate requires the embedded stdlib");
+    let root = tempfile::tempdir().unwrap();
+    let input = root.path().join("main.vr");
+    for (source, expected_error) in [
+        (r#"fn main() { print("smoke"); }"#, None),
+        (
+            "mount core.collections.list.List;
+             fn count(items: List<Int>) -> Int { items.len() }
+             fn main() { print(42); }",
+            None,
+        ),
+        (
+            "mount core.collections.list.List;
+             fn count(items: List<Int>) -> Int { items.missing_count() }
+             fn main() { print(42); }",
+            Some("missing_count"),
+        ),
+        (
+            "mount core.shell.escape.ShellEscape; fn main() { print(42); }",
+            None,
+        ),
+        (
+            "mount core.shell.escape.ShellFlavour; fn main() { print(42); }",
+            None,
+        ),
+        (
+            "mount core.shell.escape.{ShellEscape, ShellFlavour};
+             fn render<T: ShellEscape>(item: T) -> Text { item.shell_quote(ShellFlavour.Posix) }
+             fn main() { let n: Int = 29; print(render(n)); }",
+            None,
+        ),
+        (
+            "mount core.shell.escape.ShellFlavour;
+             fn need() using [MissingConsumerContext] { print(42); }
+             fn main() { print(42); }",
+            Some("MissingConsumerContext"),
+        ),
+    ] {
+        fs::write(&input, source).unwrap();
+        for project in [false, true] {
+            let mut session = Session::new(CompilerOptions {
+                input: input.clone(),
+                ..Default::default()
+            });
+            let mut pipeline = CompilationPipeline::new_check(&mut session);
+            let result = if project {
+                pipeline.check_project().map(|report| {
+                    assert_eq!(report.files_checked, 1);
+                    report.is_ok()
+                })
+            } else {
+                pipeline.run_check_only().map(|()| true)
+            };
+            let checked = pipeline.session();
+            let diagnostics = checked.diagnostics();
+            let messages: verum_common::List<_> =
+                diagnostics.iter().map(|d| d.message()).take(6).collect();
+            assert_eq!(
+                matches!(result, Ok(true)) && !checked.has_errors(),
+                expected_error.is_none(),
+                "source={source}, project={project}, result={result:?}, diagnostics={messages:?}"
+            );
+            if let Some(expected) = expected_error {
+                assert!(
+                    diagnostics
+                        .iter()
+                        .any(|d| d.is_error() && d.message().contains(expected)),
+                    "unexpected rejection: {messages:?}"
+                );
+                assert!(
+                    !diagnostics.iter().any(|d| d.is_error()
+                        && (d.message().contains("ComputeDevice")
+                            || d.message().contains("Random"))),
+                    "unrelated context errors: {messages:?}"
+                );
+            }
+        }
+    }
 }
 
 #[test]

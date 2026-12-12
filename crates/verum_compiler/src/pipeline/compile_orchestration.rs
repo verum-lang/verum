@@ -1094,7 +1094,7 @@ impl<'s> CompilationPipeline<'s> {
                 // Create type checker with shared inherent_methods for cross-module visibility
                 let mut checker = TypeChecker::with_shared_methods(shared_inherent_methods.clone());
 
-                checker.set_cfg_target(self.session.cfg_evaluator().config().clone());
+                let registry = self.configure_checker_inputs(&mut checker);
 
                 // Register built-in types and functions
                 checker.register_builtins();
@@ -1113,80 +1113,10 @@ impl<'s> CompilationPipeline<'s> {
                     checker.set_current_module_path(path.as_str());
                 }
 
-                // Hand the stdlib metadata to this per-module TypeChecker
-                // so the receiver-driven lazy stdlib-type loader fires on
-                // method calls whose receiver type was *inferred* (via
-                // `Result.Ok` arm of `pool.acquire().await?` etc.) rather
-                // than explicitly named in the user's `mount` list.
-                // Without this, every `conn.query(...)` style call on an
-                // indirectly-inferred stdlib type surfaces as
-                // `MethodNotFound` despite the method's body being in the
-                // precompiled archive — the lookup bucket is empty
-                // because the lazy load never fires.
                 if let Some(library) = &library {
                     checker.set_core_snapshot(library);
-                    let metadata = library.metadata();
-                    // T0865: the single-file path pre-registers the
-                    // stdlib types this module names AND the stdlib
-                    // VARIANT CONSTRUCTORS (`register_stdlib_types_for_module`
-                    // ends by registering them); the project path
-                    // handed over the metadata and skipped that step.
-                    // The receiver-driven lazy loader above covers
-                    // types reached through a method call, but a
-                    // constructor in VALUE position has no receiver:
-                    // bare `Ok(x)` / `Some(x)` resolved to the parent
-                    // variant TYPE instead of its constructor and the
-                    // call handler said "not a function: Ok".
-                    //
-                    // Measured on the registry corpus: 110 of 334
-                    // project errors were this, and the SAME file
-                    // checked directly reported none — one source,
-                    // two verdicts, decided by which command ran.
-                    checker.register_stdlib_types_for_module(&module);
-                    // T0974, the same shape one family over: the
-                    // single-file path registers every stdlib CONTEXT
-                    // from the archive (`phase_type_check` walks
-                    // `context_decl_nodes` and calls
-                    // `register_stdlib_context_full`); the project path
-                    // handed over the metadata and skipped it.
-                    //
-                    // Measured on one file, one binary, differing only
-                    // in whether a `verum.toml` sits beside it:
-                    //
-                    //     mount core.context.standard.{Logger};
-                    //     fn emit() using [Logger] { Logger.info("hi"); }
-                    //
-                    //   verum check src/main.vr  -> 0 errors
-                    //   verum check   (project)  -> E605: undefined context: Logger
-                    //
-                    // The mount itself resolves — the surface carries
-                    // contexts now — but `using [Logger]` consults the
-                    // checker's own declaration table, and in this path
-                    // nothing filled it.
-                    for (ctx_name, ctx_decl) in metadata.context_decl_nodes.iter() {
-                        if !self.collected_contexts.contains(ctx_name) {
-                            checker.register_protocol_as_context(ctx_name.clone());
-                        }
-                        checker
-                            .register_stdlib_context_full(ctx_name.clone(), ctx_decl.clone());
-                    }
                 }
-
-                // Configure type checker with module registry for cross-file resolution
-                // This enables imports to resolve types from other modules
-                let registry = self.session.module_registry();
-                checker.set_module_registry(registry.clone());
-
-                // Configure lazy resolver for on-demand module loading
-                // This enables imports to trigger module loading if not already loaded
-                checker.set_lazy_resolver(self.lazy_resolver.clone());
-
-                // Register cross-file contexts (protocols and contexts from other modules)
-                // This enables `using [Database, Auth]` to work when defined elsewhere
-                // Register cross-file contexts so `using [Database, Auth]` resolves across files.
-                for context_name in &self.collected_contexts {
-                    checker.register_protocol_as_context(context_name.clone());
-                }
+                self.register_checker_declarations(&mut checker, &module)?;
 
                 // Multi-pass type checking:
                 // Pass 0: Process imports to register imported types and functions

@@ -887,7 +887,7 @@ impl<'s> CompilationPipeline<'s> {
             }
         };
 
-        checker.set_cfg_target(self.session.cfg_evaluator().config().clone());
+        let registry = self.configure_checker_inputs(&mut checker);
 
         // Register built-in types (List, Text, Int, Result, Maybe, etc.)
         // NOTE: In NormalBuild mode, these may already be loaded from stdlib metadata,
@@ -914,27 +914,6 @@ impl<'s> CompilationPipeline<'s> {
             .unwrap_or_else(|| verum_common::Text::from("cog"));
         checker.set_current_cog(cog_name);
 
-        // Configure type checker with module registry for cross-file resolution
-        let registry = self.session.module_registry();
-        checker.set_module_registry(registry.clone());
-
-        // Configure lazy resolver for on-demand module loading
-        // This enables imports to trigger module loading if not already loaded
-        checker.set_lazy_resolver(self.lazy_resolver.clone());
-
-        // Sub-pass 0: Register cross-file contexts (protocols and contexts from other modules)
-        // This enables `using [Database, Auth]` to work when these are defined elsewhere
-        // Register cross-file contexts so `using [Database, Auth]` resolves across files.
-        for context_name in &self.collected_contexts {
-            checker.register_protocol_as_context(context_name.clone());
-        }
-        if !self.collected_contexts.is_empty() {
-            debug!(
-                "  Registered {} cross-file contexts for type checking",
-                self.collected_contexts.len()
-            );
-        }
-
         // The `path` parameter is already in module path format (e.g., "handlers.users")
         // after being processed by compile_project(). No need to recompute.
         // Module paths use dot-separated format (e.g., "handlers.users").
@@ -953,6 +932,7 @@ impl<'s> CompilationPipeline<'s> {
             checker.set_current_module_path(current_module_path_str.as_str());
         }
 
+        self.register_checker_declarations(&mut checker, module)?;
         checker.prepare_checked_count_file(module);
 
         // Sub-pass 0: Pre-register all inline modules
