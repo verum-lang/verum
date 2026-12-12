@@ -1,31 +1,9 @@
-"""Gate: every pre-pass in `collect_all_declarations` is accounted for on the
-stdlib-bake path.
+"""Verify the shared VBC declaration passes used by ordinary compilation and the stdlib.
 
-WHY THIS EXISTS
----------------
-`VbcCodegen::collect_all_declarations` is where the declaration-order
-pre-passes live — the passes whose whole purpose is to defeat "the AST visited
-this before that".  The stdlib bootstrap does NOT call it: it drives
-`collect_protocol_definitions` + `collect_non_protocol_declarations` per file
-(`stdlib_bootstrap.rs::compile_core_module_from_ast`).
-
-So a pre-pass added to `collect_all_declarations` is INERT for the shipped
-`.vbca` while staying green in every single-module unit test, because those
-tests DO call it.  The failure mode is invisible to the test suite by
-construction.  Three separate correctness defects have already traced to this
-one gap:
-
-  * variant-form type aliases  -> worked around by bootstrap Phase 2.9
-  * blanket impls (T0625)      -> fixed by Pass 1a.5 + a global registry
-  * FFI struct layouts (T0362) -> found 2026-07-25, see COVERAGE below
-
-Each cost a session to rediscover.  This gate does not fix the divergence; it
-makes a NEW instance impossible to introduce silently.  Every pre-pass must be
-listed in COVERAGE with an explicit verdict, and an unlisted one fails the
-build.
-
-Exit codes: 0 all pre-passes classified; 1 unclassified or stale entries; 2 a
-source file could not be read.
+The source and archive entry points use the same collector with different
+source parents. Check the calls that connect them, including the declaration
+interface used for cyclic dependencies. A separate bootstrap pass can silently
+change the shipped archive while single-module tests still pass (T0640, T0692).
 """
 
 from __future__ import annotations
@@ -35,200 +13,175 @@ import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
-CODEGEN = REPO / "crates" / "verum_vbc" / "src" / "codegen" / "mod.rs"
-BOOTSTRAP = REPO / "crates" / "verum_compiler" / "src" / "pipeline" / "stdlib_bootstrap.rs"
+CODEGEN = REPO / "crates/verum_vbc/src/codegen/mod.rs"
+INTERFACE = CODEGEN.with_name("declaration_interface.rs")
+BOOTSTRAP = REPO / "crates/verum_compiler/src/pipeline/stdlib_bootstrap.rs"
 
-# Helpers that are not pre-passes: control flow, per-item work driven by the
-# enclosing loop, or predicates.  Listing them here keeps the gate's signal
-# about *pre-passes* rather than about every method call in the function.
-NOT_A_PREPASS = {
-    "collect_declarations",  # the per-item walk the pre-passes exist to precede
-    "should_compile_item",  # a predicate
-    "count_root",  # T1699: borrows the configured root name; no registration
-}
-
-# Every pre-pass, with how the stdlib bake covers it.  "bootstrap" means the
-# bake performs equivalent work (possibly under a different name — record
-# WHICH); "GAP" means it does not, and names the tracking task.
+# Every key is a grouping to inspect. Values are its direct passes in source
+# order. An edge to a grouping is required even if its body still exists.
+SHARED = "collect_owned_unit_declarations"
 COVERAGE = {
-    "collect_count_module_owners": (
-        "bootstrap",
-        "T1699: collect_unit_declarations recursively records module owners "
-        "before item collection. collect_all_declarations and "
-        "compile_core_module_from_ast both call that shared collector.",
+    "collect_all_declarations": ("collect_unit_declarations",),
+    "collect_unit_declarations": (SHARED,),
+    SHARED: (
+        "selected_source_module",
+        "prepare_owned_unit_declarations",
+        "collect_prepared_owned_declarations",
     ),
-    "declared_field_type_names": (
-        "bootstrap",
-        "T1519: the shared collector records source-qualified field identities; "
-        "bootstrap Phase 2.10 calls the same renderer before module compilation "
-        "and transfers the resulting field type registry with layouts.",
+    # All source namespaces must be known before resolving a file's imports.
+    "prepare_owned_unit_declarations": (
+        "collect_source_module_owners",
+        "collect_module_exports",
+        "collect_protocol_definitions",
+        "run_owned_declaration_prepasses",
     ),
-    "collect_blanket_impls": (
-        "bootstrap",
-        "Pass 1a.5 in compile_core_module_from_ast calls this same method over "
-        "every file of the module, plus global_blanket_impl_registry for the "
-        "cross-module half (T0625, e29d52eaa).",
+    # Each pass runs across the unit before the next pass starts.
+    "run_owned_declaration_prepasses": (
+        "claim_unit_source_type_identities",
+        "register_declared_type_aliases",
+        "collect_blanket_impls",
+        "pregenerate_ffi_struct_layouts",
     ),
-    "register_declared_type_aliases": (
-        "bootstrap",
-        "Runs from `run_unit_declaration_prepasses`, which the shared "
-        "collector calls for every file of the unit — so both paths get it "
-        "by construction (T0692).",
-    ),
-    "collect_protocol_definitions": (
-        "bootstrap",
-        "The shared collector runs it across the whole unit before any item "
-        "is collected; the bake's Pass 1a did the same thing and is gone.",
-    ),
-    "pregenerate_ffi_struct_layouts": (
-        "bootstrap",
-        "Pass 1a.6 in compile_core_module_from_ast calls "
-        "run_unit_declaration_prepasses over every file of the module "
-        "(T0692, f1c27ff62 + this commit). Was a GAP under T0362/T0640: the "
-        "naive enable shifted Ordering Display rendering for Int8/Int64/"
-        "Float/Text but not Int. That split had its own cause — a primitive "
-        "receiver carried no type NAME, so `f\"{a.cmp(b)}\"` never learned "
-        "its result is an Ordering — and with it fixed all five render "
-        "identically.",
-    ),
-    "claim_declared_type_items": (
-        "bootstrap",
-        "T1594: run_unit_declaration_prepasses calls this recursive claim "
-        "for file and inline declarations before collecting fields or bodies. "
-        "Both source compilation and compile_core_module_from_ast reach it "
-        "through collect_unit_declarations; claim_user_type_name remains "
-        "the per-declaration reservation and stale-layout eviction helper.",
+    "claim_unit_source_type_identities": ("claim_declared_type_items",),
+    "collect_prepared_owned_declarations": ("collect_prepared_owned_declarations_inner",),
+    "collect_prepared_owned_declarations_inner": (
+        "collect_sibling_declarations",
+        "declared_field_type_names",
+        "retain_default_method_types",
     ),
 }
 
+# These operations filter individual items, set lexical scope, or propagate errors.
+# The passes invoked via the scoped codegen closure are checked individually.
+SUPPORT = {
+    "should_compile_item",
+    "check_source_declaration_error",
+    "source_file_owner",
+    "with_owned_source_scope",
+}
 
-def prepasses_in_collect_all() -> set[str]:
-    """Names of `self.<method>(` calls inside the shared collector.
-
-    Reads `collect_unit_declarations` — the ONE entry both compile paths
-    use since T0692. It used to read `collect_all_declarations`, which
-    was the single-file path's own sequence; the bake had a second one
-    beside it, and this gate existed to keep the two comparable. They
-    are now the same function, so the question this gate asks has
-    changed shape: not "does the bake mirror each pass" but "does the
-    bake still call only the shared entry" — which `bake_drives_shared_collector`
-    checks below.
-    """
-    src = CODEGEN.read_text(encoding="utf-8")
-    start = src.index("pub fn collect_unit_declarations")
-    # The function ends at the next top-level `    }` followed by a blank line
-    # and another `    ///` or `    pub fn` / `    fn` at the same indent.
-    tail = src[start:]
-    end = len(tail)
-    for m in re.finditer(r"\n    \}\n", tail):
-        after = tail[m.end() : m.end() + 400]
-        if re.match(r"\s*(///|#\[|pub fn |fn )", after):
-            end = m.end()
-            break
-    body = tail[:end]
-    calls = {m.group(1) for m in re.finditer(r"self\.([a-z_][a-z0-9_]*)\(", body)}
-
-    # `run_unit_declaration_prepasses` is a grouping, not a pass: expand
-    # it so the individual passes stay individually classified. Without
-    # this, wrapping a pass in the helper would hide it from the gate.
-    if "run_unit_declaration_prepasses" in calls:
-        calls.discard("run_unit_declaration_prepasses")
-        helper_start = src.index("pub fn run_unit_declaration_prepasses")
-        helper_tail = src[helper_start:]
-        helper_end = len(helper_tail)
-        for m in re.finditer(r"\n    \}\n", helper_tail):
-            after = helper_tail[m.end() : m.end() + 400]
-            if re.match(r"\s*(///|#\[|pub fn |fn )", after):
-                helper_end = m.end()
-                break
-        calls |= {
-            m.group(1)
-            for m in re.finditer(
-                r"self\.([a-z_][a-z0-9_]*)\(", helper_tail[:helper_end]
-            )
-        }
-    return calls
+# Ignore example calls and braces in prose, diagnostics and raw string literals.
+NON_CODE = re.compile(
+    r'//[^\n]*|/\*.*?\*/|\b[bc]?r(?P<hash>#{0,255})".*?"(?P=hash)'
+    r'|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\\n])\'',
+    re.DOTALL,
+)
+CALL = re.compile(r"\b(\w+)\s*\.\s*(\w+)\s*\(")
+SCOPED = re.compile(r"self\.with_owned_source_scope\(parent,module,\|(\w+)\|\{?\1\.(\w+)\(")
+SCOPED_PASSES = {
+    "prepare_owned_unit_declarations": ("collect_protocol_definitions",),
+    "run_owned_declaration_prepasses": COVERAGE["run_owned_declaration_prepasses"],
+}
+PASSES = {name for sequence in COVERAGE.values() for name in sequence}
 
 
-def bake_drives_shared_collector() -> list[str]:
-    """Complaints if the bake collects declarations on its own again.
+def read_code(path: Path) -> str:
+    return NON_CODE.sub(" ", path.read_text(encoding="utf-8"))
 
-    The defect this whole gate is about is a SECOND collection sequence
-    living in the bootstrap. Now that one exists, the cheapest way to
-    keep it one is to name the calls that would start a second: any
-    `collect_*` on the codegen from the bootstrap other than the shared
-    entry.
-    """
-    src = BOOTSTRAP.read_text(encoding="utf-8")
-    allowed = {"collect_unit_declarations"}
-    found = {
-        m.group(1)
-        for m in re.finditer(r"codegen\.(collect_[a-z_]+)\(", src)
+
+def compact(block: str) -> str:
+    """Keep multiline calls and optional trailing argument commas equivalent."""
+    return re.sub(r"\s+|,(?=\s*\))", "", block)
+
+
+def body(source: str, name: str) -> str:
+    match = re.search(rf"\bfn\s+{name}\s*\([^{{;]*\{{", source)
+    if not match:
+        raise ValueError(f"missing declaration stage `{name}`")
+    depth = 1
+    for brace in re.compile(r"[{}]").finditer(source, match.end()):
+        depth += 1 if brace[0] == "{" else -1
+        if depth == 0:
+            return source[match.end():brace.start()]
+    raise ValueError(f"unterminated declaration stage `{name}`")
+
+
+def shared_failures(source: str) -> list[str]:
+    failures = []
+    for stage, expected in COVERAGE.items():
+        block = body(source, stage)
+        scoped = SCOPED.findall(compact(block))
+        receivers = {"self", "codegen", *(receiver for receiver, _ in scoped)}
+        actual = tuple(
+            name for receiver, name in CALL.findall(block)
+            if receiver in receivers and name not in SUPPORT
+        )
+        for name in sorted(set(actual) - set(expected)):
+            failures.append(f"UNCLASSIFIED pre-pass `{name}` in `{stage}`")
+        for name in sorted(set(expected) - set(actual)):
+            failures.append(f"STALE COVERAGE entry `{name}` in `{stage}`")
+        if set(actual) == set(expected) and actual != expected:
+            failures.append(f"Changed pass order or multiplicity in `{stage}`: {actual}")
+        for name in SCOPED_PASSES.get(stage, ()):
+            if name not in {method for _, method in scoped}:
+                failures.append(f"Missing source scope for `{name}` in `{stage}`")
+
+    # The same target-selected (parent, module) pairs must reach both halves.
+    shared = compact(body(source, SHARED))
+    for stage in ("prepare_owned_unit_declarations", "collect_prepared_owned_declarations"):
+        if f"self.{stage}(&active)" not in shared:
+            failures.append(f"`{stage}` must consume the active source owners")
+    wrapper = compact(body(source, "collect_unit_declarations"))
+    if f"self.{SHARED}(&owned)" not in wrapper:
+        failures.append("The source collector must forward the owned modules")
+    return failures
+
+
+def bake_failures(bootstrap: str, interface: str) -> list[str]:
+    failures = []
+    # The whole-graph interface and the executable unit each have one entry.
+    # A presence check alone would miss a second, bootstrap-only sequence.
+    entries = {
+        ("codegen", SHARED),
+        ("declarations", "collect_owned_declaration_interface"),
     }
-    return sorted(found - allowed)
+    seen = []
+    for receiver, name in CALL.findall(bootstrap):
+        if receiver not in {"codegen", "declarations"}:
+            continue
+        if (receiver, name) in entries:
+            seen.append((receiver, name))
+        elif name.startswith("collect_") or name in PASSES or name == "run_unit_declaration_prepasses":
+            failures.append(f"the bake calls `{receiver}.{name}(...)` directly")
+    if set(seen) != entries or len(seen) != len(entries):
+        failures.append("Expected one declaration interface and one executable collector in the bake")
+
+    driver = body(bootstrap, "compile_core_with_origin")
+    executable = body(bootstrap, "compile_core_module_from_ast")
+    graph = body(bootstrap, "collect_core_declaration_interfaces")
+    metadata = body(interface, "collect_owned_declaration_interface")
+    phases = ["collect_core_declaration_interfaces", "compile_core_module_from_ast"]
+    actual = [name for receiver, name in CALL.findall(driver) if receiver == "self" and name in phases]
+    if actual != phases:
+        failures.append(f"Expected ordered stdlib phases {phases}, found {actual}")
+    for receiver, name in CALL.findall(metadata):
+        if receiver == "self" and name != SHARED and (name.startswith("collect_") or name in PASSES):
+            failures.append(f"the declaration interface calls `self.{name}(...)` directly")
+    for block, receiver, method, argument in (
+        (executable, "codegen", SHARED, "ast_modules"),
+        (graph, "declarations", "collect_owned_declaration_interface", "&sources"),
+        (metadata, "self", SHARED, "sources"),
+    ):
+        call = f"{receiver}.{method}({argument})"
+        if CALL.findall(block).count((receiver, method)) != 1 or call not in compact(block):
+            failures.append(f"expected exactly one `{call}` on the stdlib path")
+    return failures
 
 
 def main() -> int:
     try:
-        found = prepasses_in_collect_all()
-        bootstrap_src = BOOTSTRAP.read_text(encoding="utf-8")
-    except (OSError, ValueError) as e:
-        print(f"check_bake_prepass_parity: cannot read sources: {e}", file=sys.stderr)
+        failures = shared_failures(read_code(CODEGEN))
+        failures.extend(bake_failures(read_code(BOOTSTRAP), read_code(INTERFACE)))
+    except OSError as error:
+        print(f"check_bake_prepass_parity: cannot read sources: {error}", file=sys.stderr)
         return 2
-
-    prepasses = found - NOT_A_PREPASS
-    failures: list[str] = []
-
-    # The stronger property, and the one that actually prevents the
-    # defect: the bake must not start a collection sequence of its own.
-    for stray in bake_drives_shared_collector():
-        failures.append(
-            f"the bake calls `codegen.{stray}(...)` directly.\n"
-            f"    Declaration collection has ONE entry — "
-            f"`collect_unit_declarations(files)` — precisely so the bake's "
-            f"sequence cannot drift from the user path's again (T0692).\n"
-            f"    Pass the files to that instead."
-        )
-
-    unclassified = sorted(prepasses - COVERAGE.keys())
-    for name in unclassified:
-        failures.append(
-            f"  UNCLASSIFIED pre-pass `{name}` in collect_all_declarations.\n"
-            f"    The stdlib bake does NOT call collect_all_declarations, so this\n"
-            f"    pass is probably inert for the shipped archive. Verify whether\n"
-            f"    compile_core_module_from_ast covers it, then add it to COVERAGE\n"
-            f"    in {Path(__file__).name} with the verdict and the reason."
-        )
-
-    stale = sorted(COVERAGE.keys() - prepasses)
-    for name in stale:
-        failures.append(
-            f"  STALE COVERAGE entry `{name}` — it is no longer called in\n"
-            f"    collect_all_declarations. Remove it from COVERAGE."
-        )
-
-    # A "bootstrap" verdict that names a concrete bake-side symbol is checked.
-    for name, (verdict, reason) in sorted(COVERAGE.items()):
-        if verdict == "bootstrap" and name in prepasses and name in bootstrap_src:
-            continue  # called directly — nothing to check
-        if verdict == "bootstrap" and name in prepasses:
-            cited = re.findall(r"\b(Phase \d+\.\d+|[A-Za-z_]+::[a-z_]+|[a-z_]{6,})\b", reason)
-            if not cited:
-                failures.append(
-                    f"  `{name}` is marked covered by the bootstrap but the reason\n"
-                    f"    names no concrete mechanism. Say WHAT does the work."
-                )
-
-    gaps = sorted(n for n, (v, _) in COVERAGE.items() if v in ("GAP", "UNAUDITED") and n in prepasses)
-
+    except ValueError as error:
+        failures = [str(error)]
     if failures:
-        print("check_bake_prepass_parity: FAILED\n")
+        print("check_bake_prepass_parity: FAILED")
         print("\n".join(failures))
         return 1
-
-    print(f"check_bake_prepass_parity: OK — {len(prepasses)} pre-pass(es) classified")
-    if gaps:
-        print(f"  known gaps/unaudited (tracked by T0640): {', '.join(gaps)}")
+    print(f"check_bake_prepass_parity: OK — {len(PASSES - COVERAGE.keys())} pre-pass(es) classified")
     return 0
 
 
