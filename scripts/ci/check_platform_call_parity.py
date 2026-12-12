@@ -16,11 +16,15 @@ Unlike the general case, the target here is unambiguous:
 so this gate can ask the question the general one cannot — "does the module
 the path NAMES actually provide this?" — without guessing across re-export
 chains.  Where the path stops at a package (`super.darwin.exit`), the target
-is that package's `mod.vr` and re-exports do matter, so both forms are
-honoured:
+is that package's `mod.vr`. Direct re-exports can also name siblings
+of a leaf module.
 
-    public mount X.*;               everything X declares
-    public mount .X.{ a, b as c };  the listed names, under their new names
+    public mount X.*;
+    public mount .X.{ a, b as c };
+    public mount super.X.a;
+
+Check visibility at both the forwarding module and the call site. A name
+in a mount list is insufficient evidence of a declaration.
 
 WHAT IT FOUND WHEN IT LANDED (T0808, T0807)
 -------------------------------------------
@@ -69,13 +73,13 @@ from __future__ import annotations
 import re
 import sys
 from collections import defaultdict
+from functools import cache
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 REPO = Path(__file__).resolve().parents[2]
 SYS = REPO / "core" / "sys"
 CORE = REPO / "core"
-
-PLATFORMS = ("linux", "darwin", "windows", "freebsd")
 
 # `sys.<plat>…`, `core.sys.<plat>…`, and — only from a file sitting directly
 # in core/sys/ — `super.<plat>…`, where `super` is `core.sys`.
@@ -91,88 +95,27 @@ SUPER_CALL = re.compile(
 # A callable name is not always a `fn`: `kernel32.Handle(raw)` is a newtype
 # constructor, and a scan that knows only functions reports nine of those as
 # missing symbols.  Types and constants therefore count as provided names.
-DECL = re.compile(
-    r"^[ \t]*(?:(?:public|pub)\s+)?(?:async\s+|unsafe\s+|pure\s+)*fn\s+([A-Za-z_]\w*)"
-    r"|^[ \t]*(?:(?:public|pub)\s+)?type\s+(?:(?:affine|linear)\s+)?([A-Za-z_]\w*)"
-    r"|^[ \t]*(?:(?:public|pub)\s+)?const\s+([A-Za-z_]\w*)",
-    re.M,
+# grammar/verum.ebnf: visibility_restriction, extern_fn_decl, mount_tree.
+NAME = r"[A-Za-z_]\w*"
+PATH = rf"\.?{NAME}(?:\s*\.\s*{NAME})*"
+ALIAS = rf"({NAME})(?:\s+as\s+({NAME}))?"
+NON_CODE = re.compile(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|' r"'(?:\\.|[^'\\])'", re.S)
+PUBLIC = rf"(?P<public>pub(?:lic)?)(?:\s*\(\s*(?P<scope>cog|crate|super|in\s+{PATH})\s*\))?"
+DECL = (
+    r"(?:(?:(?:async|unsafe|pure|cofix)\s+)*fn\*?|type(?:\s+(?:affine|linear))?|const)"
+    rf"\s+(?P<name>{NAME})"
 )
-GLOB_REEXPORT = re.compile(r"^\s*public\s+mount\s+\.?([a-z_]\w*)\s*\.\s*\*\s*;", re.M)
-LIST_REEXPORT = re.compile(r"public\s+mount\s+\.?([a-z_]\w*)\.\{(.*?)\}\s*;", re.S)
+MOUNT = rf"(?:mount|link)\s+(?P<source>{PATH})\s*\.\s*(?P<items>\*|\{{[^{{}}]*\}}|{ALIAS})\s*;"
+ITEM = re.compile(
+    r"(?P<extern>\bextern\s*\{)|(?P<brace>[{}])|"
+    rf"\b(?:{PUBLIC}\s+)?(?:{DECL}|{MOUNT})"
+)
 
-# 7 since 2026-09-04, and the CHEAP ones are gone — triaged, so the next reader does not
-# repeat it.  What was cheap: `ctx_push_frame` (the wrapper was never written; T0822) and
-# `get_errno` (asked of linux/errno.vr, which holds predicates OVER an errno, while the
-# reader lives in linux/tls.vr; T0808) — three call sites, one word each.
-#
-# The seven that remain are NOT more of that.  Checked one by one: write_stderr,
-# thread_join, thread_yield, GetCommandLineA and query_performance_counter_ns are not
-# declared ANYWHERE in their platform tree, under any module.  Each needs a real binding
-# at the platform boundary — libSystem for darwin, kernel32 for windows — not a corrected
-# path.  Six of the seven are Windows, which nothing here can run.
-#
-# LOWERED TO 6, 2026-09-06, and the ratchet was STALE rather than newly
-# satisfied: the population is 6 at `ff22c394a`, the commit this session
-# started from, so whatever closed the seventh landed before today and
-# left the baseline behind.  The gate had been reporting "below baseline
-# — lower BASELINE" and failing on it, which is the ratchet doing its
-# job.
-#
-# THE COUNT BECAME A ROSTER, 2026-09-09 (T1320).  A bare `BASELINE = 6`
-# says how MANY are tolerated and never which, so the one shape it cannot
-# report is the SWAP: fix one call, introduce another, and `total` is
-# still 6 and the gate still prints `[ok] … none new`.  That is not a
-# hypothetical — this population turns over.  Two entries left it today
-# (`thread_yield`, both platforms, e88d25fd4) and the gate's only reaction
-# was to demand a smaller number, which is a request to edit the
-# INSTRUMENT rather than a statement about the TREE.
-#
-# So the tolerated set is now written out by name.  A new one fails
-# because it is not in KNOWN; a fixed one fails because KNOWN still
-# claims it.  Both verdicts name the entry, and neither can be satisfied
-# by adjusting a number.
-#
-# The key is `(platform, module, leaf)` and carries NO line number
-# deliberately: a roster keyed on positions goes red when an unrelated
-# edit above shifts a line, which trains the reader to re-baseline
-# without looking.
-#
-# What is in it, and why each is still open — both are Windows, which
-# nothing on this machine can build or run:
-#
-#   GetCommandLineA               core/sys/init.vr:660
-#   write_stderr                  core/sys/init.vr:370
-#
-# Both need a real binding at the kernel32 boundary.
-#
-# TWO LEFT THE ROSTER, 2026-09-10 (09ccfc35e, T1320), and the roster
-# demanded the edit BY NAME — which is the whole point of writing the
-# tolerated set out instead of counting it.  A number would have been
-# satisfied by "smaller is fine" and said nothing about which:
-#
-#   thread_join                   core/runtime/thread.vr:168
-#       Never a missing binding.  The target existed as a METHOD
-#       (`core/sys/windows/thread.vr:281`, `join(&mut self)`) while the
-#       call site used the free-function FORM the linux and darwin arms
-#       use.  Now `self.platform.join()`.
-#   query_performance_counter_ns  core/mem/segment.vr:987
-#       Named the syscall behind the branch rather than what the two
-#       branches above it are called.  Now
-#       `sys.windows.time.monotonic_nanos()` (windows/time.vr:277),
-#       which is what it always meant.
-#
-# NOTE the coverage that the first of those moved INTO: `value.method()`
-# is call form 3 in the T1320 census, and this gate extracts only
-# `module.path.fn(...)`.  A method call that names nothing is invisible
-# here BY CONSTRUCTION — `join` was verified declared before the roster
-# entry was removed, and the next such fix has to be verified the same
-# way rather than trusted to this gate going quiet.
+# Track unresolved names, so a change of identity at a constant count also
+# fails. The former write_stderr call now goes through core.io.stdio.eprint.
 KNOWN: set[tuple[str, str, str]] = {
-    ("windows", "mod", "GetCommandLineA"),
-    ("windows", "mod", "write_stderr"),
+    ("windows", "mod", "GetCommandLineA"),  # core/sys/init.vr, T0824
 }
-
-_declared: dict[Path, set[str]] = {}
 
 
 def shown_path(path: Path) -> str:
@@ -185,60 +128,104 @@ def shown_path(path: Path) -> str:
         return str(path)
 
 
-def declared_in(path: Path) -> set[str]:
-    if path not in _declared:
-        _declared[path] = {
-            name
-            for groups in DECL.findall(path.read_text(errors="ignore"))
-            for name in groups
-            if name
-        }
-    return _declared[path]
+@cache
+def module_items(path: Path) -> list[re.Match]:
+    """Collect module and extern items. An implementation method cannot
+    satisfy a free-function call through a module path."""
+    items = []
+    depth = 0
+    in_extern = False
+    text = NON_CODE.sub(" ", path.read_text(errors="ignore"))
+    for item in ITEM.finditer(text):
+        if item["extern"] or item["brace"] == "{":
+            if depth == 0:
+                in_extern = bool(item["extern"])
+            depth += 1
+        elif item["brace"] == "}":
+            depth -= 1
+        elif depth == 0 or (depth == 1 and in_extern):
+            items.append(item)
+    return items
 
 
-_visible: dict[Path, set[str]] = {}
+def module_path(path: Path) -> Path:
+    return path.parent if path.name == "mod.vr" else path.with_suffix("")
 
 
-def visible_through(path: Path) -> set[str]:
-    """Names reachable through `path`: its own declarations plus whatever its
-    re-export statements pull up from siblings.  One hop is enough here — a
-    platform `mod.vr` re-exports the leaf modules beside it, and those
-    declare rather than forward."""
-    if path in _visible:
-        return _visible[path]
-    text = path.read_text(errors="ignore")
-    names = {name for groups in DECL.findall(text) for name in groups if name}
-    here = path.parent
-    for sibling in GLOB_REEXPORT.findall(text):
-        target = here / f"{sibling}.vr"
-        if target.is_file():
-            names |= declared_in(target)
-    for sibling, body in LIST_REEXPORT.findall(text):
-        # `a, b as c` — the name it is visible AS is what callers write.
-        for original, renamed in re.findall(r"\b([A-Za-z_]\w*)\b(?:\s+as\s+(\w+))?", body):
-            names.add(renamed or original)
-    _visible[path] = names
+def resolve_path(core: Path, owner: Path, spelling: str) -> Path:
+    parts = re.sub(r"\s+", "", spelling).lstrip(".").split(".")
+    if parts[0] in ("core", "cog", "crate"):
+        return core.joinpath(*parts[1:])
+    if parts[0] == "sys":
+        return core.joinpath(*parts)
+    if parts[0] == "super":
+        return module_path(owner).parent.joinpath(*parts[1:])
+    if parts[0] == "self":
+        return module_path(owner).joinpath(*parts[1:])
+    return owner.parent.joinpath(*parts)
+
+
+def visible(item: re.Match, owner: Path, caller: Path, core: Path) -> bool:
+    if caller == owner:
+        return True
+    if not item["public"]:
+        return False
+    scope = item["scope"]
+    if scope is None or scope in ("cog", "crate"):
+        return True  # Both files belong to the core cog.
+    if scope == "super":
+        return module_path(caller) == module_path(owner).parent
+    subtree = resolve_path(core, owner, scope.split(None, 1)[1])
+    return module_path(caller).is_relative_to(subtree)
+
+
+def declared_in(path: Path, caller: Path, core: Path) -> set[str]:
+    return {
+        item["name"] for item in module_items(path)
+        if item["name"] and visible(item, path, caller, core)
+    }
+
+
+def visible_through(path: Path, caller: Path, core: Path) -> set[str]:
+    """Follow one direct forwarding hop, preserving the original scope."""
+    names = declared_in(path, caller, core)
+    for item in module_items(path):
+        if not item["source"] or not item["public"] or not visible(item, path, caller, core):
+            continue
+        target = target_module(resolve_path(core, path, item["source"]))
+        if target is None:
+            continue
+        available = declared_in(target, path, core) & declared_in(target, caller, core)
+        body = item["items"]
+        if body == "*":
+            names.update(available)
+            continue
+        for member in body.strip("{}").split(","):
+            match = re.fullmatch(ALIAS, member.strip())
+            if match and match[1] in available:
+                names.add(match[2] or match[1])
     return names
 
 
-def target_module(platform: str, segments: list[str]) -> Path | None:
-    base = SYS.joinpath(platform, *[s for s in segments if s])
+def target_module(base: Path) -> Path | None:
     for candidate in (base.with_suffix(".vr"), base / "mod.vr"):
         if candidate.is_file():
             return candidate
     return None
 
 
-def scan() -> tuple[dict, list, int]:
+def scan(core: Path = CORE) -> tuple[dict, list, int]:
+    module_items.cache_clear()
+    sys_dir = core / "sys"
     missing: dict[tuple, list[str]] = defaultdict(list)
     no_module: list[tuple[str, str]] = []
     resolved = 0
 
-    for path in sorted(CORE.rglob("*.vr")):
+    for path in sorted(core.rglob("*.vr")):
         text = path.read_text(errors="ignore")
         # `super` means `core.sys` only for a file directly in core/sys/.
         patterns = [ABS_CALL]
-        if path.parent == SYS:
+        if path.parent == sys_dir:
             patterns.append(SUPER_CALL)
         for lineno, line in enumerate(text.splitlines(), 1):
             if line.lstrip().startswith("//"):
@@ -247,13 +234,13 @@ def scan() -> tuple[dict, list, int]:
                 for match in pattern.finditer(line):
                     platform, middle, leaf = match.group(1), match.group(2), match.group(3)
                     segments = [s for s in middle.strip(".").split(".") if s]
-                    module = target_module(platform, segments)
+                    module = target_module(sys_dir.joinpath(platform, *segments))
                     rel = shown_path(path)
                     if module is None:
                         dotted = f"sys.{platform}{middle}"
                         no_module.append((f"{rel}:{lineno}", f"{dotted}.{leaf}"))
                         continue
-                    if leaf in visible_through(module):
+                    if leaf in visible_through(module, path, core):
                         resolved += 1
                     else:
                         key = (platform, "/".join(segments) or "mod", leaf)
@@ -274,18 +261,82 @@ def compare(
     return sorted(found - roster), sorted(roster - found)
 
 
+def check_visibility() -> bool:
+    """Run the same calls before and after removing their real providers."""
+    with TemporaryDirectory(prefix="verum-platform-parity-") as tmp:
+        core = Path(tmp) / "core"
+        platform = core / "sys" / "darwin"
+        platform.mkdir(parents=True)
+        provider = platform / "backend.vr"
+        provider.write_text("""
+            extern "C" { public(in core.sys) fn lock_fd(); }
+            pub(in core) fn size() {}
+            public fn ticks() {}
+            pub(super) fn parent_only() {}
+        """)
+        (platform / "clock.vr").write_text("""
+            public mount super.backend.ticks;
+            pub(in core.sys) mount super.backend.lock_fd as lock;
+            mount super.backend.size;
+        """)
+        (platform / "types.vr").write_text("pub(cog) type Descriptor is (Int);")
+        (platform / "mod.vr").write_text("""
+            public mount .backend.{ticks as counter};
+            public mount .types.*;
+            fn call_parent_item() { sys.darwin.backend.parent_only(); }
+        """)
+        (core / "sys" / "client.vr").write_text("""
+            fn use_backend() {
+                super.darwin.backend.lock_fd();
+                core.sys.darwin.clock.lock();
+            }
+        """)
+        (core / "system.vr").write_text("""
+            fn use_clock() {
+                sys.darwin.backend.size();
+                sys.darwin.clock.ticks();
+                sys.darwin.counter();
+                sys.darwin.Descriptor(3);
+            }
+        """)
+        if scan(core) != ({}, [], 7):
+            return False
+
+        # A similar prefix (core.system) lies outside core.sys. A method
+        # with the same spelling cannot supply a missing free function.
+        provider.write_text("""
+            extern "C" { fn lock_fd(); }
+            pub(in core.sys) fn size() {}
+            // public fn ticks() {}
+            type Clock is ();
+            implement Clock { public fn ticks(&self) {} }
+            pub(super) fn parent_only() {}
+        """)
+        (platform / "peer.vr").write_text("""
+            fn try_hidden_names() {
+                sys.darwin.clock.size();
+                sys.darwin.backend.parent_only();
+                sys.darwin.clock.lock_fd();
+            }
+        """)
+        missing, no_module, resolved = scan(core)
+        expected = {
+            ("darwin", "backend", "lock_fd"), ("darwin", "backend", "size"),
+            ("darwin", "clock", "lock"), ("darwin", "clock", "ticks"),
+            ("darwin", "clock", "size"), ("darwin", "backend", "parent_only"),
+            ("darwin", "clock", "lock_fd"),
+            ("darwin", "mod", "counter"),
+        }
+        return not no_module and resolved == 2 and set(missing) == expected
+
+
 def self_test() -> int:
-    """The extractor has one failure mode that does not announce itself: a
-    `^`-anchored DECL applied to whole-file text without re.M matches only
-    the first line, which reports every call as missing.  The first run of
-    this scan did exactly that — 0 of 51 calls resolved — and 0-of-N reads
-    like a catastrophic finding rather than a broken instrument.  So the
-    control is that a known-large platform module yields many names."""
+    """Keep the original large-module check alongside the scope controls."""
     probe = SYS / "darwin" / "libsystem.vr"
     if not probe.is_file():
         print("self-test: core/sys/darwin/libsystem.vr is missing", file=sys.stderr)
         return 1
-    names = declared_in(probe)
+    names = declared_in(probe, probe, CORE)
     if len(names) < 50:
         print(
             f"self-test: libsystem.vr yielded {len(names)} declarations — "
@@ -295,6 +346,9 @@ def self_test() -> int:
         return 1
     if "arc4random_buf" not in names or "write" not in names:
         print("self-test: known libsystem symbols absent from the extraction", file=sys.stderr)
+        return 1
+    if not check_visibility():
+        print("self-test: restricted declarations or re-exports misclassified", file=sys.stderr)
         return 1
 
     # THE SWAP, which is the shape the count ratchet could not report and
@@ -319,7 +373,7 @@ def self_test() -> int:
 
     print(
         f"[ok] self-test: extractor sees {len(names)} declarations in "
-        "libsystem.vr; a same-size swap is reported"
+        "libsystem.vr. Visibility, forwarding and roster controls passed"
     )
     return 0
 
@@ -353,11 +407,8 @@ def main() -> int:
 
     if appeared or no_module:
         print(
-            "\nThe entries marked NEW are not on the roster in this file.\n"
-            "Each evaluates to `nil` on the platform it targets, and nothing\n"
-            "reports it — including the compiler, and including a test run on\n"
-            "a different platform.  Fix the call, or add it to KNOWN with the\n"
-            "reason it has to stay.",
+            "\nCheck the module path, declaration, visibility and re-exports "
+            "for each new unresolved call.",
             file=sys.stderr,
         )
         return 1
