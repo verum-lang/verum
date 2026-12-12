@@ -284,7 +284,18 @@ impl<'a> Validator<'a> {
         }
         for row in desc.protocols.iter().chain(&desc.blanket_implementations) {
             let Some(application) = &row.application else { continue };
-            if row.source_implementation.is_none() || self.module.get_type(TypeId(row.protocol.0))
+            if row.source_implementation.is_none() {
+                let reason = if crate::types::protocol_uses_associated_families(
+                    row.protocol,
+                    |id| self.module.get_type(id),
+                ) {
+                    "associated family implementation lacks its declaration-owned source telescope"
+                } else {
+                    "implementation lacks its declaration-owned source telescope"
+                };
+                self.errors.push(VbcError::Deserialization(reason.into()));
+            }
+            if self.module.get_type(TypeId(row.protocol.0))
                 .is_none_or(|protocol| protocol.kind != crate::types::TypeKind::Protocol
                     || protocol.type_params.len() != application.arguments.len())
             {
