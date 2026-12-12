@@ -18,11 +18,8 @@ import sys
 # These limits describe the last verified warning-enabled log. The separate
 # archive check verifies the string pools of the exact artifact being tested.
 BASELINE_FIELD_GUESS = 0
-BASELINE_PANIC_STUBS = 2
-OBSERVED = {
-    "id_geometric": "undefined function: identity_functor",
-    "compose_geometric": "undefined function: compose_functors",
-}
+BASELINE_PANIC_STUBS = 0
+OBSERVED: dict[str, str] = {}
 
 # TWO SPELLINGS, and reading only one made the pattern miss half a
 # `--verbose` log (measured 2026-09-09):

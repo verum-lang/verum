@@ -136,6 +136,21 @@ class ArchiveInspectionTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn("lacks a successful precompile summary", result.stdout)
 
+    def test_completed_bake_refuses_even_previously_allowed_skips(self):
+        log = self.cwd / "complete bake.log"
+        summary = "verum_stdlib_precompiler: 3 modules, 12 functions in 1.234s, 1234 bytes\n"
+        for warning, status, message in (
+            ("", 0, "stubbed function(s): 0"),
+            ("[lenient] SKIP top-level fn id_geometric: missing body", 1, "NEW id_geometric"),
+            ("[lenient] SKIP compose_geometric (bug-class): missing body", 1, "NEW compose_geometric"),
+            ("FIELD-GUESS-HARD-1", 1, "FIELD-GUESS-HARD-1 rose to 1"),
+            ("[lenient] SKIP unreadable", 2, "SKIP_NAME cannot read"),
+        ):
+            log.write_text(f"{warning}\n{summary}", encoding="utf-8")
+            result = self.command(sys.executable, CI / "check_bake_diagnostics.py", log, "--check")
+            self.assertEqual(result.returncode, status, result.stdout)
+            self.assertIn(message, result.stdout)
+
     def test_size_limits_inclusive_to_the_byte(self):
         for size, expected in ((5 * MIB - 1, 1), (5 * MIB, 0), (30 * MIB, 0), (30 * MIB + 1, 1)):
             self.resize(size)
