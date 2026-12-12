@@ -15,7 +15,12 @@ assert.ok(binary && browser && (!mode || mode === '--local-ui'), 'Pass Verum CLI
 // Combine the Studio server E605 case and the LSP Unicode dependency fixture.
 // The first two diagnostic lines deliberately share a line number in different files.
 const missing = 'provide Missing = () in {}';
-const source = 'mount dependency.Broken;\nfn bad() {' + missing + '}\nfn main(value: Broken) -> Int { value.value }';
+const requirements = [
+  'context KnownService {}',
+  'fn first() using [/* Я🙂 */ UnknownService] {}',
+  'fn second() using [UnknownService] {}',
+];
+const source = 'mount dependency.Broken;\nfn bad() {' + missing + '}\nfn main(value: Broken) -> Int { value.value }\n' + requirements.join('\n');
 const dependency = '// distinct dependency revision\npublic type Broken is { public value: /* Ω🙂 */ MissingType };';
 const root = await mkdtemp(join(tmpdir(), 'verum-diagnostics-'));
 const workspace = join(root, 'project');
@@ -173,6 +178,37 @@ try {
   assert.equal(await evaluate("localRow.querySelector('[aria-expanded]').getAttribute('aria-expanded')"), 'false');
   assert.equal(await evaluate("writes.length"), 2);
   assert.deepEqual(await evaluate('explanations'), []);
+  // Identical missing requirements belong to separate declarations. Correct
+  // precisely the F8 selection, leaving the other name and dependency intact.
+  const unknown = 'UnknownService';
+  const ranges = text => text.split('\n').flatMap((line, index) => {
+    const character = line.indexOf(unknown);
+    if (character < 0) return [];
+    return [{start:{line:index, character}, end:{line:index, character:character + unknown.length}}];
+  });
+  const errors = snapshot => snapshot.diagnostics.filter(d => d.code === 'E605' && d.message.includes(unknown))
+    .map(d => d.range).sort((a, b) => a.start.line - b.start.line);
+  assert.deepEqual(errors(second.snapshot), ranges(second.source));
+  await evaluate("byId('notice-close').click(); filter('E605 UnknownService')");
+  assert.equal(await evaluate('findings().length'), 2);
+  let current = second;
+  for (const remaining of [1, 0]) {
+    assert.equal(await next(), unknown);
+    await rpc('Input.insertText', {text:'KnownService'}, sessionId);
+    const expected = current.source.replace(unknown, 'KnownService');
+    await wait("analyses.at(-1)?.source === " + JSON.stringify(expected) +
+      " && findings().length === " + remaining, 60000);
+    const updated = await evaluate("analyses.at(-1)");
+    assert.notEqual(updated.snapshot.source_hash, current.snapshot.source_hash);
+    assert.deepEqual(errors(updated.snapshot), ranges(expected));
+    assert.ok(updated.snapshot.dependency_diagnostics.some(item =>
+      item.uri === foreign.uri && item.source_hash === foreign.source_hash));
+    current = updated;
+  }
+  assert.ok(!current.snapshot.diagnostics.some(d => d.code === 'E605'));
+  await evaluate("filter('dependency.vr MissingType')");
+  assert.equal(await evaluate('findings().length'), 1);
+  console.log('Passed duplicate context, Unicode range and F8 correction checks.');
   await evaluate("byId('notice-close').click(); findings()[0].querySelector('.diagnostic-code-button').click()");
   await wait("byId('explain-dialog').open && explanations.length === 1");
   assert.deepEqual(await evaluate('explanations'), [foreign.diagnostic.code]);

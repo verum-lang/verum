@@ -330,3 +330,55 @@ async fn imported_errors_publish_to_the_dependency_and_clear_after_repair() {
         tokio::select! { _ = server => panic!("server exited early"), _ = client => {} }
     }).await.expect("dependency diagnostic publication completed");
 }
+
+#[test]
+fn unknown_context_marks_only_the_written_name_once_per_declaration_and_revision() {
+    let source =
+        "fn first() using [/*😀*/ MissingService] {}\nfn second() using [MissingService] {}";
+    let mut document = DocumentState::new(source.into(), 1, FileId::new(1));
+    let uri = Url::parse("file:///main.vr").unwrap();
+    let (local, foreign) = verum_lsp::diagnostics::project_diagnostics(
+        &document.diagnostics,
+        source,
+        &uri,
+        &document.diagnostic_sources,
+    );
+    assert!(foreign.is_empty());
+    let mut positions: verum_common::List<_> = local
+        .iter()
+        .filter(
+            |finding| matches!(&finding.code, Some(NumberOrString::String(code)) if code == "E605"),
+        )
+        .map(|finding| finding.range)
+        .collect();
+    positions.sort_by_key(|range| range.start.line);
+    assert_eq!(positions.len(), 2, "{local:?}");
+    for (index, line) in source.lines().enumerate() {
+        let start = line[..line.find("MissingService").unwrap()]
+            .encode_utf16()
+            .count() as u32;
+        let end = start + "MissingService".len() as u32;
+        assert_eq!(
+            positions[index],
+            Range::new(
+                Position::new(index as u32, start),
+                Position::new(index as u32, end)
+            )
+        );
+    }
+    let corrected = format!("context MissingService {{}}\n{source}");
+    document.update(corrected.clone(), 2);
+    let (local, foreign) = verum_lsp::diagnostics::project_diagnostics(
+        &document.diagnostics,
+        &corrected,
+        &uri,
+        &document.diagnostic_sources,
+    );
+    assert!(foreign.is_empty());
+    assert!(
+        !local.iter().any(
+            |finding| matches!(&finding.code, Some(NumberOrString::String(code)) if code == "E605")
+        ),
+        "{local:?}"
+    );
+}

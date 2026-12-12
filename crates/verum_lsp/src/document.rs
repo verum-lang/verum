@@ -1026,8 +1026,9 @@ impl DocumentState {
         let diagnostic = |error: &verum_types::TypeError| {
             error.source_diagnostic(module, |error| error.to_diagnostic_with_span(Some(convert)))
         };
-        for error in type_checker.prepare_module_declarations(module) {
-            self.diagnostics.push(diagnostic(&error));
+        let declarations = type_checker.prepare_module_declarations(module);
+        for error in &declarations {
+            self.diagnostics.push(diagnostic(error));
         }
         // Unsaved buffers retain their own imports while checking bodies.
         let header = module.file_header_index();
@@ -1037,7 +1038,7 @@ impl DocumentState {
                 if type_checker.check_analysis_control().is_err() {
                     return false;
                 }
-                if let Err(type_error) = type_checker.check_item(item) {
+                if let Some(type_error) = type_checker.body_diagnostic(item, &declarations) {
                     self.diagnostics.push(diagnostic(&type_error));
                 }
             }

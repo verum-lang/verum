@@ -1320,13 +1320,10 @@ impl<'s> CompilationPipeline<'s> {
                 }
 
                 // Pass 4: Register function signatures (enables forward references)
-                for item in &module.items {
-                    if let verum_ast::ItemKind::Function(func) = &item.kind {
-                        if let Err(e) = checker.register_function_signature(func) {
-                            let diag = type_error_to_diagnostic(&e, Some(self.session));
-                            self.session.emit_diagnostic(diag);
-                        }
-                    }
+                let signature_errors = checker.register_module_functions(&module);
+                for error in &signature_errors {
+                    let diag = type_error_to_diagnostic(error, Some(self.session));
+                    self.session.emit_diagnostic(diag);
                 }
 
                 // Pass 4.5: Register extern function signatures (FFI)
@@ -1367,7 +1364,7 @@ impl<'s> CompilationPipeline<'s> {
 
                 // Pass 5: Type check all items
                 for item in &module.items {
-                    if let Err(type_error) = checker.check_item(item) {
+                    if let Some(type_error) = checker.body_diagnostic(item, &signature_errors) {
                         let diag = type_error_to_diagnostic(&type_error, Some(self.session));
                         self.session.emit_diagnostic(diag);
                     }

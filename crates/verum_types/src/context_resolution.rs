@@ -459,6 +459,11 @@ impl ContextResolver {
         contexts: &[AstContextRequirement],
         span: Span,
     ) -> Result<ContextRequirement> {
+        // A written requirement has a more useful range than the enclosing
+        // function. Synthesised requirements may only have the caller span.
+        let requirement_span = |ctx: &AstContextRequirement| {
+            if ctx.path.span.is_empty() { span } else { ctx.path.span }
+        };
         // If the list has exactly one context and it's a simple path (no generics),
         // check if it's a group name
         if contexts.len() == 1 {
@@ -480,7 +485,7 @@ impl ContextResolver {
                     // while reading as a guarantee — the failure mode
                     // that only exists once exclusions are enforced.
                     for ctx_ref in requirement.iter() {
-                        self.validate_context(&ctx_ref.name, span)?;
+                        self.validate_context(&ctx_ref.name, requirement_span(ctx))?;
                     }
 
                     return Ok(requirement);
@@ -494,6 +499,7 @@ impl ContextResolver {
         let mut used_aliases: Set<Text> = Set::new(); // Track aliases for duplicate detection
 
         for ctx in contexts {
+            let span = requirement_span(ctx);
             let name = path_to_string(&ctx.path);
 
             // Check if this is a group (groups cannot be used in lists)

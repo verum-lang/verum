@@ -1094,13 +1094,10 @@ impl<'s> CompilationPipeline<'s> {
         // This allows functions to call other functions defined later in the file:
         //  fn main() { helper() } // helper is defined below
         //  fn helper() { ... }
-        for item in &module.items {
-            if let ItemKind::Function(func) = &item.kind {
-                if let Err(type_error) = checker.register_function_signature(func) {
-                    let diag = type_error_to_diagnostic(&type_error, Some(self.session));
-                    self.session.emit_diagnostic(diag);
-                }
-            }
+        let signature_errors = checker.register_module_functions(module);
+        for error in &signature_errors {
+            let diag = type_error_to_diagnostic(error, Some(self.session));
+            self.session.emit_diagnostic(diag);
         }
 
         // Sub-pass 4.5: Register extern function signatures (FFI)
@@ -1149,7 +1146,7 @@ impl<'s> CompilationPipeline<'s> {
 
         // Sub-pass 5: Check all items (functions, impls, etc.)
         for item in &module.items {
-            if let Err(type_error) = checker.check_item(item) {
+            if let Some(type_error) = checker.body_diagnostic(item, &signature_errors) {
                 let diag = type_error_to_diagnostic(&type_error, Some(self.session));
                 self.session.emit_diagnostic(diag);
             }

@@ -218,12 +218,40 @@ impl TypeChecker {
         self.with_module_declarations(module, |checker| checker.prepare_module_values_in_source_scope(module))
     }
 
-    fn prepare_module_values_in_source_scope(&mut self, module: &Module) -> List<TypeError> {
+    /// The project and imported-file paths handle storage and externs separately.
+    #[must_use]
+    pub fn register_module_functions(&mut self, module: &Module) -> List<TypeError> {
+        self.register_source_signatures(module, false)
+    }
+
+    /// Check every body, even when its signature was rejected. An unresolved
+    /// context can be diagnosed by both passes. Only fold that same source
+    /// error into its earlier report for this analysis, never into checker state.
+    #[must_use]
+    pub fn body_diagnostic(
+        &mut self,
+        item: &verum_ast::Item,
+        declarations: &[TypeError],
+    ) -> Option<TypeError> {
+        let error = self.check_item(item).err()?;
+        if let (ItemKind::Function(function), TypeError::UndefinedContext { name, span }) =
+            (&item.kind, &error)
+            && !function.contexts.is_empty()
+            && declarations.iter().any(|previous| matches!(previous,
+                TypeError::UndefinedContext { name: prior, span: at } if prior == name && at == span
+            ))
+        {
+            return None;
+        }
+        Some(error)
+    }
+
+    fn register_source_signatures(&mut self, module: &Module, include_axioms: bool) -> List<TypeError> {
         let mut errors = List::new();
         for item in &module.items {
             let result = match &item.kind {
                 ItemKind::Function(decl) => self.register_function_signature(decl),
-                ItemKind::Axiom(decl) if self.cfg_evaluator.should_include_item(item) => {
+                ItemKind::Axiom(decl) if include_axioms && self.cfg_evaluator.should_include_item(item) => {
                     self.register_axiom_signature(decl)
                 }
                 _ => continue,
@@ -232,6 +260,11 @@ impl TypeChecker {
                 errors.push(error);
             }
         }
+        errors
+    }
+
+    fn prepare_module_values_in_source_scope(&mut self, module: &Module) -> List<TypeError> {
+        let mut errors = self.register_source_signatures(module, true);
         for item in &module.items {
             if let ItemKind::ExternBlock(block) = &item.kind {
                 for decl in &block.functions {

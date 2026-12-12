@@ -666,8 +666,9 @@ impl<'s> CompilationPipeline<'s> {
         // Profile boundaries: Application modules cannot depend on Systems-profile code.
         self.check_profile_boundaries(module)?;
 
-        for error in checker.prepare_module_values(module) {
-            let diag = type_error_to_diagnostic(&error, Some(self.session));
+        let signature_errors = checker.prepare_module_values(module);
+        for error in &signature_errors {
+            let diag = type_error_to_diagnostic(error, Some(self.session));
             self.session.emit_diagnostic(diag);
         }
 
@@ -733,8 +734,8 @@ impl<'s> CompilationPipeline<'s> {
         crate::archive_ctx_loader::loadcost::record("tc_passes_0_to_4", t_passes.elapsed());
         let t_bodies = std::time::Instant::now();
         // Pass 5: Type check all items (function bodies, impl blocks, etc.)
-        for item in module.items.iter() {
-            if let Err(type_error) = checker.check_item(item) {
+        for item in &module.items {
+            if let Some(type_error) = checker.body_diagnostic(item, &signature_errors) {
                 let diag = type_error_to_diagnostic(&type_error, Some(self.session));
                 self.session.emit_diagnostic(diag);
             }
