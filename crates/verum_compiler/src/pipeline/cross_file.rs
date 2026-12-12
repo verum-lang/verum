@@ -627,7 +627,7 @@ impl<'s> CompilationPipeline<'s> {
         &self,
         user_paths: &[Text],
     ) -> Option<std::collections::HashSet<String>> {
-        if std::env::var("VERUM_FULL_STDLIB").is_ok() {
+        if !self.stdlib_metadata.is_embedded() || std::env::var("VERUM_FULL_STDLIB").is_ok() {
             return None;
         }
         let mut union: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -674,6 +674,8 @@ impl<'s> CompilationPipeline<'s> {
             ModuleInfo, extract_contexts_from_module, extract_exports_from_module,
         };
 
+        // The embedded graph cannot prune a caller-provided archive.
+        let reachable_stdlib = reachable_stdlib.filter(|_| self.stdlib_metadata.is_embedded());
         let start = Instant::now();
         let mut registered_count = 0;
         let mut skipped_unreachable = 0u64;

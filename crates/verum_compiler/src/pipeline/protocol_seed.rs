@@ -77,7 +77,8 @@ impl CompilationPipeline<'_> {
             && (from_source || !module.source.is_empty())
         {
             Some(&module.ast)
-        } else if !from_source {
+        } else if !from_source && self.stdlib_metadata.is_embedded() {
+            // Only the embedded archive has this matching source companion.
             embedded_protocols()
         } else {
             None

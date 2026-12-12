@@ -44,6 +44,9 @@ impl<'s> CompilationPipeline<'s> {
     /// File aliases may be loaded with different FileIds. Anonymous/unregistered
     /// ASTs have no session identity and must not be collapsed by a dummy FileId.
     pub(super) fn source_unit_identity(&self, module: &Module) -> Maybe<SourceUnitIdentity> {
+        if module.file_id.is_dummy() || module.span.file_id.is_dummy() {
+            return None;
+        }
         let source = self.session.get_source(module.file_id)?;
         Some(
             match source

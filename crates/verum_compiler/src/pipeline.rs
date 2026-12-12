@@ -519,6 +519,12 @@ pub(crate) enum StdlibMetadataState {
 }
 
 impl StdlibMetadataState {
+    /// Only the embedded sidecar shares an identity with the process-wide
+    /// dependency graph and projected registry.
+    fn is_embedded(&self) -> bool {
+        matches!(self, Self::LazyEmbedded(_))
+    }
+
     /// Resolve the stored metadata, lazily decoding the embedded
     /// blob on first call when in `LazyEmbedded` state.
     pub(crate) fn get(

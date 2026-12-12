@@ -2581,3 +2581,96 @@ public fn wrap_int(v: Int) -> Widget<Int> {
     );
     assert!(ok.is_empty(), "consumer using Widget via core.consumer must typecheck cleanly: {ok:?}");
 }
+
+#[test]
+fn projected_metadata_modules_use_dummy_file_id_and_do_not_collide_with_user_file_zero() {
+    use verum_compiler::{CompilationPipeline, CompilerOptions, CoreConfig, Session};
+    let dir = tempfile::tempdir().expect("tempdir");
+    let core_dir = dir.path().join("core");
+    let output = dir.path().join("proj_fileid.vbca");
+    std::fs::create_dir_all(core_dir.join("alpha")).unwrap();
+    std::fs::create_dir_all(core_dir.join("beta")).unwrap();
+    std::fs::write(
+        core_dir.join("mod.vr"),
+        "module core;\npublic module prelude;\npublic module alpha;\npublic module beta;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        core_dir.join("prelude.vr"),
+        "module core.prelude;\npublic type Ambient is { public n: Int };\n",
+    )
+    .unwrap();
+    std::fs::write(
+        core_dir.join("alpha/mod.vr"),
+        "module core.alpha;\npublic type Alpha is { public v: Int };\n",
+    )
+    .unwrap();
+    std::fs::write(
+        core_dir.join("beta/mod.vr"),
+        "module core.beta;\npublic type Beta is { public w: Int };\n",
+    )
+    .unwrap();
+    let mut bake_session = Session::new(CompilerOptions {
+        input: core_dir.join("mod.vr"),
+        ..Default::default()
+    });
+    let baked = CompilationPipeline::new_core(
+        &mut bake_session,
+        CoreConfig::new(&core_dir).with_output(&output),
+    )
+    .compile_core()
+    .expect("compile proj_fileid archive");
+    assert!(baked.errors.is_empty(), "{:?}", baked.errors);
+    let archive = verum_vbc::archive::read_archive_from_file(&output).unwrap();
+    assert!(archive.is_stdlib() && archive.is_compressed());
+    let metadata = verum_compiler::precompile::build_core_metadata_for_archive(
+        &archive,
+        &core_dir,
+        blake3::hash(b"proj_fileid"),
+        false,
+    )
+    .expect("build metadata");
+
+    let registry = verum_modules::ModuleRegistry::new();
+    let projected = verum_types::module_projection::project_modules(
+        &metadata,
+        None,
+        |_| registry.allocate_id(),
+    )
+    .expect("project modules");
+    assert!(projected.len() >= 3, "missing projected modules: {}", projected.len());
+    for info in &projected {
+        assert!(
+            info.file_id.is_dummy() && info.ast.file_id.is_dummy(),
+            "projected module {} must use FileId::dummy(), not FileId(0)",
+            info.path
+        );
+    }
+
+    // End-to-end check: a user file loaded as FileId(0) must pass protocol
+    // coherence cleanly when multiple projected stdlib modules are registered.
+    let user_file = dir.path().join("user_main.vr");
+    std::fs::write(
+        &user_file,
+        "mount core.alpha.{Alpha};\nmount core.beta.{Beta};\nfn main() -> Int { let a = Alpha { v: 1 }; let b = Beta { w: 2 }; a.v + b.w }\n",
+    )
+    .unwrap();
+    let mut user_session = Session::new(CompilerOptions {
+        input: user_file.clone(),
+        ..Default::default()
+    });
+    let mut pipeline = CompilationPipeline::new(&mut user_session);
+    pipeline.set_stdlib_metadata(Arc::new(metadata));
+    pipeline
+        .run_check_only()
+        .expect("check user file against projected stdlib stubs");
+    let checked = pipeline.session();
+    assert!(!checked.has_errors(), "{:?}", checked.diagnostics());
+    assert!(checked.get_source(verum_ast::FileId::new(0)).is_some());
+    let modules = checked.module_registry();
+    let modules = modules.read();
+    for path in ["core.alpha", "core.beta", "core.prelude"] {
+        let owner = modules.get_by_path(path).unwrap_or_else(|| panic!("missing {path}"));
+        assert!(owner.file_id.is_dummy(), "{path} claimed a real source");
+    }
+}

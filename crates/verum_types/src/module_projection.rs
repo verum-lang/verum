@@ -307,7 +307,9 @@ pub fn project_modules(
     let mut modules = List::new();
     for (module, surface) in surfaces {
         let id = *ids.get(&module).expect("every projected module has an ID");
-        let file_id = FileId::new(0);
+        // Projected stdlib stubs have no session source file; use `FileId::dummy()`
+        // (`u32::MAX`) so they never collide with real user files starting at `FileId(0)`.
+        let file_id = FileId::dummy();
         let ast = Module {
             items: List::new(),
             attributes: List::new(),

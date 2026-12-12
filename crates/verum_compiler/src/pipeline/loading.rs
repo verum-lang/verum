@@ -92,7 +92,8 @@ impl<'s> CompilationPipeline<'s> {
         scope: Option<&std::collections::HashSet<String>>,
     ) -> Result<()> {
         let scope = if scope.is_some()
-            && (std::env::var_os("VERUM_NO_STDLIB_SCOPE").is_some()
+            && (!self.stdlib_metadata.is_embedded()
+                || std::env::var_os("VERUM_NO_STDLIB_SCOPE").is_some()
                 || std::env::var_os("VERUM_FULL_STDLIB").is_some())
         {
             None
@@ -120,10 +121,14 @@ impl<'s> CompilationPipeline<'s> {
         // Archive projections can reuse the process-level registry below.
         // Selected sources must instead be admitted into the current session.
 
-        // A source AST carries this session's FileIds. Only a projected
-        // archive registry can be installed into a different session.
+        // The process cache belongs to the embedded archive. A source tree
+        // has session-local FileIds and an injected archive can have a
+        // different set of declarations, even when there is no source root.
         let selected_source = self.stdlib_source_root();
-        if selected_source.is_none() {
+        if selected_source.is_none()
+            && self.stdlib_metadata.is_embedded()
+            && self.session.module_registry().read().is_empty()
+        {
             let cache = global_stdlib_registry_cache();
             let guard = cache.read().unwrap_or_else(|poisoned| {
                 tracing::warn!("stdlib registry cache RwLock poisoned, recovering");
@@ -1087,7 +1092,9 @@ impl<'s> CompilationPipeline<'s> {
         // whatever it alone needed — a wrong answer that reads as a
         // module-not-found in unrelated code.  A partial answer must never
         // be cached under a total answer's key.
-        if scope.is_none() {
+        // A pre-populated session can also contain project declarations or
+        // IDs already assigned to a different archive.
+        if scope.is_none() && self.stdlib_metadata.is_embedded() && existing_ids.is_empty() {
             let cache = global_stdlib_registry_cache();
             let mut guard = cache.write().unwrap_or_else(|p| p.into_inner());
             if guard.is_none() {
