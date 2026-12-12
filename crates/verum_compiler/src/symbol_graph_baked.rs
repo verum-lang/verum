@@ -122,100 +122,65 @@ pub struct EncodedFunction {
 /// function list would widen every leaf fanout by the alias set.  The
 /// encoder must not have an opinion about which names are indexable —
 /// only the scanner knows.
-pub fn encode(
-    entries: &[String],
-    funcs: &[EncodedFunction],
-    leaf_index: &[(String, Vec<String>)],
-    prefix_index: &[(String, Vec<String>)],
+pub fn encode<'a>(
+    entries: &'a [String],
+    funcs: &'a [EncodedFunction],
+    leaf_index: &'a [(String, Vec<String>)],
+    prefix_index: &'a [(String, Vec<String>)],
 ) -> Vec<u8> {
-    use std::collections::HashMap;
+    use verum_common::{List, Map};
 
-    // ── string interning ────────────────────────────────────────────
-    //
-    // Owned, because the sections below are built in several passes
-    // and a borrowed interner would tie the whole encoder to the
-    // caller's lifetimes for no gain: this runs once, at bake time.
-    let mut strings: Vec<String> = Vec::new();
-    let mut string_idx: HashMap<String, u32> = HashMap::new();
-    macro_rules! intern {
-        ($s:expr) => {{
-            let s: &str = $s;
-            match string_idx.get(s) {
-                Some(i) => *i,
-                None => {
-                    let i = strings.len() as u32;
-                    strings.push(s.to_string());
-                    string_idx.insert(s.to_string(), i);
-                    i
-                }
-            }
-        }};
-    }
-
-    let entry_name_idx: Vec<u32> = entries.iter().map(|e| intern!(e.as_str())).collect();
-
-    // ── functions, deduplicated first-wins ──────────────────────────
-    //
-    // The caller already applies `register_function`'s first-wins rule
-    // when it collects these rows; stating it again here means a
-    // careless caller cannot produce two rows for one name and get a
-    // graph whose binary search finds whichever landed later.
-    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    let mut func_rows: Vec<(u32 /*name idx*/, u32 /*module*/, &[String])> = Vec::new();
-    for f in funcs {
-        if !seen.insert(f.name.as_str()) {
-            continue;
-        }
-        let ni = intern!(f.name.as_str());
-        func_rows.push((ni, f.module, f.callees.as_slice()));
-    }
-    for f in funcs {
-        for c in &f.callees {
-            let _ = intern!(c.as_str());
-        }
-    }
-
-    // Sort function rows by name bytes so the reader can binary-search.
-    func_rows.sort_by(|a, b| strings[a.0 as usize].cmp(&strings[b.0 as usize]));
-
-    // Post-sort position of each function name — the leaf/prefix value
-    // lists address functions by their SORTED position.
-    let mut pos_by_name: HashMap<&str, u32> = HashMap::with_capacity(func_rows.len());
-    for (pos, row) in func_rows.iter().enumerate() {
-        pos_by_name.insert(strings[row.0 as usize].as_str(), pos as u32);
-    }
-    let pos_by_name: HashMap<String, u32> = pos_by_name
-        .into_iter()
-        .map(|(k, v)| (k.to_string(), v))
-        .collect();
-
-    // ── leaf / prefix indices, as the scanner recorded them ─────────
-    let mut leaf_map: HashMap<u32, Vec<u32>> = HashMap::new();
-    let mut pref_map: HashMap<u32, Vec<u32>> = HashMap::new();
-    for (key, names) in leaf_index {
-        let ki = intern!(key.as_str());
-        let vals: Vec<u32> = names
-            .iter()
-            .filter_map(|n| pos_by_name.get(n.as_str()).copied())
-            .collect();
-        leaf_map.entry(ki).or_default().extend(vals);
-    }
-    for (key, names) in prefix_index {
-        let ki = intern!(key.as_str());
-        let vals: Vec<u32> = names
-            .iter()
-            .filter_map(|n| pos_by_name.get(n.as_str()).copied())
-            .collect();
-        pref_map.entry(ki).or_default().extend(vals);
-    }
-
-    let sort_keys = |map: &HashMap<u32, Vec<u32>>, strings: &[String]| -> Vec<u32> {
-        let mut keys: Vec<u32> = map.keys().copied().collect();
-        keys.sort_by(|a, b| strings[*a as usize].cmp(&strings[*b as usize]));
-        keys
+    // Intern only after fixing the traversal order. Sorting the emitted
+    // index alone still exposes the scanner's randomized map iteration
+    // through the string offsets. The encoder can borrow every spelling
+    // from these inputs until the final byte buffer is complete.
+    let mut strings = List::new();
+    let mut string_idx = Map::new();
+    let mut intern = |s: &'a str| {
+        *string_idx.get_or_insert_with(s, || {
+            let id = strings.len() as u32;
+            strings.push(s);
+            id
+        })
     };
-    let leaf_keys = sort_keys(&leaf_map, &strings);
-    let pref_keys = sort_keys(&pref_map, &strings);
+    let entry_name_idx: List<u32> = entries.iter().map(|s| intern(s)).collect();
+
+    // Stable sort preserves the first owner at duplicate declarations.
+    // Discarded declarations do not contribute even unused callee strings.
+    let mut declarations: List<_> = funcs.iter().collect();
+    declarations.sort_by(|a, b| a.name.cmp(&b.name));
+    declarations.dedup_by(|a, b| a.name == b.name);
+    let mut pos_by_name = Map::with_capacity(declarations.len());
+    let mut func_rows = List::with_capacity(declarations.len());
+    for (pos, f) in declarations.iter().enumerate() {
+        pos_by_name.insert(f.name.as_str(), pos as u32);
+        func_rows.push((intern(&f.name), f.module, f.callees.as_slice()));
+    }
+    for f in declarations {
+        for callee in &f.callees {
+            intern(callee);
+        }
+    }
+
+    // Sort keys only. Values for a key retain the scanner's order,
+    // including fragments contributed by repeated rows for that key.
+    let mut build_index = |source: &'a [(String, Vec<String>)]| {
+        let mut rows: List<_> = source.iter().collect();
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut index = List::with_capacity(rows.len());
+        for group in rows.as_slice().chunk_by(|a, b| a.0 == b.0) {
+            let key = intern(&group[0].0);
+            let targets: List<u32> = group
+                .iter()
+                .flat_map(|(_, names)| names)
+                .filter_map(|name| pos_by_name.get(&name.as_str()).copied())
+                .collect();
+            index.push((key, targets));
+        }
+        index
+    };
+    let leaf = build_index(leaf_index);
+    let prefix = build_index(prefix_index);
 
     let mut entry_sort: Vec<u32> = (0..entries.len() as u32).collect();
     entry_sort.sort_by(|a, b| entries[*a as usize].cmp(&entries[*b as usize]));
@@ -224,8 +189,8 @@ pub fn encode(
     let n_strings = strings.len();
     let n_funcs = func_rows.len();
     let n_entries = entries.len();
-    let n_leaf = leaf_keys.len();
-    let n_pref = pref_keys.len();
+    let n_leaf = leaf.len();
+    let n_pref = prefix.len();
     let n_edges: usize = func_rows.iter().map(|r| r.2.len()).sum();
     let blob_len: usize = strings.iter().map(|s| s.len()).sum();
 
@@ -280,29 +245,28 @@ pub fn encode(
     let edge_targets: Vec<u32> = func_rows
         .iter()
         .flat_map(|r| r.2.iter())
-        .map(|c| string_idx[c.as_str()])
+        .map(|c| *string_idx.get(&c.as_str()).expect("interned callee"))
         .collect();
     header[H_OFF_EDGE_TGT] = push_u32s(&mut out, edge_targets.into_iter());
 
-    let write_index = |keys: &[u32], map: &HashMap<u32, Vec<u32>>, out: &mut Vec<u8>| {
-        let k_at = push_u32s(out, keys.iter().copied());
-        let mut offs: Vec<u32> = Vec::with_capacity(keys.len() + 1);
-        let mut acc: u32 = 0;
-        for k in keys {
-            offs.push(acc);
-            acc += map[k].len() as u32;
-        }
-        offs.push(acc);
-        let o_at = push_u32s(out, offs.into_iter());
-        let vals: Vec<u32> = keys.iter().flat_map(|k| map[k].iter().copied()).collect();
-        let v_at = push_u32s(out, vals.into_iter());
-        (k_at, o_at, v_at)
+    let write_index = |index: &[(u32, List<u32>)], out: &mut Vec<u8>| {
+        let keys = push_u32s(out, index.iter().map(|(key, _)| *key));
+        let mut start = 0u32;
+        let offsets = push_u32s(
+            out,
+            std::iter::once(0).chain(index.iter().map(|(_, targets)| {
+                start += targets.len() as u32;
+                start
+            })),
+        );
+        let values = push_u32s(out, index.iter().flat_map(|(_, targets)| targets.iter().copied()));
+        (keys, offsets, values)
     };
-    let (lk, lo, lv) = write_index(&leaf_keys, &leaf_map, &mut out);
+    let (lk, lo, lv) = write_index(&leaf, &mut out);
     header[H_OFF_LEAF_KEY] = lk;
     header[H_OFF_LEAF_OFF] = lo;
     header[H_OFF_LEAF_VAL] = lv;
-    let (pk, po, pv) = write_index(&pref_keys, &pref_map, &mut out);
+    let (pk, po, pv) = write_index(&prefix, &mut out);
     header[H_OFF_PREF_KEY] = pk;
     header[H_OFF_PREF_OFF] = po;
     header[H_OFF_PREF_VAL] = pv;
