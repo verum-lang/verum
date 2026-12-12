@@ -5,6 +5,7 @@ import { renderSequence, type ActionSequence } from './sequence-view';
 import { continueSourcePage, projectSourceIndex, workspaceFilePath, type SourcePage } from './project-tree';
 import './style.css';
 import { runtimeSourceLine, runtimeSourceRange } from './runtime';
+import { diagnosticRow, moduleDiagnosticFilters } from './diagnostics';
 import { lintPage, type LintFile, type LintFinding, type LintReport } from './lint';
 import { diagnosticCodeButton, diagnosticContext, formatRelatedLocation, renderDiagnosticExplanation, textEditChanges, type DiagnosticExplanation } from './language';
 import { proofSourceRange } from './proof';
@@ -734,6 +735,7 @@ for (const entry of RESULT_TABS) {
 }
 const lintScope = $<HTMLSelectElement>('diagnostics-scope');
 let lintReport: LintReport | null = null, lintRun = 0, lintBusy = false, lintLimit = 60;
+const moduleFilters = moduleDiagnosticFilters($('diagnostic-filters'), $('diagnostic-status'));
 let fileCount = '…', lintCount = '…';
 function updateFindingCount(count = fileCount) {
   fileCount = count;
@@ -742,6 +744,7 @@ function updateFindingCount(count = fileCount) {
 }
 function showDiagnosticScope(project: boolean) {
   lintScope.value = project ? 'project' : 'file';
+  moduleFilters.setProjectScope(project);
   $('file-findings').hidden = project; $('project-findings').hidden = !project;
   $('inspect-project').hidden = !project; $('lint-filter').hidden = !project;
   updateFindingCount();
@@ -830,7 +833,7 @@ lintScope.addEventListener('change', () => {
 input('lint-filter').addEventListener('input', () => { lintLimit = 60; renderLint(); });
 bind('language-status', () => { showDiagnosticScope(false); resultView(true); setPane('results'); });
 function scheduleAnalysis() {
-  ++analysisGeneration; currentAnalysis = null; $('module-topology').replaceChildren();
+  ++analysisGeneration; currentAnalysis = null; moduleFilters.invalidate(); $('module-topology').replaceChildren();
   proofTargets.begin(languageRevision()); renderProofTargets();
   window.clearTimeout(analysisTimer);
   editor.diagnostics(editor.source(), []);
@@ -864,7 +867,7 @@ async function analyzeSource() {
         next.library_metadata?.sha256 !== currentAnalysis.library_metadata?.sha256) renderAnalysis(next);
   } catch (error) {
     if (generation === analysisGeneration && sameRevision(revision, languageRevision())) {
-      currentAnalysis = null; editor.diagnostics(editor.source(), []);
+      currentAnalysis = null; moduleFilters.invalidate(); editor.diagnostics(editor.source(), []);
       proofTargets.begin(revision); renderProofTargets();
       $('module-topology').replaceChildren(); $('analysis-scope').replaceChildren(); updateFindingCount('…');
       setText($('language-status'), m('Analysis unavailable'));
@@ -913,11 +916,10 @@ function renderAnalysis(snapshot: Analysis) {
     showRange(range);
   };
   proofTargets.accept(revision, snapshot); renderProofTargets();
-  editor.diagnostics(editor.source(), snapshot.diagnostics);
+  const current = () => currentAnalysis === snapshot && sameRevision(revision, languageRevision());
   const dependencyDiagnostics = snapshot.dependency_diagnostics ?? [];
   const count = snapshot.diagnostics.length + dependencyDiagnostics.length;
   setText($('language-status'), count ? m('{count} diagnostics', { count }) : m('No module diagnostics'));
-  updateFindingCount(String(count));
   const scope = $('analysis-scope'), label = analysisScopeLabel(snapshot.analysis_scope);
   if (snapshot.library_metadata && snapshot.analysis_scope === 'project-sources-with-library-metadata') {
     const { sha256, format_version } = snapshot.library_metadata;
@@ -927,14 +929,26 @@ function renderAnalysis(snapshot: Analysis) {
   } else {
     scope.replaceChildren(node('span', '', label));
   }
-  const diagnostics = $('diagnostics-list'); diagnostics.replaceChildren();
+  const list = $('diagnostics-list'); list.replaceChildren();
+  const rows: ReturnType<typeof diagnosticRow>[] = [];
   const workspaceRoot = $('workspace-root').dataset.root || '';
   let contextIndex = 0;
-  const appendDiagnostic = (diagnostic: Analysis['diagnostics'][number], navigate: () => unknown, path = '') => {
-    const entry = button('', navigate, 'diagnostic-item');
+  const checked = (action: () => unknown) => () => {
+    if (!current()) throw new Error(t(m('Diagnostics changed. Select a current finding.')));
+    return action();
+  };
+  const appendDiagnostic = (diagnostic: Analysis['diagnostics'][number], navigate: () => unknown, path?: string) => {
+    const diagnostics = node('div');
+    list.append(diagnostics);
+    const ownerPath = path ?? revision.path;
+    const row = diagnosticRow(diagnostics, diagnostic, ownerPath, path === undefined);
+    rows.push(row);
+    const entry = button('', checked(navigate), 'diagnostic-item');
     const message = node('span', 'diagnostic-message');
     message.append(diagnostic.message);
-    entry.append(node('span', `diagnostic-marker severity-${diagnostic.severity}`, diagnostic.severity === 1 ? '●' : '◇'), message, node('span', 'muted', `${path ? path + ':' : ''}${diagnostic.range.start.line + 1}:${diagnostic.range.start.character + 1}`));
+    const marker = node('span', 'diagnostic-marker lint-severity severity-' + row.level, row.label);
+    setAttribute(marker, 'title', row.label);
+    entry.append(marker, message, node('span', 'muted', `${path ? path + ':' : ''}${diagnostic.range.start.line + 1}:${diagnostic.range.start.character + 1}`));
     const context = diagnosticContext(document, diagnostic);
     const codeButton = diagnostic.code != null
       ? diagnosticCodeButton(document, diagnostic.code, code => { void explainDiagnostic(code); })
@@ -955,9 +969,8 @@ function renderAnalysis(snapshot: Analysis) {
       }
       diagnostics.append(group);
     } else diagnostics.append(entry);
-    const ownerPath = path || currentPath;
     for (const related of diagnostic.relatedInformation ?? []) {
-      const link = button(related.message, () => navigateDefinition(related.location, snapshot.project_revision ?? undefined), 'diagnostic-related');
+      const link = button(related.message, checked(() => navigateDefinition(related.location, snapshot.project_revision ?? undefined)), 'diagnostic-related');
       link.append(node('span', 'muted', formatRelatedLocation(related.location.uri, related.location.range, ownerPath, workspaceRoot)));
       diagnostics.append(link);
     }
@@ -965,11 +978,18 @@ function renderAnalysis(snapshot: Analysis) {
   for (const diagnostic of snapshot.diagnostics) appendDiagnostic(diagnostic, () => reveal(diagnostic.range));
   for (const finding of dependencyDiagnostics) {
     const location = { uri: finding.uri, range: finding.diagnostic.range };
-    const path = workspaceFilePath(finding.uri, $('workspace-root').dataset.root || '') ?? finding.uri;
+    const path = workspaceFilePath(finding.uri, workspaceRoot) ?? finding.uri;
     appendDiagnostic(finding.diagnostic,
       () => navigateDefinition(location, snapshot.project_revision ?? undefined, finding.source_hash), path);
   }
-  if (!count) diagnostics.append(node('p', 'muted', m('No module diagnostics')));
+  let marked: typeof snapshot.diagnostics | undefined;
+  moduleFilters.show(rows, current, (count, local) => {
+    updateFindingCount(count);
+    // Refining a dependency search need not rebuild unchanged editor decorations.
+    if (marked?.length === local.length && marked.every((item, index) => item === local[index])) return;
+    editor.diagnostics(revision.source, local);
+    marked = local;
+  });
   const structure = $('architecture-content'); structure.replaceChildren();
   const receipt = node('div', 'architecture-receipt');
   receipt.append(node('h3', '', m('Declarations and contexts')));
@@ -2771,6 +2791,7 @@ onSessionChange(state => {
     updateDocumentState();
   }
   if (!unlocked) {
+    moduleFilters.invalidate(true);
     ++lintRun; lintReport = null; lintBusy = false; showDiagnosticScope(false);
     $<HTMLButtonElement>('inspect-project').disabled = false;
     $('lint-summary').replaceChildren(); $('lint-results').replaceChildren(); input('lint-filter').value = '';

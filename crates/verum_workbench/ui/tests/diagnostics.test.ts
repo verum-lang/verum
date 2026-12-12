@@ -1,0 +1,158 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import test from 'node:test';
+import { NodeFilter, parseHTML } from 'linkedom';
+import { diagnosticRow, moduleDiagnosticFilters } from '../src/diagnostics.ts';
+import { initializeLanguage, setLocale } from '../src/i18n.ts';
+import { diagnosticContext, diagnosticRelatedList, type Diagnostic } from '../src/language.ts';
+
+const shell = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
+const range = { start: { line: 0, character: 1 }, end: { line: 0, character: 4 } };
+const bad: Diagnostic = { range, severity: 1, code: 'E407', message: 'Unexpected <img> [a.b]',
+  data: { verum: { notes: ['generic mismatch'], help: ['check arguments'] } },
+  relatedInformation: [{ location: { uri: 'file:///root/lib/other.vr', range }, message: 'declared here' }] };
+const warning: Diagnostic = { range, severity: 2, code: 0, message: 'Значение не используется' };
+const dependency: Diagnostic = { range, severity: 1, code: 'E407', message: 'unexpected argument' };
+
+function fixture() {
+  const { document, window } = parseHTML(shell);
+  Object.assign(globalThis, { document, NodeFilter, Node: window.Node, Element: window.Element, CustomEvent: window.CustomEvent });
+  const controls = document.getElementById('diagnostic-filters')!;
+  const query = controls.querySelector('input')!, select = controls.querySelector('select')!;
+  const reset = controls.querySelector('button')!, status = document.getElementById('diagnostic-status')!;
+  const list = document.getElementById('diagnostics-list')!;
+  const filters = moduleDiagnosticFilters(controls, status);
+  const navigated: string[] = [];
+  function row(diagnostic: Diagnostic, path?: string) {
+    const element = document.createElement('div');
+    element.append(diagnostic.message);
+    const details = diagnosticContext(document, diagnostic);
+    const links = diagnosticRelatedList(document, diagnostic, { navigate: target => navigated.push(target.uri) });
+    if (details) element.append(details);
+    if (links) element.append(links);
+    list.append(element);
+    return diagnosticRow(element, diagnostic, path ?? 'src/main.vr', path === undefined);
+  }
+  const rows = [row(bad), row(warning), row(dependency, 'lib/dep.vr')];
+  let current = true;
+  const state = { count: '', editor: [] as Diagnostic[], updates: 0 };
+  function show(items = rows) {
+    list.replaceChildren(...items.map(item => item.element));
+    filters.show(items, () => current, (count, editor) => { Object.assign(state, { count, editor }); state.updates++; });
+  }
+  show();
+  return { controls, query, reset, status, filters, state, list, rows, row, show, navigated,
+    stale() { current = false; },
+    visible: () => rows.filter(item => !item.element.hidden).map(item => item.diagnostic),
+    search(value: string) { query.value = value; query.dispatchEvent(new window.Event('input')); },
+    level(value: number) { select.options[value].selected = true; select.dispatchEvent(new window.Event('change')); },
+    key(key: string, isComposing = false) {
+      const event = Object.assign(new window.Event('keydown', { bubbles: true, cancelable: true }), { key, isComposing });
+      query.dispatchEvent(event);
+      return event.defaultPrevented;
+    },
+  };
+}
+
+test('module and dependency results use literal terms, code, paths and severity in source order', () => {
+  const f = fixture();
+  assert.equal(f.state.count, '3');
+  assert.deepEqual(f.state.editor, [bad, warning]);
+  assert.ok(f.reset.disabled);
+  f.search(' e407   UnEXPECTED ');
+  assert.deepEqual(f.visible(), [bad, dependency]);
+  assert.equal(f.state.count, '2/3');
+  assert.deepEqual(f.state.editor, [bad]);
+  f.search('LIB\\dep.vr');
+  assert.deepEqual(f.visible(), [dependency]);
+  assert.deepEqual(f.state.editor, []);
+  f.level(2);
+  assert.equal(f.state.count, '0/3');
+  assert.equal(f.status.textContent, 'No matching findings');
+  f.search(' ЗНАЧЕНИЕ 0 src/main.vr');
+  assert.deepEqual(f.visible(), [warning]);
+  assert.deepEqual(f.state.editor, [warning]);
+  f.filters.setProjectScope(true);
+  assert.ok(f.controls.hidden);
+  assert.deepEqual(f.state.editor, [bad, warning]);
+  f.filters.setProjectScope(false);
+  assert.deepEqual(f.state.editor, [warning]);
+  f.reset.click();
+  assert.ok(f.reset.disabled);
+  assert.deepEqual(f.visible(), [bad, warning, dependency]);
+  assert.equal(f.state.count, '3');
+});
+
+test('filtering keeps expanded notes and related navigation with their parent and never parses markup', () => {
+  const f = fixture();
+  const details = f.list.querySelector('dl')!;
+  const link = f.list.querySelector('button')!;
+  f.search('.*');
+  assert.deepEqual(f.visible(), []);
+  assert.equal(link.closest('[hidden]'), f.rows[0].element);
+  f.search('<img> [a.b] generic declared');
+  assert.deepEqual(f.visible(), [bad]);
+  assert.equal(f.list.querySelector('img'), null);
+  assert.equal(f.list.querySelector('dl'), details);
+  assert.equal(f.rows[0].element.hidden, false);
+  assert.equal(details.hidden, false);
+  assert.equal(f.list.querySelector('button'), link);
+  link.click();
+  assert.deepEqual(f.navigated, ['file:///root/lib/other.vr']);
+});
+
+test('Escape clears active filters only and does not intercept F8 or composition', () => {
+  const f = fixture();
+  assert.equal(f.key('Escape'), false);
+  f.search('absent');
+  f.level(3);
+  assert.equal(f.key('F8'), false);
+  assert.equal(f.key('Escape', true), false);
+  assert.equal(f.state.count, '0/3');
+  assert.equal(f.key('Escape'), true);
+  assert.equal(f.query.value, '');
+  assert.equal(f.state.count, '3');
+  assert.equal(f.key('Escape'), false);
+});
+
+test('stale or invalidated snapshots cannot republish old ranges or replace pending analysis', () => {
+  const f = fixture();
+  f.stale();
+  f.search('E407');
+  assert.equal(f.state.updates, 1);
+  assert.deepEqual(f.visible(), [bad, warning, dependency]);
+  f.filters.invalidate();
+  f.list.textContent = 'Waiting…';
+  f.level(2);
+  assert.ok(f.status.hidden);
+  assert.equal(f.list.textContent, 'Waiting…');
+  assert.equal(f.state.updates, 1);
+  f.filters.invalidate(true);
+  assert.equal(f.query.value, '');
+  assert.ok(f.reset.disabled);
+});
+
+test('reanalysis retains filters and distinguishes no matches from no diagnostics in both languages', () => {
+  const f = fixture();
+  initializeLanguage();
+  setLocale('en');
+  f.level(4);
+  f.filters.invalidate();
+  f.show([f.row({ range, message: 'info' }), f.row({ range, severity: 4, message: 'hint' })]);
+  assert.equal(f.state.count, '1/2');
+  assert.equal(f.state.editor[0].message, 'hint');
+  assert.equal(f.status.textContent, '1 of 2 diagnostics');
+  f.level(3);
+  assert.equal(f.state.editor[0].message, 'info');
+  f.search('absent');
+  assert.equal(f.status.textContent, 'No matching findings');
+  setLocale('ru');
+  assert.equal(f.status.textContent, 'Совпадений нет');
+  assert.equal(f.query.placeholder, 'Код, сообщение или путь');
+  assert.equal(f.reset.textContent, 'Сбросить фильтры');
+  f.show([]);
+  assert.equal(f.state.count, '0');
+  assert.deepEqual(f.state.editor, []);
+  setLocale('en');
+  assert.equal(f.status.textContent, 'No module diagnostics');
+});

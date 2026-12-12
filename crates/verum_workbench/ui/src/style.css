@@ -986,6 +986,11 @@ dialog:has(.change-review) h2 { font-size: 15px; overflow-wrap: anywhere; }
 .lint-toolbar { flex-wrap: wrap; margin-block-end: 10px; }
 .lint-toolbar select { width: auto; }
 .lint-toolbar input { flex: 1 1 12ch; min-width: 8ch; }
+#diagnostic-filters { display: flex; flex: 1 1 38ch; min-width: 0; align-items: center; flex-wrap: wrap; gap: 6px; }
+#diagnostic-query { flex-basis: 21ch; }
+#diagnostic-level { max-width: 100%; }
+#diagnostics-list .diagnostic-item .muted { max-width: 45%; overflow-wrap: anywhere; }
+#diagnostics-list .diagnostic-related .muted { min-width: 0; }
 .lint-file h3, .lint-rule, .lint-preview code, .lint-patch pre { font-family: var(--font-code); overflow-wrap: anywhere; }
 .lint-file h3 { font-size: 12px; margin: 14px 0 4px; }
 .lint-rule { display: block; color: var(--accent-text); font-size: 11px; }
@@ -995,6 +1000,8 @@ dialog:has(.change-review) h2 { font-size: 15px; overflow-wrap: anywhere; }
 .lint-severity { min-width: 1ch; font-size: 0; }
 .lint-severity::before { content: '◇'; font-size: var(--font-size-caption); }
 .lint-severity.severity-1::before { content: '●'; color: var(--danger); }
+.lint-severity.severity-3::before { content: 'ⓘ'; color: var(--accent-text); }
+.lint-severity.severity-4::before { content: '○'; color: var(--muted); }
 .lint-patch pre { white-space: pre-wrap; padding: 6px 10px; margin: 0; border-inline-start: 2px solid currentColor; }
 .lint-remove { color: var(--danger); }
 .lint-add { color: var(--accent-text); }
