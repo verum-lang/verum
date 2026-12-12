@@ -43,17 +43,26 @@ fn imported_sum_copies_cannot_replace_the_owning_declaration() {
         let modules = if reverse { [&owner, &foreign, &consumer] } else { [&consumer, &foreign, &owner] };
         for module in modules { builder.add_module(&module.name, module, &[]).unwrap(); }
         let metadata = verum_compiler::archive_metadata::archive_to_core_metadata(&builder.finish()).expect("valid archive metadata");
-        let payload = |key: &str| {
-            let descriptor = metadata.types.get(&Text::from(key)).unwrap();
+        let declaration = |key: &str| {
+            let descriptor = metadata.types.get(&Text::from(key)).unwrap_or_else(|| {
+                panic!("missing {key} for {declaring_module} (reverse={reverse})")
+            });
+            let origin = descriptor.origin_module_path.as_ref().unwrap_or(&descriptor.module_path);
             let TypeDescriptorKind::Variant { cases } = &descriptor.kind else { panic!("expected sum") };
             let Some(VariantPayload::Record(fields)) = &cases[0].payload else { panic!("expected record payload") };
-            fields[0].ty.as_str()
+            (origin.as_str(), fields[0].ty.as_str())
         };
-        assert_eq!(payload("owner.Fault"), "Slot<Int>");
-        assert_eq!(payload(&format!("{declaring_module}.Fault")), "Slot<Int>");
-        assert_eq!(payload("aaa.Fault"), "Slot<Int>", "transitive copies use their source declaration");
-        assert_eq!(payload("foreign.Fault"), "Text", "homonyms retain independent owners");
-        assert_eq!(payload("Fault"), "Slot<Int>", "the ambient binding retains its original owner");
+        let expected = (declaring_module, "Slot<Int>");
+        assert_eq!(declaration("owner.Fault"), expected);
+        assert_eq!(declaration(&format!("{declaring_module}.Fault")), expected);
+        assert_eq!(declaration("Fault"), expected, "ambient binding lost its source declaration");
+        assert_eq!(declaration("foreign.Fault"), ("foreign", "Text"));
+        // The consumer carries a transitive copy for its local type table.
+        // No declaration or public mount gives aaa a Fault of its own.
+        assert!(
+            !metadata.types.contains_key(&Text::from("aaa.Fault")),
+            "an imported copy manufactured an export for aaa"
+        );
       }
     }
 }
