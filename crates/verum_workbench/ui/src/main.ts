@@ -5,7 +5,7 @@ import { renderSequence, type ActionSequence } from './sequence-view';
 import { continueSourcePage, projectSourceIndex, workspaceFilePath, type SourcePage } from './project-tree';
 import './style.css';
 import { runtimeSourceLine, runtimeSourceRange } from './runtime';
-import { diagnosticRow, moduleDiagnosticFilters } from './diagnostics';
+import { diagnosticCopyButton, diagnosticRow, moduleDiagnosticFilters } from './diagnostics';
 import { lintPage, type LintFile, type LintFinding, type LintReport } from './lint';
 import { diagnosticCodeButton, diagnosticContext, formatRelatedLocation, renderDiagnosticExplanation, textEditChanges, type DiagnosticExplanation } from './language';
 import { proofSourceRange } from './proof';
@@ -953,22 +953,20 @@ function renderAnalysis(snapshot: Analysis) {
     const codeButton = diagnostic.code != null
       ? diagnosticCodeButton(document, diagnostic.code, code => { void explainDiagnostic(code); })
       : null;
-    if (context || codeButton) {
-      const group = node('div', 'diagnostic-finding');
-      if (codeButton) group.append(codeButton);
-      group.append(entry);
-      if (context) {
-        context.id = `diagnostic-context-${contextIndex++}`; context.hidden = true;
-        const toggle = iconButton('chevronRight', m('Compiler details'), () => {
-          context.hidden = !context.hidden;
-          toggle.setAttribute('aria-expanded', String(!context.hidden));
-        });
-        toggle.setAttribute('aria-controls', context.id); toggle.setAttribute('aria-expanded', 'false');
-        setAttribute(toggle, 'aria-label', m('Compiler details for {message}', { message: diagnostic.message }));
-        group.append(toggle, context);
-      }
-      diagnostics.append(group);
-    } else diagnostics.append(entry);
+    const group = node('div', 'diagnostic-finding');
+    if (codeButton) group.append(codeButton);
+    group.append(entry, diagnosticCopyButton(row, workspaceRoot, { iconButton, current, notice, announce }));
+    if (context) {
+      context.id = `diagnostic-context-${contextIndex++}`; context.hidden = true;
+      const toggle = iconButton('chevronRight', m('Compiler details'), () => {
+        context.hidden = !context.hidden;
+        toggle.setAttribute('aria-expanded', String(!context.hidden));
+      });
+      toggle.setAttribute('aria-controls', context.id); toggle.setAttribute('aria-expanded', 'false');
+      setAttribute(toggle, 'aria-label', m('Compiler details for {message}', { message: diagnostic.message }));
+      group.append(toggle, context);
+    }
+    diagnostics.append(group);
     for (const related of diagnostic.relatedInformation ?? []) {
       const link = button(related.message, checked(() => navigateDefinition(related.location, snapshot.project_revision ?? undefined)), 'diagnostic-related');
       link.append(node('span', 'muted', formatRelatedLocation(related.location.uri, related.location.range, ownerPath, workspaceRoot)));

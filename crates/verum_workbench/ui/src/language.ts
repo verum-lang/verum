@@ -228,21 +228,30 @@ export function renderDiagnosticExplanation(doc: Document, explanation: Diagnost
   return root;
 }
 
-export function diagnosticContext(doc: Document, diagnostic: Diagnostic): HTMLElement | null {
+// The disclosure and the copied report use the same ordered compiler details.
+export function diagnosticDetails(diagnostic: Diagnostic) {
   const evidence = diagnostic.data?.verum;
-  if (!evidence) return null;
-  const context = doc.createElement('dl');
-  context.className = 'diagnostic-context';
-  for (const [title, messages] of [[m('Context'), evidence.notes], [m('Suggested action'), evidence.help]] as const) {
+  const details = [];
+  for (const [title, messages] of [[m('Context'), evidence?.notes], [m('Suggested action'), evidence?.help]] as const) {
     if (!Array.isArray(messages)) continue;
     const lines = messages.filter(message => typeof message === 'string' && message.trim());
-    if (!lines.length) continue;
+    if (lines.length) details.push({ title, lines });
+  }
+  return details;
+}
+
+export function diagnosticContext(doc: Document, diagnostic: Diagnostic): HTMLElement | null {
+  const details = diagnosticDetails(diagnostic);
+  if (!details.length) return null;
+  const context = doc.createElement('dl');
+  context.className = 'diagnostic-context';
+  for (const { title, lines } of details) {
     const term = doc.createElement('dt'); term.textContent = t(title); context.append(term);
     for (const message of lines) {
       const detail = doc.createElement('dd'); detail.textContent = message; context.append(detail);
     }
   }
-  return context.childElementCount ? context : null;
+  return context;
 }
 export type RecordMember = { name: string; selection_range: Range; annotation: { source: string; range: Range }; depends_on: number[] | null };
 export type ArchitectureAnnotation = {
