@@ -1855,17 +1855,10 @@ enum Commands {
         #[clap(long = "mls-coverage")]
         mls_coverage: bool,
 
- /// Proof-honesty audit (M0.G): walk every public theorem /
- /// axiom in the project and classify each by proof-body shape
- /// — `axiom-placeholder` / `theorem-no-proof-body` /
- /// `theorem-trivial-true` / `theorem-axiom-only` /
- /// `theorem-multi-step`. Emits per-row classification + by-
- /// lineage totals (msfs / diakrisis subpath partition) to
- /// `audit-reports/proof-honesty.json` (schema_version=1).
- ///
- /// Mirrors the stand-alone Python walker
- /// `verum-msfs-corpus/tools/proof_honesty_audit.py` (M0.E),
- /// now first-class via the verum CLI.
+        /// Inventory top-level proofs and axioms by syntax. This does not
+        /// replay certificates or determine trusted dependencies. With
+        /// --format json, print the inventory to stdout. Exit nonzero on
+        /// parse failures or rejected declarations.
         #[clap(long)]
         proof_honesty: bool,
 

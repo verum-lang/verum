@@ -525,7 +525,7 @@ impl AuditGate for ProofHonestyGate {
         "proof-honesty"
     }
     fn description(&self) -> &'static str {
-        "Proof-honesty audit: every theorem with `Admitted.`/`sorry` carries a structured admit reason."
+        "Inventory proof syntax, axiom declarations and source errors without kernel replay."
     }
     fn run(&self, format: AuditFormat) -> Result<()> {
         super::audit::audit_proof_honesty_with_format(format)
