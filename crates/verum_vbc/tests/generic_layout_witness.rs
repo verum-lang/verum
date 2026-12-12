@@ -50,7 +50,23 @@ fn layout_intrinsics_and_properties_share_exact_generic_witnesses() {
         fn direct_probe() -> Int { Word.bits }
         fn vbc_probe() -> Int { @vbc(BITS_OF, Word) }
     "#;
-    let module = compile(source);
+    // This VBC fixture bypasses source checking. The parser alone must
+    // not be able to publish meta functions as checked declarations.
+    let mut ast = Parser::new(source).parse_module().expect("layout declarations");
+    let unchecked = VbcCodegen::new().compile_module(&ast).unwrap();
+    let error = verum_vbc::serialize::serialize_module(&unchecked).unwrap_err();
+    assert!(error.to_string().contains("pure write evidence"), "{error}");
+
+    // The four fixture bodies are parameterless queries of a type. Supply
+    // the same receipt as the declaration checker for those bodies only.
+    use verum_ast::source_signature::{PureWriteEvidence, set_pure_write_evidence};
+    for (item, expected) in ast.items.iter_mut().take(4).zip(["size_of", "align_of", "stride_of", "bits_of"]) {
+        let verum_ast::ItemKind::Function(function) = &mut item.kind else { panic!("query") };
+        assert_eq!(function.name.as_str(), expected);
+        assert!(function.is_meta && function.params.is_empty());
+        set_pure_write_evidence(function, PureWriteEvidence::Body);
+    }
+    let module = VbcCodegen::new().compile_module(&ast).unwrap();
     for module in [module.clone(), roundtrip(&module)] {
         assert_eq!(run(module.clone(), "intrinsic_probe"), 22);
         assert_eq!(run(module.clone(), "property_probe"), 16);
@@ -593,6 +609,22 @@ fn reference_name_uses_the_existing_explicit_property_semantics() {
         .expect("explicit property");
     assert_eq!(actual.bytecode, explicit.bytecode);
     assert!(actual.strings.iter().eq(explicit.strings.iter()));
+    for module in [&actual, &explicit] {
+        let code = verum_vbc::bytecode::decode_instructions(&module.bytecode).unwrap();
+        assert!(code.iter().any(|op| matches!(op, verum_vbc::Instruction::TypeInspect { .. })));
+        assert!(!code.iter().any(|op| matches!(op, verum_vbc::Instruction::CloneTyped { .. })));
+    }
+}
+
+#[test]
+fn a_value_field_named_like_a_query_keeps_its_copy_boundary() {
+    let source = r#"type Entry is {name:Text}; fn label(entry:Entry)->Text {entry.name}
+        fn probe()->Int { let entry=Entry{name:"item"}; if label(entry)=="item" {37} else {0} }"#;
+    let module = compile(source);
+    let code = verum_vbc::bytecode::decode_instructions(&module.bytecode).unwrap();
+    assert!(code.iter().any(|op| matches!(op, verum_vbc::Instruction::CloneTyped { .. })));
+    assert!(!code.iter().any(|op| matches!(op, verum_vbc::Instruction::TypeInspect { .. })));
+    assert_eq!(run(roundtrip(&module), "probe"), 37);
 }
 
 #[test]
@@ -738,7 +770,8 @@ fn module_alias_publication_does_not_export_nested_leaves() {
         codegen.compile_module(&ast).expect("compile declarations");
         let probe = Parser::new("short.Cell.size").parse_expr().expect("property grammar");
         let error = codegen.compile_expr(&probe).expect_err("a nested child has no bare namespace binding");
-        assert!(error.to_string().contains("short"), "{source}: {error}");
+        let message = error.to_string();
+        assert!(message.contains("mount `child`") && message.contains("mounted as `short`"), "{source}: {message}");
     }
 }
 

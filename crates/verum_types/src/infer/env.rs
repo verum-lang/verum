@@ -12684,11 +12684,10 @@ with .to_float() or .to_int() (at {:?})",
                 // typecheck without needing each alias to explicitly
                 // `implement Numeric`.
                 TypeProperty::Bits => {
-                    if matches!(
-                        resolved_ty,
-                        Type::Int | Type::Float | Type::Bool | Type::Char
-                    ) || Self::is_sized_integer_type(&resolved_ty)
-                        || Self::is_float_like_type(&resolved_ty)
+                    // Resolve transparent aliases through their actual declarations,
+                    // just as for bounds. A numeric-looking leaf alone is not evidence.
+                    let scalar = self.unifier.normalize_aliases(&resolved_ty);
+                    if matches!(scalar, Type::Var(_)) || self.forwarding_scalar(&scalar)
                         || self
                             .protocol_checker
                             .read()
@@ -12705,7 +12704,7 @@ with .to_float() or .to_int() (at {:?})",
                             code: verum_common::Text::from("E428"),
                             msg: verum_common::Text::from(format!(
                                 "type property `bits` is only valid for sized numeric types, but `{}` is not one\n  \
-                                 help: `.bits` is defined on Int, Float, Bool, Char and the sized integer/float types",
+                                 help: `.bits` is defined on scalar types and their transparent aliases",
                                 resolved_ty
                             )),
                             span,

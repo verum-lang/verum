@@ -10,10 +10,11 @@ impl VbcCodegen {
         use verum_ast::{ExprKind, TypeProperty};
         let (ty, property) = match &expr.kind {
             ExprKind::TypeProperty { ty, property } => (ty.clone(), *property),
-            ExprKind::Field { expr, field } => (
-                self.declaration_property_operand_in_scope(expr, self.ctx.current_source_module.as_deref(), true)?,
-                TypeProperty::from_str(field.as_str())?,
-            ),
+            ExprKind::Field { expr, field } => {
+                let property = TypeProperty::from_str(field.as_str())?;
+                let operand = self.declaration_property_operand(expr)?;
+                (operand, property)
+            }
             _ => return None,
         };
         Some(TypeRef::Concrete(match property {

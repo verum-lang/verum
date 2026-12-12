@@ -350,12 +350,9 @@ impl VbcCodegen {
     /// file owner is not a lexical parent, and cycles never authorize a name.
     /// The selected path still requires ordinary declaration/visibility checks.
     pub fn source_mount_binding(&self, owner: &str, name: &str) -> Option<Option<&Text>> {
-        // Count expressions name the anonymous source owner with an empty
-        // path; declaration mounts use its configured output owner. This is
-        // the same root scope, not a fallback to an enclosing named file.
-        let mut scope = if owner.is_empty() && self.source_module_root().is_empty() {
-            self.config.module_name.as_str()
-        } else { owner };
+        // Source collection stores the anonymous unit at the empty path.
+        // The output name can also be a real, unrelated inline module.
+        let mut scope = owner;
         let mut visited = Set::new();
         loop {
             if !visited.insert(scope) { return Some(None); }
@@ -1165,7 +1162,14 @@ impl VbcCodegen {
             match self.resolve_source_value_export_ref(path, owner) {
                 Ok(Some(candidate)) => candidates.push(candidate),
                 Ok(None) => {}
-                Err(message) => return Some(Err(invalid(message))),
+                Err(message) => {
+                    let detail = if path.as_str().rsplit('.').next() == Some(name) {
+                        message
+                    } else {
+                        format!("{message} (mounted as `{name}`)")
+                    };
+                    return Some(Err(invalid(detail)));
+                }
             }
         }
         // Separate named mounts may bind a type and a value under one name.

@@ -126,3 +126,18 @@ fn an_anonymous_units_mount_is_shared_by_layout_and_count_queries() {
     let module = VbcCodegen::new().compile_module(&ast).expect("anonymous owner mount");
     assert_eq!(run(&module,"probe"),32);
 }
+
+#[test]
+fn an_inline_main_cannot_donate_its_alias_to_the_anonymous_unit() {
+    let source = r#"
+        module main {
+            module nested { public const WIDTH:Int = 9; }
+            mount nested as short;
+        }
+        type Buffer is [Int;short.WIDTH];
+        fn probe()->Int { Buffer.size }
+    "#;
+    let ast = Parser::new(source).parse_module().expect("anonymous source grammar");
+    let error = VbcCodegen::new().compile_module(&ast).expect_err("private mount must stay in main");
+    assert!(error.to_string().contains("array count"), "{error}");
+}

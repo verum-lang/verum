@@ -38,7 +38,10 @@ impl BoundMethodValue {
 impl VbcCodegen {
     pub(super) fn is_produced_member_value(&self, expr: &Expr, expected: Option<&TypeRef>) -> bool {
         let expr = Self::normalized_place(expr);
+        // A type property produces its result. The field spelling of a
+        // query such as `(&Int).name` does not borrow a field of an owner.
         self.is_declared_unit_constructor_value(expr)
+            || self.type_property_result(expr).is_some()
             || matches!(&expr.kind, ExprKind::Field { expr: base, field }
                 if self.bound_method_value(base, field.as_str(), expected).is_ok_and(|value| value.is_some()))
     }
