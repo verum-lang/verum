@@ -76,6 +76,13 @@ pub fn run(
         "Duration",
         &format!("{:.2}s", result.total_time.as_secs_f64()),
     );
+    ui::detail(
+        "Modules with unavailable operations",
+        &result.unavailable_module_count().to_string(),
+    );
+    if verbose {
+        eprintln!("{}", result.unavailable_report_line());
+    }
 
     Ok(())
 }

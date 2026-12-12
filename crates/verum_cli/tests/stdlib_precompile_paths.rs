@@ -1,7 +1,52 @@
 //! T2279: actual CLI option routing must reach producer validation outside a workspace.
-//! These controls do not compile a reduced stdlib or claim archive qualification.
+//! Fixtures exercise the producer on small source trees outside the checkout.
 use std::process::Command;
 use tempfile::TempDir;
+
+fn unavailable_report(log: &str) -> Option<serde_json::Value> {
+    let mut reports = log.lines().filter_map(|s| s.strip_prefix("[stdlib-unavailable] "));
+    let value = serde_json::from_str(reports.next()?).expect("JSON report");
+    assert!(reports.next().is_none(), "{log}");
+    Some(value)
+}
+
+#[test]
+fn published_archive_reports_each_unavailable_site_even_with_tracing_off() {
+    let root = TempDir::new().unwrap();
+    let core = root.path().join("core");
+    std::fs::create_dir(&core).unwrap();
+    std::fs::write(core.join("mod.vr"), "module core; public module sample;").unwrap();
+    let source = r#"module core.sample;
+        public fn first(n: Int) -> Int { @intrinsic("test.no_such_op", n) }
+        public fn second(n: Int) -> Int { @intrinsic("test.no_such_op", n) }"#;
+    std::fs::write(core.join("sample.vr"), source).unwrap();
+    let archive = root.path().join("runtime.vbca");
+    let output = Command::new(env!("CARGO_BIN_EXE_verum"))
+        .env("RUST_LOG", "off")
+        .env("NO_COLOR", "1")
+        .args(["stdlib", "precompile", "--verbose", "--stdlib-path"])
+        .arg(&core)
+        .arg("--out")
+        .arg(&archive)
+        .current_dir(root.path())
+        .output()
+        .unwrap();
+    let log = verum_common::Text::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{log}");
+    let summary = verum_common::Text::from_utf8_lossy(&output.stdout);
+    assert!(summary.as_str().lines().any(|s| s.trim() == "Modules with unavailable operations 1"), "{summary}");
+    assert!(archive.with_added_extension("receipt").is_file());
+    let report = unavailable_report(&log).expect("verbose publication report");
+    assert_eq!(report["affected_modules"], 1);
+    let sites = report["operations"].as_array().unwrap();
+    assert_eq!(sites.len(), 2);
+    for ((site, (offset, _)), name) in sites.iter().zip(source.match_indices('@')).zip(["first", "second"]) {
+        assert_eq!(site["module"], "core.sample");
+        assert_eq!(site["function"].as_str().unwrap().rsplit('.').next(), Some(name));
+        assert_eq!(site["offset"], offset);
+        assert_eq!(site["operation"], r#"@intrinsic("test.no_such_op")"#);
+    }
+}
 
 #[test]
 fn worker_budget_preserves_production_success_and_refusal() {
@@ -21,11 +66,18 @@ fn worker_budget_preserves_production_success_and_refusal() {
             let archive = root.path().join(format!("{valid}-{threads}.vbca"));
             let output = Command::new(env!("CARGO_BIN_EXE_verum"))
                 .env_remove("RUST_MIN_STACK")
+                .env("NO_COLOR", "1")
                 .args(["stdlib", "precompile", "--stdlib-path"]).arg(&core)
                 .arg("--out").arg(&archive).args(["--threads", threads])
+                .args((threads == "3").then_some("--verbose"))
                 .current_dir(root.path()).output().unwrap();
             let error = verum_common::Text::from_utf8_lossy(&output.stderr);
             assert_eq!(output.status.code(), Some(if valid { 0 } else { 1 }), "{error}");
+            let summary = verum_common::Text::from_utf8_lossy(&output.stdout);
+            assert_eq!(summary.as_str().lines().any(|s| s.trim() == "Modules with unavailable operations 0"), valid, "{summary}");
+            let expected = (valid && threads == "3")
+                .then(|| serde_json::json!({"affected_modules": 0, "operations": []}));
+            assert_eq!(unavailable_report(&error), expected, "{error}");
             for artifact in [&archive, &archive.with_extension("core_metadata"),
                 &archive.with_extension("symbol_graph"), &archive.with_added_extension("receipt")] {
                 assert_eq!(artifact.exists(), valid, "{}: {error}", artifact.display());

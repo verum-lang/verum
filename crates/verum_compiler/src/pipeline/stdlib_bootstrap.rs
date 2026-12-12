@@ -30,7 +30,7 @@ use verum_modules::{
     ModuleInfo, ModulePath, extract_exports_from_module, resolve_glob_reexports,
     resolve_specific_reexport_kinds,
 };
-use verum_vbc::codegen::{ForeignInterfaces, VbcCodegen};
+use verum_vbc::codegen::{ForeignInterfaces, VbcCodegen, context::UnavailableOperation};
 
 use super::BuildMode;
 use crate::core_compiler::{CoreConfig, StdlibCompilationResult, StdlibModule, StdlibModuleResolver};
@@ -257,6 +257,7 @@ impl<'s> CompilationPipeline<'s> {
         let start = std::time::Instant::now();
         let mut phase = self.session.measure_phase("Stdlib discovery");
         let mut module_times = std::collections::HashMap::new();
+        let mut unavailable_operations = List::new();
         let BootstrapSources { modules: modules_to_compile, groups: mut all_parsed_modules, mut selected } =
             self.read_bootstrap_sources(&config, origin, &mut phase)?;
         phase.next("Stdlib source admission");
@@ -717,7 +718,7 @@ one module and therefore never seeded",
             let ast_modules: Vec<_> = ast_modules_with_paths.iter()
                 .map(|file| (file.owner.as_str(), &file.ast)).collect();
 
-            let (vbc_module, funcs) = match self.compile_core_module_from_ast(
+            let (vbc_module, funcs, unavailable) = match self.compile_core_module_from_ast(
                 module,
                 ast_modules.as_slice(),
                 &config,
@@ -734,6 +735,7 @@ one module and therefore never seeded",
                 Err(error) => return Err(error),
             };
             functions_compiled += funcs;
+            unavailable_operations.extend(unavailable);
 
             // [diag] VERUM_DUMP_FN=<substring>: print the disassembly
             // of every just-compiled function whose header matches —
@@ -807,7 +809,10 @@ one module and therefore never seeded",
         let mut profile = self.session.current_metrics();
         profile.total_duration = total_time;
         profile.finalize();
+        unavailable_operations.sort_unstable();
+        unavailable_operations.dedup();
         Ok(StdlibCompilationResult {
+            unavailable_operations,
             modules_compiled: self.compiled_stdlib_modules.len(),
             functions_compiled,
             total_time,
@@ -1975,7 +1980,7 @@ one module and therefore never seeded",
         config: &CoreConfig,
         target: &verum_ast::cfg::TargetConfig,
         declaration_interfaces: &[verum_vbc::VbcModule],
-    ) -> Result<(verum_vbc::VbcModule, usize)> {
+    ) -> Result<(verum_vbc::VbcModule, usize, List<UnavailableOperation>)> {
         use verum_vbc::codegen::CodegenConfig;
 
         // Configure VBC codegen
@@ -2298,7 +2303,8 @@ one module and therefore never seeded",
             }
         }
 
-        Ok((merged_vbc, total_func_count))
+        let unavailable = std::mem::take(&mut codegen.ctx_mut().unavailable_operations);
+        Ok((merged_vbc, total_func_count, unavailable))
     }
 
     /// Build the VBC archive from compiled stdlib modules.

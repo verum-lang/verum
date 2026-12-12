@@ -2626,7 +2626,7 @@ enum StdlibSub {
         #[clap(long, value_name = "N")]
         threads: Option<std::num::NonZeroUsize>,
 
-        /// Verbose progress output.
+        /// Include progress and a machine-readable list of unavailable operations on stderr.
         #[clap(long)]
         verbose: bool,
     },

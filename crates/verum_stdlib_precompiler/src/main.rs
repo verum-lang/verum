@@ -96,6 +96,9 @@ fn run() -> Result<()> {
     let result = verum_compiler::precompile::precompile_stdlib(&cfg)
         .context("precompile_stdlib failed")?;
 
+    // Emit only after the archive, sidecars and receipt pass readback.
+    // The full roster must be available even when tracing is filtered.
+    eprintln!("{}", result.unavailable_report_line());
     eprintln!(
         "verum_stdlib_precompiler: {} modules, {} functions in {:?}, {} bytes",
         result.modules_compiled,

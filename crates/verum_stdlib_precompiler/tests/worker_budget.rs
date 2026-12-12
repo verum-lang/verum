@@ -19,6 +19,11 @@ fn bootstrap_uses_the_requested_worker_budget_and_refuses_invalid_counts() {
         assert_eq!(output.status.code(), Some(if valid { 0 } else { 1 }), "{error}");
         assert_eq!(output_dir.join("runtime.vbca").is_file(), valid);
         assert_eq!(output_dir.join("runtime.vbca.receipt").is_file(), valid);
+        assert_eq!(error.matches("[stdlib-unavailable] ").count(), usize::from(valid));
+        if valid {
+            assert!(error.contains(r#""affected_modules":0"#), "{error}");
+            assert!(error.contains(r#""operations":[]"#), "{error}");
+        }
         if !valid {
             assert!(error.contains("VERUM_PRECOMPILE_THREADS must be a positive integer"), "{error}");
             assert!(!output_dir.exists());

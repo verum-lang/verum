@@ -126,10 +126,33 @@ pub struct StdlibCompilationResult {
     pub output_path: PathBuf,
     /// Output archive size in bytes
     pub output_size: u64,
+    /// Unsupported operations reported by VBC generation, sorted by source
+    /// module and location. A successful archive publication may contain them.
+    pub unavailable_operations: List<verum_vbc::codegen::context::UnavailableOperation>,
     /// Any warnings generated
     pub warnings: List<Diagnostic>,
     /// Any errors generated (in strict mode)
     pub errors: List<Diagnostic>,
+}
+
+impl StdlibCompilationResult {
+    /// Count lexical owners, not archive groups or callers of the same operation.
+    pub fn unavailable_module_count(&self) -> usize {
+        self.unavailable_operations
+            .as_slice()
+            .chunk_by(|a, b| a.module == b.module)
+            .count()
+    }
+
+    /// The bootstrap tool and the verbose CLI publish the same report. A
+    /// missing line must be distinguishable from a verified empty roster.
+    pub fn unavailable_report_line(&self) -> verum_common::Text {
+        let report = serde_json::json!({
+            "affected_modules": self.unavailable_module_count(),
+            "operations": self.unavailable_operations,
+        });
+        format!("[stdlib-unavailable] {report}").into()
+    }
 }
 
 /// Module definition for stdlib
