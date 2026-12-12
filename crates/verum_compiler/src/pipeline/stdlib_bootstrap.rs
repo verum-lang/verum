@@ -2305,9 +2305,8 @@ one module and therefore never seeded",
     fn build_stdlib_archive(&self, config: &CoreConfig) -> Result<verum_vbc::VbcArchive> {
         use verum_vbc::{ArchiveBuilder, ArchiveFlags};
 
-        // Compress stdlib archive modules with zstd so `runtime.vbca` stays well
-        // below platform object/section limits (~400 MB vs ~4.9 GB uncompressed,
-        // which overflows Mach-O 32-bit section limits on macOS and causes SIGBUS).
+        // Keep member bytes compressed while building. Shared ranges are
+        // selected once, after all type and string table indices are final.
         let mut flags = ArchiveFlags::IS_STDLIB | ArchiveFlags::COMPRESSED;
         if config.debug_info {
             flags |= ArchiveFlags::DEBUG_INFO;
@@ -2354,7 +2353,9 @@ one module and therefore never seeded",
             }
         }
 
-        Ok(builder.finish())
+        let mut archive = builder.finish();
+        archive.compact()?;
+        Ok(archive)
     }
 }
 

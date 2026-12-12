@@ -164,11 +164,7 @@ impl std::error::Error for CtxLoadError {
 /// diagnostic only; compatibility and validation belong to the VBC decoder.
 fn decode_archive_module(archive: &VbcArchive, index: usize) -> Result<VbcModule, CtxLoadError> {
     archive.load_module_by_index(index).map_err(|source| {
-        let data = archive.get_module_data(index);
-        let decompressed = data.filter(|_| archive.is_compressed())
-            .and_then(|bytes| verum_vbc::archive::decompress_data(bytes).ok());
-        let bytes = if archive.is_compressed() { decompressed.as_deref() } else { data };
-        let module_schema = bytes.and_then(|bytes| {
+        let module_schema = archive.member_bytes(index).ok().and_then(|bytes| {
             let header = bytes.get(..8)?;
             (header[..4] == verum_vbc::format::MAGIC).then(|| (
                 u16::from_le_bytes([header[4], header[5]]),

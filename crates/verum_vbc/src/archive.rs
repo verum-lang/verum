@@ -172,7 +172,23 @@ pub const ARCHIVE_MAGIC: [u8; 4] = [0x56, 0x42, 0x43, 0x41]; // "VBCA"
 /// Archive format major version
 pub const ARCHIVE_VERSION_MAJOR: u16 = 1;
 /// Archive format minor version
-pub const ARCHIVE_VERSION_MINOR: u16 = 0;
+pub const ARCHIVE_VERSION_MINOR: u16 = 1;
+
+#[cfg(feature = "compression")]
+mod compact;
+
+fn check_storage_version(minor: u16, flags: ArchiveFlags) -> io::Result<()> {
+    let shared = flags.contains(ArchiveFlags::SHARED_BASE);
+    if shared != (minor == 1) || (shared && !flags.contains(ArchiveFlags::COMPRESSED)) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData,
+            "shared archive pages require compressed VBCA 1.1"));
+    }
+    if shared && !cfg!(feature = "compression") {
+        return Err(io::Error::new(io::ErrorKind::Unsupported,
+            "shared archive pages require the compression feature"));
+    }
+    Ok(())
+}
 
 /// Archive header size in bytes
 pub const ARCHIVE_HEADER_SIZE: usize = 32;
@@ -211,6 +227,9 @@ bitflags::bitflags! {
         /// Protocol implementation metadata has been stripped.
         /// Saves ~12% archive size. Breaks: dynamic dispatch lookup (keep indices).
         const STRIP_PROTOCOL_DETAILS = 0b1000_0000;
+
+        /// Shared byte ranges in independently readable pages (VBCA 1.1).
+        const SHARED_BASE = 1 << 8;
 
         /// Combined flag for maximum stripping (release builds)
         const RELEASE_STRIP = Self::STRIP_FIELD_NAMES.bits()
@@ -372,7 +391,8 @@ impl ArchiveHeader {
         Self {
             magic: ARCHIVE_MAGIC,
             version_major: ARCHIVE_VERSION_MAJOR,
-            version_minor: ARCHIVE_VERSION_MINOR,
+            // Plain and independently compressed frames remain VBCA 1.0.
+            version_minor: 0,
             flags: ArchiveFlags::empty(),
             module_count: 0,
             index_offset: ARCHIVE_HEADER_SIZE as u64,
@@ -495,24 +515,70 @@ impl VbcArchive {
     /// Disassemblers need to locate and explain malformed instructions in
     /// the selected body. Use `load_module_by_index` before linking instead.
     pub fn inspect_module_by_index(&self, entry_idx: usize) -> VbcResult<VbcModule> {
-        let entry = self.index.get(entry_idx).ok_or_else(|| {
-            VbcError::ArchiveError(format!("Module index out of bounds: {entry_idx}"))
+        deserialize_with_verified_hashes(&self.member_bytes(entry_idx)?)
+    }
+
+    /// The original serialized module with its index fingerprint verified.
+    /// Decoding a shared member requires at most one page and one base.
+    pub fn member_bytes(&self, index: usize) -> VbcResult<std::borrow::Cow<'_, [u8]>> {
+        use std::borrow::Cow;
+        let entry = self.index.get(index).ok_or_else(|| {
+            VbcError::ArchiveError(format!("Module index out of bounds: {index}"))
         })?;
-        let data = self.get_module_data(entry_idx).ok_or_else(|| {
-            VbcError::ArchiveError(format!("Module data not found: idx={}", entry_idx))
+        let data = self.get_module_data(index).ok_or_else(|| {
+            VbcError::ArchiveError(format!("Module data not found: idx={index}"))
         })?;
-        let decompressed;
-        let bytes = if self.is_compressed() {
-            decompressed = decompress_data(data)
-                .map_err(|e| VbcError::ArchiveError(format!("Decompression error in {}: {e}", entry.name)))?;
-            decompressed.as_slice()
+        let bytes: Cow<'_, [u8]> = if self.is_compressed() {
+            let decode = || {
+                check_storage_version(self.header.version_minor, self.header.flags)?;
+                #[cfg(feature = "compression")]
+                if self.header.flags.contains(ArchiveFlags::SHARED_BASE) {
+                    return compact::decode(self, index).map(Into::into);
+                }
+                decompress_data(data)
+            };
+            Cow::Owned(decode().map_err(|e| {
+                VbcError::ArchiveError(format!("Decompression error in {}: {e}", entry.name))
+            })?)
         } else {
-            data
+            check_storage_version(self.header.version_minor, self.header.flags)
+                .map_err(|e| VbcError::ArchiveError(e.to_string()))?;
+            Cow::Borrowed(data)
         };
-        if member_hash(bytes) != entry.content_hash {
+        if member_hash(&bytes) != entry.content_hash {
             return Err(VbcError::ArchiveError(format!("Content hash mismatch for module {}", entry.name)));
         }
-        deserialize_with_verified_hashes(bytes)
+        Ok(bytes)
+    }
+
+    /// Share repeated byte ranges only if the resulting archive is smaller.
+    /// The ordinary builder retains independent frames and its original ABI.
+    pub fn compact(&mut self) -> io::Result<bool> {
+        check_storage_version(self.header.version_minor, self.header.flags)?;
+        if !self.is_compressed() || self.header.flags.contains(ArchiveFlags::SHARED_BASE) {
+            return Ok(false);
+        }
+        #[cfg(feature = "compression")]
+        if let Some(frames) = compact::pack(self)? {
+            self.module_data = frames.into_iter().map(Into::into).collect();
+            self.header.version_minor = 1;
+            self.header.flags.insert(ArchiveFlags::SHARED_BASE);
+            self.update_layout();
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn update_layout(&mut self) {
+        self.header.module_count = self.index.len() as u32;
+        let mut offset = ARCHIVE_HEADER_SIZE as u64;
+        for (entry, data) in self.index.iter_mut().zip(&self.module_data) {
+            entry.data_offset = offset;
+            entry.data_size = data.len() as u64;
+            offset += entry.data_size;
+        }
+        self.header.index_offset = offset;
+        self.header.index_size = encoded_index_size(&self.index);
     }
 
     /// Returns whether this archive uses compression.
@@ -748,20 +814,7 @@ impl ArchiveBuilder {
 
     /// Finalizes the archive builder and returns the archive
     pub fn finish(mut self) -> VbcArchive {
-        // Update header
-        self.archive.header.module_count = self.archive.index.len() as u32;
-
-        // Calculate offsets
-        let mut offset = ARCHIVE_HEADER_SIZE as u64;
-        for (i, entry) in self.archive.index.iter_mut().enumerate() {
-            entry.data_offset = offset;
-            entry.data_size = self.archive.module_data[i].len() as u64;
-            offset += entry.data_size;
-        }
-
-        self.archive.header.index_offset = offset;
-        self.archive.header.index_size = encoded_index_size(&self.archive.index);
-
+        self.archive.update_layout();
         self.archive
     }
 }
@@ -782,6 +835,7 @@ fn encoded_index_size(entries: &[ModuleEntry]) -> u64 {
 
 /// Writes a VBC archive to a writer
 pub fn write_archive<W: Write>(archive: &VbcArchive, mut writer: W) -> io::Result<()> {
+    check_storage_version(archive.header.version_minor, archive.header.flags)?;
     // Write header
     writer.write_all(&archive.header.magic)?;
     writer.write_all(&archive.header.version_major.to_le_bytes())?;
@@ -883,6 +937,7 @@ pub fn read_archive<R: Read + Seek>(mut reader: R) -> io::Result<VbcArchive> {
     }
     reader.read_exact(&mut buf4)?;
     let flags = ArchiveFlags::from_bits_truncate(u32::from_le_bytes(buf4));
+    check_storage_version(version_minor, flags)?;
     reader.read_exact(&mut buf4)?;
     let module_count = u32::from_le_bytes(buf4);
     reader.read_exact(&mut buf8)?;

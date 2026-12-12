@@ -1,12 +1,8 @@
 # `.vbca` format specification
 
-> Status: STABLE for `format_version = 1.0`. Forward-compatible
-> additions land at minor-version increments; breaking changes
-> require a major-version bump and an explicit migration story.
-> Date: 2026-05-04
-> Authority: this document is the canonical contract that
-> `crates/verum_vbc/src/archive.rs` (writer + reader) implements.
-> Any divergence between code and this spec is a bug in the code.
+The authoritative reader and writer live in
+`crates/verum_vbc/src/archive.rs` and `archive/compact.rs`.
+Independent members use version 1.0. Shared pages use version 1.1.
 
 ## Purpose
 
@@ -48,8 +44,8 @@ parses every channel.
 │ ...                                                              │
 │ Module N-1 bytes                                                 │
 │                                                                  │
-│ Each module is an independent VBC stream with optional           │
-│ per-member compression.                                          │
+│ Each index entry has a stored payload. The layout depends on    │
+│ the version and flags.                                           │
 └──────────────────────────────────────────────────────────────────┘
 
 ┌─ Index ──────────────────────────────────────────────────────────┐
@@ -77,9 +73,12 @@ by the codegen path before archives wrap them).
 
 ### Format version
 
-The archive version is `1.0`. A reader requires the exact major version
-and accepts a minor version up to its own. The version of each enclosed
-VBC stream is checked separately.
+A reader requires the exact major version and accepts a minor version up
+to its own. Version 1.1 requires both `SHARED_BASE` and `COMPRESSED`.
+Readers without compression support reject 1.1. A 1.0 reader rejects
+the newer minor version before interpreting any payload. A 1.1 reader
+accepts existing 1.0 archives without conversion. Each enclosed VBC
+stream has its own version check.
 
 ### Flags
 
@@ -90,6 +89,7 @@ bitflags! {
         const IS_STDLIB                = 0b0000_0000_0001;
         // Compression
         const COMPRESSED               = 0b0000_0000_0010;
+        const SHARED_BASE              = 0b0001_0000_0000;
         // Debug payload
         const DEBUG_INFO               = 0b0000_0000_0100;
         const SOURCE_MAPS              = 0b0000_0000_1000;
@@ -103,7 +103,8 @@ bitflags! {
 ```
 
 The stdlib producer uses `IS_STDLIB | COMPRESSED` and keeps the source
-names and declarations. The builder also supports explicit metadata
+names and declarations. It sets `SHARED_BASE` only if the resulting archive
+is smaller than the independent representation. The builder also supports explicit metadata
 stripping for other archives. Stripping affects reflection and diagnostics.
 
 ### Module data region
@@ -113,6 +114,8 @@ Each module uses the `VBC1` stream written by `serialize_archive_member` in
 that belong to the linked unit. Individual sections can use bincode.
 Applying bincode directly to the entire member bypasses the VBC header
 and section layout.
+
+#### Independent members in 1.0
 
 When `COMPRESSED` is clear, the member is the VBC stream. When set,
 **every member** starts with a little-endian `u32`. The prefix is
@@ -128,6 +131,48 @@ the sentinel when compression would not save space. The reader limits
 stored member size to 1 GiB and rejects a declared decompressed length
 above 1 GiB before decoding. It reads at most one byte past the declared
 length to detect overlong output.
+
+#### Shared pages in 1.1
+
+The first byte of a payload selects its representation. The tag is part
+of `data_size`. Fixed-width integers are little-endian.
+
+| Tag | Payload after the tag |
+| --- | --- |
+| 0 | One independent compressed 1.0 member including its size prefix |
+| 1 | Base index `u32`, row count `u32`, row table, zstd data, BLAKE3 digest |
+| 2 | One `u32` index referencing an earlier tag 1 entry |
+
+A page covers 1 to 256 consecutive members. The page owner represents
+row zero. Every following member in the page has tag 2 and references
+that owner directly. The base must have tag 0 and decode to 16 bytes
+through 16 MiB. The reader verifies its member digest before copying.
+A base cannot reference another page.
+
+Each row contains two `u32` values giving the original member length
+and the exclusive end of its patch in the decompressed page. Ends are
+strictly increasing from zero. The final end is the exact decompressed
+size, limited to 8 MiB for multiple rows and 128 MiB for a single row.
+A member decodes to at least one byte and at most 128 MiB. The final
+32 bytes of the stored page are BLAKE3 over the full page starting
+with tag 1 and ending with the compressed data. This covers the table
+as well as the compressed bytes.
+
+Patch integers are minimal unsigned LEB128 values of at most 32 bits.
+A run starts with a literal length and those literal bytes. If patch
+bytes remain, two integers select a byte offset and a length of at least
+16 in the base. Append that exact range and read another run. A final
+literal run is required even when its length is zero. Reject a truncated
+integer, an overflowing range, output beyond the declared member size
+or a final size mismatch. Hash the reconstructed stream against its
+index entry before decoding VBC. This preserves member-local identifiers,
+section layout, source bindings and declaration identities.
+
+The writer currently selects the median member by decoded length with
+the index as a tie breaker. It verifies matches byte for byte, groups
+patches in index order and compresses each page at zstd level 17.
+Readers use the recorded indices and bounds. They need no knowledge of
+the writer’s matching or grouping algorithm.
 
 ### Module index
 
@@ -145,8 +190,8 @@ The length prefix and outer compression are excluded. `read_archive`
 checks the container layout. The selected-member readers share the
 following checks.
 
-1. `inspect_module_by_index` expands the selected member and checks the
-   index digest. It decodes the VBC tables and verifies the inner content
+1. `member_bytes` expands the selected member and checks the index digest.
+   `inspect_module_by_index` then decodes the VBC tables and verifies the inner content
    and dependency hashes. A disassembler can locate errors in the selected
    function even when another body contains an invalid instruction.
 2. `load_module_by_index` also validates the bytecode and external
@@ -203,6 +248,9 @@ The following functions in `crates/verum_vbc/src/archive.rs` own archive I/O.
 `crates/verum_vbc/tests/archive_index_integrity.rs` covers compressed
 and plain payloads, wrong hashes, invalid ranges, oversized output,
 duplicate names, bad dependencies and legacy empty archives.
+`crates/verum_vbc/tests/archive_shared_pages.rs` checks random access,
+exact member bytes, flag mismatches, corrupt references and malformed
+patches with recomputed page digests.
 `crates/verum_vbc/tests/xmod_band_resolution_pins.rs` exercises valid
 and malformed imports and the separate executable validation rules.
 `crates/verum_integration_tests/tests/stdlib_archive_isolation.rs`
