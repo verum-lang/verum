@@ -1307,6 +1307,16 @@ impl<'a> Validator<'a> {
                 }
             }
             Instruction::SyncExtended { sub_op, operands }
+                if *sub_op == crate::instruction::SyncSubOpcode::AtomicRmw as u8 =>
+            {
+                match crate::atomic_rmw::decode(operands, self.module.header.version_minor) {
+                    Ok(rmw) => for reg in [rmw.dst, rmw.ptr, rmw.value] {
+                        self.check_reg(reg, max_reg, &func_name);
+                    },
+                    Err(error) => self.errors.push(error),
+                }
+            }
+            Instruction::SyncExtended { sub_op, operands }
                 if matches!(
                     crate::instruction::SyncSubOpcode::from_byte(*sub_op),
                     Some(crate::instruction::SyncSubOpcode::CompilerFence | crate::instruction::SyncSubOpcode::ThreadFence)

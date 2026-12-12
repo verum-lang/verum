@@ -93,6 +93,7 @@ pub mod deserialize;
 /// Canonical stub-id sentinel ranges for stdlib pre-registration stages.
 pub mod stub_ranges;
 pub mod prim_mangle;
+pub mod atomic_rmw;
 pub mod encoding;
 pub mod reachability;
 pub mod serialize;

@@ -592,6 +592,8 @@ pub enum InlineSequenceId {
     PtrWriteVolatile,
     /// Plain raw-pointer write — non-volatile twin of the above.
     PtrWriteRaw,
+    /// Generic RMW. The mutable reference declaration supplies the cell format.
+    DeclaredAtomicRmw(crate::instruction::AtomicRmwOp),
     /// fetch_add: CAS loop for atomic add
     AtomicFetchAdd,
     /// fetch_sub: CAS loop for atomic sub
@@ -1875,7 +1877,8 @@ impl Intrinsic {
                 | InlineSequenceId::AtomicFetchAnd | InlineSequenceId::AtomicFetchOr
                 | InlineSequenceId::AtomicFetchXor | InlineSequenceId::AtomicExchange, width,
             ) if supports_atomic_storage(u32::from(width) * 8) => IntrinsicCallBound::Synchronous,
-            CodegenStrategy::RetainCopy
+            CodegenStrategy::InlineSequence(InlineSequenceId::DeclaredAtomicRmw(_))
+            | CodegenStrategy::RetainCopy
             // Submission queues an independent worker on both tiers. Its
             // callback can suspend later without suspending the submitter.
             | CodegenStrategy::BlockingPool(PoolOperation::GlobalDispatchAsync)
@@ -2220,7 +2223,31 @@ pub fn supports_atomic_storage(bits: u32) -> bool {
     WIDTHS.contains(&bits)
 }
 
+const fn declared_rmw(name: &'static str, op: crate::instruction::AtomicRmwOp, mlir: &'static str) -> Intrinsic {
+    Intrinsic {
+        name,
+        category: IntrinsicCategory::Atomic,
+        hints: &[IntrinsicHint::MemoryEffect, IntrinsicHint::Inline],
+        param_count: 3,
+        return_count: 1,
+        strategy: CodegenStrategy::InlineSequence(InlineSequenceId::DeclaredAtomicRmw(op)),
+        mlir_op: Some(mlir),
+        doc: "Atomic update of a declared scalar at its storage width, returning its previous value",
+    }
+}
+
 static ALL_INTRINSICS: &[Intrinsic] = &[
+    declared_rmw("atomicrmw_xchg", crate::instruction::AtomicRmwOp::Xchg, "llvm.atomicrmw xchg"),
+    declared_rmw("atomicrmw_add", crate::instruction::AtomicRmwOp::Add, "llvm.atomicrmw add"),
+    declared_rmw("atomicrmw_sub", crate::instruction::AtomicRmwOp::Sub, "llvm.atomicrmw sub"),
+    declared_rmw("atomicrmw_and", crate::instruction::AtomicRmwOp::And, "llvm.atomicrmw and"),
+    declared_rmw("atomicrmw_or", crate::instruction::AtomicRmwOp::Or, "llvm.atomicrmw or"),
+    declared_rmw("atomicrmw_xor", crate::instruction::AtomicRmwOp::Xor, "llvm.atomicrmw xor"),
+    declared_rmw("atomicrmw_max", crate::instruction::AtomicRmwOp::Max, "llvm.atomicrmw max"),
+    declared_rmw("atomicrmw_min", crate::instruction::AtomicRmwOp::Min, "llvm.atomicrmw min"),
+    declared_rmw("atomicrmw_umax", crate::instruction::AtomicRmwOp::UMax, "llvm.atomicrmw umax"),
+    declared_rmw("atomicrmw_umin", crate::instruction::AtomicRmwOp::UMin, "llvm.atomicrmw umin"),
+    declared_rmw("atomicrmw_nand", crate::instruction::AtomicRmwOp::Nand, "llvm.atomicrmw nand"),
     // =========================================================================
     // Memory Intrinsics
     // =========================================================================

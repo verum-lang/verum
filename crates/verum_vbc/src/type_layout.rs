@@ -21,10 +21,8 @@ pub fn query_with<'a>(
 ) -> Option<u64> {
     if property == LayoutProperty::NativeScalarType {
         if ty.is_generic() { return None; }
-        let scalar = match ty {
-            TypeRef::Concrete(id @ (TypeId::BOOL | TypeId::CHAR)) => Some(*id),
-            _ => numeric_identity_with(ty, lookup),
-        }.filter(|id| crate::module::CType::native_scalar(*id).is_some());
+        let scalar = scalar_identity_with(ty, lookup)
+            .filter(|id| crate::module::CType::native_scalar(*id).is_some());
         return Some(u64::from(scalar.unwrap_or(TypeId::UNIT).0));
     }
     if property == LayoutProperty::PackedArrayFormat {
@@ -66,6 +64,13 @@ pub fn numeric_identity_with<'a>(
     ty: &TypeRef,
     lookup: impl Fn(TypeId) -> Option<&'a TypeDescriptor>,
 ) -> Option<TypeId> {
+    scalar_identity_with(ty, lookup).filter(|id| id.is_numeric())
+}
+
+fn scalar_identity_with<'a>(
+    ty: &TypeRef,
+    lookup: impl Fn(TypeId) -> Option<&'a TypeDescriptor>,
+) -> Option<TypeId> {
     let mut current = ty.clone();
     for _ in 0..64 {
         let id = match &current {
@@ -73,7 +78,7 @@ pub fn numeric_identity_with<'a>(
             TypeRef::Instantiated { base, .. } => *base,
             _ => return None,
         };
-        if id.is_numeric() {
+        if id.is_numeric() || matches!(id, TypeId::BOOL | TypeId::CHAR) {
             return matches!(current, TypeRef::Concrete(_)).then_some(id);
         }
         let descriptor = lookup(id)?;

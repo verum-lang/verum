@@ -37712,6 +37712,10 @@ impl VbcCodegen {
         use crate::instruction::HeapSlotAction;
         use crate::intrinsics::registry::{CodegenStrategy, InlineSequenceId};
         use crate::types::{Mutability, TypeRef};
+        if let CodegenStrategy::InlineSequence(InlineSequenceId::DeclaredAtomicRmw(op)) = strategy {
+            self.emit_declared_atomic_rmw(*op, operands, args, dest)?;
+            return Ok(true);
+        }
         if matches!(strategy, CodegenStrategy::InlineSequence(InlineSequenceId::MapStorageInit)) {
             self.emit_map_storage_init(operands, args, dest)?;
             return Ok(true);
@@ -37849,6 +37853,71 @@ impl VbcCodegen {
         };
         self.emit_declared_pointer_offset(dest, *address, *count, *inner, subtract);
         Ok(true)
+    }
+
+    /// An RMW always acts on the declared referent. For an open declaration
+    /// dispatch on its exact scalar witness, never on a value's magnitude or
+    /// the size of the VM slot. Only one arm touches the cell. The order
+    /// operand has already been evaluated. Both tiers conservatively use SeqCst.
+    fn emit_declared_atomic_rmw(
+        &mut self, op: AtomicRmwOp, operands: &[Expr], args: &[Reg], dest: Reg,
+    ) -> CodegenResult<()> {
+        use crate::atomic_rmw::Cell;
+        use crate::instruction::{CompareOp, LayoutProperty};
+        use crate::types::{Mutability, TypeId, TypeRef};
+        let invalid = |message: &'static str| {
+            CodegenError::new(CodegenErrorKind::InvalidSourceSignature(message.into()))
+        };
+        let ([pointer, value, _], [ptr, val, _]) = (operands, args) else {
+            return Err(invalid("atomic RMW requires a pointer, value and order"));
+        };
+        let Some(TypeRef::Reference { inner, mutability: Mutability::Mutable, .. })
+            = self.projection_operand_declaration(pointer) else {
+            return Err(invalid("atomic RMW requires a declared mutable reference"));
+        };
+        let pointee = self.expand_declared_alias(*inner)
+            .ok_or_else(|| invalid("unresolved atomic RMW pointee"))?;
+        let operand = self.source_expression_declaration(value, Some(&pointee), 0)
+            .and_then(|ty| self.expand_declared_alias(ty));
+        if operand.as_ref() != Some(&pointee) {
+            return Err(invalid("atomic RMW operand must match its declared pointee"));
+        }
+
+        let emit = |codegen: &mut Self, cell: Cell| {
+            codegen.ctx.emit(op.encode(dest, *ptr, *val, cell.wire()));
+            if cell.signed_narrow() {
+                for instruction in crate::intrinsics::expand::signed_observed_result(dest, cell.width() * 8, None) {
+                    codegen.ctx.emit(instruction);
+                }
+            }
+        };
+        let property = LayoutProperty::NativeScalarType;
+        if let Some(id) = crate::type_layout::query_with(&pointee, property, |id| self.type_by_id(id)) {
+            let cell = Cell::for_scalar(op, TypeId(id as u32))
+                .ok_or_else(|| invalid("unsupported scalar type for atomic RMW"))?;
+            emit(self, cell);
+            return Ok(());
+        }
+        let scalar = self.ctx.alloc_temp();
+        let candidate = self.ctx.alloc_temp();
+        let matched = self.ctx.alloc_temp();
+        self.ctx.emit(Instruction::TypeLayout { dst: scalar, type_ref: pointee, property });
+        let ready = self.ctx.new_label("atomic_rmw_done");
+        for id in Cell::SCALARS {
+            let Some(cell) = Cell::for_scalar(op, id) else { continue };
+            let next = self.ctx.new_label("atomic_rmw_next");
+            self.ctx.emit(Instruction::LoadI { dst: candidate, value: i64::from(id.0) });
+            self.ctx.emit(Instruction::CmpI { op: CompareOp::Eq, dst: matched, a: scalar, b: candidate });
+            self.ctx.emit_forward_jump(&next, |offset| Instruction::JmpNot { cond: matched, offset });
+            emit(self, cell);
+            self.ctx.emit_forward_jump(&ready, |offset| Instruction::Jmp { offset });
+            self.ctx.define_label(&next);
+        }
+        // Reject unsupported specializations before observing or changing memory.
+        self.ctx.emit(Instruction::Trap);
+        self.ctx.define_label(&ready);
+        for temp in [matched, candidate, scalar] { self.ctx.free_temp(temp); }
+        Ok(())
     }
 
     /// A raw pointer to a machine scalar addresses its declared bytes. The
@@ -39222,6 +39291,9 @@ impl VbcCodegen {
         use crate::intrinsics::registry::InlineSequenceId;
 
         match seq_id {
+            InlineSequenceId::DeclaredAtomicRmw(_) => {
+                return Err(CodegenError::internal("atomic RMW requires a declared pointee"));
+            }
             // Memory operations - use FFI extended sub-opcodes for libc-free implementations
             InlineSequenceId::Memcpy => {
                 // Format: dst:reg, src:reg, size:reg

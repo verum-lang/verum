@@ -781,6 +781,9 @@ impl IntrinsicLowering {
         operands: &[usize],
     ) -> Option<usize> {
         match seq_id {
+            // Bare MLIR operand IDs carry no pointee witness. Typed RMW
+            // bodies lower from VBC after resolving the declared scalar.
+            InlineSequenceId::DeclaredAtomicRmw(_) => None,
             // This query is defined for VBC runtime carriers, not MLIR values.
             InlineSequenceId::ListStorageStride | InlineSequenceId::ListStorageEmptyLike | InlineSequenceId::ListStorageRead
             | InlineSequenceId::MapStorageInit | InlineSequenceId::MapStorageTake | InlineSequenceId::MapStorageClearControl | InlineSequenceId::HeapSlotInit | InlineSequenceId::HeapSlotTake | InlineSequenceId::HeapSlotDrop | InlineSequenceId::HeapSlotTryReleaseCallable | InlineSequenceId::HeapSlotBorrow { .. }

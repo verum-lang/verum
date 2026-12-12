@@ -5900,6 +5900,9 @@ pub fn decode_instruction(data: &[u8], offset: &mut usize) -> VbcResult<Instruct
         Opcode::SyncExtended => {
             let sub_op = decode_u8(data, offset)?;
             let operands = decode_bytes(data, offset)?;
+            if sub_op == crate::instruction::SyncSubOpcode::AtomicRmw as u8 {
+                crate::atomic_rmw::decode(&operands, crate::format::VERSION_MINOR)?;
+            }
             Ok(Instruction::SyncExtended { sub_op, operands })
         }
         Opcode::MathExtended => {

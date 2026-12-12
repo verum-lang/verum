@@ -4928,7 +4928,7 @@ pub enum SystemSubOpcode {
 
 }
 
-/// Which read-modify-write an [`SystemSubOpcode::AtomicRmw`] performs.
+/// Which read-modify-write a [`SyncSubOpcode::AtomicRmw`] performs.
 ///
 /// Byte values are wire format — they are serialized into VBC operand
 /// bytes and must never be renumbered.  The set mirrors the LLVM
@@ -4948,6 +4948,14 @@ pub enum AtomicRmwOp {
     Xor = 4,
     /// `*ptr = val` (atomic exchange)
     Xchg = 5,
+    /// Compare the two bit patterns as signed integers.
+    Max = 6,
+    Min = 7,
+    /// Compare the two bit patterns as unsigned integers.
+    UMax = 8,
+    UMin = 9,
+    /// Complement the conjunction, truncated to the cell width.
+    Nand = 10,
 }
 
 impl AtomicRmwOp {
@@ -4960,6 +4968,11 @@ impl AtomicRmwOp {
             3 => Some(Self::Or),
             4 => Some(Self::Xor),
             5 => Some(Self::Xchg),
+            6 => Some(Self::Max),
+            7 => Some(Self::Min),
+            8 => Some(Self::UMax),
+            9 => Some(Self::UMin),
+            10 => Some(Self::Nand),
             _ => None,
         }
     }
@@ -4983,29 +4996,21 @@ impl AtomicRmwOp {
             Self::Or => current | operand,
             Self::Xor => current ^ operand,
             Self::Xchg => operand,
+            Self::Max => current.max(operand),
+            Self::Min => current.min(operand),
+            Self::UMax => (current as u64).max(operand as u64) as i64,
+            Self::UMin => (current as u64).min(operand as u64) as i64,
+            Self::Nand => !(current & operand),
         }
     }
 
-    /// Build the `FfiExtended` instruction performing this RMW.
-    ///
-    /// The ONE place that knows the operand layout
-    /// (`dst, ptr, val, op:u8, size:u8`); every emitter goes through
-    /// here so a wire change cannot land in one codegen path and miss
-    /// another, and so the interpreter and AOT decoders have a single
-    /// producer to agree with.
+    /// Encode the three registers, operation and cell format in SyncExtended.
+    /// The original width bytes remain valid for untyped integer operations.
     pub fn encode(self, dst: Reg, ptr: Reg, val: Reg, size: u8) -> Instruction {
-        fn write_reg(out: &mut Vec<u8>, reg: u16) {
-            if reg < 128 {
-                out.push(reg as u8);
-            } else {
-                out.push(0x80 | ((reg >> 8) as u8));
-                out.push((reg & 0xFF) as u8);
-            }
-        }
         let mut operands = Vec::with_capacity(8);
-        write_reg(&mut operands, dst.0);
-        write_reg(&mut operands, ptr.0);
-        write_reg(&mut operands, val.0);
+        for reg in [dst, ptr, val] {
+            crate::encoding::encode_reg(reg, &mut operands);
+        }
         operands.push(self.to_byte());
         operands.push(size);
         Instruction::SyncExtended {

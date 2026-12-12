@@ -112,7 +112,7 @@ pub(in super::super) fn handle_atomic_load(
 
     // SAFETY: atomic_cell checked the carrier, access, size and alignment.
     let value = unsafe {
-        match size {
+        match storage.atomic_width(size) {
             1 => {
                 let atomic = &*(ptr as *const std::sync::atomic::AtomicU8);
                 atomic.load(ord) as i64
@@ -127,7 +127,7 @@ pub(in super::super) fn handle_atomic_load(
             }
             8 => {
                 let atomic = &*(ptr as *const std::sync::atomic::AtomicU64);
-                storage.decode(atomic.load(ord))?
+                IntegerWordStorage::low_bits(storage.decode(atomic.load(ord))?, size)
             }
             _ => {
                 return Err(InterpreterError::InvalidOperand {
@@ -150,6 +150,24 @@ pub(super) enum IntegerWordStorage {
 }
 
 impl IntegerWordStorage {
+    // A managed slot owns its whole tagged word. Use that same physical
+    // atomic width for loads, stores, CAS and RMW, even for narrow payloads.
+    fn atomic_width(self, size: u8) -> u8 {
+        match self { Self::ValueField => 8, Self::MachineWord => size }
+    }
+
+    fn low_bits(value: i64, size: u8) -> i64 {
+        (value as u64 & (u64::MAX >> (64 - size * 8))) as i64
+    }
+
+    fn stored_operand(self, operand: Value, value: i64, size: u8) -> u64 {
+        if size == 8 { return self.encode_operand(operand, value); }
+        let payload = Self::low_bits(value, size);
+        let shift = 64 - size * 8;
+        let signed = (payload << shift) >> shift;
+        self.encode(if signed == value { signed } else { payload })
+    }
+
     fn at(state: &InterpreterState, address: usize) -> Self {
         if state.heap.is_exposed_value_field(address) {
             Self::ValueField
@@ -199,6 +217,16 @@ pub(super) fn integer_cell(
     size: u8,
     required: u16,
 ) -> InterpreterResult<(usize, IntegerWordStorage)> {
+    scalar_cell(state, reference, size, required, false)
+}
+
+fn scalar_cell(
+    state: &mut InterpreterState,
+    reference: Value,
+    size: u8,
+    required: u16,
+    boolean: bool,
+) -> InterpreterResult<(usize, IntegerWordStorage)> {
     use super::cbgr_helpers::{live_register_slot, require_reference_capability};
     use crate::interpreter::heap::ProjectionEncoding;
 
@@ -211,11 +239,13 @@ pub(super) fn integer_cell(
         if let Some((pointer, encoding)) = state.heap.projection_storage(reference, required)? {
             let storage = match encoding {
                 ProjectionEncoding::Value => IntegerWordStorage::ValueField,
-                ProjectionEncoding::Native(layout) if layout.is_integer_of_width(size) => {
+                ProjectionEncoding::Native(layout) if if boolean {
+                    Some(layout) == crate::interpreter::registers::NativeScalarLayout::declared(TypeId::BOOL)
+                } else { layout.is_integer_of_width(size) } => {
                     IntegerWordStorage::MachineWord
                 }
                 _ if encoding.width() == usize::from(size)
-                    && encoding.packed_type().is_some_and(|id| id.is_integer()) =>
+                    && encoding.packed_type().is_some_and(|id| if boolean { id == TypeId::BOOL } else { id.is_integer() }) =>
                 {
                     IntegerWordStorage::MachineWord
                 }
@@ -229,7 +259,8 @@ pub(super) fn integer_cell(
         } else if let Some(index) = live_register_slot(state, reference)? {
             require_reference_capability(state, reference, required)?;
             if let Some((ptr, kind, bytes)) = state.registers.exposed_scalar(index) {
-                if bytes != size || matches!(kind, crate::module::CType::F32 | crate::module::CType::F64) {
+                if bytes != size || (kind == crate::module::CType::Bool) != boolean
+                    || matches!(kind, crate::module::CType::F32 | crate::module::CType::F64) {
                     return Err(InterpreterError::InvalidOperand {
                         message: "integer width or type differs from the addressed scalar".into(),
                     });
@@ -298,32 +329,34 @@ fn atomic_cell(
     size: u8,
     required: u16,
 ) -> InterpreterResult<(usize, IntegerWordStorage)> {
-    let (address, storage) = integer_cell(state, reference, size, required)?;
-    if !address.is_multiple_of(usize::from(size)) {
+    atomic_scalar_cell(state, reference, size, required, false)
+}
+
+fn atomic_scalar_cell(
+    state: &mut InterpreterState,
+    reference: Value,
+    size: u8,
+    required: u16,
+    boolean: bool,
+) -> InterpreterResult<(usize, IntegerWordStorage)> {
+    let (address, storage) = scalar_cell(state, reference, size, required, boolean)?;
+    if !address.is_multiple_of(usize::from(storage.atomic_width(size))) {
         return Err(InterpreterError::InvalidOperand {
             message: format!("misaligned atomic access: ptr=0x{address:x}, size={size}"),
         });
     }
     if matches!(storage, IntegerWordStorage::ValueField) && size < 8 {
-        // Narrow integer cells use their numeric payload. The remaining bytes
-        // carry the immutable inline-integer tag. Read only the disjoint tag.
-        let tag_offset = if cfg!(target_endian = "little") { 6 } else { 0 };
-        // SAFETY: the managed slot owns a complete aligned Value, and its
-        // type tag is disjoint from every supported narrow atomic operation.
-        let tag = unsafe { *((address + tag_offset) as *const u16) };
-        if tag != (Value::from_i64(0).bits() >> 48) as u16 {
+        // SAFETY: this live managed cell owns a complete aligned Value.
+        // Validate its tag atomically at the same width as all updates.
+        let slot = unsafe { &*(address as *const std::sync::atomic::AtomicU64) };
+        let value = Value::from_bits(slot.load(std::sync::atomic::Ordering::Relaxed));
+        if !(if boolean { value.is_bool() } else { value.is_inline_int() }) {
             return Err(InterpreterError::TypeMismatch {
-                expected: "narrow inline integer",
-                got: "non-integer slot",
+                expected: if boolean { "Bool" } else { "narrow inline integer" },
+                got: "incompatible managed slot",
                 operation: "atomic access",
             });
         }
-        let offset = if cfg!(target_endian = "little") {
-            0
-        } else {
-            8 - usize::from(size)
-        };
-        return Ok((address + offset, storage));
     }
     Ok((address, storage))
 }
@@ -353,7 +386,7 @@ pub(in super::super) fn handle_atomic_store(
 
     // SAFETY: atomic_cell resolved a live cell of the requested width.
     unsafe {
-        match size {
+        match storage.atomic_width(size) {
             1 => {
                 let atomic = &*(ptr as *const std::sync::atomic::AtomicU8);
                 atomic.store(val as u8, ord);
@@ -368,7 +401,7 @@ pub(in super::super) fn handle_atomic_store(
             }
             8 => {
                 let atomic = &*(ptr as *const std::sync::atomic::AtomicU64);
-                atomic.store(storage.encode_operand(operand, val), ord);
+                atomic.store(storage.stored_operand(operand, val, size), ord);
             }
             _ => {
                 return Err(InterpreterError::InvalidOperand {
@@ -411,7 +444,7 @@ pub(in super::super) fn handle_atomic_cas(
 
     // SAFETY: atomic_cell resolved a live cell of the requested width.
     let (old_value, success) = unsafe {
-        match size {
+        match storage.atomic_width(size) {
             1 => {
                 let atomic = &*(ptr as *const std::sync::atomic::AtomicU8);
                 match atomic.compare_exchange(
@@ -452,10 +485,11 @@ pub(in super::super) fn handle_atomic_cas(
                 // Equal wide integers can have distinct Value encodings.
                 // Compare their complete values, then swap the observed bits.
                 let atomic = &*(ptr as *const std::sync::atomic::AtomicU64);
-                let replacement = storage.encode_operand(desired_value, desired);
+                let replacement = storage.stored_operand(desired_value, desired, size);
+                let expected = IntegerWordStorage::low_bits(expected, size);
                 let mut raw = atomic.load(failure_ord);
                 loop {
-                    let observed = storage.decode(raw)?;
+                    let observed = IntegerWordStorage::low_bits(storage.decode(raw)?, size);
                     if observed != expected {
                         break (observed, false);
                     }
@@ -501,113 +535,88 @@ pub(in super::super) fn handle_atomic_cas(
     Ok(DispatchResult::Continue)
 }
 
-/// AtomicRmw — `FfiExtended` sub-op `SystemSubOpcode::AtomicRmw` (0xBC).
-///
-/// Format: `dst:reg, ptr:reg, val:reg, op:u8, size:u8`.  `dst` receives
-/// the value read BEFORE the update (the C11 / LLVM `atomicrmw`
-/// convention shared with Tier-1).
-///
-/// The whole point of this opcode is that the read-modify-write is
-/// INDIVISIBLE.  Its predecessor — an `AtomicLoad`, an arithmetic
-/// instruction and one `AtomicCas` emitted inline, with the CAS result
-/// thrown away — is atomic in each of its three steps and racy as a
-/// whole: when two threads interleave, both read the same old value and
-/// one update is silently lost.  Nothing observes the failure, and a
-/// single-threaded test can never see it.
+/// One indivisible operation, returning the old bit pattern. Native
+/// subwords use a single hardware operation. An entire managed Value or
+/// a wide machine word is updated by retrying against the bits observed.
 pub(in super::super) fn handle_atomic_rmw(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
     use crate::instruction::AtomicRmwOp;
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicI8, AtomicI16, AtomicI32, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering::SeqCst};
 
-    let dst = read_reg(state)?;
-    let ptr_reg = read_reg(state)?;
-    let val_reg = read_reg(state)?;
-    let op_byte = read_u8(state)?;
-    let size = read_u8(state)?;
-
-    let op = AtomicRmwOp::from_byte(op_byte).ok_or(InterpreterError::InvalidOperand {
-        message: format!("invalid atomic RMW op: {}", op_byte),
+    let minor = state.module.header.version_minor;
+    let rmw = super::bytecode_io::read_operand(state, |data, offset| {
+        let decoded = crate::atomic_rmw::decode(&data[*offset..], minor)?;
+        *offset = data.len();
+        Ok(decoded)
     })?;
+    let crate::atomic_rmw::Operands { dst, ptr, value, op, cell } = rmw;
+    let reference = state.get_reg(ptr);
+    let incoming = state.get_reg(value);
+    let operand = if cell.boolean() {
+        incoming.try_as_bool().map(i64::from)
+    } else {
+        incoming.try_as_i64()
+    }.ok_or(InterpreterError::TypeMismatch {
+        expected: if cell.boolean() { "Bool" } else { "integer" },
+        got: "incompatible scalar",
+        operation: "atomic RMW",
+    })?;
+    let (ptr, storage) = atomic_scalar_cell(state, reference, cell.width(),
+        Capabilities::READ | Capabilities::WRITE, cell.boolean())?;
 
-    let reference = state.get_reg(ptr_reg);
-    // BOXED-INT-OPERAND-SWEEP-1: the operand comes from user
-    // expressions (`val as UInt64`) which may arrive boxed.
-    let operand = state.get_reg(val_reg).as_integer_compatible();
+    macro_rules! narrow {
+        ($atomic:ty, $signed:ty, $word:ty) => {{
+            let a = &*(ptr as *const $atomic);
+            let v = operand as $word;
+            let old = match op {
+                AtomicRmwOp::Add => a.fetch_add(v, SeqCst),
+                AtomicRmwOp::Sub => a.fetch_sub(v, SeqCst),
+                AtomicRmwOp::And => a.fetch_and(v, SeqCst),
+                AtomicRmwOp::Or => a.fetch_or(v, SeqCst),
+                AtomicRmwOp::Xor => a.fetch_xor(v, SeqCst),
+                AtomicRmwOp::Nand => a.fetch_nand(v, SeqCst),
+                AtomicRmwOp::Xchg => a.swap(v, SeqCst),
+                AtomicRmwOp::UMax => a.fetch_max(v, SeqCst),
+                AtomicRmwOp::UMin => a.fetch_min(v, SeqCst),
+                AtomicRmwOp::Max => (&*(ptr as *const $signed)).fetch_max(v as _, SeqCst) as $word,
+                AtomicRmwOp::Min => (&*(ptr as *const $signed)).fetch_min(v as _, SeqCst) as $word,
+            };
+            i64::from(old)
+        }};
+    }
 
-    let (ptr, storage) = atomic_cell(state, reference, size, Capabilities::READ | Capabilities::WRITE)?;
-
-    // SAFETY: `ptr` is non-null, above the reserved low page and
-    // aligned for `size`; the caller owns a live atomic cell of that
-    // width there, which is the same contract the sibling
-    // AtomicLoad/Store/Cas handlers rely on.
+    // SAFETY: atomic_scalar_cell checked access, live storage, width and
+    // alignment. Both forms of each narrow atomic have identical layout.
     let old = unsafe {
-        match size {
-            1 => {
-                let a = &*(ptr as *const std::sync::atomic::AtomicU8);
-                let v = operand as u8;
-                match op {
-                    AtomicRmwOp::Add => a.fetch_add(v, Ordering::SeqCst),
-                    AtomicRmwOp::Sub => a.fetch_sub(v, Ordering::SeqCst),
-                    AtomicRmwOp::And => a.fetch_and(v, Ordering::SeqCst),
-                    AtomicRmwOp::Or => a.fetch_or(v, Ordering::SeqCst),
-                    AtomicRmwOp::Xor => a.fetch_xor(v, Ordering::SeqCst),
-                    AtomicRmwOp::Xchg => a.swap(v, Ordering::SeqCst),
-                }
-                .into()
-            }
-            2 => {
-                let a = &*(ptr as *const std::sync::atomic::AtomicU16);
-                let v = operand as u16;
-                match op {
-                    AtomicRmwOp::Add => a.fetch_add(v, Ordering::SeqCst),
-                    AtomicRmwOp::Sub => a.fetch_sub(v, Ordering::SeqCst),
-                    AtomicRmwOp::And => a.fetch_and(v, Ordering::SeqCst),
-                    AtomicRmwOp::Or => a.fetch_or(v, Ordering::SeqCst),
-                    AtomicRmwOp::Xor => a.fetch_xor(v, Ordering::SeqCst),
-                    AtomicRmwOp::Xchg => a.swap(v, Ordering::SeqCst),
-                }
-                .into()
-            }
-            4 => {
-                let a = &*(ptr as *const std::sync::atomic::AtomicU32);
-                let v = operand as u32;
-                match op {
-                    AtomicRmwOp::Add => a.fetch_add(v, Ordering::SeqCst),
-                    AtomicRmwOp::Sub => a.fetch_sub(v, Ordering::SeqCst),
-                    AtomicRmwOp::And => a.fetch_and(v, Ordering::SeqCst),
-                    AtomicRmwOp::Or => a.fetch_or(v, Ordering::SeqCst),
-                    AtomicRmwOp::Xor => a.fetch_xor(v, Ordering::SeqCst),
-                    AtomicRmwOp::Xchg => a.swap(v, Ordering::SeqCst),
-                }
-                .into()
-            }
+        match storage.atomic_width(cell.width()) {
+            1 => narrow!(AtomicU8, AtomicI8, u8),
+            2 => narrow!(AtomicU16, AtomicI16, u16),
+            4 => narrow!(AtomicU32, AtomicI32, u32),
             8 => {
-                let a = &*(ptr as *const std::sync::atomic::AtomicU64);
-                let mut raw = a.load(Ordering::SeqCst);
+                let a = &*(ptr as *const AtomicU64);
+                let mut raw = a.load(SeqCst);
                 loop {
-                    let current = storage.decode(raw)?;
-                    let next = storage.encode(op.apply(current, operand));
-                    match a.compare_exchange_weak(
-                        raw,
-                        next,
-                        Ordering::SeqCst,
-                        Ordering::SeqCst,
-                    ) {
+                    let (current, next) = if cell.boolean() {
+                        let current = Value::from_bits(raw).try_as_bool().ok_or(
+                            InterpreterError::TypeMismatch {
+                                expected: "Bool", got: "non-boolean slot", operation: "atomic exchange",
+                            })?;
+                        (i64::from(current), incoming.bits())
+                    } else {
+                        let current = storage.decode(raw)?;
+                        (cell.bits(current), storage.encode(cell.update(op, current, operand)))
+                    };
+                    match a.compare_exchange_weak(raw, next, SeqCst, SeqCst) {
                         Ok(_) => break current,
                         Err(actual) => raw = actual,
                     }
                 }
             }
-            _ => {
-                return Err(InterpreterError::InvalidOperand {
-                    message: format!("invalid atomic RMW size: {}", size),
-                });
-            }
+            _ => unreachable!("checked atomic RMW width"),
         }
     };
-
-    state.set_reg(dst, Value::from_i64(old));
+    state.set_reg(dst, if cell.boolean() { Value::from_bool(old != 0) } else { Value::from_i64(old) });
     Ok(DispatchResult::Continue)
 }
 

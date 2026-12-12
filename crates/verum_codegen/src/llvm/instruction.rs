@@ -33472,36 +33472,23 @@ fn lower_sync_extended<'ctx>(
             // raw integers on this path — unlike Tier-0 there is no
             // NaN-box to unwrap, matching `lower_atomic_load` /
             // `lower_atomic_store` which also read and write raw words.
-            if operands.len() < 5 {
-                return Err(LlvmLoweringError::internal(
-                    "AtomicRmw: insufficient operands",
-                ));
-            }
-            let dst_reg = op_reg(operands, 0);
-            let ptr_reg = op_reg(operands, 1);
-            let val_reg = op_reg(operands, 2);
-
-            let mut pos = 0usize;
-            for _ in 0..3 {
-                read_reg_varlen(operands, &mut pos)
-                    .map_err(|_| LlvmLoweringError::internal("AtomicRmw: malformed operands"))?;
-            }
-            let op_byte = operands.get(pos).copied().unwrap_or(0);
-            let size = operands.get(pos + 1).copied().unwrap_or(8);
-
-            let rmw_op = match AtomicRmwOp::from_byte(op_byte) {
-                Some(AtomicRmwOp::Add) => AtomicRMWBinOp::Add,
-                Some(AtomicRmwOp::Sub) => AtomicRMWBinOp::Sub,
-                Some(AtomicRmwOp::And) => AtomicRMWBinOp::And,
-                Some(AtomicRmwOp::Or) => AtomicRMWBinOp::Or,
-                Some(AtomicRmwOp::Xor) => AtomicRMWBinOp::Xor,
-                Some(AtomicRmwOp::Xchg) => AtomicRMWBinOp::Xchg,
-                None => {
-                    return Err(LlvmLoweringError::internal(format!(
-                        "AtomicRmw: invalid op byte {}",
-                        op_byte
-                    )));
-                }
+            let module = ctx.vbc_module().or_internal("AtomicRmw requires VBC version metadata")?;
+            let rmw = verum_vbc::atomic_rmw::decode(operands, module.header.version_minor)
+                .map_err(|error| LlvmLoweringError::internal(format!("AtomicRmw: {error}")))?;
+            let (dst_reg, ptr_reg, val_reg) = (rmw.dst.0, rmw.ptr.0, rmw.value.0);
+            let size = rmw.cell.width();
+            let rmw_op = match rmw.op {
+                AtomicRmwOp::Xchg => AtomicRMWBinOp::Xchg,
+                AtomicRmwOp::Add => AtomicRMWBinOp::Add,
+                AtomicRmwOp::Sub => AtomicRMWBinOp::Sub,
+                AtomicRmwOp::And => AtomicRMWBinOp::And,
+                AtomicRmwOp::Or => AtomicRMWBinOp::Or,
+                AtomicRmwOp::Xor => AtomicRMWBinOp::Xor,
+                AtomicRmwOp::Max => AtomicRMWBinOp::Max,
+                AtomicRmwOp::Min => AtomicRMWBinOp::Min,
+                AtomicRmwOp::UMax => AtomicRMWBinOp::UMax,
+                AtomicRmwOp::UMin => AtomicRMWBinOp::UMin,
+                AtomicRmwOp::Nand => AtomicRMWBinOp::Nand,
             };
 
             let llvm_ctx = ctx.types().context();
