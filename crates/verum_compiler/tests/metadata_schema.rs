@@ -150,3 +150,29 @@ fn sidecar_refuses_excessive_json_depth_before_constructing_the_ast() {
     let error = decode_metadata(&bytes).unwrap_err();
     assert!(error.contains("recursion limit"), "{error}");
 }
+
+#[test]
+fn archived_implementation_preserves_adjacent_float_values() {
+    use verum_ast::source_implementation::AssociatedImplementationSource;
+
+    // These are adjacent binary64 numbers. A decimal reader that rescales an
+    // already-rounded significand can silently exchange the two declarations.
+    let mut encodings = verum_common::List::new();
+    for token in ["3.4028234700000000e+38", "3.4028234700000002e+38"] {
+        let source = format!("implement Magnitude {{ const limit: Float = {token}; }}");
+        let module = verum_fast_parser::Parser::new(&source)
+            .parse_module()
+            .unwrap();
+        let verum_ast::ItemKind::Impl(declaration) = &module.items[0].kind else {
+            panic!("expected implementation")
+        };
+        let original =
+            AssociatedImplementationSource::new("test.units".into(), declaration).unwrap();
+        let encoded = bincode::serialize(&original).unwrap();
+        let restored: AssociatedImplementationSource = bincode::deserialize(&encoded).unwrap();
+        assert_eq!(restored.declaration().unwrap().items, declaration.items);
+        assert_eq!(bincode::serialize(&restored).unwrap(), encoded);
+        encodings.push(encoded);
+    }
+    assert_ne!(encodings[0], encodings[1]);
+}
