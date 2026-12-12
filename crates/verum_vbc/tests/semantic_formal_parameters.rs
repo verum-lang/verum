@@ -62,12 +62,19 @@ fn declaration_interface(source: &str) -> VbcModule {
     let ast = Parser::new(source).parse_module().unwrap();
     VbcCodegen::new().collect_declaration_interface(&[&ast]).unwrap()
 }
-fn assert_incomplete_owned_body_refuses(source: &str, formal: &str) {
+fn assert_invalid_count(source: &str) {
     let ast = Parser::new(source).parse_module().unwrap();
-    let error = VbcCodegen::new().compile_module(&ast).unwrap_err();
-    assert!(error.to_string().contains("owned parameter requires a complete declaration and binding inventory"), "{error}");
-    let span = error.span.expect("source span of the incomplete formal");
-    assert_eq!(&source[span.start as usize..span.end as usize], formal);
+    for error in [
+        VbcCodegen::new().collect_declaration_interface(&[&ast]).unwrap_err(),
+        VbcCodegen::new().compile_module(&ast).unwrap_err(),
+    ] {
+        assert!(error.to_string().contains("fixed array count requires an integer value parameter"), "{error}");
+        let span = error.span.expect("source span of the invalid count");
+        assert_eq!(&source[span.start as usize..span.end as usize], "N");
+    }
+}
+fn open_array() -> T {
+    T::instantiated(TypeId::ARRAY, [T::Concrete(TypeId::INT), T::Generic(TypeParamId(0))])
 }
 fn roundtrip(m: &VbcModule) -> VbcModule {
     deserialize_module(&serialize_module(m).unwrap()).unwrap()
@@ -127,7 +134,7 @@ fn source_managed_checked_and_unsafe_record_borrows_are_not_the_abi_carriers() {
 }
 
 #[test]
-fn fixed_array_formals_keep_closed_extents_and_distinguish_zero_from_unknown() {
+fn fixed_array_formals_distinguish_closed_extents_from_count_parameters() {
     let module = compile("fn consume(a: [Int; 0], b: [Int; 1 + 2]) -> [Int; 3] { b }");
     for m in [&module, &roundtrip(&module)] {
         let fixed = function(m, "consume");
@@ -135,19 +142,19 @@ fn fixed_array_formals_keep_closed_extents_and_distinguish_zero_from_unknown() {
         assert_eq!(fixed.semantic_parameter_types().unwrap(), &[Some(array(0)), Some(array(3))]);
         assert_eq!(fixed.semantic_return, Some(array(3)));
     }
-    let source = "fn unknown<N>(a: [Int; N]) -> [Int; N] { a }";
+    let source = "fn identity<N: meta Int>(a: [Int; N]) -> [Int; N] { a }";
     let declaration = declaration_interface(source);
     for m in [&declaration, &roundtrip(&declaration)] {
-        let unknown = function(m, "unknown");
-        assert_eq!(unknown.semantic_parameter_types().unwrap(), &[None]);
-        assert!(unknown.semantic_return.is_none());
+        let f = function(m, "identity");
+        assert_eq!(f.semantic_parameter_types().unwrap(), &[Some(open_array())]);
+        assert_eq!(f.semantic_return, Some(open_array()));
     }
-    assert_incomplete_owned_body_refuses(source, "a: [Int; N]");
+    assert_invalid_count(&source.replace("N: meta Int", "N"));
 }
 
 #[test]
-fn unsupported_positions_remain_unknown_without_shifting_following_formals() {
-    let source = "fn inspect<N>(a: fn<R>(R) -> R, b: [Int; N], c: *const Int, d: &Int) -> Int { 7 } fn empty() -> Int { 0 }";
+fn count_parameters_do_not_shift_following_formals() {
+    let source = "fn inspect<N: meta Int>(a: fn<R>(R) -> R, b: [Int; N], c: *const Int, d: &Int) -> Int { 7 } fn empty() -> Int { 0 }";
     let m = declaration_interface(source);
     let expected = [
         Some(T::Rank2Function {
@@ -157,7 +164,7 @@ fn unsupported_positions_remain_unknown_without_shifting_following_formals() {
             return_type: Box::new(T::Generic(TypeParamId(0))),
             contexts: Default::default(),
         }),
-        None,
+        Some(open_array()),
         Some(reference(T::Concrete(TypeId::INT), CbgrTier::Tier2, false)),
         Some(reference(T::Concrete(TypeId::INT), CbgrTier::Tier0, false)),
     ];
@@ -171,7 +178,7 @@ fn unsupported_positions_remain_unknown_without_shifting_following_formals() {
             Some([].as_slice())
         );
     }
-    assert_incomplete_owned_body_refuses(source, "b: [Int; N]");
+    assert_invalid_count(&source.replace("N: meta Int", "N"));
     let complete = compile("fn raw(c: *const Int, d: &Int) -> Int { 7 }");
     for m in [&complete, &roundtrip(&complete)] {
         assert_eq!(function(m, "raw").semantic_parameter_types(), Some(expected[2..].as_ref()));
@@ -380,11 +387,59 @@ fn missing_archive_type_map_never_retains_a_foreign_numeric_identity() {
         .unwrap()])
         .unwrap();
     let remap = [(f.id.0, FunctionId(7000))].into_iter().collect();
-    cg.merge_archive_function_bodies(&source, &remap);
+    assert_eq!(cg.merge_archive_function_bodies(&source, &remap), 0);
     assert_eq!(
         cg.ctx_mut().semantic_fn_params[&FunctionId(7000)].as_slice(),
         &[None]
     );
+    let error = cg.finalize_module_from_state().unwrap_err().to_string();
+    assert!(error.contains("Token") && error.contains("Stranger"), "{error}");
+    assert!(!cg.ctx_mut().archive_fn_param_types.contains_key(&7000));
+}
+
+#[test]
+fn same_leaf_in_another_owner_cannot_authorize_an_archive_body() {
+    let alpha = roundtrip(&compile(
+        "module alpha; type Token is { value: Int }; fn receive(value: &Token) -> Int { 1 }",
+    ));
+    let beta = roundtrip(&compile(
+        "module beta; type Token is { text: Text }; fn receive(value: &Token) -> Int { 2 }",
+    ));
+    assert_eq!(nominal(&alpha, "Token"), nominal(&beta, "Token"));
+    let mut cg = VbcCodegen::with_config(CodegenConfig::new("consumer"));
+    cg.import_archive_module_types(&alpha);
+    cg.check_source_declaration_error().unwrap();
+    let f = beta.functions.iter().find(|f| f.params.len() == 1).unwrap();
+    let local = FunctionId(7001);
+    let remap = [(f.id.0, local)].into_iter().collect();
+    // Deliberately omit beta's type import. The leaf and number match alpha.
+    assert_eq!(cg.merge_archive_function_bodies(&beta, &remap), 0);
+    let error = cg.check_source_declaration_error().unwrap_err().to_string();
+    assert!(error.contains("beta.Token") && error.contains("aliases"), "{error}");
+    assert!(!cg.ctx_mut().archive_fn_param_types.contains_key(&local.0));
+    assert_eq!(cg.function_count(), 0);
+}
+
+#[test]
+fn a_failed_import_stops_later_body_merges_before_any_type_id_is_used() {
+    let first = compile("module alpha; type Token is { value: Int };");
+    let conflict = compile("module alpha; type Token is { text: Text };");
+    let next = compile("module beta; type Packet is { n: Int }; fn read(p: &Packet) -> Int { 3 }");
+    let mut cg = VbcCodegen::new();
+    cg.import_archive_module_types(&first);
+    cg.check_source_declaration_error().unwrap();
+    cg.import_archive_module_types(&conflict);
+    let original = cg.check_source_declaration_error().unwrap_err().to_string();
+    assert!(original.contains("alpha.Token"), "{original}");
+    let f = next.functions.iter().find(|f| f.params.len() == 1).unwrap();
+    let local = FunctionId(7002);
+    let remap = [(f.id.0, local)].into_iter().collect();
+    cg.import_archive_module_types(&next);
+    assert_eq!(cg.merge_archive_function_bodies(&next, &remap), 0);
+    assert!(!cg.ctx_mut().semantic_fn_params.contains_key(&local));
+    assert!(!cg.ctx_mut().archive_fn_param_types.contains_key(&local.0));
+    assert_eq!(cg.function_count(), 0);
+    assert_eq!(cg.finalize_module_from_state().unwrap_err().to_string(), original);
 }
 
 #[test]

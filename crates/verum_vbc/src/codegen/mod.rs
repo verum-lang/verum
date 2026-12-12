@@ -7116,20 +7116,20 @@ impl VbcCodegen {
     /// already owned by a DIFFERENT, live user-side type: the archive
     /// body's instructions would then dispatch against a foreign type
     /// (the Text(4)-class incident).  Returns `Some(foreign_name)` when
-    /// leaving archive type `simple` (module-local id `id`) to identity
-    /// would alias such a foreign type — deterministically the min-named
-    /// offender — and `None` when identity is safe (below the user band,
-    /// unclaimed, or claimed only by same-leaf registrations).
-    fn identity_remap_alias(&self, simple: &str, id: u32) -> Option<String> {
+    /// leaving an archive-local `id` unchanged would select a foreign
+    /// type. For a qualified identity, even the same leaf in a different
+    /// owner is foreign. Only a bare query permits suffix matching.
+    fn identity_remap_alias(&self, identity: &str, id: u32) -> Option<String> {
         if id < crate::types::TypeId::FIRST_USER {
             return None;
         }
-        let suffix = format!(".{}", simple);
+        let bare = !identity.contains('.');
+        let suffix = format!(".{identity}");
         self.type_name_to_id
             .iter()
             .filter(|(_, tid)| tid.0 == id)
             .map(|(nm, _)| nm)
-            .filter(|nm| nm.as_str() != simple && !nm.ends_with(&suffix))
+            .filter(|nm| nm.as_str() != identity && !(bare && nm.ends_with(&suffix)))
             .min_by(|a, b| a.as_str().cmp(b.as_str()))
             .cloned()
     }
@@ -7541,7 +7541,9 @@ impl VbcCodegen {
         Ok(bindings)
     }
 
-    fn check_source_declaration_error(&self) -> CodegenResult<()> {
+    /// Check the first deferred declaration failure at an import boundary.
+    /// A failed import cannot supply type IDs or signatures to the next wave.
+    pub fn check_source_declaration_error(&self) -> CodegenResult<()> {
         match &self.source_declaration_error {
             Some(error) => Err(error.clone()),
             None => Ok(()),
@@ -25722,24 +25724,31 @@ impl VbcCodegen {
     /// Translate only identities declared by this archive module. A same-leaf
     /// type from another module is never a substitute for a missing owner.
     fn archive_type_id_remap(
-        &self,
+        &mut self,
         module: &crate::module::VbcModule,
     ) -> std::collections::HashMap<u32, u32> {
         module.types.iter().filter_map(|ty| {
-            let local = bootstrap_types::identity(module, ty)
-                .and_then(|key| self.type_name_to_id.get(&key).copied())
+            let identity = bootstrap_types::identity(module, ty);
+            let local = identity.as_ref()
+                .and_then(|key| self.type_name_to_id.get(key).copied())
                 .or_else(|| {
                     let name = module.strings.get(ty.name)?;
                     ty.canonical_scalar_type_id(name)
                         .or_else(|| ty.canonical_structural_type_id(name))
                 });
             if local.is_none()
-                && let Some(name) = module.strings.get(ty.name)
-                && let Some(foreign) = self.identity_remap_alias(name, ty.id.0)
+                && self.source_declaration_error.is_none()
+                && let Some(name) = identity
+                && let Some(foreign) = self.identity_remap_alias(&name, ty.id.0)
             {
-                tracing::error!(target: "vbc_codegen::type_remap",
+                let message = format!(
                     "archive type {name} in {} has no qualified local identity; source ID {} aliases {foreign}",
-                    module.name, ty.id.0);
+                    module.name, ty.id.0,
+                );
+                tracing::error!(target: "vbc_codegen::type_remap", "{message}");
+                self.record_source_declaration_error(CodegenError::new(
+                    CodegenErrorKind::InvalidSourceSignature(message),
+                ));
             }
             local.map(|id| (ty.id.0, id.0))
         }).collect()
@@ -25925,11 +25934,17 @@ impl VbcCodegen {
                 &protocol_id_remap,
                 module_prefix,
             );
+            if self.source_declaration_error.is_some() {
+                return;
+            }
         }
         // All local identities now exist, including forward field targets.
         // Read original source references on every import: existing descriptors
         // may already contain local IDs after an earlier import (T1536).
         let type_id_remap = self.archive_type_id_remap(module);
+        if self.source_declaration_error.is_some() {
+            return;
+        }
         for source in &module.types {
             if source.kind == crate::types::TypeKind::Protocol && source.source_declaration.is_none() {
                 continue;
@@ -26275,7 +26290,29 @@ impl VbcCodegen {
     ) -> usize {
         use std::collections::HashMap;
 
-        if self.retain_module_declaration_type_scopes(archive_module).is_err() {
+        // Type import already stops on a deferred declaration failure. A
+        // subsequent merge must stop at the same boundary, before interpreting
+        // any module-local number in the consumer namespace.
+        if self.source_declaration_error.is_some()
+            || self.retain_module_declaration_type_scopes(archive_module).is_err()
+        {
+            return 0;
+        }
+
+        // ABI types and instructions cannot encode an unknown identity.
+        // On a real collision invalidate even a previous import's formal
+        // cache, keeping only the source arity and no numeric references.
+        let type_id_remap = self.archive_type_id_remap(archive_module);
+        if self.source_declaration_error.is_some() {
+            for source in &archive_module.functions {
+                let Some(&local) = func_id_remap.get(&source.id.0) else {
+                    continue;
+                };
+                self.ctx.semantic_fn_params.remove(&local);
+                if let Some(params) = source.semantic_parameter_types() {
+                    self.ctx.semantic_fn_params.insert(local, params.iter().map(|_| None).collect());
+                }
+            }
             return 0;
         }
 
@@ -26338,9 +26375,6 @@ impl VbcCodegen {
 
         // ----- Build per-archive-module ID remap tables -----
 
-        // Type descriptors, body instructions and call-site signatures share
-        // this source-module-owned identity map (T1536).
-        let type_id_remap = self.archive_type_id_remap(archive_module);
         let signatures: verum_common::Map<_, _> = archive_module.functions.iter()
             .filter_map(|source| func_id_remap.get(&source.id.0).map(|local| (local.0, source)))
             .collect();
@@ -26352,17 +26386,26 @@ impl VbcCodegen {
                     .map(|ty| remap_type_ref_archive(ty, &type_id_remap));
             }
         }
-        for (&local, source) in &signatures {
+        let spawned = callable_generic_rosters::ImportedSpawnBodies::default();
+        // Use archive order for the first diagnostic, keeping the declaration
+        // selected by the relocation table if several IDs map to one slot.
+        for source in &archive_module.functions {
+            let Some(&FunctionId(local)) = func_id_remap.get(&source.id.0) else { continue };
+            if signatures.get(&local).is_none_or(|selected| selected.id != source.id) { continue; }
+            // Never expose a previous signature after a rejected re-import.
+            self.ctx.semantic_fn_params.remove(&FunctionId(local));
             let parent = source.declaration_identity.as_ref().and_then(|identity| identity.lexical_parent)
                 .and_then(|parent| func_id_remap.get(&parent.0).copied());
-            match self.import_forward_declaration(archive_module, source, FunctionId(local), &type_id_remap, parent)
+            if let Err(error) = self.import_forward_declaration(archive_module, source, FunctionId(local), &type_id_remap, parent)
                 .and_then(|descriptor| self.retain_declared_callable(descriptor)) {
-                Ok(()) => {},
-                Err(error) => self.record_source_declaration_error(error),
+                self.record_source_declaration_error(error);
+                return 0;
             }
-            let roster = self.imported_callable_generic_roster(archive_module, source, &type_id_remap);
+            let roster = self.imported_callable_generic_roster(
+                archive_module, source, &type_id_remap, &spawned,
+            );
+            if self.source_declaration_error.is_some() { return 0; }
             self.source_callable_rosters.insert(FunctionId(local), roster);
-            self.ctx.semantic_fn_params.remove(&FunctionId(local));
             if let Some(params) = formal_parameters::remapped_parameters(source, &type_id_remap) {
                 self.ctx.semantic_fn_params.insert(FunctionId(local), params);
             }
@@ -26703,22 +26746,14 @@ impl VbcCodegen {
                 Some(s) if s.starts_with("__tls_init_") => &s[11..],
                 _ => continue,
             };
-            // Decode this ctor's body to extract the literal slot.
-            let ctor_instrs: Vec<crate::instruction::Instruction> =
-                if let Some(ref decoded) = archive_desc.instructions {
-                    decoded.clone()
-                } else {
-                    let off = archive_desc.bytecode_offset as usize;
-                    let len = archive_desc.bytecode_length as usize;
-                    if len == 0 || off + len > archive_module.bytecode.len() {
-                        continue;
-                    }
-                    let region = &archive_module.bytecode[off..off + len];
-                    match crate::bytecode::decode_instructions(region) {
-                        Ok(decoded) => decoded,
-                        Err(_) => continue,
-                    }
-                };
+            let ctor_instrs = match archive_body(archive_module, archive_desc) {
+                Ok(Some(body)) => body,
+                Ok(None) => continue,
+                Err(error) => {
+                    self.record_source_declaration_error(error);
+                    return 0;
+                }
+            };
             if let Some(destination) = crate::module::static_initializer_destination(&ctor_instrs) {
                 let owner = archive_desc.origin_module.and_then(|id| archive_module.get_string(id))
                     .unwrap_or(archive_module.name.as_str());
@@ -26763,37 +26798,14 @@ impl VbcCodegen {
             if already_emitted.contains(&codegen_fid.0) {
                 continue;
             }
-            // Decode instructions: prefer the descriptor's cached
-            // `instructions` field (populated post-deserialize); fall
-            // back to a fresh bytecode decode.
-            let mut instructions = if let Some(ref decoded) = archive_desc.instructions {
-                decoded.clone()
-            } else {
-                let off = archive_desc.bytecode_offset as usize;
-                let len = archive_desc.bytecode_length as usize;
-                if len == 0 || off + len > archive_module.bytecode.len() {
-                    continue;
-                }
-                let region = &archive_module.bytecode[off..off + len];
-                match crate::bytecode::decode_instructions(region) {
-                    Ok(decoded) => decoded,
-                    Err(_) => continue,
+            let mut instructions = match archive_body(archive_module, archive_desc) {
+                Ok(Some(body)) => body.into_owned(),
+                Ok(None) => continue,
+                Err(error) => {
+                    self.record_source_declaration_error(error);
+                    return 0;
                 }
             };
-            // PRE-PASS — convert jump offsets from BYTE form (the
-            // archive's serialised representation, what
-            // `decode_instructions` produces) to INSTRUCTION-INDEX
-            // form (what `fixup_jump_offsets` expects on input).
-            // Codegen's `encode_instructions_with_fixup` runs at
-            // finalize and assumes its input has instruction-index
-            // offsets — feeding it byte-offset values double-applies
-            // the fixup (treating archive byte offset 7 as
-            // instr-index 7, then converting THAT to a byte offset
-            // → infinite loop or out-of-bounds branch). Without
-            // this normalisation, `Maybe.is_some()` on `None` jumps
-            // to byte offset 0 of the function (instead of byte
-            // offset of the post-Ret point), spinning forever.
-            byte_offsets_to_instr_indices(&mut instructions);
 
             // FIRST PASS — string-id remap. Several instruction
             // variants carry an interned-name index that the
@@ -27758,32 +27770,6 @@ impl crate::bytecode_remap::IdRemap for ArchiveBodyRemap<'_> {
     // built-in protocols (Eq/Ord/Hash/...).
 }
 
-/// Convert jump offsets in `instructions` from BYTE form to
-/// INSTRUCTION-INDEX form, in place. Mirrors the inverse of
-/// `crate::bytecode::fixup_jump_offsets` (which converts
-/// instr-index → byte form), so that an archive function
-/// freshly decoded with `decode_instructions` (byte form, since
-/// that's what was serialised) can be re-fed into the codegen's
-/// `encode_instructions_with_fixup` pipeline cleanly without
-/// double-applying the fixup.
-///
-/// Algorithm: walk once to compute byte offset of each instruction
-/// (sum of `instruction_size` for preceding instructions). For
-/// every jump-bearing instruction, the byte target is
-/// `(idx_byte_offset + instr_size + offset)`; the corresponding
-/// instr-index target is the index whose byte-offset equals that
-/// target. Store `target_idx - current_idx` as the new offset.
-///
-/// **Performance**: O(N + N×log N) — the byte-offset table is
-/// built linearly; per-jump lookup is a binary search. For typical
-/// stdlib bodies (10-50 instructions) this is microseconds.
-fn byte_offsets_to_instr_indices(instructions: &mut [crate::instruction::Instruction]) {
-    // Delegates to the canonical inverse in `bytecode` (L1-WIDTH #44
-    // exposed it publicly; keeping a second copy here was exactly the
-    // codec-drift class the ONE-grammar-authority rule exists to kill).
-    crate::bytecode::jump_offsets_to_instr_indices(instructions);
-}
-
 /// Rebuild structured data references from their declaration's namespace.
 /// Names stay in the target string pool; source references are never remapped
 /// from an already-imported descriptor, making repeated imports idempotent.
@@ -27817,6 +27803,31 @@ fn copy_remapped_data_type_carriers(
         to.type_bounds = from.type_bounds.iter().map(tr).collect();
     }
     target.alias_target = source.alias_target.as_ref().map(tr);
+}
+
+/// Import and declaration checks must inspect the same body. The producer
+/// caches instruction-index displacements. Only the wire representation uses
+/// byte offsets, and when present it is authoritative even before a roundtrip.
+fn archive_body<'a>(
+    module: &VbcModule,
+    descriptor: &'a FunctionDescriptor,
+) -> CodegenResult<Option<std::borrow::Cow<'a, [crate::instruction::Instruction]>>> {
+    use std::borrow::Cow;
+    if descriptor.bytecode_length == 0 {
+        return Ok(descriptor.instructions.as_deref().map(Cow::Borrowed));
+    }
+    let id = descriptor.id.0;
+    let region = module.bytecode
+        .get(descriptor.bytecode_offset as usize..)
+        .and_then(|bytes| bytes.get(..descriptor.bytecode_length as usize))
+        .ok_or_else(|| CodegenError::internal(format!("archive function {id} has an invalid code range")))?;
+    let mut decoded = crate::bytecode::decode_instructions(region)
+        .map_err(|error| CodegenError::internal(format!("archive function {id} has invalid code: {error}")))?;
+    crate::bytecode::checked_jump_offsets_to_instr_indices(&mut decoded)
+        .map_err(|offset| CodegenError::internal(format!(
+            "archive function {id} has an invalid control target at byte {offset}"
+        )))?;
+    Ok(Some(Cow::Owned(decoded)))
 }
 
 /// Recursive [`TypeRef`] remap shared by

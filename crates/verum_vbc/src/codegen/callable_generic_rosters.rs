@@ -10,10 +10,67 @@ use crate::{
     types::{TypeId, TypeParamId, TypeRef},
 };
 use std::borrow::Cow;
+use verum_common::Set;
 use verum_ast::{
     Expr, ExprKind, FunctionDecl,
     ty::{GenericArg, GenericParamKind, TypeKind},
 };
+
+/// A spawned body has ordinary argument registers for captures, not a closure
+/// environment. Its lexical binders are supplied by the creating instruction,
+/// never by a source call. Index those edges once, only for modules which
+/// actually have a candidate. IDs here belong to the unrelocated module.
+#[derive(Default)]
+pub(super) struct ImportedSpawnBodies(std::cell::OnceCell<CodegenResult<Set<FunctionId>>>);
+
+impl ImportedSpawnBodies {
+    fn contains(&self, module: &VbcModule, target: &FunctionDescriptor) -> CodegenResult<bool> {
+        let candidate = target.is_generic
+            && !target.type_params.is_empty()
+            && target.invocation_type_params == 0
+            && target.explicit_type_param_ids.is_empty()
+            && target.closure_capture_count.is_none()
+            && target.parent_type.is_none()
+            && target.source_receiver.is_none()
+            && target.source_signature.is_none()
+            && target.source_definition.is_none()
+            && target.declaration_identity.is_none();
+        if !candidate { return Ok(false); }
+        self.0.get_or_init(|| Self::index(module)).as_ref()
+            .map(|targets| targets.contains(&target.id)).map_err(Clone::clone)
+    }
+
+    fn index(module: &VbcModule) -> CodegenResult<Set<FunctionId>> {
+        use crate::instruction::Instruction;
+        let mut witnessed = Set::new();
+        let mut invalid = Set::new();
+        for owner in &module.functions {
+            let Some(ops) = super::archive_body(module, owner)? else { continue };
+            for op in ops.iter() {
+                let Instruction::Spawn { func_id, lexical_types, args, .. } = op else { continue };
+                let id = FunctionId(*func_id);
+                let Some(body) = module.get_function(id) else { continue };
+                // record_lexical_parameters receives the enclosing slots in
+                // increasing order, including shadowed receiver parameters.
+                if body.id == id && owner.id != id
+                    && body.params.len() == usize::from(args.count)
+                    && body.type_params.len() == lexical_types.len()
+                    && body.type_params.windows(2).all(|pair| pair[0].id.0 < pair[1].id.0)
+                    && body.type_params.iter().zip(lexical_types).all(|(slot, witness)| {
+                        witness == &TypeRef::Generic(slot.id)
+                            && owner.type_params.iter().any(|outer| outer.id == slot.id)
+                    })
+                {
+                    witnessed.insert(id);
+                } else {
+                    invalid.insert(id);
+                }
+            }
+        }
+        for id in invalid { witnessed.remove(&id); }
+        Ok(witnessed)
+    }
+}
 
 impl VbcCodegen {
     fn callable_source_roster(source: &FunctionDecl) -> GenericRoster {
@@ -188,7 +245,16 @@ impl VbcCodegen {
         module: &VbcModule,
         descriptor: &FunctionDescriptor,
         remap: &std::collections::HashMap<u32, u32>,
+        spawned: &ImportedSpawnBodies,
     ) -> Option<GenericRoster> {
+        match spawned.contains(module, descriptor) {
+            Ok(false) => {}
+            Ok(true) => return None,
+            Err(error) => {
+                self.record_source_declaration_error(error);
+                return None;
+            }
+        }
         let mut roster =
             Self::descriptor_generic_roster(descriptor, |name| module.strings.get(name))?;
         let owner = descriptor

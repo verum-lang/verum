@@ -597,3 +597,32 @@ fn dependent_value_domains_resolve_earlier_and_inherited_binders() {
         verum_vbc::validate::validate_module(&module).expect("well-scoped value domains");
     }
 }
+
+#[test]
+fn materialized_code_controls_archive_handler_destinations_even_with_a_cached_body() {
+    use verum_vbc::{instruction::Instruction, bytecode::{decode_instructions, encode_instructions}};
+    let mut source = compile(SLICE);
+    let mut changed = false;
+    for function in &source.functions {
+        let start = function.bytecode_offset as usize;
+        let end = start + function.bytecode_length as usize;
+        let mut instructions = decode_instructions(&source.bytecode[start..end]).unwrap();
+        for index in 0..instructions.len() {
+            if let Instruction::TryBegin { handler_offset } = &mut instructions[index] {
+                assert!(function.instructions.is_some());
+                // A byte before the end of TryBegin is inside its own immediate.
+                *handler_offset = -1;
+                let mut wire = vec![];
+                encode_instructions(&instructions, &mut wire);
+                assert_eq!(wire.len(), end - start);
+                source.bytecode[start..end].copy_from_slice(&wire);
+                changed = true;
+                break;
+            }
+        }
+        if changed { break; }
+    }
+    assert!(changed, "test requires an unwind handler");
+    let error = import(&source).expect_err("cache cannot legitimize malformed bytecode");
+    assert!(error.to_string().contains("invalid control target"), "{error}");
+}

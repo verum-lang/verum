@@ -7016,9 +7016,15 @@ pub(crate) fn map_control_offsets(instruction: &mut Instruction, mut map: impl F
 /// boundary is left untouched (defensive: the caller's decode already
 /// proved boundaries for everything it will re-encode).
 pub fn jump_offsets_to_instr_indices(instructions: &mut [Instruction]) {
-    if instructions.is_empty() {
-        return;
-    }
+    // Previously validated bodies already have proven byte destinations.
+    let _ = checked_jump_offsets_to_instr_indices(instructions);
+}
+
+/// Check every wire target before relocating any operand widths.
+pub(crate) fn checked_jump_offsets_to_instr_indices(
+    instructions: &mut [Instruction],
+) -> Result<(), usize> {
+
     let mut byte_offsets: Vec<usize> = Vec::with_capacity(instructions.len() + 1);
     let mut scratch = Vec::new();
     let mut cur = 0usize;
@@ -7037,15 +7043,20 @@ pub fn jump_offsets_to_instr_indices(instructions: &mut [Instruction]) {
             .ok()
             .map(|idx| idx as i32)
     };
+    let mut invalid = None;
     for idx in 0..instructions.len() {
         let instr_end = byte_offsets[idx + 1] as i64;
         let convert = |byte_off: i32| -> Option<i32> {
             byte_to_idx(instr_end + byte_off as i64).map(|t| t - idx as i32)
         };
         map_control_offsets(&mut instructions[idx], |offset| {
-            convert(offset).unwrap_or(offset)
+            convert(offset).unwrap_or_else(|| {
+                invalid.get_or_insert(byte_offsets[idx]);
+                offset
+            })
         });
     }
+    invalid.map_or(Ok(()), Err)
 }
 
 /// Converts instruction-level jump offsets to byte-level offsets.
