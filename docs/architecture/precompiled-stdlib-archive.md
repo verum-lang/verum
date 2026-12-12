@@ -1,6 +1,7 @@
 # Precompiled stdlib VBC archive — design
 
-> Status: DESIGN, awaiting approval
+> See the [host build](#build-time-pipeline) for the implemented archive contract.
+> The design sections below explore a multi-variant archive.
 > Date: 2026-05-04
 > Author: design session, addresses #281 + cold-start-perf epic
 > Constraints from user:
@@ -744,150 +745,84 @@ export is a HashMap lookup, not a re-render.
 
 ## Build-time pipeline
 
-New entry: `cargo xtask precompile-stdlib [--target TRIPLE]`.
+The host build uses `cargo build --locked --release -p verum_cli --bin verum`.
+Use a fresh, session-private `CARGO_TARGET_DIR` for a cold build. Keep the
+same directory when testing that build. The compiler build script invokes
+`verum_stdlib_precompiler` in a separate `precompile-bootstrap` directory
+under that target root. The remaining cross-compilation and partitioning
+sections of this document describe proposals.
 
-```
-cargo xtask precompile-stdlib --target aarch64-apple-darwin
+The producer snapshots the source tree, applies target selection, checks
+the selected source declarations and bodies, then compiles their VBC.
+The source snapshot, embedded source files, selected source files and
+archive members have different counts. A compilation unit can group many
+source files. Files selected through explicit mounts can also add units.
+Check source admission and archive membership separately.
 
-    Phase 1  scan core/ → classify each module
-                  (auto + explicit + manifest, fail on mixed)
-    Phase 2  parse all modules
-    Phase 3  typecheck against bootstrap stdlib metadata
-    Phase 4  monomorphise per layer
-                  - runtime: full mono
-                  - proof:   predicate bodies + theorem statements only
-                  - meta:    evaluator bodies; pre-compute @const cache
-    Phase 5  VBC codegen per layer
-    Phase 6  attach proof certificates from ~/.verum/cert-store/
-    Phase 7  serialise VbcModule per layer + zstd compress
-    Phase 8  emit:
-        target/precompiled-stdlib/<triple>/runtime.vbc.zst
-        target/precompiled-stdlib/proofs.vbc.zst        # target-agnostic
-        target/precompiled-stdlib/meta.vbc.zst          # target-agnostic
-        target/precompiled-stdlib/<triple>/manifest.toml
-            content_hash, compiler_version, build_timestamp,
-            triple, layer_sizes
-```
+The compiler publishes the following files under
+`$CARGO_TARGET_DIR/precompiled-stdlib/`.
 
-Hooked into `build.rs` of `verum_compiler`:
+| File | Purpose |
+| --- | --- |
+| `runtime.vbca` | [VBCA](vbca-format-spec.md) with independently compressed members |
+| `runtime.core_metadata` | Versioned type and declaration information in its original wire format |
+| `runtime.symbol_graph` | Function and module indices for this exact archive |
+| `runtime.vbca.receipt` | Producer identity, target, source and SDK digests, and BLAKE3 digests of the three payloads |
+| `runtime.vbca.checksum` | Cache key derived from the producer and source inputs |
+| `runtime.vbca.schema` | Schema marker used when evaluating the explicit development override |
 
-```rust
-// build.rs
-fn main() {
-    let host_triple = env::var("TARGET").unwrap();
-    if !precompiled_stdlib_present(&host_triple)? {
-        run_xtask("precompile-stdlib", &["--target", &host_triple])?;
-    }
-    // Tell the source archive embedding code where to find the VBC files
-    println!("cargo:rustc-env=STDLIB_RUNTIME_VBC={}", runtime_vbc_path);
-    if cfg!(feature = "proofs") {
-        println!("cargo:rustc-env=STDLIB_PROOFS_VBC={}", proofs_vbc_path);
-    }
-    if cfg!(feature = "meta") {
-        println!("cargo:rustc-env=STDLIB_META_VBC={}", meta_vbc_path);
-    }
-}
-```
+### Publication and verification
 
-For cross-compile, `verum build --target X` triggers the same xtask with
-`--target X` if the cache misses; the emitted archive lives in
-`target/.verum-cache/stdlib-precompiled/<X>/runtime.vbc.zst` and is
-*looked up by the compiler at runtime*, not embedded.
+1. The automatic builder holds an OS file lock on `precompiled-stdlib.lock`
+   beside the cache directory. It checks the key and verifies the receipt
+   against all three files. The producer identity includes the local
+   dependency closure, build inputs and schema.
+2. On a miss the builder creates a private staging directory. The producer
+   reads the new archive back, builds metadata and the symbol graph, and
+   records their digests. The builder verifies the staged files, renames
+   the payloads into place, publishes the receipt last among the bundle
+   files, then writes the schema and checksum. Each rename is atomic.
+   A reader must verify the whole bundle to detect an interrupted update.
+3. Before releasing the lock the builder copies all three payloads into
+   its own `OUT_DIR` and checks these copies against the same receipt.
+   It compresses the metadata with zstd, compares the BLAKE3 digest of the
+   decoded stream with the private copy and removes that temporary raw copy.
+   The combined embedding budget covers the VBCA bytes, compressed
+   metadata and symbol graph.
+4. The integration test `stdlib_archive_isolation` discovers the target
+   roster, compares the selected source bytes with the embedded files,
+   checks the graph indices and validates every bytecode member. The
+   compiler test `stdlib_validation_publication` checks that validation
+   failures leave an existing published bundle intact.
 
 ## Runtime path
 
-`compile_ast_to_vbc` (the hot path that today walks
-`collect_imported_stdlib_modules` — 83 K functions) becomes:
-
-```rust
-pub fn compile_ast_to_vbc(&self, user: &Module) -> Result<Arc<VbcModule>> {
-    // 1. Deserialise embedded runtime stdlib (~5-20 ms).
-    let mut module = embedded_stdlib_vbc::runtime_for_target(target_triple)?;
-
-    // 2. Compile user module on top.
-    let user_vbc = vbc_codegen::compile_module(user, &module)?;
-
-    // 3. Merge into single module (dedup ID space).
-    module.merge(user_vbc)?;
-
-    Ok(Arc::new(module))
-}
-```
-
-Old path (full re-codegen of stdlib) is retained behind
-`VERUM_NO_PRECOMPILED_STDLIB=1` as the dev-mode escape hatch — used when
-stdlib source is modified mid-session and the embedded archive is stale.
-The compiler detects staleness automatically by hashing `core/` and
-comparing to the manifest.
+The embedded archive reader loads members on demand. The type checker
+lazily decodes the embedded metadata and retains the declarations.
+`runtime_metadata_bytes()` gives tools the original wire representation.
+An explicitly supplied archive can have a different module roster.
+Its declarations must stay isolated from the process-wide embedded
+registry, symbol graph and source companions. Projected modules have a
+dummy file ID so the first project file can own source ID zero.
 
 ### Bake failure is a build failure
 
-When the `core/` hash moves, `build.rs` re-bakes. If that bake fails, the
-build **stops**. It does not fall back to the previous archive.
+An automatic refresh failure stops the build. For local development,
+`VERUM_ALLOW_STALE_STDLIB=1` permits reuse of an older source or producer
+identity only after a failed refresh. The schema, target, complete receipt
+and all three payload digests must still match. Leave the override unset
+when qualifying a build.
 
-The fallback used to happen: a precompiler failure emitted a
-`cargo:warning` and the build went green carrying the last-good archive.
-That archive loads perfectly and is perfectly wrong — it was baked from a
-different `core/`, so every stdlib-dependent test downstream measured the
-*old* stdlib while reporting a pass. A wrong green is more expensive than a
-red build precisely because nobody investigates it.
+### Disabling automatic preparation
 
-Two distinct checks guard the two distinct hazards, and they are not
-interchangeable:
+The presence of `VERUM_NO_AUTO_PRECOMPILE` or `DOCS_RS` disables refresh,
+even with value `0`. A matching verified cache can still be embedded.
+Otherwise the build produces a source-only bootstrap compiler. Cargo
+continues to track the producer and source inputs in both cases. Scope
+the flag to the nested producer or the editor process. A successful
+source-only build provides no evidence about the shipped archive.
 
-| Check | Question it answers |
-|-------|--------------------|
-| `assert_last_good_schema_compatible` | Will the archive *load*? (wire-format skew) |
-| `reject_stale_stdlib_or_warn` | Does the archive *match `core/`*? (freshness) |
-
-Wire-schema compatibility says nothing about freshness, which is why the
-same-schema case — the common one — needs its own gate.
-
-`VERUM_ALLOW_STALE_STDLIB=1` restores the old lenient behaviour for the
-case where the staleness is understood: iterating on Rust-side code while a
-known-broken `core/` change sits in the tree. It downgrades the failure to a
-warning that states plainly that the embedded stdlib does not correspond to
-`core/`.
-
-### `VERUM_NO_AUTO_PRECOMPILE=1` — do not bake from this build
-
-`crates/verum_compiler/build.rs:350` honours it (alongside `DOCS_RS`), and
-it was undocumented until T1140 — which cost three hour-long bakes in one
-session to somebody who did not know it was there.
-
-Set it when the caller **cannot use a fresh archive anyway**: a release CI
-lane that ships a pinned one, a downstream `cargo install` where spawning a
-nested cargo deadlocks on the package-cache lock, or an IDE analyzer whose
-background `cargo check` re-runs this script for typechecking it will throw
-away. Do NOT put it in `.cargo/config.toml`'s `[env]`: that reaches every
-cargo invocation in the workspace including real builds, and the archive
-then never refreshes. Scope it to the one caller — for rust-analyzer, its
-own `cargo.extraEnv`.
-
-The bake itself is **not** careless and does not need gating for its own
-sake. `build.rs:391` compares a blake3 over the curated `core/` list against
-a stored checksum and skips entirely when the content matches; it runs only
-when `core/` genuinely changed. Two properties make it expensive anyway, and
-both are worth knowing before blaming the trigger:
-
-* **The archive is per-target-root.** `precompile_dir` is derived from the
-  active target root (`build.rs:339-341`), and this repo *mandates*
-  session-private `CARGO_TARGET_DIR`s. So N sessions editing `core/` pay N
-  full bakes for one change, and nothing shares the result. That is the
-  real cost centre, not the trigger.
-* **A killed build loses its in-flight bake.** The checksum is written at
-  the end; a build killed under memory pressure part-way through leaves the
-  work unbanked and the next build repeats it. Measured 2026-09-04: a
-  completed ~60-minute bake was discarded with its cargo and immediately
-  re-run.
-
-The `cargo:rerun-if-changed` lines must stay OUTSIDE the flag's branch —
-see the comment at `build.rs:354`, which records a build that completed
-under this flag, recorded a truncated dependency set as its fingerprint,
-and made the next unflagged build replay cached output in 5.58s while
-believing it had verified something.
-
-## Cross-compile — no separate cache, no per-target files
+## Proposed cross-compilation with a multi-variant archive
 
 The multi-variant archive **eliminates** the need for a per-target
 filesystem cache. Cross-compile is a pure variant pick at AOT phase 0:
