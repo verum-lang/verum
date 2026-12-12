@@ -32,10 +32,9 @@ fn archive_carries_autodiff_protocol_impls() {
     let mut prim_protocols: Vec<(String, String, usize)> = Vec::new();
     let mut primitive_kind: Vec<(String, String, usize)> = Vec::new();
 
-    for raw in archive.module_data.iter() {
-        let Ok(m) = verum_vbc::deserialize::deserialize_module(raw) else {
-            continue;
-        };
+    for (index, entry) in archive.index.iter().enumerate() {
+        let m = archive.load_module_by_index(index)
+            .unwrap_or_else(|error| panic!("cannot decode module {}: {error}", entry.name));
         modules += 1;
         let mname = m.name.clone();
         names.push(mname.clone());
@@ -74,20 +73,9 @@ fn archive_carries_autodiff_protocol_impls() {
                 *per_proto.entry(key).or_default() += 1;
             }
         }
-    }
-    eprintln!("[t0460] modules={modules} types_with_protocols={types_with_protocols}");
-    eprintln!("[t0460] distinct protocol ids used = {}", per_proto.len());
-    eprintln!("[t0460] autodiff types = {autodiff_types:?}");
-    // A ProtocolId is MODULE-LOCAL.  A global id -> name map built
-    // across modules answers confidently and wrongly: measured on this
-    // archive, 55062 collisions — id 110 is `Clone` in one module and
-    // `Display` in another.  The first version of this probe did
-    // exactly that and reported protocol names for `Text` that no
-    // `implement` in the source ever wrote.  Resolve WITHIN the module.
-    for raw in archive.module_data.iter() {
-        let Ok(m) = verum_vbc::deserialize::deserialize_module(raw) else {
-            continue;
-        };
+
+        // A ProtocolId is module-local. Resolve it while this member is
+        // still decoded, before the next module reuses the same IDs.
         let mut local: std::collections::BTreeMap<u32, &str> = Default::default();
         for td in m.types.iter() {
             if td.kind == verum_vbc::types::TypeKind::Protocol
@@ -113,6 +101,9 @@ fn archive_carries_autodiff_protocol_impls() {
             }
         }
     }
+    eprintln!("[t0460] modules={modules} types_with_protocols={types_with_protocols}");
+    eprintln!("[t0460] distinct protocol ids used = {}", per_proto.len());
+    eprintln!("[t0460] autodiff types = {autodiff_types:?}");
     let total: usize = per_proto.values().sum();
     eprintln!("[t0460] TOTAL protocol impls carried by archive = {total}");
     let mut math: Vec<String> = names

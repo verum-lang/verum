@@ -15,6 +15,7 @@ use colored::Colorize;
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
+use verum_common::{List, Text};
 use verum_vbc::format::{HEADER_SIZE, MAGIC, VERSION_MAJOR, VERSION_MINOR, VbcFlags, VbcHeader};
 
 /// Decode just the fixed-size header (96 bytes) from the front of an
@@ -254,41 +255,51 @@ pub fn execute(archive: &Path, raw: bool) -> Result<()> {
     Ok(())
 }
 
-/// Dump the bytecode of every function whose name contains `needle`.
-///
-/// Why this exists: three separate defects this campaign differ ONLY
-/// between the baked archive and the same source compiled locally —
-/// `Mutex.try_lock` never reaching the atomic-CAS opcode, a generic
-/// tuple impl misdispatching, and a re-export leaf missing from a
-/// module surface. No user-code reproduction can reach any of them,
-/// because the thing under suspicion is what the BAKE produced. Until
-/// now the only archive inspection available was `vbc-version`, which
-/// parses the header and stops, so the baked body was unreadable and
-/// every question about it cost a 46-minute rebuild to guess at.
-///
-/// The output is deliberately raw — module, function, byte length and
-/// the opcode stream — because the question it answers is "is the
-/// instruction there at all", not "what does this program mean".
-pub fn dump_function(archive: &Path, needle: &str) -> Result<()> {
+#[derive(serde::Serialize)]
+struct ArchiveSummary {
+    is_stdlib: bool,
+    module_count: u32,
+    modules_scanned: usize,
+    string_count: usize,
+}
+
+/// Visit one member at a time through the archive's storage and integrity
+/// checks. An unreadable member makes a negative lookup inconclusive.
+fn visit_modules(
+    archive: &Path,
+    mut inspect: impl FnMut(&str, &verum_vbc::VbcModule) -> Result<()>,
+) -> Result<ArchiveSummary> {
     let arch = verum_vbc::archive::read_archive_from_file(archive)
         .map_err(|e| CliError::Custom(format!("cannot read archive: {e}")))?;
+    let mut modules_scanned = 0;
+    let mut string_count = 0;
+    for (index, entry) in arch.index.iter().enumerate() {
+        let module = arch.load_module_by_index(index).map_err(|error| {
+            CliError::Custom(format!("cannot decode module {}: {error}", entry.name))
+        })?;
+        inspect(&entry.name, &module)?;
+        modules_scanned += 1;
+        string_count += module.strings.len();
+    }
+    Ok(ArchiveSummary {
+        is_stdlib: arch.is_stdlib(),
+        module_count: arch.header.module_count,
+        modules_scanned,
+        string_count,
+    })
+}
 
+/// Dump raw bytes and decoded instructions for every matching baked body.
+pub fn dump_function(archive: &Path, needle: &str) -> Result<()> {
     let mut found = 0usize;
-    for (entry, data) in arch.index.iter().zip(arch.module_data.iter()) {
-        let module = match verum_vbc::deserialize::deserialize_module(data) {
-            Ok(m) => m,
-            Err(e) => {
-                println!(
-                    "{} {}: {}",
-                    "skip".yellow(),
-                    entry.name,
-                    format!("undecodable: {e:?}").dimmed()
-                );
-                continue;
-            }
-        };
+    visit_modules(archive, |owner, module| {
         for f in &module.functions {
-            let name = module.strings.get(f.name).unwrap_or("<unnamed>");
+            let name = module.strings.get(f.name).ok_or_else(|| {
+                CliError::Custom(format!(
+                    "module {owner}, function ID {}: invalid name string ID {}",
+                    f.id.0, f.name.0
+                ))
+            })?;
             if !name.contains(needle) {
                 continue;
             }
@@ -298,7 +309,7 @@ pub fn dump_function(archive: &Path, needle: &str) -> Result<()> {
             println!(
                 "\n{} {}  {} {}  {} {} bytes @ {}",
                 "module".dimmed(),
-                entry.name.cyan(),
+                owner.cyan(),
                 "fn".dimmed(),
                 name.green().bold(),
                 "body".dimmed(),
@@ -313,30 +324,29 @@ pub fn dump_function(archive: &Path, needle: &str) -> Result<()> {
                 println!("  {}", "EMPTY BODY".red().bold());
                 continue;
             }
-            match module.bytecode.get(start..end) {
-                Some(code) => {
-                    for (i, chunk) in code.chunks(16).enumerate() {
-                        let hex: Vec<String> =
-                            chunk.iter().map(|b| format!("{b:02x}")).collect();
-                        println!("  {:04x}  {}", i * 16, hex.join(" "));
-                    }
-                }
-                None => println!(
-                    "  {} offset {}..{} outside a {}-byte section",
-                    "OUT OF RANGE".red().bold(),
-                    start,
-                    end,
+            let code = module.bytecode.get(start..end).ok_or_else(|| {
+                CliError::Custom(format!(
+                    "module {owner}, function {name}: range {start}..{end} outside a {}-byte section",
                     module.bytecode.len()
-                ),
+                ))
+            })?;
+            for (i, chunk) in code.chunks(16).enumerate() {
+                let hex: List<_> = chunk.iter().map(|b| format!("{b:02x}")).collect();
+                println!("  {:04x}  {}", i * 16, hex.join(" "));
             }
-            let decoded = verum_vbc::disassemble::disassemble_function(&module, f)
-                .map_err(|error| CliError::Custom(format!("decoding {}.{name} at {start}: {error}", entry.name)))?;
+            let decoded =
+                verum_vbc::disassemble::disassemble_function(module, f).map_err(|error| {
+                    CliError::Custom(format!(
+                        "module {owner}, function {name} (body starts at {start}): {error}"
+                    ))
+                })?;
             println!("  {}", "— decoded —".dimmed());
             for line in decoded.lines() {
                 println!("  {line}");
             }
         }
-    }
+        Ok(())
+    })?;
 
     if found == 0 {
         println!("{} no function name contains {:?}", "none".yellow(), needle);
@@ -354,21 +364,20 @@ pub fn dump_function(archive: &Path, needle: &str) -> Result<()> {
 /// actually name" costs a rebuild to answer, which is the same tax
 /// `--dump-fn` was written to remove.
 pub fn resolve_string(archive: &Path, id: u32) -> Result<()> {
-    let arch = verum_vbc::archive::read_archive_from_file(archive)
-        .map_err(|e| CliError::Custom(format!("cannot read archive: {e}")))?;
-
     let mut hits = 0usize;
-    for (entry, data) in arch.index.iter().zip(arch.module_data.iter()) {
-        let Ok(module) = verum_vbc::deserialize::deserialize_module(data) else {
-            continue;
-        };
+    visit_modules(archive, |owner, module| {
         if let Some(s) = module.strings.get(verum_vbc::types::StringId(id)) {
             hits += 1;
-            println!("{:<28} {}", entry.name.cyan(), s.green().bold());
+            println!("{:<28} {}", owner.cyan(), s.green().bold());
         }
-    }
+        Ok(())
+    })?;
     if hits == 0 {
-        println!("{} id {} is in no module's string table", "none".yellow(), id);
+        println!(
+            "{} id {} is in no module's string table",
+            "none".yellow(),
+            id
+        );
     } else {
         // String ids are PER MODULE, so the same number names different
         // things in different modules. Say so rather than letting a
@@ -379,5 +388,49 @@ pub fn resolve_string(archive: &Path, id: u32) -> Result<()> {
             hits
         );
     }
+    Ok(())
+}
+
+/// Search the entire pool, including literals and diagnostics that don't
+/// appear in function descriptors. Emit a report only after the last member.
+pub fn find_strings(archive: &Path, needle: &str) -> Result<()> {
+    use std::io::Write;
+
+    #[derive(serde::Serialize)]
+    struct StringMatch {
+        module: Text,
+        id: u32,
+        text: Text,
+    }
+
+    #[derive(serde::Serialize)]
+    struct SearchResults {
+        #[serde(flatten)]
+        summary: ArchiveSummary,
+        match_count: usize,
+        matches: List<StringMatch>,
+    }
+
+    let mut matches = List::new();
+    let summary = visit_modules(archive, |owner, module| {
+        for (text, id) in module.strings.iter() {
+            if text.contains(needle) {
+                matches.push(StringMatch {
+                    module: owner.into(),
+                    id: id.0,
+                    text: text.into(),
+                });
+            }
+        }
+        Ok(())
+    })?;
+    let mut stdout = std::io::stdout().lock();
+    let report = SearchResults {
+        summary,
+        match_count: matches.len(),
+        matches,
+    };
+    serde_json::to_writer(&mut stdout, &report)?;
+    writeln!(stdout)?;
     Ok(())
 }

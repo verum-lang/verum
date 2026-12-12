@@ -832,28 +832,29 @@ enum Commands {
         verbose: bool,
     },
 
-    /// Inspect a VBC archive header
+    /// Inspect a VBC module header or search a VBC archive
     #[command(display_order = 503)]
     #[clap(name = "vbc-version")]
     VbcVersion {
- /// Path to the .vbc archive.
+        /// A .vbc file for header inspection or a .vbca for archive queries.
         #[clap(value_name = "ARCHIVE")]
         archive: std::path::PathBuf,
- /// Emit a single-line key=value form for scripting.
-        #[clap(long)]
+        /// Emit the .vbc header in single-line key=value form.
+        #[clap(long, group = "vbc_mode")]
         raw: bool,
 
-        /// Dump the bytecode of every function whose name contains this
-        /// substring, instead of printing the header. Answers "is the
-        /// instruction present in the BAKED body at all" — a question no
-        /// user-code reproduction can reach.
-        #[clap(long, value_name = "SUBSTRING")]
+        /// Dump the bytecode of every function whose name contains this substring.
+        #[clap(long, value_name = "SUBSTRING", group = "vbc_mode")]
         dump_fn: Option<String>,
 
         /// Resolve a string id (e.g. CallM's method-id operand) to its
         /// name in every module that has one.
-        #[clap(long, value_name = "ID")]
+        #[clap(long, value_name = "ID", group = "vbc_mode")]
         string: Option<u32>,
+
+        /// Search each module's string table for a substring and report matches as JSON.
+        #[clap(long, value_name = "TEXT", group = "vbc_mode")]
+        find_strings: Option<String>,
     },
 
     /// Manage cog packages (build / publish / install)
@@ -3611,10 +3612,11 @@ fn run_command(cli: Cli) -> Result<()> {
             }, commands::lsp::release_library()?, agy)).map_err(|e| CliError::Custom(e.to_string()))
         },
         Commands::Version { verbose } => commands::version::execute(verbose),
-        Commands::VbcVersion { archive, raw, dump_fn, string } => match (dump_fn, string) {
-            (_, Some(id)) => commands::vbc_version::resolve_string(&archive, id),
-            (Some(needle), None) => commands::vbc_version::dump_function(&archive, &needle),
-            (None, None) => commands::vbc_version::execute(&archive, raw),
+        Commands::VbcVersion { archive, raw, dump_fn, string, find_strings } => match (dump_fn, string, find_strings) {
+            (_, _, Some(text)) => commands::vbc_version::find_strings(&archive, &text),
+            (_, Some(id), None) => commands::vbc_version::resolve_string(&archive, id),
+            (Some(needle), None, None) => commands::vbc_version::dump_function(&archive, &needle),
+            (None, None, None) => commands::vbc_version::execute(&archive, raw),
         },
         Commands::Package(pkg_cmd) => match pkg_cmd {
             PackageCommands::Publish {

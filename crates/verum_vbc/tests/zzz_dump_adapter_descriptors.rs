@@ -24,13 +24,14 @@ fn dump_adapter_descriptors() {
 
     let archive = verum_vbc::archive::read_archive_from_file(&path)
         .expect("read_archive_from_file");
+    let dump_tables = std::env::var_os("VERUM_DUMP_TABLES").is_some();
     let mut shown = 0usize;
-    for raw in archive.module_data.iter() {
-        let Ok(m) = verum_vbc::deserialize::deserialize_module(raw) else {
-            continue;
-        };
+    for (index, entry) in archive.index.iter().enumerate() {
+        let m = archive.load_module_by_index(index)
+            .unwrap_or_else(|error| panic!("cannot decode module {}: {error}", entry.name));
         for fd in m.functions.iter() {
-            let Some(name) = m.strings.get(fd.name) else { continue };
+            let name = m.strings.get(fd.name)
+                .unwrap_or_else(|| panic!("invalid name for function {} in {}", fd.id.0, entry.name));
             if !needles.iter().any(|n| name.contains(n)) {
                 continue;
             }
@@ -93,26 +94,10 @@ fn dump_adapter_descriptors() {
                 fd.bytecode_length,
             );
         }
-    }
-    println!("== {} descriptors matched '{}'", shown, filter);
 
-    // `VERUM_DUMP_TABLES=1` — the NAME TABLES beside the descriptors.
-    //
-    // A descriptor dump answers "is there a body called X". It cannot
-    // answer "who recorded the name X", and those are different
-    // questions the moment a name has no body: a string in a `.vbca`
-    // is equally consistent with a pruned function and with a name
-    // table pointing at one. Measured 2026-09-12 (T1461) on a
-    // three-file stdlib: `the_leaf` has exactly ONE descriptor,
-    // `core.probe_decl.the_leaf`, while the archive also carries the
-    // string `core.probe_user.the_leaf` — the CONSUMER's path. Which
-    // table holds it decides where the defect is, and nothing here
-    // could say.
-    if std::env::var_os("VERUM_DUMP_TABLES").is_some() {
-        for raw in archive.module_data.iter() {
-            let Ok(m) = verum_vbc::deserialize::deserialize_module(raw) else {
-                continue;
-            };
+        // VERUM_DUMP_TABLES=1 also shows aliases in consumer modules
+        // that reference a name without carrying its body.
+        if dump_tables {
             let hit = |n: &str| needles.iter().any(|x| n.contains(x));
             for (fid, sid) in m.external_function_names.iter() {
                 if let Some(n) = m.strings.get(*sid)
@@ -130,4 +115,5 @@ fn dump_adapter_descriptors() {
             }
         }
     }
+    println!("== {} descriptors matched '{}'", shown, filter);
 }
