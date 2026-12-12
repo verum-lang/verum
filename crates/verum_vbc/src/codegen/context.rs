@@ -56,6 +56,20 @@ pub(crate) fn canonical_name_better(new: &str, cur: &str) -> bool {
     new < cur
 }
 
+/// A source operation for which this compilation emitted a refusal.
+/// Session file IDs are deliberately absent from the portable report.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize)]
+pub struct UnavailableOperation {
+    /// Lexical declaration owner, independent of archive grouping.
+    pub module: Text,
+    /// Byte offset in the source module.
+    pub offset: u32,
+    /// Full operation spelling, including the intrinsic key where applicable.
+    pub operation: Text,
+    /// Emitting function or the top-level initializer.
+    pub function: Text,
+}
+
 /// Context for VBC code generation.
 ///
 /// Tracks all state needed during function compilation.
@@ -320,6 +334,10 @@ pub struct CodegenContext {
     /// carries the same fact to the earlier decision, because
     /// `ffi_function_map` lives on `VbcCodegen` and is not reachable here.
     pub variadic_ffi_fns: std::collections::HashSet<String>,
+
+    /// Unsupported operations in the current compilation, including every
+    /// source location even when logging is disabled or repeated warnings coalesce.
+    pub unavailable_operations: List<UnavailableOperation>,
 
     /// Meta-function names already reported as having no implementation.
     ///
@@ -1717,6 +1735,7 @@ impl CodegenContext {
             ambiguous_function_names: std::collections::HashSet::new(),
             scoped_functions: HashMap::new(),
             variadic_ffi_fns: std::collections::HashSet::new(),
+            unavailable_operations: List::new(),
             reported_unimplemented_meta: std::collections::HashSet::new(),
             canonical_index: HashMap::new(),
             prefer_existing_functions: false,

@@ -1,0 +1,129 @@
+//! A successful archive write may include unavailable calls. Distinguish the
+//! lexical source module from the archive group and reject invented results.
+#![cfg(feature = "codegen")]
+
+use std::sync::Arc;
+use verum_common::List;
+use verum_fast_parser::Parser;
+use verum_vbc::{
+    ArchiveBuilder,
+    bytecode::decode_instructions,
+    codegen::{
+        CodegenConfig, CodegenError, ItemFailurePolicy, VbcCodegen, context::UnavailableOperation,
+    },
+    instruction::Instruction,
+    interpreter::{Interpreter, InterpreterError},
+    module::VbcModule,
+};
+
+fn lower(
+    source: &str,
+    strict: bool,
+) -> Result<(VbcModule, List<UnavailableOperation>), CodegenError> {
+    let ast = Parser::new(source).parse_module().unwrap();
+    let mut config = CodegenConfig::new("application");
+    if strict {
+        config = config.with_strict_codegen();
+    }
+    let mut codegen = VbcCodegen::with_config(config);
+    codegen.register_stdlib_intrinsics();
+    codegen.collect_unit_declarations(&[&ast])?;
+    codegen.compile_unit_items(&[&ast], ItemFailurePolicy::Strict)?;
+    let module = codegen.finalize_module_from_state()?;
+    Ok((
+        module,
+        std::mem::take(&mut codegen.ctx_mut().unavailable_operations),
+    ))
+}
+
+const PROBE: &str = r#"
+module application.sample;
+fn first(value: Int) -> Int { @builtin_unglue(value) }
+fn second(value: Int) -> Int { @builtin_unglue(value) }
+fn missing() -> Int { @intrinsic("unavailable.test.operation") }
+fn ordinary() -> Int { 42 }
+"#;
+
+#[test]
+fn every_site_survives_warning_deduplication_and_missing_meta_cannot_return_nil() {
+    // Deliberately lower an unchecked AST. There is no evidence for Glue in
+    // this input. No tier may recover a value of the annotated return type.
+    let (module, sites) = lower(PROBE, false).unwrap();
+    assert_eq!(sites.len(), 3, "{sites:?}");
+    let mut offsets: List<_> = sites.iter().map(|site| site.offset as usize).collect();
+    offsets.sort_unstable();
+    assert_eq!(
+        offsets,
+        PROBE
+            .match_indices('@')
+            .map(|(i, _)| i)
+            .collect::<List<_>>()
+    );
+    assert!(
+        sites
+            .iter()
+            .all(|site| site.module.as_str() == "application.sample")
+    );
+    assert_eq!(
+        sites
+            .iter()
+            .filter(|site| site.operation.as_str() == "@builtin_unglue")
+            .count(),
+        2
+    );
+    assert!(
+        sites
+            .iter()
+            .any(|site| site.operation.as_str() == r#"@intrinsic("unavailable.test.operation")"#)
+    );
+    let mut builder = ArchiveBuilder::new().with_compression();
+    builder.add_module("application", &module, &[]).unwrap();
+    let stored = builder.finish().load_module_by_index(0).unwrap();
+    for module in [module, stored] {
+        let module = Arc::new(module);
+        let id = |name: &str| {
+            module
+                .find_function_by_name(&format!("application.sample.{name}"))
+                .unwrap()
+        };
+        let value = Interpreter::new(module.clone())
+            .execute_function(id("ordinary"))
+            .unwrap();
+        assert_eq!(value.try_as_i64(), Some(42));
+        for name in ["first", "second"] {
+            let function = module.functions.iter().find(|f| f.id == id(name)).unwrap();
+            let start = function.bytecode_offset as usize;
+            let body = decode_instructions(
+                &module.bytecode[start..start + function.bytecode_length as usize],
+            )
+            .unwrap();
+            assert!(
+                body.iter()
+                    .any(|op| matches!(op, Instruction::Panic { .. })),
+                "{body:?}"
+            );
+            let err = Interpreter::new(module.clone())
+                .call(id(name), &[verum_vbc::value::Value::from_i64(42)])
+                .unwrap_err();
+            assert!(
+                matches!(&err,InterpreterError::Panic{message} if message.contains("@builtin_unglue")),
+                "{err:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn strict_compilation_rejects_an_open_namespace_without_a_lowering() {
+    let err = lower("fn probe() -> Int { @builtin_missing_lowering(42) }", true).unwrap_err();
+    assert!(
+        err.to_string().contains("@builtin_missing_lowering"),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn ordinary_bodies_have_no_unavailable_operations() {
+    let (_, sites) = lower("fn sample() -> Int { 42 }", true).unwrap();
+    assert!(sites.is_empty());
+}

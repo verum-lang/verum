@@ -36380,6 +36380,19 @@ impl VbcCodegen {
         })
     }
 
+    fn record_unavailable_operation(&mut self, span: verum_ast::Span, operation: verum_common::Text) {
+        let module = self.mounted_file_owners.get(&span.file_id).map(|name| name.as_str())
+            .or_else(|| self.ctx.lexical_source_module.as_ref().map(|name| name.as_str()))
+            .or(self.ctx.current_source_module.as_deref())
+            .unwrap_or(&self.config.module_name);
+        self.ctx.unavailable_operations.push(super::context::UnavailableOperation {
+            module: module.into(),
+            offset: span.start,
+            operation,
+            function: self.ctx.current_function.as_deref().unwrap_or("<top-level>").into(),
+        });
+    }
+
     fn compile_meta_function(
         &mut self,
         name: &verum_ast::ty::Ident,
@@ -36917,54 +36930,8 @@ impl VbcCodegen {
                 }
             }
             unknown => {
-                // T1352. This arm is the ONLY judge in the compiler that
-                // knows whether a meta-function name is IMPLEMENTED, and it
-                // was the only one that said nothing. The comment here used
-                // to read "emit warning and nil"; no warning was ever
-                // emitted, so the name silently became `nil`.
-                //
-                // Every other judge answers a TYPING question and lets
-                // unification decide whether the user hears anything, which
-                // makes loudness depend on how the call was written rather
-                // than on whether it works. Measured on one programme, four
-                // cells (`verum run`, Tier 0):
-                //
-                //   form              @totally_made_up      @builtin_refl
-                //                     (unknown -> Unit)     (prefix -> fresh var)
-                //   let x: Int = ...  E400 mismatch  LOUD   prints nil   SILENT
-                //   let x = ...       prints nil   SILENT   E404 ambig    LOUD
-                //
-                // Crosswise: each is silent in exactly one form, and in
-                // neither case because anything was checked. `core/math/
-                // hott.vr` writes `@builtin_refl(x)` in a body whose
-                // signature declares the return type — the silent cell — so
-                // nine such calls compile and return nil.
-                //
-                // Here the question has no such dependence: reaching this
-                // arm IS the proof that nothing implements the name, so the
-                // diagnostic cannot be a false positive. It is a warning
-                // rather than an error because the stdlib currently relies
-                // on the silence; `VERUM_STRICT_META_FN=1` (the same lever
-                // the type checker's unknown arm reads) turns it into a
-                // hard failure so one run names every site that depends on
-                // it.
-                // FIRST: the implementation may exist and simply be
-                // unreachable from this spelling. `try_compile_builtin`
-                // carries arms written to accept BOTH forms —
-                //
-                //     "@builtin_refl" | "refl" if args.len() == 1 => ...
-                //
-                // — so the `@`-prefixed string was anticipated there. It
-                // never arrived, because the only producer of that string is
-                // this MetaFunction route and this route did not consult it.
-                // Ten cubical names sit behind that door (refl, transport,
-                // hcomp, sym, trans, ap, apd, i0, i1, sigma_path); of the
-                // eleven `@builtin_*` calls in `core/math/hott.vr`, ten were
-                // compiling to `nil` with a working implementation one
-                // string-concatenation away.
-                //
-                // `try_compile_builtin` ends in `_ => Ok(None)`, so asking it
-                // about a name it does not know is free.
+                // Some open-namespace builtins have a lowering under their
+                // qualified spelling. Consult it before recording a refusal.
                 // Standalone VBC generation must honor the same expression-name
                 // authority as source checking before selecting an intrinsic.
                 if !verum_ast::meta_fn::is_recognised(unknown) {
@@ -36979,37 +36946,22 @@ impl VbcCodegen {
                     return Ok(result);
                 }
 
-                // Only now is the name genuinely unimplemented. Reaching
-                // here IS the proof, so this cannot be a false positive —
-                // unlike every typing-side judge, which reports on what
-                // unification happened to notice.
-                if self
-                    .ctx
-                    .reported_unimplemented_meta
-                    .insert(unknown.to_string())
-                {
-                    tracing::warn!(
-                        "[meta-fn] `@{}` has no implementation — calls to it compile to `nil`",
-                        unknown
-                    );
+                let message = format!("meta-function `@{unknown}` has no implementation");
+                if self.config.strict_codegen || std::env::var_os("VERUM_STRICT_META_FN").is_some() {
+                    return Err(CodegenError::undefined_function(message));
                 }
-                if std::env::var_os("VERUM_TRACE_META_FN").is_some()
-                    || std::env::var_os("VERUM_STRICT_META_FN").is_some()
-                {
-                    eprintln!(
-                        "[meta-fn] unimplemented '@{}' with {} arg(s) in {} — compiling to nil",
-                        unknown,
-                        args.len(),
-                        self.ctx.current_file()
-                    );
+                // An unsupported proof operation cannot synthesize a value of
+                // an arbitrary result type. Even a permissive compilation must
+                // stop the caller before it can observe an invented inhabitant.
+                self.record_unavailable_operation(expr_span, qualified.into());
+                if self.ctx.reported_unimplemented_meta.insert(unknown.to_owned()) {
+                    tracing::warn!("[meta-fn] {message} — lowering to a runtime trap");
                 }
-                if std::env::var_os("VERUM_STRICT_META_FN").is_some() {
-                    return Err(CodegenError::internal(format!(
-                        "meta-function `@{}` has no implementation (VERUM_STRICT_META_FN=1)",
-                        unknown
-                    )));
+                if std::env::var_os("VERUM_TRACE_META_FN").is_some() {
+                    eprintln!("[meta-fn] {message} in {}", self.ctx.current_file());
                 }
-                self.ctx.emit(Instruction::LoadNil { dst: dest });
+                let message_id = self.intern_string(&message);
+                self.ctx.emit(Instruction::Panic { message_id });
             }
         }
 
@@ -37078,6 +37030,9 @@ impl VbcCodegen {
                 // not stop any of that: a warning in a 2550-file build
                 // log is not a gate. The failure has to reach whoever
                 // runs the code.
+                self.record_unavailable_operation(
+                    expr_span, format!("@intrinsic({intrinsic_name:?})").into(),
+                );
                 tracing::warn!(
                     "[intrinsic] unregistered @intrinsic(\"{}\") in {} — lowering to a runtime trap; register it or reroute to a registered name",
                     intrinsic_name,
