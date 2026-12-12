@@ -360,12 +360,12 @@ public mount .env.{
 // =============================================================================
 
 // From collections - semantic collection types (via module re-exports)
-public mount collections.list.{List};
-public mount collections.map.{Map};
-public mount collections.set.{Set};
+public mount core.collections.list.{List};
+public mount core.collections.map.{Map};
+public mount core.collections.set.{Set};
 
 // From text - string type (via module re-export)
-public mount text.text.{Text};
+public mount core.text.text.{Text};
 
 // TypeId for type identification (defined in protocols.vr)
 public mount .protocols.TypeId;

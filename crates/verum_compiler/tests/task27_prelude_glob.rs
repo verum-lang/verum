@@ -1,41 +1,55 @@
-//! Task #27 — drift-pin for prelude glob expansion through
-//! `module_reexports`.
+//! Pin the source owners of named and glob imports in the baked prelude.
 
-use verum_types::core_metadata::CoreMetadata;
-
-fn load_metadata() -> CoreMetadata {
-    let bytes = verum_compiler::embedded_stdlib_metadata::runtime_metadata_bytes();
-    verum_compiler::embedded_stdlib_metadata::decode_metadata(bytes).expect("deserialise embedded metadata")
-}
+use verum_common::Text;
+use verum_compiler::embedded_stdlib_metadata::get_runtime_metadata;
 
 #[test]
-fn core_prelude_reexports_iterator_free_fns() {
-    let m = load_metadata();
-    let prelude = m
-        .module_reexports
-        .get(&verum_common::Text::from("core.prelude"))
-        .expect("core.prelude must be in module_reexports after #27 glob expansion");
-    let names: Vec<&str> = prelude.iter().map(|(n, _, _)| n.as_str()).collect();
-    eprintln!("core.prelude re-exports {} leaves", names.len());
-    let missing: Vec<&str> = ["range", "repeat", "take", "swap", "replace", "args_count"]
-        .iter()
-        .filter(|e| !names.contains(*e))
-        .copied()
-        .collect();
-    eprintln!("MISSING: {:?}", missing);
-    // Print a sample of lowercase-starting names (free fns) to see
-    // what IS there.
-    let lowercase: Vec<&str> = names
-        .iter()
-        .filter(|n| n.chars().next().map(|c| c.is_lowercase()).unwrap_or(false))
-        .copied()
-        .collect();
-    eprintln!("lowercase leaves ({}): {:?}", lowercase.len(), lowercase);
+fn prelude_and_base_publish_their_declared_owners() {
+    let metadata = get_runtime_metadata().expect("embedded stdlib metadata");
+    let exports = |module: &str| {
+        metadata
+            .module_reexports
+            .get(&Text::from(module))
+            .unwrap_or_else(|| panic!("missing exports for {module}"))
+    };
+    let assert_owner = |module: &str, name: &str, owner: &str| {
+        let mut matches = exports(module)
+            .iter()
+            .filter(|(alias, _, _)| alias.as_str() == name);
+        let (_, declared, origin) = matches
+            .next()
+            .unwrap_or_else(|| panic!("missing {module}.{name}"));
+        assert_eq!(declared.as_str(), name);
+        assert_eq!(origin.as_str(), owner);
+        assert!(matches.next().is_none(), "ambiguous {module}.{name}");
+    };
 
-    for expected in &["range", "repeat", "take", "swap", "replace", "args_count"] {
-        assert!(
-            names.contains(expected),
-            "core.prelude should re-export `{expected}` via glob",
-        );
+    for module in ["core.prelude", "core.base"] {
+        for name in ["range", "repeat"] {
+            assert_owner(module, name, "core.base.iterator");
+        }
+        for name in ["take", "swap", "replace"] {
+            assert_owner(module, name, "core.base.memory");
+        }
     }
+
+    // The application template imports List and Text through core.base.
+    // Bare "collections.list" would refer to a nonexistent child of base.
+    for (name, owner) in [
+        ("List", "core.collections.list"),
+        ("Map", "core.collections.map"),
+        ("Set", "core.collections.set"),
+        ("Text", "core.text.text"),
+    ] {
+        assert_owner("core.base", name, owner);
+    }
+
+    // core/mod.vr selects iterator names and mounts memory.*. Process
+    // arguments belong to the explicit environment API in core/base/mod.vr.
+    assert_owner("core.base", "args_count", "core.base.env");
+    assert!(
+        !exports("core.prelude")
+            .iter()
+            .any(|(name, _, _)| name.as_str() == "args_count")
+    );
 }
