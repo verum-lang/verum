@@ -67,26 +67,25 @@ fn spelling(module: &VbcModule, name: &str) -> StringId {
 #[test]
 fn source_self_markers_survive_wire_body_merge_finalize_and_repeated_import() {
     let source = source_module();
-    assert!(
-        source
-            .get_string(StringId::EMPTY)
-            .is_some_and(|text| !text.is_empty())
-    );
-    for name in ["Cell.owned", "Cell.borrowed", "Cell.mutable"] {
-        assert_eq!(spelling(&source, name), StringId::EMPTY);
-    }
+    let check = |module: &VbcModule| {
+        assert_eq!(module.get_string(StringId::EMPTY), Some(""));
+        for (name, expected) in [
+            ("Cell.owned", "Self"),
+            ("Cell.borrowed", "&Self"),
+            ("Cell.mutable", "&mut Self"),
+        ] {
+            let id = spelling(module, name);
+            assert_ne!(id, StringId::EMPTY);
+            assert_eq!(module.get_string(id), Some(expected), "{name}");
+        }
+    };
+    check(&source);
     let source = roundtrip(&source);
+    check(&source);
     for repeat in [false, true] {
         let imported = import(&source, repeat);
-        for module in [imported.clone(), roundtrip(&imported)] {
-            for name in ["Cell.owned", "Cell.borrowed", "Cell.mutable"] {
-                assert_eq!(
-                    spelling(&module, name),
-                    StringId::EMPTY,
-                    "{name}: absent Self spelling"
-                );
-            }
-        }
+        check(&imported);
+        check(&roundtrip(&imported));
     }
 }
 
@@ -99,14 +98,17 @@ fn regular_parameter_spelling_is_reinterned_in_the_destination_table() {
         for module in [imported.clone(), roundtrip(&imported)] {
             let id = spelling(&module, "ordinary");
             assert_ne!(id, StringId::EMPTY);
+            assert_ne!(id, spelling(&source, "ordinary"));
             assert_eq!(module.get_string(id), Some("Int"));
         }
     }
 }
 
 #[test]
-fn missing_optional_spelling_does_not_become_source_string_zero() {
+fn missing_optional_spelling_stays_empty_even_when_the_type_name_is_interned() {
     let mut source = source_module();
+    let spelling_id = spelling(&source, "ordinary");
+    assert_eq!(source.get_string(spelling_id), Some("Int"));
     let id = source.find_function_by_name("ordinary").unwrap();
     source
         .functions
@@ -116,11 +118,8 @@ fn missing_optional_spelling_does_not_become_source_string_zero() {
         .params[0]
         .type_name = StringId::EMPTY;
     let source = roundtrip(&source);
-    assert!(
-        source
-            .get_string(StringId::EMPTY)
-            .is_some_and(|text| !text.is_empty())
-    );
+    assert_eq!(source.get_string(StringId::EMPTY), Some(""));
+    assert_eq!(source.get_string(spelling_id), Some("Int"));
     let imported = import(&source, true);
     assert_eq!(spelling(&roundtrip(&imported), "ordinary"), StringId::EMPTY);
 }
