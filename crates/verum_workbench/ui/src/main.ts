@@ -836,7 +836,7 @@ function scheduleAnalysis() {
   ++analysisGeneration; currentAnalysis = null; moduleFilters.invalidate(); $('module-topology').replaceChildren();
   proofTargets.begin(languageRevision()); renderProofTargets();
   window.clearTimeout(analysisTimer);
-  editor.diagnostics(editor.source(), []);
+  editor.clearDiagnostics();
   $('analysis-scope').replaceChildren();
   if (!currentPath.endsWith('.vr')) {
     analysisPending = false;
@@ -867,7 +867,7 @@ async function analyzeSource() {
         next.library_metadata?.sha256 !== currentAnalysis.library_metadata?.sha256) renderAnalysis(next);
   } catch (error) {
     if (generation === analysisGeneration && sameRevision(revision, languageRevision())) {
-      currentAnalysis = null; moduleFilters.invalidate(); editor.diagnostics(editor.source(), []);
+      currentAnalysis = null; moduleFilters.invalidate(); editor.clearDiagnostics();
       proofTargets.begin(revision); renderProofTargets();
       $('module-topology').replaceChildren(); $('analysis-scope').replaceChildren(); updateFindingCount('…');
       setText($('language-status'), m('Analysis unavailable'));
@@ -933,9 +933,14 @@ function renderAnalysis(snapshot: Analysis) {
   const rows: ReturnType<typeof diagnosticRow>[] = [];
   const workspaceRoot = $('workspace-root').dataset.root || '';
   let contextIndex = 0;
-  const checked = (action: () => unknown) => () => {
-    if (!current()) throw new Error(t(m('Diagnostics changed. Select a current finding.')));
-    return action();
+  // A queued click can outlive the row. The code explanation button also
+  // invokes its listener directly, outside the generic button error handler.
+  const checked = <Args extends unknown[]>(action: (...args: Args) => unknown) => (...args: Args) => {
+    if (!current()) {
+      notice(m('Diagnostics changed. Select a current finding.'));
+      return;
+    }
+    return action(...args);
   };
   const appendDiagnostic = (diagnostic: Analysis['diagnostics'][number], navigate: () => unknown, path?: string) => {
     const diagnostics = node('div');
@@ -951,17 +956,17 @@ function renderAnalysis(snapshot: Analysis) {
     entry.append(marker, message, node('span', 'muted', `${path ? path + ':' : ''}${diagnostic.range.start.line + 1}:${diagnostic.range.start.character + 1}`));
     const context = diagnosticContext(document, diagnostic);
     const codeButton = diagnostic.code != null
-      ? diagnosticCodeButton(document, diagnostic.code, code => { void explainDiagnostic(code); })
+      ? diagnosticCodeButton(document, diagnostic.code, checked(explainDiagnostic))
       : null;
     const group = node('div', 'diagnostic-finding');
     if (codeButton) group.append(codeButton);
     group.append(entry, diagnosticCopyButton(row, workspaceRoot, { iconButton, current, notice, announce }));
     if (context) {
       context.id = `diagnostic-context-${contextIndex++}`; context.hidden = true;
-      const toggle = iconButton('chevronRight', m('Compiler details'), () => {
+      const toggle = iconButton('chevronRight', m('Compiler details'), checked(() => {
         context.hidden = !context.hidden;
         toggle.setAttribute('aria-expanded', String(!context.hidden));
-      });
+      }));
       toggle.setAttribute('aria-controls', context.id); toggle.setAttribute('aria-expanded', 'false');
       setAttribute(toggle, 'aria-label', m('Compiler details for {message}', { message: diagnostic.message }));
       group.append(toggle, context);
@@ -985,7 +990,7 @@ function renderAnalysis(snapshot: Analysis) {
     updateFindingCount(count);
     // Refining a dependency search need not rebuild unchanged editor decorations.
     if (marked?.length === local.length && marked.every((item, index) => item === local[index])) return;
-    editor.diagnostics(revision.source, local);
+    editor.diagnostics(revision.source, local, checked);
     marked = local;
   });
   const structure = $('architecture-content'); structure.replaceChildren();

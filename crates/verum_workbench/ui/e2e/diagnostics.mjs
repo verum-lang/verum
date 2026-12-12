@@ -1,0 +1,189 @@
+// node e2e/diagnostics.mjs /path/to/verum /path/to/chrome-headless-shell [--local-ui]
+// Default exercises the installed CLI's embedded UI. --local-ui serves only
+// index.html, app.js and app.css from dist against the same live Studio host.
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { connectBrowser, studioAddress } from './studio-session.mjs';
+
+const [binary, browser, mode] = process.argv.slice(2);
+assert.ok(binary && browser && (!mode || mode === '--local-ui'), 'Pass Verum CLI and Chromium executable paths, optionally --local-ui');
+
+// Combine the Studio server E605 case and the LSP Unicode dependency fixture.
+// The first two diagnostic lines deliberately share a line number in different files.
+const missing = 'provide Missing = () in {}';
+const source = 'mount dependency.Broken;\nfn bad() {' + missing + '}\nfn main(value: Broken) -> Int { value.value }';
+const dependency = '// distinct dependency revision\npublic type Broken is { public value: /* Ω🙂 */ MissingType };';
+const root = await mkdtemp(join(tmpdir(), 'verum-diagnostics-'));
+const workspace = join(root, 'project');
+const children = [];
+
+// Explicit development mode only. No API responses are intercepted.
+async function useLocalAssets({rpc, sessionId, events}, origin) {
+  const assets = new Map();
+  for (const [path, name] of [['/', 'index.html'], ['/app.js', 'app.js'], ['/app.css', 'app.css']]) {
+    assets.set(origin + path, await readFile(new URL('../dist/' + name, import.meta.url), 'base64'));
+  }
+  events.set('Fetch.requestPaused', async ({requestId, request, responseStatusCode}) => {
+    const body = assets.get(request.url);
+    assert.ok(body && request.method === 'GET', 'unexpected asset request ' + request.url);
+    assert.equal(responseStatusCode, 200, 'the packaged server must provide ' + request.url);
+    await rpc('Fetch.fulfillRequest', {requestId, responseCode: responseStatusCode, body}, sessionId);
+  });
+  await rpc('Fetch.enable', {patterns: [...assets.keys()].map(urlPattern => ({urlPattern, requestStage:'Response'}))}, sessionId);
+}
+
+try {
+  await mkdir(workspace);
+  const data = join(root, 'studio-data');
+  await mkdir(data);
+  await writeFile(join(workspace, 'experiment.vr'), source);
+  await writeFile(join(workspace, 'dependency.vr'), dependency);
+  const studio = spawn(resolve(binary), ['studio', workspace], {
+    stdio:['ignore','pipe','inherit'], env:{...process.env, VERUM_STUDIO_DATA_HOME:data},
+  });
+  children.push(studio);
+  const {url} = await studioAddress(studio);
+  const chrome = spawn(resolve(browser), [
+    '--remote-debugging-pipe', '--no-first-run', '--disable-background-networking',
+    '--disable-gpu-shader-disk-cache', '--disk-cache-size=1', '--user-data-dir=' + join(root, 'profile'),
+  ], {stdio:['ignore','ignore','inherit','pipe','pipe']});
+  children.push(chrome);
+  const browserSession = await connectBrowser(chrome);
+  const {rpc, sessionId, evaluate, wait} = browserSession;
+  await rpc('Page.enable', {}, sessionId);
+  if (mode) await useLocalAssets(browserSession, url.origin);
+
+  // Observe the actual host's replies. Capture clipboard writes in the isolated
+  // page so this test never alters the developer's desktop clipboard.
+  await rpc('Page.addScriptToEvaluateOnNewDocument', {source: [
+    "localStorage.setItem('verum.studio.language', 'en');",
+    "window.writes = []; window.analyses = []; window.explanations = [];",
+    "Object.defineProperty(navigator, 'clipboard', {value:{async writeText(value) { writes.push(value); }}});",
+    "const send = window.fetch.bind(window);",
+    "window.fetch = async (url, options) => {",
+    "  const request = options?.body && new URL(url, location.href).pathname === '/api' ? JSON.parse(options.body) : null;",
+    "  if (request?.method === 'diagnostic.explain') explanations.push(request.params.code);",
+    "  const response = await send(url, options);",
+    "  if (request?.method === 'language.request' && request.params.method === 'analyze') {",
+    "    const snapshot = (await response.clone().json()).result?.result;",
+    "    if (snapshot) analyses.push({snapshot, source:request.params.source, path:request.params.path});",
+    "  }",
+    "  return response;",
+    "};",
+    "window.byId = id => document.getElementById(id);",
+    "window.findings = () => [...byId('diagnostics-list').children].filter(row => !row.hidden && row.querySelector('.diagnostic-finding'));",
+    "window.filter = text => { const input = byId('diagnostic-query'); input.value = text; input.dispatchEvent(new Event('input')); };",
+    "window.copyButton = row => row.querySelector('button[data-tooltip=\"Copy diagnostic\"]');",
+    "window.editor = () => document.querySelector('.cm-content');",
+  ].join('\n')}, sessionId);
+  await rpc('Page.navigate', {url:url.href}, sessionId);
+  await wait("document.querySelector('.cm-content') && window.byId && !byId('app').inert");
+  await wait("analyses.some(item => item.path === 'experiment.vr') && findings().length > 0", 60000);
+  const first = await evaluate("analyses.find(item => item.path === 'experiment.vr')");
+  assert.equal(first.source, source);
+  assert.ok(first.snapshot.project_revision);
+  const describe = d => [d.code, d.range.start.line + 1, d.message.split('\n')[0]];
+  console.log('Initial diagnostics', first.snapshot.diagnostics.map(describe),
+    first.snapshot.dependency_diagnostics.map(item => describe(item.diagnostic)));
+  const local = first.snapshot.diagnostics.find(d => d.code === 'E605' && d.message.includes('Missing'));
+  assert.ok(local && local.severity === 1, 'Expected E605 for Missing');
+  const foreign = first.snapshot.dependency_diagnostics.find(item => item.diagnostic.message.includes('MissingType'));
+  assert.ok(foreign?.uri.endsWith('/dependency.vr'));
+  assert.equal(foreign.diagnostic.severity, 1);
+  assert.equal(local.range.start.character, source.split('\n')[1].indexOf(missing));
+  assert.equal(foreign.diagnostic.range.start.character, dependency.split('\n')[1].indexOf('MissingType'));
+
+  await evaluate("byId('language-status').click()");
+  await wait("!byId('diagnostics-panel').hidden && !byId('diagnostic-filters').hidden");
+  await evaluate("filter('E605 Missing'); window.localRow = findings()[0]");
+  assert.equal(await evaluate('findings().length'), 1);
+  assert.equal(await evaluate("localRow.querySelector('.diagnostic-message').textContent"), local.message);
+  const total = first.snapshot.diagnostics.length + first.snapshot.dependency_diagnostics.length;
+  assert.equal(await evaluate("byId('diagnostics-count').textContent"), '1/' + total);
+  await evaluate("window.level = value => { const select = byId('diagnostic-level'); select.value = value; select.dispatchEvent(new Event('change')); }; level('2')");
+  assert.equal(await evaluate('findings().length'), 0);
+  await evaluate("level('1')");
+  assert.ok(await evaluate("findings()[0] === localRow"));
+  await evaluate("copyButton(localRow).click()");
+  await wait('writes.length === 1');
+  const report = await evaluate('writes[0]');
+  assert.ok(report.startsWith('Error E605 · experiment.vr:2:' + (local.range.start.character + 1) + '\n' + local.message), report);
+  assert.ok(report.includes('while checking function') && report.includes('bad'), report);
+  assert.ok(!report.includes(source) && !report.includes(workspace));
+
+  async function next() {
+    await evaluate("editor().focus()");
+    for (const type of ['keyDown','keyUp']) {
+      await rpc('Input.dispatchKeyEvent', {type, key:'F8', code:'F8', windowsVirtualKeyCode:119}, sessionId);
+    }
+    return evaluate("getSelection().toString()");
+  }
+  assert.equal(await next(), missing);
+  await wait("document.querySelector('.cm-verum-diagnostic .diagnostic-code-button')");
+  await evaluate("window.oldTooltip = document.querySelector('.cm-verum-diagnostic .diagnostic-code-button')");
+  assert.equal(await evaluate("oldTooltip.textContent"), 'E605');
+  await evaluate("filter('dependency.vr MissingType'); window.foreignRow = findings()[0]");
+  assert.equal(await evaluate('findings().length'), 1);
+  assert.equal(await evaluate("foreignRow.querySelector('.diagnostic-message').textContent"), foreign.diagnostic.message);
+  await evaluate("copyButton(foreignRow).click()");
+  await wait('writes.length === 2');
+  const dependencyReport = await evaluate('writes[1]');
+  assert.ok(dependencyReport.includes('dependency.vr:2:' + (foreign.diagnostic.range.start.character + 1) + '\n' + foreign.diagnostic.message));
+  assert.doesNotMatch(dependencyReport, /file:\/\//);
+  assert.ok(!dependencyReport.includes(workspace));
+  // With only foreign findings visible F8 cannot target the dependency's
+  // offset in this document, nor switch to another file.
+  assert.equal(await next(), missing);
+  assert.equal(await evaluate("byId('current-path').textContent"), 'experiment.vr');
+  await rpc('Input.insertText', {text:' '}, sessionId);
+  await wait("!localRow.isConnected && !foreignRow.isConnected");
+  await wait("analyses.at(-1)?.source !== analyses[0].source && findings().length === 1", 60000);
+  const second = await evaluate("analyses.at(-1)");
+  console.log('After edit', second.snapshot.diagnostics.map(describe),
+    second.snapshot.dependency_diagnostics.map(item => describe(item.diagnostic)));
+  assert.equal(second.path, first.path);
+  assert.equal(second.source, source.replace(missing, ' '));
+  assert.ok(second.snapshot.project_revision);
+  assert.notEqual(second.snapshot.project_revision, first.snapshot.project_revision);
+  assert.notEqual(second.snapshot.source_hash, first.snapshot.source_hash);
+  assert.ok(!second.snapshot.diagnostics.some(d => d.code === 'E605' && d.message.includes('Missing')));
+  assert.ok(second.snapshot.dependency_diagnostics.some(item =>
+    item.uri === foreign.uri && item.source_hash === foreign.source_hash && item.diagnostic.code === foreign.diagnostic.code));
+  assert.equal(await evaluate("byId('diagnostic-query').value"), 'dependency.vr MissingType');
+  assert.equal(await evaluate("findings()[0].querySelector('.diagnostic-message').textContent"), foreign.diagnostic.message);
+
+  // Detached row actions must not copy, navigate or open explanations for a
+  // previous revision. A positive control below checks the live code button.
+  for (const action of ["localRow.querySelector('.diagnostic-code-button')",
+      "foreignRow.querySelector('.diagnostic-code-button')", "localRow.querySelector('[aria-expanded]')",
+      "localRow.querySelector('.diagnostic-item')", "foreignRow.querySelector('.diagnostic-item')",
+      "copyButton(localRow)", "copyButton(foreignRow)", "oldTooltip"]) {
+    await evaluate("byId('notice-close').click()");
+    assert.ok(await evaluate("byId('notice').hidden"));
+    await evaluate(action + '.click()');
+    assert.equal(await evaluate("byId('explain-dialog').open"), false, action);
+    assert.equal(await evaluate("byId('notice-text').textContent"), 'Diagnostics changed. Select a current finding.', action);
+    assert.equal(await evaluate("byId('notice').hidden"), false, action);
+  }
+  assert.equal(await evaluate("byId('current-path').textContent"), 'experiment.vr');
+  assert.equal(await evaluate("localRow.querySelector('[aria-expanded]').getAttribute('aria-expanded')"), 'false');
+  assert.equal(await evaluate("writes.length"), 2);
+  assert.deepEqual(await evaluate('explanations'), []);
+  await evaluate("byId('notice-close').click(); findings()[0].querySelector('.diagnostic-code-button').click()");
+  await wait("byId('explain-dialog').open && explanations.length === 1");
+  assert.deepEqual(await evaluate('explanations'), [foreign.diagnostic.code]);
+  assert.equal(await readFile(join(workspace, 'experiment.vr'), 'utf8'), source);
+  console.log('Passed Studio diagnostic revision, navigation, copy and stale action checks with ' +
+    (mode ? 'local dist assets.' : 'embedded assets.'));
+} finally {
+  await Promise.all(children.map(async child => {
+    if (child.exitCode !== null || child.signalCode !== null || !child.pid) return;
+    const exited = once(child, 'exit');
+    child.kill(); await exited;
+  }));
+  await rm(root, {recursive:true, force:true, maxRetries:3});
+}

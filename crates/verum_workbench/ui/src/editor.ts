@@ -109,6 +109,10 @@ const debugLineField = StateField.define<DecorationSet>({
 });
 
 type Location = { uri: string; range: Range };
+// Tooltips and panel rows belong to the same analysis. Use its guard even
+// when a retained tooltip dispatches a click after CodeMirror replaced it.
+type DiagnosticGuard = <Args extends unknown[]>(action: (...args: Args) => unknown) => (...args: Args) => unknown;
+
 type LanguageHooks = {
   revision: () => DocumentRevision;
   workspaceRoot?: () => string;
@@ -388,7 +392,8 @@ export function makeEditor(parent: HTMLElement, source: string, onChange: (sourc
     },
     actions: Object.fromEntries(Object.entries(actions).map(([id, action]) => [id, () => { view.focus(); return action(view); }])) as Record<keyof typeof actions, () => boolean>,
     hasDiagnostics: () => diagnosticCount(view.state) > 0,
-    diagnostics(source: string, diagnostics: Diagnostic[]) {
+    clearDiagnostics() { view.dispatch(setDiagnostics(view.state, [])); },
+    diagnostics(source: string, diagnostics: Diagnostic[], checked: DiagnosticGuard) {
       if (view.state.doc.toString() !== source) return;
       view.dispatch(setDiagnostics(view.state, diagnostics.flatMap(diagnostic => {
         const range = rangeOffsets(source, diagnostic.range);
@@ -401,9 +406,9 @@ export function makeEditor(parent: HTMLElement, source: string, onChange: (sourc
               currentPath: currentHooks?.revision().path ?? '',
               workspaceRoot: currentHooks?.workspaceRoot?.() ?? '',
               navigate: currentHooks
-                ? location => { void currentHooks.navigate(location).catch(currentHooks.failure); }
+                ? checked((location: Location) => { void currentHooks.navigate(location).catch(currentHooks.failure); })
                 : undefined,
-              explain: currentHooks?.explain,
+              explain: currentHooks?.explain ? checked(currentHooks.explain) : undefined,
             });
           },
           severity: diagnostic.severity === 1 ? 'error' as const : diagnostic.severity === 2 ? 'warning' as const : 'info' as const }] : [];
