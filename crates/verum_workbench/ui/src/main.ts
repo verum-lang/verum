@@ -966,7 +966,14 @@ function renderAnalysis(snapshot: Analysis) {
       : null;
     const group = node('div', 'diagnostic-finding');
     if (codeButton) group.append(codeButton);
-    group.append(entry, diagnosticCopyButton(row, workspaceRoot, { iconButton, current, notice, announce }));
+    group.append(entry);
+    if (row.local && revision.path.endsWith('.vr')) {
+      const actions = iconButton('changes', m('Quick fix / Code actions'),
+        checked(() => showCodeActions({ diagnostic, current })));
+      setAttribute(actions, 'aria-label', m('Code actions for {message}', { message: diagnostic.message }));
+      group.append(actions);
+    }
+    group.append(diagnosticCopyButton(row, workspaceRoot, { iconButton, current, notice, announce }));
     if (context) {
       context.id = `diagnostic-context-${contextIndex++}`; context.hidden = true;
       const toggle = iconButton('chevronRight', m('Compiler details'), checked(() => {
@@ -2051,13 +2058,16 @@ async function showDocumentSymbols() {
   const res = await dialog(m('Go to symbol · {path}', { path: currentPath }), box, [{ value: 'cancel', label: m('Close') }]);
   if (res === 'select' && chosen) showRange(chosen);
 }
-function editSession() {
+function editSession(currentFinding?: () => boolean) {
   const revision = languageRevision(), document = documentRevision();
   const root = $('workspace-root').dataset.root || '';
   function check() {
     if (!isConnected() || !sameDocumentRevision(document, documentRevision()) ||
         !sameRevision(revision, languageRevision()) || root !== ($('workspace-root').dataset.root || '')) {
       throw new Error(t(m('The document changed. Request the edit again.')));
+    }
+    if (currentFinding && !currentFinding()) {
+      throw new Error(t(m('Diagnostics changed. Select a current finding.')));
     }
   }
   async function checkResponse(hash: string) {
@@ -2078,18 +2088,24 @@ function editSession() {
   }
   return { revision, check, checkResponse, apply };
 }
-async function showCodeActions() {
+async function showCodeActions(finding?: { diagnostic: Analysis['diagnostics'][number]; current: () => boolean }) {
   if (!currentPath.endsWith('.vr')) return;
-  const session = editSession(), { revision } = session;
+  const session = editSession(finding?.current), { revision } = session;
   const sel = editor.selection();
   const from = Math.min(sel.anchor, sel.head), to = Math.max(sel.anchor, sel.head);
-  const range: Range = { start: positionAt(revision.source, from), end: positionAt(revision.source, to) };
+  // Two findings can overlap or have identical messages. A row addresses
+  // only its own diagnostic, even when the editor selection is elsewhere.
+  const range: Range = finding?.diagnostic.range ??
+    { start: positionAt(revision.source, from), end: positionAt(revision.source, to) };
   type CodeActionItem = { title: string; kind?: string; edit?: unknown; command?: unknown; disabled?: unknown };
-  const diagnostics = diagnosticsAt(currentAnalysis?.diagnostics ?? [], range);
+  const diagnostics = finding ? [finding.diagnostic] : diagnosticsAt(currentAnalysis?.diagnostics ?? [], range);
   const reply = await languageRequest<CodeActionItem[] | null>(revision, 'textDocument/codeAction', { range, diagnostics });
   await session.checkResponse(reply.source_hash);
   const items = Array.isArray(reply.result) ? reply.result : [];
-  if (!items.length) { announce(m('No code actions available at cursor.')); return; }
+  if (!items.length) {
+    announce(finding ? m('No code actions available for this diagnostic.') : m('No code actions available at cursor.'));
+    return;
+  }
   const box = node('div', 'studio-picker');
   const list = node('div', 'studio-picker-list');
   const picked: { value: CodeActionItem | null } = { value: null };
@@ -2724,7 +2740,7 @@ const commandRegistry = new CommandRegistry([
   command('editor.redo', m('Redo edit'), /Mac|iPhone|iPad/.test(navigator.platform) ? 'Mod+Shift+Z' : 'Mod+Y', editorAction(editor.actions.redo), ['editor']),
   command('editor.comment', m('Toggle comment'), 'Mod+Slash', editorAction(editor.actions.comment), ['editor']),
   command('editor.complete', m('Show completions'), 'Ctrl+Space', editorAction(editor.actions.complete), ['editor'], () => currentPath.endsWith('.vr')),
-  command('editor.codeAction', m('Quick fix / Code actions'), 'Mod+Period', editorAction(showCodeActions), ['editor'], () => currentPath.endsWith('.vr')),
+  command('editor.codeAction', m('Quick fix / Code actions'), 'Mod+Period', editorAction(() => showCodeActions()), ['editor'], () => currentPath.endsWith('.vr')),
   command('editor.documentSymbols', m('Go to symbol in document'), 'Mod+Shift+O', editorAction(showDocumentSymbols), ['editor'], () => currentPath.endsWith('.vr')),
   command('editor.references', m('Find all references'), 'Shift+F12', editorAction(showReferences), ['editor'], () => currentPath.endsWith('.vr')),
   command('editor.rename', m('Rename symbol'), 'F2', editorAction(renameSymbol), ['editor'], () => currentPath.endsWith('.vr')),

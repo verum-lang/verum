@@ -88,6 +88,7 @@ try {
     "window.findings = () => [...byId('diagnostics-list').children].filter(row => !row.hidden && row.querySelector('.diagnostic-finding'));",
     "window.filter = text => { const input = byId('diagnostic-query'); input.value = text; input.dispatchEvent(new Event('input')); };",
     "window.copyButton = row => row.querySelector('button[data-tooltip=\"Copy diagnostic\"]');",
+    "window.actionsButton = row => row.querySelector('button[data-tooltip=\"Quick fix / Code actions\"]');",
     "window.editor = () => document.querySelector('.cm-content');",
   ].join('\n')}, sessionId);
   await rpc('Page.navigate', {url:url.href}, sessionId);
@@ -139,6 +140,8 @@ try {
   await evaluate("filter('dependency.vr MissingType'); window.foreignRow = findings()[0]");
   assert.equal(await evaluate('findings().length'), 1);
   assert.equal(await evaluate("foreignRow.querySelector('.diagnostic-message').textContent"), foreign.diagnostic.message);
+  assert.ok(await evaluate("actionsButton(localRow).getAttribute('aria-label').includes('Missing')"));
+  assert.equal(await evaluate("actionsButton(foreignRow)"), null);
   await evaluate("copyButton(foreignRow).click()");
   await wait('writes.length === 2');
   const dependencyReport = await evaluate('writes[1]');
@@ -171,7 +174,7 @@ try {
   for (const action of ["localRow.querySelector('.diagnostic-code-button')",
       "foreignRow.querySelector('.diagnostic-code-button')", "localRow.querySelector('[aria-expanded]')",
       "localRow.querySelector('.diagnostic-item')", "foreignRow.querySelector('.diagnostic-item')",
-      "copyButton(localRow)", "copyButton(foreignRow)", "oldTooltip"]) {
+      "copyButton(localRow)", "copyButton(foreignRow)", "actionsButton(localRow)", "oldTooltip"]) {
     await evaluate("byId('notice-close').click()");
     assert.ok(await evaluate("byId('notice').hidden"));
     await evaluate(action + '.click()');
@@ -182,6 +185,7 @@ try {
   assert.equal(await evaluate("byId('current-path').textContent"), 'experiment.vr');
   assert.equal(await evaluate("localRow.querySelector('[aria-expanded]').getAttribute('aria-expanded')"), 'false');
   assert.equal(await evaluate("writes.length"), 2);
+  assert.equal(await evaluate("editRequests.length"), 0);
   assert.deepEqual(await evaluate('explanations'), []);
   // Identical missing requirements belong to separate declarations. Correct
   // precisely the F8 selection, leaving the other name and dependency intact.
@@ -215,12 +219,24 @@ try {
       await evaluate("byId('dialog-actions').querySelector('[value=cancel]').click(); editor().focus()");
       await wait("!byId('dialog').open");
       assert.equal(await evaluate('getSelection().toString()'), unknown);
+      // Request the second row while the first name is still selected.
+      // Opening and cancelling the picker must preserve that selection.
+      await evaluate("actionsButton(findings()[1]).click()");
+      await wait("editRequests.length === 2 && byId('dialog').open", 30000);
+      const finding = await evaluate('editRequests[1]');
+      assert.equal(finding.method, 'textDocument/codeAction');
+      assert.deepEqual(finding.range, ranges(second.source)[1]);
+      assert.deepEqual(finding.diagnostics, second.snapshot.diagnostics.filter(d =>
+        d.code === 'E605' && d.range.start.line === finding.range.start.line));
+      await evaluate("byId('dialog-actions').querySelector('[value=cancel]').click(); editor().focus()");
+      await wait("!byId('dialog').open");
+      assert.equal(await evaluate('getSelection().toString()'), unknown);
     } else {
       // Hold a real response until the diagnostic is gone. It cannot open
       // the picker or edit a newer revision even when its offsets still fit.
-      await evaluate("window.holdAction = true");
-      await key('Period', '.', 190, await evaluate('/Mac|iPhone|iPad/.test(navigator.platform)') ? 4 : 2);
-      await wait("window.releaseAction && editRequests.length === 2", 30000);
+      await evaluate("window.holdAction = true; actionsButton(findings()[0]).click()");
+      await wait("window.releaseAction && editRequests.length === 3", 30000);
+      await evaluate("editor().focus()");
     }
     await rpc('Input.insertText', {text:'KnownService'}, sessionId);
     const expected = current.source.replace(unknown, 'KnownService');

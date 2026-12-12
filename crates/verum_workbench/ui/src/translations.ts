@@ -704,6 +704,8 @@ export const translations = {
   'No symbols found in this document.': 'В документе не найдено символов.',
   'Go to symbol · {path}': 'Перейти к символу · {path}',
   'No code actions available at cursor.': 'В позиции курсора нет доступных действий.',
+  'No code actions available for this diagnostic.': 'Для этого сообщения нет доступных действий.',
+  'Code actions for {message}': 'Действия для сообщения «{message}»',
   'The document changed. Request the edit again.': 'Документ изменился. Запросите правку заново.',
   'Studio can only apply a complete edit for the current file. Nothing changed.': 'Studio может применить правку целиком только в текущем файле. Изменений нет.',
   'This action cannot be applied as a text edit.': 'Это действие нельзя применить как текстовую правку.',
