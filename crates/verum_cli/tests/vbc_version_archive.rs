@@ -200,5 +200,11 @@ fn disassembly_rejects_only_the_selected_invalid_body_with_its_owner_and_range()
         let error = std::str::from_utf8(&bad.stderr).unwrap();
         assert!(error.contains("module two, function two.second"), "{error}");
         assert!(error.contains(explanation), "{error}");
+        for (flag, value) in [("--string", "0"), ("--find-strings", "one.first")] {
+            let output = inspect(&path, flag, value);
+            assert!(!output.status.success(), "{output:?}");
+            let error = std::str::from_utf8(&output.stderr).unwrap();
+            assert!(error.contains("cannot decode module two"), "{error}");
+        }
     }
 }

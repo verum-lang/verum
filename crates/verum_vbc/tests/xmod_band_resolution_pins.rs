@@ -21,10 +21,14 @@
 //!     from aborting an entire test file).
 
 use std::sync::Arc;
+use verum_vbc::archive::ArchiveBuilder;
 use verum_vbc::bytecode;
+use verum_vbc::deserialize::deserialize_module_validated;
 use verum_vbc::instruction::{Instruction, Reg, RegRange};
 use verum_vbc::interpreter::Interpreter;
 use verum_vbc::module::{FunctionDescriptor, FunctionId, VbcModule, XMOD_CALL_ID_BAND_BASE};
+use verum_vbc::serialize::serialize_archive_member;
+use verum_vbc::stub_ranges::{REMAP_POISON_ID, STAGE1_BASE};
 
 /// The qualified spelling the precompile records for the cross-module
 /// callee — the string the diagnostic must surface.
@@ -93,6 +97,127 @@ fn build_module(with_body: bool) -> VbcModule {
         .external_function_names
         .push((FunctionId(band_id), name_sid));
     module
+}
+
+#[test]
+fn named_imports_are_relocatable_but_never_executable() {
+    let module = build_module(false);
+    for mut builder in [
+        ArchiveBuilder::new(),
+        ArchiveBuilder::new().with_compression(),
+    ] {
+        builder.add_module("caller", &module, &[]).unwrap();
+        let member = builder.finish().load_module("caller").unwrap();
+        assert_eq!(
+            member.external_function_names,
+            module.external_function_names
+        );
+        assert!(member.resolved_band_map.is_empty());
+        assert!(verum_vbc::validate::validate_module(&member).is_err());
+    }
+    let raw = serialize_archive_member(&module).unwrap();
+    assert!(deserialize_module_validated(&raw).is_err());
+}
+
+fn member_result(module: &VbcModule) -> Result<VbcModule, verum_vbc::error::VbcError> {
+    let mut builder = ArchiveBuilder::new().with_compression();
+    builder.add_module("caller", module, &[]).unwrap();
+    builder.finish().load_module("caller")
+}
+
+fn replace_call(module: &mut VbcModule, id: u32, dst: u16, count: u8) {
+    let encoded = encode(&[Instruction::Call {
+        dst: Reg(dst),
+        func_id: id,
+        args: RegRange {
+            start: Reg(0),
+            count,
+        },
+    }]);
+    module.bytecode[..encoded.len()].copy_from_slice(&encoded);
+}
+
+#[test]
+fn member_imports_require_one_valid_record_and_cannot_mask_bad_local_calls() {
+    let band = XMOD_CALL_ID_BAND_BASE + 6;
+    let mut staged = build_module(false);
+    staged.external_function_names[0].0 = FunctionId(STAGE1_BASE);
+    replace_call(&mut staged, STAGE1_BASE, 0, 0);
+    member_result(&staged).unwrap();
+    let mut missing = build_module(false);
+    missing.external_function_names.clear();
+    assert!(member_result(&missing).is_err());
+    for id in [0, 17, REMAP_POISON_ID, u32::MAX] {
+        let mut bad = build_module(false);
+        bad.external_function_names[0].0 = FunctionId(id);
+        replace_call(&mut bad, id, 0, 0);
+        assert!(member_result(&bad).is_err(), "id {id:#x}");
+    }
+    for name in ["", " ", "name\0other", " name"] {
+        let mut bad = build_module(false);
+        bad.external_function_names[0].1 = bad.intern_string(name);
+        assert!(member_result(&bad).is_err(), "symbol {name:?}");
+    }
+    let mut dangling = build_module(false);
+    dangling.external_function_names[0].1.0 = u32::MAX;
+    assert!(member_result(&dangling).is_err());
+    for name in [ORPHAN_CALLEE, "other.symbol"] {
+        let mut duplicate = build_module(false);
+        let sid = duplicate.intern_string(name);
+        duplicate
+            .external_function_names
+            .push((FunctionId(band), sid));
+        assert!(member_result(&duplicate).is_err());
+    }
+    let mut ambiguous = build_module(true);
+    ambiguous.functions[0].name = ambiguous.functions[1].name;
+    assert!(member_result(&ambiguous).is_err());
+    let mut arity = build_module(true);
+    replace_call(&mut arity, band, 0, 1);
+    assert!(
+        member_result(&arity)
+            .unwrap_err()
+            .to_string()
+            .contains("arity")
+    );
+    let mut registers = build_module(false);
+    replace_call(&mut registers, band, 9, 0);
+    assert!(
+        member_result(&registers)
+            .unwrap_err()
+            .to_string()
+            .contains("register")
+    );
+}
+
+#[test]
+fn disassembly_can_locate_a_bad_instruction_that_linking_must_reject() {
+    let mut broken = build_module(false);
+    broken.bytecode[0] = 0xff;
+    let mut builder = ArchiveBuilder::new().with_compression();
+    builder.add_module("caller", &broken, &[]).unwrap();
+    let archive = builder.finish();
+    assert_eq!(
+        archive.inspect_module_by_index(0).unwrap().bytecode,
+        broken.bytecode
+    );
+    assert!(archive.load_module_by_index(0).is_err());
+}
+
+#[test]
+fn an_intact_archive_hash_never_authorizes_a_broken_inner_hash() {
+    for index in [72, 80] {
+        let mut raw = serialize_archive_member(&build_module(false)).unwrap();
+        // VBC content and dependency fingerprints, respectively. Build
+        // the outer index after corruption to isolate the inner checks.
+        raw[index] ^= 1;
+        let mut builder = ArchiveBuilder::new();
+        builder.add_module_data("caller", raw, &[]).unwrap();
+        let archive = builder.finish();
+        assert!(archive.inspect_module_by_index(0).is_err());
+        let error = archive.load_module("caller").unwrap_err();
+        assert!(error.to_string().contains("hash mismatch"), "{error}");
+    }
 }
 
 #[test]

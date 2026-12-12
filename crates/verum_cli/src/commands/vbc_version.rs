@@ -263,10 +263,16 @@ struct ArchiveSummary {
     string_count: usize,
 }
 
+enum ArchiveQuery {
+    Disassembly,
+    StringTable,
+}
+
 /// Visit one member at a time through the archive's storage and integrity
 /// checks. An unreadable member makes a negative lookup inconclusive.
 fn visit_modules(
     archive: &Path,
+    query: ArchiveQuery,
     mut inspect: impl FnMut(&str, &verum_vbc::VbcModule) -> Result<()>,
 ) -> Result<ArchiveSummary> {
     let arch = verum_vbc::archive::read_archive_from_file(archive)
@@ -274,7 +280,12 @@ fn visit_modules(
     let mut modules_scanned = 0;
     let mut string_count = 0;
     for (index, entry) in arch.index.iter().enumerate() {
-        let module = arch.load_module_by_index(index).map_err(|error| {
+        let module = match query {
+            // Report the byte range and owner of a malformed selected body.
+            ArchiveQuery::Disassembly => arch.inspect_module_by_index(index),
+            ArchiveQuery::StringTable => arch.load_module_by_index(index),
+        }
+        .map_err(|error| {
             CliError::Custom(format!("cannot decode module {}: {error}", entry.name))
         })?;
         inspect(&entry.name, &module)?;
@@ -292,7 +303,7 @@ fn visit_modules(
 /// Dump raw bytes and decoded instructions for every matching baked body.
 pub fn dump_function(archive: &Path, needle: &str) -> Result<()> {
     let mut found = 0usize;
-    visit_modules(archive, |owner, module| {
+    visit_modules(archive, ArchiveQuery::Disassembly, |owner, module| {
         for f in &module.functions {
             let name = module.strings.get(f.name).ok_or_else(|| {
                 CliError::Custom(format!(
@@ -365,7 +376,7 @@ pub fn dump_function(archive: &Path, needle: &str) -> Result<()> {
 /// `--dump-fn` was written to remove.
 pub fn resolve_string(archive: &Path, id: u32) -> Result<()> {
     let mut hits = 0usize;
-    visit_modules(archive, |owner, module| {
+    visit_modules(archive, ArchiveQuery::StringTable, |owner, module| {
         if let Some(s) = module.strings.get(verum_vbc::types::StringId(id)) {
             hits += 1;
             println!("{:<28} {}", owner.cyan(), s.green().bold());
@@ -412,7 +423,7 @@ pub fn find_strings(archive: &Path, needle: &str) -> Result<()> {
     }
 
     let mut matches = List::new();
-    let summary = visit_modules(archive, |owner, module| {
+    let summary = visit_modules(archive, ArchiveQuery::StringTable, |owner, module| {
         for (text, id) in module.strings.iter() {
             if text.contains(needle) {
                 matches.push(StringMatch {

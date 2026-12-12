@@ -44,7 +44,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::deserialize::deserialize_module;
+use crate::deserialize::deserialize_with_verified_hashes;
 use crate::error::{VbcError, VbcResult};
 use crate::module::VbcModule;
 use crate::serialize::serialize_archive_member;
@@ -486,6 +486,15 @@ impl VbcArchive {
     /// pays per call).  Used by callers that walk the archive index
     /// once and dispatch decoded modules in parallel.
     pub fn load_module_by_index(&self, entry_idx: usize) -> VbcResult<VbcModule> {
+        let module = self.inspect_module_by_index(entry_idx)?;
+        crate::validate::validate_archive_member(&module)?;
+        Ok(module)
+    }
+
+    /// Decode tables and verify all three fingerprints for diagnostic tools.
+    /// Disassemblers need to locate and explain malformed instructions in
+    /// the selected body. Use `load_module_by_index` before linking instead.
+    pub fn inspect_module_by_index(&self, entry_idx: usize) -> VbcResult<VbcModule> {
         let entry = self.index.get(entry_idx).ok_or_else(|| {
             VbcError::ArchiveError(format!("Module index out of bounds: {entry_idx}"))
         })?;
@@ -503,13 +512,8 @@ impl VbcArchive {
         if member_hash(bytes) != entry.content_hash {
             return Err(VbcError::ArchiveError(format!("Content hash mismatch for module {}", entry.name)));
         }
-        deserialize_module(bytes)
+        deserialize_with_verified_hashes(bytes)
     }
-
-    // `load_module_validated` REMOVED (T1073): superseded by
-    // `load_module_by_index` (13 callers against its own 0). Its doc
-    // pointed at `deserialize_module_validated` for the checks it
-    // performed; that path is the one in use.
 
     /// Returns whether this archive uses compression.
     pub fn is_compressed(&self) -> bool {

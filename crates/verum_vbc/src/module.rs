@@ -233,6 +233,15 @@ pub struct ConstId(pub u32);
 /// and the stage-1/2/3 stub ranges near `u32::MAX`.
 pub const XMOD_CALL_ID_BAND_BASE: u32 = 0x2000_0000;
 
+/// A relocatable member may name a body in another member. A conflicting
+/// symbol or multiple definitions must never turn into such an import.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExternalTarget {
+    Defined(u32),
+    Imported,
+    Invalid,
+}
+
 /// First dense context slot available for compiler-assigned context
 /// types (CTX-STORE-AUTHORITY-1). Slots below this are the statically-
 /// allocated stdlib region (`EXEC_ENV_SLOT=0`, `SLOT_DATABASE=10`,
@@ -1494,8 +1503,8 @@ impl VbcModule {
 
     /// Derive symbolic function slots from exact declarations and source owners.
     /// A conflicting carried name or more than one definition leaves the operand unresolved.
-    pub(crate) fn external_declaration_targets(&self) -> HashMap<u32, Option<u32>> {
-        if self.external_function_names.is_empty() { return HashMap::new(); }
+    pub(crate) fn external_declaration_targets(&self) -> Map<u32, ExternalTarget> {
+        if self.external_function_names.is_empty() { return Map::new(); }
         let mut declarations: HashMap<&str, Vec<u32>> = self
             .external_function_names
             .iter()
@@ -1520,21 +1529,25 @@ impl VbcModule {
                 }
             }
         }
-        let mut targets = HashMap::new();
+        let mut targets = Map::with_capacity(self.external_function_names.len());
         for (reference, name) in &self.external_function_names {
             let id = reference.0;
-            if !crate::stub_ranges::is_stub_id(id) && !crate::stub_ranges::is_xmod_name_reference(id) {
-                continue;
-            }
-            let exact = self.get_string(*name).and_then(|name| {
-                let [slot] = declarations.get(name)?.as_slice() else {
-                    return None;
-                };
-                Some(*slot)
-            });
-            let previous = targets.entry(id).or_insert(exact);
-            if *previous != exact {
-                *previous = None;
+            let symbolic = crate::stub_ranges::is_stub_id(id)
+                || crate::stub_ranges::is_xmod_name_reference(id);
+            let target = match self.get_string(*name) {
+                Some(name) if symbolic && !crate::stub_ranges::is_remap_poison(id)
+                    && !name.is_empty() && name.trim() == name && !name.contains('\0') =>
+                {
+                    match declarations.get(name).map(|slots| slots.as_slice()) {
+                        Some([slot]) => ExternalTarget::Defined(*slot),
+                        Some([]) => ExternalTarget::Imported,
+                        _ => ExternalTarget::Invalid,
+                    }
+                }
+                _ => ExternalTarget::Invalid,
+            };
+            if targets.insert(id, target).is_some() {
+                targets.insert(id, ExternalTarget::Invalid);
             }
         }
         targets
@@ -1546,9 +1559,9 @@ impl VbcModule {
         let mut unresolved = Vec::new();
         let mut resolved = HashMap::with_capacity(targets.len());
         for &(id, name) in &self.external_function_names {
-            match targets.get(&id.0).copied().flatten() {
-                Some(slot) => { resolved.insert(id.0, FunctionId(slot)); }
-                None => {
+            match targets.get(&id.0) {
+                Some(ExternalTarget::Defined(slot)) => { resolved.insert(id.0, FunctionId(*slot)); }
+                _ => {
                     let name = self.get_string(name).map(str::to_owned)
                         .unwrap_or_else(|| format!("<invalid string {}>", name.0));
                     unresolved.push((id.0, name));

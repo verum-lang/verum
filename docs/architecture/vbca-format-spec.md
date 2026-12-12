@@ -32,8 +32,8 @@ parses every channel.
 ## Top-level layout
 
 ```
-┌─ Header (32 bytes, fixed) ──────────────────────────────────────┐
-│ magic              [u8; 4]   "VBCA" little-endian               │
+┌─ Header (32 bytes, fixed) ───────────────────────────────────────┐
+│ magic              [u8; 4]   "VBCA" little-endian                │
 │ format_major       u16                                           │
 │ format_minor       u16                                           │
 │ flags              u32       see ArchiveFlags                    │
@@ -42,23 +42,23 @@ parses every channel.
 │ index_size         u64       size of index in bytes              │
 └──────────────────────────────────────────────────────────────────┘
 
-┌─ Module Data Region ────────────────────────────────────────────┐
+┌─ Module Data Region ─────────────────────────────────────────────┐
 │ Module 0 bytes                                                   │
 │ Module 1 bytes                                                   │
 │ ...                                                              │
 │ Module N-1 bytes                                                 │
 │                                                                  │
-│ Each module is a separately serialised VbcModule (bincode +      │
-│ optional zstd when ArchiveFlags::COMPRESSED is set).             │
+│ Each module is an independent VBC stream with optional           │
+│ per-member compression.                                          │
 └──────────────────────────────────────────────────────────────────┘
 
-┌─ Index ─────────────────────────────────────────────────────────┐
-│ For each ModuleEntry (count = module_count):                    │
+┌─ Index ──────────────────────────────────────────────────────────┐
+│ For each ModuleEntry (count = module_count):                     │
 │   name_length      u32                                           │
 │   name             utf8 bytes                                    │
-│   data_offset      u64       absolute offset into archive         │
-│   data_size        u64       bytes the serialised module occupies │
-│   content_hash     u64       xxh3 of module bytes                 │
+│   data_offset      u64       absolute offset into archive        │
+│   data_size        u64       stored bytes including any prefix   │
+│   content_hash     u64       BLAKE3 prefix of VBC bytes          │
 │   dependency_count u32                                           │
 │   dependencies     [u32; dependency_count]                       │
 └──────────────────────────────────────────────────────────────────┘
@@ -77,18 +77,9 @@ by the codegen path before archives wrap them).
 
 ### Format version
 
-```
-format_major:  bumps on breaking layout change. Readers reject
-               archives with a major version they don't understand.
-format_minor:  bumps on backward-compatible additions (new
-               ArchiveFlags bits, new optional ModuleEntry fields).
-               Newer readers accept older minors; older readers
-               accept newer minors silently.
-```
-
-Current version: `1.0`. Major-version bumps require an explicit
-migration plan (e.g. on-disk converter, kernel-recheck against the
-previous version).
+The archive version is `1.0`. A reader requires the exact major version
+and accepts a minor version up to its own. The version of each enclosed
+VBC stream is checked separately.
 
 ### Flags
 
@@ -111,203 +102,111 @@ bitflags! {
 }
 ```
 
-Combinations:
-
-- **`IS_STDLIB | COMPRESSED`** — what `verum stdlib precompile`
-  emits. Default for embedded stdlib distribution.
-- **`COMPRESSED | DEBUG_INFO | SOURCE_MAPS`** — what registry build
-  workers emit for cogs. Source-map info is preserved so
-  `verum diagnose` can reconstruct line numbers from the published
-  archive without the original source.
-- **`COMPRESSED | RELEASE_STRIP`** — minimal cog distribution.
-  Reflection / debug-printing of stdlib types is broken in
-  exchange for ~30% smaller archive. Rarely useful in practice;
-  `RELEASE_STRIP` is opt-in via `verum cog precompile --strip-all`.
+The stdlib producer uses `IS_STDLIB | COMPRESSED` and keeps the source
+names and declarations. The builder also supports explicit metadata
+stripping for other archives. Stripping affects reflection and diagnostics.
 
 ### Module data region
 
-Each module is one independently-serialised `VbcModule`. The
-serialisation format is `bincode` (varint-encoded structural
-fields) optionally wrapped in zstd when `COMPRESSED` is set. The
-on-the-wire layout of a single `VbcModule` is governed by its
-`#[derive(Serialize, Deserialize)]` shape — the canonical reader
-is `bincode::deserialize(&bytes)`. Field defaulting via
-`#[serde(default)]` provides forward-compat: an older reader sees
-a newer-archive `VbcModule` with extra fields and silently ignores
-them; a newer reader sees an older archive's missing fields and
-fills with `Default::default()`.
+Each module uses the `VBC1` stream written by `serialize_archive_member` in
+`crates/verum_vbc/src/serialize.rs`. This omits program-level tables
+that belong to the linked unit. Individual sections can use bincode.
+Applying bincode directly to the entire member bypasses the VBC header
+and section layout.
 
-Phase 3 of the precompile-stdlib epic added five new fields to
-`VbcModule`, all `#[serde(default)]`:
+When `COMPRESSED` is clear, the member is the VBC stream. When set,
+**every member** starts with a little-endian `u32`. The prefix is
+included in `data_size`.
 
-- `cfg_keys: Vec<CfgKey>` — multi-variant cfg-key table.
-- `function_variants: Vec<FunctionVariantSet>` — per-function
-  variant tables for cfg-conditional bodies.
-- `theorems: Vec<TheoremEntry>` — theorem / lemma / corollary /
-  axiom / tactic table.
-- `framework_provenance: FrameworkProvenance` — `@framework` and
-  `@framework_translate` provenance edges.
-- `discharge_receipts: Vec<DischargeReceipt>` — content-hash
-  pointers into `~/.verum/cert-store/`.
+| Prefix | Remaining bytes |
+| --- | --- |
+| `0xffffffff` | Uncompressed VBC stream |
+| Decoded byte count | zstd frame that must produce exactly that many bytes |
 
-The bincode round-trip is deterministic (HashMap / HashSet are NOT
-allowed in any field whose ordering must be stable; sorted
-iteration is enforced upstream in code that constructs the module).
+The standard writer uses zstd level 3 and stores the raw stream with
+the sentinel when compression would not save space. The reader limits
+stored member size to 1 GiB and rejects a declared decompressed length
+above 1 GiB before decoding. It reads at most one byte past the declared
+length to detect overlong output.
 
 ### Module index
 
-The index is a flat sequence of `ModuleEntry` records. Sequential
-read; no implicit hash table. Lookup-by-name is `Vec::iter().find`
-(O(n)) — adequate for stdlib (~600 modules) and cogs (typically
-1-50 modules per cog). For sub-millisecond lookup, deserialisers
-build a `HashMap<&str, usize>` after parsing the index.
+The reader requires the index to end exactly at EOF. Older v1.0 files may
+leave `index_size` zero. An empty 32-byte archive may also leave
+`index_offset` zero. Each name is unique UTF-8. Each dependency is a
+zero-based index into this archive, including possible forward references.
+The limits are 65,536 entries, 16 KiB per name and 4,096 dependencies per
+entry. Each payload must lie between the header and index. The sum of
+stored sizes may not exceed the size of that region.
 
-`content_hash` is xxh3 of the module data bytes. Used by:
+`content_hash` is the first eight bytes of the BLAKE3 digest of the
+**uncompressed VBC stream**, interpreted as a little-endian `u64`.
+The length prefix and outer compression are excluded. `read_archive`
+checks the container layout. The selected-member readers share the
+following checks.
 
-- `~/.verum/script-cache/` cache invalidation.
-- Reproducibility checker (`verum cog reproduce`) to diff
-  registry-emitted archive bytes against locally-rebuilt bytes.
-- Registry build worker as the artefact-content fingerprint.
+1. `inspect_module_by_index` expands the selected member and checks the
+   index digest. It decodes the VBC tables and verifies the inner content
+   and dependency hashes. A disassembler can locate errors in the selected
+   function even when another body contains an invalid instruction.
+2. `load_module_by_index` also validates the bytecode and external
+   references before linking. A relocatable call must carry a single
+   valid symbolic ID and a nonempty name in the member's string table.
+   A missing record, duplicate ID, ambiguous local definition or poison
+   sentinel fails validation. Local calls still undergo arity checks.
+3. `deserialize_module_validated` requires executable call targets.
+   A name alone cannot authorize an unresolved call in a standalone VBC
+   program. The selected slot must match a unique definition.
 
-`dependencies: Vec<u32>` is a list of module indices into the
-archive's own index — strictly intra-archive references. Inter-
-archive dependencies (one cog mounting another) are NOT encoded
-here; the cog manifest expresses them and the linker resolves at
-merge time.
+`get_module_data` returns the stored bytes without these checks. The
+[stdlib build receipt](precompiled-stdlib-archive.md#publication-and-verification)
+binds the entire archive and both companion files to one build. The
+index digest alone cannot establish that relationship.
 
-## Determinism guarantees
+## Reproducibility
 
-Two independent `verum stdlib precompile` invocations against the
-same source tree, same compiler version, and same target triple
-emit byte-identical archives. This is the foundation of
-reproducibility checking (Phase 15).
-
-Specifically:
-
-1. **Module enumeration** is path-sorted at the
-   `core_compiler::StdlibModuleResolver` level — file enumeration
-   order is independent of filesystem inode order.
-2. **`StringId` allocation** is path-sorted and intern-order
-   stable. The first string interned in any module is always the
-   module's own qualified name.
-3. **`TypeId` allocation** runs in the global registration phase
-   (`compile_core` Step 3) which iterates modules in the same
-   path-sorted order. Within a module, types are allocated in
-   declaration order.
-4. **`FunctionId` allocation** mirrors `TypeId` — global phase,
-   path-sorted modules, declaration-order within.
-5. **`ConstId` allocation** within a function follows bytecode-
-   emission order, which is AST-walk-order, which is parser-order,
-   which is byte-order in the source file.
-6. **bincode** itself emits deterministic bytes for every shape it
-   handles when called against deterministically-ordered input.
-7. **zstd** is deterministic given the same level + dictionary
-   (none).
-
-Failures of byte-identical reproducibility are bugs and are
-caught by `verum cog reproduce` (Phase 15). The reproducibility
-checker reads both archives, compares headers (excluding
-`content_hash` if set differently), then compares module-by-module.
+Compare the complete bytes of independent builds for the same source,
+producer and target. When they differ, compare the entry names, indices,
+dependencies and uncompressed member hashes first. Matching member
+hashes can coexist with different storage choices or a different index.
+The release archive reader and the writer share the same member digest
+algorithm.
 
 ## Security surface
 
-A `.vbca` is unsigned bytes. The trust model layers signatures on
-top:
+The format has no signature field. The reader verifies consistency
+with the stored digests. Authenticating the publisher requires a
+separate trusted distribution mechanism. For a stdlib embedded in an
+executable, verify the executable itself and its provenance.
 
-- **Embedded stdlib** in a compiler binary inherits the binary's
-  trust path (publisher's signing key, signed cargo crate, etc.).
-  No per-archive signature inside.
-- **Per-script VBC cache** is in the user's home directory; trust
-  is "this byte sequence reproduces the script's source hash and
-  compiler version". The cache key includes the source hash, so
-  a bytewise-corrupted cache cannot pass off as a different
-  script.
-- **Registry-distributed cog `.vbca`** carries a sibling `.sig`
-  file in the registry filesystem. The signature covers
-  `(magic, version, flags, module_count, index_offset,
-  index_size, content_hashes...)`. Clients verify against the
-  registry's well-known public key before linking. Phase 13
-  registry server-side build worker handles signing; Phase 14
-  client-side cog resolver verifies.
+## Compatibility rules
 
-The format itself does NOT mandate signatures — embedded use
-doesn't need them, per-script cache doesn't need them. Only the
-registry channel does, and it carries the signature out-of-band.
+The header and index use explicit little-endian field layouts.
+`ModuleEntry` records have no per-record extension length. Appending
+a field would change where the next record begins. Changing this
+layout requires a versioned reader and a migration plan. Serde field
+defaults alone cannot provide binary compatibility.
 
-## Backward / forward compatibility rules
-
-| Change kind | Allowed within `format_major = 1`? |
-|-------------|-------------------------------------|
-| Add a new `ArchiveFlags` bit | yes (older readers see "unknown flag", treat as default-off) |
-| Add a new field to `ModuleEntry` | yes — must be at the END of the record + bincode tolerates trailing bytes via `serde(default)` |
-| Add a new `#[serde(default)]` field to `VbcModule` | yes — Phase 3 demonstrated this with five fields |
-| Change a field's serialised type | NO — major bump required |
-| Change `MAGIC` bytes | NO — major bump required |
-| Change `index_offset` / `index_size` width | NO — major bump required |
-| Move sections around (header → index swap) | NO — major bump required |
-| Drop a field that older archives serialised | YES if + only if the field is `#[serde(default)]`; older archives reading newer-emitter output get `Default::default()` for the absent field |
-
-When a major bump is necessary, the canonical migration is:
-
-1. Bump `format_major` in code.
-2. Reader checks: `format_major <= READER_MAX_MAJOR` else
-   `VbcError::UnsupportedFormatVersion`.
-3. Add a `verum cog migrate <old.vbca> <new.vbca>` CLI command
-   that rewrites old archives to the new layout. Used by the
-   registry to bulk-migrate stored artefacts.
+The reader masks unknown flag bits. A flag that changes how readers
+interpret the bytes also requires an appropriate format version.
+Changes to the inner module encoding follow the VBC version contract.
 
 ## Reader / writer authority
 
-The canonical implementations live in
-`crates/verum_vbc/src/archive.rs`:
+The following functions in `crates/verum_vbc/src/archive.rs` own archive I/O.
 
 - `pub fn write_archive(archive: &VbcArchive, writer: impl Write) -> io::Result<()>`
 - `pub fn read_archive(reader: impl Read + Seek) -> io::Result<VbcArchive>`
 - `pub fn write_archive_to_file(archive: &VbcArchive, path: impl AsRef<Path>) -> io::Result<()>`
 - `pub fn read_archive_from_file(path: impl AsRef<Path>) -> io::Result<VbcArchive>`
 
-Tests in `crates/verum_vbc/src/archive.rs::tests` validate the
-round-trip property byte-for-byte. The
-`test_read_archive_rejects_huge_module_count` test specifically
-guards against the adversarial-archive class of vulnerabilities
-(where a hostile `module_count = u32::MAX` would cause the reader
-to allocate ~70 GB before discovering the file is too short).
-
-## What this format is NOT
-
-- It is NOT a streaming format. The whole archive must be
-  available before a reader can locate the index and parse
-  individual modules. For streaming, use the per-module `.vbc`
-  format directly (bincode-encoded `VbcModule` with no archive
-  wrapper).
-- It is NOT mmap-friendly. Future Phase 3b work introduces a
-  read-optimised v2 format that *is* mmap-friendly with fixed
-  header offsets, eager-vs-lazy section split, and zero-copy
-  string-table access. The current v1 format trades raw read
-  perf for write simplicity.
-- It is NOT a content-addressed store. `.vbca` files are named
-  by `(name, version, compiler-version, target)` 4-tuple, not
-  by their content hash. Content hashes appear in `ModuleEntry`
-  for cache-invalidation purposes, not as primary keys.
-- It does NOT preserve the source AST. Once compiled, the AST
-  is gone. Source-level diagnostics in archived modules require
-  the `SOURCE_MAPS` flag to have been set at write time.
-
-## Versioning policy
-
-- Patch (`1.0.X`): no on-disk layout change. Documentation,
-  reader/writer micro-optimisations, test additions.
-- Minor (`1.X.0`): backward-compat addition. New `ArchiveFlags`
-  bits, new `#[serde(default)]` fields on `VbcModule` /
-  `ModuleEntry`. Older readers tolerate.
-- Major (`X.0.0`): breaking layout change. Migration CLI
-  required. Coordinated bump across compiler binary,
-  registry server, and `verum cog reproduce` infrastructure.
-
-Major bumps are rare — current trajectory has the v2 read-
-optimised format as the next major bump (mmap-friendly,
-fixed-position header, zero-copy string-table access). Until
-that lands, every change happens at minor.
+`crates/verum_vbc/tests/archive_index_integrity.rs` covers compressed
+and plain payloads, wrong hashes, invalid ranges, oversized output,
+duplicate names, bad dependencies and legacy empty archives.
+`crates/verum_vbc/tests/xmod_band_resolution_pins.rs` exercises valid
+and malformed imports and the separate executable validation rules.
+`crates/verum_integration_tests/tests/stdlib_archive_isolation.rs`
+checks the embedded library against the source roster and symbol graph.
 
 ## Cross-references
 

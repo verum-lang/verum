@@ -140,6 +140,15 @@ pub fn deserialize_module_validated(data: &[u8]) -> VbcResult<VbcModule> {
  deserialize_module_validated_with_options(data, &crate::validate::ValidationOptions::strict())
 }
 
+/// Structural decode and both inner fingerprints, shared by diagnostic
+/// inspection, archive loading and executable validation.
+pub(crate) fn deserialize_with_verified_hashes(data: &[u8]) -> VbcResult<VbcModule> {
+ let module = deserialize_module(data)?;
+ verify_content_hash(data, module.header.content_hash)?;
+ verify_dependency_hash(&module)?;
+ Ok(module)
+}
+
 /// Variant of [`deserialize_module_validated`] that honors
 /// [`ValidationOptions::skip_hash_check`] and
 /// [`ValidationOptions::skip_bytecode_validation`].
@@ -162,11 +171,11 @@ pub fn deserialize_module_validated_with_options(
  data: &[u8],
  options: &crate::validate::ValidationOptions,
 ) -> VbcResult<VbcModule> {
- let module = deserialize_module(data)?;
- if !options.skip_hash_check {
- verify_content_hash(data, module.header.content_hash)?;
- verify_dependency_hash(&module)?;
- }
+ let module = if options.skip_hash_check {
+ deserialize_module(data)?
+ } else {
+ deserialize_with_verified_hashes(data)?
+ };
  if !options.skip_bytecode_validation {
  crate::validate::validate_module_with_options(&module, options)?;
  }

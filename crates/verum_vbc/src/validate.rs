@@ -16,9 +16,10 @@ use crate::bytecode::decode_instruction;
 use crate::error::{VbcError, VbcResult};
 use crate::format::{HEADER_SIZE, MAGIC, VERSION_MAJOR, VERSION_MINOR, VbcHeader};
 use crate::instruction::{CbgrSubOpcode, Instruction, Reg, RegRange};
-use crate::module::{Constant, FunctionDescriptor, VbcModule};
+use crate::module::{Constant, ExternalTarget, FunctionDescriptor, VbcModule};
 use crate::types::{TypeDescriptor, TypeId, TypeRef};
 use std::collections::HashMap;
+use verum_common::Map;
 
 /// Validation options.
 #[derive(Debug, Clone, Default)]
@@ -67,19 +68,34 @@ pub fn validate_module_with_options(
     module: &VbcModule,
     options: &ValidationOptions,
 ) -> VbcResult<()> {
-    let mut validator = Validator::new(module, options);
+    let mut validator = Validator::new(module, options, Unit::Executable);
     validator.validate()
+}
+
+/// Imports must have exactly one valid relocation record. Only the linker
+/// can bind them. Executable validation still requires concrete definitions.
+pub(crate) fn validate_archive_member(module: &VbcModule) -> VbcResult<()> {
+    Validator::new(module, &ValidationOptions::strict(), Unit::ArchiveMember).validate()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Unit {
+    Executable,
+    ArchiveMember,
 }
 
 /// A symbolic operand is executable only when its carried name has one exact
 /// declaration and the loader selected that same slot. The loader's cache is
 /// derived state; it cannot establish a declaration on its own.
-fn verified_call_targets(module: &VbcModule) -> HashMap<u32, Option<u32>> {
-    if module.resolved_band_map.is_empty() { return HashMap::new(); }
+fn verified_call_targets(module: &VbcModule, unit: Unit) -> Map<u32, ExternalTarget> {
+    if unit == Unit::Executable && module.resolved_band_map.is_empty() { return Map::new(); }
     let mut targets = module.external_declaration_targets();
-    for (&reference, slot) in &mut targets {
-        if slot.map(crate::FunctionId) != module.resolve_band_id(reference) {
-            *slot = None;
+    for (&reference, target) in targets.iter_mut() {
+        let resolved = module.resolve_band_id(reference);
+        match *target {
+            ExternalTarget::Defined(slot) if resolved == Some(crate::FunctionId(slot)) => {}
+            ExternalTarget::Imported if unit == Unit::ArchiveMember && resolved.is_none() => {}
+            _ => *target = ExternalTarget::Invalid,
         }
     }
     targets
@@ -87,7 +103,8 @@ fn verified_call_targets(module: &VbcModule) -> HashMap<u32, Option<u32>> {
 
 /// VBC module validator.
 struct Validator<'a> {
-    call_targets: HashMap<u32, Option<u32>>,
+    unit: Unit,
+    call_targets: Map<u32, ExternalTarget>,
     module: &'a VbcModule,
     options: &'a ValidationOptions,
     errors: Vec<VbcError>,
@@ -116,11 +133,12 @@ impl<'a> WitnessScope<'a> {
 
 impl<'a> Validator<'a> {
     /// Creates a new validator.
-    fn new(module: &'a VbcModule, options: &'a ValidationOptions) -> Self {
+    fn new(module: &'a VbcModule, options: &'a ValidationOptions, unit: Unit) -> Self {
         Self {
             module,
             options,
-            call_targets: HashMap::new(),
+            unit,
+            call_targets: Map::new(),
             errors: Vec::new(),
         }
     }
@@ -629,7 +647,15 @@ impl<'a> Validator<'a> {
     /// trusted-source loads (e.g. self-emitted bytecode in the same
     /// process).
     fn validate_bytecode(&mut self) {
-        self.call_targets = verified_call_targets(self.module);
+        self.call_targets = verified_call_targets(self.module, self.unit);
+        if self.unit == Unit::ArchiveMember {
+            // Validate even unused imports in wire order for deterministic diagnostics.
+            for (id, _) in &self.module.external_function_names {
+                if matches!(self.call_targets.get(&id.0), None | Some(ExternalTarget::Invalid)) {
+                    self.errors.push(VbcError::InvalidFunctionId(id.0));
+                }
+            }
+        }
         // Snapshot the cross-reference table sizes so the per-function
         // walk doesn't need to repeatedly index `self.module`.
         let function_count = self.module.functions.len() as u32;
@@ -1809,9 +1835,14 @@ impl<'a> Validator<'a> {
 
     fn call_target(&mut self, id: u32, function_count: u32) -> Option<u32> {
         if id < function_count { return Some(id); }
-        let target = self.call_targets.get(&id).copied().flatten();
-        if target.is_none() { self.errors.push(VbcError::InvalidFunctionId(id)); }
-        target
+        match self.call_targets.get(&id) {
+            Some(ExternalTarget::Defined(slot)) => Some(*slot),
+            Some(ExternalTarget::Imported) => None,
+            _ => {
+                self.errors.push(VbcError::InvalidFunctionId(id));
+                None
+            }
+        }
     }
 
     /// Checks a `Call` / `TailCall` / `CallG` instruction's argument
