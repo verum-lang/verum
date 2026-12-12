@@ -1445,6 +1445,27 @@ impl VbcCodegen {
         TypeId::from_well_known_scalar_name(name).or_else(|| self.exact_nominal_type_id(name))
     }
 
+    /// One ownership check for restoring dispatch slots and recovering the
+    /// binders of a method with no nominal parent. A numeric slot alone is
+    /// insufficient: interface and executable IDs live in separate pools.
+    pub(super) fn implementation_declares_slot(
+        module: &VbcModule, receiver: &TypeDescriptor, row: &crate::types::ProtocolImpl,
+        member: &crate::types::VariantDescriptor, declaration: &verum_ast::decl::ImplDecl,
+        function: &FunctionDescriptor,
+    ) -> bool {
+        let Some(signature) = &function.source_signature else { return false };
+        let Some(identity) = &function.declaration_identity else { return false };
+        let Some(source) = &row.source_implementation else { return false };
+        row.methods.get(member.tag as usize) == Some(&function.id.0)
+            && module.implementation_owns_method_receiver(receiver, row, function)
+            && identity.lexical_parent.is_none()
+            && module.strings.get(identity.source_name) == Some(signature.name.name.as_str())
+            && function.origin_module.and_then(|owner| module.strings.get(owner)) == Some(source.origin_module())
+            && module.strings.get(member.name) == Some(signature.name.name.as_str())
+            && declaration.items.iter().any(|item| matches!(&item.kind,
+                verum_ast::decl::ImplItemKind::Function(declared) if declared == signature))
+    }
+
     /// A source-local function ID is only a hint. Transfer an explicit slot
     /// when its protocol member, owning implementation and retained callable
     /// signature identify the same declaration in the producer.
@@ -1465,15 +1486,9 @@ impl VbcCodegen {
             let Some(&id) = row.methods.get(slot).filter(|id| **id != u32::MAX) else { continue };
             let Some(function) = module.get_function(FunctionId(id)).filter(|f| f.id.0 == id)
                 .or_else(|| module.functions.iter().find(|f| f.id.0 == id)) else { continue };
-            let Some(signature) = &function.source_signature else { continue };
-            let Some(identity) = &function.declaration_identity else { continue };
-            if !module.implementation_owns_method_receiver(receiver, row, function) || identity.lexical_parent.is_some()
-                || module.strings.get(identity.source_name) != Some(signature.name.name.as_str())
-                || function.origin_module.and_then(|owner| module.strings.get(owner)) != Some(source.origin_module())
-                || module.strings.get(member.name) != Some(signature.name.name.as_str())
-                || !declaration.items.iter().any(|item| matches!(&item.kind,
-                    verum_ast::decl::ImplItemKind::Function(declared) if declared == signature))
-            {
+            if !Self::implementation_declares_slot(
+                module, receiver, row, member, &declaration, function,
+            ) {
                 continue;
             }
             if let Some(target) = function_identity(module, function).and_then(|key| self.ctx.functions.get(&key)) {

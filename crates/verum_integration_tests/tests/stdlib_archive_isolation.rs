@@ -114,6 +114,16 @@ fn embedded_declarations_survive_file_and_project_registration() {
             None,
         ),
         (
+            r#"fn main() {
+                let bytes: List<Byte> = [0x41_u8];
+                match Text.from_utf8(bytes.as_slice()) {
+                    Result.Ok(text) => assert_eq(text, "A"),
+                    Result.Err(_) => panic("valid ASCII"),
+                }
+            }"#,
+            None,
+        ),
+        (
             "mount core.collections.list.List;
              fn count(items: List<Int>) -> Int { items.len() }
              fn main() { print(42); }",
@@ -317,6 +327,10 @@ fn primitive_factory_lookup_checks_the_source_slot_including_its_parent() {
         metadata.clone(),
         "fn make() -> Text { Text.with_capacity(false) }"
     ));
+    assert!(!accepts(
+        metadata.clone(),
+        "fn main() { let decoded = Text.from_utf8(false); }"
+    ));
     let name = Text::from("core.text.text.Text.new");
     let key = Text::from("Text.new");
     let descriptor = metadata.functions.get(&name).unwrap().clone();
@@ -340,4 +354,52 @@ fn primitive_factory_lookup_checks_the_source_slot_including_its_parent() {
             "accepted altered {mutation}"
         );
     }
+}
+
+/// A decodable container can still fail when function identities are relocated.
+/// Import every body in a fresh consumer so a previous member cannot supply a
+/// missing declaration or hide a bad dispatch slot. External calls stay unlinked.
+#[test]
+fn every_embedded_member_can_relocate_its_declared_bodies() {
+    use verum_vbc::{
+        FunctionId,
+        codegen::{CodegenConfig, VbcCodegen},
+    };
+
+    let archive = get_runtime_archive().expect("embedded bytecode");
+    let mut total = 0;
+    for (index, entry) in archive.index.iter().enumerate() {
+        let module = archive
+            .load_module_by_index(index)
+            .unwrap_or_else(|error| panic!("{}: {error}", entry.name));
+        let mut consumer = VbcCodegen::with_config(CodegenConfig::new("client"));
+        consumer.import_archive_module_types(&module);
+        consumer
+            .check_source_declaration_error()
+            .unwrap_or_else(|error| panic!("{} types: {error}", entry.name));
+        // Reserve the first slot for the client entry point.
+        let ids = module
+            .functions
+            .iter()
+            .enumerate()
+            .map(|(slot, f)| (f.id.0, FunctionId(u32::try_from(slot + 1).unwrap())))
+            .collect();
+        let copied = consumer.merge_archive_function_bodies(&module, &ids);
+        consumer
+            .check_source_declaration_error()
+            .unwrap_or_else(|error| panic!("{} bodies: {error}", entry.name));
+        assert_eq!(ids.len(), module.functions.len(), "{} IDs", entry.name);
+        let expected = module
+            .functions
+            .iter()
+            .filter(|f| f.bytecode_length > 0 || f.instructions.is_some())
+            .count();
+        assert_eq!(copied, expected, "{} dropped bodies", entry.name);
+        total += copied;
+    }
+    assert!(total > 0);
+    eprintln!(
+        "Relocated {total} bodies from {} members",
+        archive.index.len()
+    );
 }

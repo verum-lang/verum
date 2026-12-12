@@ -257,10 +257,15 @@ impl VbcCodegen {
         }
         let mut roster =
             Self::descriptor_generic_roster(descriptor, |name| module.strings.get(name))?;
-        let owner = descriptor
-            .origin_module
-            .and_then(|id| module.strings.get(id))
-            .unwrap_or(&module.name);
+        let owner = match crate::callable_identity::declaring_module(module, descriptor) {
+            Ok(owner) => owner,
+            Err(reason) => {
+                self.record_source_declaration_error(CodegenError::new(
+                    CodegenErrorKind::InvalidSourceSignature(reason.into()),
+                ));
+                return None;
+            }
+        };
         let previous_owner = self.ctx.lexical_source_module.replace(owner.into());
         let previous_substitution = std::mem::take(&mut self.current_source_substitution);
         let scope = descriptor
@@ -291,7 +296,12 @@ impl VbcCodegen {
         self.ctx.lexical_source_module = previous_owner;
         if let Err(error) = completion {
             let name = module.strings.get(descriptor.name).unwrap_or("<missing name>");
-            self.record_source_declaration_error(error.with_context(format!("imported callable {owner}.{name}")));
+            // The archive may already store an owner-qualified linkage name.
+            // Only the typed origin supplies the scope used above.
+            let identity = verum_common::qualified_name::qualify_module_name(owner, name);
+            self.record_source_declaration_error(
+                error.with_context(format!("imported callable {identity}")),
+            );
             return None;
         }
         Some(roster)

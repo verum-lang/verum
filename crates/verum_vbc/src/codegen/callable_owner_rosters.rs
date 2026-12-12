@@ -62,14 +62,14 @@ impl VbcCodegen {
             return Ok(());
         }
         let selected_source = descriptor.source_signature.as_ref().ok_or_else(|| {
-            CodegenError::new(CodegenErrorKind::InvalidSourceSignature(format!(
-                "imported callable {}.{} owner slots lack the selected source signature",
-                descriptor.origin_module.and_then(|id| module.strings.get(id)).unwrap_or(&module.name),
-                module.strings.get(descriptor.name).unwrap_or("<missing name>"))))
+            CodegenError::new(CodegenErrorKind::InvalidSourceSignature(
+                "owner slots lack the selected source signature".into(),
+            ))
         })?;
         let mut roles = Map::new();
-        if descriptor.parent_type.is_some()
-            && !selected_source.is_method()
+        let open_receiver = descriptor.parent_type.is_none()
+            && matches!(descriptor.source_receiver, Some(TypeRef::Generic(_)));
+        if open_receiver || (descriptor.parent_type.is_some() && !selected_source.is_method())
         {
             roles = self.imported_implementation_owner_roles(module, descriptor, remap, &owner, None)?;
         } else if descriptor.parent_type.is_some() {
@@ -148,15 +148,42 @@ impl VbcCodegen {
             })?;
             let mut declared = roles.remove(&parameter.id).ok_or_else(|| {
                 CodegenError::new(CodegenErrorKind::InvalidSourceSignature(
-                    format!("imported callable {}.{} owner slot {} lacks its declaration-owned receiver role",
-                        descriptor.origin_module.and_then(|id| module.strings.get(id)).unwrap_or(&module.name),
-                        module.strings.get(descriptor.name).unwrap_or("<missing name>"), parameter.id.0),
+                    format!("owner slot {} lacks its declaration-owned receiver role", parameter.id.0),
                 ))
             })?;
             declared.name = name.to_owned();
             roster.push(declared);
         }
         Ok(())
+    }
+
+    /// An implementation over an unrestricted type parameter is retained
+    /// by its protocol. There is deliberately no nominal type for that T.
+    fn open_method_declaration(
+        module: &VbcModule, method: &FunctionDescriptor,
+        invalid: &impl Fn(&str) -> CodegenError,
+    ) -> CodegenResult<verum_ast::decl::ImplDecl> {
+        let mut selected = None;
+        for protocol in &module.types {
+            if protocol.kind != crate::types::TypeKind::Protocol { continue; }
+            for row in &protocol.blanket_implementations {
+                if row.protocol.0 != protocol.id.0 || !row.methods.contains(&method.id.0) {
+                    continue;
+                }
+                let Some(carrier) = row.source_implementation.as_ref()
+                    .filter(|carrier| carrier.unconstrained_receiver().is_some()) else { continue };
+                let declaration = carrier.declaration()
+                    .map_err(|_| invalid("malformed open implementation authority"))?;
+                if !protocol.variants.iter().any(|member| Self::implementation_declares_slot(
+                    module, protocol, row, member, &declaration, method,
+                )) { continue; }
+                if selected.as_ref().is_some_and(|previous| previous != &declaration) {
+                    return Err(invalid("conflicting open implementation declarations"));
+                }
+                selected = Some(declaration);
+            }
+        }
+        selected.ok_or_else(|| invalid("open receiver requires an exact retained protocol implementation"))
     }
 
     /// The exact selected implementation owns static and receiver-independent
@@ -168,13 +195,73 @@ impl VbcCodegen {
     ) -> CodegenResult<Map<TypeParamId, DeclaredGenericParameter>> {
         let owner = crate::callable_identity::declaring_module(module, descriptor)
             .map_err(|message| CodegenError::new(CodegenErrorKind::InvalidSourceSignature(message.into())))?;
-        let identity = format!("{}.{}", owner,
-            module.strings.get(descriptor.name).unwrap_or("<missing name>"));
-        let invalid = |message: &str| CodegenError::new(CodegenErrorKind::InvalidSourceSignature(
-            format!("imported callable {identity}: {message}")));
+        let invalid = |message: &str| {
+            CodegenError::new(CodegenErrorKind::InvalidSourceSignature(message.into()))
+        };
         let source = descriptor.source_signature.as_ref()
             .ok_or_else(|| invalid("missing selected source signature"))?;
-        let parent_id = descriptor.parent_type.ok_or_else(|| invalid("missing declaring nominal"))?;
+        let implementation = self.selected_method_declaration(
+            module, descriptor, remap, owner, source, &invalid,
+        )?;
+        let parameters = self.implementation_source_parameters(&implementation)?;
+        let declared = Self::generic_roster(&parameters)
+            .ok_or_else(|| invalid("unsupported implementation parameter roles"))?;
+        let names = declared.iter().map(|parameter| parameter.name.clone()).collect::<Vec<_>>();
+        let (dense, shadow) = self.declared_impl_generic_param_maps(source, &implementation.kind, &names);
+        let expected = dense.iter().chain(&shadow).map(|(name, id)| (name.as_str(), *id))
+            .collect::<std::collections::BTreeSet<_>>();
+        let actual = descriptor.type_params.iter().map(|slot| {
+            module.strings.get(slot.name).map(|name| (name, slot.id.0))
+                .ok_or_else(|| invalid("generic slot lacks its declared name"))
+        }).collect::<CodegenResult<std::collections::BTreeSet<_>>>()?;
+        if expected != actual || actual.len() != descriptor.type_params.len() {
+            return Err(invalid("generic slots differ from the selected implementation and method"));
+        }
+        if let Some(parameter) = structural_parameter {
+            let receiver = self.resolve_impl_receiver(&implementation, &dense, &names)?;
+            if !receiver.semantic
+                || super::formal_parameters::remapped_receiver(descriptor, remap).as_ref()
+                    != Some(&receiver.ty)
+            {
+                return Err(invalid("structural receiver differs from its selected implementation"));
+            }
+            let ids = Self::ordered_generic_param_ids(&dense, &shadow);
+            let mut parameter_scope = dense.clone();
+            parameter_scope.extend(shadow.iter().map(|(name, id)| (name.clone(), *id)));
+            let previous_receiver = self.current_impl_receiver.replace(receiver);
+            let parameters = self.source_semantic_parameters(source, &parameter_scope, &dense, &ids);
+            self.current_impl_receiver = previous_receiver;
+            if parameters.first().and_then(Option::as_ref) != Some(parameter) {
+                return Err(invalid("structural receiver parameter differs from its selected source signature"));
+            }
+        }
+        let scope = self.declared_impl_generic_scope(&implementation.kind, &names);
+        let mut roles = Map::new();
+        for mut parameter in declared {
+            let id = scope.get(&parameter.name).copied().map(TypeParamId)
+                .ok_or_else(|| invalid("implementation parameter has no declared witness slot"))?;
+            if !owned.contains(&id) { return Err(invalid("implementation slot was erased or claimed by a method-local binder")); }
+            parameter.witness_slot = Some(id);
+            parameter.explicit_slot = None;
+            if let Some(source) = parameter.value_parameter() {
+                let ty = match &source.kind { GenericParamKind::Meta { ty, .. } | GenericParamKind::Const { ty, .. } => ty, _ => unreachable!() };
+                let domain = self.resolve_signature_type_ref(ty, &scope)?;
+                parameter.value_carrier = self.runtime_value_carrier(&domain);
+            }
+            roles.insert(id, parameter);
+        }
+        if roles.len() != owned.len() { return Err(invalid("owner slots do not match the selected implementation")); }
+        Ok(roles)
+    }
+
+    fn selected_method_declaration(
+        &self, module: &VbcModule, descriptor: &FunctionDescriptor,
+        remap: &std::collections::HashMap<u32, u32>, owner: &str, source: &verum_ast::FunctionDecl,
+        invalid: &impl Fn(&str) -> CodegenError,
+    ) -> CodegenResult<verum_ast::decl::ImplDecl> {
+        let Some(parent_id) = descriptor.parent_type else {
+            return Self::open_method_declaration(module, descriptor, invalid);
+        };
         let parent = module.types.iter().find(|ty| ty.id == parent_id)
             .ok_or_else(|| invalid("missing declaring nominal descriptor"))?;
         let mut matches = Vec::new();
@@ -214,7 +301,7 @@ impl VbcCodegen {
                         &declaration,
                         &mut seen_triggers,
                         &mut matches,
-                        &invalid,
+                        invalid,
                     )?;
                 }
                 continue;
@@ -265,7 +352,7 @@ impl VbcCodegen {
                         &declaration,
                         &mut seen_triggers,
                         &mut matches,
-                        &invalid,
+                        invalid,
                     )?;
                     continue;
                 }
@@ -282,55 +369,7 @@ impl VbcCodegen {
         if self.implementation_nominal_id(&implementation.kind) != Some(target) {
             return Err(invalid("retained implementation has a different nominal target"));
         }
-        let parameters = self.implementation_source_parameters(&implementation)?;
-        let declared = Self::generic_roster(&parameters)
-            .ok_or_else(|| invalid("unsupported implementation parameter roles"))?;
-        let names = declared.iter().map(|parameter| parameter.name.clone()).collect::<Vec<_>>();
-        let (dense, shadow) = self.declared_impl_generic_param_maps(source, &implementation.kind, &names);
-        let expected = dense.iter().chain(&shadow).map(|(name, id)| (name.as_str(), *id))
-            .collect::<std::collections::BTreeSet<_>>();
-        let actual = descriptor.type_params.iter().map(|slot| {
-            module.strings.get(slot.name).map(|name| (name, slot.id.0))
-                .ok_or_else(|| invalid("generic slot lacks its declared name"))
-        }).collect::<CodegenResult<std::collections::BTreeSet<_>>>()?;
-        if expected != actual || actual.len() != descriptor.type_params.len() {
-            return Err(invalid("generic slots differ from the selected implementation and method"));
-        }
-        if let Some(parameter) = structural_parameter {
-            let receiver = self.resolve_impl_receiver(&implementation, &dense, &names)?;
-            if !receiver.semantic
-                || super::formal_parameters::remapped_receiver(descriptor, remap).as_ref()
-                    != Some(&receiver.ty)
-            {
-                return Err(invalid("structural receiver differs from its selected implementation"));
-            }
-            let ids = Self::ordered_generic_param_ids(&dense, &shadow);
-            let mut parameter_scope = dense.clone();
-            parameter_scope.extend(shadow.iter().map(|(name, id)| (name.clone(), *id)));
-            let previous_receiver = self.current_impl_receiver.replace(receiver);
-            let parameters = self.source_semantic_parameters(source, &parameter_scope, &dense, &ids);
-            self.current_impl_receiver = previous_receiver;
-            if parameters.first().and_then(Option::as_ref) != Some(parameter) {
-                return Err(invalid("structural receiver parameter differs from its selected source signature"));
-            }
-        }
-        let scope = self.declared_impl_generic_scope(&implementation.kind, &names);
-        let mut roles = Map::new();
-        for mut parameter in declared {
-            let id = scope.get(&parameter.name).copied().map(TypeParamId)
-                .ok_or_else(|| invalid("implementation parameter has no declared witness slot"))?;
-            if !owned.contains(&id) { return Err(invalid("implementation slot was erased or claimed by a method-local binder")); }
-            parameter.witness_slot = Some(id);
-            parameter.explicit_slot = None;
-            if let Some(source) = parameter.value_parameter() {
-                let ty = match &source.kind { GenericParamKind::Meta { ty, .. } | GenericParamKind::Const { ty, .. } => ty, _ => unreachable!() };
-                let domain = self.resolve_signature_type_ref(ty, &scope)?;
-                parameter.value_carrier = self.runtime_value_carrier(&domain);
-            }
-            roles.insert(id, parameter);
-        }
-        if roles.len() != owned.len() { return Err(invalid("owner slots do not match the selected implementation")); }
-        Ok(roles)
+        Ok(implementation)
     }
 
     fn collect_receiver_value_roles(
