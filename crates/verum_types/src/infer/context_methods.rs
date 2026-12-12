@@ -22,13 +22,24 @@ impl TypeChecker {
             .unwrap_or_else(|| self.context_checker.context_identity(name).into()))
     }
 
+    // A projected SDK module supplies exports, but has no source mount tree.
+    // Its callable signatures still belong to the archived declaration scope.
+    // A real source file, even an empty one, keeps its own lexical scope.
+    fn context_source_module(
+        &self,
+        registry: &verum_modules::ModuleRegistry,
+    ) -> Option<verum_common::Shared<verum_modules::ModuleInfo>> {
+        self.get_module_with_path_aliases(&self.current_module_path, registry)
+            .filter(|module| !module.file_id.is_dummy() || !module.ast.items.is_empty())
+    }
+
     fn source_context_identity(&self, name: &Text) -> Result<Option<Text>> {
         use super::source_declarations::{MountTargetKind, source_mount_targets};
         use verum_ast::ItemKind;
         use verum_modules::{ExportKind, ModulePath};
         let owner = &self.current_module_path;
         let registry = self.module_registry.read();
-        let module = self.get_module_with_path_aliases(owner, &registry);
+        let module = self.context_source_module(&registry);
         let owner_path = ModulePath::from_str(owner);
         let mut explicit = verum_common::Set::<Text>::new();
         let mut glob = verum_common::Set::<Text>::new();
@@ -174,11 +185,11 @@ impl TypeChecker {
                 }
             } else {
                 let path_str = self.path_to_string(&requirement.path);
-                let in_registry = {
+                let has_source = {
                     let registry = self.module_registry.read();
-                    self.get_module_with_path_aliases(&self.current_module_path, &registry).is_some()
+                    self.context_source_module(&registry).is_some()
                 };
-                if !in_registry
+                if !has_source
                     && let Some(identity) = self.metadata_canonical_context(&path_str)
                 {
                     self.context_resolver.register_protocol_as_context(identity.clone());

@@ -1826,6 +1826,35 @@ implement TensorDev {
         "own private context owner must be recorded"
     );
 
+    // The full SDK publishes empty module ASTs with real export tables.
+    // Their presence must not hide the owner’s archived imports, or grant
+    // any of those imports to the client of TensorDev.
+    let projected_errors = |snapshot: &CoreMetadata, source: &str| {
+        let mut registry = verum_modules::ModuleRegistry::new();
+        let modules = verum_types::module_projection::project_modules(snapshot, None, |_| {
+            registry.allocate_id()
+        })
+        .unwrap();
+        for module in modules {
+            registry.register(module);
+        }
+        let owner = registry.get_by_path("core.math").unwrap();
+        assert!(owner.file_id.is_dummy() && owner.ast.items.is_empty());
+        let mut checker = TypeChecker::new_with_core(Arc::new(snapshot.clone()));
+        checker.set_module_registry_direct(registry);
+        checker.set_current_module_path("consumer");
+        checker.register_primitives();
+        diagnostics(&mut checker, source)
+    };
+    let consumer = "mount core.math.TensorDev; fn read(d: TensorDev) -> Int { 42 }";
+    let errors = projected_errors(&metadata, consumer);
+    assert!(errors.is_empty(), "projected owner scope: {errors:?}");
+    let leak = projected_errors(
+        &metadata,
+        "mount core.math.TensorDev; fn read(d: TensorDev) -> Int using [ComputeDev] { 42 }",
+    );
+    assert!(leak.iter().any(|e| e.contains("ComputeDev")), "{leak:?}");
+
     // Negative controls on mutated metadata:
     // 1. Removing the lexical binding for `ComputeDev` from `core.math` must reject unmounted context.
     let mut unmounted = metadata.clone();
@@ -1835,6 +1864,8 @@ implement TensorDev {
     if let Some(bindings) = unmounted.declaration_context_bindings.get_mut(&verum_common::Text::from("core.math")) {
         bindings.remove(&verum_common::Text::from("ComputeDev"));
     }
+    let errors = projected_errors(&unmounted, consumer);
+    assert!(errors.iter().any(|e| e.contains("ComputeDev")), "{errors:?}");
     let err_unmounted = verum_types::TypeChecker::validate_source_implementation_metadata(
         std::sync::Arc::new(unmounted),
     )
