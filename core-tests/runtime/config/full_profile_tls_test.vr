@@ -1,0 +1,31 @@
+mount core.runtime.{FullRuntime, ExecutionEnv, with_runtime};
+@cfg(target_os = "macos")
+mount core.sys.common.{init_runtime, cleanup_runtime, is_runtime_initialized};
+@cfg(target_os = "macos")
+mount core.sys.darwin.tls.get_current_tcb;
+
+fn finish_scope(profile: &FullRuntime, env: &mut ExecutionEnv) {}
+
+@cfg(target_os = "macos")
+@test
+fn profile_restores_thread_storage_after_each_scope() {
+    let before = is_runtime_initialized();
+    assert(with_runtime<FullRuntime>(finish_scope).is_ok());
+    assert_eq(is_runtime_initialized(), before);
+    assert(with_runtime<FullRuntime>(finish_scope).is_ok());
+    assert_eq(is_runtime_initialized(), before);
+}
+
+@cfg(target_os = "macos")
+@test
+fn profile_preserves_storage_owned_by_its_caller() {
+    let before = is_runtime_initialized();
+    if !before { assert(init_runtime().is_ok()); }
+    // SAFETY: compare mapping identities without dereferencing either pointer.
+    let previous = unsafe { get_current_tcb().unwrap() as Int };
+    assert(with_runtime<FullRuntime>(finish_scope).is_ok());
+    let current = unsafe { get_current_tcb().unwrap() as Int };
+    assert_eq(current, previous);
+    if !before { cleanup_runtime(); }
+    assert_eq(is_runtime_initialized(), before);
+}

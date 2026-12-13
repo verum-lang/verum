@@ -51,6 +51,10 @@ module core.runtime.config;
 mount core.sys.num_cpus;
 @cfg(any(runtime = "full", runtime = "single_thread", runtime = "no_async"))
 mount core.sys.common.init_runtime;
+@cfg(all(any(runtime = "full", runtime = "single_thread", runtime = "no_async"), target_os = "macos"))
+mount core.sys.common.is_runtime_initialized;
+@cfg(all(any(runtime = "full", runtime = "single_thread", runtime = "no_async"), target_os = "macos"))
+mount core.sys.darwin.tls.{get_current_tcb, cleanup_thread_tls};
 @cfg(any(runtime = "full", runtime = "no_async"))
 mount core.mem.allocator.TieredAllocator as ProfileAllocator;
 @cfg(runtime = "single_thread")
@@ -406,10 +410,75 @@ implement RuntimeIoDriver for NoopDriver {
 // Shared host services
 // =============================================================================
 
+/// A mapping supplied by the caller is borrowed. Profiles sharing a mapping
+/// created here release it together before the interpreter retires its FFI
+/// callbacks. The pthread destructor remains the fallback for thread exit.
+@cfg(all(any(runtime = "full", runtime = "single_thread", runtime = "no_async"), target_os = "macos"))
+@thread_local
+static mut PROFILE_TLS_USERS: Int = 0;
+
+@cfg(all(any(runtime = "full", runtime = "single_thread", runtime = "no_async"), target_os = "macos"))
+type affine ProfileTls is { address: Int };
+
+@cfg(all(any(runtime = "full", runtime = "single_thread", runtime = "no_async"), target_os = "macos"))
+implement ProfileTls {
+    fn acquire() -> Result<Self, RuntimeInitError> {
+        // SAFETY: this count belongs to the calling pthread.
+        let users = unsafe { PROFILE_TLS_USERS };
+        if users == 0 {
+            if is_runtime_initialized() { return Result.Ok(Self { address: 0 }); }
+            if init_runtime().is_err() { return Result.Err(RuntimeInitError.TlsInitFailed); }
+        }
+        let address = match get_current_tcb() {
+            // SAFETY: compare the mapping identity without dereferencing it.
+            Maybe.Some(tcb) => unsafe { tcb as Int },
+            Maybe.None => return Result.Err(RuntimeInitError.TlsInitFailed),
+        };
+        // SAFETY: no other thread can update this thread-local cell.
+        unsafe { PROFILE_TLS_USERS = users + 1; }
+        Result.Ok(Self { address })
+    }
+
+    fn release(&mut self) {
+        if self.address == 0 { return; }
+        // SAFETY: this count belongs to the calling pthread.
+        let users = unsafe { PROFILE_TLS_USERS };
+        match get_current_tcb() {
+            // SAFETY: compare the current mapping identity without dereferencing it.
+            Maybe.Some(tcb) if unsafe { tcb as Int } == self.address && users > 0 => {},
+            _ => panic("runtime profile lost its owning thread-local mapping"),
+        }
+        if users == 1 && cleanup_thread_tls().is_err() {
+            panic("failed to release runtime thread-local storage");
+        }
+        // SAFETY: this thread releases one previously acquired lease.
+        unsafe { PROFILE_TLS_USERS = users - 1; }
+        self.address = 0;
+    }
+}
+
+@cfg(all(any(runtime = "full", runtime = "single_thread", runtime = "no_async"), target_os = "macos"))
+implement Drop for ProfileTls {
+    fn drop(&mut self) { self.release(); }
+}
+
 /// Adapt the selected profile allocator to the layout interface. All three
 /// operations use the same CBGR provider, including a change in alignment.
 @cfg(any(runtime = "full", runtime = "single_thread", runtime = "no_async"))
-public type RuntimeAllocator is { provider: ProfileAllocator };
+public type RuntimeAllocator is {
+    provider: ProfileAllocator,
+    @cfg(target_os = "macos")
+    tls: ProfileTls,
+};
+
+@cfg(any(runtime = "full", runtime = "single_thread", runtime = "no_async"))
+implement RuntimeAllocator {
+    fn shutdown(&mut self) {
+        self.provider.shutdown();
+        @cfg(target_os = "macos")
+        { self.tls.release(); }
+    }
+}
 
 @cfg(any(runtime = "full", runtime = "single_thread", runtime = "no_async"))
 implement Alloc for RuntimeAllocator {
@@ -439,20 +508,22 @@ implement Alloc for RuntimeAllocator {
     }
 }
 
-/// TLS belongs to the calling thread. On Darwin, its pthread destructor
-/// owns cleanup even when a nested profile borrows the existing mapping.
 @cfg(any(runtime = "full", runtime = "single_thread", runtime = "no_async"))
 fn init_host_services() -> Result<(RuntimeAllocator, PlatformIOEngine), RuntimeInitError> {
     @cfg(target_os = "macos")
-    if !core.sys.common.is_runtime_initialized() {
-        init_runtime().map_err(|_| RuntimeInitError.TlsInitFailed)?;
-    }
+    let tls = ProfileTls.acquire()?;
     @cfg(not(target_os = "macos"))
     init_runtime().map_err(|_| RuntimeInitError.TlsInitFailed)?;
 
-    let provider = ProfileAllocator.init()
-        .map_err(|e| RuntimeInitError.AllocatorInitFailed(e))?;
-    Result.Ok((RuntimeAllocator { provider }, PlatformIOEngine.init()))
+    let provider = match ProfileAllocator.init() {
+        Result.Ok(provider) => provider,
+        Result.Err(e) => return Result.Err(RuntimeInitError.AllocatorInitFailed(e)),
+    };
+    @cfg(target_os = "macos")
+    let allocator = RuntimeAllocator { provider, tls };
+    @cfg(not(target_os = "macos"))
+    let allocator = RuntimeAllocator { provider };
+    Result.Ok((allocator, PlatformIOEngine.init()))
 }
 
 // =============================================================================
@@ -505,7 +576,7 @@ implement RuntimeConfig for FullRuntime {
         // Reverse order of initialization
         self.executor.shutdown();
         self.io_driver.shutdown();
-        self.allocator.provider.shutdown();
+        self.allocator.shutdown();
     }
 
     fn allocator_ref(&self) -> &RuntimeAllocator {
@@ -561,7 +632,7 @@ implement RuntimeConfig for SingleThreadRuntime {
     fn shutdown(&mut self) {
         self.executor.shutdown();
         self.io_driver.shutdown();
-        self.allocator.provider.shutdown();
+        self.allocator.shutdown();
     }
 
     fn allocator_ref(&self) -> &RuntimeAllocator {
@@ -626,7 +697,7 @@ implement RuntimeConfig for SyncRuntime {
     fn shutdown(&mut self) {
         drop(self.thread_pool.take());
         self.io_driver.shutdown();
-        self.allocator.provider.shutdown();
+        self.allocator.shutdown();
     }
 
     fn allocator_ref(&self) -> &RuntimeAllocator {
