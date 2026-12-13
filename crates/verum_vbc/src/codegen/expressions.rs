@@ -2344,6 +2344,46 @@ impl VbcCodegen {
         self.compile_qualified_path(path)
     }
 
+    /// A bare, closed unit constructor denotes a fresh value. Check the
+    /// visible declaration and its constructor together: the synthetic
+    /// function id is shared by unrelated nominal types.
+    pub(super) fn named_unit_value(&self, name: &str) -> Option<crate::types::TypeRef> {
+        if self.is_value_receiver_binding(name) { return None; }
+        let id = self.nominal_type_id(name)?;
+        let ty = self.type_by_id(id)?;
+        if id == crate::types::TypeId::UNIT || ty.kind != crate::types::TypeKind::Unit
+            || !ty.type_params.is_empty()
+        {
+            return None;
+        }
+        let constructor = self.mounted_data_value(name).ok()?
+            .or_else(|| self.ctx.lookup_function_in_scope(name));
+        if let Some(function) = constructor {
+            if function.nominal_constructor_type() != Some(id) || function.param_count != 0 {
+                return None;
+            }
+        } else if self.type_name_to_id.get(name) != Some(&id) {
+            return None;
+        }
+        Some(crate::types::TypeRef::Concrete(id))
+    }
+
+    /// Keep a declared instance call out of the type-namespace fallback.
+    /// Both eager await inference and emission need the same implicit self.
+    pub(super) fn unit_instance_call(
+        &self, receiver: &Expr, method: &str, args: &[Expr],
+        explicit: &[verum_ast::ty::GenericArg], depth: usize,
+    ) -> CodegenResult<bool> {
+        let Some(owner) = Self::named_place_binding(receiver)
+            .and_then(|name| self.named_unit_value(name)) else { return Ok(false); };
+        Ok(match self.declared_receiver_call(&owner, method, args, explicit, depth)? {
+            Some(index_projection::DeclaredReceiverMethod::Function(function, selected)) =>
+                selected == owner && self.has_declared_method_receiver(function)?,
+            Some(index_projection::DeclaredReceiverMethod::Application(selected)) => selected.owner == owner,
+            _ => false,
+        })
+    }
+
     /// A named fieldless value still has a nominal identity. Ordinary `()`
     /// uses LoadUnit; named unit/empty-record constructors need a typed object
     /// so a generic protocol call can recover the declared method table.
@@ -14236,6 +14276,7 @@ impl VbcCodegen {
         // when no such qualified function exists, the unqualified-suffix fallback
         // in the dispatcher could route to a top-level free fn (`pub fn map` in
         // core/collections/map.vr) that happened to share the basename.
+        let unit_instance = self.unit_instance_call(receiver, method.as_str(), args, type_args, 0)?;
         let static_receiver_type: Option<String> = match &receiver.kind {
             ExprKind::Path(path)
                 if path.segments.len() == 1
@@ -14255,7 +14296,7 @@ impl VbcCodegen {
                     // Text<small>".  This blocked `get_heap()` /
                     // `get_segment_stats()` and every observer that reaches a
                     // record-typed thread-local via a method call.
-                    if self.is_value_receiver_binding(&name) {
+                    if unit_instance || self.is_value_receiver_binding(&name) {
                         None
                     } else {
                         Some(name)
@@ -14647,7 +14688,7 @@ impl VbcCodegen {
         // `sys.darwin.tls.ctx_get` and matches the qualified registration
         // installed for every top-level function.
         let receiver_path = self.try_flatten_module_path_resolved(receiver);
-        let receiver_is_constructor_value = receiver_path.as_ref()
+        let receiver_is_constructor_value = unit_instance || receiver_path.as_ref()
             .is_some_and(|parts| self.declared_unit_constructor_owner(parts).is_some());
         // The selected declaration decides whether the dotted receiver is a
         // namespace or an actual constructed value. Its spelling cannot turn
@@ -15297,7 +15338,9 @@ impl VbcCodegen {
             }
         }
 
-        if let Some(result) = self.try_resolve_static_method(receiver, method, args, type_args)? {
+        if !unit_instance
+            && let Some(result) = self.try_resolve_static_method(receiver, method, args, type_args)?
+        {
             return Ok(result);
         }
 
@@ -17395,6 +17438,15 @@ impl VbcCodegen {
                 self.emit_field_write(base_reg, field_idx, receiver_reg, wb_guessed, &wb_field);
             }
             self.ctx.free_temp(base_reg);
+        }
+
+        // An implicit constructor is a fresh owner. A borrowed self keeps
+        // this temporary in the caller, a consuming self transfers it.
+        if unit_instance && resolved_method.as_ref()
+            .and_then(|method| self.declared_receiver_kind(method))
+            .is_some_and(|role| !role.meta().is_by_value)
+        {
+            self.emit_local_drop(receiver_reg, receiver_result_declaration.as_ref());
         }
 
         // Free the temporary registers

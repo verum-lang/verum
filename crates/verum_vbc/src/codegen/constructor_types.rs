@@ -1598,6 +1598,7 @@ impl VbcCodegen {
                 if let ExprKind::Path(path) = &receiver.kind
                     && let Some(ident) = path.as_ident()
                     && !self.is_value_receiver_binding(ident.as_str())
+                    && !self.unit_instance_call(receiver, method.as_str(), args, type_args, depth + 1).ok()?
                     && let Some(id) = self.nominal_type_id(ident.as_str())
                 {
                     let expanded = self.expand_declared_alias(TypeRef::Concrete(id));

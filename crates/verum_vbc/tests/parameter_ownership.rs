@@ -356,6 +356,101 @@ fn a_returned_parameter_retains_its_obligation_until_the_caller_scope_ends() {
     "#);
 }
 
+const UNIT_FORWARD: &str = r#"
+    type affine Action is { run: async fn(Int) -> Int };
+    type Gate is ();
+    implement Gate {
+        async fn forward(&self, action: Action) -> Int { (action.run)(4).await }
+    }
+    async fn probe() -> Int {
+        let n = 69;
+        let action = Action { run: async move |i: Int| -> Int { i + n } };
+        Gate.forward(action).await
+    }
+"#;
+
+#[test]
+fn unit_instance_await_transfers_a_captured_async_action() {
+    run(UNIT_FORWARD);
+    for binding in ["let gate = Gate;", "let gate: Gate = Gate;"] {
+        run(&UNIT_FORWARD.replace("Gate.forward(action)", &format!("{binding} gate.forward(action)")));
+    }
+}
+
+#[test]
+fn unit_instance_await_borrows_then_consumes_once_even_when_skipping_the_action() {
+    run(r#"
+        type Sink is protocol {
+            async fn accept(&self, code: Int, ticket: Ticket) -> Int;
+        };
+        type Observe is ();
+        implement Observe {
+            async fn accept(&self, code: Int, ticket: &Ticket) -> Int { code + ticket.counter.value }
+        }
+        type Reject is ();
+        implement Sink for Reject {
+            async fn accept(&self, code: Int, ticket: Ticket) -> Int { code + 1 }
+        }
+        async fn probe() -> Int {
+            let mut count = Count { value: 0 };
+            {
+                let ticket = Ticket { counter: &mut count };
+                let code = Observe.accept(72, &ticket).await;
+                let reply = Reject.accept(code, ticket).await;
+                if reply != 73 || count.value != 1 { return 11; }
+            }
+            if count.value == 1 { 73 } else { 23 }
+        }
+    "#);
+}
+
+#[test]
+fn unit_instance_await_rejects_a_substituted_result() {
+    let source = UNIT_FORWARD.replace("probe() -> Int", "probe() -> Bool");
+    for unit in [false, true] {
+        let error = compile(&source, unit).err().expect("claimed Bool for an awaited Int");
+        assert!(error.to_string().contains("awaited call output conflicts with its contextual declaration"),
+            "unit={unit}: {error}");
+    }
+}
+
+#[test]
+fn unit_instance_await_rejects_a_layout_identical_drop_owner() {
+    use verum_vbc::{Instruction, bytecode::{decode_instructions, encode_instructions}};
+    let source = format!(r#"{UNIT_FORWARD}
+        type affine Other is {{ run: async fn(Int) -> Int }};
+        fn other_action(other: Other) {{}}
+    "#);
+    let compiled = compile(&source, true).unwrap();
+    let mut module = verum_vbc::deserialize::deserialize_module(
+        &verum_vbc::serialize::serialize_module(&compiled).unwrap(),
+    ).unwrap();
+    verum_vbc::validate::validate_module(&module).unwrap();
+    let probe = module.find_function_by_name("parameter_ownership.probe").unwrap();
+    let other = module.find_function_by_name("parameter_ownership.other_action").unwrap();
+    let substitute = module.get_function(other).unwrap().semantic_parameter_types().unwrap()[0].clone().unwrap();
+    let forward = module.find_function_by_name("parameter_ownership.Gate.forward").unwrap();
+    let method = module.get_function(forward).unwrap();
+    let action = method.semantic_parameter_types().unwrap()[1].clone().unwrap();
+    assert_ne!(action, substitute);
+    let start = method.bytecode_offset as usize;
+    let end = start + method.bytecode_length as usize;
+    let mut body = decode_instructions(&module.bytecode[start..end]).unwrap();
+    let operand = body.iter_mut().find_map(|op| match op {
+        Instruction::DropTyped { type_ref, .. } if *type_ref == action => Some(type_ref),
+        _ => None,
+    }).expect("the selected method must destroy its Action");
+    *operand = substitute;
+    let offset = module.bytecode.len();
+    let length = encode_instructions(&body, &mut module.bytecode);
+    let method = module.get_function_mut(forward).unwrap();
+    method.instructions = None;
+    method.bytecode_offset = offset as u32;
+    method.bytecode_length = length as u32;
+    let error = Interpreter::new(module.into()).execute_function(probe).unwrap_err();
+    assert!(error.to_string().contains("typed destruction nominal owner mismatch"), "{error:?}");
+}
+
 #[test]
 fn eager_async_calls_clean_temporary_and_preserve_named_owners() {
     run(r#"
