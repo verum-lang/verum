@@ -89,7 +89,8 @@ pub(crate) fn main() {
     let producer_hasher =
         stdlib_cache::producer_hasher(project_root, PRECOMPILE_SCHEMA_VERSION, |path| {
             println!("cargo:rerun-if-changed={}", path.display());
-        });
+        })
+        .unwrap_or_else(|error| panic!("cannot identify stdlib producer inputs: {error}"));
     let producer = producer_hasher.finalize().to_hex();
     // This identity belongs to the compiled producer, even when invoked
     // later from a different checkout or with a different source directory.
@@ -421,6 +422,7 @@ pub(crate) fn main() {
                 .arg("--")
                 .arg(project_root)
                 .current_dir(project_root)
+                .env(bake_receipt::REQUEST_ENV, inputs.request())
                 .env("VERUM_NO_AUTO_PRECOMPILE", "1") // prevent recursion
                 .env("CARGO_TARGET_DIR", &nested_target) // belt-and-braces
                 // LINT-POLICY ISOLATION: the OUTER build's RUSTFLAGS

@@ -15,6 +15,22 @@ pub(crate) struct SourceDigests {
     pub sdk: blake3::Hash,
 }
 
+/// The outer build supplies its input identity to the nested precompiler.
+/// This request can only reject an inconsistent build. The producer still
+/// constructs the receipt from its own binary and private source snapshot.
+pub(crate) const REQUEST_ENV: &str = "VERUM_STDLIB_BAKE_REQUEST";
+
+fn differing_field(expected: &str, observed: &str) -> &'static str {
+    let mut left = expected.split_inclusive('\n');
+    let mut right = observed.split_inclusive('\n');
+    for field in ["version", "producer", "target", "source", "sdk", "archive", "metadata", "symbols"] {
+        if left.next() != right.next() {
+            return field;
+        }
+    }
+    "format"
+}
+
 /// Read the previous producer and source identity only for the explicit stale
 /// development override. Reuse normal verification for the target, complete
 /// receipt format and exact bytes that are about to be embedded.
@@ -124,16 +140,29 @@ impl Sidecars {
 }
 
 impl Inputs<'_> {
+    pub(crate) fn request(&self) -> String {
+        format!(
+            "verum-stdlib-bake-v2\nproducer={}\ntarget={}\nsource={}\nsdk={}\n",
+            self.producer, self.target, self.source.fingerprint, self.source.sdk,
+        )
+    }
+
+    pub(crate) fn verify_request(&self, expected: &str) -> io::Result<()> {
+        let actual = self.request();
+        if expected != actual {
+            let field = differing_field(expected, &actual);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("stdlib bake request mismatch in {field} before source admission. Retry with unchanged compiler and stdlib inputs"),
+            ));
+        }
+        Ok(())
+    }
+
     fn encode(&self, archive: blake3::Hash, sidecars: &Sidecars) -> String {
         format!(
-            "verum-stdlib-bake-v2\nproducer={}\ntarget={}\nsource={}\nsdk={}\narchive={}\nmetadata={}\nsymbols={}\n",
-            self.producer,
-            self.target,
-            self.source.fingerprint,
-            self.source.sdk,
-            archive,
-            sidecars.metadata,
-            sidecars.symbols,
+            "{}archive={}\nmetadata={}\nsymbols={}\n",
+            self.request(), archive, sidecars.metadata, sidecars.symbols,
         )
     }
 
@@ -154,14 +183,23 @@ impl Inputs<'_> {
             .and_then(|hex| blake3::Hash::from_hex(hex).ok());
         if let (Some(symbols), Some(metadata)) = (symbols, metadata) {
             let recorded = Sidecars { metadata, symbols };
-            if self.encode(digest, &recorded) == receipt {
+            let expected = self.encode(digest, &recorded);
+            if expected == receipt {
                 return Ok(recorded);
             }
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "stdlib bake receipt mismatch in {} for {}",
+                    differing_field(&expected, &receipt),
+                    archive.display()
+                ),
+            ));
         }
         Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
-                "stdlib bake receipt does not match producer, target, source or archive: {}",
+                "malformed stdlib bake receipt for {}",
                 archive.display()
             ),
         ))

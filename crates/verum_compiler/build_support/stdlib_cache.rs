@@ -13,7 +13,8 @@ pub(crate) fn compute_archive_key<'a>(
     sorted_core_files: impl IntoIterator<Item = (&'a str, &'a [u8])>,
     report_dependency: impl FnMut(&Path),
 ) -> blake3::Hash {
-    let producer = producer_hasher(project_root, schema, report_dependency);
+    let producer = producer_hasher(project_root, schema, report_dependency)
+        .expect("valid producer fixture");
     finish_archive_key(producer, sorted_core_files)
 }
 
@@ -21,15 +22,14 @@ pub(crate) fn producer_hasher(
     project_root: &Path,
     schema: &str,
     mut report_dependency: impl FnMut(&Path),
-) -> blake3::Hasher {
+) -> std::io::Result<blake3::Hasher> {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"verum-stdlib-producer");
     hash_part(&mut hasher, schema.as_bytes());
     let inputs = producer_inputs::collect(
         project_root,
         Path::new("crates/verum_stdlib_precompiler/Cargo.toml"),
-    )
-    .unwrap_or_else(|error| panic!("cannot identify stdlib producer inputs: {error}"));
+    )?;
     for relative in inputs.directories.iter().chain(inputs.files.iter()) {
         // Every reported path exists. Directories detect additions/removals
         // without a nonexistent file keeping every Cargo invocation dirty.
@@ -47,11 +47,12 @@ pub(crate) fn producer_hasher(
             .collect::<verum_common::List<_>>()
             .join("/");
         hash_part(&mut hasher, name.as_bytes());
-        let bytes = std::fs::read(project_root.join(&relative))
-            .unwrap_or_else(|error| panic!("cannot read producer input {name}: {error}"));
+        let bytes = std::fs::read(project_root.join(&relative)).map_err(|error| {
+            std::io::Error::new(error.kind(), format!("cannot read producer input {name}: {error}"))
+        })?;
         hash_part(&mut hasher, &bytes);
     }
-    hasher
+    Ok(hasher)
 }
 
 fn hash_part(hasher: &mut blake3::Hasher, bytes: &[u8]) {

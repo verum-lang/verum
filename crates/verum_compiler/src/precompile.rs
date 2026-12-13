@@ -146,6 +146,9 @@ pub fn precompile_stdlib(cfg: &PrecompileConfig) -> Result<StdlibCompilationResu
     let mut session = Session::new(options);
     let phase = session.measure_phase("Stdlib source snapshot");
     let inputs = snapshot_bake_inputs(&cfg.stdlib_path, &source)?;
+    if let Some(request) = std::env::var_os(bake_receipt::REQUEST_ENV) {
+        inputs.verify_request(request.to_str().context("invalid stdlib bake request encoding")?)?;
+    }
     let staged_archive = stage.path().join("runtime.vbca");
     let core_config = CoreConfig::new(source.clone()).with_output(staged_archive.clone());
     let core_config = if cfg.verbose {

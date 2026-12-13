@@ -479,7 +479,8 @@ fn main() {{
         )
         .unwrap();
     }
-    let producer = stdlib_cache::producer_hasher(root.path(), build_script::PRECOMPILE_SCHEMA_VERSION, |_| {}).finalize().to_hex();
+    let producer = stdlib_cache::producer_hasher(root.path(), build_script::PRECOMPILE_SCHEMA_VERSION, |_| {})
+        .expect("valid producer fixture").finalize().to_hex();
     let inputs = bake_receipt::Inputs {
         producer: producer.as_str(),
         target: env!("VERUM_BAKE_TARGET"),
@@ -750,13 +751,24 @@ fn receipt_requires_the_producer_target_and_unambiguous_source_boundaries() {
     original.verify_file(&archive).unwrap();
     let merged = inputs("producer-a", "first-target", true);
     assert_eq!(original.source.sdk, merged.source.sdk);
-    for mismatch in [
-        merged,
-        inputs("producer-b", "first-target", false),
-        inputs("producer-a", "second-target", false),
+    let request = original.request();
+    original.verify_request(&request).unwrap();
+    for (field, mismatch) in [
+        ("source", merged),
+        ("producer", inputs("producer-b", "first-target", false)),
+        ("target", inputs("producer-a", "second-target", false)),
     ] {
-        assert!(mismatch.verify_file(&archive).is_err());
+        let early = mismatch.verify_request(&request).unwrap_err().to_string();
+        assert!(early.contains(&format!("mismatch in {field}")), "{early}");
+        let late = mismatch.verify_file(&archive).unwrap_err().to_string();
+        assert!(late.contains(&format!("mismatch in {field}")), "{late}");
     }
+    for malformed in [request.trim_end(), &format!("{request}extra\n"), ""] {
+        assert!(original.verify_request(malformed).is_err());
+    }
+    fs::write(&archive, b"different archive").unwrap();
+    let error = original.verify_file(&archive).unwrap_err().to_string();
+    assert!(error.contains("mismatch in archive"), "{error}");
 }
 
 #[test]
@@ -969,7 +981,7 @@ fn incomplete_or_unsupported_inputs_cannot_supply_a_producer_key() {
             },
             _ => unreachable!(),
         }
-        assert!(std::panic::catch_unwind(|| key(root.path(), SCHEMA, CORE)).is_err(),
+        assert!(stdlib_cache::producer_hasher(root.path(), SCHEMA, |_| {}).is_err(),
             "invalid input case {mutation} produced a cache identity");
     }
 }
@@ -980,7 +992,9 @@ fn symlinked_local_inputs_are_refused_instead_of_becoming_unobserved_sources() {
     let root = producer_fixture();
     std::os::unix::fs::symlink(root.path().join("Cargo.lock"),
         root.path().join("crates/verum_types/src/indirect.rs")).unwrap();
-    assert!(std::panic::catch_unwind(|| key(root.path(), SCHEMA, CORE)).is_err());
+    let error = stdlib_cache::producer_hasher(root.path(), SCHEMA, |_| {})
+        .expect_err("symlinked producer input");
+    assert!(error.to_string().contains("indirect.rs"), "{error}");
 }
 
 #[test]
