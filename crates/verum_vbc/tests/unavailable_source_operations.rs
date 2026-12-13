@@ -114,6 +114,44 @@ fn every_site_survives_warning_deduplication_and_missing_meta_cannot_return_nil(
 }
 
 #[test]
+fn foreign_glue_is_an_ordinary_value_and_cannot_authorize_builtin_elimination() {
+    let source = r#"
+        module application.foreign;
+        type Glue is { inner: Int };
+        fn unglue(value: Glue) -> Int { value.inner }
+        fn run() -> Int { unglue(Glue { inner: 37 }) }
+    "#;
+    let forged = source.replace("unglue(Glue {", "@builtin_unglue(Glue {");
+    let error = lower(&forged, true).unwrap_err();
+    assert!(
+        matches!(&error.kind, verum_vbc::codegen::CodegenErrorKind::UndefinedFunction(message)
+            if message == "meta-function `@builtin_unglue` has no implementation"),
+        "{error:?}"
+    );
+    let (ordinary, sites) = lower(source, true).unwrap();
+    assert!(sites.is_empty(), "{sites:?}");
+    let (unsupported, sites) = lower(&forged, false).unwrap();
+    assert_eq!(sites.len(), 1, "{sites:?}");
+    assert_eq!(sites[0].module.as_str(), "application.foreign");
+    assert_eq!(sites[0].operation.as_str(), "@builtin_unglue");
+    for (module, expected) in [(ordinary, Some(37)), (unsupported, None)] {
+        let mut builder = ArchiveBuilder::new().with_compression();
+        builder.add_module("application", &module, &[]).unwrap();
+        let stored = builder.finish().load_module_by_index(0).unwrap();
+        for image in [module, stored] {
+            let run = image.find_function_by_name("application.foreign.run").unwrap();
+            let result = Interpreter::new(image.into()).execute_function(run);
+            if let Some(value) = expected {
+                assert_eq!(result.unwrap().try_as_i64(), Some(value));
+            } else {
+                assert!(matches!(result, Err(InterpreterError::Panic { message })
+                    if message.contains("@builtin_unglue")));
+            }
+        }
+    }
+}
+
+#[test]
 fn strict_compilation_rejects_an_open_namespace_without_a_lowering() {
     let err = lower("fn probe() -> Int { @builtin_missing_lowering(42) }", true).unwrap_err();
     assert!(

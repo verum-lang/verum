@@ -94,6 +94,36 @@ fn cubical_instructions_refuse_invalid_coordinates_and_bytecode_operands() {
 }
 
 #[test]
+fn interval_value_cannot_supply_glue_evidence_after_validated_round_trip() {
+    use verum_vbc::interpreter::InterpreterError;
+
+    let source = stdlib_client::module(
+        include_str!("fixtures/cubical_interval.symbols"),
+        r#"
+            module cubical_client;
+            mount core.math.hott.{I, i0};
+            mount core.math.cubical.rev;
+            fn endpoint() -> I { rev(i0) }
+            fn unproved(value: I) -> I { @builtin_unglue(value) }
+        "#,
+    );
+    let wire = deserialize_module_validated(&serialize_module(&source).unwrap()).unwrap();
+    for image in [source, wire] {
+        let endpoint = image.find_function_by_name("cubical_client.endpoint").unwrap();
+        let unproved = image.find_function_by_name("cubical_client.unproved").unwrap();
+        let mut vm = Interpreter::try_new_validated(image.into()).unwrap();
+        vm.run_global_ctors().unwrap();
+        let value = vm.execute_function(endpoint).unwrap();
+        assert_eq!(value.try_as_i64(), Some(1));
+        let error = vm.execute_function_with_args(unproved, &[value]).unwrap_err();
+        assert!(
+            matches!(&error, InterpreterError::Panic { message } if message.contains("@builtin_unglue")),
+            "{error:?}"
+        );
+    }
+}
+
+#[test]
 fn real_hott_and_cubical_modules_compile_with_dependent_storage_and_reject_invalid_formals() {
     use verum_ast::{
         FileId, ItemKind,
@@ -123,9 +153,9 @@ fn real_hott_and_cubical_modules_compile_with_dependent_storage_and_reject_inval
         .map(|(index, line)| {
             let (path, names) = line.split_once(' ').unwrap();
             let mut unit = selected_stdlib::source_unit(path, names, index);
-            // Mirror verum_types::infer::core stamping of pure-write evidence
-            // on parsed `pure fn` items so wire serialization + validation
-            // also run over the entire compiled hott + cubical image.
+            // This direct parser fixture supplies only the pure-write markers
+            // needed for structural VBC validation. It does not run inference
+            // of callable result conditions for publication.
             for item in &mut unit.items {
                 if let ItemKind::Function(func) = &mut item.kind {
                     let evidence = PureWriteEvidence::supplied(func);
@@ -152,6 +182,43 @@ fn real_hott_and_cubical_modules_compile_with_dependent_storage_and_reject_inval
     let mut module = codegen.finalize_module().unwrap();
     module.resolve_protocol_dispatch();
     verum_vbc::validate::validate_module(&module).unwrap();
+    // Check the source site and the entry path of the actual stdlib body.
+    let sites: List<_> = codegen.ctx_mut().unavailable_operations.iter()
+        .filter(|site| site.operation.as_str() == "@builtin_unglue")
+        .collect();
+    assert_eq!(sites.len(), 1, "{sites:?}");
+    assert_eq!(sites[0].module.as_str(), "core.math.cubical");
+    assert_eq!(sites[0].function.as_str(), "unglue");
+    let source = include_str!("../../../core/math/cubical.vr");
+    assert!(source[sites[0].offset as usize..].starts_with("@builtin_unglue"));
+    let id = module.find_function_by_name("core.math.cubical.unglue").unwrap();
+    let entry = module.get_function(id).unwrap();
+    let start = entry.bytecode_offset as usize;
+    let body = verum_vbc::bytecode::decode_instructions(
+        &module.bytecode[start..start + entry.bytecode_length as usize],
+    ).unwrap();
+    let first = body.iter().find(|op| !matches!(op, Instruction::TryBegin { .. }));
+    let Some(Instruction::Panic { message_id }) = first else {
+        panic!("unglue must refuse before producing any result: {body:?}");
+    };
+    assert_eq!(
+        module.get_string(verum_vbc::types::StringId(*message_id)),
+        Some("meta-function `@builtin_unglue` has no implementation"),
+    );
+
+    // A pure callback passed to equiv_from_contr_map can escape inside Equiv.
+    // The parser alone cannot certify the returned callable environment.
+    let id = module.find_function_by_name("core.math.hott.equiv_from_contr_map").unwrap();
+    let signature = module.get_function(id).unwrap().source_signature.as_ref().unwrap();
+    assert!(verum_ast::source_signature::needs_pure_callable_results(signature));
+    assert!(verum_ast::source_signature::checked_callable_results(signature).is_none());
+    let bytes = serialize_module(&module).unwrap();
+    let error = deserialize_module_validated(&bytes).unwrap_err();
+    assert!(
+        matches!(&error, verum_vbc::VbcError::Deserialization(reason)
+            if reason.contains("pure callable result requirements missing")),
+        "{error:?}"
+    );
     for expected in [
         "core.math.hott.transport",
         "core.math.hott.fiber",
