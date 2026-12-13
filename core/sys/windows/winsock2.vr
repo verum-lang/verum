@@ -55,8 +55,8 @@ public const AF_INET6: Int = 23;    // Windows AF_INET6
 public const SOCK_STREAM: Int = 1;
 public const SOCK_DGRAM: Int = 2;
 
-/// For API compatibility with Linux (no-ops on Windows, handled differently)
-public const SOCK_NONBLOCK: Int = 0;
+/// Wrapper flag consumed before the Winsock call.
+public const SOCK_NONBLOCK: Int = 0x800;
 public const SOCK_CLOEXEC: Int = 0;
 
 /// Protocols
@@ -244,7 +244,7 @@ fn wsa_ensure_init() {
 /// Translate WSAGetLastError() to OSError.
 fn wsa_error() -> OSError {
     let code = WSAGetLastError();
-    OSError.from_raw(code)
+    OSError.from_code(code as Int)
 }
 
 // =============================================================================
@@ -261,15 +261,26 @@ fn wsa_error() -> OSError {
 public fn winsock_socket(domain: Int, sock_type: Int, protocol: Int) -> Result<FileDesc, OSError> {
     wsa_ensure_init();
 
-    // Strip Linux-specific flags (SOCK_NONBLOCK, SOCK_CLOEXEC) that are no-ops on Windows
+    // Pass only the base socket type to Winsock.
     let actual_type = sock_type & 0xFF;
 
     let s = ws2_socket(domain, actual_type, protocol);
-    if s == INVALID_SOCKET {
-        Result.Err(wsa_error())
-    } else {
-        Result.Ok(FileDesc(s as Int))
+    configure_new_socket(s, sock_type)
+}
+
+fn configure_new_socket(socket_id: UInt64, flags: Int) -> Result<FileDesc, OSError> {
+    if socket_id == INVALID_SOCKET { return Result.Err(wsa_error()); }
+    let fd = FileDesc.from_raw(socket_id as Int);
+    if (flags & SOCK_NONBLOCK) != 0 {
+        match set_nonblocking(fd, true) {
+            Result.Ok(()) => {},
+            Result.Err(error) => {
+                let _ = winsock_close(fd);
+                return Result.Err(error);
+            },
+        }
     }
+    Result.Ok(fd)
 }
 
 /// Connect socket to remote address.
@@ -303,26 +314,22 @@ public fn winsock_listen(fd: FileDesc, backlog: Int) -> Result<(), OSError> {
 }
 
 /// Accept an incoming connection.
-public fn winsock_accept(fd: FileDesc, addr: &unsafe Byte, addrlen: &mut Int) -> Result<FileDesc, OSError> {
-    let s = ws2_accept(fd.0 as UInt64, addr, addrlen);
-    if s == INVALID_SOCKET {
-        Result.Err(wsa_error())
-    } else {
-        Result.Ok(FileDesc(s as Int))
-    }
+public fn winsock_accept(fd: FileDesc, addr: &mut [Byte], addrlen: &mut UInt32) -> Result<FileDesc, OSError> {
+    winsock_accept4(fd, addr, addrlen, 0)
 }
 
-/// Accept with flags (Linux accept4 equivalent). Flags ignored on Windows.
-public fn winsock_accept4(fd: FileDesc, addr: &unsafe Byte, addrlen: &mut Int, flags: Int) -> Result<FileDesc, OSError> {
-    // Windows doesn't have accept4; accept then set flags manually
-    let new_fd = accept(fd, addr, addrlen)?;
-
-    // If SOCK_NONBLOCK was requested, set non-blocking
-    if (flags & 0x800) != 0 {  // SOCK_NONBLOCK on Linux
-        let _ = set_nonblocking(new_fd, true);
+/// Accept into the caller's packed address storage. Win32 uses a signed
+/// 32-bit length even on a 64-bit target.
+public fn winsock_accept4(fd: FileDesc, addr: &mut [Byte], addrlen: &mut UInt32, flags: Int) -> Result<FileDesc, OSError> {
+    let count = *addrlen as Int;
+    if count <= 0 || count > addr.len() || count > 0x7fff_ffff {
+        return Result.Err(OSError.new(core.sys.windows.winerror.WSAEINVAL, "Invalid socket address capacity"));
     }
-
-    Result.Ok(new_fd)
+    let mut length = count as Int32;
+    let s = ws2_accept(fd.0 as UInt64, addr.as_mut_ptr() as &unsafe Byte, &mut length);
+    let client = configure_new_socket(s, flags)?;
+    *addrlen = length as UInt32;
+    Result.Ok(client)
 }
 
 /// Send data on a connected socket.
@@ -419,13 +426,18 @@ public fn fcntl(fd: FileDesc, cmd: Int, arg: Int) -> Result<Int, OSError> {
 
 /// Set an integer socket option.
 public fn setsockopt_int(fd: FileDesc, level: Int, optname: Int, value: Int) -> Result<(), OSError> {
-    let val: Int = value;
+    // Winsock reads four contiguous bytes, including for DWORD timeouts.
+    let mut bytes: [Byte; 4] = [0; 4];
+    bytes[0] = (value & 0xff) as Byte;
+    bytes[1] = ((value >> 8) & 0xff) as Byte;
+    bytes[2] = ((value >> 16) & 0xff) as Byte;
+    bytes[3] = ((value >> 24) & 0xff) as Byte;
     let result = ws2_setsockopt(
         fd.0 as UInt64,
         level,
         optname,
-        &val as &unsafe Byte,
-        Int.size as Int,
+        &bytes[0] as &unsafe Byte,
+        4,
     );
     if result == SOCKET_ERROR {
         Result.Err(wsa_error())
@@ -436,20 +448,21 @@ public fn setsockopt_int(fd: FileDesc, level: Int, optname: Int, value: Int) -> 
 
 /// Get socket error status.
 public fn getsockopt_error(fd: FileDesc) -> Result<Int, OSError> {
-    let mut val: Int = 0;
-    let mut len: Int = Int.size as Int;
+    let mut bytes: [Byte; 4] = [0; 4];
+    let mut len: Int32 = 4;
     let result = ws2_getsockopt(
         fd.0 as UInt64,
         SOL_SOCKET,
         SO_ERROR,
-        &mut val as &unsafe Byte,
+        &mut bytes[0] as &unsafe Byte,
         &mut len,
     );
-    if result == SOCKET_ERROR {
-        Result.Err(wsa_error())
-    } else {
-        Result.Ok(val)
+    if result == SOCKET_ERROR { return Result.Err(wsa_error()); }
+    if len != 4 {
+        return Result.Err(OSError.new(core.sys.windows.winerror.WSAEINVAL, "Invalid SO_ERROR size"));
     }
+    Result.Ok((bytes[0] as Int) | ((bytes[1] as Int) << 8) |
+        ((bytes[2] as Int) << 16) | ((bytes[3] as Int) << 24))
 }
 
 /// Get local socket address.
@@ -496,25 +509,31 @@ public fn set_reuseport(fd: FileDesc, enable: Bool) -> Result<(), OSError> {
     Result.Ok(())
 }
 
-/// Windows-side stubs for ECN socket-option wiring. Winsock exposes
-/// IP_TOS / IPV6_TCLASS only under raw sockets, which require admin
-/// privilege and break the QUIC user-space model. On Windows we
-/// accept the setting silently (caller treats ECN as unsupported).
+// Winsock socket options. A provider may reject a particular operation.
+const IP_TOS: Int = 3;
+const IP_RECVTOS: Int = 40;
+const IPPROTO_IPV6: Int = 41;
+const IPV6_TCLASS: Int = 39;
+const IPV6_RECVTCLASS: Int = 40;
+
+/// Set the IPv4 TOS byte and propagate any OS refusal.
 public fn set_ip_tos(fd: FileDesc, tos: Int) -> Result<(), OSError> {
-    let _ = fd; let _ = tos;
-    Result.Ok(())
+    setsockopt_int(fd, IPPROTO_IP, IP_TOS, tos)
 }
+
+/// Request the IPv4 TOS value in received ancillary data.
 public fn set_ip_recvtos(fd: FileDesc, enable: Bool) -> Result<(), OSError> {
-    let _ = fd; let _ = enable;
-    Result.Ok(())
+    setsockopt_int(fd, IPPROTO_IP, IP_RECVTOS, if enable { 1 } else { 0 })
 }
+
+/// Set the outgoing IPv6 traffic class.
 public fn set_ipv6_tclass(fd: FileDesc, tc: Int) -> Result<(), OSError> {
-    let _ = fd; let _ = tc;
-    Result.Ok(())
+    setsockopt_int(fd, IPPROTO_IPV6, IPV6_TCLASS, tc)
 }
+
+/// Request the incoming IPv6 traffic class in ancillary data.
 public fn set_ipv6_recvtclass(fd: FileDesc, enable: Bool) -> Result<(), OSError> {
-    let _ = fd; let _ = enable;
-    Result.Ok(())
+    setsockopt_int(fd, IPPROTO_IPV6, IPV6_RECVTCLASS, if enable { 1 } else { 0 })
 }
 
 /// Enable/disable TCP_NODELAY (Nagle's algorithm).
@@ -542,49 +561,19 @@ public fn set_recv_buffer_size(fd: FileDesc, size: Int) -> Result<(), OSError> {
     setsockopt_int(fd, SOL_SOCKET, SO_RCVBUF, size)
 }
 
-/// Set socket send/receive timeout in milliseconds.
-/// On Windows, SO_RCVTIMEO/SO_SNDTIMEO take DWORD milliseconds (not struct timeval).
-public fn set_socket_timeout(fd: FileDesc, send_ms: Int, recv_ms: Int) -> Result<(), OSError> {
-    if send_ms > 0 {
-        let send_timeout: UInt32 = send_ms as UInt32;
-        let r = ws2_setsockopt(
-            fd.0 as UInt64,
-            SOL_SOCKET,
-            SO_SNDTIMEO,
-            &send_timeout as &unsafe Byte,
-            UInt32.size as Int,
-        );
-        if r == SOCKET_ERROR {
-            return Result.Err(wsa_error());
-        }
+/// Set one Winsock timeout in DWORD milliseconds. Zero clears that
+/// direction's timeout and leaves the other direction unchanged.
+public fn set_socket_timeout(fd: FileDesc, timeout_ms: Int, is_recv: Bool) -> Result<(), OSError> {
+    if timeout_ms < 0 || timeout_ms > 0xffff_ffff {
+        return Result.Err(OSError.new(core.sys.windows.winerror.WSAEINVAL, "Socket timeout must fit a DWORD"));
     }
-
-    if recv_ms > 0 {
-        let recv_timeout: UInt32 = recv_ms as UInt32;
-        let r = ws2_setsockopt(
-            fd.0 as UInt64,
-            SOL_SOCKET,
-            SO_RCVTIMEO,
-            &recv_timeout as &unsafe Byte,
-            UInt32.size as Int,
-        );
-        if r == SOCKET_ERROR {
-            return Result.Err(wsa_error());
-        }
-    }
-
-    Result.Ok(())
+    let option = if is_recv { SO_RCVTIMEO } else { SO_SNDTIMEO };
+    setsockopt_int(fd, SOL_SOCKET, option, timeout_ms)
 }
 
 // =============================================================================
 // Multicast Support
 // =============================================================================
-
-/// IP multicast request structure (ip_mreq equivalent)
-type IpMreq is {
-    multiaddr: UInt32,   // Multicast group address
-    interface_addr: UInt32, // Local interface address
-};
 
 const IP_ADD_MEMBERSHIP: Int = 12;
 const IP_DROP_MEMBERSHIP: Int = 13;
@@ -592,34 +581,26 @@ const IP_MULTICAST_TTL: Int = 10;
 const IP_MULTICAST_LOOP: Int = 11;
 const IPPROTO_IP: Int = 0;
 
-/// Join a multicast group on a specific interface.
-public fn join_multicast_v4(fd: FileDesc, multiaddr: UInt32, interface_addr: UInt32) -> Result<(), OSError> {
-    let mreq = IpMreq {
-        multiaddr: multiaddr,
-        interface_addr: interface_addr,
-    };
-    let result = ws2_setsockopt(
-        fd.0 as UInt64,
-        IPPROTO_IP,
-        IP_ADD_MEMBERSHIP,
-        &mreq as &unsafe Byte,
-        IpMreq.size as Int,
-    );
-    if result == SOCKET_ERROR { Result.Err(wsa_error()) } else { Result.Ok(()) }
+/// Join the group on the interface encoded by the second IPv4 address.
+public fn join_multicast_v4(fd: FileDesc, request: &[Byte]) -> Result<(), OSError> {
+    set_ipv4_membership(fd, IP_ADD_MEMBERSHIP, request)
 }
 
-/// Leave a multicast group.
-public fn leave_multicast_v4(fd: FileDesc, multiaddr: UInt32, interface_addr: UInt32) -> Result<(), OSError> {
-    let mreq = IpMreq {
-        multiaddr: multiaddr,
-        interface_addr: interface_addr,
-    };
+/// Drop the membership encoded by the pair of network-order IPv4 addresses.
+public fn leave_multicast_v4(fd: FileDesc, request: &[Byte]) -> Result<(), OSError> {
+    set_ipv4_membership(fd, IP_DROP_MEMBERSHIP, request)
+}
+
+fn set_ipv4_membership(fd: FileDesc, option: Int, request: &[Byte]) -> Result<(), OSError> {
+    if request.len() != 8 {
+        return Result.Err(OSError.new(core.sys.windows.winerror.WSAEINVAL, "IPv4 multicast requests require 8 bytes"));
+    }
     let result = ws2_setsockopt(
         fd.0 as UInt64,
         IPPROTO_IP,
-        IP_DROP_MEMBERSHIP,
-        &mreq as &unsafe Byte,
-        IpMreq.size as Int,
+        option,
+        request.as_ptr() as &unsafe Byte,
+        8,
     );
     if result == SOCKET_ERROR { Result.Err(wsa_error()) } else { Result.Ok(()) }
 }
