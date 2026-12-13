@@ -6356,6 +6356,25 @@ impl VbcCodegen {
             shape
         }
 
+        // A later lazy import may have replayed type-only declarations after
+        // their bodies were bound. Resolve those before counting lifecycle
+        // claims, using the same evidence as final protocol relocation.
+        let mut local_bodies = None;
+        for ty in &mut self.types {
+            if ty.kind != crate::types::TypeKind::Primitive || ty.protocols.len() < 2
+                || !ty.protocols.iter().any(|row| row.methods.is_empty())
+            {
+                continue;
+            }
+            let local = local_bodies.get_or_insert_with(|| self.functions.iter()
+                .filter(|f| f.descriptor.has_source_body && !f.instructions.is_empty()
+                    && !crate::stub_ranges::is_stub_id(f.descriptor.id.0))
+                .map(|f| f.descriptor.id.0)
+                .collect::<verum_common::Set<_>>());
+            protocol_attachments::prune_superseded_provisional_protocol_rows(
+                ty, |id| local.contains(id), |_, _, _| false,
+            );
+        }
         // The protocol registry must still be intact when checking the slot.
         let shared_clones = self.scalar_alias_clone_bodies();
         let original = std::mem::take(&mut self.types);

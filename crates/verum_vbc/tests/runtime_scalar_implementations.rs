@@ -204,6 +204,50 @@ fn scalar_clone_uses_its_declared_spelling_until_runtime_assembly() {
 }
 
 #[test]
+fn type_only_reimports_keep_the_completed_scalar_method() {
+    for (spelling, alias) in [("Int", "Int64"), ("Float", "Float64"), ("Byte", "UInt8")] {
+        let producer = clone_declaration(spelling);
+        let sibling = carrier("sibling", alias);
+        let id = TypeId::from_well_known_scalar_name(spelling).unwrap();
+        for visible in [false, true] {
+            let mut client = import_clone_bodies([&sibling, &producer], visible);
+            // A second wave of the lazy loader may import a dependency's
+            // type catalog after the defining module has supplied its bodies.
+            for _ in 0..2 {
+                client.import_archive_module_types(&producer);
+                client.check_source_declaration_error().unwrap();
+            }
+            let runtime = wire(&client.finalize_module().unwrap());
+            let ty = runtime.get_type(id).unwrap();
+            assert_eq!(ty.protocols.len(), 1, "{spelling}");
+            let selected = ty.clone_fn.unwrap();
+            assert_eq!(ty.protocols[0].methods.as_slice(), &[selected]);
+            let body = runtime
+                .get_function(verum_vbc::FunctionId(selected))
+                .unwrap();
+            assert_eq!(body.parent_type, Some(id));
+            assert!(body.has_source_body && body.bytecode_length > 0);
+        }
+    }
+}
+
+#[test]
+fn a_foreign_application_cannot_replay_a_completed_scalar_method() {
+    let producer = clone_declaration("Int");
+    let sibling = carrier("sibling", "Int64");
+    let mut client = import_clone_bodies([&producer, &sibling], false);
+    let mut changed = wire(&producer);
+    let ty = changed
+        .types
+        .iter_mut()
+        .find(|ty| ty.id == TypeId::INT)
+        .unwrap();
+    ty.protocols[0].application.as_mut().unwrap().scope[0] ^= 1;
+    client.import_archive_module_types(&changed);
+    assert!(client.finalize_module().is_err());
+}
+
+#[test]
 fn a_misdirected_scalar_clone_cannot_complete_an_alias() {
     let mut producer = clone_declaration("Int");
     let unrelated = producer

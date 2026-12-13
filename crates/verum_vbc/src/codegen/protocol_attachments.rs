@@ -47,7 +47,9 @@ pub(super) fn prune_superseded_provisional_protocol_rows(
     proves_replacement: impl Fn(&ProtocolImpl, u32, u32) -> bool,
 ) {
     use verum_common::{List, Map};
-    let complete = |row: &ProtocolImpl| row.methods.iter().all(&is_local);
+    // A type-only import deliberately clears the entire slot vector. It
+    // supplies a declaration, not a second definition of that application.
+    let complete = |row: &ProtocolImpl| !row.methods.is_empty() && row.methods.iter().all(&is_local);
     if target.protocols.len() < 2 || target.protocols.iter().all(complete) {
         return;
     }
@@ -69,7 +71,8 @@ pub(super) fn prune_superseded_provisional_protocol_rows(
                 && row.protocol_args_text == definition.protocol_args_text
                 && row.associated_types == definition.associated_types
                 && row.type_param_fn_bounds == definition.type_param_fn_bounds
-                && row.methods.len() == definition.methods.len()
+                && (row.methods.len() == definition.methods.len()
+                    || (row.methods.is_empty() && row.application.is_some() && complete(definition)))
                 && row.methods != definition.methods
                 && row.methods.iter().zip(&definition.methods).all(|(before, after)| {
                     before == after || (!is_local(before) && is_local(after)
