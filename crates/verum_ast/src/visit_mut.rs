@@ -71,6 +71,16 @@ use crate::stmt::StmtKind;
 /// keeps the recursion — and any scope bookkeeping around it — with the caller
 /// that understands its own binders.
 pub fn each_child_expr_mut(expr: &mut Expr, f: &mut dyn FnMut(&mut Expr)) {
+    each_child_expr_and_item_mut(expr, f, &mut |_| {});
+}
+
+/// Report nested declarations separately from expressions. A source rewrite
+/// can enqueue both without substituting outer names into a nested scope.
+pub fn each_child_expr_and_item_mut<'a>(
+    expr: &'a mut Expr,
+    f: &mut dyn FnMut(&'a mut Expr),
+    nested: &mut dyn FnMut(&'a mut crate::Item),
+) {
     match &mut expr.kind {
         // ---- leaves -------------------------------------------------------
         ExprKind::Literal(_)
@@ -220,7 +230,7 @@ pub fn each_child_expr_mut(expr: &mut Expr, f: &mut dyn FnMut(&mut Expr)) {
         ExprKind::Block(block)
         | ExprKind::Async(block)
         | ExprKind::Unsafe(block)
-        | ExprKind::Meta(block) => each_child_in_block(block, f),
+        | ExprKind::Meta(block) => each_child_in_block(block, f, nested),
 
         ExprKind::If {
             condition,
@@ -233,7 +243,7 @@ pub fn each_child_expr_mut(expr: &mut Expr, f: &mut dyn FnMut(&mut Expr)) {
                     ConditionKind::Let { value, .. } => f(value),
                 }
             }
-            each_child_in_block(then_branch, f);
+            each_child_in_block(then_branch, f, nested);
             if let Some(else_branch) = else_branch {
                 f(else_branch);
             }
@@ -243,7 +253,7 @@ pub fn each_child_expr_mut(expr: &mut Expr, f: &mut dyn FnMut(&mut Expr)) {
         ExprKind::Loop {
             body, invariants, ..
         } => {
-            each_child_in_block(body, f);
+            each_child_in_block(body, f, nested);
             for invariant in invariants.iter_mut() {
                 f(invariant);
             }
@@ -256,7 +266,7 @@ pub fn each_child_expr_mut(expr: &mut Expr, f: &mut dyn FnMut(&mut Expr)) {
             ..
         } => {
             f(condition);
-            each_child_in_block(body, f);
+            each_child_in_block(body, f, nested);
             for clause in invariants.iter_mut().chain(decreases.iter_mut()) {
                 f(clause);
             }
@@ -269,7 +279,7 @@ pub fn each_child_expr_mut(expr: &mut Expr, f: &mut dyn FnMut(&mut Expr)) {
             ..
         } => {
             f(iter);
-            each_child_in_block(body, f);
+            each_child_in_block(body, f, nested);
             for clause in invariants.iter_mut().chain(decreases.iter_mut()) {
                 f(clause);
             }
@@ -282,7 +292,7 @@ pub fn each_child_expr_mut(expr: &mut Expr, f: &mut dyn FnMut(&mut Expr)) {
             ..
         } => {
             f(async_iterable);
-            each_child_in_block(body, f);
+            each_child_in_block(body, f, nested);
             for clause in invariants.iter_mut().chain(decreases.iter_mut()) {
                 f(clause);
             }
@@ -330,9 +340,9 @@ pub fn each_child_expr_mut(expr: &mut Expr, f: &mut dyn FnMut(&mut Expr)) {
             if let Some(max_tasks) = &mut options.max_tasks {
                 f(max_tasks);
             }
-            each_child_in_block(body, f);
+            each_child_in_block(body, f, nested);
             if let Some(on_cancel) = on_cancel {
-                each_child_in_block(on_cancel, f);
+                each_child_in_block(on_cancel, f, nested);
             }
             if let Some(recover) = recover {
                 each_child_in_recover(recover, f);
@@ -409,10 +419,25 @@ pub fn each_child_expr_mut(expr: &mut Expr, f: &mut dyn FnMut(&mut Expr)) {
 
 /// Applies `f` to every expression a block holds directly.
 ///
-/// Nested items are skipped: a `fn` declared inside a block opens its own
-/// scope, so a rewriter replacing an outer name must not reach into it.
-fn each_child_in_block(block: &mut Block, f: &mut dyn FnMut(&mut Expr)) {
-    for stmt in block.stmts.iter_mut() {
+/// Nested items open a separate scope and are reported to `nested`.
+pub fn each_child_in_block<'a>(
+    block: &'a mut Block,
+    f: &mut dyn FnMut(&'a mut Expr),
+    nested: &mut dyn FnMut(&'a mut crate::Item),
+) {
+    // A chain of let-else blocks must preserve evaluation order without
+    // recursing through the statements on the compiler's stack.
+    let mut parents = verum_common::List::new();
+    let mut current = (block.stmts.iter_mut(), block.expr.as_deref_mut());
+    loop {
+        let Some(stmt) = current.0.next() else {
+            if let Some(tail) = current.1 {
+                f(tail);
+            }
+            let Some(parent) = parents.pop() else { break };
+            current = parent;
+            continue;
+        };
         match &mut stmt.kind {
             StmtKind::Let { value, .. } => {
                 if let Some(value) = value {
@@ -423,7 +448,8 @@ fn each_child_in_block(block: &mut Block, f: &mut dyn FnMut(&mut Expr)) {
                 value, else_block, ..
             } => {
                 f(value);
-                each_child_in_block(else_block, f);
+                parents.push(current);
+                current = (else_block.stmts.iter_mut(), else_block.expr.as_deref_mut());
             }
             StmtKind::Expr { expr, .. } => f(expr),
             StmtKind::Defer(expr) | StmtKind::Errdefer(expr) => f(expr),
@@ -432,15 +458,13 @@ fn each_child_in_block(block: &mut Block, f: &mut dyn FnMut(&mut Expr)) {
                 f(value);
                 f(block);
             }
-            StmtKind::Item(_) | StmtKind::Empty => {}
+            StmtKind::Item(item) => nested(item),
+            StmtKind::Empty => {}
         }
-    }
-    if let Some(tail) = &mut block.expr {
-        f(tail);
     }
 }
 
-fn each_child_in_arms(arms: &mut [MatchArm], f: &mut dyn FnMut(&mut Expr)) {
+fn each_child_in_arms<'a>(arms: &'a mut [MatchArm], f: &mut dyn FnMut(&'a mut Expr)) {
     for arm in arms.iter_mut() {
         if let Some(guard) = &mut arm.guard {
             f(guard);
@@ -454,14 +478,17 @@ fn each_child_in_arms(arms: &mut [MatchArm], f: &mut dyn FnMut(&mut Expr)) {
     }
 }
 
-fn each_child_in_recover(recover: &mut RecoverBody, f: &mut dyn FnMut(&mut Expr)) {
+fn each_child_in_recover<'a>(recover: &'a mut RecoverBody, f: &mut dyn FnMut(&'a mut Expr)) {
     match recover {
         RecoverBody::MatchArms { arms, .. } => each_child_in_arms(arms, f),
         RecoverBody::Closure { body, .. } => f(body),
     }
 }
 
-fn each_child_in_clauses(clauses: &mut [ComprehensionClause], f: &mut dyn FnMut(&mut Expr)) {
+fn each_child_in_clauses<'a>(
+    clauses: &'a mut [ComprehensionClause],
+    f: &mut dyn FnMut(&'a mut Expr),
+) {
     for clause in clauses.iter_mut() {
         match &mut clause.kind {
             ComprehensionClauseKind::For { iter, .. } => f(iter),

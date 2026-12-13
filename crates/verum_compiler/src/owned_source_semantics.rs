@@ -291,7 +291,18 @@ fn select_in_place<T>(
     result
 }
 
+#[path = "record_initializers.rs"]
+mod record_initializers;
+
 fn select_members(
+    items: &mut List<verum_ast::Item>,
+    evaluator: &CfgEvaluator,
+) -> Result<(), verum_ast::Span> {
+    select_declarations(items, evaluator)?;
+    record_initializers::select(items, evaluator)
+}
+
+fn select_declarations(
     items: &mut List<verum_ast::Item>,
     evaluator: &CfgEvaluator,
 ) -> Result<(), verum_ast::Span> {
@@ -312,7 +323,7 @@ fn select_members(
         match &mut item.kind {
             ItemKind::Module(module) => {
                 if let Some(children) = &mut module.items {
-                    select_members(children, evaluator)?;
+                    select_declarations(children, evaluator)?;
                 }
             }
             ItemKind::Function(function) => enabled &= evaluator.checked_attributes(&function.attributes)?,
