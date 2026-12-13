@@ -24,7 +24,11 @@ async fn studio_and_cli_inspect_the_same_saved_sources_and_machine_edits() {
         "[package]\nname='nested'\n",
     )
     .unwrap();
-    std::fs::write(root.join("packages/nested/lib.vr"), "fn inspect() {}\n").unwrap();
+    std::fs::write(
+        root.join("packages/nested/lib.vr"),
+        "fn inspect() {}\r\n// 💡 FIXME\r\n",
+    )
+    .unwrap();
     let binary = binary_path();
     let cli = std::process::Command::new(&binary)
         .args(["lint", "--inspect", "--threads", "0"])
@@ -51,6 +55,33 @@ async fn studio_and_cli_inspect_the_same_saved_sources_and_machine_edits() {
         .unwrap();
     assert_eq!(expected, report);
     assert_eq!(report["files"].as_array().unwrap().len(), 2);
+    assert_eq!(report["schema_version"], 1);
+    let nested = &report["files"][0];
+    let marker = nested["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|finding| finding["rule"] == "todo-in-code")
+        .expect("project lint preserves guidance and edits together");
+    assert_eq!(marker["suggestion"], "FIXME(#0000)");
+    assert_eq!(
+        marker["position"],
+        serde_json::json!({"line": 1, "character": 6})
+    );
+    let edit = &marker["edits"][0];
+    assert_eq!(edit["range"]["start"], marker["position"]);
+    assert_eq!(edit["range"]["end"]["character"], 11);
+    assert_eq!(edit["newText"], marker["suggestion"]);
+    assert!(
+        report["files"][1]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|issue| issue["message"]
+                .as_str()
+                .is_some_and(|text| text.contains("Heap.new"))
+                && issue.get("suggestion").is_none())
+    );
     assert!(
         report["files"][1]["findings"]
             .as_array()

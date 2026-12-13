@@ -188,6 +188,8 @@ fn finding(
         rule: issue.rule.into(),
         severity,
         message: issue.message.clone(),
+        suggestion: Finding::distinct_suggestion(&issue.message, issue.suggestion.as_deref())
+            .map(Text::from),
         position: position(issue.line, issue.column),
         edits,
     })

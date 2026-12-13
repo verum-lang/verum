@@ -2,7 +2,7 @@
 use anyhow::Result;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
-use tower_lsp::lsp_types::{Diagnostic, NumberOrString, Position, Range, Url};
+use tower_lsp::lsp_types::{Diagnostic, Url};
 
 /// Standalone callers ask about the saved revision. Editor callers supply their
 /// already captured source so a concurrent file change cannot retarget findings.
@@ -58,17 +58,7 @@ pub(crate) async fn for_source(
     Ok(doc
         .findings
         .iter()
-        .map(|issue| {
-            let start = issue.position.unwrap_or(Position::new(0, 0));
-            Diagnostic {
-                range: Range::new(start, start),
-                severity: Some(issue.severity),
-                code: Some(NumberOrString::String(issue.rule.clone())),
-                source: Some("verum-lint".into()),
-                message: issue.message.clone(),
-                ..Default::default()
-            }
-        })
+        .map(crate::lint_report::Finding::diagnostic)
         .collect())
 }
 

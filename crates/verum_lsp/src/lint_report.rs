@@ -9,7 +9,10 @@ use std::{
     time::Duration,
 };
 use tokio::{io::AsyncReadExt, process::Command};
-use tower_lsp::lsp_types::{DiagnosticSeverity, Position, TextEdit};
+use tower_lsp::lsp_types::{
+    Diagnostic, DiagnosticSeverity, NumberOrString, Position, Range, TextEdit,
+};
+use verum_common::{Maybe, Text};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct LintReport {
@@ -30,8 +33,37 @@ pub struct Finding {
     pub rule: String,
     pub severity: DiagnosticSeverity,
     pub message: String,
+    /// Guidance for the reader. Only the edits carry machine-applicable changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggestion: Maybe<Text>,
     pub position: Option<Position>,
     pub edits: Vec<TextEdit>,
+}
+
+impl Finding {
+    /// Keep a rule's advice once, even if it is also the entire diagnostic.
+    pub fn distinct_suggestion<'a>(message: &str, suggestion: Maybe<&'a str>) -> Maybe<&'a str> {
+        suggestion
+            .map(str::trim)
+            .filter(|text| !text.is_empty() && *text != message.trim())
+    }
+
+    pub fn diagnostic(&self) -> Diagnostic {
+        let start = self.position.unwrap_or(Position::new(0, 0));
+        let mut message = self.message.clone();
+        if let Some(hint) = Self::distinct_suggestion(&message, self.suggestion.as_deref()) {
+            message.push('\n');
+            message.push_str(hint);
+        }
+        Diagnostic {
+            range: Range::new(start, start),
+            severity: Some(self.severity),
+            code: Some(NumberOrString::String(self.rule.clone())),
+            source: Some("verum-lint".into()),
+            message,
+            ..Default::default()
+        }
+    }
 }
 
 async fn bounded(
