@@ -167,7 +167,16 @@ pub fn module_instantiations(module: &VbcModule) -> Result<InstantiationGraph, M
                 .map_err(|error| invalid(format!("cannot decode body of {:?}: {error}", function.id)))?;
             &decoded
         };
-        discover_with_limit(module, body, function.func_id_base, &mut graph, limit)?;
+        discover_with_limit(module, body, function.func_id_base, &mut graph, limit)
+            .map_err(|error| match error {
+                MonoPhaseError::Specialization(super::SpecializationError::InvalidWitness(reason)) => {
+                    let caller = module.get_string(function.name).unwrap_or("<unnamed>");
+                    super::SpecializationError::InvalidWitness(
+                        format!("in `{caller}`: {reason}"),
+                    ).into()
+                }
+                other => other,
+            })?;
     }
     if let Some(sites) = super::RankedClosureSites::collect(module, limit)? {
         sites.record(module, &mut graph, limit, &mut (0, 0))?;
@@ -229,7 +238,9 @@ pub(super) fn discover_with_limit(
             .into_iter()
             .chain(concrete_drop_calls(module, instr))
             .chain(bound_method_call(module, index.checked_sub(1).map(|i| &instructions[i]), instr, instructions.get(index + 1))
-                .map_err(super::SpecializationError::InvalidWitness)?)
+                .map_err(|reason| super::SpecializationError::InvalidWitness(
+                    format!("instruction {index}: {reason}")
+                ))?)
         {
             record_concrete_instantiation(
                 graph,

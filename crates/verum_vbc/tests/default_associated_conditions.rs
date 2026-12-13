@@ -4,6 +4,64 @@ use verum_fast_parser::Parser;
 use verum_vbc::codegen::{CodegenConfig, ItemFailurePolicy, VbcCodegen};
 
 #[test]
+fn closed_defaults_require_providers_for_the_receiver_and_each_applied_argument() {
+    let source = r#"
+        module conditional;
+        type Ready is protocol {};
+        type Source is protocol {
+            type Item;
+            fn ordinary(&self) -> Int { 1 }
+            fn receiver(&self) -> Int where Self: Ready { 2 }
+            fn element(&self) -> Int where Self.Item: Ready { 4 }
+        };
+        type Enabled is ();
+        type Missing is ();
+        type Pair<A, B> is { first: A, last: B };
+        type Cursor<T> is { value: T };
+        type Ordinary<T> is { value: T };
+        type Open<A> is { value: A };
+        implement Ready for Enabled {}
+        implement<A: Ready, B: Ready> Ready for Pair<A, B> {}
+        implement Ready for Cursor<Enabled> {}
+        implement Source for Cursor<Enabled> { type Item = Pair<Enabled, Enabled>; }
+        implement Source for Cursor<Missing> { type Item = Pair<Enabled, Missing>; }
+        implement Source for Ordinary<Missing> { type Item = Pair<Missing, Enabled>; }
+        implement<A> Source for Open<A> { type Item = A; }
+    "#;
+    let compile = |text: &str| {
+        let ast = Parser::new(text).parse_module().unwrap();
+        let mut cg = VbcCodegen::with_config(CodegenConfig::new("conditional"));
+        cg.collect_unit_declarations(&[&ast])?;
+        cg.resolve_pending_imports();
+        cg.compile_default_methods_with_policy(ItemFailurePolicy::Strict)?;
+        cg.compile_unit_items(&[&ast], ItemFailurePolicy::Strict)?;
+        cg.finalize_module_from_state()
+    };
+    let module = compile(source).unwrap();
+    let count = |method: &str| {
+        let name = format!("conditional.{method}");
+        module.functions.iter().filter(|function| {
+            module.get_string(function.name).is_some_and(|symbol| {
+                symbol.split('#').next() == Some(name.as_str())
+            })
+        }).count()
+    };
+    assert_eq!(count("Cursor.ordinary"), 2);
+    assert_eq!(count("Cursor.receiver"), 1);
+    assert_eq!(count("Cursor.element"), 1);
+    assert_eq!(count("Ordinary.ordinary"), 1);
+    assert_eq!(count("Ordinary.receiver"), 0);
+    assert_eq!(count("Ordinary.element"), 0);
+    assert_eq!(count("Open.element"), 1);
+    for method in ["element", "receiver"] {
+        let rejected = format!(
+            "{source} fn denied(c: Ordinary<Missing>) -> Int {{ c.{method}() }}"
+        );
+        assert!(compile(&rejected).is_err(), "{method}");
+    }
+}
+
+#[test]
 fn only_contradicted_associated_equalities_exclude_a_default() {
     let source = Parser::new(
         r#"
@@ -327,6 +385,17 @@ fn a_default_requires_the_protocol_of_this_applied_receiver() {
             targets.insert(target);
             let unsupported = TypeRef::instantiated(type_ref.base_type_id().unwrap(), [TypeRef::Concrete(TypeId::INT)]);
             assert!(module.try_bound_method(&unsupported, selector, args.count).is_err());
+            // A corrupted body is still a hard error. Show the caller as
+            // well as the unavailable protocol member in native diagnostics.
+            let mut corrupted = module.clone();
+            let mut body = instructions.clone();
+            body[index - 1] = Instruction::BindMethodReceiver { type_ref: unsupported };
+            corrupted.get_function_mut(function.id).unwrap().instructions = Some(body);
+            let error = verum_vbc::mono::module_instantiations(&corrupted)
+                .err().expect("invalid receiver must fail discovery").to_string();
+            assert!(error.contains(module.get_string(function.name).unwrap()), "{error}");
+            assert!(error.contains(&format!("instruction {}", index - 1)), "{error}");
+            assert!(error.contains("bounded.SizedCursor.count"), "{error}");
         }
     }
     assert_eq!(targets.len(), 2);

@@ -1993,7 +1993,10 @@ impl VbcModule {
                 declaration.kind == crate::types::TypeKind::Protocol
                     && self.get_string(declaration.name) == Some(*qualifier)))
         {
-            let missing = || format!("no implementation of declared protocol member `{qualifier}.{member}` for {receiver:?}");
+            let missing = || format!(
+                "no implementation of declared protocol member `{qualifier}.{member}` for {}",
+                self.display_type_ref(receiver)
+            );
             let resolve = |head| self.bound_protocol_candidate(
                 head, receiver, qualifier, member, argc, applied, method_arguments,
             );

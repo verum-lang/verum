@@ -267,6 +267,27 @@ impl VbcCodegen {
         depth: usize,
         visited: &mut Set<(TypeRef, TypeId, Vec<TypeRef>)>,
     ) -> Option<TypeSubstitution> {
+        if depth >= 8 { return None; }
+        self.check_implementation_premises(
+            source, actual, protocol, protocol_arguments,
+            |subject, required, args, bindings| {
+                self.satisfies_protocol_obligation_pure(
+                    subject, required, args, bindings, depth, visited,
+                )
+            },
+        )
+    }
+
+    /// Instantiate the declaration before inspecting any premise. Positive
+    /// proof and contradiction checks use the same head and binder matching.
+    fn check_implementation_premises(
+        &self,
+        source: &verum_ast::source_implementation::AssociatedImplementationSource,
+        actual: &TypeRef,
+        protocol: TypeId,
+        protocol_arguments: &[TypeRef],
+        mut check: impl FnMut(&TypeRef, TypeId, &[TypeRef], &[(&str, TypeRef)]) -> bool,
+    ) -> Option<TypeSubstitution> {
         use super::{
             formal_parameters::DeclarationTypeScope,
             source_substitution::SourceTypeSubstitution,
@@ -277,9 +298,6 @@ impl VbcCodegen {
             ty::{GenericArg, GenericParamKind, TypeBoundKind, WherePredicateKind},
         };
 
-        if depth >= 8 {
-            return None;
-        }
         let id = actual.base_type_id()?;
         let implementation = source.declaration().ok()?;
         if implementation.specialize_attr.is_some()
@@ -436,14 +454,7 @@ impl VbcCodegen {
                             Some(&subject),
                         )
                         .ok()?;
-                    if !self.satisfies_protocol_obligation_pure(
-                        &subject,
-                        bound_proto,
-                        &bound_args,
-                        &[],
-                        depth,
-                        visited,
-                    ) {
+                    if !check(&subject, bound_proto, &bound_args, &[]) {
                         return None;
                     }
                 }
@@ -491,14 +502,7 @@ impl VbcCodegen {
                             Some(&subject),
                         )
                         .ok()?;
-                    if !self.satisfies_protocol_obligation_pure(
-                        &subject,
-                        bound_proto,
-                        &bound_args,
-                        &assocs,
-                        depth,
-                        visited,
-                    ) {
+                    if !check(&subject, bound_proto, &bound_args, &assocs) {
                         return None;
                     }
                 }
@@ -946,7 +950,6 @@ impl VbcCodegen {
                 let sources: Vec<_> = descriptor.protocols.iter()
                     .filter(|row| row.protocol.0 == required.0)
                     .map(|row| row.source_implementation.clone()).collect();
-                if sources.is_empty() { continue; }
                 let mut disjoint = true;
                 for source in sources {
                     let Some(source) = source else { disjoint = false; break };
@@ -987,6 +990,54 @@ impl VbcCodegen {
             if selected == Some(required) { return Ok(true); }
         }
         Ok(false)
+    }
+
+    /// A closed head such as Pair<A, B> may implement a protocol only
+    /// when both arguments do. Exclude it only if every candidate has a
+    /// closed premise without a provider. Unknown heads, pending blankets
+    /// and open parameters leave the default available for later checking.
+    fn all_heads_contradicted(
+        &mut self,
+        subject: &TypeRef,
+        required: TypeId,
+        arguments: &[TypeRef],
+    ) -> super::CodegenResult<bool> {
+        let Some(nominal) = subject.base_type_id() else { return Ok(false); };
+        let mut missing = List::new();
+        for owner in self.types.iter().filter(|ty| ty.id == nominal) {
+            for row in owner.protocols.iter().filter(|row| row.protocol.0 == required.0) {
+                let Some(source) = &row.source_implementation else { return Ok(false); };
+                let mut absent = List::new();
+                let matched = self.check_implementation_premises(
+                    source, subject, required, arguments, |actual, protocol, _, _| {
+                        if crate::mono::is_concrete_type(actual)
+                            && let TypeRef::Concrete(id) | TypeRef::Instantiated { base: id, .. } = actual
+                            && !matches!(*id, TypeId::PTR | TypeId::RESERVED)
+                            && self.type_by_id(*id).is_some()
+                            && !self.types.iter().any(|ty| ty.id == *id
+                                && ty.protocols.iter().any(|candidate| candidate.protocol.0 == protocol.0))
+                        {
+                            absent.push(protocol);
+                        }
+                        true
+                    },
+                );
+                if matched.is_none() || absent.is_empty() { return Ok(false); }
+                missing.push(absent);
+            }
+        }
+        if missing.is_empty() { return Ok(false); }
+        for premises in missing {
+            let mut contradicted = false;
+            for protocol in premises {
+                if !self.has_blanket_for_protocol(protocol)? {
+                    contradicted = true;
+                    break;
+                }
+            }
+            if !contradicted { return Ok(false); }
+        }
+        Ok(true)
     }
 
     /// Check only a closed projection of this implementation. The method's
@@ -1062,7 +1113,9 @@ impl VbcCodegen {
             // A failed proof can also mean incomplete information. Only
             // absence of an applicable owner or a known, disjoint equation
             // excludes a closed implementation here.
-            let impossible = !candidate || bindings.iter().any(|(member, expected)| {
+            let impossible = !candidate
+                || (structural.is_none() && self.all_heads_contradicted(&subject, required, arguments)?)
+                || bindings.iter().any(|(member, expected)| {
                 self.selected_protocol_implementation_member(&subject, required, arguments, member)
                     .is_some_and(|actual| self.declared_types_disjoint(&actual, expected))
             });
