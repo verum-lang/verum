@@ -2,7 +2,7 @@
 // @tier: 0
 // @level: L2
 // @tags: net, weft, ownership
-// @expected-error: E707
+// @expected-error: E202
 // @expected-error-count: 1
 
 mount core.net.weft.handler.{Next, WeftRequest};
