@@ -14,6 +14,9 @@ mount core.net.shutdown.{
 mount core.async.cancellation.{CancellationToken};
 mount core.time.duration.{Duration};
 mount core.sys.common.{FileDesc};
+mount core.io.IoError;
+mount core.net.tcp.TcpListener;
+mount core.net.unix.UnixListener;
 
 // Controller creation + token.
 fn typecheck_shutdown() -> (GracefulShutdown, CancellationToken) {
@@ -55,13 +58,14 @@ fn typecheck_error(e: ShutdownError) -> Int {
     }
 }
 
-// FD handoff.
-fn typecheck_tcp_handoff(fd: FileDesc) -> core.net.tcp.TcpListener {
-    tcp_listener_from_raw_fd(fd)
+// SAFETY: the caller must transfer a uniquely owned descriptor on success.
+unsafe fn typecheck_tcp_handoff(fd: FileDesc) -> Result<TcpListener, IoError> {
+    unsafe { tcp_listener_from_raw_fd(fd) }
 }
 
-fn typecheck_unix_handoff(fd: FileDesc) -> core.net.unix.UnixListener {
-    unix_listener_from_raw_fd(fd)
+// SAFETY: the caller must transfer a uniquely owned descriptor on success.
+unsafe fn typecheck_unix_handoff(fd: FileDesc) -> Result<UnixListener, IoError> {
+    unsafe { unix_listener_from_raw_fd(fd) }
 }
 
 // systemd LISTEN_FDS protocol.

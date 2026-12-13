@@ -1,0 +1,105 @@
+// Run through scripts/ci/check_listener_activation.py with an interpreter
+// command or the compiled executable. The supervisor owns the test inputs.
+mount core.base.env.var;
+mount core.net.shutdown.{
+    listen_fds, listen_fd, ListenFdsError, tcp_listener_from_raw_fd, unix_listener_from_raw_fd,
+};
+mount core.sys.common.FileDesc;
+@cfg(target_os = "linux")
+mount core.sys.linux.syscall.{fcntl, F_GETFD, FD_CLOEXEC, F_GETFL, O_NONBLOCK, getpid};
+@cfg(target_os = "macos")
+mount core.sys.darwin.libsystem.{
+    safe_fcntl as fcntl, F_GETFD, FD_CLOEXEC, F_GETFL, O_NONBLOCK, safe_getpid as getpid,
+};
+
+fn flags(fd: FileDesc) -> Int { fcntl(fd, F_GETFD, 0).unwrap() }
+
+fn rejected(fd: FileDesc) {
+    let before = flags(fd);
+    // SAFETY: this test process is the sole owner of these inherited fds.
+    assert(unsafe { tcp_listener_from_raw_fd(fd) }.is_err());
+    assert_eq(flags(fd), before);
+    assert(unsafe { unix_listener_from_raw_fd(fd) }.is_err());
+    assert_eq(flags(fd), before);
+}
+
+fn accept_tcp(fd: FileDesc, v6: Bool, expected_port: &Text) {
+    let before = flags(fd);
+    let status = fcntl(fd, F_GETFL, 0).unwrap();
+    assert((status & O_NONBLOCK) != 0);
+    // SAFETY: this descriptor has no other owner after exec. The failed
+    // Unix conversion must leave it available for the TCP conversion.
+    assert(unsafe { unix_listener_from_raw_fd(fd) }.is_err());
+    assert_eq(flags(fd), before);
+    let listener = unsafe { tcp_listener_from_raw_fd(fd) }.unwrap();
+    assert_eq(listener.as_raw_fd().as_raw(), fd.as_raw());
+    assert_eq(flags(fd), before | FD_CLOEXEC);
+    assert_eq(fcntl(fd, F_GETFL, 0).unwrap(), status);
+    let addr = listener.local_addr().unwrap();
+    assert(addr.is_ipv6() == v6);
+    assert(addr.ip().is_loopback());
+    let port = addr.port();
+    assert(f"{port}" == *expected_port);
+    let (stream, peer) = listener.accept().unwrap();
+    assert(peer.ip().is_loopback());
+    assert_eq(stream.local_addr().unwrap().port(), port);
+}
+
+fn accept_unix(fd: FileDesc) {
+    let before = flags(fd);
+    // SAFETY: the unique inherited descriptor remains open on wrong family.
+    assert(unsafe { tcp_listener_from_raw_fd(fd) }.is_err());
+    assert_eq(flags(fd), before);
+    let listener = unsafe { unix_listener_from_raw_fd(fd) }.unwrap();
+    assert_eq(listener.as_raw_fd().as_raw(), fd.as_raw());
+    assert_eq(flags(fd), before | FD_CLOEXEC);
+    assert(*listener.local_addr() == var(&"UNIX_PATH").unwrap());
+    let (stream, peer) = listener.accept().unwrap();
+    assert(stream.as_raw_fd().is_valid());
+}
+
+fn sockets() {
+    // All descriptors initially survive exec. Check the entire advertised
+    // set and the first descriptor immediately outside it.
+    for n in 3..13 { assert_eq(flags(FileDesc.from_raw(n)) & FD_CLOEXEC, 0); }
+    assert_eq(listen_fds().unwrap(), 2);
+    assert_eq(flags(FileDesc.from_raw(3)) & FD_CLOEXEC, FD_CLOEXEC);
+    assert_eq(flags(FileDesc.from_raw(4)) & FD_CLOEXEC, FD_CLOEXEC);
+    assert_eq(flags(FileDesc.from_raw(5)) & FD_CLOEXEC, 0);
+    assert(listen_fd(-1).unwrap_err() is ListenFdsError.ParseError);
+    assert(listen_fd(2).unwrap_err() is ListenFdsError.ParseError);
+    let tcp = listen_fd(0).unwrap();
+    let local = listen_fd(1).unwrap();
+    let tcp6 = FileDesc.from_raw(5);
+    assert_eq(tcp.as_raw(), 3);
+    assert_eq(local.as_raw(), 4);
+    // Bound-only TCP and Unix sockets, UDP, regular file, connected streams.
+    for n in 6..13 { rejected(FileDesc.from_raw(n)); }
+    accept_tcp(tcp, false, &var(&"TCP4_PORT").unwrap());
+    assert_eq(fcntl(tcp, F_GETFD, 0).unwrap_err().code, 9);
+    accept_unix(local);
+    assert_eq(fcntl(local, F_GETFD, 0).unwrap_err().code, 9);
+    accept_tcp(tcp6, true, &var(&"TCP6_PORT").unwrap());
+    assert_eq(fcntl(tcp6, F_GETFD, 0).unwrap_err().code, 9);
+    assert(listen_fds().unwrap_err() == ListenFdsError.DescriptorError { fd: 3, code: 9 });
+}
+
+fn main() {
+    let scenario = var(&"ACTIVATION_CASE").unwrap();
+    if scenario == "sockets" || scenario == "pidfd" {
+        sockets();
+    } else {
+        let error = listen_fds().unwrap_err();
+        if scenario == "absent" {
+            assert(error is ListenFdsError.NoSocketActivation);
+        } else if scenario == "wrong-pid" {
+            let pid = getpid();
+            assert(error == ListenFdsError.WrongPid { expected: pid, actual: pid + 1 });
+        } else if scenario == "wrong-identity" {
+            assert(error is ListenFdsError.IdentityError);
+        } else {
+            assert(error is ListenFdsError.ParseError);
+        }
+    }
+    print("listener-activation-ok");
+}

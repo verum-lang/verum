@@ -35,7 +35,8 @@ public mount sys.common.{OSError, FileDesc, IOVec, MemProt, MapFlags};
 // Import syscall intrinsic from consolidated stdlib.intrinsics
 mount core.intrinsics.syscall6;
 mount core.intrinsics.platform.target_is_little_endian;
-mount core.sys.linux.errno.EINVAL;
+mount core.sys.linux.errno.{EINVAL, EIO, EOPNOTSUPP};
+mount core.sys.linux.arch.{SYS_PIDFD_OPEN, SYS_FSTATFS};
 
 // IntCoercible — for Timespec / SockaddrIn syscall-arg types.
 // BytewiseFfi — for SockaddrIn (packed `sockaddr_in` byte
@@ -481,6 +482,45 @@ public fn munmap(addr: &unsafe Byte, len: Int) -> Result<(), OSError> {
 /// Get the current process ID.
 public fn getpid() -> Int {
     unsafe { syscall_raw(SYS_GETPID, 0, 0, 0, 0, 0, 0) }
+}
+
+/// Kernel identity for LISTEN_PIDFDID. A legacy anonymous-inode pidfd
+/// has no unique inode and cannot establish process identity.
+public(in core) fn current_pidfd_inode() -> Result<UInt64, OSError> {
+    // SAFETY: pidfd_open takes the current PID and no flags or pointers.
+    let raw = unsafe { syscall_raw(SYS_PIDFD_OPEN, getpid(), 0, 0, 0, 0, 0) };
+    if raw < 0 { return Result.Err(OSError.from_code(-raw)); }
+    let identity = pidfs_inode(raw);
+    close(FileDesc.from_raw(raw))?;
+    identity
+}
+
+fn pidfs_inode(raw: Int) -> Result<UInt64, OSError> {
+    const PID_FS_MAGIC: Int = 0x50494446;
+    const STATX_INO: Int = 0x100;
+    let mut fs: [Byte; 120] = [0; 120];
+    // SAFETY: Linux LP64 statfs is 120 bytes, beginning with a native word.
+    let rc = unsafe {
+        syscall_raw(SYS_FSTATFS, raw, (&mut fs[..]).as_mut_ptr() as Int, 0, 0, 0, 0)
+    };
+    if rc < 0 { return Result.Err(OSError.from_code(-rc)); }
+    let kind = Int.from_ne_bytes([fs[0], fs[1], fs[2], fs[3], fs[4], fs[5], fs[6], fs[7]]);
+    if kind != PID_FS_MAGIC { return Result.Err(OSError.from_code(EOPNOTSUPP)); }
+    let empty: [Byte; 1] = [0];
+    let mut info: [Byte; 256] = [0; 256];
+    // SAFETY: AT_EMPTY_PATH refers to this still-open pidfd. The empty
+    // pathname is terminated and the output fits the Linux statx ABI.
+    let result = unsafe {
+        syscall_raw(SYS_STATX, raw, (&empty[..]).as_ptr() as Int, AT_EMPTY_PATH,
+                    STATX_INO, (&mut info[..]).as_mut_ptr() as Int, 0)
+    };
+    if result < 0 { return Result.Err(OSError.from_code(-result)); }
+    let mask = UInt32.from_ne_bytes([info[0], info[1], info[2], info[3]]);
+    if ((mask as Int) & STATX_INO) == 0 { return Result.Err(OSError.from_code(EIO)); }
+    // struct statx.stx_ino is the native u64 at offset 0x20.
+    Result.Ok(UInt64.from_ne_bytes([
+        info[32], info[33], info[34], info[35], info[36], info[37], info[38], info[39],
+    ]))
 }
 
 /// Get the current thread ID.
@@ -1411,46 +1451,37 @@ public fn listen(fd: FileDesc, backlog: Int) -> Result<(), OSError> {
     }
 }
 
-/// Accept a connection on a socket.
-/// Returns the new socket file descriptor and fills addr_buf with peer address.
-/// `addr_len` is `socklen_t *` (UInt32) — Phase 4 wrapper migration.
-public fn accept(fd: FileDesc, addr_buf: &mut [Byte], addr_len: &mut UInt32) -> Result<FileDesc, OSError> {
-    let result = unsafe {
-        syscall_raw(
-            SYS_ACCEPT,
-            fd.as_raw(),
-            addr_buf.as_ptr() as Int,
-            addr_len as &mut UInt32 as Int,
-            0, 0, 0
-        )
-    };
-
-    if result < 0 {
-        Result.Err(OSError.from_code(-result as Int))
-    } else {
-        Result.Ok(FileDesc.from_raw(result))
+// These Linux syscalls share a writable sockaddr and an in-out socklen_t.
+// The returned length can exceed the supplied capacity on truncation.
+fn address_call(number: Int, fd: FileDesc, addr_buf: &mut [Byte], addr_len: &mut UInt32, flags: Int)
+    -> Result<Int, OSError>
+{
+    if (*addr_len as Int) > addr_buf.len() {
+        return Result.Err(OSError.from_code(EINVAL));
     }
+    // Like getsockopt, marshal the in-out socklen_t as packed native bytes.
+    let mut length: [Byte; 4] = (*addr_len).to_ne_bytes();
+    // SAFETY: all four callers supply a sockaddr output syscall. The kernel
+    // may write at most the checked input length and one socklen_t.
+    let result = unsafe {
+        syscall_raw(number, fd.as_raw(), addr_buf.as_mut_ptr() as Int,
+                    (&mut length[..]).as_mut_ptr() as Int, flags, 0, 0)
+    };
+    if result < 0 { return Result.Err(OSError.from_code(-result)); }
+    *addr_len = UInt32.from_ne_bytes(length);
+    Result.Ok(result)
+}
+
+/// Accept a connection, returning its new descriptor and peer address.
+public fn accept(fd: FileDesc, addr_buf: &mut [Byte], addr_len: &mut UInt32) -> Result<FileDesc, OSError> {
+    let raw = address_call(SYS_ACCEPT, fd, addr_buf, addr_len, 0)?;
+    Result.Ok(FileDesc.from_raw(raw))
 }
 
 /// Accept a connection with flags (accept4).
-/// `addr_len` is `socklen_t *` (UInt32). Phase 4 wrapper migration.
 public fn accept4(fd: FileDesc, addr_buf: &mut [Byte], addr_len: &mut UInt32, flags: Int) -> Result<FileDesc, OSError> {
-    let result = unsafe {
-        syscall_raw(
-            SYS_ACCEPT4,
-            fd.as_raw(),
-            addr_buf.as_ptr() as Int,
-            addr_len as &mut UInt32 as Int,
-            flags,
-            0, 0
-        )
-    };
-
-    if result < 0 {
-        Result.Err(OSError.from_code(-result as Int))
-    } else {
-        Result.Ok(FileDesc.from_raw(result))
-    }
+    let raw = address_call(SYS_ACCEPT4, fd, addr_buf, addr_len, flags)?;
+    Result.Ok(FileDesc.from_raw(raw))
 }
 
 /// Send data on a socket.
@@ -1603,6 +1634,27 @@ public fn getsockopt(
     }
 }
 
+// asm-generic/socket.h on x86_64 and aarch64. The option result is a C int.
+fn socket_int(fd: FileDesc, option: Int) -> Result<Int, OSError> {
+    let mut value: [Byte; 4] = [0; 4];
+    let mut length: UInt32 = 4;
+    getsockopt(fd, SOL_SOCKET, option, &mut value[..], &mut length)?;
+    if length != 4 { return Result.Err(OSError.new(EIO, "short socket option")); }
+    Result.Ok(Int32.from_ne_bytes(value) as Int)
+}
+
+/// Inspect an existing listener without calling listen or changing its backlog.
+public(in core) fn is_stream_listener(fd: FileDesc, family: Int) -> Result<Bool, OSError> {
+    const SO_TYPE: Int = 3;
+    const SO_ACCEPTCONN: Int = 30;
+    const SO_PROTOCOL: Int = 38;
+    if socket_int(fd, SO_TYPE)? != SOCK_STREAM { return Result.Ok(false); }
+    if socket_int(fd, SO_ACCEPTCONN)? == 0 { return Result.Ok(false); }
+    if family == AF_UNIX { return Result.Ok(true); }
+    if family != AF_INET && family != AF_INET6 { return Result.Ok(false); }
+    Result.Ok(socket_int(fd, SO_PROTOCOL)? == IPPROTO_TCP)
+}
+
 /// Get socket error.
 public fn getsockopt_error(fd: FileDesc) -> Result<Int, OSError> {
     let mut err: Int32 = 0;
@@ -1630,52 +1682,16 @@ public fn shutdown(fd: FileDesc, how: Int) -> Result<(), OSError> {
     }
 }
 
-/// Get socket name (local address).
-///
-
-/// `addr_len` is `socklen_t *` (UInt32 on Linux glibc). T0.4.2 Phase 4
-/// wrapper migration — the kernel writes 4 bytes through this pointer,
-/// so an `&mut Int` (i64*) would leave the high 4 bytes uninitialized
-/// (or stale) after the syscall. Migrated to `&mut UInt32` for ABI
-/// honesty; the syscall_raw bridge still passes the address as a raw
-/// `Int`, the kernel reads 4 bytes from it as documented by the
-/// syscall ABI.
+/// Get the local address. On success addr_len gives its full byte length.
 public fn getsockname(fd: FileDesc, addr_buf: &mut [Byte], addr_len: &mut UInt32) -> Result<(), OSError> {
-    let result = unsafe {
-        syscall_raw(
-            SYS_GETSOCKNAME,
-            fd.as_raw(),
-            addr_buf.as_ptr() as Int,
-            addr_len as &mut UInt32 as Int,
-            0, 0, 0
-        )
-    };
-
-    if result < 0 {
-        Result.Err(OSError.from_code(-result as Int))
-    } else {
-        Result.Ok(())
-    }
+    address_call(SYS_GETSOCKNAME, fd, addr_buf, addr_len, 0)?;
+    Result.Ok(())
 }
 
-/// Get peer name (remote address). Same socklen_t* invariant as
-/// `getsockname` — `addr_len: &mut UInt32`.
+/// Get the peer address with the same length contract as getsockname.
 public fn getpeername(fd: FileDesc, addr_buf: &mut [Byte], addr_len: &mut UInt32) -> Result<(), OSError> {
-    let result = unsafe {
-        syscall_raw(
-            SYS_GETPEERNAME,
-            fd.as_raw(),
-            addr_buf.as_ptr() as Int,
-            addr_len as &mut UInt32 as Int,
-            0, 0, 0
-        )
-    };
-
-    if result < 0 {
-        Result.Err(OSError.from_code(-result as Int))
-    } else {
-        Result.Ok(())
-    }
+    address_call(SYS_GETPEERNAME, fd, addr_buf, addr_len, 0)?;
+    Result.Ok(())
 }
 
 // `fcntl` is declared earlier in this file (around line 407) — keep

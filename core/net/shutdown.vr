@@ -87,6 +87,19 @@ mount core.async.timer.{sleep};
 mount core.time.instant.{Instant};
 mount core.time.duration.{Duration};
 mount core.sys.common.{FileDesc};
+mount core.base.env.var_opt;
+mount core.io.{IoError, IoErrorKind};
+mount core.net.tcp.TcpListener;
+mount core.net.unix.UnixListener;
+@cfg(target_os = "linux")
+mount core.sys.linux.syscall.{
+    getpid, current_pidfd_inode, getsockname, is_stream_listener, AF_UNIX, AF_INET, AF_INET6,
+};
+@cfg(target_os = "macos")
+mount core.sys.darwin.libsystem.{
+    safe_getpid as getpid, safe_getsockname as getsockname, is_stream_listener,
+    AF_UNIX, AF_INET, AF_INET6,
+};
 
 // =============================================================================
 // ConnectionGuard — RAII counter
@@ -165,8 +178,9 @@ implement GracefulShutdown {
     }
 
     /// Cancellation token — accept loops and request handlers should
-    /// honour this for prompt stop. Token stays cancelled after initiate().
-    public fn token(&self) -> CancellationToken {
+    /// honour this for prompt stop. The token can outlive the controller
+    /// and stays cancelled after initiate().
+    public fn token(@noescape &self) -> CancellationToken {
         (&*self.token_source).token()
     }
 
@@ -242,16 +256,67 @@ implement GracefulShutdown {
 // - zero-downtime restart (parent sends listener fd over AF_UNIX SCM_RIGHTS)
 //
 
-// The caller is responsible for sourcing the fd; this helper only wraps
-// it in a TcpListener / UnixListener. Ownership transfers — the fd is
-// closed when the listener is dropped.
-
-public fn tcp_listener_from_raw_fd(fd: FileDesc) -> core.net.tcp.TcpListener {
-    @intrinsic("verum.net.tcp_listener_from_raw_fd", fd)
+// Do not narrow an arbitrary machine word to a POSIX int before checking
+// the range. In particular 2^32 + fd must never select an unrelated owner.
+@cfg(any(target_os = "linux", target_os = "macos"))
+fn listener_address(fd: FileDesc, buf: &mut [Byte], unix: Bool) -> Result<Int, IoError> {
+    if fd.as_raw() < 0 || fd.as_raw() > 2147483647 {
+        return Result.Err(IoError.with_message(IoErrorKind.InvalidInput, "invalid descriptor"));
+    }
+    let mut len = buf.len() as UInt32;
+    getsockname(fd, buf, &mut len).map_err(|e| IoError.from_os(e))?;
+    let size = len as Int;
+    if size < 2 || size > buf.len() {
+        return Result.Err(IoError.with_message(IoErrorKind.InvalidData, "truncated socket address"));
+    }
+    @cfg(target_os = "linux")
+    let family = UInt16.from_ne_bytes([buf[0], buf[1]]) as Int;
+    @cfg(target_os = "macos")
+    let family = buf[1] as Int;
+    let valid = if unix { family == AF_UNIX } else { family == AF_INET || family == AF_INET6 };
+    if !valid {
+        return Result.Err(IoError.with_message(IoErrorKind.InvalidInput, "wrong socket family"));
+    }
+    let listening = is_stream_listener(fd, family).map_err(|e| IoError.from_os(e))?;
+    if !listening {
+        return Result.Err(IoError.with_message(IoErrorKind.InvalidInput, "expected a listening stream socket"));
+    }
+    Result.Ok(size)
 }
 
-public fn unix_listener_from_raw_fd(fd: FileDesc) -> core.net.unix.UnixListener {
-    @intrinsic("verum.net.unix_listener_from_raw_fd", fd)
+/// Adopt an IPv4 or IPv6 TCP listener and enable close-on-exec.
+/// On error the caller retains the original descriptor and its flags.
+///
+/// # Safety
+/// The caller must exclusively own any live fd, prevent concurrent close or
+/// replacement and retire all raw copies on success. A descriptor borrowed
+/// through as_raw_fd() must first be duplicated.
+public unsafe fn tcp_listener_from_raw_fd(fd: FileDesc) -> Result<TcpListener, IoError> {
+    @cfg(any(target_os = "linux", target_os = "macos")) {
+        let mut addr: [Byte; 128] = [0; 128];
+        let len = listener_address(fd, &mut addr[..], false)?;
+        // SAFETY: the checked address belongs to the caller's unique fd.
+        return unsafe { TcpListener.adopt_listener(fd, &addr[..len]) };
+    }
+    @cfg(not(any(target_os = "linux", target_os = "macos")))
+    { return Result.Err(IoError.new(IoErrorKind.Unsupported)); }
+}
+
+/// Adopt a Unix stream listener with a representable local address. Drop
+/// closes the descriptor and leaves a filesystem pathname in place.
+///
+/// # Safety
+/// As for tcp_listener_from_raw_fd, transfer exclusive ownership only on
+/// success. A failed call does not close or modify the caller's descriptor.
+public unsafe fn unix_listener_from_raw_fd(fd: FileDesc) -> Result<UnixListener, IoError> {
+    @cfg(any(target_os = "linux", target_os = "macos")) {
+        let mut addr: [Byte; 128] = [0; 128];
+        let len = listener_address(fd, &mut addr[..], true)?;
+        // SAFETY: the checked address belongs to the caller's unique fd.
+        return unsafe { UnixListener.adopt_listener(fd, &addr[..len]) };
+    }
+    @cfg(not(any(target_os = "linux", target_os = "macos")))
+    { return Result.Err(IoError.new(IoErrorKind.Unsupported)); }
 }
 
 // =============================================================================
@@ -265,8 +330,11 @@ public fn unix_listener_from_raw_fd(fd: FileDesc) -> core.net.unix.UnixListener 
 
 public type ListenFdsError is
     | NoSocketActivation
-    | WrongPid { expected: Int, actual: Int }
-    | ParseError(Text);
+    | WrongPid { public expected: Int, public actual: Int }
+    | ParseError(Text)
+    | IdentityError(Text)
+    | DescriptorError { public fd: Int, public code: Int }
+    | Unsupported;
 
 implement Display for ListenFdsError {
     fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {
@@ -277,6 +345,9 @@ implement Display for ListenFdsError {
                 f.write_str(f"LISTEN_FDS: PID mismatch (expected {expected}, actual {actual})".as_str()),
             ParseError(reason) =>
                 f.write_str(f"LISTEN_FDS: parse error ({reason})".as_str()),
+            IdentityError(reason) => f.write_str(f"LISTEN_PIDFDID: {reason}".as_str()),
+            DescriptorError { fd, code } => f.write_str(f"LISTEN_FDS: fd {fd}, OS error {code}".as_str()),
+            Unsupported => f.write_str("LISTEN_FDS: unsupported platform"),
         }
     }
 }
@@ -290,6 +361,9 @@ implement Debug for ListenFdsError {
                 f.write_str(f"WrongPid {{ expected: {expected}, actual: {actual} }}".as_str()),
             ParseError(reason) =>
                 f.write_str(f"ParseError({reason})".as_str()),
+            IdentityError(reason) => f.write_str(f"IdentityError({reason})".as_str()),
+            DescriptorError { fd, code } => f.write_str(f"DescriptorError({fd}, {code})".as_str()),
+            Unsupported => f.write_str("Unsupported"),
         }
     }
 }
@@ -301,6 +375,10 @@ implement PartialEq for ListenFdsError {
             (WrongPid { expected: ea, actual: aa },
              WrongPid { expected: eb, actual: ab }) => ea == eb && aa == ab,
             (ParseError(a), ParseError(b)) => a == b,
+            (IdentityError(a), IdentityError(b)) => a == b,
+            (DescriptorError { fd: a, code: ca },
+             DescriptorError { fd: b, code: cb }) => a == b && ca == cb,
+            (Unsupported, Unsupported) => true,
             _ => false,
         }
     }
@@ -308,15 +386,71 @@ implement PartialEq for ListenFdsError {
 
 implement Eq for ListenFdsError {}
 
-public fn listen_fds() -> Result<Int, ListenFdsError> {
-    @intrinsic("verum.net.listen_fds")
+const FIRST_LISTEN_FD: Int = 3;
+
+fn activation_number(raw: &Text, limit: Int) -> Result<Int, ListenFdsError> {
+    let bytes = raw.as_bytes();
+    let mut value = 0;
+    for i in 0..bytes.len() {
+        let digit = (bytes[i] as Int) - 48;
+        if digit < 0 || digit > 9 || value > (limit - digit) / 10 {
+            return Result.Err(ListenFdsError.ParseError("invalid or overflowing activation number"));
+        }
+        value = value * 10 + digit;
+    }
+    if value == 0 {
+        return Result.Err(ListenFdsError.ParseError("expected a positive activation number"));
+    }
+    Result.Ok(value)
 }
 
-/// Return the nth socket-activated fd, or NoSocketActivation if unset.
+/// Read the activation environment before starting threads or reusing fds.
+/// Set FD_CLOEXEC on every advertised descriptor, retaining the environment
+/// for listen_fd(). On error earlier descriptors may already have CLOEXEC.
+/// This does not claim ownership or require every descriptor to be a socket.
+public fn listen_fds() -> Result<Int, ListenFdsError> {
+    @cfg(not(any(target_os = "linux", target_os = "macos")))
+    { return Result.Err(ListenFdsError.Unsupported); }
+    @cfg(any(target_os = "linux", target_os = "macos")) {
+        let pid = var_opt(&"LISTEN_PID");
+        let fds = var_opt(&"LISTEN_FDS");
+        let (pid_text, count_text) = match (pid, fds) {
+            (Maybe.None, Maybe.None) => return Result.Err(ListenFdsError.NoSocketActivation),
+            (Maybe.Some(p), Maybe.Some(n)) => (p, n),
+            _ => return Result.Err(ListenFdsError.ParseError("incomplete activation environment")),
+        };
+        let expected = getpid();
+        let actual = activation_number(&pid_text, 2147483647)?;
+        if expected != actual {
+            return Result.Err(ListenFdsError.WrongPid { expected: expected, actual: actual });
+        }
+        let count = activation_number(&count_text, 2147483647 - FIRST_LISTEN_FD)?;
+        if let Maybe.Some(identity) = var_opt(&"LISTEN_PIDFDID") {
+            @cfg(target_os = "linux") {
+                let inode = current_pidfd_inode().map_err(|e| ListenFdsError.IdentityError(e.to_string()))?;
+                if identity != f"{inode}" {
+                    return Result.Err(ListenFdsError.IdentityError("pidfd inode mismatch"));
+                }
+            }
+            @cfg(target_os = "macos")
+            { return Result.Err(ListenFdsError.IdentityError("pidfd identity requires Linux")); }
+        }
+        for raw in FIRST_LISTEN_FD..(FIRST_LISTEN_FD + count) {
+            let fd = FileDesc.from_raw(raw);
+            if let Result.Err(e) = fd.enable_close_on_exec() {
+                return Result.Err(ListenFdsError.DescriptorError { fd: raw, code: e.code });
+            }
+        }
+        return Result.Ok(count);
+    }
+}
+
+/// Return a non-owning descriptor number. Read the entire set before closing
+/// or replacing any member. Repeated lookups never duplicate ownership.
 public fn listen_fd(index: Int) -> Result<FileDesc, ListenFdsError> {
     let n = listen_fds()?;
     if index < 0 || index >= n {
         return Result.Err(ListenFdsError.ParseError("fd index out of range"));
     }
-    Result.Ok((3 + index) as FileDesc)
+    Result.Ok(FileDesc.from_raw(FIRST_LISTEN_FD + index))
 }

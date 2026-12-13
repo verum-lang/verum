@@ -18,7 +18,9 @@
 // the @ignore'd functional surface + active LOCK-IN section split.
 // =============================================================================
 
-mount core.net.tcp.{Shutdown};
+mount core.net.tcp.{Shutdown, TcpListener, TcpStream};
+mount core.net.addr.{Ipv4Addr, Ipv6Addr, SocketAddr};
+mount core.io.IoErrorKind;
 
 // =============================================================================
 // TCP-1 — TcpStream.connect against loopback fixture
@@ -101,4 +103,36 @@ fn regression_shutdown_both_serializes_distinctly() {
     assert(s is Shutdown.Both);
     assert(!(s is Shutdown.Read));
     assert(!(s is Shutdown.Write));
+}
+
+@test
+@cfg(any(target_os = "linux", target_os = "macos"))
+fn incoming_retries_after_would_block_and_accepts_the_bound_client() {
+    let source = SocketAddr.new_v4(Ipv4Addr.localhost(), 0);
+    let listener = TcpListener.bind(source).unwrap();
+    let destination = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    // A mismatched source family must fail at bind without queuing a connection.
+    let wrong = SocketAddr.new_v6(Ipv6Addr.localhost(), 0);
+    assert(TcpStream.connect_from(wrong, destination).is_err());
+    let mut client: Maybe<TcpStream> = Maybe.None;
+    for connection in listener.incoming() {
+        match connection {
+            Result.Err(error) => {
+                assert(client.is_none());
+                assert(error.kind() is IoErrorKind.WouldBlock);
+                client = Maybe.Some(TcpStream.connect_from(source, destination).unwrap());
+            }
+            Result.Ok(server) => {
+                // A missing first error or a second error must fail the test.
+                let port = client.as_ref().unwrap().local_addr().unwrap().port();
+                assert_eq(server.peer_addr().unwrap().port(), port);
+                assert_eq(server.local_addr().unwrap().port(), destination.port());
+                assert(server.peer_addr().unwrap().ip().is_loopback());
+                return;
+            }
+        }
+    }
+    panic("incoming ended before accepting the client");
 }

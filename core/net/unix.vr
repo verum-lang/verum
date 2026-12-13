@@ -590,12 +590,25 @@ implement Drop for UnixStream {
 const DEFAULT_BACKLOG: Int = 128;
 
 /// Server-side listener bound to a filesystem or abstract path.
-public type UnixListener is {
+public type affine UnixListener is {
     fd: FileDesc,
     local_path: Text,
 };
 
 implement UnixListener {
+    /// SAFETY: the caller has verified the listening socket and owns fd
+    /// exclusively. The sockaddr is the kernel's reply for that same fd.
+    @cfg(any(target_os = "linux", target_os = "macos"))
+    public(in core.net) unsafe fn adopt_listener(fd: FileDesc, addr: &[Byte]) -> Result<UnixListener, IoError> {
+        let path = match deserialize_unix_path(addr) {
+            Maybe.Some(value) => value,
+            Maybe.None => return Result.Err(IoError.with_message(
+                IoErrorKind.InvalidData, "Unix listener address is unnamed or not UTF-8")),
+        };
+        fd.enable_close_on_exec().map_err(|e| IoError.from_os(e))?;
+        Result.Ok(UnixListener { fd: fd, local_path: path })
+    }
+
     /// Bind a listener to `path`. Default backlog 128.
     ///
 
@@ -826,15 +839,17 @@ fn close_fd(fd: FileDesc) {
 fn deserialize_unix_path(buf: &[Byte]) -> Maybe<Text> {
     if buf.len() < 2 { return Maybe.None; }
     let path_bytes = &buf[2..];
-    // Find length: either null-terminated (filesystem) or whole buf
-    // (abstract namespace, which starts with `\0`).
-    if path_bytes.len() == 0 || (path_bytes[0] == 0 && path_bytes.len() == 1) {
-        return Maybe.None;
-    }
-    // Trim trailing nulls for filesystem paths.
+    if path_bytes.len() == 0 { return Maybe.None; }
+    // Linux abstract names are length-delimited. Every byte, including
+    // trailing NULs, is significant. Pathnames end at the first NUL.
     let mut end = path_bytes.len();
-    while end > 0 && path_bytes[end - 1] == 0 { end = end - 1; }
-    if end == 0 { return Maybe.None; }
+    if path_bytes[0] != 0 {
+        end = 0;
+        while end < path_bytes.len() && path_bytes[end] != 0 { end = end + 1; }
+    } else {
+        @cfg(not(target_os = "linux"))
+        { return Maybe.None; }
+    }
     match Text.from_utf8(&path_bytes[..end]) {
         Result.Ok(t) => Maybe.Some(t),
         Result.Err(_) => Maybe.None,

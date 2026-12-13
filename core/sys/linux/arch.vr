@@ -107,6 +107,12 @@ public const SYS_FTRUNCATE: Int = 77;
 @cfg(target_arch = "aarch64")
 public const SYS_FTRUNCATE: Int = 46;
 
+@cfg(target_arch = "x86_64")
+public(in core.sys.linux) const SYS_FSTATFS: Int = 138;
+@cfg(target_arch = "aarch64")
+public(in core.sys.linux) const SYS_FSTATFS: Int = 44;
+public(in core.sys.linux) const SYS_PIDFD_OPEN: Int = 434;
+
 // SYS_STATX is a modern portable stat syscall; use it as the primary
 // stat mechanism on both architectures. aarch64 has no legacy SYS_STAT.
 @cfg(target_arch = "x86_64")

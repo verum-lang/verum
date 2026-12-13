@@ -206,6 +206,9 @@ extern {
     /// Get process ID. C: `pid_t getpid(void);` (`pid_t = int32_t`).
     fn getpid() -> Int32;
 
+    // <libproc.h>, exported by libSystem.B.dylib.
+    fn proc_pidfdinfo(pid: Int32, fd: Int32, flavor: Int32, buffer: &unsafe Byte, size: Int32) -> Int32;
+
     /// Get parent process ID. C: `pid_t getppid(void);`.
     fn getppid() -> Int32;
 
@@ -2412,6 +2415,35 @@ public fn safe_getsockopt(
     } else {
         Result.Ok(())
     }
+}
+
+/// Darwin exposes SO_ACCEPTCONN through socket_info.soi_options.
+/// getsockopt(SO_ACCEPTCONN) fails with ENOPROTOOPT even on a listener.
+public(in core) fn is_stream_listener(fd: FileDesc, family: Int) -> Result<Bool, OSError> {
+    const PROC_PIDFDSOCKETINFO: Int32 = 3;
+    const SO_ACCEPTCONN: Int = 2;
+    // <sys/proc_info.h>, Darwin LP64, struct socket_fdinfo. The kernel
+    // returns the complete record. Reject unknown layouts and short replies.
+    let mut buf: [Byte; 792] = [0; 792];
+    // SAFETY: query this process only, with a writable, packed buffer whose
+    // capacity matches the supplied byte count. No pointer outlives the call.
+    let count = unsafe {
+        proc_pidfdinfo(safe_getpid() as Int32, fd.as_raw() as Int32, PROC_PIDFDSOCKETINFO,
+                       (&mut buf[..]).as_mut_ptr() as &unsafe Byte, 792)
+    };
+    if count <= 0 { return Result.Err(OSError.from_code(errno())); }
+    if count != 792 {
+        return Result.Err(OSError.new(EINVAL, "unexpected socket_fdinfo size"));
+    }
+    // proc_fileinfo (24), vinfo_stat (136), then two opaque 64-bit handles.
+    let kind = Int32.from_ne_bytes([buf[176], buf[177], buf[178], buf[179]]) as Int;
+    let proto = Int32.from_ne_bytes([buf[180], buf[181], buf[182], buf[183]]) as Int;
+    let domain = Int32.from_ne_bytes([buf[184], buf[185], buf[186], buf[187]]) as Int;
+    let options = UInt16.from_ne_bytes([buf[188], buf[189]]) as Int;
+    if domain != family || kind != SOCK_STREAM || (options & SO_ACCEPTCONN) == 0 {
+        return Result.Ok(false);
+    }
+    Result.Ok(domain == AF_UNIX || ((domain == AF_INET || domain == AF_INET6) && proto == IPPROTO_TCP))
 }
 
 /// Get socket error (convenience wrapper).

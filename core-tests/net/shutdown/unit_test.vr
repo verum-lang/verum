@@ -2,7 +2,7 @@
 // core-tests/net/shutdown/unit_test.vr — data-surface coverage
 // =============================================================================
 //
-// `core/net/shutdown.vr` (~323 LOC) — Graceful-shutdown primitives
+// `core/net/shutdown.vr` — Graceful-shutdown primitives
 // for any accept-loop service. Combines a CancellationToken (for
 // prompt accept-loop / handler stop) with an atomic in-flight
 // request counter + wait-for-zero drain mechanism.
@@ -10,14 +10,62 @@
 // Tests cover the algebraic data-surface:
 //
 //   * ShutdownError 1-variant (DrainTimeout { remaining }) + Eq.
-//   * ListenFdsError 3-variant (NoSocketActivation / WrongPid /
+//   * ListenFdsError (NoSocketActivation / WrongPid /
 //     ParseError) + Eq + disjointness.
 //   * GracefulShutdown.new — controller construction smoke test.
 // =============================================================================
 
 mount core.net.shutdown.{
-    ShutdownError, ListenFdsError, GracefulShutdown
+    ShutdownError, ListenFdsError, GracefulShutdown, tcp_listener_from_raw_fd, unix_listener_from_raw_fd
 };
+
+// =============================================================================
+// FD handoff
+// =============================================================================
+
+mount core.sys.common.FileDesc;
+mount core.net.tcp.TcpListener;
+mount core.net.addr.{SocketAddr, Ipv4Addr};
+@cfg(target_os = "linux")
+mount core.sys.linux.syscall.{dup, fcntl, F_GETFD, FD_CLOEXEC};
+@cfg(target_os = "macos")
+mount core.sys.darwin.libsystem.{safe_dup as dup, safe_fcntl as fcntl, F_GETFD, FD_CLOEXEC};
+
+@test
+@cfg(any(target_os = "linux", target_os = "macos"))
+fn listener_keeps_the_original_endpoint_and_owns_only_the_duplicate() {
+    let source = TcpListener.bind(SocketAddr.new_v4(Ipv4Addr.localhost(), 0)).unwrap();
+    let original = source.as_raw_fd();
+    let fd = dup(original).unwrap();
+    assert(fd.as_raw() != original.as_raw());
+    let before = fcntl(fd, F_GETFD, 0).unwrap();
+    assert((before & FD_CLOEXEC) == 0);
+    // SAFETY: dup returned a uniquely owned descriptor. Wrong family and
+    // out-of-range numbers must leave the descriptor open and unmodified.
+    let alias = FileDesc.from_raw(4294967296 + fd.as_raw());
+    assert(unsafe { tcp_listener_from_raw_fd(alias) }.is_err());
+    assert(unsafe { unix_listener_from_raw_fd(fd) }.is_err());
+    assert_eq(fcntl(fd, F_GETFD, 0).unwrap(), before);
+    {
+        // SAFETY: the failed attempts retained ownership of the duplicate.
+        let adopted = unsafe { tcp_listener_from_raw_fd(fd) }.unwrap();
+        assert_eq(adopted.as_raw_fd().as_raw(), fd.as_raw());
+        assert_eq(adopted.local_addr().unwrap().port(), source.local_addr().unwrap().port());
+        assert_eq(fcntl(fd, F_GETFD, 0).unwrap(), before | FD_CLOEXEC);
+    }
+    assert_eq(fcntl(fd, F_GETFD, 0).unwrap_err().code, 9);
+    assert(fcntl(original, F_GETFD, 0).is_ok());
+}
+
+@test
+fn test_activation_descriptor_error_preserves_fd_and_errno() {
+    let a = ListenFdsError.DescriptorError { fd: 3, code: 9 };
+    assert(a == ListenFdsError.DescriptorError { fd: 3, code: 9 });
+    assert(!(a == ListenFdsError.DescriptorError { fd: 4, code: 9 }));
+    assert(!(a == ListenFdsError.DescriptorError { fd: 3, code: 4 }));
+    assert(!(a == ListenFdsError.IdentityError("mismatch")));
+    assert(!(a == ListenFdsError.Unsupported));
+}
 
 // =============================================================================
 // Section 1: ShutdownError — DrainTimeout
@@ -45,7 +93,7 @@ fn test_shutdown_error_drain_timeout_zero_eq() {
 }
 
 // =============================================================================
-// Section 2: ListenFdsError — 3-variant + Eq
+// Section 2: ListenFdsError — construction + Eq
 // =============================================================================
 
 @test

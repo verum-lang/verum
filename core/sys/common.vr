@@ -300,6 +300,28 @@ implement FileDesc {
         self.0
     }
 
+    /// Set only FD_CLOEXEC. Preserve both the descriptor's other flags and
+    /// status flags shared by all descriptors of the open file description.
+    @cfg(any(target_os = "linux", target_os = "macos"))
+    public(in core) fn enable_close_on_exec(&self) -> Result<(), OSError> {
+        if self.0 < 0 || self.0 > 2147483647 { return Result.Err(OSError.from_code(9)); }
+        @cfg(target_os = "linux") {
+            let flags = core.sys.linux.syscall.fcntl(*self, core.sys.linux.syscall.F_GETFD, 0)?;
+            let wanted = flags | core.sys.linux.syscall.FD_CLOEXEC;
+            if wanted != flags {
+                core.sys.linux.syscall.fcntl(*self, core.sys.linux.syscall.F_SETFD, wanted)?;
+            }
+        }
+        @cfg(target_os = "macos") {
+            let flags = core.sys.darwin.libsystem.safe_fcntl(*self, core.sys.darwin.libsystem.F_GETFD, 0)?;
+            let wanted = flags | core.sys.darwin.libsystem.FD_CLOEXEC;
+            if wanted != flags {
+                core.sys.darwin.libsystem.safe_fcntl(*self, core.sys.darwin.libsystem.F_SETFD, wanted)?;
+            }
+        }
+        Result.Ok(())
+    }
+
     /// Create a separately closable socket descriptor for the same endpoint.
     public(in core) fn duplicate_socket(&self) -> Result<FileDesc, OSError> {
         @cfg(target_os = "linux") {
@@ -1766,7 +1788,9 @@ public fn get_env(name: &[Byte]) -> Maybe<Text> {
 
     @cfg(not(target_os = "macos"))
     {
-        // On Linux/Windows, search environ manually
+        // SAFETY: init_process_args retains the OS-owned, NUL-terminated
+        // environ table for the life of this process. Keep native pointers
+        // throughout the scan and copy out the value before returning.
         unsafe {
             let environ = get_environ();
             if environ.is_null() {
@@ -1774,9 +1798,13 @@ public fn get_env(name: &[Byte]) -> Maybe<Text> {
             }
 
             let name_len = name.len();
+            if name_len == 0 { return Maybe.None; }
+            for j in 0..name_len {
+                if name[j] == 0 || name[j] == '=' as Byte { return Maybe.None; }
+            }
             let mut i = 0;
             loop {
-                let entry = *environ.offset(i);
+                let entry: *const Byte = *environ.offset(i);
                 if entry.is_null() {
                     break;
                 }
@@ -1784,20 +1812,20 @@ public fn get_env(name: &[Byte]) -> Maybe<Text> {
                 // Check if this entry starts with "name="
                 let mut matches = true;
                 for j in 0..name_len {
-                    if *(entry as &UInt8).offset(j) != name[j] {
+                    // A shorter entry ends at NUL, which cannot match a key byte.
+                    if *entry.offset(j) != name[j] {
                         matches = false;
                         break;
                     }
                 }
 
-                if matches && *(entry as &UInt8).offset(name_len) == '=' as UInt8 {
-                    // Found it! Extract the value after '='
-                    let value_ptr = (entry as &UInt8).offset(name_len + 1);
+                if matches && *entry.offset(name_len) == '=' as Byte {
+                    let value_ptr = entry.offset(name_len + 1);
                     let mut value_len = 0;
                     while *value_ptr.offset(value_len) != 0 {
                         value_len = value_len + 1;
                     }
-                    let value_bytes: &[Byte] = core.intrinsics.memory.slice_from_raw_parts(value_ptr as *const Byte, value_len as USize);
+                    let value_bytes: &[Byte] = core.intrinsics.memory.slice_from_raw_parts(value_ptr, value_len as USize);
                     return Maybe.Some(Text.from_utf8_lossy(value_bytes));
                 }
 

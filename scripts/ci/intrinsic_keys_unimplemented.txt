@@ -175,9 +175,6 @@ verum.libm_deterministic.tanh
 verum.libm_deterministic.tanhf
 verum.mlir.emit
 verum.mlir.emit_typed
-verum.net.listen_fds
-verum.net.tcp_listener_from_raw_fd
-verum.net.unix_listener_from_raw_fd
 verum.p256.ecdh
 verum.p256.ecdsa_sign_prehashed
 verum.p256.ecdsa_sign_random

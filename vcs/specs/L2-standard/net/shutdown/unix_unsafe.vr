@@ -1,0 +1,17 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @tags: net, shutdown, ownership
+// @expected-error: E707
+// @expected-error-count: 1
+
+mount core.net.unix.UnixListener;
+mount core.net.shutdown.unix_listener_from_raw_fd;
+mount core.sys.common.FileDesc;
+mount core.io.IoError;
+
+fn adopt_without_unsafe(fd: FileDesc) -> Result<UnixListener, IoError> {
+    unix_listener_from_raw_fd(fd)
+}
+
+fn main() {}

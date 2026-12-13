@@ -147,7 +147,7 @@ mount sys.darwin.libsystem.{
     // Socket operations - aliased to sys_* for platform abstraction
     safe_socket as sys_socket,
     safe_connect as sys_connect,
-    safe_bind as sys_bind,
+    safe_bind as bind,
     safe_listen as sys_listen,
     safe_accept as sys_accept,
     safe_send as sys_send,
@@ -159,7 +159,7 @@ mount sys.darwin.libsystem.{
     safe_setsockopt_int,
     safe_getsockopt_error,
     safe_set_nonblocking,
-    safe_set_reuseaddr,
+    safe_set_reuseaddr as set_reuseaddr,
     safe_set_tcp_nodelay,
     safe_set_keepalive,
     safe_set_nosigpipe,
@@ -447,7 +447,7 @@ implement TcpStream {
         // doesn't trigger EADDRINUSE on the bind below. Failure is
         // non-fatal — bind() may still succeed if the kernel allows
         // the local-port reuse without REUSEADDR.
-        let _ = safe_set_reuseaddr(fd, true);
+        let _ = set_reuseaddr(fd, true);
 
         // Step 3: bind(local). Forces the kernel to use the
         // requested source IP / port instead of picking its own.
@@ -458,7 +458,7 @@ implement TcpStream {
         let mut lpi = 0;
         while lpi < local_n { local_sa[lpi] = local_bytes[lpi]; lpi = lpi + 1; }
         let local_ptr = &local_sa[0] as &unsafe Byte;
-        let bind_result = sys_bind(fd, local_ptr, local_n as Int);
+        let bind_result = bind(fd, local_ptr, local_n as Int);
         match bind_result {
             Result.Ok(())  => {}
             Result.Err(e) => {
@@ -1100,6 +1100,15 @@ const DEFAULT_BACKLOG: Int = 1024;
 const STREAM_CHUNK_SIZE: Int = 65536;
 
 implement TcpListener {
+    /// SAFETY: the caller has verified the listening socket and owns fd
+    /// exclusively. The sockaddr is the kernel's reply for that same fd.
+    @cfg(any(target_os = "linux", target_os = "macos"))
+    public(in core.net) unsafe fn adopt_listener(fd: FileDesc, addr: &[Byte]) -> Result<TcpListener, IoError> {
+        let local_addr = deserialize_socket_addr(addr)?;
+        fd.enable_close_on_exec().map_err(|e| IoError.from_os(e))?;
+        Result.Ok(TcpListener { fd: fd, local_addr: local_addr })
+    }
+
     /// Create a new TcpListener bound to the specified address.
     ///
 
@@ -1369,11 +1378,20 @@ public type Incoming is {
     listener: &TcpListener,
 };
 
+// All three incoming adapters move the accepted stream out of the pair.
+// An accept error is an item, so it leaves the iterator available to retry.
+fn incoming_item(accepted: Result<(TcpStream, SocketAddr), IoError>) -> Maybe<Result<TcpStream, IoError>> {
+    match accepted {
+        Result.Ok((stream, _)) => Maybe.Some(Result.Ok(stream)),
+        Result.Err(error) => Maybe.Some(Result.Err(error)),
+    }
+}
+
 implement Iterator for Incoming {
     type Item = Result<TcpStream, IoError>;
 
     fn next(&mut self) -> Maybe<Result<TcpStream, IoError>> {
-        Maybe.Some(self.listener.accept().map(|(stream, _)| stream))
+        incoming_item(self.listener.accept())
     }
 }
 
@@ -1465,7 +1483,7 @@ implement<'a> Stream for AsyncIncoming<'a> {
 
     fn poll_next(&mut self, cx: &mut Context) -> Poll<Maybe<Result<TcpStream, IoError>>> {
         match self.poll_accept(cx) {
-            Poll.Ready(result) => Poll.Ready(Maybe.Some(result.map(|(stream, _)| stream))),
+            Poll.Ready(result) => Poll.Ready(incoming_item(result)),
             Poll.Pending => Poll.Pending,
         }
     }
@@ -1477,10 +1495,7 @@ implement<'a> AsyncIterator for AsyncIncoming<'a> {
 
     @inline
     async fn next(&mut self) -> Maybe<Result<TcpStream, IoError>> {
-        match self.listener.accept_async().await {
-            Result.Ok((stream, _)) => Maybe.Some(Result.Ok(stream)),
-            Result.Err(error) => Maybe.Some(Result.Err(error)),
-        }
+        incoming_item(self.listener.accept_async().await)
     }
 }
 
