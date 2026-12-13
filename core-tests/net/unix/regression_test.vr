@@ -34,7 +34,8 @@ mount core.sys.darwin.libsystem.{safe_fcntl as fcntl, F_GETFD, FD_CLOEXEC, safe_
 @test
 fn test_unix_transport_error_keeps_its_kind_and_optional_message() {
     let missing = UnixError.NotFound("missing socket").to_io_error();
-    let denied = UnixError.PermissionDenied.to_io_error();
+    let rejected: UnixError = UnixError.PermissionDenied;
+    let denied = rejected.to_io_error();
     assert(missing.kind() is IoErrorKind.NotFound);
     assert(denied.kind() is IoErrorKind.PermissionDenied);
     assert(denied.message().is_none());

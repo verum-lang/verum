@@ -865,11 +865,12 @@ fn deserialize_unix_path(buf: &[Byte]) -> Maybe<Text> {
 // Kernel-verified identity of the process on the other end. Useful for
 // local-only authorization (e.g., "only accept from UID 0 for admin API").
 
-/// Peer process identity from the kernel.
+/// Process identity data. Only a successful peer_cred query establishes
+/// where these numbers came from.
 public type PeerCred is {
-    pid: Int32,
-    uid: UInt32,
-    gid: UInt32,
+    public pid: Int32,
+    public uid: UInt32,
+    public gid: UInt32,
 };
 
 implement UnixStream {
@@ -935,7 +936,7 @@ implement UnixStream {
 
 public type FdPassingError is
     | NotImplemented(Text)
-    | ControlBufferTooSmall { need: Int, have: Int }
+    | ControlBufferTooSmall { public need: Int, public have: Int }
     | Malformed(Text)
     | Os(Int);
 
