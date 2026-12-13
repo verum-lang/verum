@@ -99,6 +99,13 @@ impl SyntaxSourceLookup {
     }
 }
 
+fn source_display_name(source: &SourceFile) -> Text {
+    match &source.path {
+        Some(path) => path.display().to_string().into(),
+        None => source.name.clone(),
+    }
+}
+
 impl SessionSources {
     fn lookup(&self, path: &PathBuf, observed: Option<&str>) -> Result<Option<FileId>> {
         let Some(&id) = self.by_path.get(path) else {
@@ -1407,6 +1414,46 @@ VERUM_SUPPRESS_RUNTIME_WARNINGS=1 to keep the value with telemetry only."
             .count()
     }
 
+    /// Human snippets must use the same bytes as the checked spans, even
+    /// for stdin, unsaved edits and sources replaced after compilation.
+    fn diagnostic_emitter(&self, config: EmitterConfig, diagnostics: &[Diagnostic]) -> Emitter {
+        let show_source = config.show_source && matches!(
+            config.format,
+            verum_diagnostics::OutputFormat::Human | verum_diagnostics::OutputFormat::HumanNoColor
+        );
+        let mut emitter = Emitter::new(config);
+        if !show_source {
+            return emitter;
+        }
+        let paths: verum_common::Set<Text> = diagnostics.iter()
+            .flat_map(Diagnostic::all_spans)
+            .map(|span| span.file.clone())
+            .collect();
+        if paths.is_empty() {
+            return emitter;
+        }
+        // LineColSpan preserves the display path but no revision ID. Never
+        // choose between different contents by hash-map iteration order.
+        let mut snapshots = Map::<Text, verum_common::Maybe<Shared<SourceFile>>>::new();
+        {
+            let sources = self.source_files.read();
+            for source in sources.by_id.values() {
+                let path = source_display_name(source);
+                if paths.contains(&path) {
+                    snapshots.entry(path).and_modify(|previous| {
+                        if previous.as_ref().is_some_and(|old| old.source != source.source) {
+                            *previous = None;
+                        }
+                    }).or_insert_with(|| Some(source.clone()));
+                }
+            }
+        }
+        for (path, file) in snapshots {
+            emitter.set_source_snapshot(&path, file.as_ref().map(|source| source.source.as_str()));
+        }
+        emitter
+    }
+
     /// Render and display all diagnostics
     pub fn display_diagnostics(&self) -> Result<()> {
         let config = EmitterConfig {
@@ -1419,8 +1466,8 @@ VERUM_SUPPRESS_RUNTIME_WARNINGS=1 to keep the value with telemetry only."
             context_lines: 2,
         };
 
-        let mut emitter = Emitter::new(config);
         let diagnostics = self.diagnostics();
+        let mut emitter = self.diagnostic_emitter(config, &diagnostics);
         // Write diagnostics to stderr (not stdout) so they can be captured by test runners
         let stderr = io::stderr();
         let mut handle = stderr.lock();
@@ -1441,8 +1488,8 @@ VERUM_SUPPRESS_RUNTIME_WARNINGS=1 to keep the value with telemetry only."
             context_lines: 2,
         };
 
-        let mut emitter = Emitter::new(config);
         let diagnostics = self.diagnostics();
+        let mut emitter = self.diagnostic_emitter(config, &diagnostics);
         let mut output = Vec::new();
 
         for diagnostic in diagnostics {
@@ -1731,23 +1778,18 @@ VERUM_SUPPRESS_RUNTIME_WARNINGS=1 to keep the value with telemetry only."
             }
         };
 
-        // Get the display name - use path if available, otherwise use name
-        let display_name: String = if let Some(ref path) = source_file.path {
-            path.display().to_string()
-        } else {
-            source_file.name.clone().into_string()
-        };
+        let display_name = source_display_name(source_file);
 
         // Convert using SourceFile's efficient line lookup
         match source_file.span_to_line_col(ast_span) {
             Some(mut line_col_span) => {
                 // Update the file name to use the full path
-                line_col_span.file = display_name.into();
+                line_col_span.file = display_name;
                 line_col_span
             }
             None => {
                 // Fallback: span doesn't match file (shouldn't happen)
-                verum_diagnostics::Span::new(&display_name, 1, 1, 1)
+                verum_diagnostics::Span::new(display_name.as_str(), 1, 1, 1)
             }
         }
     }

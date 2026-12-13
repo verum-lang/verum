@@ -10,7 +10,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::io::{self, Write};
-use verum_common::{List, Text};
+use verum_common::{List, Maybe, Text};
 
 /// Output format for diagnostics
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,6 +105,12 @@ impl Emitter {
             renderer: Renderer::new(render_config),
             diagnostics: List::new(),
         }
+    }
+
+    /// Bind a rendered path to the checked source, or omit its snippet if
+    /// the diagnostic no longer identifies a unique revision.
+    pub fn set_source_snapshot(&mut self, path: &str, content: Maybe<&str>) {
+        self.renderer.set_source(path, content);
     }
 
     pub fn default() -> Self {

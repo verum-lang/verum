@@ -12,7 +12,7 @@ use colored::*;
 use std::cmp::{max, min};
 use std::fs;
 use std::io::{self, Write};
-use verum_common::{List, Map, Text};
+use verum_common::{List, Map, Maybe, Text};
 
 /// Configuration for rendering diagnostics
 #[derive(Debug, Clone)]
@@ -131,8 +131,8 @@ impl RenderConfig {
 /// Renderer for diagnostics
 pub struct Renderer {
     config: RenderConfig,
-    /// Cache of loaded source files
-    file_cache: Map<Text, List<Text>>,
+    /// A known ambiguous snapshot keeps its header but cannot use disk text.
+    file_cache: Map<Text, Maybe<List<Text>>>,
 }
 
 impl Renderer {
@@ -600,16 +600,21 @@ impl Renderer {
         let file_text: Text = file.into();
         if !self.file_cache.contains_key(&file_text) {
             let content = fs::read_to_string(file).ok()?;
-            let lines: List<Text> = content.lines().map(Text::from).collect();
-            self.file_cache.insert(file_text.clone(), lines);
+            self.set_source(file, Some(&content));
         }
-        self.file_cache.get(&file_text)
+        self.file_cache.get(&file_text)?.as_ref()
+    }
+
+    /// Supply the bytes analyzed for this path. None suppresses a snippet if
+    /// the path identifies several revisions and the span lost its file ID.
+    pub(crate) fn set_source(&mut self, file: &str, content: Maybe<&str>) {
+        let lines = content.map(|text| text.lines().map(Text::from).collect());
+        self.file_cache.insert(file.into(), lines);
     }
 
     /// Add test content to cache (for testing)
     pub fn add_test_content(&mut self, file: &str, content: &str) {
-        let lines: List<Text> = content.lines().map(Text::from).collect();
-        self.file_cache.insert(file.into(), lines);
+        self.set_source(file, Some(content));
     }
 
     /// Convert an absolute path to one relative to the current
