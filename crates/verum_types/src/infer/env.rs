@@ -4734,6 +4734,17 @@ impl TypeChecker {
         self.ctx.define_builtin_type(name, ty);
     }
 
+    // Assert lowers directly to a conditional trap. The property belongs
+    // to the selected builtin declaration. Argument calls are checked in
+    // their own right, and a lexical binding has its own contract.
+    fn assertion_signature(params: List<Type>) -> Type {
+        Type::function_with_requirement(
+            params,
+            Type::Unit,
+            crate::computational_properties::PropertyRequirement::source_callable(false),
+        )
+    }
+
     fn define_builtin_value(&mut self, name: impl Into<Text>, mut scheme: TypeScheme) {
         let name = name.into();
         scheme.builtin_drop = name.as_str() == "drop";
@@ -5294,7 +5305,7 @@ impl TypeChecker {
         // Assert intrinsic
         self.define_builtin_value(
             verum_common::Text::from("assert"),
-            TypeScheme::mono(Type::function(List::from_iter([Type::Bool]), Type::Unit)),
+            TypeScheme::mono(Self::assertion_signature(List::from_iter([Type::Bool]))),
         );
 
         // Print and println intrinsics are registered as generic fn<T>(T) -> Unit
@@ -6964,7 +6975,7 @@ impl TypeChecker {
         // Also register with optional message: fn assert(Bool, Text) -> Unit
         // Note: We use a special builtin marker to allow both 1 and 2 arguments
         let assert_params = List::from_iter([Type::bool()]);
-        let assert_ty = Type::function(assert_params, Type::unit());
+        let assert_ty = Self::assertion_signature(assert_params);
         self.define_builtin_value("assert", TypeScheme::mono(assert_ty.clone()));
 
         // Register assert with message variant: fn assert_msg(Bool, &Text) -> Unit
@@ -6976,7 +6987,7 @@ impl TypeChecker {
                 mutable: false,
             },
         ]);
-        let assert_with_msg_ty = Type::function(assert_with_msg_params, Type::unit());
+        let assert_with_msg_ty = Self::assertion_signature(assert_with_msg_params);
         self.define_builtin_value("assert_msg", TypeScheme::mono(assert_with_msg_ty));
 
         // Register debug_assert function: fn debug_assert(Bool) -> Unit

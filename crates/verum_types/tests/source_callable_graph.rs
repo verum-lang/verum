@@ -1294,3 +1294,15 @@ fn consuming_proofs_end_with_the_module_body_pass_that_observed_the_source() {
     let errors: verum_common::List<_> = errors.iter().chain(checker.diagnostic_sources()).collect();
     assert!(errors.iter().any(|e| matches!(e.to_diagnostic().code(), Some("E312" | "E400"))), "{errors:?}");
 }
+
+#[test]
+fn the_selected_builtin_assertion_does_not_suspend_or_hide_calls_in_its_arguments() {
+    for (client, accepts) in [
+        ("fn local() { assert(true); } fn client_fn() { let check: fn() = local; }", true),
+        ("fn client_fn() { let check: fn() = || assert(false); }", true),
+        ("fn client_fn(assert: async fn(Bool)) { let check: fn() = || assert(true); }", false),
+        ("fn client_fn(probe: async fn() -> Bool) { let check: fn() = || assert(probe()); }", false),
+    ] {
+        assert_callback_check(registry(&[("client", client)]), accepts, client);
+    }
+}
