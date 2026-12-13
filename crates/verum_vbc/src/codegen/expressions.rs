@@ -19642,15 +19642,8 @@ impl VbcCodegen {
             None
         };
 
-        // FUNC-REGISTRY-QUALIFICATION-1: record the iterator's static type as
-        // a register hint on `__for_iter`. The `next` CallM below is emitted
-        // with a BARE method id (the iterator type isn't in the bytecode), so
-        // under AOT the receiver register would be untyped and `next` would
-        // collide with every `Type.next` in the module. The hint lets the AOT
-        // reg_types pass type this register so the existing owner-equality
-        // resolves the right `<IterType>.next`. Derived exactly as
-        // `is_custom_iterator_type` classified it; the interpreter ignores the
-        // hint (it dispatches on the runtime object header).
+        // Keep the register hint for legacy cursors without a proven step.
+        // A declared iterator carries its receiver at the actual call below.
         if let Some(cls) = iterator.as_ref().map(|cursor| self.type_ref_to_name(cursor))
             .or_else(|| self.infer_expr_type_name(iter))
             .or_else(|| self.extract_expr_type_name(iter))
@@ -19683,10 +19676,11 @@ impl VbcCodegen {
         // Loop start
         self.ctx.define_label(&loop_ctx.continue_label);
 
-        // The selected next body receives the iterator's implementation
-        // arguments in its own binder order.
+        // A non-generic cursor still owns a specific Iterator.next slot.
+        // Preserve that evidence even when there are no arguments to bind.
         if let Some(receiver) = iterator.as_ref().map(crate::receiver_methods::pointee)
-            && matches!(receiver, crate::types::TypeRef::Generic(_) | crate::types::TypeRef::Instantiated { .. })
+            && (matches!(receiver, crate::types::TypeRef::Generic(_) | crate::types::TypeRef::Instantiated { .. })
+                || (selector.is_some() && matches!(receiver, crate::types::TypeRef::Concrete(_))))
         {
             self.ctx.emit(Instruction::BindMethodReceiver { type_ref: receiver.clone() });
         }

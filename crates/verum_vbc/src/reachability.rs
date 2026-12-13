@@ -274,19 +274,9 @@ pub fn analyze_with_roots(module: &VbcModule, extra_roots: &[u32]) -> VbcResult<
                         }
                     }
                 }
-                Instruction::CallM { method_id, args, .. } => {
+                Instruction::CallM { method_id, .. } => {
                     let method = crate::types::StringId(*method_id);
-                    // Only an adjacent witness can select a source body.
-                    // A qualified spelling by itself is insufficient evidence.
-                    if let Some(Instruction::SetCallWitness { type_args }) = index.checked_sub(1).map(|i| &instrs[i])
-                        && let Ok(Some((generic, arguments))) =
-                            module.witnessed_source_method(method, args.count, type_args)
-                        && let Some(id) = module.specialized_function_id(generic, &arguments)
-                        && let Some(target) = module.get_function(id)
-                        && (target.params.len() == usize::from(args.count)
-                            || module.get_string(target.name).is_some_and(|name|
-                                module.source_instance_method(name, args.count) == Some(id)))
-                    {
+                    if let Some(id) = crate::mono::exact_method_body(module, instrs, index) {
                         push(id.0, out, queue);
                         continue;
                     }

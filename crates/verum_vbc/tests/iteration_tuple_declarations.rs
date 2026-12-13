@@ -368,3 +368,75 @@ fn probe_widths() -> Int {
 "#;
     check_conversion(source, &symbols, "range_client.probe_widths", "core.base.iterator.Range", &["Range<Int8>", "Range<Int16>"]);
 }
+
+#[test]
+fn concrete_cursors_keep_their_declared_step_without_opening_every_next() {
+    use verum_vbc::{instruction::Instruction, reachability};
+    let source = r#"module counter_client;
+mount core.base.iterator.Iterator;
+mount core.base.maybe.Maybe;
+type Counter is { remaining: Int };
+type Other is { remaining: Int };
+implement Iterator for Counter {
+    type Item = Int;
+    fn next(&mut self) -> Maybe<Int> {
+        if self.remaining == 0 { return Maybe.None; }
+        self.remaining = self.remaining - 1;
+        Maybe.Some(self.remaining)
+    }
+}
+implement Iterator for Other {
+    type Item = Int;
+    fn next(&mut self) -> Maybe<Int> { Maybe.None }
+}
+fn total(items: Counter) -> Int {
+    let mut sum = 0;
+    for value in items { sum += value; }
+    sum
+}
+fn probe() -> Int { total(Counter { remaining: 4 }) }
+"#;
+    let module = cursor_module(source, "Iterator Iterator#next").unwrap();
+    let wire = verum_vbc::serialize::serialize_module(&module).unwrap();
+    let decoded = verum_vbc::deserialize::deserialize_module_validated(&wire).unwrap();
+    for image in [module, decoded] {
+        let find = |name| image.find_function_by_name(name).unwrap();
+        let caller = find("counter_client.total");
+        let probe = find("counter_client.probe");
+        let counter = find("counter_client.Counter.next");
+        let other = find("counter_client.Other.next");
+        let exported = reachability::analyze_with_roots(&image, &[caller.0]).unwrap();
+        assert!(!exported.called_method_names.contains("next"));
+
+        // Published aliases are separate entry points. Isolate the loop edge
+        // in a closed executable while retaining both implementations.
+        let mut local = image.clone();
+        local.mount_aliases.clear();
+        let implicit = reachability::analyze_with_roots(&local, &[]).unwrap();
+        assert!(!implicit.reachable_ids.contains(&counter.0));
+        assert!(!implicit.reachable_ids.contains(&other.0));
+        let reached = reachability::analyze_with_roots(&local, &[caller.0]).unwrap();
+        assert!(reached.reachable_ids.contains(&counter.0));
+        assert!(!reached.reachable_ids.contains(&other.0));
+        assert!(!reached.called_method_names.contains("next"));
+
+        let body = image.get_function(caller).unwrap();
+        let start = body.bytecode_offset as usize;
+        let mut instructions = body.instructions.clone().unwrap_or_else(|| {
+            verum_vbc::bytecode::decode_instructions(&image.bytecode[start..start + body.bytecode_length as usize]).unwrap()
+        });
+        let step = instructions.windows(2).position(|pair| matches!(pair, [
+            Instruction::BindMethodReceiver { .. }, Instruction::CallM { .. }
+        ])).unwrap();
+        let mut erased = local;
+        instructions[step] = Instruction::Nop;
+        erased.functions.iter_mut().find(|f| f.id == caller).unwrap().instructions = Some(instructions);
+        let dynamic = reachability::analyze_with_roots(&erased, &[caller.0]).unwrap();
+        assert!(dynamic.called_method_names.contains("next"));
+        assert!(dynamic.reachable_ids.contains(&counter.0));
+        assert!(dynamic.reachable_ids.contains(&other.0));
+
+        let mut vm = Interpreter::try_new_validated(image.into()).unwrap();
+        assert_eq!(vm.execute_function(probe).unwrap().try_as_i64(), Some(6));
+    }
+}

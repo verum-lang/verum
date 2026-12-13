@@ -306,7 +306,7 @@ pub(super) fn discover_with_limit(
             .chain(bound_method_call(module, index.checked_sub(1).map(|i| &instructions[i]), instr, instructions.get(index + 1))
                 .map_err(|reason| super::SpecializationError::InvalidWitness(
                     format!("instruction {index}: {reason}")
-                ))?)
+                ))?.into_iter().filter(|(_, args)| !args.is_empty()))
         {
             record_concrete_instantiation(
                 graph,
@@ -354,15 +354,44 @@ pub(super) fn bound_method_call(
         return Ok(module
             .object_method_candidates(object, method, args.count, application, method_arguments)?
             .into_iter()
-            .filter(|(_, _, parameters)| !parameters.is_empty())
             .map(|(_, id, arguments)| (id, arguments))
             .collect());
     }
     Ok(module
         .try_applied_bound_method(receiver, method, args.count, application, method_arguments)?
-        .filter(|(_, args)| !args.is_empty())
         .into_iter()
         .collect())
+}
+
+/// Reuse discovery's declaration and sidecar rules for executable edges.
+/// A dispatch through an object remains open even with a single local owner.
+pub(crate) fn exact_method_body(
+    module: &VbcModule, instructions: &[Instruction], index: usize,
+) -> Option<FunctionId> {
+    let call @ Instruction::CallM { method_id, args, .. } = instructions.get(index)? else {
+        return None;
+    };
+    let witness = instructions.get(index.checked_sub(1)?)?;
+    let receiver = match witness {
+        Instruction::BindMethodReceiver { type_ref } => Some(type_ref),
+        Instruction::BindProtocolReceiver { receiver, .. } => Some(receiver),
+        Instruction::SetCallWitness { .. } => None,
+        _ => return None,
+    };
+    let method = crate::types::StringId(*method_id);
+    if receiver.and_then(|ty| module.object_method_receiver(ty, method)).is_some() {
+        return None;
+    }
+    let previous = index.checked_sub(2).and_then(|i| instructions.get(i));
+    let targets = bound_method_call(module, previous, witness, Some(call)).ok()?;
+    let [(generic, arguments)] = targets.as_slice() else { return None };
+    let id = module.specialized_function_id(*generic, arguments)?;
+    let target = module.get_function(id)?;
+    if target.params.len() == usize::from(args.count) {
+        return Some(id);
+    }
+    let name = module.get_string(target.name)?;
+    (module.source_instance_method(name, args.count) == Some(id)).then_some(id)
 }
 
 /// Destruction can call generic user glue even though it has no CallG operand.
