@@ -172,16 +172,18 @@ pub const ARCHIVE_MAGIC: [u8; 4] = [0x56, 0x42, 0x43, 0x41]; // "VBCA"
 /// Archive format major version
 pub const ARCHIVE_VERSION_MAJOR: u16 = 1;
 /// Archive format minor version
-pub const ARCHIVE_VERSION_MINOR: u16 = 1;
+pub const ARCHIVE_VERSION_MINOR: u16 = 2;
 
 #[cfg(feature = "compression")]
 mod compact;
 
 fn check_storage_version(minor: u16, flags: ArchiveFlags) -> io::Result<()> {
     let shared = flags.contains(ArchiveFlags::SHARED_BASE);
-    if shared != (minor == 1) || (shared && !flags.contains(ArchiveFlags::COMPRESSED)) {
+    if minor > ARCHIVE_VERSION_MINOR || shared != (minor != 0)
+        || (shared && !flags.contains(ArchiveFlags::COMPRESSED))
+    {
         return Err(io::Error::new(io::ErrorKind::InvalidData,
-            "shared archive pages require compressed VBCA 1.1"));
+            "shared archive pages require compressed VBCA 1.1 or 1.2"));
     }
     if shared && !cfg!(feature = "compression") {
         return Err(io::Error::new(io::ErrorKind::Unsupported,
@@ -561,7 +563,7 @@ impl VbcArchive {
         #[cfg(feature = "compression")]
         if let Some(frames) = compact::pack(self)? {
             self.module_data = frames.into_iter().map(Into::into).collect();
-            self.header.version_minor = 1;
+            self.header.version_minor = ARCHIVE_VERSION_MINOR;
             self.header.flags.insert(ArchiveFlags::SHARED_BASE);
             self.update_layout();
             return Ok(true);

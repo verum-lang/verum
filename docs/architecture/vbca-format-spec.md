@@ -2,7 +2,7 @@
 
 The authoritative reader and writer live in
 `crates/verum_vbc/src/archive.rs` and `archive/compact.rs`.
-Independent members use version 1.0. Shared pages use version 1.1.
+Independent members use version 1.0. Shared pages use version 1.1 or 1.2.
 
 ## Purpose
 
@@ -74,10 +74,10 @@ by the codegen path before archives wrap them).
 ### Format version
 
 A reader requires the exact major version and accepts a minor version up
-to its own. Version 1.1 requires both `SHARED_BASE` and `COMPRESSED`.
-Readers without compression support reject 1.1. A 1.0 reader rejects
-the newer minor version before interpreting any payload. A 1.1 reader
-accepts existing 1.0 archives without conversion. Each enclosed VBC
+to its own. Versions 1.1 and 1.2 require both `SHARED_BASE` and `COMPRESSED`.
+Readers without compression support reject both. Older readers reject
+newer minor versions before interpreting any payload. A 1.2 reader
+accepts existing 1.0 and 1.1 archives without conversion. Each enclosed VBC
 stream has its own version check.
 
 ### Flags
@@ -132,7 +132,7 @@ stored member size to 1 GiB and rejects a declared decompressed length
 above 1 GiB before decoding. It reads at most one byte past the declared
 length to detect overlong output.
 
-#### Shared pages in 1.1
+#### Shared pages in 1.1 and 1.2
 
 The first byte of a payload selects its representation. The tag is part
 of `data_size`. Fixed-width integers are little-endian.
@@ -159,8 +159,16 @@ with tag 1 and ending with the compressed data. This covers the table
 as well as the compressed bytes.
 
 Patch integers are minimal unsigned LEB128 values of at most 32 bits.
-A run starts with a literal length and those literal bytes. If patch
-bytes remain, two integers select a byte offset and a length of at least
+A run starts with a literal length and that many bytes. In 1.2, bit 31
+of the length field selects byte differences at a distance of eight.
+Mask off that bit before checking the length against the remaining
+member budget. Reject flagged runs in 1.1 and flagged lengths of eight
+bytes or fewer. Copy the first eight bytes verbatim. Reconstruct each
+subsequent byte by adding the decoded byte eight positions earlier in
+this run, modulo 256. No state carries over between runs. Unflagged
+bytes are literal in both versions.
+
+If patch bytes remain, two integers select a byte offset and a length of at least
 16 in the base. Append that exact range and read another run. A final
 literal run is required even when its length is zero. Reject a truncated
 integer, an overflowing range, output beyond the declared member size
@@ -170,7 +178,7 @@ section layout, source bindings and declaration identities.
 
 The writer currently selects the median member by decoded length with
 the index as a tie breaker. It verifies matches byte for byte, groups
-patches in index order and compresses each page at zstd level 17.
+patches in index order and compresses each page at zstd level 19.
 Readers use the recorded indices and bounds. They need no knowledge of
 the writer’s matching or grouping algorithm.
 

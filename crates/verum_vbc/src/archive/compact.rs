@@ -15,7 +15,11 @@ const MAX_MEMBER: usize = 128 * MIB;
 const MAX_ROWS: usize = 256;
 const MIN_MATCH: usize = 16;
 const HASH_BITS: usize = 22;
-const LEVEL: i32 = 17;
+const LEVEL: i32 = 19;
+// Member sizes are capped at 128 MiB. VBCA 1.2 reserves the high bit of a
+// literal length for a reversible byte predictor, local to that run.
+const DELTA: usize = 1 << 31;
+const STRIDE: usize = 8;
 
 fn bad(msg: &'static str) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, msg)
@@ -63,6 +67,24 @@ fn hash8(input: &[u8]) -> usize {
     (a.wrapping_mul(11400714819323198485u64) >> (64 - HASH_BITS)) as usize
 }
 
+// Adjacent (FunctionId, StringId) pairs often have the same relative
+// offsets across members, but different absolute IDs. Only predict long,
+// correlated runs. Neither encoder nor decoder needs to parse a VBC table.
+fn put_literal(out: &mut List<u8>, bytes: &[u8]) {
+    if bytes.len() >= 512 {
+        let pairs = bytes[STRIDE..].iter().zip(bytes);
+        let equal = pairs.clone().filter(|(a, b)| a == b).count();
+        if equal * 5 > bytes.len() * 2 {
+            put_varint(out, bytes.len() | DELTA);
+            out.extend_from_slice(&bytes[..STRIDE]);
+            out.extend(pairs.map(|(&a, &b)| a.wrapping_sub(b)));
+            return;
+        }
+    }
+    put_varint(out, bytes.len());
+    out.extend_from_slice(bytes);
+}
+
 // Each run holds literal bytes, followed by one range of the base. A
 // final literal run (possibly empty) always terminates the stream.
 fn encode(base: &[u8], lookup: &[u32], data: &[u8]) -> List<u8> {
@@ -97,29 +119,39 @@ fn encode(base: &[u8], lookup: &[u32], data: &[u8]) -> List<u8> {
             pos += 1;
             continue;
         }
-        put_varint(&mut out, anchor - at);
-        out.extend_from_slice(&data[at..anchor]);
+        put_literal(&mut out, &data[at..anchor]);
         put_varint(&mut out, start);
         put_varint(&mut out, right - start);
         at = end;
         pos = end;
     }
-    put_varint(&mut out, data.len() - at);
-    out.extend_from_slice(&data[at..]);
+    put_literal(&mut out, &data[at..]);
     out
 }
 
-fn apply(base: &[u8], mut patch: &[u8], size: usize) -> io::Result<List<u8>> {
+fn apply(base: &[u8], mut patch: &[u8], size: usize, minor: u16) -> io::Result<List<u8>> {
     if size == 0 || size > MAX_MEMBER {
         return Err(bad("invalid member size"));
     }
     let mut output = List::with_capacity(size.min(MAX_PAGE));
     loop {
-        let literal = varint(&mut patch)?;
+        let field = varint(&mut patch)?;
+        let delta = field & DELTA != 0;
+        let literal = field & !DELTA;
+        if delta && (minor < 2 || literal <= STRIDE) {
+            return Err(bad("invalid delta literal"));
+        }
         if literal > size - output.len() {
             return Err(bad("literal exceeds output"));
         }
+        let start = output.len();
         output.extend_from_slice(take(&mut patch, literal)?);
+        if delta {
+            let run = &mut output.as_mut_slice()[start..];
+            for i in STRIDE..run.len() {
+                run[i] = run[i].wrapping_add(run[i - STRIDE]);
+            }
+        }
         if patch.is_empty() {
             if output.len() != size {
                 return Err(bad("incomplete member"));
@@ -333,5 +365,5 @@ pub(super) fn decode(a: &VbcArchive, index: usize) -> io::Result<List<u8>> {
         return Err(bad("invalid page size"));
     }
     let (size, range) = selected.ok_or_else(|| bad("missing patch"))?;
-    apply(&base, &patches[range], size)
+    apply(&base, &patches[range], size, a.header.version_minor)
 }
