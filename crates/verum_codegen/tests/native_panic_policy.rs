@@ -475,6 +475,7 @@ fn public_panic_handler_notifies_once_and_fatal_entry_terminates() {
         ("no_site_entry", PanicStrategy::Unwind, 75),
         ("cleared_entry", PanicStrategy::Unwind, 76),
         ("captured_entry", PanicStrategy::Unwind, 77),
+        ("replaced_entry", PanicStrategy::Unwind, 78),
     ] {
         let module = public_panic::program(&format!("{renamed}\nfn main()->Int {{ {entry}() }}"));
         let out = native_image(module, policy, false);

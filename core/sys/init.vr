@@ -46,7 +46,7 @@ module core.sys.init;
 
 mount super.common.{OSError, FileDesc, init_runtime, cleanup_runtime, is_runtime_initialized, init_process_args};
 mount core.base.memory.{Heap, drop};
-mount core.intrinsics.platform.{spin_hint};
+mount core.intrinsics.runtime.sync.{spin_hint, spinlock_try_lock, spinlock_unlock};
 
 @cfg(target_os = "linux")
 mount core.intrinsics.lowlevel.kernel.{linux_x86_64_start};
@@ -353,8 +353,50 @@ fn default_panic_handler(info: &SysInitPanicInfo) {
     core.io.stdio.eprint(&message);
 }
 
+// The installed slot and each notification own one reference. Protect the
+// lookup and retain together so a concurrent replacement cannot free the slot
+// between the two operations. Never call a handler or a destructor under lock.
 static mut PANIC_HANDLER_PTR: Int = 0;
-static mut ACTIVE_PANIC_NOTIFICATIONS: Int = 0;
+static mut PANIC_HANDLER_OWNERS: Int = 0;
+static mut PANIC_HANDLER_LOCK: UInt32 = 0;
+
+fn lock_panic_handler() {
+    unsafe {
+        while !spinlock_try_lock(&mut PANIC_HANDLER_LOCK as *mut UInt32) { spin_hint(); }
+    }
+}
+
+fn release_panic_handler(ptr: Int, owners: Int) {
+    if ptr == 0 { return; }
+    let slot = owners as &unsafe mut UInt64;
+    let last = unsafe {
+        lock_panic_handler();
+        let count: &mut UInt64 = @intrinsic("heap_slot_mut", slot);
+        *count = *count - 1;
+        let empty = *count == 0;
+        spinlock_unlock(&mut PANIC_HANDLER_LOCK as *mut UInt32);
+        empty
+    };
+    if last {
+        unsafe {
+            drop(Heap.from_raw(slot));
+            drop(Heap.from_raw(ptr as &unsafe mut fn(&SysInitPanicInfo)));
+        }
+    }
+}
+
+fn replace_panic_handler(next: Int, owners: Int) {
+    unsafe {
+        lock_panic_handler();
+        let prev = PANIC_HANDLER_PTR;
+        let prev_owners = PANIC_HANDLER_OWNERS;
+        PANIC_HANDLER_PTR = next;
+        PANIC_HANDLER_OWNERS = owners;
+        if next == 0 { INIT_PANIC_HANDLER_INITIALIZED = false; }
+        spinlock_unlock(&mut PANIC_HANDLER_LOCK as *mut UInt32);
+        release_panic_handler(prev, prev_owners);
+    }
+}
 
 /// Panic information passed to handler.
 public type SysInitPanicInfo is {
@@ -369,26 +411,17 @@ public type SysInitPanicInfo is {
 };
 
 fn init_panic_handler() -> Result<(), InitError> {
+    // Static storage starts empty. Preserve a hook installed before startup.
+    lock_panic_handler();
     unsafe {
-        if INIT_PANIC_HANDLER_INITIALIZED {
-            return Result.Ok(());
-        }
-        PANIC_HANDLER_PTR = 0;
-        ACTIVE_PANIC_NOTIFICATIONS = 0;
         INIT_PANIC_HANDLER_INITIALIZED = true;
+        spinlock_unlock(&mut PANIC_HANDLER_LOCK as *mut UInt32);
     }
     Result.Ok(())
 }
 
 fn shutdown_panic_handler() {
-    unsafe {
-        let prev = PANIC_HANDLER_PTR;
-        PANIC_HANDLER_PTR = 0;
-        INIT_PANIC_HANDLER_INITIALIZED = false;
-        if prev != 0 && ACTIVE_PANIC_NOTIFICATIONS == 0 {
-            drop(Heap.from_raw(prev as &unsafe mut fn(&SysInitPanicInfo)));
-        }
-    }
+    replace_panic_handler(0, 0);
 }
 
 /// Set a custom panic handler.
@@ -404,29 +437,33 @@ fn shutdown_panic_handler() {
 ///
 
 /// The handler must not panic itself (double-panic is undefined behavior).
+/// It must support concurrent calls and destruction on the last caller's thread.
 public unsafe fn set_panic_handler(handler: fn(&SysInitPanicInfo)) {
-    let next = Heap.new(handler).into_raw() as Int;
-    let prev = PANIC_HANDLER_PTR;
-    PANIC_HANDLER_PTR = next;
-    if prev != 0 && ACTIVE_PANIC_NOTIFICATIONS == 0 {
-        drop(Heap.from_raw(prev as &unsafe mut fn(&SysInitPanicInfo)));
-    }
+    let owners = Heap.new(1_u64);
+    let callback = Heap.new(handler);
+    replace_panic_handler(callback.into_raw() as Int, owners.into_raw() as Int);
 }
 
-/// Invoke the installed hook once without copying or dropping an erased
-/// callable environment inside the synchronous panic path. Active
-/// notifications defer retiring any replaced hook until the callback returns.
+/// Pin the selected hook through its last use, including when it clears or
+/// replaces itself. A later installation has its own independent lifetime.
 pub(in core) fn notify_panic_handler(info: &SysInitPanicInfo) -> Bool {
+    lock_panic_handler();
     let ptr = unsafe { PANIC_HANDLER_PTR };
     if ptr == 0 {
+        unsafe { spinlock_unlock(&mut PANIC_HANDLER_LOCK as *mut UInt32); }
         default_panic_handler(info);
         return false;
     }
-    unsafe { ACTIVE_PANIC_NOTIFICATIONS = ACTIVE_PANIC_NOTIFICATIONS + 1; }
+    let owners = unsafe { PANIC_HANDLER_OWNERS };
+    unsafe {
+        let count: &mut UInt64 = @intrinsic("heap_slot_mut", owners as &unsafe mut UInt64);
+        *count = *count + 1;
+        spinlock_unlock(&mut PANIC_HANDLER_LOCK as *mut UInt32);
+    }
     let slot = ptr as &unsafe mut fn(&SysInitPanicInfo);
     let handler: &fn(&SysInitPanicInfo) = unsafe { @intrinsic("heap_slot_ref", slot) };
     (*handler)(info);
-    unsafe { ACTIVE_PANIC_NOTIFICATIONS = ACTIVE_PANIC_NOTIFICATIONS - 1; }
+    release_panic_handler(ptr, owners);
     true
 }
 

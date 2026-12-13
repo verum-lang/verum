@@ -11,7 +11,7 @@ pub fn program(probe: &str) -> verum_vbc::VbcModule {
         ("base/protocols.vr", "Drop Drop.drop"),
         ("base/result.vr", "Result"),
         ("base/panic.vr", "panic panic_at resume_unwind catch_unwind catch_unwind_async PanicInfo PanicInfo.message PanicInfo.location Location"),
-        ("sys/init.vr", "PANIC_HANDLER_PTR ACTIVE_PANIC_NOTIFICATIONS INIT_PANIC_HANDLER_INITIALIZED SysInitPanicInfo set_panic_handler shutdown_panic_handler notify_panic_handler default_panic_handler panic_impl"),
+        ("sys/init.vr", "PANIC_HANDLER_PTR PANIC_HANDLER_LOCK PANIC_HANDLER_OWNERS lock_panic_handler release_panic_handler replace_panic_handler INIT_PANIC_HANDLER_INITIALIZED SysInitPanicInfo set_panic_handler shutdown_panic_handler notify_panic_handler default_panic_handler panic_impl"),
         ("intrinsics/control.vr", "panic_impl"),
         ("intrinsics/runtime/os.vr", "exit_process"),
         ("io/stdio.vr", "eprint"),
@@ -26,6 +26,7 @@ pub fn program(probe: &str) -> verum_vbc::VbcModule {
         ("mem/allocator.vr", "AllocError AllocError.message cbgr_alloc cbgr_dealloc"),
         ("mem/header.vr", "HEADER_SIZE GEN_OFFSET EPOCH_CAPS_OFFSET"),
         ("intrinsics/atomic.vr", "atomic_load_u32 ORDERING_ACQUIRE"),
+        ("intrinsics/runtime/sync.vr", "spin_hint spinlock_try_lock spinlock_unlock"),
         ("intrinsics/runtime/cbgr.vr", "cbgr_deallocate"),
         ("intrinsics/runtime/text.vr", "text_byte_len text_as_bytes"),
     ];
@@ -35,7 +36,9 @@ pub fn program(probe: &str) -> verum_vbc::VbcModule {
     units.push(client);
     // Exercise the actual private lifecycle entry without starting another OS heap.
     units.push(FastParser::new().parse_module_str(
-        "module core.sys.init; public fn clear_hook_for_test() { shutdown_panic_handler(); }",
+        "module core.sys.init;
+        public fn clear_hook_for_test() { shutdown_panic_handler(); }
+        public fn notify_hook_for_test(info: &SysInitPanicInfo) -> Bool { notify_panic_handler(info) }",
         FileId::new(101)).unwrap());
     // The public location accessor lends the private source coordinates.
     units.push(FastParser::new().parse_module_str(
