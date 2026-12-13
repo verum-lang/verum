@@ -511,11 +511,24 @@ fn a_composed_transition_requires_each_component_in_the_reopened_archive() {
     }
 }
 
+// A producer's codegen table predates the final wire ID assignment. Link
+// independent clients through the archive loader and its declaration-based
+// relocation instead of borrowing the producer's transient function IDs.
+fn import_program(output: &mut VbcCodegen, consumer: &Module, decoded: &VbcModule) {
+    let mut builder = ArchiveBuilder::new();
+    builder.add_module(OWNER, decoded, &[]).unwrap();
+    let archive = builder.finish();
+    let (bodies, _) = verum_compiler::archive_ctx_loader::ArchiveCtxCache::new(&archive)
+        .apply_lazy_with_types(output, consumer, &[])
+        .expect("consumer imports the serialized provider");
+    assert_eq!(bodies, 1, "provider must contribute executable bodies");
+    output.check_source_declaration_error().unwrap();
+}
+
 fn execute_imported_program(
     source: &str,
     metadata: &CoreMetadata,
     decoded: &VbcModule,
-    generator: &VbcCodegen,
 ) {
     let mut consumer = parse(source);
     let mut checker = TypeChecker::new_with_core(Shared::new(metadata.clone()).into_arc());
@@ -539,13 +552,7 @@ fn execute_imported_program(
     );
     checker.commit_resolved_call_targets(&mut consumer);
     let mut output = VbcCodegen::with_config(CodegenConfig::new("archive.client"));
-    output.import_functions(&generator.export_functions());
-    output
-        .import_bootstrap_nominal_dependencies(&[&consumer], &[decoded])
-        .unwrap();
-    output.import_archive_module_types(decoded);
-    let relocation = decoded.functions.iter().map(|f| (f.id.0, f.id)).collect();
-    output.merge_archive_function_bodies(decoded, &relocation);
+    import_program(&mut output, &consumer, decoded);
     output.collect_unit_declarations(&[&consumer]).unwrap();
     output
         .compile_unit_items(&[&consumer], verum_vbc::codegen::ItemFailurePolicy::Strict)
@@ -2281,13 +2288,7 @@ fn a_generic_receiver_application_remains_a_condition_in_a_body_free_import() {
             );
             checker.commit_resolved_call_targets(&mut consumer);
             let mut output = VbcCodegen::with_config(CodegenConfig::new("archive.client"));
-            output.import_functions(&generator.export_functions());
-            output
-                .import_bootstrap_nominal_dependencies(&[&consumer], &[&decoded])
-                .unwrap();
-            output.import_archive_module_types(&decoded);
-            let relocation = decoded.functions.iter().map(|f| (f.id.0, f.id)).collect();
-            output.merge_archive_function_bodies(&decoded, &relocation);
+            import_program(&mut output, &consumer, &decoded);
             output.collect_unit_declarations(&[&consumer]).unwrap();
             output
                 .compile_unit_items(&[&consumer], verum_vbc::codegen::ItemFailurePolicy::Strict)

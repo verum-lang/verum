@@ -187,7 +187,7 @@ fn reborrowed_field_calls_follow_the_selected_receiver_after_independent_import(
                     integer(&mut a) + *retained(&mut b)
                 }}"#
             );
-            execute_imported_program(&client, &metadata, &decoded, &generator);
+            execute_imported_program(&client, &metadata, &decoded);
         }
     }
 }
@@ -250,7 +250,6 @@ fn a_forwarded_owned_number_checks_writes_to_the_external_receiver() {
                 &format!("{IMPORTS} {owned}"),
                 &metadata,
                 &decoded,
-                &generator,
             );
         }
     }

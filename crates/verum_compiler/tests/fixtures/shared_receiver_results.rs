@@ -182,7 +182,7 @@ fn a_shared_methods_checked_result_survives_an_independent_import() {
             }
         }
         if !interface {
-            execute_imported_program(&format!("{PREFIX} {CALLER}"), &metadata, &decoded, &generator);
+            execute_imported_program(&format!("{PREFIX} {CALLER}"), &metadata, &decoded);
         }
     }
 }
