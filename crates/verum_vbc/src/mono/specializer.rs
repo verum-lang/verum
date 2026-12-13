@@ -669,6 +669,10 @@ impl<'a> BytecodeSpecializer<'a> {
             I::ProvideContextMethods { receiver, .. } => {
                 *receiver = self.instantiate_witness(receiver)?;
             }
+            I::ScalarBitcast { source, target, .. } => {
+                *source = self.instantiate_witness(source)?;
+                *target = self.instantiate_witness(target)?;
+            }
             I::CallClosureTyped { type_ref, .. } | I::BindMethodReceiver { type_ref }
             | I::RetainCopy { type_ref, .. }
             | I::CloneTyped { type_ref, .. }
@@ -886,6 +890,7 @@ impl<'a> BytecodeSpecializer<'a> {
             | I::TargetHasFeature { dst, .. }
             | I::TypeIdentity { dst, .. } | I::TypeInspect { dst, .. }
             | I::TypeLayout { dst, .. }
+            | I::ScalarBitcast { dst, .. }
             | I::LoadK { dst, .. }
             | I::Call { dst, .. }
             | I::CallM { dst, .. }

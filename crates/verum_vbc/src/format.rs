@@ -229,7 +229,9 @@ pub const VERSION_MAJOR: u16 = 2;
 /// VBC 2.136 adds synchronous traps, explicit assumptions and register prefetch hints.
 /// VBC 2.137 adds signed and unsigned atomic extrema, NAND and declared RMW cell formats.
 /// VBC 2.138 adds structural method catalogues for function receivers.
-pub const VERSION_MINOR: u16 = 138;
+/// VBC 2.139 carries both declared types of an equal-width scalar reinterpretation.
+pub const VERSION_MINOR: u16 = 139;
+pub const SCALAR_BITCAST_VERSION: u16 = 139;
 pub const FUNCTION_RECEIVER_VERSION: u16 = 138;
 pub const DECLARED_ATOMIC_RMW_VERSION: u16 = 137;
 pub const CONTROL_HINTS_VERSION: u16 = 136;

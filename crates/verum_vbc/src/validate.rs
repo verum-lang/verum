@@ -1414,6 +1414,22 @@ impl<'a> Validator<'a> {
                     self.check_reg(*dst, max_reg, &func_name);
                 }
             }
+            Instruction::ScalarBitcast { dst, src, source, target } => {
+                if self.module.header.version_minor < crate::format::SCALAR_BITCAST_VERSION {
+                    self.errors.push(VbcError::InvalidInstructionEncoding {
+                        offset: instr_start, reason: "ScalarBitcast requires VBC 2.139".into(),
+                    });
+                }
+                self.check_reg(*src, max_reg, &func_name);
+                self.check_reg(*dst, max_reg, &func_name);
+                self.validate_function_operand(source, func);
+                self.validate_function_operand(target, func);
+                if let Err(reason) = crate::type_layout::scalar_bitcast_with(source, target, |id| self.module.get_type(id)) {
+                    self.errors.push(VbcError::InvalidInstructionEncoding {
+                        offset: instr_start, reason: reason.into(),
+                    });
+                }
+            }
             Instruction::CloneTyped { dst, src, type_ref } => {
                 if self.module.header.version_minor < 57 {
                     self.errors.push(VbcError::InvalidInstructionEncoding {

@@ -38,6 +38,7 @@ mod drop_typed;
 mod heap_slot;
 mod retain_copy;
 mod copy_typed;
+mod scalar_bitcast;
 mod callable_lifecycle;
 mod target_query;
 mod environment;
@@ -2752,6 +2753,8 @@ fn lower_instruction_impl<'ctx>(
         }
 
         Instruction::RetainCopy { dst, src, counter, type_ref } => retain_copy::lower(ctx, *dst, *src, *counter, type_ref),
+        Instruction::ScalarBitcast { dst, src, source, target } =>
+            scalar_bitcast::lower(ctx, *dst, *src, source, target),
         Instruction::CloneTyped { dst, src, type_ref } => copy_typed::lower(ctx, *dst, *src, type_ref),
         Instruction::PtrWriteRecord { address, value, type_ref } =>
             flat_record::write(ctx, *address, *value, type_ref),
@@ -22841,65 +22844,22 @@ fn lower_arith_extended<'ctx>(
         }
 
         // ==== Type Conversions ====
-        Some(ArithSubOpcode::F32ToBits) => {
-            // f64 -> fptrunc f32 -> bitcast i32 -> sext i64
-            if operands.len() < 2 {
-                return Ok(());
+        Some(operation @ (ArithSubOpcode::F32ToBits | ArithSubOpcode::F32FromBits)) => {
+            let mut cursor = 0;
+            let dst = read_reg_varlen(operands, &mut cursor)?;
+            let src = read_reg_varlen(operands, &mut cursor)?;
+            if cursor != operands.len() {
+                return Err(LlvmLoweringError::internal("Float32 bit conversion expects two registers"));
             }
-            let dst = op_reg(operands, 0);
-            let a = as_f64(ctx, ctx.get_register(op_reg(operands, 1))?, "f32bits_src")?;
-            let f32_ty = ctx.types().f32_type();
-            let i32_ty = ctx.types().i32_type();
-            // Truncate f64 to f32
-            let f32_val = ctx
-                .builder()
-                .build_float_trunc(a, f32_ty, "fptrunc_f32")
-                .or_llvm_err()?;
-            // Bitcast f32 to i32
-            let i32_val = ctx
-                .builder()
-                .build_bit_cast(f32_val, i32_ty, "f32_to_bits")
-                .or_llvm_err()?
-                .into_int_value();
-            // Sign-extend i32 to i64 (zero-extend would also work; sext preserves bit pattern interpretation)
-            let result = ctx
-                .builder()
-                .build_int_z_extend(i32_val, i64_ty, "f32bits_zext")
-                .or_llvm_err()?;
-            ctx.set_register(dst, result.into());
-            Ok(())
-        }
-        Some(ArithSubOpcode::F32FromBits) => {
-            // i64 -> trunc i32 -> bitcast f32 -> fpext f64
-            if operands.len() < 2 {
-                return Ok(());
+            let value = ctx.get_register(src)?;
+            if matches!(operation, ArithSubOpcode::F32ToBits) {
+                let bits = scalar_bitcast::narrow_bits(ctx, as_f64(ctx, value, "f32_source")?)?;
+                ctx.set_register(dst, bits.into());
+            } else {
+                let float = scalar_bitcast::widen_bits(ctx, as_i64(ctx, value, "u32_source")?)?;
+                ctx.set_register(dst, float.into());
+                ctx.mark_float_register(dst);
             }
-            let dst = op_reg(operands, 0);
-            let a = as_i64(
-                ctx,
-                ctx.get_register(op_reg(operands, 1))?,
-                "f32frombits_src",
-            )?;
-            let i32_ty = ctx.types().i32_type();
-            let f32_ty = ctx.types().f32_type();
-            let f64_ty = ctx.types().f64_type();
-            // Truncate i64 to i32
-            let i32_val = ctx
-                .builder()
-                .build_int_truncate(a, i32_ty, "trunc_i32")
-                .or_llvm_err()?;
-            // Bitcast i32 to f32
-            let f32_val = ctx
-                .builder()
-                .build_bit_cast(i32_val, f32_ty, "bits_to_f32")
-                .or_llvm_err()?
-                .into_float_value();
-            // Extend f32 to f64
-            let result = ctx
-                .builder()
-                .build_float_ext(f32_val, f64_ty, "fpext_f64")
-                .or_llvm_err()?;
-            ctx.set_register(dst, result.into());
             Ok(())
         }
 
@@ -30317,6 +30277,9 @@ fn lower_extended<'ctx>(
         )),
         Some(ExtendedSubOpcode::BindMethodReceiver | ExtendedSubOpcode::BindProtocolReceiver) => Err(LlvmLoweringError::unsupported(
             "BindMethodReceiver requires the canonical decoded instruction",
+        )),
+        Some(ExtendedSubOpcode::ScalarBitcast) => Err(LlvmLoweringError::unsupported(
+            "ScalarBitcast requires both declarations from the canonical decoded instruction",
         )),
         Some(ExtendedSubOpcode::CloneTyped) => Err(LlvmLoweringError::unsupported("CloneTyped requires the canonical decoded instruction")),
         Some(ExtendedSubOpcode::RetainCopy) => Err(LlvmLoweringError::unsupported("RetainCopy requires the canonical decoded instruction")),

@@ -134,6 +134,45 @@ pub(in super::super) fn validate_make_variant_typed(
     Ok(())
 }
 
+/// Read each declared scalar through its own VM carrier. Never copy a NaN
+/// box as a raw integer, even when both declarations have width 64.
+fn scalar_bitcast(state: &mut InterpreterState) -> InterpreterResult<DispatchResult> {
+    use crate::{Value, type_layout::NumericRepresentation::{Float, Integer}};
+    let dst = read_reg(state)?;
+    let src = read_reg(state)?;
+    let source = super::bytecode_io::read_type_ref(state)?;
+    let target = super::bytecode_io::read_type_ref(state)?;
+    let source = state.resolve_generic_witness(&source)?;
+    let target = state.resolve_generic_witness(&target)?;
+    let invalid = |reason: &str| InterpreterError::InvalidOperand { message: reason.into() };
+    let (source, target) = crate::type_layout::scalar_bitcast_with(
+        &source, &target, |id| state.module.get_type(id),
+    ).map_err(invalid)?.ok_or_else(|| invalid("bitcast requires both type witnesses"))?;
+    let value = state.get_reg(src);
+    let mismatch = || invalid("bitcast source does not match its declared scalar carrier");
+    let raw = match source {
+        Integer { bits: 128, .. } if value.is_boxed_i128() => value.as_i128_raw(),
+        Integer { bits: 1..=64, .. } if !value.is_boxed_i128() =>
+            u128::from(value.try_as_i64().ok_or_else(mismatch)? as u64),
+        Float { bits: 32 } => u128::from(value.try_as_f32_bits().ok_or_else(mismatch)?),
+        Float { bits: 64 } => u128::from(value.try_as_f64().ok_or_else(mismatch)?.to_bits()),
+        _ => return Err(mismatch()),
+    };
+    let result = match target {
+        Integer { bits: 128, signed } => Value::from_i128_raw_signed(raw, signed),
+        Integer { bits: bits @ 1..=64, signed } => {
+            let shift = 64 - bits;
+            let high = (raw as u64) << shift;
+            Value::from_i64(if signed { (high as i64) >> shift } else { (high >> shift) as i64 })
+        }
+        Float { bits: 32 } => Value::from_f32_bits(raw as u32),
+        Float { bits: 64 } => super::super::exact_f64(raw as u64, "bitcast")?,
+        _ => return Err(invalid("unsupported bitcast destination width")),
+    };
+    state.set_reg(dst, result);
+    Ok(DispatchResult::Continue)
+}
+
 /// Dispatcher for `Opcode::Extended` (0x1F) — #167 Part A.
 ///
 /// Format: `[0x1F] [sub_op:u8] [operands...]`. The sub-op byte
@@ -316,6 +355,7 @@ pub(in super::super) fn handle_extended(
         }
         Some(ExtendedSubOpcode::ProvideContextMethods) => super::context::provide_methods(state),
         Some(ExtendedSubOpcode::CallContextMethod) => super::context::call_method(state),
+        Some(ExtendedSubOpcode::ScalarBitcast) => scalar_bitcast(state),
         Some(ExtendedSubOpcode::CloneTyped) => super::copy_typed::handle(state),
         Some(ExtendedSubOpcode::RetainCopy) => super::retain_copy::handle(state),
         Some(ExtendedSubOpcode::DropTyped) => super::cbgr::handle_drop_typed(state),

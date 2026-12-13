@@ -75,6 +75,7 @@ impl Operands {
                 escapes.push(*task);
                 Overwrite(*dst)
             }
+            I::ScalarBitcast { dst, src, .. } |
             I::CloneTyped { dst, src, .. }
             | I::UnaryI { dst, src, .. }
             | I::Not { dst, src }

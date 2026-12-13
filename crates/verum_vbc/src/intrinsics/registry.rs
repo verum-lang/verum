@@ -459,6 +459,8 @@ pub enum CodegenStrategy {
     TypeIdentity,
     /// Allocate a shallow handle before atomically retaining its explicit counter.
     RetainCopy,
+    /// Reinterpret a numeric value under both declaration-owned scalar witnesses.
+    ScalarBitcast,
     /// Broadcast into a fixed array using its declared lane element and extent.
     FixedArraySplat,
     /// Inspect an exact declaration after generic substitution.
@@ -1856,6 +1858,7 @@ impl Intrinsic {
             // These word operations cannot enter a user method. Wide values
             // may need a fresh scalar box in the interpreter.
             | CodegenStrategy::X25519ScalarMult
+            | CodegenStrategy::ScalarBitcast
             | CodegenStrategy::DirectOpcode(Opcode::Shl | Opcode::Shr | Opcode::Ushr)
             | CodegenStrategy::InlineSequence(InlineSequenceId::RotateLeft)
             // Reading the stored length never visits the buffer. A full-width
@@ -9266,6 +9269,16 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
         doc: "Positive difference: max(x-y, 0)",
     },
     // Float bit manipulation
+    Intrinsic {
+        name: "bitcast",
+        category: IntrinsicCategory::Conversion,
+        hints: &[IntrinsicHint::Generic, IntrinsicHint::Pure],
+        param_count: 1,
+        return_count: 1,
+        strategy: CodegenStrategy::ScalarBitcast,
+        mlir_op: None,
+        doc: "Reinterpret equal-width scalar payloads under their source and destination declarations",
+    },
     Intrinsic {
         name: "f64_to_bits",
         category: IntrinsicCategory::Conversion,

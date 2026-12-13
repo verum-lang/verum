@@ -858,6 +858,7 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                 I::TypeResource { dst, .. } | I::TypeIdentity { dst, .. } | I::TypeLayout { dst, .. } => {
                     write = Some((*dst, R::Value));
                 }
+                I::ScalarBitcast { dst, src, .. } |
                 I::Not { dst, src } | I::CvtToI { dst, src }
                 | I::UnaryI { dst, src, .. } | I::UnaryF { dst, src, .. } => {
                     use_input(*src, 8, &state);

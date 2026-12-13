@@ -749,6 +749,38 @@ impl Value {
         (bits & TAG_MASK == 0 || !value.is_nan_float()).then_some(value)
     }
 
+    /// Float32 lives in a widened floating register. Use integer operations
+    /// on NaNs so widening cannot quiet them. For a quiet NaN, stow the three
+    /// fraction bits occupied by VM tags in otherwise zero extension bits.
+    /// The sign, quiet bit and all 22 payload bits remain independently readable.
+    pub(crate) fn from_f32_bits(bits: u32) -> Self {
+        if bits & 0x7fff_ffff <= 0x7f80_0000 {
+            return Self::from_f64(f64::from(f32::from_bits(bits)));
+        }
+        let sign = u64::from(bits >> 31) << 63;
+        let mut payload = u64::from(bits & 0x007f_ffff) << 29;
+        if bits & 0x0040_0000 != 0 {
+            payload = (payload & !TAG_MASK) | ((payload & TAG_MASK) >> TAG_SHIFT);
+        }
+        Self::from_f64(f64::from_bits(sign | 0x7ff0_0000_0000_0000 | payload))
+    }
+
+    /// Recover the IEEE binary32 payload of a declared Float32 register.
+    pub(crate) fn try_as_f32_bits(self) -> Option<u32> {
+        let value = self.try_as_f64()?;
+        let bits = value.to_bits();
+        if bits & 0x7fff_ffff_ffff_ffff <= 0x7ff0_0000_0000_0000 {
+            return Some((value as f32).to_bits());
+        }
+        let mut fraction = (bits >> 29) as u32 & 0x007f_ffff;
+        if fraction & 0x0040_0000 != 0 {
+            fraction |= (bits as u32 & 7) << (TAG_SHIFT - 29);
+        }
+        // A non-widened NaN from arithmetic may have only low payload bits.
+        if fraction == 0 { fraction = 1; }
+        Some(((bits >> 32) as u32 & 0x8000_0000) | 0x7f80_0000 | fraction)
+    }
+
     /// Creates an integer value.
     ///
     /// Small integers (-2^47 to 2^47-1) are stored inline.

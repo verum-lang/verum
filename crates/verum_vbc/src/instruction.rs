@@ -10228,6 +10228,8 @@ pub enum ExtendedSubOpcode {    /// Reserved no-op — forward-compat anchor. Al
     PrefetchRead = 0x64,
     /// Hint a future data write.
     PrefetchWrite = 0x65,
+    /// Equal-width scalar reinterpretation: dst, src, source and destination declarations.
+    ScalarBitcast = 0x66,
 
     /// Discard the pending exception according to its issuer and write Unit to dst.
     DiscardException = 0x13,
@@ -10290,6 +10292,7 @@ impl ExtendedSubOpcode {
             0x13 => Some(Self::DiscardException),
             0x14 => Some(Self::RethrowException),
             0x0f => Some(Self::CloneTyped),
+            0x66 => Some(Self::ScalarBitcast),
             0x10 => Some(Self::ProcessExit),
             0x11 => Some(Self::PanicValue),
             0x16 => Some(Self::PanicAt),
@@ -10405,6 +10408,7 @@ impl ExtendedSubOpcode {
             Self::DiscardException => "EXT_DISCARD_EXCEPTION",
             Self::RethrowException => "EXT_RETHROW_EXCEPTION",
             Self::CloneTyped => "EXT_CLONE_TYPED",
+            Self::ScalarBitcast => "EXT_SCALAR_BITCAST",
             Self::GetFieldNamed => "EXT_GET_FIELD_NAMED",
             Self::SetFieldNamed => "EXT_SET_FIELD_NAMED",
             Self::ProcessExit => "EXT_PROCESS_EXIT",
@@ -10953,6 +10957,17 @@ pub enum Instruction {    // ===================================================
     LoadUnit {
         /// Destination register.
         dst: Reg,
+    },
+    /// Reinterpret a scalar after substituting both declarations in the same scope.
+    ScalarBitcast {
+        /// Destination register.
+        dst: Reg,
+        /// Input register, read before publication.
+        src: Reg,
+        /// Declaration of the source operand.
+        source: TypeRef,
+        /// Declaration of the resulting scalar.
+        target: TypeRef,
     },
     /// Load type reference.
     LoadT {

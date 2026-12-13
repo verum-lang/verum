@@ -68,29 +68,16 @@ public fn itrunc<S, D>(x: S) -> D { @intrinsic("trunc", x) }
 // SECTION 3: Bit Reinterpretation
 // =============================================================================
 
-/// Reinterpret the bits of `x` as a value of type `D`.
+/// Reinterpret a numeric scalar as another numeric scalar of equal width.
 ///
-
-/// **Unsafe contract:** sizes of `S` and `D` MUST match
-/// (`S.size == D.size`). The compiler does NOT enforce this at the
-/// generic-instantiation site; bitcast between mismatched sizes
-/// produces undefined behaviour (may read past the end of the
-/// source value, may write past the end of the destination — the
-/// LLVM `bitcast` instruction is silently UB on mismatched sizes).
+/// The declaration remains unsafe. Both types must resolve to integers or
+/// IEEE floating-point scalars. Equal storage sizes do not permit converting
+/// references, handles or records. A generic caller must supply both type
+/// witnesses. VBC rejects mismatched widths before publishing a result.
 ///
-
-/// Use the size-typed convenience wrappers below
-/// (`f32_to_bits` / `f32_from_bits` / `f64_to_bits` /
-/// `f64_from_bits`) when working with the canonical IEEE 754
-/// float-bits round-trip — those are safe because the size pair
-/// is fixed in the intrinsic name (`bitcast` of `Float32` ↔
-/// `UInt32` and `Float64` ↔ `UInt64` is always size-matched).
-///
-
-/// Marked `unsafe` to surface the size-match contract; the prior
-/// safe declaration let arbitrary callers silently UB. No
-/// existing call site in `core/` is affected — only the size-
-/// typed wrappers below were used in practice.
+/// Use f32_to_bits, f32_from_bits, f64_to_bits and f64_from_bits for the
+/// fixed IEEE pairs. The interpreter rejects binary64 NaN payloads that
+/// cannot be represented exactly in its tagged register format.
 public unsafe fn bitcast<S, D>(x: S) -> D { @intrinsic("bitcast", x) }
 
 // =============================================================================

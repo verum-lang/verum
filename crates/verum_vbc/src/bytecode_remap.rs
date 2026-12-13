@@ -124,6 +124,10 @@ pub fn rewrite_instruction_ids(instr: &mut Instruction, remap: &dyn IdRemap) {
             rewrite_type_ref_ids(receiver, remap);
             for method in methods { *method = remap.map_function(*method); }
         }
+        Instruction::ScalarBitcast { source, target, .. } => {
+            rewrite_type_ref_ids(source, remap);
+            rewrite_type_ref_ids(target, remap);
+        }
         Instruction::BindProtocolReceiver { receiver, application } => {
             rewrite_type_ref_ids(receiver, remap);
             rewrite_type_ref_ids(application, remap);

@@ -1823,7 +1823,7 @@ impl VbcCodegen {
 
             // === Meta expressions ===
             ExprKind::Meta(block) => self.compile_meta_block(block),
-            ExprKind::MetaFunction { name, args, .. } => self.compile_meta_function(name, args, expr.span),
+            ExprKind::MetaFunction { name, args, .. } => self.compile_meta_function(name, args, expr.span, demand),
             ExprKind::MacroCall { path, args } => self.compile_macro_call(path, args),
             ExprKind::Quote {
                 target_stage,
@@ -36398,6 +36398,7 @@ impl VbcCodegen {
         name: &verum_ast::ty::Ident,
         args: &verum_common::List<Expr>,
         expr_span: verum_ast::Span,
+        demand: ResultDemand,
     ) -> CodegenResult<Option<Reg>> {
         // Standalone VBC consumers can lower AST without the source checker.
         // The shared registry's refusal must hold at this boundary as well.
@@ -36489,13 +36490,13 @@ impl VbcCodegen {
             "intrinsic" => {
                 // @intrinsic("name", arg1, arg2, ...) - compile intrinsic call
                 // Note: This is an escape hatch. Prefer importing intrinsic functions normally.
-                return self.compile_intrinsic_call(args, dest, expr_span);
+                return self.compile_intrinsic_call(args, dest, expr_span, demand);
             }
             "vbc" => {
                 // @vbc(INTRINSIC_NAME, arg1, arg2, ...) - compile VBC intrinsic call
                 // Unlike @intrinsic, the first argument is an identifier (bareword), not a string literal.
                 // This is the canonical way to call VBC intrinsics from core/math/*.vr files.
-                return self.compile_vbc_intrinsic_call(args, dest, expr_span);
+                return self.compile_vbc_intrinsic_call(args, dest, expr_span, demand);
             }
             // Runtime intrinsics callable via @name(args) syntax
             "get_tag" => {
@@ -36995,6 +36996,7 @@ impl VbcCodegen {
         args: &verum_common::List<Expr>,
         dest: Reg,
         expr_span: verum_ast::Span,
+        demand: ResultDemand,
     ) -> CodegenResult<Option<Reg>> {
         let Some(name) = args.first().and_then(|op| Self::intrinsic_operand_name("intrinsic", op)) else {
             self.ctx.emit(Instruction::LoadNil { dst: dest });
@@ -37071,12 +37073,10 @@ impl VbcCodegen {
         // the pointer operand — used to pick the ptr-arithmetic stride.
         let ptr_elem_stride =
             self.ptr_intrinsic_byte_stride(intrinsic_name, args.iter().nth(1));
-        let declared_return = self.ctx.current_function.as_deref()
-            .and_then(|name| self.ctx.lookup_function(name))
-            .filter(|function| function.intrinsic_name.as_deref() == Some(intrinsic_info.intrinsic.name))
-            .and_then(|function| function.return_type.clone());
-        if !self.emit_typed_pointer_intrinsic(
+        let declared_return = self.intrinsic_result_declaration(&intrinsic_info, expr_span, demand);
+        if !self.emit_declared_intrinsic(
             &intrinsic_info.intrinsic.strategy, &args.as_slice()[1..], &arg_regs, dest,
+            declared_return.as_ref(),
         )? {
             self.emit_intrinsic_instructions(&intrinsic_info, &arg_regs, dest, ptr_elem_stride, declared_return.as_ref())?;
         }
@@ -37191,6 +37191,7 @@ impl VbcCodegen {
         args: &verum_common::List<Expr>,
         dest: Reg,
         expr_span: verum_ast::Span,
+        demand: ResultDemand,
     ) -> CodegenResult<Option<Reg>> {
         let intrinsic_name = args.first().and_then(|op| Self::intrinsic_operand_name("vbc", op))
             .ok_or_else(|| CodegenError::unsupported_expr("@vbc requires an operation name"))?
@@ -37247,12 +37248,10 @@ impl VbcCodegen {
         // present) is the pointer operand for a ptr-arithmetic intrinsic.
         let ptr_elem_stride =
             self.ptr_intrinsic_byte_stride(intrinsic_name.as_str(), args.iter().nth(1));
-        let declared_return = self.ctx.current_function.as_deref()
-            .and_then(|name| self.ctx.lookup_function(name))
-            .filter(|function| function.intrinsic_name.as_deref() == Some(intrinsic_info.intrinsic.name))
-            .and_then(|function| function.return_type.clone());
-        if !self.emit_typed_pointer_intrinsic(
+        let declared_return = self.intrinsic_result_declaration(&intrinsic_info, expr_span, demand);
+        if !self.emit_declared_intrinsic(
             &intrinsic_info.intrinsic.strategy, &args.as_slice()[1..], &arg_regs, dest,
+            declared_return.as_ref(),
         )? {
             self.emit_intrinsic_instructions(&intrinsic_info, &arg_regs, dest, ptr_elem_stride, declared_return.as_ref())?;
         }
@@ -37546,7 +37545,10 @@ impl VbcCodegen {
         type_args: &[verum_ast::ty::GenericArg],
         receiver: Option<&crate::types::TypeRef>,
     ) -> CodegenResult<Option<Reg>> {
-        let shape = if matches!(intrinsic.intrinsic.strategy, crate::intrinsics::registry::CodegenStrategy::FixedArraySplat) {
+        let shape = if matches!(intrinsic.intrinsic.strategy,
+            crate::intrinsics::registry::CodegenStrategy::FixedArraySplat
+                | crate::intrinsics::registry::CodegenStrategy::ScalarBitcast)
+        {
             self.source_call_result(function, receiver, type_args, args, self.ctx.expected_value_type.as_ref(), 0)
         } else { None };
         let value = self.compile_imported_intrinsic_call(intrinsic, args, shape.as_ref().or(function.return_type.as_ref()))?;
@@ -37610,8 +37612,8 @@ impl VbcCodegen {
         // so it drives the ptr-arithmetic stride selection.
         let ptr_elem_stride =
             self.ptr_intrinsic_byte_stride(info.intrinsic.name, args.first());
-        if !self.emit_typed_pointer_intrinsic(
-            &info.intrinsic.strategy, args, &arg_regs, dest,
+        if !self.emit_declared_intrinsic(
+            &info.intrinsic.strategy, args, &arg_regs, dest, declared_return,
         )? {
             self.emit_intrinsic_instructions(info, &arg_regs, dest, ptr_elem_stride, declared_return)?;
         }
@@ -37699,19 +37701,50 @@ impl VbcCodegen {
         after_colons.rsplit('.').next().unwrap_or(after_colons)
     }
 
-    /// The selected registry operation owns arithmetic; the source pointer
-    /// declaration owns element layout. Generic layouts remain VBC operands
+    fn intrinsic_result_declaration(
+        &self, info: &IntrinsicInfo, span: verum_ast::Span, demand: ResultDemand,
+    ) -> Option<crate::types::TypeRef> {
+        if matches!(info.intrinsic.strategy, crate::intrinsics::registry::CodegenStrategy::ScalarBitcast) {
+            // A generic function's ordinary return_type is an erased carrier.
+            // Only the producer selected by the enclosing declaration owns D.
+            return self.result_declaration(span, demand);
+        }
+        self.ctx.current_function.as_deref()
+            .and_then(|name| self.ctx.lookup_function(name))
+            .filter(|function| function.intrinsic_name.as_deref() == Some(info.intrinsic.name))
+            .and_then(|function| function.return_type.clone())
+    }
+
+    /// The registry selects the operation. Operand and result declarations
+    /// own their scalar and pointer layouts. Generic types remain VBC operands
     /// until the ordinary monomorphization/frame substitution supplies T.
-    fn emit_typed_pointer_intrinsic(
+    fn emit_declared_intrinsic(
         &mut self,
         strategy: &crate::intrinsics::registry::CodegenStrategy,
         operands: &[Expr],
         args: &[Reg],
         dest: Reg,
+        declared_return: Option<&crate::types::TypeRef>,
     ) -> CodegenResult<bool> {
         use crate::instruction::HeapSlotAction;
         use crate::intrinsics::registry::{CodegenStrategy, InlineSequenceId};
         use crate::types::{Mutability, TypeRef};
+        if matches!(strategy, CodegenStrategy::ScalarBitcast) {
+            let ([operand], [src]) = (operands, args) else {
+                return Err(CodegenError::internal("bitcast requires exactly one operand"));
+            };
+            let invalid = |message: &'static str| CodegenError::with_span(
+                CodegenErrorKind::InvalidSourceSignature(message.into()), operand.span,
+            );
+            let source = self.source_expression_declaration(operand, None, 0)
+                .ok_or_else(|| invalid("bitcast requires a declared source type"))?;
+            let target = declared_return.cloned()
+                .ok_or_else(|| invalid("bitcast requires a declared destination type"))?;
+            crate::type_layout::scalar_bitcast_with(&source, &target, |id| self.type_by_id(id))
+                .map_err(invalid)?;
+            self.ctx.emit(Instruction::ScalarBitcast { dst: dest, src: *src, source, target });
+            return Ok(true);
+        }
         if let CodegenStrategy::InlineSequence(InlineSequenceId::DeclaredAtomicRmw(op)) = strategy {
             self.emit_declared_atomic_rmw(*op, operands, args, dest)?;
             return Ok(true);
@@ -38532,7 +38565,7 @@ impl VbcCodegen {
                 self.emit_intrinsic_compile_time_constant(intrinsic.name, dest)?;
             }
             CodegenStrategy::FixedArraySplat => return Err(CodegenError::internal("SIMD lane broadcast requires its declared array shape")),
-            CodegenStrategy::RetainCopy | CodegenStrategy::TypeLayout(_) | CodegenStrategy::TypeIdentity | CodegenStrategy::TypeInspect(_) | CodegenStrategy::TargetHasAtomic => return Err(CodegenError::internal("type query requires its declaration-owned type operand")),
+            CodegenStrategy::ScalarBitcast | CodegenStrategy::RetainCopy | CodegenStrategy::TypeLayout(_) | CodegenStrategy::TypeIdentity | CodegenStrategy::TypeInspect(_) | CodegenStrategy::TargetHasAtomic => return Err(CodegenError::internal("type query requires its declaration-owned type operand")),
             CodegenStrategy::TargetHasFeature => {
                 let [feature] = args else { return Err(CodegenError::internal("target_has_feature requires one Text operand")); };
                 self.ctx.emit(Instruction::TargetHasFeature { dst: dest, feature: *feature });

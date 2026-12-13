@@ -145,6 +145,14 @@ pub fn encode_instruction(instr: &Instruction, output: &mut Vec<u8>) -> usize {
             encode_reg(*feature, output);
         }
 
+        Instruction::ScalarBitcast { dst, src, source, target } => {
+            output.push(Opcode::Extended.to_byte());
+            output.push(ExtendedSubOpcode::ScalarBitcast.to_byte());
+            encode_reg(*dst, output);
+            encode_reg(*src, output);
+            encode_type_ref(source, output);
+            encode_type_ref(target, output);
+        }
         Instruction::CloneTyped { dst, src, type_ref } => {
             output.push(Opcode::Extended.to_byte());
             output.push(ExtendedSubOpcode::CloneTyped.to_byte());
@@ -5591,6 +5599,12 @@ pub fn decode_instruction(data: &[u8], offset: &mut usize) -> VbcResult<Instruct
                 }),
                 Some(ExtendedSubOpcode::BindMethodReceiver) => Ok(Instruction::BindMethodReceiver {
                     type_ref: decode_type_ref(data, offset)?,
+                }),
+                Some(ExtendedSubOpcode::ScalarBitcast) => Ok(Instruction::ScalarBitcast {
+                    dst: decode_reg(data, offset)?,
+                    src: decode_reg(data, offset)?,
+                    source: decode_type_ref(data, offset)?,
+                    target: decode_type_ref(data, offset)?,
                 }),
                 Some(ExtendedSubOpcode::CloneTyped) => Ok(Instruction::CloneTyped {
                     dst: decode_reg(data, offset)?, src: decode_reg(data, offset)?,

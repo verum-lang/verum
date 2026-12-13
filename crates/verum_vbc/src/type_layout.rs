@@ -105,6 +105,34 @@ pub fn numeric_representation_with<'a>(
     }
 }
 
+/// A bitcast changes the interpretation of one scalar payload. Only an unbound
+/// witness may postpone this check. Equal storage sizes do not establish numeric
+/// identity for references, records, resource handles or the shared PTR carrier.
+pub fn scalar_bitcast_with<'a>(
+    source: &TypeRef,
+    target: &TypeRef,
+    lookup: impl Fn(TypeId) -> Option<&'a TypeDescriptor>,
+) -> Result<Option<(NumericRepresentation, NumericRepresentation)>, &'static str> {
+    let representation = |ty: &TypeRef| {
+        if ty.is_generic() && matches!(ty, TypeRef::Generic(_) | TypeRef::Instantiated { .. }) {
+            return Ok(None);
+        }
+        numeric_representation_with(ty, &lookup)
+            .map(Some)
+            .ok_or("bitcast requires declared numeric scalars")
+    };
+    let (Some(source), Some(target)) = (representation(source)?, representation(target)?) else {
+        return Ok(None);
+    };
+    let width = |representation| match representation {
+        NumericRepresentation::Integer { bits, .. } | NumericRepresentation::Float { bits } => bits,
+    };
+    if width(source) != width(target) {
+        return Err("bitcast requires equal scalar widths");
+    }
+    Ok(Some((source, target)))
+}
+
 /// Exact finite scalar bound, before either tier chooses its value carrier.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum NumericBound {

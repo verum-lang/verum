@@ -1029,11 +1029,10 @@ fn arith_extended_body(
             let dst = read_reg(state)?;
             let src = read_reg(state)?;
 
-            let v = lenient_f64(state.get_reg(src));
-            let f32_val = v as f32;
-            let bits = f32_val.to_bits() as i64;
-
-            state.set_reg(dst, Value::from_i64(bits));
+            let bits = state.get_reg(src).try_as_f32_bits().ok_or(InterpreterError::TypeMismatch {
+                expected: "Float32", got: "non-float", operation: "F32ToBits",
+            })?;
+            state.set_reg(dst, Value::from_i64(i64::from(bits)));
             Ok(DispatchResult::Continue)
         }
 
@@ -1043,11 +1042,10 @@ fn arith_extended_body(
             let dst = read_reg(state)?;
             let src = read_reg(state)?;
 
-            let bits = lenient_i64(state.get_reg(src)) as u32;
-            let f32_val = f32::from_bits(bits);
-            let result = f32_val as f64;
-
-            state.set_reg(dst, Value::from_f64(result));
+            let bits = state.get_reg(src).try_as_i64().ok_or(InterpreterError::TypeMismatch {
+                expected: "UInt32", got: "non-integer", operation: "F32FromBits",
+            })?;
+            state.set_reg(dst, Value::from_f32_bits(bits as u32));
             Ok(DispatchResult::Continue)
         }
 
