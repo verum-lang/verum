@@ -1962,6 +1962,11 @@ impl Intrinsic {
                 crate::instruction::SysSubOpcode::EnvironmentBytes
                 | crate::instruction::SysSubOpcode::ContextSlotGet
                 | crate::instruction::SysSubOpcode::ContextSlotSet
+                // The VM checks the pointer carrier and accesses the current
+                // frame. Native lowering shares the numeric slot operations.
+                // Neither accesses the pointee or invokes user code.
+                | crate::instruction::SysSubOpcode::ContextSlotGetPointer
+                | crate::instruction::SysSubOpcode::ContextSlotSetPointer
                 | crate::instruction::SysSubOpcode::ContextSlotClear
                 | crate::instruction::SysSubOpcode::ContextFramePush
                 | crate::instruction::SysSubOpcode::ContextFramePop,

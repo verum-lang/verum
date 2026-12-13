@@ -18,6 +18,18 @@ fn reading_the_current_thread_id_has_a_synchronous_call_bound() {
 }
 
 #[test]
+fn context_pointer_access_has_only_the_synchronous_bound_of_its_lowering() {
+    for name in ["ctx_slot_get_pointer", "ctx_slot_set_pointer"] {
+        let mut operation = lookup_intrinsic(name).expect(name).intrinsic.clone();
+        assert_eq!(operation.call_bound(), IntrinsicCallBound::Synchronous, "{name}");
+        operation.name = "same_slot_operation";
+        assert_eq!(operation.call_bound(), IntrinsicCallBound::Synchronous);
+        operation.strategy = CodegenStrategy::RuntimeCall;
+        assert_eq!(operation.call_bound(), IntrinsicCallBound::Unknown);
+    }
+}
+
+#[test]
 fn queueing_an_async_pool_entry_does_not_suspend_the_submitter() {
     use verum_vbc::intrinsics::registry::PoolOperation;
 

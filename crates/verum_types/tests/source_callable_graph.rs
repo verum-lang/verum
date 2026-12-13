@@ -481,6 +481,25 @@ fn assert_callback_check(graph: ModuleRegistry, accepts: bool, case: &str) {
 }
 
 #[test]
+fn pointer_slot_wrappers_preserve_the_synchrony_of_every_selected_call() {
+    for (extra, accepts) in [("", true), ("pause_here();", false)] {
+        let provider = format!(r#"
+            @intrinsic("ctx_slot_get_pointer") fn read_slot(slot: Int) -> &unsafe Byte;
+            @intrinsic("ctx_slot_set_pointer") fn write_slot(slot: Int, ptr: &unsafe Byte) -> Int;
+            async fn pause_here() {{}}
+            public fn transfer(src: Int, dst: Int) -> Int {{
+                let ptr = read_slot(src);
+                {extra}
+                write_slot(dst, ptr)
+            }}
+        "#);
+        let client = "mount provider.transfer;
+            fn verify() { let action: fn(Int, Int) -> Int = transfer; }";
+        assert_callback_check(registry(&[("provider", &provider), ("client", client)]), accepts, &provider);
+    }
+}
+
+#[test]
 fn callback_bounds_follow_the_selected_entropy_and_fixed_endian_operations() {
     for (provider, signature, accepts) in [
         (r#"public fn run()->UInt64 { @intrinsic("random_u64") }"#,
