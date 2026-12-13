@@ -347,6 +347,55 @@ try {
   assert.equal(await evaluate("byId('diagnostics-count').textContent"), String(savedTotal));
   assert.equal(await readFile(join(workspace, 'experiment.vr'), 'utf8'), source);
   console.log('Passed saved project lint severity, pagination, coverage and scope checks.');
+
+  // The shorthand names both a field and its value. Only the field should
+  // change, even with a non-BMP character before it and the same parameter name.
+  const build = 'fn build(cout: Int) -> Row { /* 🧭 */ Row { cout } }';
+  const draft = 'type Row is { count: Int };\n' + build;
+  const column = build.lastIndexOf('cout');
+  const range = {start:{line:1, character:column}, end:{line:1, character:column + 4}};
+  const title = 'Use field `count`';
+  await evaluate("window.holdAction = false; choose('diagnostics-scope', 'file'); filter('E404 cout'); editor().focus()");
+  await key('KeyA', 'a', 65, await evaluate('/Mac|iPhone|iPad/.test(navigator.platform)') ? 4 : 2);
+  await rpc('Input.insertText', {text:draft}, sessionId);
+  await wait("analyses.at(-1)?.source === " + JSON.stringify(draft) + " && findings().length === 1", 60000);
+  const field = await evaluate("analyses.at(-1).snapshot.diagnostics.find(d => d.code === 'E404' && d.message.includes('cout'))");
+  assert.deepEqual(field.range, range);
+  assert.deepEqual(field.data.verum.suggestedFixes, [{message:title, range, replacement:'count: cout', isMachineApplicable:false}]);
+  await evaluate("window.fieldRow = findings()[0]; filter('Use otherfield')");
+  assert.equal(await evaluate("findings().length"), 0);
+  await evaluate("filter('Use field')");
+  assert.ok(await evaluate("findings().length === 1 && findings()[0] === fieldRow"));
+  assert.equal(await evaluate("fieldRow.querySelector('.diagnostic-code-button').textContent"), 'E404');
+  assert.equal(await evaluate("fieldRow.querySelector('.diagnostic-context').hidden"), true);
+  await evaluate("fieldRow.querySelector('button[data-tooltip=\"Compiler details\"]').click()");
+  const review = "fieldRow.querySelector('.diagnostic-context:not([hidden]) button')";
+  assert.equal(await evaluate(review + '.textContent'), title);
+  for (const choice of ['cancel', 'apply']) {
+    const before = await evaluate('editRequests.length');
+    await evaluate(review + '.click()');
+    await wait("byId('dialog').open && byId('dialog-body').querySelector('.lint-preview')", 30000);
+    assert.equal(await evaluate('editRequests.length'), before + 1);
+    const request = await evaluate('editRequests.at(-1)');
+    assert.equal(request.method, 'textDocument/codeAction');
+    assert.equal(request.path, 'experiment.vr');
+    assert.equal(request.source, draft);
+    assert.deepEqual(request.range, range);
+    assert.deepEqual(request.diagnostics, [field]);
+    assert.deepEqual(await evaluate("[...byId('dialog-body').querySelectorAll('.lint-patch')].map(p => " +
+      "['code', '.lint-remove', '.lint-add'].map(sel => p.querySelector(sel).textContent))"),
+      [['2:' + (column + 1), 'cout', 'count: cout']]);
+    assert.equal(await evaluate("editor().querySelector('.cm-line:last-child').textContent"), build);
+    await evaluate("byId('dialog-actions').querySelector('[value=" + choice + "]').click()");
+    await wait("!byId('dialog').open");
+  }
+  const corrected = draft.replace('Row { cout }', 'Row { count: cout }');
+  await wait("analyses.at(-1)?.source === " + JSON.stringify(corrected) + " && !fieldRow.isConnected && !findings().length", 60000);
+  const after = await evaluate("analyses.at(-1)");
+  assert.equal(after.path, 'experiment.vr');
+  assert.deepEqual(after.snapshot.diagnostics.filter(d => d.severity === 1), []);
+  assert.equal(await readFile(join(workspace, 'experiment.vr'), 'utf8'), source);
+  console.log('Passed E404 field title search, cancel and shorthand value preservation checks.');
   console.log('Passed Studio diagnostic revision, navigation, copy and stale action checks with ' +
     (mode ? 'local dist assets.' : 'embedded assets.'));
 } finally {
