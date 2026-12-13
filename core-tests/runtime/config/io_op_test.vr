@@ -1,0 +1,63 @@
+// Public requests can be built and matched outside the driver module.
+// These tests inspect payloads without submitting any descriptor to the OS.
+mount core.runtime.config.IoOp;
+mount core.net.addr.{Ipv4Addr, SocketAddr};
+
+fn inspect_read(buffer: &mut [Byte]) {
+    let read = IoOp.Read { fd: 11, buf: buffer, offset: 7 };
+    match read {
+        IoOp.Read { fd, buf, offset } => {
+            assert_eq(fd, 11);
+            assert_eq(offset, 7);
+            assert_eq(buf.len(), 2);
+        },
+        _ => panic("expected Read"),
+    }
+}
+
+@test
+fn request_keeps_descriptor_and_offset() {
+    let mut destination: [Byte; 2] = [0, 0];
+    inspect_read(&mut destination[..]);
+    let source: [Byte; 2] = [3, 5];
+    let write = IoOp.Write { fd: 17, buf: &source[..], offset: 13 };
+    match write {
+        IoOp.Write { fd, buf, offset } => {
+            assert_eq(fd, 17);
+            assert_eq(offset, 13);
+            assert_eq(buf[1], 5);
+        },
+        _ => panic("expected Write"),
+    }
+}
+
+fn check_peer(address: &SocketAddr) {
+    assert_eq(address.port(), 8080);
+}
+
+@test
+fn request_keeps_address_and_descriptor() {
+    let address = SocketAddr.new_v4(Ipv4Addr.localhost(), 8080);
+    let request = IoOp.Connect { fd: 19, addr: &address };
+    match request {
+        IoOp.Connect { fd, addr } => {
+            assert_eq(fd, 19);
+            check_peer(addr);
+        },
+        _ => panic("expected Connect"),
+    }
+}
+
+@test
+fn request_distinguishes_accept_and_close() {
+    let accept = IoOp.Accept { fd: 23 };
+    let close = IoOp.Close { fd: 29 };
+    match accept {
+        IoOp.Accept { fd } => assert_eq(fd, 23),
+        _ => panic("expected Accept"),
+    }
+    match close {
+        IoOp.Close { fd } => assert_eq(fd, 29),
+        _ => panic("expected Close"),
+    }
+}

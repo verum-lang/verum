@@ -288,14 +288,15 @@ public type RuntimeIoDriver is protocol {
     fn shutdown(&self);
 };
 
-/// I/O operation type
+/// Requests are constructed by the caller. Borrowed buffers and addresses
+/// are used during submit. Handles are issued by the driver.
 @repr(C)
 public type IoOp is
-    | Read { fd: Int32, buf: &mut [Byte], offset: Int64 }
-    | Write { fd: Int32, buf: &[Byte], offset: Int64 }
-    | Accept { fd: Int32 }
-    | Connect { fd: Int32, addr: &SocketAddr }
-    | Close { fd: Int32 };
+    | Read { public fd: Int32, public buf: &mut [Byte], public offset: Int64 }
+    | Write { public fd: Int32, public buf: &[Byte], public offset: Int64 }
+    | Accept { public fd: Int32 }
+    | Connect { public fd: Int32, public addr: &SocketAddr }
+    | Close { public fd: Int32 };
 
 /// I/O operation handle
 public type IoHandle is {
