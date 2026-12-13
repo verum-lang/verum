@@ -86,6 +86,9 @@ fn raw_managed_scalar(
     } else if let Some(slot) = scalar_register_slot(state, value)? {
         slot
     } else {
+        super::cbgr_helpers::require_reference_capability(
+            state, value, crate::value::Capabilities::READ,
+        )?;
         return Ok(None);
     };
     let storage = match (width, signed) {
@@ -97,6 +100,33 @@ fn raw_managed_scalar(
         _ => return Err(InterpreterError::InvalidOperand { message: "invalid raw scalar width".into() }),
     };
     Ok(crate::ffi::read_native_scalar(storage, &slot.bits().to_ne_bytes()[..usize::from(width)]))
+}
+
+/// Both sized stores can name a VM place. Resolve that place before the
+/// native pointer path so neither a register handle nor a projection ticket
+/// can be mistaken for the address of its payload.
+fn store_managed_scalar(
+    state: &mut InterpreterState,
+    reference: Value,
+    source: crate::instruction::Reg,
+    width: u8,
+) -> InterpreterResult<bool> {
+    let value = state.get_reg(source);
+    if state.heap.write_projected_scalar(reference, value, width)? {
+        return Ok(true);
+    }
+    if reference.is_cbgr_regref() {
+        if usize::from(width) != std::mem::size_of::<Value>() {
+            return Err(InterpreterError::InvalidOperand {
+                message: "scalar width does not match managed register storage".into(),
+            });
+        }
+        let origin = crate::interpreter::autodiff_record::register_origin(state, source);
+        super::cbgr::store_referent(state, reference, value, origin)?;
+        return Ok(true);
+    }
+    super::cbgr_helpers::require_reference_write(state, reference)?;
+    Ok(false)
 }
 
 /// MemExtended (0xBF) - Memory allocation operations.
@@ -868,19 +898,10 @@ fn mem_extended_body(
             // `unsafe` at the language level, and the reject broke every
             // ptr_write through pointer arithmetic (T0108).
             let val = state.get_reg(ptr_reg);
-            let val_value = state.get_reg(value_reg);
-            if state.heap.write_projected_scalar(val, val_value, size)? {
+            if store_managed_scalar(state, val, value_reg, size)? {
                 return Ok(DispatchResult::Continue);
             }
-            if val.is_cbgr_regref() {
-                if usize::from(size) != std::mem::size_of::<Value>() {
-                    return Err(InterpreterError::InvalidOperand {
-                        message: "scalar width does not match managed register storage".into(),
-                    });
-                }
-                let origin = crate::interpreter::autodiff_record::register_origin(state, value_reg);
-                return super::cbgr::store_referent(state, val, val_value, origin);
-            }
+            let val_value = state.get_reg(value_reg);
             let ptr: *mut u8 = if val.is_fat_ref() {
                 val.as_fat_ref().ptr()
             } else if val.is_thin_ref() {
@@ -1312,6 +1333,10 @@ fn mem_extended_body(
                     Some(crate::types::TypeId(read_u32(state)?))
                 };
             let val = state.get_reg(ptr_reg);
+            if let Some(value) = raw_managed_scalar(state, val, size, false)? {
+                state.set_reg(dst, value);
+                return Ok(DispatchResult::Continue);
+            }
             let ptr: *mut u8 = if val.is_fat_ref() {
                 val.as_fat_ref().ptr()
             } else if val.is_thin_ref() {
@@ -1428,6 +1453,9 @@ fn mem_extended_body(
                 let _record_type_id = read_u32(state)?;
             }
             let val = state.get_reg(ptr_reg);
+            if store_managed_scalar(state, val, value_reg, size)? {
+                return Ok(DispatchResult::Continue);
+            }
             let ptr: *mut u8 = if val.is_fat_ref() {
                 val.as_fat_ref().ptr()
             } else if val.is_thin_ref() {
@@ -1679,80 +1707,63 @@ unsafe {
             Ok(DispatchResult::Continue)
         }
 
-        0x20 => {
-            let dst = read_reg(state)?;
-            let addr_reg = read_reg(state)?;
-            let addr = state.get_reg(addr_reg).as_integer_compatible();
-            let v = if addr > 0 {
-                // SAFETY: caller-supplied live address (allocation-harness
-                // discipline); byte read.
-                unsafe { *(addr as *const u8) as i64 }
-            } else {
-                0
-            };
-            state.set_reg(dst, Value::from_i64(v));
-            Ok(DispatchResult::Continue)
-        }
-        0x21 => {
-            let dst = read_reg(state)?;
-            let addr_reg = read_reg(state)?;
-            let val_reg = read_reg(state)?;
-            let addr = state.get_reg(addr_reg).as_integer_compatible();
-            let v = state.get_reg(val_reg).as_integer_compatible() as u8;
-            if addr > 0 {
-                // SAFETY: as above.
-                unsafe { *(addr as *mut u8) = v };
-            }
-            state.set_reg(dst, Value::from_i64(0));
-            Ok(DispatchResult::Continue)
-        }
-        0x22 => {
-            let dst = read_reg(state)?;
-            let addr_reg = read_reg(state)?;
-            let addr = state.get_reg(addr_reg).as_integer_compatible();
-            let v = if addr > 0 {
-                // SAFETY: as above; sign-extended per the C `int` contract.
-                unsafe { *(addr as *const i32) as i64 }
-            } else {
-                0
-            };
-            state.set_reg(dst, Value::from_i64(v));
-            Ok(DispatchResult::Continue)
-        }
-        0x23 => {
-            let dst = read_reg(state)?;
-            let addr_reg = read_reg(state)?;
-            let val_reg = read_reg(state)?;
-            let addr = state.get_reg(addr_reg).as_integer_compatible();
-            let v = state.get_reg(val_reg).as_integer_compatible() as i32;
-            if addr > 0 {
-                // SAFETY: as above.
-                unsafe { *(addr as *mut i32) = v };
-            }
-            state.set_reg(dst, Value::from_i64(0));
-            Ok(DispatchResult::Continue)
-        }
-        0x24 | 0x25 => {
+        0x20..=0x25 => {
+            use super::system::{IntegerWordStorage, integer_cell};
             use crate::value::Capabilities;
 
+            // Each pair encodes a load followed by its store. Width determines
+            // the native extent and the logical conversion of a managed Int.
+            let width = match sub_op {
+                0x20 | 0x21 => 1,
+                0x22 | 0x23 => 4,
+                _ => 8,
+            };
             let dst = read_reg(state)?;
             let address = read_reg(state)?;
             let reference = state.get_reg(address);
-            if sub_op == 0x24 {
-                let (address, storage) = super::system::integer_cell(state, reference, 8, Capabilities::READ)?;
-                // SAFETY: the resolved place covers a word. Unsafe native callers supply readable storage.
-                let bits = unsafe { (address as *const u64).read_unaligned() };
-                state.set_reg(dst, Value::from_i64(storage.decode(bits)?));
+            if sub_op & 1 == 0 {
+                let (address, storage) = integer_cell(state, reference, width, Capabilities::READ)?;
+                // SAFETY: integer_cell validated the managed place and read
+                // grant. Native callers supply the requested readable bytes.
+                let value = unsafe {
+                    match (storage, width) {
+                        (IntegerWordStorage::MachineWord, 1) => i64::from((address as *const u8).read()),
+                        (IntegerWordStorage::MachineWord, 4) => i64::from((address as *const i32).read_unaligned()),
+                        _ => {
+                            let value = storage.decode((address as *const u64).read_unaligned())?;
+                            match width {
+                                1 => i64::from(value as u8),
+                                4 => i64::from(value as i32),
+                                _ => value,
+                            }
+                        }
+                    }
+                };
+                state.set_reg(dst, Value::from_i64(value));
             } else {
                 let value = read_reg(state)?;
                 let operand = state.get_reg(value);
                 let integer = operand.try_as_i64().ok_or(InterpreterError::TypeMismatch {
-                    expected: "64-bit integer", got: "non-integer value", operation: "integer word store",
+                    expected: "integer", got: "non-integer value", operation: "integer word store",
                 })?;
-                let (address, storage) = super::system::integer_cell(state, reference, 8, Capabilities::WRITE)?;
-                let bits = storage.encode_operand(operand, integer);
-                // SAFETY: managed places grant write access. Unsafe native callers supply writable storage.
-                unsafe { (address as *mut u64).write_unaligned(bits) };
+                let (address, storage) = integer_cell(state, reference, width, Capabilities::WRITE)?;
+                // SAFETY: native stores touch exactly the requested bytes.
+                // An authorized VM slot owns its whole tagged Value even when
+                // the integer payload is narrowed to a byte or signed i32.
+                unsafe {
+                    match (storage, width) {
+                        (IntegerWordStorage::MachineWord, 1) => (address as *mut u8).write(integer as u8),
+                        (IntegerWordStorage::MachineWord, 4) => (address as *mut i32).write_unaligned(integer as i32),
+                        _ => {
+                            let bits = match width {
+                                1 => Value::from_i64(i64::from(integer as u8)).bits(),
+                                4 => Value::from_i64(i64::from(integer as i32)).bits(),
+                                _ => storage.encode_operand(operand, integer),
+                            };
+                            (address as *mut u64).write_unaligned(bits);
+                        }
+                    }
+                }
                 state.set_reg(dst, Value::from_i64(0));
             }
             Ok(DispatchResult::Continue)

@@ -67,10 +67,19 @@ fn write_operand(instruction: &Instruction) -> Option<Reg> {
         Instruction::SetF { obj, .. } | Instruction::SetFieldNamed { obj, .. } => Some(*obj),
         Instruction::DerefMut { ref_reg, .. } => Some(*ref_reg),
         Instruction::RetainCopy { counter, .. } => Some(*counter),
-        Instruction::MemExtended { sub_op, operands }
-            if matches!(MemSubOpcode::from_byte(*sub_op), Some(MemSubOpcode::DerefMutRaw | MemSubOpcode::PtrWriteVolatile)) =>
-        {
+        Instruction::PtrWriteRecord { address, .. } => Some(*address),
+        Instruction::MemExtended { sub_op, operands } => {
+            use MemSubOpcode as Mem;
+
             let mut pos = 0;
+            match Mem::from_byte(*sub_op)? {
+                // Fixed-width stores return a status before the address.
+                Mem::RawStoreU8 | Mem::RawStoreI32 | Mem::RawStoreI64 => {
+                    decode_reg(operands, &mut pos).ok()?;
+                }
+                Mem::DerefMutRaw | Mem::PtrWrite | Mem::PtrWriteVolatile => {}
+                _ => return None,
+            }
             decode_reg(operands, &mut pos).ok()
         }
         _ => None,

@@ -111,6 +111,33 @@ fn raw_reference_to_a_mutable_local_supports_field_access_and_whole_value_replac
 }
 
 #[test]
+fn fixed_width_stores_check_the_address_grant_after_the_result_register() {
+    for operation in ["store_byte", "store_i32", "store_i64"] {
+        for (borrow, allowed) in [("&checked", false), ("&checked mut", true)] {
+            let source = format!(r#"
+                fn main() -> Int {{
+                    let mut original = 11;
+                    let reader = {borrow} original;
+                    let address = reader as &unsafe mut Int;
+                    unsafe {{ @intrinsic("{operation}", address, 73); }}
+                    original
+                }}
+            "#);
+            let module = source_image::module(&source);
+            let child = source_image::execute_module(module, |_| {});
+            let diagnostic = verum_common::Text::from_utf8_lossy(&child.stderr);
+            if allowed {
+                assert_eq!(child.status.code(), Some(73), "{operation}: {diagnostic}");
+            } else {
+                assert!(!child.status.success());
+                assert!(diagnostic.contains("CBGR: write through a read-only reference"),
+                    "{operation}: {:?} {diagnostic}", child.status);
+            }
+        }
+    }
+}
+
+#[test]
 fn mutable_checked_and_unsafe_borrows_keep_their_wire_permissions() {
     for tier in ["checked", "unsafe"] {
         let source = format!(r#"

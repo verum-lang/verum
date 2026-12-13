@@ -84,6 +84,25 @@ fn fixture() -> Interpreter {
     function(&mut module, "swap", &[mem(M::Swap, &[0, 1]), I::RetV]);
     function(&mut module, "value", &[I::Deref { dst: Reg(1), ref_reg: Reg(0) }, I::Ret { value: Reg(1) }]);
 
+    for (width, load, store) in [
+        (1, M::RawLoadU8, M::RawStoreU8),
+        (4, M::RawLoadI32, M::RawStoreI32),
+        (8, M::RawLoadI64, M::RawStoreI64),
+    ] {
+        function(&mut module, &format!("load{width}"), &[
+            mem(load, &[4, 0]), I::Ret { value: Reg(4) },
+        ]);
+        function(&mut module, &format!("store{width}"), &[
+            mem(store, &[4, 0, 1]), I::Ret { value: Reg(4) },
+        ]);
+    }
+    function(&mut module, "ptr_read", &[
+        mem(M::PtrRead, &[4, 0, 8]), I::Ret { value: Reg(4) },
+    ]);
+    function(&mut module, "ptr_write", &[
+        mem(M::PtrWrite, &[0, 1, 8]), I::RetV,
+    ]);
+
     for width in [1, 2, 4, 8] {
         function(&mut module, &format!("atomic_load{width}"), &[
             I::AtomicLoad { dst: Reg(4), ptr: Reg(0), ordering: 1, size: width },
@@ -417,6 +436,75 @@ fn scalar_projection_never_exports_an_unchecked_address() {
     let mut vm = fixture();
     let (_, projection) = field(&mut vm, Value::from_i64(7));
     assert!(projection.try_as_thin_ref().is_none());
+}
+
+#[test]
+fn fixed_width_operations_preserve_projection_grants_and_adjacent_cells() {
+    for (load, store, value) in [
+        ("load1", "store1", 254),
+        ("load4", "store4", -42),
+        ("load8", "store8", i64::MIN + 1),
+        ("ptr_read", "ptr_write", 73),
+    ] {
+        let mut vm = fixture();
+        let (owner, slot) = field(&mut vm, Value::from_i64(7));
+        let reader = call(&mut vm, "readonly", &[slot]).unwrap();
+        let writer = call(&mut vm, "writeonly", &[slot]).unwrap();
+        let operand = Value::from_i64(value);
+        denied(call(&mut vm, store, &[reader, operand]), Capabilities::WRITE);
+        denied(call(&mut vm, load, &[writer]), Capabilities::READ);
+        assert_slots(&owner, Value::from_i64(7));
+        call(&mut vm, store, &[writer, operand]).unwrap();
+        assert_eq!(call(&mut vm, load, &[reader]).unwrap().try_as_i64(), Some(value));
+        assert_slots(&owner, operand);
+    }
+}
+
+#[test]
+fn narrow_integer_operations_validate_packed_width_and_lifetime() {
+    let mut vm = fixture();
+    let (_, backing, _, byte) = packed(&mut vm);
+    let reader = call(&mut vm, "readonly", &[byte]).unwrap();
+    assert_eq!(call(&mut vm, "load1", &[reader]).unwrap().try_as_i64(), Some(254));
+    denied(call(&mut vm, "store1", &[reader, Value::from_i64(0)]), Capabilities::WRITE);
+    invalid(call(&mut vm, "load4", &[byte]));
+    invalid(call(&mut vm, "store4", &[byte, Value::from_i64(0)]));
+    assert_bytes(&backing, 254);
+    call(&mut vm, "store1", &[byte, Value::from_i64(257)]).unwrap();
+    assert_bytes(&backing, 1);
+    // SAFETY: only the revoked ticket is used after retiring the backing.
+    unsafe { vm.state.heap.free(backing) };
+    stale(call(&mut vm, "load1", &[byte]));
+    stale(call(&mut vm, "store1", &[byte, Value::from_i64(0)]));
+}
+
+#[test]
+fn narrow_native_access_accepts_pointer_and_integer_addresses_without_alignment() {
+    let mut vm = fixture();
+    for integer_address in [false, true] {
+        let mut bytes = [0x55_u8; 8];
+        let pointer = bytes.as_mut_ptr().wrapping_add(1);
+        let address = if integer_address {
+            Value::from_i64(pointer as i64)
+        } else {
+            Value::from_ptr(pointer)
+        };
+        let operand = Value::from_i64(0xffff_ffd6);
+        let stored = call(&mut vm, "store4", &[address, operand]).unwrap();
+        assert_eq!(stored.try_as_i64(), Some(0));
+        assert_eq!(&bytes[1..5], &(-42_i32).to_ne_bytes());
+        assert_eq!(call(&mut vm, "load4", &[address]).unwrap().try_as_i64(), Some(-42));
+        let previous = bytes;
+        call(&mut vm, "store1", &[address, Value::from_i64(-1)]).unwrap();
+        assert_eq!(call(&mut vm, "load1", &[address]).unwrap().try_as_i64(), Some(255));
+        assert_eq!(bytes[0], 0x55);
+        assert_eq!(&bytes[2..], &previous[2..]);
+        assert_eq!(&bytes[5..], &[0x55; 3]);
+    }
+    for address in [Value::from_i64(-1), Value::nil(), Value::from_i64(0)] {
+        assert!(call(&mut vm, "load4", &[address]).is_err());
+        assert!(call(&mut vm, "store1", &[address, Value::from_i64(7)]).is_err());
+    }
 }
 
 #[test]

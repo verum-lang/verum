@@ -307,13 +307,14 @@ fn scalar_cell(
             } else if reference.is_nil() {
                 return Err(InterpreterError::NullPointer);
             } else {
-                reference
-                    .try_as_i64()
-                    .ok_or(InterpreterError::TypeMismatch {
-                        expected: "integer cell address",
-                        got: "non-address",
-                        operation: "integer cell access",
-                    })? as usize
+                let raw = reference.try_as_i64().ok_or(InterpreterError::TypeMismatch {
+                    expected: "integer cell address",
+                    got: "non-address",
+                    operation: "integer cell access",
+                })?;
+                usize::try_from(raw).map_err(|_| InterpreterError::InvalidOperand {
+                    message: "integer cell address is outside the native address range".into(),
+                })?
             };
             (address, IntegerWordStorage::at(state, address))
         };

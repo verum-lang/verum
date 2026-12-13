@@ -3841,13 +3841,13 @@ fn cbgr_extended_body(
                         .ok_or_else(|| InterpreterError::InvalidOperand {
                             message: "addressed register differs from its declared scalar type".into(),
                         })?;
-                    raw = if super::cbgr_helpers::is_cbgr_ref_mutable(src) {
-                        Value::from_ptr(address)
-                    } else {
-                        Value::from_thin_ref(crate::value::ThinRef::new(
-                            address, 0, state.heap.current_epoch(), Capabilities::READ_ONLY,
-                        ))
-                    };
+                    // A shared borrow still names a register, even after its scalar
+                    // bytes have been exposed. Keep its slot and permissions so a
+                    // load can resolve the cell and a store must check WRITE.
+                    // The cell has no bridge allocation header for a ThinRef.
+                    if super::cbgr_helpers::is_cbgr_ref_mutable(src) {
+                        raw = Value::from_ptr(address);
+                    }
                 }
             }
             state.set_reg(dst, raw);
