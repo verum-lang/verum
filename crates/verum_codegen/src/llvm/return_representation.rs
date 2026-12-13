@@ -1467,13 +1467,12 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                     may_write = true;
                     state.invalidate_storage();
                 }
-                I::Ref { dst, src } | I::RefMut { dst, src } => {
+                I::Ref { dst, src } => {
                     use_input(*src, 8, &state);
-                    let shared_slot = matches!(instruction, I::Ref { .. })
-                        && sites.get(&pc).is_some_and(|sites| {
-                            sites.contains(&ReferenceSiteKind::FreshSharedSpill(dst.0))
-                                || sites.contains(&ReferenceSiteKind::SlotOutput(dst.0))
-                        });
+                    let shared_slot = sites.get(&pc).is_some_and(|sites| {
+                        sites.contains(&ReferenceSiteKind::FreshSharedSpill(dst.0))
+                            || sites.contains(&ReferenceSiteKind::SlotOutput(dst.0))
+                    });
                     write = Some((*dst, if shared_slot { R::SharedLocalSlot } else { R::Unknown }));
                 }
                 I::CmpG { dst, a, b, .. } => {
@@ -1508,7 +1507,10 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                     use_input(*ref_reg, if identity { 1 } else { 2 }, &state);
                     write = Some((*dst, R::Unknown));
                 }
-                I::RefObj { dst, src } => {
+                // A mutable reborrow can pass through an existing place. Follow
+                // only the exact emitted input/output pair: a spill or a fresh
+                // slot is not evidence that the source address was forwarded.
+                I::RefMut { dst, src } | I::RefObj { dst, src } => {
                     let value = if sites.get(&pc).is_some_and(|sites| {
                         sites.contains(&ReferenceSiteKind::PassthroughOutput {
                             register: dst.0,

@@ -482,3 +482,40 @@ fn qualified_hash_dispatch_requires_actual_slots_even_with_matching_linkage_name
 fn int_hash_selects_the_materialized_default_or_override_by_receiver() {
     source_image::run(&qualified_hash_source());
 }
+
+#[test]
+fn root_protocol_identity_requires_an_exact_owner_after_reload() {
+    let mut image = roundtrip(&canonical_hash_declarations());
+    let selector = image.strings.lookup("dyn:Hasher.write_int").expect("root selector");
+    let protocol = image.types.iter().find(|ty| image.get_string(ty.name) == Some("Hasher")).unwrap().id;
+    let bound = image.nominal_protocol_receiver(selector).unwrap().expect("root declaration");
+    assert_eq!(bound.bounds[0].protocol.0, protocol.0);
+    let imported = image.intern_string("foreign");
+    let index = image.type_index_by_id(protocol).unwrap();
+    image.types[index].origin_module = Some(imported);
+    assert!(image.nominal_protocol_receiver(selector).unwrap().is_none());
+    let qualified = image.intern_string("dyn:foreign.Hasher.write_int");
+    assert_eq!(image.nominal_protocol_receiver(qualified).unwrap().unwrap().bounds[0].protocol.0, protocol.0);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn root_protocol_write_reaches_the_record_and_preserves_a_scalar_place() {
+    source_image::run(r#"
+        type Sink is protocol { fn push(&mut self, n: Int); };
+        type Bucket is { count: Int };
+        implement Sink for Bucket {
+            fn push(&mut self, n: Int) { self.count += n; }
+        }
+        fn feed(target: &mut Sink, n: Int) { target.push(n); }
+        fn update(slot: &mut Int) { *slot = 31; }
+        fn main() -> Int {
+            let mut item = Bucket { count: 42 };
+            let mut n: Int = 0;
+            update(&mut n);
+            if n != 31 { return 1; }
+            feed(&mut item, n);
+            item.count
+        }
+    "#);
+}

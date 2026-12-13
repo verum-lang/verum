@@ -1793,9 +1793,15 @@ impl VbcModule {
         let Some((owner, _)) = self.get_string(selector)
             .and_then(|name| name.strip_prefix("dyn:"))
             .and_then(|name| name.rsplit_once('.'))
-            .filter(|(owner, _)| owner.contains('.'))
         else { return Ok(None) };
-        let declaration = self.qualified_declaration_id(owner).flatten()
+        // In the anonymous root the complete protocol name contains no dot.
+        // Never promote a foreign leaf into a root declaration. Legacy selectors
+        // without such a declaration do not establish an object bound.
+        let identity = self.qualified_declaration_id(owner);
+        if !owner.contains('.') && identity.is_none() {
+            return Ok(None);
+        }
+        let declaration = identity.flatten()
             .and_then(|id| self.get_type(id))
             .filter(|ty| ty.kind == TypeKind::Protocol && ty.type_params.is_empty())
             .ok_or_else(|| Text::from(format!(
