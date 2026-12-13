@@ -4776,6 +4776,7 @@ impl TypeChecker {
     fn define_builtin_value(&mut self, name: impl Into<Text>, mut scheme: TypeScheme) {
         let name = name.into();
         scheme.builtin_drop = name.as_str() == "drop";
+        scheme.builtin_comparison_assertion = matches!(name.as_str(), "assert_eq" | "assert_ne");
         if matches!(name.as_str(), "panic" | "unreachable")
             && let Some(operation) = verum_vbc::intrinsics::lookup_intrinsic(&name)
             && matches!(operation.intrinsic.strategy,
@@ -6841,7 +6842,8 @@ impl TypeChecker {
         // Explicit imports and lexical bindings select their own declarations.
         let assertion = self.glob_imports_stack.first().is_some_and(|path|
             path.as_str() == verum_ast::prelude::IMPLICIT_PRELUDE)
-            && self.ctx.env.lookup(name).is_some_and(|existing| existing.builtin_assertion);
+            && self.ctx.env.lookup(name).is_some_and(|existing|
+                existing.builtin_assertion || existing.builtin_comparison_assertion);
         let should_skip = if assertion || META_REFLECTION_BUILTIN_NAMES.contains(&name) {
             self.ctx.env.lookup(name).is_some()
         } else if IO_AND_NUMERIC_BUILTIN_NAMES.contains(&name) {

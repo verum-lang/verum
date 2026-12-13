@@ -369,6 +369,8 @@ pub struct TypeScheme {
     pub(crate) builtin_trap_arity: Option<usize>,
     /// This binding executes the assertion instruction, including its Unit result.
     pub(crate) builtin_assertion: bool,
+    /// The two-operand assertion still needs a proof for the selected equality.
+    pub(crate) builtin_comparison_assertion: bool,
     /// Only the registered drop operation consumes its input without storing it.
     /// A source function with the same name or signature has no such proof.
     pub(crate) builtin_drop: bool,
@@ -770,6 +772,7 @@ impl TypeScheme {
             readonly_callback_captures: false,
             builtin_trap_arity: None,
             builtin_assertion: false,
+            builtin_comparison_assertion: false,
             builtin_drop: false,
             explicit_method_vars: None,
             value_parameters: List::new(),

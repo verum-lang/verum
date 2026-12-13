@@ -836,6 +836,19 @@ impl Visitor for Calls<'_> {
                     .lookup_call_target(expression.span)
                     .map(|ty| self.checker.unifier.apply(ty));
                 let requirement = match target.as_ref() {
+                    // The VBC comparison of scalar operands cannot invoke a user
+                    // equality method. Keep visiting operands, including calls
+                    // that suspend. Generic and nominal equality remain open.
+                    Some(Type::Function { params, .. })
+                        if self.checker.type_registry.is_comparison_assertion(expression.span)
+                        && matches!(&expression.kind, ExprKind::Call { func, args, .. }
+                            if args.len() == 2 && matches!(&func.kind, ExprKind::Path(path)
+                                if path.as_ident().is_some()))
+                        && params.len() == 2 && params[0] == params[1]
+                        && matches!(params[0], Type::Int | Type::Bool | Type::Float | Type::Char) =>
+                    {
+                        PropertyRequirement::source_callable(false)
+                    }
                     Some(Type::Function {
                         properties: Some(known),
                         ..

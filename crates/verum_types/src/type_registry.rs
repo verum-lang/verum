@@ -93,6 +93,7 @@ struct CallTarget {
     bound_member: Option<BoundMember>,
     /// True only when the call resolved to a logical `ItemKind::Axiom` declaration.
     logical_axiom: bool,
+    comparison_assertion: bool,
 }
 
 /// Registry mapping AST nodes to inferred types
@@ -723,6 +724,9 @@ impl TypeRegistry {
         let logical_axiom = scheme.is_some_and(|s| s.is_logical_axiom)
             && !span.is_empty()
             && previous.is_none_or(|target| target.ty == ty && target.logical_axiom);
+        let comparison_assertion = scheme.is_some_and(|s| s.builtin_comparison_assertion)
+            && !span.is_empty()
+            && previous.is_none_or(|target| target.ty == ty && target.comparison_assertion);
         self.call_targets.insert(span, CallTarget {
             unsafe_name: previous.and_then(|selected| selected.unsafe_name.clone()),
             ty,
@@ -736,6 +740,7 @@ impl TypeRegistry {
             constructed_value: same_rule.then_some(constructed_value).flatten(),
             bound_member,
             logical_axiom,
+            comparison_assertion,
         });
     }
 
@@ -761,6 +766,10 @@ impl TypeRegistry {
 
     pub(crate) fn bound_member(&self, span: Span) -> Option<&BoundMember> {
         self.call_targets.get(&span)?.bound_member.as_ref()
+    }
+
+    pub(crate) fn is_comparison_assertion(&self, span: Span) -> bool {
+        self.call_targets.get(&span).is_some_and(|target| target.comparison_assertion)
     }
 
     pub(crate) fn is_logical_axiom_call(&self, span: Span) -> bool {

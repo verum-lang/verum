@@ -1325,3 +1325,16 @@ fn the_selected_builtin_assertion_does_not_suspend_or_hide_calls_in_its_argument
         assert_callback_check(registry(&[("client", client)]), accepts, client);
     }
 }
+
+#[test]
+fn scalar_comparison_assertions_require_the_selected_builtin_and_synchronous_operands() {
+    for (client, accepts) in [
+        ("fn client_fn() { let check: fn(&Int) = |n:&Int| { assert_eq(*n, 42); }; }", true),
+        ("fn client_fn() { let check: fn(Bool) = |n:Bool| { assert_ne(n, false); }; }", true),
+        ("fn client_fn(assert_eq: async fn(Int, Int)) { let check: fn() = || assert_eq(7, 7); }", false),
+        ("fn client_fn(probe: async fn() -> Int) { let check: fn() = || assert_ne(probe(), 7); }", false),
+        ("type Token is { value: Int }; fn client_fn() { let check: fn(Token, Token) = |x:Token, y:Token| { assert_eq(x, y); }; }", false),
+    ] {
+        assert_callback_check(registry(&[("client", client)]), accepts, client);
+    }
+}
