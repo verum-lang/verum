@@ -1352,6 +1352,11 @@ one module and therefore never seeded",
         // Constants use the same source graph as callable and nominal
         // interfaces. A homonymous declaration in another platform does not
         // remove this owner's identity or supply its value.
+        // Stage 1 may have registered a prelude alias alongside the owned
+        // constant. Upgrade both bindings by declaration ID. Leaving the
+        // alias behind emits a call to an ownerless stub in consumers
+        // compiled before the declaring module (e.g. Int.MAX in core.mem).
+        let mut promoted_constants = verum_common::Map::new();
         for (index, (canonical, mut info)) in declarations.export_constant_declarations()?.into_iter().enumerate() {
             let index = u32::try_from(index).map_err(|_| anyhow::anyhow!("constant declaration count exceeds VBC IDs"))?;
             let id = verum_vbc::stub_ranges::STAGE4_BASE.checked_sub(index)
@@ -1366,7 +1371,18 @@ one module and therefore never seeded",
                 info.return_type = None;
             }
             info.yield_type = None;
-            self.global_function_registry.insert(canonical.to_string(), info);
+            if let Some(previous) = self.global_function_registry.get(canonical.as_str())
+                && previous.is_const
+                && verum_vbc::stub_ranges::in_stage1(previous.id.0)
+            {
+                promoted_constants.insert(previous.id, info.clone());
+            }
+            self.global_function_registry.insert(canonical.into_string(), info);
+        }
+        for binding in self.global_function_registry.values_mut() {
+            if binding.is_const && let Some(info) = promoted_constants.get(&binding.id) {
+                *binding = info.clone();
+            }
         }
         declarations.publish_source_exports(&mut source_exports);
         self.global_foreign_interfaces = Arc::new(foreign);

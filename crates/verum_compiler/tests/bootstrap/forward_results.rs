@@ -284,3 +284,85 @@ fn file_mounted_archive_publication_refuses_an_invalid_dependency_name() {
     let error = pipeline.build_stdlib_archive(&config).unwrap_err();
     assert!(format!("{error:#}").contains("module mounted has an invalid dependency string index"), "{error:#}");
 }
+
+#[test]
+fn associated_constant_alias_tracks_the_declaration_before_the_provider_body() {
+    // Change the declared limit as a control against folding the builtin
+    // value by spelling. A second receiver owns a different MAX.
+    for limit in [i64::MAX, 41] {
+        let files = [
+            (
+                "core.base.primitives",
+                format!("implement Int {{ public const MAX: Int = {limit}; }}"),
+            ),
+            (
+                "core.other",
+                "implement Int32 { public const MAX: Int = 83; }".to_owned(),
+            ),
+            (
+                "core.mem.arena",
+                "public fn probe() -> Int { Int.MAX }".to_owned(),
+            ),
+        ]
+        .map(|(owner, body)| {
+            let source = format!("module {owner}; {body}");
+            let ast = Parser::new(&source).parse_module().unwrap();
+            let file = OwnedSourceFile {
+                path: PathBuf::from(format!("{owner}.vr")),
+                owner: owner.into(),
+                ast,
+            };
+            (owner.to_owned(), List::from_iter([file]).into())
+        });
+        let mut session = Session::new(Default::default());
+        let config = CoreConfig::new(".");
+        let mut pipeline = CompilationPipeline::new_core(&mut session, config.clone());
+        pipeline
+            .pre_register_canonical_static_methods(&files)
+            .unwrap();
+        pipeline.pre_register_source_free_functions(&files).unwrap();
+        pipeline
+            .collect_core_declaration_interfaces(
+                &files,
+                &config,
+                &verum_ast::cfg::TargetConfig::host(),
+            )
+            .unwrap();
+        let registry = &pipeline.global_function_registry;
+        assert_eq!(
+            registry["Int.MAX"].id,
+            registry["core.base.primitives.Int.MAX"].id
+        );
+        assert_eq!(
+            registry["Int32.MAX"].id,
+            registry["core.other.Int32.MAX"].id
+        );
+        assert_ne!(registry["Int.MAX"].id, registry["Int32.MAX"].id);
+
+        // No provider bodies have been compiled. Exercise the actual
+        // consumer lookup and the serialized bytecode, not just the table.
+        let mut codegen =
+            VbcCodegen::with_config(verum_vbc::codegen::CodegenConfig::new("core.mem"));
+        codegen.set_source_exports(pipeline.global_source_exports.clone());
+        codegen.import_functions(registry);
+        let consumer = &files[2].1[0];
+        let units = [(consumer.owner.as_str(), &consumer.ast)];
+        codegen.collect_owned_unit_declarations(&units).unwrap();
+        codegen.resolve_pending_imports();
+        codegen
+            .compile_owned_unit_items(&units, verum_vbc::codegen::ItemFailurePolicy::Strict)
+            .unwrap();
+        let module = codegen.finalize_module().unwrap();
+        let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+        let decoded = verum_vbc::deserialize::deserialize_module(&bytes).unwrap();
+        assert!(decoded.external_function_names.is_empty());
+        let entry = decoded
+            .find_function_by_name("core.mem.arena.probe")
+            .unwrap();
+        let mut vm = verum_vbc::interpreter::Interpreter::new(decoded.into());
+        assert_eq!(
+            vm.execute_function(entry).unwrap().try_as_i64(),
+            Some(limit)
+        );
+    }
+}
