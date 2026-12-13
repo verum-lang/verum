@@ -110,7 +110,7 @@ impl<'s> CompilationPipeline<'s> {
         self.apply_resolved_call_targets(&mut checked);
         let (entry, siblings) = self.materialize_codegen_sources(&checked, Some(&parsed))?;
         crate::single_module::compile_unit_with_stdlib(
-            &entry, &siblings, CodegenConfig::new("test"), true,
+            &entry, &siblings, CodegenConfig::new("test").with_target(self.session.target_config().clone()), true,
             |codegen| self.seed_codegen_sources(codegen, &entry, &siblings),
         ).map(Arc::new)
     }

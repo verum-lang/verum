@@ -37,9 +37,9 @@ use rayon::prelude::*;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use verum_common::{List, Text};
+use verum_common::{List, Map, Text};
 use verum_vbc::module::VbcModule;
 
 mod event;
@@ -51,11 +51,12 @@ use crate::config::Manifest;
 use crate::error::{CliError, Result};
 use crate::tier::Tier;
 use crate::ui;
-use verum_ast::{FileId, ItemKind};
+use verum_ast::{CfgEvaluator, FileId, ItemKind, Span};
 use verum_compiler::options::{CompilerOptions, OutputFormat, VerifyMode};
 use verum_compiler::pipeline::CompilationPipeline;
 use verum_compiler::session::Session;
 use verum_fast_parser::VerumParser;
+#[cfg(test)]
 use verum_lexer::Lexer;
 
 // --------------------------------------------------------------------
@@ -238,16 +239,31 @@ pub fn execute(opts: TestOptions) -> Result<()> {
 
     // Discovery
     let test_files = find_test_files(&manifest_dir)?;
-    if test_files.is_empty() {
+    if test_files.is_empty() && !matches!(opts.format, TestFormat::Json) {
         if !quiet {
             ui::warn("No test files found in tests/");
         }
         return Ok(());
     }
 
+    // Discovery, interpreter and native codegen must select the same declarations.
+    let compiler_options = CompilerOptions {
+        test_mode: true,
+        cfg_features: manifest
+            .features
+            .get(&Text::from("default"))
+            .cloned()
+            .unwrap_or_default(),
+        language_features,
+        optimization_level: if opts.release { 3 } else { 0 },
+        output_format: OutputFormat::Human,
+        verify_mode: VerifyMode::Runtime,
+        ..Default::default()
+    };
+    let discovery = Session::new(compiler_options.clone());
     let mut all: Vec<Test> = Vec::new();
     for f in &test_files {
-        for t in discover_tests(f)? {
+        for t in discover_tests(f, discovery.cfg_evaluator())? {
             all.push(t);
         }
     }
@@ -324,9 +340,9 @@ pub fn execute(opts: TestOptions) -> Result<()> {
         deny_warnings: manifest.test.deny_warnings,
         coverage: opts.coverage || manifest.test.coverage,
         nocapture: opts.nocapture,
-        language_features,
+        compiler_options,
+        modules: Default::default(),
         tier: opts.tier,
-        release: opts.release,
         verify_mode_override: opts.verify.as_ref().and_then(|v| {
             // Map the string-form CLI flag onto the typed enum. We
             // ignore unrecognised values (return None) instead of
@@ -546,7 +562,7 @@ pub fn execute(opts: TestOptions) -> Result<()> {
                 .rsplit_once("::")
                 .map(|(p, _)| p.to_string())
                 .unwrap_or_else(|| tests[0].name.to_string());
-            run_interp_file_subprocess(&prefix, tests, ignore_mode, &opts.skip)
+            run_interp_file_subprocess(&prefix, tests, ignore_mode, &opts.skip, opts.release)
         };
         let batches: Vec<Vec<(Text, TestResult)>> = match &pool {
             Some(p) => p.install(|| file_order.par_iter().map(run_batch).collect()),
@@ -577,7 +593,7 @@ pub fn execute(opts: TestOptions) -> Result<()> {
                 p.install(|| {
                     active
                         .par_iter()
-                        .map(|t| (t.name.clone(), run_aot_subprocess(t)))
+                        .map(|t| (t.name.clone(), run_aot_subprocess(t, opts.release)))
                         .collect()
                 })
             } else {
@@ -594,7 +610,7 @@ pub fn execute(opts: TestOptions) -> Result<()> {
         // `verum build` configuration — terminating the recursion.
         None if opts.tier == Tier::Aot && !aot_child => active
             .iter()
-            .map(|t| (t.name.clone(), run_aot_subprocess(t)))
+            .map(|t| (t.name.clone(), run_aot_subprocess(t, opts.release)))
             .collect(),
         None => active.iter().map(|t| run_one(t)).collect(),
         }
@@ -1061,14 +1077,10 @@ struct TestRunCfg {
     deny_warnings: bool,
     coverage: bool,
     nocapture: bool,
-    language_features: verum_compiler::language_features::LanguageFeatures,
+    compiler_options: CompilerOptions,
+    // Limit compiled modules to this invocation and its feature selection.
+    modules: TestModuleCache,
     tier: Tier,
-    /// Mirror of `TestOptions.release` — when true, the AOT path
-    /// compiles tests at the highest optimization level instead of
-    /// the default. Closes the inert-defense pattern around the CLI
-    /// `--release` flag for `verum test`: pre-fix the flag landed
-    /// on TestOptions but never reached CompilerOptions.
-    release: bool,
     /// Mirror of `TestOptions.verify` — when set, overrides the
     /// default per-test `verify_mode`. Recognised values: `runtime`
     /// / `static` / `proof` (case-insensitive). Unrecognised values
@@ -1147,7 +1159,7 @@ struct TestFailure {
 /// test, so it runs in-process and does NOT recurse. Pass/fail is read
 /// from its named result and process status. The worker reports the test
 /// streams separately from its own compiler diagnostics.
-fn run_aot_subprocess(test: &Test) -> TestResult {
+fn run_aot_subprocess(test: &Test, release: bool) -> TestResult {
     let start = Instant::now();
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("verum"));
     let mut cmd = Command::new(&exe);
@@ -1160,6 +1172,9 @@ fn run_aot_subprocess(test: &Test) -> TestResult {
         .arg(test.name.as_str())
         .arg("--format")
         .arg("json");
+    if release {
+        cmd.arg("--release");
+    }
     // T0365: the parent already SELECTED this test; when it is
     // `@ignore`'d (an --ignored / --include-ignored run) the child's
     // own default-mode selection must not re-skip it — pre-fix the
@@ -1210,6 +1225,7 @@ fn run_interp_file_subprocess(
     expected: &[&Test],
     ignore_mode: IgnoreMode,
     skip: &[Text],
+    release: bool,
 ) -> Vec<(Text, TestResult)> {
     let start = Instant::now();
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("verum"));
@@ -1252,6 +1268,9 @@ fn run_interp_file_subprocess(
     // the parent selected (`--ignored` → "0 passed; N ignored"), and
     // ran tests the parent's `--skip` excluded (widening a crash's
     // blast radius past the user's selection).
+    if release {
+        cmd.arg("--release");
+    }
     for a in ignore_mode.child_args() {
         cmd.arg(a);
     }
@@ -1353,7 +1372,7 @@ fn run_interp_file_subprocess(
             }
             solo_results.insert(
                 t.name.as_str().to_string(),
-                run_interp_single_subprocess(&exe, t.name.as_str(), ignore_mode, skip),
+                run_interp_single_subprocess(&exe, t.name.as_str(), ignore_mode, skip, release),
             );
         }
     }
@@ -1396,6 +1415,7 @@ fn run_interp_single_subprocess(
     name: &str,
     ignore_mode: IgnoreMode,
     skip: &[Text],
+    release: bool,
 ) -> TestResult {
     let start = Instant::now();
     let mut cmd = Command::new(exe);
@@ -1406,6 +1426,9 @@ fn run_interp_single_subprocess(
         .arg("--exact")
         .arg("--filter")
         .arg(name);
+    if release {
+        cmd.arg("--release");
+    }
     for a in ignore_mode.child_args() {
         cmd.arg(a);
     }
@@ -1426,6 +1449,13 @@ fn run_interp_single_subprocess(
 }
 
 fn run_single_test(test: &Test, target_dir: &Path, cfg: &TestRunCfg) -> TestResult {
+    if let Err(error) = &test.declaration {
+        return TestResult::CompileError {
+            process: ProcessDiagnostics::default(),
+            duration: Duration::ZERO,
+            error: error.to_string(),
+        };
+    }
     if let Some(prop) = &test.property {
         // When the manifest disables property testing, we treat any
         // test carrying `@property(...)` as a configured skip rather
@@ -1754,7 +1784,7 @@ fn run_test_property(
     // `run_test_interpret`, memoised per file and active test selection so an N-property file — or a file mixing @test and @property —
     // compiles exactly once.  This unification fixes the prior
     // archive-const codegen miss (see `build_test_module`).
-    let module = match compiled_test_module(test) {
+    let (module, fid) = match compiled_test_entry(test, cfg) {
         Ok(m) => m,
         Err(error) => {
             return TestResult::CompileError {
@@ -1782,7 +1812,7 @@ fn run_test_property(
             // Already the user's chosen seed — nothing to journal.
             seed_journal: None,
         };
-        let outcome = run_property(&module, prop, &cfg_run);
+        let outcome = run_property(&module, fid, prop, &cfg_run);
         return match outcome.failure {
             Some(f) => TestResult::Fail {
                 duration: start.elapsed(),
@@ -1851,7 +1881,7 @@ fn run_test_property(
             // Replay seeds are already durable in the DB — no journal.
             seed_journal: None,
         };
-        let outcome = run_property(&module, prop, &cfg);
+        let outcome = run_property(&module, fid, prop, &cfg);
         if let Some(f) = outcome.failure {
             return TestResult::Fail {
                 duration: start.elapsed(),
@@ -1898,7 +1928,7 @@ fn run_test_property(
         pinned_seed: pinned.is_some(),
         seed_journal: Some(journal.clone()),
     };
-    let outcome = run_property(&module, prop, &cfg);
+    let outcome = run_property(&module, fid, prop, &cfg);
     if let Some(f) = outcome.failure {
         let msg = format!(
             "property failed after {} iterations\n  seed: {}\n  original: ({})\n  shrunk: ({}) [{} shrink steps]\n  error: {}\n  replay: {}",
@@ -2017,7 +2047,7 @@ fn run_test_aot(test: &Test, target_dir: &Path, cfg: &TestRunCfg) -> TestResult 
     } else {
         None
     };
-    let test_input = synthesise_test_input_with_crate_root(
+    let test_input = match synthesise_test_input_with_crate_root(
         &test.file,
         target_dir,
         test.fn_name.as_deref(),
@@ -2032,8 +2062,17 @@ fn run_test_aot(test: &Test, target_dir: &Path, cfg: &TestRunCfg) -> TestResult 
             keep_ignored_fn,
             case_args,
         )
-    })
-    .unwrap_or_else(|| test.file.clone());
+    }) {
+        Some(path) => path,
+        None if test.fn_name.is_none() => test.file.clone(),
+        None => {
+            return TestResult::CompileError {
+                process: ProcessDiagnostics::default(),
+                duration: start.elapsed(),
+                error: format!("cannot synthesize a runner for `{}`", test.name),
+            };
+        }
+    };
 
     // Wire CLI `--verify` and `--release` into the compilation:
     //  * `verify_mode_override` overrides the default Runtime mode
@@ -2041,7 +2080,6 @@ fn run_test_aot(test: &Test, target_dir: &Path, cfg: &TestRunCfg) -> TestResult 
     //  * `release = true` lifts the optimization level to 3,
     //  matching `verum build --release` semantics.
     let verify_mode = cfg.verify_mode_override.unwrap_or(VerifyMode::Runtime);
-    let optimization_level = if cfg.release { 3 } else { 0 };
     let options = CompilerOptions {
         input: test_input,
         output: output_path.clone(),
@@ -2049,9 +2087,7 @@ fn run_test_aot(test: &Test, target_dir: &Path, cfg: &TestRunCfg) -> TestResult 
         output_format: OutputFormat::Human,
         coverage: cfg.coverage,
         lint_config,
-        language_features: cfg.language_features.clone(),
-        optimization_level,
-        ..Default::default()
+        ..cfg.compiler_options.clone()
     };
     let mut session = Session::new(options);
     let mut pipeline = CompilationPipeline::new(&mut session);
@@ -2442,8 +2478,7 @@ fn unique_merged_stem(
 /// bug "AOT exit code 1, no diagnostic" failure mode.
 ///
 /// Returns `None` only when `test_fn_name` is `None` (no @test to
-/// invoke) or when filesystem write fails — in both cases the
-/// caller falls through to the raw test file.
+/// invoke) or when filesystem write fails. A named test requires a runner.
 fn synthesise_test_main_only(
     test_file: &Path,
     target_dir: &Path,
@@ -2489,21 +2524,27 @@ fn test_crate_root_path(test_file: &Path) -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
-type CachedModule = std::result::Result<Arc<VbcModule>, String>;
+type CachedModule = std::result::Result<(Arc<VbcModule>, FileId), String>;
+type ModuleSlot = Arc<Mutex<Option<CachedModule>>>;
+type TestModuleCache = Arc<Mutex<Map<(PathBuf, Option<Text>), ModuleSlot>>>;
 
 /// Active tests share one checked module. An explicitly selected ignored test
 /// includes its own declaration and therefore has a distinct compilation unit.
-fn compiled_test_module(test: &Test) -> CachedModule {
-    type Slot = Arc<Mutex<Option<CachedModule>>>;
-    static CACHE: OnceLock<Mutex<HashMap<(PathBuf, Option<Text>), Slot>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let canon = test.file.canonicalize().unwrap_or_else(|_| test.file.clone());
-    let keep = if test.ignored { test.fn_name.as_deref() } else { None };
+fn compiled_test_module(test: &Test, cfg: &TestRunCfg) -> CachedModule {
+    let canon = test
+        .file
+        .canonicalize()
+        .unwrap_or_else(|_| test.file.clone());
+    let keep = if test.ignored {
+        test.fn_name.as_deref()
+    } else {
+        None
+    };
     let key = (canon, keep.map(Text::from));
 
     // Brief outer-lock window: fetch or create this file's slot.
-    let slot: Slot = {
-        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let slot: ModuleSlot = {
+        let mut guard = cfg.modules.lock().unwrap_or_else(|e| e.into_inner());
         guard
             .entry(key)
             .or_insert_with(|| Arc::new(Mutex::new(None)))
@@ -2516,7 +2557,8 @@ fn compiled_test_module(test: &Test) -> CachedModule {
     if let Some(cached) = slot_guard.as_ref() {
         return cached.clone();
     }
-    let built = build_test_module(&test.file, keep).map_err(|err| err.to_string());
+    let built =
+        build_test_module(&test.file, keep, &cfg.compiler_options).map_err(|err| err.to_string());
     *slot_guard = Some(built.clone());
     built
 }
@@ -2524,7 +2566,7 @@ fn compiled_test_module(test: &Test) -> CachedModule {
 fn is_ignored_test(function: &verum_ast::decl::FunctionDecl) -> bool {
     let attrs = &function.attributes;
     attrs.iter().any(|attr| matches!(attr.name.as_str(), "ignore" | "ignored"))
-        && attrs.iter().any(|attr| matches!(attr.name.as_str(), "test" | "property"))
+        && attrs.iter().any(|attr| matches!(attr.name.as_str(), "test" | "test_case" | "property"))
 }
 
 fn retain_selected_tests(module: &mut verum_ast::Module, keep: Option<&str>) {
@@ -2536,15 +2578,17 @@ fn retain_selected_tests(module: &mut verum_ast::Module, keep: Option<&str>) {
     });
 }
 
-fn build_test_module(test_file: &Path, keep: Option<&str>) -> anyhow::Result<Arc<VbcModule>> {
+fn build_test_module(
+    test_file: &Path,
+    keep: Option<&str>,
+    base: &CompilerOptions,
+) -> anyhow::Result<(Arc<VbcModule>, FileId)> {
     use anyhow::Context;
 
     let root_path = test_crate_root_path(test_file);
     let options = CompilerOptions {
         input: root_path.as_deref().unwrap_or(test_file).to_path_buf(),
-        output_format: OutputFormat::Human,
-        verify_mode: VerifyMode::Runtime,
-        ..Default::default()
+        ..base.clone()
     };
     let mut session = Session::new(options);
     let test_id = session.load_file(test_file)?;
@@ -2554,104 +2598,80 @@ fn build_test_module(test_file: &Path, keep: Option<&str>) -> anyhow::Result<Arc
         .transpose()?;
     let result = (|| {
         let mut pipeline = CompilationPipeline::new(&mut session);
-        let mut module = pipeline.phase_parse(test_id)
+        let mut module = pipeline
+            .phase_parse(test_id)
             .with_context(|| format!("parsing {}", test_file.display()))?;
         retain_selected_tests(&mut module, keep);
         if let Some((path, id)) = root_path.zip(root_id) {
-            let mut root = pipeline.phase_parse(id)
+            let mut root = pipeline
+                .phase_parse(id)
                 .with_context(|| format!("parsing {}", path.display()))?;
             root.items.append(&mut module.items);
             // The cog root owns the combined namespace; every item retains
             // its own physical file coordinates for checking and diagnostics.
             module = root;
         }
-        pipeline.compile_test_unit_to_vbc(module)
+        pipeline
+            .compile_test_unit_to_vbc(module)
+            .map(|module| (module, test_id))
     })();
-    result.map_err(|err: anyhow::Error| anyhow::anyhow!("{err:#}\n{}", session.format_diagnostics()))
+    result
+        .map_err(|err: anyhow::Error| anyhow::anyhow!("{err:#}\n{}", session.format_diagnostics()))
 }
 
-fn run_test_interpret(test: &Test, _cfg: &TestRunCfg) -> TestResult {
+/// Only the source declaration selected by discovery may run. A merged root,
+/// an archived namesake and a declaration stub are not executable evidence.
+fn compiled_test_entry(
+    test: &Test,
+    cfg: &TestRunCfg,
+) -> std::result::Result<(Arc<VbcModule>, verum_vbc::FunctionId), String> {
+    let (module, file_id) = compiled_test_module(test, cfg)?;
+    let mut span = *test.declaration.as_ref().map_err(ToString::to_string)?;
+    span.file_id = file_id;
+    let name = test.fn_name.as_deref().unwrap_or("main");
+    let mut candidates = module.functions.iter().filter(|function| {
+        let Some(signature) = &function.source_signature else {
+            return false;
+        };
+        signature.name.span == span
+            && signature.name.as_str() == name
+            && function.has_definition()
+            && function.has_source_body
+            && !function.is_method()
+            && if test.property.is_some() {
+                signature
+                    .attributes
+                    .iter()
+                    .any(|attr| attr.name.as_str() == "property")
+            } else {
+                test.fn_name.is_none()
+                    || function.is_test
+                    || (test.case_args.is_some()
+                        && signature.attributes.iter().any(|a| a.is_named("test_case")))
+            }
+    });
+    let Some(entry) = candidates.next() else {
+        return Err(format!("missing compiled body for test `{}`", test.name));
+    };
+    if candidates.next().is_some() {
+        return Err(format!("ambiguous compiled body for test `{}`", test.name));
+    }
+    let id = entry.id;
+    Ok((module, id))
+}
+
+fn run_test_interpret(test: &Test, cfg: &TestRunCfg) -> TestResult {
     use verum_vbc::interpreter::Interpreter;
 
     let start = Instant::now();
 
-    let module = match compiled_test_module(test) {
+    let (module, fid) = match compiled_test_entry(test, cfg) {
         Ok(m) => m,
         Err(error) => {
             return TestResult::CompileError {
                 process: ProcessDiagnostics::default(),
                 duration: start.elapsed(),
                 error,
-            };
-        }
-    };
-
-    // Pick the function to run. Priority:
-    //  1. Function whose name matches the test name (for per-@test tests)
-    //  2. `main`
-    let fn_name_tail: &str = if let Some(fn_name) = &test.fn_name {
-        fn_name.as_str()
-    } else {
-        test.name
-            .as_str()
-            .rsplit_once("::")
-            .map(|(_, n)| n)
-            .unwrap_or_else(|| test.name.as_str())
-    };
-    // Match either the exact stored name OR its last-segment (leaf):
-    // the precompiler's descriptor-name promotion (commit 53c7d5448)
-    // stores `<source_module>.<fn_name>` in the descriptor's name
-    // field rather than the bare leaf. For a test module declaring
-    // `module main;`, `test_page_size_canonical` lands as
-    // `main.test_page_size_canonical`; the runner's
-    // `find_by_name(leaf)` lookup must canonicalise the comparison
-    // to leaf-only, otherwise every per-test entry point misses.
-    let leaf_matches = |stored: Option<&str>| -> bool {
-        let Some(s) = stored else { return false; };
-        if s == fn_name_tail {
-            return true;
-        }
-        s.rsplit('.').next() == Some(fn_name_tail)
-    };
-    let main_leaf_matches = |stored: Option<&str>| -> bool {
-        let Some(s) = stored else { return false; };
-        s == "main" || s.rsplit('.').next() == Some("main")
-    };
-    // HARNESS-FIDELITY (#26): a module can contain DUPLICATE functions with
-    // the same leaf name — the freshly-compiled `@test` fn (is_test=true)
-    // AND a STALE copy baked in from `core/target/test/` synthesized test
-    // artifacts of a previous run (module path `core.target.test.*`,
-    // is_test=false). The stale copy carries outdated bytecode (e.g. a
-    // `match` on an archive enum compiled against old variant tags), so
-    // executing it yields wrong results — a harness-only FALSE NEGATIVE that
-    // does not reproduce under `verum run`. Prefer the fresh `is_test=true`
-    // match so the runner always executes the function it just compiled;
-    // fall back to any leaf match (entry points without the test attr) and
-    // finally to `main`.
-    let fid_opt = module
-        .functions
-        .iter()
-        .find(|vf| vf.is_test && leaf_matches(module.get_string(vf.name)))
-        .or_else(|| {
-            module
-                .functions
-                .iter()
-                .find(|vf| leaf_matches(module.get_string(vf.name)))
-        })
-        .or_else(|| {
-            module
-                .functions
-                .iter()
-                .find(|vf| main_leaf_matches(module.get_string(vf.name)))
-        })
-        .map(|vf| vf.id);
-    let fid = match fid_opt {
-        Some(id) => id,
-        None => {
-            return TestResult::CompileError {
-                process: ProcessDiagnostics::default(),
-                duration: start.elapsed(),
-                error: format!("test entry point `{}` or `main` not found", fn_name_tail),
             };
         }
     };
@@ -2666,8 +2686,8 @@ fn run_test_interpret(test: &Test, _cfg: &TestRunCfg) -> TestResult {
     // disabled; 120s keeps them un-throttled while bounding hangs).
     // Instruction cap stays off — time is the honest budget.
     interp.state.config.max_instructions = 0;
-    interp.state.config.timeout_ms = if _cfg.timeout_secs > 0 {
-        _cfg.timeout_secs.saturating_mul(1000)
+    interp.state.config.timeout_ms = if cfg.timeout_secs > 0 {
+        cfg.timeout_secs.saturating_mul(1000)
     } else {
         120_000
     };
@@ -2747,6 +2767,7 @@ fn run_test_interpret(test: &Test, _cfg: &TestRunCfg) -> TestResult {
 // Discovery
 // --------------------------------------------------------------------
 
+#[derive(Clone)]
 struct Test {
     name: Text,
     file: PathBuf,
@@ -2768,6 +2789,8 @@ struct Test {
     /// Underlying fn name (without `[N]` suffix) — needed for @test_case
     /// expansions to still find their target in the compiled VBC module.
     fn_name: Option<String>,
+    /// Source name span, or a discovery error to report on the selected row.
+    declaration: std::result::Result<Span, Text>,
     /// `@should_panic` — the test PASSES by panicking and FAILS by
     /// returning. `Some(None)` is the bare form; `Some(Some(text))` is
     /// `@should_panic(expected = "…")`, which additionally requires the
@@ -2823,157 +2846,178 @@ fn module_qualified_prefix(file: &Path) -> String {
     }
 }
 
-fn discover_tests(file: &Path) -> Result<List<Test>> {
+fn discover_tests(file: &Path, cfg: &CfgEvaluator) -> Result<List<Test>> {
     let source = std::fs::read_to_string(file)?;
-
-    // AST-based first: parse the file and look for @test / fn main().
     let file_id = FileId::new(0);
-    let lexer = Lexer::new(&source, file_id);
     let parser = VerumParser::new();
-
-    if let Ok(module) = parser.parse_module(lexer, file_id) {
-        let mut tests = List::new();
-        let module_name = file.file_stem().unwrap().to_str().unwrap();
-        // Suite-relative path prefix (`mem/capability/unit_test`) used to
-        // qualify every test name discovered in this file.
-        let name_prefix = module_qualified_prefix(file);
-        let has_test_attrs = module.items.iter().any(|item| {
-            matches!(&item.kind, ItemKind::Function(f) if f.attributes.iter().any(|a| a.name.as_str() == "test"))
+    let parsed = if source.trim_start_matches('\u{feff}').starts_with("#!") {
+        parser.parse_module_script_str(&source, file_id)
+    } else {
+        parser.parse_module_str(&source, file_id)
+    };
+    // Keep diagnostic locations bound to exactly the bytes discovery read.
+    // The global source registry can refer to a different file under this ID.
+    let checked = std::cell::OnceCell::new();
+    let location = |span: Span| {
+        let checked = checked.get_or_init(|| {
+            verum_common::SourceFile::new(file_id, file.display().to_string(), source.clone())
         });
-        // Pass 1: property-based tests (@property).
-        let property_funcs =
-            crate::commands::property::discover_properties_in_module(&module, module_name, file);
-        let has_property_attrs = !property_funcs.is_empty();
-
-        if has_test_attrs || has_property_attrs {
-            for item in &module.items {
-                if let ItemKind::Function(func) = &item.kind {
-                    let is_test = func.attributes.iter().any(|a| a.name.as_str() == "test");
-                    let is_property = func
-                        .attributes
-                        .iter()
-                        .any(|a| a.name.as_str() == "property");
-                    if !is_test && !is_property {
-                        continue;
-                    }
-                    let is_ignored = is_ignored_test(func);
-                    let should_panic = func
-                        .attributes
-                        .iter()
-                        .find(|a| a.name.as_str() == "should_panic")
-                        .map(|a| should_panic_expected(a));
-                    let reason = if is_ignored {
-                        ignore_reason(&func.attributes, &source)
-                    } else {
-                        None
-                    };
-                    let property = if is_property {
-                        property_funcs
-                            .iter()
-                            .find(|p| p.name == func.name.as_str())
-                            .cloned()
-                    } else {
-                        None
-                    };
-                    // @test_case expansion: one Test per invocation.
-                    let cases = parse_test_cases(&func.attributes);
-                    if !cases.is_empty() {
-                        for (idx, args) in cases.into_iter().enumerate() {
-                            tests.push(Test {
-                                name: format!("{}::{}[{}]", name_prefix, func.name, idx).into(),
-                                file: file.to_path_buf(),
-                                ignored: is_ignored,
-                                ignore_reason: reason.clone(),
-                                property: property.clone(),
-                                case_args: Some(args),
-                                fn_name: Some(func.name.to_string()),
-                                should_panic: should_panic.clone(),
-                            });
-                        }
-                    } else {
-                        tests.push(Test {
-                            name: format!("{}::{}", name_prefix, func.name).into(),
-                            file: file.to_path_buf(),
-                            ignored: is_ignored,
-                            ignore_reason: reason,
-                            property,
-                            case_args: None,
-                            fn_name: Some(func.name.to_string()),
-                            should_panic: should_panic.clone(),
-                        });
-                    }
-                }
-            }
-        } else {
-            // Whole-file test — must have main()
-            let has_main = module.items.iter().any(
-                |item| matches!(&item.kind, ItemKind::Function(f) if f.name.as_str() == "main"),
-            );
-            if has_main {
-                let is_ignored = source.lines().take(10).any(|l| {
-                    let t = l.trim();
-                    t.contains("@ignore") || t.contains("@ignored")
-                });
-                let reason = if is_ignored {
-                    file_level_ignore_reason(&source)
-                } else {
-                    None
-                };
-                tests.push(Test {
-                    name: name_prefix.clone().into(),
-                    file: file.to_path_buf(),
-                    ignored: is_ignored,
-                    ignore_reason: reason,
-                    property: None,
-                    case_args: None,
-                    fn_name: None,
-                    should_panic: None,
-                });
-            }
+        match checked.span_to_line_col(span) {
+            Some(pos) => format!("{}:{}:{}", file.display(), pos.line, pos.column),
+            None => file.display().to_string(),
         }
+    };
+    let mut module = parsed.map_err(|errors| {
+        let mut diagnostics = List::new();
+        for error in errors {
+            let code = error
+                .code
+                .as_ref()
+                .map(|code| format!("<{code}>"))
+                .unwrap_or_default();
+            let mut message = format!("{}: error{code}: {}", location(error.span), error.kind);
+            if let Some(help) = &error.help {
+                message.push_str(&format!("\n  help: {help}"));
+            }
+            diagnostics.push(message);
+        }
+        CliError::CompilationFailed(diagnostics.join("\n").into())
+    })?;
+    let invalid_cfg =
+        |span: Span| CliError::CompilationFailed(format!("{}: invalid @cfg", location(span)));
+    let owner = verum_vbc::codegen::VbcCodegen::resolve_full_module_path(&module, "main")
+        .unwrap_or_else(|| "main".into());
+    let mut tests = List::new();
+    if !cfg
+        .source_module_selection(&module, &owner)
+        .map_err(invalid_cfg)?
+        .include
+    {
         return Ok(tests);
     }
 
-    // Fallback: text scan (preserves legacy behaviour when the parser
-    // can't handle the file — e.g. it uses an extension still WIP).
-    let mut tests = List::new();
-    for (i, line) in source.lines().enumerate() {
-        let l = line.trim();
-        if l.starts_with("@test") || l.starts_with("#[test]") {
-            if let Some(next) = source.lines().nth(i + 1) {
-                if let Some(name) = extract_fn_name(next) {
-                    let ignored = l.contains("ignore");
-                    tests.push(Test {
-                        name: format!("{}::{}", module_qualified_prefix(file), name).into(),
-                        file: file.to_path_buf(),
-                        ignored,
-                        ignore_reason: None,
-                        property: None,
-                        case_args: None,
-                        fn_name: None,
-                        should_panic: None,
-                    });
-                }
-            }
+    // Decide the file convention BEFORE pruning. A disabled test or property
+    // must not turn its helper main into a whole-file test.
+    let mut annotated = false;
+    let mut counts = Map::new();
+    let mut selected = List::new();
+    for item in module.items {
+        let ItemKind::Function(function) = &item.kind else {
+            continue;
+        };
+        annotated |= function
+            .attributes
+            .iter()
+            .any(|a| matches!(a.name.as_str(), "test" | "test_case" | "property"));
+        let enabled = cfg
+            .checked_attributes(&item.attributes)
+            .map_err(invalid_cfg)?
+            & cfg
+                .checked_attributes(&function.attributes)
+                .map_err(invalid_cfg)?;
+        if enabled {
+            *counts.entry(function.name.name.clone()).or_insert(0usize) += 1;
+            selected.push(item);
         }
     }
-    if tests.is_empty() {
-        let has_main = source.lines().any(|l| {
-            let t = l.trim();
-            t.starts_with("fn main(") || t.starts_with("async fn main(")
-        });
-        if has_main {
-            tests.push(Test {
-                name: module_qualified_prefix(file).into(),
-                file: file.to_path_buf(),
-                ignored: false,
-                ignore_reason: None,
-                property: None,
-                case_args: None,
-                fn_name: None,
-                should_panic: None,
-            });
+    module.items = selected;
+    let prefix = module_qualified_prefix(file);
+    let properties =
+        crate::commands::property::discover_properties_in_module(&module, &prefix, file);
+    for item in &module.items {
+        let ItemKind::Function(func) = &item.kind else {
+            continue;
+        };
+        let name = func.name.as_str();
+        let is_property = func
+            .attributes
+            .iter()
+            .any(|a| a.name.as_str() == "property");
+        if annotated {
+            if !is_property
+                && !func
+                    .attributes
+                    .iter()
+                    .any(|a| matches!(a.name.as_str(), "test" | "test_case"))
+            {
+                continue;
+            }
+        } else if name != "main" {
+            continue;
         }
+
+        // Two active declarations must never produce two passes for one body.
+        let Some(count) = counts.remove(&func.name.name) else {
+            continue;
+        };
+        let declaration = if count != 1 {
+            Err(format!("ambiguous test declaration `{name}` in {}", file.display()).into())
+        } else if func.body.is_none() {
+            Err(format!(
+                "missing source body for test `{name}` in {}",
+                file.display()
+            )
+            .into())
+        } else {
+            Ok(func.name.span)
+        };
+        let ignored = if annotated {
+            is_ignored_test(func)
+        } else {
+            source.lines().take(10).any(|line| line.contains("@ignore"))
+        };
+        let ignore_reason = if !ignored {
+            None
+        } else if annotated {
+            ignore_reason(&func.attributes, &source)
+        } else {
+            file_level_ignore_reason(&source)
+        };
+        let property = if is_property {
+            properties.iter().find(|p| p.name == name).cloned()
+        } else {
+            None
+        };
+        let should_panic = func
+            .attributes
+            .iter()
+            .find(|a| a.name.as_str() == "should_panic")
+            .map(should_panic_expected);
+        let test = Test {
+            name: if annotated {
+                format!("{prefix}::{name}").into()
+            } else {
+                prefix.clone().into()
+            },
+            file: file.to_path_buf(),
+            ignored,
+            ignore_reason,
+            property,
+            case_args: None,
+            fn_name: annotated.then(|| name.to_string()),
+            declaration,
+            should_panic,
+        };
+        if annotated {
+            let cases = parse_test_cases(&func.attributes, func.params.len(), &location)?;
+            if is_property && !cases.is_empty() {
+                return Err(CliError::CompilationFailed(format!(
+                    "{}: @test_case cannot be combined with @property",
+                    location(func.name.span)
+                )));
+            }
+            if !cases.is_empty() {
+                for (idx, args) in cases.into_iter().enumerate() {
+                    tests.push(Test {
+                        name: format!("{}[{idx}]", test.name).into(),
+                        case_args: Some(args.into()),
+                        ..test.clone()
+                    });
+                }
+                continue;
+            }
+        }
+        tests.push(test);
     }
     Ok(tests)
 }
@@ -3192,33 +3236,40 @@ fn format_duration(d: Duration) -> String {
 /// list of argument vectors ready for call_with_args. Returns empty
 /// vec if no @test_case attributes are present.
 ///
-/// Supported argument literals: Int, Bool, Text, Float. Anything else
-/// is silently dropped — keeps the attribute surface simple and avoids
-/// inventing type coercions at discover time.
+/// A malformed argument invalidates its row. Dropping it would shift the
+/// remaining arguments or turn the file into a passing script test.
 fn parse_test_cases(
     attrs: &[verum_ast::Attribute],
-) -> Vec<Vec<crate::commands::property::TreeValue>> {
-    use crate::commands::property::TreeValue;
-    let mut cases = Vec::new();
-    for a in attrs {
-        if a.name.as_str() != "test_case" {
-            continue;
+    arity: usize,
+    location: &impl Fn(Span) -> String,
+) -> Result<List<List<crate::commands::property::TreeValue>>> {
+    let mut cases = List::new();
+    for attr in attrs.iter().filter(|attr| attr.is_named("test_case")) {
+        let args = attr
+            .args
+            .as_ref()
+            .map(|args| args.as_slice())
+            .unwrap_or_default();
+        if args.len() != arity {
+            return Err(CliError::CompilationFailed(format!(
+                "{}: @test_case expected {arity} arguments, received {}",
+                location(attr.span),
+                args.len()
+            )));
         }
-        let args = match &a.args {
-            verum_common::Maybe::Some(a) => a,
-            _ => continue,
-        };
-        let mut case: Vec<TreeValue> = Vec::new();
-        for e in args.iter() {
-            if let Some(tv) = expr_to_tree_value(e) {
-                case.push(tv);
-            }
+        let mut case = List::new();
+        for arg in args {
+            let literal = expr_to_tree_value(arg).ok_or_else(|| {
+                CliError::CompilationFailed(format!(
+                    "{}: @test_case requires an Int in the signed 64-bit range or a Bool, Text or Float literal",
+                    location(arg.span)
+                ))
+            })?;
+            case.push(literal);
         }
-        if !case.is_empty() {
-            cases.push(case);
-        }
+        cases.push(case);
     }
-    cases
+    Ok(cases)
 }
 
 fn expr_to_tree_value(e: &verum_ast::Expr) -> Option<crate::commands::property::TreeValue> {
@@ -3227,7 +3278,7 @@ fn expr_to_tree_value(e: &verum_ast::Expr) -> Option<crate::commands::property::
     match &e.kind {
         ExprKind::Literal(lit) => match &lit.kind {
             LiteralKind::Int(il) => Some(TreeValue::Int {
-                value: il.value as i64,
+                value: i64::try_from(il.value).ok()?,
                 lo: i64::MIN,
                 hi: i64::MAX,
             }),
@@ -3246,7 +3297,7 @@ fn expr_to_tree_value(e: &verum_ast::Expr) -> Option<crate::commands::property::
             if let ExprKind::Literal(lit) = &inner.kind {
                 match &lit.kind {
                     LiteralKind::Int(il) => Some(TreeValue::Int {
-                        value: -(il.value as i64),
+                        value: i64::try_from(il.value.checked_neg()?).ok()?,
                         lo: i64::MIN,
                         hi: i64::MAX,
                     }),
@@ -3755,9 +3806,9 @@ fn pinned_drop_me() {
             deny_warnings: false,
             coverage: false,
             nocapture: false,
-            language_features: verum_compiler::language_features::LanguageFeatures::default(),
+            compiler_options: CompilerOptions::default(),
+            modules: Default::default(),
             tier: Tier::Interpret,
-            release: false,
             verify_mode_override: None,
             property_testing,
             proptest_cases,
@@ -3773,9 +3824,9 @@ fn pinned_drop_me() {
             deny_warnings: false,
             coverage: false,
             nocapture: false,
-            language_features: verum_compiler::language_features::LanguageFeatures::default(),
+            compiler_options: CompilerOptions::default(),
+            modules: Default::default(),
             tier: Tier::Interpret,
-            release: false,
             verify_mode_override: None,
             property_testing: true,
             proptest_cases: 256,
@@ -3805,6 +3856,7 @@ fn pinned_drop_me() {
             }),
             case_args: None,
             fn_name: Some("demo".to_string()),
+            declaration: Ok(Span::dummy()),
             should_panic: None,
         };
         let cfg = cfg_with_property(false, 256);
@@ -4008,6 +4060,7 @@ fn pinned_drop_me() {
             }),
             case_args: None,
             fn_name: Some("demo".to_string()),
+            declaration: Ok(Span::dummy()),
             should_panic: None,
         };
         let cfg = cfg_with_property(true, 256);

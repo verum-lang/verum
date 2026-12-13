@@ -1,0 +1,280 @@
+//! Exercise the real test runner. Each panic labels the only body that may run.
+use serde_json::Value;
+use std::process::Command;
+use tempfile::TempDir;
+use verum_common::List;
+
+fn suite() -> TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("verum.toml"),
+        "[cog]\nname=\"selection\"\nversion=\"0.1.0\"\n[features]\ndefault=[\"enabled\"]\nenabled=[]\n",
+    )
+    .unwrap();
+    std::fs::create_dir(dir.path().join("tests")).unwrap();
+    dir
+}
+
+fn run(dir: &TempDir, extra: &[&str], success: bool) -> List<Value> {
+    let out = Command::new(env!("CARGO_BIN_EXE_verum"))
+        .current_dir(dir.path())
+        .args([
+            "test",
+            "--interp",
+            "--test-threads",
+            "1",
+            "--format",
+            "json",
+        ])
+        .args(extra)
+        .env_remove("VERUM_TEST_INTERP_CHILD")
+        .env_remove("VERUM_TEST_NO_ISOLATE")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.success(), success, "{out:?}");
+    std::str::from_utf8(&out.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("one JSON object per stdout line"))
+        .collect()
+}
+
+fn summary(rows: &[Value], passed: usize, failed: usize) {
+    let total = passed + failed;
+    assert_eq!(rows.len(), total + 2, "{rows:?}");
+    assert_eq!(rows[0]["event"], "suite");
+    assert_eq!(rows[0]["selected"], total);
+    assert_eq!(rows[0]["total"], total);
+    assert_eq!(rows[total + 1]["event"], "summary");
+    assert_eq!(rows[total + 1]["total"], total);
+    assert_eq!(rows[total + 1]["passed"], passed);
+    assert_eq!(rows[total + 1]["failed"], failed);
+}
+
+#[test]
+fn discovery_and_execution_select_the_same_cfg_body() {
+    let dir = suite();
+    std::fs::write(
+        dir.path().join("tests/selection.vr"),
+        r#"module selection;
+@cfg(feature = "disabled") @test fn target_fn() {}
+@cfg(feature = "enabled") @test fn target_fn() { panic("selected test body"); }
+@cfg(test) @test fn positive() {}
+@cfg(unknown_flag) @test fn unknown() { panic("unknown"); }
+@cfg(feature = "disabled") @property fn prop(n: Int) { panic("disabled"); }
+@cfg(debug) @property(runs = 1) fn prop(n: Int) {}
+fn main() {}
+"#,
+    )
+    .unwrap();
+    let list = run(&dir, &["--list"], true);
+    assert_eq!(list.len(), 3, "{list:?}");
+    assert_eq!(list[0]["name"], "selection::target_fn");
+    assert_eq!(list[1]["name"], "selection::positive");
+    assert_eq!(list[2]["name"], "selection::prop");
+    let rows = run(&dir, &[], false);
+    summary(&rows, 2, 1);
+    assert_eq!(rows[1]["name"], "selection::target_fn");
+    assert_eq!(rows[1]["outcome"], "failed");
+    assert!(
+        rows[1]["error"]
+            .as_str()
+            .unwrap()
+            .contains("selected test body"),
+        "{rows:?}"
+    );
+    assert_eq!(rows[2]["outcome"], "ok");
+    assert_eq!(rows[3]["outcome"], "ok");
+}
+
+#[test]
+fn disabled_declarations_do_not_become_main_tests() {
+    let dir = suite();
+    summary(&run(&dir, &[], true), 0, 0);
+    std::fs::write(
+        dir.path().join("tests/disabled.vr"),
+        r#"@cfg(feature = "io") @test fn gated() { panic("unreachable"); }
+fn main() { panic("unexpected main"); }
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("tests/header.vr"),
+        "@cfg(unknown_flag) module header;\n@test fn hidden() {}\n",
+    )
+    .unwrap();
+    assert!(run(&dir, &["--list"], true).is_empty());
+    summary(&run(&dir, &[], true), 0, 0);
+    summary(
+        &run(&dir, &["--exact", "--filter", "disabled::gated"], true),
+        0,
+        0,
+    );
+}
+
+#[test]
+fn missing_and_ambiguous_test_bodies_are_compile_errors() {
+    let dir = suite();
+    for (source, reason) in [
+        ("@test @should_panic fn invalid();", "missing source body"),
+        (
+            "@test fn invalid() {}\n@test fn invalid() { panic(\"second\"); }",
+            "ambiguous",
+        ),
+    ] {
+        std::fs::write(
+            dir.path().join("tests/invalid.vr"),
+            format!("{source}\nfn main() {{}}\n"),
+        )
+        .unwrap();
+        let rows = run(&dir, &[], false);
+        summary(&rows, 0, 1);
+        assert_eq!(rows[1]["name"], "invalid::invalid");
+        assert_eq!(rows[1]["outcome"], "compile-error");
+        assert!(
+            rows[1]["error"].as_str().unwrap().contains(reason),
+            "{rows:?}"
+        );
+    }
+}
+
+#[test]
+fn whole_file_uses_its_own_main_and_workers_keep_the_release_selection() {
+    let dir = suite();
+    std::fs::write(
+        dir.path().join("tests/script.vr"),
+        "fn script() {}\nfn main() { panic(\"whole file main\"); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("tests/worker.vr"),
+        "@cfg(debug) @test fn debug_only() { panic(\"debug\"); }\n@cfg(release) @test fn release_only() {}\n",
+    )
+    .unwrap();
+    let rows = run(&dir, &["--release"], false);
+    summary(&rows, 1, 1);
+    assert_eq!(rows[1]["name"], "script");
+    assert_eq!(rows[1]["outcome"], "failed");
+    assert!(
+        rows[1]["error"]
+            .as_str()
+            .unwrap()
+            .contains("whole file main"),
+        "{rows:?}"
+    );
+    assert_eq!(rows[2]["name"], "worker::release_only");
+    assert_eq!(rows[2]["outcome"], "ok");
+}
+
+#[test]
+fn malformed_cfg_is_a_discovery_error() {
+    let dir = suite();
+    std::fs::write(
+        dir.path().join("tests/bad.vr"),
+        "@cfg(1) @test fn rejected() {}\nfn main() {}\n",
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_verum"))
+        .current_dir(dir.path())
+        .args(["test", "--interp", "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    assert!(
+        std::str::from_utf8(&out.stderr)
+            .unwrap()
+            .contains("invalid @cfg"),
+        "{out:?}"
+    );
+    assert!(out.stdout.is_empty(), "{out:?}");
+}
+
+#[test]
+fn parameter_rows_select_the_annotated_function_without_a_second_marker() {
+    let dir = suite();
+    let path = dir.path().join("tests/rows.vr");
+    std::fs::write(
+        &path,
+        r#"
+@cfg(feature = "disabled") @test_case(10)
+fn unused(n: Int) { panic("disabled"); }
+@test_case(7)
+@test_case(-8)
+fn number(n: Int) { if n < 0 { panic("negative row"); } }
+fn main() { panic("unexpected main"); }
+"#,
+    )
+    .unwrap();
+    let rows = run(&dir, &[], false);
+    summary(&rows, 1, 1);
+    assert_eq!(rows[1]["name"], "rows::number[0]");
+    assert_eq!(rows[2]["name"], "rows::number[1]");
+    assert!(
+        rows[2]["error"].as_str().unwrap().contains("negative row"),
+        "{rows:?}"
+    );
+    std::fs::write(
+        &path,
+        r#"
+@cfg(feature = "disabled") @test_case(10)
+fn unused(n: Int) { panic("disabled"); }
+fn main() { panic("unexpected main"); }
+"#,
+    )
+    .unwrap();
+    summary(&run(&dir, &[], true), 0, 0);
+}
+
+#[test]
+fn malformed_rows_and_syntax_point_into_the_checked_source() {
+    for (source, location, message) in [
+        (
+            "// первая строка\n@test_case(1, value)\nfn row(n: Int, k: Int) {}\n",
+            "bad.vr:2:",
+            "literal",
+        ),
+        (
+            "// bounds\n@test_case(9223372036854775808)\nfn row(n: Int) {}\n",
+            "bad.vr:2:",
+            "64-bit",
+        ),
+        (
+            "// bounds\n@test_case(-9223372036854775809)\nfn row(n: Int) {}\n",
+            "bad.vr:2:",
+            "64-bit",
+        ),
+        (
+            "// строки\n@test_case(1)\nfn row(n: Int, k: Int) {}\n",
+            "bad.vr:2:",
+            "expected 2",
+        ),
+        (
+            "// первая строка\n@cfg(1) @test fn row() {}\n",
+            "bad.vr:2:",
+            "invalid @cfg",
+        ),
+        (
+            "// первая строка\n@test fn broken() { let n = ; }\n",
+            "bad.vr:2:",
+            "error",
+        ),
+    ] {
+        let dir = suite();
+        std::fs::write(dir.path().join("tests/bad.vr"), source).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_verum"))
+            .current_dir(dir.path())
+            .args(["test", "--interp", "--format", "json"])
+            .output()
+            .unwrap();
+        let error = std::str::from_utf8(&out.stderr).unwrap();
+        assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+        assert!(
+            error.contains(location) && error.contains(message),
+            "{error}"
+        );
+        assert!(
+            !error.contains("Span {") && !error.contains("ParseError("),
+            "{error}"
+        );
+    }
+}

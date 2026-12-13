@@ -1029,6 +1029,7 @@ fn guarded_call(
 
 pub fn run_property(
     module: &Arc<VbcModule>,
+    fid: FunctionId,
     prop: &PropertyFunc,
     cfg: &RunnerConfig,
 ) -> PropertyOutcome {
@@ -1049,42 +1050,6 @@ pub fn run_property(
             prop.name
         );
     }
-
-    // Resolve VBC FunctionId by name. The stdlib-aware compile path
-    // (`compile_module_with_stdlib`) promotes a test function's stored
-    // descriptor name to `<source_module>.<fn_name>` (precompiler
-    // descriptor-name promotion, commit 53c7d5448) — e.g. a file
-    // declaring `module property_test;` stores
-    // `property_test.prop_pack_unpack_round_trip`. Match either the exact
-    // stored name OR its leaf (last dotted segment) so the lookup is
-    // robust to that promotion, mirroring `run_test_interpret`'s
-    // `leaf_matches`. Without the leaf fallback every @property under the
-    // unified stdlib compile path failed with "not found in compiled VBC".
-    let leaf_matches = |stored: Option<&str>| -> bool {
-        let Some(s) = stored else { return false };
-        s == prop.name.as_str() || s.rsplit('.').next() == Some(prop.name.as_str())
-    };
-    let fid: FunctionId = match module
-        .functions
-        .iter()
-        .find(|f| leaf_matches(module.get_string(f.name)))
-        .map(|f| f.id)
-    {
-        Some(id) => id,
-        None => {
-            return PropertyOutcome {
-                iterations: 0,
-                duration: start.elapsed(),
-                failure: Some(PropertyFailure {
-                    seed: cfg.seed,
-                    original_inputs: vec![],
-                    shrunk_inputs: vec![],
-                    shrink_steps: 0,
-                    message: format!("property `{}` not found in compiled VBC", prop.name),
-                }),
-            };
-        }
-    };
 
     let mut interp = fresh_interp(module);
 
