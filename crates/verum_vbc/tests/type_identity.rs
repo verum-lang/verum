@@ -4,49 +4,17 @@ use verum_fast_parser::Parser;
 use verum_vbc::{codegen::VbcCodegen, interpreter::Interpreter, type_identity::TypeIdentities};
 
 #[test]
-fn complete_generic_identity_agrees_with_properties_and_survives_archive() {
-    let source = r#"
-        meta fn type_id<T>() -> UInt64 { @intrinsic("type_id", T) }
-        meta fn opcode<T>() -> UInt64 { @vbc(TYPE_ID, T) }
-        fn property<T>() -> UInt64 { T.id }
-        fn outer<T>() -> UInt64 { type_id<T>() }
-        type Word is UInt16;
-        type Tag<T> is { value: T };
-        type Alias<T> is Tag<T>;
-        type Other<T> is { value: T };
-        fn probe() -> Int {
-            assert(type_id<Int>() == property<Int64>());
-            assert(type_id<USize>() == type_id<UInt64>());
-            assert(type_id<Tag<Int>>() == opcode<Tag<Int>>());
-            assert(type_id<Float>() == type_id<Float64>());
-            assert(outer<Word>() == property<UInt16>());
-            assert(type_id<Tag<Int>>() == type_id<Alias<Int>>());
-            assert(type_id<Tag<()>>() == property<Alias<Unit>>());
-            assert(type_id<Tag<()>>() != type_id<Tag<Bool>>());
-            assert(type_id<Text>() == property<Text>());
-            assert(type_id<Never>() != type_id<()>());
-            assert(type_id<Tag<Int>>() != type_id<Tag<UInt64>>());
-            assert(type_id<Tag<Int>>() != type_id<Other<Int>>());
-            assert(type_id<&Int>() != type_id<&mut Int>());
-            assert(type_id<&Int>() != type_id<&checked Int>());
-            assert(type_id<[Byte; 2]>() != type_id<[Byte; 3]>());
-            assert(type_id<(Int, Bool)>() != type_id<(Bool, Int)>());
-            73
-        }
-    "#;
+fn unchecked_type_queries_execute_locally_but_cannot_be_published() {
+    // The full checked round trip lives with the cross-crate tests so this
+    // crate does not need a reverse dependency on its own type checker.
+    let source = include_str!("fixtures/generic_type_identity.vr");
     let ast = Parser::new(source).parse_module().unwrap();
     let module = VbcCodegen::new().compile_module(&ast).unwrap();
-    let restored = verum_vbc::deserialize::deserialize_module(
-        &verum_vbc::serialize::serialize_module(&module).unwrap(),
-    )
-    .unwrap();
-    for module in [module, restored] {
-        let probe = module.find_function_by_name("probe").unwrap();
-        let listing = verum_vbc::disassemble::disassemble_module(&module);
-        let mut vm = Interpreter::new(Arc::new(module));
-        let result = vm.execute_function(probe).unwrap_or_else(|error| panic!("{error:?}\n{listing}"));
-        assert_eq!(result.try_as_i64(), Some(73));
-    }
+    let error = verum_vbc::serialize::serialize_module(&module).unwrap_err();
+    assert!(error.to_string().contains("pure write evidence"), "{error}");
+    let probe = module.find_function_by_name("probe").unwrap();
+    let result = Interpreter::new(Arc::new(module)).execute_function(probe).unwrap();
+    assert_eq!(result.try_as_i64(), Some(73));
 }
 
 #[test]
