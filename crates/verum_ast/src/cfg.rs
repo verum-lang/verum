@@ -192,6 +192,20 @@ pub struct TargetConfig {
 }
 
 impl TargetConfig {
+    // Both archive producers and consumers construct TargetConfig directly.
+    // Keep the profile in the same map as explicit settings so an override
+    // replaces the default, including for is_set() and serialized configs.
+    fn target_defaults(os: &str, arch: &str) -> Map<Text, Text> {
+        let mut settings = Map::new();
+        if matches!(
+            (os, arch),
+            ("linux" | "macos", "aarch64" | "x86_64") | ("windows", "x86_64")
+        ) {
+            settings.insert("runtime".into(), "full".into());
+        }
+        settings
+    }
+
     /// Create a new TargetConfig with default values for the current host.
     #[must_use]
     pub fn host() -> Self {
@@ -238,7 +252,7 @@ impl TargetConfig {
             features: List::new(),
             test: cfg!(test),
             debug_assertions: cfg!(debug_assertions),
-            custom: Map::new(),
+            custom: Self::target_defaults(normalized_os, std::env::consts::ARCH),
         }
     }
 
@@ -338,7 +352,7 @@ impl TargetConfig {
             features: List::new(),
             test: false,
             debug_assertions: true,
-            custom: Map::new(),
+            custom: Self::target_defaults(normalized_os, arch),
         }
     }
 

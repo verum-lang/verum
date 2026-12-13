@@ -60,6 +60,36 @@ fn selected(root: &Path, triple: &str) -> BTreeSet<String> {
 }
 
 #[test]
+fn runtime_queue_is_selected_by_the_effective_session_profile() {
+    use verum_compiler::{CompilerOptions, Session};
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../core");
+    let contains_queue = |target: TargetConfig| {
+        let mut resolver = StdlibModuleResolver::with_target(&root, target);
+        resolver.discover().unwrap();
+        resolver.modules_in_order().iter().any(|module| {
+            module.source_files.iter().any(|path| path.ends_with("runtime/task_queue.vr"))
+        })
+    };
+    for (profile, expected) in [
+        (None, true),
+        (Some("single_thread"), true),
+        (Some("no_async"), false),
+        (Some("no_heap"), false),
+        (Some("embedded"), false),
+    ] {
+        let mut options = CompilerOptions::default().with_target("aarch64-apple-darwin");
+        if let Some(value) = profile {
+            options = options.with_cfg_custom("runtime", value);
+        }
+        let session = Session::new(options);
+        let config = session.target_config();
+        assert_eq!(config.matches("runtime", "full"), profile.is_none());
+        assert_eq!(contains_queue(config.clone()), expected, "{profile:?}");
+    }
+}
+
+#[test]
 fn parent_declarations_select_both_files_and_complete_subtrees() {
     let root = tempfile::tempdir().unwrap();
     write(
