@@ -94,6 +94,17 @@ pub fn canonical_type(module: &VbcModule, ty: &TypeRef) -> Result<TypeRef, Text>
     normalized_type(module, ty, IdentityUse::Reflection)
 }
 
+/// Heap values can cross an alias boundary after allocation, including in
+/// arguments of other type constructors. Compare complete resolved types with
+/// the same callable and capability rules used for the native slot identity.
+pub(crate) fn same_heap_element(
+    module: &VbcModule, issued: &TypeRef, requested: &TypeRef,
+) -> Result<bool, Text> {
+    let issued = normalized_type(module, issued, IdentityUse::HeapElement)?;
+    let requested = normalized_type(module, requested, IdentityUse::HeapElement)?;
+    Ok(issued == requested)
+}
+
 fn normalized_type(module: &VbcModule, ty: &TypeRef, purpose: IdentityUse) -> Result<TypeRef, Text> {
     check_shape(ty, purpose)?;
     let mut remaining = MAX_NODES;

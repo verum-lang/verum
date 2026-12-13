@@ -8,6 +8,8 @@ use verum_vbc::interpreter::Interpreter;
 
 #[path = "fixtures/canonical_deref.rs"]
 mod canonical_deref;
+#[path = "support/selected_stdlib.rs"]
+mod selected_stdlib;
 
 const ENV: &str = r#"
 module index_projection;
@@ -302,23 +304,21 @@ fn inferred_collection_literals_keep_their_source_element_type() {
 fn with_memory_declarations(
     body: &str,
 ) -> Result<verum_vbc::VbcModule, verum_vbc::codegen::CodegenError> {
-    let memory = Parser::new(include_str!("../../../core/base/memory.vr"))
-        .parse_module()
-        .expect("actual memory source grammar");
-    let source = format!("module core.base.memory; {body}");
-    let mut ast = Parser::new(&source)
-        .parse_module()
-        .expect("control grammar");
-    // Use the actual nominal source declarations. The fixture exercises native
-    // carrier operations without replacing their layout or inventing an alias.
-    for item in memory.items {
-        if matches!(&item.kind, verum_ast::ItemKind::Type(decl)
-            if matches!(decl.name.name.as_str(), "Heap" | "Shared" | "SharedInner"))
-        {
-            ast.items.insert(0, item);
-        }
-    }
-    VbcCodegen::with_config(CodegenConfig::new("core.base.memory")).compile_module(&ast)
+    use verum_vbc::codegen::ItemFailurePolicy;
+
+    // The managed allocation operation needs the constructor's real generic
+    // declaration to bind the payload. Compile only the consumer bodies.
+    let memory = selected_stdlib::source_unit(
+        "base/memory.vr", "Heap Shared SharedInner Heap<T>.new Heap<T>.as_ref Heap<T>.as_mut", 0,
+    );
+    let list = selected_stdlib::nominal_declaration("collections/list.vr", "List", 1);
+    let source = format!("module projected;\nmount core.base.memory.{{Heap, Shared}};\n{body}");
+    let client = Parser::new(&source).parse_module().expect("control grammar");
+    let mut codegen = VbcCodegen::with_config(CodegenConfig::new("projected"));
+    codegen.collect_unit_declarations(&[&memory, &list, &client])?;
+    codegen.resolve_pending_imports();
+    codegen.compile_unit_items(&[&client], ItemFailurePolicy::Strict)?;
+    codegen.finalize_module_from_state()
 }
 
 #[test]
@@ -676,31 +676,32 @@ public fn output<N: meta Int>() -> [Int; N] { [] }
     let module = VbcCodegen::with_config(CodegenConfig::new("shadow_count"))
         .collect_declaration_interface(&[&ast])
         .expect("declaration interface");
-    for (name, slot) in [("generic", 0), ("runtime", 1)] {
-        let function = module
-            .functions
-            .iter()
-            .find(|f| {
-                module
-                    .get_string(f.name)
-                    .is_some_and(|name_| name_.rsplit('.').next() == Some(name))
-            })
-            .unwrap();
-        assert!(
-            function.semantic_parameter_types().unwrap()[slot].is_none(),
-            "module N cannot supply a function-owned extent: {name}"
-        );
-    }
-    let output = module
-        .functions
-        .iter()
-        .find(|f| {
-            module
-                .get_string(f.name)
-                .is_some_and(|name| name.rsplit('.').next() == Some("output"))
-        })
-        .unwrap();
-    assert!(output.semantic_return.is_none());
+    use verum_vbc::types::{TypeId, TypeRef};
+    let function = |name: &str| {
+        let mut matches = module.functions.iter().filter(|f| {
+            module.get_string(f.name).is_some_and(|path| path.rsplit('.').next() == Some(name))
+        });
+        let only = matches.next().unwrap();
+        assert!(matches.next().is_none());
+        only
+    };
+    let extent = |name: &str| {
+        let params = &function(name).type_params;
+        assert_eq!(params.len(), 1);
+        assert_eq!(module.get_string(params[0].name), Some("N"));
+        TypeRef::Instantiated {
+            base: TypeId::ARRAY,
+            args: vec![TypeRef::Concrete(TypeId::INT), TypeRef::Generic(params[0].id)],
+        }
+    };
+    // A meta extent is owned by the function. Runtime N has no static slot.
+    assert_eq!(
+        function("generic").semantic_parameter_types().unwrap()[0],
+        Some(extent("generic")),
+    );
+    let runtime = &function("runtime").semantic_parameter_types().unwrap()[1];
+    assert!(runtime.is_none(), "module N captured by runtime parameter: {runtime:?}");
+    assert_eq!(function("output").semantic_return, Some(extent("output")));
 }
 
 #[test]

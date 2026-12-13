@@ -111,6 +111,10 @@ pub enum VbcError {
     #[error("invalid associated type: {0}")]
     AssociatedType(String),
 
+    /// A Heap element could not be resolved to a complete declared type.
+    #[error("invalid Heap element type: {0}")]
+    HeapElementType(verum_common::Text),
+
     /// A declaration witness could not be substituted without losing its scope.
     #[error(transparent)]
     TypeSubstitution(#[from] crate::mono::SubstitutionError),

@@ -165,7 +165,9 @@ impl VbcModule {
         match requested {
             TypeRef::Dynamic(object) if !matches!(allocated, TypeRef::Dynamic(_)) =>
                 allocation_satisfies(self, allocated, object),
-            _ => Ok(allocated == requested),
+            _ if allocated == requested => Ok(true),
+            _ => crate::type_identity::same_heap_element(self, allocated, requested)
+                .map_err(VbcError::HeapElementType),
         }
     }
 }

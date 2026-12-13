@@ -197,10 +197,50 @@ fn nominal_spelling_does_not_replace_identity_and_alias_cycles_refuse() {
             ..Default::default()
         });
     }
+    assert!(module
+        .heap_element_matches(&TypeRef::Concrete(TypeId(1000)), &TypeRef::Concrete(TypeId(1002)))
+        .unwrap_err().to_string().contains("resource limit"));
     assert!(
         module
             .type_identity(&TypeRef::Concrete(TypeId(1002)))
             .unwrap_err()
             .contains("resource limit")
     );
+}
+
+#[test]
+fn heap_aliases_match_only_their_complete_declared_payload() {
+    use verum_vbc::types::{TypeId, TypeRef};
+    let ast = Parser::new(
+        r#"
+        type Tag<T> is { value: T };
+        type Other<T> is { value: T };
+        type Alias<T> is Tag<T>;
+        type Slot<T> is { item: T };
+        fn issued(item: Slot<Tag<Int>>) {}
+        fn alias(item: Slot<Alias<Int>>) {}
+        fn wrong_argument(item: Slot<Alias<Bool>>) {}
+        fn wrong_owner(item: Slot<Other<Int>>) {}
+        "#,
+    ).parse_module().unwrap();
+    let module = VbcCodegen::new().compile_module(&ast).unwrap();
+    let wire = verum_vbc::serialize::serialize_module(&module).unwrap();
+    let decoded = verum_vbc::deserialize::deserialize_module_validated(&wire).unwrap();
+    for image in [&module, &decoded] {
+        let parameter = |name| {
+            let id = image.find_function_by_name(name).unwrap();
+            image.get_function(id).unwrap().semantic_parameter_types().unwrap()[0].clone().unwrap()
+        };
+        let issued = parameter("issued");
+        let alias = parameter("alias");
+        assert_ne!(issued, alias);
+        assert!(image.heap_element_matches(&issued, &alias).unwrap());
+        assert!(image.heap_element_matches(&alias, &issued).unwrap());
+        assert_eq!(image.heap_element_identity(&alias).unwrap(), image.heap_element_identity(&issued).unwrap());
+        for other in [parameter("wrong_argument"), parameter("wrong_owner")] {
+            assert!(!image.heap_element_matches(&alias, &other).unwrap());
+        }
+        let missing = TypeRef::Concrete(TypeId(8_000_000));
+        assert!(image.heap_element_matches(&issued, &missing).is_err());
+    }
 }
