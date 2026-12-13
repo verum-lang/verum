@@ -61,7 +61,7 @@ fn variant<'a>(
 fn declared_payload_slots_survive_source_export_bootstrap_and_wire() {
     let source = roundtrip(&producer(
         "alpha",
-        "type Choice<T, E> is First(T) | Second(E) | Named { value: E } | Empty;",
+        "public type Choice<T, E> is First(T) | Second(E) | Named { value: E } | Empty;",
     ));
     let result = imported(
         "module consumer; fn accept(x: alpha.Choice<Int, Text>) -> Int { 7 }",
@@ -93,7 +93,7 @@ fn nominal_source(owner: &str, leaf_field: &str) -> VbcModule {
     roundtrip(&producer(
         owner,
         &format!(
-            "type Leaf is {{ {leaf_field}: Int }}; type Wrap<T> is {{ value: T }}; type Event<T> is Pair(Leaf, Wrap<Leaf>, T) | Named {{ item: Wrap<Leaf>, other: T }} | End;"
+            "public type Leaf is {{ {leaf_field}: Int }}; public type Wrap<T> is {{ value: T }}; public type Event<T> is Pair(Leaf, Wrap<Leaf>, T) | Named {{ item: Wrap<Leaf>, other: T }} | End;"
         ),
     ))
 }
@@ -212,12 +212,12 @@ fn importer_preserves_payload_refs_and_reinterns_all_field_strings() {
 }
 
 #[test]
-fn absent_field_metadata_does_not_read_the_source_string_at_zero() {
+fn absent_field_metadata_keeps_the_reserved_empty_id() {
     let mut source = producer(
         "alpha",
         "type Record is { value: Int }; type Choice<T> is First(T) | Named { value: T };",
     );
-    assert_eq!(source.strings.get(StringId::EMPTY), Some("alpha"));
+    assert_eq!(source.strings.get(StringId::EMPTY), Some(""));
     for ty in &mut source.types {
         for field in ty
             .fields
@@ -239,6 +239,7 @@ fn absent_field_metadata_does_not_read_the_source_string_at_zero() {
     let consumer = ast("module consumer; fn main() {}");
     cg.collect_unit_declarations(&[&consumer]).unwrap();
     let result = roundtrip(&cg.compile_function_bodies(&consumer).unwrap());
+    assert_eq!(result.strings.get(StringId::EMPTY), Some(""));
     let tuple = &variant(&result, "alpha", "Choice", "First").fields[0];
     let named = &variant(&result, "alpha", "Choice", "Named").fields[0];
     let record = &ty(&result, "alpha", "Record").fields[0];
@@ -260,4 +261,15 @@ fn absent_field_metadata_does_not_read_the_source_string_at_zero() {
             "{expected_name} binding"
         );
     }
+}
+
+#[test]
+fn private_sum_cannot_supply_a_consumer_parameter() {
+    let source = roundtrip(&producer("alpha", "type Choice<T> is First(T) | Empty;"));
+    let client = ast("module consumer; fn accept(x: alpha.Choice<Int>) -> Int { 7 }");
+    let mut cg = VbcCodegen::with_config(CodegenConfig::new("consumer"));
+    cg.import_bootstrap_nominal_dependencies(&[&client], &[&source])
+        .expect("private types stay outside the import set");
+    let error = cg.collect_unit_declarations(&[&client]).unwrap_err();
+    assert!(error.to_string().contains("unresolved nominal type 'alpha.Choice'"), "{error}");
 }
