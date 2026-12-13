@@ -2040,35 +2040,16 @@ impl TypeChecker {
                     },
                 };
 
-                // ENSURE-THEN-RESOLVE (T0724 residual). `__type_params_<name>`
-                // is written by `ensure_stdlib_type_loaded`, the LAZY loader.
-                // Reading the key without first driving that loader made the
-                // param list come back empty for every archive-imported
-                // generic RECORD, so the zip below produced no substitution
-                // and the declared field types stayed as their parameter
-                // names: `Edge { src: 1, tgt: 2, label: 7 }` failed with
-                // `expected 'L', found 'Int'`, and an explicit
-                // `let g: Edge<Int, Int> = ...` did not help — with an empty
-                // param list there is nothing for the type ARGS to bind to.
-                //
-                // The archive itself was never at fault: its descriptor
-                // carries `generic_params=["V","L"]` and
-                // `Record[src:V, tgt:V, label:L]`. Only the load ORDER was.
-                //
-                // Idempotent: the helper short-circuits when the type is
-                // already present, so this costs a lookup on the hot path.
-                {
-                    let name_text = verum_common::Text::from(type_name.as_str());
-                    let mut pending: Vec<Text> = Vec::new();
-                    self.ensure_stdlib_type_loaded(&name_text, &mut pending);
-                    let mut bound = 256usize;
-                    while let Some(next) = pending.pop() {
-                        bound = bound.saturating_sub(1);
-                        if bound == 0 {
-                            break;
-                        }
-                        self.ensure_stdlib_type_loaded(&next, &mut pending);
-                    }
+                let parameter_owner = match &declaration_ty {
+                    Type::Named { path, .. } => self.path_to_string(path),
+                    Type::Generic { name, .. } => name.clone(),
+                    _ => type_name.clone(),
+                };
+                // Use the selected constructor's parameter roster. Loading by
+                // its lexical spelling can replace a local field map with an
+                // unrelated SDK declaration before the next generic call.
+                if !self.current_module_declared_types.contains(type_name.as_str()) {
+                    self.ensure_stdlib_type_loaded_transitive(&parameter_owner);
                 }
                 let record_expected = match expected {
                     Type::CapabilityRestricted { base, .. } => base.as_ref(),
@@ -2079,11 +2060,6 @@ impl TypeChecker {
                     _ => None,
                 };
                 let Some(field_types) = stored_fields else { return self.synth_and_check(expr, expected); };
-                let parameter_owner = match &declaration_ty {
-                    Type::Named { path, .. } => self.path_to_string(path),
-                    Type::Generic { name, .. } => name.clone(),
-                    _ => type_name.clone(),
-                };
                 let (expected_fields, type_args) = self.instantiate_nominal_record_fields(
                     parameter_owner.as_str(), &field_types, supplied, expr.span,
                 )?;
@@ -2103,11 +2079,9 @@ impl TypeChecker {
                         let expected_field_ty = match expected_fields.get(&field_name) {
                             Some(ty) => ty,
                             None => {
-                                return Err(TypeError::Other(verum_common::Text::from(format!(
-                                    "field '{}' not found in type '{}'",
-                                    field_name,
-                                    self.path_to_string(path)
-                                ))));
+                                return Err(self.unknown_record_field(
+                                    &declaration_ty, &field_init.name.name, field_init.name.span, List::new(), fields,
+                                ));
                             }
                         };
 
@@ -9462,7 +9436,7 @@ impl TypeChecker {
                         {
                             // One read-lock: decide method-membership AND collect
                             // the type's real members for the did-you-mean list.
-                            let (is_member_fn, mut members) = {
+                            let (is_member_fn, members) = {
                                 let static_key: Text =
                                     format!("$static${}", field.name).into();
                                 let bare_key: Text = field.name.as_str().into();
@@ -9473,18 +9447,14 @@ impl TypeChecker {
                                     b.contains_key(&bare_key)
                                         || b.contains_key(&static_key)
                                 });
-                                let mut ms: Vec<String> = known_fields
-                                    .into_iter()
-                                    .flat_map(|fields| fields.keys())
-                                    .map(|k| k.as_str().to_string())
-                                    .collect();
+                                let mut ms = List::<Text>::new();
                                 if let Some(b) = bucket {
                                     for k in b.keys() {
                                         let name = k
                                             .as_str()
                                             .strip_prefix("$static$")
                                             .unwrap_or(k.as_str());
-                                        ms.push(name.to_string());
+                                        ms.push(Text::from(name));
                                     }
                                 }
                                 (is_fn, ms)
@@ -9506,16 +9476,9 @@ impl TypeChecker {
                                     self.record_deref_adjustment(obj.span, hops);
                                     return Ok(InferResult::new(t));
                                 }
-                                members.sort();
-                                members.dedup();
-                                return Err(TypeError::UnknownField {
-                                    ty: Text::from(type_name.as_str()),
-                                    field: Text::from(field.name.as_str()),
-                                    available: Text::from(
-                                        members.join(", ").as_str(),
-                                    ),
-                                    span: field.span,
-                                });
+                                return Err(self.unknown_record_field(
+                                    &recv_ty, &field.name, field.span, members, &[],
+                                ));
                             }
                         }
                         // Field set UNKNOWN, or the member is a valid method-as-
@@ -10509,11 +10472,9 @@ impl TypeChecker {
                 let expected_field_ty = match expected_fields.get(field_name) {
                     Some(ty) => ty,
                     None => {
-                        return Err(TypeError::Other(verum_common::Text::from(format!(
-                            "field '{}' not found in type '{}'",
-                            field_name,
-                            self.path_to_string(path)
-                        ))));
+                        return Err(self.unknown_record_field(
+                            &record_ty, &field_init.name.name, field_init.name.span, List::new(), fields,
+                        ));
                     }
                 };
 
@@ -11401,12 +11362,9 @@ impl TypeChecker {
                 let dereferenced_ty = self.unwrap_reference_type(&success_ty);
                 let field_ty = self
                     .lookup_field_type(dereferenced_ty, field.name.as_str())
-                    .ok_or_else(|| {
-                        TypeError::Other(verum_common::Text::from(format!(
-                            "field '{}' not found in type '{}'",
-                            field.name, dereferenced_ty
-                        )))
-                    })?;
+                    .ok_or_else(|| self.unknown_record_field(
+                        dereferenced_ty, &field.name, field.span, List::new(), &[],
+                    ))?;
                 self.require_closed_field_projection(&field_ty, expr.span)?;
                 return Ok(InferResult::new(field_ty));
             }
@@ -11422,12 +11380,9 @@ impl TypeChecker {
         // Look up field on the inner type
         let field_ty = self
             .lookup_field_type(dereferenced_ty, field.name.as_str())
-            .ok_or_else(|| {
-                TypeError::Other(verum_common::Text::from(format!(
-                    "field '{}' not found in type '{}'",
-                    field.name, dereferenced_ty
-                )))
-            })?;
+            .ok_or_else(|| self.unknown_record_field(
+                dereferenced_ty, &field.name, field.span, List::new(), &[],
+            ))?;
 
         self.require_closed_field_projection(&field_ty, expr.span)?;
         let result_ty = self.optional_chain_result_type(field_ty, expr.span)?;

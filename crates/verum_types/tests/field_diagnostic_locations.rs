@@ -136,3 +136,84 @@ fn private_field_diagnostic_keeps_the_access_and_declaring_identifiers_in_their_
         );
     }
 }
+
+#[test]
+fn record_labels_retain_their_exact_range_in_both_inference_directions() {
+    let files = SourceFileRegistry::new();
+    for (index, body) in [
+        "fn build() -> Row { Row { cout: 7 } }",
+        "fn build() { let row = Row { cout: 7 }; }",
+        "fn build(cout: Int) -> Row { Row { cout } }",
+        "fn read(row: Row) -> Int { row.cout }",
+        "fn read(row: Maybe<Row>) -> Maybe<Int> { row?.cout }",
+    ].into_iter().enumerate() {
+        let source = format!("type Maybe<T> is None | Some(T); type Row is {{ count: Int }}; /* 🐈 */ {body}");
+        let file = files.register_file(&format!("diagnostic-labels-{index}.vr"), &source);
+        let module = FastParser::new().parse_module_str(&source, file).unwrap();
+        let mut checker = TypeChecker::new();
+        checker.register_primitives();
+        let mut errors = checker.prepare_module_declarations(&module);
+        for item in &module.items {
+            if let Err(error) = checker.check_item(item) {
+                errors.push(error);
+            }
+        }
+        errors.extend(checker.take_deferred_errors());
+        let start = source.rfind("cout").unwrap() as u32;
+        let label = Span::new(start, start + 4, file);
+        let expected = files.span_to_line_col(label);
+        let diagnostic = errors.iter().chain(checker.diagnostic_sources().iter()).find(|e| e.span() == label)
+            .unwrap_or_else(|| panic!("{body}: {errors:?} / {:?} / {:?}", checker.diagnostic_sources(), checker.diagnostics()))
+            .to_diagnostic_with_span(Some(|span| files.span_to_line_col(span)));
+        assert_eq!(diagnostic.code(), Some("E404"), "{body}");
+        assert_eq!(diagnostic.primary_span(), Some(&expected));
+        assert!(diagnostic.helps().iter().any(|h| h.message.contains("`count`")), "{diagnostic:?}");
+        let [fix] = diagnostic.suggested_fixes() else { panic!("{diagnostic:?}") };
+        assert_eq!(fix.span, expected);
+        assert!(!fix.is_machine_applicable);
+        let corrected = if body.contains("{ cout }") { "count: cout" } else { "count" };
+        assert_eq!(fix.replacement.as_str(), corrected);
+        let mut revised = source.clone();
+        revised.replace_range(start as usize..start as usize + 4, fix.replacement.as_str());
+        let next = files.register_file(format!("corrected-{index}.vr"), &revised);
+        let reparsed = FastParser::new().parse_module_str(&revised, next).unwrap();
+        let mut fresh = TypeChecker::new();
+        fresh.register_primitives();
+        assert!(fresh.prepare_module_declarations(&reparsed).is_empty());
+        for item in &reparsed.items {
+            fresh.check_item(item).unwrap();
+        }
+        assert!(fresh.take_deferred_errors().is_empty());
+        assert!(fresh.diagnostic_sources().is_empty());
+        assert!(!fresh.diagnostics().iter().any(|issue| issue.is_error()));
+    }
+}
+
+#[test]
+fn ambiguous_distant_and_duplicate_labels_do_not_offer_an_edit() {
+    let files = SourceFileRegistry::new();
+    for body in [
+        "fn read(row: Row) -> Int { row.coat }",
+        "fn read(row: Row) -> Int { row.not_a_member }",
+        "fn build() -> Row { Row { coal: 3, cost: 5, coall: 1 } }",
+    ] {
+        let source = format!("type Row is {{ coal: Int, cost: Int }}; {body}");
+        let file = files.register_file(format!("{body}.vr"), &source);
+        let module = FastParser::new().parse_module_str(&source, file).unwrap();
+        let mut checker = TypeChecker::new();
+        checker.register_primitives();
+        let mut errors = checker.prepare_module_declarations(&module);
+        for item in &module.items {
+            if let Err(error) = checker.check_item(item) {
+                errors.push(error);
+            }
+        }
+        errors.extend(checker.take_deferred_errors());
+        let issue = errors.iter().chain(checker.diagnostic_sources())
+            .map(|error| error.to_diagnostic_with_span(Some(|span| files.span_to_line_col(span))))
+            .find(|diagnostic| diagnostic.code() == Some("E404"))
+            .unwrap_or_else(|| panic!("{body}: {errors:?}"));
+        assert!(issue.suggested_fixes().is_empty(), "{issue:?}");
+        assert!(issue.helps().is_empty(), "{issue:?}");
+    }
+}

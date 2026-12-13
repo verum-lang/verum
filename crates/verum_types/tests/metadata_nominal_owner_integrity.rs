@@ -300,3 +300,60 @@ fn sharing_prepared_owners_keeps_replacement_checks_local_and_transactional() {
     assert!(second.take_deferred_errors().is_empty());
     assert!(std::ptr::eq(second.core_metadata().unwrap(), initial.metadata().as_ref()));
 }
+
+/// A generic argument activates lazy record metadata. The next argument must
+/// keep using the exact same local declaration, even when the names coincide.
+#[test]
+fn checking_a_record_argument_twice_keeps_the_local_constructor() {
+    let foreign = FastParser::new()
+        .parse_module_str("public type Carrier is { public value: Int };", FileId::new(1))
+        .unwrap();
+    let ItemKind::Type(declaration) = &foreign.items[0].kind else { panic!("record") };
+    let mut other = descriptor("core.network", 1);
+    other.source_declaration = verum_ast::source_signature::source_type_declaration(declaration).unwrap();
+    let mut metadata = CoreMetadata::default();
+    for key in ["Carrier", "core.network.Carrier"] {
+        metadata.types.insert(key.into(), other.clone());
+        metadata.type_declaration_order.push(key.into());
+    }
+    let metadata = Arc::new(metadata);
+    for eager in [false, true] {
+        for owner in ["", "cog", "app.nested"] {
+            for label in ["local_code", "value"] {
+                let source = format!(r#"
+                    type Carrier is {{ local_code: Int }};
+                    fn take<T>(item: T) -> Int {{ 42 }}
+                    fn build() -> Int {{
+                        let first = take(Carrier {{ local_code: 11 }});
+                        take(Carrier {{ {label}: 22 }})
+                    }}
+                "#);
+                let ast = FastParser::new().parse_module_str(&source, FileId::new(2)).unwrap();
+                let mut checker = if eager {
+                    TypeChecker::new_with_core_eager(metadata.clone())
+                } else {
+                    TypeChecker::new_with_core(metadata.clone())
+                };
+                checker.register_primitives();
+                checker.set_current_module_path(owner);
+                let mut errors = checker.prepare_module_declarations(&ast);
+                checker.with_module_declarations(&ast, |checker| {
+                    for item in &ast.items {
+                        if let Err(error) = checker.check_item(item) {
+                            errors.push(error);
+                        }
+                    }
+                });
+                errors.extend(checker.take_deferred_errors());
+                let errors = errors.iter().chain(checker.diagnostic_sources()).collect::<List<_>>();
+                let case = format!("eager={eager}, owner={owner}, label={label}: {errors:?}");
+                if label == "local_code" {
+                    assert!(errors.is_empty(), "{case}");
+                } else {
+                    assert!(errors.iter().any(|e| matches!(e, TypeError::UnknownField { field, available, .. }
+                        if field.as_str() == "value" && available.as_str() == "local_code")), "{case}");
+                }
+            }
+        }
+    }
+}

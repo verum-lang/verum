@@ -103,14 +103,14 @@ fn aliased_static_calls_enforce_the_selected_type_arguments() {
 #[test]
 fn alias_receiver_uses_the_declared_owner_in_both_registration_orders() {
     let alpha = Parser::new(r#"
-        type Factory<T> is { value: T };
+        public type Factory<T> is { value: T };
         implement<T> Factory<T> {
             public fn new(value: T) -> Self { Self { value } }
             public fn get(&self) -> T { self.value }
         }
     "#).parse_module().expect("alpha syntax");
     let beta = Parser::new(r#"
-        type Factory<T> is { value: T };
+        public type Factory<T> is { value: T };
         implement<T> Factory<T> {
             public fn new(value: T) -> Self { Self { value } }
             public fn get(&self) -> Bool { false }
@@ -140,10 +140,11 @@ fn alias_receiver_uses_the_declared_owner_in_both_registration_orders() {
 #[test]
 fn owned_generic_method_result_needs_no_annotation() {
     let source = r#"
+        type FromValue is protocol { fn from_value(value: Int) -> Self; };
         type Answer is { value: Int };
-        implement Answer { fn from_value(value: Int) -> Answer { Answer { value } } }
+        implement FromValue for Answer { fn from_value(value: Int) -> Answer { Answer { value } } }
         type Factory<Item> is { value: Item };
-        implement<Item> Factory<Item> { fn build<Output>(self) -> Output { Output.from_value(7) } }
+        implement<Item> Factory<Item> { fn build<Output: FromValue>(self) -> Output { Output.from_value(7) } }
         fn probe() -> Int {
             let factory: Factory<Int> = Factory { value: 7 };
             let result = factory.build<Answer>();
@@ -495,5 +496,38 @@ fn slice_and_array_pointer_producers_keep_their_receiver_permissions() {
         register(&mut checker, "demo", &module);
         let actual = check(&mut checker, &module);
         assert_eq!(actual.is_empty(), permitted, "{body}: {actual:?}");
+    }
+}
+
+#[test]
+fn private_owners_are_not_exported_by_an_alias() {
+    let source = Parser::new("type Factory<T> is { value: T };").parse_module().unwrap();
+    let mut checker = TypeChecker::new();
+    register(&mut checker, "alpha", &source);
+    checker.set_current_module_path("consumer");
+    let consumer = Parser::new("type Selected is alpha.Factory<Int>;").parse_module().unwrap();
+    let ItemKind::Type(alias) = &consumer.items[0].kind else { panic!("missing alias") };
+    let refusal = checker.register_type_declaration(alias).unwrap_err();
+    assert!(matches!(refusal, verum_types::TypeError::VisibilityError { ref name, ref module_path, .. }
+        if name.as_str() == "Factory" && module_path.as_str() == "alpha"), "{refusal:?}");
+}
+
+#[test]
+fn an_unconstrained_output_cannot_borrow_a_concrete_constructor() {
+    let source = r#"
+        type Answer is { value: Int };
+        implement Answer { fn from_value(value: Int) -> Answer { Answer { value } } }
+        type Factory<Item> is { value: Item };
+        implement<Item> Factory<Item> { fn build<Output>(self) -> Output { Output.from_value(7) } }
+        fn probe() -> Int {
+            let factory: Factory<Int> = Factory { value: 7 };
+            let result = factory.build<Answer>();
+            result.value
+        }
+    "#;
+    for owner in ["cog", "fixture", "cog.nested"] {
+        let errors = errors(owner, source);
+        assert!(errors.iter().any(|e| e.contains("MethodNotFound") && e.contains("from_value")),
+            "owner={owner}: {errors:?}");
     }
 }

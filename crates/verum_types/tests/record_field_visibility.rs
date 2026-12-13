@@ -588,3 +588,19 @@ fn reexporting_a_record_preserves_private_fields_and_mounts() {
         }
     }
 }
+
+#[test]
+fn field_suggestions_follow_the_visible_declaration_even_with_a_shared_leaf() {
+    for input in [Input::Source, Input::Metadata { eager: false }, Input::Metadata { eager: true }] {
+        for reverse in [false, true] {
+            let (_, errors) = check(
+                "mount core.field_alpha.Packet as Item; fn read(p: Item) -> Int { p.bod }",
+                input, reverse, false,
+            );
+            let issue = errors.iter().find(|e| e.contains("UnknownField"))
+                .unwrap_or_else(|| panic!("{input:?} {reverse}: {errors:?}"));
+            assert!(issue.contains("alpha_only"), "{issue}");
+            assert!(!issue.contains("beta_only") && !issue.contains("body"), "{issue}");
+        }
+    }
+}

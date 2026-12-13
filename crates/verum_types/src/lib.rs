@@ -2060,6 +2060,8 @@ pub enum TypeError {
         "field '{field}' not found on type '{ty}'. Available members: [{available}]"
     )]
     UnknownField {
+        suggestion: verum_common::Maybe<Text>,
+        shorthand: bool,
         ty: Text,
         field: Text,
         available: Text,
@@ -2922,48 +2924,28 @@ impl TypeError {
                 builder.build()
             }
 
-            UnknownField {
-                ty,
-                field,
-                available,
-                span,
-            } => {
-                // G1 (T0563, diagnostic-totality.md §3): loud undefined field/
-                // member access, E404. The did-you-mean picks the closest real
-                // member by edit distance; the full member list is always shown.
-                let members: Vec<&str> = available
-                    .as_str()
-                    .split(", ")
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                let suggestion = members
-                    .iter()
-                    .map(|m| {
-                        (
-                            *m,
-                            verum_diagnostics::context_error::levenshtein_distance(
-                                field.as_str(),
-                                m,
-                            ),
-                        )
-                    })
-                    .filter(|(_, d)| *d <= (field.as_str().len() / 2).max(2))
-                    .min_by_key(|(_, d)| *d)
-                    .map(|(m, _)| m);
-                let mut msg = format!(
+            UnknownField { ty, field, available, span, suggestion, shorthand } => {
+                let mut builder = DiagnosticBuilder::error().code("E404").message(format!(
                     "field '{}' not found on type '{}'. Available members: [{}]",
                     field, ty, available
-                );
-                if let Some(s) = suggestion {
-                    msg.push_str(&format!("\n  help: did you mean `{}`?", s));
-                }
-                msg.push_str(&format!(
-                    "\n  help: `{}.{}` does not name a declared field or method of `{}`",
-                    ty, field, ty
                 ));
-                let mut builder = DiagnosticBuilder::error().code("E404").message(msg);
-                if let Some(diag_span) = convert_span(*span) {
-                    builder = builder.span(diag_span);
+                let location = related_span(*span);
+                if let Some(label) = &location {
+                    builder = builder.span(label.clone());
+                }
+                if let Some(name) = suggestion {
+                    builder = builder.help(format!("did you mean `{name}`?"));
+                    if let Some(label) = location {
+                        // A shorthand label also names a local. Preserve its value.
+                        let replacement = if *shorthand {
+                            Text::from(format!("{name}: {field}"))
+                        } else {
+                            name.clone()
+                        };
+                        builder = builder.suggested_fix(verum_diagnostics::SuggestedFix::maybe_applicable(
+                            format!("Use field `{name}`"), label, replacement,
+                        ));
+                    }
                 }
                 builder.build()
             }

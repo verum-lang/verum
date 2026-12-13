@@ -656,6 +656,56 @@ impl TypeChecker {
             .is_ok_and(|policy| policy.is_some())
     }
 
+    /// Diagnostic candidates belong to the same declaration and access
+    /// context as the failed lookup. An unavailable policy supplies no names.
+    pub(super) fn unknown_record_field(
+        &self,
+        receiver: &Type,
+        field: &Text,
+        span: Span,
+        mut methods: List<Text>,
+        initializers: &[verum_ast::expr::FieldInit],
+    ) -> TypeError {
+        methods.retain(|name| {
+            self.check_source_method_visibility(receiver, name.as_str(), span).is_ok()
+        });
+        // Only a unique, visible field can be offered as a correction. Methods
+        // are informative, never replacements for a label in a record literal.
+        let mut closest = None;
+        let mut limit = (field.chars().count() / 2).clamp(1, 3);
+        let mut distance = verum_diagnostics::name_distance::EditDistance::new(field.as_str());
+        if let Ok(Some(record)) = self.declared_field_visibility(receiver, None, field.as_str(), span) {
+            for (name, policy) in &record.fields {
+                if self.check_field_policy(&record, None, name, policy, span).is_err() {
+                    continue;
+                }
+                methods.push(name.clone());
+                if !initializers.iter().any(|label| label.name.name == *name)
+                    && let Some(score) = distance.within(name.as_str(), limit)
+                    && score > 0
+                {
+                    if score < limit || closest.is_none() {
+                        closest = Some(Some(name.clone()));
+                        limit = score;
+                    } else {
+                        closest = Some(None);
+                    }
+                }
+            }
+        }
+        let shorthand = initializers.iter().any(|label| label.name.span == span && label.value.is_none());
+        methods.sort_unstable();
+        methods.dedup();
+        TypeError::UnknownField {
+            ty: receiver.to_string().into(),
+            field: field.clone(),
+            suggestion: closest.flatten(),
+            shorthand,
+            available: methods.iter().map(Text::as_str).collect::<List<_>>().join(", ").into(),
+            span,
+        }
+    }
+
     pub(super) fn check_record_field_visibility(
         &self,
         receiver: &Type,
