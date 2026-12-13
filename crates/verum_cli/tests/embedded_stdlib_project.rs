@@ -1,0 +1,105 @@
+//! A project outside the checkout must be able to consume the embedded SDK.
+use std::{fs, path::Path, process::Command};
+use verum_common::Text;
+
+const PARSER: &str = r#"
+module totals.amounts;
+mount core.base.iterator.Iterator;
+mount core.base.result.Result;
+mount core.collections.list.List;
+mount core.text.text.Text;
+
+public fn parse_amounts(row: &Text) -> Result<List<Int>, Int> {
+    let columns = row.split(&",");
+    let mut values: List<Int> = List.new();
+    for column in columns.iter() {
+        let token = column.trim();
+        match token.parse_int() {
+            Result.Ok(amount) => values.push(amount),
+            Result.Err(_) => return Result.Err(values.len() + 1),
+        }
+    }
+    Result.Ok(values)
+}
+"#;
+
+const TOTAL: &str = r#"
+module totals.balance;
+mount core.base.iterator.Iterator;
+mount core.base.result.Result;
+mount core.collections.list.List;
+mount core.text.text.Text;
+mount totals.amounts.parse_amounts;
+
+public fn compute_balance(row: &Text) -> Result<Int, Int> {
+    let entries: List<Int> = parse_amounts(row)?;
+    let mut sum = 0;
+    for entry in entries.iter() { sum += *entry; }
+    Result.Ok(sum)
+}
+"#;
+
+const MAIN: &str = r#"
+module totals.main;
+mount core.base.result.Result;
+mount totals.balance.compute_balance;
+
+fn main() {
+    match compute_balance(&"17, -30, 20") {
+        Result.Ok(sum) => print(f"sum={sum}"),
+        Result.Err(_) => panic("valid row rejected"),
+    }
+    match compute_balance(&"17, нет, 20") {
+        Result.Err(column) => print(f"bad column={column}"),
+        Result.Ok(_) => panic("invalid row accepted"),
+    }
+}
+"#;
+
+fn invoke(root: &Path, args: &[&str], success: bool) -> (Text, Text) {
+    let output = Command::new(env!("CARGO_BIN_EXE_verum"))
+        .current_dir(root)
+        .env("NO_COLOR", "1")
+        .env_remove("VERUM_STDLIB_PATH")
+        .env_remove("VERUM_CORE_DIR")
+        .args(args)
+        .output()
+        .expect("run the CLI");
+    let out = Text::from_utf8_lossy(&output.stdout);
+    let err = Text::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.success(), success, "{args:?}\n{out}\n{err}");
+    (out, err)
+}
+
+#[test]
+fn check_and_run_project_with_nested_results_from_the_embedded_library() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    let src = root.join("src");
+    fs::create_dir(&src).unwrap();
+    fs::write(
+        root.join("verum.toml"),
+        "[cog]\nname = \"totals\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+    )
+    .unwrap();
+    fs::write(src.join("main.vr"), MAIN).unwrap();
+    fs::write(src.join("amounts.vr"), PARSER).unwrap();
+    fs::write(src.join("balance.vr"), TOTAL).unwrap();
+    invoke(root, &["check"], true);
+    let (out, _) = invoke(root, &["run", "--tier", "interpret"], true);
+    assert_eq!(out.trim().replace("\r\n", "\n"), "sum=7\nbad column=2");
+
+    // Keep the project and any local caches. A wrong payload must still fail
+    // on the next invocation even though the previous check succeeded.
+    fs::write(
+        src.join("balance.vr"),
+        TOTAL.replace("Result.Ok(sum)", "Result.Ok(true)"),
+    )
+    .unwrap();
+    let (out, err) = invoke(root, &["check"], false);
+    let diagnostic = format!("{out}\n{err}");
+    assert!(
+        diagnostic.contains("Bool") && diagnostic.contains("Int"),
+        "{diagnostic}"
+    );
+}
