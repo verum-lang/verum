@@ -5560,9 +5560,7 @@ pub enum SyncSubOpcode {
     FutexWake = 0x01,
     /// Wake all waiters (count = `INT_MAX`).
     FutexWakeAll = 0x02,
-    /// CAS-loop spinlock acquire — busy-wait with `pause`/`yield`
-    /// backoff.  Interpreter spins via `AtomicU8::compare_exchange`
-    /// + `std::thread::yield_now`.
+    /// Acquire the same UInt32 word as try-lock and release, with spin/yield backoff.
     SpinlockLock = 0x10,
     /// Try-lock variant — returns immediately if contended.
     SpinlockTryLock = 0x11,

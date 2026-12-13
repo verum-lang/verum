@@ -2075,12 +2075,6 @@ fn ffi_extended_body(
         // implementation the legacy name-dispatch arms use.
         // =================================================================
         // =================================================================
-        // Spinlock trio (0xB3-0xB5) — AtomicU32 per the declared
-        // `*mut UInt32` contract.  (SpinlockLock at 0xB2 predates this and
-        // spins an AtomicU8 — low-byte-compatible on little-endian; the
-        // divergence is recorded in the sync audit.)
-        // =================================================================
-        // =================================================================
         // Raw byte/word leaves (0x53-0x58) — the table-authoritative route
         // for mem_raw's load/store over Int addresses (mirrors the legacy
         // name-dispatch arms in calls.rs, which remain as aliases).

@@ -14,6 +14,28 @@ use crate::instruction::{Opcode, SyncSubOpcode};
 use crate::interpreter::error::InterpreterError;
 use crate::interpreter::heap::ProjectionEncoding;
 use crate::value::{Capabilities, Value};
+use std::sync::atomic::{AtomicU32, Ordering};
+use verum_common::Maybe;
+
+/// The blocking and nonblocking operations share one UInt32 lock word.
+/// Mixing byte and word atomics on the same storage is unsound.
+fn spinlock_word(state: &InterpreterState, operand: Value) -> InterpreterResult<Maybe<&AtomicU32>> {
+    let address = value_as_addr(operand);
+    if address == 0 {
+        return Ok(None);
+    }
+    if !address.is_multiple_of(align_of::<AtomicU32>())
+        || super::cbgr::bridge_extent_room(state, address)
+            .is_some_and(|room| room < size_of::<AtomicU32>())
+    {
+        return Err(InterpreterError::InvalidOperand {
+            message: "spinlock requires an aligned UInt32 word".into(),
+        });
+    }
+    // SAFETY: The raw-pointer caller supplies a live lock cell. Alignment and
+    // any known allocation bounds were checked above. All access is atomic.
+    Ok(Some(unsafe { &*(address as *const AtomicU32) }))
+}
 
 fn futex_word(state: &InterpreterState, operand: Value) -> InterpreterResult<futex_park::Word> {
     use crate::TypeId;
@@ -113,20 +135,10 @@ fn sync_extended_body(
             let dst = read_reg(state)?;
             let lock_reg = read_reg(state)?;
 
-            // MEM-BULK-ADDR-DUAL-1: dual int-or-pointer extraction.
-            let lock_addr = value_as_addr(state.get_reg(lock_reg)) as *mut u8;
-            if !lock_addr.is_null() {
-                // SAFETY: caller is responsible for `lock_addr` pointing
-                // at a live u8 lock cell. Use atomic CAS to flip 0→1.
-                let atomic = unsafe { &*(lock_addr as *const std::sync::atomic::AtomicU8) };
+            if let Some(atomic) = spinlock_word(state, state.get_reg(lock_reg))? {
                 let mut spin = 0u32;
                 while atomic
-                    .compare_exchange_weak(
-                        0,
-                        1,
-                        std::sync::atomic::Ordering::Acquire,
-                        std::sync::atomic::Ordering::Relaxed,
-                    )
+                    .compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed)
                     .is_err()
                 {
                     spin = spin.saturating_add(1);
@@ -145,45 +157,26 @@ fn sync_extended_body(
         Some(SyncSubOpcode::SpinlockTryLock) => {
             let dst = read_reg(state)?;
             let lock_reg = read_reg(state)?;
-            let addr = value_as_addr(state.get_reg(lock_reg));
-            let acquired = if addr != 0 {
-                // SAFETY: caller warrants a live u32 lock cell.
-                let atomic = unsafe { &*(addr as *const std::sync::atomic::AtomicU32) };
+            let acquired = spinlock_word(state, state.get_reg(lock_reg))?.is_some_and(|atomic| {
                 atomic
-                    .compare_exchange(
-                        0,
-                        1,
-                        std::sync::atomic::Ordering::Acquire,
-                        std::sync::atomic::Ordering::Relaxed,
-                    )
+                    .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
                     .is_ok()
-            } else {
-                false
-            };
+            });
             state.set_reg(dst, Value::from_bool(acquired));
             Ok(DispatchResult::Continue)
         }
         Some(SyncSubOpcode::SpinlockUnlock) => {
             let lock_reg = read_reg(state)?;
-            let addr = value_as_addr(state.get_reg(lock_reg));
-            if addr != 0 {
-                // SAFETY: as above.
-                let atomic = unsafe { &*(addr as *const std::sync::atomic::AtomicU32) };
-                atomic.store(0, std::sync::atomic::Ordering::Release);
+            if let Some(atomic) = spinlock_word(state, state.get_reg(lock_reg))? {
+                atomic.store(0, Ordering::Release);
             }
             Ok(DispatchResult::Continue)
         }
         Some(SyncSubOpcode::SpinlockIsLocked) => {
             let dst = read_reg(state)?;
             let lock_reg = read_reg(state)?;
-            let addr = value_as_addr(state.get_reg(lock_reg));
-            let locked = if addr != 0 {
-                // SAFETY: as above.
-                let atomic = unsafe { &*(addr as *const std::sync::atomic::AtomicU32) };
-                atomic.load(std::sync::atomic::Ordering::Acquire) != 0
-            } else {
-                false
-            };
+            let locked = spinlock_word(state, state.get_reg(lock_reg))?
+                .is_some_and(|atomic| atomic.load(Ordering::Acquire) != 0);
             state.set_reg(dst, Value::from_bool(locked));
             Ok(DispatchResult::Continue)
         }
