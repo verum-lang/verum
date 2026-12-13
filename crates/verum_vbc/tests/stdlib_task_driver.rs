@@ -201,6 +201,32 @@ fn local_futures_follow_their_wakers_and_can_submit_during_poll() {
 #[path = "fixtures/joined_task.rs"]
 mod joined_task;
 
+#[test]
+fn ready_future_output_survives_the_select_modules_alias() {
+    let module = joined_task::module_from_units(
+        "base/memory.vr replace
+base/maybe.vr Maybe Maybe<T>.take mount:replace_value
+base/mod.vr Maybe
+async/poll.vr Poll
+async/waker.vr RawWakerVTable RawWakerVTable.new RawWaker RawWaker.new Waker Context Context.from_waker noop_clone noop_wake noop_wake_by_ref noop_drop noop_vtable NOOP_WAKER noop_context
+async/future.vr Future ReadyFuture Future@ReadyFuture<T>.poll ready
+async/select.vr SelectReadyFuture ReadyFuture mount:Maybe
+async/executor.vr MainPollStep MainPollDriver MainPollFrame MainPollFrame<F>.new MainPollDriver@MainPollFrame<F>.poll_once",
+        "async/executor.vr",
+        r#"
+            fn probe_ready_output() -> Int {
+                let frame = MainPollFrame<ReadyFuture<Int>>.new(ready(37), noop_context());
+                match frame.step() {
+                    MainPollStep.Finished(value) => value,
+                    MainPollStep.Waiting(_) => -1,
+                }
+            }
+        "#,
+        &[],
+    );
+    joined_task::check_both_images(module, "core.async.executor.probe_ready_output", 37);
+}
+
 fn check_shared_ownership(probes: &[&str]) {
     let module = joined_task::module_with_probe_in("base/memory.vr", include_str!("fixtures/shared_retirement.vr"));
     let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();

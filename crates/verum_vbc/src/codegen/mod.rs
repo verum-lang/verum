@@ -10351,7 +10351,9 @@ impl VbcCodegen {
                             let assoc_bindings: Vec<(StringId, crate::types::TypeRef)> = {
                                 let resolved = (|| -> Option<Vec<(String, crate::types::TypeRef)>> {
                                     use crate::types::{TypeParamId, TypeRef};
-                                    let parent_tid = *self.type_name_to_id.get(ty_name.as_str())?;
+                                    // Use the same lexical target as attach_declared_implementation.
+                                    // A sibling alias can own the unqualified name.
+                                    let parent_tid = self.implementation_nominal_id(&impl_decl.kind)?;
                                     // A canonical record can still have its source-pool ID
                                     // here. Compare semantic receivers in the same ABI space
                                     // used by formal parameter resolution and archive import.
