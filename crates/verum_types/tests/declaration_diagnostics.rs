@@ -1,0 +1,33 @@
+use verum_ast::{FileId, Span};
+use verum_error::unified::VerumError;
+use verum_types::TypeError;
+
+#[test]
+fn import_conflicts_preserve_the_site_and_reason_across_renderers() {
+    let span = Span::new(4, 17, FileId::new(9));
+    let reason = "source dependencies changed while loading demo.Item: the cog name changed";
+    let error = TypeError::SourceRegistration {
+        message: reason.into(),
+        span,
+    };
+    assert!(error.is_soundness_critical());
+    assert_eq!(error.span(), span);
+    assert_eq!(error.to_string(), reason);
+    assert_eq!(error.to_diagnostic().message(), reason);
+    let unified = VerumError::from(error).to_string();
+    assert!(unified.contains(reason), "{unified}");
+    assert!(!unified.contains("universe"), "{unified}");
+}
+
+#[test]
+fn invalid_universes_still_require_the_universe_diagnostic() {
+    let error = TypeError::UniverseBinding {
+        message: "undeclared universe variable".into(),
+        span: Span::dummy(),
+    };
+    assert!(error.is_soundness_critical());
+    assert_eq!(
+        error.to_diagnostic().message(),
+        "invalid universe annotation: undeclared universe variable"
+    );
+}

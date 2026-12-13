@@ -129,11 +129,12 @@ fn cached_reads_reach_independent_consumers_even_when_they_refuse_reuse() {
     assert!(checked.get_by_path("dependency").is_some());
     let dependencies = checked_reads.finish();
     let (cached, cached_reads) = base.observe_reads();
-    assert!(dependencies.reuse_in(&cached));
+    dependencies.reuse_in(&cached).unwrap();
     let empty = Arc::new(ModuleRegistry::new());
     assert!(!cached_reads.unchanged(&empty));
     let (unavailable, unavailable_reads) = empty.observe_reads();
-    assert!(!dependencies.reuse_in(&unavailable));
+    let reason = dependencies.reuse_in(&unavailable).unwrap_err();
+    assert!(reason.contains("`dependency`"), "{reason}");
     assert!(!unavailable_reads.unchanged(&base));
 }
 
@@ -166,6 +167,7 @@ fn sealing_a_mutated_snapshot_never_upgrades_its_evidence() {
     assert!(!dependencies.unchanged(&base));
     assert!(!dependencies.unchanged(&snapshot));
     let (outer, receipt) = base.observe_reads();
-    assert!(!dependencies.reuse_in(&outer));
+    let reason = dependencies.reuse_in(&outer).unwrap_err();
+    assert!(reason.contains("modified during registration"), "{reason}");
     assert!(!receipt.unchanged(&base));
 }

@@ -136,6 +136,8 @@ fn a_new_registry_generation_cannot_reuse_the_old_declaration() {
     let error = checker
         .load_source_type_declaration_with_parameter_key(&new, &owner, new.span)
         .unwrap_err();
+    assert!(matches!(error, crate::TypeError::SourceRegistration { .. }));
+    assert!(error.is_soundness_critical());
     assert!(
         error
             .to_string()
@@ -386,6 +388,8 @@ fn source_record_extent_is_bound_to_the_constant_in_its_checked_snapshot() {
     assert_eq!(extent(&fresh), Some(7));
     let stale = load_carrier(&mut checker).expect_err("an old field accepted a new constant");
     assert!(stale.to_string().contains("source dependencies changed"), "{stale}");
+    assert!(matches!(stale, crate::TypeError::SourceRegistration { .. }));
+    assert!(stale.is_soundness_critical());
 }
 
 #[test]

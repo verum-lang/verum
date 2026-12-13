@@ -90,7 +90,7 @@ impl ModuleObservations {
 
     pub fn unchanged(&self, current: &ModuleRegistry) -> bool {
         let reads = self.recorder.reads.lock();
-        reads.matches(&self.before.data, current)
+        reads.check(&self.before.data, current).is_ok()
     }
 
     /// Seal this operation's reads. Subsequent uses of retained registry
@@ -111,14 +111,19 @@ impl ModuleDependencies {
     /// Check the actual inputs. Mutating an observed registry prevents reuse,
     /// even when its parent still has the same immutable starting generation.
     pub fn unchanged(&self, current: &ModuleRegistry) -> bool {
-        self.reads.matches(&self.before, current)
+        self.check(current).is_ok()
+    }
+
+    /// Validate the sealed reads and identify a changed input on refusal.
+    pub fn check(&self, current: &ModuleRegistry) -> Result<(), Text> {
+        self.reads.check(&self.before, current)
     }
 
     /// Reusing an earlier result must expose its dependencies to the caller,
     /// including the reads of a refusal when the queried inputs have changed.
-    pub fn reuse_in(&self, current: &ModuleRegistry) -> bool {
+    pub fn reuse_in(&self, current: &ModuleRegistry) -> Result<(), Text> {
         current.observe(|reads| reads.include(&self.reads));
-        self.unchanged(current)
+        self.check(current)
     }
 }
 
@@ -135,36 +140,73 @@ impl Reads {
         self.cog_name |= source.cog_name;
     }
 
-    fn matches(&self, before: &RegistryData, current: &ModuleRegistry) -> bool {
+    fn check(&self, before: &RegistryData, current: &ModuleRegistry) -> Result<(), Text> {
         if self.mutated {
-            return false;
+            return Err("the observed module registry was modified during registration".into());
         }
         if std::ptr::eq(before, &*current.data) {
-            return true;
+            return Ok(());
         }
-        if (self.cog_name && before.cog_name != current.data.cog_name)
-            || (self.alias_table && before.path_aliases != current.data.path_aliases)
-            || (self.all && before.modules != current.data.modules)
-            || (self.length && before.modules.len() != current.data.modules.len())
-            || (self.empty && before.modules.is_empty() != current.data.modules.is_empty())
-        {
-            return false;
+        // Inspect the backing data directly. An observation can itself be
+        // under validation, so going through registry getters would record
+        // new reads and could lock the same recorder twice.
+        let current = &*current.data;
+        if self.cog_name && before.cog_name != current.cog_name {
+            return Err("the cog name changed".into());
         }
-        self.ids
+        if self.alias_table && before.path_aliases != current.path_aliases {
+            return Err("the module alias table changed".into());
+        }
+        if self.all && before.modules != current.modules {
+            return Err("the observed module catalog changed".into());
+        }
+        if self.length && before.modules.len() != current.modules.len() {
+            return Err("the number of registered modules changed".into());
+        }
+        if self.empty && before.modules.is_empty() != current.modules.is_empty() {
+            return Err("the module registry changed between empty and nonempty".into());
+        }
+        // Choose a deterministic witness even when several reads changed.
+        if let Some(id) = self
+            .ids
             .iter()
-            .all(|id| same_module(before.modules.get(id), current.data.modules.get(id)))
-            && self.paths.iter().all(|path| {
-                same_module(
+            .filter(|id| !same_module(before.modules.get(*id), current.modules.get(*id)))
+            .min()
+        {
+            let module = before
+                .modules
+                .get(id)
+                .or_else(|| current.modules.get(id))
+                .expect("one side of a changed module ID is present");
+            return Err(format!("the registry entry for module `{}` changed", module.path).into());
+        }
+        if let Some(path) = self
+            .paths
+            .iter()
+            .filter(|path| {
+                !same_module(
                     before.lookup_by_path(path).as_ref(),
-                    current.data.lookup_by_path(path).as_ref(),
+                    current.lookup_by_path(path).as_ref(),
                 )
             })
-            && self.aliases.iter().all(|path| {
-                same_module(
+            .min()
+        {
+            return Err(format!("the lookup of module `{path}` changed").into());
+        }
+        if let Some(path) = self
+            .aliases
+            .iter()
+            .filter(|path| {
+                !same_module(
                     before.lookup_by_path_aliased(path).as_ref(),
-                    current.data.lookup_by_path_aliased(path).as_ref(),
+                    current.lookup_by_path_aliased(path).as_ref(),
                 )
             })
+            .min()
+        {
+            return Err(format!("the lookup of module `{path}` through aliases changed").into());
+        }
+        Ok(())
     }
 }
 

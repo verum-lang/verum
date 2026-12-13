@@ -299,6 +299,10 @@ fn failed_changed_source_cannot_reuse_old_completed_body() {
             .any(|error| error.contains("conflicting source declarations")),
         "{errors:#?}"
     );
+    assert!(
+        errors.iter().all(|error| !error.contains("invalid universe annotation")),
+        "{errors:#?}"
+    );
 }
 
 #[test]

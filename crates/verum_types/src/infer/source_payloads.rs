@@ -521,7 +521,7 @@ impl TypeChecker {
                 && let Some(existing) = already_registered
             {
                 if existing != &*node.source {
-                    return Err(TypeError::UniverseBinding {
+                    return Err(TypeError::SourceRegistration {
                         message: format!(
                             "conflicting source declarations while loading {}",
                             node.key

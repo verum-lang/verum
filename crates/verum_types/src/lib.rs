@@ -1980,6 +1980,14 @@ pub enum TypeError {
         span: verum_ast::span::Span,
     },
 
+    /// The observed module inputs no longer justify a source declaration.
+    /// Import recovery must not reuse a partially registered declaration.
+    #[error("{message}")]
+    SourceRegistration {
+        message: Text,
+        span: verum_ast::Span,
+    },
+
     /// The kernel path family must retain its carrier and both endpoint domains,
     /// including when reached through a lazy import.
     #[error("{message}")]
@@ -2228,7 +2236,7 @@ impl TypeError {
             AsmOutputNotLvalue { span } => *span,
             AnalysisCancelled | RecursionLimit(_) | Other(_) | OtherWithCode { .. } => verum_ast::span::Span::dummy(),
             OtherWithCodeSpanned { span, .. } => *span,
-            UniverseBinding { span, .. } | InvalidCubicalPathDeclaration { span, .. }
+            SourceRegistration { span, .. } | UniverseBinding { span, .. } | InvalidCubicalPathDeclaration { span, .. }
             | UnknownRecordOrigin { span } | SharedReferenceWrite { span } => *span,
             DependentReceiverMutation { mutation, .. } => *mutation,
             PositivityViolation { span, .. } => *span,
@@ -2244,6 +2252,7 @@ impl TypeError {
     /// the build rather than getting masked by `tracing::debug!`.
     pub fn is_soundness_critical(&self) -> bool {
         matches!(self, TypeError::PositivityViolation { .. } | TypeError::UniverseBinding { .. }
+            | TypeError::SourceRegistration { .. }
             | TypeError::InvalidCubicalPathDeclaration { .. }
             | TypeError::DependentReceiverMutation { .. } | TypeError::SharedReferenceWrite { .. } | TypeError::UnknownRecordOrigin { .. })
     }
@@ -3485,6 +3494,13 @@ impl TypeError {
                 let mut builder = DiagnosticBuilder::error().code("E405").message(message.as_str());
                 if let Some(position) = convert_span(*span) {
                     builder = builder.span(position);
+                }
+                builder.build()
+            }
+            SourceRegistration { message, span } => {
+                let mut builder = DiagnosticBuilder::error().message(message.as_str());
+                if let Some(diag_span) = convert_span(*span) {
+                    builder = builder.span(diag_span);
                 }
                 builder.build()
             }

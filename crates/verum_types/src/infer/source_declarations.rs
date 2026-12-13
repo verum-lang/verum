@@ -870,7 +870,7 @@ impl TypeChecker {
                 if self.source_type_registration.depth != 0 {
                     self.source_type_registration.failure = Some(message.clone());
                 }
-                return Err(TypeError::UniverseBinding { message, span });
+                return Err(TypeError::SourceRegistration { message, span });
             }
             let is_pending = self.source_type_registration.pending.contains_key(&key);
             if !is_pending {

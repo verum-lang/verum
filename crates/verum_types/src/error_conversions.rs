@@ -274,6 +274,9 @@ impl From<TypeError> for VerumError {
             TypeError::InvalidCubicalPathDeclaration { message, span } => VerumError::Other {
                 message: format!("invalid cubical path declaration at {span}: {message}").into(),
             },
+            TypeError::SourceRegistration { message, span } => VerumError::Other {
+                message: format!("{message} at {span}").into(),
+            },
             TypeError::UniverseBinding { message, span } => VerumError::Other {
                 // The unified error currently has no structured span carrier.
                 message: format!("invalid universe annotation at {span}: {message}").into(),

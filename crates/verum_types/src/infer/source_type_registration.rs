@@ -265,13 +265,13 @@ impl super::TypeChecker {
         &mut self, key: &Text, span: verum_ast::Span,
     ) -> Result<()> {
         if let Some(accepted) = self.source_type_registration.completed.get(key)
-            && !accepted.dependencies.reuse_in(&self.module_registry.read())
+            && let Err(reason) = accepted.dependencies.reuse_in(&self.module_registry.read())
         {
-            let message: Text = format!("source dependencies changed while loading {key}").into();
+            let message: Text = format!("source dependencies changed while loading {key}: {reason}").into();
             if self.source_type_registration.depth != 0 {
                 self.source_type_registration.failure = Some(message.clone());
             }
-            return Err(TypeError::UniverseBinding { message, span });
+            return Err(TypeError::SourceRegistration { message, span });
         }
         Ok(())
     }
@@ -294,10 +294,11 @@ impl super::TypeChecker {
         self.module_registry = live;
         let dependencies = reads.finish();
         let result = result.and_then(|value| {
-            dependencies.unchanged(&self.module_registry.read()).then_some(value).ok_or_else(|| TypeError::UniverseBinding {
-                message: format!("source dependencies changed while loading {key}").into(),
+            dependencies.check(&self.module_registry.read()).map_err(|reason| TypeError::SourceRegistration {
+                message: format!("source dependencies changed while loading {key}: {reason}").into(),
                 span: declaration.span,
-            })
+            })?;
+            Ok(value)
         });
         (result, Shared::new(dependencies))
     }
@@ -320,7 +321,7 @@ impl super::TypeChecker {
             let message: Text =
                 format!("conflicting source declarations while loading {key}").into();
             self.source_type_registration.failure = Some(message.clone());
-            return Err(TypeError::UniverseBinding {
+            return Err(TypeError::SourceRegistration {
                 message,
                 span: declaration.span,
             });
@@ -442,7 +443,7 @@ impl super::TypeChecker {
                 }
                 return match result {
                     Err(error) => Err(error),
-                    Ok(_) => Err(TypeError::UniverseBinding {
+                    Ok(_) => Err(TypeError::SourceRegistration {
                         message: format!("source declaration load for {key} failed: {failure}")
                             .into(),
                         span: declaration.span,
