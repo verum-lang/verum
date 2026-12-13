@@ -101,6 +101,14 @@ pub(crate) fn x25519_instruction(dest: Reg, words: &[Reg]) -> Option<Instruction
     })
 }
 
+/// Direct calls and first-class declarations have one tuple destination.
+pub(crate) fn rdtscp_instruction(dst: Reg) -> Instruction {
+    Instruction::TimeExtended {
+        sub_op: crate::instruction::TimeSubOpcode::Rdtscp.to_byte(),
+        operands: extended_operands(dst, &[]),
+    }
+}
+
 /// Encode system-call registers identically in inline and first-class calls.
 pub(crate) fn system_register_instruction(
     op: crate::instruction::SysSubOpcode, dst: Reg, args: &[Reg],
@@ -158,6 +166,10 @@ pub fn expand_intrinsic_wrapper(intr: &Intrinsic) -> Option<WrapperBody> {
         }
         CodegenStrategy::X25519ScalarMult => {
             e.emit(x25519_instruction(dest, &args)?);
+            true
+        }
+        CodegenStrategy::Rdtscp => {
+            e.emit(rdtscp_instruction(dest));
             true
         }
         CodegenStrategy::SystemRegisters(op) => {

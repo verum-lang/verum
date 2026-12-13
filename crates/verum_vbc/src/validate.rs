@@ -1220,6 +1220,19 @@ impl<'a> Validator<'a> {
                     Err(error) => self.errors.push(error),
                 }
             }
+            Instruction::TimeExtended { sub_op, operands }
+                if *sub_op == crate::instruction::TimeSubOpcode::Rdtscp.to_byte() =>
+            {
+                if self.module.header.version_minor < crate::format::RDTSCP_VERSION {
+                    self.errors.push(VbcError::InvalidInstructionEncoding {
+                        offset: instr_start, reason: "RDTSCP requires VBC 2.141".into(),
+                    });
+                }
+                match crate::encoding::decode_rdtscp(operands, &mut 0) {
+                    Ok(dst) => self.check_reg(dst, max_reg, &func_name),
+                    Err(error) => self.errors.push(error),
+                }
+            }
             Instruction::SysExtended { sub_op, operands }
                 if *sub_op == crate::instruction::SysSubOpcode::LinuxSignalWatch.to_byte() =>
             {

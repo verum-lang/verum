@@ -22,11 +22,64 @@ pub(in super::super) fn handle_time_extended(
     dispatch_enveloped(state, time_extended_body)
 }
 
+/// The configured target and the physical execution CPU must both support
+/// the operation. A standalone VM without cross-target settings runs locally.
+pub(super) fn rdtscp(state: &mut InterpreterState) -> InterpreterResult<Value> {
+    if state.module.header.version_minor < crate::format::RDTSCP_VERSION {
+        return Err(InterpreterError::InvalidOperand {
+            message: "RDTSCP requires VBC 2.141".into(),
+        });
+    }
+    if state.config.target_capabilities.as_ref()
+        .is_some_and(|target| !crate::target::is_x86_64_target(&target.triple))
+    {
+        return Err(InterpreterError::Panic {
+            message: "RDTSCP requires an x86_64 target".into(),
+        });
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        Err(InterpreterError::Panic {
+            message: "RDTSCP requires an x86_64 execution CPU".into(),
+        })
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let supported = crate::target::supports_rdtscp(|leaf| {
+            // SAFETY: CPUID is part of the x86_64 baseline. Earlier Rust
+            // toolchains still declare this architecture intrinsic unsafe.
+            #[allow(unused_unsafe)]
+            let registers = unsafe { core::arch::x86_64::__cpuid(leaf) };
+            (registers.eax, registers.edx)
+        });
+        if !supported {
+            return Err(InterpreterError::Panic {
+                message: "execution CPU does not support RDTSCP".into(),
+            });
+        }
+        let mut auxiliary = 0u32;
+        // SAFETY: CPUID confirmed RDTSCP and the output points to a live u32.
+        let timestamp = unsafe { core::arch::x86_64::__rdtscp(&mut auxiliary) };
+        state.alloc_tuple(&[Value::from_i64(timestamp as i64), Value::from_i64(i64::from(auxiliary))])
+    }
+}
+
 fn time_extended_body(
     state: &mut InterpreterState,
     sub_op_byte: u8,
 ) -> InterpreterResult<DispatchResult> {
     match TimeSubOpcode::from_byte(sub_op_byte) {
+        Some(TimeSubOpcode::Rdtscp) => {
+            let dst = super::bytecode_io::read_operand(state, crate::encoding::decode_rdtscp)?;
+            if state.call_stack.current().is_none_or(|frame| dst.0 >= frame.reg_count) {
+                return Err(InterpreterError::InvalidOperand {
+                    message: "invalid RDTSCP destination register".into(),
+                });
+            }
+            let pair = rdtscp(state)?;
+            state.set_reg(dst, pair);
+            Ok(DispatchResult::Continue)
+        }
         Some(TimeSubOpcode::MonotonicNanos) => {
             let dst = read_reg(state)?;
             state.set_reg(dst, Value::from_i64(monotonic_nanos_shared()));

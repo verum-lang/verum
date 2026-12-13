@@ -122,7 +122,7 @@ pub fn target_is_aarch64(module: &Module<'_>) -> bool {
 pub fn target_is_x86_64(module: &Module<'_>) -> bool {
     let triple = module.get_triple();
     let t = triple.as_str().to_string_lossy();
-    t.contains("x86_64") || t.contains("amd64")
+    verum_vbc::target::is_x86_64_target(&t)
 }
 
 // ---------------------------------------------------------------------------

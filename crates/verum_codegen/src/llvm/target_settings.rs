@@ -102,6 +102,7 @@ impl TargetSettings {
             .subtarget_info(function)
             .ok_or_else(|| LlvmLoweringError::unsupported("target has no capability metadata"))?;
         Ok(verum_vbc::target::TargetCapabilities {
+            triple: self.triple.clone(),
             max_atomic_bits: info.max_atomic_bits,
             pointer_bits: machine.get_target_data().get_pointer_byte_size(None) * 8,
             features: info.features,

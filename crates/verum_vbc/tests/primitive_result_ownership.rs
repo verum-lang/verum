@@ -262,6 +262,7 @@ fn target_and_type_query_intrinsics_retain_declarations_in_record_fields() {
         )
         .unwrap();
         let mut facts = TargetCapabilities {
+            triple: "test-unknown-none".into(),
             max_atomic_bits: 64,
             pointer_bits: 64,
             features: Default::default(),

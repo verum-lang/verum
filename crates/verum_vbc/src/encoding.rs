@@ -287,6 +287,19 @@ pub fn decode_reg(data: &[u8], offset: &mut usize) -> VbcResult<Reg> {
     }
 }
 
+/// RDTSCP has one canonical destination register and no input operands.
+/// Both the archive validator and the interpreter supply the envelope end.
+pub fn decode_rdtscp(data: &[u8], offset: &mut usize) -> VbcResult<Reg> {
+    let start = *offset;
+    let dst = decode_reg(data, offset)?;
+    if *offset != data.len() || *offset - start != reg_size(dst) || dst.0 > Reg::MAX {
+        return Err(VbcError::InvalidInstructionEncoding {
+            offset: start, reason: "invalid RDTSCP destination".into(),
+        });
+    }
+    Ok(dst)
+}
+
 /// Decode the full operand envelope for a seeded forward scope or its result.
 pub fn decode_jvp_registers(data: &[u8]) -> VbcResult<[Reg; 3]> {
     use crate::instruction::MlSubOpcode;

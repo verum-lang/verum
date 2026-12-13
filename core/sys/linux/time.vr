@@ -393,7 +393,7 @@ public fn sleep_us(us: UInt64) {
 ///
 
 /// Very fast (~10-20 cycles) but:
-/// - Not synchronized across cores (use RDTSCP for that)
+/// - Counters on different cores may be unsynchronized
 /// - Frequency may vary (use invariant TSC on modern CPUs)
 /// - Not directly convertible to wall time
 ///
@@ -406,15 +406,11 @@ public fn rdtsc() -> UInt64 {
     core.intrinsics.rdtsc()
 }
 
-/// Read CPU timestamp counter with processor ID.
-///
-
-/// Like rdtsc but also returns the processor ID, and includes
-/// a serializing instruction to prevent reordering.
+/// Read the TSC and the OS-defined IA32_TSC_AUX on x86_64.
+/// Requires CPUID and TSC access. An unsupported CPU fails before RDTSCP.
+@cfg(target_arch = "x86_64")
 @inline
 public fn rdtscp() -> (UInt64, UInt32) {
-    // Uses intrinsic for rdtscp - compiler emits appropriate assembly
-    // Returns (timestamp, processor_id)
     core.intrinsics.rdtscp()
 }
 

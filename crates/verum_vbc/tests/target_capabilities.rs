@@ -35,6 +35,7 @@ fn generic_queries_rebind_to_the_execution_target_after_archive_roundtrip() {
         let module = Arc::new(module);
         for max_atomic_bits in [0, 32, 64, 128] {
             let mut facts = TargetCapabilities {
+                triple: "test-unknown-none".into(),
                 max_atomic_bits,
                 pointer_bits: 32,
                 features: Default::default(),
@@ -83,6 +84,7 @@ fn absent_target_and_unbound_generic_refuse_instead_of_answering_false() {
     );
     let mut vm = Interpreter::new(module.clone());
     vm.state.config.target_capabilities = Some(Arc::new(TargetCapabilities {
+        triple: "test-unknown-none".into(),
         max_atomic_bits: 64,
         pointer_bits: 64,
         features: Default::default(),

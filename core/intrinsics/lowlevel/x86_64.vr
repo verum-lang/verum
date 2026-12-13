@@ -383,7 +383,8 @@ public unsafe fn invlpg(addr: USize);
 @intrinsic("llvm.x86.rdtsc")
 public fn rdtsc() -> UInt64;
 
-/// Read TSC with processor ID (serializing).
+/// Read the TSC and OS-defined IA32_TSC_AUX together. Requires CPUID and
+/// TSC access. An unsupported CPU fails before executing RDTSCP.
 @inline(always)
 @intrinsic("llvm.x86.rdtscp")
 public fn rdtscp() -> (UInt64, UInt32);

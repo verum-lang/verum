@@ -7,9 +7,35 @@ use crate::{
 };
 use verum_common::{OrderedMap, Text};
 
+/// The architecture component of a target triple selects x86_64 operations.
+/// Vendor, environment and OS names cannot confer an instruction set.
+pub fn is_x86_64_target(triple: &str) -> bool {
+    matches!(triple.split('-').next(), Some("x86_64" | "x86_64h" | "amd64"))
+}
+
+/// CPUID leaf for the maximum supported extended function.
+pub const EXTENDED_CPUID_MAX: u32 = 0x8000_0000;
+/// CPUID leaf containing the RDTSCP feature flag in EDX.
+pub const EXTENDED_CPUID_FEATURES: u32 = 0x8000_0001;
+/// Intel SDM, CPUID.80000001H:EDX.RDTSCP[27].
+pub const RDTSCP_FEATURE: u32 = 1 << 27;
+
+/// Query only supported leaves. Return registers in (EAX, EDX) order.
+pub fn supports_rdtscp(mut cpuid: impl FnMut(u32) -> (u32, u32)) -> bool {
+    cpuid(EXTENDED_CPUID_MAX).0 >= EXTENDED_CPUID_FEATURES
+        && cpuid(EXTENDED_CPUID_FEATURES).1 & RDTSCP_FEATURE != 0
+}
+
+/// The ordered hardware outputs of a single RDTSCP observation.
+pub fn rdtscp_result() -> TypeRef {
+    TypeRef::Tuple([TypeRef::Concrete(TypeId::U64), TypeRef::Concrete(TypeId::U32)].into())
+}
+
 /// Immutable facts from the configured backend target machine.
 #[derive(Debug, Clone)]
 pub struct TargetCapabilities {
+    /// Execution triple supplied by the backend, including for cross-target VM runs.
+    pub triple: Text,
     /// Atomic expansion limit in the target's execution model (bits).
     pub max_atomic_bits: u32,
     /// Native pointer width, from the backend data layout.

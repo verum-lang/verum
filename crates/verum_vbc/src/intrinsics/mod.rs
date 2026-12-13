@@ -330,6 +330,7 @@ pub fn lookup_intrinsic(name: &str) -> Option<IntrinsicInfo> {
             // an asymmetry between `mount`-imported vs locally-
             // defined intrinsic wrappers that the symmetric alias
             // map below now closes.  Task #25 [E3] CLOSED.
+            "llvm.x86.rdtscp" => "rdtscp",
             "llvm.ctlz.i64" | "llvm.ctlz.i32" => "clz",
             "llvm.cttz.i64" | "llvm.cttz.i32" => "ctz",
             "llvm.ctpop.i64" | "llvm.ctpop.i32" => "popcnt",

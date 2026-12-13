@@ -333,7 +333,6 @@ public mount .time.{
 
     // High-resolution timer
     rdtsc,
-    rdtscp,
     rdtsc_serialized,
 
     // Utilities
@@ -344,6 +343,9 @@ public mount .time.{
     CLOCK_BOOTTIME, CLOCK_THREAD_CPUTIME_ID,
     TIMER_ABSTIME,
 };
+
+@cfg(target_arch = "x86_64")
+public mount .time.rdtscp;
 
 // =============================================================================
 // Auxiliary Vector Re-exports

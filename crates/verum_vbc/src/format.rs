@@ -231,7 +231,9 @@ pub const VERSION_MAJOR: u16 = 2;
 /// VBC 2.138 adds structural method catalogues for function receivers.
 /// VBC 2.139 carries both declared types of an equal-width scalar reinterpretation.
 /// VBC 2.140 retains the declared floating operand for exp10 and remquo.
-pub const VERSION_MINOR: u16 = 140;
+/// VBC 2.141 adds TimeExtended.Rdtscp with one tuple destination.
+pub const VERSION_MINOR: u16 = 141;
+pub const RDTSCP_VERSION: u16 = 141;
 pub const FLOAT_MATH_VERSION: u16 = 140;
 pub const SCALAR_BITCAST_VERSION: u16 = 139;
 pub const FUNCTION_RECEIVER_VERSION: u16 = 138;

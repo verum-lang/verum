@@ -5315,7 +5315,9 @@ pub enum TimeSubOpcode {
     // 0x07-0x1F  RESERVED for cross-platform time
     //              (Windows QueryPerformanceCounter, POSIX
     //               timer_create, monotonic-since-epoch helpers).
-    // 0x20-0xFF  RESERVED for general future growth.
+    /// x86_64 RDTSCP writes one (UInt64, UInt32) tuple to the destination.
+    Rdtscp = 0x20,
+    // 0x21-0xFF  RESERVED for general future growth.
 }
 
 impl TimeSubOpcode {
@@ -5329,6 +5331,7 @@ impl TimeSubOpcode {
             0x04 => Some(Self::ThreadCpuNanos),
             0x05 => Some(Self::ProcessCpuNanos),
             0x06 => Some(Self::SleepMillis),
+            0x20 => Some(Self::Rdtscp),
             _ => None,
         }
     }
@@ -14376,6 +14379,12 @@ impl Instruction {
             Self::TargetHasAtomic { dst, .. } | Self::TargetHasFeature { dst, .. } => {
                 (*dst, crate::types::TypeId::BOOL)
             }
+            Self::TimeExtended { sub_op, operands }
+                if TimeSubOpcode::from_byte(*sub_op) == Some(TimeSubOpcode::Rdtscp) =>
+            {
+                let dst = crate::encoding::decode_rdtscp(operands, &mut 0).ok()?;
+                return Some((dst, crate::target::rdtscp_result()));
+            }
             Self::Exp10 { dst, type_ref, .. } => return Some((*dst, type_ref.clone())),
             Self::RemQuo { dst, type_ref, .. } => return Some((*dst, TypeRef::Tuple(vec![
                 type_ref.clone(), TypeRef::Concrete(crate::types::TypeId::I64),
@@ -17844,7 +17853,7 @@ mod tests {
         }
         assert_eq!(
             sweep(TimeSubOpcode::from_byte, TimeSubOpcode::to_byte),
-            7,
+            8,
             "TimeSubOpcode variant count drift"
         );
         assert_eq!(

@@ -40,6 +40,7 @@ mod retain_copy;
 mod copy_typed;
 mod scalar_bitcast;
 mod float_math;
+mod rdtscp;
 mod callable_lifecycle;
 mod target_query;
 mod environment;
@@ -32393,6 +32394,7 @@ fn lower_time_extended<'ctx>(
 ) -> Result<()> {
     let sub_opcode = TimeSubOpcode::from_byte(sub_op);
     match sub_opcode {
+        Some(TimeSubOpcode::Rdtscp) => rdtscp::lower(ctx, operands),
         Some(TimeSubOpcode::MonotonicNanos) => {
             if operands.is_empty() {
                 return Err(LlvmLoweringError::internal(

@@ -434,6 +434,8 @@ pub enum CodegenStrategy {
     LinuxSignal(crate::signal_watch::SignalWatchOp),
     /// A system operation with a destination followed by its source registers.
     SystemRegisters(crate::instruction::SysSubOpcode),
+    /// Read both x86_64 timestamp outputs from one instruction.
+    Rdtscp,
     /// Maps directly to a single VBC opcode.
     DirectOpcode(Opcode),
 
@@ -1587,6 +1589,7 @@ pub enum StorageLayoutOp {
 /// Exact argument and result types of system operations callable through VBC declarations.
 #[derive(Copy, Clone)]
 pub enum OpcodeType {    ByteArray32,
+    RdtscpPair,
     Scalar(crate::types::TypeId),
     MutableText,
     ByteSlice,
@@ -1612,6 +1615,7 @@ impl OpcodeType {
     ) -> bool {
         use crate::types::{CbgrTier, Mutability, TypeId, TypeRef};
         match (self, result) {
+            (Self::RdtscpPair, Some(actual)) => *actual == crate::target::rdtscp_result(),
             (Self::ByteArray32, Some(TypeRef::Array { element, length: 32 })) =>
                 **element == TypeRef::Concrete(TypeId::BYTE),
             (Self::Scalar(id), Some(TypeRef::Concrete(actual))) => *actual == id,
@@ -1643,6 +1647,7 @@ impl OpcodeType {
 
     fn name(self) -> &'static str {
         match self {
+            Self::RdtscpPair => "(UInt64, UInt32)",
             Self::ByteArray32 => "[Byte; 32]",
             Self::Scalar(id) => id.well_known_name().expect("fixed scalar has a source name"),
             Self::MutableText => "&mut Text",
@@ -1694,6 +1699,7 @@ impl Intrinsic {
                 | SysSubOpcode::ArgumentCount) => Some((&[], INT)),
             CodegenStrategy::SystemRegisters(SysSubOpcode::ArgumentBytes) => Some((&[INT], ByteSlice)),
             CodegenStrategy::SystemRegisters(SysSubOpcode::EnvironmentBytes) => Some((&[], ByteList)),
+            CodegenStrategy::Rdtscp => Some((&[], OpcodeType::RdtscpPair)),
             CodegenStrategy::LinuxSignal(_) => Some((&[INT], INT)),
             CodegenStrategy::InlineSequence(InlineSequenceId::CharGeneralCategory) => Some((&[Scalar(TypeId::CHAR)], INT)),
             CodegenStrategy::InlineSequence(InlineSequenceId::TextTryZeroOwned) =>
@@ -1740,6 +1746,11 @@ impl Intrinsic {
     pub fn opcode_declaration_error(
         &self, module: &crate::module::VbcModule, declaration: &crate::module::FunctionDescriptor,
     ) -> Option<verum_common::Text> {
+        if matches!(self.strategy, CodegenStrategy::Rdtscp)
+            && module.header.version_minor < crate::format::RDTSCP_VERSION
+        {
+            return Some("RDTSCP requires VBC 2.141".into());
+        }
         if matches!(self.strategy, CodegenStrategy::InlineSequence(InlineSequenceId::TextTryZeroOwned))
             && module.header.version_minor < crate::format::TEXT_ERASURE_VERSION
         {
@@ -1981,6 +1992,7 @@ impl Intrinsic {
                 | MlSubOpcode::GradScopePush | MlSubOpcode::GradScopeInference | MlSubOpcode::GradScopePop
                 | MlSubOpcode::HessianBegin | MlSubOpcode::HessianFinish | MlSubOpcode::HessianProduct)
             | CodegenStrategy::TensorExtendedOpcode(TensorSubOpcode::ModuleBackward)
+            | CodegenStrategy::Rdtscp
             | CodegenStrategy::DirectOpcode(Opcode::Panic | Opcode::AtomicFence) => IntrinsicCallBound::Synchronous,
             _ => IntrinsicCallBound::Unknown,
         }
@@ -14361,6 +14373,16 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
         strategy: CodegenStrategy::InlineSequence(InlineSequenceId::CharIsAlphanumeric),
         mlir_op: None,
         doc: "Check if character is alphanumeric",
+    },
+    Intrinsic {
+        name: "rdtscp",
+        category: IntrinsicCategory::Platform,
+        hints: &[IntrinsicHint::Inline],
+        param_count: 0,
+        return_count: 2,
+        strategy: CodegenStrategy::Rdtscp,
+        mlir_op: None,
+        doc: "Read the x86_64 TSC and IA32_TSC_AUX in one supported RDTSCP",
     },
     Intrinsic {
         name: "rdtsc",

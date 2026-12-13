@@ -298,6 +298,7 @@ impl IntrinsicLowering {
             // cannot fabricate an operation or a result for the caller.
             CodegenStrategy::X25519ScalarMult | CodegenStrategy::FixedArraySplat | CodegenStrategy::ScalarBitcast | CodegenStrategy::Exp10 | CodegenStrategy::RemQuo | CodegenStrategy::RetainCopy | CodegenStrategy::RuntimeCall
             | CodegenStrategy::BlockingPool(_) | CodegenStrategy::CallableEnvironmentQuery | CodegenStrategy::LinuxSignal(_) | CodegenStrategy::SystemRegisters(_)
+            | CodegenStrategy::Rdtscp
             | CodegenStrategy::TargetHasAtomic | CodegenStrategy::TargetHasFeature
             | CodegenStrategy::TypeLayout(_) | CodegenStrategy::TypeIdentity | CodegenStrategy::TypeInspect(_) => None,
             CodegenStrategy::ArithExtendedOpcode(sub_op) => {

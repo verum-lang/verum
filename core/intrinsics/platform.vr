@@ -6,7 +6,7 @@
 //
 
 // This module provides platform detection intrinsics evaluated at compile time.
-// All operations are zero-allocation and VBC-compatible.
+// Hardware counters run on the execution CPU. RDTSCP returns a tuple.
 //
 
 // # Categories
@@ -74,8 +74,11 @@ public meta fn target_has_feature(feature: Text) -> Bool { @intrinsic("target_ha
 /// Note: Not monotonic across cores, use for micro-benchmarking only.
 public fn rdtsc() -> UInt64 { @intrinsic("rdtsc") }
 
-/// Read CPU timestamp counter with processor ID (x86 RDTSCP)
-/// Returns (timestamp, processor_id)
+/// Read the x86_64 time-stamp counter and IA32_TSC_AUX with one RDTSCP.
+/// The OS defines the auxiliary value. It need not identify a processor.
+/// Requires permission to execute CPUID and read the TSC. An unsupported
+/// CPU fails before RDTSCP. This operation is not a full memory fence.
+@cfg(target_arch = "x86_64")
 public fn rdtscp() -> (UInt64, UInt32) { @intrinsic("rdtscp") }
 
 // **`spin_hint` re-exported from runtime/sync.vr**

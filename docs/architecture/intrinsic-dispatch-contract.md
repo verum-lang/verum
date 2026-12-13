@@ -26,6 +26,26 @@ images, the interpreter recognizes the exact qualified standard method.
 The public contract is exercised by
 `vcs/specs/L2-standard/errors/backtrace_capture_identity.vr`.
 
+### x86_64 timestamp observation
+
+The x86_64 target exposes `core.intrinsics.platform.rdtscp()`,
+`core.intrinsics.lowlevel.x86_64.rdtscp()` and the Linux time re-export.
+The source body and `llvm.x86.rdtscp` alias select the same registry operation.
+VBC 2.141 encodes `TimeExtended.Rdtscp` with exactly one tuple destination.
+It returns `(UInt64, UInt32)` containing the TSC and the OS-defined
+`IA32_TSC_AUX` from the same instruction. The tag may be zero or repeat
+across CPUs. Counter synchronization across cores and full memory ordering
+are outside this contract.
+
+Both execution tiers check that the maximum extended CPUID leaf includes
+`0x80000001` and that EDX bit 27 is set before running RDTSCP. The calling
+environment must permit CPUID and timestamp reads. A CPU without the feature
+raises a runtime error. Native lowering rejects a reachable operation on
+other targets. The interpreter checks the configured target when supplied
+and always requires a supporting local CPU. Tests in `verum_vbc/tests/rdtscp.rs`
+and `verum_codegen/tests/rdtscp.rs` cover target selection, archive validation,
+runtime checks and native lowering.
+
 ## 1. Body `@intrinsic` macro authority
 
 ### Declaration queries

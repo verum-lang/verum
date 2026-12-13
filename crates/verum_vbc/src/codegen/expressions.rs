@@ -37194,6 +37194,7 @@ impl VbcCodegen {
             return;
         }
         let concrete_result = match intrinsic_name {
+            "rdtscp" => Some(crate::target::rdtscp_result()),
             "checked_add_i64" | "checked_sub_i64" | "checked_mul_i64" | "checked_div_i64" => {
                 Some(crate::types::TypeRef::Instantiated {
                     base: crate::types::TypeId::MAYBE,
@@ -37730,6 +37731,13 @@ impl VbcCodegen {
         &mut self, info: &crate::intrinsics::IntrinsicInfo, args: &[Expr],
     ) -> CodegenResult<verum_common::List<Reg>> {
         let mut registers = verum_common::List::with_capacity(args.len());
+        if matches!(info.intrinsic.strategy, crate::intrinsics::registry::CodegenStrategy::Rdtscp)
+            && !args.is_empty()
+        {
+            return Err(CodegenError::new(CodegenErrorKind::WrongArgumentCount {
+                expected: 0, found: args.len(), function: info.intrinsic.name.into(),
+            }));
+        }
         let stored = info.intrinsic.stored_value_operand();
         for (index, arg) in args.iter().enumerate() {
             let start = self.ctx.instructions.len();
@@ -37790,6 +37798,7 @@ impl VbcCodegen {
         &self, info: &IntrinsicInfo, span: verum_ast::Span, demand: ResultDemand,
     ) -> Option<crate::types::TypeRef> {
         if matches!(info.intrinsic.strategy, crate::intrinsics::registry::CodegenStrategy::ScalarBitcast
+            | crate::intrinsics::registry::CodegenStrategy::Rdtscp
             | crate::intrinsics::registry::CodegenStrategy::Exp10
             | crate::intrinsics::registry::CodegenStrategy::RemQuo) {
             // A generic function's ordinary return_type is an erased carrier.
@@ -38639,6 +38648,16 @@ impl VbcCodegen {
                 let op = crate::intrinsics::expand::x25519_instruction(dest, args)
                     .ok_or_else(|| CodegenError::unsupported_expr("X25519 requires sixteen UInt32 words"))?;
                 self.ctx.emit(op);
+            }
+            CodegenStrategy::Rdtscp => {
+                if !crate::target::is_x86_64_target(&self.config.target_config.target_arch) {
+                    return Err(CodegenError::unsupported_expr("RDTSCP requires an x86_64 target"));
+                }
+                if !args.is_empty() || declared_return.is_some_and(|ty| *ty != crate::target::rdtscp_result()) {
+                    return Err(CodegenError::new(CodegenErrorKind::InvalidSourceSignature(
+                        "rdtscp requires () -> (UInt64, UInt32)".into())));
+                }
+                self.ctx.emit(crate::intrinsics::expand::rdtscp_instruction(dest));
             }
             CodegenStrategy::SystemRegisters(op) => {
                 self.ctx.emit(crate::intrinsics::expand::system_register_instruction(*op, dest, args));
