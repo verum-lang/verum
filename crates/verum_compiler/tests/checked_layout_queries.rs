@@ -85,3 +85,53 @@ fn bits_checks_the_alias_target_and_rejects_non_numeric_declarations() {
         assert!(diagnostic.as_str().contains("E428"), "{diagnostic}");
     }
 }
+
+#[test]
+fn generic_queries_rebind_to_the_execution_target_after_archive_roundtrip() {
+    use std::sync::Arc;
+    use verum_vbc::target::TargetCapabilities;
+
+    let source = include_str!("../../verum_vbc/tests/fixtures/target_capabilities.vr");
+    let ast = checked(source).unwrap();
+    let original = VbcCodegen::new().compile_module(&ast).unwrap();
+    let restored = verum_vbc::deserialize::deserialize_module_validated(
+        &verum_vbc::serialize::serialize_module(&original).unwrap(),
+    )
+    .unwrap();
+    for module in [original, restored] {
+        let module = Arc::new(module);
+        for max_atomic_bits in [0, 32, 64, 128] {
+            let mut facts = TargetCapabilities {
+                triple: "test-unknown-none".into(),
+                max_atomic_bits,
+                pointer_bits: 32,
+                features: Default::default(),
+            };
+            facts.features.insert("test-enabled".into(), true);
+            facts.features.insert("test-disabled".into(), false);
+            let target = Arc::new(facts);
+            for (name, expected) in [
+                ("narrow", max_atomic_bits >= 8),
+                ("word", max_atomic_bits >= 32),
+                ("wide", max_atomic_bits >= 64),
+                ("too_wide", false),
+                ("record", false),
+                ("enabled", true),
+                ("disabled", false),
+                ("unknown", false),
+            ] {
+                let id = module.find_function_by_name(name).unwrap();
+                let mut vm = Interpreter::new(module.clone());
+                vm.state.config.target_capabilities = Some(target.clone());
+                let value = vm
+                    .execute_function(id)
+                    .unwrap_or_else(|error| panic!("{name}: {error}"));
+                assert_eq!(
+                    value.try_as_bool(),
+                    Some(expected),
+                    "{name} with atomic limit {max_atomic_bits}"
+                );
+            }
+        }
+    }
+}

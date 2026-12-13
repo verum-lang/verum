@@ -1,0 +1,13 @@
+meta fn target_has_atomic<T>() -> Bool { @intrinsic("target_has_atomic", T) }
+fn nested<U>() -> Bool { target_has_atomic<U>() }
+type Word is UInt32;
+type Impostor is { value: UInt32 };
+fn narrow() -> Bool { nested<Byte>() }
+fn word() -> Bool { nested<Word>() }
+fn wide() -> Bool { nested<UInt64>() }
+fn too_wide() -> Bool { nested<UInt128>() }
+fn record() -> Bool { nested<Impostor>() }
+meta fn target_has_feature(name: Text) -> Bool { @intrinsic("target_has_feature", name) }
+fn enabled() -> Bool { target_has_feature("test-enabled") }
+fn disabled() -> Bool { target_has_feature("test-disabled") }
+fn unknown() -> Bool { target_has_feature("unknown") }
