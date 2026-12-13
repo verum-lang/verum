@@ -118,6 +118,7 @@ try {
   assert.equal(await evaluate("byId('diagnostics-count').textContent"), '1/' + total);
   await evaluate("window.level = value => { const select = byId('diagnostic-level'); select.value = value; select.dispatchEvent(new Event('change')); }; level('2')");
   assert.equal(await evaluate('findings().length'), 0);
+  assert.equal(await evaluate("byId('diagnostic-copy-visible').disabled"), true);
   await evaluate("level('1')");
   assert.ok(await evaluate("findings()[0] === localRow"));
   await evaluate("copyButton(localRow).click()");
@@ -127,6 +128,17 @@ try {
   assert.ok(report.includes('while checking function') && report.includes('bad'), report);
   assert.ok(!report.includes(source) && !report.includes(workspace));
 
+  await evaluate("filter(''); byId('diagnostic-copy-visible').focus()");
+  assert.equal(await evaluate('document.activeElement.id'), 'diagnostic-copy-visible');
+  for (const type of ['keyDown', 'keyUp']) {
+    await rpc('Input.dispatchKeyEvent', {type, key:'Enter', code:'Enter', windowsVirtualKeyCode:13, text: type === 'keyDown' ? '\r' : ''}, sessionId);
+  }
+  await wait('writes.length === 2');
+  const groupReport = await evaluate('writes[1]');
+  assert.ok(groupReport.includes(report) && groupReport.includes(foreign.diagnostic.message));
+  assert.ok(groupReport.indexOf(report) < groupReport.indexOf(foreign.diagnostic.message));
+  assert.ok(!groupReport.includes(workspace) && !groupReport.includes(source));
+  await evaluate("filter('E605 Missing')");
   async function next() {
     await evaluate("editor().focus()");
     for (const type of ['keyDown','keyUp']) {
@@ -144,11 +156,16 @@ try {
   assert.ok(await evaluate("actionsButton(localRow).getAttribute('aria-label').includes('Missing')"));
   assert.equal(await evaluate("actionsButton(foreignRow)"), null);
   await evaluate("copyButton(foreignRow).click()");
-  await wait('writes.length === 2');
-  const dependencyReport = await evaluate('writes[1]');
+  await wait('writes.length === 3');
+  const dependencyReport = await evaluate('writes[2]');
+  assert.ok(groupReport.includes(dependencyReport));
   assert.ok(dependencyReport.includes('dependency.vr:2:' + (foreign.diagnostic.range.start.character + 1) + '\n' + foreign.diagnostic.message));
   assert.doesNotMatch(dependencyReport, /file:\/\//);
   assert.ok(!dependencyReport.includes(workspace));
+  await evaluate("byId('diagnostic-copy-visible').click()");
+  await wait('writes.length === 4');
+  assert.equal(await evaluate('writes[3]'), dependencyReport);
+
   // With only foreign findings visible F8 cannot target the dependency's
   // offset in this document, nor switch to another file.
   assert.equal(await next(), missing);
@@ -185,7 +202,7 @@ try {
   }
   assert.equal(await evaluate("byId('current-path').textContent"), 'experiment.vr');
   assert.equal(await evaluate("localRow.querySelector('[aria-expanded]').getAttribute('aria-expanded')"), 'false');
-  assert.equal(await evaluate("writes.length"), 2);
+  assert.equal(await evaluate("writes.length"), 4);
   assert.equal(await evaluate("editRequests.length"), 0);
   assert.deepEqual(await evaluate('explanations'), []);
   // Identical missing requirements belong to separate declarations. Correct

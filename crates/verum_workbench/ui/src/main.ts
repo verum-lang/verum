@@ -736,7 +736,7 @@ for (const entry of RESULT_TABS) {
 const lintScope = $<HTMLSelectElement>('diagnostics-scope');
 let lintReport: LintReport | null = null, lintRun = 0, lintBusy = false, lintLimit = 60;
 const lintFilters = diagnosticFilterControls($('lint-filters'), () => { lintLimit = 60; renderLint(); });
-const moduleFilters = moduleDiagnosticFilters($('diagnostic-filters'), $('diagnostic-status'));
+const moduleFilters = moduleDiagnosticFilters($('diagnostic-filters'), $('diagnostic-status'), { iconButton, notice, announce });
 let fileCount = '…', lintCount = '…';
 function updateFindingCount(count = fileCount) {
   fileCount = count;
@@ -1006,7 +1006,7 @@ function renderAnalysis(snapshot: Analysis) {
       () => navigateDefinition(location, snapshot.project_revision ?? undefined, finding.source_hash), path);
   }
   let marked: typeof snapshot.diagnostics | undefined;
-  moduleFilters.show(rows, current, (count, local) => {
+  moduleFilters.show(rows, workspaceRoot, current, (count, local) => {
     updateFindingCount(count);
     // Refining a dependency search need not rebuild unchanged editor decorations.
     if (marked?.length === local.length && marked.every((item, index) => item === local[index])) return;

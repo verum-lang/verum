@@ -236,6 +236,8 @@ export const translations = {
   'Copy diagnostic': 'Скопировать сообщение',
   'Copy diagnostic for {message}': 'Скопировать сообщение «{message}»',
   'Diagnostic copied': 'Сообщение скопировано',
+  'Copy visible diagnostics': 'Скопировать видимые сообщения',
+  'Diagnostics copied ({count})': 'Скопировано сообщений ({count})',
   'File path unavailable': 'Путь к файлу недоступен',
   'Could not copy the diagnostic. Check clipboard access in your browser.': 'Не удалось скопировать сообщение. Проверьте доступ браузера к буферу обмена.',
   'Compiler details': 'Пояснение компилятора',

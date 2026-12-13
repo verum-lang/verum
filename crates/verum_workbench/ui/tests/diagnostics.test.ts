@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { NodeFilter, parseHTML } from 'linkedom';
 import { diagnosticFilterControls, diagnosticRow, moduleDiagnosticFilters } from '../src/diagnostics.ts';
-import { initializeLanguage, setLocale } from '../src/i18n.ts';
+import { initializeLanguage, setAttribute, setLocale, t } from '../src/i18n.ts';
 import { diagnosticContext, diagnosticRelatedList, type Diagnostic } from '../src/language.ts';
 
 const shell = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
@@ -21,7 +21,20 @@ function fixture() {
   const query = controls.querySelector('input')!, select = controls.querySelector('select')!;
   const reset = controls.querySelector('button')!, status = document.getElementById('diagnostic-status')!;
   const list = document.getElementById('diagnostics-list')!;
-  const filters = moduleDiagnosticFilters(controls, status);
+  const notices: string[] = [];
+  const announcements: string[] = [];
+  let writing: Promise<void> | undefined;
+  const filters = moduleDiagnosticFilters(controls, status, {
+    iconButton(_, label, action) {
+      const button = document.createElement('button');
+      setAttribute(button, 'aria-label', label);
+      button.addEventListener('click', () => { writing = action(); });
+      return button;
+    },
+    notice: message => notices.push(t(message)),
+    announce: message => announcements.push(t(message)),
+  });
+  const copy = document.getElementById('diagnostic-copy-visible') as HTMLButtonElement;
   const navigated: string[] = [];
   function row(diagnostic: Diagnostic, path?: string) {
     const element = document.createElement('div');
@@ -38,10 +51,12 @@ function fixture() {
   const state = { count: '', editor: [] as Diagnostic[], updates: 0 };
   function show(items = rows) {
     list.replaceChildren(...items.map(item => item.element));
-    filters.show(items, () => current, (count, editor) => { Object.assign(state, { count, editor }); state.updates++; });
+    filters.show(items, '/root', () => current, (count, editor) => { Object.assign(state, { count, editor }); state.updates++; });
   }
   show();
   return { controls, query, reset, status, filters, state, list, rows, row, show, navigated,
+    copy, notices, announcements,
+    write() { copy.dispatchEvent(new window.Event('click')); return writing; },
     stale() { current = false; },
     visible: () => rows.filter(item => !item.element.hidden).map(item => item.diagnostic),
     search(value: string) { query.value = value; query.dispatchEvent(new window.Event('input')); },
@@ -187,4 +202,52 @@ test('reanalysis retains filters and distinguishes no matches from no diagnostic
   assert.deepEqual(f.state.editor, []);
   setLocale('en');
   assert.equal(f.status.textContent, 'No module diagnostics');
+});
+
+test('copy visible diagnostics as one ordered report scoped to the current revision', async () => {
+  const ui = fixture();
+  const saved = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  const writes: string[] = [];
+  const clipboard = { async writeText(text: string) { writes.push(text); } };
+  Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { clipboard } });
+  try {
+    setLocale('en');
+    ui.level(1);
+    assert.equal(ui.copy.disabled, false);
+    await ui.write();
+    assert.equal(writes.length, 1);
+    const report = writes[0];
+    assert.ok(report.startsWith('Error E407 · src/main.vr:1:2\nUnexpected <img>'));
+    assert.ok(report.includes('generic mismatch') && report.includes('check arguments'));
+    assert.ok(report.includes('lib/other.vr:1:2'));
+    assert.ok(report.endsWith('Error E407 · lib/dep.vr:1:2\nunexpected argument'));
+    assert.doesNotMatch(report, /Значение|file:|\/root|hidden editor/);
+    assert.deepEqual(ui.announcements, ['Diagnostics copied (2)']);
+    ui.search('lib/dep.vr');
+    setLocale('ru');
+    assert.equal(ui.copy.getAttribute('aria-label'), 'Скопировать видимые сообщения');
+    await ui.write();
+    assert.equal(writes[1], 'Ошибка E407 · lib/dep.vr:1:2\nunexpected argument');
+    assert.equal(ui.announcements[1], 'Скопировано сообщений (1)');
+    ui.search('absent');
+    assert.equal(ui.copy.disabled, true);
+    await ui.write();
+    ui.search('');
+    ui.filters.setProjectScope(true);
+    assert.equal(ui.copy.disabled, true);
+    await ui.write();
+    ui.filters.setProjectScope(false);
+    assert.equal(ui.copy.disabled, false);
+    ui.stale();
+    await ui.write();
+    ui.filters.invalidate();
+    assert.equal(ui.copy.disabled, true);
+    await ui.write();
+    assert.equal(writes.length, 2);
+    assert.equal(ui.announcements.length, 2);
+  } finally {
+    if (saved) Object.defineProperty(globalThis, 'navigator', saved);
+    else Reflect.deleteProperty(globalThis, 'navigator');
+    setLocale('en');
+  }
 });

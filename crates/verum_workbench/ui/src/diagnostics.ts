@@ -71,17 +71,19 @@ type CopyActions = {
   announce: (message: Content) => void;
 };
 
-export function diagnosticCopyButton(row: Row, root: string, actions: CopyActions) {
-  const copy = actions.iconButton('copy', m('Copy diagnostic'), async () => {
-    if (!actions.current()) {
+function reportButton(actions: Omit<CopyActions, 'current'>, label: Content,
+    report: () => { text: string; success: Content } | undefined) {
+  const copy = actions.iconButton('copy', label, async () => {
+    if (copy.getAttribute('aria-busy') === 'true') return;
+    const selected = report();
+    if (!selected) {
       actions.notice(m('Diagnostics changed. Select a current finding.'));
       return;
     }
-    if (copy.getAttribute('aria-busy') === 'true') return;
     copy.setAttribute('aria-busy', 'true');
     try {
-      await navigator.clipboard.writeText(diagnosticReport(row, root));
-      actions.announce(m('Diagnostic copied'));
+      await navigator.clipboard.writeText(selected.text);
+      actions.announce(selected.success);
     } catch {
       // Even reading navigator.clipboard can fail in a restricted browser.
       actions.notice(m('Could not copy the diagnostic. Check clipboard access in your browser.'));
@@ -89,6 +91,12 @@ export function diagnosticCopyButton(row: Row, root: string, actions: CopyAction
       copy.removeAttribute('aria-busy');
     }
   });
+  return copy;
+}
+
+export function diagnosticCopyButton(row: Row, root: string, actions: CopyActions) {
+  const copy = reportButton(actions, m('Copy diagnostic'), () => actions.current()
+    ? { text: diagnosticReport(row, root), success: m('Diagnostic copied') } : undefined);
   setAttribute(copy, 'aria-label', m('Copy diagnostic for {message}', { message: row.diagnostic.message }));
   return copy;
 }
@@ -123,35 +131,51 @@ export function diagnosticFilterControls(controls: HTMLElement, changed: () => v
   return { query, severity, clear };
 }
 
-export function moduleDiagnosticFilters(controls: HTMLElement, status: HTMLElement) {
+export function moduleDiagnosticFilters(controls: HTMLElement, status: HTMLElement,
+    actions: Omit<CopyActions, 'current'>) {
   const { query, severity, clear } = diagnosticFilterControls(controls, refresh);
-  let snapshot: { rows: Row[]; current: () => boolean; changed: Changed } | undefined;
+  let snapshot: { rows: Row[]; root: string; current: () => boolean; changed: Changed } | undefined;
+  const visible: Row[] = [];
+  const copy = reportButton(actions, m('Copy visible diagnostics'), () => {
+    if (!snapshot?.current() || controls.hidden || !visible.length) return undefined;
+    const { root } = snapshot;
+    return {
+      text: visible.map(row => diagnosticReport(row, root)).join('\n\n'),
+      success: m('Diagnostics copied ({count})', { count: visible.length }),
+    };
+  });
+  copy.id = 'diagnostic-copy-visible';
+  copy.disabled = true;
+  controls.append(copy);
 
   function refresh() {
     if (!snapshot?.current()) return;
     const { rows, changed } = snapshot;
     const filter = diagnosticFilter(query.value, Number(severity.value));
     const local: Diagnostic[] = [];
-    let visible = 0;
+    visible.length = 0;
     for (const row of rows) {
       const hidden = !filter.matches(row.text, row.level);
       if (row.element.hidden !== hidden) row.element.hidden = hidden;
-      if (!hidden) visible++;
+      if (!hidden) visible.push(row);
       // The existing F8 commands navigate CodeMirror's current document only.
       // In project lint mode, the hidden module filters must not limit navigation.
       if (row.local && (!hidden || controls.hidden)) local.push(row.diagnostic);
     }
     const total = rows.length;
+    copy.disabled = controls.hidden || !visible.length;
     status.hidden = false;
-    status.classList.toggle('sr-only', visible !== 0);
-    setText(status, total === 0 ? m('No module diagnostics') : visible === 0 ? m('No matching findings')
-      : m('{shown} of {total} diagnostics', { shown: visible, total }));
-    changed(filter.count(visible, total), local);
+    status.classList.toggle('sr-only', visible.length !== 0);
+    setText(status, total === 0 ? m('No module diagnostics') : visible.length === 0 ? m('No matching findings')
+      : m('{shown} of {total} diagnostics', { shown: visible.length, total }));
+    changed(filter.count(visible.length, total), local);
   }
 
   return {
-    show(rows: Row[], current: () => boolean, changed: Changed) {
-      snapshot = { rows, current, changed };
+    show(rows: Row[], root: string, current: () => boolean, changed: Changed) {
+      visible.length = 0;
+      copy.disabled = true;
+      snapshot = { rows, root, current, changed };
       refresh();
     },
     setProjectScope(project: boolean) {
@@ -161,6 +185,8 @@ export function moduleDiagnosticFilters(controls: HTMLElement, status: HTMLEleme
     },
     invalidate(resetFilters = false) {
       snapshot = undefined;
+      visible.length = 0;
+      copy.disabled = true;
       status.hidden = true;
       status.textContent = '';
       if (resetFilters) clear();
