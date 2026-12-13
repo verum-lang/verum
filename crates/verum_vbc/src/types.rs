@@ -1478,7 +1478,9 @@ pub struct TypeDescriptor {
     /// both the base type and any concretely-bound type
     /// arguments.  At alias-expansion time the consumer reads
     /// this target and substitutes positional `type_params` →
-    /// concrete args at the use site.
+    /// concrete args at the use site. A universe-bearing target or cubical
+    /// marker is carried by the source declaration and its checked spelling.
+    /// Such aliases have no runtime target here.
     #[serde(default)]
     pub alias_target: Option<TypeRef>,
     /// T0533 — ALIAS-TARGET-NAME-CARRY: the source-verbatim spelling of

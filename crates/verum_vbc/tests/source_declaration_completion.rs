@@ -99,6 +99,89 @@ fn source_completion_preserves_records_aliases_and_protocols() {
 }
 
 #[test]
+fn universe_alias_completion_preserves_the_telescope_without_runtime_storage() {
+    for spelling in ["fn(A) -> Type(1)", "fn(A) -> Type(max(0, 2))"] {
+        let ast = parsed("owner", &format!("public type Carrier<A> is {spelling};"));
+        let original = wire(&interface("owner", &ast));
+        let completed = wire(&complete("owner", &original, &ast).unwrap());
+        let source = ast
+            .items
+            .iter()
+            .find_map(|item| match &item.kind {
+                ItemKind::Type(declaration) => Some(declaration),
+                _ => None,
+            })
+            .unwrap();
+        for module in [&original, &completed] {
+            let alias = module
+                .types
+                .iter()
+                .find(|ty| {
+                    ty.origin_module.and_then(|id| module.get_string(id)) == Some("owner")
+                        && module.get_string(ty.name).is_some_and(|name| {
+                            verum_vbc::module::qualify_module_name("owner", name) == "owner.Carrier"
+                        })
+                })
+                .unwrap();
+            assert_eq!(alias.kind, verum_vbc::types::TypeKind::Alias);
+            assert_eq!(alias.source_declaration.as_ref(), Some(source));
+            assert_eq!(
+                alias.alias_target_name.and_then(|id| module.get_string(id)),
+                Some(spelling)
+            );
+            assert!(alias.alias_target.is_none());
+            assert!(alias.alias_storage_target().is_none());
+            let applied = TypeRef::Instantiated {
+                base: alias.id,
+                args: verum_common::List::from_single(TypeRef::Concrete(TypeId::INT)).into(),
+            };
+            let error = verum_vbc::drop_plan::build(module, &applied).unwrap_err();
+            assert!(error.contains("no resolved declaration target"), "{error}");
+        }
+    }
+}
+
+#[test]
+fn universe_alias_refuses_runtime_replacements_and_missing_source_evidence() {
+    let ast = parsed("owner", "public type Carrier<A> is fn(A) -> Type(1);");
+    let original = wire(&interface("owner", &ast));
+    let index = original
+        .types
+        .iter()
+        .position(|ty| ty.kind == verum_vbc::types::TypeKind::Alias)
+        .unwrap();
+    for target in [
+        TypeRef::Concrete(TypeId::PTR),
+        TypeRef::Concrete(TypeId::INT),
+        TypeRef::Function {
+            is_async: false,
+            params: verum_common::List::from_single(TypeRef::Generic(
+                verum_vbc::types::TypeParamId(0),
+            ))
+            .into(),
+            return_type: verum_common::Heap::new(TypeRef::Concrete(TypeId::UNIT)),
+            contexts: Default::default(),
+        },
+    ] {
+        let mut forged = original.clone();
+        forged.types[index].alias_target = Some(target);
+        let error = verum_vbc::serialize::serialize_module(&forged).unwrap_err();
+        assert!(error.to_string().contains("universe alias"), "{error}");
+        assert_fatal(complete("owner", &forged, &ast).unwrap_err());
+    }
+    let mut renamed = original.clone();
+    renamed.types[index].alias_target_name = Some(renamed.intern_string("fn(A) -> Int"));
+    assert!(verum_vbc::serialize::serialize_module(&renamed).is_err());
+    assert_fatal(complete("owner", &renamed, &ast).unwrap_err());
+    let mut stripped = original.clone();
+    stripped.types[index].source_declaration = None;
+    assert!(verum_vbc::serialize::serialize_module(&stripped).is_err());
+    assert_fatal(complete("owner", &stripped, &ast).unwrap_err());
+    let changed = parsed("owner", "public type Carrier<A> is fn(A) -> Type(2);");
+    assert_fatal(complete("owner", &original, &changed).unwrap_err());
+}
+
+#[test]
 fn a_different_source_owner_keeps_a_distinct_identity() {
     let left = parsed("left", "public type Carrier is { value: Type(2) };");
     let right = parsed("right", "public type Carrier is { value: Type(1) };");

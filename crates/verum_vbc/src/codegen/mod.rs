@@ -16152,12 +16152,18 @@ impl VbcCodegen {
                 // an unresolved type cannot establish ownership at a destructor.
                 let ids: Vec<_> = alias_type_params.iter().map(|parameter| parameter.id).collect();
                 let is_cubical_primitive = verum_ast::ty::CubicalTypePrimitive::of_target(target_type).is_some();
-                let target_ref = if is_cubical_primitive {
-                    // Kernel primitives retain their checked source telescope;
-                    // they have no independently executable nominal target.
+                let universe_spelling = crate::source_declaration_integrity::universe_alias_spelling(target_type)
+                    .map_err(|message| CodegenError::with_span(
+                        CodegenErrorKind::InvalidSourceSignature(message.into_string()), target_type.span,
+                    ))?;
+                if !is_cubical_primitive {
+                    // Even a type-level callable must resolve its input declarations.
+                    self.resolve_signature_type_ref(target_type, &generic_param_map)?;
+                }
+                let target_ref = if is_cubical_primitive || universe_spelling.is_some() {
+                    // Levels and kernel primitives have no executable TypeRef.
                     None
                 } else {
-                    self.resolve_signature_type_ref(target_type, &generic_param_map)?;
                     // Alias storage follows its exact base. The retained source
                     // declaration owns the predicate; this representation is not
                     // evidence for a conversion or semantic type identity.
@@ -16194,7 +16200,8 @@ impl VbcCodegen {
                     // ("StreamError") survives here so archive_metadata can
                     // render the real name.
                     alias_target_name: Some(crate::types::StringId(
-                        self.intern_string(&Self::extract_type_name_from_ast(target_type)),
+                        self.intern_string(&universe_spelling.map(Text::into_string)
+                            .unwrap_or_else(|| Self::extract_type_name_from_ast(target_type))),
                     )),
                     // Aliases are name-only redirects; representation
                     // is decided by the alias *target* type's

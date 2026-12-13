@@ -105,6 +105,9 @@ fn module(declaration: TypeDecl) -> VbcModule {
             if verum_ast::ty::CubicalTypePrimitive::of_target(target).is_some() {
                 let TypeKind::Path(path) = &target.kind else { panic!("cubical marker") };
                 descriptor.alias_target_name = Some(module.intern_string(path.as_ident().unwrap().as_str()));
+            } else if verum_ast::source_signature::type_uses_universes(target).unwrap() {
+                let spelling = verum_ast::pretty::format_descriptor_type(target);
+                descriptor.alias_target_name = Some(module.intern_string(spelling.as_str()));
             } else {
                 descriptor.alias_target = Some(TypeRef::Concrete(TypeId::PTR));
             }
@@ -252,8 +255,13 @@ fn writer_refuses_runtime_kind_field_roster_resource_and_wrapper_mismatches() {
     }
     let mut alias = module(declaration("public type Carrier is fn() -> Type(1);"));
     assert_eq!(alias.types[0].kind, RuntimeTypeKind::Alias);
-    alias.types[0].alias_target = None;
+    assert!(alias.types[0].alias_target.is_none());
+    alias.types[0].alias_target_name = None;
     assert!(serialize_module(&alias).is_err());
+
+    let mut runtime = module(declaration("public type Carrier is fn(&Int) -> &Int;"));
+    runtime.types[0].alias_target = None;
+    assert!(serialize_module(&runtime).is_err());
 }
 
 #[test]
@@ -397,6 +405,14 @@ fn reader_refuses_unbound_and_excessively_nested_type_payloads() {
     }
     let error = deserialize_module(&corrupt_carrier(&valid, &deep)).unwrap_err();
     assert!(error.to_string().contains("recursion limit"), "{error}");
+}
+
+#[test]
+fn reader_refuses_a_changed_universe_under_the_original_alias_spelling() {
+    let source = declaration("public type Carrier<A> is fn(A) -> Type(1);");
+    let changed = declaration("public type Carrier<A> is fn(A) -> Type(2);");
+    let error = deserialize_module(&corrupt_carrier(&source, &changed)).unwrap_err();
+    assert!(error.to_string().contains("universe alias"), "{error}");
 }
 
 #[test]

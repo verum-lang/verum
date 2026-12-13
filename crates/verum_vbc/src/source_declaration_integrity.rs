@@ -60,6 +60,14 @@ pub(crate) fn validate_impl_function_bounds(
     Ok(())
 }
 
+/// A universe in the target requires the checked source telescope. Its
+/// descriptor spelling is a cross-check for readers of the textual channel.
+/// Neither a level on an unrelated binder nor a rendered name grants this case.
+pub(crate) fn universe_alias_spelling(target: &verum_ast::Type) -> Result<Option<Text>, Text> {
+    Ok(verum_ast::source_signature::type_uses_universes(target)?
+        .then(|| verum_ast::pretty::format_descriptor_type(target)))
+}
+
 /// Validate a declaration-bearing descriptor before publishing or importing it.
 /// Ordinary ABI-only descriptors retain their existing validation path.
 pub fn validate_type_descriptor(
@@ -152,6 +160,9 @@ pub(crate) fn validate_type_descriptor_diagnostic(
     }
     validate_record_projections(descriptor)?;
     let Some(declaration) = &descriptor.source_declaration else {
+        if descriptor.kind == TypeKind::Alias && descriptor.alias_target.is_none() {
+            return Err("alias without a runtime target requires its source declaration".into());
+        }
         return Ok(());
     };
     let fail = |detail: &str| -> SourceDeclarationDiagnostic {
@@ -249,6 +260,18 @@ pub(crate) fn validate_type_descriptor_diagnostic(
         {
             return Err(fail(
                 "cubical type marker requires its exact source spelling and no runtime target",
+            ));
+        }
+    } else if let TypeDeclBody::Alias(target) = &declaration.body
+        && let Some(spelling) = universe_alias_spelling(target)
+            .map_err(|message| fail(message.as_str()))?
+    {
+        if descriptor.alias_target.is_some()
+            || descriptor.alias_target_name.and_then(|id| strings.get(id))
+                != Some(spelling.as_str())
+        {
+            return Err(fail(
+                "universe alias requires its exact source target spelling and no runtime target",
             ));
         }
     } else if (kind == TypeKind::Alias) != descriptor.alias_target.is_some() {

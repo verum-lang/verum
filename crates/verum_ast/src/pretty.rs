@@ -1050,18 +1050,29 @@ impl PrettyPrinter {
                 self.write("Type");
                 if let verum_common::Maybe::Some(lvl) = level {
                     self.write("(");
-                    match lvl {
-                        UniverseLevelExpr::Concrete(n) => self.write(&format!("{}", n)),
-                        UniverseLevelExpr::Variable(ident) => self.write(&ident.name),
-                        UniverseLevelExpr::Max(a, b) => {
-                            self.write("max(");
-                            self.write(&format!("{:?}", a));
-                            self.write(", ");
-                            self.write(&format!("{:?}", b));
-                            self.write(")");
-                        }
-                        UniverseLevelExpr::Succ(inner) => {
-                            self.write(&format!("{:?} + 1", inner));
+                    // Descriptor types must keep nested levels in source syntax.
+                    // Traverse each level once, without formatting Rust AST nodes.
+                    enum Part<'a> {
+                        Level(&'a UniverseLevelExpr),
+                        Token(&'static str),
+                    }
+                    let mut pending = List::from_single(Part::Level(lvl));
+                    while let Some(part) = pending.pop() {
+                        match part {
+                            Part::Token(token) => self.write(token),
+                            Part::Level(UniverseLevelExpr::Concrete(n)) => self.write(&n.to_string()),
+                            Part::Level(UniverseLevelExpr::Variable(name)) => self.write(&name.name),
+                            Part::Level(UniverseLevelExpr::Max(a, b)) => {
+                                self.write("max(");
+                                pending.push(Part::Token(")"));
+                                pending.push(Part::Level(b));
+                                pending.push(Part::Token(", "));
+                                pending.push(Part::Level(a));
+                            }
+                            Part::Level(UniverseLevelExpr::Succ(inner)) => {
+                                pending.push(Part::Token(" + 1"));
+                                pending.push(Part::Level(inner));
+                            }
                         }
                     }
                     self.write(")");
