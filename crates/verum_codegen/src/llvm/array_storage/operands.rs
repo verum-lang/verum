@@ -90,6 +90,13 @@ impl Operands {
                 escapes.push(*src);
                 Overwrite(*dst)
             }
+            I::LocalStorage { local, .. } => {
+                // A stable address-taken cell exposes its own aliases. Other
+                // allocations retain their independent producer evidence.
+                result.takes_places = true;
+                escapes.push(*local);
+                None
+            }
             I::Ref { dst, src }
             | I::RefMut { dst, src }
             | I::RefLocal { dst, src }

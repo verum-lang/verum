@@ -240,6 +240,12 @@ fn array_projections_require_one_live_allocation_on_every_path() {
         flow(&body).unwrap().packed_projections(&body).unwrap().get(&pc).copied()
     };
     let geometry = ArrayResultFact::Packed { width: 4, float: false, count: 7 };
+    let addressed = |local| I::LocalStorage {
+        local,
+        type_ref: verum_vbc::TypeRef::Concrete(verum_vbc::TypeId::U8),
+    };
+    assert_eq!(origin(&[addressed(Reg(8))], 11), Some((Reg(11), Some(geometry))));
+    assert_eq!(origin(&[addressed(Reg(10))], 11), Some((Reg(11), None)));
     let aggregate = [
         I::New { dst: Reg(14), type_id: 42, field_count: 1 },
         I::MakeVariantTyped { dst: Reg(15), type_id: 43, tag: 1, field_count: 1 },
