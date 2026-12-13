@@ -3,7 +3,11 @@ use super::super::heap_slot_registry as registry;
 use super::*;
 use verum_vbc::instruction::HeapSlotAction;
 
-fn require<'ctx>(ctx: &FunctionContext<'_, 'ctx>, valid: IntValue<'ctx>) -> Result<()> {
+fn require<'ctx>(
+    ctx: &FunctionContext<'_, 'ctx>,
+    valid: IntValue<'ctx>,
+    layout: Layout,
+) -> Result<()> {
     let yes = ctx
         .llvm_context()
         .append_basic_block(ctx.function(), "heap_owned");
@@ -16,7 +20,12 @@ fn require<'ctx>(ctx: &FunctionContext<'_, 'ctx>, valid: IntValue<'ctx>) -> Resu
     ctx.builder().position_at_end(no);
     emit_runtime_abort(
         ctx,
-        "Heap requires a live allocation and its matching initialized element",
+        match layout {
+            Layout::Shared => {
+                "Shared requires a live allocation with the expected payload type and ownership state"
+            }
+            Layout::Heap => "Heap requires a live allocation and its matching initialized element",
+        },
         "heap_ownership",
     )?;
     ctx.builder().build_unreachable().or_llvm_err()?;
@@ -67,7 +76,7 @@ fn element_tag<'ctx>(
 ) -> Result<IntValue<'ctx>> {
     let declarations = ctx
         .vbc_module()
-        .or_internal("Heap requires its issuing module")?;
+        .or_internal("owned storage requires its issuing module")?;
     let id = declarations
         .heap_element_identity(ty)
         .map_err(LlvmLoweringError::UnprovenOwnedDestruction)?;
@@ -157,6 +166,7 @@ fn allocating_elements(
 }
 
 fn exchange<'ctx>(
+    layout: Layout,
     ctx: &FunctionContext<'_, 'ctx>,
     pointer: PointerValue<'ctx>,
     expected: IntValue<'ctx>,
@@ -181,7 +191,7 @@ fn exchange<'ctx>(
             "heap_exclusive",
         )
         .or_llvm_err()?;
-    require(ctx, same)
+    require(ctx, same, layout)
 }
 
 fn payload_width(module: &verum_vbc::VbcModule, ty: &TypeRef) -> u64 {
@@ -200,7 +210,7 @@ fn take<'ctx>(
 ) -> Result<BasicValueEnum<'ctx>> {
     let word = ctx.types().i64_type();
     let bytes = payload_width(
-        ctx.vbc_module().or_internal("Heap element declaration")?,
+        ctx.vbc_module().or_internal("owned element declaration")?,
         ty,
     );
     let storage = if bytes == 16 {
@@ -220,7 +230,7 @@ fn take<'ctx>(
             layout.offset() + verum_common::layout::VALUE_SLOT_SIZE,
         ),
     };
-    exchange(ctx, pointer, issued, busy, extent)?;
+    exchange(layout, ctx, pointer, issued, busy, extent)?;
     let payload = layout.payload(ctx, pointer)?;
     let value = ctx
         .builder()
@@ -229,7 +239,7 @@ fn take<'ctx>(
     ctx.builder()
         .build_store(payload, storage.const_zero())
         .or_llvm_err()?;
-    exchange(ctx, pointer, busy, vacant, extent)?;
+    exchange(layout, ctx, pointer, busy, vacant, extent)?;
     Ok(value)
 }
 
@@ -242,12 +252,16 @@ pub(super) fn lower<'ctx>(
 ) -> Result<()> {
     let module = ctx
         .vbc_module()
-        .or_internal("Heap slot requires its issuing module")?;
+        .or_internal("owned slot requires its issuing module")?;
     let word = ctx.types().i64_type();
     if requested.is_generic() {
         emit_runtime_abort(
             ctx,
-            "unresolved Heap payload declaration",
+            if action.is_shared() {
+                "unresolved Shared payload declaration"
+            } else {
+                "unresolved Heap payload declaration"
+            },
             "heap_slot_unresolved",
         )?;
         ctx.builder().build_unreachable().or_llvm_err()?;
@@ -291,9 +305,10 @@ pub(super) fn lower<'ctx>(
     };
     if let Some(src) = action.initializer() {
         if matches!(requested, TypeRef::Dynamic(_)) {
-            return Err(LlvmLoweringError::unsupported(
-                "Heap initialization requires its concrete allocating type",
-            ));
+            return Err(LlvmLoweringError::unsupported(match layout {
+                Layout::Shared => "Shared initialization requires its concrete allocating type",
+                Layout::Heap => "Heap initialization requires its concrete allocating type",
+            }));
         }
         let tag = element_tag(ctx, requested, layout)?;
         let allowed = match layout {
@@ -303,8 +318,8 @@ pub(super) fn lower<'ctx>(
                 .build_or(is(raw)?, is(vacant)?, "heap_can_initialize")
                 .or_llvm_err()?,
         };
-        require(ctx, allowed)?;
-        exchange(ctx, pointer, issued, busy, extent)?;
+        require(ctx, allowed, layout)?;
+        exchange(layout, ctx, pointer, issued, busy, extent)?;
         if layout == Layout::Shared {
             // SAFETY: The exclusive claim covers both counter slots and the payload.
             let weak = unsafe {
@@ -330,7 +345,7 @@ pub(super) fn lower<'ctx>(
         ctx.builder()
             .build_store(layout.payload(ctx, pointer)?, value)
             .or_llvm_err()?;
-        exchange(ctx, pointer, busy, tag, extent)?;
+        exchange(layout, ctx, pointer, busy, tag, extent)?;
         ctx.set_register(dst.0, word.const_zero().into());
         return Ok(());
     }
@@ -351,7 +366,7 @@ pub(super) fn lower<'ctx>(
             .build_or(accepted, matches, "heap_element_matches")
             .or_llvm_err()?;
     }
-    require(ctx, accepted)?;
+    require(ctx, accepted, layout)?;
     if matches!(action, HeapSlotAction::Borrow { .. }) {
         ctx.set_register(dst.0, ctx.get_register(address.0)?);
         ctx.record_reference_site(super::super::native_call::ReferenceSiteKind::SlotOutput(
@@ -360,7 +375,7 @@ pub(super) fn lower<'ctx>(
         return Ok(());
     }
     if action == HeapSlotAction::TryReleaseCallable {
-        exchange(ctx, pointer, issued, busy, bytes)?;
+        exchange(layout, ctx, pointer, issued, busy, bytes)?;
         let released = super::callable_lifecycle::try_release_slot(ctx, pointer, requested)?;
         let done = ctx
             .builder()
@@ -376,7 +391,7 @@ pub(super) fn lower<'ctx>(
             .build_select(done, vacant, issued, "heap_callable_owner")
             .or_llvm_err()?
             .into_int_value();
-        exchange(ctx, pointer, busy, next, bytes)?;
+        exchange(layout, ctx, pointer, busy, next, bytes)?;
         ctx.set_register(dst.0, released.into());
         return Ok(());
     }
@@ -395,7 +410,7 @@ pub(super) fn lower<'ctx>(
                             "heap_result_fits",
                         )
                         .or_llvm_err()?;
-                    require(ctx, fits)?;
+                    require(ctx, fits, layout)?;
                 }
             }
         }

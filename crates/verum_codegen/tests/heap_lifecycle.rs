@@ -646,9 +646,15 @@ fn shared_slot_refuses_invalid_ownership_before_access() {
         );
         let refused = source_image::execute_module(wire, |_| {});
         let message = verum_common::Text::from_utf8_lossy(&refused.stderr);
+        // The rejected operation determines the diagnostic. The cross-family
+        // case attempts a Heap extraction from a Shared owner.
+        let expected = if name == "heap" {
+            "Heap requires a live allocation and its matching initialized element"
+        } else {
+            "Shared requires a live allocation with the expected payload type and ownership state"
+        };
         assert!(
-            message
-                .contains("Heap requires a live allocation and its matching initialized element"),
+            message.contains(expected),
             "{name}: {:?} {message}",
             refused.status
         );
