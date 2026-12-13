@@ -147,6 +147,78 @@ fn actual_control_source_uses_the_bootstrap_contract() {
 }
 
 #[test]
+fn actual_control_catches_panics_through_direct_and_first_class_calls() {
+    use std::sync::Arc;
+    use verum_vbc::interpreter::Interpreter;
+
+    for invocation in [
+        "catch_unwind(f)",
+        "let held: fn(fn() -> Int) -> Result<Int, IntrinsicPanicInfo> = catch_unwind; held(f)",
+    ] {
+        let program = format!(
+            r#"
+{}
+fn boundary(f: fn() -> Int) -> Result<Int, IntrinsicPanicInfo> {{ {invocation} }}
+fn ordinary() -> Int {{
+    match boundary(|| 37) {{
+        Result.Ok(value) => value,
+        Result.Err(_) => -1,
+    }}
+}}
+fn panicking() -> Int {{
+    match boundary(|| {{ panic("fenced"); 0 }}) {{
+        Result.Ok(_) => -1,
+        Result.Err(info) => if info.message == "fenced" {{ 1 }} else {{ 0 }},
+    }}
+}}
+"#,
+            include_str!("../../../core/intrinsics/control.vr")
+        );
+        let module = bootstrap(&program);
+        let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+        let restored = verum_vbc::deserialize::deserialize_module(&bytes).unwrap();
+        for image in [module, restored] {
+            let declaration = function(&image, "catch_unwind");
+            assert_eq!(
+                image.get_string(declaration.name),
+                Some("core.intrinsics.control.catch_unwind")
+            );
+            assert!(declaration.has_source_body);
+            assert_eq!(
+                declaration
+                    .intrinsic_name
+                    .and_then(|id| image.get_string(id)),
+                Some("catch_unwind")
+            );
+            let TypeRef::Instantiated { args, .. } = &declaration.return_type else {
+                panic!("expected Result<T, IntrinsicPanicInfo>");
+            };
+            let TypeRef::Concrete(error) = args[1] else {
+                panic!("catch_unwind lost its nominal error type");
+            };
+            let info = image.get_type(error).expect("declared panic payload");
+            assert_eq!(image.get_string(info.name), Some("IntrinsicPanicInfo"));
+            assert_eq!(
+                info.origin_module.and_then(|id| image.get_string(id)),
+                Some("core.intrinsics.control")
+            );
+            assert_live_contract(&image, "catch_unwind");
+            let image = Arc::new(image);
+            for (name, expected) in [("ordinary", 37), ("panicking", 1)] {
+                let mut vm = Interpreter::new(image.clone());
+                let value = vm
+                    .execute_function(function(&image, name).id)
+                    .unwrap_or_else(|error| panic!("{invocation} {name}: {error:?}"));
+                assert!(value.is_int(), "{name}: {value:?}");
+                assert_eq!(value.as_i64(), expected, "{invocation} {name}");
+                assert!(vm.state.exception_handlers.is_empty());
+                assert_eq!(vm.state.call_stack.depth(), 0);
+            }
+        }
+    }
+}
+
+#[test]
 fn foreign_sum_mounts_do_not_fall_back_to_builtin_leaf_names() {
     for (owner, name) in [("result", "Result"), ("maybe", "Maybe")] {
         let source = SOURCE.replace(

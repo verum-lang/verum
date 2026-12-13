@@ -29,11 +29,12 @@ fn producer_at(owner: &str) -> VbcModule {
     let mut module = producer.compile_additional_module(&source).unwrap();
     // Clone registration is a separate producer boundary. Supply a genuine
     // source body's local id to exercise the existing descriptor wire field.
+    let name = format!("{owner}.Token.duplicate");
     let clone = module
         .functions
         .iter()
-        .find(|f| module.strings.get(f.name) == Some("Token.duplicate"))
-        .unwrap()
+        .find(|f| f.has_source_body && module.strings.get(f.name) == Some(name.as_str()))
+        .expect("declaring module owns the duplicate body")
         .id
         .0;
     module
@@ -160,9 +161,9 @@ fn merged_glue_resolves_the_original_owner_in_both_module_orders() {
             1,
             "a dependency copy must preserve the same nominal owner"
         );
-        for (glue, suffix) in [
-            (tokens[0].drop_fn, "Token.drop"),
-            (tokens[0].clone_fn, "Token.duplicate"),
+        for (glue, expected) in [
+            (tokens[0].drop_fn, "alpha.Token.drop"),
+            (tokens[0].clone_fn, "alpha.Token.duplicate"),
         ] {
             let glue = glue.expect("final linked glue");
             let function = result
@@ -170,7 +171,7 @@ fn merged_glue_resolves_the_original_owner_in_both_module_orders() {
                 .iter()
                 .find(|function| function.id.0 == glue)
                 .expect("local linked body");
-            assert!(result.strings.get(function.name).unwrap().ends_with(suffix));
+            assert_eq!(result.strings.get(function.name), Some(expected));
         }
         assert_ne!(tokens[0].drop_fn, tokens[0].clone_fn);
     }
@@ -236,11 +237,8 @@ fn promoted_type_spelling_does_not_duplicate_its_declaring_file() {
         cg.merge_archive_function_bodies(&source, &remap);
         let result = cg.finalize_module_from_state().unwrap();
         let drop = token(&result).drop_fn.expect("canonical source glue");
-        assert!(
-            result
-                .functions
-                .iter()
-                .any(|f| f.id.0 == drop && result.strings.get(f.name) == Some("Token.drop"))
-        );
+        assert!(result.functions.iter().any(
+            |f| f.id.0 == drop && result.strings.get(f.name) == Some("alpha.memory.Token.drop")
+        ));
     }
 }
