@@ -2,12 +2,18 @@
 //! target as field emission. Dynamic by-name lookup must not hide lost facts.
 #![cfg(feature = "codegen")]
 
+use verum_ast::{ItemKind, Module};
 use verum_common::List;
 use verum_fast_parser::Parser;
 use verum_vbc::bytecode::decode_instruction;
-use verum_vbc::codegen::{CodegenConfig, VbcCodegen};
+use verum_vbc::codegen::{
+    CodegenConfig, CodegenErrorKind, CodegenResult, ItemFailurePolicy, VbcCodegen,
+};
 use verum_vbc::instruction::Instruction;
 use verum_vbc::module::VbcModule;
+
+#[path = "support/selected_stdlib.rs"]
+mod selected_stdlib;
 
 const RECORDS: &str = r#"
 type Config is { first: Int, second: Int, label: Int };
@@ -25,10 +31,63 @@ implement<Noise, Item> Deref for Guard<Noise, Item> {
 "#;
 fn compile(source: &str) -> VbcModule {
     let ast = Parser::new(source).parse_module().expect("source parses");
-    VbcCodegen::with_config(CodegenConfig::new("field_chain"))
-        .compile_module(&ast)
-        .expect("source compiles")
+    // Each explicit module header declares its own root. Only anonymous
+    // fixtures share the field_chain namespace.
+    let owner = VbcCodegen::resolve_full_module_path(&ast, "");
+    VbcCodegen::with_config(CodegenConfig::new(
+        owner.as_deref().unwrap_or("field_chain"),
+    ))
+    .compile_module(&ast)
+    .expect("source compiles")
 }
+
+fn shared_dependencies() -> [Module; 2] {
+    let protocols = selected_stdlib::nominal_declaration("base/protocols.vr", "Deref", 0);
+    let mut memory = selected_stdlib::source_unit(
+        "base/memory.vr",
+        "Shared SharedInner Deref@Shared<T>.deref",
+        1,
+    );
+    // The full library brings Deref into scope through the prelude.
+    memory
+        .items
+        .retain(|item| !matches!(item.kind, ItemKind::Mount(_)));
+    memory.items.extend(
+        Parser::new("mount core.base.protocols.Deref;")
+            .parse_module()
+            .unwrap()
+            .items,
+    );
+    assert_eq!(
+        memory
+            .items
+            .iter()
+            .filter(|item| matches!(item.kind, ItemKind::Impl(_)))
+            .count(),
+        1
+    );
+    [protocols, memory]
+}
+
+fn compile_consumer(
+    mut cg: VbcCodegen,
+    dependencies: &[Module],
+    source: &str,
+) -> CodegenResult<VbcModule> {
+    let ast = Parser::new(source).parse_module().expect("consumer parses");
+    let mut units: List<_> = dependencies.iter().collect();
+    units.push(&ast);
+    cg.collect_unit_declarations(&units)?;
+    cg.resolve_pending_imports();
+    cg.compile_unit_items(&units, ItemFailurePolicy::Strict)?;
+    cg.finalize_module_from_state()
+}
+
+fn archive(source: &str) -> VbcModule {
+    let bytes = verum_vbc::serialize::serialize_module(&compile(source)).expect("encode producer");
+    verum_vbc::deserialize::deserialize_module_validated(&bytes).expect("reload producer")
+}
+
 fn body(module: &VbcModule) -> List<Instruction> {
     let f = module
         .functions
@@ -79,12 +138,22 @@ fn ordinary_nested_fields_keep_nonzero_declared_slot() {
 }
 #[test]
 fn transparent_carrier_nested_fields_keep_nonzero_declared_slot() {
-    exact_projection(
-        &compile(&format!(
-            "{RECORDS} type Holder is {{ padding: Int, inner: Shared<Inner> }}; fn probe(x: &Holder) -> Int {{ x.inner.config.label }}"
-        )),
-        2,
+    let source = format!(
+        r#"
+        module consumer;
+        mount core.base.memory.Shared;
+        {RECORDS}
+        type Holder is {{ padding: Int, inner: Shared<Inner> }};
+        fn probe(x: &Holder) -> Int {{ x.inner.config.label }}
+    "#
     );
+    let module = compile_consumer(
+        VbcCodegen::with_config(CodegenConfig::new("consumer")),
+        &shared_dependencies(),
+        &source,
+    )
+    .expect("declared Shared carrier");
+    exact_projection(&module, 2);
 }
 #[test]
 fn user_deref_nested_fields_use_declared_target_parameter() {
@@ -125,37 +194,33 @@ fn wrapper_own_field_wins_over_deref_target() {
     );
 }
 
-fn archive_consumers(source: &str) -> List<VbcModule> {
+fn archive_consumers(source: &str) -> [CodegenResult<VbcModule>; 2] {
     let mut producers = List::new();
     for (owner, fields, inner) in [
         (
             "alpha",
-            "first: Int, second: Int, label: Int",
-            "head: Int, config: alpha.Config",
+            "public first: Int, public second: Int, public label: Int",
+            "public head: Int, public config: alpha.Config",
         ),
         (
             "beta",
-            "first: Int, label: Int",
-            "config: beta.Config, head: Int",
+            "public first: Int, public label: Int",
+            "public config: beta.Config, public head: Int",
         ),
     ] {
-        let source =
-            format!("module {owner}; type Config is {{ {fields} }}; type Inner is {{ {inner} }};");
-        let ast = Parser::new(&source)
-            .parse_module()
-            .expect("producer parses");
-        producers.push(
-            VbcCodegen::with_config(CodegenConfig::new(owner))
-                .compile_module(&ast)
-                .expect("producer"),
-        );
+        producers.push(archive(&format!(
+            "module {owner}; public type Config is {{ {fields} }}; public type Inner is {{ {inner} }};"
+        )));
     }
-    consume_archive_types(&producers, source)
+    consume_archive_types(&producers, &shared_dependencies(), source)
 }
 
-fn consume_archive_types(producers: &[VbcModule], source: &str) -> List<VbcModule> {
-    let mut result = List::new();
-    for order in [[0, 1], [1, 0]] {
+fn consume_archive_types(
+    producers: &[VbcModule],
+    dependencies: &[Module],
+    source: &str,
+) -> [CodegenResult<VbcModule>; 2] {
+    [[0, 1], [1, 0]].map(|order| {
         let mut cg = VbcCodegen::with_config(CodegenConfig::new("consumer"));
         // Distinct pools must be read through archive descriptor authority.
         for i in 0..400 {
@@ -164,19 +229,17 @@ fn consume_archive_types(producers: &[VbcModule], source: &str) -> List<VbcModul
         for i in order {
             cg.import_archive_module_types(&producers[i]);
         }
-        let ast = Parser::new(source).parse_module().expect("consumer parses");
-        cg.collect_unit_declarations(&[&ast])
-            .expect("consumer declarations");
-        result.push(cg.compile_function_bodies(&ast).expect("consumer"));
-    }
-    result
+        compile_consumer(cg, dependencies, source)
+    })
 }
 
 #[test]
 fn archive_field_chains_keep_sibling_owners_in_both_orders() {
     for module in archive_consumers(
-        "fn probe(a: Shared<alpha.Inner>, b: Shared<beta.Inner>) -> Int { a.config.label + b.config.label }",
+        "module consumer; mount core.base.memory.Shared;
+         fn probe(a: Shared<alpha.Inner>, b: Shared<beta.Inner>) -> Int { a.config.label + b.config.label }",
     ) {
+        let module = module.expect("both archived sibling declarations are public");
         let operations = body(&module);
         assert!(
             !operations
@@ -195,19 +258,35 @@ fn archive_field_chains_keep_sibling_owners_in_both_orders() {
     }
 }
 
+fn assert_unresolved_owner(results: [CodegenResult<VbcModule>; 2], source: &str, owner: &str) {
+    let expected = format!("unresolved nominal type '{owner}' in declaration scope 'consumer'");
+    for result in results {
+        let error = result.expect_err("an unavailable owner must fail before field emission");
+        assert!(
+            matches!(&error.kind, CodegenErrorKind::InvalidSourceSignature(reason) if reason == &expected),
+            "{error:?}"
+        );
+        let span = error.span.expect("missing nominal target");
+        assert_eq!(&source[span.start as usize..span.end as usize], owner);
+    }
+}
+
 #[test]
 fn missing_qualified_target_does_not_borrow_ancestor_fields() {
-    for module in
-        archive_consumers("fn probe(x: Shared<alpha.child.Inner>) -> Int { x.config.label }")
-    {
-        let operations = body(&module);
-        assert!(
-            operations
-                .iter()
-                .any(|op| matches!(op, Instruction::GetFieldNamed { .. })),
-            "missing exact owner must remain unresolved: {operations:?}"
-        );
-    }
+    let source = "module consumer; mount core.base.memory.Shared;
+        fn probe(x: Shared<alpha.child.Inner>) -> Int { x.config.label }";
+    assert_unresolved_owner(archive_consumers(source), source, "alpha.child.Inner");
+}
+
+#[test]
+fn a_public_sibling_cannot_export_another_archives_private_owner() {
+    let producers = [
+        archive("module alpha; type Holder<T> is { public value: T };"),
+        archive("module beta; public type Holder<T> is { public value: T };"),
+    ];
+    let source = "module consumer; fn probe(x: alpha.Holder<Int>) -> Int { x.value }";
+    let results = consume_archive_types(&producers, &[], source);
+    assert_unresolved_owner(results, source, "alpha.Holder");
 }
 
 #[test]
@@ -258,7 +337,9 @@ fn dereferenced_identity_field_survives_bytecode_serialization() {
     let wire = verum_vbc::serialize::serialize_module(&module).expect("encode");
     let module = verum_vbc::deserialize::deserialize_module(&wire).expect("decode");
     verum_vbc::validate::validate_module(&module).expect("valid reloaded bytecode");
-    let entry = module.find_function_by_name("field_chain.probe").expect("probe");
+    let entry = module
+        .find_function_by_name("field_chain.probe")
+        .expect("probe");
     let value = verum_vbc::interpreter::Interpreter::new(module.into())
         .execute_function(entry)
         .expect("execute");
@@ -369,16 +450,36 @@ fn rank_two_field_does_not_capture_actual_argument() {
 }
 
 #[test]
-fn incomplete_field_owner_arguments_remain_unknown() {
-    assert_eq!(
-        inferred_field(
-            r#"
+fn incomplete_field_owner_arguments_fail_before_projection() {
+    let source = r#"
         type Holder<T, U> is { value: U };
         fn probe(x: Holder<Int>) { let carried = x.value; }
-    "#,
+    "#;
+    let ast = Parser::new(source).parse_module().expect("source parses");
+    let mut cg = VbcCodegen::with_config(CodegenConfig::new("scoped_field"));
+    let error = cg
+        .collect_unit_declarations(&[&ast])
+        .expect_err("missing owner parameter");
+    assert!(
+        matches!(&error.kind, CodegenErrorKind::InvalidSourceSignature(reason)
+        if reason == "nominal application is missing required argument 'U'"),
+        "{error:?}"
+    );
+    assert_eq!(
+        error.context.as_deref(),
+        Some("nominal application of 'scoped_field.Holder'")
+    );
+    let span = error.span.expect("incomplete application");
+    assert_eq!(
+        &source[span.start as usize..span.end as usize],
+        "Holder<Int>"
+    );
+    assert_eq!(
+        inferred_field(
+            &source.replace("Holder<Int>", "Holder<Int, Text>"),
             "x.value"
         ),
-        None
+        Some("Text".into())
     );
 }
 
@@ -419,34 +520,33 @@ fn field_owner_const_argument_keeps_its_declared_position() {
 fn archived_generic_fields_preserve_nominal_segments_in_both_orders() {
     let mut producers = List::new();
     for (module, fields) in [
-        ("alpha", "padding: Int, label: Int"),
-        ("beta", "first: Int, second: Int, label: Int"),
+        ("alpha", "public padding: Int, public label: Int"),
+        (
+            "beta",
+            "public first: Int, public second: Int, public label: Int",
+        ),
     ] {
         let source = format!(
             r#"
             module {module};
-            type Item is {{ {fields} }};
-            type Config is {{ label: Int }};
-            type Holder<Item> is {{ value: {module}.Item, generic: Item }};
+            public type Item is {{ {fields} }};
+            public type Config is {{ public label: Int }};
+            public type Holder<Item> is {{ public value: {module}.Item, public generic: Item }};
         "#
         );
-        let ast = Parser::new(&source)
-            .parse_module()
-            .expect("producer parses");
-        producers.push(
-            VbcCodegen::with_config(CodegenConfig::new(module))
-                .compile_module(&ast)
-                .expect("producer compiles"),
-        );
+        producers.push(archive(&source));
     }
     for module in consume_archive_types(
         &producers,
+        &[],
         r#"
+        module consumer;
         fn probe(a: alpha.Holder<alpha.Config>, b: beta.Holder<beta.Config>) -> Int {
             a.value.label + b.value.label
         }
     "#,
     ) {
+        let module = module.expect("qualified generic owners");
         let operations = body(&module);
         assert!(
             !operations
@@ -454,13 +554,13 @@ fn archived_generic_fields_preserve_nominal_segments_in_both_orders() {
                 .any(|op| matches!(op, Instruction::GetFieldNamed { .. })),
             "{operations:?}"
         );
-        let slots: Vec<_> = operations
+        let slots: List<_> = operations
             .iter()
             .filter_map(|op| match op {
                 Instruction::GetF { field_idx, .. } => Some(*field_idx),
                 _ => None,
             })
             .collect();
-        assert_eq!(slots, [0, 1, 0, 2], "{operations:?}");
+        assert_eq!(slots.as_slice(), [0, 1, 0, 2], "{operations:?}");
     }
 }
