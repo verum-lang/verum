@@ -134,6 +134,46 @@ pub(in super::super) fn validate_make_variant_typed(
     Ok(())
 }
 
+mod float_math;
+
+fn floating_operation(
+    state: &mut InterpreterState,
+    quotient: bool,
+) -> InterpreterResult<DispatchResult> {
+    use crate::Value;
+    let invalid = |reason: &str| InterpreterError::InvalidOperand { message: reason.into() };
+    if state.module.header.version_minor < crate::format::FLOAT_MATH_VERSION {
+        return Err(invalid("typed floating operations require VBC 2.140"));
+    }
+    let dst = read_reg(state)?;
+    let lhs = read_reg(state)?;
+    let rhs = if quotient { Some(read_reg(state)?) } else { None };
+    let ty = super::bytecode_io::read_type_ref(state)?;
+    let frame = state.call_stack.current().ok_or_else(|| invalid("floating operation outside a frame"))?;
+    let function = state.module.get_function(frame.function)
+        .ok_or_else(|| invalid("floating operation without a function"))?;
+    if dst.0 >= frame.reg_count { return Err(invalid("invalid floating result register")); }
+    for input in [Some(lhs), rhs].into_iter().flatten() {
+        if input.0 >= frame.reg_count { return Err(invalid("invalid floating operand register")); }
+        crate::type_layout::check_float_parameter(&state.module, function, input, &ty).map_err(invalid)?;
+    }
+    let ty = state.resolve_generic_witness(&ty)?;
+    let precision = crate::type_layout::float_math_width_with(&ty, |id| state.module.get_type(id))
+        .map_err(invalid)?.ok_or_else(|| invalid("unresolved floating witness"))?;
+    let round = |value: f64| if precision == crate::instruction::FloatWidth::F32 { f64::from(value as f32) } else { value };
+    let read = |reg| state.get_reg(reg).try_as_f64().map(round)
+        .ok_or_else(|| invalid("floating operation received a non-floating value"));
+    let x = read(lhs)?;
+    let value = if let Some(rhs) = rhs {
+        let (r, q) = float_math::remquo(x, read(rhs)?);
+        state.alloc_tuple(&[Value::from_f64(round(r)), Value::from_i64(q)])?
+    } else {
+        Value::from_f64(round(float_math::exp10(x)))
+    };
+    state.set_reg(dst, value);
+    Ok(DispatchResult::Continue)
+}
+
 /// Read each declared scalar through its own VM carrier. Never copy a NaN
 /// box as a raw integer, even when both declarations have width 64.
 fn scalar_bitcast(state: &mut InterpreterState) -> InterpreterResult<DispatchResult> {
@@ -355,6 +395,8 @@ pub(in super::super) fn handle_extended(
         }
         Some(ExtendedSubOpcode::ProvideContextMethods) => super::context::provide_methods(state),
         Some(ExtendedSubOpcode::CallContextMethod) => super::context::call_method(state),
+        Some(ExtendedSubOpcode::Exp10) => floating_operation(state, false),
+        Some(ExtendedSubOpcode::RemQuo) => floating_operation(state, true),
         Some(ExtendedSubOpcode::ScalarBitcast) => scalar_bitcast(state),
         Some(ExtendedSubOpcode::CloneTyped) => super::copy_typed::handle(state),
         Some(ExtendedSubOpcode::RetainCopy) => super::retain_copy::handle(state),

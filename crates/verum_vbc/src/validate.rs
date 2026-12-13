@@ -1414,6 +1414,33 @@ impl<'a> Validator<'a> {
                     self.check_reg(*dst, max_reg, &func_name);
                 }
             }
+            Instruction::Exp10 { dst, src, type_ref }
+            | Instruction::RemQuo { dst, a: src, type_ref, .. } => {
+                if self.module.header.version_minor < crate::format::FLOAT_MATH_VERSION {
+                    self.errors.push(VbcError::InvalidInstructionEncoding {
+                        offset: instr_start, reason: "typed floating operations require VBC 2.140".into(),
+                    });
+                }
+                self.check_reg(*src, max_reg, &func_name);
+                self.check_reg(*dst, max_reg, &func_name);
+                let rhs = if let Instruction::RemQuo { b, .. } = instr {
+                    self.check_reg(*b, max_reg, &func_name);
+                    Some(*b)
+                } else { None };
+                for input in [Some(*src), rhs].into_iter().flatten() {
+                    if let Err(reason) = crate::type_layout::check_float_parameter(self.module, func, input, type_ref) {
+                        self.errors.push(VbcError::InvalidInstructionEncoding {
+                            offset: instr_start, reason: reason.into(),
+                        });
+                    }
+                }
+                self.validate_function_operand(type_ref, func);
+                if let Err(reason) = crate::type_layout::float_math_width_with(type_ref, |id| self.module.get_type(id)) {
+                    self.errors.push(VbcError::InvalidInstructionEncoding {
+                        offset: instr_start, reason: reason.into(),
+                    });
+                }
+            }
             Instruction::ScalarBitcast { dst, src, source, target } => {
                 if self.module.header.version_minor < crate::format::SCALAR_BITCAST_VERSION {
                     self.errors.push(VbcError::InvalidInstructionEncoding {

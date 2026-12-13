@@ -488,9 +488,11 @@ mod tests {
     /// `fn sqrt(...)` without `_f64` fails this test, not a user's f-string.
     #[test]
     fn intrinsic_math_names_carry_a_width_suffix() {
-        // The `f64_*` / `f32_*` constants are values, not width-parameterised
-        // operations, and `infer_expr_type_kind` names them exactly.
+        // Constants and the two operations with a declaration-owned width
+        // have exact classifiers. RemQuo produces a tuple, never a float.
         const NAMED_EXACTLY: &[&str] = &[
+            "exp10",
+            "remquo",
             "f64_infinity",
             "f64_neg_infinity",
             "f64_nan",

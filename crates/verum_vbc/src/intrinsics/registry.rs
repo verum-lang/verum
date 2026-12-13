@@ -461,6 +461,10 @@ pub enum CodegenStrategy {
     RetainCopy,
     /// Reinterpret a numeric value under both declaration-owned scalar witnesses.
     ScalarBitcast,
+    /// Typed decimal exponential. Precision follows the declared operand.
+    Exp10,
+    /// Typed remainder and signed low quotient bits, producing a tuple.
+    RemQuo,
     /// Broadcast into a fixed array using its declared lane element and extent.
     FixedArraySplat,
     /// Inspect an exact declaration after generic substitution.
@@ -1837,6 +1841,7 @@ impl Intrinsic {
             CodegenStrategy::CompileTimeConstant | CodegenStrategy::IntegerConstant(_)
             | CodegenStrategy::TargetHasAtomic | CodegenStrategy::TargetHasFeature
             | CodegenStrategy::TypeLayout(_) | CodegenStrategy::TypeIdentity
+            | CodegenStrategy::Exp10
             | CodegenStrategy::TypeInspect(_)
             | CodegenStrategy::MathExtendedOpcode(
                 MathSubOpcode::SqrtF64 | MathSubOpcode::SinF64 | MathSubOpcode::CosF64 | MathSubOpcode::TanF64,
@@ -1859,6 +1864,7 @@ impl Intrinsic {
             // may need a fresh scalar box in the interpreter.
             | CodegenStrategy::X25519ScalarMult
             | CodegenStrategy::ScalarBitcast
+            | CodegenStrategy::RemQuo
             | CodegenStrategy::DirectOpcode(Opcode::Shl | Opcode::Shr | Opcode::Ushr)
             | CodegenStrategy::InlineSequence(InlineSequenceId::RotateLeft)
             // Reading the stored length never visits the buffer. A full-width
@@ -9267,6 +9273,26 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
         strategy: CodegenStrategy::MathExtendedOpcode(MathSubOpcode::FdimF64),
         mlir_op: Some("llvm.fdim.f64"),
         doc: "Positive difference: max(x-y, 0)",
+    },
+    Intrinsic {
+        name: "exp10",
+        category: IntrinsicCategory::Math,
+        hints: &[IntrinsicHint::Generic, IntrinsicHint::Pure],
+        param_count: 1,
+        return_count: 1,
+        strategy: CodegenStrategy::Exp10,
+        mlir_op: None,
+        doc: "Base-ten exponential in the declared binary32 or binary64 precision",
+    },
+    Intrinsic {
+        name: "remquo",
+        category: IntrinsicCategory::Math,
+        hints: &[IntrinsicHint::Generic, IntrinsicHint::Pure],
+        param_count: 2,
+        return_count: 1,
+        strategy: CodegenStrategy::RemQuo,
+        mlir_op: None,
+        doc: "Nearest-even remainder and signed low seven quotient bits, zero quotient on domain errors",
     },
     // Float bit manipulation
     Intrinsic {

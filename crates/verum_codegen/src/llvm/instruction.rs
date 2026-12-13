@@ -39,6 +39,7 @@ mod heap_slot;
 mod retain_copy;
 mod copy_typed;
 mod scalar_bitcast;
+mod float_math;
 mod callable_lifecycle;
 mod target_query;
 mod environment;
@@ -2753,6 +2754,10 @@ fn lower_instruction_impl<'ctx>(
         }
 
         Instruction::RetainCopy { dst, src, counter, type_ref } => retain_copy::lower(ctx, *dst, *src, *counter, type_ref),
+        Instruction::Exp10 { dst, src, type_ref } =>
+            float_math::lower(ctx, *dst, *src, None, type_ref),
+        Instruction::RemQuo { dst, a, b, type_ref } =>
+            float_math::lower(ctx, *dst, *a, Some(*b), type_ref),
         Instruction::ScalarBitcast { dst, src, source, target } =>
             scalar_bitcast::lower(ctx, *dst, *src, source, target),
         Instruction::CloneTyped { dst, src, type_ref } => copy_typed::lower(ctx, *dst, *src, type_ref),
@@ -30277,6 +30282,9 @@ fn lower_extended<'ctx>(
         )),
         Some(ExtendedSubOpcode::BindMethodReceiver | ExtendedSubOpcode::BindProtocolReceiver) => Err(LlvmLoweringError::unsupported(
             "BindMethodReceiver requires the canonical decoded instruction",
+        )),
+        Some(ExtendedSubOpcode::Exp10 | ExtendedSubOpcode::RemQuo) => Err(LlvmLoweringError::unsupported(
+            "floating operations require a canonical decoded declaration",
         )),
         Some(ExtendedSubOpcode::ScalarBitcast) => Err(LlvmLoweringError::unsupported(
             "ScalarBitcast requires both declarations from the canonical decoded instruction",

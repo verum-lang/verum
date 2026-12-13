@@ -5,8 +5,8 @@
 // Dependencies: Maybe.None (compiler-provided)
 //
 
-// This module provides floating-point intrinsics that map directly to LLVM/CPU
-// instructions. All operations are zero-allocation and VBC-compatible.
+// VBC floating-point operations use target instructions or LLVM IR.
+// Operations returning a pair construct a tuple.
 //
 
 // # Categories
@@ -54,7 +54,8 @@ public fn expm1<T>(x: T) -> T { @intrinsic("expm1", x) }
 /// Base-2 exponential (2^x)
 public fn exp2<T>(x: T) -> T { @intrinsic("exp2", x) }
 
-/// Base-10 exponential (10^x)
+/// Base-10 exponential for Float32 and Float64. Both signed zeros give one.
+/// Negative infinity gives positive zero and positive infinity gives infinity.
 public fn exp10<T>(x: T) -> T { @intrinsic("exp10", x) }
 
 /// Natural logarithm
@@ -143,7 +144,10 @@ public fn maximum<T>(x: T, y: T) -> T { @intrinsic("maximum", x, y) }
 /// Floating-point remainder (IEEE 754)
 public fn fmod<T>(x: T, y: T) -> T { @intrinsic("fmod", x, y) }
 
-/// Floating-point remainder with quotient (returns (remainder, quotient))
+/// For Float32 and Float64, take the nearest integer to x / y, ties to even.
+/// Return the IEEE remainder and the low seven bits of the quotient magnitude
+/// with its sign. An exact zero remainder keeps the sign of x. A NaN input,
+/// infinite x or zero y gives (NaN, 0). A finite x with infinite y gives (x, 0).
 public fn remquo<T>(x: T, y: T) -> (T, Int) { @intrinsic("remquo", x, y) }
 
 /// Absolute value for floats

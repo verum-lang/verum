@@ -858,7 +858,7 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                 I::TypeResource { dst, .. } | I::TypeIdentity { dst, .. } | I::TypeLayout { dst, .. } => {
                     write = Some((*dst, R::Value));
                 }
-                I::ScalarBitcast { dst, src, .. } |
+                I::Exp10 { dst, src, .. } | I::ScalarBitcast { dst, src, .. } |
                 I::Not { dst, src } | I::CvtToI { dst, src }
                 | I::UnaryI { dst, src, .. } | I::UnaryF { dst, src, .. } => {
                     use_input(*src, 8, &state);
@@ -1113,7 +1113,7 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                         write = Some((*dst, R::Unknown));
                     }
                 }
-                I::BinaryI { dst, a, b, .. } | I::BinaryF { dst, a, b, .. }
+                I::RemQuo { dst, a, b, .. } | I::BinaryI { dst, a, b, .. } | I::BinaryF { dst, a, b, .. }
                 | I::CmpI { dst, a, b, .. } | I::CmpF { dst, a, b, .. }
                 | I::CmpU { dst, a, b, .. } | I::Bitwise { dst, a, b, .. }
                 | I::Concat { dst, a, b } => {

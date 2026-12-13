@@ -230,7 +230,9 @@ pub const VERSION_MAJOR: u16 = 2;
 /// VBC 2.137 adds signed and unsigned atomic extrema, NAND and declared RMW cell formats.
 /// VBC 2.138 adds structural method catalogues for function receivers.
 /// VBC 2.139 carries both declared types of an equal-width scalar reinterpretation.
-pub const VERSION_MINOR: u16 = 139;
+/// VBC 2.140 retains the declared floating operand for exp10 and remquo.
+pub const VERSION_MINOR: u16 = 140;
+pub const FLOAT_MATH_VERSION: u16 = 140;
 pub const SCALAR_BITCAST_VERSION: u16 = 139;
 pub const FUNCTION_RECEIVER_VERSION: u16 = 138;
 pub const DECLARED_ATOMIC_RMW_VERSION: u16 = 137;

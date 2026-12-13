@@ -684,6 +684,7 @@ pub struct FunctionContext<'a, 'ctx> {
     /// the same policy without any cloning of the underlying tables.
     pub(super) signal_runtime: Option<&'a std::cell::OnceCell<FunctionValue<'ctx>>>,
     pub(super) x25519_runtime: Option<&'a std::cell::OnceCell<FunctionValue<'ctx>>>,
+    pub(super) float_math_runtime: Option<&'a std::cell::OnceCell<[FunctionValue<'ctx>; 2]>>,
     /// Exact atomic ownership helpers emitted by this module's lowering run.
     pub(super) retained_counters: Option<super::retained_counter::RetainedCounters<'a, 'ctx>>,
     pub(super) typed_copy_limits: verum_vbc::copy_plan::CopyLimits,
@@ -1007,6 +1008,7 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
             vbc_escape_tiers: HashMap::new(),
             signal_runtime: None,
             x25519_runtime: None,
+            float_math_runtime: None,
             retained_counters: Some(super::retained_counter::RetainedCounters::new(module)),
             typed_copy_limits: verum_vbc::copy_plan::DEFAULT_COPY_LIMITS,
             permission_policy: None,
@@ -1144,6 +1146,7 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
             vbc_escape_tiers: HashMap::new(),
             signal_runtime: None,
             x25519_runtime: None,
+            float_math_runtime: None,
             retained_counters: Some(super::retained_counter::RetainedCounters::new(module)),
             typed_copy_limits: verum_vbc::copy_plan::DEFAULT_COPY_LIMITS,
             permission_policy: None,

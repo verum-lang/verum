@@ -145,6 +145,21 @@ pub fn encode_instruction(instr: &Instruction, output: &mut Vec<u8>) -> usize {
             encode_reg(*feature, output);
         }
 
+        Instruction::Exp10 { dst, src, type_ref } => {
+            output.push(Opcode::Extended.to_byte());
+            output.push(ExtendedSubOpcode::Exp10.to_byte());
+            encode_reg(*dst, output);
+            encode_reg(*src, output);
+            encode_type_ref(type_ref, output);
+        }
+        Instruction::RemQuo { dst, a, b, type_ref } => {
+            output.push(Opcode::Extended.to_byte());
+            output.push(ExtendedSubOpcode::RemQuo.to_byte());
+            encode_reg(*dst, output);
+            encode_reg(*a, output);
+            encode_reg(*b, output);
+            encode_type_ref(type_ref, output);
+        }
         Instruction::ScalarBitcast { dst, src, source, target } => {
             output.push(Opcode::Extended.to_byte());
             output.push(ExtendedSubOpcode::ScalarBitcast.to_byte());
@@ -5598,6 +5613,17 @@ pub fn decode_instruction(data: &[u8], offset: &mut usize) -> VbcResult<Instruct
                     application: decode_type_ref(data, offset)?,
                 }),
                 Some(ExtendedSubOpcode::BindMethodReceiver) => Ok(Instruction::BindMethodReceiver {
+                    type_ref: decode_type_ref(data, offset)?,
+                }),
+                Some(ExtendedSubOpcode::Exp10) => Ok(Instruction::Exp10 {
+                    dst: decode_reg(data, offset)?,
+                    src: decode_reg(data, offset)?,
+                    type_ref: decode_type_ref(data, offset)?,
+                }),
+                Some(ExtendedSubOpcode::RemQuo) => Ok(Instruction::RemQuo {
+                    dst: decode_reg(data, offset)?,
+                    a: decode_reg(data, offset)?,
+                    b: decode_reg(data, offset)?,
                     type_ref: decode_type_ref(data, offset)?,
                 }),
                 Some(ExtendedSubOpcode::ScalarBitcast) => Ok(Instruction::ScalarBitcast {

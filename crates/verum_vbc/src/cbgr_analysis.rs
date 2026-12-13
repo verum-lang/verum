@@ -242,6 +242,7 @@ impl VbcEscapeAnalyzer {
                 | Instruction::TypeIdentity { dst, .. } | Instruction::TypeInspect { dst, .. }
                 | Instruction::TypeLayout { dst, .. }
                 | Instruction::ScalarBitcast { dst, .. }
+                | Instruction::Exp10 { dst, .. }
                 | Instruction::LoadF { dst, .. }
                 | Instruction::LoadTrue { dst }
                 | Instruction::LoadFalse { dst }
@@ -281,6 +282,7 @@ impl VbcEscapeAnalyzer {
                 }
 
                 // Heap allocations: New / NewG produce heap pointers.
+                Instruction::RemQuo { dst, .. } |
                 Instruction::New { dst, .. } | Instruction::NewG { dst, .. } => {
                     provenance.insert(dst.0, RegisterProvenance::Heap);
                 }

@@ -756,6 +756,7 @@ pub struct VbcToLlvmLowering<'ctx> {
     functions_arc: Option<std::sync::Arc<HashMap<u32, FunctionValue<'ctx>>>>,
     signal_runtime: std::cell::OnceCell<FunctionValue<'ctx>>,
     x25519_runtime: std::cell::OnceCell<FunctionValue<'ctx>>,
+    float_math_runtime: std::cell::OnceCell<[FunctionValue<'ctx>; 2]>,
     retained_counters: std::cell::OnceCell<super::retained_counter::EmittedCounters<'ctx>>,
     callable_entries: std::cell::RefCell<super::callable_entries::CallableEntries<'ctx>>,
     native_calls: super::native_call::NativeCallAuthority<'ctx>,
@@ -1020,6 +1021,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             functions_arc: None,
             signal_runtime: Default::default(),
             x25519_runtime: Default::default(),
+            float_math_runtime: Default::default(),
             retained_counters: Default::default(),
             callable_entries: Default::default(),
             native_calls: super::native_call::NativeCallAuthority::default(),
@@ -2876,6 +2878,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
         );
         ctx.signal_runtime = Some(&self.signal_runtime);
         ctx.x25519_runtime = Some(&self.x25519_runtime);
+        ctx.float_math_runtime = Some(&self.float_math_runtime);
         ctx.callable_entries = Some(&self.callable_entries);
         ctx.retained_counters = Some(super::retained_counter::RetainedCounters::for_lowering(&self.module, &self.retained_counters));
         ctx.typed_copy_limits = self.config.typed_copy_limits;
@@ -4482,6 +4485,14 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             std::collections::HashSet::new();
         for instr in vbc_func.instructions.iter() {
             match instr {
+                Instruction::Exp10 { dst, src, .. } => {
+                    float_regs_from_prescan.insert(src.0);
+                    float_regs_from_prescan.insert(dst.0);
+                }
+                Instruction::RemQuo { a, b, .. } => {
+                    float_regs_from_prescan.insert(a.0);
+                    float_regs_from_prescan.insert(b.0);
+                }
                 Instruction::ScalarBitcast { dst, src, source, target } => {
                     for (reg, ty) in [(src, source), (dst, target)] {
                         if matches!(verum_vbc::type_layout::numeric_representation_with(

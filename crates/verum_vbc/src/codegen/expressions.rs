@@ -32812,6 +32812,14 @@ impl VbcCodegen {
                             {
                                 return Some(TypeKind::Bool);
                             }
+                            if matches!(intrinsic_info.intrinsic.strategy,
+                                crate::intrinsics::registry::CodegenStrategy::RemQuo)
+                            {
+                                return Some(TypeKind::Tuple([
+                                    verum_ast::Type::new(self.infer_expr_type_kind(args.first()?)?, expr.span),
+                                    verum_ast::Type::new(TypeKind::Int, expr.span),
+                                ].into_iter().collect()));
+                            }
                             // WIDTH SUFFIX IS THE CONTRACT (T0718 census, 936 canonical
                             // registry names).  This test used to carry 26 `starts_with`
                             // prefixes for the scalar-math families (sqrt/sin/cos/…).  A
@@ -37620,7 +37628,9 @@ impl VbcCodegen {
     ) -> CodegenResult<Option<Reg>> {
         let shape = if matches!(intrinsic.intrinsic.strategy,
             crate::intrinsics::registry::CodegenStrategy::FixedArraySplat
-                | crate::intrinsics::registry::CodegenStrategy::ScalarBitcast)
+                | crate::intrinsics::registry::CodegenStrategy::ScalarBitcast
+                | crate::intrinsics::registry::CodegenStrategy::Exp10
+                | crate::intrinsics::registry::CodegenStrategy::RemQuo)
         {
             self.source_call_result(function, receiver, type_args, args, self.ctx.expected_value_type.as_ref(), 0)
         } else { None };
@@ -37777,7 +37787,9 @@ impl VbcCodegen {
     fn intrinsic_result_declaration(
         &self, info: &IntrinsicInfo, span: verum_ast::Span, demand: ResultDemand,
     ) -> Option<crate::types::TypeRef> {
-        if matches!(info.intrinsic.strategy, crate::intrinsics::registry::CodegenStrategy::ScalarBitcast) {
+        if matches!(info.intrinsic.strategy, crate::intrinsics::registry::CodegenStrategy::ScalarBitcast
+            | crate::intrinsics::registry::CodegenStrategy::Exp10
+            | crate::intrinsics::registry::CodegenStrategy::RemQuo) {
             // A generic function's ordinary return_type is an erased carrier.
             // Only the producer selected by the enclosing declaration owns D.
             return self.result_declaration(span, demand);
@@ -37802,6 +37814,36 @@ impl VbcCodegen {
         use crate::instruction::HeapSlotAction;
         use crate::intrinsics::registry::{CodegenStrategy, InlineSequenceId};
         use crate::types::{Mutability, TypeRef};
+        if matches!(strategy, CodegenStrategy::Exp10 | CodegenStrategy::RemQuo) {
+            let invalid = |message: &'static str| CodegenError::new(
+                CodegenErrorKind::InvalidSourceSignature(message.into()),
+            );
+            let input = |expr: &Expr| {
+                let ty = self.source_expression_declaration(expr, None, 0)
+                    .ok_or_else(|| invalid("floating operand requires its declaration"))?;
+                crate::type_layout::float_math_width_with(&ty, |id| self.type_by_id(id)).map_err(invalid)?;
+                Ok::<_, CodegenError>(ty)
+            };
+            let operation = match (strategy, operands, args) {
+                (CodegenStrategy::Exp10, [x], [src]) =>
+                    Instruction::Exp10 { dst: dest, src: *src, type_ref: input(x)? },
+                (CodegenStrategy::RemQuo, [x, y], [a, b]) => {
+                    let type_ref = input(x)?;
+                    if input(y)? != type_ref {
+                        return Err(invalid("remquo requires the same floating declaration for both operands"));
+                    }
+                    Instruction::RemQuo { dst: dest, a: *a, b: *b, type_ref }
+                }
+                _ => return Err(invalid("wrong operand count for a floating operation")),
+            };
+            if let Some(expected) = declared_return
+                && operation.intrinsic_result_type().as_ref().map(|(_, ty)| ty) != Some(expected)
+            {
+                return Err(invalid("floating operation result conflicts with its declaration"));
+            }
+            self.ctx.emit(operation);
+            return Ok(true);
+        }
         if matches!(strategy, CodegenStrategy::ScalarBitcast) {
             let ([operand], [src]) = (operands, args) else {
                 return Err(CodegenError::internal("bitcast requires exactly one operand"));
@@ -38638,7 +38680,8 @@ impl VbcCodegen {
                 self.emit_intrinsic_compile_time_constant(intrinsic.name, dest)?;
             }
             CodegenStrategy::FixedArraySplat => return Err(CodegenError::internal("SIMD lane broadcast requires its declared array shape")),
-            CodegenStrategy::ScalarBitcast | CodegenStrategy::RetainCopy | CodegenStrategy::TypeLayout(_) | CodegenStrategy::TypeIdentity | CodegenStrategy::TypeInspect(_) | CodegenStrategy::TargetHasAtomic => return Err(CodegenError::internal("type query requires its declaration-owned type operand")),
+            CodegenStrategy::Exp10 | CodegenStrategy::RemQuo | CodegenStrategy::ScalarBitcast
+            | CodegenStrategy::RetainCopy | CodegenStrategy::TypeLayout(_) | CodegenStrategy::TypeIdentity | CodegenStrategy::TypeInspect(_) | CodegenStrategy::TargetHasAtomic => return Err(CodegenError::internal("type query requires its declaration-owned type operand")),
             CodegenStrategy::TargetHasFeature => {
                 let [feature] = args else { return Err(CodegenError::internal("target_has_feature requires one Text operand")); };
                 self.ctx.emit(Instruction::TargetHasFeature { dst: dest, feature: *feature });

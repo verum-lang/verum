@@ -105,6 +105,37 @@ pub fn numeric_representation_with<'a>(
     }
 }
 
+/// Register slots belonging to a declared source parameter retain its
+/// precision and binder identity. An erased ABI slot has no such authority.
+pub(crate) fn check_float_parameter(
+    module: &VbcModule, function: &crate::module::FunctionDescriptor,
+    source: crate::instruction::Reg, operand: &TypeRef,
+) -> Result<(), &'static str> {
+    let Some(parameter) = function.semantic_parameter_types()
+        .and_then(|params| params.get(usize::from(source.0)))
+        .and_then(Option::as_ref) else { return Ok(()); };
+    if parameter == operand { return Ok(()); }
+    let width = |ty| float_math_width_with(ty, |id| module.get_type(id));
+    if let Some(bits) = width(parameter)? && Some(bits) == width(operand)? {
+        return Ok(());
+    }
+    Err("floating type witness conflicts with the declared parameter")
+}
+
+/// Resolve an exp10 or remquo operand. Only an actual binder, never an
+/// arbitrary generic container, can defer choosing the precision.
+pub fn float_math_width_with<'a>(
+    ty: &TypeRef,
+    lookup: impl Fn(TypeId) -> Option<&'a TypeDescriptor>,
+) -> Result<Option<crate::instruction::FloatWidth>, &'static str> {
+    if matches!(ty, TypeRef::Generic(_)) { return Ok(None); }
+    match numeric_identity_with(ty, lookup) {
+        Some(TypeId::F32) => Ok(Some(crate::instruction::FloatWidth::F32)),
+        Some(TypeId::F64) => Ok(Some(crate::instruction::FloatWidth::F64)),
+        _ => Err("floating operation requires Float32 or Float64"),
+    }
+}
+
 /// A bitcast changes the interpretation of one scalar payload. Only an unbound
 /// witness may postpone this check. Equal storage sizes do not establish numeric
 /// identity for references, records, resource handles or the shared PTR carrier.

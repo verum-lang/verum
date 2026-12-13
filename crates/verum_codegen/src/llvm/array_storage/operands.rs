@@ -75,7 +75,7 @@ impl Operands {
                 escapes.push(*task);
                 Overwrite(*dst)
             }
-            I::ScalarBitcast { dst, src, .. } |
+            I::Exp10 { dst, src, .. } | I::ScalarBitcast { dst, src, .. } |
             I::CloneTyped { dst, src, .. }
             | I::UnaryI { dst, src, .. }
             | I::Not { dst, src }
@@ -93,7 +93,7 @@ impl Operands {
                 escapes.push(*src);
                 Overwrite(*dst)
             }
-            I::BinaryI { dst, a, b, .. }
+            I::RemQuo { dst, a, b, .. } | I::BinaryI { dst, a, b, .. }
             | I::CmpI { dst, a, b, .. }
             | I::CmpU { dst, a, b, .. }
             | I::Bitwise { dst, a, b, .. } => {

@@ -675,6 +675,7 @@ impl<'a> BytecodeSpecializer<'a> {
             }
             I::CallClosureTyped { type_ref, .. } | I::BindMethodReceiver { type_ref }
             | I::RetainCopy { type_ref, .. }
+            | I::Exp10 { type_ref, .. } | I::RemQuo { type_ref, .. }
             | I::CloneTyped { type_ref, .. }
             | I::PtrWriteRecord { type_ref, .. }
             | I::HeapSlot { type_ref, .. } | I::DropTyped { type_ref, .. }
@@ -891,6 +892,7 @@ impl<'a> BytecodeSpecializer<'a> {
             | I::TypeIdentity { dst, .. } | I::TypeInspect { dst, .. }
             | I::TypeLayout { dst, .. }
             | I::ScalarBitcast { dst, .. }
+            | I::Exp10 { dst, .. } | I::RemQuo { dst, .. }
             | I::LoadK { dst, .. }
             | I::Call { dst, .. }
             | I::CallM { dst, .. }

@@ -627,6 +627,8 @@ fn write_instruction(
         RefUnsafe { dst, src, mutable } => write!(out, "{} {}, {}", if *mutable { "REF_UNSAFE_MUT" } else { "REF_UNSAFE" }, r(dst), r(src)),
         DropRef { src } => write!(out, "DROP_REF  {}", r(src)),
         RetainCopy { dst, src, counter, type_ref } => write!(out, "RETAIN_COPY {}, {}, {}, {}", r(dst), r(src), r(counter), format_type_ref(module, type_ref)),
+        Exp10 { dst, src, type_ref } => write!(out, "EXP10 {}, {}, {}", r(dst), r(src), format_type_ref(module, type_ref)),
+        RemQuo { dst, a, b, type_ref } => write!(out, "REMQUO {}, {}, {}, {}", r(dst), r(a), r(b), format_type_ref(module, type_ref)),
         ScalarBitcast { dst, src, source, target } => write!(out, "SCALAR_BITCAST {}, {}, {}, {}", r(dst), r(src), format_type_ref(module, source), format_type_ref(module, target)),
         CloneTyped { dst, src, type_ref } => write!(out, "CLONE_TYPED {}, {}, {}", r(dst), r(src), format_type_ref(module, type_ref)),
         DropTyped { src, type_ref } => write!(out, "DROP_TYPED {}, {}", r(src), format_type_ref(module, type_ref)),

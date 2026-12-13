@@ -10230,6 +10230,10 @@ pub enum ExtendedSubOpcode {    /// Reserved no-op — forward-compat anchor. Al
     PrefetchWrite = 0x65,
     /// Equal-width scalar reinterpretation: dst, src, source and destination declarations.
     ScalarBitcast = 0x66,
+    /// Decimal exponential with one declared floating operand.
+    Exp10 = 0x67,
+    /// IEEE remainder and signed low quotient bits for a common floating type.
+    RemQuo = 0x68,
 
     /// Discard the pending exception according to its issuer and write Unit to dst.
     DiscardException = 0x13,
@@ -10293,6 +10297,8 @@ impl ExtendedSubOpcode {
             0x14 => Some(Self::RethrowException),
             0x0f => Some(Self::CloneTyped),
             0x66 => Some(Self::ScalarBitcast),
+            0x67 => Some(Self::Exp10),
+            0x68 => Some(Self::RemQuo),
             0x10 => Some(Self::ProcessExit),
             0x11 => Some(Self::PanicValue),
             0x16 => Some(Self::PanicAt),
@@ -10409,6 +10415,8 @@ impl ExtendedSubOpcode {
             Self::RethrowException => "EXT_RETHROW_EXCEPTION",
             Self::CloneTyped => "EXT_CLONE_TYPED",
             Self::ScalarBitcast => "EXT_SCALAR_BITCAST",
+            Self::Exp10 => "EXT_EXP10",
+            Self::RemQuo => "EXT_REMQUO",
             Self::GetFieldNamed => "EXT_GET_FIELD_NAMED",
             Self::SetFieldNamed => "EXT_SET_FIELD_NAMED",
             Self::ProcessExit => "EXT_PROCESS_EXIT",
@@ -10957,6 +10965,26 @@ pub enum Instruction {    // ===================================================
     LoadUnit {
         /// Destination register.
         dst: Reg,
+    },
+    /// Compute 10 raised to the declared floating input.
+    Exp10 {
+        /// Result with the input precision.
+        dst: Reg,
+        /// Floating input.
+        src: Reg,
+        /// Binary32 or binary64 after witness substitution.
+        type_ref: TypeRef,
+    },
+    /// Produce the nearest-even remainder and the signed low seven quotient bits.
+    RemQuo {
+        /// Pair (T, Int).
+        dst: Reg,
+        /// Dividend.
+        a: Reg,
+        /// Divisor.
+        b: Reg,
+        /// Common floating declaration of both operands.
+        type_ref: TypeRef,
     },
     /// Reinterpret a scalar after substituting both declarations in the same scope.
     ScalarBitcast {
@@ -14348,6 +14376,10 @@ impl Instruction {
             Self::TargetHasAtomic { dst, .. } | Self::TargetHasFeature { dst, .. } => {
                 (*dst, crate::types::TypeId::BOOL)
             }
+            Self::Exp10 { dst, type_ref, .. } => return Some((*dst, type_ref.clone())),
+            Self::RemQuo { dst, type_ref, .. } => return Some((*dst, TypeRef::Tuple(vec![
+                type_ref.clone(), TypeRef::Concrete(crate::types::TypeId::I64),
+            ]))),
             Self::TypeIdentity { dst, .. } => (*dst, crate::types::TypeId::U64),
             Self::TypeLayout { dst, .. } | Self::TypeResource { dst, .. } => {
                 (*dst, crate::types::TypeId::INT)
