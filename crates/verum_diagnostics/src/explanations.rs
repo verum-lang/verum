@@ -2162,6 +2162,48 @@ let squares = [1, 2, 3].map(square);"#
         },
     );
 
+    map.insert(
+        "E404".into(),
+        ErrorExplanation {
+            code: "E404".into(),
+            title: "Unknown member, unresolved type or missing protocol implementation".into(),
+            description: r#"Read the message beside E404 to choose the next step.
+
+For an unknown field, check the declaration of the receiver. A record literal
+uses the field name on the left of the colon and the value on the right.
+A shorthand label supplies both, so renaming it can change which variable is read.
+
+For an ambiguous type, supply the missing type argument or annotate the binding.
+For a missing protocol implementation, check the concrete receiver and the
+bounds on the selected implementation."#.into(),
+            examples: List::from_iter([
+                Example {
+                    description: "A local variable has a different name from the record field".into(),
+                    code: "type Row is { count: Int };\nfn build(cout: Int) -> Row { Row { cout } }".into(),
+                    correct: Some("type Row is { count: Int };\nfn build(cout: Int) -> Row { Row { count: cout } }".into()),
+                },
+                Example {
+                    description: "An empty list does not determine its element type".into(),
+                    code: "fn build() { let items = List.new(); }".into(),
+                    correct: Some("fn build() { let items: List<Int> = List.new(); }".into()),
+                },
+            ]),
+            solutions: List::from_iter([
+                Solution {
+                    title: "Check the selected declaration".into(),
+                    description: "Read the receiver type in the diagnostic and check the mounted module. A similarly named field on a different type cannot supply this value.".into(),
+                    code: None,
+                },
+                Solution {
+                    title: "Resolve the type before choosing a method".into(),
+                    description: "Give the compiler the missing type information. If a protocol is required, use a type that implements it or declare the bound on the generic parameter.".into(),
+                    code: None,
+                },
+            ]),
+            see_also: List::from_single("E400 — type mismatch".into()),
+        },
+    );
+
     map
 });
 
