@@ -397,7 +397,7 @@ try {
   assert.equal(await readFile(join(workspace, 'experiment.vr'), 'utf8'), source);
   console.log('Passed E404 field title search, cancel and shorthand value preservation checks.');
   // Check runs a sibling snapshot. Run reads stdin and supplies its original
-  // filename. Both streams must lead to the same scalar in the unsaved draft.
+  // filename. Both streams must select the same token in the unsaved draft.
   const invalid = 'fn main() {\n    let x: Bool = 42; print(x);\n}\n';
   await evaluate("editor().focus(); byId('timeout').value='90'");
   await key('KeyA', 'a', 65, await evaluate('/Mac|iPhone|iPad/.test(navigator.platform)') ? 4 : 2);
@@ -413,8 +413,13 @@ try {
     const raw = await evaluate(position + ".closest('.result-stream').querySelector('pre').textContent");
     assert.ok(raw.includes('error<E400>'));
     assert.equal(raw.includes('.verum-workbench-'), kind === 'check');
+    const rows = raw.split(/\r?\n/);
+    const target = rows.indexOf('2 │ ' + invalid.split('\n')[1]);
+    assert.ok(target >= 0, kind + ' must print the submitted draft');
+    assert.equal(rows[target + 1], '  │ ' + ' '.repeat(18) + '^^');
     await evaluate(position + ".click()");
-    await wait("editor().contains(document.activeElement) && getSelection().anchorNode.textContent.slice(getSelection().anchorOffset).startsWith('42')");
+    await wait("editor().contains(document.activeElement) && getSelection().toString() === '42'");
+    assert.equal(await evaluate(position + ".closest('.result-stream').querySelector('pre').textContent"), raw);
     assert.equal(await readFile(join(workspace, 'experiment.vr'), 'utf8'), source);
     await key('End', 'End', 35);
   }
@@ -423,7 +428,7 @@ try {
   await evaluate(position + ".click()");
   await wait("!byId('notice').hidden && byId('notice-text').textContent.includes('does not match this source revision')");
   assert.equal(await readFile(join(workspace, 'experiment.vr'), 'utf8'), source);
-  console.log('Passed check and run source positions, code links and stale operation refusal.');
+  console.log('Passed check and run token selections, code links and stale operation refusal.');
 
   console.log('Passed Studio diagnostic revision, navigation, copy and stale action checks with ' +
     (mode ? 'local dist assets.' : 'embedded assets.'));

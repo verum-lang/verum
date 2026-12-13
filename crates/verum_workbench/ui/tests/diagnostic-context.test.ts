@@ -333,3 +333,90 @@ test('source links and explanations have independent limits and exact Windows wo
   assert.deepEqual(Array.from(links.querySelectorAll('.stderr-location'), b => b.textContent),
     Array.from({ length: 8 }, (_, n) => 'source dir/a.vr:1:' + (n + 1)));
 });
+
+function clickedStderrRange(stderr: string, source: string, kind: 'check' | 'run' | 'proof' = 'run', hash = 'checked') {
+  const { document } = parseHTML('<html></html>');
+  const receipt = { path: 'src/importer.vr', kind, source_hash: 'checked', check_snapshot: '.verum-workbench-abc123.vr' };
+  const ranges: ReturnType<typeof stderrSourceRange>[] = [];
+  const links = stderrDiagnosticLinks(document, stderr, () => assert.fail('unexpected explanation'), {
+    workspaceRoot: '/work tree', receipt,
+    navigate(location) {
+      ranges.push(stderrSourceRange(receipt, location, receipt.path, hash, source));
+    },
+  })!;
+  const targets = Array.from(links.querySelectorAll<HTMLButtonElement>('.stderr-location'))
+    .filter(button => button.textContent?.startsWith(receipt.path + ':'));
+  assert.equal(targets.length, 1);
+  assert.deepEqual(ranges, []);
+  targets[0].click();
+  assert.equal(ranges.length, 1);
+  return ranges[0];
+}
+
+test('complete check and run snippets select exactly the primary span of the recorded entry', () => {
+  const row = '            Result.Ok(amount) => amounts.push(false),';
+  const source = '\n'.repeat(11) + ['        let token = field.trim();', '        match token.parse_int() {',
+    row, '            Result.Err(_) => return Result.Err(amounts.len() + 1),', '        }'].join('\n');
+  for (const kind of ['check', 'run'] as const) {
+    const file = kind === 'check' ? '.verum-workbench-abc123.vr' : 'importer.vr';
+    const stderr = [
+      "error<E400>: Type mismatch: expected 'Int', found 'Bool'",
+      '  --> /work tree/src/' + file + ':14:47',
+      '   │',
+      '12 │         let token = field.trim();',
+      '13 │         match token.parse_int() {',
+      '14 │ ' + row,
+      '   │                                               ^^^^^',
+      '15 │             Result.Err(_) => return Result.Err(amounts.len() + 1),',
+      '16 │         }',
+      '   │',
+      '  help: Convert bool to integer: if value { 1 } else { 0 }',
+    ].join('\n');
+    const range = clickedStderrRange(stderr, source, kind)!;
+    assert.deepEqual(range, { start: { line: 13, character: 46 }, end: { line: 13, character: 51 } });
+    assert.equal(row.slice(range.start.character, range.end.character), 'false');
+    assert.equal(clickedStderrRange(stderr, source, kind, 'edited'), null);
+  }
+});
+
+test('colored gutters preserve tabs and count scalars on both sides of UTF-16 boundaries', () => {
+  const blue = (s: string) => '\x1b[1;34m' + s + '\x1b[0m';
+  const row = '😀\tΩ🙂x', source = '\r\n'.repeat(8) + 'first\r\n' + row + '\r\n';
+  const stderr = [
+    'warning<W0319>: unused', '  ' + blue('-->') + ' src/importer.vr:10:4',
+    '  ' + blue(' │'), blue(' 9') + blue(' │ ') + 'first', blue('10') + blue(' │ ') + row,
+    '  ' + blue(' │ ') + ' \t \x1b[31m^^\x1b[0m unused expression', '  ' + blue(' │'),
+  ].join('\r\n');
+  const range = clickedStderrRange(stderr, source)!;
+  assert.deepEqual(range, { start: { line: 9, character: 4 }, end: { line: 9, character: 7 } });
+  assert.equal(row.slice(range.start.character, range.end.character), '🙂x');
+  for (const changed of [stderr.replace(' \t ', '   '), stderr.replace('^^', '^^^'),
+    stderr.replace('Ω', '\x1b[31mΩ\x1b[0m'), stderr.replace('Ω', 'Ο')]) {
+    const point = clickedStderrRange(changed, source)!;
+    assert.deepEqual(point.end, point.start);
+  }
+});
+
+test('incomplete, unrelated, ambiguous or edited snippets keep the original point', () => {
+  const row = '    let x: Bool = 42; print(x);', source = 'fn main() {\n' + row + '\n}\n';
+  const header = 'error<E400>: Type mismatch\n  --> src/importer.vr:2:19\n';
+  const gutter = '  │', numbered = '2 │ ' + row, mark = '  │ ' + ' '.repeat(18) + '^^';
+  const valid = [gutter, numbered, mark, gutter].join('\n');
+  const point = { line: 1, character: 18 };
+  assert.deepEqual(clickedStderrRange(header + valid, source), { start: point, end: { line: 1, character: 20 } });
+  assert.deepEqual(clickedStderrRange(header + valid, source, 'proof'), { start: point, end: point });
+  for (const invalid of [
+    '', numbered + '\n' + mark, 'user output\n' + valid, '  help: try this\n' + valid,
+    valid.replace(row, 'fn bad() {provide Missing = () in {}}'),
+    valid.replace(row, row + ' '), valid.replace('print(x);', 'pri…'), valid.replace('2 │', '3 │'),
+    valid.replace('2 │', ' 2 │'), valid.replace('2 │', '2 |'), valid.replace(gutter, '   │'),
+    valid.replace(mark, mark.slice(1)), valid.replace(mark, mark + ' ^^'), valid.replace(mark, mark + '\n' + mark),
+    valid.replace(mark, mark.replace('^^', '--')), valid.replace(mark, mark.replace('^^', '^~')),
+    valid.replace(mark, mark.replace('^^', '^'.repeat(row.length))), valid.replace(mark, '  --> src/other.vr:2:19\n' + mark),
+    valid.replace(numbered, numbered + '\n' + numbered), valid.replace(mark, 'arbitrary text\n' + mark),
+    valid.slice(0, -gutter.length), valid + '\n' + header + valid.replace('^^', '^'),
+    valid + '\n' + header, valid + '\n' + header + valid.replace('42', '43'),
+  ]) {
+    assert.deepEqual(clickedStderrRange(header + invalid, source), { start: point, end: point }, invalid);
+  }
+});

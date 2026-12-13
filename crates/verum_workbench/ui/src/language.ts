@@ -52,7 +52,8 @@ export function diagnosticCodeButton(doc: Document, code: string | number, onExp
   return button;
 }
 
-type StderrLocation = { path: string; line: number; column: number };
+type StderrSnippet = { text: string; width: number };
+type StderrLocation = { path: string; line: number; column: number; snippet?: StderrSnippet };
 type StderrNavigation = {
   workspaceRoot: string;
   receipt: Pick<Receipt, 'kind' | 'path' | 'check_snapshot'>;
@@ -75,6 +76,41 @@ function stderrLocation(raw: string, { workspaceRoot, receipt }: StderrNavigatio
   return { path, line, column };
 }
 
+const withoutSgr = (line: string) => line.replace(/\x1b\[[\d;]*m/g, '');
+
+// Renderer::render_file_snippet frames the numbered rows with matching empty
+// gutters. Only a complete block immediately after this arrow can refine it.
+function stderrSnippet(lines: string[], index: number, location: StderrLocation): StderrSnippet | undefined {
+  const gutter = withoutSgr(lines[index] ?? '');
+  if (!/^ {2,}│$/.test(gutter)) return;
+  const digits = gutter.length - 2;
+  let row = 0, text = '', snippet: StderrSnippet | undefined;
+  for (let i = index + 1; i < lines.length; i++) {
+    const raw = lines[i], plain = withoutSgr(raw);
+    if (plain === gutter) return String(row).length === digits ? snippet : undefined;
+    const numbered = /^( *[1-9]\d*) │ (.*)$/.exec(plain);
+    if (numbered) {
+      const next = Number(numbered[1]);
+      if (numbered[1].length !== digits || !Number.isSafeInteger(next) || (row && next !== row + 1)) return;
+      row = next;
+      text = numbered[2];
+      // The renderer colors the gutter, never the source text itself.
+      if (!raw.endsWith(text) || text.endsWith('…') || /[\x00-\x08\x0b-\x1f\x7f-\x9f\ufffd]/.test(text)) return;
+      continue;
+    }
+    if (!row || !plain.startsWith(gutter + ' ')) return;
+    const mark = /^([ \t]*)(\^+|-+)(?: [^^\x00-\x1f]+)?$/.exec(plain.slice(gutter.length + 1));
+    if (!mark || !raw.includes(mark[2])) return;
+    if (row !== location.line || mark[2][0] !== '^') continue;
+    // The renderer emits one space per scalar before the span, preserving tabs.
+    const padding = mark[1], width = mark[2].length;
+    const mask = text.replace(/[^\t]/gu, ' ');
+    if (snippet || padding.length !== location.column - 1 || !mask.startsWith(padding)
+      || padding.length + width > mask.length) return;
+    snippet = { text, width };
+  }
+}
+
 // Compiler LineColSpan uses one-based Unicode scalar columns. The editor uses
 // zero-based UTF-16 positions and would otherwise clamp an out-of-range column.
 export function stderrSourceRange(receipt: Pick<Receipt, 'path' | 'source_hash'>, location: StderrLocation,
@@ -89,6 +125,13 @@ export function stderrSourceRange(receipt: Pick<Receipt, 'path' | 'source_hash'>
   }
   if (column !== location.column) return null;
   const start = { line, character };
+  if (location.snippet?.text === text) {
+    let remaining = location.snippet.width;
+    for (const scalar of text.slice(character)) {
+      character += scalar.length;
+      if (--remaining === 0) return { start, end: { line, character } };
+    }
+  }
   return { start, end: start };
 }
 
@@ -98,10 +141,11 @@ export function stderrDiagnosticLinks(doc: Document, stderr: string, explain: (c
   navigation?: StderrNavigation) {
   const links = doc.createElement('div');
   links.className = 'stream-codes';
-  const codes = new Set<string>(), locations = new Set<string>();
+  const codes = new Set<string>(), locations = new Map<string, StderrLocation>();
+  const lines = stderr.split(/\r?\n/);
   let inDiagnostic = false;
-  for (const raw of stderr.split(/\r?\n/)) {
-    const line = raw.replace(/\x1b\[[\d;]*m/g, '');
+  for (const [index, raw] of lines.entries()) {
+    const line = withoutSgr(raw);
     const header = /^[ \t]*(?:error|warning)(?:<([EWM]\d{3,4})>)?:/.exec(line);
     if (header) {
       inDiagnostic = true;
@@ -113,7 +157,7 @@ export function stderrDiagnosticLinks(doc: Document, stderr: string, explain: (c
       links.append(button);
       continue;
     }
-    if (!navigation || !inDiagnostic || locations.size === 8) continue;
+    if (!navigation || !inDiagnostic) continue;
     // A multiline diagnostic can include indented notes before its first
     // location, and source gutters before locations in other files.
     if (!/^[ \t]*--> /.test(line)) {
@@ -123,8 +167,17 @@ export function stderrDiagnosticLinks(doc: Document, stderr: string, explain: (c
     const location = stderrLocation(raw, navigation);
     if (!location) continue;
     const label = location.path + ':' + location.line + ':' + location.column;
-    if (locations.has(label)) continue;
-    locations.add(label);
+    const previous = locations.get(label);
+    if (!previous && locations.size === 8) continue;
+    const snippet = navigation.receipt.kind === 'proof' ? undefined : stderrSnippet(lines, index + 1, location);
+    if (previous) {
+      // One button represents all occurrences. Conflicting or partial evidence
+      // must not turn a point into an arbitrary selection.
+      if (previous.snippet?.text !== snippet?.text || previous.snippet?.width !== snippet?.width) delete previous.snippet;
+      continue;
+    }
+    if (snippet) location.snippet = snippet;
+    locations.set(label, location);
     const button = doc.createElement('button');
     button.type = 'button';
     button.className = 'stderr-location';
