@@ -489,3 +489,11 @@ fn public_panic_handler_notifies_once_and_fatal_entry_terminates() {
     }
     assert!(failures.is_empty(), "{failures:?}");
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn panic_handler_replacement_waits_for_the_last_thread_to_return() {
+    let module = public_panic::program(include_str!("fixtures/panic_handler_threads.vr"));
+    let out = native_image(module, PanicStrategy::Unwind, false);
+    assert_eq!(out.status.code(), Some(73), "{}", String::from_utf8_lossy(&out.stderr));
+}

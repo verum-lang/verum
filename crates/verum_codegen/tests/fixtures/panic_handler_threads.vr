@@ -1,0 +1,66 @@
+module app.panic_threads;
+mount core.base.protocols.Drop;
+mount core.sys.init.{SysInitPanicInfo, set_panic_handler, clear_hook_for_test, notify_hook_for_test};
+mount core.sys.darwin.libsystem.{PthreadT, PthreadAttr, pthread_create, pthread_join};
+mount core.intrinsics.atomic.{atomic_load_u32, atomic_store_u32, atomic_fetch_add_u32, ORDERING_ACQUIRE, ORDERING_RELEASE};
+mount core.intrinsics.runtime.sync.spin_hint;
+
+static mut ENTERED: UInt32 = 0;
+static mut RESUME: UInt32 = 0;
+static mut RETIRED: UInt32 = 0;
+static mut VALID: Bool = false;
+static mut SECOND: Bool = false;
+
+type Marker is { line: Int };
+implement Drop for Marker {
+    fn drop(&mut self) { unsafe { atomic_fetch_add_u32(&mut RETIRED as *mut UInt32, 1, ORDERING_RELEASE); } }
+}
+
+fn install(line: Int) {
+    let marker = Marker { line };
+    let callback: fn(&SysInitPanicInfo) = |info: &SysInitPanicInfo| {
+        unsafe { atomic_store_u32(&mut ENTERED as *mut UInt32, 1, ORDERING_RELEASE); }
+        let mut attempts = 0;
+        while unsafe { atomic_load_u32(&mut RESUME as *const UInt32, ORDERING_ACQUIRE) } == 0 && attempts < 10000000 {
+            spin_hint();
+            attempts = attempts + 1;
+        }
+        if attempts < 10000000 && info.line == marker.line && unsafe { atomic_load_u32(&mut RETIRED as *const UInt32, ORDERING_ACQUIRE) } == 1 {
+            unsafe { VALID = true; }
+        }
+    };
+    unsafe { set_panic_handler(callback); }
+}
+
+fn replacement(info: &SysInitPanicInfo) {
+    unsafe { SECOND = info.line == 29; }
+}
+
+fn worker(arg: *mut Byte) -> *mut Byte {
+    let info = SysInitPanicInfo { message: "first", file: "first.vr", line: 17, column: 1 };
+    notify_hook_for_test(&info);
+    arg
+}
+
+fn main() -> Int {
+    install(17);
+    let mut handle_word: USize = 0;
+    let output = &mut handle_word as *mut USize as *mut PthreadT;
+    if unsafe { pthread_create(output, 0 as *const PthreadAttr, worker, 0 as *mut Byte) } != 0 {
+        return 1;
+    }
+    let mut attempts = 0;
+    while unsafe { atomic_load_u32(&mut ENTERED as *const UInt32, ORDERING_ACQUIRE) } == 0 && attempts < 10000000 {
+        spin_hint();
+        attempts = attempts + 1;
+    }
+    unsafe { set_panic_handler(replacement); }
+    let next = SysInitPanicInfo { message: "second", file: "next.vr", line: 29, column: 1 };
+    let invoked = notify_hook_for_test(&next);
+    clear_hook_for_test();
+    let retained = unsafe { atomic_load_u32(&mut RETIRED as *const UInt32, ORDERING_ACQUIRE) } == 1;
+    unsafe { atomic_store_u32(&mut RESUME as *mut UInt32, 1, ORDERING_RELEASE); }
+    if unsafe { pthread_join(handle_word as PthreadT, 0 as *mut *mut Byte) } != 0 { return 2; }
+    if attempts == 10000000 || !retained || !invoked || !unsafe { SECOND } { return 3; }
+    if unsafe { VALID } && unsafe { atomic_load_u32(&mut RETIRED as *const UInt32, ORDERING_ACQUIRE) } == 2 { 73 } else { 4 }
+}
