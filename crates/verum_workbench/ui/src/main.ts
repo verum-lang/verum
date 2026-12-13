@@ -30,6 +30,7 @@ import { renderMarkdown } from './hover-content';
 import { NavigationHistory, NavigationRequests, type SourceBookmark } from './navigation';
 import { CommandRegistry, type CommandContext, type StudioCommand } from './commands';
 import { installCommands } from './command-surface';
+import { dialogPresenter } from './dialog';
 import { installPanels } from './panels';
 import { installExplorer } from './explorer';
 import { icon, installIcons, type IconName } from './icons';
@@ -318,16 +319,15 @@ async function reviewChanges(change: GitChange) {
   ++generation;
 }
 type Choice = { value: string; label: Content; primary?: boolean };
+const presentDialog = dialogPresenter($<HTMLDialogElement>('dialog'), isConnected);
 function dialog(title: Content, content: HTMLElement, choices: Choice[]): Promise<string> {
-  const modal = $<HTMLDialogElement>('dialog');
-  if (modal.open) return Promise.resolve('cancel');
-  setText($('dialog-title'), title); $('dialog-body').replaceChildren(content); $('dialog-actions').replaceChildren();
-  for (const choice of choices) {
-    const item = node('button', `button${choice.primary ? ' primary' : ''}`, choice.label);
-    item.value = choice.value; item.type = 'submit'; $('dialog-actions').append(item);
-  }
-  modal.returnValue = 'cancel'; modal.showModal();
-  return new Promise(resolve => modal.addEventListener('close', () => resolve(modal.returnValue || 'cancel'), { once: true }));
+  return presentDialog(() => {
+    setText($('dialog-title'), title); $('dialog-body').replaceChildren(content); $('dialog-actions').replaceChildren();
+    for (const choice of choices) {
+      const item = node('button', `button${choice.primary ? ' primary' : ''}`, choice.label);
+      item.value = choice.value; item.type = 'submit'; $('dialog-actions').append(item);
+    }
+  });
 }
 async function mayReplace() {
   if (!dirty()) return true;
