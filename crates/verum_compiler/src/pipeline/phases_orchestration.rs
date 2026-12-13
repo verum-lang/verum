@@ -744,35 +744,7 @@ impl<'s> CompilationPipeline<'s> {
             }
         }
 
-        // Forward type-checker diagnostics (exhaustiveness errors,
-        // ambiguity, warnings, …).
-        //
-        // Render from the SOURCE errors, not from the pre-built
-        // `Diagnostic`s: the checker cannot resolve an AST span into a
-        // file/line (it has no source-file table, by design), so its
-        // pre-built diagnostics necessarily carry no position. Going
-        // through `type_error_to_diagnostic` with the session — which
-        // does own that table — is what puts `file:line:col` and the
-        // source snippet on these errors. Before this, every diagnostic
-        // arriving on this channel reached the user positionless: even
-        // `let x: Text = 42;` in a three-line file printed nothing but
-        // «Type mismatch: expected 'Text', found 'Int'».
-        //
-        // The two lists are appended in lockstep by
-        // `push_diagnostic_for`; the fallback keeps any diagnostic that
-        // has no source form (warnings emitted directly) visible.
-        let sources = checker.diagnostic_sources();
-        if sources.len() == checker.diagnostics().len() {
-            for error in sources.iter() {
-                let diag = type_error_to_diagnostic(error, Some(self.session));
-                self.session.emit_diagnostic(diag);
-            }
-        } else {
-            for diag in checker.diagnostics() {
-                self.session.emit_diagnostic(diag.clone());
-            }
-        }
-        checker.clear_diagnostics();
+        self.emit_checker_diagnostics(&mut checker);
 
         // Drain deferred verification goals from the type-checker.
         // These are Type::Eq failures that the cubical bridge couldn't
@@ -876,6 +848,15 @@ impl<'s> CompilationPipeline<'s> {
         self.session.abort_if_errors()?;
 
         Ok(())
+    }
+
+    /// Preserve the ordering of direct warnings and source-backed errors.
+    pub(super) fn emit_checker_diagnostics(&self, checker: &mut TypeChecker) {
+        let render = |error: &verum_types::TypeError| type_error_to_diagnostic(error, Some(self.session));
+        for diagnostic in checker.render_diagnostics(render) {
+            self.session.emit_diagnostic(diagnostic);
+        }
+        checker.clear_diagnostics();
     }
 
     /// Deferred source registration and refinement failures retain their original

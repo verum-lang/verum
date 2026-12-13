@@ -1091,7 +1091,7 @@ impl TypeChecker {
             generator_context: Maybe::None,
             declared_meta_macros: std::collections::HashSet::new(),
             diagnostics: List::new(),
-            diagnostic_sources: List::new(),
+            diagnostic_sources: Default::default(),
             deferred_soundness_errors: Vec::new(),
             metadata_source_owners: Default::default(),
             source_type_registration: Default::default(),
@@ -1255,7 +1255,7 @@ impl TypeChecker {
             generator_context: Maybe::None,
             declared_meta_macros: std::collections::HashSet::new(),
             diagnostics: List::new(),
-            diagnostic_sources: List::new(),
+            diagnostic_sources: Default::default(),
             deferred_soundness_errors: Vec::new(),
             metadata_source_owners: Default::default(),
             source_type_registration: Default::default(),
@@ -1420,7 +1420,7 @@ impl TypeChecker {
             generator_context: Maybe::None,
             declared_meta_macros: std::collections::HashSet::new(),
             diagnostics: List::new(),
-            diagnostic_sources: List::new(),
+            diagnostic_sources: Default::default(),
             deferred_soundness_errors: Vec::new(),
             metadata_source_owners: Default::default(),
             source_type_registration: Default::default(),
@@ -9097,24 +9097,25 @@ impl TypeChecker {
     /// Clear all collected diagnostics
     pub fn clear_diagnostics(&mut self) {
         self.diagnostics.clear();
-        self.diagnostic_sources.clear();
+        self.diagnostic_sources.truncate(0);
     }
 
-    /// The source-form errors behind [`Self::diagnostics`], in the same
-    /// order. A driver that can resolve AST spans (it owns the
-    /// source-file table) should render THESE — the pre-built
-    /// `Diagnostic`s necessarily carry no file/line, because the
-    /// checker cannot know them.
+    /// Recoverable errors in emission order, excluding direct diagnostics.
     pub fn diagnostic_sources(&self) -> &List<crate::TypeError> {
-        &self.diagnostic_sources
+        self.diagnostic_sources.errors()
     }
 
-    /// Record a type error on the diagnostics channel, keeping its
-    /// source form for span-aware rendering. THE single entry point:
-    /// pushing to `diagnostics` directly loses the position forever.
+    /// Resolve each source error against the caller's source table. Keep direct
+    /// diagnostics such as warnings at their original positions in the stream.
+    pub fn render_diagnostics(
+        &self,
+        render: impl FnMut(&crate::TypeError) -> Diagnostic,
+    ) -> impl Iterator<Item = Diagnostic> {
+        self.diagnostic_sources.render(self.diagnostics.as_slice(), render)
+    }
+
     pub(crate) fn push_diagnostic_for(&mut self, error: crate::TypeError) {
-        self.diagnostics.push(error.to_diagnostic());
-        self.diagnostic_sources.push(error);
+        self.diagnostic_sources.push(&mut self.diagnostics, error);
     }
 
     /// The parameters a call's arguments are actually checked against,

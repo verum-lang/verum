@@ -1069,15 +1069,7 @@ impl DocumentState {
                     .map(|scheme| scheme.ty.clone())
             });
         }
-        let errors = type_checker.diagnostic_sources();
-        if errors.len() == type_checker.diagnostics().len() {
-            for error in errors {
-                self.diagnostics.push(diagnostic(error));
-            }
-        } else {
-            self.diagnostics
-                .extend(type_checker.diagnostics().iter().cloned());
-        }
+        self.diagnostics.extend(type_checker.render_diagnostics(diagnostic));
         let mut seen = std::collections::HashSet::new();
         self.diagnostics
             .retain(|diagnostic| seen.insert(diagnostic.compute_dedup_key()));

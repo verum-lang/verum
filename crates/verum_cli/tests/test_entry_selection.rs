@@ -326,3 +326,44 @@ fn malformed_rows_and_syntax_point_into_the_checked_source() {
         );
     }
 }
+
+#[test]
+fn interpreter_preserves_source_positions_across_direct_warnings() {
+    let dir = suite();
+    let source = r#"type Key is { n: Int };
+@test
+fn mixed() {
+    print("🐱й"); let before: Bool = 41;
+    let left = Key { n: 1 };
+    let right = Key { n: 2 };
+    assert(left < right);
+    print("ёж"); let after: Bool = 42;
+}
+"#;
+    std::fs::write(dir.path().join("tests/проверка.vr"), source).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_verum"))
+        .current_dir(dir.path())
+        .args(["test", "--interp", "--test-threads", "1", "--filter", "mixed", "--format", "json"])
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    let event = stdout.lines().map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|event| event["event"] == "test").unwrap();
+    assert_eq!(event["outcome"], "compile-error");
+    for message in [stderr.as_str(), event["error"].as_str().unwrap()] {
+        assert!(!message.contains("<file:"), "{message}");
+        let locations: List<_> = message.lines()
+            .filter_map(|line| line.trim_start().strip_prefix("--> "))
+            .map(|location| location.rsplit(['/', '\\']).next().unwrap())
+            .collect();
+        // Columns count Unicode scalars, including the supplementary character.
+        assert_eq!(locations.as_slice(), ["проверка.vr:4:37", "проверка.vr:7:12", "проверка.vr:8:36"], "{message}");
+        assert_eq!(message.matches("error<E400>").count(), 2);
+        assert_eq!(message.matches("warning<W0506>").count(), 1);
+        assert!(message.contains("4 │     print(\"🐱й\"); let before: Bool = 41;"));
+        assert!(message.contains("8 │     print(\"ёж\"); let after: Bool = 42;"));
+    }
+}

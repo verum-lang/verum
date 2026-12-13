@@ -84,7 +84,7 @@ impl TypeChecker {
             let previous_reborrows =
                 std::mem::take(&mut checker.source_type_registration.consumed_receiver_reborrows);
             let diagnostics = (checker.diagnostics.len(), checker.deferred_soundness_errors.len());
-            let source_errors = checker.diagnostic_sources.len();
+            let source_errors = checker.diagnostic_sources().len();
             let mut result = checker.check_function(function);
             if consuming {
                 let receiver_origin = |error: &TypeError| match error {
@@ -107,7 +107,7 @@ impl TypeChecker {
                             || function.return_type.as_ref().is_some_and(|ty| matches!(ty.kind, verum_ast::TypeKind::Bool))),
                     _ => false,
                 };
-                let recovered = &checker.diagnostic_sources.as_slice()[source_errors..];
+                let recovered = &checker.diagnostic_sources().as_slice()[source_errors..];
                 // A propagated residual is checked when the early return is
                 // encountered. The enclosing function may still infer its
                 // declared type after recording the lifetime diagnostic.
@@ -118,7 +118,7 @@ impl TypeChecker {
                 if let Some(output) = &function.return_type
                     && needs_receiver
                     && diagnostics.1 == checker.deferred_soundness_errors.len()
-                    && checker.diagnostics.len() - diagnostics.0 == checker.diagnostic_sources.len() - source_errors
+                    && checker.diagnostics.len() - diagnostics.0 == checker.diagnostic_sources().len() - source_errors
                     && recovered.iter().all(|error| receiver_origin(error)
                         || matches!(error, TypeError::UnverifiedPayloadLoan { .. }))
                 {
