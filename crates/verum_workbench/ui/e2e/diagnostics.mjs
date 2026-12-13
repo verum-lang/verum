@@ -147,7 +147,9 @@ try {
   assert.ok(groupReport.includes(report) && groupReport.includes(foreign.diagnostic.message));
   assert.ok(groupReport.indexOf(report) < groupReport.indexOf(foreign.diagnostic.message));
   assert.ok(!groupReport.includes(workspace) && !groupReport.includes(source));
-  await evaluate("filter('E605 Missing')");
+  await evaluate("filter('E605 Missing'); byId('diagnostic-query').focus()");
+  await enter();
+  await wait("editor().contains(document.activeElement) && getSelection().toString() === " + JSON.stringify(missing));
   async function next() {
     await evaluate("editor().focus()");
     for (const type of ['keyDown','keyUp']) {
@@ -157,6 +159,11 @@ try {
   }
   assert.equal(await next(), missing);
   await wait("document.querySelector('.cm-verum-diagnostic .diagnostic-code-button')");
+  await key('Escape', 'Escape', 27);
+  await wait("!document.querySelector('.cm-verum-diagnostic .diagnostic-code-button')");
+  await key('F8', 'F8', 119, 8);
+  await wait("document.querySelector('.cm-verum-diagnostic .diagnostic-code-button')");
+  assert.equal(await evaluate("getSelection().toString()"), missing);
   await evaluate("window.oldTooltip = document.querySelector('.cm-verum-diagnostic .diagnostic-code-button')");
   assert.equal(await evaluate("oldTooltip.textContent"), 'E605');
   await evaluate("filter('dependency.vr MissingType'); window.foreignRow = findings()[0]");
@@ -517,6 +524,28 @@ try {
   await evaluate(lintButton + ".dispatchEvent(new Event('click'))");
   assert.equal(await evaluate('writes.length'), beforeLint + 4);
   console.log('Passed project report invalidation after saving a draft.');
+  // Jump only within the displayed page. Expanding it changes the last target.
+  await evaluate("window.holdLint = false; byId('inspect-project').click()");
+  await wait("!byId('inspect-project').disabled && lintRows() > 0", 60000);
+  await evaluate("lintSearch('notes.vr todo-in-code'); choose('lint-level', '2'); byId('lint-filter').focus()");
+  assert.equal(await evaluate('lintRows()'), 60);
+  async function jumpTo(index) {
+    await evaluate("byId('lint-filter').focus()");
+    assert.equal(await evaluate('document.activeElement.id'), 'lint-filter');
+    await key('Enter', 'Enter', 13, index ? 8 : 0);
+    const { line, character } = warnings[index].position;
+    const cursor = 'Ln ' + (line + 1) + ', Col ' + (character + 1);
+    await wait("editor().contains(document.activeElement) && byId('cursor-position').textContent === " +
+      JSON.stringify(cursor), 15000);
+  }
+  await jumpTo(59);
+  await evaluate("byId('lint-results').querySelector(':scope > button').click()");
+  await wait('lintRows() === 61');
+  await jumpTo(60);
+  await jumpTo(0);
+  assert.equal(await evaluate("byId('lint-filter').value"), 'notes.vr todo-in-code');
+  console.log('Passed search keyboard navigation within displayed module and project results.');
+
 
   console.log('Passed Studio diagnostic revision, navigation, copy and stale action checks with ' +
     (mode ? 'local dist assets.' : 'embedded assets.'));

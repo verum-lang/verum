@@ -5,7 +5,7 @@ import { renderSequence, type ActionSequence } from './sequence-view';
 import { continueSourcePage, projectSourceIndex, workspaceFilePath, type SourcePage } from './project-tree';
 import './style.css';
 import { runtimeSourceLine, runtimeSourceRange } from './runtime';
-import { diagnosticCopyButton, diagnosticFilterControls, diagnosticLevels, diagnosticPosition, diagnosticRow, moduleDiagnosticFilters, visibleDiagnosticCopy } from './diagnostics';
+import { diagnosticCopyButton, diagnosticFilterControls, diagnosticLevels, diagnosticPosition, diagnosticRow, moduleDiagnosticFilters, visibleDiagnosticActions } from './diagnostics';
 import { lintCoverage, lintLevel, lintMessage, lintPage, lintReports, lintRow, type LintFile, type LintFinding, type LintReport } from './lint';
 import { currentSuggestedAction, type CodeActionItem, type SuggestedEdit, diagnosticsAt, documentEditChanges, diagnosticCodeButton, stderrDiagnosticLinks, stderrSourceRange, diagnosticContext, formatRelatedLocation, renderDiagnosticExplanation, textEditChanges, type DiagnosticExplanation } from './language';
 import { proofSourceRange } from './proof';
@@ -742,7 +742,7 @@ let lintReport: LintReport | null = null, lintLimit = 60;
 let lintRun: { stale: boolean } | null = null;
 const lintFilters = diagnosticFilterControls($('lint-filters'), () => { lintLimit = 60; renderLint(); });
 const reportActions = { iconButton, notice, announce };
-const lintCopy = visibleDiagnosticCopy($('lint-filters'), 'lint-copy-visible', reportActions);
+const lintSelection = visibleDiagnosticActions($('lint-filters'), 'lint-copy-visible', reportActions);
 const moduleFilters = moduleDiagnosticFilters($('diagnostic-filters'), $('diagnostic-status'), reportActions);
 let fileCount = '…', lintCount = '…';
 function updateFindingCount(count = fileCount) {
@@ -754,7 +754,7 @@ function showDiagnosticScope(project: boolean) {
   lintScope.value = project ? 'project' : 'file';
   moduleFilters.setProjectScope(project);
   $('file-findings').hidden = project; $('project-findings').hidden = !project;
-  $('inspect-project').hidden = !project; lintCopy.setActive(project);
+  $('inspect-project').hidden = !project; lintSelection.setActive(project);
   updateFindingCount();
 }
 async function reviewEdits(title: Content, path: string, message: Content, source: string,
@@ -779,6 +779,7 @@ async function reviewEdits(title: Content, path: string, message: Content, sourc
     { value: 'apply', label: m('Apply to editor'), primary: true }]) === 'apply';
 }
 async function openFinding(file: LintFile, finding: LintFinding | null, review = false) {
+  if (!isConnected() || lintRun || lintScope.value !== 'project' || !lintReport?.files.includes(file)) return;
   if (!(await openFile(file.path))) return;
   const revision = documentRevision(), source = editor.source();
   const current = () => isConnected() && sameDocumentRevision(revision, documentRevision());
@@ -793,7 +794,7 @@ async function openFinding(file: LintFile, finding: LintFinding | null, review =
   editor.applyLintFix(changes);
 }
 function setLintReport(report: LintReport | null) {
-  lintCopy.clear();
+  lintSelection.clear();
   lintReport = report;
   lintLimit = 60;
   lintCoverage($<HTMLDetailsElement>('lint-unparsed'), report,
@@ -819,12 +820,13 @@ function renderLint() {
   lintCount = page.count; updateFindingCount();
   setText($('lint-summary'), page.summary);
   const list = $('lint-results'); list.replaceChildren();
-  let rowIndex = 0;
+  const entries: HTMLButtonElement[] = [];
   for (const { file, findings } of page.groups) {
     const group = node('section', 'lint-file'), heading = node('h3', '', file.path);
     group.append(heading);
     for (const finding of findings) {
       const entry = button('', () => openFinding(file, finding), 'diagnostic-item');
+      entries.push(entry);
       const level = lintLevel(finding);
       const marker = node('span', 'diagnostic-marker lint-severity severity-' + level, m(diagnosticLevels[level - 1]));
       const description = node('span', 'diagnostic-message');
@@ -832,14 +834,14 @@ function renderLint() {
       description.append(node('span', '', lintMessage(finding)));
       entry.append(marker, description);
       if (finding?.position) entry.append(node('span', 'muted', diagnosticPosition(finding.position)));
-      group.append(lintRow(entry, finding, ++rowIndex, () =>
+      group.append(lintRow(entry, finding, entries.length, () =>
         iconButton('changes', m('Review suggested edit'), () => openFinding(file, finding, true))));
     }
     list.append(group);
   }
   if (page.empty) list.append(node('p', 'muted', page.empty));
   if (page.matched > page.shown) list.append(button(m('Show more findings'), () => { lintLimit += 60; renderLint(); }));
-  lintCopy.show(page.shown, () => isConnected() && !lintRun && lintReport === report && lintScope.value === 'project',
+  lintSelection.show(entries, () => isConnected() && !lintRun && lintReport === report && lintScope.value === 'project',
     () => lintReports(page, $('workspace-root').dataset.root || ''));
 }
 async function inspectProjectLint() {
@@ -982,9 +984,9 @@ function renderAnalysis(snapshot: Analysis) {
     const diagnostics = node('div');
     list.append(diagnostics);
     const ownerPath = path ?? revision.path;
-    const row = diagnosticRow(diagnostics, diagnostic, ownerPath, path === undefined);
-    rows.push(row);
     const entry = button('', checked(navigate), 'diagnostic-item');
+    const row = diagnosticRow(diagnostics, entry, diagnostic, ownerPath, path === undefined);
+    rows.push(row);
     const message = node('span', 'diagnostic-message');
     message.append(diagnostic.message);
     const marker = node('span', 'diagnostic-marker lint-severity severity-' + row.level, row.label);

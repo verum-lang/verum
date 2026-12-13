@@ -1,6 +1,6 @@
 import { EditorState, Compartment, StateEffect, StateField, RangeSet } from '@codemirror/state';
 import { EditorView, Decoration, type DecorationSet, gutter, GutterMarker, keymap, lineNumbers, highlightActiveLine, highlightActiveLineGutter, drawSelection, rectangularSelection, hoverTooltip, activateHover, closeHoverTooltips, hasHoverTooltips } from '@codemirror/view';
-import { diagnosticCount, lintGutter, nextDiagnostic, previousDiagnostic, setDiagnostics } from '@codemirror/lint';
+import { diagnosticCount, forEachDiagnostic, lintGutter, nextDiagnostic, previousDiagnostic, setDiagnostics, setDiagnosticsEffect } from '@codemirror/lint';
 import { defaultKeymap, history, historyKeymap, undo, redo, toggleComment, isolateHistory } from '@codemirror/commands';
 import { searchKeymap, highlightSelectionMatches, searchPanelOpen, closeSearchPanel, openSearchPanel, gotoLine, SearchQuery, getSearchQuery, setSearchQuery } from '@codemirror/search';
 import { autocompletion, completionKeymap, snippet, startCompletion } from '@codemirror/autocomplete';
@@ -230,8 +230,28 @@ export function makeEditor(parent: HTMLElement, source: string, onChange: (sourc
     });
     return true;
   };
-  const actions = { undo, redo, find: openSearchPanel, gotoLine, comment: toggleComment, complete: startCompletion, hover, nextDiagnostic, previousDiagnostic };
-  const managed = new Set(Object.values(actions));
+  // CodeMirror does not move when the only matching range is already
+  // selected, for example after opening it from the diagnostics filter.
+  function visitDiagnostic(move: typeof nextDiagnostic) {
+    return (editor: EditorView) => {
+      if (move(editor)) return true;
+      const { from, to } = editor.state.selection.main;
+      let selected = false;
+      forEachDiagnostic(editor.state, (_, start, end) => {
+        if (from === start && to === end) selected = true;
+      });
+      if (!selected) return false;
+      activateHover(editor, from, 1, {
+        until: tr => tr.docChanged || !!tr.selection || tr.effects.some(effect => effect.is(setDiagnosticsEffect)),
+      });
+      return true;
+    };
+  }
+  const actions = {
+    undo, redo, find: openSearchPanel, gotoLine, comment: toggleComment, complete: startCompletion, hover,
+    nextDiagnostic: visitDiagnostic(nextDiagnostic), previousDiagnostic: visitDiagnostic(previousDiagnostic),
+  };
+  const managed = new Set([...Object.values(actions), nextDiagnostic, previousDiagnostic]);
   const editingKeys = [...completionKeymap, ...defaultKeymap, ...historyKeymap, ...searchKeymap].filter(binding => !binding.run || !managed.has(binding.run));
   async function definition() {
     if (!hooks || !verumEnabled) return;

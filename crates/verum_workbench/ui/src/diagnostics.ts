@@ -17,14 +17,15 @@ export function diagnosticFilter(query: string, level: number) {
 
 // Keep each finding, its expanded compiler context and its related links together.
 // Index once per analysis; filtering must not rebuild buttons or reorder findings.
-export function diagnosticRow(element: HTMLElement, diagnostic: Diagnostic, path: string, local: boolean) {
+export function diagnosticRow(element: HTMLElement, entry: HTMLButtonElement, diagnostic: Diagnostic,
+  path: string, local: boolean) {
   const terms = [path, diagnostic.code, diagnostic.message, diagnostic.source,
     ...diagnosticDetails(diagnostic).flatMap(detail => detail.lines),
     ...(diagnostic.relatedInformation ?? []).flatMap(info => [info.message, info.location.uri])];
   // The editor treats missing severity as information.
   const severity = diagnostic.severity ?? 3;
   const level = diagnosticLevels[severity - 1] ? severity : 3;
-  return { element, diagnostic, path, local, text: diagnosticText(terms.join(' ')), level, label: m(diagnosticLevels[level - 1]) };
+  return { element, entry, diagnostic, path, local, text: diagnosticText(terms.join(' ')), level, label: m(diagnosticLevels[level - 1]) };
 }
 
 type Row = ReturnType<typeof diagnosticRow>;
@@ -143,8 +144,27 @@ export function diagnosticFilterControls(controls: HTMLElement, changed: () => v
 
 // Each scope publishes only its rendered selection. Format it on demand so
 // the clipboard uses the current locale and never reads text from the DOM.
-export function visibleDiagnosticCopy(controls: HTMLElement, id: string, actions: ReportActions) {
-  let selected: { current: () => boolean; reports: () => string[] } | undefined;
+export function visibleDiagnosticActions(controls: HTMLElement, id: string, actions: ReportActions) {
+  type Selection = { entries: readonly HTMLButtonElement[]; current: () => boolean; reports: () => string[] };
+  let selected: Selection | undefined;
+  const query = controls.querySelector<HTMLInputElement>('input')!;
+  const hint = m('Enter opens the first visible finding. Shift+Enter opens the last.');
+  setAttribute(query, 'title', hint);
+  setAttribute(query, 'aria-description', hint);
+  query.setAttribute('aria-keyshortcuts', 'Enter Shift+Enter');
+  query.addEventListener('keydown', event => {
+    if (event.key !== 'Enter' || event.defaultPrevented || event.isComposing || event.repeat ||
+        event.altKey || event.ctrlKey || event.metaKey || query.disabled || !query.isConnected ||
+        query.closest('[hidden], [inert]') || !selected?.current()) return;
+    // Use the same checked navigation as a click, including source revisions
+    // and unsaved draft prompts. Never pick a related link or a quick fix.
+    const entry = selected.entries.at(event.shiftKey ? -1 : 0);
+    if (!entry?.isConnected || entry.disabled || entry.closest('[hidden], [inert]')) return;
+    event.preventDefault();
+    event.stopPropagation();
+    entry.click();
+  });
+
   const copy = reportButton(actions, m('Copy visible diagnostics'), () => {
     if (copy.disabled || !copy.isConnected || copy.closest('[hidden], [inert]')) return undefined;
     if (!selected?.current()) return undefined;
@@ -158,8 +178,8 @@ export function visibleDiagnosticCopy(controls: HTMLElement, id: string, actions
 
   function update() { copy.disabled = controls.hidden || !selected; }
   return {
-    show(count: number, current: () => boolean, reports: () => string[]) {
-      selected = count ? { current, reports } : undefined;
+    show(entries: readonly HTMLButtonElement[], current: () => boolean, reports: () => string[]) {
+      selected = entries.length ? { entries, current, reports } : undefined;
       update();
     },
     clear() { selected = undefined; update(); },
@@ -169,7 +189,7 @@ export function visibleDiagnosticCopy(controls: HTMLElement, id: string, actions
 
 export function moduleDiagnosticFilters(controls: HTMLElement, status: HTMLElement, actions: ReportActions) {
   const { query, severity, clear } = diagnosticFilterControls(controls, refresh);
-  const copy = visibleDiagnosticCopy(controls, 'diagnostic-copy-visible', actions);
+  const selection = visibleDiagnosticActions(controls, 'diagnostic-copy-visible', actions);
   let snapshot: { rows: Row[]; root: string; current: () => boolean; changed: Changed } | undefined;
 
   function refresh() {
@@ -187,7 +207,7 @@ export function moduleDiagnosticFilters(controls: HTMLElement, status: HTMLEleme
       if (row.local && (!hidden || controls.hidden)) local.push(row.diagnostic);
     }
     const total = rows.length;
-    copy.show(visible.length, current, () => visible.map(row => diagnosticReport(row, root)));
+    selection.show(visible.map(row => row.entry), current, () => visible.map(row => diagnosticReport(row, root)));
     status.hidden = false;
     status.classList.toggle('sr-only', visible.length !== 0);
     setText(status, total === 0 ? m('No module diagnostics') : visible.length === 0 ? m('No matching findings')
@@ -197,18 +217,18 @@ export function moduleDiagnosticFilters(controls: HTMLElement, status: HTMLEleme
 
   return {
     show(rows: Row[], root: string, current: () => boolean, changed: Changed) {
-      copy.clear();
+      selection.clear();
       snapshot = { rows, root, current, changed };
       refresh();
     },
     setProjectScope(project: boolean) {
       if (controls.hidden === project) return;
-      copy.setActive(!project);
+      selection.setActive(!project);
       refresh();
     },
     invalidate(resetFilters = false) {
       snapshot = undefined;
-      copy.clear();
+      selection.clear();
       status.hidden = true;
       status.textContent = '';
       if (resetFilters) clear();

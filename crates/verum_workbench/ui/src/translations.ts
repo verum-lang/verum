@@ -55,6 +55,7 @@ export const translations = {
   "Current file": "Текущий файл",
   "Filter module and dependency diagnostics": "Фильтр диагностики модуля и зависимостей",
   "Code, message or path": "Код, сообщение или путь",
+  "Enter opens the first visible finding. Shift+Enter opens the last.": "Enter открывает первое замечание на экране. Shift+Enter открывает последнее.",
   "Diagnostic severity": "Уровень диагностики",
   "All levels": "Все уровни",
   "Reset filters": "Сбросить фильтры",

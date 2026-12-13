@@ -22,7 +22,7 @@ function row(diagnostic: Diagnostic, path: string, local = false) {
   const { document } = parseHTML('<html><body></body></html>');
   const element = document.createElement('div');
   element.textContent = 'hidden editor draft';
-  return diagnosticRow(element, diagnostic, path, local);
+  return diagnosticRow(element, document.createElement('button'), diagnostic, path, local);
 }
 
 test('copy one dependency diagnostic with ordered context and one-based relative positions', () => {

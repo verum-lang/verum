@@ -41,13 +41,16 @@ function fixture() {
   const navigated: string[] = [];
   function row(diagnostic: Diagnostic, path?: string) {
     const element = document.createElement('div');
-    element.append(diagnostic.message);
+    const entry = document.createElement('button');
+    entry.append(diagnostic.message);
+    entry.addEventListener('click', () => navigated.push(path ?? 'src/main.vr'));
+    element.append(entry);
     const details = diagnosticContext(document, diagnostic);
     const links = diagnosticRelatedList(document, diagnostic, { navigate: target => navigated.push(target.uri) });
     if (details) element.append(details);
     if (links) element.append(links);
     list.append(element);
-    return diagnosticRow(element, diagnostic, path ?? 'src/main.vr', path === undefined);
+    return diagnosticRow(element, entry, diagnostic, path ?? 'src/main.vr', path === undefined);
   }
   const rows = [row(bad), row(warning), row(dependency, 'lib/dep.vr')];
   let current = true;
@@ -64,8 +67,8 @@ function fixture() {
     visible: () => rows.filter(item => !item.element.hidden).map(item => item.diagnostic),
     search(value: string) { query.value = value; query.dispatchEvent(new window.Event('input')); },
     level(value: number) { select.options[value].selected = true; select.dispatchEvent(new window.Event('change')); },
-    key(key: string, isComposing = false) {
-      const event = Object.assign(new window.Event('keydown', { bubbles: true, cancelable: true }), { key, isComposing });
+    key(key: string, isComposing = false, modifiers: Partial<KeyboardEvent> = {}) {
+      const event = Object.assign(new window.Event('keydown', { bubbles: true, cancelable: true }), { key, isComposing }, modifiers);
       query.dispatchEvent(event);
       return event.defaultPrevented;
     },
@@ -136,7 +139,7 @@ test('project search, severity and Escape cannot overwrite module filters or res
 test('filtering keeps expanded notes and related navigation with their parent and never parses markup', () => {
   const f = fixture();
   const details = f.list.querySelector('dl')!;
-  const link = f.list.querySelector('button')!;
+  const link = f.list.querySelector<HTMLButtonElement>('.diagnostic-related-item')!;
   f.search('.*');
   assert.deepEqual(f.visible(), []);
   assert.equal(link.closest('[hidden]'), f.rows[0].element);
@@ -146,7 +149,7 @@ test('filtering keeps expanded notes and related navigation with their parent an
   assert.equal(f.list.querySelector('dl'), details);
   assert.equal(f.rows[0].element.hidden, false);
   assert.equal(details.hidden, false);
-  assert.equal(f.list.querySelector('button'), link);
+  assert.equal(f.list.querySelector<HTMLButtonElement>('.diagnostic-related-item'), link);
   link.click();
   assert.deepEqual(f.navigated, ['file:///root/lib/other.vr']);
 });
@@ -253,4 +256,42 @@ test('copy visible diagnostics as one ordered report scoped to the current revis
     else Reflect.deleteProperty(globalThis, 'navigator');
     setLocale('en');
   }
+});
+
+test('Enter and Shift+Enter follow the displayed primary actions in filtered order', () => {
+  const f = fixture();
+  const enter = (keys: Partial<KeyboardEvent> = {}) => f.key('Enter', false, keys);
+  assert.equal(f.query.getAttribute('aria-keyshortcuts'), 'Enter Shift+Enter');
+  f.search('E407');
+  assert.ok(enter());
+  assert.ok(enter({ shiftKey: true }));
+  assert.deepEqual(f.navigated, ['src/main.vr', 'lib/dep.vr']);
+  for (const key of ['metaKey', 'ctrlKey', 'altKey', 'repeat', 'isComposing']) {
+    assert.equal(enter({ [key]: true }), false, key);
+  }
+  f.search('no match');
+  assert.equal(enter(), false);
+  f.search('lib/dep.vr');
+  f.filters.setProjectScope(true);
+  assert.equal(enter(), false);
+  f.filters.setProjectScope(false);
+  assert.ok(enter());
+  f.stale();
+  assert.equal(enter(), false);
+  f.filters.invalidate();
+  assert.equal(enter(), false);
+  assert.deepEqual(f.navigated, ['src/main.vr', 'lib/dep.vr', 'lib/dep.vr']);
+});
+
+test('filter navigation skips disabled, detached and inert actions without falling through to other rows', () => {
+  const f = fixture();
+  f.rows[0].entry.disabled = true;
+  assert.equal(f.key('Enter'), false);
+  f.rows[0].entry.disabled = false;
+  f.list.setAttribute('inert', '');
+  assert.equal(f.key('Enter'), false);
+  f.list.removeAttribute('inert');
+  f.rows[0].entry.remove();
+  assert.equal(f.key('Enter'), false);
+  assert.deepEqual(f.navigated, []);
 });

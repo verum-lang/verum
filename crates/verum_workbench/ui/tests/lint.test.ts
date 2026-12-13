@@ -3,7 +3,7 @@ import test from 'node:test';
 import { readFileSync } from 'node:fs';
 import { NodeFilter, parseHTML } from 'linkedom';
 import { formatMessage, initializeLanguage, setAttribute, setLocale, t } from '../src/i18n.ts';
-import { diagnosticFilterControls, visibleDiagnosticCopy } from '../src/diagnostics.ts';
+import { diagnosticFilterControls, visibleDiagnosticActions } from '../src/diagnostics.ts';
 import { lintCoverage, lintPage, lintReports, lintRow, type LintFinding, type LintReport } from '../src/lint.ts';
 import { editFileText } from '../src/source.ts';
 
@@ -216,7 +216,7 @@ test('visible reports reject inactive or retired pages, recover after denial and
   const controls = document.getElementById('lint-filters')!;
   const writes: string[] = [], notices: string[] = [], announcements: string[] = [];
   let writing: Promise<void> | undefined;
-  const copy = visibleDiagnosticCopy(controls, 'lint-copy-visible', {
+  const copy = visibleDiagnosticActions(controls, 'lint-copy-visible', {
     iconButton(_, label, action) {
       const button = document.createElement('button');
       setAttribute(button, 'aria-label', label);
@@ -242,7 +242,8 @@ test('visible reports reject inactive or retired pages, recover after denial and
     ] }, '', 60);
     const first = page('first.vr');
     assert.ok(button.disabled);
-    copy.show(first.shown, () => current, () => lintReports(first, ''));
+    const entry = document.createElement('button');
+    copy.show([entry], () => current, () => lintReports(first, ''));
     assert.ok(button.disabled);
     await click();
     copy.setActive(true);
@@ -265,13 +266,13 @@ test('visible reports reject inactive or retired pages, recover after denial and
     copy.clear();
     assert.ok(button.disabled);
     await click();
-    copy.show(0, () => true, () => { throw Error('empty page'); });
+    copy.show([], () => true, () => { throw Error('empty page'); });
     assert.ok(button.disabled);
     await click();
     assert.equal(writes.length, 1);
     assert.deepEqual(announcements, ['Diagnostics copied (1)']);
     const second = page('new.vr');
-    copy.show(second.shown, () => true, () => lintReports(second, ''));
+    copy.show([entry], () => true, () => lintReports(second, ''));
     setLocale('ru');
     assert.equal(button.getAttribute('aria-label'), 'Скопировать видимые сообщения');
     await click();
