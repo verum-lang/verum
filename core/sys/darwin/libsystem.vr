@@ -461,6 +461,10 @@ extern {
     /// Receive data. C: `ssize_t recv(int sockfd, void *buf, size_t len, int flags)`.
     fn recv(sockfd: Int32, buf: &unsafe Byte, len: Int, flags: Int32) -> Int;
 
+    /// Unix-domain stream payload and ancillary data, Darwin LP64 ABI.
+    fn sendmsg(sockfd: Int32, msg: &Byte, flags: Int32) -> Int;
+    fn recvmsg(sockfd: Int32, msg: &unsafe Byte, flags: Int32) -> Int;
+
     /// Send to address. C: `ssize_t sendto(int sockfd, const void *buf,
     /// size_t len, int flags, const struct sockaddr *dest_addr, socklen_t addrlen)`.
     /// `addrlen` is socklen_t (UInt32).
@@ -2256,6 +2260,20 @@ public fn safe_connect(fd: FileDesc, addr: &unsafe Byte, addr_len: Int) -> Resul
     } else {
         Result.Ok(())
     }
+}
+
+// SAFETY: msg is a packed Darwin msghdr. The caller keeps msg_iov,
+// msg_control and their payload buffers valid through this call.
+public(in core) unsafe fn stream_message_darwin(fd: FileDesc, sending: Bool, msg: &mut [Byte]) -> Result<Int, OSError> {
+    if msg.len() < 48 { return Result.Err(OSError.from_code(EINVAL)); }
+    let result = if sending {
+        // MSG_NOSIGNAL prevents a closed peer from terminating the process.
+        sendmsg(fd.as_raw() as Int32, msg.as_ptr(), 0x80000)
+    } else {
+        recvmsg(fd.as_raw() as Int32, msg.as_mut_ptr() as &unsafe Byte, 0)
+    };
+    if result < 0 { return Result.Err(OSError.from_code(errno())); }
+    Result.Ok(result)
 }
 
 /// Send data on a connected socket (safe wrapper)

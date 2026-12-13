@@ -56,6 +56,7 @@ mount core.sys.linux.syscall.{
     socket, connect, bind, listen, accept, accept4,
     send, recv, shutdown, close,
     set_nonblocking, set_reuseaddr,
+    syscall_raw, SYS_SENDMSG, SYS_RECVMSG,
     AF_UNIX, SOCK_STREAM, SOCK_CLOEXEC, SOCK_NONBLOCK,
     MSG_NOSIGNAL, MSG_DONTWAIT, SOL_SOCKET, SO_PEERCRED,
 };
@@ -76,7 +77,7 @@ mount core.sys.darwin.libsystem.{
     safe_close as sys_close,
     safe_set_nonblocking, safe_set_reuseaddr, safe_set_nosigpipe,
     AF_UNIX, SOCK_STREAM,
-    MSG_DONTWAIT,
+    MSG_DONTWAIT, SOL_SOCKET, stream_message_darwin,
 };
 
 // =============================================================================
@@ -932,15 +933,11 @@ implement UnixStream {
 //  inherits them by FD number.
 //
 
-// NOTE — implementation pending: requires `extern "C" fn sendmsg/recvmsg`
-// bindings with cmsghdr layout, which needs careful per-platform sizing
-// of the cmsghdr structure (Linux cmsg_len is size_t vs ptr-alignment).
-// Left as follow-up task; see net-framework.md §7.8.
-
 public type FdPassingError is
     | NotImplemented(Text)
     | ControlBufferTooSmall { need: Int, have: Int }
-    | Malformed(Text);
+    | Malformed(Text)
+    | Os(Int);
 
 // Display + Debug + Eq for FdPassingError — adds the
 // standard stdlib protocol impls so call sites that
@@ -950,6 +947,7 @@ public type FdPassingError is
 implement Display for FdPassingError {
     fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {
         match self {
+            FdPassingError.Os(code) => f.write_str(f"descriptor I/O failed (errno {code})".as_str()),
             FdPassingError.NotImplemented(msg) => {
                 f.write_str("fd passing not implemented: ")?;
                 f.write_str(msg.as_str())
@@ -967,6 +965,7 @@ implement Display for FdPassingError {
 implement Debug for FdPassingError {
     fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
         match self {
+            FdPassingError.Os(code) => f.write_str(f"Os({code})".as_str()),
             FdPassingError.NotImplemented(msg) => {
                 f.write_str("NotImplemented(")?;
                 f.write_str(msg.as_str())?;
@@ -986,6 +985,7 @@ implement Debug for FdPassingError {
 implement PartialEq for FdPassingError {
     fn eq(&self, other: &FdPassingError) -> Bool {
         match (self, other) {
+            (FdPassingError.Os(a), FdPassingError.Os(b)) => a == b,
             (FdPassingError.NotImplemented(a), FdPassingError.NotImplemented(b)) => a == b,
             (
                 FdPassingError.ControlBufferTooSmall { need: na, have: ha },
@@ -999,27 +999,255 @@ implement PartialEq for FdPassingError {
 
 implement Eq for FdPassingError {}
 
-implement UnixStream {
-    /// Send `buf` plus file descriptors `fds` over this stream. The
-    /// receiving side retrieves them via `recv_fds`.
-    ///
+// Linux and Darwin expose different LP64 ancillary-data ABIs. Linux
+// cmsg_len and msg_controllen are size_t, Darwin uses socklen_t and
+// CMSG_ALIGN32. Only the supported little-endian LP64 targets enter here.
+@cfg(target_os = "linux")
+const CMSG_WORD: Int = 8;
+@cfg(target_os = "macos")
+const CMSG_WORD: Int = 4;
+@cfg(target_os = "linux")
+const MSG_CTRUNC: Int = 8;
+@cfg(target_os = "macos")
+const MSG_CTRUNC: Int = 0x20;
+const SCM_RIGHTS: Int = 1;
+const MAX_RIGHTS: Int = 253;   // Linux SCM_MAX_FD, shared API limit.
+// Darwin may install descriptors that do not fit in msg_control, even
+// with MSG_CTRUNC set. Receive enough space for XNU's UIPC_MAX_CMSG_FD
+// before enforcing our API limit. Truncated fd numbers cannot be closed.
+const RIGHTS_CAPACITY: Int = 512;
 
-    /// Currently stubbed — returns `Result.Err(NotImplemented)`. Tracked as
-    /// follow-up (net-framework.md §7.8 graceful-shutdown FD handoff).
-    public fn send_fds(&self, _buf: &[Byte], _fds: &[FileDesc])
-        -> Result<Int, FdPassingError>
-    {
-        Result.Err(FdPassingError.NotImplemented(
-            "SCM_RIGHTS sendmsg implementation pending"
-        ))
+// Typed packed arrays are required even for a caller's byte subslice.
+// The caller may have borrowed a list whose elements have value stride.
+fn message_store(dst: &mut [Byte], offset: Int, value: Int, width: Int) {
+    let mut i = 0;
+    while i < width {
+        dst[offset + i] = ((value >> (8 * i)) & 255) as Byte;
+        i += 1;
+    }
+}
+
+fn message_load(src: &[Byte], offset: Int, width: Int) -> Int {
+    let mut value = 0;
+    let mut i = 0;
+    while i < width {
+        value = value | ((src[offset + i] as Int) << (8 * i));
+        i += 1;
+    }
+    value
+}
+
+@cfg(any(target_os = "linux", target_os = "macos"))
+fn cmsg_space(length: Int, alignment: Int) -> Int {
+    ((length + alignment - 1) / alignment) * alignment
+}
+
+@cfg(any(target_os = "linux", target_os = "macos"))
+fn encode_rights(control: &mut [Byte], fds: &[FileDesc]) -> Result<Int, FdPassingError> {
+    if fds.len() == 0 { return Result.Ok(0); }
+    if fds.len() > MAX_RIGHTS {
+        return Result.Err(FdPassingError.Malformed("too many descriptors for one message"));
+    }
+    let header = CMSG_WORD + 8;
+    let length = header + 4 * fds.len();
+    let space = cmsg_space(length, CMSG_WORD);
+    if space > control.len() {
+        return Result.Err(FdPassingError.ControlBufferTooSmall { need: space, have: control.len() });
+    }
+    message_store(control, 0, length, CMSG_WORD);
+    message_store(control, CMSG_WORD, SOL_SOCKET, 4);
+    message_store(control, CMSG_WORD + 4, SCM_RIGHTS, 4);
+    let mut i = 0;
+    while i < fds.len() {
+        let raw = fds[i].as_raw();
+        if raw < 0 || raw > 2147483647 {
+            return Result.Err(FdPassingError.Malformed("descriptor outside the C int range"));
+        }
+        message_store(control, header + i * 4, raw, 4);
+        i += 1;
+    }
+    Result.Ok(space)
+}
+
+// SAFETY: only pass packed, live arrays for both buffers. All pointer
+// fields borrow them through one synchronous system call. No pointer
+// escapes. A short successful send already transferred the rights.
+@cfg(any(target_os = "linux", target_os = "macos"))
+unsafe fn stream_message(fd: FileDesc, sending: Bool, payload: &mut [Byte], control: &mut [Byte])
+    -> Result<(Int, Int, Int), FdPassingError>
+{
+    if fd.as_raw() < 0 || fd.as_raw() > 2147483647 {
+        return Result.Err(FdPassingError.Malformed("invalid stream descriptor"));
+    }
+    // iovec { void *base; size_t len; }. Darwin msghdr occupies 48
+    // bytes, Linux 56. msg_name and msg_namelen stay zero for a stream.
+    let mut iov: [Byte; 16] = [0; 16];
+    let mut msg: [Byte; 56] = [0; 56];
+    message_store(&mut iov[..], 0, payload.as_mut_ptr() as Int, 8);
+    message_store(&mut iov[..], 8, payload.len(), 8);
+    message_store(&mut msg[..], 16, (&mut iov[..]).as_mut_ptr() as Int, 8);
+    message_store(&mut msg[..], 24, 1, CMSG_WORD);
+    if control.len() > 0 {
+        message_store(&mut msg[..], 32, control.as_mut_ptr() as Int, 8);
+        message_store(&mut msg[..], 40, control.len(), CMSG_WORD);
+    }
+    @cfg(target_os = "linux")
+    let count = {
+        let number = if sending { SYS_SENDMSG } else { SYS_RECVMSG };
+        // MSG_CMSG_CLOEXEC installs received descriptors atomically.
+        let flags = if sending { MSG_NOSIGNAL } else { 0x40000000 };
+        let result = syscall_raw(number, fd.as_raw(), (&mut msg[..]).as_mut_ptr() as Int, flags, 0, 0, 0);
+        if result < 0 { return Result.Err(FdPassingError.Os(-result)); }
+        result
+    };
+    @cfg(target_os = "macos")
+    let count = stream_message_darwin(fd, sending, &mut msg[..]).map_err(|e| FdPassingError.Os(e.code))?;
+    Result.Ok((count, message_load(&msg[..], 40, CMSG_WORD), message_load(&msg[..], 40 + CMSG_WORD, 4)))
+}
+
+// Only decode bytes just returned by the kernel. Gather complete rights
+// even on MSG_CTRUNC, so the caller can close all delivered descriptors.
+// Never interpret alignment padding or unrelated ancillary data as fds.
+@cfg(any(target_os = "linux", target_os = "macos"))
+fn collect_rights(control: &[Byte], reported: Int, flags: Int, pending: &mut List<FileDesc>)
+    -> Result<(), FdPassingError>
+{
+    let header = CMSG_WORD + 8;
+    let limit = if reported > control.len() { control.len() } else { reported };
+    let mut invalid = reported < 0;
+    let mut pos = 0;
+    while pos < limit {
+        let remaining = limit - pos;
+        if remaining < header { invalid = true; break; }
+        let length = message_load(control, pos, CMSG_WORD);
+        if length < header { invalid = true; break; }
+        let end = if length > remaining { limit } else { pos + length };
+        let level = message_load(control, pos + CMSG_WORD, 4);
+        let kind = message_load(control, pos + CMSG_WORD + 4, 4);
+        // A caller can enable Linux's SO_PASSPIDFD via as_raw_fd().
+        // SCM_PIDFD (4) and SCM_PIDFD_THREAD (5) install a separate fd.
+        // Fail closed and reclaim it instead of returning it as a right.
+        @cfg(target_os = "linux")
+        let pid_handle = level == SOL_SOCKET && (kind == 4 || kind == 5);
+        @cfg(target_os = "macos")
+        let pid_handle = false;
+        if pid_handle { invalid = true; }
+        if (level == SOL_SOCKET && kind == SCM_RIGHTS) || (pid_handle && length == header + 4) {
+            let mut field = pos + header;
+            if field == end { invalid = true; }
+            while end - field >= 4 {
+                let raw = message_load(control, field, 4);
+                if raw > 2147483647 {
+                    invalid = true;
+                } else {
+                    // The kernel allocates distinct slots even for repeated
+                    // copies of one source fd. Never close a slot twice.
+                    let mut prior = 0;
+                    while prior < pending.len() && pending[prior].as_raw() != raw { prior += 1; }
+                    if prior < pending.len() {
+                        invalid = true;
+                    } else {
+                        pending.push(FileDesc.from_raw(raw));
+                    }
+                }
+                field += 4;
+            }
+            if field != end { invalid = true; }
+        }
+        if length > remaining { invalid = true; break; }
+        pos += cmsg_space(length, CMSG_WORD);
+    }
+    if (flags & MSG_CTRUNC) != 0 || reported > control.len() {
+        // MSG_CTRUNC does not report the original size. Return a lower bound.
+        let need = if reported > control.len() { reported } else { control.len() + 1 };
+        return Result.Err(FdPassingError.ControlBufferTooSmall { need: need, have: control.len() });
+    }
+    if invalid || pending.len() > MAX_RIGHTS {
+        return Result.Err(FdPassingError.Malformed("invalid SCM_RIGHTS control data"));
+    }
+    Result.Ok(())
+}
+
+@cfg(any(target_os = "linux", target_os = "macos"))
+fn close_rights(pending: &[FileDesc]) {
+    let mut i = 0;
+    while i < pending.len() {
+        close_fd(pending[i]);
+        i += 1;
+    }
+}
+
+implement UnixStream {
+    /// Transfer borrowed descriptors with at least one payload byte.
+    /// Returns the number of bytes sent, at most 4096. After a short write
+    /// send remaining bytes without repeating the descriptors.
+    public fn send_fds(&self, buf: &[Byte], fds: &[FileDesc]) -> Result<Int, FdPassingError> {
+        @cfg(all(any(target_os = "linux", target_os = "macos"), target_pointer_width = "64", target_endian = "little"))
+        {
+            if buf.len() == 0 {
+                return Result.Err(FdPassingError.Malformed("SCM_RIGHTS requires a payload"));
+            }
+            // CMSG_SPACE(253 * sizeof(int)) <= 1032 on both platforms.
+            let mut control: [Byte; 1032] = [0; 1032];
+            let used = encode_rights(&mut control[..], fds)?;
+            let mut data: [Byte; 4096] = [0; 4096];
+            let count = if buf.len() < 4096 { buf.len() } else { 4096 };
+            let mut i = 0;
+            while i < count { data[i] = buf[i]; i += 1; }
+            // SAFETY: both typed arrays are packed and live until return.
+            let (sent, _, _) = unsafe {
+                stream_message(self.fd, true, &mut data[..count], &mut control[..used])
+            }?;
+            return Result.Ok(sent);
+        }
+        @cfg(not(all(any(target_os = "linux", target_os = "macos"), target_pointer_width = "64", target_endian = "little")))
+        return Result.Err(FdPassingError.NotImplemented("unsupported SCM_RIGHTS target"));
     }
 
-    /// Receive bytes plus any file descriptors passed as SCM_RIGHTS.
-    public fn recv_fds(&self, _buf: &mut [Byte], _fds: &mut List<FileDesc>)
-        -> Result<Int, FdPassingError>
-    {
-        Result.Err(FdPassingError.NotImplemented(
-            "SCM_RIGHTS recvmsg implementation pending"
-        ))
+    /// Append received descriptors only after validating the entire control
+    /// message. The caller owns each new descriptor and must close it once.
+    /// Linux installs CLOEXEC atomically. Darwin sets it after recvmsg,
+    /// so applications must serialize fork/exec with descriptor receipt.
+    public fn recv_fds(&self, buf: &mut [Byte], fds: &mut List<FileDesc>) -> Result<Int, FdPassingError> {
+        @cfg(all(any(target_os = "linux", target_os = "macos"), target_pointer_width = "64", target_endian = "little"))
+        {
+            if buf.len() == 0 {
+                return Result.Err(FdPassingError.Malformed("empty receive buffer"));
+            }
+            // CMSG_SPACE(512 * sizeof(int)) <= 2064 on both platforms.
+            let mut control: [Byte; 2064] = [0; 2064];
+            let capacity = cmsg_space(CMSG_WORD + 8 + RIGHTS_CAPACITY * 4, CMSG_WORD);
+            // Reserve before acquiring any descriptors.
+            let mut pending: List<FileDesc> = List.with_capacity(RIGHTS_CAPACITY);
+            fds.reserve(MAX_RIGHTS);
+            let mut data: [Byte; 4096] = [0; 4096];
+            let count = if buf.len() < 4096 { buf.len() } else { 4096 };
+            // SAFETY: both typed arrays are packed and live until return.
+            let (received, used, flags) = unsafe {
+                stream_message(self.fd, false, &mut data[..count], &mut control[..capacity])
+            }?;
+            if let Result.Err(error) = collect_rights(&control[..capacity], used, flags, &mut pending) {
+                close_rights(&pending[..]);
+                return Result.Err(error);
+            }
+            @cfg(target_os = "macos")
+            {
+                let mut i = 0;
+                while i < pending.len() {
+                    if let Result.Err(e) = pending[i].enable_close_on_exec() {
+                        close_rights(&pending[..]);
+                        return Result.Err(FdPassingError.Os(e.code));
+                    }
+                    i += 1;
+                }
+            }
+            let mut i = 0;
+            while i < received { buf[i] = data[i]; i += 1; }
+            let mut j = 0;
+            while j < pending.len() { fds.push(pending[j]); j += 1; }
+            return Result.Ok(received);
+        }
+        @cfg(not(all(any(target_os = "linux", target_os = "macos"), target_pointer_width = "64", target_endian = "little")))
+        return Result.Err(FdPassingError.NotImplemented("unsupported SCM_RIGHTS target"));
     }
 }

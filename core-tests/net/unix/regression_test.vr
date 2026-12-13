@@ -4,7 +4,7 @@
 //
 // Regression pins for `core/net/unix.vr`. Live AF_UNIX operations
 // (`UnixListener.bind` / `UnixStream.connect` / AsyncRead+Write /
-// SO_PEERCRED query / SCM_RIGHTS FD-passing) require a path-based
+// SO_PEERCRED query) require a path-based
 // socket harness and are `@ignore`'d here — see `audit.md §3.1`
 // for the harness gate.
 //
@@ -13,14 +13,23 @@
 //   * UNIX-6 UnixError variant payload preservation across clones.
 //   * UNIX-7 PeerCred negative-pid sentinel preserved through
 //     record construction (POSIX kernels return -1 for unknown).
-//   * UNIX-8 FdPassingError.NotImplemented stub marker — pinned
-//     until the SCM_RIGHTS backend lands (audit.md §3.3).
+//   * UNIX-5 descriptor ownership, byte slices, errors and close-on-exec.
+//   * UNIX-8 FdPassingError payloads.
 //
 // Pattern reference: `core-tests/net/cidr/regression_test.vr`.
 // =============================================================================
 
 mount core.net.unix.{UnixError, PeerCred, FdPassingError};
 mount core.io.IoErrorKind;
+mount core.net.unix.{UnixListener, UnixStream, ShutdownKind};
+mount core.sys.common.FileDesc;
+mount core.io.fs.remove_file;
+mount core.io.path.Path;
+mount core.intrinsics.runtime.time.realtime_nanos;
+@cfg(target_os = "linux")
+mount core.sys.linux.syscall.{fcntl, F_GETFD, FD_CLOEXEC, write, close};
+@cfg(target_os = "macos")
+mount core.sys.darwin.libsystem.{safe_fcntl as fcntl, F_GETFD, FD_CLOEXEC, safe_write as write, safe_close as close};
 
 @test
 fn test_unix_transport_error_keeps_its_kind_and_optional_message() {
@@ -79,10 +88,59 @@ fn regression_unix_stream_peer_cred_query() {
 // UNIX-5 — FD passing via SCM_RIGHTS
 // =============================================================================
 
-@ignore("UNIX-5: SCM_RIGHTS FD-passing currently returns FdPassingError.NotImplemented at all backends — see audit.md §3.3.")
 @test
+@cfg(any(target_os = "linux", target_os = "macos"))
 fn regression_unix_stream_fd_passing_scm_rights() {
-    assert(true);
+    let path = f"/tmp/verum-unix-rights-{realtime_nanos()}.sock";
+    let listener = UnixListener.bind(&path).unwrap();
+    let connection = UnixStream.connect(&path);
+    assert(remove_file(&Path.new(&path)) is Result.Ok(_));
+    let client = connection.unwrap();
+    let (server, _) = listener.accept().unwrap();
+    let original = client.as_raw_fd();
+    let before = fcntl(original, F_GETFD, 0).unwrap();
+    let rights = [original, original];
+    let invalid = [FileDesc.from_raw(original.as_raw() + 4294967296)];
+    let payload: List<Byte> = [29_u8, 81_u8, 173_u8];
+    let mut received: List<Byte> = [10_u8, 20_u8, 30_u8];
+    let mut owned: List<FileDesc> = List.new();
+    owned.push(original);
+
+    // Reject invalid calls locally. The next message must still be the first.
+    assert(client.send_fds(&payload[..0], &rights[..]) is Result.Err(FdPassingError.Malformed(_)));
+    assert(client.send_fds(&payload[1..2], &invalid[..]) is Result.Err(FdPassingError.Malformed(_)));
+    assert(server.recv_fds(&mut received[..0], &mut owned) is Result.Err(FdPassingError.Malformed(_)));
+    assert_eq(client.send_fds(&payload[1..2], &rights[..]).unwrap(), 1);
+    assert_eq(server.recv_fds(&mut received[1..2], &mut owned).unwrap(), 1);
+    assert_eq(received[0], 10_u8);
+    assert_eq(received[1], 81_u8);
+    assert_eq(received[2], 30_u8);
+    assert_eq(owned.len(), 3);
+    assert_eq(owned[0].as_raw(), original.as_raw());
+    assert(owned[1].as_raw() != original.as_raw());
+    assert(owned[2].as_raw() != original.as_raw());
+    assert(owned[2].as_raw() != owned[1].as_raw());
+    assert((fcntl(owned[1], F_GETFD, 0).unwrap() & FD_CLOEXEC) != 0);
+    assert((fcntl(owned[2], F_GETFD, 0).unwrap() & FD_CLOEXEC) != 0);
+
+    // Both new slots refer to the sending endpoint. Closing one must leave
+    // the other slot and the sender usable. Plain data adds no descriptors.
+    close(owned[1]).unwrap();
+    let mut byte: [Byte; 1] = [0; 1];
+    byte[0] = 99;
+    assert_eq(write(owned[2], &byte[..]).unwrap(), 1);
+    close(owned[2]).unwrap();
+    assert_eq(fcntl(original, F_GETFD, 0).unwrap(), before);
+    let mut empty: List<FileDesc> = List.new();
+    assert_eq(server.recv_fds(&mut byte[..], &mut empty).unwrap(), 1);
+    assert_eq(byte[0], 99);
+    assert_eq(empty.len(), 0);
+
+    client.shutdown(ShutdownKind.Write).unwrap();
+    assert(client.send_fds(&payload[..1], &rights[..]) is Result.Err(FdPassingError.Os(_)));
+    assert_eq(server.recv_fds(&mut byte[..], &mut empty).unwrap(), 0);
+    assert_eq(empty.len(), 0);
+    assert_eq(fcntl(original, F_GETFD, 0).unwrap(), before);
 }
 
 // =============================================================================
@@ -153,24 +211,15 @@ fn regression_peer_cred_negative_pid_with_nonroot_uid_preserved() {
 }
 
 // =============================================================================
-// UNIX-8 — FdPassingError.NotImplemented stub marker
+// UNIX-8 — descriptor errors retain the OS errno and typed limits
 // =============================================================================
 
 @test
-fn regression_fd_passing_error_stub_marker_pinned() {
-    // SCM_RIGHTS FD-passing is intentionally unimplemented at every
-    // backend (audit.md §3.3). The stub returns
-    // `FdPassingError.NotImplemented(Text)` from every send-/recv-
-    // -fd helper — this regression pins the variant so removing it
-    // requires an audit edit + corresponding implementation review.
-    let e: FdPassingError = FdPassingError.NotImplemented("stub".clone());
-    assert(e is FdPassingError.NotImplemented);
-}
-
-@test
-fn regression_fd_passing_error_stub_payload_preserved_through_clone() {
-    // Eq impl at unix.vr:1014 compares payload via `a == b`.
-    let a = FdPassingError.NotImplemented("stub".clone());
-    let b = FdPassingError.NotImplemented("stub".clone());
-    assert(a == b);
+fn regression_fd_passing_error_payloads() {
+    assert(FdPassingError.Os(9) == FdPassingError.Os(9));
+    assert(!(FdPassingError.Os(9) == FdPassingError.Os(32)));
+    assert(!(FdPassingError.Malformed("invalid") == FdPassingError.Os(9)));
+    let short = FdPassingError.ControlBufferTooSmall { need: 56, have: 48 };
+    assert(short == FdPassingError.ControlBufferTooSmall { need: 56, have: 48 });
+    assert(!(short == FdPassingError.ControlBufferTooSmall { need: 56, have: 32 }));
 }

@@ -13,7 +13,7 @@
 //   * UnixError.PathTooLong field-independence on {limit, actual}.
 //   * ShutdownKind 3-variant disjointness via `is` (no Eq impl).
 //   * PeerCred field-independence on {pid, uid, gid} 3-axis lattice.
-//   * FdPassingError.NotImplemented identity (stub marker).
+//   * FdPassingError.NotImplemented identity on unsupported targets.
 // =============================================================================
 
 mount core.net.unix.{UnixError, ShutdownKind, PeerCred, FdPassingError};
@@ -291,15 +291,9 @@ fn prop_peer_cred_all_three_axes_change() {
 // =============================================================================
 // Section 6: FdPassingError.NotImplemented — identity
 // =============================================================================
-//
-// `FdPassingError.NotImplemented(Text)` is the stub marker at every
-// backend until SCM_RIGHTS lands (see audit.md §3.3). The `is`
-// pattern operator on the tag is intentionally agnostic of the
-// payload — pin that identity here so removing the variant requires
-// an audit edit.
 
 @test
 fn prop_fd_passing_error_not_implemented_identity() {
-    let e: FdPassingError = FdPassingError.NotImplemented("stub".clone());
+    let e: FdPassingError = FdPassingError.NotImplemented("unsupported target".clone());
     assert(e is FdPassingError.NotImplemented);
 }

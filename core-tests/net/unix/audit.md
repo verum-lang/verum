@@ -1,9 +1,9 @@
 # `net/unix` audit
 
-Module: `core/net/unix.vr` (~1051 LOC) — AF_UNIX stream
+Module: `core/net/unix.vr` — AF_UNIX stream
 sockets for local IPC. Per-process credentials via SO_PEERCRED
 (Linux) / LOCAL_PEERCRED (macOS). FD-passing via SCM_RIGHTS
-declared (gated as NotImplemented).
+uses the platform control-message ABI on LP64 Linux and macOS.
 
 Tests cover the algebraic data-surface:
 
@@ -13,7 +13,7 @@ Tests cover the algebraic data-surface:
 * `ShutdownKind` 3-variant + 2 pairwise-disjointness.
 * `PeerCred` record (pid: Int32, uid: UInt32, gid: UInt32) —
   root-user + negative-pid sentinel cases.
-* `FdPassingError.NotImplemented` stub variant.
+* `FdPassingError.NotImplemented` on unsupported targets.
 
 Live socket operations (UnixStream.connect/.bind/.peer_addr,
 UnixListener.accept) gated on filesystem socket harness at
@@ -49,16 +49,18 @@ require either:
 Pre-fix harness: none in `core-tests/`. End-to-end coverage at
 language-level `vcs/specs/L2-standard/net/unix/`.
 
-### §3.2 `FdPassingError.NotImplemented` stub variant pinned
+### §3.2 Unix file descriptor passing
 
-Source-side at `unix.vr:968-985` — `send_fds` / `recv_fds`
-return `FdPassingError.NotImplemented` until sendmsg/recvmsg +
-cmsghdr bindings land. The graceful-shutdown FD-handoff pattern
-referenced by `net-framework.md §7.8` depends on this.
+The loopback regression sends one endpoint twice and checks independent
+ownership, close-on-exec, append semantics, strided payload slices, plain
+data and a closed write side. The sender retains its descriptors.
+Linux sets close-on-exec when installing them. Darwin requires a separate
+fcntl call and applications must serialize receipt with fork/exec.
 
-**Effort to close**: SCM_RIGHTS + cmsghdr V-LLSI direct
-syscall implementation — 2-3 days per platform (Linux +
-Darwin diverge on cmsghdr layout).
+The API accepts at most 253 descriptors in a message. The receive buffer
+can hold 512 so that a larger message from another Darwin implementation
+can be rejected after closing all of its installed descriptors. Darwin
+can install descriptors whose numbers a truncated control buffer omits.
 
 ### §3.3 `PeerCred` Linux ucred 12-byte struct layout
 
@@ -79,7 +81,7 @@ but the integration is gated behind
   UnixError 7-variant Eq + payload disjointness + 3 pairwise-
   variant disjointness, ShutdownKind 3-variant + 2 pairwise-
   disjointness, PeerCred record fields (admin + root + negative-
-  pid-sentinel), FdPassingError.NotImplemented stub variant.
+  pid-sentinel), FdPassingError.NotImplemented on unsupported targets.
 * `core-tests/net/unix/audit.md` — this file.
 
 ## 5. Action items deferred
@@ -89,5 +91,4 @@ but the integration is gated behind
 | UnixStream.connect/.bind against /tmp/test.sock with cleanup | this folder + harness | 1 day |
 | Linux abstract-namespace coverage (`"\0name"`) | this folder | 4h |
 | peer_cred() against a controlled fixture (returns own process pid/uid/gid) | this folder | 4h |
-| send_fds / recv_fds SCM_RIGHTS implementation + tests | stdlib + tests | 3 days incl per-platform |
 | UnixError.from_os_error POSIX errno mapping coverage (1/2/13/17/32) | this folder | 1h after OsError fixture lands |
