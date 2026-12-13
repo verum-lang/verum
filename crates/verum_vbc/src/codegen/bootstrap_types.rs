@@ -1147,8 +1147,7 @@ impl VbcCodegen {
                     .unwrap_or(&module.name);
                 self.retain_declaration_type_scope(module, owner)?;
             }
-            if let Some(info) = self.bootstrap_function(module, function.id.0).cloned() {
-                let id = info.id.0;
+            if let Some(id) = self.bootstrap_function(module, function.id.0).map(|info| info.id) {
                 if function.parent_type.is_none()
                     && let Some(identity) = &function.declaration_identity
                     && identity.lexical_parent.is_none()
@@ -1163,18 +1162,25 @@ impl VbcCodegen {
                     scoped_free_declarations.push((
                         owner.to_owned(),
                         source_name.to_owned(),
-                        info.id,
+                        id,
                     ));
                 }
                 let parent = function.declaration_identity.as_ref().and_then(|identity| identity.lexical_parent)
                     .and_then(|parent| self.bootstrap_function(module, parent.0).map(|info| info.id));
-                let descriptor = self.import_forward_declaration(module, function, info.id, &maps[mi], parent)?;
+                let descriptor = self.import_forward_declaration(module, function, id, &maps[mi], parent)?;
+                // The forward descriptor already owns consumer-pool types. Reuse its
+                // projections for the lookup tables rather than walking the producer's
+                // type graph again. Keep ABI slots distinct from semantic parameters.
+                let result = descriptor.return_type.clone();
+                let yielded = descriptor.yield_type.clone();
+                let parameters = descriptor.params.iter().map(|param| param.type_ref.clone()).collect();
+                let semantic_params = descriptor.semantic_params.clone();
                 let remapped_semantic_return = descriptor.semantic_return.clone();
                 self.retain_declared_callable(descriptor)?;
                 let roster = self.imported_callable_generic_roster(
                     module, function, &maps[mi], spawned.entry(mi).or_default(),
                 );
-                self.source_callable_rosters.insert(FunctionId(id), roster);
+                self.source_callable_rosters.insert(id, roster);
                 // Forward registrations may have no source signature yet, or
                 // may have been seeded from another compilation unit's TypeId
                 // pool. The selected module's declaration owns the exact
@@ -1250,31 +1256,25 @@ impl VbcCodegen {
                         }
                     }
                 }
-                let result = remap_type_ref_archive(&function.return_type, &maps[mi]);
                 // Bootstrap consumers compile before imported bodies exist in
                 // `self.functions`. Preserve the same declaration-owned input
                 // facts used by ordinary archive call lowering, in this pool.
-                self.ctx.archive_fn_param_types.insert(
-                    id,
-                    function.params.iter().map(|parameter|
-                        remap_type_ref_archive(&parameter.type_ref, &maps[mi])).collect(),
-                );
-                self.ctx.semantic_fn_params.remove(&FunctionId(id));
-                if let Some(params) = super::formal_parameters::remapped_parameters(function, &maps[mi]) {
-                    self.ctx.semantic_fn_params.insert(FunctionId(id), params);
+                self.ctx.archive_fn_param_types.insert(id.0, parameters);
+                self.ctx.semantic_fn_params.remove(&id);
+                if let Some(params) = semantic_params {
+                    self.ctx.semantic_fn_params.insert(id, params);
                 }
                 self.ctx.archive_fn_parameter_generics.insert(
-                    id,
+                    id.0,
                     (0..function.params.len()).map(|index|
                         function.parameter_generic_id(index, |name| module.strings.get(name))).collect(),
                 );
                 // Preserve the ordered sites' last update for a shared ID.
                 // Resolution reads names/IDs only, so signatures can be applied
                 // together after all source-owned parameter facts are carried.
-                signatures.insert(FunctionId(id), ImportedSignature {
+                signatures.insert(id, ImportedSignature {
                     result,
-                    yielded: function.yield_type.as_ref()
-                        .map(|ty| remap_type_ref_archive(ty, &maps[mi])),
+                    yielded,
                     callable,
                     result_name,
                     intrinsic_name: function
