@@ -1701,15 +1701,35 @@ impl SymbolGraph {
         Ok(BakedSymbolGraph::from_parts(&entries, &funcs, &leaf_rows, &prefix_rows))
     }
 
-    /// True when SOME archive symbol is spelled exactly `name`.
-    ///
-    /// Guards the whole-archive simple-name scan (T0738): a name no
-    /// symbol carries cannot be found by that scan, so the whole decode
-    /// is waste.  Measured: the AST name harvest puts the user's LOCAL
-    /// VARIABLE names into that set — `let v: Int = 10; print(v);`
-    /// shipped `v`, and the search for a stdlib function called `v`
-    /// took the compiled module from 12604 functions to 66797 and the
-    /// build from 3.3 s to 26.2 s.
+    /// Simple names are indexed by declaration, independently of the string
+    /// pool shared by archive entries. The graph also includes retained aliases.
+    /// Preserve archive order and decode each remaining owner at most once.
+    fn remaining_declaration_entries(
+        &self,
+        archive: &VbcArchive,
+        names: &HashSet<String>,
+        loaded: &HashSet<String>,
+    ) -> Vec<(usize, String)> {
+        let mut owners = HashSet::new();
+        for name in names {
+            let exact = self.baked.function_index(name).into_iter();
+            let members = self.baked.leaf_matches(name).into_iter().flatten();
+            for symbol in exact.chain(members) {
+                owners.insert(self.baked.module_of_index(symbol));
+            }
+        }
+        let entries: Vec<_> = archive.index.iter().enumerate()
+            .filter(|(index, entry)| owners.contains(&(*index as u32)) && !loaded.contains(&entry.name))
+            .map(|(index, entry)| (index, entry.name.clone()))
+            .collect();
+        if std::env::var_os("VERUM_TRACE_FULLSCAN").is_some() {
+            let mut names: Vec<_> = names.iter().collect();
+            names.sort_unstable();
+            eprintln!("[fullscan] indexed names={names:?} additional declaration owners={entries:?}");
+        }
+        entries
+    }
+
     pub(crate) fn carries_simple_name(&self, name: &str) -> bool {
         self.baked.carries_simple_name(name)
     }
@@ -2655,9 +2675,7 @@ impl<'a> ArchiveCtxCache<'a> {
         expand_prefixes_through_reexports(archive, &wanted, &mut wanted_module_prefixes);
         for (index, entry) in archive.index.iter().enumerate() {
             // Skip decode unless this module name matches a
-            // qualified-name prefix from the wanted set.  Bare
-            // simple names with no qualified counterpart fall
-            // through to the FULL walk below.
+            // qualified-name prefix. Bare names use the declaration index below.
             let is_target_module = wanted_module_prefixes.contains(&entry.name);
             if !is_target_module {
                 continue;
@@ -2671,48 +2689,17 @@ impl<'a> ArchiveCtxCache<'a> {
             // metadata-only consumers and discards the remap.
             let _ = register_module_filtered(&module, &entry.name, ctx, &wanted, next_id);
         }
-        // For wanted names that have NO qualified form (e.g. user
-        // code calls `Maybe.Some(x)` without a `mount Maybe`
-        // declaration), walk the rest of the archive looking only
-        // at simple-name matches.  Most stdlib symbols come in via
-        // mounts so this branch typically processes nothing.
-        let symbol_graph = self.graph()?;
-        let unqualified_wanted: std::collections::HashSet<String> = wanted
-            .iter()
-            .filter(|n| !n.contains('.'))
-            // T0738: a name no archive symbol carries cannot be found by the
-            // scan below, and the scan costs a decode of every module. The
-            // harvest feeds this set from the AST, local variable names
-            // included, so the common case was paying 574 decodes to look
-            // for a function named `v`.
-            .filter(|n| symbol_graph.carries_simple_name(n))
+        let graph = self.graph()?;
+        let unqualified_wanted: HashSet<_> = wanted.iter()
+            .filter(|name| !name.contains('.') && graph.carries_simple_name(name))
             .cloned()
             .collect();
-        if !unqualified_wanted.is_empty() {
-            // Try to register simple names only by re-checking
-            // every archive module.  This is the slow fallback
-            // — but it's bounded by `unqualified_wanted` which
-            // is typically tiny for real scripts.  If perf
-            // matters, callers should add explicit mount
-            // declarations to bring symbols in scope.
-            for (index, entry) in archive.index.iter().enumerate() {
-                if wanted_module_prefixes.contains(&entry.name) {
-                    continue; // already processed above
-                }
-                let module = decode_archive_module(archive, index)?;
-                // Cheap pre-check: scan module's strings table for any of
-                // the unqualified wanted names BEFORE doing the full
-                // descriptor walk.  If none of the wanted simple-names
-                // appear as a string in the module, register_module_filtered
-                // would do nothing — skip it entirely.
-                let any_match = unqualified_wanted.iter().any(|w| {
-                    module.strings.iter().any(|(s, _)| s == w)
-                });
-                if !any_match {
-                    continue;
-                }
-                let _ = register_module_filtered(&module, &entry.name, ctx, &unqualified_wanted, next_id);
-            }
+        let entries = graph.remaining_declaration_entries(
+            archive, &unqualified_wanted, &wanted_module_prefixes,
+        );
+        for (index, name) in entries {
+            let module = decode_archive_module(archive, index)?;
+            register_module_filtered(&module, &name, ctx, &unqualified_wanted, next_id);
         }
         Ok(())
     }
@@ -3313,11 +3300,8 @@ impl<'a> ArchiveCtxCache<'a> {
         // callees that stdlib bodies depend on transitively — without
         // them, `Text.push_str`'s body's `Call` to `memcpy` resolves
         // to a remap miss → `Function N not found` at runtime.
-        // The unqualified-wanted Pass 2's filter
-        // (`looks_like_type_name` + `lookup_function(name).is_none()`)
-        // already gates the full-archive scan, so bare reached names
-        // that ARE registered through Pass 1 don't trigger redundant
-        // module decoding.
+        // The unqualified pass below excludes registered names and already
+        // decoded entries before loading any additional declaration owners.
         // Keep `reached_qualified` alive past the union — the merge
         // pruner (UMBRELLA-MOUNT-PRUNE-1) seeds its per-entry keep
         // sets from it by exact descriptor-name match.
@@ -3616,81 +3600,12 @@ impl<'a> ArchiveCtxCache<'a> {
         // T0711: everything below this index is archive-merged; the
         // post-codegen dispatch-name collector scans only past it.
         codegen.archive_merged_fn_watermark = codegen.function_count() as usize;
-        // Unqualified-wanted second pass — same logic as apply_lazy's
-        // tail block.  Module-prefix gate already filtered the
-        // primary pass; this fills in any user code that uses a bare
-        // `Maybe.Some(x)` without a `mount` directive.
-        //
-        // **Cold-start optimisation**: subtract names already
-        // registered by Pass 3 of the first walk.  Without this, a
-        // hello-world that mounts `core.io.stdio.println` would
-        // still trigger a full 568-module decode in the second pass
-        // because `println` lingers in the unqualified-wanted set
-        // even though Pass 3 already registered the simple name.
-        // Each archive load_module is a full decode of compressed
-        // bytecode (~50KB per module), so the saved time scales as
-        // O(N_modules × decode_cost) — measured ~620ms cold-start
-        // collapses to <100ms with this filter on hello-world.
-        let unqualified_wanted_full: std::collections::HashSet<String> = wanted
-            .iter()
-            .filter(|n| !n.contains('.'))
-            .cloned()
-            .collect();
-        // **Cold-start regression guard**: filter out unqualified
-        // names that LOOK like types — bare upper-camel-case tokens
-        // (`Result`, `Maybe`, `Path`, `Text`, …).  Pre-fix, mounting
-        // a stdlib type via `mount core.{Result, Maybe}` added the
-        // bare names to the unqualified-wanted set; the second pass
-        // then decoded EVERY archive module (574 of them) scanning
-        // string tables for these ultra-common names — the single-
-        // pool stdlib refactor pushed each archive module to
-        // ~10 MB decompressed, so the par_iter filter was
-        // materialising ~5 GB of decoded modules in the worst case
-        // before discarding most of them.  Types are loaded via
-        // `import_archive_module_types` from the qualified-prefix
-        // pass; they don't need to drive a function-name probe.
-        // Idiomatic Verum stdlib functions are snake_case so this
-        // filter has zero false positives on real call sites.
-        // T0738: drop names NO archive symbol carries before paying for the
-        // scan below — it decodes all 574 modules looking for a simple-name
-        // match, so a name that cannot match is pure waste. The AST harvest
-        // feeds this set every path segment it sees, LOCAL VARIABLE NAMES
-        // INCLUDED: `let v: Int = 10; print(v);` shipped `v`, and hunting a
-        // stdlib function called `v` took the module from 12604 functions to
-        // 66797 and the build from 3.3s to 26.2s.
-        //
-        // `carries_simple_name` is a hash lookup on the symbol graph, which
-        // these runs have already built for the reachability step — the
-        // filter is free where the scan it prevents is not.
-        let graph_for_names = self.graph()?;
-        // A MOUNT PATH SEGMENT IS NOT A FUNCTION NAME (T0753).
-        //
-        // `collect_mount_names` inserts a Path mount's last segment as a
-        // bare name, under the comment "last segment is the name".  That
-        // holds for a NAME-form mount (`mount core.io.read;` — `read` is
-        // a function) and is a category error for a MODULE-form one
-        // (`mount core.text;` — `text` is a module).  The two forms are
-        // syntactically identical, so the harvest genuinely cannot tell
-        // them apart.  The archive can: if the dot-joined form names an
-        // archive entry, the last segment named a module.
-        //
-        // Left in the set, that one name buys a decode of EVERY archive
-        // module, and the match test there is "does this module's string
-        // table contain `text`" — true of every module that merely CALLS
-        // something named `text`.  Measured on
-        // `mount core.text; fn main() { print("…") }`: 40149 functions
-        // merged from 370 modules, including all three platforms' syscall
-        // layers, sqlite (1986), postgres (966) and x509 — none of it
-        // reachable from `print`.  `VERUM_TRACE_FULLSCAN=1` named the
-        // whole trigger: one name, `text`.
-        //
-        // Dropping it loses nothing.  The qualified pass has already
-        // decoded `core.text` itself (its dotted form is in
-        // `wanted_module_prefixes`), so whatever that module declares
-        // under this simple name is registered there.  The scan could
-        // only add OTHER modules' same-named symbols — the
-        // identity-by-simple-name over-approximation this loader spends
-        // its whole architecture avoiding.
+        // An imported module's final segment is already covered by its
+        // qualified entry. It does not request same-named free functions.
+        // A method-only seed was already resolved by the receiver-aware graph
+        // traversal. A missing bare registration is normal for a method. Never
+        // expand it again without the graph's receiver and fanout constraints.
+        // A name also used directly is still eligible for unqualified lookup.
         let mount_module_segments: std::collections::HashSet<&str> = {
             let entries: std::collections::HashSet<&str> =
                 archive.index.iter().map(|e| e.name.as_str()).collect();
@@ -3702,61 +3617,20 @@ impl<'a> ArchiveCtxCache<'a> {
         };
         let keep_mount_segments =
             std::env::var_os("VERUM_NO_MOUNT_SEGMENT_FILTER").is_some();
-        let unqualified_wanted: std::collections::HashSet<String> = unqualified_wanted_full
-            .into_iter()
-            .filter(|name| {
-                codegen.ctx_mut().lookup_function(name).is_none()
-                    && !looks_like_type_name(name)
-                    && graph_for_names.carries_simple_name(name)
-                    && (keep_mount_segments
-                        || !mount_module_segments.contains(name.as_str()))
-            })
+        let unqualified_wanted: HashSet<_> = wanted.iter()
+            .filter(|name| !name.contains('.')
+                && !bare_method_seeds.contains(*name)
+                && !looks_like_type_name(name)
+                && (keep_mount_segments || !mount_module_segments.contains(name.as_str()))
+                && graph.carries_simple_name(name)
+                && codegen.ctx_mut().lookup_function(name).is_none())
+            .cloned()
             .collect();
-        // FULL-ARCHIVE-SCAN PROBE (T0738). Every name still in this set
-        // costs a decode of all 574 archive modules — the comment above
-        // puts the worst case at ~5 GB of decoded modules. Measured with
-        // it: `print(1)` compiles to a 12604-function module and
-        // `let v: Int = 10; print(v);` to 66797, the difference being the
-        // whole stdlib including Windows bindings on macOS and
-        // `core.math.examples`. `VERUM_TRACE_FULLSCAN=1` names the entries
-        // that bought that, so the trigger is read rather than guessed.
-        if std::env::var_os("VERUM_TRACE_FULLSCAN").is_some() {
-            let mut names: Vec<&String> = unqualified_wanted.iter().collect();
-            names.sort();
-            eprintln!(
-                "[fullscan] {} unqualified name(s) force a full-archive scan: {:?}",
-                names.len(),
-                names
-            );
-        }
-        if !unqualified_wanted.is_empty() {
-            // Parallel decode + match filter for the second pass too.
-            // Each archive.load_module(name) is the heaviest CPU step
-            // (decompress + bincode deserialise) and runs cleanly in
-            // parallel across the immutable archive bytes.  The
-            // string-table scan that gates whether the module
-            // contributes to ctx.functions is also pure data work,
-            // so we fold it into the parallel filter — modules with
-            // no matching simple name don't even get returned.
-            let candidate_indices: Vec<(usize, String)> = archive
-                .index
-                .iter()
-                .enumerate()
-                .filter(|(_, e)| !wanted_module_prefixes.contains(&e.name))
-                .map(|(i, e)| (i, e.name.clone()))
-                .collect();
-            let matched_modules: Vec<_> = {
-                use rayon::prelude::*;
-                candidate_indices.par_iter().map(|(index, name)| {
-                    let module = decode_archive_module(archive, *index)?;
-                    let matches = unqualified_wanted.iter()
-                        .any(|w| module.strings.iter().any(|(s, _)| s == w));
-                    Ok(matches.then(|| (name.clone(), module)))
-                }).collect::<Vec<Result<_, CtxLoadError>>>()
-                    .into_iter().collect::<Result<Vec<_>, _>>()?
-                    .into_iter().flatten().collect()
-            };
-            let mut matched_modules = matched_modules;
+        let entries = graph.remaining_declaration_entries(
+            archive, &unqualified_wanted, &wanted_module_prefixes,
+        );
+        if !entries.is_empty() {
+            let mut matched_modules = decode_archive_entries(archive, &entries)?;
             // STUB-STAGE-INSUITE-1 phase split — mirror the primary
             // pass's task-#12 two-phase discipline in the pass-2 loop.
             // Pre-fix each matched module was registered AND merged
@@ -5202,12 +5076,14 @@ fn harvest_names_in_pattern(
 pub(crate) struct Harvest {
     /// Every name the archive filters consult.
     names: std::collections::HashSet<String>,
-    /// The subset harvested from a bare method call.
+    /// Names used only as method selectors, independent of visit order.
     bare_methods: std::collections::HashSet<String>,
 }
 
 impl Harvest {
     fn insert(&mut self, name: String) -> bool {
+        // A free reference and a method selector can share a spelling.
+        self.bare_methods.remove(&name);
         self.names.insert(name)
     }
 
@@ -5216,8 +5092,9 @@ impl Harvest {
     /// keeps seeing it; only the graph seed expansion reads the
     /// distinction.
     fn insert_bare_method(&mut self, name: String) {
-        self.names.insert(name.clone());
-        self.bare_methods.insert(name);
+        if self.names.insert(name.clone()) {
+            self.bare_methods.insert(name);
+        }
     }
 }
 
@@ -5333,9 +5210,9 @@ fn harvest_names_in_function(
     //
     // A use of `v` inside a function whose body binds `v` refers to that
     // binding — that is what scoping means, so such a name is not a request
-    // for an archive symbol. Left in, it was one: the unqualified-wanted scan
-    // decodes all 574 archive modules per name, and the module a program
-    // compiles to depended on what its variables were CALLED —
+    // for an archive symbol. Before this filter, the old unqualified scan
+    // decoded all 574 archive modules per name, and the module a program
+    // compiled to depended on what its variables were CALLED —
     //
     //     let zzz: Int = 3; print(zzz);   12604 functions
     //     let fd:  Int = 3; print(fd);    48575

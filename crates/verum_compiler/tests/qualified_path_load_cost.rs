@@ -219,3 +219,109 @@ fn print_retains_checked_iterator_slots_without_publishing_a_sibling() {
         assert!(failure.to_string().contains("Iterator.next"), "{failure}");
     }
 }
+
+#[test]
+fn duration_methods_have_live_owner_bodies() {
+    use verum_vbc::{
+        codegen::{CodegenConfig, VbcCodegen},
+        interpreter::Interpreter,
+    };
+    let archive = verum_compiler::embedded_stdlib_vbc::get_runtime_archive().unwrap();
+    let cache = verum_compiler::archive_ctx_loader::ArchiveCtxCache::new(archive);
+    for code in [
+        "module app; mount core.time.Duration; fn main() -> Int { let d = Duration.from_secs(30); d.as_secs() }",
+        "module app; fn main() -> Int { let d = core.time.Duration.from_secs(30); d.as_secs() }",
+    ] {
+        let user = Parser::new(code).parse_module().unwrap();
+        let mut config = CodegenConfig::new("app");
+        config.strict_codegen = true;
+        let mut codegen = VbcCodegen::with_config(config);
+        codegen.initialize();
+        codegen.register_builtin_variants();
+        codegen.register_stdlib_constants();
+        codegen.register_stdlib_intrinsics();
+        let (loaded, _) = cache
+            .apply_lazy_with_types(&mut codegen, &user, &[])
+            .unwrap();
+        assert!((1..=60).contains(&loaded), "{code} loaded {loaded} groups");
+        codegen.collect_protocol_definitions(&user);
+        codegen.collect_unit_declarations(&[&user]).unwrap();
+        codegen.mark_user_defined_types(&user);
+        codegen.resolve_pending_imports();
+        codegen.compile_pending_default_methods().unwrap();
+        codegen.compile_module_items(&user).unwrap();
+        let mut module = codegen.finalize_module().expect("strict assembly");
+        module.synthesize_intrinsic_band_wrappers();
+        module.resolve_protocol_dispatch();
+        let entry = module.find_function_by_name("app.main").unwrap();
+        // This is the compiler's live, lazily linked image. As in the
+        // interpreter pipeline, initialize it in-process. Standalone files
+        // require closed imports and are tested with try_new_validated.
+        let mut vm = Interpreter::try_new(module.into()).unwrap();
+        vm.run_global_ctors().unwrap();
+        assert_eq!(
+            vm.execute_function(entry).unwrap().try_as_i64(),
+            Some(30),
+            "{code}"
+        );
+    }
+}
+
+#[test]
+fn shared_strings_do_not_publish_declarations() {
+    use verum_compiler::archive_ctx_loader::ArchiveCtxCache;
+    use verum_vbc::{
+        archive::ArchiveBuilder,
+        codegen::{CodegenConfig, VbcCodegen},
+    };
+    let compile = |owner: &str, code: &str| {
+        let ast = Parser::new(code).parse_module().unwrap();
+        VbcCodegen::with_config(CodegenConfig::new(owner))
+            .compile_module(&ast)
+            .unwrap()
+    };
+    let clock = compile(
+        "clock",
+        "public fn tick_once() -> Int { 42 } public type Clock is (); implement Clock { public fn tick_by(n: Int) -> Int { n * 3 } }",
+    );
+    let mut decoy = compile("decoy", "public fn unrelated() -> Int { 90 }");
+    decoy.intern_string("tick_by");
+    decoy.intern_string("tick_once");
+    let app = Parser::new("mount clock.Clock; fn main() -> Int { Clock.tick_by(10) }")
+        .parse_module()
+        .unwrap();
+    for modules in [[&clock, &decoy], [&decoy, &clock]] {
+        let mut builder = ArchiveBuilder::new();
+        for module in modules {
+            builder.add_module(&module.name, module, &[]).unwrap();
+        }
+        let archive = builder.finish();
+        let cache = ArchiveCtxCache::new(&archive);
+        // Metadata-only consumers do not run the body reachability pass.
+        // An actual bare request must still reach its declaring module.
+        let bare = Parser::new("fn main() -> Int { tick_once() }")
+            .parse_module()
+            .unwrap();
+        let mut metadata = verum_vbc::codegen::CodegenContext::new();
+        let mut next = 0;
+        cache.apply_lazy(&mut metadata, &bare, &mut next).unwrap();
+        assert!(
+            metadata
+                .lookup_qualified_function("clock.tick_once")
+                .is_some()
+        );
+        // The metadata loader reserves one ID per descriptor in decoded entries.
+        assert_eq!(next as usize, clock.functions.len());
+        let mut codegen = VbcCodegen::with_config(CodegenConfig::new("app"));
+        let (loaded, _) = cache
+            .apply_lazy_with_types(&mut codegen, &app, &[])
+            .unwrap();
+        assert_eq!(loaded, 1, "an incidental string must not select the decoy");
+        let ctx = codegen.ctx_mut();
+        assert!(
+            ctx.lookup_qualified_function("clock.Clock.tick_by")
+                .is_some()
+        );
+        assert!(ctx.lookup_qualified_function("decoy.unrelated").is_none());
+    }
+}
