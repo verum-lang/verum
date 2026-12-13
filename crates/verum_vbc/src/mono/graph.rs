@@ -274,6 +274,10 @@ fn hash_type_ref<H: Hasher>(type_ref: &TypeRef, hasher: &mut H) {
 /// - Mapping from instantiation to specialized function ID
 #[derive(Clone)]
 pub struct InstantiationGraph {
+    /// Only executable discovery can omit original bodies. Keep its frontier
+    /// so substitutions can activate additional declarations before merging.
+    pub(super) program_bodies: Option<verum_common::Set<u32>>,
+
     /// All instantiation requests (deduplicated).
     instantiations: Vec<InstantiationRequest>,
 
@@ -306,6 +310,7 @@ impl InstantiationGraph {
     /// Creates a new empty graph.
     pub fn new() -> Self {
         Self {
+            program_bodies: None,
             instantiations: Vec::new(),
             by_function: HashMap::new(),
             by_hash: HashMap::new(),
@@ -318,6 +323,7 @@ impl InstantiationGraph {
     /// Creates a graph with preallocated capacity.
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
+            program_bodies: None,
             instantiations: Vec::with_capacity(capacity),
             by_function: HashMap::with_capacity(capacity / 4),
             by_hash: HashMap::with_capacity(capacity),
@@ -539,6 +545,7 @@ impl InstantiationGraph {
 
     /// Clears all data.
     pub fn clear(&mut self) {
+        self.program_bodies = None;
         self.instantiations.clear();
         self.by_function.clear();
         self.by_hash.clear();

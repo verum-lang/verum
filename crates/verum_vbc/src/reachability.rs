@@ -86,6 +86,16 @@ pub fn analyze(module: &VbcModule) -> VbcResult<Reachability> {
 /// plus the implicit roots (ctors, dtors, constant-pool function refs,
 /// mount aliases).
 pub fn analyze_with_roots(module: &VbcModule, extra_roots: &[u32]) -> VbcResult<Reachability> {
+    analyze_body_roots(module, extra_roots, std::iter::empty())
+}
+
+/// A specialized body has already been relocated but has no merged function
+/// ID yet. Trace its implicit and direct edges with the ordinary visitor.
+pub(crate) fn analyze_body_roots<'a>(
+    module: &VbcModule,
+    extra_roots: &[u32],
+    bodies: impl IntoIterator<Item = &'a [Instruction]>,
+) -> VbcResult<Reachability> {
     // Pre-index: id → descriptor position, name → ids, bare method
     // name (last dotted segment) → ids.
     let mut by_id: HashMap<u32, usize> = HashMap::with_capacity(module.functions.len());
@@ -175,32 +185,14 @@ pub fn analyze_with_roots(module: &VbcModule, extra_roots: &[u32]) -> VbcResult<
         .map_err(|err| VbcError::InvalidInstructionEncoding { offset: 0, reason: err.to_string() })?;
     let mut scanned_invocations = verum_common::Set::new();
     let mut scanned_drops = HashSet::new();
-    let mut visit = |id: u32, out: &mut Reachability, queue: &mut VecDeque<u32>| -> VbcResult<()> {
-        let Some(&pos) = by_id.get(&id) else { return Ok(()) };
-        let f = &module.functions[pos];
-        if let Some(name) = module.strings.get(f.name) {
-            out.reachable_names.insert(name.to_string());
-        }
-        let decoded;
-        let instrs = if let Some(body) = f.instructions.as_deref() {
-            body
-        } else {
-            let end = f.bytecode_offset.checked_add(f.bytecode_length);
-            let bytes = end.and_then(|end| module.bytecode.get(f.bytecode_offset as usize..end as usize))
-                .ok_or(VbcError::InvalidBytecodeOffset {
-                    func: f.id,
-                    offset: end.unwrap_or(u32::MAX),
-                    size: u32::try_from(module.bytecode.len()).unwrap_or(u32::MAX),
-                })?;
-            decoded = crate::bytecode::decode_instructions(bytes)?;
-            decoded.as_slice()
-        };
+    let mut visit_body = |instrs: &[Instruction], function_base: u32, bytecode_offset: usize,
+                          out: &mut Reachability, queue: &mut VecDeque<u32>| -> VbcResult<()> {
         for (index, instr) in instrs.iter().enumerate() {
             match instr {
                 Instruction::ProvideContextMethods { ctx_type, receiver, methods, .. } => {
                     for (member, target) in methods.iter().enumerate() {
                         let invalid = |reason: String| VbcError::InvalidInstructionEncoding {
-                            offset: f.bytecode_offset as usize, reason,
+                            offset: bytecode_offset, reason,
                         };
                         let ordinal = u16::try_from(member).map_err(|_| invalid("invalid context method ordinal".into()))?;
                         let concrete = module.specialized_context_method(*ctx_type, member, receiver, *target)
@@ -250,7 +242,7 @@ pub fn analyze_with_roots(module: &VbcModule, extra_roots: &[u32]) -> VbcResult<
                         if let Some(id) = resolve(*func_id) {
                             push(id, out, queue);
                         }
-                    } else if let Some(id) = func_id.checked_add(f.func_id_base).and_then(resolve) {
+                    } else if let Some(id) = func_id.checked_add(function_base).and_then(resolve) {
                         push(id, out, queue);
                     }
                 }
@@ -315,6 +307,33 @@ pub fn analyze_with_roots(module: &VbcModule, extra_roots: &[u32]) -> VbcResult<
             }
         }
         Ok(())
+    };
+
+    for body in bodies {
+        visit_body(body, 0, 0, &mut out, &mut queue)?;
+    }
+
+    let mut visit = |id: u32, out: &mut Reachability, queue: &mut VecDeque<u32>| -> VbcResult<()> {
+        let Some(&pos) = by_id.get(&id) else { return Ok(()) };
+        let f = &module.functions[pos];
+        if let Some(name) = module.strings.get(f.name) {
+            out.reachable_names.insert(name.to_string());
+        }
+        let decoded;
+        let instrs = if let Some(body) = f.instructions.as_deref() {
+            body
+        } else {
+            let end = f.bytecode_offset.checked_add(f.bytecode_length);
+            let bytes = end.and_then(|end| module.bytecode.get(f.bytecode_offset as usize..end as usize))
+                .ok_or(VbcError::InvalidBytecodeOffset {
+                    func: f.id,
+                    offset: end.unwrap_or(u32::MAX),
+                    size: u32::try_from(module.bytecode.len()).unwrap_or(u32::MAX),
+                })?;
+            decoded = crate::bytecode::decode_instructions(bytes)?;
+            decoded.as_slice()
+        };
+        visit_body(instrs, f.func_id_base, f.bytecode_offset as usize, out, queue)
     };
 
     while let Some(id) = queue.pop_front() {

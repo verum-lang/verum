@@ -330,6 +330,7 @@ impl MonomorphizationPhase {
                 self.specialize_sequential(&user_module, &graph, &pending)?
             };
             let previous_count = graph.len();
+            let mut bodies = verum_common::List::new();
             for (request, body) in &batch {
                 let instructions =
                     crate::bytecode::decode_instructions(&body.bytecode).map_err(|error| {
@@ -347,6 +348,14 @@ impl MonomorphizationPhase {
                     .map_err(|error| super::discovery::witness_in_caller(
                         &user_module, request.function_id, &request.type_args, error,
                     ))?;
+                if graph.program_bodies.is_some() {
+                    bodies.push(instructions);
+                }
+            }
+            if !bodies.is_empty() {
+                super::discovery::expand_program(
+                    &user_module, &mut graph, bodies.iter().map(|body| body.as_slice()), limit,
+                )?;
             }
             specialized.extend(batch);
             if graph.len() == previous_count {

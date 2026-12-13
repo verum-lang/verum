@@ -176,14 +176,53 @@ fn collect_instantiations(
     let live = |id: FunctionId| reach.is_none_or(|r| r.reachable_ids.contains(&id.0));
     let mut graph = InstantiationGraph::new();
     let limit = MonoPhaseConfig::default().max_instantiations;
+    discover_bodies(module, &mut graph, live, true, limit)?;
+    graph.program_bodies = reach.map(|scope| scope.reachable_ids.iter().copied().collect());
+    if let Some(sites) = super::RankedClosureSites::collect(module, limit)? {
+        sites.record(module, &mut graph, limit, &mut (0, 0))?;
+    }
+    Ok(graph)
+}
+
+/// Specialized code may expose a concrete destructor or method whose body
+/// was outside the initial executable roots. Its own calls participate in
+/// the same bounded worklist before any call operands are rewritten.
+pub(super) fn expand_program<'a>(
+    module: &VbcModule,
+    graph: &mut InstantiationGraph,
+    bodies: impl IntoIterator<Item = &'a [Instruction]>,
+    limit: usize,
+) -> Result<(), MonoPhaseError> {
+    let Some(mut seen) = graph.program_bodies.take() else { return Ok(()) };
+    let reach = crate::reachability::analyze_body_roots(module, &[], bodies)
+        .map_err(|error| super::SpecializationError::InvalidWitness(
+            format!("cannot determine specialized function roots: {error}"),
+        ))?;
+    let new_body = |id: FunctionId| reach.reachable_ids.contains(&id.0) && !seen.contains(&id.0);
+    discover_bodies(module, graph, new_body, false, limit)?;
+    seen.extend(reach.reachable_ids);
+    graph.program_bodies = Some(seen);
+    Ok(())
+}
+
+fn discover_bodies(
+    module: &VbcModule,
+    graph: &mut InstantiationGraph,
+    live: impl Fn(FunctionId) -> bool,
+    validate_all: bool,
+    limit: usize,
+) -> Result<(), MonoPhaseError> {
     for entry in module.specializations.iter().filter(|entry| live(entry.generic_fn)) {
         if let Some(declaration) = module.get_function(entry.generic_fn)
             && let Some(args) = canonical_type_args(declaration, &entry.type_args)
         {
-            record_concrete_instantiation(&mut graph, entry.generic_fn, args, limit)?;
+            record_concrete_instantiation(graph, entry.generic_fn, args, limit)?;
         }
     }
     for function in &module.functions {
+        if !validate_all && !live(function.id) {
+            continue;
+        }
         let decoded;
         let body = if let Some(instructions) = &function.instructions {
             instructions
@@ -208,13 +247,10 @@ fn collect_instantiations(
             }
             continue;
         }
-        discover_with_limit(module, body, function.func_id_base, &mut graph, limit)
+        discover_with_limit(module, body, function.func_id_base, graph, limit)
             .map_err(|error| witness_in_caller(module, function.id, &[], error))?;
     }
-    if let Some(sites) = super::RankedClosureSites::collect(module, limit)? {
-        sites.record(module, &mut graph, limit, &mut (0, 0))?;
-    }
-    Ok(graph)
+    Ok(())
 }
 
 /// Keep the declaring function on failures found after substitution as well

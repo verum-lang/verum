@@ -737,3 +737,61 @@ fn executable_specialization_follows_a_relocated_direct_call() {
     assert_eq!(graph.len(), 1);
     assert!(graph.get_instantiations(FunctionId(id)).is_some());
 }
+
+#[test]
+fn executable_discovers_a_generic_call_behind_a_concrete_destructor_after_substitution() {
+    use verum_vbc::mono::{program_instantiations, MonoPhaseConfig, MonoPhaseError, MonomorphizationPhase};
+    use verum_vbc::types::{CbgrTier, Mutability, TypeKind};
+    let mut m = VbcModule::new("program".into());
+    let owner = TypeId(900);
+    let receiver = T::Reference {
+        inner: Box::new(concrete(owner)),
+        mutability: Mutability::Mutable,
+        tier: CbgrTier::Tier0,
+    };
+    let identity = add_function(
+        &mut m, "identity", &[0], vec![generic(0)], generic(0),
+        vec![I::Ret { value: Reg(0) }],
+    );
+    let destructor = add_function(
+        &mut m, "Token.drop", &[], vec![receiver.clone()], concrete(TypeId::UNIT),
+        vec![call(identity, vec![receiver.clone()]), I::RetV],
+    );
+    m.functions[destructor as usize].semantic_params = Some(vec![Some(receiver.clone())].into());
+    let name = m.intern_string("Token");
+    m.types.push(TypeDescriptor {
+        id: owner,
+        name,
+        kind: TypeKind::Record,
+        drop_fn: Some(destructor),
+        ..Default::default()
+    });
+    let dispose = add_function(
+        &mut m, "dispose", &[0], vec![generic(0)], concrete(TypeId::UNIT),
+        vec![I::DropTyped { src: Reg(0), type_ref: generic(0) }, I::RetV],
+    );
+    add_function(&mut m, "main", &[], vec![], concrete(TypeId::UNIT), vec![I::RetV]);
+    let callback = add_function(
+        &mut m, "callback", &[], vec![concrete(owner)], concrete(TypeId::UNIT),
+        vec![call(dispose, vec![concrete(owner)]), I::RetV],
+    );
+    m.constants.push(verum_vbc::module::Constant::Function(FunctionId(callback)));
+    add_function(
+        &mut m, "unused", &[], vec![concrete(TypeId::BOOL)], concrete(TypeId::UNIT),
+        vec![call(identity, vec![concrete(TypeId::BOOL)]), I::RetV],
+    );
+    let graph = program_instantiations(&m, None).unwrap();
+    assert_eq!(graph.len(), 1);
+    let mut limited = MonomorphizationPhase::new(MonoPhaseConfig {
+        max_instantiations: 1,
+        ..MonoPhaseConfig::minimal()
+    });
+    assert!(matches!(limited.execute(m.clone(), &graph),
+        Err(MonoPhaseError::ResourceLimit { resource: "instantiation count", limit: 1 })));
+    let output = MonomorphizationPhase::new(MonoPhaseConfig::minimal()).execute(m, &graph).unwrap();
+    assert_eq!(output.metrics.total_instantiations, 2);
+    let image = output.module;
+    let selected = image.specialized_function_id(FunctionId(identity), &[receiver]).unwrap();
+    assert_eq!(routed(&body(&image, destructor)[0]), selected.0);
+    assert!(image.specialized_function_id(FunctionId(identity), &[concrete(TypeId::BOOL)]).is_none());
+}

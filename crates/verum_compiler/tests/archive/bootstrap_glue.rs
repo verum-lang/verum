@@ -77,3 +77,97 @@ fn missing_qualified_glue_does_not_borrow_an_ancestor_or_sibling() {
     assert!(keep["alpha"].is_empty());
     assert!(keep["beta"].is_empty());
 }
+#[test]
+fn an_open_method_keeps_only_the_requested_protocol_members_in_auxiliary_groups() {
+    use verum_vbc::codegen::VbcCodegen;
+    use verum_vbc::instruction::{Reg, RegRange};
+    use verum_vbc::types::{TypeParamId, TypeRef};
+
+    fn providers(name: &str) -> (String, VbcModule) {
+        let source = r#"
+            module sample;
+            type Step is protocol { fn advance(&mut self) -> Int; };
+            type Cursor<T> is { value: T };
+            implement Step for Cursor<Int> { fn advance(&mut self) -> Int { 11 } }
+            implement Step for Cursor<UInt64> { fn advance(&mut self) -> Int { 73 } }
+        "#
+        .replace("module sample;", &format!("module {name};"));
+        let ast = verum_fast_parser::Parser::new(&source)
+            .parse_module()
+            .unwrap();
+        let module = VbcCodegen::new().compile_module(&ast).unwrap();
+        let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+        (
+            name.into(),
+            verum_vbc::deserialize::deserialize_module(&bytes).unwrap(),
+        )
+    }
+
+    for (selector, generic, live) in [
+        ("dyn:sample.Step.advance", true, true),
+        ("dyn:Step.advance", true, true),
+        ("dyn:sample.Step.advance", false, true),
+        ("dyn:sample.Step.advance", true, false),
+    ] {
+        let mut caller = VbcModule::new("client".into());
+        let method_id = caller.strings.intern(selector).0;
+        let type_ref = if generic {
+            TypeRef::Generic(TypeParamId(0))
+        } else {
+            TypeRef::Concrete(TypeId::INT)
+        };
+        caller.functions.push(FunctionDescriptor {
+            id: FunctionId(0),
+            name: caller.strings.intern("client.walk"),
+            instructions: Some(vec![
+                Instruction::BindMethodReceiver { type_ref },
+                Instruction::CallM {
+                    dst: Reg::new(1),
+                    receiver: Reg::new(0),
+                    method_id,
+                    args: RegRange::new(Reg::new(1), 0),
+                },
+                Instruction::RetV,
+            ]),
+            ..Default::default()
+        });
+        let mut roots = HashMap::new();
+        if live {
+            roots.insert("client".into(), HashSet::from([0]));
+        }
+        let decoded = vec![
+            ("client".into(), caller),
+            providers("sample"),
+            providers("other"),
+        ];
+        let keep = compute_merge_keep_sets(
+            &decoded,
+            &roots,
+            &HashSet::new(),
+            &HashSet::new(),
+            &mut Default::default(),
+            1,
+            false,
+        );
+        assert!(
+            keep["other"].is_empty(),
+            "same protocol leaf in another module"
+        );
+        if live && generic && selector == "dyn:sample.Step.advance" {
+            let ids: HashSet<_> = decoded[1]
+                .1
+                .types
+                .iter()
+                .flat_map(|ty| &ty.protocols)
+                .flat_map(|row| row.methods.iter().copied())
+                .collect();
+            assert_eq!(ids.len(), 2);
+            assert_eq!(keep["sample"], ids);
+        } else {
+            assert!(
+                keep["sample"].is_empty(),
+                "{selector} generic={generic} live={live}"
+            );
+        }
+    }
+}

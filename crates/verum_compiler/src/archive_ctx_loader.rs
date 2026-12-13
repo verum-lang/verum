@@ -4469,6 +4469,8 @@ fn compute_merge_keep_sets(
     let mut witnesses = Map::<([u8; 32], Text), List<(usize, u32)>>::new();
     // Both type and selector ids are local to the decoded entry.
     let mut static_requests = verum_common::Set::new();
+    let mut open_members = Map::<Text, List<(usize, u32)>>::new();
+    let mut requested_members = verum_common::Set::new();
     for (idx, (_, module)) in decoded.iter().enumerate().skip(primary) {
         for owner in &module.types {
             for row in owner.protocols.iter().chain(&owner.blanket_implementations) {
@@ -4483,6 +4485,15 @@ fn compute_merge_keep_sets(
                     if let Some(name) = module.get_string(member.name) {
                         witnesses.entry((application.scope, Text::from(name)))
                             .or_default().push((idx, raw));
+                        if let Some(owner) = module.get_string(protocol.name)
+                            && let Ok(origin) = verum_vbc::module::declaration_origin(
+                                &module.name, protocol.origin_module, |id| module.get_string(id),
+                            )
+                        {
+                            let identity = verum_vbc::module::qualify_module_name(origin, owner);
+                            let selector = Text::from(format!("{identity}.{name}"));
+                            open_members.entry(selector).or_default().push((idx, raw));
+                        }
                     }
                 }
             }
@@ -4717,6 +4728,28 @@ fn compute_merge_keep_sets(
                 }
             }
         });
+        // The concrete receiver of an open protocol call is supplied by the
+        // caller at specialization time. Include only bodies for the fully
+        // qualified slot in auxiliary groups already selected by the import.
+        // Presence does not authorize dispatch or publish a short name.
+        for pair in instrs.windows(2) {
+            let [witness, Instruction::CallM { method_id, .. }] = pair else { continue };
+            let receiver = match witness {
+                Instruction::BindMethodReceiver { type_ref } => type_ref,
+                Instruction::BindProtocolReceiver { receiver, .. } => receiver,
+                _ => continue,
+            };
+            if receiver.is_generic()
+                && let Some(selector) = aux[idx].module.get_string(StringId(*method_id))
+                    .and_then(|name| name.strip_prefix("dyn:"))
+                && let Some(candidates) = open_members.get_borrowed(selector)
+                && requested_members.insert(Text::from(selector))
+            {
+                for &(target, id) in candidates {
+                    push_fn!(target, id);
+                }
+            }
+        }
         for ins in instrs {
             for func_id in ins.direct_callable_operands() {
                 if let Some(needle) = trace_needle.as_deref() {
