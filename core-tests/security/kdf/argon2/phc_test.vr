@@ -1,0 +1,63 @@
+// Exercise PHC parsing through the public verification method.
+mount core.collections.list.List;
+mount core.security.kdf.argon2.Argon2idHasher;
+mount core.security.password_hash.{PasswordHasher, PasswordHashError};
+
+fn verify_failure(input: &Text) -> PasswordHashError {
+    let password: List<Byte> = List.new();
+    let hasher = Argon2idHasher.owasp_sensitive();
+    match hasher.verify(password.as_slice(), input) {
+        Result.Err(error) => error,
+        _ => panic("verification succeeded without an Argon2id backend"),
+    }
+}
+
+fn expect_malformed(input: &Text) {
+    match verify_failure(input) {
+        PasswordHashError.MalformedHash => (),
+        _ => panic("malformed PHC fields reached derivation"),
+    }
+}
+
+@test
+fn test_argon2id_rejects_malformed_fields() {
+    let b = "AAAAAAAAAAAAAAAAAAAAAA";
+    expect_malformed(&f"argon2id$v=19$m=19456,t=2,p=1${b}${b}");
+    expect_malformed(&f"$$argon2id$v=19$m=19456,t=2,p=1${b}${b}");
+    expect_malformed(&f"$argon2id$v=19$m=19456,t=2,p=1$${b}${b}");
+    expect_malformed(&f"$argon2id$v=19$m=19456,t=2,p=1${b}${b}$");
+    expect_malformed(&f"$argon2id$v=20$m=19456,t=2,p=1${b}${b}");
+    expect_malformed(&f"$argon2id$v=19$m=19456,t=no,p=1${b}${b}");
+    expect_malformed(&f"$argon2id$v=19$m=19456,m=19456,t=2,p=1${b}${b}");
+    expect_malformed(&f"$argon2id$v=19$m=19456,p=1${b}${b}");
+}
+
+@test
+fn test_argon2id_distinguishes_backend_parameters_and_encoding() {
+    let b = "AAAAAAAAAAAAAAAAAAAAAA";
+    match verify_failure(&f"$argon2id$v=19$m=19456,t=2,p=1${b}${b}") {
+        PasswordHashError.UnsupportedBackend(_) => (),
+        _ => panic("valid fields did not reach derivation"),
+    }
+    match verify_failure(&f"$argon2id$v=19$p=1,m=19456,t=2${b}${b}") {
+        PasswordHashError.UnsupportedBackend(_) => (),
+        _ => panic("reordered parameters did not reach derivation"),
+    }
+    match verify_failure(&f"$argon2id$v=19$m=1,t=2,p=1${b}${b}") {
+        PasswordHashError.WeakParameters(_) => (),
+        _ => panic("invalid parameter bounds were ignored"),
+    }
+    match verify_failure(&f"$argon2id$v=19$m=19456,t=2,p=1$%%${b}") {
+        PasswordHashError.EncodingError => (),
+        _ => panic("invalid salt encoding was ignored"),
+    }
+    match verify_failure(&f"$argon2id$v=19$m=19456,t=2,p=1${b}$%%") {
+        PasswordHashError.EncodingError => (),
+        _ => panic("invalid tag encoding was ignored"),
+    }
+}
+
+fn main() {
+    test_argon2id_rejects_malformed_fields();
+    test_argon2id_distinguishes_backend_parameters_and_encoding();
+}

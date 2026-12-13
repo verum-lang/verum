@@ -1,0 +1,18 @@
+// Hashing must reach derivation through the ordinary salt provider.
+mount core.collections.list.List;
+mount core.security.kdf.argon2.Argon2idHasher;
+mount core.security.password_hash.{PasswordHasher, PasswordHashError};
+
+@test
+fn test_argon2id_hash_reports_unavailable_derivation() {
+    let password: List<Byte> = List.new();
+    let hasher = Argon2idHasher.owasp_sensitive();
+    match hasher.hash(password.as_slice()) {
+        Result.Err(PasswordHashError.UnsupportedBackend(_)) => (),
+        _ => panic("unexpected Argon2id hash result"),
+    }
+}
+
+fn main() {
+    test_argon2id_hash_reports_unavailable_derivation();
+}

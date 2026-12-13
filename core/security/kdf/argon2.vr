@@ -2,50 +2,13 @@
 // security/kdf/argon2.vr — Argon2id (RFC 9106)
 // =============================================================================
 // Layer: 3 (Security — key derivation, password hashing)
-// Dependencies: core, core.collections, core.encoding.base64,
-//               core.security.password_hash. BLAKE2b is NOT a Verum
-//               module — Argon2id runs inside the `verum.argon2id.derive`
-//               intrinsic, which owns the permutation.
-//   (the internal hash; provided by the kernel as `@intrinsic`)
-// =============================================================================
+// Dependencies: core.collections.list, core.encoding.base64,
+//               core.random.secure, core.security.password_hash.
 //
-// **Background.** Argon2 won the 2015 Password Hashing Competition.
-// RFC 9106 (Sep 2021) standardised three variants:
-//
-//   - Argon2d  — data-DEPENDENT memory access (faster; vulnerable to
-//                side-channel timing leaks if attacker controls
-//                co-resident silicon).  Best for cryptocurrencies.
-//   - Argon2i  — data-INDEPENDENT memory access (slower; resistant
-//                to side-channel attacks).  Best for password hashing
-//                in shared-tenancy environments.
-//   - Argon2id — HYBRID (first half: 2i, second half: 2d).  RFC 9106
-//                §4 designates this as the recommended default for
-//                password hashing — gets 2d's GPU-resistance with 2i's
-//                side-channel defence on the early passes that matter.
-//
-// **OWASP 2024 recommendations** for password hashing (the registry
-// uses these as `Argon2idProfile.Sensitive`):
-//
-//   - **Sensitive** (login / token-creation): m=19 MiB, t=2, p=1
-//     — chosen for ~500ms wall-clock on modern hardware while
-//     keeping memory footprint <20 MiB per concurrent verify.
-//   - **Interactive** (frequent low-stakes auth): m=64 MiB, t=3, p=4
-//     — libsodium's `OPSLIMIT_INTERACTIVE` parameter set; faster on
-//     multicore but assumes more RAM headroom.
-//   - **Sensitive paranoid** (key-encryption keys): m=256 MiB, t=8,
-//     p=1 — slower but very resistant to GPU farms; uncommon.
-//
-// **Why these specific values.**  OWASP's password-storage cheat-
-// sheet (2024-Q4 update) settled on `Sensitive` after the 2024 GPU-
-// price drops; `Interactive` is libsodium's longest-standing
-// established preset.  Both pass the cheat-sheet's "≥ 19 MiB OR ≥
-// 12 MiB + ≥ 2 iterations" floor.  Falling below either is
-// equivalent to no hashing at all under modern offline-attack costs.
-//
-// **PHC string output**.  RFC 9106 §6 + the PHC string format.
-//
-//   $argon2id$v=19$m=19456,t=2,p=1$<base64-salt>$<base64-tag>
-//
+// This module validates profiles and PHC parameters and draws salts from
+// core.random.secure. The memory-hard derivation engine is unavailable.
+// Hashing and verification return PasswordHashError.UnsupportedBackend
+// when they reach derivation.
 // =============================================================================
 
 @arch_module(
@@ -54,7 +17,7 @@
     lifecycle:  Lifecycle.Definition,
     declarations: ShapeDeclarations {
         purpose: Maybe.Some(Purpose {
-            role: "Argon2id password hashing — OWASP-tuned PHC string round-trip",
+            role: "Argon2id profile validation, salt generation and PHC parsing",
             k_min: CveThresholdK.FullWitness,
             v_min: CveThresholdV.NamedCertification,
             e_min: CveThresholdE.StructurallyReady,
@@ -69,14 +32,14 @@ module core.security.kdf.argon2;
 
 mount core.collections.list.{List};
 mount core.encoding.base64;
+mount core.random.secure.secure_random_bytes;
 mount core.security.password_hash.{PasswordHasher, PasswordHashError};
 
 // =============================================================================
 // Parameter limits (RFC 9106 §3)
 // =============================================================================
 
-/// Minimum salt length per RFC 9106 §3 (16 bytes — 128-bit collision
-/// resistance).
+/// Minimum salt length accepted by this module.
 public const ARGON2_MIN_SALT_BYTES:    Int = 16;
 /// Maximum salt length we accept (256 bytes is more than any
 /// reasonable deployment ever needs; bounds memory).
@@ -116,15 +79,11 @@ public const ARGON2_VERSION:           Int = 0x13;
 
 @derive(Clone, Copy, Debug, Eq)
 public type Argon2idProfile is
-    /// **Sensitive** (REGISTRY DEFAULT, OWASP recommendation):
-    /// m=19_456 KiB (19 MiB), t=2, p=1.  Wall-clock ~500ms on a
-    /// 2024-era 4 GHz x86 core.
+    /// Sensitive uses 19_456 KiB (19 MiB), two iterations and one lane.
     | Sensitive
-    /// **Interactive** (libsodium classic): m=65_536 KiB (64 MiB),
-    /// t=3, p=4.  Wall-clock ~180ms on modern 4-core desktop.
+    /// Interactive uses 65_536 KiB (64 MiB), three iterations and four lanes.
     | Interactive
-    /// **Paranoid** (KEK derivation, occasional use):
-    /// m=262_144 KiB (256 MiB), t=8, p=1.  Wall-clock ~5s.
+    /// Paranoid uses 262_144 KiB (256 MiB), eight iterations and one lane.
     | Paranoid
     /// **Custom** — operator-supplied; subject to the same floor
     /// checks as the named profiles.
@@ -209,8 +168,7 @@ public type Argon2idHasher is {
 };
 
 implement Argon2idHasher {
-    /// Build a hasher from a tuned profile.  Salt + tag default to
-    /// 16 bytes (PHC convention; matches Argon2 reference impl).
+    /// Build a profile with a 16-byte salt and a 32-byte tag.
     public fn from_profile(profile: Argon2idProfile) -> Result<Argon2idHasher, PasswordHashError> {
         let params = params_from_profile(&profile);
         validate_params(&params)?;
@@ -221,7 +179,7 @@ implement Argon2idHasher {
         })
     }
 
-    /// Convenience — the registry-canonical hasher (OWASP Sensitive).
+    /// Select the Sensitive profile.
     public fn owasp_sensitive() -> Argon2idHasher {
         Argon2idHasher.from_profile(Argon2idProfile.Sensitive).unwrap()
     }
@@ -277,41 +235,53 @@ fn encode_phc(params: &Argon2idParams, salt: &[Byte], tag: &[Byte]) -> Text {
 }
 
 fn parse_phc(phc: &Text) -> Result<ParsedPhc, PasswordHashError> {
-    let parts = phc.split_char('$').filter(|s| !s.is_empty());
-    if parts.len() != 5 { return Result.Err(PasswordHashError.MalformedHash); }
-    if parts[0].as_str() != "argon2id" {
-        return Result.Err(PasswordHashError.UnsupportedBackend(parts[0].clone()));
+    // Preserve empty segments. Exactly one leading '$' precedes five fields.
+    let parts = phc.split_char('$');
+    if parts.len() != 6 || !parts[0].is_empty() || parts[1].is_empty() {
+        return Result.Err(PasswordHashError.MalformedHash);
     }
-    // Version segment.
-    let v_seg = parts[1].clone();
-    if !v_seg.starts_with("v=") { return Result.Err(PasswordHashError.MalformedHash); }
-    let v_val: Int = v_seg.substring(2, v_seg.len()).parse_int()
-        .map_err(|_| PasswordHashError.MalformedHash)?;
-    if v_val != ARGON2_VERSION { return Result.Err(PasswordHashError.MalformedHash); }
+    if parts[1].as_str() != "argon2id" {
+        return Result.Err(PasswordHashError.UnsupportedBackend(parts[1].clone()));
+    }
+    if parts[2] != f"v={ARGON2_VERSION}" {
+        return Result.Err(PasswordHashError.MalformedHash);
+    }
 
-    // Parameters segment: m=...,t=...,p=...
-    let mut memory_kib: Int = 0;
-    let mut iterations: Int = 0;
-    let mut parallelism: Int = 0;
-    for kv in parts[2].split_char(',') {
+    // Preserve the accepted parameter orderings and require each key once.
+    let mut memory_kib: Maybe<Int> = Maybe.None;
+    let mut iterations: Maybe<Int> = Maybe.None;
+    let mut parallelism: Maybe<Int> = Maybe.None;
+    for kv in parts[3].split_char(',') {
         let kv_bytes = kv.as_bytes();
         if kv_bytes.len() < 3 || kv_bytes[1] != b'=' {
             return Result.Err(PasswordHashError.MalformedHash);
         }
-        let key  = kv.substring(0, 1);
-        let v_text = kv.substring(2, kv.len());
-        let v_int: Int = v_text.parse_int().map_err(|_| PasswordHashError.MalformedHash)?;
+        let key = kv.substring(0, 1);
+        let value = match kv.substring(2, kv.len()).parse_int() {
+            Result.Ok(number) => number,
+            Result.Err(_) => return Result.Err(PasswordHashError.MalformedHash),
+        };
         match key.as_str() {
-            "m" => memory_kib  = v_int,
-            "t" => iterations  = v_int,
-            "p" => parallelism = v_int,
-            _   => return Result.Err(PasswordHashError.MalformedHash),
+            "m" if memory_kib.is_none() => memory_kib = Maybe.Some(value),
+            "t" if iterations.is_none() => iterations = Maybe.Some(value),
+            "p" if parallelism.is_none() => parallelism = Maybe.Some(value),
+            _ => return Result.Err(PasswordHashError.MalformedHash),
         }
     }
-    let params = Argon2idParams { memory_kib, iterations, parallelism };
+    let params = match (memory_kib, iterations, parallelism) {
+        (Maybe.Some(m), Maybe.Some(t), Maybe.Some(p)) =>
+            Argon2idParams { memory_kib: m, iterations: t, parallelism: p },
+        _ => return Result.Err(PasswordHashError.MalformedHash),
+    };
 
-    let salt = base64.decode_url_no_pad(&parts[3]).map_err(|_| PasswordHashError.EncodingError)?;
-    let tag  = base64.decode_url_no_pad(&parts[4]).map_err(|_| PasswordHashError.EncodingError)?;
+    let salt = match base64.decode_url_no_pad(&parts[4]) {
+        Result.Ok(bytes) => bytes,
+        Result.Err(_) => return Result.Err(PasswordHashError.EncodingError),
+    };
+    let tag = match base64.decode_url_no_pad(&parts[5]) {
+        Result.Ok(bytes) => bytes,
+        Result.Err(_) => return Result.Err(PasswordHashError.EncodingError),
+    };
     if salt.len() < ARGON2_MIN_SALT_BYTES || salt.len() > ARGON2_MAX_SALT_BYTES {
         return Result.Err(PasswordHashError.MalformedHash);
     }
@@ -330,7 +300,7 @@ fn generate_salt(n: Int) -> Result<List<Byte>, PasswordHashError> {
         return Result.Err(PasswordHashError.WeakParameters(
             f"argon2id: salt {n} bytes outside [{ARGON2_MIN_SALT_BYTES}, {ARGON2_MAX_SALT_BYTES}]"));
     }
-    @intrinsic("verum.crypto.random_bytes", n)
+    Result.Ok(secure_random_bytes(n))
 }
 
 // =============================================================================
@@ -349,24 +319,8 @@ fn ct_eq_bytes(a: &[Byte], b: &[Byte]) -> Bool {
 }
 
 // =============================================================================
-// Core KDF — delegates to the runtime-provided intrinsic
+// Derivation remains unavailable until a backend passes known-answer tests.
 // =============================================================================
-//
-// **Why an intrinsic.** Argon2id is a memory-hard function whose
-// performance hinges on tight memory access patterns + the BLAKE2b
-// permutation.  A pure-Verum implementation runs ~50× slower than
-// the reference C implementation due to bytecode dispatch overhead,
-// which would push our `Sensitive` profile from 500ms (target) to
-// 25s — operationally untenable for the login flow.
-//
-// The intrinsic is provided by the kernel's crypto runtime and
-// follows the standard pattern used by `sha256_digest`, `p256_sign`,
-// etc.  Inputs + outputs are concretely-sized byte arrays; no
-// pointer / handle abstractions are involved.
-//
-// **Safety.** The intrinsic implementation MUST be RFC 9106-faithful
-// — full Argon2id KAT vectors from RFC 9106 §C are pinned in
-// `tests/argon2id_rfc9106_kat.vr`.
 
 fn argon2id_derive(
     password: &[Byte],
@@ -378,20 +332,6 @@ fn argon2id_derive(
         return Result.Err(PasswordHashError.WeakParameters(
             f"argon2id: tag {tag_len} outside [{ARGON2_MIN_TAG_BYTES}, {ARGON2_MAX_TAG_BYTES}]"));
     }
-    // `verum.argon2id.derive` is NOT registered in the intrinsic
-    // table — measured 2026-08-07: zero occurrences of "argon2" in
-    // `crates/`, in either tier. An unregistered `@intrinsic` does not
-    // fail: it lowers to `LoadNil`, so this function used to return a
-    // nil tag and report success. A password store that silently
-    // derives nothing is worse than one that refuses, and this module
-    // is re-exported from `core.security.password_hash` as "the
-    // OWASP-recommended default", so callers had every reason to pick
-    // it.
-    //
-    // `UnsupportedBackend` is what the error type exists for. It stays
-    // until the memory-hard core is real — RFC 9106 with the §C KAT
-    // vectors pinned — and the check is that `tests/
-    // argon2id_rfc9106_kat.vr` passes, not that this line is deleted.
     let _ = (password, salt, params);
     Result.Err(PasswordHashError.UnsupportedBackend(
         f"argon2id: no memory-hard backend in this build (requested tag {tag_len} bytes); use Pbkdf2Sha256Hasher"))
