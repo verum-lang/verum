@@ -123,6 +123,42 @@ impl FunctionInfo {
 }
 
 impl VbcCodegen {
+    /// Archive lookup publishes constructor bindings before the consumer
+    /// allocates its local type IDs. Complete only bindings selected from this
+    /// exact declaration. Ordinary functions and same-named peers stay intact.
+    pub(super) fn relocate_nominal_constructor(
+        &mut self,
+        owner: &str,
+        source: &TypeDescriptor,
+        local: TypeId,
+    ) {
+        let Some(leaf) = owner.rsplit('.').next() else { return };
+        let selected = |info: &FunctionInfo| {
+            info.return_type_name.as_deref() == Some(owner)
+                && info.nominal_constructor_type() == Some(source.id)
+        };
+        let names = [owner, leaf];
+        if !names.iter().any(|name| self.ctx.functions.get(*name).is_some_and(selected)) {
+            return;
+        }
+        let Some(target) = self.type_by_id(local) else { return };
+        if !target.exports_value_constructor()
+            || self.type_declaration_identity(target).as_deref() != Some(owner)
+        {
+            return;
+        }
+        let constructor = FunctionInfo::for_nominal_constructor(target, owner.into(), |id| {
+            self.ctx.strings.get(id.0 as usize).map(|name| name.as_str())
+        });
+        for name in names {
+            if let Some(binding) = self.ctx.functions.get_mut(name)
+                && selected(binding)
+            {
+                *binding = constructor.clone();
+            }
+        }
+    }
+
     pub(super) fn register_nominal_constructor(
         &mut self,
         id: TypeId,

@@ -162,8 +162,11 @@ fn qualified_constructors_execute_after_source_archive_and_wire() {
 }
 
 fn execute(archive: &VbcArchive, source: &str) {
+    execute_in(VbcCodegen::with_config(CodegenConfig::new("app")), archive, source);
+}
+
+fn execute_in(mut codegen: VbcCodegen, archive: &VbcArchive, source: &str) {
     let app = Parser::new(source).parse_module().unwrap();
-    let mut codegen = VbcCodegen::with_config(CodegenConfig::new("app"));
     ArchiveCtxCache::new(&archive)
         .apply_lazy_with_types(&mut codegen, &app, &[])
         .unwrap();
@@ -318,6 +321,30 @@ const MOUNTED_VALUES: &str = r#"
     implement Marker { public fn extra(&self) -> Int { 12 } }
     public fn offset() -> Int { 73 }
 "#;
+
+#[test]
+fn a_shifted_constructor_uses_the_consumer_type_table() {
+    let archive = compile_provider(MOUNTED_VALUES, "").unwrap();
+    let sibling = Parser::new(
+        "module other; public type Marker is (Bool); public type Pad is (Int);",
+    )
+    .parse_module()
+    .unwrap();
+    let other = VbcCodegen::with_config(CodegenConfig::new("other"))
+        .compile_module(&sibling)
+        .unwrap();
+    for selected in ["Marker", "Marker as Chosen"] {
+        let mut codegen = VbcCodegen::with_config(CodegenConfig::new("app"));
+        codegen.initialize();
+        codegen.import_archive_module_types(&other);
+        let name = selected.split_whitespace().last().unwrap();
+        let source = format!(
+            "module app; mount core.provider.{{{selected}, LIMIT}};
+             fn main() -> Int {{ let item = {name}; LIMIT + item.extra() }}"
+        );
+        execute_in(codegen, &archive, &source);
+    }
+}
 
 #[test]
 fn archived_data_reads_keep_their_declarations_and_callable_neighbors() {

@@ -26059,10 +26059,13 @@ impl VbcCodegen {
             let Some(&local) = type_id_remap.get(&source.id.0) else {
                 continue;
             };
-            let Some(target) = self.type_by_id(crate::types::TypeId(local)) else {
+            let Some(owner) = bootstrap_types::identity(module, source) else {
                 continue;
             };
-            let Some(owner) = bootstrap_types::identity(module, source) else {
+            if source.exports_value_constructor() {
+                self.relocate_nominal_constructor(&owner, source, TypeId(local));
+            }
+            let Some(target) = self.type_by_id(crate::types::TypeId(local)) else {
                 continue;
             };
             let Some(simple) = self.ctx.strings.get(target.name.0 as usize) else {
