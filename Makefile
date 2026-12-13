@@ -484,6 +484,7 @@ check-reexport-names: ## Gate (A135): a `public mount .leaf.{…}` may not name 
 	python3 scripts/ci/check_reexport_names_exist.py
 
 check-inventory: ## Gate (T0220): core-tests/INVENTORY.md structural integrity (rows unique, row<->dir bijection, status tokens)
+	python3 scripts/ci/tests/test_inventory_counts.py
 	python3 scripts/ci/check_inventory.py --structural-only
 
 check-name-census: ## Ratchet (T0690): name-keyed identity surfaces may only shrink (DefId migration)

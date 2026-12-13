@@ -20,8 +20,10 @@ STRUCTURAL (no test run needed — `--structural-only`):
           **regression-only**             -> claims interp-green
                                              (regression scope)
           **partial**                     -> claims a mixed state
+          **unverified**                  -> no run recorded
       A row with no token is UNCLAIMED and fails S4 (silent rows are
       exactly how false-green enters the table).
+  S5  a current count of ignored tests must match the direct suite files.
 
 LIVENESS (needs a results file from a real suite run):
   L1  a module whose row claims interp-green (stable/complete/
@@ -75,9 +77,10 @@ TOKEN_RE = re.compile(
 )
 GREEN_CLAIMS = {"stable", "complete", "regression-only"}
 # S5 — a row's own statement of how many `@ignore` pins it has.
-PIN_CLAIM = re.compile(r"(\d+)\s+@ignore")
+# Exclude issue identifiers and ranges such as H3-2 or TLS13-1..3.
+PIN_CLAIM = re.compile(r"(?<![\w.-])(\d+)\s+@ignore(?:d)?\b")
+IGNORE_ATTRIBUTE = re.compile(r"^\s*@ignore\b", re.M)
 PIN_HISTORICAL = re.compile(r"prior prose kept|ORIGINAL DETAIL|was:|formerly", re.I)
-PIN_BASELINE = 21
 # Explicit numeric green claims, most-specific first.
 #
 # The third pattern used to demand a LITERAL `0 failed`, which blinded
@@ -235,8 +238,6 @@ def main() -> int:
             f"*_test.vr but INVENTORY.md has no `{d}` row"
         )
 
-    pin_mismatches: list[str] = []
-
     # S4 — every row carries a recognized status token.
     for lineno, module, token, _cnt in rows:
         if token is None:
@@ -272,23 +273,15 @@ def main() -> int:
         if not d.is_dir():
             continue
         actual = sum(
-            len(re.findall(r"^\s*@ignore", f.read_text(errors="ignore"), re.M))
+            len(IGNORE_ATTRIBUTE.findall(f.read_text()))
             for f in d.glob("*.vr")
         )
         claimed = int(m.group(1))
         if claimed != actual:
-            pin_mismatches.append(
+            findings.append(
                 f"S5 pin count `{module}` (line {lineno}) states {claimed} "
                 f"@ignore pin(s), the module's own files carry {actual}"
             )
-    if len(pin_mismatches) > PIN_BASELINE:
-        findings.extend(pin_mismatches)
-    elif pin_mismatches:
-        print(
-            f"check-inventory: {len(pin_mismatches)} pin-count mismatch(es), "
-            f"baseline {PIN_BASELINE} — not failing; lower the baseline as they "
-            f"are fixed"
-        )
 
     if not args.structural_only:
         if args.results is None:
