@@ -248,3 +248,177 @@ mod codegen {
         );
     }
 }
+
+#[test]
+fn large_shared_preludes_keep_distinct_source_environments() {
+    // Merging dependencies repeats the same imports in many lexical scopes.
+    // The target bytes alone exceed the entire extension record budget.
+    let mut module = VbcModule::new("client".into());
+    let mut prelude = OrderedMap::new();
+    for index in 0..128 {
+        prelude.insert(
+            Text::from(format!("Name{index}")),
+            Some(Text::from(format!(
+                "library.public.declarations.Type{index:04}"
+            ))),
+        );
+    }
+    for owner in 0..1024 {
+        let mut scope = prelude.clone();
+        let target = match owner % 4 {
+            0 => Some("left.Token".into()),
+            1 => Some("right.Token".into()),
+            2 => None,
+            _ => {
+                scope.remove(&Text::from("Name0"));
+                None
+            }
+        };
+        scope.insert("Local".into(), target);
+        module
+            .declaration_type_bindings
+            .insert(format!("client.n{owner}").into(), scope);
+    }
+    module
+        .declaration_type_bindings
+        .insert("client.empty".into(), OrderedMap::new());
+    let expected = &module.declaration_type_bindings;
+    for bytes in [
+        serialize_module(&module).unwrap(),
+        serialize_archive_member(&module).unwrap(),
+    ] {
+        assert!(bytes.len() < 4 * 1024 * 1024);
+        let decoded = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+        assert_eq!(&decoded.declaration_type_bindings, expected);
+        assert_eq!(serialize_module(&decoded).unwrap(), bytes);
+        let mut earlier = bytes;
+        earlier[6..8].copy_from_slice(&143_u16.to_le_bytes());
+        let error = deserialize_module(&earlier).unwrap_err().to_string();
+        assert!(error.contains("indexed bindings require VBC"), "{error}");
+    }
+}
+
+#[test]
+fn small_and_unshared_tables_preserve_the_original_wire() {
+    for size in [4, 80_000] {
+        let value = "a".repeat(size);
+        let mut module = VbcModule::new("api".into());
+        module.declaration_type_bindings.insert(
+            "api".into(),
+            OrderedMap::from_iter([("Name".into(), Some(value.clone().into()))]),
+        );
+        let mut bytes = serialize_module(&module).unwrap();
+        assert!(bytes.ends_with(format!(r#"[["api",[["Name","{value}"]]]]"#).as_bytes()));
+        bytes[6..8].copy_from_slice(&143_u16.to_le_bytes());
+        assert_eq!(
+            deserialize_module(&bytes)
+                .unwrap()
+                .declaration_type_bindings,
+            module.declaration_type_bindings
+        );
+    }
+}
+
+// Replace only the trailing binding record with another payload of exactly
+// the same size, leaving header offsets and the record length intact.
+fn forged_binding_error(payload: &str) -> Text {
+    const EMPTY: &str = r#"[["a",[["x",""]]]]"#;
+    let padding = "p".repeat(payload.len() - EMPTY.len());
+    let mut module = VbcModule::new("api".into());
+    module.declaration_type_bindings.insert(
+        "a".into(),
+        OrderedMap::from_iter([("x".into(), Some(padding.clone().into()))]),
+    );
+    let mut bytes = serialize_module(&module).unwrap();
+    let original = format!(r#"[["a",[["x","{padding}"]]]]"#);
+    assert!(bytes.ends_with(original.as_bytes()));
+    let start = bytes.len() - payload.len();
+    bytes[start..].copy_from_slice(payload.as_bytes());
+    deserialize_module(&bytes)
+        .expect_err("forged binding record")
+        .to_string()
+        .into()
+}
+
+#[test]
+fn indexed_records_reject_unowned_or_ambiguous_evidence() {
+    for (record, expected) in [
+        (
+            r#"{"entries":[],"scopes":[["a",[0]]]}"#,
+            "invalid dictionary reference",
+        ),
+        (
+            r#"{"entries":[["n",null]],"scopes":[["a",[4294967295]]]}"#,
+            "invalid dictionary reference",
+        ),
+        (
+            r#"{"entries":[["n",null]],"scopes":[["a",[]]]}"#,
+            "unreferenced dictionary entry",
+        ),
+        (
+            r#"{"entries":[["a",null],["b",null]],"scopes":[["s",[1,0]]]}"#,
+            "out-of-order dictionary reference",
+        ),
+        (
+            r#"{"entries":[["x",null],["x",null]],"scopes":[["a",[0]],["b",[1]]]}"#,
+            "duplicate dictionary entry",
+        ),
+        (
+            r#"{"entries":[["n",null]],"scopes":[["a",[0,0]]]}"#,
+            "duplicate lexical binding",
+        ),
+        (
+            r#"{"entries":[["n",null],["n","t"]],"scopes":[["a",[0,1]]]}"#,
+            "duplicate lexical binding",
+        ),
+        (
+            r#"{"entries":[],"scopes":[["a",[]],["a",[]]]}"#,
+            "duplicate declaration owner",
+        ),
+        (
+            r#"{"entries":[],"scopes":[["",[]]]}"#,
+            "empty declaration owner",
+        ),
+        (
+            r#"{"entries":[["x",""]],"scopes":[["a",[0]]]}"#,
+            "empty binding name or target",
+        ),
+        (r#"{"entries":[],"scopes":[],"extra":[]}"#, "unknown field"),
+    ] {
+        let error = forged_binding_error(record);
+        assert!(error.contains(expected), "{record}: {error}");
+    }
+}
+
+#[test]
+fn small_indexed_records_cannot_expand_past_the_replay_budget() {
+    use verum_common::List;
+    let target = "x".repeat(256 * 1024);
+    let scopes: List<_> = (0..64).map(|id| (format!("client.n{id}"), [0])).collect();
+    let payload = serde_json::json!({"entries": [["x",target]], "scopes": scopes}).to_string();
+    assert!(payload.len() < 512 * 1024);
+    assert!(forged_binding_error(&payload).contains("expansion budget exceeded"));
+
+    let mut source = VbcModule::new("client".into());
+    for (owner, _) in scopes {
+        source.declaration_type_bindings.insert(
+            owner.into(),
+            OrderedMap::from_iter([("x".into(), Some(target.clone().into()))]),
+        );
+    }
+    let error =
+        serialize_module(&source).expect_err("writer must respect the same expansion budget");
+    assert!(
+        error.to_string().contains("expansion budget exceeded"),
+        "{error}"
+    );
+
+    let entries: List<_> = (0..512)
+        .map(|id| (format!("n{id}"), None::<Text>))
+        .collect();
+    let refs: List<_> = (0..512).collect();
+    let scopes: List<_> = (0..1024).map(|id| (format!("s{id}"), &refs)).collect();
+    let many = serde_json::json!({"entries": entries, "scopes": scopes}).to_string();
+    assert!(many.len() < 4 * 1024 * 1024);
+    assert!(forged_binding_error(&many).contains("expansion budget exceeded"));
+}

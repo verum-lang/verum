@@ -2506,6 +2506,7 @@ impl<'a> Deserializer<'a> {
      }
      result.declaration_type_bindings = crate::declaration_bindings_codec::decode(
          &self.data[self.offset..self.offset + len],
+         self.header.as_ref().map_or(0, |header| header.version_minor),
      )?;
      self.offset += len;
      if self.offset != extensions_end {
