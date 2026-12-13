@@ -2118,6 +2118,42 @@ impl SymbolGraph {
         }
     }
 
+    /// A receiver selector emitted after type checking may now have a
+    /// fully qualified descriptor name. Seed the graph with that name only
+    /// when the two trailing segments identify a single declaration. Keep
+    /// ambiguous selectors out of the first-wins registration pass even
+    /// when some other seed reaches both of their defining modules.
+    fn promoted_method_selectors(
+        &self,
+        seeds: &mut HashSet<String>,
+        archive: &VbcArchive,
+    ) -> List<(Text, Text)> {
+        let mut selectors = List::new();
+        seeds.retain(|name| {
+            let Some((receiver, leaf)) = name.split_once('.') else { return true };
+            if receiver.is_empty() || leaf.is_empty() || leaf.contains('.')
+                || self.baked.function_index(name).is_some()
+            {
+                return true;
+            }
+            let Some(indices) = self.baked.leaf_matches(leaf) else { return true };
+            let mut candidates = indices.filter(|&index| {
+                self.baked.function_name(index).strip_suffix(name.as_str())
+                    .is_some_and(|prefix| prefix.ends_with('.'))
+            });
+            let Some(index) = candidates.next() else { return true };
+            if candidates.next().is_none()
+                && let Some(entry) = archive.index.get(self.baked.module_of_index(index) as usize)
+            {
+                let key = merge_module_and_simple_name(&entry.name, self.baked.function_name(index));
+                selectors.push((Text::from(name.as_str()), Text::from(key)));
+            }
+            false
+        });
+        seeds.extend(selectors.iter().map(|(_, key)| key.to_string()));
+        selectors
+    }
+
     /// Returns the archive entry name that defines `qualified_name`,
     /// if any. Used by the type-import side to find the canonical
     /// type-bearing module.
@@ -2766,16 +2802,6 @@ impl<'a> ArchiveCtxCache<'a> {
         Ok(imported)
     }
 
-    /// Combined function- AND type-table import in a single archive
-    /// walk.  Replaces the `apply_lazy` + `import_types_for_module`
-    /// pair when the caller has access to both `&mut VbcCodegen` and
-    /// the cache — each archive module decodes ONCE instead of twice,
-    /// halving the cold-start archive-load cost on cache misses.
-    ///
-    /// Behaves as the union of the two helpers: lazy filtering on
-    /// `wanted_module_prefixes`, function registration with id remap
-    /// (Pass 3 + 4 from `register_module_filtered`) AND type-table
-    /// import via `import_archive_module_types`.
     /// T0706 — WANTED-HARVEST-POST-TYPECHECK second pass.  The primary
     /// pass harvests names from the RAW AST, so a method reachable only
     /// through a resolved receiver type never enters the keep set — the
@@ -2797,7 +2823,7 @@ impl<'a> ArchiveCtxCache<'a> {
         }
         // Names already resolvable in ctx (registered AND with a merged
         // body, or an intrinsic intercept) don't need supplemental work.
-        let unresolved: std::collections::HashSet<String> = extra_wanted
+        let mut unresolved: HashSet<String> = extra_wanted
             .into_iter()
             .filter(|n| codegen.ctx_mut().lookup_function(n).is_none())
             .collect();
@@ -2805,6 +2831,7 @@ impl<'a> ArchiveCtxCache<'a> {
             return Ok(0);
         }
         let graph = self.graph()?;
+        let selectors = graph.promoted_method_selectors(&mut unresolved, archive);
         // No AST here — `extra_wanted` arrives as bare names that could
         // NOT be resolved in ctx, so their provenance is unknown and the
         // seed cap must not apply: this path exists precisely to find
@@ -2879,6 +2906,24 @@ impl<'a> ArchiveCtxCache<'a> {
             if merge_module_bodies(codegen, module, &func_id_remap)? > 0 {
                 merged_entries += 1;
             }
+        }
+        // The graph supplies reachability only. Bind the dispatch alias
+        // from the imported declaration after its signature and body have
+        // been remapped. A similarly named module function is not a method.
+        let ctx = codegen.ctx_mut();
+        for (selector, key) in selectors {
+            let Some(info) = ctx.lookup_function(key.as_str()).cloned() else { continue };
+            let Some(parent) = info.parent_type_name.as_deref() else { continue };
+            if info.variant_tag.is_some()
+                || parent.rsplit('.').next() != selector.split_once('.').map(|(ty, _)| ty)
+                || ctx.lookup_function(selector.as_str()).is_some()
+            {
+                continue;
+            }
+            if let Some(defaults) = ctx.function_param_defaults.get(key.as_str()).cloned() {
+                ctx.function_param_defaults.insert(selector.to_string(), defaults);
+            }
+            ctx.register_function(selector.to_string(), info);
         }
         if let Ok(filter) = std::env::var("VERUM_TRACE_WANTED") {
             eprintln!(

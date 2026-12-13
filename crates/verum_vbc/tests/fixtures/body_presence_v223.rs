@@ -19,6 +19,10 @@ pub fn module_bytes() -> List<u8> {
     ];
     let mut bytes = List::new();
     bytes.resize(HEADER, 0u8);
+    // The v2.23 writer assigned offset zero to its first interned string.
+    // Intern "" first for the unambiguous legacy case. string_identity
+    // separately rejects old tables that put a real name at that offset.
+    bytes.extend_from_slice(&0u32.to_le_bytes());
     let mut strings = List::new();
     for string in STRINGS {
         strings.push((bytes.len() - HEADER) as u32);

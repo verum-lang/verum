@@ -38,8 +38,8 @@ fn source_declarations_distinguish_empty_expression_and_forward_bodies() {
         ("body_presence.forward", false),
         ("body_presence.empty", true),
         ("body_presence.value", true),
-        ("USize.forward", false),
-        ("USize.empty", true),
+        ("body_presence.USize.forward", false),
+        ("body_presence.USize.empty", true),
     ] {
         let function = descriptor(&module, name);
         assert!(function.bytecode_length > 0, "{name} contains emitted code");
