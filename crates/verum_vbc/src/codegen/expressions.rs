@@ -42496,23 +42496,27 @@ impl VbcCodegen {
             | InlineSequenceId::RawStoreI32
             | InlineSequenceId::RawLoadI64
             | InlineSequenceId::RawStoreI64
+            | InlineSequenceId::SleepNanosStatus
             | InlineSequenceId::SleepNanosSeq
             | InlineSequenceId::SleepMillisSeq
             | InlineSequenceId::RealtimeNanosSeq => {
                 let time_sub: Option<u8> = match seq_id {
-                    InlineSequenceId::SleepNanosSeq => Some(0x03),  // TimeSubOpcode::SleepNanos
+                    InlineSequenceId::SleepNanosSeq | InlineSequenceId::SleepNanosStatus => {
+                        Some(crate::instruction::TimeSubOpcode::SleepNanos as u8)
+                    }
                     InlineSequenceId::SleepMillisSeq => Some(0x06), // TimeSubOpcode::SleepMillis
                     InlineSequenceId::RealtimeNanosSeq => Some(0x01), // TimeSubOpcode::RealtimeNanos
                     _ => None,
                 };
                 let mut operands = Vec::<u8>::new();
                 // The sleep handlers take ONLY the duration operand — no
-                // dst (return_count 0); writing a dst here would be read
+                // dst, even for a status result. A dst would be read
                 // as the duration.  Every other id in this arm uses the
                 // dst-first convention.
                 let takes_dst = !matches!(
                     seq_id,
-                    InlineSequenceId::SleepNanosSeq | InlineSequenceId::SleepMillisSeq
+                    InlineSequenceId::SleepNanosSeq | InlineSequenceId::SleepNanosStatus
+                        | InlineSequenceId::SleepMillisSeq
                 );
                 if takes_dst {
                     Self::write_reg(&mut operands, dest.0);
@@ -42521,8 +42525,21 @@ impl VbcCodegen {
                     Self::write_reg(&mut operands, arg.0);
                 }
                 if let Some(sub_op) = time_sub {
-                    // Time family — its honest home (T0852).
+                    let status = matches!(seq_id, InlineSequenceId::SleepNanosStatus);
+                    if status
+                        && (args.len() != 1
+                            || declared_return.is_some_and(|ty| {
+                                *ty != crate::types::TypeRef::Concrete(crate::types::TypeId::INT)
+                            }))
+                    {
+                        return Err(CodegenError::unsupported_expr(
+                            "time_sleep_nanos expects one duration and an Int result",
+                        ));
+                    }
                     self.ctx.emit(Instruction::TimeExtended { sub_op, operands });
+                    if status {
+                        self.ctx.emit(Instruction::LoadI { dst: dest, value: 0 });
+                    }
                 } else {
                     use crate::instruction::MemSubOpcode as M;
                     let sub_op: u8 = match seq_id {

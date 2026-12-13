@@ -2426,13 +2426,6 @@ fn try_dispatch_intrinsic_named(
                 .as_nanos() as i64;
             Ok(Some(Value::from_i64(nanos)))
         }
-        "__time_sleep_nanos_raw" => {
-            let ns = get_i64_arg(state, 0);
-            if ns > 0 {
-                std::thread::sleep(std::time::Duration::from_nanos(ns as u64));
-            }
-            Ok(Some(Value::from_i64(0)))
-        }
         "__time_now_ms_raw" => {
             use std::time::{SystemTime, UNIX_EPOCH};
             let ms = SystemTime::now()

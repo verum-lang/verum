@@ -1484,6 +1484,8 @@ pub enum InlineSequenceId {
     /// sleep_ns (TimeSleepNanos 0x73) / sleep_ms (TimeSleepMillis 0x76) /
     /// realtime_nanos (TimeRealtimeNanos 0x71)
     SleepNanosSeq,
+    /// Sleep for the signed nanosecond count and return the OS facade's Int status.
+    SleepNanosStatus,
     /// `sleep_ms` — sleep for whole milliseconds (TimeSleepMillis 0x76).
     SleepMillisSeq,
     /// `realtime_nanos` — wall-clock time in nanoseconds (TimeRealtimeNanos 0x71).
@@ -1995,7 +1997,7 @@ impl Intrinsic {
                 | InlineSequenceId::RealtimeNanos | InlineSequenceId::RealtimeNanosSeq
                 | InlineSequenceId::TimeMonotonicMicros | InlineSequenceId::TimeMonotonicMillis
                 | InlineSequenceId::TimeUnixTimestamp | InlineSequenceId::SleepNanosSeq
-                | InlineSequenceId::SleepMillisSeq | InlineSequenceId::TimeSleepMs
+                | InlineSequenceId::SleepNanosStatus | InlineSequenceId::SleepMillisSeq | InlineSequenceId::TimeSleepMs
                 | InlineSequenceId::TimeSleepUs | InlineSequenceId::TimeSleepDuration
                 | InlineSequenceId::SpinHintSeq,
             )
@@ -7131,6 +7133,16 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
     // sleeps returned instantly via the declaration stubs and
     // realtime_nanos read nil.  Routed to the existing 0x71/0x73 handlers
     // plus the new 0x76 millisecond form.
+    Intrinsic {
+        name: "time_sleep_nanos",
+        category: IntrinsicCategory::Time,
+        hints: &[IntrinsicHint::IoEffect, IntrinsicHint::Inline],
+        param_count: 1,
+        return_count: 1,
+        strategy: CodegenStrategy::InlineSequence(InlineSequenceId::SleepNanosStatus),
+        mlir_op: None,
+        doc: "Sleep for a positive nanosecond count and return zero",
+    },
     Intrinsic {
         name: "sleep_ns",
         category: IntrinsicCategory::Memory,

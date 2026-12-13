@@ -11799,7 +11799,6 @@ fn lower_call<'ctx>(
     || bare_name == "__waitgroup_wait_raw"
     || bare_name == "__waitgroup_destroy_raw"
     || bare_name == "__time_monotonic_nanos_raw"
-    || bare_name == "__time_sleep_nanos_raw"
     || func_name == "ilog2"
     {
         let i64_type = ctx.types().i64_type();
@@ -12070,19 +12069,6 @@ fn lower_call<'ctx>(
                     .basic()
                     .unwrap_or_else(|| i64_type.const_int(0, false).into());
                 ctx.set_register(dst.0, result);
-                return Ok(());
-            }
-
-            "__time_sleep_nanos_raw" => {
-                // __time_sleep_nanos_raw(nanos: Int) -> Int (0)
-                let nanos_val = as_i64(ctx, ctx.get_register(args.start.0)?, "ns_i64")?;
-                let void_type = ctx.types().void_type();
-        let fn_type = void_type.fn_type(&[i64_type.into()], false);
-        let sleep_fn = super::error::get_or_declare_function(module, "verum_time_sleep_nanos", fn_type);
-                ctx.builder()
-                    .build_call(sleep_fn, &[nanos_val.into()], "")
-                    .or_llvm_err()?;
-                ctx.set_register(dst.0, i64_type.const_int(0, false).into());
                 return Ok(());
             }
 

@@ -3613,13 +3613,29 @@ impl IntrinsicLowering {
                 region: None,
             }),
             InlineSequenceId::SleepNanosSeq
-            | InlineSequenceId::SleepMillisSeq => self.emit(MlirOp {
-                name: "verum.time.sleep".to_string(),
-                attrs: vec![],
-                result_types: vec![],
-                operands: operands.to_vec(),
-                region: None,
-            }),
+            | InlineSequenceId::SleepNanosStatus
+            | InlineSequenceId::SleepMillisSeq => {
+                self.emit(MlirOp {
+                    name: "verum.time.sleep".to_string(),
+                    attrs: vec![],
+                    result_types: vec![],
+                    operands: operands.to_vec(),
+                    region: None,
+                });
+                if !matches!(seq_id, InlineSequenceId::SleepNanosStatus) {
+                    return None;
+                }
+                self.emit(MlirOp {
+                    name: "arith.constant".to_string(),
+                    attrs: vec![MlirAttr {
+                        name: "value".to_string(),
+                        value: MlirAttrValue::Integer(0),
+                    }],
+                    result_types: vec![MlirType::I64],
+                    operands: vec![],
+                    region: None,
+                })
+            }
             InlineSequenceId::WgNewSeq
             | InlineSequenceId::WgTryWaitSeq
             | InlineSequenceId::TlsGetBaseSeq
