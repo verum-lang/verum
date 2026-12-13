@@ -307,17 +307,16 @@ public unsafe fn slice_get_unchecked_mut<T>(slice: &mut [T], idx: USize) -> &mut
 // SECTION 5: Uninitialized Memory
 // =============================================================================
 
-/// Create uninitialized memory for type T
+/// Request uninitialized storage for T.
+/// A reference to T carries no proof that a write has taken place.
+/// For safe initialization tracking, start with `Maybe.None`, store a value
+/// with `replace`, check `is_some` and use `take` to leave the slot empty.
 /// Safety: Reading from the result is undefined behavior until initialized.
 public unsafe fn uninit<T>() -> T { @intrinsic("uninit") }
 
 /// Create zeroed memory for type T
 /// Safety: Zero bits may not be valid for all types.
 public unsafe fn zeroed<T>() -> T { @intrinsic("zeroed") }
-
-/// Check if memory is definitely initialized
-/// Note: This is conservative - may return false for initialized memory.
-public fn maybe_uninit_is_init<T>(val: &T) -> Bool { @intrinsic("maybe_uninit_is_init", val) }
 
 // =============================================================================
 // SECTION 6: Volatile Operations

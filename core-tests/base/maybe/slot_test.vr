@@ -1,0 +1,34 @@
+mount core.base.maybe.{Maybe};
+
+/// Presence belongs to the variant, even for a zero payload.
+@test
+fn test_explicit_slot_zero_is_consumed_once() {
+    let mut slot: Maybe<Int> = Maybe.None;
+    assert(slot.is_none());
+    assert(!slot.is_some());
+
+    let previous = slot.replace(0);
+    assert(previous.is_none());
+    assert(slot.is_some());
+    let taken = slot.take();
+    assert_eq(taken.unwrap(), 0);
+    assert(slot.is_none());
+    assert(slot.take().is_none());
+}
+
+@test
+fn test_explicit_slot_false_is_present() {
+    let mut slot: Maybe<Bool> = Maybe.Some(false);
+    assert(slot.is_some());
+    assert_eq(slot.take().unwrap(), false);
+    assert(slot.is_none());
+}
+
+@test
+fn test_explicit_slot_unit_is_present() {
+    let mut slot: Maybe<()> = Maybe.Some(());
+    assert(slot.is_some());
+    let taken = slot.take();
+    assert(taken.is_some());
+    assert(slot.is_none());
+}

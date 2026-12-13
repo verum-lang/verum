@@ -126,12 +126,16 @@ live allocation:
 * `slice_from_raw_parts[_mut]` / `slice_len` / `slice_as_ptr` /
   `slice_as_mut_ptr` / `slice_get_unchecked[_mut]` / `slice_subslice[_mut]` /
   `slice_split_at[_mut]`
-* `uninit` / `maybe_uninit_is_init`, `forget`, `drop_in_place`
+* `uninit`, `forget`, `drop_in_place`
 
 These need a harness that obtains a real `*const T`/`*mut T` (from a `List`/slice
 backing or the `mem` allocator) and round-trips through each op, on both tiers.
 Partly covered already by `core-tests/base/memory` + `core-tests/mem/*` (the
 CBGR safety layer).  Deep / delicate (unsafe); a focused follow-up.
+
+A reference to T cannot establish whether a write has taken place. For safe
+presence checks, `core-tests/base/maybe/slot_test.vr` covers explicit empty and
+occupied slots, including zero, false and unit payloads.
 
 ## 4. Cross-stdlib usage
 
