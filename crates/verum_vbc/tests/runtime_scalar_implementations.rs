@@ -91,6 +91,158 @@ fn an_inherent_source_is_not_permission_to_merge_incompatible_abi() {
     }
 }
 
+fn clone_declaration(spelling: &str) -> VbcModule {
+    let protocol = Parser::new(
+        "module core.base.protocols; public type Clone is protocol { fn clone(&self) -> Self; };",
+    )
+    .parse_module()
+    .unwrap();
+    let source = format!(
+        "module producer; mount core.base.protocols.Clone;
+         implement Clone for {spelling} {{ public fn clone(&self) -> {spelling} {{ *self }} }}
+         public fn unrelated(value: Int) -> Int {{ value }}"
+    );
+    let implementation = Parser::new(&source).parse_module().unwrap();
+    let files = [&protocol, &implementation];
+    let mut producer = strict("producer");
+    producer.collect_unit_declarations(&files).unwrap();
+    producer
+        .compile_unit_items(&files, verum_vbc::codegen::ItemFailurePolicy::Strict)
+        .unwrap();
+    wire(&producer.finalize_module_from_state().unwrap())
+}
+
+fn import_clone_bodies(sources: [&VbcModule; 2], visible: bool) -> VbcCodegen {
+    use verum_vbc::{FunctionId, codegen::context::FunctionInfo};
+    let mut client = strict("client");
+    let mut next = 5000;
+    let mut remaps = List::new();
+    for module in sources {
+        let mut remap = verum_common::Map::new();
+        for f in &module.functions {
+            let id = FunctionId(next);
+            next += 1;
+            let owner = f
+                .origin_module
+                .and_then(|id| module.get_string(id))
+                .unwrap_or(&module.name);
+            let name =
+                verum_vbc::module::qualify_module_name(owner, module.get_string(f.name).unwrap());
+            if visible {
+                client.ctx_mut().register_function(
+                    name,
+                    FunctionInfo {
+                        id,
+                        param_count: f.params.len(),
+                        ..Default::default()
+                    },
+                );
+            }
+            client.record_archive_function_descriptor(module, f, id);
+            remap.insert(f.id.0, id);
+        }
+        client.import_archive_module_types(module);
+        client.check_source_declaration_error().unwrap();
+        remaps.push(remap);
+    }
+    for (module, remap) in sources.into_iter().zip(remaps) {
+        let count = client.merge_archive_function_bodies(module, &remap.into_iter().collect());
+        client.check_source_declaration_error().unwrap();
+        assert_eq!(count, module.functions.len());
+    }
+    client
+}
+
+#[test]
+fn scalar_clone_uses_its_declared_spelling_until_runtime_assembly() {
+    for (spelling, alias) in [("Int", "Int64"), ("Float", "Float64"), ("Byte", "UInt8")] {
+        let producer = clone_declaration(spelling);
+        let sibling = carrier("sibling", alias);
+        let id = TypeId::from_well_known_scalar_name(spelling).unwrap();
+        let original = producer.get_type(id).unwrap();
+        let clone = producer
+            .get_function(verum_vbc::FunctionId(original.clone_fn.unwrap()))
+            .unwrap();
+        for sources in [[&producer, &sibling], [&sibling, &producer]] {
+            for visible in [true, false] {
+                let mut client = import_clone_bodies(sources, visible);
+                let before = wire(&client.finalize_module_from_state().unwrap());
+                let claims: List<_> = before.types.iter().filter(|ty| ty.id == id).collect();
+                assert_eq!(claims.len(), 2);
+                for ty in claims {
+                    assert_eq!(
+                        ty.clone_fn.is_some(),
+                        before.get_string(ty.name) == Some(spelling)
+                    );
+                }
+                let runtime = wire(&client.finalize_module().unwrap());
+                assert_eq!(runtime.types.iter().filter(|ty| ty.id == id).count(), 1);
+                let ty = runtime.get_type(id).unwrap();
+                let selected = ty.clone_fn.unwrap();
+                let body = runtime
+                    .get_function(verum_vbc::FunctionId(selected))
+                    .unwrap();
+                assert_eq!(body.parent_type, Some(id));
+                assert_eq!(body.source_signature, clone.source_signature);
+                assert!(body.bytecode_length > 0);
+                assert_eq!(ty.protocols.len(), 1);
+                assert_eq!(ty.protocols[0].methods.as_slice(), &[selected]);
+                assert_eq!(
+                    ty.protocols[0].source_implementation,
+                    original.protocols[0].source_implementation
+                );
+                assert_eq!(
+                    ty.source_inherent_implementations,
+                    sibling
+                        .get_type(id)
+                        .unwrap()
+                        .source_inherent_implementations
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_misdirected_scalar_clone_cannot_complete_an_alias() {
+    let mut producer = clone_declaration("Int");
+    let unrelated = producer
+        .functions
+        .iter()
+        .find(|f| {
+            producer
+                .get_string(f.name)
+                .is_some_and(|name| name.ends_with("unrelated"))
+        })
+        .unwrap()
+        .id;
+    let row = producer
+        .types
+        .iter_mut()
+        .find(|ty| ty.id == TypeId::INT)
+        .unwrap();
+    assert_ne!(row.clone_fn, Some(unrelated.0));
+    row.clone_fn = Some(unrelated.0);
+    let sibling = carrier("sibling", "Int64");
+    for sources in [[&producer, &sibling], [&sibling, &producer]] {
+        let mut client = import_clone_bodies(sources, false);
+        let error = client.finalize_module().unwrap_err().to_string();
+        assert!(error.contains("duplicate TypeId"), "{error}");
+    }
+}
+
+#[test]
+fn shared_storage_is_not_a_signed_clone_implementation_for_an_unsigned_alias() {
+    let producer = clone_declaration("ISize");
+    let sibling = carrier("sibling", "USize");
+    assert!(producer.get_type(TypeId::PTR).unwrap().clone_fn.is_some());
+    for sources in [[&producer, &sibling], [&sibling, &producer]] {
+        let mut client = import_clone_bodies(sources, true);
+        let error = client.finalize_module().unwrap_err().to_string();
+        assert!(error.contains("duplicate TypeId"), "{error}");
+    }
+}
+
 #[test]
 fn pointer_width_arithmetic_uses_each_declaration_after_assembly() {
     let ast = Parser::new(

@@ -856,9 +856,10 @@ pub struct VbcCodegen {
     /// cost time — never produce the wrong descriptor.  That property is
     /// what makes it safe to add to a table mutated from eleven places.
     type_index: std::collections::HashMap<u32, usize>,
-    /// Slots with source-level type declarations. Owner and AST comparisons
-    /// still read the descriptor in the current string pool.
-    source_declaration_slots: std::collections::BTreeSet<usize>,
+    /// Index by the final name segment, which is independent of the current
+    /// source module. A lookup must still check the exact qualified identity.
+    /// Keep every slot in descriptor order, including ABI-only duplicates.
+    type_slots_by_leaf: Map<Text, verum_common::OrderedSet<usize>>,
 
     /// Slots whose original scalar descriptor carried more than implementations.
     /// Lazy import clears unresolved glue IDs, so the remapped shape alone
@@ -2404,7 +2405,7 @@ impl VbcCodegen {
             types: Vec::new(),
             source_declaration_error: None,
             type_index: std::collections::HashMap::new(),
-            source_declaration_slots: Default::default(),
+            type_slots_by_leaf: Default::default(),
             ineligible_record_carriers: Set::new(),
             next_func_id: 0,
             next_type_id: 0,
@@ -3425,10 +3426,8 @@ impl VbcCodegen {
         let mut exact_id = None;
         let mut existing_semantic = false;
         let mut all_equal = true;
-        for existing in &self.types {
-            if self.type_declaration_identity(existing).as_deref() != Some(qualified.as_str()) {
-                continue;
-            }
+        for slot in self.declaration_slots(&qualified) {
+            let existing = &self.types[slot];
             exact_count += 1;
             exact_id = Some(existing.id);
             existing_semantic |= existing.source_declaration.is_some();
@@ -3543,9 +3542,10 @@ impl VbcCodegen {
                     (!owner.is_empty()).then(|| crate::module::qualify_module_name(owner, name))
                 })
                 .unwrap_or_else(|| format!("shadowed${}${}", type_name, old_id.0));
-            if let Some(td) = self.types.iter_mut().find(|t| t.id == old_id) {
+            if let Some(slot) = self.types.iter().position(|t| t.id == old_id) {
                 let sid = crate::types::StringId(self.ctx.intern_string_raw(&qualified));
-                td.name = sid;
+                let old = std::mem::replace(&mut self.types[slot].name, sid);
+                self.index_type_slot(slot, Some(old));
             }
             self.type_name_to_id.entry(qualified).or_insert(old_id);
         }
@@ -6340,8 +6340,11 @@ impl VbcCodegen {
     /// Merge only proven scalar aliases with identical non-identity metadata;
     /// incompatible duplicates remain visible to the strict consistency check.
     fn coalesce_runtime_scalar_carriers(&mut self) {
-        fn runtime_shape(ty: &TypeDescriptor) -> TypeDescriptor {
+        fn runtime_shape(ty: &TypeDescriptor, shared_clone: Maybe<u32>) -> TypeDescriptor {
             let mut shape = ty.clone();
+            // The declaration owns the implementation. A spelling with no
+            // Clone claim inherits only a checked, unique scalar body.
+            shape.clone_fn = shape.clone_fn.or(shared_clone);
             shape.name = StringId::EMPTY;
             shape.origin_module = None;
             shape.source_declaration = None;
@@ -6353,11 +6356,13 @@ impl VbcCodegen {
             shape
         }
 
+        // The protocol registry must still be intact when checking the slot.
+        let shared_clones = self.scalar_alias_clone_bodies();
         let original = std::mem::take(&mut self.types);
         let ineligible = std::mem::take(&mut self.ineligible_record_carriers);
         self.types.reserve(original.len());
         self.type_index.clear();
-        self.source_declaration_slots.clear();
+        self.type_slots_by_leaf.clear();
         let mut scalar_slots = Map::<TypeId, usize>::new();
         for (original_slot, ty) in original.into_iter().enumerate() {
             if let Some(owner) = self.type_declaration_identity(&ty)
@@ -6377,8 +6382,9 @@ impl VbcCodegen {
                         == self.type_declaration_identity(&ty);
                     let has_source = self.types[slot].source_declaration.is_some()
                         || ty.source_declaration.is_some();
+                    let shared_clone = shared_clones.get(&id).copied().flatten();
                     if (!has_source || same_owner)
-                        && runtime_shape(&self.types[slot]) == runtime_shape(&ty)
+                        && runtime_shape(&self.types[slot], shared_clone) == runtime_shape(&ty, shared_clone)
                     {
                         self.types[slot].merge_implementations(&ty);
                         if self.types[slot].source_declaration.is_none()
@@ -7574,17 +7580,54 @@ impl VbcCodegen {
 
     fn attach_source_declaration(&mut self, slot: usize, declaration: verum_ast::TypeDecl) {
         self.types[slot].source_declaration = Some(declaration);
-        self.source_declaration_slots.insert(slot);
     }
 
-    fn source_declarations(&self) -> impl Iterator<Item = &TypeDescriptor> {
-        self.source_declaration_slots.iter().map(|&slot| &self.types[slot])
+    fn type_slot_leaf(&self, name: crate::types::StringId) -> Maybe<Text> {
+        let spelling = self.ctx.strings.get(name.0 as usize)?;
+        Some(spelling.rsplit('.').next()?.into())
+    }
+
+    fn index_type_slot(&mut self, slot: usize, previous: Maybe<crate::types::StringId>) {
+        let old = previous.and_then(|id| self.type_slot_leaf(id));
+        let leaf = self.type_slot_leaf(self.types[slot].name);
+        if old == leaf {
+            return;
+        }
+        if let Some(old) = old
+            && let Some(slots) = self.type_slots_by_leaf.get_mut(&old)
+        {
+            slots.remove(&slot);
+            if slots.is_empty() {
+                self.type_slots_by_leaf.remove(&old);
+            }
+        }
+        if let Some(leaf) = leaf {
+            self.type_slots_by_leaf.entry(leaf).or_default().insert(slot);
+        }
+    }
+
+    fn replace_type_slot(&mut self, slot: usize, ty: TypeDescriptor) {
+        let previous = self.types[slot].name;
+        self.types[slot] = ty;
+        self.index_type_slot(slot, Some(previous));
+    }
+
+    fn declaration_slots<'a>(&'a self, owner: &'a str) -> impl Iterator<Item = usize> + 'a {
+        // Origin-less declarations follow the active module. Recompute the
+        // full identity in the current pool, never resolve by the leaf alone.
+        let leaf = owner.rsplit('.').next().unwrap_or(owner);
+        self.type_slots_by_leaf
+            .get_borrowed(leaf)
+            .into_iter()
+            .flat_map(|slots| slots.iter().copied())
+            .filter(move |&slot| {
+                self.type_declaration_identity(&self.types[slot]).as_deref() == Some(owner)
+            })
     }
 
     fn has_source_declaration(&self, owner: &str) -> bool {
-        self.source_declarations().any(|ty| {
-            self.type_declaration_identity(ty).as_deref() == Some(owner)
-        })
+        self.declaration_slots(owner)
+            .any(|slot| self.types[slot].source_declaration.is_some())
     }
 
     /// Require the same typed declaration before changing an accepted owner's
@@ -7601,11 +7644,10 @@ impl VbcCodegen {
                     "type declaration `{owner}`: {message}",
                 ).into());
             }
-            let conflict = self.source_declarations().find(|existing| {
-                self.type_declaration_identity(existing).as_deref() == Some(owner)
-                    && existing.source_declaration.as_ref()
-                        .is_some_and(|declaration| declaration != incoming)
-            });
+            let conflict = self.declaration_slots(owner)
+                .map(|slot| &self.types[slot])
+                .find(|existing| existing.source_declaration.as_ref()
+                    .is_some_and(|declaration| declaration != incoming));
             if let Some(existing) = conflict {
                 let message = format!(
                     "type declaration `{owner}` has conflicting semantic source declarations: unequal typed ASTs for descriptor {}; existing span={:?}, incoming span={:?}",
@@ -7697,7 +7739,7 @@ impl VbcCodegen {
                 && self.impl_only_scalar_carrier(&self.types[index])
             {
                 ty.merge_implementations(&self.types[index]);
-                self.types[index] = ty;
+                self.replace_type_slot(index, ty);
                 self.ineligible_record_carriers.remove(&index);
                 return;
             }
@@ -7792,7 +7834,7 @@ impl VbcCodegen {
             if complete_forward || (existing_empty && new_richer) || semantic_enrichment {
                 let mut ty = ty;
                 ty.merge_implementations(&self.types[idx]);
-                self.types[idx] = ty;
+                self.replace_type_slot(idx, ty);
                 self.ineligible_record_carriers.remove(&idx);
             } else if !existing_empty {
                 // The existing descriptor has structure, but it can still be
@@ -7878,7 +7920,7 @@ impl VbcCodegen {
                 if richness(&ty) > richness(existing) {
                     let mut ty = ty;
                     ty.merge_implementations(&self.types[idx]);
-                    self.types[idx] = ty;
+                    self.replace_type_slot(idx, ty);
                     self.ineligible_record_carriers.remove(&idx);
                 }
             }
@@ -10447,10 +10489,7 @@ impl VbcCodegen {
                     let qualified: Text = crate::module::qualify_module_name(
                         owner, type_decl.name.name.as_str(),
                     ).into();
-                    let mut matches = self.types.iter().enumerate().filter_map(|(index, ty)| {
-                        (self.type_declaration_identity(ty).as_ref() == Some(&qualified))
-                            .then_some(index)
-                    });
+                    let mut matches = self.declaration_slots(qualified.as_str());
                     let index = matches.next().ok_or_else(|| CodegenError::new(
                         CodegenErrorKind::InvalidSourceSignature(format!(
                             "type declaration `{qualified}` has no declaring VBC descriptor for its semantic signature",
@@ -10461,6 +10500,7 @@ impl VbcCodegen {
                             format!("type declaration `{qualified}` has ambiguous VBC descriptor ownership"),
                         )));
                     }
+                    drop(matches);
                     self.attach_source_declaration(index, source_declaration);
                 }
                 // Register record field layouts for sequential field indexing
@@ -21473,9 +21513,6 @@ impl VbcCodegen {
         {
             return;
         }
-        if ty.source_declaration.is_some() {
-            self.source_declaration_slots.insert(self.types.len());
-        }
         let keep_canonical_scalar = ty.id.is_builtin()
             && ty.kind == crate::types::TypeKind::Primitive
             && self
@@ -21496,6 +21533,7 @@ impl VbcCodegen {
         // The ONLY `self.types.push` in the crate — everything else goes
         // through this function, which is what keeps the index warm.
         self.types.push(ty);
+        self.index_type_slot(self.types.len() - 1, None);
     }
 
     /// The descriptor with this id, via the index when it is warm and via
@@ -26690,19 +26728,31 @@ impl VbcCodegen {
             };
             let drop_fn = source.drop_fn.and_then(resolve);
             let clone_fn = source.clone_fn.and_then(resolve);
+            if drop_fn.is_none() && clone_fn.is_none() {
+                continue;
+            }
+            // Scalar aliases share a runtime ID but still own independent
+            // implementation rows until finalization. Resolve both writes
+            // to the same spelling, including when a sibling arrived first.
+            let Some(name) = archive_module.strings.get(source.name) else { continue; };
+            let target = if source.canonical_scalar_type_id(name) == Some(local) {
+                self.implementation_target_slot(local, name)
+            } else {
+                self.type_index_of(local)
+            };
+            let Some(target) = target else { continue; };
             if let Err(error) = self.complete_imported_lifecycle_slots(
-                archive_module, source, local, drop_fn, clone_fn,
+                archive_module, source, target, drop_fn, clone_fn,
             ) {
                 self.record_source_declaration_error(error);
                 return 0;
             }
-            if let Some(target) = self.types.iter_mut().find(|ty| ty.id == local) {
-                if drop_fn.is_some() {
-                    target.drop_fn = drop_fn;
-                }
-                if clone_fn.is_some() {
-                    target.clone_fn = clone_fn;
-                }
+            let target = &mut self.types[target];
+            if drop_fn.is_some() {
+                target.drop_fn = drop_fn;
+            }
+            if clone_fn.is_some() {
+                target.clone_fn = clone_fn;
             }
         }
 

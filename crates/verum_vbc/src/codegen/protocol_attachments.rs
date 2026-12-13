@@ -247,7 +247,7 @@ impl VbcCodegen {
     /// remapping alone cannot establish a protocol slot's ownership.
     pub(super) fn complete_imported_lifecycle_slots(
         &mut self, module: &crate::module::VbcModule, source: &TypeDescriptor,
-        local: TypeId, drop_fn: Maybe<u32>, clone_fn: Maybe<u32>,
+        target: usize, drop_fn: Maybe<u32>, clone_fn: Maybe<u32>,
     ) -> CodegenResult<()> {
         for row in &source.protocols {
             let Some(declaration) = module.get_type(TypeId(row.protocol.0)) else { continue; };
@@ -264,22 +264,102 @@ impl VbcCodegen {
             let slot = member.tag as usize;
             if row.methods.get(slot) != Some(&source_id) { continue; }
             let slots = self.import_protocol_slots(module, source, row)?;
-            if slots.get(slot) != Some(&target_id) { continue; }
-            if let Some(target) = self.types.iter_mut().find(|ty| ty.id == local) {
-                for imported in &mut target.protocols {
-                    if imported.protocol.0 == protocol.0
-                        && imported.source_implementation == row.source_implementation
-                        && (imported.methods.get(slot) == Some(&source_id) || imported.methods.is_empty())
-                    {
-                        if imported.methods.is_empty() {
-                            imported.methods.resize(row.methods.len(), u32::MAX);
-                        }
-                        imported.methods[slot] = target_id;
+            if slots.get(slot) != Some(&target_id) {
+                // Implicit bodies can be retained without a user-visible
+                // function binding. Require the exact retained declaration,
+                // receiver, source signature and selected archive ID.
+                if source.clone_fn != Some(source_id)
+                    || !module.strings.get(source.name).is_some_and(|name|
+                        source.canonical_scalar_type_id(name) == Some(self.types[target].id))
+                {
+                    continue;
+                }
+                let Some(function) = module.get_function(crate::module::FunctionId(source_id))
+                    .filter(|f| f.id.0 == source_id) else { continue; };
+                let Some(origin) = row.source_implementation.as_ref() else { continue; };
+                let implementation = origin.declaration().map_err(|message| CodegenError::new(
+                    CodegenErrorKind::InvalidSourceSignature(message.into_string()),
+                ))?;
+                let Some(name) = module.strings.get(function.name) else { continue; };
+                let key = crate::module::qualify_module_name(origin.origin_module(), name);
+                if self.ctx.functions.contains_key(&key)
+                    || self.lookup_archive_function_name(&key).map(|id| id.0) != Some(target_id)
+                    || !Self::implementation_declares_slot(
+                        module, source, row, member, &implementation, function,
+                    )
+                {
+                    continue;
+                }
+            }
+            for imported in &mut self.types[target].protocols {
+                if imported.protocol.0 == protocol.0
+                    && imported.source_implementation == row.source_implementation
+                    && (imported.methods.get(slot) == Some(&source_id) || imported.methods.is_empty())
+                {
+                    if imported.methods.is_empty() {
+                        imported.methods.resize(row.methods.len(), u32::MAX);
                     }
+                    imported.methods[slot] = target_id;
                 }
             }
         }
         Ok(())
+    }
+
+    /// An implementation-only alias can share a scalar's Clone body only
+    /// when the canonical protocol slot selects a matching definition.
+    /// Missing evidence or a second claimant leaves strict ABI equality in force.
+    pub(super) fn scalar_alias_clone_bodies(&self) -> verum_common::Map<TypeId, Maybe<u32>> {
+        let mut selected = verum_common::Map::new();
+        for ty in &self.types {
+            if ty.kind != crate::types::TypeKind::Primitive || ty.source_declaration.is_some() {
+                continue;
+            }
+            let Some(name) = self.ctx.strings.get(ty.name.0 as usize) else { continue; };
+            // Signed and unsigned pointer-sized integers share storage
+            // while their declared numeric identities are distinct.
+            if ty.canonical_scalar_type_id(name).is_none()
+                || ty.id.declared_scalar_identity(name) != ty.id
+            {
+                continue;
+            }
+            let mut claims = ty.protocols.iter().filter(|row| {
+                self.declared_protocol_role(TypeId(row.protocol.0)) == Some(WellKnownProtocol::Clone)
+            });
+            let Some(row) = claims.next() else { continue; };
+            let body = ty.clone_fn.filter(|&id| {
+                if claims.next().is_some() { return false; }
+                let protocol = TypeId(row.protocol.0);
+                let Some(declaration) = self.type_by_id(protocol) else { return false; };
+                let Ok(names) = self.implementation_member_names(Some(declaration), std::iter::empty()) else {
+                    return false;
+                };
+                if !matches!(self.declared_lifecycle_method(protocol, &names, &row.methods),
+                    Ok(Some(LifecycleMethod::Clone(method))) if method.0 == id)
+                {
+                    return false;
+                }
+                let Some(source) = &row.source_implementation else { return false; };
+                let Ok(implementation) = source.declaration() else { return false; };
+                let Some(body) = self.functions.iter().find(|f| f.descriptor.id.0 == id) else {
+                    return false;
+                };
+                let function = &body.descriptor;
+                let Some(signature) = &function.source_signature else { return false; };
+                let ImplKind::Protocol { for_type, .. } = &implementation.kind else { return false; };
+                !body.instructions.is_empty()
+                    && function.has_source_body
+                    && function.parent_type == Some(ty.id)
+                    && function.origin_module.and_then(|owner| self.ctx.strings.get(owner.0 as usize))
+                        .is_some_and(|owner| owner == source.origin_module())
+                    && signature.name.name == "clone"
+                    && verum_ast::pretty::format_descriptor_type(for_type).as_str() == name.as_str()
+                    && implementation.items.iter().any(|item| matches!(&item.kind,
+                        verum_ast::decl::ImplItemKind::Function(declared) if declared == signature))
+            });
+            selected.entry(ty.id).and_modify(|previous| *previous = None).or_insert(body);
+        }
+        selected
     }
 
     /// Rebuilding a source descriptor must retain its selected lifecycle

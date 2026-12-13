@@ -196,6 +196,47 @@ fn a_different_source_owner_keeps_a_distinct_identity() {
 }
 
 #[test]
+fn declaration_index_checks_every_owner_even_after_qualified_reimports() {
+    let mut imports = verum_common::List::new();
+    for i in 0..24 {
+        let owner = format!("library.part{i}");
+        let ast = parsed(&owner, "public type Carrier is { value: Type(1) };");
+        let mut module = interface(&owner, &ast);
+        if i % 2 == 0 {
+            let qualified = module.intern_string(&format!("{owner}.Carrier"));
+            module
+                .types
+                .iter_mut()
+                .find(|ty| ty.source_declaration.is_some())
+                .expect("declaration in each source")
+                .name = qualified;
+        }
+        imports.push(module);
+    }
+
+    for victim in [0, 11, 23] {
+        let mut consumer = VbcCodegen::with_config(CodegenConfig::new("client"));
+        for module in imports.iter().chain(imports.iter().rev()) {
+            consumer.import_archive_module_types(module);
+            consumer
+                .check_source_declaration_error()
+                .expect("idempotent import");
+        }
+        let owner = format!("library.part{victim}");
+        let changed = parsed(&owner, "public type Carrier is { value: Type(2) };");
+        consumer.import_archive_module_types(&interface(&owner, &changed));
+        let error = consumer
+            .check_source_declaration_error()
+            .expect_err("a matching leaf in another source cannot mask a changed declaration");
+        assert!(
+            error.to_string().contains(&format!("{owner}.Carrier")),
+            "{error}"
+        );
+        assert_fatal(error);
+    }
+}
+
+#[test]
 fn source_completion_rejects_changed_semantics_or_missing_evidence() {
     let first = parsed("owner", "public type Carrier is { value: Type(1) };");
     let changed = parsed("owner", "public type Carrier is { value: Type(2) };");
@@ -271,8 +312,13 @@ fn bootstrap_reserves_local_protocol_ids_before_remapping_semantic_record_fields
         .types
         .iter()
         .find(|descriptor| {
-            descriptor.origin_module.and_then(|owner| completed.get_string(owner)) == Some("owner")
-                && descriptor.source_declaration.as_ref()
+            descriptor
+                .origin_module
+                .and_then(|owner| completed.get_string(owner))
+                == Some("owner")
+                && descriptor
+                    .source_declaration
+                    .as_ref()
                     .is_some_and(|source| source.name.name.as_str() == "Carrier")
         })
         .unwrap();
@@ -305,7 +351,9 @@ fn actual_ntype_references_the_completed_local_istrunc_identity() {
     let [("IsTrunc", protocol), ("NType", record)] = declarations.as_slice() else {
         panic!("expected one source declaration each for IsTrunc and NType");
     };
-    let witness = record.fields.iter()
+    let witness = record
+        .fields
+        .iter()
         .find(|field| completed.get_string(field.name) == Some("truncation"))
         .expect("NType declares a truncation witness");
     let TypeRef::Instantiated { base, .. } = &witness.type_ref else {
@@ -331,9 +379,14 @@ fn repeated_source_completion_keeps_declared_type_visibility() {
             let second = complete("owner", &first, &ast).unwrap();
             let third = complete("owner", &second, &ast).unwrap();
             for module in [&first, &second, &third] {
-                let descriptor = module.types.iter()
-                    .find(|descriptor| module.get_string(descriptor.name)
-                        .is_some_and(|name| name == "Carrier" || name == "owner.Carrier"))
+                let descriptor = module
+                    .types
+                    .iter()
+                    .find(|descriptor| {
+                        module
+                            .get_string(descriptor.name)
+                            .is_some_and(|name| name == "Carrier" || name == "owner.Carrier")
+                    })
                     .expect("the declared nominal owner exists after every completion");
                 assert_eq!(descriptor.visibility, expected, "{visibility}: {body}");
             }
@@ -345,8 +398,11 @@ fn repeated_source_completion_keeps_declared_type_visibility() {
 fn source_completion_rejects_forged_visibility() {
     let ast = parsed("owner", "type Carrier is { value: &Int };");
     let mut altered = interface("owner", &ast);
-    altered.types.iter_mut()
-        .find(|descriptor| descriptor.source_declaration.is_some()).unwrap()
+    altered
+        .types
+        .iter_mut()
+        .find(|descriptor| descriptor.source_declaration.is_some())
+        .unwrap()
         .visibility = verum_vbc::types::Visibility::Public;
     assert_fatal(complete("owner", &altered, &ast).unwrap_err());
 }
@@ -354,7 +410,8 @@ fn source_completion_rejects_forged_visibility() {
 fn wire(module: &VbcModule) -> VbcModule {
     verum_vbc::deserialize::deserialize_module(
         &verum_vbc::serialize::serialize_module(module).unwrap(),
-    ).unwrap()
+    )
+    .unwrap()
 }
 
 #[test]
@@ -372,30 +429,60 @@ fn homonymous_source_interfaces_complete_in_both_orders() {
         let first = parsed("bundle.first", &declaration);
         let second = parsed("bundle.second", &declaration);
         let mut producer = VbcCodegen::with_config(CodegenConfig::new("bundle"));
-        let archive = wire(&producer.collect_declaration_interface(&[&first, &second]).unwrap());
+        let archive = wire(
+            &producer
+                .collect_declaration_interface(&[&first, &second])
+                .unwrap(),
+        );
         for units in [[&first, &second], [&second, &first]] {
             let mut consumer = VbcCodegen::with_config(CodegenConfig::new("bundle"));
             consumer.import_archive_module_types(&archive);
-            let completed = wire(&consumer.collect_declaration_interface(&units)
-                .unwrap_or_else(|error| panic!("{body}: {error}")));
+            let completed = wire(
+                &consumer
+                    .collect_declaration_interface(&units)
+                    .unwrap_or_else(|error| panic!("{body}: {error}")),
+            );
             let mut identities = verum_common::List::new();
             for owner in ["bundle.first", "bundle.second"] {
-                let carriers: verum_common::List<_> = completed.types.iter().filter(|descriptor| {
-                    descriptor.origin_module.and_then(|id| completed.get_string(id)) == Some(owner)
-                        && completed.get_string(descriptor.name).is_some_and(|name|
-                            verum_vbc::module::qualify_module_name(owner, name) == format!("{owner}.Carrier"))
-                }).collect();
+                let carriers: verum_common::List<_> = completed
+                    .types
+                    .iter()
+                    .filter(|descriptor| {
+                        descriptor
+                            .origin_module
+                            .and_then(|id| completed.get_string(id))
+                            == Some(owner)
+                            && completed.get_string(descriptor.name).is_some_and(|name| {
+                                verum_vbc::module::qualify_module_name(owner, name)
+                                    == format!("{owner}.Carrier")
+                            })
+                    })
+                    .collect();
                 assert_eq!(carriers.len(), 1, "{owner}: {body}");
-                let original = archive.types.iter().find(|descriptor| {
-                    descriptor.origin_module.and_then(|id| archive.get_string(id)) == Some(owner)
-                        && archive.get_string(descriptor.name).is_some_and(|name|
-                            verum_vbc::module::qualify_module_name(owner, name) == format!("{owner}.Carrier"))
-                }).expect("each source owner was present before completion");
-                assert_eq!(carriers[0].source_declaration, original.source_declaration,
-                    "completion preserves the same source evidence: {owner}: {body}");
+                let original = archive
+                    .types
+                    .iter()
+                    .find(|descriptor| {
+                        descriptor
+                            .origin_module
+                            .and_then(|id| archive.get_string(id))
+                            == Some(owner)
+                            && archive.get_string(descriptor.name).is_some_and(|name| {
+                                verum_vbc::module::qualify_module_name(owner, name)
+                                    == format!("{owner}.Carrier")
+                            })
+                    })
+                    .expect("each source owner was present before completion");
+                assert_eq!(
+                    carriers[0].source_declaration, original.source_declaration,
+                    "completion preserves the same source evidence: {owner}: {body}"
+                );
                 identities.push(carriers[0].id);
             }
-            assert_ne!(identities[0], identities[1], "same spelling cannot merge owners: {body}");
+            assert_ne!(
+                identities[0], identities[1],
+                "same spelling cannot merge owners: {body}"
+            );
         }
     }
 }
@@ -404,11 +491,22 @@ fn homonymous_source_interfaces_complete_in_both_orders() {
 fn qualified_spelling_never_authorizes_a_changed_runtime_descriptor() {
     let ast = parsed("owner", "public type Carrier is { public value: Int };");
     let original = interface("owner", &ast);
-    for changed in ["size", "alignment", "layout", "visibility", "resource", "offset", "payload"] {
+    for changed in [
+        "size",
+        "alignment",
+        "layout",
+        "visibility",
+        "resource",
+        "offset",
+        "payload",
+    ] {
         let mut imported = original.clone();
         let qualified = imported.intern_string("owner.Carrier");
-        let descriptor = imported.types.iter_mut()
-            .find(|descriptor| descriptor.source_declaration.is_some()).unwrap();
+        let descriptor = imported
+            .types
+            .iter_mut()
+            .find(|descriptor| descriptor.source_declaration.is_some())
+            .unwrap();
         descriptor.name = qualified;
         match changed {
             "size" => descriptor.size += 8,
@@ -417,7 +515,9 @@ fn qualified_spelling_never_authorizes_a_changed_runtime_descriptor() {
             "visibility" => descriptor.visibility = verum_vbc::types::Visibility::Private,
             "resource" => descriptor.resource_discipline = verum_common::ResourceDiscipline::Affine,
             "offset" => descriptor.fields[0].offset += 8,
-            "payload" => descriptor.fields[0].declaration_type = Some(TypeRef::Concrete(TypeId::BOOL)),
+            "payload" => {
+                descriptor.fields[0].declaration_type = Some(TypeRef::Concrete(TypeId::BOOL))
+            }
             _ => unreachable!(),
         }
         let error = complete("owner", &imported, &ast)
