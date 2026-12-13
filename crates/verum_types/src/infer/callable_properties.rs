@@ -785,6 +785,39 @@ fn method_receiver_site(expression: &Expr) -> Option<Span> {
     }
 }
 
+/// Primitive text conversions lower to scalar VBC operations. The imported
+/// Display blanket itself is open, so never transfer this fact to the method
+/// declaration, a nominal receiver or an arbitrary same-named implementation.
+fn scalar_text_conversion(checker: &TypeChecker, expression: &Expr) -> bool {
+    use verum_ast::{FunctionParamKind, TypeKind};
+
+    let ExprKind::MethodCall { receiver, method, args, type_args, .. } = &expression.kind else {
+        return false;
+    };
+    if !args.is_empty() || !type_args.is_empty() || checker.core_metadata.is_none() {
+        return false;
+    }
+    let Some((owner, source)) = checker.type_registry.callable_declaration(expression.span) else {
+        return false;
+    };
+    let [parameter] = source.params.as_slice() else { return false };
+    if source.name.name != method.name || source.body.is_some() || source.is_unsafe
+        || source.is_meta || source.is_variadic || source.throws_clause.is_some()
+        || !source.generics.is_empty() || has_implicit_call_computation(source)
+        || !matches!(source.return_type.as_ref().map(|ty| &ty.kind), Some(TypeKind::Text))
+    {
+        return false;
+    }
+    let Some(ty) = checker.type_registry.lookup_expr(receiver.span) else { return false };
+    match (owner.as_str(), method.name.as_str(), &parameter.kind, checker.unifier.apply(ty)) {
+        ("core.base.protocols", "to_string", FunctionParamKind::SelfRef,
+            Type::Int | Type::Bool | Type::Char | Type::Float) => true,
+        ("core.base.primitives", "to_text", FunctionParamKind::SelfValue,
+            Type::Int | Type::Char | Type::Float) => true,
+        _ => false,
+    }
+}
+
 impl Visitor for Calls<'_> {
     fn visit_stmt(&mut self, statement: &verum_ast::Stmt) {
         if self.checker.cfg_evaluator.should_include(&statement.attributes) {
@@ -853,6 +886,15 @@ impl Visitor for Calls<'_> {
                         properties: Some(known),
                         ..
                     }) => PropertyRequirement::AtMost(known.clone()),
+                    // Only the conversion is synchronous. The ordinary walk
+                    // below still includes evaluation of its receiver.
+                    Some(Type::Function { params, return_type, contexts: None,
+                        property_requirement: PropertyRequirement::Unrestricted, .. })
+                        if params.is_empty() && **return_type == Type::Text
+                            && scalar_text_conversion(self.checker, expression) =>
+                    {
+                        PropertyRequirement::source_callable(false)
+                    }
                     Some(Type::Function {
                         property_requirement,
                         ..

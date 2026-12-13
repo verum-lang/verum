@@ -96,3 +96,76 @@ fn primitive_impls_survive_the_bake() {
         );
     }
 }
+
+#[test]
+fn scalar_text_callbacks_keep_their_synchronous_conversion_only() {
+    use std::sync::Arc;
+    use verum_fast_parser::Parser;
+    use verum_types::{
+        TypeChecker, core_metadata::decode_metadata, module_projection::project_modules,
+    };
+
+    let sidecar = archive_path().with_file_name("runtime.core_metadata");
+    let metadata = Arc::new(decode_metadata(&std::fs::read(sidecar).unwrap()).unwrap());
+    let mut registry = verum_modules::ModuleRegistry::new();
+    for module in project_modules(&metadata, None, |_| registry.allocate_id()).unwrap() {
+        registry.register(module);
+    }
+    let errors = |extra: &str, callback: &str| {
+        let source = format!(
+            r#"mount core.base.maybe.Maybe;
+            {extra}
+            fn render() -> Text {{
+                let text = Maybe.Some(25).map({callback});
+                text.unwrap()
+            }}"#
+        );
+        let mut program = Parser::new(&source).parse_module().unwrap();
+        let mut checker = TypeChecker::new_with_core(metadata.clone());
+        checker.set_module_registry_direct(registry.clone());
+        checker.set_current_module_path("main");
+        checker.register_primitives();
+        checker.register_builtins();
+        checker.register_stdlib_types_for_module(&program);
+        verum_ast::prelude::inject_implicit_prelude_mount(&mut program);
+        let mut errors = List::new();
+        let setup = checker.with_prepared_module(&program, |checker| {
+            for item in &program.items {
+                if let Err(error) = checker.check_item(item) {
+                    errors.push(error);
+                }
+            }
+        });
+        errors.extend(setup);
+        errors.extend(checker.take_deferred_errors());
+        errors
+            .iter()
+            .chain(checker.diagnostic_sources().iter())
+            .map(|error| Text::from(error.to_string()))
+            .collect::<List<_>>()
+    };
+    for callback in ["|x| x.to_string()", "|x| x.to_text()"] {
+        let found = errors("", callback);
+        assert!(found.is_empty(), "{callback}: {found:?}");
+    }
+    for (extra, callback) in [
+        (
+            "async fn delayed(n: Int) -> Text { n.to_text() }",
+            "delayed",
+        ),
+        (
+            "async fn delayed(n: Int) -> Int { n }",
+            "|x| delayed(x).to_string()",
+        ),
+        (
+            r#"implement Int { async fn to_string(&self) -> Text { "shadow" } }"#,
+            "|x| x.to_string()",
+        ),
+    ] {
+        let found = errors(extra, callback);
+        assert!(
+            found.iter().any(|error| error.contains("excludes {Async}")),
+            "{extra}: {found:?}"
+        );
+    }
+}
