@@ -17202,9 +17202,21 @@ impl VbcCodegen {
         };
 
         let selected = resolvable_fid.and_then(|id| self.ctx.lookup_function_by_id(crate::module::FunctionId(id))).cloned();
+        // An applied receiver such as Cursor<Bool> selects the protocol
+        // implementation. Its arguments do not belong to the method's
+        // independent generic roster. Preserve the subject selected under
+        // the declaration's equalities before entering dynamic dispatch.
+        let protocol_receiver = dynamic.as_ref()
+            .filter(|_| devirt_func_id.is_none() && effective_method_name.starts_with("dyn:"))
+            .and_then(|member| member.applied_receiver.clone())
+            .map(|ty| self.runtime_member_witness(ty));
         let member_arguments = dynamic.as_ref().filter(|member| !member.method_arguments.is_empty());
         let sidecar_args = if let Some(member) = member_arguments {
             Some(member.method_arguments.iter().cloned().map(|ty| self.runtime_member_witness(ty)).collect())
+        } else if protocol_receiver.is_some() {
+            // protocol_method already rejects explicit arguments on a
+            // non-generic member. Never substitute a receiver-derived list.
+            None
         } else {
             self.apply_explicit_generic_args(selected.as_ref(), type_args, sidecar_args)?
         };
@@ -17301,7 +17313,8 @@ impl VbcCodegen {
                     sidecar_args.as_ref().map(|v| v.len()),
                 );
             }
-            let bind_receiver = member_arguments.is_some() || (sidecar_args.is_none() && type_args.is_empty());
+            let bind_receiver = protocol_receiver.is_some() || member_arguments.is_some()
+                || (sidecar_args.is_none() && type_args.is_empty());
             if let Some(type_args) = sidecar_args {
                 self.ctx.emit(Instruction::SetCallWitness { type_args });
             }
@@ -17311,7 +17324,8 @@ impl VbcCodegen {
             let object = receiver_result_declaration.as_ref().map(crate::receiver_methods::pointee)
                 .filter(|ty| dynamic.is_some() && matches!(ty, crate::types::TypeRef::Dynamic(_)));
             if bind_receiver
-                && let Some(type_ref) = object.cloned().or_else(|| self.bound_receiver_declaration(receiver))
+                && let Some(type_ref) = protocol_receiver.or_else(|| object.cloned())
+                    .or_else(|| self.bound_receiver_declaration(receiver))
             {
                 if let Some(member) = &dynamic
                     && matches!(member.application, crate::types::TypeRef::Instantiated { .. })

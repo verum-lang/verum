@@ -46,6 +46,9 @@ pub(super) struct MethodCall<'a> {
 }
 
 pub(super) struct ProtocolMethod {
+    /// Applied nominal subject selected under the callable's equalities.
+    /// Erased objects retain their separate runtime dispatch convention.
+    pub applied_receiver: Maybe<TypeRef>,
     pub owner: crate::types::TypeId,
     pub application: TypeRef,
     pub slot: u32,
@@ -1047,6 +1050,10 @@ impl VbcCodegen {
                     Err(error) => return Some(Err(CodegenError::internal(error.to_string()))),
                 };
                 output = Some(ProtocolMethod {
+                    applied_receiver: match receiver {
+                        Receiver::Instance(ty @ TypeRef::Instantiated { .. }, _) => Some(ty.clone()),
+                        _ => None,
+                    },
                     owner,
                     application: protocol.application.clone(),
                     slot: member.tag,

@@ -989,6 +989,90 @@ impl VbcCodegen {
         Ok(false)
     }
 
+    /// Check only a closed projection of this implementation. The method's
+    /// own where clause is an obligation, so it cannot supply evidence here.
+    /// Pending blanket candidates and open applications stay with the
+    /// ordinary call-site checker.
+    pub(super) fn default_associated_bound_contradicts(
+        &mut self,
+        function: &verum_ast::FunctionDecl,
+        receiver_name: &str,
+    ) -> super::CodegenResult<bool> {
+        use super::formal_parameters::DeclarationTypeScope;
+        use crate::mono::is_concrete_type;
+
+        if self.current_impl_associated_equalities.is_empty() || function.generic_where_clause.is_none() {
+            return Ok(false);
+        }
+        let (mut scope, shadow) = self.function_generic_param_maps(
+            function, Some(receiver_name), &self.ctx.generic_type_params_ordered,
+        );
+        let ids = Self::ordered_generic_param_ids(&scope, &shadow);
+        scope.extend(shadow);
+        let lexical = DeclarationTypeScope {
+            owner: self.lexical_type_scope(),
+            substitution: &self.current_source_substitution,
+            receiver: self.current_impl_receiver.as_ref(),
+        };
+        let equations = self.implementation_equalities()?;
+        let mut subjects = List::new();
+        for (projection, _) in &self.current_impl_associated_equalities {
+            let subject = equations.normalize(self, projection)?;
+            if is_concrete_type(&subject) {
+                subjects.push((projection, subject));
+            }
+        }
+        if subjects.is_empty() { return Ok(false); }
+        let mut obligations = List::new();
+        self.visit_declared_protocol_bounds(
+            &[], function.generic_where_clause.as_ref(), &scope, &ids, &lexical,
+            |projection| subjects.iter().find_map(|(key, ty)| (*key == projection).then(|| ty.clone())),
+            |subject, bound| obligations.push((subject.clone(), bound)),
+        );
+        for (subject, bound) in obligations {
+            let application = equations.normalize(self, &bound.application)?;
+            if !is_concrete_type(&application) {
+                continue;
+            }
+            let (required, arguments) = match &application {
+                TypeRef::Concrete(id) => (*id, &[][..]),
+                TypeRef::Instantiated { base, args } => (*base, args.as_slice()),
+                _ => continue,
+            };
+            let mut bindings = List::new();
+            for (name, value) in &bound.associated {
+                bindings.push((name.as_str(), equations.normalize(self, value)?));
+            }
+            if bindings.iter().any(|(_, value)| !is_concrete_type(value)) {
+                continue;
+            }
+            // Consider every carrier of this semantic receiver, including
+            // scalar aliases and the structural catalogues used at dispatch.
+            let nominal = subject.base_type_id();
+            let structural = subject.structural_receiver_kind();
+            if structural.is_none() && nominal.is_none_or(|id|
+                matches!(id, TypeId::PTR | TypeId::RESERVED) || self.type_by_id(id).is_none())
+            {
+                continue;
+            }
+            let candidate = self.types.iter().any(|ty| {
+                (nominal == Some(ty.id) || structural == Some(ty.kind))
+                    && ty.protocols.iter().any(|row| row.protocol.0 == required.0)
+            });
+            // A failed proof can also mean incomplete information. Only
+            // absence of an applicable owner or a known, disjoint equation
+            // excludes a closed implementation here.
+            let impossible = !candidate || bindings.iter().any(|(member, expected)| {
+                self.selected_protocol_implementation_member(&subject, required, arguments, member)
+                    .is_some_and(|actual| self.declared_types_disjoint(&actual, expected))
+            });
+            if impossible && !self.has_blanket_for_protocol(required)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// A method slot may cover several specializations of the same nominal receiver.
     /// Omit it only when one explicit associated equality conflicts with all their bindings.
     pub(super) fn default_binding_contradicts(

@@ -4037,7 +4037,8 @@ impl VbcCodegen {
                     )? || codegen.default_binding_contradicts(
                         default_func, type_name, constraints.receiver,
                         constraints.protocol, constraints.instance.as_ref(),
-                    ))
+                    ) || (method.directly_implemented
+                        && codegen.default_associated_bound_contradicts(default_func, type_name)?))
                 })?;
                 if contradicts { continue; }
             }

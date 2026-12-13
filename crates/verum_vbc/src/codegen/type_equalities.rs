@@ -38,7 +38,7 @@ impl DeclarationEqualities {
         Ok(scope)
     }
 
-    fn normalize(&self, codegen: &VbcCodegen, ty: &TypeRef) -> CodegenResult<TypeRef> {
+    pub(super) fn normalize(&self, codegen: &VbcCodegen, ty: &TypeRef) -> CodegenResult<TypeRef> {
         Normalizer {
             codegen, equalities: Some(self), active: List::new(), matching: List::new(), remaining: MAX_TYPE_REF_NODES,
         }.resolve(ty, 0, 0)

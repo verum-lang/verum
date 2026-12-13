@@ -303,6 +303,34 @@ fn a_default_requires_the_protocol_of_this_applied_receiver() {
     let module = verum_vbc::deserialize::deserialize_module(
         &verum_vbc::serialize::serialize_module(&compiled).unwrap(),
     ).unwrap();
+    // Receiver parameters and explicit method arguments have separate
+    // binders. The source and interpreter must agree after serialization.
+    use verum_vbc::{Instruction, TypeRef, types::TypeId};
+    let selector = module.strings.lookup("dyn:bounded.SizedCursor.count").unwrap();
+    let mut targets = verum_common::Set::new();
+    for function in &module.functions {
+        let start = function.bytecode_offset as usize;
+        let instructions = verum_vbc::bytecode::decode_instructions(
+            &module.bytecode[start..start + function.bytecode_length as usize],
+        ).unwrap();
+        for (index, call) in instructions.iter().enumerate() {
+            let Instruction::CallM { method_id, args, .. } = call else { continue; };
+            if *method_id != selector.0 { continue; }
+            let Instruction::BindMethodReceiver { type_ref } = &instructions[index - 1] else {
+                panic!("expected the complete applied receiver before count: {instructions:?}");
+            };
+            assert_eq!(function.source_receiver.as_ref(), Some(type_ref));
+            let (target, method_args) = module.try_bound_method(type_ref, selector, args.count)
+                .unwrap().expect("matching count");
+            assert!(method_args.is_empty());
+            assert_eq!(module.get_function(target).unwrap().source_receiver.as_ref(), Some(type_ref));
+            targets.insert(target);
+            let unsupported = TypeRef::instantiated(type_ref.base_type_id().unwrap(), [TypeRef::Concrete(TypeId::INT)]);
+            assert!(module.try_bound_method(&unsupported, selector, args.count).is_err());
+        }
+    }
+    assert_eq!(targets.len(), 2);
+    verum_vbc::mono::module_instantiations(&module).expect("native discovery must select the same receivers");
     let entry = module.find_function_by_name("bounded.probe").unwrap();
     let result = verum_vbc::interpreter::Interpreter::new(std::sync::Arc::new(module))
         .execute_function(entry).unwrap();
@@ -525,4 +553,99 @@ fn cross_module_blanket_default_preserves_impl_module_associated_bounds() {
         .execute_function(entry)
         .unwrap();
     assert_eq!(value.try_as_i64(), Some(42));
+}
+
+#[test]
+fn conditional_defaults_require_the_declared_associated_protocol() {
+    let source = r#"
+        module applicability;
+        type Combine<Rhs = Self> is protocol {
+            type Output;
+            fn combine(self, other: Rhs) -> Self.Output;
+        };
+        type Seed is protocol { fn seed() -> Self; };
+        type Family is protocol {
+            type Item;
+            fn ordinary(&self) -> Int { 11 }
+            fn allowed(&self) -> Int where Self.Item: Combine<Output = Self.Item> + Seed { 73 }
+            fn generic<T>(&self) -> Int where Self.Item: Combine<T> { 19 }
+        };
+        type Value is { n: Int };
+        type Other is { n: Int };
+        type Wrong is { n: Int };
+        type MissingSeed is { n: Int };
+        type Ready is { n: Int };
+        type Unavailable is { n: Int };
+        type Mismatch is { n: Int };
+        type Partial is { n: Int };
+        type Group<A> is { value: A };
+        type Paired is { n: Int };
+        implement Family for Ready { type Item = Value; }
+        implement Family for Unavailable { type Item = Other; }
+        implement Family for Mismatch { type Item = Wrong; }
+        implement Family for Partial { type Item = MissingSeed; }
+        implement Family for Paired { type Item = (Value, Value); }
+        implement<A> Family for Group<A> { type Item = A; }
+        implement Combine for Value {
+            type Output = Value;
+            fn combine(self, other: Value) -> Value { self }
+        }
+        implement Seed for Value { fn seed() -> Value { Value { n: 0 } } }
+        implement Combine for Wrong {
+            type Output = Value;
+            fn combine(self, other: Wrong) -> Value { Value { n: 0 } }
+        }
+        implement Seed for Wrong { fn seed() -> Wrong { Wrong { n: 0 } } }
+        implement Combine for MissingSeed {
+            type Output = MissingSeed;
+            fn combine(self, other: MissingSeed) -> MissingSeed { self }
+        }
+        fn probe() -> Int {
+            let good = Ready { n: 0 };
+            let bad = Unavailable { n: 0 };
+            good.allowed() + bad.ordinary()
+        }
+    "#;
+    let build = |source: &str| {
+        let ast = Parser::new(source).parse_module().unwrap();
+        let mut cg = VbcCodegen::with_config(CodegenConfig::new("applicability"));
+        cg.collect_unit_declarations(&[&ast])?;
+        cg.resolve_pending_imports();
+        cg.compile_default_methods_with_policy(ItemFailurePolicy::Strict)?;
+        cg.compile_unit_items(&[&ast], ItemFailurePolicy::Strict)?;
+        cg.finalize_module_from_state()
+    };
+    let module = build(source).unwrap();
+    let module = verum_vbc::deserialize::deserialize_module(
+        &verum_vbc::serialize::serialize_module(&module).unwrap(),
+    )
+    .unwrap();
+    let has = |owner: &str, member: &str| {
+        let key = format!("applicability.{owner}.{member}");
+        module.find_function_by_name(&key).is_some()
+    };
+    for ty in ["Unavailable", "Partial", "Mismatch", "Paired"] {
+        assert!(has(ty, "ordinary"), "{ty}");
+        assert!(!has(ty, "allowed"), "{ty} cannot prove the closed bound");
+    }
+    assert!(has("Ready", "allowed"));
+    assert!(
+        has("Group", "allowed"),
+        "the associated subject is still open"
+    );
+    assert!(
+        has("Unavailable", "generic"),
+        "the protocol argument is still open"
+    );
+    let entry = module.find_function_by_name("applicability.probe").unwrap();
+    let result = verum_vbc::interpreter::Interpreter::new(std::sync::Arc::new(module))
+        .execute_function(entry)
+        .unwrap();
+    assert_eq!(result.try_as_i64(), Some(84));
+    assert!(
+        build(&format!(
+            "{source} fn denied(x: Unavailable) -> Int {{ x.allowed() }}"
+        ))
+        .is_err()
+    );
 }
