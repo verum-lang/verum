@@ -1997,6 +1997,25 @@ impl VbcModule {
                 "no implementation of declared protocol member `{qualifier}.{member}` for {}",
                 self.display_type_ref(receiver)
             );
+            // An alias can survive as the exact argument of a generic
+            // function, even when its implementation is structural. Resolve
+            // only transparent aliases without their own implementation
+            // rows. Never cross an explicit implementation or a newtype.
+            let expanded;
+            let transparent = |ty: &crate::types::TypeDescriptor| {
+                ty.protocols.is_empty() && ty.blanket_implementations.is_empty()
+            };
+            let receiver = if matches!(receiver, TypeRef::Concrete(_) | TypeRef::Instantiated { .. })
+                && let Some(alias) = receiver.base_type_id().and_then(|id| self.get_type(id))
+                && alias.kind == crate::types::TypeKind::Alias && transparent(alias)
+            {
+                expanded = receiver.clone()
+                    .expand_aliases_while(|id| self.get_type(id), transparent)
+                    .ok_or_else(missing)?;
+                &expanded
+            } else {
+                receiver
+            };
             let resolve = |head| self.bound_protocol_candidate(
                 head, receiver, qualifier, member, argc, applied, method_arguments,
             );
@@ -2220,8 +2239,10 @@ impl VbcModule {
     pub(crate) fn protocol_member_owner(
         &self, receiver: TypeId, qualifiers: Option<&str>, method: &str, static_only: bool,
     ) -> Result<Option<(ProtocolId, bool)>, String> {
-        let owner = self.get_type(receiver)
-            .ok_or_else(|| format!("protocol call has unknown receiver {receiver:?}"))?;
+        let owner = self.get_type(receiver).ok_or_else(|| {
+            let selector = qualifiers.map_or_else(|| method.to_owned(), |q| format!("{q}.{method}"));
+            format!("protocol call has unknown receiver {receiver:?} for `{selector}`")
+        })?;
         let mut selected = None;
         for implementation in &owner.protocols {
             let protocol = self.get_type(TypeId(implementation.protocol.0))

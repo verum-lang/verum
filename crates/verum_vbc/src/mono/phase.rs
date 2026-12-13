@@ -330,7 +330,7 @@ impl MonomorphizationPhase {
                 self.specialize_sequential(&user_module, &graph, &pending)?
             };
             let previous_count = graph.len();
-            for (_, body) in &batch {
+            for (request, body) in &batch {
                 let instructions =
                     crate::bytecode::decode_instructions(&body.bytecode).map_err(|error| {
                         SpecializationError::InvalidBytecode {
@@ -343,7 +343,10 @@ impl MonomorphizationPhase {
                     sites.record(&user_module, &mut graph, limit, &mut ranked_count)?;
                 }
                 super::discovery::discover_with_limit(&user_module, &instructions, 0, &mut graph,
-                    self.config.max_instantiations)?;
+                    self.config.max_instantiations)
+                    .map_err(|error| super::discovery::witness_in_caller(
+                        &user_module, request.function_id, &request.type_args, error,
+                    ))?;
             }
             specialized.extend(batch);
             if graph.len() == previous_count {

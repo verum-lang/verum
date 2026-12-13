@@ -4362,7 +4362,7 @@ fn compute_merge_keep_sets(
         ($idx:expr, $tid:expr) => {
             if $idx < primary && seen_types.insert(($idx, $tid)) {
                 if let Some(ty) = aux[$idx].type_by_id.get(&$tid).copied() {
-                    for pi in ty.protocols.iter() {
+                    for pi in ty.protocols.iter().chain(&ty.blanket_implementations) {
                         for raw in pi.methods.iter().copied() {
                             if aux[$idx].desc_by_id.contains_key(&raw) {
                                 push_fn!($idx, raw);
@@ -4460,7 +4460,12 @@ fn compute_merge_keep_sets(
         let glue_tids: Vec<u32> = aux[idx].type_by_id.keys().copied().collect();
         for tid in glue_tids {
             if let Some(ty) = aux[idx].type_by_id.get(&tid).copied() {
-                for pi in ty.protocols.iter().filter(|_| idx < primary) {
+                // The protocol owns open implementation slots. A retained
+                // generic caller can use one without naming its body.
+                for pi in ty.protocols.iter()
+                    .chain(&ty.blanket_implementations)
+                    .filter(|_| idx < primary)
+                {
                     for raw in pi.methods.iter().copied() {
                         if aux[idx].desc_by_id.contains_key(&raw) {
                             push_fn!(idx, raw);
@@ -4546,8 +4551,21 @@ fn compute_merge_keep_sets(
             }
         }
     }
-    for (idx, (_entry_name, _module)) in decoded.iter().enumerate() {
+    for (idx, (_entry_name, module)) in decoded.iter().enumerate() {
         if idx >= primary {
+            // A generic body in a witness group can acquire a scalar
+            // receiver only after specialization. Its vtable can still have
+            // empty slots here. Keep declared scalar method bodies by their
+            // actual receiver, without exposing unrelated same-named methods.
+            for function in &module.functions {
+                if let Some(TypeRef::Concrete(id)) = &function.source_receiver
+                    && id.builtin_value_storage().is_some()
+                    && function.parent_type == Some(*id)
+                    && function.source_definition.is_some_and(|s| s.implementation_scope.is_some())
+                {
+                    push_fn!(idx, function.id.0);
+                }
+            }
             continue;
         }
         // CALLM-KEEP-CLOSURE-1 seed: PRIMITIVE-impl method surface is

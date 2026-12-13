@@ -168,20 +168,40 @@ pub fn module_instantiations(module: &VbcModule) -> Result<InstantiationGraph, M
             &decoded
         };
         discover_with_limit(module, body, function.func_id_base, &mut graph, limit)
-            .map_err(|error| match error {
-                MonoPhaseError::Specialization(super::SpecializationError::InvalidWitness(reason)) => {
-                    let caller = module.get_string(function.name).unwrap_or("<unnamed>");
-                    super::SpecializationError::InvalidWitness(
-                        format!("in `{caller}`: {reason}"),
-                    ).into()
-                }
-                other => other,
-            })?;
+            .map_err(|error| witness_in_caller(module, function.id, &[], error))?;
     }
     if let Some(sites) = super::RankedClosureSites::collect(module, limit)? {
         sites.record(module, &mut graph, limit, &mut (0, 0))?;
     }
     Ok(graph)
+}
+
+/// Keep the declaring function on failures found after substitution as well
+/// as on the initial scan. Instruction offsets are relative to that body.
+pub(super) fn witness_in_caller(
+    module: &VbcModule,
+    caller: FunctionId,
+    arguments: &[TypeRef],
+    error: MonoPhaseError,
+) -> MonoPhaseError {
+    let MonoPhaseError::Specialization(super::SpecializationError::InvalidWitness(reason)) = error else {
+        return error;
+    };
+    let name = module.get_function(caller)
+        .and_then(|function| module.get_string(function.name))
+        .unwrap_or("<unnamed>");
+    let mut origin = verum_common::Text::from(name);
+    if !arguments.is_empty() {
+        origin.push_str("<");
+        for (i, argument) in arguments.iter().enumerate() {
+            if i != 0 {
+                origin.push_str(", ");
+            }
+            origin.push_str(&module.display_type_ref(argument));
+        }
+        origin.push_str(">");
+    }
+    super::SpecializationError::InvalidWitness(format!("in `{origin}`: {reason}")).into()
 }
 
 /// Discover calls and closure creations carrying an exact body ID and complete args.

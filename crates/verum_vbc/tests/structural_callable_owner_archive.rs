@@ -631,6 +631,63 @@ fn bounded_method_dispatch_recovers_the_concrete_array_extent() {
 }
 
 #[test]
+fn generic_array_alias_uses_the_declared_extent_and_rejects_a_cycle() {
+    let source = compile(r#"
+        module api;
+        type Packet is [Byte; 32];
+        type Wrapper is { bytes: Packet };
+        type Measured is protocol { fn measured(&self) -> Int; };
+        implement<T, const N: Int> Measured for [T; N] {
+            fn measured(&self) -> Int { N }
+        }
+        fn observe<A: Measured>(x: &A) -> Int { x.measured() }
+        fn main() -> Int { 73 }
+    "#);
+    for mut module in [source.clone(), wire(&source)] {
+        let owner = |name| module.types.iter()
+            .find(|ty| module.get_string(ty.name) == Some(name)).unwrap().id;
+        let packet = owner("Packet");
+        let wrapper = owner("Wrapper");
+        let selector = module.strings.lookup("dyn:api.Measured.measured").unwrap();
+        let receiver = TypeRef::Concrete(packet);
+        let target = module.get_type(packet).unwrap().alias_target.clone().unwrap();
+        let selected = module.try_bound_method(&receiver, selector, 0).unwrap().unwrap();
+        assert_eq!(module.try_bound_method(&target, selector, 0).unwrap(), Some(selected.clone()));
+        assert_eq!(selected.1.as_slice(), &[TypeRef::Concrete(TypeId::U8), TypeRef::ConstValue(32)]);
+        assert!(module.try_bound_method(&TypeRef::Concrete(wrapper), selector, 0).is_err());
+        let slot = module.type_index_by_id(packet).unwrap();
+        module.types[slot].alias_target = Some(receiver.clone());
+        assert!(module.try_bound_method(&receiver, selector, 0).is_err());
+    }
+}
+
+#[test]
+fn missing_nested_witness_names_the_specialized_caller() {
+    use verum_vbc::mono::{
+        InstantiationGraph, MonoPhaseConfig, MonomorphizationPhase, record_concrete_instantiation,
+    };
+    let source = compile(r#"
+        module api;
+        type Measured is protocol { fn measured(&self) -> Int; };
+        fn observe<A: Measured>(x: &A) -> Int { x.measured() }
+        fn main() -> Int { 73 }
+    "#);
+    for module in [source.clone(), wire(&source)] {
+        let mut graph = InstantiationGraph::new();
+        let function = module.find_function_by_name("api.observe").unwrap();
+        record_concrete_instantiation(
+            &mut graph, function, List::from_single(TypeRef::Concrete(TypeId::INT)).into(), 4,
+        ).unwrap();
+        let mut phase = MonomorphizationPhase::new(MonoPhaseConfig {
+            use_stdlib: false, use_cache: false, ..Default::default()
+        });
+        let error = phase.execute(module, &graph).err().expect("unproved call").to_string();
+        assert!(error.contains("api.observe<Int>"), "{error}");
+        assert!(error.contains("instruction ") && error.contains("api.Measured.measured"), "{error}");
+    }
+}
+
+#[test]
 fn dependent_value_domains_resolve_earlier_and_inherited_binders() {
     let source = compile(r#"
         module api;

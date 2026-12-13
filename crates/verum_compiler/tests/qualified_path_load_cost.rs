@@ -534,3 +534,89 @@ fn probe() -> Int {{
     vm.run_global_ctors().unwrap();
     assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(42));
 }
+
+/// An invalid descriptor takes the archived FromResidual error path without
+/// any live sockets. Naming From in the caller would itself retain the method.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn archived_residual_retains_only_the_matching_from_application() {
+    use verum_vbc::{
+        codegen::{CodegenConfig, VbcCodegen},
+        interpreter::Interpreter,
+        module::qualify_module_name,
+        types::{TypeId, TypeRef},
+    };
+
+    let app = Parser::new(
+        r#"
+module app;
+mount core.net.shutdown.tcp_listener_from_raw_fd;
+mount core.sys.common.FileDesc;
+fn main() -> Int {
+    // SAFETY: negative descriptor cannot reference an existing listener.
+    if unsafe { tcp_listener_from_raw_fd(FileDesc.from_raw(-1)) }.is_err() { 73 } else { 0 }
+}
+"#,
+    )
+    .parse_module()
+    .unwrap();
+    let archive = verum_compiler::embedded_stdlib_vbc::get_runtime_archive().unwrap();
+    let mut codegen = VbcCodegen::with_config(CodegenConfig::new("app").with_strict_codegen());
+    codegen.initialize();
+    codegen.register_builtin_variants();
+    codegen.register_stdlib_constants();
+    codegen.register_stdlib_intrinsics();
+    codegen.register_runtime_io_functions();
+    verum_compiler::archive_ctx_loader::ArchiveCtxCache::new(archive)
+        .apply_lazy_with_types(&mut codegen, &app, &[])
+        .unwrap();
+    codegen.collect_protocol_definitions(&app);
+    codegen.collect_unit_declarations(&[&app]).unwrap();
+    codegen.mark_user_defined_types(&app);
+    codegen.resolve_pending_imports();
+    codegen.compile_pending_default_methods().unwrap();
+    codegen.compile_module_items(&app).unwrap();
+    let mut module = codegen.finalize_module().unwrap();
+    module.synthesize_intrinsic_band_wrappers();
+    module.resolve_protocol_dispatch();
+
+    let declared = |path: &str| {
+        module
+            .types
+            .iter()
+            .find(|ty| {
+                let owner = ty
+                    .origin_module
+                    .and_then(|id| module.get_string(id))
+                    .unwrap_or(&module.name);
+                module.get_string(ty.name).is_some_and(|name| qualify_module_name(owner, name) == path)
+            })
+            .expect(path)
+    };
+    let protocol = declared("core.base.protocols.From");
+    let receiver = TypeRef::Concrete(declared("core.io.protocols.StreamError").id);
+    let method = module
+        .strings
+        .lookup("static:core.base.protocols.From.from")
+        .unwrap();
+    let select = |input| {
+        let application = TypeRef::instantiated(protocol.id, [input]);
+        module.try_applied_bound_method(&receiver, method, 1, Some(&application), &[])
+    };
+    let (id, args) = select(receiver.clone()).unwrap().unwrap();
+    assert_eq!(args.as_slice(), std::slice::from_ref(&receiver));
+    assert!(protocol.blanket_implementations.iter().any(|row| {
+        row.methods.contains(&id.0)
+            && row
+                .source_implementation
+                .as_ref()
+                .is_some_and(|source| source.origin_module() == "core.base.protocols")
+    }));
+    let wrong = select(TypeRef::Concrete(TypeId::BOOL)).expect_err("unrelated input");
+    assert!(wrong.contains("no static implementation"), "{wrong}");
+
+    let entry = module.find_function_by_name("app.main").unwrap();
+    let mut vm = Interpreter::try_new(module.into()).unwrap();
+    vm.run_global_ctors().unwrap();
+    assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(73));
+}
