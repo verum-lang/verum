@@ -3,6 +3,9 @@
 #[allow(dead_code)]
 #[path = "support/source_image.rs"]
 mod source_image;
+#[cfg(target_os = "macos")]
+#[path = "../../verum_vbc/tests/support/stdlib_client.rs"]
+mod stdlib_client;
 use verum_codegen::llvm::context::FunctionContext;
 use verum_codegen::llvm::instruction::lower_instruction;
 use verum_codegen::llvm::vbc_lowering::{LoweringConfig, PanicStrategy, VbcToLlvmLowering};
@@ -265,8 +268,9 @@ fn native_process(
     strategy: PanicStrategy,
     trace_releases: bool,
 ) -> std::process::Output {
-    let ast = verum_fast_parser::Parser::new(source).parse_module().unwrap();
-    let module = verum_vbc::codegen::VbcCodegen::new().compile_module(&ast).unwrap();
+    // catch_unwind constructs both carriers. Native cleanup needs their real
+    // descriptors even when the caller immediately throws or exits.
+    let module = stdlib_client::module("base/maybe.vr Maybe\nbase/result.vr Result", source);
     native_image(module, strategy, trace_releases)
 }
 

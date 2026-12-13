@@ -11,7 +11,7 @@ pub fn program(probe: &str) -> verum_vbc::VbcModule {
         ("base/protocols.vr", "Drop Drop.drop"),
         ("base/result.vr", "Result"),
         ("base/panic.vr", "panic panic_at resume_unwind catch_unwind catch_unwind_async PanicInfo PanicInfo.message PanicInfo.location Location"),
-        ("sys/init.vr", "PANIC_HANDLER INIT_PANIC_HANDLER_INITIALIZED SysInitPanicInfo set_panic_handler shutdown_panic_handler current_panic_handler notify_panic_handler default_panic_handler panic_impl"),
+        ("sys/init.vr", "PANIC_HANDLER_PTR ACTIVE_PANIC_NOTIFICATIONS INIT_PANIC_HANDLER_INITIALIZED SysInitPanicInfo set_panic_handler shutdown_panic_handler notify_panic_handler default_panic_handler panic_impl"),
         ("intrinsics/control.vr", "panic_impl"),
         ("intrinsics/runtime/os.vr", "exit_process"),
         ("io/stdio.vr", "eprint"),
@@ -21,7 +21,12 @@ pub fn program(probe: &str) -> verum_vbc::VbcModule {
         ("text/text.vr", "Text Text.len Text.as_bytes"),
         ("collections/slice.vr", "[T].len [T].as_ptr"),
         ("intrinsics/mod.vr", ""),
-        ("intrinsics/memory.vr", "slice_len slice_as_ptr"),
+        ("intrinsics/memory.vr", "slice_len slice_as_ptr forget"),
+        ("base/memory.vr", "Heap Heap<T>.new Heap<T>.into_raw Heap<T>.from_raw Drop@Heap<T>.drop drop"),
+        ("mem/allocator.vr", "AllocError AllocError.message cbgr_alloc cbgr_dealloc"),
+        ("mem/header.vr", "HEADER_SIZE GEN_OFFSET EPOCH_CAPS_OFFSET"),
+        ("intrinsics/atomic.vr", "atomic_load_u32 ORDERING_ACQUIRE"),
+        ("intrinsics/runtime/cbgr.vr", "cbgr_deallocate"),
         ("intrinsics/runtime/text.vr", "text_byte_len text_as_bytes"),
     ];
     let mut units: verum_common::List<_> = sources.iter().enumerate().map(|(i, (p, names))|
@@ -43,7 +48,7 @@ pub fn program(probe: &str) -> verum_vbc::VbcModule {
         }"#,
         FileId::new(102)).unwrap());
     let units: verum_common::List<_> = units.iter().collect();
-    let mut compiler = VbcCodegen::with_config(CodegenConfig::new("").with_target(TargetConfig::macos_aarch64()));
+    let mut compiler = VbcCodegen::with_config(CodegenConfig::default().with_target(TargetConfig::macos_aarch64()));
     compiler.initialize();
     compiler.collect_unit_declarations(&units).unwrap();
     compiler.resolve_pending_imports();
