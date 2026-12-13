@@ -35,6 +35,29 @@ use crate::phases::linking::{FinalLinker, LinkingConfig, ObjectFile};
 
 use super::CompilationPipeline;
 
+// The CLI prints the returned error and the test runner also appends
+// session errors. Render just this failure here, once. The diagnostic gate
+// already displayed the earlier phases' warnings before native codegen.
+fn native_monomorphization_error(diagnostics: &[verum_diagnostics::Diagnostic]) -> anyhow::Error {
+    use verum_diagnostics::{RenderConfig, Renderer, compilation_failure_summary};
+
+    let mut renderer = Renderer::new(RenderConfig::no_color());
+    let mut details = verum_common::Text::new();
+    for diagnostic in diagnostics {
+        details.push_str(&renderer.render(diagnostic));
+    }
+    let errors = diagnostics.iter().filter(|d| d.is_error()).count();
+    anyhow::anyhow!(
+        "{}\n{details}  help: {}",
+        compilation_failure_summary(errors),
+        verum_common::strictness::ESCAPE_HINT
+    )
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/native_mono_diagnostics.rs"]
+mod native_mono_diagnostics;
+
 impl<'s> CompilationPipeline<'s> {
     /// Phase 6: Generate native executable.
     pub(super) fn phase_generate_native(&mut self, module: &Module) -> Result<PathBuf> {
@@ -175,12 +198,7 @@ impl<'s> CompilationPipeline<'s> {
                     if verum_common::strictness::is_strict(
                         verum_common::strictness::Site::Mono,
                     ) {
-                        return Err(anyhow::anyhow!(
-                            "monomorphization failed ({} diagnostics): {:?} — {}",
-                            diagnostics.len(),
-                            diagnostics,
-                            verum_common::strictness::ESCAPE_HINT
-                        ));
+                        return Err(native_monomorphization_error(&diagnostics));
                     }
                     // Log warnings but fall back to unspecialized module
                     for d in diagnostics.iter() {
