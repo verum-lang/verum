@@ -88,7 +88,7 @@ fn writing_a_flat_record_consumes_its_owner_and_preserves_a_separate_input() {
     let calls = Map::from_iter([(id.0, List::new())]);
     for (returned, uses) in [(0, [4, 2, 4]), (2, [0, 2, 4])] {
         module.functions.iter_mut().find(|f| f.id == id).unwrap().instructions = Some(vec![
-            I::PtrWriteRecord { address: Reg(1), value: Reg(2), type_ref: TypeRef::Concrete(decl) },
+            I::PtrWriteRecord { address: Reg(1), value: Reg(2), type_ref: TypeRef::Concrete(decl), unaligned: false },
             I::Ret { value: Reg(returned) },
         ]);
         let facts = Analysis::new(&module, &calls, &Map::new()).body(id);

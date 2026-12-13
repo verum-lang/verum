@@ -2762,8 +2762,8 @@ fn lower_instruction_impl<'ctx>(
         Instruction::ScalarBitcast { dst, src, source, target } =>
             scalar_bitcast::lower(ctx, *dst, *src, source, target),
         Instruction::CloneTyped { dst, src, type_ref } => copy_typed::lower(ctx, *dst, *src, type_ref),
-        Instruction::PtrWriteRecord { address, value, type_ref } =>
-            flat_record::write(ctx, *address, *value, type_ref),
+        Instruction::PtrWriteRecord { address, value, type_ref, unaligned } =>
+            flat_record::write(ctx, *address, *value, type_ref, *unaligned),
         Instruction::DerefWideRef { dst, reference } => {
             let pointer = as_ptr(ctx, ctx.get_register(reference.0)?, "wide_reference")?;
             let value = ctx.builder().build_load(ctx.llvm_context().i128_type(), pointer, "wide_referent").or_llvm_err()?;

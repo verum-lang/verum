@@ -5187,6 +5187,8 @@ pub enum MemSubOpcode {
     HeapSlotTryReleaseCallable = 0x2C,
     /// Destroy a Heap value using its allocating declaration and vacate the slot.
     HeapSlotDrop = 0x2D,
+    /// As PtrWriteRecord, with no destination alignment promise.
+    PtrWriteUnalignedRecord = 0x2E,
     // -- Byte/typed array primitives (0x30-0x3F), carried over from
     //    SystemSubOpcode 0x49-0x4E / 0x5E / 0x5F.
     /// Allocate a packed byte array (dst, len).
@@ -5268,6 +5270,7 @@ impl MemSubOpcode {
             0x2B => Some(Self::PtrWriteRecord),
             0x2C => Some(Self::HeapSlotTryReleaseCallable),
             0x2D => Some(Self::HeapSlotDrop),
+            0x2E => Some(Self::PtrWriteUnalignedRecord),
             0x30 => Some(Self::NewByteArray),
             0x31 => Some(Self::ByteArrayElementAddr),
             0x32 => Some(Self::ByteArrayLoad),
@@ -11666,7 +11669,7 @@ pub enum Instruction {    // ===================================================
     /// Dereference a managed 128-bit numeric place at its physical width.
     DerefWideRef { dst: Reg, reference: Reg },
     /// Move all declared slots into raw storage and retire the source allocation.
-    PtrWriteRecord { address: Reg, value: Reg, type_ref: TypeRef },
+    PtrWriteRecord { address: Reg, value: Reg, type_ref: TypeRef, unaligned: bool },
     /// Access the complete declared value in a Heap allocation.
     HeapSlot {
         dst: Reg,

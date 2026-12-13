@@ -12,7 +12,9 @@ use verum_vbc::{
 pub fn source_module() -> VbcModule {
     let source = r#"
         mount core.base.protocols.Drop;
-        mount core.intrinsics.memory.{ptr_write, ptr_read};
+        mount core.intrinsics.memory.{
+            ptr_write, ptr_read, ptr_offset_mut, ptr_read_unaligned, ptr_write_unaligned,
+        };
         static mut RELEASED: Int = 0;
         type affine Ticket is { number: Int };
         type affine Envelope is { ticket: Ticket, sequence: Int };
@@ -26,6 +28,26 @@ pub fn source_module() -> VbcModule {
         fn take(address: *mut Envelope) -> Int {
             let owner: Envelope = unsafe { ptr_read(address) };
             owner.ticket.number * 10 + owner.sequence
+        }
+        fn store_unaligned(address: *mut Envelope, number: Int) {
+            let owner = Envelope { ticket: Ticket { number: number }, sequence: 7 };
+            unsafe { ptr_write_unaligned(address, owner); }
+        }
+        fn take_unaligned(address: *mut Envelope) -> Int {
+            let owner: Envelope = unsafe { ptr_read_unaligned(address) };
+            owner.ticket.number * 10 + owner.sequence
+        }
+        fn wire_values(bytes: *mut Byte) -> Int {
+            let at = unsafe { ptr_offset_mut<Byte>(bytes, 1) };
+            unsafe {
+                ptr_write_unaligned<UInt64>(at as *mut UInt64, 0x7ff8000000000031_u64);
+                if ptr_read_unaligned<UInt64>(at as *const UInt64) != 0x7ff8000000000031_u64 { return 1; }
+                ptr_write_unaligned<UInt32>(at as *mut UInt32, 0x80000011_u32);
+                if ptr_read_unaligned<UInt32>(at as *const UInt32) != 0x80000011_u32 { return 2; }
+                ptr_write_unaligned<Int16>(at as *mut Int16, -27_i16);
+                if ptr_read_unaligned<Int16>(at as *const Int16) != -27_i16 { return 3; }
+            }
+            0
         }
         fn transfer(address: *mut Envelope, owner: Envelope) {
             unsafe { ptr_write(address, owner); }
@@ -46,21 +68,26 @@ pub fn source_module() -> VbcModule {
             } else { -1 }
         }
         fn main() -> Int {
-            let raw = unsafe { @intrinsic("alloc", 16, 8) };
+            let raw = unsafe { @intrinsic("alloc", 24, 8) };
             let address = raw as *mut Envelope;
             store(address, 13);
             if releases() != 0 || take(address) != 137 || releases() != 13 { return 1; }
             store(address, 29);
             if releases() != 13 || take(address) != 297 || releases() != 42 { return 2; }
             if copy_note(raw as *mut Note) != 37 { return 3; }
-            unsafe { @intrinsic("dealloc", raw, 16, 8); }
+            let at = unsafe { ptr_offset_mut<Byte>(raw as *mut Byte, 1) };
+            let odd = at as *mut Envelope;
+            store_unaligned(odd, 19);
+            if releases() != 42 || take_unaligned(odd) != 197 || releases() != 61 { return 4; }
+            if wire_values(raw as *mut Byte) != 0 { return 5; }
+            unsafe { @intrinsic("dealloc", raw, 24, 8); }
             73
         }
     "#;
     let ast = Parser::new(source).parse_module().unwrap();
     let mut generator = VbcCodegen::new();
     canonical_drop::initialize(&mut generator);
-    let memory = selected_stdlib::source_unit("intrinsics/memory.vr", "ptr_read ptr_write", 1);
+    let memory = selected_stdlib::source_unit("intrinsics/memory.vr", "ptr_read ptr_write ptr_offset_mut ptr_read_unaligned ptr_write_unaligned", 1);
     let units = [&memory, &ast];
     generator.collect_unit_declarations(&units).unwrap();
     generator.resolve_pending_imports();

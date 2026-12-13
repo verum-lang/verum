@@ -3136,13 +3136,18 @@ pub fn encode_instruction(instr: &Instruction, output: &mut Vec<u8>) -> usize {
             encode_varint(operands.len() as u64, output);
             output.extend_from_slice(&operands);
         }
-        Instruction::PtrWriteRecord { address, value, type_ref } => {
+        Instruction::PtrWriteRecord { address, value, type_ref, unaligned } => {
             let mut operands = Vec::new();
             encode_reg(*address, &mut operands);
             encode_reg(*value, &mut operands);
             encode_type_ref(type_ref, &mut operands);
             output.push(Opcode::MemExtended.to_byte());
-            output.push(MemSubOpcode::PtrWriteRecord.to_byte());
+            let opcode = if *unaligned {
+                MemSubOpcode::PtrWriteUnalignedRecord
+            } else {
+                MemSubOpcode::PtrWriteRecord
+            };
+            output.push(opcode.to_byte());
             encode_varint(operands.len() as u64, output);
             output.extend_from_slice(&operands);
         }
@@ -5476,7 +5481,10 @@ pub fn decode_instruction(data: &[u8], offset: &mut usize) -> VbcResult<Instruct
                     return Err(VbcError::InvalidInstructionEncoding { offset: *offset, reason: "trailing Heap slot operands".into() });
                 }
                 Ok(Instruction::HeapSlot { dst, address, action, type_ref })
-            } else if sub_op == MemSubOpcode::PtrWriteRecord.to_byte() {
+            } else if matches!(MemSubOpcode::from_byte(sub_op),
+                Some(MemSubOpcode::PtrWriteRecord | MemSubOpcode::PtrWriteUnalignedRecord))
+            {
+                let unaligned = sub_op == MemSubOpcode::PtrWriteUnalignedRecord.to_byte();
                 let mut cursor = 0;
                 let address = decode_reg(&operands, &mut cursor)?;
                 let value = decode_reg(&operands, &mut cursor)?;
@@ -5486,7 +5494,7 @@ pub fn decode_instruction(data: &[u8], offset: &mut usize) -> VbcResult<Instruct
                         offset: *offset, reason: "trailing PtrWriteRecord operands".into(),
                     });
                 }
-                Ok(Instruction::PtrWriteRecord { address, value, type_ref })
+                Ok(Instruction::PtrWriteRecord { address, value, type_ref, unaligned })
             } else {
                 Ok(Instruction::MemExtended { sub_op, operands })
             }

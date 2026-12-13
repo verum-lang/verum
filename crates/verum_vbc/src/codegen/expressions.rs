@@ -37545,8 +37545,12 @@ impl VbcCodegen {
     ) -> CodegenResult<Option<Reg>> {
         let selected = |name| self.ctx.functions.get(name)
             .is_some_and(|declaration| declaration.id == function.id);
-        let is_read = selected("core.intrinsics.memory.ptr_read");
-        let is_write = selected("core.intrinsics.memory.ptr_write");
+        // The scalar operations are already byte-aligned. For an owned
+        // record the store also carries the destination alignment contract.
+        let is_read = selected("core.intrinsics.memory.ptr_read")
+            || selected("core.intrinsics.memory.ptr_read_unaligned");
+        let unaligned = selected("core.intrinsics.memory.ptr_write_unaligned");
+        let is_write = unaligned || selected("core.intrinsics.memory.ptr_write");
         if !(is_read || is_write) {
             return Ok(None);
         }
@@ -37612,6 +37616,7 @@ impl VbcCodegen {
                 address: ptr_reg,
                 value: owned,
                 type_ref: pointee,
+                unaligned,
             });
             self.ctx.emit(Instruction::LoadUnit { dst: dest });
         }
@@ -38304,6 +38309,7 @@ impl VbcCodegen {
             address,
             value: *value,
             type_ref: *slot,
+            unaligned: false,
         });
         self.ctx.emit(Instruction::LoadUnit { dst: dest });
         self.ctx

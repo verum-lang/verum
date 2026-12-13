@@ -5,7 +5,13 @@ pub(super) fn write<'ctx>(
     address: Reg,
     value: Reg,
     declared: &verum_vbc::types::TypeRef,
+    unaligned: bool,
 ) -> Result<()> {
+    if unaligned && ctx.vbc_module().is_none_or(|module|
+        module.header.version_minor < verum_vbc::format::UNALIGNED_RECORD_VERSION)
+    {
+        return Err(LlvmLoweringError::unsupported("unaligned record write requires VBC minor 142 or newer"));
+    }
     let record = declared
         .base_type_id()
         .and_then(|id| ctx.vbc_module()?.get_type(id))
@@ -39,7 +45,7 @@ pub(super) fn write<'ctx>(
     let low_bits = b
         .build_and(
             to,
-            n(verum_common::layout::VALUE_SLOT_SIZE - 1),
+            n(if unaligned { 0 } else { verum_common::layout::VALUE_SLOT_SIZE - 1 }),
             "record_alignment",
         )
         .or_llvm_err()?;

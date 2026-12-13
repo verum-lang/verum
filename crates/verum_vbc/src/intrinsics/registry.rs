@@ -2352,6 +2352,21 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
         doc: "Read value from pointer",
     },
     Intrinsic {
+        name: "ptr_read_unaligned",
+        category: IntrinsicCategory::Memory,
+        hints: &[
+            IntrinsicHint::Unsafe,
+            IntrinsicHint::MemoryEffect,
+            IntrinsicHint::Generic,
+            IntrinsicHint::Inline,
+        ],
+        param_count: 1,
+        return_count: 1,
+        strategy: CodegenStrategy::InlineSequence(InlineSequenceId::PtrReadRaw),
+        mlir_op: Some("llvm.load"),
+        doc: "Read from a raw address with byte alignment",
+    },
+    Intrinsic {
         name: "ptr_read_volatile",
         category: IntrinsicCategory::Memory,
         hints: &[
@@ -2417,6 +2432,21 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
         strategy: CodegenStrategy::InlineSequence(InlineSequenceId::PtrWriteRaw),
         mlir_op: Some("llvm.store"),
         doc: "Write value to pointer",
+    },
+    Intrinsic {
+        name: "ptr_write_unaligned",
+        category: IntrinsicCategory::Memory,
+        hints: &[
+            IntrinsicHint::Unsafe,
+            IntrinsicHint::MemoryEffect,
+            IntrinsicHint::Generic,
+            IntrinsicHint::Inline,
+        ],
+        param_count: 2,
+        return_count: 0,
+        strategy: CodegenStrategy::InlineSequence(InlineSequenceId::PtrWriteRaw),
+        mlir_op: Some("llvm.store"),
+        doc: "Transfer a value to a raw address with byte alignment",
     },
     Intrinsic {
         name: "intrinsic_ptr_write",

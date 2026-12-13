@@ -72,6 +72,7 @@ fn a_refused_transfer_preserves_the_previous_bytes_and_owned_fields() {
         ("source", "source differs"),
         ("extent", "destination is shorter"),
         ("access", "capability"),
+        ("alignment", "not aligned"),
         ("overlap", "overlaps"),
     ] {
         let mut vm = Interpreter::try_new_validated(module.clone().into()).unwrap();
@@ -97,6 +98,7 @@ fn a_refused_transfer_preserves_the_previous_bytes_and_owned_fields() {
                 Value::from_ptr(raw)
             }
             "overlap" => owner,
+            "alignment" => Value::from_ptr(raw.wrapping_add(1)),
             _ => Value::from_ptr(raw),
         };
         let failure = vm
@@ -167,4 +169,38 @@ fn a_minor_67_flat_write_keeps_its_borrowed_source_alive() {
         destination,
         [Value::from_i64(11).to_bits(), Value::from_i64(37).to_bits()]
     );
+}
+
+#[test]
+fn odd_addresses_transfer_only_the_declared_extent_and_consume_the_owner_once() {
+    let source = source_module();
+    let bytes = verum_vbc::serialize::serialize_module(&source).unwrap();
+    let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+    let mut legacy = wire.clone();
+    legacy.header.version_minor = verum_vbc::format::UNALIGNED_RECORD_VERSION - 1;
+    let error = verum_vbc::validate::validate_module(&legacy).unwrap_err();
+    assert!(error.to_string().contains("unaligned record write"), "{error}");
+
+    for image in [source, wire] {
+        let find = |name| image.find_function_by_name(name).unwrap();
+        let (put, take, read, scalar) = (
+            find("store_unaligned"), find("take_unaligned"), find("releases"), find("wire_values"),
+        );
+        let mut vm = Interpreter::try_new_validated(image.into()).unwrap();
+        vm.run_global_ctors().unwrap();
+        let mut slots = [0x4343_4343_4343_4343_u64; 3];
+        let raw = slots.as_mut_ptr().cast::<u8>();
+        let odd = Value::from_ptr(raw.wrapping_add(1));
+        vm.call(put, &[odd, Value::from_i64(31)]).unwrap();
+        assert_eq!(vm.call(read, &[]).unwrap().try_as_i64(), Some(0));
+        assert_eq!(vm.call(take, &[odd]).unwrap().try_as_i64(), Some(317));
+        assert_eq!(vm.call(read, &[]).unwrap().try_as_i64(), Some(31));
+        assert_eq!(slots[0].to_ne_bytes()[0], 0x43);
+        assert_eq!(&slots[2].to_ne_bytes()[1..], &[0x43; 7]);
+
+        slots.fill(0x4343_4343_4343_4343);
+        assert_eq!(vm.call(scalar, &[Value::from_ptr(raw)]).unwrap().try_as_i64(), Some(0));
+        assert_eq!(slots[0].to_ne_bytes()[0], 0x43);
+        assert_eq!(&slots[1].to_ne_bytes()[1..], &[0x43; 7]);
+    }
 }

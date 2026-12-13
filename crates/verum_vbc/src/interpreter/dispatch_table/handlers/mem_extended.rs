@@ -177,7 +177,12 @@ fn read_packed_array(
     read_operand(state, |bytes, cursor| layout.decode(bytes, cursor))
 }
 
-fn write_owned_record(state: &mut InterpreterState) -> InterpreterResult<DispatchResult> {
+fn write_owned_record(state: &mut InterpreterState, unaligned: bool) -> InterpreterResult<DispatchResult> {
+    if unaligned && state.module.header.version_minor < crate::format::UNALIGNED_RECORD_VERSION {
+        return Err(InterpreterError::InvalidOperand {
+            message: "unaligned record write requires VBC minor 142 or newer".into(),
+        });
+    }
     use super::super::super::heap::{Object, ObjectHeader, OBJECT_HEADER_SIZE};
     let address_reg = read_reg(state)?;
     let owner_reg = read_reg(state)?;
@@ -216,7 +221,7 @@ fn write_owned_record(state: &mut InterpreterState) -> InterpreterResult<Dispatc
         return Err(invalid("ptr_write requires a raw destination"));
     };
     if destination.is_null() { return Err(InterpreterError::NullPointer); }
-    if !destination.cast::<Value>().is_aligned() {
+    if !unaligned && !destination.cast::<Value>().is_aligned() {
         return Err(invalid("ptr_write destination is not aligned for record slots"));
     }
     if super::cbgr::bridge_extent_room(state, destination as usize).is_some_and(|room| room < size) {
@@ -249,7 +254,8 @@ fn mem_extended_body(
     sub_op: u8,
 ) -> InterpreterResult<DispatchResult> {
     match sub_op {
-        0x2B => write_owned_record(state),
+        0x2B => write_owned_record(state, false),
+        0x2E => write_owned_record(state, true),
         0x08..=0x0A => super::list_storage::access(state, sub_op),
         0x0C..=0x0F | 0x50..=0x51 => super::deque_storage::access(state, sub_op),
         0x0B => super::list_storage::resize(state),

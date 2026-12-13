@@ -407,12 +407,16 @@ impl<'ctx> FfiLowering<'ctx> {
             }
         };
 
+        // A raw VBC address carries no proof of natural alignment. Both
+        // plain and unaligned scalar reads use this operation.
         let result = builder
             .build_load(int_type, ptr, "deref_raw")
-            .or_llvm_err()?
-            .into_int_value();
-
-        Ok(result)
+            .or_llvm_err()?;
+        result.as_instruction_value()
+            .or_internal("raw load did not produce an LLVM instruction")?
+            .set_alignment(1)
+            .or_llvm_err()?;
+        Ok(result.into_int_value())
     }
 
     /// Volatile twin of `lower_deref_raw` (T0188): identical widths and
@@ -526,6 +530,8 @@ impl<'ctx> FfiLowering<'ctx> {
 
         builder
             .build_store(ptr, adjusted_value)
+            .or_llvm_err()?
+            .set_alignment(1)
             .or_llvm_err()?;
 
         Ok(())

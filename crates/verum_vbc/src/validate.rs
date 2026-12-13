@@ -1497,7 +1497,12 @@ impl<'a> Validator<'a> {
                 self.check_reg(*dst, max_reg, &func_name);
                 self.check_reg(*reference, max_reg, &func_name);
             }
-            Instruction::PtrWriteRecord { address, value, type_ref } => {
+            Instruction::PtrWriteRecord { address, value, type_ref, unaligned } => {
+                if *unaligned && self.module.header.version_minor < crate::format::UNALIGNED_RECORD_VERSION {
+                    self.errors.push(VbcError::InvalidInstructionEncoding {
+                        offset: instr_start, reason: "unaligned record write requires VBC minor 142 or newer".into(),
+                    });
+                }
                 if self.module.header.version_minor < crate::format::PTR_WRITE_RECORD_VERSION {
                     self.errors.push(VbcError::InvalidInstructionEncoding {
                         offset: instr_start, reason: "PtrWriteRecord requires VBC minor 68 or newer".into(),
