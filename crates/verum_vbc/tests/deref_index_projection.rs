@@ -745,8 +745,7 @@ fn probe() -> Int {
 
 #[test]
 fn projected_field_borrows_and_writes_use_the_selected_storage() {
-    value(
-        r#"
+    let body = r#"
 type Mark is { count: Int };
 implement Mark { fn increment(&mut self) { self.count += 1; } }
 type Pocket is { cells: List<Int>, offset: Int, mark: Mark };
@@ -774,9 +773,35 @@ fn probe() -> Int {
     before + gate.read_side.cells[0] + gate.write_side.cells[0] + gate.write_side.offset
         + gate.write_side.mark.count + gate.read_side.mark.count
 }
+"#;
+    value(body, 99);
+    // Both forms must select the writable side for every mutation, including
+    // a method called on a nested field. The initial borrow reads the other side.
+    let explicit = body
+        .replace("gate.offset", "(*gate).offset")
+        .replace("gate.cells", "(*gate).cells")
+        .replace("gate.mark", "(*gate).mark");
+    value(&explicit, 99);
+}
+
+#[test]
+fn explicit_projection_does_not_upgrade_a_shared_or_read_only_place() {
+    for body in [
+        "fn probe(g: Guard<Cell>) { (*g).value = 1; }",
+        "fn probe(g: &Guard<Cell>) { (**g).value = 1; }",
+        "fn probe(g: &Guard<Cell>) { let field = &mut (**g).value; }",
+        r#"
+type ReadOnly is { cell: Cell };
+implement Deref for ReadOnly { type Target = Cell; fn deref(&self) -> &Cell { &self.cell } }
+fn probe() {
+    let mut g = ReadOnly { cell: Cell { padding: 3, value: 7 } };
+    (*g).value = 1;
+}
 "#,
-        99,
-    );
+    ] {
+        let error = compile(body).err().unwrap_or_else(|| panic!("unexpected write access: {body}"));
+        assert!(error.to_string().contains("mutable"), "{body}: {error}");
+    }
 }
 
 #[test]

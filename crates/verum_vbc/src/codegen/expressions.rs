@@ -29376,6 +29376,13 @@ impl VbcCodegen {
         else {
             return None;
         };
+        // A declared dereference can return a different record at a different
+        // address. Its owner's layout cannot authorize raw pointer arithmetic.
+        if self.projection_operand_declaration(raw_ptr)
+            .is_some_and(|owner| self.declared_deref_method(&owner, false).is_some())
+        {
+            return None;
+        }
         // A CBGR REFERENCE IS NOT A RAW POINTER (T0831).
         //
         // This function gates the lowering that turns `&(*p).field` into

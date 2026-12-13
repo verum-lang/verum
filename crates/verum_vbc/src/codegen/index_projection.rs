@@ -279,11 +279,14 @@ impl VbcCodegen {
                     return self.index_projection(expr, index, true).is_some();
                 }
                 ExprKind::Unary { op: UnOp::Deref, expr } => {
-                    if !matches!(self.projection_operand_declaration(expr),
-                        Some(TypeRef::Reference { mutability: Mutability::Mutable, .. }))
-                    {
-                        return false;
+                    match self.projection_operand_declaration(expr) {
+                        Some(TypeRef::Reference { mutability: Mutability::Mutable, .. }) => {}
+                        Some(TypeRef::Reference { .. }) | None => return false,
+                        Some(owner) if self.declared_deref_method(&owner, true).is_some() => {}
+                        _ => return false,
                     }
+                    // A DerefMut impl still needs a writable receiver. Continue
+                    // through every field and borrow back to the original place.
                     place = expr;
                 }
                 ExprKind::Path(path) => {
@@ -486,6 +489,11 @@ impl VbcCodegen {
         Some(method)
     }
 
+    pub(super) fn declared_deref_method(&self, owner: &TypeRef, mutable: bool) -> Option<ProjectionMethod> {
+        self.heap_borrow_projection(owner, mutable)
+            .or_else(|| self.dereference_projection(owner, mutable).map(|(method, _)| method))
+    }
+
     /// Resolve `&*owner` or `&mut *owner` to the actual implementing function
     /// and its type arguments before emitting the borrow.
     pub(super) fn explicit_deref_reborrow(
@@ -494,8 +502,7 @@ impl VbcCodegen {
         let Some(owner) = self.projection_operand_declaration(place) else {
             return Ok(None);
         };
-        let selected = self.heap_borrow_projection(&owner, mutable)
-            .or_else(|| self.dereference_projection(&owner, mutable).map(|(method, _)| method));
+        let selected = self.declared_deref_method(&owner, mutable);
         if mutable {
             let denied = match &selected {
                 Some(_) => !self.mutable_projection_place(place, 0),
@@ -667,12 +674,31 @@ impl VbcCodegen {
         if mutable && !self.mutable_projection_place(base, 0) { return Err(refusal()); }
         let owner = self.projection_operand_declaration(base).ok_or_else(refusal)?;
         let projection = self.field_projection(owner, field, mutable).ok_or_else(refusal)?;
-        let value = self.compile_projection_base(base, mutable)?;
+        let value = self.compile_projection_base(base, mutable, projection.adjustments.is_empty())?;
         let value = self.emit_receiver_adjustments(value, projection.adjustments, true);
         Ok((value, projection.owner, projection.ordinal))
     }
 
-    fn compile_projection_base(&mut self, base: &Expr, mutable: bool) -> CodegenResult<Reg> {
+    fn compile_projection_base(
+        &mut self, mut base: &Expr, mutable: bool, keep_final_reference: bool,
+    ) -> CodegenResult<Reg> {
+        // An explicit dereference in a place selects storage, just like an
+        // implicit adjustment. Compiling it as a value would call shared Deref
+        // even on a write. Resolve the chain before evaluating the receiver.
+        let mut steps = Vec::new();
+        for _ in 0..64 {
+            let ExprKind::Unary { op: UnOp::Deref, expr } = &Self::normalized_place(base).kind else { break };
+            let Some(owner) = self.projection_operand_declaration(expr) else { break };
+            let Some(method) = self.declared_deref_method(&owner, mutable) else { break };
+            steps.push(ReceiverAdjustment::Method(method));
+            base = expr;
+        }
+        let value = self.compile_projection_origin(base, mutable)?;
+        steps.reverse();
+        Ok(self.emit_receiver_adjustments(value, steps, keep_final_reference))
+    }
+
+    fn compile_projection_origin(&mut self, base: &Expr, mutable: bool) -> CodegenResult<Reg> {
         if let Some((pointer, _)) = self.record_pointer_base(base) {
             return self.compile_expr(pointer)?.or_internal("record pointer has no value");
         }
@@ -903,7 +929,7 @@ impl VbcCodegen {
                 ), base.span));
             }
         }
-        let value = self.compile_projection_base(base, mutable)?;
+        let value = self.compile_projection_base(base, mutable, false)?;
         Ok((self.emit_receiver_adjustments(value, projection.adjustments, false), projection.method))
     }
 
