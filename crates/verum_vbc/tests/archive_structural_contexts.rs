@@ -1,0 +1,149 @@
+//! A structural context has method headers instead of a TypeDecl. Lazy
+//! loading must retain their order and relocate their signature types.
+#![cfg(feature = "codegen")]
+
+use verum_common::Map;
+use verum_fast_parser::Parser;
+use verum_types::infer::TypeChecker;
+use verum_vbc::{
+    FunctionId, Instruction, TypeRef, VbcModule,
+    archive::ArchiveBuilder,
+    codegen::{CodegenConfig, VbcCodegen},
+    deserialize::deserialize_module_validated,
+    interpreter::Interpreter,
+    serialize::serialize_module,
+};
+
+fn compile(owner: &str, source: &str) -> VbcModule {
+    let mut ast = Parser::new(source).parse_module().unwrap();
+    let mut checker = TypeChecker::new();
+    checker.set_current_module_path(owner);
+    checker.register_primitives();
+    assert!(checker.prepare_module_declarations(&ast).is_empty());
+    for item in &ast.items {
+        checker.check_item(item).unwrap();
+    }
+    checker.commit_resolved_call_targets(&mut ast);
+    VbcCodegen::with_config(CodegenConfig::new(owner))
+        .compile_module(&ast)
+        .unwrap()
+}
+
+fn library() -> VbcModule {
+    let module = compile(
+        "library.storage",
+        "
+        type Key is { index: Int };
+        context Storage { fn ready() -> Bool; fn read(key: Key) -> Int; }
+        type Cache is { base: Int };
+        implement Cache {
+            fn ready(&self) -> Bool { true }
+            fn read(&self, key: Key) -> Int { self.base + key.index }
+        }
+        fn lookup() -> Int using [Storage] { Storage.read(Key { index: 3 }) }
+        fn probe() -> Int { provide Storage = Cache { base: 40 }; lookup() }
+    ",
+    );
+    let mut builder = ArchiveBuilder::new().with_compression();
+    let index = builder
+        .add_module_unstripped("library.storage", &module, &[])
+        .unwrap();
+    builder.finish().load_module_by_index(index).unwrap()
+}
+
+fn import(module: &VbcModule) -> VbcModule {
+    let foreign = compile(
+        "foreign.storage",
+        "type Key is { raw: Bool }; context Storage { fn live() -> Bool; }",
+    );
+    let mut client = VbcCodegen::new();
+    client.import_archive_module_types(&foreign);
+    client.import_archive_module_types(module);
+    client.import_archive_module_types(module);
+    let ids: Map<_, _> = module
+        .functions
+        .iter()
+        .map(|f| (f.id.0, FunctionId(4000 + f.id.0)))
+        .collect();
+    assert!(client.merge_archive_function_bodies(module, &ids.into()) > 0);
+    client.finalize_module_from_state().unwrap()
+}
+
+fn execute(module: VbcModule) {
+    let entry = module
+        .find_function_by_name("library.storage.probe")
+        .unwrap();
+    let mut vm = Interpreter::try_new_validated(module.into()).unwrap();
+    assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(43));
+}
+
+#[test]
+fn lazy_import_relocates_context_operations_and_dispatches_the_provider() {
+    let library = library();
+    let client = import(&library);
+    let key = |m: &VbcModule| {
+        m.types
+            .iter()
+            .find(|t| {
+                m.get_string(t.name) == Some("Key")
+                    && t.origin_module.and_then(|id| m.get_string(id)) == Some("library.storage")
+            })
+            .unwrap()
+            .id
+    };
+    assert_ne!(key(&library), key(&client));
+    let storage = client
+        .structural_context(client.strings.lookup("library.storage.Storage").unwrap().0)
+        .unwrap();
+    let foreign = client
+        .types
+        .iter()
+        .find(|t| {
+            client.get_string(t.name) == Some("Storage")
+                && t.origin_module.and_then(|id| client.get_string(id)) == Some("foreign.storage")
+        })
+        .unwrap();
+    assert!(foreign.structural_context_methods.is_some());
+    assert_ne!(storage.id, foreign.id);
+    assert_eq!(foreign.variants.len(), 1);
+    assert_eq!(client.get_string(foreign.variants[0].name), Some("live"));
+    assert_eq!(storage.variants.len(), 2);
+    assert_eq!(client.get_string(storage.variants[1].name), Some("read"));
+    let Some(TypeRef::Function { params, .. }) = &storage.variants[1].payload else {
+        panic!("missing operation signature");
+    };
+    assert_eq!(params.as_slice(), &[TypeRef::Concrete(key(&client))]);
+    let wire = deserialize_module_validated(&serialize_module(&client).unwrap()).unwrap();
+    execute(client);
+    execute(wire);
+}
+
+#[test]
+fn wrong_context_ordinal_is_rejected_after_import() {
+    let mut image = import(&library());
+    let bytes = serialize_module(&image).unwrap();
+    deserialize_module_validated(&bytes).unwrap();
+    let mut pos = 0;
+    let mut changed = 0;
+    while pos < image.bytecode.len() {
+        let start = pos;
+        let mut op = verum_vbc::bytecode::decode_instruction(&image.bytecode, &mut pos).unwrap();
+        if let Instruction::CallContextMethod { member, args, .. } = &mut op {
+            assert_eq!((*member, args.count), (1, 1));
+            *member = 0;
+            let mut encoding = Default::default();
+            verum_vbc::bytecode::encode_instruction(&op, &mut encoding);
+            assert_eq!(encoding.len(), pos - start);
+            image.bytecode[start..pos].copy_from_slice(&encoding);
+            changed += 1;
+        }
+    }
+    assert_eq!(changed, 1);
+    let error = deserialize_module_validated(&serialize_module(&image).unwrap()).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("structural context call lacks its declared operation or arguments"),
+        "{error}"
+    );
+}

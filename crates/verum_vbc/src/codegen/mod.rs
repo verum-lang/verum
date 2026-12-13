@@ -25890,16 +25890,9 @@ impl VbcCodegen {
     /// `format_variant_for_print_depth` resolves variant names
     /// type-scoped instead of globally guessing.
     ///
-    /// **Protocol descriptors**: their full bodies stay out of
-    /// `self.types` (their `variants` field stores method-name vtable
-    /// entries used by the dyn: dispatch lowering, not for variant
-    /// pattern-match rendering — including them would pollute the
-    /// type-scoped variant scan that `format_variant_for_print_depth`
-    /// uses as the primary lookup path). But the protocol-NAME → ID
-    /// mapping IS registered (`self.type_name_to_id`) so the runtime's
-    /// `find_method_by_receiver_type` can resolve
-    /// `<ProtocolName>.<method>` fallbacks for default-method dispatch
-    /// (e.g. `range.collect()` ↦ `Iterator.collect`).
+    /// Runtime-only protocols need just their owner and name for default
+    /// method lookup. Semantic protocols and structural contexts both need
+    /// their ordered operations, including the remapped signature types.
     ///
     /// **Pre-pass for protocol-id remap**: archive `ProtocolImpl`
     /// entries reference protocols by their archive-local TypeId. The
@@ -25943,23 +25936,16 @@ impl VbcCodegen {
                 return;
             }
         }
-        // FIRST PASS — protocol stub registration. For each Protocol
-        // type in the archive, allocate (or reuse) a codegen-local
-        // TypeId AND push a name-only stub `TypeDescriptor` into
-        // `self.types` with cleared `variants` (so the variant-scan
-        // consumer `format_variant_for_print_depth` doesn't see the
-        // method-name vtable entries as fake variants).  The stub
-        // makes the runtime's `Module::find_method_by_receiver_type`
-        // protocol-default-method fallback succeed — it walks
-        // `self.types.iter().find(|t| t.id.0 == pi.protocol.0)` to
-        // recover the protocol's name from a `ProtocolImpl.protocol`
-        // ref, then composes `<ProtocolName>.<method>` for a second
-        // lookup against the function table.
-        //
-        // Both passes feed the same `protocol_id_remap` so the
-        // non-Protocol import pass below can fix up each
-        // `ProtocolImpl.protocol` ref from archive-local to
-        // codegen-local ids.
+        // Structural contexts share the protocol carrier, but own method
+        // headers instead of a type declaration. Use the same distinction
+        // during ID reservation, descriptor import and signature relocation.
+        let needs_protocol_stub = |ty: &TypeDescriptor| {
+            ty.kind == crate::types::TypeKind::Protocol
+                && ty.source_declaration.is_none()
+                && ty.structural_context_methods.is_none()
+        };
+
+        // Reserve every protocol ID before remapping implementations.
         let mut protocol_id_remap: std::collections::HashMap<
             crate::types::TypeId,
             crate::types::TypeId,
@@ -26006,10 +25992,7 @@ impl VbcCodegen {
                     .or_insert(codegen_id);
             }
             protocol_id_remap.insert(ty.id, codegen_id);
-            // Semantic protocols need the complete parameter and method roster.
-            // Reserve their identity here; the common importer remaps the full
-            // descriptor in the second pass once every protocol ID is known.
-            if ty.source_declaration.is_some() {
+            if !needs_protocol_stub(ty) {
                 continue;
             }
             // Push the stub IF no descriptor for this id has been
@@ -26050,11 +26033,10 @@ impl VbcCodegen {
                 });
             }
         }
-        // SECOND PASS — data and semantic protocol descriptors, with the
-        // complete protocol-ID map and one shared string-pool remapper.
+        // Import full descriptors once the protocol-ID map is complete.
         let mut pending = verum_common::List::new();
         for ty in module.types.iter() {
-            if ty.kind == crate::types::TypeKind::Protocol && ty.source_declaration.is_none() {
+            if needs_protocol_stub(ty) {
                 continue;
             }
             self.import_archive_type_with_carrier_eligibility(
@@ -26112,7 +26094,7 @@ impl VbcCodegen {
             }
         }
         for source in &module.types {
-            if source.kind == crate::types::TypeKind::Protocol && source.source_declaration.is_none() {
+            if needs_protocol_stub(source) {
                 continue;
             }
             let Some(&local) = type_id_remap.get(&source.id.0) else {
