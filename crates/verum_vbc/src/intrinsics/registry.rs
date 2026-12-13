@@ -1414,6 +1414,12 @@ pub enum InlineSequenceId {
     HeapSlotTryReleaseCallable,
     /// Reborrow the allocated payload with the requested access.
     HeapSlotBorrow { mutable: bool },
+    /// Initialize Shared counters and issue an owned payload type.
+    SharedSlotInit,
+    /// Transfer the uniquely claimed Shared value to the caller.
+    SharedSlotTake,
+    /// Destroy a Shared payload using the concrete type issued at initialization.
+    SharedSlotDrop,
     /// Query the physical element width of an existing List carrier.
     ListStorageStride,
     /// Allocate an empty List with the source owner's physical element encoding.
@@ -1799,7 +1805,7 @@ impl Intrinsic {
             CodegenStrategy::InlineSequence(InlineSequenceId::Forget) => Some(0),
             CodegenStrategy::InlineSequence(
                 InlineSequenceId::Replace
-                | InlineSequenceId::HeapSlotInit,
+                | InlineSequenceId::HeapSlotInit | InlineSequenceId::SharedSlotInit,
             ) => Some(1),
             _ if self.is_raw_pointer_store() => Some(1),
             _ if self.owned_slot_write_carrier().is_some() => Some(2),
@@ -1915,6 +1921,7 @@ impl Intrinsic {
             // backing storage. None runs the stored value's destructor.
             | CodegenStrategy::InlineSequence(
                 InlineSequenceId::HeapSlotInit | InlineSequenceId::HeapSlotTake
+                | InlineSequenceId::SharedSlotInit | InlineSequenceId::SharedSlotTake
                 | InlineSequenceId::HeapSlotBorrow { .. } | InlineSequenceId::Forget
                 | InlineSequenceId::PtrReadRaw | InlineSequenceId::PtrReadVolatile
                 | InlineSequenceId::PtrWriteRaw | InlineSequenceId::PtrWriteVolatile
@@ -3261,6 +3268,36 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
         strategy: CodegenStrategy::InlineSequence(InlineSequenceId::HeapSlotDrop),
         mlir_op: None,
         doc: "Destroy an initialized Heap value using its allocating declaration",
+    },
+    Intrinsic {
+        name: "shared_slot_init",
+        category: IntrinsicCategory::Memory,
+        hints: &[IntrinsicHint::Unsafe, IntrinsicHint::MemoryEffect, IntrinsicHint::Generic, IntrinsicHint::Inline],
+        param_count: 2,
+        return_count: 0,
+        strategy: CodegenStrategy::InlineSequence(InlineSequenceId::SharedSlotInit),
+        mlir_op: None,
+        doc: "Initialize the counters and move a value into a fresh Shared allocation",
+    },
+    Intrinsic {
+        name: "shared_slot_take",
+        category: IntrinsicCategory::Memory,
+        hints: &[IntrinsicHint::Unsafe, IntrinsicHint::MemoryEffect, IntrinsicHint::Generic, IntrinsicHint::Inline],
+        param_count: 1,
+        return_count: 1,
+        strategy: CodegenStrategy::InlineSequence(InlineSequenceId::SharedSlotTake),
+        mlir_op: None,
+        doc: "Take the uniquely claimed value from a Shared allocation",
+    },
+    Intrinsic {
+        name: "shared_slot_drop",
+        category: IntrinsicCategory::Memory,
+        hints: &[IntrinsicHint::Unsafe, IntrinsicHint::MemoryEffect, IntrinsicHint::Generic, IntrinsicHint::Inline],
+        param_count: 1,
+        return_count: 0,
+        strategy: CodegenStrategy::InlineSequence(InlineSequenceId::SharedSlotDrop),
+        mlir_op: None,
+        doc: "Destroy the last strong Shared payload using its allocating declaration",
     },
     Intrinsic {
         name: "heap_slot_try_release_callable",

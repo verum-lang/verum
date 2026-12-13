@@ -3156,6 +3156,9 @@ pub fn encode_instruction(instr: &Instruction, output: &mut Vec<u8>) -> usize {
                 HeapSlotAction::Init(_) => MemSubOpcode::HeapSlotInit,
                 HeapSlotAction::Take => MemSubOpcode::HeapSlotTake,
                 HeapSlotAction::Drop => MemSubOpcode::HeapSlotDrop,
+                HeapSlotAction::SharedInit(_) => MemSubOpcode::SharedSlotInit,
+                HeapSlotAction::SharedTake => MemSubOpcode::SharedSlotTake,
+                HeapSlotAction::SharedDrop => MemSubOpcode::SharedSlotDrop,
                 HeapSlotAction::TryReleaseCallable => MemSubOpcode::HeapSlotTryReleaseCallable,
                 HeapSlotAction::Borrow { mutable: false } => MemSubOpcode::HeapSlotBorrow,
                 HeapSlotAction::Borrow { mutable: true } => MemSubOpcode::HeapSlotBorrowMut,
@@ -3163,7 +3166,7 @@ pub fn encode_instruction(instr: &Instruction, output: &mut Vec<u8>) -> usize {
             let mut operands = Vec::new();
             encode_reg(*dst, &mut operands);
             encode_reg(*address, &mut operands);
-            if let HeapSlotAction::Init(value) = action { encode_reg(*value, &mut operands); }
+            if let Some(value) = action.initializer() { encode_reg(value, &mut operands); }
             encode_type_ref(type_ref, &mut operands);
             output.push(Opcode::MemExtended.to_byte());
             output.push(operation.to_byte());
@@ -5463,6 +5466,7 @@ pub fn decode_instruction(data: &[u8], offset: &mut usize) -> VbcResult<Instruct
                 }
                 Ok(Instruction::DerefWideRef { dst, reference })
             } else if let Some(operation @ (MemSubOpcode::HeapSlotInit | MemSubOpcode::HeapSlotTake
+                | MemSubOpcode::SharedSlotInit | MemSubOpcode::SharedSlotTake | MemSubOpcode::SharedSlotDrop
                 | MemSubOpcode::HeapSlotBorrow | MemSubOpcode::HeapSlotBorrowMut
                 | MemSubOpcode::HeapSlotTryReleaseCallable | MemSubOpcode::HeapSlotDrop)) = MemSubOpcode::from_byte(sub_op)
             {
@@ -5473,6 +5477,9 @@ pub fn decode_instruction(data: &[u8], offset: &mut usize) -> VbcResult<Instruct
                     MemSubOpcode::HeapSlotInit => HeapSlotAction::Init(decode_reg(&operands, &mut cursor)?),
                     MemSubOpcode::HeapSlotTake => HeapSlotAction::Take,
                     MemSubOpcode::HeapSlotDrop => HeapSlotAction::Drop,
+                    MemSubOpcode::SharedSlotInit => HeapSlotAction::SharedInit(decode_reg(&operands, &mut cursor)?),
+                    MemSubOpcode::SharedSlotTake => HeapSlotAction::SharedTake,
+                    MemSubOpcode::SharedSlotDrop => HeapSlotAction::SharedDrop,
                     MemSubOpcode::HeapSlotTryReleaseCallable => HeapSlotAction::TryReleaseCallable,
                     other => HeapSlotAction::Borrow { mutable: other == MemSubOpcode::HeapSlotBorrowMut },
                 };

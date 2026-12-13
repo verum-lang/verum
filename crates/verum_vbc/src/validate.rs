@@ -1530,8 +1530,13 @@ impl<'a> Validator<'a> {
             Instruction::HeapSlot { dst, address, action, type_ref } => {
                 self.check_reg(*dst, max_reg, &func_name);
                 self.check_reg(*address, max_reg, &func_name);
-                if let crate::instruction::HeapSlotAction::Init(value) = action {
-                    self.check_reg(*value, max_reg, &func_name);
+                if let Some(value) = action.initializer() {
+                    self.check_reg(value, max_reg, &func_name);
+                }
+                if action.is_shared() && self.module.header.version_minor < crate::format::SHARED_SLOT_VERSION {
+                    self.errors.push(VbcError::InvalidInstructionEncoding {
+                        offset: instr_start, reason: "Shared allocation ownership requires VBC 2.145".into(),
+                    });
                 }
                 if *action == crate::instruction::HeapSlotAction::Drop
                     && self.module.header.version_minor < crate::format::HEAP_SLOT_DROP_VERSION {

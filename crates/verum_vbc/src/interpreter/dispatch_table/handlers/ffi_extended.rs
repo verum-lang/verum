@@ -2382,11 +2382,27 @@ pub(super) fn cbgr_user_deallocate(state: &mut InterpreterState, user: i64) {
     }
 }
 
-/// A byte resize must transfer the whole initialized Heap element.
+/// A resize must copy the complete owning slot from its live base. Shared
+/// storage includes the two count words even when only weak owners remain.
 pub(super) fn can_relocate_heap_slot(state: &InterpreterState, old: usize, copied: i64) -> bool {
-    let Some(Some(element)) = state.source_heap_slots.get(&old) else { return true; };
-    let required = crate::type_layout::query(&state.module, element, crate::instruction::LayoutProperty::Size);
-    required.is_some_and(|bytes| copied >= 0 && copied as u64 >= bytes.max(size_of::<Value>() as u64))
+    use crate::interpreter::state::SourceHeapSlot;
+    let Some((base, length)) = super::cbgr::bridge_extent(state, old) else {
+        return !state.source_heap_slots.contains_key(&old);
+    };
+    let Some(slot) = state.source_heap_slots.get(&base) else { return true };
+    if base != old { return false; }
+    let Ok(copied) = usize::try_from(copied) else { return false };
+    if copied > length { return false; }
+    match slot {
+        SourceHeapSlot::Shared(_) => {
+            copied >= (crate::shared_payload::VALUE_SLOT + 1) * size_of::<Value>()
+        }
+        SourceHeapSlot::Heap(None) => true,
+        SourceHeapSlot::Heap(Some(element)) => {
+            crate::type_layout::query(&state.module, element, crate::instruction::LayoutProperty::Size)
+                .is_some_and(|bytes| copied as u64 >= bytes.max(size_of::<Value>() as u64))
+        }
+    }
 }
 
 pub(super) fn relocate_heap_slot(state: &mut InterpreterState, old: usize, new: usize) {

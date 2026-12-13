@@ -5108,6 +5108,12 @@ pub enum MemSubOpcode {
     VolatileCopy = 0x55,
     /// Destination, scalar bits, element count, validated scalar width.
     VolatileSet = 0x56,
+    /// Initialize the counters and the owned value at a Shared allocation base.
+    SharedSlotInit = 0x57,
+    /// Extract the value from a uniquely claimed Shared allocation.
+    SharedSlotTake = 0x58,
+    /// Destroy the value on the last strong release, retaining the weak counters.
+    SharedSlotDrop = 0x59,
     /// Make an empty List from a validated owner's encoding and initialized length (dst, owner).
     ListStorageEmptyLike = 0x52,
     /// Resize the ring and place its first live element at zero (dst, owner, capacity).
@@ -5170,15 +5176,15 @@ pub enum MemSubOpcode {
     //    SystemSubOpcode 0x53-0x58.
     /// Load u8 (dst, addr).
     RawLoadU8 = 0x20,
-    /// Store u8 (addr, value).
+    /// Store u8 (dst, addr, value).
     RawStoreU8 = 0x21,
     /// Load i32 (dst, addr).
     RawLoadI32 = 0x22,
-    /// Store i32 (addr, value).
+    /// Store i32 (dst, addr, value).
     RawStoreI32 = 0x23,
     /// Load i64 (dst, addr).
     RawLoadI64 = 0x24,
-    /// Store i64 (addr, value).
+    /// Store i64 (dst, addr, value).
     RawStoreI64 = 0x25,
     /// Initialize a language value in its owning allocation (unit, address, value).
     HeapSlotInit = 0x26,
@@ -5251,6 +5257,9 @@ impl MemSubOpcode {
             0x54 => Some(Self::X25519ScalarMult),
             0x55 => Some(Self::VolatileCopy),
             0x56 => Some(Self::VolatileSet),
+            0x57 => Some(Self::SharedSlotInit),
+            0x58 => Some(Self::SharedSlotTake),
+            0x59 => Some(Self::SharedSlotDrop),
             0x10 => Some(Self::DerefRaw),
             0x11 => Some(Self::DerefMutRaw),
             0x12 => Some(Self::DerefRawPtr),
@@ -10933,6 +10942,27 @@ pub enum HeapSlotAction {
     TryReleaseCallable,
     /// Vacate the slot and destroy its value with the allocating type's glue.
     Drop,
+    /// Transfer a value to fresh Shared storage and create its two counts.
+    SharedInit(Reg),
+    /// Transfer the last strong owner's payload out of Shared storage.
+    SharedTake,
+    /// Release the last strong owner's payload with its issuing declaration.
+    SharedDrop,
+}
+
+impl HeapSlotAction {
+    /// Shared actions own a payload following two separately managed counters.
+    pub fn is_shared(self) -> bool {
+        matches!(self, Self::SharedInit(_) | Self::SharedTake | Self::SharedDrop)
+    }
+
+    /// Register whose value moves into this allocation, if this is an initializer.
+    pub fn initializer(self) -> Option<Reg> {
+        match self {
+            Self::Init(value) | Self::SharedInit(value) => Some(value),
+            _ => None,
+        }
+    }
 }
 
 /// Full instruction with opcode and operands.

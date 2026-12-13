@@ -12145,6 +12145,7 @@ impl TypeChecker {
                 }
                 CodegenStrategy::InlineSequence(
                     slot @ (InlineSequenceId::HeapSlotInit | InlineSequenceId::HeapSlotTake
+                        | InlineSequenceId::HeapSlotDrop | InlineSequenceId::SharedSlotInit | InlineSequenceId::SharedSlotTake | InlineSequenceId::SharedSlotDrop
                         | InlineSequenceId::HeapSlotBorrow { .. }),
                 ) => {
                     let operation = operation.intrinsic.name;
@@ -12157,8 +12158,9 @@ impl TypeChecker {
                         return Err(invalid("requires unsafe ownership of the allocation", expr.span));
                     }
                     let (address, value) = match (slot, args.as_slice()) {
-                        (InlineSequenceId::HeapSlotInit, [_, address, value]) => (address, Some(value)),
-                        (InlineSequenceId::HeapSlotTake | InlineSequenceId::HeapSlotBorrow { .. }, [_, address]) => (address, None),
+                        (InlineSequenceId::HeapSlotInit | InlineSequenceId::SharedSlotInit, [_, address, value]) => (address, Some(value)),
+                        (InlineSequenceId::HeapSlotTake | InlineSequenceId::HeapSlotBorrow { .. }
+                            | InlineSequenceId::HeapSlotDrop | InlineSequenceId::SharedSlotDrop | InlineSequenceId::SharedSlotTake, [_, address]) => (address, None),
                         _ => return Err(invalid("received the wrong number of operands", expr.span)),
                     };
                     let address_ty = self.synth_expr(address)?.ty;
@@ -12169,6 +12171,9 @@ impl TypeChecker {
                     };
                     if let Some(value) = value {
                         self.check_expr(value, &element)?;
+                        return Ok(Type::unit());
+                    }
+                    if matches!(slot, InlineSequenceId::HeapSlotDrop | InlineSequenceId::SharedSlotDrop) {
                         return Ok(Type::unit());
                     }
                     if let InlineSequenceId::HeapSlotBorrow { mutable } = slot {

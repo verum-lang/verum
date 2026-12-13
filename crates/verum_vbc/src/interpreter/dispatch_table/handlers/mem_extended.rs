@@ -352,6 +352,216 @@ fn volatile_block(state: &mut InterpreterState, copy: bool) -> InterpreterResult
     Ok(DispatchResult::Continue)
 }
 
+/// The allocation base owns the witness. A Shared payload is two slots past
+/// that base, so neither an interior pointer nor a Heap operation can claim it.
+fn source_owner_slot(
+    state: &mut InterpreterState,
+    sub_op: u8,
+) -> InterpreterResult<DispatchResult> {
+    use crate::instruction::MemSubOpcode as Op;
+    use crate::interpreter::state::SourceHeapSlot;
+    use crate::types::TypeRef;
+    use crate::value::Capabilities;
+
+    let invalid = |message: &str| InterpreterError::InvalidOperand {
+        message: message.into(),
+    };
+    let op = Op::from_byte(sub_op).ok_or_else(|| invalid("unknown owning slot operation"))?;
+    let shared = matches!(
+        op,
+        Op::SharedSlotInit | Op::SharedSlotTake | Op::SharedSlotDrop
+    );
+    if shared && state.module.header.version_minor < crate::format::SHARED_SLOT_VERSION {
+        return Err(invalid("Shared slot operations require VBC 2.145"));
+    }
+    let owner = if shared { "Shared" } else { "Heap" };
+    let dst = read_reg(state)?;
+    let address_reg = read_reg(state)?;
+    let pointer = state.get_reg(address_reg);
+    let address = if pointer.is_regular_ptr() {
+        pointer.as_ptr::<Value>() as usize
+    } else if let Some(raw) = pointer.try_as_i64().and_then(|n| usize::try_from(n).ok()) {
+        raw
+    } else {
+        return Err(invalid(&format!(
+            "{owner} slot requires an allocation address"
+        )));
+    };
+    let base = address as *mut Value;
+    let offset = if shared {
+        crate::shared_payload::VALUE_SLOT
+    } else {
+        0
+    };
+    let required = (offset + 1) * size_of::<Value>();
+    let Some(&length) = state.cbgr_bridge_extents.get(&address).filter(|&&length| {
+        address != 0
+            && base.is_aligned()
+            && length >= required
+            && address.checked_add(length).is_some()
+    }) else {
+        return Err(invalid(&format!(
+            "{owner} slot requires its complete live allocation"
+        )));
+    };
+    let source = if matches!(op, Op::HeapSlotInit | Op::SharedSlotInit) {
+        Some(read_reg(state)?)
+    } else {
+        None
+    };
+    let element = read_type_ref(state)?;
+    let element = state.resolve_generic_witness(&element)?;
+    if element.is_generic() {
+        return Err(invalid(&format!(
+            "{owner} slot requires its allocating type argument"
+        )));
+    }
+    let recorded = match (shared, state.source_heap_slots.get(&address)) {
+        (false, Some(SourceHeapSlot::Heap(payload)))
+        | (true, Some(SourceHeapSlot::Shared(payload))) => Some(payload),
+        (_, None) => None,
+        _ => {
+            return Err(invalid(
+                "Heap and Shared slots cannot exchange allocation identities",
+            ));
+        }
+    };
+    let entry = |payload| {
+        if shared {
+            SourceHeapSlot::Shared(payload)
+        } else {
+            SourceHeapSlot::Heap(payload)
+        }
+    };
+    // SAFETY: exact base membership and length cover all slots through the payload.
+    let slot = unsafe { base.add(offset) };
+    let result = if let Some(source) = source {
+        if matches!(element, TypeRef::Dynamic(_)) {
+            return Err(invalid(&format!(
+                "{owner} initialization requires its concrete allocating type"
+            )));
+        }
+        if recorded.is_some_and(Option::is_some) {
+            return Err(invalid(&format!(
+                "{owner} slot already contains an initialized value"
+            )));
+        }
+        if shared && recorded.is_some() {
+            // Weak handles can keep a vacated allocation alive. Only allocation
+            // retirement can make its address eligible for a fresh strong group.
+            return Err(invalid(
+                "a transferred Shared slot cannot be initialized again",
+            ));
+        }
+        let value = state.get_reg(source);
+        // SAFETY: the vacant allocation contains the complete aligned payload
+        // and, for Shared, both preceding VM Value slots for UInt32 counts.
+        unsafe {
+            if shared {
+                base.write(Value::from_i64(1));
+                base.add(1).write(Value::from_i64(1));
+            }
+            slot.write(value);
+        }
+        state
+            .source_heap_slots
+            .insert(address, entry(Some(element)));
+        Value::unit()
+    } else {
+        let allocated = match recorded {
+            Some(Some(issued))
+                if state
+                    .module
+                    .heap_element_matches(issued, &element)
+                    .map_err(|error| invalid(&error.to_string()))? =>
+            {
+                issued
+            }
+            Some(Some(_)) => {
+                return Err(invalid(&format!(
+                    "{owner} payload type differs from the allocating constructor"
+                )));
+            }
+            Some(None) => {
+                return Err(invalid(&format!(
+                    "{owner} slot has already transferred its value"
+                )));
+            }
+            None if shared => {
+                return Err(invalid(
+                    "Shared slot requires an initialized allocating type",
+                ));
+            }
+            None if op == Op::HeapSlotTryReleaseCallable => {
+                return Err(invalid(
+                    "conditional release requires an initialized Heap callback slot",
+                ));
+            }
+            None if matches!(element, TypeRef::Dynamic(_)) => {
+                return Err(invalid(
+                    "Heap erasure requires an initialized allocating type",
+                ));
+            }
+            // Concrete Heap projections can also address raw executor storage.
+            None => &element,
+        };
+        match op {
+            Op::HeapSlotTryReleaseCallable => {
+                if !matches!(&element, TypeRef::Function { is_async: false, contexts, .. } if contexts.is_empty())
+                {
+                    return Err(invalid(
+                        "conditional Heap callable release requires a synchronous function",
+                    ));
+                }
+                // SAFETY: the aligned live slot and its allocating declaration were checked above.
+                let callable = unsafe { slot.read() };
+                state
+                    .heap
+                    .validate_callable_call(&state.module, callable, &element)?;
+                let (_, captures) = super::super::synchronous_callable(state, callable)?;
+                if captures == 0 {
+                    let plan = crate::drop_plan::DropPlan::Callable { signature: element };
+                    super::cbgr::validate_typed_drop(state, callable, &plan)?;
+                    super::cbgr::execute_typed_drop(state, callable, &plan)?;
+                    // SAFETY: this operation exclusively owns the initialized slot.
+                    unsafe { slot.write(Value::nil()) };
+                    state.source_heap_slots.insert(address, entry(None));
+                }
+                Value::from_bool(captures == 0)
+            }
+            Op::HeapSlotDrop | Op::SharedSlotDrop => {
+                let plan = crate::drop_plan::build(&state.module, allocated)
+                    .map_err(|reason| invalid(&reason))?;
+                // SAFETY: the live aligned slot and its allocating declaration were checked above.
+                let payload = unsafe { slot.read() };
+                super::cbgr::validate_typed_drop(state, payload, &plan)?;
+                state.source_heap_slots.insert(address, entry(None));
+                // SAFETY: publish vacancy before user Drop can re-enter this allocation.
+                unsafe { slot.write(Value::nil()) };
+                super::cbgr::execute_typed_drop(state, payload, &plan)?;
+                Value::unit()
+            }
+            Op::HeapSlotTake | Op::SharedSlotTake => {
+                state.source_heap_slots.insert(address, entry(None));
+                // SAFETY: the owner transfers its initialized Value from this checked slot.
+                unsafe { slot.replace(Value::nil()) }
+            }
+            Op::HeapSlotBorrow | Op::HeapSlotBorrowMut => {
+                super::wrapper_runtime::borrow_live_heap_slot(
+                    state,
+                    address,
+                    length,
+                    Capabilities::FULL,
+                    op == Op::HeapSlotBorrowMut,
+                )?
+            }
+            _ => return Err(invalid("invalid owning slot operation")),
+        }
+    };
+    state.set_reg(dst, result);
+    Ok(DispatchResult::Continue)
+}
+
 fn mem_extended_body(
     state: &mut InterpreterState,
     sub_op: u8,
@@ -388,99 +598,8 @@ fn mem_extended_body(
             Ok(DispatchResult::Continue)
         }
         0x28 => super::cbgr::handle_deref(state),
-        0x26 | 0x27 | 0x29 | 0x2A | 0x2C | 0x2D => {
-            let dst = read_reg(state)?;
-            let address_reg = read_reg(state)?;
-            let pointer = state.get_reg(address_reg);
-            let address = if pointer.is_regular_ptr() {
-                pointer.as_ptr::<Value>() as usize
-            } else if let Some(address) = pointer.try_as_i64() {
-                address as usize
-            } else {
-                return Err(InterpreterError::InvalidOperand { message: "Heap slot requires an allocation address".into() });
-            };
-            let slot = address as *mut Value;
-            let extent = super::cbgr::bridge_extent(state, address)
-                .filter(|(base, length)| *base == address && *length >= size_of::<Value>() && slot.is_aligned());
-            let Some((_, length)) = extent else {
-                return Err(InterpreterError::InvalidOperand { message: "Heap slot requires its complete live allocation".into() });
-            };
-            let source = if sub_op == crate::instruction::MemSubOpcode::HeapSlotInit.to_byte() { Some(read_reg(state)?) } else { None };
-            let element = read_type_ref(state)?;
-            let element = state.resolve_generic_witness(&element)?;
-            let invalid = |message: &str| InterpreterError::InvalidOperand { message: message.into() };
-            if element.is_generic() {
-                return Err(invalid("Heap slot requires its allocating type argument"));
-            }
-            let result = if let Some(source) = source {
-                if matches!(element, crate::types::TypeRef::Dynamic(_)) {
-                    return Err(invalid("Heap initialization requires its concrete allocating type"));
-                }
-                if state.source_heap_slots.get(&address).is_some_and(Option::is_some) {
-                    return Err(invalid("Heap slot already contains an initialized value"));
-                }
-                // SAFETY: the producer owns this vacant, aligned Value slot in a live allocation.
-                unsafe { slot.write(state.get_reg(source)) };
-                state.source_heap_slots.insert(address, Some(element));
-                Value::unit()
-            } else {
-                match state.source_heap_slots.get(&address) {
-                    Some(Some(issued)) if state.module.heap_element_matches(issued, &element)
-                            .map_err(|error| invalid(&error.to_string()))? => {}
-                    Some(Some(_)) => return Err(invalid("Heap payload type differs from the allocating constructor")),
-                    Some(None) => return Err(invalid("Heap slot has already transferred its value")),
-                    None if sub_op == crate::instruction::MemSubOpcode::HeapSlotTryReleaseCallable.to_byte() =>
-                        return Err(invalid("conditional release requires an initialized Heap callback slot")),
-                    None if matches!(element, crate::types::TypeRef::Dynamic(_)) => {
-                        return Err(invalid("Heap erasure requires an initialized allocating type"));
-                    }
-                    // Raw projections also serve callers such as the executor. Older
-                    // zeroed Heap images have a live extent without an initializer.
-                    None => {}
-                }
-                if sub_op == crate::instruction::MemSubOpcode::HeapSlotTryReleaseCallable.to_byte() {
-                    if !matches!(&element, crate::types::TypeRef::Function { is_async: false, contexts, .. } if contexts.is_empty()) {
-                        return Err(invalid("conditional Heap callable release requires a synchronous function"));
-                    }
-                    // SAFETY: the aligned live slot and its allocating declaration were checked above.
-                    let callable = unsafe { slot.read() };
-                    state.heap.validate_callable_call(&state.module, callable, &element)?;
-                    let (_, captures) = super::super::synchronous_callable(state, callable)?;
-                    if captures == 0 {
-                        let plan = crate::drop_plan::DropPlan::Callable { signature: element };
-                        super::cbgr::validate_typed_drop(state, callable, &plan)?;
-                        super::cbgr::execute_typed_drop(state, callable, &plan)?;
-                        // SAFETY: this operation exclusively owns the initialized slot.
-                        unsafe { slot.write(Value::nil()) };
-                        state.source_heap_slots.insert(address, None);
-                    }
-                    Value::from_bool(captures == 0)
-                } else if sub_op == crate::instruction::MemSubOpcode::HeapSlotDrop.to_byte() {
-                    // Raw concrete allocations can lack an initializer. Erasure
-                    // above always requires a checked, concrete allocating type.
-                    let allocated = state.source_heap_slots.get(&address)
-                        .and_then(Option::as_ref).unwrap_or(&element);
-                    let plan = crate::drop_plan::build(&state.module, allocated)
-                        .map_err(|reason| invalid(&reason))?;
-                    // SAFETY: the live aligned slot and its element declaration were checked above.
-                    let payload = unsafe { slot.read() };
-                    super::cbgr::validate_typed_drop(state, payload, &plan)?;
-                    state.source_heap_slots.insert(address, None);
-                    // SAFETY: publish vacancy before user Drop can re-enter this allocation.
-                    unsafe { slot.write(Value::nil()) };
-                    super::cbgr::execute_typed_drop(state, payload, &plan)?;
-                    Value::unit()
-                } else if sub_op == crate::instruction::MemSubOpcode::HeapSlotTake.to_byte() {
-                    state.source_heap_slots.insert(address, None);
-                    // SAFETY: the owner transfers the initialized Value out of its checked slot.
-                    unsafe { slot.replace(Value::nil()) }
-                } else {
-                    let mutable = sub_op == crate::instruction::MemSubOpcode::HeapSlotBorrowMut.to_byte();
-                    super::wrapper_runtime::borrow_live_heap_slot(state, address, length, crate::value::Capabilities::FULL, mutable)?
-                }
-            };
-            state.set_reg(dst, result);
-            Ok(DispatchResult::Continue)
+        0x26 | 0x27 | 0x29 | 0x2A | 0x2C | 0x2D | 0x57..=0x59 => {
+            source_owner_slot(state, sub_op)
         }
         // Alloc: [dst, size, align]
         0x00 => {

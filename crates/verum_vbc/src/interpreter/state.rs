@@ -456,6 +456,13 @@ impl ActiveBytecodeCache {
     }
 }
 
+/// A source allocation retains its owning family even after the payload
+/// moves out. A surviving Weak can still refer to the Shared counters.
+pub(super) enum SourceHeapSlot {
+    Heap(Option<crate::types::TypeRef>),
+    Shared(Option<crate::types::TypeRef>),
+}
+
 /// Mutable execution state of one interpreter instance: registers, frames, heap, contexts and the CBGR bookkeeping shared by every dispatch handler.
 pub struct InterpreterState {
     linux_signal_watches: super::linux_signal::OwnedWatches,
@@ -858,9 +865,8 @@ pub struct InterpreterState {
     /// Element witness captured by an owning VBC cell constructor. Raw
     /// transfer preserves it until the allocation is retired.
     pub(super) heap_cell_elements: verum_common::Map<usize, crate::types::TypeRef>,
-    /// The initialized element of a source Heap's CBGR allocation. A retained
-    /// empty entry prevents a second take before a new initializer runs.
-    pub(super) source_heap_slots: verum_common::Map<usize, Option<crate::types::TypeRef>>,
+    /// Issued payload declarations keyed by the exact live CBGR allocation base.
+    pub(super) source_heap_slots: verum_common::Map<usize, SourceHeapSlot>,
 
     /// Interval index over the live **bridge allocations** — the packed byte
     /// blocks `cbgr_allocate` / `cbgr_alloc_zeroed` hand to Verum code

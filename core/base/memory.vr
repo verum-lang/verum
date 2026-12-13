@@ -639,12 +639,6 @@ fn release_shared_allocation<T>(address: &unsafe mut SharedInner<T>, units: UInt
 implement<T> Shared<T> {
     /// Create a new shared value.
     public fn new(value: T) -> Shared<T> {
-        let inner = SharedInner {
-            strong_count: 1,
-            weak_count: 1,
-            value: value,
-        };
-
         // Allocate the inner structure
         let size = SharedInner<T>.size;
         let align = SharedInner<T>.alignment;
@@ -657,7 +651,9 @@ implement<T> Shared<T> {
         let typed_ptr = ptr as &unsafe mut SharedInner<T>;
 
         unsafe {
-            ptr_write(typed_ptr, inner);
+            // The raw base names the entire allocation. T supplies the value
+            // declaration, the operation owns the two preceding count slots.
+            @intrinsic("shared_slot_init", ptr as &unsafe mut T, value);
         }
 
         Shared {
@@ -669,12 +665,6 @@ implement<T> Shared<T> {
 
     /// Try to create a new shared value, returning error on failure.
     public fn try_new(value: T) -> Result<Shared<T>, AllocError> {
-        let inner = SharedInner {
-            strong_count: 1,
-            weak_count: 1,
-            value: value,
-        };
-
         let size = SharedInner<T>.size;
         let align = SharedInner<T>.alignment;
 
@@ -682,7 +672,9 @@ implement<T> Shared<T> {
         let typed_ptr = ptr as &unsafe mut SharedInner<T>;
 
         unsafe {
-            ptr_write(typed_ptr, inner);
+            // The raw base names the entire allocation. T supplies the value
+            // declaration, the operation owns the two preceding count slots.
+            @intrinsic("shared_slot_init", ptr as &unsafe mut T, value);
         }
 
         Result.Ok(Shared {
@@ -774,7 +766,7 @@ implement<T> Shared<T> {
             // This handle has surrendered its strong count. SharedInner stores
             // T at the selected field address.
             self.ptr = 0 as &unsafe mut SharedInner<T>;
-            let value: T = unsafe { ptr_read(&(*address).value as *const T) };
+            let value: T = unsafe { @intrinsic("shared_slot_take", address as &unsafe mut T) };
             release_shared_allocation(address, 1);
             Result.Ok(value)
         } else {
@@ -840,9 +832,7 @@ implement<T> Drop for Shared<T> {
             let previous = atomic_fetch_sub_u32(&(*address).strong_count as *mut UInt32, 1, ORDERING_RELEASE);
             if previous == 1 {
                 atomic_fence(MemoryOrder.Acquire);
-                {
-                    let value: T = ptr_read(&(*address).value as *const T);
-                }
+                @intrinsic("shared_slot_drop", address as &unsafe mut T);
                 release_shared_allocation(address, 1);
             }
         }

@@ -12,36 +12,55 @@ use verum_vbc::{
 };
 
 fn heap_program(client: &str) -> verum_vbc::VbcModule {
+    ownership_program(client, false)
+}
+
+fn ownership_program(client: &str, shared: bool) -> verum_vbc::VbcModule {
     let parser = FastParser::new();
     let mut inputs = List::new();
     // Mounts and complete selected function bodies retain their source ownership.
     let files: &[(&str, &[&str])] = &[
         (
             include_str!("../../../core/base/memory.vr"),
-            &[
-                "Heap",
-                "new",
-                "try_new",
-                "new_default",
-                "default",
-                "validate_cbgr",
-                "as_ref",
-                "as_mut",
-                "drop",
-                "from_raw",
-                "into_raw",
-                "into_inner",
-                "leak",
-                "header_generation",
-                "current_epoch",
-                "is_valid",
-                "GEN_OFFSET",
-                "EPOCH_CAPS_OFFSET",
-            ],
+            if shared {
+                &[
+                    "Shared",
+                    "SharedInner",
+                    "new",
+                    "try_new",
+                    "strong_count",
+                    "borrow",
+                    "try_unwrap",
+                    "drop",
+                    "release_shared_allocation",
+                    "clone",
+                ]
+            } else {
+                &[
+                    "Heap",
+                    "new",
+                    "try_new",
+                    "new_default",
+                    "default",
+                    "validate_cbgr",
+                    "as_ref",
+                    "as_mut",
+                    "drop",
+                    "from_raw",
+                    "into_raw",
+                    "into_inner",
+                    "leak",
+                    "header_generation",
+                    "current_epoch",
+                    "is_valid",
+                    "GEN_OFFSET",
+                    "EPOCH_CAPS_OFFSET",
+                ]
+            },
         ),
         (
             include_str!("../../../core/base/protocols.vr"),
-            &["Drop", "Default"],
+            &["Drop", "Default", "Clone"],
         ),
         (include_str!("../../../core/base/result.vr"), &["Result"]),
         (
@@ -54,7 +73,19 @@ fn heap_program(client: &str) -> verum_vbc::VbcModule {
         ),
         (
             include_str!("../../../core/intrinsics/atomic.vr"),
-            &["atomic_load_u32", "ORDERING_ACQUIRE"],
+            &[
+                "atomic_load_u32",
+                "ORDERING_ACQUIRE",
+                "atomic_cas_u32",
+                "atomic_fetch_sub_u32",
+                "fence_order",
+                "atomic_fence",
+                "MemoryOrder",
+                "ORDERING_RELAXED",
+                "ORDERING_RELEASE",
+                "ORDERING_ACQ_REL",
+                "ORDERING_SEQ_CST",
+            ],
         ),
         (
             include_str!("../../../core/intrinsics/runtime/cbgr.vr"),
@@ -501,6 +532,118 @@ fn native_heap_access_checks_the_issuing_type_extent_and_liveness() {
         let module = heap_program(&client);
         let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
         let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+        let refused = source_image::execute_module(wire, |_| {});
+        let message = verum_common::Text::from_utf8_lossy(&refused.stderr);
+        assert!(
+            message
+                .contains("Heap requires a live allocation and its matching initialized element"),
+            "{name}: {:?} {message}",
+            refused.status
+        );
+    }
+}
+
+#[test]
+fn shared_last_release_dispatches_the_concrete_destructor_after_erasure() {
+    let source = ownership_program(include_str!("fixtures/erased_shared_destruction.vr"), true);
+    let mut bytes = verum_vbc::serialize::serialize_module(&source).unwrap();
+    let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+    let old = verum_vbc::format::SHARED_SLOT_VERSION - 1;
+    bytes[6..8].copy_from_slice(&old.to_le_bytes());
+    let err = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap_err();
+    assert!(
+        err.to_string().contains("Shared allocation ownership"),
+        "{err}"
+    );
+    for image in [source, wire.clone()] {
+        let main = image
+            .find_function_by_name("shared_owner_probe.main")
+            .unwrap();
+        let mut vm = Interpreter::try_new_validated(image.into()).unwrap();
+        vm.run_global_ctors().unwrap();
+        assert_eq!(vm.execute_function(main).unwrap().try_as_i64(), Some(73));
+    }
+    source_image::run_module(wire, |_| {});
+}
+
+#[test]
+fn shared_slot_transfers_the_unique_payload() {
+    let source = ownership_program(
+        r#"
+        module unique_owner;
+        mount core.base.memory.Shared;
+        mount core.base.result.Result;
+        fn main() -> Int {
+            match Shared.new(73).try_unwrap() {
+                Result.Ok(n) => n,
+                Result.Err(other) => 3,
+            }
+        }
+    "#,
+        true,
+    );
+    let bytes = verum_vbc::serialize::serialize_module(&source).unwrap();
+    let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+    let main = wire.find_function_by_name("unique_owner.main").unwrap();
+    let mut vm = Interpreter::try_new_validated(wire.clone().into()).unwrap();
+    vm.run_global_ctors().unwrap();
+    assert_eq!(vm.execute_function(main).unwrap().try_as_i64(), Some(73));
+    source_image::run_module(wire, |_| {});
+}
+
+#[test]
+fn shared_slot_refuses_invalid_ownership_before_access() {
+    for (name, size, body) in [
+        ("short", 16, ""),
+        (
+            "wrong",
+            24,
+            r#"@intrinsic("shared_slot_drop", p as &unsafe mut UInt64);"#,
+        ),
+        ("heap", 24, r#"@intrinsic("heap_slot_take", p);"#),
+        (
+            "twice",
+            24,
+            r#"@intrinsic("shared_slot_take", p); @intrinsic("shared_slot_take", p);"#,
+        ),
+        (
+            "stale",
+            24,
+            r#"@intrinsic("shared_slot_drop", p); @intrinsic("shared_slot_init", p, 9);"#,
+        ),
+    ] {
+        let source = format!(
+            r#"
+            module invalid_owner;
+            mount core.mem.allocator.cbgr_alloc;
+            mount core.base.result.Result;
+            fn main() -> Int {{
+                let (ptr, gen, epoch) = match cbgr_alloc({size}, 8) {{
+                    Result.Ok(data) => data,
+                    Result.Err(error) => return 4,
+                }};
+                let p = ptr as &unsafe mut Int;
+                unsafe {{
+                    @intrinsic("shared_slot_init", p, 73);
+                    {body}
+                }}
+                73
+            }}
+        "#
+        );
+        let module = heap_program(&source);
+        let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+        let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+        let main = wire.find_function_by_name("invalid_owner.main").unwrap();
+        let mut vm = Interpreter::try_new_validated(wire.clone().into()).unwrap();
+        let err = vm.execute_function(main).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                verum_vbc::interpreter::InterpreterError::InvalidOperand { .. }
+            ),
+            "{name}: {err}"
+        );
         let refused = source_image::execute_module(wire, |_| {});
         let message = verum_common::Text::from_utf8_lossy(&refused.stderr);
         assert!(

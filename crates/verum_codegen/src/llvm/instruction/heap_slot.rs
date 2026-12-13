@@ -1,4 +1,4 @@
-//! Native lowering for language values in a source Heap allocation.
+//! Native lowering for language values in Heap and Shared allocations.
 use super::super::heap_slot_registry as registry;
 use super::*;
 use verum_vbc::instruction::HeapSlotAction;
@@ -24,27 +24,78 @@ fn require<'ctx>(ctx: &FunctionContext<'_, 'ctx>, valid: IntValue<'ctx>) -> Resu
     Ok(())
 }
 
-fn element_tag<'ctx>(ctx: &FunctionContext<'_, 'ctx>, ty: &TypeRef) -> Result<IntValue<'ctx>> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Layout {
+    Heap,
+    Shared,
+}
+
+impl Layout {
+    fn offset(self) -> u64 {
+        match self {
+            Self::Heap => 0,
+            Self::Shared => verum_vbc::shared_payload::VALUE_OFFSET,
+        }
+    }
+
+    fn payload<'ctx>(
+        self,
+        ctx: &FunctionContext<'_, 'ctx>,
+        base: PointerValue<'ctx>,
+    ) -> Result<PointerValue<'ctx>> {
+        if self == Self::Heap {
+            return Ok(base);
+        }
+        // SAFETY: The caller has claimed the live base and checked its complete extent.
+        unsafe {
+            ctx.builder()
+                .build_in_bounds_gep(
+                    ctx.llvm_context().i8_type(),
+                    base,
+                    &[ctx.types().i64_type().const_int(self.offset(), false)],
+                    "shared_value",
+                )
+                .or_llvm_err()
+        }
+    }
+}
+
+fn element_tag<'ctx>(
+    ctx: &FunctionContext<'_, 'ctx>,
+    ty: &TypeRef,
+    layout: Layout,
+) -> Result<IntValue<'ctx>> {
     let declarations = ctx
         .vbc_module()
         .or_internal("Heap requires its issuing module")?;
     let id = declarations
         .heap_element_identity(ty)
         .map_err(LlvmLoweringError::UnprovenOwnedDestruction)?;
-    let name = format!("verum.heap.element.{id:016x}");
-    let word = ctx.types().i64_type();
-    let module = ctx.get_module();
-    let global = module.get_global(&name).unwrap_or_else(|| {
-        let value = module.add_global(word, None, &name);
-        // Reallocation needs a proven layout. An unknown extent exceeds every
-        // possible allocation, as it does in the interpreter.
-        let minimum = verum_vbc::type_layout::query(
+    let name = match layout {
+        Layout::Heap => format!("verum.heap.element.{id:016x}"),
+        Layout::Shared => format!("verum.shared.element.{id:016x}"),
+    };
+    let minimum = match layout {
+        Layout::Heap => verum_vbc::type_layout::query(
             declarations,
             ty,
             verum_vbc::instruction::LayoutProperty::Size,
         )
-        .unwrap_or(u64::MAX);
-        value.set_initializer(&word.const_int(minimum.max(payload_width(declarations, ty)), false));
+        .unwrap_or(u64::MAX)
+        .max(payload_width(declarations, ty)),
+        Layout::Shared => layout.offset() + payload_width(declarations, ty),
+    };
+    Ok(descriptor(ctx, &name, minimum))
+}
+
+// Every published descriptor is private to this linked program. The allocation
+// registry also uses its contents to reject a relocation that would truncate it.
+fn descriptor<'ctx>(ctx: &FunctionContext<'_, 'ctx>, name: &str, minimum: u64) -> IntValue<'ctx> {
+    let word = ctx.types().i64_type();
+    let module = ctx.get_module();
+    let global = module.get_global(name).unwrap_or_else(|| {
+        let value = module.add_global(word, None, name);
+        value.set_initializer(&word.const_int(minimum, false));
         value.set_constant(true);
         value.set_alignment(8);
         // The allocating type identity and the ownership registry both belong
@@ -52,7 +103,7 @@ fn element_tag<'ctx>(ctx: &FunctionContext<'_, 'ctx>, ty: &TypeRef) -> Result<In
         value.set_linkage(verum_llvm::module::Linkage::Private);
         value
     });
-    Ok(global.as_pointer_value().const_to_int(word))
+    global.as_pointer_value().const_to_int(word)
 }
 
 /// Each arm corresponds to a concrete allocating instruction in this linked
@@ -61,6 +112,7 @@ fn element_tag<'ctx>(ctx: &FunctionContext<'_, 'ctx>, ty: &TypeRef) -> Result<In
 fn allocating_elements(
     module: &verum_vbc::VbcModule,
     requested: &TypeRef,
+    layout: Layout,
 ) -> Result<verum_common::List<TypeRef>> {
     let mut found = verum_common::List::new();
     for function in &module.functions {
@@ -79,13 +131,14 @@ fn allocating_elements(
         };
         for ins in body {
             let Instruction::HeapSlot {
-                action: HeapSlotAction::Init(_),
-                type_ref,
-                ..
+                action, type_ref, ..
             } = ins
             else {
                 continue;
             };
+            if action.initializer().is_none() || action.is_shared() != (layout == Layout::Shared) {
+                continue;
+            }
             if type_ref.is_generic()
                 || matches!(type_ref, TypeRef::Dynamic(_))
                 || found.contains(type_ref)
@@ -143,6 +196,7 @@ fn take<'ctx>(
     pointer: PointerValue<'ctx>,
     issued: IntValue<'ctx>,
     ty: &TypeRef,
+    layout: Layout,
 ) -> Result<BasicValueEnum<'ctx>> {
     let word = ctx.types().i64_type();
     let bytes = payload_width(
@@ -155,16 +209,27 @@ fn take<'ctx>(
         word
     };
     let busy = word.const_int(registry::BUSY, false);
-    let vacant = word.const_int(registry::TAKEN, false);
-    exchange(ctx, pointer, issued, busy, bytes)?;
+    let extent = layout.offset() + bytes;
+    let vacant = match layout {
+        Layout::Heap => word.const_int(registry::TAKEN, false),
+        // A vacant Shared payload can still have live weak owners. Reinitializing
+        // it at the same address would give them authority over a new allocation.
+        Layout::Shared => descriptor(
+            ctx,
+            "verum.shared.vacant",
+            layout.offset() + verum_common::layout::VALUE_SLOT_SIZE,
+        ),
+    };
+    exchange(ctx, pointer, issued, busy, extent)?;
+    let payload = layout.payload(ctx, pointer)?;
     let value = ctx
         .builder()
-        .build_load(storage, pointer, "heap_payload")
+        .build_load(storage, payload, "heap_payload")
         .or_llvm_err()?;
     ctx.builder()
-        .build_store(pointer, storage.const_zero())
+        .build_store(payload, storage.const_zero())
         .or_llvm_err()?;
-    exchange(ctx, pointer, busy, vacant, bytes)?;
+    exchange(ctx, pointer, busy, vacant, extent)?;
     Ok(value)
 }
 
@@ -195,7 +260,13 @@ pub(super) fn lower<'ctx>(
     }
     registry::emit(ctx.get_module())?;
     let pointer = as_ptr(ctx, ctx.get_register(address.0)?, "heap_slot")?;
+    let layout = if action.is_shared() {
+        Layout::Shared
+    } else {
+        Layout::Heap
+    };
     let bytes = payload_width(module, requested);
+    let extent = layout.offset() + bytes;
     let storage = if bytes == 16 {
         ctx.llvm_context().i128_type()
     } else {
@@ -211,49 +282,70 @@ pub(super) fn lower<'ctx>(
         pointer,
         word.const_zero(),
         word.const_zero(),
-        bytes,
+        extent,
     )?;
     let is = |tag| {
         ctx.builder()
             .build_int_compare(verum_llvm::IntPredicate::EQ, issued, tag, "heap_is")
             .or_llvm_err()
     };
-    if let HeapSlotAction::Init(src) = action {
+    if let Some(src) = action.initializer() {
         if matches!(requested, TypeRef::Dynamic(_)) {
             return Err(LlvmLoweringError::unsupported(
                 "Heap initialization requires its concrete allocating type",
             ));
         }
-        let tag = element_tag(ctx, requested)?;
-        let allowed = ctx
-            .builder()
-            .build_or(is(raw)?, is(vacant)?, "heap_can_initialize")
-            .or_llvm_err()?;
+        let tag = element_tag(ctx, requested, layout)?;
+        let allowed = match layout {
+            Layout::Shared => is(raw)?,
+            Layout::Heap => ctx
+                .builder()
+                .build_or(is(raw)?, is(vacant)?, "heap_can_initialize")
+                .or_llvm_err()?,
+        };
         require(ctx, allowed)?;
-        exchange(ctx, pointer, issued, busy, bytes)?;
+        exchange(ctx, pointer, issued, busy, extent)?;
+        if layout == Layout::Shared {
+            // SAFETY: The exclusive claim covers both counter slots and the payload.
+            let weak = unsafe {
+                ctx.builder()
+                    .build_in_bounds_gep(word, pointer, &[word.const_int(1, false)], "weak_count")
+                    .or_llvm_err()?
+            };
+            for counter in [pointer, weak] {
+                ctx.builder()
+                    .build_store(counter, word.const_zero())
+                    .or_llvm_err()?;
+                ctx.builder()
+                    .build_store(counter, ctx.llvm_context().i32_type().const_int(1, false))
+                    .or_llvm_err()?;
+            }
+        }
         let value = ctx.get_register(src.0)?;
         let value = if bytes == 16 {
             coerce_value(ctx, value, storage.into(), "heap_wide")?
         } else {
             native_slot_value(ctx, value, "heap_value")?.into()
         };
-        ctx.builder().build_store(pointer, value).or_llvm_err()?;
-        exchange(ctx, pointer, busy, tag, bytes)?;
+        ctx.builder()
+            .build_store(layout.payload(ctx, pointer)?, value)
+            .or_llvm_err()?;
+        exchange(ctx, pointer, busy, tag, extent)?;
         ctx.set_register(dst.0, word.const_zero().into());
         return Ok(());
     }
     let erased = matches!(requested, TypeRef::Dynamic(_));
     let elements = if erased {
-        allocating_elements(module, requested)?
+        allocating_elements(module, requested, layout)?
     } else {
         verum_common::List::from_single(requested.clone())
     };
     let mut accepted = ctx.llvm_context().bool_type().const_zero();
-    if !erased && action != HeapSlotAction::TryReleaseCallable {
+    if layout == Layout::Heap && !erased && action != HeapSlotAction::TryReleaseCallable {
         accepted = is(raw)?;
     }
     for ty in &elements {
-        let matches = is(element_tag(ctx, ty)?)?;
+        let matches = is(element_tag(ctx, ty, layout)?)?;
         accepted = ctx
             .builder()
             .build_or(accepted, matches, "heap_element_matches")
@@ -288,7 +380,7 @@ pub(super) fn lower<'ctx>(
         ctx.set_register(dst.0, released.into());
         return Ok(());
     }
-    if action == HeapSlotAction::Take {
+    if matches!(action, HeapSlotAction::Take | HeapSlotAction::SharedTake) {
         if erased {
             // A bare dynamic result occupies one native word. A wider issuing
             // type needs a dynamic value carrier before its storage can move.
@@ -299,7 +391,7 @@ pub(super) fn lower<'ctx>(
                         .build_int_compare(
                             verum_llvm::IntPredicate::NE,
                             issued,
-                            element_tag(ctx, ty)?,
+                            element_tag(ctx, ty, layout)?,
                             "heap_result_fits",
                         )
                         .or_llvm_err()?;
@@ -307,7 +399,7 @@ pub(super) fn lower<'ctx>(
                 }
             }
         }
-        let value = take(ctx, pointer, issued, requested)?;
+        let value = take(ctx, pointer, issued, requested, layout)?;
         ctx.set_register(dst.0, value);
         return Ok(());
     }
@@ -327,7 +419,7 @@ pub(super) fn lower<'ctx>(
                 .build_int_compare(
                     verum_llvm::IntPredicate::EQ,
                     issued,
-                    element_tag(ctx, ty)?,
+                    element_tag(ctx, ty, layout)?,
                     "heap_drop_tag",
                 )
                 .or_llvm_err()?;
@@ -337,7 +429,7 @@ pub(super) fn lower<'ctx>(
             ctx.builder().position_at_end(selected);
             let plan = verum_vbc::drop_plan::build(module, ty)
                 .map_err(LlvmLoweringError::UnprovenOwnedDestruction)?;
-            let value = take(ctx, pointer, issued, ty)?;
+            let value = take(ctx, pointer, issued, ty, layout)?;
             super::drop_typed::emit(ctx, value, &plan)?;
             ctx.builder()
                 .build_unconditional_branch(end)
@@ -349,7 +441,7 @@ pub(super) fn lower<'ctx>(
     } else {
         let plan = verum_vbc::drop_plan::build(module, requested)
             .map_err(LlvmLoweringError::UnprovenOwnedDestruction)?;
-        let value = take(ctx, pointer, issued, requested)?;
+        let value = take(ctx, pointer, issued, requested, layout)?;
         super::drop_typed::emit(ctx, value, &plan)?;
     }
     ctx.set_register(dst.0, word.const_zero().into());

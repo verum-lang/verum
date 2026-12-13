@@ -16,7 +16,8 @@ pub(crate) fn destruction_operand(instruction: &crate::Instruction) -> Option<&T
     match instruction {
         Instruction::DropTyped { type_ref, .. }
         | Instruction::HeapSlot {
-            action: HeapSlotAction::Init(_) | HeapSlotAction::Drop,
+            action: HeapSlotAction::Init(_) | HeapSlotAction::Drop
+                | HeapSlotAction::SharedInit(_) | HeapSlotAction::SharedDrop,
             type_ref,
             ..
         } => Some(type_ref),

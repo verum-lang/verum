@@ -1492,7 +1492,7 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                             sites.contains(&ReferenceSiteKind::SlotOutput(dst.0)));
                         write = Some((*dst, if slot { R::Slot } else { R::Unknown }));
                     } else {
-                        if let HeapSlotAction::Init(value) = action { use_input(*value, 4, &state); }
+                        if let Some(value) = action.initializer() { use_input(value, 4, &state); }
                         may_write = true;
                         state.invalidate_storage();
                         write = Some((*dst, if *action == HeapSlotAction::TryReleaseCallable { R::Value } else { R::Unknown }));

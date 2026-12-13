@@ -37978,6 +37978,7 @@ impl VbcCodegen {
         }
         if let CodegenStrategy::InlineSequence(
             operation @ (InlineSequenceId::HeapSlotInit | InlineSequenceId::HeapSlotTake | InlineSequenceId::HeapSlotDrop
+                | InlineSequenceId::SharedSlotInit | InlineSequenceId::SharedSlotTake | InlineSequenceId::SharedSlotDrop
                 | InlineSequenceId::HeapSlotTryReleaseCallable | InlineSequenceId::HeapSlotBorrow { .. }),
         ) = strategy {
             if !self.ctx.is_unsafe() {
@@ -37989,6 +37990,9 @@ impl VbcCodegen {
                 (InlineSequenceId::HeapSlotInit, [address, value]) => (*address, HeapSlotAction::Init(*value)),
                 (InlineSequenceId::HeapSlotTake, [address]) => (*address, HeapSlotAction::Take),
                 (InlineSequenceId::HeapSlotDrop, [address]) => (*address, HeapSlotAction::Drop),
+                (InlineSequenceId::SharedSlotInit, [address, value]) => (*address, HeapSlotAction::SharedInit(*value)),
+                (InlineSequenceId::SharedSlotTake, [address]) => (*address, HeapSlotAction::SharedTake),
+                (InlineSequenceId::SharedSlotDrop, [address]) => (*address, HeapSlotAction::SharedDrop),
                 (InlineSequenceId::HeapSlotTryReleaseCallable, [address]) => (*address, HeapSlotAction::TryReleaseCallable),
                 (InlineSequenceId::HeapSlotBorrow { mutable }, [address]) => (*address, HeapSlotAction::Borrow { mutable }),
                 _ => return Err(CodegenError::internal("invalid Heap slot operands")),
@@ -42267,7 +42271,8 @@ impl VbcCodegen {
             // literal producing a struct whose `ptr` field pointed to a
             // freshly-allocated "Clone" of the raw buffer instead of the
             // buffer itself.
-            InlineSequenceId::HeapSlotInit | InlineSequenceId::HeapSlotTake | InlineSequenceId::HeapSlotDrop | InlineSequenceId::HeapSlotTryReleaseCallable | InlineSequenceId::HeapSlotBorrow { .. } =>
+            InlineSequenceId::HeapSlotInit | InlineSequenceId::HeapSlotTake | InlineSequenceId::HeapSlotDrop | InlineSequenceId::HeapSlotTryReleaseCallable | InlineSequenceId::HeapSlotBorrow { .. }
+            | InlineSequenceId::SharedSlotInit | InlineSequenceId::SharedSlotTake | InlineSequenceId::SharedSlotDrop =>
                 return Err(CodegenError::internal("Heap slot requires its declared pointee")),
             InlineSequenceId::DequeStorageTake
             | InlineSequenceId::DequeStorageWrite
