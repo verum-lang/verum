@@ -22,3 +22,31 @@ fn bare_metal_abbreviations_keep_the_abi_environment() {
     assert!(target.matches("target_env", "eabihf"));
     assert!(target.matches("target_vendor", "unknown"));
 }
+
+#[test]
+fn explicit_source_targets_require_known_layout_and_system() {
+    for triple in [
+        "x86_64-unknown-linux-gnu",
+        "i686-pc-windows-msvc",
+        "aarch64-apple-darwin",
+        "riscv64-unknown-freebsd",
+        "wasm32-unknown-unknown",
+        "wasm32-wasi",
+        "aarch64-unknown-none",
+    ] {
+        assert_eq!(TargetConfig::check_source_target(triple), Ok(()), "{triple}");
+    }
+    for triple in [
+        "",
+        "linux",
+        "x86_64-unknown-linux-gnu-extra",
+        "aarch64--darwin",
+        "aarch64-unknown-linux ",
+        "mystery-unknown-linux",
+        "x86_64-unknown-linuz",
+        "x86_64-linux-gnu",
+    ] {
+        assert!(TargetConfig::check_source_target(triple).is_err(), "{triple}");
+    }
+    assert!(TargetConfig::for_target("i686-pc-windows-msvc").matches("target_pointer_width", "32"));
+}

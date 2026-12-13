@@ -170,3 +170,56 @@ fn output_alone_does_not_replace_implicit_source_discovery() {
     );
     assert!(!archive.exists());
 }
+
+#[test]
+fn check_selects_owners_and_bodies_for_the_requested_target_without_publishing() {
+    let cwd = TempDir::new().unwrap();
+    let core = cwd.path().join("core");
+    std::fs::create_dir(&core).unwrap();
+    std::fs::write(
+        core.join("mod.vr"),
+        r#"module core;
+        @cfg(target_os = "linux") public module penguin;
+        @cfg(target_os = "macos") public module fruit;
+        public module shared;
+        "#,
+    ).unwrap();
+    for owner in ["penguin", "fruit"] {
+        std::fs::write(core.join(format!("{owner}.vr")), format!("module core.{owner};")).unwrap();
+    }
+    std::fs::write(
+        core.join("shared.vr"),
+        r#"module core.shared;
+        @cfg(target_os = "linux") public fn answer() -> Int { 42 }
+        @cfg(target_os = "macos") public fn answer() -> Int { false }
+        "#,
+    ).unwrap();
+    let run = |target: &str, owner: &str| {
+        let result = Command::new(env!("CARGO_BIN_EXE_verum"))
+            .current_dir(cwd.path())
+            .args(["stdlib", "check", "--stdlib-path", "core", "--threads", "1", "--target", target, owner])
+            .env("NO_COLOR", "1")
+            .output()
+            .unwrap();
+        let log = format!("{}{}", verum_common::Text::from_utf8_lossy(&result.stdout),
+            verum_common::Text::from_utf8_lossy(&result.stderr));
+        assert!(log.contains(target), "{log}");
+        assert!(!cwd.path().join("target").exists());
+        assert!(!core.join("runtime.vbca").exists());
+        (result.status.success(), log)
+    };
+    let linux = "x86_64-unknown-linux-gnu";
+    let darwin = "aarch64-apple-darwin";
+    for (target, included, excluded) in [(linux, "core.penguin", "core.fruit"), (darwin, "core.fruit", "core.penguin")] {
+        let (ok, log) = run(target, included);
+        assert!(ok && log.contains(included), "{log}");
+        let (ok, log) = run(target, excluded);
+        assert!(!ok && log.contains("absent from the selected target") && log.contains(excluded), "{log}");
+    }
+    let (ok, log) = run(linux, "core.shared");
+    assert!(ok, "{log}");
+    let (ok, log) = run(darwin, "core.shared");
+    assert!(!ok && log.contains("core.shared") && log.contains("E400"), "{log}");
+    let (ok, log) = run("x86_64-unknown-linuz", "core.shared");
+    assert!(!ok && log.contains("invalid stdlib check target"), "{log}");
+}

@@ -242,6 +242,39 @@ impl TargetConfig {
         }
     }
 
+    fn arch_pointer_width(arch: &str) -> Maybe<&'static str> {
+        match arch {
+            "x86_64" | "aarch64" | "powerpc64" | "powerpc64le" | "s390x" | "riscv64" | "wasm64" => Some("64"),
+            "x86" | "arm" | "armv7" | "powerpc" | "riscv32" | "wasm32" | "mips" | "mipsel" => Some("32"),
+            _ => None,
+        }
+    }
+
+    /// Check a user-supplied source target before resolving conditional declarations.
+    /// A guessed pointer width or an unrecognised system can select the wrong bodies.
+    pub fn check_source_target(triple: &str) -> Result<(), &'static str> {
+        let mut fields = triple.split('-');
+        if !(2..=4).contains(&fields.clone().count())
+            || fields.any(|field| {
+                field.is_empty() || !field.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+            })
+        {
+            return Err("expected ARCH-OS or ARCH-VENDOR-OS[-ENV]");
+        }
+        let target = Self::for_target(triple);
+        if Self::arch_pointer_width(target.target_arch.as_str()).is_none() {
+            return Err("unknown architecture for conditional compilation");
+        }
+        if target.target_family.as_str() == "unknown"
+            && target.target_os.as_str() != "none"
+            && !(target.target_os.as_str() == "unknown"
+                && matches!(target.target_arch.as_str(), "wasm32" | "wasm64"))
+        {
+            return Err("unknown operating system for conditional compilation");
+        }
+        Ok(())
+    }
+
     /// Create a configuration for a specific target triple.
     #[must_use]
     pub fn for_target(target_triple: &str) -> Self {
@@ -279,13 +312,7 @@ impl TargetConfig {
             _ => "unknown",
         };
 
-        let pointer_width = match arch {
-            "x86_64" | "aarch64" | "powerpc64" | "powerpc64le" | "s390x" | "riscv64" | "wasm64" => {
-                "64"
-            }
-            "x86" | "arm" | "armv7" | "powerpc" | "riscv32" | "wasm32" | "mips" | "mipsel" => "32",
-            _ => "64", // Default to 64-bit
-        };
+        let pointer_width = Self::arch_pointer_width(arch).unwrap_or("64");
 
         let endian = match arch {
             "powerpc" | "powerpc64" | "s390x" | "mips" => "big",

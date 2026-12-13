@@ -2588,6 +2588,9 @@ enum StdlibSub {
         /// Directory containing the stdlib's mod.vr. Defaults to the workspace core/.
         #[clap(long, value_name = "DIR")]
         stdlib_path: Option<std::path::PathBuf>,
+        /// Select source declarations and bodies for this target. Defaults to the host.
+        #[clap(long, value_name = "TRIPLE")]
+        target: Option<Text>,
         /// Maximum parallel module checks.
         #[clap(long, value_name = "N")]
         threads: Option<std::num::NonZeroUsize>,
@@ -4436,8 +4439,8 @@ fn run_command(cli: Cli) -> Result<()> {
         },
 
         Commands::Stdlib { sub } => match sub {
-            StdlibSub::Check { modules, stdlib_path, threads } => {
-                commands::stdlib_precompile::check(&modules, stdlib_path, threads)
+            StdlibSub::Check { modules, stdlib_path, target, threads } => {
+                commands::stdlib_precompile::check(&modules, stdlib_path, target, threads)
             }
             StdlibSub::Precompile {
                 stdlib_path,

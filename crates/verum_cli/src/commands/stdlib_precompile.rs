@@ -21,19 +21,32 @@ use crate::ui;
 pub fn check(
     modules: &[verum_common::Text],
     stdlib_path: Option<PathBuf>,
+    target: Option<verum_common::Text>,
     threads: Option<NonZeroUsize>,
 ) -> Result<(), CliError> {
     use verum_compiler::{CompilerOptions, CoreConfig, Session, pipeline::CompilationPipeline};
 
+    if let Some(triple) = &target {
+        verum_ast::cfg::TargetConfig::check_source_target(triple.as_str())
+            .map_err(|why| CliError::Custom(format!("invalid stdlib check target {triple:?}: {why}")))?;
+    }
     let cfg = resolve_config(stdlib_path, None, None, threads, false)?;
-    let mut options = CompilerOptions::default();
+    let mut options = CompilerOptions {
+        target_triple: target.clone(),
+        ..CompilerOptions::default()
+    };
     if let Some(workers) = threads {
         options.num_threads = workers.get();
     }
     let mut session = Session::new(options);
     let mut pipeline = CompilationPipeline::new_core(&mut session, CoreConfig::new(cfg.stdlib_path));
-    pipeline.check_core_sources(modules)
-        .map_err(|error| CliError::Custom(format!("{error:#}")))?;
+    pipeline.check_core_sources(modules).map_err(|error| match &target {
+        Some(triple) => CliError::Custom(format!("stdlib check for {triple}: {error:#}")),
+        None => CliError::Custom(format!("{error:#}")),
+    })?;
+    if let Some(triple) = target {
+        ui::detail("Target", triple.as_str());
+    }
     for module in modules {
         ui::detail("Checked", module);
     }
