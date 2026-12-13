@@ -1,5 +1,7 @@
 //! A reference result can identify a carrier only with a derivation for its
 //! referent. Returning the same reference type does not prove pointer identity.
+mod allocated_payload;
+
 use super::TypeChecker;
 use super::write_places::lexical_place_root;
 use crate::context::{IndirectWriteBounds, RecordFieldOrigins, ReferenceOrigin};
@@ -1690,6 +1692,12 @@ impl TypeChecker {
             self.record_owned_value_origins(span, Some(origins), true);
             return Ok(());
         }
+        if receiver.is_none() && callable.is_none()
+            && let Some(origins) = self.initialized_allocation_origins(span, result, args)
+        {
+            self.record_owned_value_origins(span, Some(origins), true);
+            return Ok(());
+        }
         if receiver.is_none() && self.constructs_record_from_inputs(span, result, args)
             && args.iter().all(|argument| self.operand_has_complete_payload(argument))
         {
@@ -2149,6 +2157,20 @@ impl TypeChecker {
         self.exchanged_input_bounds(&places, span)
     }
 
+    /// A registered smart pointer exposes its retained element through the
+    /// native dereference operation. The carrier bounds all of its stored loans.
+    /// A user-defined Deref can select unrelated storage.
+    fn scoped_deref_storage(&mut self, receiver: &Expr, payload: &Type) -> Option<RecordReceiver> {
+        let ExprKind::Unary { op: UnOp::Ref, expr } = &unparen(receiver).kind else { return None };
+        let ExprKind::Unary { op: UnOp::Deref, expr: storage } = &unparen(expr).kind else { return None };
+        if self.deref_adjustments.contains_key(&storage.span) { return None; }
+        let (place, ty) = self.call_input_place(storage)?;
+        let head = self.place_reference_head(&ty, storage.span).ok()?;
+        let (name, [element]) = self.conversion_nominal_head(&head)? else { return None };
+        (self.declared_runtime_storage_carrier(&name)?.is_smart_pointer()
+            && self.types_equivalent(element, payload)).then_some(place)
+    }
+
     fn scoped_shared_receiver_places(
         &mut self, receiver: &Expr, payload: &Type,
     ) -> Option<List<RecordReceiver>> {
@@ -2168,6 +2190,8 @@ impl TypeChecker {
                 } else if let Some(place) = self.reference_result_origin(receiver) {
                     Some(List::from_single(place))
                 } else if let Some(storage) = self.interior_storage_of_reference(receiver) {
+                    Some(List::from_single(storage))
+                } else if let Some(storage) = self.scoped_deref_storage(receiver, payload) {
                     Some(List::from_single(storage))
                 } else if self.observed_known_owned_payload(receiver) {
                     self.observed_operand_origins(receiver)

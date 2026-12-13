@@ -725,8 +725,8 @@ implement CancellationTokenSource {
         parent.child_source()
     }
 
-    /// Handle out a fresh observer token. Cloning is O(1).
-    public fn token(&self) -> CancellationToken {
+    /// Clone an observer in O(1). It shares the flag and can outlive this source.
+    public fn token(@noescape &self) -> CancellationToken {
         self.token.clone()
     }
 

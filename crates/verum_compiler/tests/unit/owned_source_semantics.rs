@@ -812,6 +812,101 @@ fn release_stdlib_graph(session: &crate::Session) -> (SourceRegistry, crate::pha
 }
 
 #[test]
+fn scoped_smart_pointer_projection_retains_payload_loans() {
+    let session = crate::Session::new(crate::CompilerOptions::default());
+    let (registry, phase) = release_stdlib_graph(&session);
+    for owner in ["core.async.cancellation", "core.net.shutdown"] {
+        let module = registry.read().get_by_path(owner).unwrap().ast.clone();
+        check_source_module(&mut phase.configured_checker(), owner, &module, &registry)
+            .unwrap_or_else(|errors| panic!("{owner}: {errors:#?}"));
+    }
+
+    let check = |source: &str| {
+        let module = Parser::new(source).parse_module().unwrap();
+        check_source_module(&mut phase.configured_checker(), "application", &module, &registry)
+    };
+    check(include_str!("../../../../vcs/specs/L2-standard/net/shutdown/basic.vr"))
+        .expect("return both the shutdown controller and its observer");
+
+    let projection = r#"
+        type Publisher<T> is { value: T };
+        implement<T> Publisher<T> { fn ticket(@noescape &self) -> T { self.value } }
+        type Controller<T> is { owner: Shared<Publisher<T>> };
+        implement<T> Controller<T> {
+            fn obtain(@noescape &self) -> T { (&*self.owner).ticket() }
+        }
+        fn read<T>(owner: Shared<Publisher<T>>) -> T {
+            let controller = Controller { owner: owner };
+            controller.obtain()
+        }
+    "#;
+    let shared = format!("mount core.base.memory.Shared; {projection}");
+    check(&format!("{shared} {}", r#"
+        fn pair(owner: Shared<Publisher<fn()>>) -> (Controller<fn()>, fn()) {
+            let controller = Controller { owner: owner };
+            let copy = controller.obtain();
+            (controller, copy)
+        }
+        fn allocated_pair(handler: fn()) -> (Controller<fn()>, fn()) {
+            let controller = Controller { owner: Shared.new(Publisher { value: handler }) };
+            let copy = controller.obtain();
+            (controller, copy)
+        }
+        fn allocated_input(reference: &Int) -> &Int {
+            let controller = Controller { owner: Shared.new(Publisher { value: reference }) };
+            controller.obtain()
+        }
+        fn forward(reference: &Int) -> &Int { read(Shared.new(Publisher { value: reference })) }
+        fn callback(handler: fn()) -> fn() { read(Shared.new(Publisher { value: handler })) }
+    "#)).expect("an owned result can keep an incoming loan or callable");
+
+    let reject = |source: &str, binding: &str| {
+        let errors = check(source).expect_err("escaping receiver or payload");
+        assert_eq!(errors.len(), 1, "{source}: {errors:#?}");
+        assert_eq!(errors[0].code(), Some("E312"), "{source}: {errors:#?}");
+        assert!(errors[0].message().contains(&format!("`{binding}` does not live long enough")),
+            "{source}: {errors:#?}");
+    };
+    reject("mount core.net.shutdown.GracefulShutdown;
+        fn bad() -> &GracefulShutdown { let shutdown = GracefulShutdown.new(); &shutdown }", "shutdown");
+    for body in [
+        "fn bad() -> &Int {
+            let local = 24;
+            let controller = Controller { owner: Shared.new(Publisher { value: &local }) };
+            controller.obtain()
+        }",
+        "fn bad() -> fn() {
+            let local = 24;
+            let borrowed = &local;
+            let handler: fn() = move || { let value = *borrowed; };
+            let controller = Controller { owner: Shared.new(Publisher { value: handler }) };
+            controller.obtain()
+        }",
+        "fn bad() -> &Int { let local = 24; read(Shared.new(Publisher { value: &local })) }",
+        "fn bad() -> fn() {
+            let local = 24;
+            let borrowed = &local;
+            let handler: fn() = || { let value = *borrowed; };
+            read(Shared.new(Publisher { value: handler }))
+        }",
+    ] {
+        reject(&format!("{shared} {body}"), "local");
+    }
+    reject("type Source is { n: Int };
+        implement Source { fn read(@noescape &self) -> &Int { &self.n } }", "self");
+    reject("mount core.base.memory.Shared;
+        type Source is { n: Int };
+        implement Source { fn read(&self) -> &Int { &self.n } }
+        fn bad() -> &Int { let holder = Shared.new(Source { n: 1 }); (&*holder).read() }", "holder");
+    reject(&format!("{} {projection}", "
+        type Shared<T> is { target: T };
+        implement<T> Deref for Shared<T> {
+            type Target = T;
+            fn deref(&self) -> &T { &self.target }
+        }"), "self");
+}
+
+#[test]
 fn release_runtime_and_sync_source_admission() {
     let session = crate::Session::new(crate::options::CompilerOptions::default());
     let (registry, phase) = release_stdlib_graph(&session);
