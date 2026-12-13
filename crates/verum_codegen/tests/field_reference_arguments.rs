@@ -42,13 +42,28 @@ fn borrowed_field_forwarding_keeps_address_across_alias() {
 
 #[test]
 fn generic_call_reads_the_original_scalar_field_cell() {
-    let (value, fields) = execute(r#"
+    let source = r#"
         type Cell is { padding: Int, value: Int };
         fn inspect<T>(marker: T, field: &Int) -> Int { *field }
         fn probe(cell: &Cell, unused: Bool) -> Int { inspect<Int>(0, &cell.value) }
-    "#, 11, 73, false);
-    assert_eq!(value, 73);
-    assert_eq!(&fields[3..], &[11, 73]);
+    "#;
+    // The concrete specialization installs a cleanup handler. Exercise it
+    // through the linked runtime on targets with a native image harness.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    check_linked_probe(&format!(r#"{source}
+        fn main() -> Int {{
+            let cell = Cell {{ padding: 11, value: 73 }};
+            let result = probe(&cell, false);
+            if cell.padding != 11 || cell.value != 73 {{ return 1; }}
+            result
+        }}
+    "#));
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let (value, fields) = execute(source, 11, 73, false);
+        assert_eq!(value, 73);
+        assert_eq!(&fields[3..], &[11, 73]);
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -152,7 +167,7 @@ fn execute_with_runtime(
     runtime: &[&str],
 ) -> (i64, [i64; 5]) {
     use verum_llvm::targets::{InitializationConfig, Target};
-    use verum_llvm::{OptimizationLevel, memory_buffer::MemoryBuffer, values::AnyValue};
+    use verum_llvm::OptimizationLevel;
     Target::initialize_native(&InitializationConfig::default()).expect("native target");
     let ast = Parser::new(source).parse_module().expect("parse");
     let mut vbc = VbcCodegen::new().compile_module(&ast).expect("VBC");
@@ -178,40 +193,12 @@ fn execute_with_runtime(
             .with_debug_info(false),
     );
     lower.lower_module(&vbc).expect("LLVM");
-    // Execute the source functions from the real lowerer. Unused standalone
-    // platform wrappers are outside this unit's native ABI contract.
-    let mut definitions = vbc
-        .functions
-        .iter()
-        // Generic templates are retained in VBC for further specialization;
-        // only their selected concrete bodies belong in this executable.
-        // Any call still reaching an omitted template fails IR validation.
-        .filter(|fd| !fd.is_generic)
-        .map(|fd| {
-            let name = vbc.get_string(fd.name).unwrap();
-            let f = lower.module().get_function(name).expect(name);
-            assert!(f.verify(true), "{name}");
-            f.print_to_string().to_string()
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+    // A reference load can call a runtime helper and use its globals.
+    // Keep the emitted module intact, including transitive helper dependencies.
+    let executable = lower.into_module();
     for name in runtime {
-        definitions.push_str("\n");
-        definitions.push_str(
-            &lower
-                .module()
-                .get_function(name)
-                .expect(name)
-                .print_to_string()
-                .to_string(),
-        );
+        executable.get_function(name).expect(name);
     }
-    let executable = context
-        .create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(
-            definitions.as_bytes(),
-            "source_functions",
-        ))
-        .expect("source IR");
     executable.verify().expect("valid source IR");
     let engine = executable
         .create_jit_execution_engine(OptimizationLevel::None)
@@ -649,17 +636,22 @@ mod native_library;
 #[test]
 fn protocol_call_borrows_both_a_named_byte_and_a_packed_slice_element() {
     let source = include_str!("../../verum_vbc/tests/fixtures/bound_borrowed_byte.vr");
+    check_linked_probe(source);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn check_linked_probe(source: &str) {
     let wire = source_image::module(source);
     #[cfg(target_os = "macos")]
     source_image::run_module(wire, |_| {});
     #[cfg(target_os = "linux")]
     native_library::with_library(
         &source_image::specialize(wire),
-        &[("verum_main", "observe_borrowed_bytes")],
+        &[("verum_main", "observe_field_borrow")],
         |library| {
             // SAFETY: the exported source function takes no arguments and returns one Int word.
             let result = unsafe {
-                let main = library.get::<unsafe extern "C" fn() -> i64>(b"observe_borrowed_bytes").unwrap();
+                let main = library.get::<unsafe extern "C" fn() -> i64>(b"observe_field_borrow").unwrap();
                 main()
             };
             assert_eq!(result, 73);
