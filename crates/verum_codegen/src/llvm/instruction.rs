@@ -23050,6 +23050,24 @@ fn lower_math_extended<'ctx>(
 
     // --- Special cases that don't dispatch via a single @llvm.* intrinsic ---
     match op {
+        MathSubOpcode::SqrtF32 => {
+            // Registers carry doubles. Round the input to the declared format
+            // and execute the square root there before widening the result.
+            if operands.len() != 2 {
+                return Err(LlvmLoweringError::internal("invalid SQRT_F32 operands"));
+            }
+            let dst = op_reg(operands, 0);
+            let x = as_f64(ctx, ctx.get_register(op_reg(operands, 1))?, "sqrt_input")?;
+            let single = ctx.llvm_context().f32_type();
+            let input = ctx.builder().build_float_trunc(x, single, "sqrt_operand").or_llvm_err()?;
+            let result = build_round_intrinsic(ctx, op.llvm_intrinsic(), "sqrt32", input)?;
+            let wide = ctx.builder()
+                .build_float_ext(result, ctx.types().f64_type(), "sqrt_result")
+                .or_llvm_err()?;
+            ctx.set_register(dst, wide.into());
+            ctx.mark_float_register(dst);
+            return Ok(());
+        }
         MathSubOpcode::AsinF64 | MathSubOpcode::AcosF64 | MathSubOpcode::AsinF32 | MathSubOpcode::AcosF32 => {
             return inverse_trig::lower(ctx, op, operands);
         }
@@ -23131,7 +23149,7 @@ fn lower_math_extended<'ctx>(
 
     // --- Generic dispatch via meta()-driven LLVM intrinsic + operand count ---
     //
-    // Verum lowers all math through f64 representation, so for F32
+    // The remaining math operations use an f64 representation, so for F32
     // ops we use the F64 sibling's intrinsic name; for F64 ops the
     // sibling IS the op itself, so this is identity.  See
     // `MathSubOpcode::f64_sibling()` for the structural mapping.
@@ -31272,7 +31290,7 @@ fn build_unary_intrinsic<'ctx>(
     Ok(result.into_int_value())
 }
 
-/// Build a call to a unary LLVM `f64 -> f64` rounding intrinsic
+/// Build a call to a unary LLVM floating-point intrinsic in its operand width
 /// (`llvm.floor.f64`, `llvm.ceil.f64`, `llvm.round.f64`, `llvm.trunc.f64`).
 /// Centralises the get-or-declare + call + return-value-extract sequence
 /// that the three `FloatToIntMode` arms previously duplicated verbatim.
@@ -31282,8 +31300,8 @@ fn build_round_intrinsic<'ctx>(
     name: &str,
     src: verum_llvm::values::FloatValue<'ctx>,
 ) -> Result<verum_llvm::values::FloatValue<'ctx>> {
-    let f64_ty = ctx.types().f64_type();
-    let fn_type = f64_ty.fn_type(&[f64_ty.into()], false);
+    let scalar = src.get_type();
+    let fn_type = scalar.fn_type(&[scalar.into()], false);
     let func = super::error::get_or_declare_function(ctx.get_module(), intrinsic_name, fn_type);
     let result = ctx
         .builder()
