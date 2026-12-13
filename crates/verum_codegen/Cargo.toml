@@ -71,6 +71,7 @@ hex = "0.4"
 tempfile = { workspace = true }
 
 [dev-dependencies]
+verum_modules = { workspace = true }
 pretty_assertions = { workspace = true }
 criterion = { workspace = true }
 verum_fast_parser = { workspace = true }

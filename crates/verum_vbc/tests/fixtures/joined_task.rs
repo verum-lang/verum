@@ -1,3 +1,5 @@
+#[path = "../support/checked_stdlib.rs"]
+mod checked_stdlib;
 #[path = "../support/selected_stdlib.rs"]
 mod selected_stdlib;
 
@@ -54,6 +56,7 @@ pub fn module_with_source_clients(manifest: &str, probes: &[(&str, &str)], extra
         let client_id = FileId::new(10_000 + (probes.len() + index) as u32);
         units.push(FastParser::new().parse_module_str(client, client_id).unwrap());
     }
+    checked_stdlib::check_pure_declarations(&mut units);
     let inputs: verum_common::List<_> = units.iter().collect();
     let config = CodegenConfig::new("").with_target(TargetConfig::macos_aarch64());
     let mut compiler = VbcCodegen::with_config(config);

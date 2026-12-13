@@ -4441,6 +4441,7 @@ dependencies = [
  "verum_llvm",
  "verum_llvm_sys",
  "verum_mlir",
+ "verum_modules",
  "verum_types",
  "verum_vbc",
 ]
@@ -4965,6 +4966,8 @@ dependencies = [
  "verum_fast_parser",
  "verum_lexer",
  "verum_mlir",
+ "verum_modules",
+ "verum_types",
  "windows-sys 0.59.0",
  "zstd",
 ]

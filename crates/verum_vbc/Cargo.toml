@@ -105,6 +105,8 @@ block = { version = "0.1", optional = true }
 foreign-types-shared = { version = "0.3", optional = true }
 
 [dev-dependencies]
+verum_modules = { workspace = true }
+verum_types = { workspace = true }
 tempfile = { workspace = true }
 proptest = { workspace = true }
 criterion = { workspace = true }
