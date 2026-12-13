@@ -83,22 +83,31 @@ const withoutSgr = (line: string) => line.replace(/\x1b\[[\d;]*m/g, '');
 function stderrSnippet(lines: string[], index: number, location: StderrLocation): StderrSnippet | undefined {
   const gutter = withoutSgr(lines[index] ?? '');
   if (!/^ {2,}│$/.test(gutter)) return;
-  const digits = gutter.length - 2;
-  let row = 0, text = '', snippet: StderrSnippet | undefined;
+  const digits = gutter.length - 2, ellipsis = '...'.padStart(digits);
+  let gap = false, row = 0, text = '', snippet: StderrSnippet | undefined;
   for (let i = index + 1; i < lines.length; i++) {
     const raw = lines[i], plain = withoutSgr(raw);
-    if (plain === gutter) return String(row).length === digits ? snippet : undefined;
+    if (plain === gutter) return !gap && String(row).length === digits ? snippet : undefined;
+    // Renderer::compute_line_windows merges adjacent windows and single-line
+    // holes. A padded ellipsis must separate two rows with at least two omitted.
+    if (plain === ellipsis) {
+      if (!row || gap) return;
+      gap = true;
+      continue;
+    }
     const numbered = /^( *[1-9]\d*) │ (.*)$/.exec(plain);
     if (numbered) {
       const next = Number(numbered[1]);
-      if (numbered[1].length !== digits || !Number.isSafeInteger(next) || (row && next !== row + 1)) return;
+      if (numbered[1].length !== digits || !Number.isSafeInteger(next)) return;
+      if (row && (gap ? next - row < 3 : next !== row + 1)) return;
+      gap = false;
       row = next;
       text = numbered[2];
       // The renderer colors the gutter, never the source text itself.
       if (!raw.endsWith(text) || text.endsWith('…') || /[\x00-\x08\x0b-\x1f\x7f-\x9f\ufffd]/.test(text)) return;
       continue;
     }
-    if (!row || !plain.startsWith(gutter + ' ')) return;
+    if (gap || !row || !plain.startsWith(gutter + ' ')) return;
     const mark = /^([ \t]*)(\^+|-+)(?: [^^\x00-\x1f]+)?$/.exec(plain.slice(gutter.length + 1));
     if (!mark || !raw.includes(mark[2])) return;
     if (row !== location.line || mark[2][0] !== '^') continue;

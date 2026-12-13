@@ -5,6 +5,7 @@ import {
   currentSuggestedAction,
   diagnosticContext,
   formatRelatedLocation,
+  rangeOffsets,
   renderDiagnosticExplanation,
   renderDiagnosticTooltip,
   stderrDiagnosticLinks,
@@ -334,9 +335,10 @@ test('source links and explanations have independent limits and exact Windows wo
     Array.from({ length: 8 }, (_, n) => 'source dir/a.vr:1:' + (n + 1)));
 });
 
-function clickedStderrRange(stderr: string, source: string, kind: 'check' | 'run' | 'proof' = 'run', hash = 'checked') {
+function clickedStderrRange(stderr: string, source: string, kind: 'check' | 'run' | 'proof' = 'run',
+  hash = 'checked', path = 'src/importer.vr') {
   const { document } = parseHTML('<html></html>');
-  const receipt = { path: 'src/importer.vr', kind, source_hash: 'checked', check_snapshot: '.verum-workbench-abc123.vr' };
+  const receipt = { path, kind, source_hash: 'checked', check_snapshot: '.verum-workbench-abc123.vr' };
   const ranges: ReturnType<typeof stderrSourceRange>[] = [];
   const links = stderrDiagnosticLinks(document, stderr, () => assert.fail('unexpected explanation'), {
     workspaceRoot: '/work tree', receipt,
@@ -395,6 +397,65 @@ test('colored gutters preserve tabs and count scalars on both sides of UTF-16 bo
     const point = clickedStderrRange(changed, source)!;
     assert.deepEqual(point.end, point.start);
   }
+});
+
+test('a collapsed borrow diagnostic selects the conflicting token after a supplementary scalar', () => {
+  // Captured from verum check with the workspace root normalized.
+  const source = [
+    'fn keep(mut x: Int) -> Int {',
+    '    let saved = &x;',
+    '    let a = 1;',
+    '    let b = a + 1;',
+    '    let c = b + 1;',
+    '    let d = c + 1;',
+    '    let e = d + 1;',
+    '    let f = e + 1;',
+    '    let g = f + 1;',
+    '    print("🌍"); x = g;',
+    '    *saved',
+    '}',
+    '',
+    'fn main() { print(keep(3)); }',
+    '',
+  ].join('\n');
+  const output = [
+    '    Checking src/моя схема.vr',
+    'error<E310>: cannot borrow `x` as mutable because it is already borrowed as immutable',
+    '  --> /work tree/src/моя схема.vr:10:17',
+    '   │',
+    ' 1 │ fn keep(mut x: Int) -> Int {',
+    ' 2 │     let saved = &x;',
+    '   │                 -- previous immutable borrow occurs here',
+    ' 3 │     let a = 1;',
+    ' 4 │     let b = a + 1;',
+    '...',
+    ' 8 │     let f = e + 1;',
+    ' 9 │     let g = f + 1;',
+    '10 │     print("🌍"); x = g;',
+    '   │                 ^',
+    '11 │     *saved',
+    '12 │ }',
+    '   │',
+    'error: compilation failed with 1 error',
+  ].join('\n');
+  const reveal = (text: string, hash = 'checked') =>
+    clickedStderrRange(text, source, 'check', hash, 'src/моя схема.vr');
+  const start = { line: 9, character: 17 };
+  const expected = { start, end: { line: 9, character: 18 } };
+  const selected = reveal(output)!;
+  assert.deepEqual(selected, expected);
+  const offsets = rangeOffsets(source, selected)!;
+  assert.equal(source.slice(offsets.from, offsets.to), 'x');
+  assert.deepEqual(reveal(output.replace('...', '\x1b[34m...\x1b[0m')), expected);
+  assert.equal(reveal(output, 'changed'), null);
+
+  // Only a complete renderer gap may separate two numbered windows.
+  for (const changed of [
+    output.replace('...\n', ''), output.replace('...', ' ...'), output.replace('...', '...\n...'),
+    output.replace('...', ' 5 │ blank\n 6 │ blank\n...'), output.replace('...', '...\n 4 │ duplicate'),
+    output.replace('...\n 8', '...\n   │ ^\n 8'), output.replace(' 1 │', '...\n 1 │'),
+    output.replace('12 │ }', '12 │ }\n...'), output.replace('   │\nerror:', '...\nerror:'),
+  ]) assert.deepEqual(reveal(changed), { start, end: start }, changed);
 });
 
 test('incomplete, unrelated, ambiguous or edited snippets keep the original point', () => {
