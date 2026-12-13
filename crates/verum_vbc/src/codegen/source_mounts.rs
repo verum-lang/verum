@@ -47,6 +47,65 @@ pub(super) fn visit_named_mounts(
     }
 }
 
+/// Named mounts use the declaring module's namespace. Store these separately
+/// from ordinary callable aliases so they never extend a glob or suffix lookup.
+#[derive(Default)]
+pub(super) struct ArchiveVariants {
+    by_mount: Map<Text, verum_common::List<ArchiveVariant>>,
+}
+
+struct ArchiveVariant {
+    key: Text,
+    visibility: crate::types::Visibility,
+    function: FunctionInfo,
+}
+
+impl VbcCodegen {
+    pub(super) fn index_archive_variants(&mut self, ty: &crate::types::TypeDescriptor) {
+        use crate::types::{TypeKind, VariantKind};
+        if !matches!(ty.kind, TypeKind::Sum) { return; }
+        let Some(owner) = ty.origin_module.and_then(|id| self.ctx.strings.get(id.0 as usize))
+            .filter(|name| !name.is_empty()) else { return };
+        let Some(parent) = self.type_declaration_identity(ty) else { return };
+        for (index, variant) in ty.variants.iter().enumerate() {
+            let Some(name) = self.ctx.strings.get(variant.name.0 as usize) else { continue };
+            // Ordinary sums need no retained AST. Their constructor tags
+            // still have to follow the same declaration order as source.
+            if variant.tag as usize != index {
+                self.record_source_declaration_error(super::CodegenError::new(
+                    super::CodegenErrorKind::InvalidSourceSignature(
+                        format!("archive variant {parent}.{name} has tag {}, expected {index}", variant.tag))));
+                return;
+            }
+            let count = match variant.kind {
+                VariantKind::Unit => 0,
+                VariantKind::Tuple => variant.arity as usize,
+                VariantKind::Record => variant.fields.len(),
+            };
+            let payload = (!variant.fields.is_empty()).then(|| variant.fields.iter().map(|field| {
+                self.render_field_type_ref(&field.type_ref, true).unwrap_or_default()
+            }).collect());
+            let key = Text::from(format!("{parent}.{name}"));
+            let entries = self.archive_variants.by_mount.entry(format!("{owner}.{name}").into()).or_default();
+            if entries.iter().any(|entry| entry.key == key) { continue; }
+            entries.push(ArchiveVariant {
+                key,
+                visibility: ty.visibility,
+                function: FunctionInfo {
+                    id: crate::module::FunctionId(u32::MAX - variant.tag),
+                    param_count: count,
+                    param_names: (0..count).map(|i| format!("_{i}")).collect(),
+                    variant_tag: Some(variant.tag),
+                    parent_type_name: Some(parent.to_string()),
+                    return_type_name: Some(parent.to_string()),
+                    variant_payload_types: payload,
+                    ..Default::default()
+                },
+            });
+        }
+    }
+}
+
 /// Source declaration owners and public re-export edges. The index contains
 /// no module-local function or type IDs and can be shared by other VBC units.
 #[derive(Default)]
@@ -782,9 +841,8 @@ impl VbcCodegen {
     ) -> Option<String> {
         let (owner, name) = path.rsplit_once('.')?;
         let Some(source) = self.source_export_scope(owner) else {
-            return self
-                .type_name_to_id
-                .contains_key(path)
+            return (self.type_name_to_id.contains_key(path)
+                || self.archive_variants.by_mount.get_borrowed(path).is_some())
                 .then(|| path.to_owned());
         };
         let named_callable = source.declarations.contains_key(name) || source.named.contains_key(name)
@@ -1106,6 +1164,28 @@ impl VbcCodegen {
         if candidates.unresolved {
             return Err(format!("unresolved callable re-export for mount `{path}`"));
         }
+        if let Some((owner, _)) = path.rsplit_once('.')
+            && self.source_export_scope(owner).is_none()
+            && let Some(entries) = self.archive_variants.by_mount.get_borrowed(path)
+        {
+            use crate::types::Visibility;
+            let mut accessible = entries.iter().filter(|entry| match entry.visibility {
+                Visibility::Public => true,
+                Visibility::Cog => owner.split('.').next() == consumer.split('.').next(),
+                Visibility::Private => owner == consumer,
+            });
+            if let Some(entry) = accessible.next() {
+                if accessible.next().is_some() || !candidates.declarations.is_empty() {
+                    return Err(format!("ambiguous constructor mount `{path}`"));
+                }
+                return Ok(Some(SourceValueSelection {
+                    key: entry.key.to_string(), function: &entry.function, kind: SourceValueKind::Constructor,
+                }));
+            }
+            if candidates.declarations.is_empty() {
+                return Err(format!("constructor mount `{path}` is inaccessible from `{consumer}`"));
+            }
+        }
         if candidates.declarations.len() > 1 {
             return Err(format!("ambiguous callable mount `{path}`: {}",
                 candidates.declarations.keys().cloned().collect::<Vec<_>>().join(", ")));
@@ -1213,6 +1293,7 @@ impl VbcCodegen {
         let Some(selected) = self.source_mounted_value(name).transpose()? else { return Ok(None); };
         let function = selected.function;
         let valid = match selected.kind {
+            SourceValueKind::Constructor if function.param_count == 0 => function.variant_tag.is_some(),
             SourceValueKind::Callable | SourceValueKind::Constructor => return Ok(None),
             SourceValueKind::Value => function.is_const && function.variant_tag.is_none(),
             SourceValueKind::NominalConstructor => function.nominal_constructor_type()

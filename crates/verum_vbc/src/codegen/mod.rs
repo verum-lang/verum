@@ -1143,6 +1143,7 @@ pub struct VbcCodegen {
     /// mutating `source_type_mounts` (which `definition_lexical_scopes` hashes
     /// across Pass 1 declaration-interface collection and Pass 2 body emission).
     default_method_type_bindings: Map<Text, Map<Text, Option<Text>>>,
+    archive_variants: source_mounts::ArchiveVariants,
     source_exports: SourceExports,
     source_callable_names: std::collections::HashSet<String>,
     dependency_source_exports: Option<std::sync::Arc<SourceExports>>,
@@ -2494,6 +2495,7 @@ impl VbcCodegen {
             source_type_mounts: Map::new(),
             bootstrap_glob_type_mounts: Map::new(),
             default_method_type_bindings: Map::new(),
+            archive_variants: Default::default(),
             source_exports: Default::default(),
             source_callable_names: Default::default(),
             dependency_source_exports: None,
@@ -25817,6 +25819,7 @@ impl VbcCodegen {
         // archive-local TypeIds that codegen-side `self.types`
         // doesn't have at this point in the per-type-import loop).
 
+        self.index_archive_variants(&imported);
         self.push_type_with_carrier_eligibility(imported, carrier_eligible, false);
     }
 
