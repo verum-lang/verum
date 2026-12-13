@@ -1712,6 +1712,7 @@ impl VbcModule {
                     })
             })
             .map(|target| target.id)
+            .or_else(|| self.scalar_instance_method(selector, argc))
     }
 
     /// Resolve a source instance method encoded with the short spelling of a scalar.

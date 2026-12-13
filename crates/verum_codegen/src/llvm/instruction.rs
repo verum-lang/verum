@@ -2485,6 +2485,30 @@ pub(super) fn native_capture_admission(
     }
 }
 
+fn check_typed_closure_call<'a>(
+    ctx: &FunctionContext<'_, '_>,
+    closure: Reg,
+    carrier: PointerValue<'_>,
+    args: &verum_vbc::instruction::RegRange,
+    contract: &'a TypeRef,
+) -> Result<&'a TypeRef> {
+    let TypeRef::Function { params, return_type, .. } = contract else {
+        return Err(LlvmLoweringError::unsupported("typed closure call requires a function signature"));
+    };
+    if params.len() != usize::from(args.count) {
+        return Err(LlvmLoweringError::unsupported("typed closure call requires its closed parameter contract"));
+    }
+    let module = ctx.vbc_module().or_internal("typed closure call requires a VBC module")?;
+    module.validate_callable_contract(contract, contract).map_err(LlvmLoweringError::unsupported)?;
+    if let Some(producer) = ctx.callable_producer(closure) {
+        module.validate_callable_contract(&ctx.producer_signature(&producer)?, contract)
+            .map_err(LlvmLoweringError::unsupported)?;
+    } else {
+        validate_stored_callback(ctx, carrier, contract, args)?;
+    }
+    Ok(return_type)
+}
+
 /// Only a registered formation can select a target on the late-bound path.
 /// The semantic signature and both ownership conventions are checked against
 /// each candidate declaration; an unissued or incompatible carrier aborts.
@@ -3821,21 +3845,27 @@ fn lower_instruction_impl<'ctx>(
                     "native closure call requires a callable carrier")),
             };
             let (known, return_type) = if let Instruction::CallClosureTyped {type_ref, ..} = instr {
-                let TypeRef::Function {params, return_type, ..} = type_ref else {
-                    return Err(LlvmLoweringError::unsupported("typed closure call requires a function signature"));
-                };
-                if params.len() != count {
-                    return Err(LlvmLoweringError::unsupported("typed closure call requires its closed parameter contract"));
-                }
-                let module = ctx.vbc_module().or_internal("typed closure call requires a VBC module")?;
-                module.validate_callable_contract(type_ref, type_ref).map_err(LlvmLoweringError::unsupported)?;
-                if let Some(producer) = ctx.callable_producer(*closure) {
-                    module.validate_callable_contract(&ctx.producer_signature(&producer)?, type_ref)
-                        .map_err(LlvmLoweringError::unsupported)?;
-                } else {
-                    validate_stored_callback(ctx, closure_ptr, type_ref, args)?;
-                }
-                (true, Some((**return_type).clone()))
+                let return_type = check_typed_closure_call(ctx, *closure, closure_ptr, args, type_ref)
+                    .map_err(|error| {
+                        // Only the active call site owns this program counter. A
+                        // stored carrier can have many compatible declarations.
+                        let LlvmLoweringError::UnsupportedInstruction(reason) = error else {
+                            return error;
+                        };
+                        let producer = ctx.selected_callable_target(*closure)
+                            .and_then(|id| {
+                                let module = ctx.vbc_module()?;
+                                let target = module.get_function(id).filter(|target| target.id == id)?;
+                                module.get_string(target.name)
+                            })
+                            .map(|name| format!(", producer {name}"))
+                            .unwrap_or_default();
+                        LlvmLoweringError::unsupported(format!(
+                            "{} at VBC instruction {} (CallClosureTyped, r{}{producer}): {reason}",
+                            ctx.function_name(), ctx.current_vbc_instr_idx(), closure.0,
+                        ))
+                    })?;
+                (true, Some(return_type.clone()))
             } else {
                 let joined_result = if reaching_callables.len() > 1 {
                     Some(ctx.joined_callable_result(reaching_callables, count)?)
@@ -15370,10 +15400,6 @@ fn lower_call_method<'ctx>(
     // declaration, not a suffix or a register-layout guess, owns this choice.
     let source_target = vbc_mod.source_instance_method(&method_name_str, args.count)
         .and_then(|id| vbc_mod.get_function(id));
-    let source_target = source_target.or_else(|| {
-        vbc_mod.scalar_instance_method(&method_name_str, args.count)
-            .and_then(|id| vbc_mod.get_function(id))
-    });
     if let Some(target) = source_target {
         let name = vbc_mod.get_string(target.name).or_internal("selected instance method has no name")?;
         return lower_selected_method(

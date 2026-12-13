@@ -407,14 +407,25 @@ pub(crate) fn exact_method_body(
     let call @ Instruction::CallM { method_id, args, .. } = instructions.get(index)? else {
         return None;
     };
-    let witness = instructions.get(index.checked_sub(1)?)?;
-    let receiver = match witness {
-        Instruction::BindMethodReceiver { type_ref } => Some(type_ref),
-        Instruction::BindProtocolReceiver { receiver, .. } => Some(receiver),
-        Instruction::SetCallWitness { .. } => None,
-        _ => return None,
-    };
     let method = crate::types::StringId(*method_id);
+    let prefix = index.checked_sub(1).and_then(|i| instructions.get(i));
+    let receiver = match prefix {
+        Some(Instruction::BindMethodReceiver { type_ref }) => Some(type_ref),
+        Some(Instruction::BindProtocolReceiver { receiver, .. }) => Some(receiver),
+        Some(Instruction::SetCallWitness { .. }) => None,
+        _ => {
+            // Without a sidecar the native call can still select an instance
+            // by its complete selector and declared receiver convention.
+            // Never replace an unresolved witness with a name lookup.
+            let selector = module.get_string(method)?;
+            if !selector.contains('.') || selector.starts_with("dyn:") {
+                return None;
+            }
+            return module.source_instance_method(selector, args.count);
+        }
+    };
+    let witness = prefix?;
+
     if receiver.and_then(|ty| module.object_method_receiver(ty, method)).is_some() {
         return None;
     }

@@ -77,3 +77,88 @@ fn a_declared_record_return_does_not_require_local_construction() {
     assert_callm_closure(&module);
     assert!(reachability::analyze(&module).unwrap().reachable_ids.contains(&2));
 }
+
+fn named_call(qualifier: &str, arity: u8, prefix: Option<Instruction>) -> VbcModule {
+    use verum_fast_parser::Parser;
+    use verum_vbc::codegen::VbcCodegen;
+    let source = r#"
+        type First is { number: Int };
+        type Second is { number: Int };
+        implement First { fn tick(&self) -> Int { self.number } }
+        implement Second { fn tick(&self) -> Int { self.number + 1 } }
+        fn invoke(x: &First) -> Int { x.tick() }
+    "#;
+    let ast = Parser::new(source).parse_module().unwrap();
+    let mut image = VbcCodegen::new().compile_module(&ast).unwrap();
+    let id = image.find_function_by_name("invoke").unwrap();
+    let method = image.intern_string(qualifier);
+    let mut body = List::new();
+    if let Some(instruction) = prefix {
+        body.push(instruction);
+    }
+    body.push(Instruction::CallM {
+        receiver: Reg(0),
+        method_id: method.0,
+        dst: Reg(1),
+        args: RegRange {
+            start: Reg(0),
+            count: arity,
+        },
+    });
+    body.push(Instruction::Ret { value: Reg(1) });
+    let descriptor = image.get_function_mut(id).unwrap();
+    descriptor.instructions = Some(body.into());
+    image
+}
+
+fn assert_named_call(image: &VbcModule, exact: bool) {
+    let caller = image.find_function_by_name("invoke").unwrap();
+    let first = image.find_function_by_name("First.tick").unwrap();
+    let other = image.find_function_by_name("Second.tick").unwrap();
+    let result = reachability::analyze_with_roots(image, &[caller.0]).unwrap();
+    assert!(
+        result.reachable_ids.contains(&first.0),
+        "{:?}",
+        result.reachable_names
+    );
+    assert_eq!(
+        result.reachable_ids.contains(&other.0),
+        !exact,
+        "{:?}",
+        result.reachable_names
+    );
+    assert_eq!(result.called_method_names.contains("tick"), !exact);
+}
+
+#[test]
+fn an_exact_instance_without_sidecars_follows_the_same_body_as_native_lowering() {
+    for previous in [None, Some(Instruction::Nop)] {
+        let image = named_call("First.tick", 0, previous);
+        assert!(image.source_instance_method("First.tick", 0).is_some());
+        assert_named_call(&image, true);
+    }
+}
+
+#[test]
+fn a_bare_dynamic_or_incomplete_selector_remains_conservative() {
+    for (selector, count) in [
+        ("tick", 0),
+        ("dyn:First.tick", 0),
+        ("First.tick", 1),
+        ("foreign.First.tick", 0),
+    ] {
+        assert_named_call(&named_call(selector, count, None), false);
+    }
+    let mut image = named_call("First.tick", 0, None);
+    let id = image.find_function_by_name("First.tick").unwrap();
+    image.get_function_mut(id).unwrap().source_receiver = None;
+    assert_named_call(&image, false);
+}
+
+#[test]
+fn unresolved_receiver_evidence_cannot_be_bypassed_by_a_qualified_selector() {
+    let witness = Instruction::BindMethodReceiver {
+        type_ref: TypeRef::Generic(verum_vbc::types::TypeParamId(0)),
+    };
+    assert_named_call(&named_call("First.tick", 0, Some(witness)), false);
+}
