@@ -367,6 +367,8 @@ pub struct TypeScheme {
     /// Installed only by the language registrar for a direct terminating
     /// operation. A source function returning Never has its own write footprint.
     pub(crate) builtin_trap_arity: Option<usize>,
+    /// This binding executes the assertion instruction, including its Unit result.
+    pub(crate) builtin_assertion: bool,
     /// Only the registered drop operation consumes its input without storing it.
     /// A source function with the same name or signature has no such proof.
     pub(crate) builtin_drop: bool,
@@ -767,6 +769,7 @@ impl TypeScheme {
             payload_only_callback_inputs: List::new(),
             readonly_callback_captures: false,
             builtin_trap_arity: None,
+            builtin_assertion: false,
             builtin_drop: false,
             explicit_method_vars: None,
             value_parameters: List::new(),

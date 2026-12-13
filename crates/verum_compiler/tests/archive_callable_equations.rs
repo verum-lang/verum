@@ -48,6 +48,9 @@ mod static_parameter_results;
 #[path = "fixtures/implementation_parameter_results.rs"]
 mod implementation_parameter_results;
 
+#[path = "fixtures/archive_synchrony.rs"]
+mod archive_synchrony;
+
 use verum_ast::Module;
 use verum_common::{List, Shared, Text};
 use verum_compiler::archive_metadata::archive_to_core_metadata;

@@ -1,0 +1,325 @@
+//! Synchrony of body-free import signatures must be justified by the selected
+//! executable. This analysis only proves absence of Async. It never grants
+//! purity, permits a dynamic call, or establishes a callable's storage bounds.
+use super::{CoreMetadata, FunctionDescriptor};
+use verum_ast::{FunctionDecl, FunctionParamKind, Span};
+use verum_common::{List, Map, Set, Text};
+use verum_vbc::{
+    FunctionId, Instruction, TypeRef, VbcModule,
+    bytecode::decode_instructions,
+    drop_plan::{self, DropPlan},
+    instruction::{AtomicRmwOp, CbgrSubOpcode, SyncSubOpcode, SysSubOpcode, SystemSubOpcode},
+    types::PropertySet,
+};
+
+type Site = (Text, u32, u32, u32);
+
+/// Snapshot of the verified declaration. A fresh signature at a recycled
+/// source location cannot silently inherit a proof from a prior definition.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct SynchronousBody {
+    name: Text,
+    #[serde(with = "super::source_signature_wire")]
+    signature: Option<FunctionDecl>,
+}
+
+fn site(owner: &Text, span: Span) -> Site {
+    (owner.clone(), span.file_id.raw(), span.start, span.end)
+}
+
+fn eligible(source: &FunctionDecl) -> bool {
+    source.body.is_none()
+        && !source.span.is_empty()
+        && !source.span.file_id.is_dummy()
+        && !source.is_async
+        && !source.is_generator
+        && !source.is_meta
+        && source.extern_abi.is_none()
+        && source.contexts.is_empty()
+        && source.std_attr.is_none()
+        && source.requires.is_empty()
+        && source.ensures.is_empty()
+        && !source.params.iter().any(|p| {
+            matches!(
+                p.kind,
+                FunctionParamKind::Regular {
+                    default_value: Some(_),
+                    ..
+                }
+            )
+        })
+}
+
+fn descriptor_site(function: &FunctionDescriptor) -> Option<Site> {
+    let source = function.source_signature.as_ref()?;
+    if function.is_const || function.is_async || !eligible(source) {
+        return None;
+    }
+    Some(site(
+        function
+            .origin_module_path
+            .as_ref()
+            .unwrap_or(&function.module_path),
+        source.span,
+    ))
+}
+
+impl CoreMetadata {
+    pub(crate) fn checked_synchronous(&self, owner: &Text, source: &FunctionDecl) -> bool {
+        if !eligible(source) {
+            return false;
+        }
+        let key = site(owner, source.span);
+        let Some(body) = self.synchronous_bodies.get(&key) else {
+            return false;
+        };
+        body.signature.as_ref() == Some(source)
+            && self.functions.get(&body.name).is_some_and(|f| {
+                f.name == body.name
+                    && f.source_signature == body.signature
+                    && descriptor_site(f).as_ref() == Some(&key)
+            })
+    }
+
+    pub(super) fn validate_synchronous_bodies(&self) -> Result<(), Text> {
+        for (key, body) in &self.synchronous_bodies {
+            if !self.functions.get(&body.name).is_some_and(|f| {
+                f.name == body.name
+                    && f.source_signature == body.signature
+                    && descriptor_site(f).as_ref() == Some(key)
+            }) {
+                return Err(format!("invalid synchronous declaration for {}", body.name).into());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One graph per complete archive. No partial result is safe to publish before
+/// the last member, as a second definition can make a previously unique edge
+/// ambiguous. Cycles without independent evidence remain unproved.
+#[derive(Default)]
+pub struct ArchiveSynchrony {
+    definitions: Map<Text, Option<(FunctionDecl, List<(Text, usize)>)>>,
+}
+
+impl ArchiveSynchrony {
+    pub fn observe(&mut self, module: &VbcModule) {
+        let mut externals = Map::new();
+        for (id, name) in &module.external_function_names {
+            let selected = module.get_string(*name);
+            if externals.insert(*id, selected).is_some() {
+                externals.insert(*id, None);
+            }
+        }
+        for f in &module.functions {
+            let Some(name) = module.get_string(f.name) else {
+                continue;
+            };
+            if !f.has_source_body || !f.has_definition() {
+                continue;
+            }
+            let name = Text::from(name);
+            let edges = || {
+                let signature = f.source_signature.as_ref()?;
+                if !eligible(signature)
+                    || f.properties
+                        .intersects(PropertySet::ASYNC | PropertySet::GENERATOR)
+                    || f.is_const
+                    || !f.contexts.is_empty()
+                    || f.closure_capture_count.is_some()
+                    || f.suspend_point_count != 0
+                    || f.bytecode_length > 4096
+                {
+                    return None;
+                }
+                let identity = f.declaration_identity.as_ref()?;
+                if identity.lexical_parent.is_some()
+                    || module.get_string(identity.source_name)? != signature.name.name.as_str()
+                {
+                    return None;
+                }
+                let start = f.bytecode_offset as usize;
+                let end = start.checked_add(f.bytecode_length as usize)?;
+                let body = decode_instructions(module.bytecode.get(start..end)?).ok()?;
+                let mut calls = List::new();
+                if !matches!(
+                    body.last(),
+                    Some(
+                        Instruction::Ret { .. }
+                            | Instruction::RethrowException
+                            | Instruction::Panic { .. }
+                    )
+                ) {
+                    return None;
+                }
+                for instruction in &body {
+                    if let Instruction::Call { func_id, args, .. } = instruction {
+                        let id = FunctionId(*func_id);
+                        let target = if verum_vbc::stub_ranges::in_xmod_call_band(*func_id) {
+                            externals.get(&id).copied().flatten()?
+                        } else {
+                            let selected = module.get_function(id)?;
+                            if selected.id != id
+                                || !selected.has_source_body
+                                || !selected.has_definition()
+                                || selected.params.len() != usize::from(args.count)
+                            {
+                                return None;
+                            }
+                            module.get_string(selected.name)?
+                        };
+                        calls.push((Text::from(target), usize::from(args.count)));
+                    } else if !local_instruction(module, instruction) {
+                        return None;
+                    }
+                }
+                Some((signature.clone(), calls))
+            };
+            if self.definitions.insert(name.clone(), edges()).is_some() {
+                self.definitions.insert(name, None);
+            }
+        }
+    }
+
+    /// Propagate from closed leaves along direct edges in linear worklist
+    /// order. No Rust recursion, including on malformed cycles.
+    pub fn publish(self, metadata: &mut CoreMetadata) {
+        let mut ready = List::new();
+        let mut reverse: Map<Text, List<Text>> = Map::new();
+        let mut counts = Map::new();
+        let mut sites = Map::new();
+        let mut conflicts = Set::new();
+        for (name, descriptor) in &metadata.functions {
+            if *name == descriptor.name
+                && let Some(key) = descriptor_site(descriptor)
+                && sites.insert(key.clone(), name).is_some()
+            {
+                conflicts.insert(key);
+            }
+        }
+        for (name, entry) in &self.definitions {
+            let Some((source, calls)) = entry else {
+                continue;
+            };
+            let Some(declaration) = metadata.functions.get(name) else {
+                continue;
+            };
+            if *name != declaration.name
+                || declaration.source_signature.as_ref() != Some(source)
+                || descriptor_site(declaration).is_none_or(|key| conflicts.contains(&key))
+                || calls.iter().any(|(target, arity)| {
+                    metadata
+                        .functions
+                        .get(target)
+                        .is_none_or(|f| f.params.len() != *arity)
+                })
+            {
+                continue;
+            }
+            for (target, _) in calls {
+                reverse
+                    .entry(target.clone())
+                    .or_default()
+                    .push(name.clone());
+            }
+            counts.insert(name.clone(), calls.len());
+            if calls.is_empty() {
+                ready.push(name.clone());
+            }
+        }
+        metadata.synchronous_bodies = Default::default();
+        while let Some(name) = ready.pop() {
+            let Some(descriptor) = metadata.functions.get(&name) else {
+                continue;
+            };
+            let Some(key) = descriptor_site(descriptor) else {
+                continue;
+            };
+            metadata.synchronous_bodies.insert(
+                key,
+                SynchronousBody {
+                    name: name.clone(),
+                    signature: descriptor.source_signature.clone(),
+                },
+            );
+            if let Some(callers) = reverse.remove(&name) {
+                for caller in callers {
+                    if let Some(count) = counts.get_mut(&caller) {
+                        *count -= 1;
+                        if *count == 0 {
+                            ready.push(caller);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn local_instruction(module: &VbcModule, instruction: &Instruction) -> bool {
+    use Instruction::*;
+    match instruction {
+        LoadTrue { .. }
+        | LoadFalse { .. }
+        | LoadI { .. }
+        | LoadUnit { .. }
+        | GetF { .. }
+        | IsVar { .. }
+        | Mov { .. }
+        | Jmp { .. }
+        | JmpNot { .. }
+        | Not { .. }
+        | CmpI { .. }
+        | Ret { .. }
+        | Panic { .. }
+        | TryBegin { .. }
+        | TryEnd
+        | RethrowException => true,
+        CbgrExtended { sub_op, operands } => matches!(
+            (CbgrSubOpcode::from_byte(*sub_op), operands.len()),
+            (Some(CbgrSubOpcode::RefField), 3)
+                | (Some(CbgrSubOpcode::CapAttenuate), 4)
+                | (Some(CbgrSubOpcode::ToRawPtr), 2)
+        ),
+        FfiExtended { sub_op, operands } => {
+            *sub_op == SystemSubOpcode::StructFieldAddr as u8 && operands.len() == 5
+        }
+        SysExtended { sub_op, operands } => {
+            *sub_op == SysSubOpcode::ContextSlotGetPointer as u8 && operands.len() == 2
+        }
+        SyncExtended { sub_op, operands } => {
+            *sub_op == SyncSubOpcode::AtomicRmw as u8
+                && operands.len() == 5
+                && AtomicRmwOp::from_byte(operands[3]).is_some()
+                && matches!(operands[4], 1 | 2 | 4 | 8)
+        }
+        CloneTyped { type_ref, .. } => {
+            use verum_vbc::copy_plan::{CopyNode, build};
+            build(module, type_ref).is_ok_and(|plan| {
+                plan.nodes
+                    .iter()
+                    .all(|node| matches!(node, CopyNode::Identity | CopyNode::Sum { .. }))
+            })
+        }
+        DropTyped { type_ref, .. } => immediate_storage(module, type_ref),
+        _ => false,
+    }
+}
+
+fn immediate_storage(module: &VbcModule, ty: &TypeRef) -> bool {
+    if drop_plan::has_trivial_cleanup(ty) {
+        return true;
+    }
+    let Ok(DropPlan::Sum { owner, variants }) = drop_plan::build(module, ty) else {
+        return false;
+    };
+    module.get_type(owner).is_some_and(|declaration| {
+        declaration.drop_fn.is_none()
+            && declaration.resource_discipline == verum_common::ResourceDiscipline::Unrestricted
+            && !variants.is_empty()
+            && variants
+                .iter()
+                .all(|(_, fields)| fields.iter().all(|field| matches!(field, DropPlan::Ignore)))
+    })
+}

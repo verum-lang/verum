@@ -957,6 +957,28 @@ impl TypeChecker {
     /// A write footprint needs destruction without user code. A callback that
     /// only excludes suspension may run destructors whose actual bodies satisfy
     /// that contract. Both proofs visit all owned components.
+    /// ABI-only sums carry no record or protocol body. A simple declaration
+    /// can only own one of its named type parameters or an empty payload.
+    /// More complex payload types require full source authority.
+    fn parameter_only_sum(&self, owner: &Text, arity: usize) -> bool {
+        use crate::core_metadata::{TypeDescriptorKind, VariantPayload};
+        let Some(metadata) = &self.core_metadata else { return false; };
+        let Some(descriptor) = Self::metadata_type_with_declaring_key(metadata, owner) else { return false; };
+        let TypeDescriptorKind::Variant { cases } = &descriptor.kind else { return false; };
+        let argument = |ty: &Text| descriptor.generic_params.iter().any(|param| &param.name == ty);
+        descriptor.source_declaration.is_none()
+            && descriptor.resource_discipline == verum_common::ResourceDiscipline::Unrestricted
+            && descriptor.generic_params.len() == arity && !cases.is_empty()
+            && descriptor.generic_params.iter().enumerate().all(|(index, param)|
+                param.pid.is_some_and(|pid| usize::from(pid) == index) && !param.name.is_empty())
+            && cases.iter().all(|case| match &case.payload {
+                None => true,
+                Some(VariantPayload::Tuple(fields)) => !fields.is_empty() && fields.iter().all(argument),
+                Some(VariantPayload::Record(fields)) =>
+                    !fields.is_empty() && fields.iter().all(|field| argument(&field.ty)),
+            })
+    }
+
     pub(super) fn storage_cleanup(
         &mut self,
         ty: &Type,
@@ -1133,6 +1155,10 @@ impl TypeChecker {
                     }
                     let Some(source) = self.source_type_registration.completed_declaration(&owner)
                     else {
+                        if owner == name && owner.contains(".") && self.parameter_only_sum(&owner, arguments.len()) {
+                            pending.extend(arguments.iter().cloned().map(Step::Inspect));
+                            continue;
+                        }
                         return false;
                     };
                     // Affine governs moves. Once the selected destructor and

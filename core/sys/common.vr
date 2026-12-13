@@ -1592,7 +1592,10 @@ public fn ctx_set(slot: UInt8, value: &unsafe Byte) {
 }
 
 @inline
-public fn ctx_has(slot: UInt8) -> Bool { ctx_get(slot).is_some() }
+public fn ctx_has(slot: UInt8) -> Bool {
+    let pointer = __ctx_slot_get_pointer(slot as Int);
+    !pointer.is_null()
+}
 
 @inline
 public fn ctx_clear(slot: UInt8) { let _ = __ctx_slot_clear_raw(slot as Int); }

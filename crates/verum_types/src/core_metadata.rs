@@ -48,7 +48,11 @@ mod source_signature_wire;
 // Schema 43 carries archive-owned context declaration identities for lexical using-clause validation.
 // Schema 44 publishes evaluated integer module constants used by archived array extents.
 // Schema 45 distinguishes defined nullary record factories from declaration-only slots.
-pub const CORE_METADATA_VERSION: u32 = 45;
+// Schema 46 carries closed synchronous VBC call graphs through signature replay.
+pub const CORE_METADATA_VERSION: u32 = 46;
+#[path = "core_metadata_synchronous.rs"]
+mod synchronous;
+pub use synchronous::{ArchiveSynchrony, SynchronousBody};
 
 /// Framed sidecars reject stale schemas before decoding their AST payloads.
 pub const CORE_METADATA_MAGIC: &[u8; 8] = b"VRMETA\0\0";
@@ -118,6 +122,7 @@ fn validate_metadata_descriptors(metadata: &CoreMetadata) -> Result<(), Text> {
     }
     callable::validate_archive_callables(metadata)?;
     validate_source_callable_owners(metadata)?;
+    metadata.validate_synchronous_bodies()?;
     validate_archive_array_extents(metadata)?;
     NominalSourceOwners::default().admit(metadata)?;
     for descriptor in metadata.functions.values() {
@@ -626,6 +631,8 @@ pub struct CoreMetadata {
     /// it from this table, since the constant's source is not shipped.
     #[serde(default)]
     pub count_constants: OrderedMap<Text, i64>,
+    /// Declaration owner and source span to exact, checked archive definition.
+    pub synchronous_bodies: OrderedMap<(Text, u32, u32, u32), SynchronousBody>,
 }
 
 /// Descriptor for a type definition in stdlib

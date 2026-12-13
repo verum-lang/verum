@@ -4763,12 +4763,14 @@ impl TypeChecker {
     // Assert lowers directly to a conditional trap. The property belongs
     // to the selected builtin declaration. Argument calls are checked in
     // their own right, and a lexical binding has its own contract.
-    fn assertion_signature(params: List<Type>) -> Type {
-        Type::function_with_requirement(
+    fn assertion_signature(params: List<Type>) -> TypeScheme {
+        let mut scheme = TypeScheme::mono(Type::function_with_requirement(
             params,
             Type::Unit,
             crate::computational_properties::PropertyRequirement::source_callable(false),
-        )
+        ));
+        scheme.builtin_assertion = true;
+        scheme
     }
 
     fn define_builtin_value(&mut self, name: impl Into<Text>, mut scheme: TypeScheme) {
@@ -5331,7 +5333,7 @@ impl TypeChecker {
         // Assert intrinsic
         self.define_builtin_value(
             verum_common::Text::from("assert"),
-            TypeScheme::mono(Self::assertion_signature(List::from_iter([Type::Bool]))),
+            Self::assertion_signature(List::from_iter([Type::Bool])),
         );
 
         // Print and println intrinsics are registered as generic fn<T>(T) -> Unit
@@ -6835,7 +6837,12 @@ impl TypeChecker {
         name: &str,
         scheme: crate::context::TypeScheme,
     ) -> bool {
-        let should_skip = if META_REFLECTION_BUILTIN_NAMES.contains(&name) {
+        // The implicit prelude must retain the instruction's signature.
+        // Explicit imports and lexical bindings select their own declarations.
+        let assertion = self.glob_imports_stack.first().is_some_and(|path|
+            path.as_str() == verum_ast::prelude::IMPLICIT_PRELUDE)
+            && self.ctx.env.lookup(name).is_some_and(|existing| existing.builtin_assertion);
+        let should_skip = if assertion || META_REFLECTION_BUILTIN_NAMES.contains(&name) {
             self.ctx.env.lookup(name).is_some()
         } else if IO_AND_NUMERIC_BUILTIN_NAMES.contains(&name) {
             match self.ctx.env.lookup(name) {
@@ -7002,7 +7009,7 @@ impl TypeChecker {
         // Note: We use a special builtin marker to allow both 1 and 2 arguments
         let assert_params = List::from_iter([Type::bool()]);
         let assert_ty = Self::assertion_signature(assert_params);
-        self.define_builtin_value("assert", TypeScheme::mono(assert_ty.clone()));
+        self.define_builtin_value("assert", assert_ty);
 
         // Register assert with message variant: fn assert_msg(Bool, &Text) -> Unit
         // Note: Takes &Text to match stdlib definition in core/panic.vr
@@ -7014,7 +7021,7 @@ impl TypeChecker {
             },
         ]);
         let assert_with_msg_ty = Self::assertion_signature(assert_with_msg_params);
-        self.define_builtin_value("assert_msg", TypeScheme::mono(assert_with_msg_ty));
+        self.define_builtin_value("assert_msg", assert_with_msg_ty);
 
         // Register debug_assert function: fn debug_assert(Bool) -> Unit
         let debug_assert_params = List::from_iter([Type::bool()]);

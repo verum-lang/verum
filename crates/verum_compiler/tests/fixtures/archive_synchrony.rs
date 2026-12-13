@@ -1,0 +1,143 @@
+//! A body-free signature alone cannot establish synchrony.
+use super::{consumer_errors, produce, publish};
+use verum_types::core_metadata::encode_metadata;
+use verum_vbc::types::PropertySet;
+
+const PROVIDER: &str = r#"
+    module archive.equalities;
+    public fn reading() -> Int { 73 }
+    public fn read_twice() -> Int { let one = reading(); reading() }
+"#;
+
+const CLIENT: &str = r#"
+    module archive.client;
+    mount archive.equalities.read_twice;
+    fn local() -> Int { read_twice() }
+    fn use_local() { let checked_read: fn() -> Int = local; }
+"#;
+
+#[test]
+fn construction_uses_only_proved_synchronous_calls() {
+    for interface in [true, false] {
+        let metadata = publish(&produce(PROVIDER, interface)).expect("publish");
+        for eager in [false, true] {
+            let issues = consumer_errors(&metadata, CLIENT, eager);
+            if interface {
+                assert!(
+                    issues.iter().any(|issue| issue.starts_with("E400")),
+                    "{issues:?}"
+                );
+            } else {
+                assert!(issues.is_empty(), "eager={eager} {issues:?}");
+                let suspending = CLIENT.replace("fn local()", "async fn local()");
+                let errors = consumer_errors(&metadata, &suspending, eager);
+                assert!(
+                    errors.iter().any(|issue| issue.starts_with("E400")),
+                    "{errors:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_suspending_or_missing_dependency_does_not_authorize_its_caller() {
+    let mut provider = produce(PROVIDER, false);
+    let id = provider
+        .functions
+        .iter()
+        .find(|f| {
+            provider
+                .get_string(f.name)
+                .is_some_and(|name| name.ends_with(".reading"))
+        })
+        .expect("callee")
+        .id;
+    let mut metadata = publish(&provider).expect("publish");
+    assert_eq!(metadata.synchronous_bodies.len(), 2);
+    let key = metadata.synchronous_bodies.keys().next().unwrap().clone();
+    let old = metadata.synchronous_bodies.remove(&key).unwrap();
+    metadata
+        .synchronous_bodies
+        .insert(("other".into(), key.1, key.2, key.3), old);
+    assert!(encode_metadata(&metadata).is_err());
+    provider.get_function_mut(id).unwrap().properties |= PropertySet::ASYNC;
+    let metadata = publish(&provider).expect("callee with Async property");
+    assert!(metadata.synchronous_bodies.is_empty());
+    for eager in [false, true] {
+        let errors = consumer_errors(&metadata, CLIENT, eager);
+        assert!(
+            errors.iter().any(|issue| issue.starts_with("E400")),
+            "{errors:?}"
+        );
+    }
+}
+
+#[test]
+fn implicit_prelude_keeps_the_builtin_but_lexical_assertions_have_their_own_bound() {
+    use super::{parse, publish_in};
+    use verum_common::Shared;
+    use verum_types::{
+        TypeChecker, core_metadata::CoreMetadata, module_projection::project_modules,
+    };
+    use verum_vbc::codegen::{CodegenConfig, VbcCodegen};
+
+    fn issues(metadata: &CoreMetadata, source: &str) -> verum_common::List<verum_common::Text> {
+        let metadata = Shared::new(metadata.clone()).into_arc();
+        let mut registry = verum_modules::ModuleRegistry::new();
+        for module in project_modules(&metadata, None, |_| registry.allocate_id()).unwrap() {
+            registry.register(module);
+        }
+        let mut checker = TypeChecker::new_with_core(metadata);
+        checker.set_module_registry_direct(registry);
+        checker.set_current_module_path("client");
+        checker.register_primitives();
+        checker.register_builtins();
+        let mut ast = parse(source);
+        checker.register_stdlib_types_for_module(&ast);
+        verum_ast::prelude::inject_implicit_prelude_mount(&mut ast);
+        let mut errors = checker.prepare_module_declarations(&ast);
+        for item in &ast.items {
+            if let Err(error) = checker.check_item(item) {
+                errors.push(error);
+            }
+        }
+        errors.extend(checker.take_deferred_errors());
+        errors
+            .iter()
+            .chain(checker.diagnostic_sources())
+            .map(|error| {
+                format!(
+                    "{} {error}",
+                    error.to_diagnostic().code().unwrap_or("unclassified")
+                )
+                .into()
+            })
+            .collect()
+    }
+
+    let owner = verum_ast::prelude::IMPLICIT_PRELUDE;
+    let prelude = parse(
+        r#"module core.prelude;
+        public fn assert(condition: Bool, msg: Text = "failed") {}"#,
+    );
+    let provider = VbcCodegen::with_config(CodegenConfig::new(owner))
+        .compile_module(&prelude)
+        .unwrap();
+    let metadata = publish_in(owner, &provider).unwrap();
+    let positive = issues(
+        &metadata,
+        "fn verify() { assert(true); } fn client_fn() { let action: fn() = verify; }",
+    );
+    assert!(positive.is_empty(), "{positive:?}");
+    for source in [
+        "fn client_fn(assert: async fn(Bool)) { let action: fn() = || assert(false); }",
+        "fn client_fn(probe: async fn() -> Bool) { let action: fn() = || assert(probe()); }",
+    ] {
+        let negative = issues(&metadata, source);
+        assert!(
+            negative.iter().any(|issue| issue.starts_with("E400")),
+            "{negative:?}"
+        );
+    }
+}

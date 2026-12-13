@@ -619,6 +619,7 @@ pub(crate) fn archive_to_core_metadata_raw(archive: &VbcArchive) -> Result<CoreM
         declared_context_owners: Default::default(),
         declaration_context_bindings: OrderedMap::new(),
         count_constants: OrderedMap::new(),
+        synchronous_bodies: OrderedMap::new(),
     };
 
     // METADATA-DETERMINISM-1 (the live #17-ph2 root): the archive index
@@ -649,6 +650,7 @@ pub(crate) fn archive_to_core_metadata_raw(archive: &VbcArchive) -> Result<CoreM
     // agrees. Check before descriptor selection can enrich or replace its ABI.
     let mut semantic_declarations = std::collections::BTreeMap::new();
     let mut semantic_scopes = std::collections::BTreeMap::<String, Option<OrderedMap<Text, Option<Text>>>>::new();
+    let mut synchrony = verum_types::core_metadata::ArchiveSynchrony::default();
     for entry in sorted_index {
         let module = archive.load_module(&entry.name)
             .map_err(|error| Text::from(format!("cannot publish module {}: {error}", entry.name)))?;
@@ -787,6 +789,7 @@ pub(crate) fn archive_to_core_metadata_raw(archive: &VbcArchive) -> Result<CoreM
                 archive_type_names.insert(t.id.0, Some(n.to_string()));
             }
         }
+        synchrony.observe(&module);
         register_module_metadata(
             &module,
             &entry.name,
@@ -801,6 +804,7 @@ pub(crate) fn archive_to_core_metadata_raw(archive: &VbcArchive) -> Result<CoreM
     resolve_opaque_type_ids_in_alias_targets(&mut meta, &archive_type_names);
     meta.implementations = resolve_implementation_owners(implementations, &meta);
     attach_declared_methods(&mut meta);
+    synchrony.publish(&mut meta);
     verum_types::core_metadata::validate_source_callable_owners(&meta)?;
     Ok(meta)
 }

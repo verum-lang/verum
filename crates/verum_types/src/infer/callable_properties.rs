@@ -1682,6 +1682,13 @@ impl TypeChecker {
         }
         let declared = PropertyRequirement::declared_function(function.is_pure, function.is_meta);
         if declared.may_be_async()
+            && !has_implicit_call_computation(function)
+            && self.core_metadata.as_ref().is_some_and(|metadata|
+                metadata.checked_synchronous(&self.current_module_path, function))
+        {
+            return PropertyRequirement::source_callable(false);
+        }
+        if declared.may_be_async()
             && self.source_body_is_sync(function, &self.current_module_path.clone())
         {
             return PropertyRequirement::source_callable(false);
