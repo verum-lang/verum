@@ -10,6 +10,92 @@ use std::borrow::Cow;
 use verum_ast::{Expr, ExprKind};
 
 impl VbcCodegen {
+    /// A direct, unambiguous call can constrain the open arguments of a sum
+    /// constructor stored in a local. The declaration index keeps shadowed
+    /// bindings independent. Nested scopes collect their own demands.
+    pub(super) fn constructor_binding_demands(
+        &self, block: &verum_ast::Block,
+    ) -> verum_common::Map<usize, Option<TypeRef>> {
+        use verum_ast::{PatternKind, StmtKind};
+        let mut demands = verum_common::Map::new();
+        let mut locals = verum_common::Map::<&str, Option<usize>>::new();
+        let mut patterns = verum_common::List::<&verum_ast::Pattern>::new();
+        let mut pending = verum_common::List::new();
+        let mut has_candidate = false;
+        for index in 0..=block.stmts.len() {
+            let stmt = block.stmts.get(index);
+            if stmt.is_some_and(|stmt| !self.should_compile_stmt(stmt)) { continue; }
+            let (value, binds) = match stmt.map(|stmt| &stmt.kind) {
+                Some(StmtKind::Let { pattern, ty, value }) =>
+                    (value.as_ref(), Some((pattern, ty.is_none()))),
+                Some(StmtKind::LetElse { pattern, value, .. }) => (Some(value), Some((pattern, false))),
+                Some(StmtKind::Expr { expr, .. }) => (Some(expr), None),
+                None => (block.expr.as_deref(), None),
+                _ => continue,
+            };
+            if has_candidate && let Some(value) = value { pending.push(value); }
+            while let Some(expr) = pending.pop() {
+                let expression = &Self::normalized_place(expr).kind;
+                let ExprKind::Call { func, args, type_args } = expression else {
+                    match expression {
+                        ExprKind::MethodCall { receiver, args, .. } => {
+                            pending.push(receiver.as_ref());
+                            pending.extend(args.iter());
+                        }
+                        ExprKind::Return(Some(inner)) | ExprKind::Unary { expr: inner, .. }
+                        | ExprKind::Field { expr: inner, .. } => pending.push(inner.as_ref()),
+                        ExprKind::Tuple(values) => pending.extend(values.iter()),
+                        ExprKind::If { condition, .. } => {
+                            for condition in &condition.conditions {
+                                let verum_ast::expr::ConditionKind::Expr(value) = condition else { break };
+                                pending.push(value);
+                            }
+                        }
+                        ExprKind::Binary { left, right, .. } => {
+                            pending.push(left.as_ref());
+                            pending.push(right.as_ref());
+                        }
+                        _ => {}
+                    }
+                    continue;
+                };
+                pending.extend(args.iter());
+                if !type_args.is_empty() || args.iter().any(|arg| matches!(arg.kind, ExprKind::NamedArg { .. })) { continue; }
+                if !args.iter().any(|arg| Self::named_place_binding(arg).is_some_and(|name|
+                    locals.get(&name).is_some_and(Option::is_some))) { continue; }
+                let Some(name) = Self::named_place_binding(func) else { continue };
+                if locals.contains_key(&name) || patterns.iter().any(|pattern| pattern.binds_name(name)) { continue; }
+                let Some(function) = self.selected_function_value(func).ok().flatten() else { continue };
+                if !function.type_param_ids.is_empty() || function.param_count != args.len()
+                    || !self.lookup_source_function(name, args.len()).is_some_and(|selected| selected.id == function.id)
+                {
+                    continue;
+                }
+                let Some(TypeRef::Function { params, .. }) = &function.callable_signature else { continue };
+                if params.len() != args.len() { continue; }
+                for (arg, param) in args.iter().zip(params) {
+                    let Some(local) = Self::named_place_binding(arg) else { continue };
+                    let Some(&Some(slot)) = locals.get(&local) else { continue };
+                    let expected = (!param.is_generic() && self.declared_type_in_scope(param)).then(|| param.clone());
+                    let previous = demands.entry(slot).or_insert_with(|| expected.clone());
+                    if *previous != expected { *previous = None; }
+                }
+            }
+            if let Some((pattern, infer)) = binds {
+                if let PatternKind::Ident { name, by_ref: false, mutable, subpattern: None } = &pattern.kind {
+                    let constructor = infer && !mutable && value.is_some_and(|expr|
+                        matches!(Self::normalized_place(expr).kind, ExprKind::MethodCall { .. } | ExprKind::Call { .. } | ExprKind::Field { .. }));
+                    has_candidate |= constructor;
+                    locals.insert(name.as_str(), constructor.then_some(index));
+                } else {
+                    locals.retain(|name, _| !pattern.binds_name(name));
+                    patterns.push(pattern);
+                }
+            }
+        }
+        demands
+    }
+
     /// A returned record constrains a local only through its own field.
     /// Two incompatible demands on one binding supply no usable context.
     pub(super) fn result_local_declarations<'a>(

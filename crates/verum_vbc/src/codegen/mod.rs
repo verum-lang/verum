@@ -20854,6 +20854,7 @@ impl VbcCodegen {
         });
         let block_start = self.ctx.instructions.len();
         let result_bindings = self.result_binding_statements(block, demand);
+        let argument_demands = self.constructor_binding_demands(block);
 
         // Compile statements.
         // Only update result when a statement produces a value (Some).
@@ -20866,7 +20867,11 @@ impl VbcCodegen {
             } else {
                 ResultDemand::Discarded
             };
-            let binding_result = result_bindings.as_ref().and_then(|bindings| bindings.get(&index));
+            let returned = result_bindings.as_ref().and_then(|bindings| bindings.get(&index));
+            let argument = argument_demands.get(&index).and_then(Option::as_ref)
+                .filter(|request| returned.is_none_or(|result| result == *request));
+            let binding_result = (returned.is_some() || argument.is_some())
+                .then_some(statements::InitializerContext { returned, argument });
             let statement_result = self.with_borrowed_callables(value_uses::BorrowedCallableScan::statement(stmt), |cg|
                 cg.compile_stmt_with_demand(stmt, statement_demand, binding_result))?;
             if let Some(reg) = statement_result {

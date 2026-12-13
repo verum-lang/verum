@@ -8,6 +8,11 @@ use crate::instruction::{Instruction, Reg};
 
 use verum_ast::{Stmt, StmtKind};
 
+pub(super) struct InitializerContext<'a> {
+    pub(super) returned: Option<&'a crate::types::TypeRef>,
+    pub(super) argument: Option<&'a crate::types::TypeRef>,
+}
+
 #[derive(Clone, Copy)]
 enum RecordFieldTransfer {
     Take(u32),
@@ -25,7 +30,7 @@ impl VbcCodegen {
         &mut self,
         stmt: &Stmt,
         demand: ResultDemand,
-        binding_result: Option<&crate::types::TypeRef>,
+        binding_result: Option<InitializerContext<'_>>,
     ) -> CodegenResult<Option<Reg>> {
         // @cfg statement-level filtering
         // Skip statements with non-matching @cfg attributes for the target platform.
@@ -607,7 +612,7 @@ impl VbcCodegen {
         pattern: &verum_ast::Pattern,
         ty: Option<&verum_ast::Type>,
         value: Option<&verum_ast::Expr>,
-        binding_result: Option<&crate::types::TypeRef>,
+        binding_result: Option<InitializerContext<'_>>,
     ) -> CodegenResult<Option<Reg>> {
         let first = self.ctx.registers.current_scope_names().len();
         let foreign_owner = value.and_then(|expr| self.foreign_record_reborrow_owner(expr));
@@ -656,13 +661,25 @@ impl VbcCodegen {
         pattern: &verum_ast::Pattern,
         ty: Option<&verum_ast::Type>,
         value: Option<&verum_ast::Expr>,
-        binding_result: Option<&crate::types::TypeRef>,
+        binding_result: Option<InitializerContext<'_>>,
     ) -> CodegenResult<Option<Reg>> {
-        // A result constrains a selected call only through its real signature,
-        // including its explicit arguments and the types of its operands.
-        let inferred_result = binding_result.and_then(|expected| {
-            self.source_call_declaration(Self::normalized_place(value?), Some(expected), 0)
-                .filter(|declared| declared == expected)
+        // A consumer supplies context only. The producer has to establish
+        // the entire declaration independently of the argument handoff.
+        let inferred_result = binding_result.and_then(|context| {
+            let value = Self::normalized_place(value?);
+            if let Some(expected) = context.returned
+                && let Some(declared) = self.source_call_declaration(value, Some(expected), 0)
+            {
+                return (declared == *expected).then_some(declared);
+            }
+            let expected = context.argument?;
+            let crate::types::TypeRef::Instantiated { base, .. } = expected else { return None };
+            if self.type_by_id(*base)?.kind != crate::types::TypeKind::Sum
+                || self.constructor_declaration(value, None, None, 0).is_some()
+            {
+                return None;
+            }
+            self.constructor_declaration(value, Some(expected), None, 0).filter(|declared| declared == expected)
         });
         // T1615: collect declaration-owned facts before lowering the initializer,
         // then attach them to the NEW binding. Initializers may compile closures
