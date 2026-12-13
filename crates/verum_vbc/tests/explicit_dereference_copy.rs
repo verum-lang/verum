@@ -1,64 +1,132 @@
 //! T1753: explicit dereference copies a place at the existing value boundary.
-//! Nested slots remain shallow; this is not a recursive snapshot contract.
+//! Owned fields copy according to their declarations. Borrows keep their referents.
 #![cfg(feature = "codegen")]
 #[path = "fixtures/canonical_drop.rs"]
 mod canonical_drop;
+#[allow(dead_code)]
+#[path = "support/selected_stdlib.rs"]
+mod selected_stdlib;
 
-use verum_common::{List, Set, Shared, Text};
+use verum_common::{List, Set, Shared, Text, well_known_types::WellKnownType};
 use verum_fast_parser::Parser;
 use verum_vbc::bytecode::decode_instructions;
-use verum_vbc::codegen::{CodegenConfig, ItemFailurePolicy, VbcCodegen};
+use verum_vbc::codegen::{CodegenConfig, CodegenErrorKind, CodegenResult, ItemFailurePolicy, VbcCodegen};
 use verum_vbc::instruction::Instruction;
 use verum_vbc::interpreter::Interpreter;
 use verum_vbc::module::VbcModule;
+use verum_vbc::types::{TypeId, TypeRef};
 
-// The first no-archive baseline is retained unchanged in its historical
-// commits. Resource-copy positives need real declaration authority, not a
-// manufactured unrestricted flag on a reserved runtime carrier.
-fn resource_declaration(owner: &str, source: &str, names: &[&str]) -> VbcModule {
-    let mut ast = Parser::new(source).parse_module().expect("production declaration grammar");
-    ast.items.retain(|item| match &item.kind {
-        verum_ast::ItemKind::Module(_) => true,
-        verum_ast::ItemKind::Type(declaration) => names.iter().any(|name| *name == declaration.name.name.as_str()),
-        _ => false,
-    });
-    let source = VbcCodegen::with_config(CodegenConfig::new(owner))
-        .compile_module(&ast).expect("production declaration producer");
-    verum_vbc::deserialize::deserialize_module(
-        &verum_vbc::serialize::serialize_module(&source).expect("declaration encode"),
-    ).expect("declaration decode")
+// Keep the real List growth, Map allocation and hashing, and Shared retain
+// and release paths. Each probe is an external client of the selected bodies.
+const RESOURCE_UNITS: &[(&str, &str)] = &[
+    ("mod.vr", ""),
+    ("base/mod.vr", "mount:Maybe mount:Result mount:Hasher"),
+    ("base/maybe.vr", "Maybe mount:Result"),
+    ("base/result.vr", "Result mount:Maybe"),
+    ("base/protocols.vr", concat!(
+        "Drop Clone Deref Copy Sized Numeric Integer Numeric@Int Integer@Int ",
+        "Hash Eq PartialEq Hasher DefaultHasher DefaultHasher.new ",
+        "Hasher@DefaultHasher.write_byte Hasher@DefaultHasher.finish",
+    )),
+    ("base/primitives.vr", concat!(
+        "Eq@Int PartialEq@Int.eq Hash@Int.hash Clone@Int.clone Copy@Int Sized@Int ",
+        "Int.checked_mul Int.rotate_left Int.wrapping_mul Int.MAX mount:checked_mul mount:rotl mount:wrapping_mul",
+    )),
+    ("base/iterator.vr", concat!(
+        "once OnceIter range Range Iterator Iterator#next IntoIterator IntoIterator#into_iter ",
+        "Iterator@Range<Int>.next IntoIterator@Range<Int>.into_iter",
+    )),
+    ("intrinsics/arithmetic.vr", "checked_mul wrapping_mul normalize_wrapping_word mount:Integer mount:Maybe mount:shl mount:ashr mount:lshr"),
+    ("intrinsics/bitwise.vr", "rotl shl ashr lshr"),
+    ("intrinsics/atomic.vr", concat!(
+        "ORDERING_RELAXED ORDERING_ACQUIRE ORDERING_RELEASE ORDERING_ACQ_REL ORDERING_SEQ_CST ",
+        "atomic_load_u32 atomic_fetch_sub_u32 atomic_fence MemoryOrder fence_order",
+    )),
+    ("intrinsics/memory.vr", concat!(
+        "null_ptr_mut ptr_write ptr_read list_storage_stride list_storage_read ",
+        "list_storage_write list_storage_resize",
+    )),
+    ("intrinsics/runtime/cbgr.vr", "cbgr_deallocate"),
+    ("mem/allocator.vr", "AllocError AllocError.message cbgr_alloc cbgr_dealloc mount:cbgr_deallocate"),
+    ("base/memory.vr", concat!(
+        "try_alloc dealloc Shared SharedInner Shared<T>.new Shared<T>.strong_count ",
+        "Shared<T>.get Shared<T>.ptr_eq Deref@Shared<T>.deref Clone@Shared<T>.clone ",
+        "Drop@Shared<T>.drop release_shared_allocation mount:cbgr_alloc mount:cbgr_dealloc mount:AllocError ",
+        "mount:MemoryOrder mount:ORDERING_ACQUIRE mount:ORDERING_RELEASE mount:atomic_load_u32 ",
+        "mount:atomic_fetch_sub_u32 mount:atomic_fence mount:ptr_read mount:ptr_write",
+    )),
+    ("collections/list.vr", concat!(
+        "List list_max_len List<T>.new List<T>.push List<T>.append_within_capacity ",
+        "List<T>.grow List<T>.next_cap List<T>.resize_buffer List<T>.truncate List<T>.clear ",
+        "List<T>.free_buffer Drop@List<T>.drop",
+    )),
+    ("collections/map.vr", concat!(
+        "Map Slot INITIAL_CAPACITY EMPTY TOMBSTONE LOAD_FACTOR_NUM LOAD_FACTOR_DEN ",
+        "Slot<K,V>.try_allocate_table Slot<K,V>.initialize_table Map<K,V>.new Map<K,V>.get ",
+        "Map<K,V>.lookup_key_index Map<K,V>.find_index Map<K,V>.slot_address Map<K,V>.make_hash_val ",
+        "Map<K,V>.insert Map<K,V>.insert_internal Map<K,V>.insert_vacant Map<K,V>.write_vacant ",
+        "Map<K,V>.open_bucket Map<K,V>.advance_bucket Map<K,V>.take_slot_at Map<K,V>.is_occupied_at ",
+        "Map<K,V>.ensure_capacity Map<K,V>.resize Map<K,V>.try_resize Map<K,V>.swap_in_table ",
+        "Drop@Map<K,V>.drop mount:AllocError mount:Maybe mount:try_alloc mount:dealloc mount:null_ptr_mut",
+    )),
+];
+
+const CLIENT: &str = r#"
+module explicit_copy;
+mount core.collections.list.List;
+mount core.collections.map.Map;
+mount core.base.memory.Shared;
+mount core.base.maybe.Maybe;
+"#;
+
+type Images = [(&'static str, VbcModule); 2];
+
+fn images(source: VbcModule) -> Images {
+    let bytes = verum_vbc::serialize::serialize_module(&source).expect("wire encode");
+    let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).expect("validated wire");
+    [("source", source), ("wire", wire)]
 }
 
-fn source_and_wire(body: &str) -> [(&'static str, VbcModule); 2] {
-    let mut declarations = List::new();
-    let mut mounts = Text::new();
-    for (used, owner, source, names, name) in [
-        (body.contains("List<"), "core.collections.list", include_str!("../../../core/collections/list.vr"), &["List"][..], "List"),
-        (body.contains("Map<"), "core.collections.map", include_str!("../../../core/collections/map.vr"), &["Map", "Slot"][..], "Map"),
-        (body.contains("Shared<"), "core.base.memory", include_str!("../../../core/base/memory.vr"), &["Shared", "SharedInner"][..], "Shared"),
-    ] {
-        if used {
-            declarations.push(resource_declaration(owner, source, names));
-            mounts.push_str(&format!("mount {owner}.{name};\n"));
-        }
+fn compile_resources(units: &[(&str, &str)], client: Option<&str>) -> CodegenResult<VbcModule> {
+    let mut modules: List<_> = units.iter().enumerate()
+        .map(|(i, (path, selected))| selected_stdlib::source_unit(path, selected, i))
+        .collect();
+    if let Some(client) = client {
+        let id = verum_ast::FileId::new(modules.len() as u32 + 1);
+        modules.push(verum_fast_parser::FastParser::new()
+            .parse_module_str(client, id).expect("client grammar"));
     }
-    let source: Text = format!("module explicit_copy;\n{mounts}{body}").into();
-    let parsed = Parser::new(source.as_str()).parse_module().expect("fixture grammar");
+    let inputs: List<_> = modules.iter().collect();
+    let mut codegen = VbcCodegen::with_config(CodegenConfig::new(""));
+    codegen.initialize();
+    codegen.collect_unit_declarations(&inputs)?;
+    codegen.resolve_pending_imports();
+    codegen.compile_unit_items(&inputs, ItemFailurePolicy::Strict)?;
+    let mut module = codegen.finalize_module()?;
+    module.resolve_protocol_dispatch();
+    Ok(module)
+}
+
+fn resource_images(body: &str) -> Images {
+    let source = format!("{CLIENT}{body}");
+    images(compile_resources(RESOURCE_UNITS, Some(&source)).expect("client and production bodies"))
+}
+
+fn source_and_wire(body: &str) -> Images {
+    let source = format!("module explicit_copy;\n{body}");
+    let parsed = Parser::new(&source).parse_module().expect("fixture grammar");
     let mut codegen = VbcCodegen::with_config(CodegenConfig::new("explicit_copy"));
     canonical_drop::initialize(&mut codegen);
-    let source = if declarations.is_empty() {
-        codegen.compile_additional_module(&parsed).expect("source codegen")
-    } else {
-        let modules: List<_> = declarations.iter().collect();
-        codegen.import_bootstrap_nominal_dependencies(&[&parsed], &modules)
-            .expect("actual source-owned declaration import");
-        codegen.collect_unit_declarations(&[&parsed]).expect("consumer declarations");
-        codegen.compile_unit_items(&[&parsed], ItemFailurePolicy::Strict).expect("consumer bodies");
-        codegen.finalize_module_from_state().expect("consumer module")
-    };
-    let bytes = verum_vbc::serialize::serialize_module(&source).expect("wire encode");
-    let wire = verum_vbc::deserialize::deserialize_module(&bytes).expect("wire decode");
-    [("source", source), ("wire", wire)]
+    images(codegen.compile_additional_module(&parsed).expect("source codegen"))
+}
+
+fn is_owner_copy(op: &Instruction) -> bool {
+    // A projected Int result may itself cross a typed return boundary.
+    match op {
+        Instruction::Clone { .. } => true,
+        Instruction::CloneTyped { type_ref, .. } => type_ref != &TypeRef::Concrete(TypeId::INT),
+        _ => false,
+    }
 }
 
 fn operations(module: &VbcModule) -> List<Instruction> {
@@ -71,13 +139,23 @@ fn operations(module: &VbcModule) -> List<Instruction> {
 }
 
 fn check(body: &str, expected: i64) {
+    check_images(source_and_wire(body), expected);
+}
+
+fn check_resource(body: &str, expected: i64) {
+    check_images(resource_images(body), expected);
+}
+
+fn check_images(images: Images, expected: i64) {
     let mut failures: List<Text> = List::new();
-    for (route, module) in source_and_wire(body) {
+    for (route, module) in images {
         let function = module.functions.iter()
             .find(|f| module.get_string(f.name) == Some("explicit_copy.probe"))
             .expect("exact source probe").id;
         let emitted = operations(&module);
-        let result = Interpreter::new(Shared::new(module).into_arc()).execute_function(function);
+        let mut vm = Interpreter::try_new_validated(module.into()).expect("validated source or wire");
+        vm.run_global_ctors().expect("module initialization");
+        let result = vm.execute_function(function);
         match result {
             Ok(actual) if actual.is_int() && actual.as_i64() == expected => {}
             actual => failures.push(format!("{route}: expected {expected}, got {actual:?}; emitted {emitted:?}").into()),
@@ -107,10 +185,16 @@ fn dereference_copy_emits_clone_of_the_loaded_value() {
             match instruction {
                 Instruction::Deref { dst, .. } => { loaded.insert(*dst); }
                 Instruction::Mov { dst, src } if loaded.contains(src) => { loaded.insert(*dst); }
-                Instruction::Clone { src, .. } if loaded.contains(src) => { copied = true; }
+                Instruction::CloneTyped { src, type_ref: TypeRef::Concrete(id), .. } if loaded.contains(src) => {
+                    let owner = module.get_type(*id).expect("declared pointee");
+                    assert_eq!(owner.origin_module.and_then(|m| module.get_string(m)), Some("explicit_copy"));
+                    assert_eq!(module.get_string(owner.name).unwrap().rsplit('.').next(), Some("Packet"));
+                    copied = true;
+                }
                 _ => {}
             }
         }
+        assert_eq!(emitted.iter().filter(|op| is_owner_copy(op)).count(), 1, "{route}: {emitted:?}");
         assert!(copied, "{route}: dereferenced place has no value-copy boundary: {emitted:?}");
     }
 }
@@ -204,7 +288,7 @@ fn probe() -> Int {
 }
 
 #[test]
-fn copied_record_keeps_nested_record_slots_shallow() {
+fn copied_record_owns_nested_record_slots() {
     check(r#"
 type Packet is { value: Int };
 type Owner is { stamp: Int, packet: Packet };
@@ -216,12 +300,12 @@ fn probe() -> Int {
     copied.packet.value = 9;
     owner.stamp * 1000 + copied.stamp * 100 + owner.packet.value * 10 + copied.packet.value
 }
-"#, 1299);
+"#, 1279);
 }
 
 #[test]
-fn copied_record_keeps_nested_list_slots_shallow() {
-    check(r#"
+fn copied_record_owns_nested_list_slots() {
+    check_resource(r#"
 type Owner is { stamp: Int, items: List<Int> };
 fn probe() -> Int {
     let owner = Owner { stamp: 1, items: [7] };
@@ -231,12 +315,12 @@ fn probe() -> Int {
     copied.items[0] = 9;
     owner.stamp * 1000 + copied.stamp * 100 + owner.items[0] * 10 + copied.items[0]
 }
-"#, 1299);
+"#, 1279);
 }
 
 #[test]
 fn copying_the_list_itself_gets_a_separate_spine() {
-    check(r#"
+    let images = resource_images(r#"
 fn probe() -> Int {
     let owner: List<Int> = [7];
     let borrowed = &owner;
@@ -245,11 +329,21 @@ fn probe() -> Int {
     copied.push(2);
     owner[0] * 1000 + owner.len() * 100 + copied[0] * 10 + copied.len()
 }
-"#, 7192);
+"#);
+    // Canonical List length is a storage operation. Check both receivers
+    // use its declared layout rather than an untyped sequence measurement.
+    let list_hint = WellKnownType::List.len_type_hint();
+    for (route, module) in &images {
+        let ops = operations(module);
+        assert_eq!(ops.iter().filter(|op| matches!(op,
+            Instruction::Len { type_hint, .. } if *type_hint == list_hint
+        )).count(), 2, "{route}: {ops:?}");
+    }
+    check_images(images, 7192);
 }
 
 #[test]
-fn copied_record_keeps_nested_variant_slots_shallow() {
+fn copied_record_owns_nested_variant_slots() {
     check(r#"
 type Packet is { value: Int };
 type Choice is Item(Packet);
@@ -261,14 +355,15 @@ fn probe() -> Int {
     copied.stamp = 2;
     match &mut copied.item { Choice.Item(packet) => { packet.value = 9; } }
     let retained = match &owner.item { Choice.Item(packet) => packet.value };
-    owner.stamp * 100 + copied.stamp * 10 + retained
+    let changed = match &copied.item { Choice.Item(packet) => packet.value };
+    owner.stamp * 1000 + copied.stamp * 100 + retained * 10 + changed
 }
-"#, 129);
+"#, 1279);
 }
 
 #[test]
-fn copied_record_keeps_nested_map_slots_shallow() {
-    check(r#"
+fn copied_record_owns_nested_map_slots() {
+    check_resource(r#"
 type Owner is { stamp: Int, items: Map<Int, Int> };
 fn probe() -> Int {
     let mut items: Map<Int, Int> = Map.new();
@@ -278,10 +373,11 @@ fn probe() -> Int {
     let mut copied: Owner = *borrowed;
     copied.stamp = 2;
     copied.items.insert(1, 9);
-    let retained = match owner.items.get(&1) { Maybe.Some(value) => *value, Maybe.None => 0 };
-    owner.stamp * 100 + copied.stamp * 10 + retained
+    let retained = match owner.items.get(1) { Maybe.Some(value) => value, Maybe.None => 0 };
+    let changed = match copied.items.get(1) { Maybe.Some(value) => value, Maybe.None => 0 };
+    owner.stamp * 1000 + copied.stamp * 100 + retained * 10 + changed
 }
-"#, 129);
+"#, 1279);
 }
 
 
@@ -317,7 +413,7 @@ fn probe() -> Int {
 
 #[test]
 fn container_insertion_copies_the_dereferenced_record() {
-    check(r#"
+    check_resource(r#"
 type Packet is { value: Int };
 fn probe() -> Int {
     let owner = Packet { value: 7 };
@@ -340,7 +436,7 @@ fn probe() -> Int {
     owned.value
 }
 "#) {
-        assert!(!operations(&module).iter().any(|op| matches!(op, Instruction::Clone { .. })),
+        assert!(!operations(&module).iter().any(is_owner_copy),
             "{route}: a temporary acquired a copy boundary");
         let function = module.functions.iter()
             .find(|f| module.get_string(f.name) == Some("explicit_copy.probe")).unwrap().id;
@@ -349,55 +445,38 @@ fn probe() -> Int {
     }
 }
 
-// The interpreter's supported three-slot Shared carrier and its recorded live
-// SharedInner extent are seeded at the public execution boundary. This tests
-// emitted source/wire copies, not a replacement Shared constructor or methods.
+// A retained handle has its own wrapper. Allocation identity and the live
+// owner count are observable through the public Shared API.
 fn shared_carrier_control(body: &str, copies: bool) {
-    use verum_vbc::{interpreter::OBJECT_HEADER_SIZE, types::TypeId, value::Value};
-    let with_release: Text = format!("{body}\nfn release(value: Shared<Int>) {{ drop(value); }}\n").into();
-    for (route, module) in source_and_wire(&with_release) {
-        assert_eq!(operations(&module).iter().any(|op| matches!(op, Instruction::Clone { .. })),
-            copies, "{route}: Shared ownership-copy emission");
-        let function = module.functions.iter()
-            .find(|f| module.get_string(f.name) == Some("explicit_copy.probe")).unwrap().id;
-        let release = module.functions.iter()
-            .find(|f| module.get_string(f.name) == Some("explicit_copy.release")).unwrap().id;
-        let emitted = operations(&module);
-        let mut vm = Interpreter::new(Shared::new(module).into_arc());
-        let mut inner = Box::new([Value::from_i64(1), Value::from_i64(0), Value::from_i64(7)]);
-        let address = inner.as_mut_ptr() as usize;
-        vm.state.cbgr_bridge_extents.insert(address, std::mem::size_of_val(inner.as_ref()));
-        let carrier = vm.state.heap.alloc(TypeId::SHARED, 3 * std::mem::size_of::<Value>()).expect("carrier");
-        let pointer = carrier.as_ptr().cast::<u8>();
-        // SAFETY: the owned carrier contains exactly these three Value slots;
-        // the boxed three-slot extent remains live through execution.
-        unsafe {
-            let fields = pointer.add(OBJECT_HEADER_SIZE).cast::<Value>();
-            fields.write(Value::from_i64(address as i64));
-            fields.add(1).write(Value::from_i64(1));
-            fields.add(2).write(Value::from_i64(0));
-        }
-        let original = Value::from_ptr(pointer);
-        let result = vm.execute_function_with_args(function, &[original]).expect("Shared execution");
-        assert_eq!(result.bits(), original.bits(), "{route}: Shared must retain its carrier identity");
-        assert_eq!(inner[0].as_i64(), if copies { 2 } else { 1 },
-            "{route}: the returned copied owner remains live; {emitted:?}");
+    let images = resource_images(body);
+    for (route, module) in &images {
+        let emitted = operations(module);
+        let copies_in_probe: List<_> = emitted.iter().filter(|op| is_owner_copy(op)).collect();
+        assert_eq!(copies_in_probe.len(), usize::from(copies), "{route}: {emitted:?}");
         if copies {
-            vm.execute_function_with_args(release, &[result]).expect("release copied owner");
-            assert_eq!(inner[0].as_i64(), 1, "{route}: releasing the returned copy leaves the original owner");
+            assert!(matches!(copies_in_probe[0], Instruction::CloneTyped {
+                type_ref: TypeRef::Instantiated { base: TypeId::SHARED, args }, ..
+            } if args.as_slice() == [TypeRef::Concrete(TypeId::INT)]), "{route}: {emitted:?}");
         }
-        assert_eq!(inner[2].as_i64(), 7, "{route}: Shared payload is unchanged");
-        vm.state.cbgr_bridge_extents.remove(&address);
     }
+    check_images(images, 7);
 }
 
 #[test]
 fn dereference_copy_keeps_shared_identity_and_counted_ownership() {
     shared_carrier_control(r#"
-fn probe(value: Shared<Int>) -> Shared<Int> {
-    let borrowed = &value;
-    let copied = *borrowed;
-    copied
+fn probe() -> Int {
+    let owner: Shared<Int> = Shared.new(7);
+    if owner.strong_count() != 1 { return -1; }
+    {
+        let borrowed = &owner;
+        let copied = *borrowed;
+        if !owner.ptr_eq(&copied) { return -2; }
+        if owner.strong_count() != 2 || copied.strong_count() != 2 { return -3; }
+        if *copied.get() != 7 { return -4; }
+    }
+    if owner.strong_count() != 1 { return -5; }
+    *owner.get()
 }
 "#, true);
 }
@@ -405,12 +484,35 @@ fn probe(value: Shared<Int>) -> Shared<Int> {
 #[test]
 fn reference_copy_does_not_acquire_shared_ownership() {
     shared_carrier_control(r#"
-fn probe(value: Shared<Int>) -> Shared<Int> {
-    let borrowed = &value;
+fn probe() -> Int {
+    let owner: Shared<Int> = Shared.new(7);
+    let borrowed = &owner;
     let copied = borrowed;
-    *copied
+    if !owner.ptr_eq(copied) { return -1; }
+    if owner.strong_count() != 1 || copied.strong_count() != 1 { return -2; }
+    *copied.get()
 }
 "#, false);
+}
+
+#[test]
+fn returning_a_dereferenced_borrow_retains_a_shared_owner() {
+    check_resource(r#"
+fn acquire(owner: &Shared<Int>) -> Shared<Int> {
+    let copied = owner;
+    *copied
+}
+fn probe() -> Int {
+    let owner: Shared<Int> = Shared.new(7);
+    {
+        let peer = acquire(&owner);
+        if !owner.ptr_eq(&peer) || owner.strong_count() != 2 { return -1; }
+        if *peer.get() != 7 { return -2; }
+    }
+    if owner.strong_count() != 1 { return -3; }
+    *owner.get()
+}
+"#, 7);
 }
 
 #[test]
@@ -463,7 +565,7 @@ fn probe() -> Int {
 
 #[test]
 fn dereferencing_a_borrowed_reference_element_keeps_the_alias() {
-    check(r#"
+    check_resource(r#"
 type Packet is { value: Int };
 fn probe() -> Int {
     let mut owner = Packet { value: 7 };
@@ -511,7 +613,7 @@ fn probe() -> Int {{
 "#).into();
         for (route, module) in source_and_wire(source.as_str()) {
             let emitted = operations(&module);
-            assert!(!emitted.iter().any(|op| matches!(op, Instruction::Clone { .. })),
+            assert!(!emitted.iter().any(is_owner_copy),
                 "{route}/{initializer}: an affine transfer must not clone: {emitted:?}");
             assert!(emitted.iter().any(|op| matches!(op, Instruction::LoadUnit { .. })),
                 "{route}/{initializer}: the transferred source was not cleared: {emitted:?}");
@@ -597,20 +699,70 @@ fn probe() -> Int {{
 
 #[test]
 fn container_copy_authority_comes_from_real_source_declarations() {
-    use verum_vbc::types::{TypeId, TypeRef};
-    for (route, module) in source_and_wire("fn probe(a: List<Int>, b: Map<Int, Int>, c: Shared<Int>) -> Int { 7 }") {
-        for (id, owner, args) in [
-            (TypeId::LIST, "core.collections.list", 1),
-            (TypeId::MAP, "core.collections.map", 2),
-            (TypeId::SHARED, "core.base.memory", 1),
-        ] {
-            let declaration = module.get_type(id).expect("canonical declaration");
+    // Exercise the standalone, serialized declaration import as well as the
+    // full bodies used by the execution probes.
+    let producer = compile_resources(RESOURCE_UNITS, None).expect("production declarations");
+    let client = format!("{CLIENT}fn probe(a: List<Int>, b: Map<Int, Int>, c: Shared<Int>) -> Int {{ 7 }}");
+    let ast = Parser::new(&client).parse_module().expect("consumer grammar");
+    for (route, dependency) in images(producer) {
+        let mut codegen = VbcCodegen::with_config(CodegenConfig::new("explicit_copy"));
+        codegen.initialize();
+        codegen.import_bootstrap_nominal_dependencies(&[&ast], &[&dependency])
+            .expect("actual source-owned declaration import");
+        codegen.collect_unit_declarations(&[&ast]).expect("consumer declarations");
+        codegen.compile_unit_items(&[&ast], ItemFailurePolicy::Strict).expect("consumer bodies");
+        let module = codegen.finalize_module_from_state().expect("consumer module");
+        // A producer-local collection ID is remapped on import. Follow the
+        // actual consumer signature to its exact source-owned descriptor.
+        let probe = module.find_function_by_name("explicit_copy.probe").expect("consumer");
+        let params = module.get_function(probe).unwrap().semantic_parameter_types()
+            .expect("consumer declarations");
+        assert_eq!(params.len(), 3);
+        for (param, (kind, owner, arity, fields)) in params.iter().zip([
+            (WellKnownType::List, "core.collections.list", 1, 3),
+            (WellKnownType::Map, "core.collections.map", 2, 4),
+            (WellKnownType::Shared, "core.base.memory", 1, 3),
+        ]) {
+            let Some(ty @ TypeRef::Instantiated { base, args }) = param else {
+                panic!("{route}: missing {kind:?} declaration: {param:?}");
+            };
+            assert_eq!(module.declared_runtime_carrier(*base), Some(kind), "{route}: {ty:?}");
+            assert_eq!(args.len(), arity);
+            assert!(args.iter().all(|arg| arg == &TypeRef::Concrete(TypeId::INT)));
+            let declaration = module.get_type(*base).expect("canonical declaration");
             assert_eq!(declaration.origin_module.and_then(|id| module.get_string(id)), Some(owner), "{route}");
+            assert_eq!(declaration.fields.len(), fields);
             assert!(declaration.fields.iter().all(|field| field.declaration_type.is_some()), "{route}: original semantic fields");
-            assert_eq!(module.resource_discipline(&TypeRef::Instantiated {
-                base: id, args: (0..args).map(|_| TypeRef::Concrete(TypeId::INT)).collect(),
-            }), verum_common::ResourceDiscipline::Unrestricted, "{route}: {owner}");
+            assert_eq!(module.resource_discipline(ty), verum_common::ResourceDiscipline::Unrestricted, "{route}: {owner}");
         }
+    }
+}
+
+#[test]
+fn incomplete_container_declarations_do_not_authorize_copy_operations() {
+    // The records alone do not declare a bound, an insertion method or a
+    // retain operation. Check the original failure at each distinct boundary.
+    let map = compile_resources(&[("collections/map.vr", "Map Slot")], None)
+        .expect_err("Map requires the declared Hash bound");
+    assert!(matches!(&map.kind, CodegenErrorKind::InvalidSourceSignature(reason)
+        if reason.contains("unresolved protocol bound 'Hash' on 'Map'")), "{map:?}");
+
+    let list = compile_resources(&[("collections/list.vr", "List")], Some(r#"
+        module explicit_copy;
+        mount core.collections.list.List;
+        fn probe() { let mut values: List<Int> = []; values.push(7); }
+    "#)).expect_err("a record declaration cannot supply List.push");
+    assert!(matches!(&list.kind, CodegenErrorKind::UndefinedFunction(name)
+        if name == "core.collections.list.List.push"), "{list:?}");
+
+    let shared = compile_resources(&[("base/memory.vr", "Shared SharedInner")], None)
+        .expect("actual owner and allocation declarations");
+    let handle = TypeRef::Instantiated {
+        base: TypeId::SHARED, args: [TypeRef::Concrete(TypeId::INT)].into_iter().collect(),
+    };
+    for (route, module) in images(shared) {
+        let error = verum_vbc::copy_plan::build(&module, &handle).expect_err("missing retain body");
+        assert!(error.contains("requires its declared Clone body"), "{route}: {error}");
     }
 }
 
@@ -657,7 +809,9 @@ fn implicit_assignment_after_explicit_dereference_materializes_once() {
         "#);
         for (route, module) in source_and_wire(&body) {
             let emitted = operations(&module);
-            assert_eq!(emitted.iter().filter(|operation| matches!(operation, Instruction::Clone { .. })).count(), 1,
+            assert_eq!(emitted.iter().filter(|op| is_owner_copy(op)).count(), 1,
+                "{declaration}/{route}: extra copy: {emitted:?}");
+            assert_eq!(emitted.iter().filter(|op| matches!(op, Instruction::CloneTyped { .. })).count(), 1,
                 "{declaration}/{route}: a single reference-to-value boundary: {emitted:?}");
         }
         check(&body, 79);
