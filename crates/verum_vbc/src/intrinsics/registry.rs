@@ -1983,6 +1983,12 @@ impl Intrinsic {
                 InlineSequenceId::FutexWait | InlineSequenceId::FutexWake
                 | InlineSequenceId::FutexWakeOneSeq | InlineSequenceId::FutexWakeAllSeq,
             )
+            // These inspect or update the lock word on the current thread.
+            // Acquisition may spin but never yields to a Verum task.
+            | CodegenStrategy::InlineSequence(
+                InlineSequenceId::SpinTryLockSeq | InlineSequenceId::SpinlockLock
+                | InlineSequenceId::SpinUnlockSeq | InlineSequenceId::SpinIsLockedSeq,
+            )
             // OS clock reads, thread sleeps, and CPU spin hints complete synchronously on the caller's stack.
             | CodegenStrategy::InlineSequence(
                 InlineSequenceId::MonotonicNanos | InlineSequenceId::RealtimeSecs

@@ -8,6 +8,19 @@ use verum_vbc::{
 };
 
 #[test]
+fn lock_operations_are_synchronous_but_not_pure() {
+    for name in ["spinlock_try_lock", "spinlock_lock", "spinlock_unlock", "spinlock_is_locked"] {
+        let mut operation = lookup_intrinsic(name).expect(name).intrinsic.clone();
+        assert_eq!(operation.call_bound(), IntrinsicCallBound::Synchronous, "{name}");
+        operation.name = "renamed_lock_operation";
+        assert_eq!(operation.call_bound(), IntrinsicCallBound::Synchronous);
+        operation.name = name;
+        operation.strategy = CodegenStrategy::RuntimeCall;
+        assert_eq!(operation.call_bound(), IntrinsicCallBound::Unknown, "{name}");
+    }
+}
+
+#[test]
 fn reading_the_current_thread_id_has_a_synchronous_call_bound() {
     let mut intrinsic = lookup_intrinsic("sys_gettid").unwrap().intrinsic.clone();
     assert_eq!(intrinsic.call_bound(), IntrinsicCallBound::Synchronous);
