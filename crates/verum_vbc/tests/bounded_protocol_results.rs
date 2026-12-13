@@ -482,6 +482,71 @@ fn actual_iterator_cmp_keeps_the_declared_ordering_in_source_and_wire() {
     assert_tags(module, "Sequence.cmp", &[0, 0, 0, 1, 1, 0, 1, 1, 1]);
 }
 
+// Ord.gt is inherited by Int from the protocol default. Keep the actual
+// implementations and imports that supply its comparison and equality.
+fn actual_int_ordering() -> [Module; 4] {
+    use verum_ast::decl::ImplKind;
+    let mut protocols = parse(include_str!("../../../core/base/protocols.vr"));
+    protocols.items.retain(|item| match &item.kind {
+        ItemKind::Module(declaration) => declaration.items.is_none(),
+        ItemKind::Type(declaration) => matches!(declaration.name.as_str(), "PartialEq" | "Eq" | "Ord"),
+        _ => false,
+    });
+    protocols.items.extend(parse("mount core.base.ordering.Ordering;").items);
+    let mut ordering = parse(include_str!("../../../core/base/ordering.vr"));
+    ordering.items.retain(|item| match &item.kind {
+        ItemKind::Module(declaration) => declaration.items.is_none(),
+        ItemKind::Type(declaration) => declaration.name.as_str() == "Ordering",
+        _ => false,
+    });
+    let mut primitives = parse(include_str!("../../../core/base/primitives.vr"));
+    primitives.items.retain(|item| match &item.kind {
+        ItemKind::Module(declaration) => declaration.items.is_none(),
+        ItemKind::Impl(declaration) => matches!(&declaration.kind,
+            ImplKind::Protocol { protocol, for_type, .. }
+                if matches!(protocol.to_string().as_str(), "PartialEq" | "Eq" | "Ord")
+                    && matches!(for_type.kind, verum_ast::ty::TypeKind::Int)),
+        _ => false,
+    });
+    assert_eq!(primitives.items.iter().filter(|item| matches!(item.kind, ItemKind::Impl(_))).count(), 3,
+        "the actual Int equality and ordering implementations must be present");
+    primitives.items.extend(parse(r#"
+        mount core.base.protocols.{PartialEq, Eq, Ord};
+        mount core.base.ordering.Ordering;
+        mount core.intrinsics.arithmetic.eq;
+    "#).items);
+    let mut arithmetic = parse(include_str!("../../../core/intrinsics/arithmetic.vr"));
+    arithmetic.items.retain(|item| match &item.kind {
+        ItemKind::Module(declaration) => declaration.items.is_none(),
+        ItemKind::Function(function) => function.name.as_str() == "eq",
+        _ => false,
+    });
+    [ordering, protocols, arithmetic, primitives]
+}
+
+fn actual_maybe(methods: &[&str]) -> Module {
+    use verum_ast::decl::{ImplItemKind, ImplKind};
+    let mut retained = 0;
+    let mut maybe = parse(include_str!("../../../core/base/maybe.vr"));
+    maybe.items.retain_mut(|item| match &mut item.kind {
+        ItemKind::Module(declaration) => declaration.items.is_none(),
+        ItemKind::Type(declaration) => declaration.name.as_str() == "Maybe",
+        ItemKind::Mount(mount) => methods.contains(&"take")
+            && mount.alias.as_ref().or(mount.tree.alias.as_ref())
+                .is_some_and(|alias| alias.as_str() == "replace_value"),
+        ItemKind::Impl(declaration) if matches!(&declaration.kind,
+            ImplKind::Inherent(ty) if verum_ast::pretty::format_type(ty) == "Maybe<T>") => {
+            declaration.items.retain(|item| matches!(&item.kind,
+                ImplItemKind::Function(function) if methods.contains(&function.name.as_str())));
+            retained += declaration.items.len();
+            !declaration.items.is_empty()
+        }
+        _ => false,
+    });
+    assert_eq!(retained, methods.len(), "retain the requested Maybe methods from core");
+    maybe
+}
+
 #[test]
 fn actual_iterator_product_preserves_projected_static_and_binary_results() {
     use verum_vbc::types::TypeRef;
@@ -493,12 +558,7 @@ fn actual_iterator_product_preserves_projected_static_and_binary_results() {
         ItemKind::Type(declaration) => matches!(declaration.name.as_str(), "Mul" | "One"),
         _ => false,
     });
-    let mut maybe = parse(include_str!("../../../core/base/maybe.vr"));
-    maybe.items.retain(|item| match &item.kind {
-        ItemKind::Module(declaration) => declaration.items.is_none(),
-        ItemKind::Type(declaration) => declaration.name.as_str() == "Maybe",
-        _ => false,
-    });
+    let maybe = actual_maybe(&[]);
     let consumer = parse(r#"
         module consumer;
         mount core.base.iterator.Iterator;
@@ -525,6 +585,16 @@ fn actual_iterator_product_preserves_projected_static_and_binary_results() {
                     Maybe.Some(self.second)
                 } else { Maybe.None }
             }
+        }
+        implement<T: Mul<Output = T>> Sequence<T> {
+            fn scaled(self, factor: T) -> T {
+                self.fold(factor, |left, right| left * right)
+            }
+        }
+        fn run_fold() -> Int {
+            let values = Sequence { first: Number { value: 3 }, second: Number { value: 7 }, remaining: 2 };
+            let scaled = values.scaled(Number { value: 2 });
+            scaled.value
         }
         fn run() -> Int {
             let values = Sequence { first: Number { value: 3 }, second: Number { value: 7 }, remaining: 2 };
@@ -557,15 +627,23 @@ fn actual_iterator_product_preserves_projected_static_and_binary_results() {
             .find(|implementation| implementation.protocol.0 == iterator.id.0).unwrap();
         assert!(implementation.associated_types.iter().any(|(name, ty)|
             module.get_string(*name) == Some("Item") && ty == item));
+        // Product multiplies in a loop. Exercise the binary closure separately
+        // through the real Iterator.fold with the same symbolic item type.
+        let scaled = module.functions.iter().find(|function|
+            module.get_string(function.name).is_some_and(|name| name.ends_with("Sequence.scaled"))).unwrap();
+        assert_eq!(scaled.source_receiver, product.source_receiver);
+        assert_eq!(scaled.semantic_return.as_ref(), Some(item));
         let closures: List<_> = module.functions.iter().filter(|function| function.closure_capture_count.is_some()).collect();
-        assert_eq!(closures.len(), 1, "product's actual binary callback");
+        assert_eq!(closures.len(), 1, "the binary callback passed to Iterator.fold");
         assert_eq!(module.get_string(closures[0].params[0].name), Some("__closure_env"));
         assert_eq!(closures[0].closure_capture_count, Some(0));
         assert_eq!(closures[0].semantic_parameter_types().unwrap(), &[None, Some(item.clone()), Some(item.clone())]);
         assert_eq!(closures[0].semantic_return.as_ref(), Some(item));
         let entry = module.find_function_by_name("consumer.run").unwrap();
-        let actual = verum_vbc::interpreter::Interpreter::new(module.into()).execute_function(entry).unwrap();
-        assert_eq!(actual.try_as_i64(), Some(21));
+        let fold_entry = module.find_function_by_name("consumer.run_fold").unwrap();
+        let mut vm = verum_vbc::interpreter::Interpreter::new(module.into());
+        assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(21));
+        assert_eq!(vm.execute_function(fold_entry).unwrap().try_as_i64(), Some(42));
     }
 }
 
@@ -682,25 +760,8 @@ fn a_static_protocol_result_supplies_the_callers_generic_argument() {
 fn actual_iterator_max_keeps_symbolic_callback_inputs_in_a_generic_adapter() {
     let mut iterator = actual_iterator(&["max", "reduce", "fold"]);
     iterator.items.extend(parse("mount core.base.maybe.Maybe; mount core.base.ordering.Ordering; mount core.base.protocols.Ord;").items);
-    let mut protocols = parse(include_str!("../../../core/base/protocols.vr"));
-    protocols.items.retain(|item| match &item.kind {
-        ItemKind::Module(declaration) => declaration.items.is_none(),
-        ItemKind::Type(declaration) => matches!(declaration.name.as_str(), "PartialEq" | "Eq" | "Ord"),
-        _ => false,
-    });
-    protocols.items.extend(parse("mount core.base.ordering.Ordering;").items);
-    let [ordering, maybe] = [
-        (include_str!("../../../core/base/ordering.vr"), "Ordering"),
-        (include_str!("../../../core/base/maybe.vr"), "Maybe"),
-    ].map(|(source, name)| {
-        let mut module = parse(source);
-        module.items.retain(|item| match &item.kind {
-            ItemKind::Module(declaration) => declaration.items.is_none(),
-            ItemKind::Type(declaration) => declaration.name.as_str() == name,
-            _ => false,
-        });
-        module
-    });
+    let [ordering, protocols, arithmetic, primitives] = actual_int_ordering();
+    let maybe = actual_maybe(&[]);
     let consumer = parse(r#"
         module consumer;
         mount core.base.iterator.Iterator;
@@ -728,7 +789,7 @@ fn actual_iterator_max_keeps_symbolic_callback_inputs_in_a_generic_adapter() {
             match values.max() { Maybe.Some(value) => value, Maybe.None => 0 }
         }
     "#);
-    execute_source_and_wire(compile(&[&ordering, &maybe, &protocols, &iterator, &consumer]).unwrap(), 7);
+    execute_source_and_wire(compile(&[&ordering, &maybe, &protocols, &arithmetic, &primitives, &iterator, &consumer]).unwrap(), 7);
 }
 
 #[test]
@@ -871,53 +932,8 @@ fn actual_mapped_iterator_cmp_retains_its_implementation_only_item_parameter() {
     iterator.items.push(mapped_type.clone());
     iterator.items.push(fused_type.clone());
     iterator.items.extend(parse("mount core.base.maybe.Maybe; mount core.base.ordering.Ordering; mount core.base.protocols.Ord;").items);
-    let mut protocols = parse(include_str!("../../../core/base/protocols.vr"));
-    protocols.items.retain(|item| match &item.kind {
-        ItemKind::Module(declaration) => declaration.items.is_none(),
-        ItemKind::Type(declaration) => matches!(declaration.name.as_str(), "PartialEq" | "Eq" | "Ord"),
-        _ => false,
-    });
-    protocols.items.extend(parse("mount core.base.ordering.Ordering;").items);
-    let mut ordering = parse(include_str!("../../../core/base/ordering.vr"));
-    ordering.items.retain(|item| match &item.kind {
-        ItemKind::Module(declaration) => declaration.items.is_none(),
-        ItemKind::Type(declaration) => declaration.name.as_str() == "Ordering",
-        _ => false,
-    });
-    let mut maybe = parse(include_str!("../../../core/base/maybe.vr"));
-    maybe.items.retain_mut(|item| match &mut item.kind {
-        ItemKind::Module(declaration) => declaration.items.is_none(),
-        ItemKind::Type(declaration) => declaration.name.as_str() == "Maybe",
-        ItemKind::Impl(declaration) if matches!(&declaration.kind,
-            ImplKind::Inherent(ty) if verum_ast::pretty::format_type(ty) == "Maybe<T>") => {
-            declaration.items.retain(|item| matches!(&item.kind,
-                ImplItemKind::Function(function) if function.name.as_str() == "map"));
-            !declaration.items.is_empty()
-        }
-        _ => false,
-    });
-    let mut primitives = parse(include_str!("../../../core/base/primitives.vr"));
-    primitives.items.retain(|item| match &item.kind {
-        ItemKind::Module(declaration) => declaration.items.is_none(),
-        ItemKind::Impl(declaration) => matches!(&declaration.kind,
-            ImplKind::Protocol { protocol, for_type, .. }
-                if matches!(protocol.to_string().as_str(), "PartialEq" | "Eq" | "Ord")
-                    && matches!(for_type.kind, verum_ast::ty::TypeKind::Int)),
-        _ => false,
-    });
-    assert_eq!(primitives.items.iter().filter(|item| matches!(item.kind, ItemKind::Impl(_))).count(), 3,
-        "the actual Int equality and ordering implementations must be present");
-    primitives.items.extend(parse(r#"
-        mount core.base.protocols.{PartialEq, Eq, Ord};
-        mount core.base.ordering.Ordering;
-        mount core.intrinsics.arithmetic.eq;
-    "#).items);
-    let mut arithmetic = parse(include_str!("../../../core/intrinsics/arithmetic.vr"));
-    arithmetic.items.retain(|item| match &item.kind {
-        ItemKind::Module(declaration) => declaration.items.is_none(),
-        ItemKind::Function(function) => function.name.as_str() == "eq",
-        _ => false,
-    });
+    let [ordering, protocols, arithmetic, primitives] = actual_int_ordering();
+    let maybe = actual_maybe(&["map"]);
     let consumer = parse(r#"
         module consumer;
         mount core.base.iterator.{Iterator, MappedIter};
@@ -1037,6 +1053,7 @@ fn actual_filtered_try_collect_preserves_the_declared_predicate_and_result() {
     let mut actual = parse(include_str!("../../../core/base/iterator.vr"));
     actual.items.retain_mut(|item| match &mut item.kind {
         ItemKind::Type(decl) => matches!(decl.name.as_str(), "FilterIter" | "Extend"),
+        ItemKind::Function(function) => function.name.as_str() == "accepts_item",
         ItemKind::Impl(decl) if matches!(&decl.kind, ImplKind::Protocol { protocol, for_type, .. }
             if protocol.to_string() == "Iterator" && verum_ast::pretty::format_type(for_type) == "FilterIter<I, P>") => {
             decl.items.retain(|item| match &item.kind {
@@ -1048,7 +1065,7 @@ fn actual_filtered_try_collect_preserves_the_declared_predicate_and_result() {
         }
         _ => false,
     });
-    assert_eq!(actual.items.len(), 3);
+    assert_eq!(actual.items.len(), 4, "FilterIter, Extend, accepts_item and the Iterator implementation");
     iterator.items.extend(actual.items);
     iterator.items.extend(parse("mount core.base.maybe.Maybe; mount core.base.result.Result; mount core.base.protocols.Default;").items);
     let mut protocols = parse(include_str!("../../../core/base/protocols.vr"));
@@ -1057,8 +1074,13 @@ fn actual_filtered_try_collect_preserves_the_declared_predicate_and_result() {
         ItemKind::Type(decl) => decl.name.as_str() == "Default",
         _ => false,
     });
-    let maybe = parse("module core.base.maybe; public type Maybe<T> is None | Some(T);");
-    let result = parse("module core.base.result; public type Result<T,E> is Ok(T) | Err(E);");
+    let maybe = actual_maybe(&[]);
+    let mut result = parse(include_str!("../../../core/base/result.vr"));
+    result.items.retain(|item| match &item.kind {
+        ItemKind::Module(decl) => decl.items.is_none(),
+        ItemKind::Type(decl) => decl.name.as_str() == "Result",
+        _ => false,
+    });
     let consumer = r#"
         module consumer;
         mount core.base.iterator.{Iterator, FilterIter, Extend};
@@ -1388,6 +1410,10 @@ fn actual_chain_iterator_max_completes_its_associated_implementation_parameter()
     let actual = parse(include_str!("../../../core/base/iterator.vr"));
     iterator.items.push(actual.items.iter().find(|item| matches!(&item.kind,
         ItemKind::Type(declaration) if declaration.name.as_str() == "ChainIter")).unwrap().clone());
+    for helper in ["advance_chain", "advance_fused"] {
+        iterator.items.push(actual.items.iter().find(|item| matches!(&item.kind,
+            ItemKind::Function(function) if function.name.as_str() == helper)).expect(helper).clone());
+    }
     let mut implementation = actual.items.iter().find(|item| matches!(&item.kind,
         ItemKind::Impl(declaration) if matches!(&declaration.kind,
             ImplKind::Protocol { protocol, for_type, .. } if protocol.to_string() == "Iterator"
@@ -1403,25 +1429,15 @@ fn actual_chain_iterator_max_completes_its_associated_implementation_parameter()
     assert_eq!(declaration.items, originals, "the actual associated equation and next body remain unchanged");
     iterator.items.push(implementation);
     iterator.items.extend(parse("mount core.base.maybe.Maybe; mount core.base.ordering.Ordering; mount core.base.protocols.Ord;").items);
-    let mut protocols = parse(include_str!("../../../core/base/protocols.vr"));
-    protocols.items.retain(|item| match &item.kind {
-        ItemKind::Module(declaration) => declaration.items.is_none(),
-        ItemKind::Type(declaration) => matches!(declaration.name.as_str(), "PartialEq" | "Eq" | "Ord"),
+    let [ordering, protocols, arithmetic, primitives] = actual_int_ordering();
+    let maybe = actual_maybe(&["as_mut", "take"]);
+    let mut memory = parse(include_str!("../../../core/base/memory.vr"));
+    memory.items.retain(|item| match &item.kind {
+        ItemKind::Module(decl) => decl.items.is_none(),
+        ItemKind::Function(function) => matches!(function.name.as_str(), "replace" | "drop"),
         _ => false,
     });
-    protocols.items.extend(parse("mount core.base.ordering.Ordering;").items);
-    let [ordering, maybe] = [
-        (include_str!("../../../core/base/ordering.vr"), "Ordering"),
-        (include_str!("../../../core/base/maybe.vr"), "Maybe"),
-    ].map(|(source, name)| {
-        let mut module = parse(source);
-        module.items.retain(|item| match &item.kind {
-            ItemKind::Module(declaration) => declaration.items.is_none(),
-            ItemKind::Type(declaration) => declaration.name.as_str() == name,
-            _ => false,
-        });
-        module
-    });
+    assert_eq!(memory.items.len(), 3, "Maybe.take replaces the slot and advance_fused drops its old value");
     let source = r#"
         module consumer;
         mount core.base.iterator.{Iterator, ChainIter};
@@ -1443,7 +1459,7 @@ fn actual_chain_iterator_max_completes_its_associated_implementation_parameter()
         }
     "#;
     let consumer = parse(source);
-    let module = compile(&[&ordering, &maybe, &protocols, &iterator, &consumer]).unwrap();
+    let module = compile(&[&ordering, &memory, &maybe, &protocols, &arithmetic, &primitives, &iterator, &consumer]).unwrap();
     let run = module.get_function(module.find_function_by_name("consumer.run").unwrap()).unwrap();
     let start = run.bytecode_offset as usize;
     let body = decode_instructions(&module.bytecode[start..start + run.bytecode_length as usize]).unwrap();
@@ -1463,7 +1479,7 @@ fn actual_chain_iterator_max_completes_its_associated_implementation_parameter()
         }} fn run()");
         let mixed = parse(&source.replace("fn run()", &declaration)
             .replace("second: Sequence { value: 7, remaining: true }", "second: Other { remaining: true }"));
-        let result = compile(&[&ordering, &maybe, &protocols, &iterator, &mixed]);
+        let result = compile(&[&ordering, &memory, &maybe, &protocols, &arithmetic, &primitives, &iterator, &mixed]);
         if item == "Int" {
             execute_source_and_wire(result.unwrap(), 7);
         } else {
