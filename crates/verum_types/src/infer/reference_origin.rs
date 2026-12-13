@@ -52,6 +52,7 @@ fn field_root(expr: &Expr) -> (&Expr, List<InlineField<'_>>) {
 
 #[derive(Clone, Copy, PartialEq)]
 enum AutoBorrowRoot {
+    OwnedOnly,
     SharedOnly,
     IncludeExclusive,
 }
@@ -3722,7 +3723,11 @@ impl TypeChecker {
         {
             return Ok(None);
         }
-        let Some((place, _)) = self.call_input_place(receiver) else { return Ok(None); };
+        // A local payload can be exchanged with the result. Through a
+        // reference the binding denotes a loan, not the owned payload slot.
+        // Keep the ordinary call and reborrow analysis for that case.
+        let Some((place, _)) = self.record_place_for_auto_borrow(receiver, AutoBorrowRoot::OwnedOnly)
+            else { return Ok(None); };
         let Some(place) = self.closed_receiver_exchange(span, result, place) else {
             return Ok(None);
         };
@@ -4769,7 +4774,10 @@ impl TypeChecker {
         let name = lexical_place_root(root)?;
         let ty = self.ctx.env.lookup(name)?.ty.clone();
         let head = self.place_reference_head(&ty, root.span).ok()?;
-        if access == AutoBorrowRoot::SharedOnly && name == "self" && head.reference_parts().is_some() {
+        if head.reference_parts().is_some()
+            && (access == AutoBorrowRoot::OwnedOnly
+                || access == AutoBorrowRoot::SharedOnly && name == "self")
+        {
             return None;
         }
         let reference = match &head {

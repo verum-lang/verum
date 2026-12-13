@@ -4001,3 +4001,15 @@ fn callback_capturing_an_explicit_receiver_loan_is_rejected() {
     let found = errors(FILL, negative);
     assert!(found.iter().any(|message| message.contains("cannot borrow") && message.contains("slot")), "{found:?}");
 }
+
+#[test]
+fn borrowed_slot_exchange_is_not_a_second_read_of_a_local_payload() {
+    let source = "
+        fn observe<T>(slot: &mut Pocket<T>);
+        fn drain<T>(slot: &mut Pocket<T>) -> Pocket<T> {
+            observe(slot);
+            slot.extract()
+        }";
+    let found = exchange_errors(source, "swap_slot(self, Pocket.Empty)", "self.inner.extract()");
+    assert!(found.is_empty(), "{found:?}");
+}
