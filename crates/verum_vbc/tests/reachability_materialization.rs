@@ -164,7 +164,7 @@ fn unresolved_receiver_evidence_cannot_be_bypassed_by_a_qualified_selector() {
 }
 
 #[test]
-fn construction_preserves_lifecycle_but_only_dispatch_enters_a_protocol_method() {
+fn construction_keeps_drop_but_clone_and_other_methods_require_a_call() {
     use verum_vbc::types::{ProtocolId, ProtocolImpl};
 
     for allocation in [
@@ -185,15 +185,17 @@ fn construction_preserves_lifecycle_but_only_dispatch_enters_a_protocol_method()
             type_param_fn_bounds: Default::default(),
         });
 
+        let clone = module.intern_string("clone");
+        module.functions[5].name = module.intern_string("foreign.Gadget.clone");
+        module.functions[5].parent_type = Some(RECORD);
+        module.functions[5].source_receiver = Some(TypeRef::Concrete(RECORD));
         let body = module.functions[0].instructions.as_mut().unwrap();
         let dispatch = body.pop().unwrap();
         body.push(allocation);
         let built = reachability::analyze(&module).unwrap();
         assert!(built.reachable_type_ids.contains(&RECORD.0));
-        for id in [2, 5] {
-            assert!(built.reachable_ids.contains(&id), "missing lifecycle function {id}");
-        }
-        for id in [1, 3, 4] {
+        assert!(built.reachable_ids.contains(&2), "missing drop glue");
+        for id in [1, 3, 4, 5] {
             assert!(!built.reachable_ids.contains(&id), "construction reached {id}");
         }
 
@@ -204,6 +206,16 @@ fn construction_preserves_lifecycle_but_only_dispatch_enters_a_protocol_method()
         assert!(called.reachable_ids.contains(&1));
         assert!(called.reachable_ids.contains(&3));
         assert!(!called.reachable_ids.contains(&4));
+        assert!(!called.reachable_ids.contains(&5));
+
+        module.functions[0].instructions.as_mut().unwrap().push(Instruction::CallM {
+            dst: Reg(0),
+            receiver: Reg(0),
+            method_id: clone.0,
+            args: RegRange { start: Reg(0), count: 0 },
+        });
+        let cloned = reachability::analyze(&module).unwrap();
+        assert!(cloned.reachable_ids.contains(&5));
     }
 }
 

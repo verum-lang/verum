@@ -17,7 +17,7 @@
 //!  candidate's declared parent identifies its implementation, not whether
 //!  a receiver can arrive through a parameter, foreign call, or stored value.
 //!  Absence of `New`/`NewG` cannot exclude that candidate. A constructed type
-//!  also pulls its implicit drop and clone edges. Each reachable `CallV`
+//!  also pulls its implicit drop edge. Each reachable `CallV`
 //!  pulls the requested protocol slot on every possible receiver.
 //!  * Function references materialised as VALUES (`Constant::Function`
 //!  entries, `FfiExtended::CreateCallback` payloads) are roots —
@@ -49,8 +49,7 @@ pub struct Reachability {
     /// used for the conservative by-name candidate closure.
     pub called_method_names: HashSet<String>,
     /// Type ids whose instances are constructed in reachable code
-    /// (`New` / `NewG`). Marking a type reachable also pulls its
-    /// implicit function edges: `drop_fn` and `clone_fn`.
+    /// (`New` / `NewG`). A constructed type keeps its drop glue.
     pub reachable_type_ids: HashSet<u32>,
     /// Runtime lexical installations reachable from these roots, in declared member order.
     pub structural_context_targets: verum_common::Map<(u32, u16), verum_common::OrderedSet<u32>>,
@@ -248,14 +247,14 @@ pub(crate) fn analyze_body_roots<'a>(
                     }
                 }
                 Instruction::New { type_id, .. } | Instruction::NewG { type_id, .. } => {
-                    // Allocation can entail implicit lifecycle calls. Other
-                    // methods require a dispatch site or a function value.
+                    // Construction can require destruction. A Clone descriptor
+                    // also serves as evidence for a checked retain plan. Both
+                    // execution tiers apply that plan directly. Only a call or
+                    // function reference requires code for the Clone body.
                     if out.reachable_type_ids.insert(*type_id)
-                        && let Some(td) = type_by_id.get(type_id)
+                        && let Some(drop) = type_by_id.get(type_id).and_then(|td| td.drop_fn)
                     {
-                        for &f in td.drop_fn.iter().chain(td.clone_fn.iter()) {
-                            push(f, out, queue);
-                        }
+                        push(drop, out, queue);
                     }
                 }
                 Instruction::CallV { vtable_slot, .. } => {
