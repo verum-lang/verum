@@ -1456,17 +1456,47 @@ impl VbcCodegen {
         let Some(signature) = &function.source_signature else { return false };
         let Some(identity) = &function.declaration_identity else { return false };
         let Some(source) = &row.source_implementation else { return false };
-        row.methods.get(member.tag as usize) == Some(&function.id.0)
-            && module.implementation_owns_method_receiver(receiver, row, function)
-            && identity.lexical_parent.is_none()
-            && module.strings.get(identity.source_name) == Some(signature.name.name.as_str())
-            && function.origin_module.and_then(|owner| module.strings.get(owner)) == Some(source.origin_module())
-            && module.strings.get(member.name) == Some(signature.name.name.as_str())
-            && declaration.items.iter().any(|item| matches!(&item.kind,
-                verum_ast::decl::ImplItemKind::Function(declared) if declared == signature))
+        let name = &signature.name.name;
+        if row.methods.get(member.tag as usize) != Some(&function.id.0)
+            || !module.implementation_owns_method_receiver(receiver, row, function)
+            || identity.lexical_parent.is_some()
+            || module.strings.get(identity.source_name) != Some(name.as_str())
+            || function.origin_module.and_then(|owner| module.strings.get(owner)) != Some(source.origin_module())
+            || module.strings.get(member.name) != Some(name.as_str())
+        {
+            return false;
+        }
+        // A declared override is authoritative even when its body is absent
+        // or belongs to a different instantiation of the same receiver.
+        let mut overrides = declaration.items.iter().filter_map(|item| match &item.kind {
+            verum_ast::decl::ImplItemKind::Function(declared) if &declared.name.name == name => Some(declared),
+            _ => None,
+        });
+        if let Some(first) = overrides.next() {
+            return first == signature || overrides.any(|declared| declared == signature);
+        }
+
+        // A materialized default has its implementation's owner and scope
+        // but the protocol's retained signature, including the source span.
+        // Never reconstruct a missing method by matching its name alone.
+        if !function.has_source_body || !function.has_definition() || function.source_receiver.is_none()
+            || !row.application.as_ref().is_some_and(|head|
+                function.source_definition.and_then(|d| d.implementation_scope) == Some(head.scope))
+        {
+            return false;
+        }
+        use verum_ast::decl::{ProtocolItemKind, TypeDeclBody};
+        let Some(protocol) = module.get_type(TypeId(row.protocol.0))
+            .filter(|ty| ty.kind == TypeKind::Protocol)
+            .and_then(|ty| ty.source_declaration.as_ref()) else { return false };
+        let (TypeDeclBody::Protocol(body) | TypeDeclBody::Coinductive(body)) = &protocol.body
+            else { return false };
+        body.declared_default_methods.contains(name)
+            && body.items.iter().any(|item| matches!(&item.kind,
+                ProtocolItemKind::Function { decl, .. } if decl == signature))
     }
 
-    /// A source-local function ID is only a hint. Transfer an explicit slot
+    /// A source-local function ID is only a hint. Transfer a slot
     /// when its protocol member, owning implementation and retained callable
     /// signature identify the same declaration in the producer.
     pub(super) fn import_protocol_slots(

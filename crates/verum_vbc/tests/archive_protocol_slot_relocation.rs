@@ -150,3 +150,56 @@ fn a_missing_body_or_same_named_sibling_cannot_supply_a_slot() {
         .unwrap();
     assert!(row.methods.is_empty() || row.methods[0] == u32::MAX);
 }
+
+
+#[test]
+fn inherited_slot_requires_both_the_protocol_default_and_its_materialized_body() {
+    let source = Parser::new(r#"
+        module sample;
+        type Step is protocol {
+            fn seed(&self) -> Int;
+            fn advance(&self) -> Int { self.seed() }
+        };
+        type Cursor is { value: Int };
+        implement Step for Cursor { fn seed(&self) -> Int { self.value } }
+        type Sibling is { value: Int };
+        implement Step for Sibling { fn seed(&self) -> Int { self.value } }
+        fn step<T: Step>(cursor: &T) -> Int { cursor.advance() }
+    "#).parse_module().unwrap();
+    let source = wire(&VbcCodegen::new().compile_module(&source).unwrap());
+    let select = |module: &VbcModule| {
+        let selector = module.strings.lookup("dyn:sample.Step.advance").unwrap();
+        module.try_bound_method(&TypeRef::Concrete(cursor(module)), selector, 0)
+    };
+    let (own, _) = select(&source).unwrap().unwrap();
+    let imported = import(&source, None);
+    let (selected, arguments) = select(&imported).unwrap().unwrap();
+    assert!(arguments.is_empty());
+    assert_eq!(
+        imported.get_function(selected).unwrap().source_definition,
+        source.get_function(own).unwrap().source_definition,
+    );
+    let refuses = |module: &VbcModule| assert!(select(module).is_err());
+    refuses(&import(&source, Some(own)));
+
+    let owner = cursor(&source);
+    let sibling = source.find_function_by_name("sample.Sibling.advance").unwrap();
+    let mut swapped = source.clone();
+    let row = swapped.types.iter_mut().find(|ty| ty.id == owner).unwrap()
+        .protocols.iter_mut().find(|row| row.methods.get(1) == Some(&own.0)).unwrap();
+    let protocol = row.protocol;
+    row.methods[1] = sibling.0;
+    refuses(&import(&swapped, None));
+
+    let mut changed = source.clone();
+    changed.get_function_mut(own).unwrap().source_definition.as_mut().unwrap()
+        .implementation_scope = Some([7; 32]);
+    refuses(&import(&changed, None));
+
+    let mut abstract_member = source;
+    let declaration = abstract_member.types.iter_mut().find(|ty| ty.id.0 == protocol.0)
+        .unwrap().source_declaration.as_mut().unwrap();
+    let verum_ast::decl::TypeDeclBody::Protocol(body) = &mut declaration.body else { unreachable!() };
+    body.declared_default_methods.clear();
+    refuses(&import(&abstract_member, None));
+}
