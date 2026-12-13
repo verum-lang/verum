@@ -48,6 +48,9 @@ try {
   await mkdir(data);
   await writeFile(join(workspace, 'experiment.vr'), source);
   await writeFile(join(workspace, 'dependency.vr'), dependency);
+  // A full page of saved warnings precedes the rejected file.
+  await writeFile(join(workspace, 'notes.vr'), '// TODO review\n'.repeat(61) + 'fn noted() {}\n');
+  await writeFile(join(workspace, 'unparsed.vr'), 'fn broken( -> {');
   const studio = spawn(resolve(binary), ['studio', workspace], {
     stdio:['ignore','pipe','inherit'], env:{...process.env, VERUM_STUDIO_DATA_HOME:data},
   });
@@ -82,7 +85,10 @@ try {
     "    const snapshot = (await response.clone().json()).result?.result;",
     "    if (snapshot) analyses.push({snapshot, source:request.params.source, path:request.params.path});",
     "  }",
-    "  if (request?.method === 'workspace.lint') window.savedLint = (await response.clone().json()).result;",
+    "  if (request?.method === 'workspace.lint') {",
+    "    window.savedLint = (await response.clone().json()).result;",
+    "    if (window.holdLint) await new Promise(resolve => { window.releaseLint = resolve; });",
+    "  }",
     "  return response;",
     "};",
     "window.byId = id => document.getElementById(id);",
@@ -130,9 +136,12 @@ try {
 
   await evaluate("filter(''); byId('diagnostic-copy-visible').focus()");
   assert.equal(await evaluate('document.activeElement.id'), 'diagnostic-copy-visible');
-  for (const type of ['keyDown', 'keyUp']) {
-    await rpc('Input.dispatchKeyEvent', {type, key:'Enter', code:'Enter', windowsVirtualKeyCode:13, text: type === 'keyDown' ? '\r' : ''}, sessionId);
+  async function enter() {
+    for (const type of ['keyDown', 'keyUp']) {
+      await rpc('Input.dispatchKeyEvent', {type, key:'Enter', code:'Enter', windowsVirtualKeyCode:13, text: type === 'keyDown' ? '\r' : ''}, sessionId);
+    }
   }
+  await enter();
   await wait('writes.length === 2');
   const groupReport = await evaluate('writes[1]');
   assert.ok(groupReport.includes(report) && groupReport.includes(foreign.diagnostic.message));
@@ -309,9 +318,6 @@ try {
   assert.equal(await readFile(join(workspace, 'experiment.vr'), 'utf8'), source);
   console.log('Passed code action context, cancel and atomic rename preview checks.');
   // Inspect saved sources through the real host, independently of the editor draft.
-  // Place the rejected file after a full page of warning rows.
-  await writeFile(join(workspace, 'notes.vr'), '// TODO review\n'.repeat(61) + 'fn noted() {}\n');
-  await writeFile(join(workspace, 'unparsed.vr'), 'fn broken( -> {');
   await evaluate([
     "window.choose = (id, value) => { const el = byId(id); el.value = value; el.dispatchEvent(new Event('change')); };",
     "window.lintSearch = text => { const el = byId('lint-filter'); el.value = text; el.dispatchEvent(new Event('input')); };",
@@ -345,25 +351,70 @@ try {
   assert.equal(await evaluate("byId('mobile-result-count').textContent"), '61/' + savedTotal);
   assert.equal(await evaluate("byId('lint-summary').textContent"),
     'Shown 60 · Matches 61 · Total ' + savedTotal + ' · Files parsed ' + (files.length - 1) + '/' + files.length);
+  // Compare exact reports with the live workspace.lint reply, including row order
+  // and coordinates. Copying must not include the current draft or hidden matches.
+  const lintButton = "byId('lint-copy-visible')";
+  const beforeLint = await evaluate('writes.length');
+  function expectedReports(level, file, rows, suggestion = 'Suggested action') {
+    return rows.map(f => {
+      const suffix = f.position ? ':' + (f.position.line + 1) + ':' + (f.position.character + 1) : '';
+      const advice = f.suggestion?.trim();
+      return level + ' ' + f.rule + ' · ' + file + suffix + '\n' + f.message +
+        (advice && advice !== f.message.trim() ? '\n\n' + suggestion + '\n• ' + advice : '');
+    }).join('\n\n');
+  }
+  assert.equal(await evaluate("byId('diagnostic-copy-visible').disabled"), true);
+  await evaluate("byId('diagnostic-copy-visible').click(); " + lintButton + ".focus()");
+  assert.equal(await evaluate('document.activeElement.id'), 'lint-copy-visible');
+  await enter();
+  await wait("byId('announcer').textContent === 'Diagnostics copied (60)'");
+  assert.equal(await evaluate('writes.length'), beforeLint + 1);
+  assert.equal(await evaluate('writes.at(-1)'), expectedReports('Warning', 'notes.vr', warnings.slice(0, 60)));
   await evaluate("byId('lint-results').querySelector(':scope > button').click()");
   await wait('lintRows() === 61');
+  await evaluate("choose('language', 'ru'); " + lintButton + ".click()");
+  await wait("byId('announcer').textContent === 'Скопировано сообщений (61)'");
+  assert.equal(await evaluate('writes.at(-1)'), expectedReports('Предупреждение', 'notes.vr', warnings, 'Рекомендация'));
+  await evaluate("choose('language', 'en')");
   assert.equal(await evaluate("byId('lint-unparsed').open"), true);
   await evaluate("lintSearch('unparsed.vr parse-error')");
   assert.equal(await evaluate("byId('diagnostics-count').textContent"), '0/' + savedTotal);
   assert.equal(await evaluate("byId('lint-results').textContent"), 'No matching findings');
   assert.equal(await evaluate("byId('lint-unparsed').querySelector('button').textContent"), 'unparsed.vr');
-  await evaluate("choose('lint-level', '1')");
+  assert.equal(await evaluate(lintButton + '.disabled'), true);
+  await evaluate(lintButton + ".click(); choose('lint-level', '1')");
   assert.equal(await evaluate("lintRows()"), parseErrors.length);
+  await evaluate(lintButton + '.click()');
+  await wait("writes.length === " + (beforeLint + 3));
+  assert.equal(await evaluate('writes.at(-1)'), expectedReports('Error', 'unparsed.vr', parseErrors));
   await evaluate("choose('diagnostics-scope', 'file')");
+  assert.equal(await evaluate(lintButton + '.disabled'), true);
+  await evaluate(lintButton + ".click()");
   assert.deepEqual(await evaluate("[byId('diagnostic-query').value, byId('diagnostic-level').value]"),
     ['dependency.vr MissingType', '1']);
   await evaluate("choose('diagnostics-scope', 'project')");
   assert.equal(await evaluate("byId('diagnostics-count').textContent"), parseErrors.length + '/' + savedTotal);
+  assert.equal(await evaluate(lintButton + '.disabled'), false);
+  assert.equal(await evaluate('writes.length'), beforeLint + 3);
   await evaluate("byId('lint-reset').click()");
   assert.equal(await evaluate("lintRows()"), 60);
   assert.equal(await evaluate("byId('diagnostics-count').textContent"), String(savedTotal));
   assert.equal(await readFile(join(workspace, 'experiment.vr'), 'utf8'), source);
-  console.log('Passed saved project lint severity, pagination, coverage and scope checks.');
+  // A pending refresh retires the rendered page immediately, even when the
+  // old filter or a queued click fires before the replacement response.
+  await evaluate("window.holdLint = true; byId('inspect-project').click()");
+  await wait('window.releaseLint && byId("inspect-project").disabled', 60000);
+  assert.equal(await evaluate('lintRows()'), 0);
+  assert.equal(await evaluate(lintButton + '.disabled'), true);
+  await evaluate("lintSearch('unparsed.vr parse-error'); " + lintButton + ".dispatchEvent(new Event('click'))");
+  assert.equal(await evaluate('writes.length'), beforeLint + 3);
+  await evaluate("byId('notice-close').click(); window.holdLint = false; releaseLint()");
+  await wait("!byId('inspect-project').disabled && !" + lintButton + ".disabled");
+  await evaluate(lintButton + '.click()');
+  await wait("writes.length === " + (beforeLint + 4));
+  assert.equal(await evaluate('writes.at(-1)'), expectedReports('Error', 'unparsed.vr', parseErrors));
+  await evaluate('window.inspected = savedLint');
+  console.log('Passed saved project lint reports, severity, pagination, coverage, refresh and scope checks.');
 
   // The shorthand names both a field and its value. Only the field should
   // change, even with a non-BMP character before it and the same parameter name.
@@ -446,6 +497,26 @@ try {
   await wait("!byId('notice').hidden && byId('notice-text').textContent.includes('does not match this source revision')");
   assert.equal(await readFile(join(workspace, 'experiment.vr'), 'utf8'), source);
   console.log('Passed check and run token selections, code links and stale operation refusal.');
+
+  // Changing the draft left the saved report usable. Saving it must retire
+  // both the displayed page and a pending inspection of the old sources.
+  await evaluate("byId('diagnostics-tab').click()");
+  await wait("!byId('diagnostics-panel').hidden");
+  await evaluate("choose('diagnostics-scope', 'project')");
+  await wait("!" + lintButton + ".disabled && !byId('inspect-project').disabled", 60000);
+  assert.equal(await evaluate('inspected === savedLint'), true);
+  await evaluate("window.releaseLint = null; window.holdLint = true; byId('inspect-project').click()");
+  await wait("window.releaseLint && byId('inspect-project').disabled", 60000);
+  await evaluate("byId('save').click()");
+  await wait("byId('dirty-marker').hidden && byId('lint-summary').textContent.includes('Run project lint again.')");
+  assert.equal(await evaluate("byId('inspect-project').disabled"), true);
+  await evaluate("releaseLint()");
+  await wait("!byId('inspect-project').disabled");
+  assert.equal(await evaluate('lintRows()'), 0);
+  assert.equal(await evaluate(lintButton + '.disabled'), true);
+  await evaluate(lintButton + ".dispatchEvent(new Event('click'))");
+  assert.equal(await evaluate('writes.length'), beforeLint + 4);
+  console.log('Passed project report invalidation after saving a draft.');
 
   console.log('Passed Studio diagnostic revision, navigation, copy and stale action checks with ' +
     (mode ? 'local dist assets.' : 'embedded assets.'));

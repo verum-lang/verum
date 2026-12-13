@@ -5,8 +5,8 @@ import { renderSequence, type ActionSequence } from './sequence-view';
 import { continueSourcePage, projectSourceIndex, workspaceFilePath, type SourcePage } from './project-tree';
 import './style.css';
 import { runtimeSourceLine, runtimeSourceRange } from './runtime';
-import { diagnosticCopyButton, diagnosticFilterControls, diagnosticLevels, diagnosticRow, moduleDiagnosticFilters } from './diagnostics';
-import { lintCoverage, lintLevel, lintPage, lintRow, type LintFile, type LintFinding, type LintReport } from './lint';
+import { diagnosticCopyButton, diagnosticFilterControls, diagnosticLevels, diagnosticPosition, diagnosticRow, moduleDiagnosticFilters, visibleDiagnosticCopy } from './diagnostics';
+import { lintCoverage, lintLevel, lintMessage, lintPage, lintReports, lintRow, type LintFile, type LintFinding, type LintReport } from './lint';
 import { currentSuggestedAction, type CodeActionItem, type SuggestedEdit, diagnosticsAt, documentEditChanges, diagnosticCodeButton, stderrDiagnosticLinks, stderrSourceRange, diagnosticContext, formatRelatedLocation, renderDiagnosticExplanation, textEditChanges, type DiagnosticExplanation } from './language';
 import { proofSourceRange } from './proof';
 import { ProofTargets, declarationProfile, type ProofProfile } from './proof-targets';
@@ -36,7 +36,7 @@ import { icon, installIcons, type IconName } from './icons';
 import { installTooltips } from './tooltips';
 import { moduleNeighborhood, importDependencyPath, type ProjectAnalysis, type ImportSite } from './topology';
 import { topologyCoverage } from './topology-coverage';
-import { parentPath, type GitChange } from './project-tree';
+import { fileName, parentPath, type GitChange } from './project-tree';
 import type { Pane } from './layout';
 import { analysisScopeLabel, languageRequest, positionAt, sameRevision, type DocumentRevision, type Analysis, type ArchitectureAnnotation, type SourceLocation, type Range } from './language';
 import { initializeLanguage, setLocale, currentLocale, m, t, setText, setAttribute, type Content, type Locale } from './i18n';
@@ -253,6 +253,9 @@ async function closeTab(path: string) {
   }
 }
 function loadDocument(path: string, source: string, hash: string | null) {
+  if (hash !== null && lintReport?.files.some(file => file.path === path && file.source_hash !== hash)) {
+    invalidateSavedLint([path]);
+  }
   if (tabs.active && tabs.active !== path) {
     tabs.stashActive(editor.captureSnapshot(), dirty());
   }
@@ -401,6 +404,7 @@ async function save() {
   isSaving = true; updateDocumentState();
   try {
     const result = await api<SourceFile>('document.write', { path, source, expected_hash });
+    invalidateSavedLint([path]);
     // Saving is versioned: typing while the request is in flight stays unsaved.
     if (path === currentPath) { savedSource = result.source; savedHash = result.hash; tabs.markSaved(path, result.source, result.hash); updateDocumentState(); }
     await refreshFiles(); announce(m('Saved {path}', { path }));
@@ -734,9 +738,12 @@ for (const entry of RESULT_TABS) {
   });
 }
 const lintScope = $<HTMLSelectElement>('diagnostics-scope');
-let lintReport: LintReport | null = null, lintRun = 0, lintBusy = false, lintLimit = 60;
+let lintReport: LintReport | null = null, lintLimit = 60;
+let lintRun: { stale: boolean } | null = null;
 const lintFilters = diagnosticFilterControls($('lint-filters'), () => { lintLimit = 60; renderLint(); });
-const moduleFilters = moduleDiagnosticFilters($('diagnostic-filters'), $('diagnostic-status'), { iconButton, notice, announce });
+const reportActions = { iconButton, notice, announce };
+const lintCopy = visibleDiagnosticCopy($('lint-filters'), 'lint-copy-visible', reportActions);
+const moduleFilters = moduleDiagnosticFilters($('diagnostic-filters'), $('diagnostic-status'), reportActions);
 let fileCount = '…', lintCount = '…';
 function updateFindingCount(count = fileCount) {
   fileCount = count;
@@ -747,7 +754,7 @@ function showDiagnosticScope(project: boolean) {
   lintScope.value = project ? 'project' : 'file';
   moduleFilters.setProjectScope(project);
   $('file-findings').hidden = project; $('project-findings').hidden = !project;
-  $('inspect-project').hidden = !project; $('lint-filters').hidden = !project;
+  $('inspect-project').hidden = !project; lintCopy.setActive(project);
   updateFindingCount();
 }
 async function reviewEdits(title: Content, path: string, message: Content, source: string,
@@ -786,15 +793,29 @@ async function openFinding(file: LintFile, finding: LintFinding | null, review =
   editor.applyLintFix(changes);
 }
 function setLintReport(report: LintReport | null) {
+  lintCopy.clear();
   lintReport = report;
   lintLimit = 60;
   lintCoverage($<HTMLDetailsElement>('lint-unparsed'), report,
     file => button(file.path, () => openFinding(file, null), 'diagnostic-related'));
   if (!report) $('lint-results').replaceChildren();
 }
+// Track confirmed writes and saved hash changes. Generic files_changed
+// notifications can also be emitted for opening or staging unchanged files.
+function invalidateSavedLint(paths: string[]) {
+  if (!lintReport && !lintRun) return;
+  if (!paths.some(path => path.endsWith('.vr') || ['verum.toml', 'Verum.toml'].includes(fileName(path)))) return;
+  // Concurrent inspections share a child. Keep refresh disabled until an
+  // older scan has drained, and discard both its successes and failures.
+  if (lintRun) lintRun.stale = true;
+  setLintReport(null);
+  lintCount = '—'; updateFindingCount();
+  setText($('lint-summary'), m('Source changed since inspection. Run project lint again.'));
+}
 function renderLint() {
-  if (!lintReport) return;
-  const page = lintPage(lintReport, lintFilters.query.value, lintLimit, Number(lintFilters.severity.value));
+  const report = lintReport;
+  if (!report) return;
+  const page = lintPage(report, lintFilters.query.value, lintLimit, Number(lintFilters.severity.value));
   lintCount = page.count; updateFindingCount();
   setText($('lint-summary'), page.summary);
   const list = $('lint-results'); list.replaceChildren();
@@ -808,9 +829,9 @@ function renderLint() {
       const marker = node('span', 'diagnostic-marker lint-severity severity-' + level, m(diagnosticLevels[level - 1]));
       const description = node('span', 'diagnostic-message');
       if (finding) description.append(node('code', 'lint-rule', finding.rule));
-      description.append(node('span', '', finding?.message ?? m('Source could not be parsed')));
+      description.append(node('span', '', lintMessage(finding)));
       entry.append(marker, description);
-      if (finding?.position) entry.append(node('span', 'muted', `${finding.position.line + 1}:${finding.position.character + 1}`));
+      if (finding?.position) entry.append(node('span', 'muted', diagnosticPosition(finding.position)));
       group.append(lintRow(entry, finding, ++rowIndex, () =>
         iconButton('changes', m('Review suggested edit'), () => openFinding(file, finding, true))));
     }
@@ -818,23 +839,27 @@ function renderLint() {
   }
   if (page.empty) list.append(node('p', 'muted', page.empty));
   if (page.matched > page.shown) list.append(button(m('Show more findings'), () => { lintLimit += 60; renderLint(); }));
+  lintCopy.show(page.shown, () => isConnected() && !lintRun && lintReport === report && lintScope.value === 'project',
+    () => lintReports(page, $('workspace-root').dataset.root || ''));
 }
 async function inspectProjectLint() {
   showDiagnosticScope(true); resultView(true); setPane('results');
-  if (lintBusy) return;
-  const run = ++lintRun; lintBusy = true; setLintReport(null);
+  if (lintRun) return;
+  const run = { stale: false };
+  lintRun = run;
+  setLintReport(null);
   lintCount = '…'; updateFindingCount();
   const refresh = $<HTMLButtonElement>('inspect-project'); refresh.disabled = true;
   setText($('lint-summary'), m('Inspecting saved sources…'));
   try {
     const report = await api<LintReport>('workspace.lint');
-    if (run !== lintRun) return;
+    if (run !== lintRun || run.stale) return;
     setLintReport(report); renderLint();
   } catch (error) {
-    if (run === lintRun && !sessionFailure(error)) {
+    if (run === lintRun && !run.stale && !sessionFailure(error)) {
       lintCount = '—'; updateFindingCount(); setText($('lint-summary'), errorText(error));
     }
-  } finally { if (run === lintRun) { lintBusy = false; refresh.disabled = false; } }
+  } finally { if (run === lintRun) { lintRun = null; refresh.disabled = false; } }
 }
 bind('inspect-project', inspectProjectLint);
 lintScope.addEventListener('change', () => {
@@ -980,7 +1005,7 @@ function renderAnalysis(snapshot: Analysis) {
       setAttribute(actions, 'aria-label', m('Code actions for {message}', { message: diagnostic.message }));
       group.append(actions);
     }
-    group.append(diagnosticCopyButton(row, workspaceRoot, { iconButton, current, notice, announce }));
+    group.append(diagnosticCopyButton(row, workspaceRoot, { ...reportActions, current }));
     if (context) {
       context.id = `diagnostic-context-${contextIndex++}`; context.hidden = true;
       const toggle = iconButton('chevronRight', m('Compiler details'), checked(() => {
@@ -1967,6 +1992,7 @@ async function showApproval(c: Conversation, reviewId: string, method: string, p
           () => openReviewedReceipt(id, review, () => current() && c === selected), 'quiet-button'));
       }
       if (approved && kind === 'source' && typeof args.path === 'string') {
+        if (response.success === true) invalidateSavedLint([args.path]);
         await refreshFiles();
         if (!switching && args.path === currentPath && !dirty()) {
           await replaceDocument(() => api<SourceFile>('workspace.read', { path: args.path }));
@@ -2291,6 +2317,7 @@ async function renameCurrentFile() {
   if (!next || next === currentPath) return;
   const from = currentPath;
   await api('workspace.rename', { from, to: next });
+  invalidateSavedLint([from, next]);
   tabs.rename(from, next);
   currentPath = next;
   editor.document(next);
@@ -2303,6 +2330,7 @@ async function deleteCurrentFile() {
   const target = currentPath;
   if (await dialog(m('Delete {path}?', { path: target }), node('p', '', m('This removes the file from disk immediately.')), [{ value: 'cancel', label: m('Cancel') }, { value: 'delete', label: m('Delete'), primary: true }]) !== 'delete') return;
   await api('workspace.delete', { path: target });
+  invalidateSavedLint([target]);
   await closeTab(target);
   await refreshFiles();
   announce(m('Deleted {path}', { path: target }));
@@ -2405,6 +2433,7 @@ async function restoreCheckpointDialog() {
   const chosen = picked.value;
   if (res !== 'restore' || !chosen) return;
   await api('checkpoint.restore', { id: chosen.id });
+  invalidateSavedLint(chosen.paths);
   await refreshFiles();
   if (chosen.paths.includes(currentPath)) {
     const file = await api<SourceFile>('document.read', { path: currentPath });
@@ -2759,7 +2788,7 @@ const commandRegistry = new CommandRegistry([
   control('run-settings', m('Execution options')), control('preview-run', m('Inspect run plan')),
   control('architecture-toggle', m('Source architecture')), control('project-refresh', m('Refresh project')),
   control('language-status', m('Show module diagnostics')), control('theme', m('Change color theme')),
-  command('lint.project', m('Inspect project with linter'), '', inspectProjectLint, everywhere, () => !lintBusy),
+  command('lint.project', m('Inspect project with linter'), '', inspectProjectLint, everywhere, () => !lintRun),
   control('agent-connect', m('Connect agent')), control('agent-login', m('Sign in'), '', everywhere, () => !!sessionFor(selected)),
   control('new-thread', m('New conversation')),
   command('agent.switchConversation', m('Switch conversation'), '', () => { setPane('agent'); picker.focus(); }, everywhere, () => conversations.size > 1), control('agent-stop', m('Stop agent turn'), '', everywhere, () => selected.turn !== null),
@@ -2881,7 +2910,7 @@ onSessionChange(state => {
   }
   if (!unlocked) {
     moduleFilters.invalidate(true);
-    ++lintRun; setLintReport(null); lintBusy = false; lintFilters.clear(); showDiagnosticScope(false);
+    lintRun = null; setLintReport(null); lintFilters.clear(); showDiagnosticScope(false);
     $<HTMLButtonElement>('inspect-project').disabled = false;
     $('lint-summary').replaceChildren();
     navigationRequests.invalidate(); navigation.clear(); updateNavigation();

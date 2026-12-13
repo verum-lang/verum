@@ -1,5 +1,5 @@
 import { m, setAttribute, setText, t, type Content } from './i18n.ts';
-import { diagnosticDetails, type Diagnostic, type Range } from './language.ts';
+import { diagnosticDetails, type Diagnostic, type Position } from './language.ts';
 import { workspaceFilePath } from './project-tree.ts';
 
 export const diagnosticLevels = ['Error', 'Warning', 'Information', 'Hint'] as const;
@@ -39,39 +39,49 @@ function reportPath(path: string, root: string): string {
   return relative;
 }
 
-function position(range: Range) {
-  return String(range.start.line + 1) + ':' + String(range.start.character + 1);
+export function diagnosticPosition(position: Position) {
+  return String(position.line + 1) + ':' + String(position.character + 1);
 }
 
 // Serialize only this finding's compiler fields. Do not copy DOM text, editor
 // contents, source hashes, navigation URIs or arbitrary diagnostic data.
 export function diagnosticReport(row: Row, root: string): string {
   const { diagnostic, path, label } = row;
+  return findingReport(path, root, {
+    label, code: diagnostic.code, position: diagnostic.range.start, message: diagnostic.message,
+    details: diagnosticDetails(diagnostic), relatedInformation: diagnostic.relatedInformation,
+  });
+}
+
+export function findingReport(path: string, root: string, finding: {
+  label: Content; code?: string | number; position: Position | null; message: Content;
+  details: ReturnType<typeof diagnosticDetails>; relatedInformation?: Diagnostic['relatedInformation'];
+}) {
   const owner = reportPath(path, root);
-  const title = diagnostic.code == null ? t(label) : t(label) + ' ' + diagnostic.code;
-  const lines = [title + ' · ' + owner + ':' + position(diagnostic.range), diagnostic.message];
-  for (const detail of diagnosticDetails(diagnostic)) {
+  const title = t(finding.label) + (finding.code == null ? '' : ' ' + finding.code);
+  const suffix = finding.position ? ':' + diagnosticPosition(finding.position) : '';
+  const lines = [title + ' · ' + owner + suffix, t(finding.message)];
+  for (const detail of finding.details) {
     lines.push('', t(detail.title), ...detail.lines.map(line => '• ' + line));
   }
-  if (diagnostic.relatedInformation?.length) {
+  if (finding.relatedInformation?.length) {
     lines.push('', t(m('Related locations')));
-    for (const { location, message } of diagnostic.relatedInformation) {
+    for (const { location, message } of finding.relatedInformation) {
       const file = location.uri ? reportPath(location.uri, root) : owner;
-      lines.push('• ' + file + ':' + position(location.range) + ' · ' + message);
+      lines.push('• ' + file + ':' + diagnosticPosition(location.range.start) + ' · ' + message);
     }
   }
   // Compiler messages may themselves quote local file URIs.
   return lines.join('\n').replace(/\bfile:\/[^\s<>"']+/gi, uri => reportPath(uri, root));
 }
 
-type CopyActions = {
+type ReportActions = {
   iconButton: (name: 'copy', label: Content, action: () => Promise<void>) => HTMLButtonElement;
-  current: () => boolean;
   notice: (message: Content) => void;
   announce: (message: Content) => void;
 };
 
-function reportButton(actions: Omit<CopyActions, 'current'>, label: Content,
+function reportButton(actions: ReportActions, label: Content,
     report: () => { text: string; success: Content } | undefined) {
   const copy = actions.iconButton('copy', label, async () => {
     if (copy.getAttribute('aria-busy') === 'true') return;
@@ -94,7 +104,7 @@ function reportButton(actions: Omit<CopyActions, 'current'>, label: Content,
   return copy;
 }
 
-export function diagnosticCopyButton(row: Row, root: string, actions: CopyActions) {
+export function diagnosticCopyButton(row: Row, root: string, actions: ReportActions & { current: () => boolean }) {
   const copy = reportButton(actions, m('Copy diagnostic'), () => actions.current()
     ? { text: diagnosticReport(row, root), success: m('Diagnostic copied') } : undefined);
   setAttribute(copy, 'aria-label', m('Copy diagnostic for {message}', { message: row.diagnostic.message }));
@@ -131,29 +141,43 @@ export function diagnosticFilterControls(controls: HTMLElement, changed: () => v
   return { query, severity, clear };
 }
 
-export function moduleDiagnosticFilters(controls: HTMLElement, status: HTMLElement,
-    actions: Omit<CopyActions, 'current'>) {
-  const { query, severity, clear } = diagnosticFilterControls(controls, refresh);
-  let snapshot: { rows: Row[]; root: string; current: () => boolean; changed: Changed } | undefined;
-  const visible: Row[] = [];
+// Each scope publishes only its rendered selection. Format it on demand so
+// the clipboard uses the current locale and never reads text from the DOM.
+export function visibleDiagnosticCopy(controls: HTMLElement, id: string, actions: ReportActions) {
+  let selected: { current: () => boolean; reports: () => string[] } | undefined;
   const copy = reportButton(actions, m('Copy visible diagnostics'), () => {
-    if (!snapshot?.current() || controls.hidden || !visible.length) return undefined;
-    const { root } = snapshot;
-    return {
-      text: visible.map(row => diagnosticReport(row, root)).join('\n\n'),
-      success: m('Diagnostics copied ({count})', { count: visible.length }),
-    };
+    if (copy.disabled || !copy.isConnected || copy.closest('[hidden], [inert]')) return undefined;
+    if (!selected?.current()) return undefined;
+    const rows = selected.reports();
+    if (!rows.length) return undefined;
+    return { text: rows.join('\n\n'), success: m('Diagnostics copied ({count})', { count: rows.length }) };
   });
-  copy.id = 'diagnostic-copy-visible';
+  copy.id = id;
   copy.disabled = true;
   controls.append(copy);
 
+  function update() { copy.disabled = controls.hidden || !selected; }
+  return {
+    show(count: number, current: () => boolean, reports: () => string[]) {
+      selected = count ? { current, reports } : undefined;
+      update();
+    },
+    clear() { selected = undefined; update(); },
+    setActive(active: boolean) { controls.hidden = !active; update(); },
+  };
+}
+
+export function moduleDiagnosticFilters(controls: HTMLElement, status: HTMLElement, actions: ReportActions) {
+  const { query, severity, clear } = diagnosticFilterControls(controls, refresh);
+  const copy = visibleDiagnosticCopy(controls, 'diagnostic-copy-visible', actions);
+  let snapshot: { rows: Row[]; root: string; current: () => boolean; changed: Changed } | undefined;
+
   function refresh() {
     if (!snapshot?.current()) return;
-    const { rows, changed } = snapshot;
+    const { rows, root, current, changed } = snapshot;
     const filter = diagnosticFilter(query.value, Number(severity.value));
     const local: Diagnostic[] = [];
-    visible.length = 0;
+    const visible: Row[] = [];
     for (const row of rows) {
       const hidden = !filter.matches(row.text, row.level);
       if (row.element.hidden !== hidden) row.element.hidden = hidden;
@@ -163,7 +187,7 @@ export function moduleDiagnosticFilters(controls: HTMLElement, status: HTMLEleme
       if (row.local && (!hidden || controls.hidden)) local.push(row.diagnostic);
     }
     const total = rows.length;
-    copy.disabled = controls.hidden || !visible.length;
+    copy.show(visible.length, current, () => visible.map(row => diagnosticReport(row, root)));
     status.hidden = false;
     status.classList.toggle('sr-only', visible.length !== 0);
     setText(status, total === 0 ? m('No module diagnostics') : visible.length === 0 ? m('No matching findings')
@@ -173,20 +197,18 @@ export function moduleDiagnosticFilters(controls: HTMLElement, status: HTMLEleme
 
   return {
     show(rows: Row[], root: string, current: () => boolean, changed: Changed) {
-      visible.length = 0;
-      copy.disabled = true;
+      copy.clear();
       snapshot = { rows, root, current, changed };
       refresh();
     },
     setProjectScope(project: boolean) {
       if (controls.hidden === project) return;
-      controls.hidden = project;
+      copy.setActive(!project);
       refresh();
     },
     invalidate(resetFilters = false) {
       snapshot = undefined;
-      visible.length = 0;
-      copy.disabled = true;
+      copy.clear();
       status.hidden = true;
       status.textContent = '';
       if (resetFilters) clear();

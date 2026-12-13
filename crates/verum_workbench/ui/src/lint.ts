@@ -1,4 +1,4 @@
-import { diagnosticFilter, diagnosticLevels, diagnosticText } from './diagnostics.ts';
+import { diagnosticFilter, diagnosticLevels, diagnosticText, findingReport } from './diagnostics.ts';
 import { m, setText, t } from './i18n.ts';
 import type { Position } from './language.ts';
 
@@ -11,6 +11,10 @@ export type LintReport = { schema_version: number; files: LintFile[] };
 export function lintLevel(finding: LintFinding | null) {
   if (!finding) return 1;
   return diagnosticLevels[finding.severity - 1] ? finding.severity : 3;
+}
+
+export function lintMessage(finding: LintFinding | null) {
+  return finding?.message ?? m('Source could not be parsed');
 }
 
 function lintSuggestion(finding: LintFinding | null) {
@@ -55,7 +59,7 @@ export function lintPage(report: LintReport, query: string, limit: number, level
     for (const finding of needsParseNotice ? [null, ...file.findings] : file.findings) {
       total++;
       const text = diagnosticText([file.path, finding?.rule ?? 'parse-error',
-        finding?.message ?? t(m('Source could not be parsed')), lintSuggestion(finding)].join(' '));
+        t(lintMessage(finding)), lintSuggestion(finding)].join(' '));
       if (!filter.matches(text, lintLevel(finding))) continue;
       matched++;
       if (shown < limit) { findings.push(finding); shown++; }
@@ -66,6 +70,18 @@ export function lintPage(report: LintReport, query: string, limit: number, level
     { shown, matched, total, parsed, files: report.files.length });
   const empty = !total ? m('No findings in saved sources') : !matched ? m('No matching findings') : null;
   return { groups, total, matched, parsed, shown, count: filter.count(matched, total), summary, empty };
+}
+
+/** Traverse only the groups included in this rendering, including synthetic parse notices. */
+export function lintReports(page: ReturnType<typeof lintPage>, root: string) {
+  return page.groups.flatMap(({ file, findings }) => findings.map(finding => {
+    const advice = lintSuggestion(finding);
+    return findingReport(file.path, root, {
+      label: m(diagnosticLevels[lintLevel(finding) - 1]), code: finding?.rule ?? 'parse-error',
+      position: finding?.position ?? null, message: lintMessage(finding),
+      details: advice ? [{ title: m('Suggested action'), lines: [advice] }] : [],
+    });
+  }));
 }
 
 /** Coverage belongs to the saved report. Filters and page changes leave it intact. */

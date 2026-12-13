@@ -2,9 +2,9 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
 import { NodeFilter, parseHTML } from 'linkedom';
-import { formatMessage, initializeLanguage, setLocale } from '../src/i18n.ts';
-import { diagnosticFilterControls } from '../src/diagnostics.ts';
-import { lintCoverage, lintPage, lintRow, type LintFinding, type LintReport } from '../src/lint.ts';
+import { formatMessage, initializeLanguage, setAttribute, setLocale, t } from '../src/i18n.ts';
+import { diagnosticFilterControls, visibleDiagnosticCopy } from '../src/diagnostics.ts';
+import { lintCoverage, lintPage, lintReports, lintRow, type LintFinding, type LintReport } from '../src/lint.ts';
 import { editFileText } from '../src/source.ts';
 
 test('one editor transaction preserves untouched mixed endings and UTF-16 positions', () => {
@@ -172,4 +172,120 @@ test('lint guidance is accessible plain text and cannot introduce an edit or dup
   assert.equal(actionable.row.querySelectorAll('button').length, 2);
   assert.notEqual(actionable.row.querySelector('dl')?.id, details.id);
   setLocale('en');
+});
+
+test('saved lint reports preserve file and row order, parser coverage, positions and distinct guidance', () => {
+  lintShell();
+  const advice: LintFinding = {
+    rule: 'todo-in-code', severity: 2, position: { line: 1, character: 4 },
+    message: 'Issue <Widget>', suggestion: '  Replace file:///root/mod.vr with <Action>  ',
+    edits: [{ newText: 'private replacement' }],
+  };
+  const error = { ...advice, rule: 'parse-error', severity: 1, message: 'Syntax', suggestion: ' Syntax ', position: null };
+  const report: LintReport = { schema_version: 1, files: [
+    { path: 'z.vr', source_hash: 'secret', parsed: false, findings: [advice] },
+    { path: 'src\\a.vr', source_hash: 'hidden', parsed: false, findings: [error, error, advice] },
+    { path: '../outside.vr', source_hash: 'hidden', parsed: true, findings: [{ ...advice, severity: 7 }] },
+  ] };
+  const first = lintPage(report, '', 4);
+  const warning = 'Warning todo-in-code · z.vr:2:5\nIssue <Widget>\n\nSuggested action\n• Replace mod.vr with <Action>';
+  const syntax = 'Error parse-error · src/a.vr\nSyntax';
+  assert.deepEqual(lintReports(first, '/root'), [
+    'Error parse-error · z.vr\nSource could not be parsed', warning, syntax, syntax,
+  ]);
+  assert.deepEqual(lintReports(lintPage(report, 'replace <widget>', 2, 2), '/root'),
+    [warning, warning.replace('z.vr', 'src/a.vr')]);
+  assert.deepEqual(lintReports(lintPage(report, 'absent', 60), '/root'), []);
+  assert.deepEqual(lintReports(lintPage(report, 'outside', 60), '/root'),
+    [warning.replace('Warning', 'Information').replace('z.vr', 'File path unavailable')]);
+  setLocale('ru');
+  assert.deepEqual(lintReports(lintPage(report, 'разобрать', 60), '/root'),
+    ['Ошибка parse-error · z.vr\nНе удалось разобрать исходник']);
+  assert.deepEqual(lintReports(lintPage(report, 'z.vr', 60, 2), '/root'),
+    ['Предупреждение todo-in-code · z.vr:2:5\nIssue <Widget>\n\nРекомендация\n• Replace mod.vr with <Action>']);
+  setLocale('en');
+});
+
+test('visible reports reject inactive or retired pages, recover after denial and replace the saved selection', async () => {
+  const { document, window } = lintShell();
+  const app = document.getElementById('app')!;
+  app.hidden = false;
+  app.removeAttribute('inert');
+  const panel = document.getElementById('diagnostics-panel')!;
+  panel.hidden = false;
+  const controls = document.getElementById('lint-filters')!;
+  const writes: string[] = [], notices: string[] = [], announcements: string[] = [];
+  let writing: Promise<void> | undefined;
+  const copy = visibleDiagnosticCopy(controls, 'lint-copy-visible', {
+    iconButton(_, label, action) {
+      const button = document.createElement('button');
+      setAttribute(button, 'aria-label', label);
+      button.addEventListener('click', () => { writing = action(); });
+      return button;
+    },
+    notice: message => notices.push(t(message)),
+    announce: message => announcements.push(t(message)),
+  });
+  const button = document.getElementById('lint-copy-visible') as HTMLButtonElement;
+  function click() { button.dispatchEvent(new window.Event('click')); return writing; }
+  const saved = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  let denied = true;
+  const clipboard = { async writeText(text: string) {
+    if (denied) throw Error('private');
+    writes.push(text);
+  } };
+  Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { clipboard } });
+  try {
+    let current = true;
+    const page = (name: string) => lintPage({ schema_version: 1, files: [
+      { path: name, parsed: false, source_hash: 'secret', findings: [] },
+    ] }, '', 60);
+    const first = page('first.vr');
+    assert.ok(button.disabled);
+    copy.show(first.shown, () => current, () => lintReports(first, ''));
+    assert.ok(button.disabled);
+    await click();
+    copy.setActive(true);
+    assert.equal(button.disabled, false);
+    await click();
+    assert.match(notices.at(-1)!, /Check clipboard access/);
+    assert.equal(button.hasAttribute('aria-busy'), false);
+    denied = false;
+    await click();
+    assert.deepEqual(writes, ['Error parse-error · first.vr\nSource could not be parsed']);
+    panel.hidden = true;
+    await click();
+    panel.hidden = false;
+    copy.setActive(false);
+    assert.ok(button.disabled);
+    await click();
+    copy.setActive(true);
+    current = false;
+    await click();
+    copy.clear();
+    assert.ok(button.disabled);
+    await click();
+    copy.show(0, () => true, () => { throw Error('empty page'); });
+    assert.ok(button.disabled);
+    await click();
+    assert.equal(writes.length, 1);
+    assert.deepEqual(announcements, ['Diagnostics copied (1)']);
+    const second = page('new.vr');
+    copy.show(second.shown, () => true, () => lintReports(second, ''));
+    setLocale('ru');
+    assert.equal(button.getAttribute('aria-label'), 'Скопировать видимые сообщения');
+    await click();
+    assert.equal(writes[1], 'Ошибка parse-error · new.vr\nНе удалось разобрать исходник');
+    assert.equal(announcements[1], 'Скопировано сообщений (1)');
+    app.setAttribute('inert', '');
+    await click();
+    app.removeAttribute('inert');
+    controls.remove();
+    await click();
+    assert.equal(writes.length, 2);
+  } finally {
+    if (saved) Object.defineProperty(globalThis, 'navigator', saved);
+    else Reflect.deleteProperty(globalThis, 'navigator');
+    setLocale('en');
+  }
 });

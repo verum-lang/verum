@@ -17,6 +17,9 @@ const dependency: Diagnostic = { range, severity: 1, code: 'E407', message: 'une
 function fixture() {
   const { document, window } = parseHTML(shell);
   Object.assign(globalThis, { document, NodeFilter, Node: window.Node, Element: window.Element, CustomEvent: window.CustomEvent });
+  document.getElementById('app')!.hidden = false;
+  document.getElementById('app')!.removeAttribute('inert');
+  document.getElementById('diagnostics-panel')!.hidden = false;
   const controls = document.getElementById('diagnostic-filters')!;
   const query = controls.querySelector('input')!, select = controls.querySelector('select')!;
   const reset = controls.querySelector('button')!, status = document.getElementById('diagnostic-status')!;
