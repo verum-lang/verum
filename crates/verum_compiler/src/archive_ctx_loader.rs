@@ -2556,8 +2556,7 @@ impl<'a> ArchiveCtxCache<'a> {
         for item in user_module.items.iter() {
             collect_referenced_function_names(item, &mut harvest);
         }
-        let mut wanted: std::collections::HashSet<String> =
-            std::mem::take(&mut harvest.names);
+        let (mut wanted, _) = harvest.into_wanted();
         // TEXT-DEBUG-STATIC-1 wanted-pair: the codegen rewrites a
         // statically-Text `format_debug(&x)` call (the `f"{x:?}"`
         // desugar) to the concrete `format_debug_text` twin — but that
@@ -2751,8 +2750,7 @@ impl<'a> ArchiveCtxCache<'a> {
         for item in user_module.items.iter() {
             collect_referenced_function_names(item, &mut harvest);
         }
-        let mut wanted: std::collections::HashSet<String> =
-            std::mem::take(&mut harvest.names);
+        let (mut wanted, _) = harvest.into_wanted();
         if wanted.is_empty() {
             return Ok(0);
         }
@@ -3002,9 +3000,7 @@ impl<'a> ArchiveCtxCache<'a> {
                 collect_referenced_function_names(item, &mut harvest);
             }
         }
-        let bare_method_seeds = std::mem::take(&mut harvest.bare_methods);
-        let mut wanted: std::collections::HashSet<String> =
-            std::mem::take(&mut harvest.names);
+        let (mut wanted, bare_method_seeds) = harvest.into_wanted();
         // TEXT-DEBUG-STATIC-1 wanted-pair: the codegen rewrites a
         // statically-Text `format_debug(&x)` call (the `f"{x:?}"`
         // desugar) to the concrete `format_debug_text` twin — but that
@@ -5074,27 +5070,27 @@ fn harvest_names_in_pattern(
 /// reasoning was never applied.
 #[derive(Default)]
 pub(crate) struct Harvest {
-    /// Every name the archive filters consult.
-    names: std::collections::HashSet<String>,
-    /// Names used only as method selectors, independent of visit order.
-    bare_methods: std::collections::HashSet<String>,
+    /// Unqualified references and explicitly qualified paths.
+    names: HashSet<String>,
+    /// A binding shadows a value but never a selector on a receiver.
+    selectors: HashSet<String>,
 }
 
 impl Harvest {
     fn insert(&mut self, name: String) -> bool {
-        // A free reference and a method selector can share a spelling.
-        self.bare_methods.remove(&name);
         self.names.insert(name)
     }
 
-    /// Record a name that came from a bare method call.  It still
-    /// joins `names` — every consumer that filters on the wanted set
-    /// keeps seeing it; only the graph seed expansion reads the
-    /// distinction.
     fn insert_bare_method(&mut self, name: String) {
-        if self.names.insert(name.clone()) {
-            self.bare_methods.insert(name);
-        }
+        self.selectors.insert(name);
+    }
+
+    /// Only cap names used exclusively as methods, after removing locals
+    /// from value references and combining all files of the compilation.
+    fn into_wanted(mut self) -> (HashSet<String>, HashSet<String>) {
+        self.selectors.retain(|name| !self.names.contains(name));
+        self.names.extend(self.selectors.iter().cloned());
+        (self.names, self.selectors)
     }
 }
 
@@ -5246,19 +5242,8 @@ fn harvest_names_in_function(
             FunctionBody::Expr(expr) => harvest_names_in_expr(expr, &mut local),
         }
     }
-    for name in local.names {
-        if !bound.contains(&name) {
-            // A bare method name survives the local-binding filter as
-            // a bare method name: `xs.push(1)` harvests `push`, and
-            // dropping the provenance here would put it back into the
-            // unrestricted seed set.
-            if local.bare_methods.contains(&name) {
-                out.insert_bare_method(name);
-            } else {
-                out.insert(name);
-            }
-        }
-    }
+    out.names.extend(local.names.into_iter().filter(|name| !bound.contains(name)));
+    out.selectors.extend(local.selectors);
 }
 
 /// Collect the identifiers a pattern BINDS.

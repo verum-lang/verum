@@ -268,6 +268,48 @@ fn duration_methods_have_live_owner_bodies() {
 }
 
 #[test]
+fn a_local_binding_cannot_shadow_an_archive_method_selector() {
+    use verum_compiler::archive_ctx_loader::ArchiveCtxCache;
+    use verum_vbc::{
+        archive::ArchiveBuilder,
+        codegen::{CodegenConfig, VbcCodegen},
+        interpreter::Interpreter,
+    };
+    let provider = Parser::new(
+        "module sensor;
+         public type Reading is ();
+         implement Reading { public fn level(&self) -> Int { 42 } }
+         public fn sample() -> Reading { Reading }",
+    )
+    .parse_module()
+    .unwrap();
+    let unit = VbcCodegen::with_config(CodegenConfig::new("sensor"))
+        .compile_module(&provider)
+        .unwrap();
+    let mut builder = ArchiveBuilder::new();
+    builder.add_module("sensor", &unit, &[]).unwrap();
+    let archive = builder.finish();
+    let cache = ArchiveCtxCache::new(&archive);
+    for body in [
+        "let level = sample().level(); level",
+        "let level = 1; sample().level() + level - 1",
+    ] {
+        let source = format!("module app; mount sensor.sample; fn main() -> Int {{ {body} }}");
+        let app = Parser::new(&source).parse_module().unwrap();
+        let mut codegen = VbcCodegen::with_config(CodegenConfig::new("app"));
+        cache.apply_lazy_with_types(&mut codegen, &app, &[]).unwrap();
+        codegen.collect_unit_declarations(&[&app]).unwrap();
+        codegen.resolve_pending_imports();
+        codegen.compile_module_items(&app).unwrap();
+        let module = codegen.finalize_module().unwrap();
+        let entry = module.find_function_by_name("app.main").unwrap();
+        let mut vm = Interpreter::try_new_validated(module.into()).unwrap();
+        vm.run_global_ctors().unwrap();
+        assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(42));
+    }
+}
+
+#[test]
 fn shared_strings_do_not_publish_declarations() {
     use verum_compiler::archive_ctx_loader::ArchiveCtxCache;
     use verum_vbc::{
