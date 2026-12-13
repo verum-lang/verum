@@ -618,6 +618,10 @@ pub struct CompilationPipeline<'s> {
     /// `using [Context]` references can resolve across file boundaries.
     collected_contexts: List<Text>,
 
+    /// Manifest owner of the entry whose checked call targets are being lowered.
+    /// The output module name is independent of this lexical namespace.
+    checked_project_entry: Maybe<(verum_ast::FileId, Text)>,
+
     /// Type registry from type checking phase
     /// Contains inferred types for expressions, enabling codegen to use
     /// type information for things like closure parameter inference.
@@ -996,6 +1000,7 @@ impl<'s> CompilationPipeline<'s> {
             build_mode: BuildMode::Normal,
             stdlib_artifacts: None,
             collected_contexts: List::new(),
+            checked_project_entry: None,
             type_registry: None,
             resolved_call_targets: std::collections::HashMap::new(),
             deref_adjustments: std::collections::HashMap::new(),
@@ -1125,6 +1130,7 @@ impl<'s> CompilationPipeline<'s> {
             build_mode: BuildMode::StdlibBootstrap { config },
             stdlib_artifacts: None,
             collected_contexts: List::new(),
+            checked_project_entry: None,
             type_registry: None,
             resolved_call_targets: std::collections::HashMap::new(),
             deref_adjustments: std::collections::HashMap::new(),

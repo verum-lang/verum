@@ -5,7 +5,8 @@
 use std::sync::Arc;
 use anyhow::{anyhow, Result};
 use verum_ast::Module;
-use verum_vbc::codegen::{CodegenConfig, VbcCodegen};
+use verum_common::{List, Map, Text};
+use verum_vbc::codegen::{CodegenConfig, ItemFailurePolicy, VbcCodegen};
 use verum_vbc::module::VbcModule;
 
 /// Compile a standalone module with the same declaration and import rules as a cog.
@@ -15,7 +16,7 @@ pub fn compile_module_with_stdlib(
     propagate_test_attr: bool,
 ) -> Result<VbcModule> {
     compile_unit_with_stdlib(
-        module, &[], config, propagate_test_attr, |codegen| {
+        module, &[], &Map::new(), config, propagate_test_attr, |codegen| {
             if let Some(protocols) = crate::pipeline::protocol_seed::embedded_protocols() {
                 codegen.collect_protocol_definitions(protocols);
             }
@@ -34,6 +35,7 @@ pub fn compile_module_with_stdlib(
 pub(crate) fn compile_unit_with_stdlib(
     module: &Module,
     siblings: &[Arc<Module>],
+    owners: &Map<verum_ast::FileId, Text>,
     config: CodegenConfig,
     propagate_test_attr: bool,
     seed_protocols: impl FnOnce(&mut VbcCodegen) -> Result<()>,
@@ -103,7 +105,7 @@ pub(crate) fn compile_unit_with_stdlib(
     // the seeded stdlib).
     seed_protocols(&mut codegen)?;
 
-    emit_source_bodies(&mut codegen, module, siblings, propagate_test_attr, |_| {})?;
+    emit_source_bodies(&mut codegen, module, siblings, owners, propagate_test_attr, |_| {})?;
 
     let mut vbc_module = codegen
         .finalize_module()
@@ -127,31 +129,30 @@ pub(crate) fn emit_source_bodies(
     codegen: &mut VbcCodegen,
     entry: &Module,
     siblings: &[Arc<Module>],
+    owners: &Map<verum_ast::FileId, Text>,
     propagate_test_attr: bool,
     mark: impl Fn(&'static str),
 ) -> Result<()> {
-    let modules: Vec<_> = std::iter::once(entry).chain(siblings.iter().map(Arc::as_ref)).collect();
-    mark("collect_protocol_definitions");
-    for module in &modules {
-        codegen.collect_protocol_definitions(module);
-    }
-    mark("collect_non_protocol_declarations");
-    codegen.collect_unit_declarations(&modules)
+    let fallback = codegen.config().module_name.clone();
+    let files: List<_> = std::iter::once(entry)
+        .chain(siblings.iter().map(Arc::as_ref))
+        .map(|module| {
+            let owner = owners.get(&module.file_id).map_or(fallback.as_str(), Text::as_str);
+            (owner, module)
+        })
+        .collect();
+    // The owned declaration pass registers protocols across all selected files
+    // before collecting their types. Body emission must reuse the same roster.
+    mark("collect_owned_unit_declarations");
+    codegen.collect_owned_unit_declarations(&files)
         .map_err(|err| anyhow!("VBC codegen error (unit declarations): {err}"))?;
     mark("mark_user_defined_types");
-    for module in &modules {
+    for (_, module) in &files {
         codegen.mark_user_defined_types(module);
     }
-    mark("resolve_pending_imports");
-    codegen.resolve_pending_imports();
-    mark("compile_pending_default_methods");
-    codegen.compile_pending_default_methods()
-        .map_err(|err| anyhow!("VBC codegen error (default methods): {err}"))?;
     codegen.set_propagate_test_attr(propagate_test_attr);
-    mark("compile_module_items");
-    for module in modules {
-        codegen.compile_module_items(module)
-            .map_err(|err| anyhow!("VBC codegen error (source bodies): {err}"))?;
-    }
+    mark("compile_owned_unit_items");
+    codegen.compile_owned_unit_items(&files, ItemFailurePolicy::Strict)
+        .map_err(|err| anyhow!("VBC codegen error (source bodies): {err}"))?;
     Ok(())
 }

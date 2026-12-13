@@ -301,7 +301,6 @@ impl<'s> CompilationPipeline<'s> {
             return Ok(None);
         }
         use verum_ast::ItemKind;
-        use verum_vbc::codegen::VbcCodegen;
         fn mains(module: &Module) -> impl Iterator<Item = &verum_ast::FunctionDecl> {
             module.items.iter().filter_map(|item| match &item.kind {
                 ItemKind::Function(function) if function.name.name.as_str() == "main" => {
@@ -322,14 +321,16 @@ impl<'s> CompilationPipeline<'s> {
             main.body.is_some() && main.params.is_empty(),
             "No zero-argument main function in the project entry source"
         );
-        let owner = VbcCodegen::resolve_full_module_path(entry, "");
+        let owner = self.project_entry_owner(entry);
         let name = owner
             .as_ref()
             .map_or_else(|| "main".into(), |path| format!("{path}.main"));
-        for sibling in self.project_modules.values() {
+        for (path, sibling) in &self.project_modules {
             if sibling.file_id != entry.file_id
                 && mains(sibling).next().is_some()
-                && VbcCodegen::resolve_full_module_path(sibling, "") == owner
+                && owner.as_ref().is_some_and(|expected| {
+                    crate::owned_source_semantics::declared_owner(sibling, path.as_str()) == *expected
+                })
             {
                 anyhow::bail!("ambiguous entry point: another source also declares {name}");
             }

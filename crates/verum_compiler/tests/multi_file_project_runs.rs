@@ -255,3 +255,87 @@ fn selecting_a_test_without_a_source_root_does_not_import_its_neighbours() {
         assert!(pipeline.loaded_project_module_paths_for_testing().is_empty());
     }
 }
+
+fn checked_project(entry: &str, sibling: Option<&str>, flat: bool) -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        &root.join("verum.toml"),
+        "[cog]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+    );
+    let src = if flat { root.to_path_buf() } else { root.join("src") };
+    if let Some(source) = sibling {
+        write(&src.join("neighbor.vr"), source);
+    }
+    let input = src.join("main.vr");
+    write(&input, entry);
+    (dir, input)
+}
+
+#[test]
+fn headerless_entry_keeps_the_checked_owner_in_generic_calls() {
+    use verum_compiler::{CompilationPipeline, CompilerOptions, Session};
+
+    let source = r#"
+        type Payload is { value: Int };
+        type Parcel<T> is { value: T };
+        implement<T> Parcel<T> {
+            fn new(value: T) -> Parcel<T> { Parcel { value } }
+        }
+        fn main() {
+            let item = Parcel.new(Payload { value: 73 });
+            print(item.value.value);
+        }
+    "#;
+    let sibling = "public type Payload is { public other: Bool };";
+    let (_dir, input) = checked_project(source, Some(sibling), false);
+    let mut session = Session::new(CompilerOptions { input, ..Default::default() });
+    let result = CompilationPipeline::new_interpreter(&mut session).run_for_test().unwrap();
+    assert!(result.success(), "{}", result.stderr);
+    assert_eq!(result.stdout.trim(), "73");
+}
+
+#[test]
+fn checked_entry_supplies_local_type_arguments_to_archived_constructors() {
+    use verum_compiler::{CompilationPipeline, CompilerOptions, Session};
+
+    let source = r#"
+        mount core.base.memory.Shared;
+        type Payload is { a: Int, b: Int, c: Int, value: Int };
+        fn observe(owner: &Shared<Payload>) -> Int { owner.value }
+        fn main() {
+            let owner = Shared.new(Payload { a: 10, b: 20, c: 30, value: 73 });
+            print(observe(&owner));
+        }
+    "#;
+    let (_dir, input) = checked_project(source, None, true);
+    let mut session = Session::new(CompilerOptions { input, ..Default::default() });
+    let mut pipeline = CompilationPipeline::new_interpreter(&mut session);
+    let file = pipeline.phase_load_source().unwrap();
+    let parsed = pipeline.phase_parse(file).unwrap();
+    let image = pipeline.compile_test_unit_to_vbc(parsed).unwrap();
+    for name in ["sample.main.observe", "sample.main.main"] {
+        assert!(image.find_function_by_name(name).is_some(), "{name}");
+    }
+}
+
+#[test]
+fn a_sibling_cannot_supply_a_missing_qualified_type_by_leaf_name() {
+    use verum_compiler::{CompilationPipeline, CompilerOptions, Session};
+
+    let source = r#"
+        fn observe(owner: sample.missing.Payload) -> Int { owner.value }
+        fn main() {}
+    "#;
+    let sibling = "public type Payload is { public value: Int };";
+    let (_dir, input) = checked_project(source, Some(sibling), false);
+    let mut session = Session::new(CompilerOptions { input, ..Default::default() });
+    let mut pipeline = CompilationPipeline::new_interpreter(&mut session);
+    let file = pipeline.phase_load_source().unwrap();
+    let parsed = pipeline.phase_parse(file).unwrap();
+    let Err(error) = pipeline.compile_test_unit_to_vbc(parsed) else {
+        panic!("bound sample.missing.Payload to sample.neighbor.Payload");
+    };
+    let message = format!("{error:#}\n{}", session.format_diagnostics());
+    assert!(message.contains("Payload"), "{message}");
+}

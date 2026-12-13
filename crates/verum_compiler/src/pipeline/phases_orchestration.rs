@@ -229,6 +229,7 @@ impl<'s> CompilationPipeline<'s> {
     /// resolutions to the AST without &mut plumbing through eight
     /// upstream phases.
     pub(super) fn phase_type_check(&mut self, module: &Module) -> Result<()> {
+        self.checked_project_entry = None;
         debug!("Type checking module");
 
         // Safety-gate pre-pass. Still invoked here (in addition to the
@@ -453,6 +454,7 @@ impl<'s> CompilationPipeline<'s> {
         // Its own lexical declarations and mounts still belong to the registry
         // used for type checking, under the same owner as in check_project.
         let mut current_module_path_str = String::new();
+        let mut project_entry = false;
         if let Some(source) = source
             && let Some(file_path) = &source.path
         {
@@ -460,6 +462,7 @@ impl<'s> CompilationPipeline<'s> {
             current_module_path_str = if let Some(dir) = entry.parent()
                 && let Some(root) = Self::nearest_manifest_root(dir).filter(|root| Self::owns_source_dir(root, dir))
             {
+                project_entry = true;
                 Self::project_module_path_for(root, &Self::project_prefix_for(root), &entry)
             } else {
                 verum_modules::ModulePath::for_source_file(&src_root, "", &entry).to_string()
@@ -847,6 +850,10 @@ impl<'s> CompilationPipeline<'s> {
         // resolution sites have been instrumented yet — codegen
         // falls through to the cascade which is the existing
         // happy-path behaviour.
+        // A top-level script keeps its anonymous __verum_script_main wrapper.
+        if project_entry && !module.is_script() {
+            self.checked_project_entry = Some((module.file_id, current_module_path_str.into()));
+        }
         self.resolved_call_targets = checker.take_resolved_call_targets();
         self.deref_adjustments = checker.take_deref_adjustments();
 

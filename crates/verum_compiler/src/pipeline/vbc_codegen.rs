@@ -27,27 +27,42 @@ use anyhow::Result;
 use tracing::debug;
 
 use verum_ast::Module;
-use verum_common::{Map, Text};
+use verum_common::{List, Map, Maybe, Text};
 use verum_vbc::codegen::{CodegenConfig, TierContext, VbcCodegen};
 use verum_vbc::module::VbcModule;
 
 use super::CompilationPipeline;
 
+struct CodegenSources {
+    entry: Module,
+    siblings: List<Arc<Module>>,
+    owners: Map<verum_ast::FileId, Text>,
+}
+
 impl<'s> CompilationPipeline<'s> {
+    /// Use the same entry owner for staged code, VBC signatures and entry selection.
+    pub(super) fn project_entry_owner(&self, entry: &Module) -> Maybe<Text> {
+        self.checked_project_entry.as_ref()
+            .filter(|(file, _)| *file == entry.file_id)
+            .map(|(_, owner)| owner.clone())
+            .or_else(|| VbcCodegen::resolve_full_module_path(entry, "").map(Into::into))
+    }
+
     fn materialize_codegen_sources(
         &self,
         entry: &Module,
         original_entry: Option<&Module>,
-    ) -> Result<(Module, Vec<Arc<Module>>)> {
+    ) -> Result<CodegenSources> {
         use crate::meta::const_lowering::ConstLowering;
         let target = self.session.cfg_evaluator().config().clone();
         let mut units = vec![(
-            VbcCodegen::resolve_full_module_path(entry, "main").unwrap_or_else(|| "main".into()),
+            self.project_entry_owner(entry).map_or_else(|| "main".into(), |owner| owner.to_string()),
             self.session.get_source(entry.file_id).map(|source| source.name.to_string()).unwrap_or_else(|| "entry source".into()),
             entry.clone(),
         )];
         for (owner, module) in &self.project_modules {
             if module.file_id == entry.file_id { continue; }
+            let owner = crate::owned_source_semantics::declared_owner(module, owner.as_str());
             units.push((owner.to_string(), self.session.get_source(module.file_id)
                 .map(|source| source.name.to_string()).unwrap_or_else(|| owner.to_string()), module.as_ref().clone()));
         }
@@ -91,6 +106,13 @@ impl<'s> CompilationPipeline<'s> {
                 })?;
             }
         }
+        let mut owners = Map::new();
+        for (owner, _, module) in &units {
+            anyhow::ensure!(
+                owners.insert(module.file_id, owner.clone()).is_none(),
+                "multiple source owners for file {:?}", module.file_id,
+            );
+        }
         let materialized = if let Some(index) = units.iter().position(|(_, _, module)| module.file_id == entry.file_id) {
             units.remove(index).2
         } else {
@@ -99,7 +121,7 @@ impl<'s> CompilationPipeline<'s> {
             inactive
         };
         let siblings = units.into_iter().map(|(_, _, module)| Arc::new(module)).collect();
-        Ok((materialized, siblings))
+        Ok(CodegenSources { entry: materialized, siblings, owners })
     }
 
     /// Check and lower a compilation unit whose items may originate in
@@ -108,9 +130,10 @@ impl<'s> CompilationPipeline<'s> {
         let mut checked = parsed.clone();
         self.check_parsed_module(&mut checked)?;
         self.apply_resolved_call_targets(&mut checked);
-        let (entry, siblings) = self.materialize_codegen_sources(&checked, Some(&parsed))?;
+        let CodegenSources { entry, siblings, owners } =
+            self.materialize_codegen_sources(&checked, Some(&parsed))?;
         crate::single_module::compile_unit_with_stdlib(
-            &entry, &siblings, CodegenConfig::new("test").with_target(self.session.target_config().clone()), true,
+            &entry, &siblings, &owners, CodegenConfig::new("test").with_target(self.session.target_config().clone()), true,
             |codegen| self.seed_codegen_sources(codegen, &entry, &siblings),
         ).map(Arc::new)
     }
@@ -118,7 +141,8 @@ impl<'s> CompilationPipeline<'s> {
     pub(super) fn compile_ast_to_vbc(&self, module: &Module) -> Result<Arc<VbcModule>> {
         // This path can be entered in runtime-only mode. A staged computation
         // still requires original-source admission before its body is erased.
-        let (materialized, sibling_modules) = self.materialize_codegen_sources(module, None)?;
+        let CodegenSources { entry: materialized, siblings: sibling_modules, owners } =
+            self.materialize_codegen_sources(module, None)?;
         let module = &materialized;
         // Phase 4.4: Dependent-type verification at module boundary.
         // The `DependentVerifier` orchestrator dispatches accumulated
@@ -500,12 +524,10 @@ impl<'s> CompilationPipeline<'s> {
         // explicitly — the name harvest that decides what is registered
         // from the archive is otherwise blind to every mount that lives
         // in a sibling file.
-        let siblings: Vec<std::sync::Arc<Module>> =
-            self.project_modules.values().cloned().collect();
         let (fn_modules, type_modules) = cache.apply_lazy_with_types(
             &mut codegen,
             module,
-            &siblings,
+            &sibling_modules,
         )?;
         tracing::debug!(
             target: "compile_ast_to_vbc",
@@ -541,7 +563,7 @@ impl<'s> CompilationPipeline<'s> {
         // archive descriptor before a user implementation can select that head.
         self.seed_codegen_sources(&mut codegen, module, &sibling_modules)?;
         crate::single_module::emit_source_bodies(
-            &mut codegen, module, &sibling_modules, true, |phase| { step_mark!(phase); },
+            &mut codegen, module, &sibling_modules, &owners, true, |phase| { step_mark!(phase); },
         )?;
         step_mark!("compile_module_items DONE");
         if trace_path {
