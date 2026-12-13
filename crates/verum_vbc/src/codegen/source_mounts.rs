@@ -53,8 +53,8 @@ pub(super) fn visit_named_mounts(
 pub struct SourceExports {
     pub(super) ambiguous_variants: HashSet<String>,
     modules: HashMap<String, ModuleExports>,
-    // A bootstrap resolver may supply a type export before its facade's AST
-    // is available. Its exact target remains an edge in the type namespace.
+    // Both bootstrap and archive imports can precede the facade's AST.
+    // Only the terminal descriptor determines whether an edge names a type.
     nominal_reexports: Map<Text, Set<Text>>,
 }
 
@@ -556,12 +556,16 @@ impl VbcCodegen {
         })
     }
 
-    pub(super) fn retain_bootstrap_type_export(&mut self, written: &str, declared: &str) {
+    /// Keep a public, qualified export edge without assigning a type ID or
+    /// publishing a bare name. Resolution still checks the terminal owner and
+    /// visibility, including for chains that cross several archive entries.
+    pub fn retain_nominal_reexport(&mut self, written: &str, declared: &str) {
+        if written == declared { return; }
         self.source_exports.nominal_reexports.entry(written.into())
             .or_default().insert(declared.into());
     }
 
-    fn bootstrap_type_exports<'a>(&'a self, path: &'a str) -> impl Iterator<Item = &'a Text> {
+    fn nominal_reexports<'a>(&'a self, path: &'a str) -> impl Iterator<Item = &'a Text> {
         let key = Text::from(path);
         self.source_exports.nominal_reexports.get(&key).into_iter().flatten()
             .chain(self.dependency_source_exports.as_ref()
@@ -811,33 +815,34 @@ impl VbcCodegen {
     /// export from an unresolved named re-export. Selection still happens below.
     fn export_namespaces(&self, path: &str) -> BTreeSet<DeclarationNamespace> {
         let mut found = BTreeSet::new();
-        let mut pending = vec![(path.to_owned(), true)];
+        let mut pending = vec![(path.to_owned(), true, false)];
         let mut visited = HashSet::new();
-        while let Some((path, include_declarations)) = pending.pop() {
-            if !visited.insert((path.clone(), include_declarations)) { continue; }
+        while let Some((path, include_declarations, type_only)) = pending.pop() {
+            if !visited.insert((path.clone(), include_declarations, type_only)) { continue; }
             let Some((owner, name)) = path.rsplit_once('.') else { continue };
             let Some(source) = self.source_export_scope(owner) else {
-                if self.bootstrap_type_exports(&path).next().is_some() {
-                    found.insert(DeclarationNamespace::Type);
-                }
+                // A public mount may denote only a value. Its existence cannot
+                // establish a type or mask an unresolved named re-export.
+                pending.extend(self.nominal_reexports(&path).map(|target| (target.to_string(), true, true)));
                 if self.type_name_to_id.get(&path).and_then(|id| self.type_by_id(*id))
                     .and_then(|ty| self.type_declaration_identity(ty)).is_some_and(|key| key.as_str() == path)
                 { found.insert(DeclarationNamespace::Type); }
-                if self.archive_value_category(&path).is_some() { found.insert(DeclarationNamespace::Value); }
+                if !type_only && self.archive_value_category(&path).is_some() { found.insert(DeclarationNamespace::Value); }
                 continue;
             };
             if include_declarations && let Some(declarations) = source.declarations.get(name) {
                 found.extend(declarations.iter().filter(|declaration|
                     declaration.category != DeclarationCategory::Namespace
                         || self.source_export_scope(&declaration.target).is_some())
-                    .map(|declaration| declaration.category.namespace()));
+                    .map(|declaration| declaration.category.namespace())
+                    .filter(|namespace| !type_only || *namespace == DeclarationNamespace::Type));
             }
             if let Some(targets) = source.named.get(name) {
-                pending.extend(targets.iter().map(|target| (target.select(self, owner).into_string(), true)));
+                pending.extend(targets.iter().map(|target| (target.select(self, owner).into_string(), true, type_only)));
             }
             pending.extend(source.globs.iter()
-                .map(|module| (format!("{}.{name}", module.select(self, owner)), true)));
-            pending.extend(source.public_children.iter().map(|child| (format!("{child}.{name}"), false)));
+                .map(|module| (format!("{}.{name}", module.select(self, owner)), true, type_only)));
+            pending.extend(source.public_children.iter().map(|child| (format!("{child}.{name}"), false, type_only)));
         }
         found
     }
@@ -883,7 +888,7 @@ impl VbcCodegen {
             let Some((owner, name)) = path.rsplit_once('.') else { continue };
             let Some(source) = self.source_export_scope(owner) else {
                 if namespace == DeclarationNamespace::Type {
-                    pending.extend(self.bootstrap_type_exports(&path)
+                    pending.extend(self.nominal_reexports(&path)
                         .map(|target| (target.to_string(), true, namespace)));
                 }
                 if namespace == DeclarationNamespace::Type
@@ -1116,6 +1121,10 @@ impl VbcCodegen {
             // a public same-named type's visibility through this path.
             let nominal = self.source_export_candidates_in(path, Some(scope), Some(DeclarationNamespace::Type));
             if nominal.inaccessible { return Err(format!("type mount `{path}` is inaccessible from `{consumer}`")); }
+            if nominal.declarations.len() > 1 {
+                return Err(format!("ambiguous type mount `{path}`: {}",
+                    nominal.declarations.keys().cloned().collect::<Vec<_>>().join(", ")));
+            }
             if let Some(key) = nominal.nominal() {
                 let Some(ty) = self.type_name_to_id.get(key).and_then(|id| self.type_by_id(*id)) else {
                     return Ok(None);

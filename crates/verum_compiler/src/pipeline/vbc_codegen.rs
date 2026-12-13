@@ -986,8 +986,15 @@ pub(crate) fn seed_reexport_type_aliases(
 ) {
     let mut reexport_type_aliases: std::collections::HashMap<String, String> =
         std::collections::HashMap::new();
-    for (_reexporting_mp, leaves) in metadata.module_reexports.iter() {
+    for (facade, leaves) in metadata.module_reexports.iter() {
         for (local_name, true_name, source_module) in leaves.iter() {
+            // The archive stores a directory group, but a public mount may
+            // name a type from a different declaring file inside that group.
+            // Retain the edge even when the public spelling did not change.
+            codegen.retain_nominal_reexport(
+                &format!("{facade}.{local_name}"),
+                &format!("{source_module}.{true_name}"),
+            );
             if local_name.as_str() == true_name.as_str() {
                 continue; // plain re-export, not a rename
             }
