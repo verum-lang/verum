@@ -2,7 +2,7 @@
 use verum_common::List;
 use verum_fast_parser::Parser;
 use verum_vbc::{
-    codegen::{CodegenConfig, VbcCodegen},
+    codegen::{CodegenConfig, CodegenErrorKind, CodegenResult, VbcCodegen},
     module::VbcModule,
     types::{TypeId, TypeRef},
 };
@@ -15,19 +15,28 @@ fn producer() -> (VbcModule, VbcCodegen) {
         r#"
 module alpha.adapters;
 type Unused is { data: Int };
-type Payload is { value: Int };
-type Stage<T> is { value: T };
-type Wrapped<I,F> is { owner: I, callback: F };
+public type Payload is { value: Int };
+public type Stage<T> is { value: T };
+public type Wrapped<I,F> is { owner: I, callback: F };
 implement<T> Stage<T> {
- fn transform<R, F: fn(T) -> R>(self, f: F) -> Wrapped<Self,F> { Wrapped { owner: self, callback: f } }
+ public fn transform<R, F: fn(T) -> R>(self, f: F) -> Wrapped<Self,F> { Wrapped { owner: self, callback: f } }
 }
-implement<I,F> Wrapped<I,F> { fn finish<C>(self) -> C { C.default() } }
+implement<I,F> Wrapped<I,F> { public fn finish<C>(self) -> C { C.default() } }
 "#,
     );
     let mut cg = VbcCodegen::with_config(CodegenConfig::new("alpha"));
     let module = cg.compile_module(&source).expect("producer");
     (module, cg)
 }
+
+// As in stdlib_bootstrap, import headers and layouts before the nominal pass.
+// Only that pass may assign consumer-local type IDs to imported declarations.
+fn import_declarations(cg: &mut VbcCodegen, producer: &VbcCodegen) {
+    cg.import_protocol_declarations(&producer.export_protocols());
+    cg.import_type_layouts(&producer.export_type_layouts());
+    cg.import_type_field_names(&producer.export_type_field_names());
+}
+
 fn consumer() -> (VbcModule, VbcCodegen) {
     let (provider, exported) = producer();
     let source = parse(
@@ -39,8 +48,7 @@ fn probe(stage: Stage<Payload>) -> Int { stage.transform(|x| x).finish<Int>() }
     );
     let mut cg = VbcCodegen::with_config(CodegenConfig::new("consumer"));
     cg.import_functions(&exported.export_functions());
-    cg.import_type_layouts(&exported.export_type_layouts());
-    cg.import_type_field_names(&exported.export_type_field_names());
+    import_declarations(&mut cg, &exported);
     cg.import_bootstrap_nominal_dependencies(&[&source], &[&provider])
         .expect("nominal boundary");
     cg.collect_unit_declarations(&[&source])
@@ -84,10 +92,7 @@ fn bootstrap_method_result_and_callable_bindings_remain_structural() {
             func_id, type_args, ..
         } = verum_vbc::bytecode::decode_instruction(&module.bytecode, &mut pc).expect("decode")
         {
-            if module
-                .band_reference_name(func_id)
-                .is_some_and(|n| n.ends_with("Wrapped.finish"))
-            {
+            if module.band_reference_name(func_id) == Some("alpha.adapters.Wrapped.finish") {
                 found.push(type_args);
             }
         }
@@ -116,13 +121,13 @@ fn default_producer(owner: &str) -> (VbcModule, VbcCodegen) {
     let source=parse(&r#"
 module alpha.adapters;
 type Unused is { data: Int };
-type Payload is { value: Int };
-type Wrapped<I,F> is { owner: I, callback: F };
-type Transform is protocol {
+public type Payload is { value: Int };
+public type Wrapped<I,F> is { owner: I, callback: F };
+public type Transform is protocol {
  type Item;
  fn transform<R,F: fn(Self.Item) -> R>(self,f:F) -> Wrapped<Self,F> { Wrapped { owner:self,callback:f } }
 };
-type Stage<T> is { value:T };
+public type Stage<T> is { value:T };
 implement<T> Transform for Stage<T> { type Item=T; }
 "#.replace("alpha",owner));
     let mut producer = VbcCodegen::with_config(CodegenConfig::new(owner));
@@ -147,17 +152,18 @@ fn staged_default_method_exports_its_compilation_unit_identity() {
     let descriptor = provider
         .functions
         .iter()
-        .find(|f| provider.strings.get(f.name) == Some("Stage.transform"))
+        .find(|f| provider.strings.get(f.name) == Some("alpha.adapters.Stage.transform"))
         .expect("default method");
     assert_eq!(
-        descriptor.origin_module, None,
-        "test reaches pre-file default pass"
+        descriptor
+            .origin_module
+            .and_then(|id| provider.get_string(id)),
+        Some("alpha.adapters"),
+        "inherited method must retain the source module of its implementation"
     );
-    assert!(
-        producer
-            .export_functions()
-            .contains_key("alpha.Stage.transform")
-    );
+    let exported = producer.export_functions();
+    assert_eq!(exported["alpha.adapters.Stage.transform"].id, descriptor.id);
+    assert!(!exported.contains_key("alpha.Stage.transform"));
 }
 
 #[test]
@@ -180,7 +186,10 @@ fn staged_default_method_remaps_only_its_source_owned_signature_in_both_orders()
         for registry in if reverse { [&ar, &br] } else { [&br, &ar] } {
             cg.import_functions(registry);
         }
-        let beta_before = cg.ctx_mut().functions["beta.Stage.transform"]
+        for producer in if reverse { [&ac, &bc] } else { [&bc, &ac] } {
+            import_declarations(&mut cg, producer);
+        }
+        let beta_before = cg.ctx_mut().functions["beta.adapters.Stage.transform"]
             .return_type
             .clone();
         cg.import_bootstrap_nominal_dependencies(
@@ -192,16 +201,16 @@ fn staged_default_method_remaps_only_its_source_owned_signature_in_both_orders()
             },
         )
         .expect("import");
-        let alpha_info = cg.ctx_mut().functions["alpha.Stage.transform"].clone();
+        let alpha_info = cg.ctx_mut().functions["alpha.adapters.Stage.transform"].clone();
         assert_eq!(
-            cg.ctx_mut().functions["beta.Stage.transform"].return_type,
+            cg.ctx_mut().functions["beta.adapters.Stage.transform"].return_type,
             beta_before,
             "foreign source-pool metadata must not be rewritten"
         );
         assert!(
             !cg.ctx_mut()
                 .archive_fn_param_types
-                .contains_key(&br["beta.Stage.transform"].id.0),
+                .contains_key(&br["beta.adapters.Stage.transform"].id.0),
             "unselected sibling is not certified in consumer pool"
         );
         let carried = cg.ctx_mut().archive_fn_param_types[&alpha_info.id.0].clone();
@@ -235,9 +244,9 @@ fn staged_default_method_remaps_only_its_source_owned_signature_in_both_orders()
             })
         );
         assert_eq!(carried[0], owner);
-        assert!(
-            matches!(&carried[1],TypeRef::Function{params,..} if matches!(&params[0],TypeRef::AssociatedProjection{base,..} if **base==owner))
-        );
+        assert!(matches!(&carried[1], TypeRef::Function { params, .. }
+                if matches!(params.as_slice(), [TypeRef::AssociatedProjection { base, assoc, .. }]
+                    if **base == owner && assoc == "Item")));
         assert_eq!(generic[1], Some(verum_vbc::types::TypeParamId(2)));
     }
 }
@@ -247,20 +256,20 @@ fn projected_consumer(
     associated: &str,
     target: &str,
     actual: &str,
-) -> (VbcModule, VbcCodegen) {
+) -> CodegenResult<VbcModule> {
     let source = parse(&format!(
         r#"
 module alpha.adapters;
-type Payload is {{ value:Int }};
-type Envelope<T> is {{ value:T }};
-type Stage<T> is {{ value:T }};
-type Wrapped<I,F> is {{ owner:I, callback:F }};
-type Transform is protocol {{
+public type Payload is {{ value:Int }};
+public type Envelope<T> is {{ value:T }};
+public type Stage<T> is {{ value:T }};
+public type Wrapped<I,F> is {{ owner:I, callback:F }};
+public type Transform is protocol {{
  type {associated};
  fn transform<R,F:fn(Self.{associated})->R>(self,f:F)->Wrapped<Self,F> {{ Wrapped {{owner:self,callback:f}} }}
 }};
 implement<T> Transform for Stage<T> {{ type {associated}={target}; }}
-implement<I,F> Wrapped<I,F> {{ fn finish<C>(self)->C {{ C.default() }} }}
+implement<I,F> Wrapped<I,F> {{ public fn finish<C>(self)->C {{ C.default() }} }}
 {extra}
 "#
     ));
@@ -269,9 +278,7 @@ implement<I,F> Wrapped<I,F> {{ fn finish<C>(self)->C {{ C.default() }} }}
         .collect_unit_declarations(&[&source])
         .expect("provider declarations");
     producer.resolve_pending_imports();
-    producer
-        .compile_pending_default_methods()
-        .expect("defaults");
+    producer.compile_pending_default_methods()?;
     producer
         .compile_items_into_state(&source)
         .expect("provider bodies");
@@ -281,13 +288,11 @@ implement<I,F> Wrapped<I,F> {{ fn finish<C>(self)->C {{ C.default() }} }}
     ));
     let mut cg = VbcCodegen::with_config(CodegenConfig::new("consumer"));
     cg.import_functions(&producer.export_functions());
-    cg.import_protocols(&producer.export_protocols());
+    import_declarations(&mut cg, &producer);
     cg.import_bootstrap_nominal_dependencies(&[&caller], &[&provider])
         .expect("nominal boundary");
-    cg.collect_unit_declarations(&[&caller])
-        .expect("declarations");
-    let module = cg.compile_function_bodies(&caller).expect("caller");
-    (module, cg)
+    cg.collect_unit_declarations(&[&caller])?;
+    cg.compile_function_bodies(&caller)
 }
 fn callable(module: &VbcModule) -> &verum_vbc::module::FunctionDescriptor {
     module
@@ -308,10 +313,7 @@ fn finish_witness(module: &VbcModule) -> List<TypeRef> {
             func_id, type_args, ..
         } = verum_vbc::bytecode::decode_instruction(&module.bytecode, &mut pc).expect("decode")
         {
-            if module
-                .band_reference_name(func_id)
-                .is_some_and(|n| n.ends_with("Wrapped.finish"))
-            {
+            if module.band_reference_name(func_id) == Some("alpha.adapters.Wrapped.finish") {
                 return type_args.into();
             }
         }
@@ -320,7 +322,8 @@ fn finish_witness(module: &VbcModule) -> List<TypeRef> {
 }
 #[test]
 fn default_associated_callable_parameter_reaches_the_following_method() {
-    let (module, _) = projected_consumer("", "Item", "T", "Stage<Payload>");
+    let module =
+        projected_consumer("", "Item", "T", "Stage<Payload>").expect("identity projection");
     let payload = nominal(&module, "Payload");
     assert_eq!(callable(&module).params[1].type_ref, payload);
     assert_eq!(callable(&module).return_type, payload);
@@ -336,7 +339,8 @@ fn default_associated_callable_parameter_reaches_the_following_method() {
 }
 #[test]
 fn arbitrary_nested_associated_binding_does_not_depend_on_iterator_names() {
-    let (module, _) = projected_consumer("", "Argument", "Envelope<T>", "Stage<Payload>");
+    let module = projected_consumer("", "Argument", "Envelope<T>", "Stage<Payload>")
+        .expect("nested projection");
     let TypeRef::Concrete(base) = nominal(&module, "Envelope") else {
         panic!("envelope")
     };
@@ -352,24 +356,49 @@ fn arbitrary_nested_associated_binding_does_not_depend_on_iterator_names() {
 }
 #[test]
 fn ambiguous_associated_binding_cannot_certify_a_callable() {
-    let extra =
-        "type Other is protocol { type Item; }; implement<T> Other for Stage<T> { type Item=Int; }";
-    let (module, _) = projected_consumer(extra, "Item", "T", "Stage<Payload>");
+    let extra = "public type Other is protocol { type Item; }; implement<T> Other for Stage<T> { type Item=Int; }";
+    let err = projected_consumer(extra, "Item", "T", "Stage<Payload>")
+        .expect_err("two incompatible Item declarations cannot select first");
+    assert_eq!(err.context.as_deref(), Some("in function probe"));
     assert!(
-        finish_witness(&module)[1].is_generic(),
-        "two incompatible Item declarations cannot select first"
+        matches!(&err.kind, CodegenErrorKind::TypeInference(message)
+            if message.contains("conflicting source argument evidence for `f` (argument 2)")
+                && message.contains("AssociatedProjection")
+                && message.contains("assoc: \"Item\"")),
+        "{err:?}"
     );
-}
-#[test]
-fn malformed_owner_arity_cannot_partially_instantiate_projection() {
-    let (module, _) = projected_consumer("", "Item", "T", "Stage<Payload,Int>");
-    assert!(finish_witness(&module)[1].is_generic());
 }
 
 #[test]
-fn recursive_associated_binding_remains_unknown() {
-    let (module, _) = projected_consumer("", "Item", "Self.Item", "Stage<Payload>");
-    assert!(finish_witness(&module)[1].is_generic());
+fn malformed_owner_arity_cannot_partially_instantiate_projection() {
+    let err = projected_consumer("", "Item", "T", "Stage<Payload,Int>")
+        .expect_err("Stage takes exactly one argument");
+    assert_eq!(
+        err.context.as_deref(),
+        Some("nominal application of 'alpha.adapters.Stage'")
+    );
+    assert!(
+        matches!(&err.kind, CodegenErrorKind::InvalidSourceSignature(message)
+            if message == "nominal application has 2 arguments for 1 declared parameters"),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn recursive_associated_binding_is_rejected_in_the_inherited_default() {
+    let err = projected_consumer("", "Item", "Self.Item", "Stage<Payload>")
+        .expect_err("Item cannot be defined in terms of itself");
+    assert!(
+        err.context
+            .as_deref()
+            .is_some_and(|ctx| ctx.starts_with("in inherited default Stage.transform ")),
+        "{err:?}"
+    );
+    assert!(
+        matches!(&err.kind, CodegenErrorKind::InvalidSourceSignature(message)
+            if message == "cyclic declared type equality"),
+        "{err:?}"
+    );
 }
 
 #[test]
