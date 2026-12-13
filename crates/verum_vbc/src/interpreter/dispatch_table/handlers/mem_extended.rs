@@ -279,6 +279,43 @@ fn write_owned_record(state: &mut InterpreterState, unaligned: bool) -> Interpre
     Ok(DispatchResult::Continue)
 }
 
+/// A shared scalar cast retains the register handle carrying its permissions.
+/// Resolve its exposed native cell for this instruction only. Neither the
+/// register handle nor the VM's tagged Value storage is a volatile address.
+fn volatile_scalar_address(
+    state: &mut InterpreterState,
+    reference: Value,
+    width: u8,
+    required: u16,
+) -> InterpreterResult<*mut u8> {
+    use super::cbgr_helpers::{live_register_slot, require_reference_capability};
+
+    let invalid = |message: &str| InterpreterError::InvalidOperand { message: message.into() };
+    let index = live_register_slot(state, reference)?;
+    require_reference_capability(state, reference, required)?;
+    let pointer = if let Some(index) = index {
+        let (address, _, bytes) = state.registers.exposed_scalar(index)
+            .ok_or_else(|| invalid("volatile access requires exposed scalar storage"))?;
+        if width > bytes {
+            return Err(invalid("volatile access exceeds the exposed scalar"));
+        }
+        address
+    } else if reference.is_fat_ref() {
+        reference.as_fat_ref().ptr()
+    } else if reference.is_thin_ref() {
+        reference.raw_thin_ref()?.ptr
+    } else {
+        value_as_addr(reference) as *mut u8
+    };
+    if pointer.is_null() {
+        return Err(InterpreterError::NullPointer);
+    }
+    if !matches!(width, 1 | 2 | 4 | 8) || !(pointer as usize).is_multiple_of(usize::from(width)) {
+        return Err(invalid("invalid volatile scalar width or alignment"));
+    }
+    Ok(pointer)
+}
+
 /// Validate both spans before the first observable access. Managed references
 /// and boxed owner slots cannot substitute for raw scalar storage.
 fn volatile_block(state: &mut InterpreterState, copy: bool) -> InterpreterResult<DispatchResult> {
@@ -1333,37 +1370,9 @@ fn mem_extended_body(
             let ptr_reg = read_reg(state)?;
             let size = read_u8(state)?;
             let val = state.get_reg(ptr_reg);
-            super::cbgr_helpers::require_reference_capability(state, val, crate::value::Capabilities::READ)?;
-            let ptr: *mut u8 = if val.is_fat_ref() {
-                val.as_fat_ref().ptr()
-            } else if val.is_thin_ref() {
-                val.raw_thin_ref()?.ptr
-            } else if val.is_regular_ptr() {
-                val.as_ptr()
-            } else if val.is_int() {
-                // A raw address fabricated as an Int and cast — the
-                // documented minority case.
-                val.as_i64() as *mut u8
-            } else {
-                // Anything else has no pointer reading. `as_i64()` on a
-                // Bool or a variant decodes the NaN box's payload bits as
-                // an address: `debug_assert!(self.is_int())` in a debug
-                // build, a wild pointer in release. Null is the honest
-                // answer, and every caller here already rejects null on
-                // the next line.
-                //
-                // The correct shape was already in the tree —
-                // `handlers/cbgr.rs:1718` guards with `is_int()` and
-                // falls to `null_mut()`. Paired implementations are an
-                // oracle: when one copy of a pattern is right, the
-                // question is why the others differ.
-                std::ptr::null_mut()
-            };
-            if ptr.is_null() {
-                return Err(InterpreterError::NullPointer);
-            }
-            // SAFETY: null-checked; caller supplies a pointer valid for
-            // `size`-byte reads (raw-pointer contract, mirrors DerefRaw).
+            let ptr = volatile_scalar_address(state, val, size, crate::value::Capabilities::READ)?;
+            // SAFETY: the cell is live, aligned and authorized for this access.
+            // External callers supply native storage valid for the requested reads.
             let value = unsafe {
                 match size {
                     1 => std::ptr::read_volatile(ptr) as i64,
@@ -1386,35 +1395,7 @@ fn mem_extended_body(
             let value_reg = read_reg(state)?;
             let size = read_u8(state)?;
             let val = state.get_reg(ptr_reg);
-            super::cbgr_helpers::require_reference_capability(state, val, crate::value::Capabilities::WRITE)?;
-            let ptr: *mut u8 = if val.is_fat_ref() {
-                val.as_fat_ref().ptr()
-            } else if val.is_thin_ref() {
-                val.raw_thin_ref()?.ptr
-            } else if val.is_regular_ptr() {
-                val.as_ptr()
-            } else if val.is_int() {
-                // A raw address fabricated as an Int and cast — the
-                // documented minority case.
-                val.as_i64() as *mut u8
-            } else {
-                // Anything else has no pointer reading. `as_i64()` on a
-                // Bool or a variant decodes the NaN box's payload bits as
-                // an address: `debug_assert!(self.is_int())` in a debug
-                // build, a wild pointer in release. Null is the honest
-                // answer, and every caller here already rejects null on
-                // the next line.
-                //
-                // The correct shape was already in the tree —
-                // `handlers/cbgr.rs:1718` guards with `is_int()` and
-                // falls to `null_mut()`. Paired implementations are an
-                // oracle: when one copy of a pattern is right, the
-                // question is why the others differ.
-                std::ptr::null_mut()
-            };
-            if ptr.is_null() {
-                return Err(InterpreterError::NullPointer);
-            }
+            let ptr = volatile_scalar_address(state, val, size, crate::value::Capabilities::WRITE)?;
             let v = raw_store_word(state.get_reg(value_reg));
             // SAFETY: null-checked; caller supplies a pointer valid for
             // `size`-byte writes (raw-pointer contract, mirrors DerefMutRaw).
@@ -1484,8 +1465,8 @@ fn mem_extended_body(
             if ptr.is_null() {
                 return Err(InterpreterError::NullPointer);
             }
-            // SAFETY: null-checked; caller supplies a pointer valid for
-            // `size`-byte reads (raw-pointer contract, mirrors DerefRaw).
+            // SAFETY: the cell is live, aligned and authorized for this access.
+            // External callers supply native storage valid for the requested reads.
             // A record read rebuilds the object from the flat payload the
             // store side laid down — the twin the tree was missing
             // (T1160). Bounded by the extent's room, exactly like

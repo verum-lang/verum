@@ -183,7 +183,64 @@ fn shared_local_storage_retains_its_write_restriction_after_a_raw_cast() {
         for module in variants(compile(program, unit)) {
             let entry = module.find_function_by_name("pointer_layout.probe").unwrap();
             let error = Interpreter::new(module.into()).execute_function(entry).unwrap_err();
-            assert!(matches!(error, verum_vbc::interpreter::InterpreterError::CapabilityDenied { .. }), "{error:?}");
+            use verum_vbc::value::Capabilities;
+            assert!(matches!(error,
+                verum_vbc::interpreter::InterpreterError::CapabilityDenied { required, actual }
+                    if required == u64::from(Capabilities::WRITE)
+                    && actual == u64::from(Capabilities::READ_ONLY.0)
+            ), "{error:?}");
+        }
+    }
+}
+
+#[test]
+fn volatile_reinterpretation_respects_the_exposed_local_extent() {
+    let program = r#"
+        fn byte() -> Byte {
+            let value: UInt32 = 0x01020304_u32;
+            let word = &checked value as *volatile UInt32;
+            let narrow = word as *volatile Byte;
+            @intrinsic("volatile_load", narrow)
+        }
+        fn wide() -> UInt32 {
+            let value: Byte = 19_u8;
+            let byte = &value as *volatile Byte;
+            let wide = byte as *volatile UInt32;
+            @intrinsic("volatile_load", wide)
+        }
+    "#;
+    for unit in [false, true] {
+        for module in variants(compile(program, unit)) {
+            let byte = module.find_function_by_name("pointer_layout.byte").unwrap();
+            let wide = module.find_function_by_name("pointer_layout.wide").unwrap();
+            let mut vm = Interpreter::try_new_validated(module.into()).unwrap();
+            let value = vm.execute_function(byte).unwrap();
+            assert_eq!(value.try_as_i64(), Some(i64::from(0x01020304_u32.to_ne_bytes()[0])));
+            let error = vm.execute_function(wide).unwrap_err();
+            assert!(matches!(error, verum_vbc::interpreter::InterpreterError::InvalidOperand {
+                ref message
+            } if message.contains("exceeds the exposed scalar")), "{error:?}");
+        }
+    }
+}
+
+#[test]
+fn misaligned_volatile_scalar_access_fails_before_touching_native_bytes() {
+    let program = r#"
+        fn fetch(p: *volatile UInt32) -> UInt32 { @intrinsic("volatile_load", p) }
+        fn put(p: *volatile mut UInt32) { @intrinsic("volatile_store", p, 73_u32); }
+    "#;
+    for module in variants(compile(program, true)) {
+        let mut words = [0x01020304_u32, 0x05060708];
+        let address = verum_vbc::Value::from_ptr(words.as_mut_ptr().cast::<u8>().wrapping_add(1));
+        let mut vm = Interpreter::try_new_validated(module.into()).unwrap();
+        for name in ["pointer_layout.fetch", "pointer_layout.put"] {
+            let entry = vm.state.module.find_function_by_name(name).unwrap();
+            let error = vm.execute_function_with_args(entry, &[address]).unwrap_err();
+            assert!(matches!(error, verum_vbc::interpreter::InterpreterError::InvalidOperand {
+                ref message
+            } if message.contains("alignment")), "{error:?}");
+            assert_eq!(words, [0x01020304, 0x05060708]);
         }
     }
 }
