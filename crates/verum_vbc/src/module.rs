@@ -1784,6 +1784,32 @@ impl VbcModule {
         Ok(crate::mono::canonical_type_args(function, witness).map(|args| (id, args)))
     }
 
+    /// A named protocol reference (&P) emits a qualified dynamic selector
+    /// without BindMethodReceiver. Recover only the declared zero-argument
+    /// bound. The runtime object still has to select an implementation.
+    pub fn nominal_protocol_receiver(
+        &self, selector: StringId,
+    ) -> Result<Option<crate::types::DynamicProtocolType>, Text> {
+        let Some((owner, _)) = self.get_string(selector)
+            .and_then(|name| name.strip_prefix("dyn:"))
+            .and_then(|name| name.rsplit_once('.'))
+            .filter(|(owner, _)| owner.contains('.'))
+        else { return Ok(None) };
+        let declaration = self.qualified_declaration_id(owner).flatten()
+            .and_then(|id| self.get_type(id))
+            .filter(|ty| ty.kind == TypeKind::Protocol && ty.type_params.is_empty())
+            .ok_or_else(|| Text::from(format!(
+                "dynamic selector requires a unique, unapplied protocol declaration for `{owner}`"
+            )))?;
+        Ok(Some(crate::types::DynamicProtocolType {
+            bounds: List::from_single(crate::types::ProtocolApplication {
+                protocol: ProtocolId(declaration.id.0),
+                args: Default::default(),
+            }),
+            bindings: List::new(),
+        }))
+    }
+
     /// Identify the protocol application advertised by an existential receiver.
     /// The object's hidden allocation selects a body only after this check.
     pub fn object_member_application(

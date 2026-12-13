@@ -407,3 +407,72 @@ fn actual_default_body_executes_without_direct_name_substitution() {
     // source dependency graph cannot execute, retain its exact refusal.
     source_image::run(&source);
 }
+
+fn qualified_hash_source() -> Text {
+    let mut source = Text::from("module hashing;\n");
+    source.push_str(&canonical_hash_source());
+    source.push_str(r#"
+        type Counter is { state: Int };
+        implement Hasher for Counter {
+            fn write_byte(&mut self, byte: Byte) { self.state += 1; }
+            fn write_int(&mut self, n: Int) { self.state += n; }
+            fn finish(&self) -> Int { self.state }
+        }
+        type Unrelated is { state: Int };
+        implement Unrelated { fn write_int(&mut self, n: Int) { self.state = 0; } }
+        fn main() -> Int {
+            let value: Int = 7;
+            let mut first = DefaultHasher.new();
+            let mut second = Counter { state: 66 };
+            Int.hash(&value, &mut first);
+            Int.hash(&value, &mut second);
+            if first.finish() != -1747035056885442531 { return 1; }
+            second.state
+        }
+    "#);
+    source
+}
+
+#[test]
+fn qualified_hash_dispatch_requires_actual_slots_even_with_matching_linkage_names() {
+    Target::initialize_native(&InitializationConfig::default()).expect("native target");
+    let mut image = roundtrip(&compile(&qualified_hash_source()));
+    let selector = image.strings.lookup("dyn:hashing.Hasher.write_int").expect("qualified selector");
+    let caller = image.functions.iter().find(|f| f.instructions.as_ref().is_some_and(|body| {
+        body.iter().any(|op| matches!(op, Instruction::CallM { method_id, .. } if *method_id == selector.0))
+    })).expect("Int.hash calls the protocol");
+    let name = Text::from(image.get_string(caller.name).unwrap());
+    assert!(name.ends_with("Int.hash"), "{name}");
+    let context = Context::create();
+    let mut lowering = VbcToLlvmLowering::new(
+        &context, LoweringConfig::debug("qualified_hash").with_debug_info(false),
+    );
+    lowering.lower_module(&image).expect("native protocol dispatch");
+    let ir = lowering.module().get_function(&name).unwrap().print_to_string();
+    let body = ir.to_str().unwrap();
+    assert!(body.contains("DefaultHasher.write_int("), "{body}");
+    assert!(body.contains("Counter.write_int("), "{body}");
+    assert!(!body.contains("Unrelated.write_int("), "{body}");
+
+    // Keep every body and its symbol but remove the declaration's selected slots.
+    let protocol = image.types.iter().find(|ty| image.get_string(ty.name) == Some("Hasher")).unwrap();
+    let slot = protocol.variants.iter()
+        .find(|member| image.get_string(member.name) == Some("write_int")).unwrap().tag as usize;
+    let protocol = protocol.id;
+    for owner in &mut image.types {
+        for row in owner.protocols.iter_mut().filter(|row| row.protocol.0 == protocol.0) {
+            row.methods[slot] = u32::MAX;
+        }
+    }
+    let mut lowering = VbcToLlvmLowering::new(
+        &context, LoweringConfig::debug("missing_slots").with_debug_info(false),
+    );
+    let error = lowering.lower_module(&image).expect_err("body names cannot establish membership");
+    assert!(error.to_string().contains("no declared implementation of `dyn:hashing.Hasher.write_int`"), "{error}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn int_hash_selects_the_materialized_default_or_override_by_receiver() {
+    source_image::run(&qualified_hash_source());
+}

@@ -15333,8 +15333,17 @@ fn lower_call_method<'ctx>(
     ).is_some() {
         return refuse_unresolved_witness(ctx, dst);
     }
+    let nominal = if receiver_type.is_none() {
+        vbc_mod.nominal_protocol_receiver(StringId(method_id))
+            .map_err(LlvmLoweringError::unsupported)?
+    } else {
+        None
+    };
     let object_dispatch =
-        if let Some(object) = receiver_type.and_then(|ty| vbc_mod.object_method_receiver(ty, StringId(method_id))) {
+        if let Some(object) = receiver_type
+            .and_then(|ty| vbc_mod.object_method_receiver(ty, StringId(method_id)))
+            .or(nominal.as_ref())
+        {
             let candidates = vbc_mod
                 .object_method_candidates(
                     object,
@@ -15354,10 +15363,22 @@ fn lower_call_method<'ctx>(
                             ctx, vbc_mod, body, &parameters, "dynamic protocol method",
                         )
                     })?;
-                let name = vbc_mod
-                    .get_string(target.name)
-                    .or_internal("dynamic implementation has no name")?;
+                let native = ctx.resolve_declared_function(target)?;
+                let name = native.get_name().to_str()
+                    .map_err(|_| LlvmLoweringError::internal("dynamic implementation has no name"))?;
+                if native.count_params() != u32::from(args.count) + 1 {
+                    return Err(LlvmLoweringError::unsupported(format!(
+                        "dynamic implementation `{name}` has a different native parameter convention"
+                    )));
+                }
                 entries.push((owner.0, name.to_owned()));
+            }
+            if entries.is_empty() && nominal.is_some() {
+                return Err(LlvmLoweringError::unsupported(format!(
+                    "in {} at VBC instruction {}: no declared implementation of `{}`",
+                    ctx.function_name(), ctx.current_vbc_instr_idx(),
+                    vbc_mod.get_string(StringId(method_id)).unwrap_or_default(),
+                )));
             }
             if entries.is_empty() {
                 return refuse_unresolved_witness(ctx, dst);

@@ -171,3 +171,54 @@ fn an_open_method_keeps_only_the_requested_protocol_members_in_auxiliary_groups(
         }
     }
 }
+
+#[test]
+fn an_erased_parameter_keeps_only_the_declared_auxiliary_slot_including_defaults() {
+    use verum_vbc::codegen::VbcCodegen;
+    use verum_vbc::instruction::{Reg, RegRange};
+
+    let providers = |name: &str| {
+        let source = format!("module {name};") + r#"
+            type Step is protocol {
+                fn advance(&mut self, n: Int) -> Int { n + 4 }
+                fn remaining(&self) -> Int;
+            };
+            type Cursor is { value: Int };
+            implement Step for Cursor { fn remaining(&self) -> Int { self.value } }
+            type Counter is { value: Int };
+            implement Step for Counter {
+                fn advance(&mut self, n: Int) -> Int { n + 7 }
+                fn remaining(&self) -> Int { self.value }
+            }
+        "#;
+        let ast = verum_fast_parser::Parser::new(&source).parse_module().unwrap();
+        let module = VbcCodegen::new().compile_module(&ast).unwrap();
+        let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+        (name.to_owned(), verum_vbc::deserialize::deserialize_module(&bytes).unwrap())
+    };
+    let mut caller = VbcModule::new("client".into());
+    let method_id = caller.strings.intern("dyn:sample.Step.advance").0;
+    caller.functions.push(FunctionDescriptor {
+        id: FunctionId(0),
+        name: caller.strings.intern("client.walk"),
+        instructions: Some(vec![
+            Instruction::CallM {
+                dst: Reg(2), receiver: Reg(0), method_id, args: RegRange::new(Reg(1), 1),
+            },
+            Instruction::RetV,
+        ]),
+        ..Default::default()
+    });
+    let decoded = [("client".into(), caller), providers("sample"), providers("other")];
+    let keep = compute_merge_keep_sets(
+        &decoded, &HashMap::from([("client".into(), HashSet::from([0]))]),
+        &HashSet::new(), &HashSet::new(), &mut Default::default(), 1, false,
+    );
+    let sample = &decoded[1].1;
+    let expected: HashSet<_> = sample.functions.iter().filter(|body| {
+        body.source_signature.as_ref().is_some_and(|sig| sig.name.as_str() == "advance")
+    }).map(|body| body.id.0).collect();
+    assert_eq!(expected.len(), 2);
+    assert_eq!(keep["sample"], expected);
+    assert!(keep["other"].is_empty());
+}

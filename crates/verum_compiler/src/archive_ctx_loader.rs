@@ -4767,18 +4767,20 @@ fn compute_merge_keep_sets(
                 }
             }
         });
-        // The concrete receiver of an open protocol call is supplied by the
-        // caller at specialization time. Include only bodies for the fully
-        // qualified slot in auxiliary groups already selected by the import.
-        // Presence does not authorize dispatch or publish a short name.
-        for pair in instrs.windows(2) {
-            let [witness, Instruction::CallM { method_id, .. }] = pair else { continue };
-            let receiver = match witness {
-                Instruction::BindMethodReceiver { type_ref } => type_ref,
-                Instruction::BindProtocolReceiver { receiver, .. } => receiver,
-                _ => continue,
+        // Open calls acquire a receiver at specialization or at run time.
+        // A named protocol parameter (&P) can carry only the qualified
+        // dyn: selector. Its default bodies are materialized on each owner,
+        // so looking up the literal suffix P.method would lose them.
+        // A bound concrete receiver still uses its own implementation scope.
+        for (pc, instruction) in instrs.iter().enumerate() {
+            let Instruction::CallM { method_id, .. } = instruction else { continue };
+            let open = match pc.checked_sub(1).map(|previous| &instrs[previous]) {
+                Some(Instruction::BindMethodReceiver { type_ref: receiver }
+                    | Instruction::BindProtocolReceiver { receiver, .. }) =>
+                    receiver.is_generic() || matches!(receiver, TypeRef::Dynamic(_)),
+                _ => true,
             };
-            if receiver.is_generic()
+            if open
                 && let Some(selector) = aux[idx].module.get_string(StringId(*method_id))
                     .and_then(|name| name.strip_prefix("dyn:"))
                 && let Some(candidates) = open_members.get_borrowed(selector)
