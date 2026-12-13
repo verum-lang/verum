@@ -123,6 +123,7 @@ enum IndexUse {
 struct PreparedCall {
     callable: Type,
     callee_name: Maybe<Text>,
+    builtin_assertion: bool,
     protocol_bounds: Map<TypeVar, List<crate::protocol::ProtocolBound>>,
     type_bounds: Map<TypeVar, List<Type>>,
 }
@@ -7422,10 +7423,12 @@ impl TypeChecker {
                 type_args.len()
             );
         }
+        let mut builtin_assertion = false;
         let func_result = if let Some(ref redirected_name) = effective_func_name {
             // Look up the redirected function name
             if let Some(scheme) = self.ctx.env.lookup(redirected_name.as_str()).cloned()
             {
+                builtin_assertion = scheme.builtin_assertion;
                 let instance = self.instantiate_call_scheme(&scheme, expr.span)?;
                 pending_protocol_bounds = instance.protocol_bounds;
                 pending_type_bounds = instance.type_bounds;
@@ -7638,6 +7641,10 @@ impl TypeChecker {
             if let Some(name) = callee_name.as_ref() {
                 self.record_mounted_callable_target(name, func.span, &scheme);
             }
+            if effective_func_name.is_none() {
+                builtin_assertion = scheme.builtin_assertion
+                    && matches!(&func.kind, ExprKind::Path(path) if path.as_ident().is_some());
+            }
             self.type_registry.register_declared_static_target(expr.span, func_ty.clone(), &scheme);
         } else {
             if self.has_unbound_callable_input(&func_ty) {
@@ -7650,6 +7657,7 @@ impl TypeChecker {
         Ok(CallPreparation::Apply(PreparedCall {
             callable: func_ty,
             callee_name,
+            builtin_assertion,
             protocol_bounds: pending_protocol_bounds,
             type_bounds: pending_type_bounds,
         }))
@@ -8075,6 +8083,7 @@ impl TypeChecker {
         let PreparedCall {
             callable,
             callee_name,
+            builtin_assertion,
             protocol_bounds: pending_protocol_bounds,
             type_bounds: pending_type_bounds,
         } = prepared;
@@ -8162,7 +8171,10 @@ impl TypeChecker {
         };
         if !preserves_input_payloads && !known_writes && !self.retain_known_slot_write(expr.span, args, &params)? {
             let scoped = self.selected_scoped_inputs(expr.span)?;
-            self.retain_possible_call_writes(expr.span, args, Some(&params), Some(func), None, &scoped)?;
+            // A selected assertion lowers to a conditional trap with no captured
+            // environment. Its arguments may still call code that replaces a loan.
+            let environment = (!builtin_assertion).then_some(func.as_ref());
+            self.retain_possible_call_writes(expr.span, args, Some(&params), environment, None, &scoped)?;
         }
         Ok(InferResult::new(resolved_return))
     }

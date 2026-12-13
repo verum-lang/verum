@@ -31,6 +31,31 @@ fn errors(declarations: &str, caller: &str) -> List<Text> {
 }
 
 #[test]
+fn selected_builtin_assertion_has_no_hidden_writes_to_the_receiver() {
+    let probe = |parameter: &str, call: &str| {
+        errors(
+            &format!("implement Cell {{
+                fn inspect(&mut self, n:Int{parameter})->Int {{
+                    {call};
+                    *self.pointer
+                }}
+            }}"),
+            "",
+        )
+    };
+    let accepted = probe("", "assert(n>=0)");
+    assert!(accepted.is_empty(), "{accepted:?}");
+    for (parameter, call) in [
+        (", assert:fn(Bool)", "assert(n>=0)"),
+        (", inspect_input:fn()->Bool", "assert(inspect_input())"),
+    ] {
+        let issues = probe(parameter, call);
+        assert!(issues.iter().any(|message| message.contains("after a possible write")),
+            "{parameter}: {issues:?}");
+    }
+}
+
+#[test]
 fn selected_closed_call_writes_preserve_sibling_payloads() {
     let found = errors(
         "fn selected(value:&Int)->Int {73} fn update(cell:&mut Cell, value:&Int) {cell.value=selected(value);}",
