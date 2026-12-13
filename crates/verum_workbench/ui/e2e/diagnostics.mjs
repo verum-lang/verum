@@ -147,7 +147,10 @@ try {
   assert.ok(groupReport.includes(report) && groupReport.includes(foreign.diagnostic.message));
   assert.ok(groupReport.indexOf(report) < groupReport.indexOf(foreign.diagnostic.message));
   assert.ok(!groupReport.includes(workspace) && !groupReport.includes(source));
-  await evaluate("filter('E605 Missing'); byId('diagnostic-query').focus()");
+  await evaluate("filter('E605 Missing \"checking while\"')");
+  assert.equal(await evaluate('findings().length'), 0);
+  await evaluate("filter('Missing \"while checking function\" E605'); byId('diagnostic-query').focus()");
+  assert.ok(await evaluate("findings().length === 1 && findings()[0] === localRow"));
   await enter();
   await wait("editor().contains(document.activeElement) && getSelection().toString() === " + JSON.stringify(missing));
   async function next() {
@@ -347,7 +350,11 @@ try {
   assert.equal(await evaluate("byId('lint-unparsed').hidden"), false);
   await evaluate("byId('lint-unparsed').querySelector('summary').click()");
   await wait("byId('lint-unparsed').querySelector('button')?.textContent === 'unparsed.vr'");
-  await evaluate("lintSearch('NOTES.VR todo-in-code #0000'); choose('lint-level', '2')");
+  await evaluate("lintSearch('NOTES.VR \"code in comment\"'); choose('lint-level', '2')");
+  assert.equal(await evaluate('lintRows()'), 0);
+  assert.equal(await evaluate("byId('lint-copy-visible').disabled"), true);
+  const projectQuery = 'NOTES.VR "comment in code" todo-in-code #0000';
+  await evaluate("lintSearch(" + JSON.stringify(projectQuery) + ")");
   const suggestion = await evaluate([
     "{ const entry = byId('lint-results').querySelector('.diagnostic-item');",
     "  const details = byId(entry.getAttribute('aria-describedby'));",
@@ -527,7 +534,7 @@ try {
   // Jump only within the displayed page. Expanding it changes the last target.
   await evaluate("window.holdLint = false; byId('inspect-project').click()");
   await wait("!byId('inspect-project').disabled && lintRows() > 0", 60000);
-  await evaluate("lintSearch('notes.vr todo-in-code'); choose('lint-level', '2'); byId('lint-filter').focus()");
+  await evaluate("lintSearch(" + JSON.stringify(projectQuery) + "); choose('lint-level', '2'); byId('lint-filter').focus()");
   assert.equal(await evaluate('lintRows()'), 60);
   async function jumpTo(index) {
     await evaluate("byId('lint-filter').focus()");
@@ -543,7 +550,7 @@ try {
   await wait('lintRows() === 61');
   await jumpTo(60);
   await jumpTo(0);
-  assert.equal(await evaluate("byId('lint-filter').value"), 'notes.vr todo-in-code');
+  assert.equal(await evaluate("byId('lint-filter').value"), projectQuery);
   console.log('Passed search keyboard navigation within displayed module and project results.');
 
 

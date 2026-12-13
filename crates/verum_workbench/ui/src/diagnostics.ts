@@ -3,10 +3,19 @@ import { diagnosticDetails, type Diagnostic, type Position } from './language.ts
 import { workspaceFilePath } from './project-tree.ts';
 
 export const diagnosticLevels = ['Error', 'Warning', 'Information', 'Hint'] as const;
-export const diagnosticText = (text: string) => text.replaceAll('\\', '/').toLowerCase();
+const normalize = (text: string) => text.replaceAll('\\', '/').toLowerCase();
+
+// Keep a quoted phrase inside one field, even when a code or note happens
+// to end with the word just before the start of the next field.
+export function diagnosticText(fields: (string | number | undefined)[]) {
+  return normalize(fields.join('\n'));
+}
 
 export function diagnosticFilter(query: string, level: number) {
-  const terms = diagnosticText(query.trim()).split(/\s+/).filter(Boolean);
+  // An open quote groups the rest of the input while the user is typing.
+  const terms = normalize(query).split('"')
+    .flatMap((part, index) => index % 2 ? part.trim() : part.split(/\s+/))
+    .filter(Boolean);
   return {
     matches: (text: string, severity: number) =>
       (!level || severity === level) && terms.every(term => text.includes(term)),
@@ -25,7 +34,7 @@ export function diagnosticRow(element: HTMLElement, entry: HTMLButtonElement, di
   // The editor treats missing severity as information.
   const severity = diagnostic.severity ?? 3;
   const level = diagnosticLevels[severity - 1] ? severity : 3;
-  return { element, entry, diagnostic, path, local, text: diagnosticText(terms.join(' ')), level, label: m(diagnosticLevels[level - 1]) };
+  return { element, entry, diagnostic, path, local, text: diagnosticText(terms), level, label: m(diagnosticLevels[level - 1]) };
 }
 
 type Row = ReturnType<typeof diagnosticRow>;
@@ -148,7 +157,7 @@ export function visibleDiagnosticActions(controls: HTMLElement, id: string, acti
   type Selection = { entries: readonly HTMLButtonElement[]; current: () => boolean; reports: () => string[] };
   let selected: Selection | undefined;
   const query = controls.querySelector<HTMLInputElement>('input')!;
-  const hint = m('Enter opens the first visible finding. Shift+Enter opens the last.');
+  const hint = m('Match words in any order. Use double quotes for an exact phrase. Enter opens the first visible finding. Shift+Enter opens the last.');
   setAttribute(query, 'title', hint);
   setAttribute(query, 'aria-description', hint);
   query.setAttribute('aria-keyshortcuts', 'Enter Shift+Enter');

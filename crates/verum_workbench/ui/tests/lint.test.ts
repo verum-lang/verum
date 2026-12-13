@@ -33,6 +33,29 @@ test('project lint filters across files and preserves partial parser coverage un
   assert.equal(lintPage(report, 'missing', 3).groups.length, 0);
 });
 
+test('project phrases filter individual findings before counting, paging and copying', () => {
+  const finding = { rule: 'unused-import', severity: 2, message: 'Unused mount', position: null, edits: [],
+    suggestion: 'Remove the mount' };
+  const report: LintReport = { schema_version: 1, files: [
+    { path: 'src/a.vr', source_hash: 'a', parsed: true, findings: [
+      { ...finding, message: 'Unused module mount' }, finding,
+    ] },
+    { path: 'src/b.vr', source_hash: 'b', parsed: true, findings: [finding, { ...finding, severity: 1 }] },
+  ] };
+  for (const query of ['  ', '"', '""', '"  "']) assert.equal(lintPage(report, query, 1).count, '4');
+  assert.equal(lintPage(report, 'mount   SRC/  unused', 1, 2).count, '3/4');
+  assert.equal(lintPage(report, 'src/ "unused mou', 1, 2).count, '2/4');
+  assert.equal(lintPage(report, '"mount unused"', 1).count, '0/4');
+  assert.equal(lintPage(report, '"mount remove"', 1).count, '0/4');
+  const query = '"the mount"  SRC\\  "Unused mount"';
+  const first = lintPage(report, query, 1, 2);
+  assert.deepEqual([first.count, first.shown], ['2/4', 1]);
+  assert.deepEqual(first.groups, [{ file: report.files[0], findings: [finding] }]);
+  const text = 'Warning unused-import · src/a.vr\nUnused mount\n\nSuggested action\n• Remove the mount';
+  assert.deepEqual(lintReports(first, '/root'), [text]);
+  assert.deepEqual(lintReports(lintPage(report, query, 2, 2), '/root'), [text, text.replace('a.vr', 'b.vr')]);
+});
+
 test('one unreported parse failure is an error and cannot become a clean inspection', () => {
   const file = { path: 'src/broken.vr', source_hash: 'abc', parsed: false, findings: [] };
   const report: LintReport = { schema_version: 1, files: [file] };
@@ -227,6 +250,8 @@ test('visible reports reject inactive or retired pages, recover after denial and
     announce: message => announcements.push(t(message)),
   });
   const button = document.getElementById('lint-copy-visible') as HTMLButtonElement;
+  const query = controls.querySelector('input')!;
+  assert.match(query.title, /double quotes/);
   function click() { button.dispatchEvent(new window.Event('click')); return writing; }
   const saved = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
   let denied = true;
@@ -274,6 +299,8 @@ test('visible reports reject inactive or retired pages, recover after denial and
     const second = page('new.vr');
     copy.show([entry], () => true, () => lintReports(second, ''));
     setLocale('ru');
+    assert.match(query.title, /двойные кавычки/);
+    assert.equal(query.getAttribute('aria-description'), query.title);
     assert.equal(button.getAttribute('aria-label'), 'Скопировать видимые сообщения');
     await click();
     assert.equal(writes[1], 'Ошибка parse-error · new.vr\nНе удалось разобрать исходник');

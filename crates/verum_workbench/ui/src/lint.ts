@@ -59,7 +59,7 @@ export function lintPage(report: LintReport, query: string, limit: number, level
     for (const finding of needsParseNotice ? [null, ...file.findings] : file.findings) {
       total++;
       const text = diagnosticText([file.path, finding?.rule ?? 'parse-error',
-        t(lintMessage(finding)), lintSuggestion(finding)].join(' '));
+        t(lintMessage(finding)), lintSuggestion(finding)]);
       if (!filter.matches(text, lintLevel(finding))) continue;
       matched++;
       if (shown < limit) { findings.push(finding); shown++; }

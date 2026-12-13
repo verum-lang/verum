@@ -104,6 +104,34 @@ test('module and dependency results use literal terms, code, paths and severity 
   assert.equal(f.state.count, '3');
 });
 
+test('module queries combine literal phrases with unordered terms while typing', () => {
+  const f = fixture();
+  for (const empty of ['', '  ', '"', '""', ' "   " ']) {
+    f.search(empty);
+    assert.equal(f.state.count, '3');
+    assert.deepEqual(f.state.editor, [bad, warning]);
+  }
+  f.search('  argument   E407\tunexpected ');
+  assert.deepEqual(f.visible(), [bad, dependency]);
+  for (const phrase of ['E407 "unexpected arg', '"Unexpected argument"  e407']) {
+    f.search(phrase);
+    assert.deepEqual(f.visible(), [dependency]);
+    assert.deepEqual(f.state.editor, []);
+  }
+  assert.ok(f.key('Enter'));
+  f.search('"GENERIC mismatch"  src\\main.vr  "<img> [a.b]"');
+  assert.deepEqual(f.visible(), [bad]);
+  assert.deepEqual(f.state.editor, [bad]);
+  assert.ok(f.key('Enter', false, { shiftKey: true }));
+  for (const miss of ['"argument unexpected"', '"unexpected  argument"', '"E407 unexpected"']) {
+    f.search(miss);
+    assert.equal(f.state.count, '0/3');
+    assert.equal(f.key('Enter'), false);
+    assert.ok(f.copy.disabled);
+  }
+  assert.deepEqual(f.navigated, ['lib/dep.vr', 'src/main.vr']);
+});
+
 test('project search, severity and Escape cannot overwrite module filters or restrict project F8', () => {
   const f = fixture();
   f.search('lib/dep.vr');
@@ -199,8 +227,11 @@ test('reanalysis retains filters and distinguishes no matches from no diagnostic
   assert.equal(f.state.editor[0].message, 'info');
   f.search('absent');
   assert.equal(f.status.textContent, 'No matching findings');
+  assert.match(f.query.title, /double quotes/);
   setLocale('ru');
   assert.equal(f.status.textContent, 'Совпадений нет');
+  assert.match(f.query.title, /двойные кавычки/);
+  assert.equal(f.query.getAttribute('aria-description'), f.query.title);
   assert.equal(f.query.placeholder, 'Код, сообщение или путь');
   assert.equal(f.reset.textContent, 'Сбросить фильтры');
   f.show([]);
@@ -229,7 +260,7 @@ test('copy visible diagnostics as one ordered report scoped to the current revis
     assert.ok(report.endsWith('Error E407 · lib/dep.vr:1:2\nunexpected argument'));
     assert.doesNotMatch(report, /Значение|file:|\/root|hidden editor/);
     assert.deepEqual(ui.announcements, ['Diagnostics copied (2)']);
-    ui.search('lib/dep.vr');
+    ui.search('E407 "unexpected argument"');
     setLocale('ru');
     assert.equal(ui.copy.getAttribute('aria-label'), 'Скопировать видимые сообщения');
     await ui.write();
