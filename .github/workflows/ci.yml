@@ -740,6 +740,18 @@ jobs:
       - name: Build verum CLI
         run: cargo build -p verum_cli --release --locked
 
+      # Use the same target directory and the actual embedded bytecode.
+      # An absent archive, a stale source or a mismatched graph fails the job.
+      - name: Verify the embedded standard library and isolate user-provided archives
+        timeout-minutes: 20
+        run: |
+          cargo test --locked --release -p verum_integration_tests --test stdlib_archive_isolation -- --test-threads=1
+          cargo test --locked --release -p verum_compiler \
+            --test primitive_impls_survive_the_bake --test stdlib_validation_publication \
+            --test implementation_telescope_archive --test metadata_schema \
+            --test metadata_deref_owner --test task27_prelude_glob --test checked_layout_queries \
+            --test qualified_path_load_cost --test symbol_graph_reproducibility
+
       # T1536/T1579/T1596/T1627: archive mounts, source shadows, explicit
       # generic slots and checked-count file scope keep declaration authority.
       # T1728 also pins parser cache dependencies and actual bootstrap aliases.
@@ -779,16 +791,16 @@ jobs:
           cargo test --locked --release -p verum_compiler
           --test stdlib_future_declarations actual_
 
-      - name: Ordinary source workers, stdlib worker budgets and VBC archive inspection
+      - name: Source workers, stdlib budgets, VBC archive inspection and proof diagnostics
         timeout-minutes: 10
         run: |
-          cargo test --locked --release -p verum_cli --test ordinary_source_workers --test stdlib_precompile_paths --test vbc_version_archive
+          cargo test --locked --release -p verum_cli --test ordinary_source_workers --test stdlib_precompile_paths --test vbc_version_archive --test audit_proof_honesty
           cargo test --locked --release -p verum_stdlib_precompiler --test worker_budget
 
       # Reuses the release CLI; includes an actual interpreter positive control.
-      - name: Project run tier selection
+      - name: Project run tier selection and embedded stdlib execution
         timeout-minutes: 5
-        run: cargo test --locked --release -p verum_cli --test run_manifest_tier
+        run: cargo test --locked --release -p verum_cli --test run_manifest_tier --test embedded_stdlib_project --test explain_fields
 
       - name: Cancel and resume terminal input on a real pipe
         timeout-minutes: 5
@@ -1350,6 +1362,9 @@ jobs:
       # The script enforces this; new violations block merge.
       - name: Check no host-#[cfg(target_os)] in codegen
         run: python3 scripts/ci/check_no_host_cfg.py --strict
+
+      - name: Test archive inspection
+        run: python3 -B scripts/ci/tests/test_archive_inspection.py
 
       # **Panic-surface ratchet** (T0424).
       # New IR-emitting code uses the fallible idiom (`.or_llvm_err()?`).
