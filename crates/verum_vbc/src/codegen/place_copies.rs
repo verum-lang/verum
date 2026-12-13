@@ -21,19 +21,13 @@ impl VbcCodegen {
     fn constant_expression_result(&self, expression: &Expr) -> Maybe<TypeRef> {
         let scope = self.current_count_module_scope();
         if let Some(name) = Self::named_place_binding(expression) {
-            if let Some(ty) = self
-                .scoped_constant_binding(name, scope, None, true)
-                .and_then(|info| info.return_type)
+            if self.lexical_constant(name).is_none()
+                && let Some(selected) = self.mounted_data_value(name).ok()?
             {
-                return Some(ty);
+                return selected.return_type.clone();
             }
-            if let Some(Ok(selected)) = self.source_mounted_value(name)
-                && selected.function.is_const
-                && selected.function.param_count == 0
-            {
-                return selected.function.return_type.clone();
-            }
-            return None;
+            return self.scoped_constant_binding(name, scope, None, true)
+                .and_then(|info| info.return_type);
         }
         let path = Self::constant_path(expression)?;
         self.scoped_constant_binding(&path, scope, None, true)?.return_type

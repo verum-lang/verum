@@ -308,3 +308,112 @@ fn archive_constructor_selection_preserves_payload_loan_rules() {
         }
     }
 }
+
+// The archive registry carries data and genuine callbacks side by side.
+// Read a scalar and a named unit without invoking either as a function.
+const MOUNTED_VALUES: &str = r#"
+    module core.provider;
+    public const LIMIT: Int = 61;
+    public type Marker is ();
+    implement Marker { public fn extra(&self) -> Int { 12 } }
+    public fn offset() -> Int { 73 }
+"#;
+
+#[test]
+fn archived_data_reads_keep_their_declarations_and_callable_neighbors() {
+    let archive = compile_provider(MOUNTED_VALUES, "").unwrap();
+    execute(
+        &archive,
+        r#"
+        module app;
+        mount core.provider.{LIMIT, Marker};
+        fn main() -> Int {
+            let item = Marker;
+            LIMIT + item.extra()
+        }
+    "#,
+    );
+    execute(
+        &archive,
+        r#"
+        module app;
+        mount core.provider.{Marker as Selected, LIMIT as size, offset};
+        fn main() -> Int {
+            let item = Selected;
+            let callback: fn() -> Int = offset;
+            if callback() != 73 { return -1; }
+            size + item.extra()
+        }
+    "#,
+    );
+}
+
+#[test]
+fn damaged_archive_value_selections_cannot_use_an_ambient_alias() {
+    use verum_vbc::{
+        module::FunctionId,
+        types::{TypeId, TypeRef},
+    };
+
+    let archive = compile_provider(MOUNTED_VALUES, "").unwrap();
+    for (name, mutation, reason) in [
+        (
+            "Marker",
+            "owner",
+            "does not belong to `core.provider.Marker`",
+        ),
+        (
+            "Marker",
+            "signature",
+            "invalid mounted value declaration for `core.provider.Marker`",
+        ),
+        (
+            "LIMIT",
+            "arity",
+            "invalid mounted value declaration for `core.provider.LIMIT`",
+        ),
+        (
+            "offset",
+            "contract",
+            "selected function value has no declaration-owned forward contract",
+        ),
+        (
+            "offset",
+            "missing",
+            "no callable declaration for mount `core.provider.offset`",
+        ),
+    ] {
+        let source =
+            format!("module app; mount core.provider.{name}; fn main() {{ let value = {name}; }}");
+        let app = Parser::new(&source).parse_module().unwrap();
+        let mut codegen = VbcCodegen::with_config(CodegenConfig::new("app"));
+        ArchiveCtxCache::new(&archive)
+            .apply_lazy_with_types(&mut codegen, &app, &[])
+            .unwrap();
+        codegen.collect_unit_declarations(&[&app]).unwrap();
+        codegen.resolve_pending_imports();
+        let key = format!("core.provider.{name}");
+        let functions = &mut codegen.ctx_mut().functions;
+        let selected = functions.get(&key).unwrap().clone();
+        functions.insert(name.to_owned(), selected);
+        if mutation == "missing" {
+            functions.remove(&key).unwrap();
+        } else {
+            let damaged = functions.get_mut(&key).unwrap();
+            match mutation {
+                "owner" => damaged.return_type = Some(TypeRef::Concrete(TypeId::BOOL)),
+                "signature" => damaged.callable_signature = None,
+                "arity" => damaged.param_count = 1,
+                "contract" => damaged.id = FunctionId(900_000),
+                _ => unreachable!(),
+            }
+        }
+        let error = codegen
+            .compile_unit_items(&[&app], ItemFailurePolicy::Strict)
+            .unwrap_err();
+        assert!(
+            error.to_string().contains(reason),
+            "{name} {mutation}: {error}"
+        );
+    }
+}

@@ -2587,7 +2587,14 @@ impl VbcCodegen {
                                     .find_map(|mangled| self.ctx.lookup_function(&mangled).cloned())
                             })
                     });
-                let func_info_opt = self.lexical_constant(name.as_str()).cloned().or(lexical_fnref).or(expected_prefixed_info).or_else(|| {
+                let local = self.lexical_constant(name.as_str()).cloned().or(lexical_fnref);
+                let mounted = if local.is_none() { self.mounted_data_value(name)?.cloned() } else { None };
+                if let Some(function) = &mounted
+                    && function.nominal_constructor_type().is_some()
+                {
+                    return self.compile_nominal_constructor_call(function, &List::new(), &List::new());
+                }
+                let func_info_opt = local.or(mounted).or(expected_prefixed_info).or_else(|| {
                     // The usual resolution answers first. Only when its
                     // answer CANNOT be the value being asked for — the
                     // parameter is declared `fn(A) -> R` and the bare

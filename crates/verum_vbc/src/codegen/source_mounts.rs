@@ -797,6 +797,15 @@ impl VbcCodegen {
         named_callable.then(|| path.to_owned())
     }
 
+    /// Archive-only dependencies have a shared executable registry for functions,
+    /// constants and nominal constructors. Mirror the source namespaces here:
+    /// the type declaration (including visibility) owns a nominal constructor.
+    fn archive_value_category(&self, path: &str) -> Option<DeclarationCategory> {
+        let function = self.ctx.lookup_qualified_function(path)?;
+        if function.nominal_constructor_type().is_some() { return None; }
+        Some(if function.is_const { DeclarationCategory::Value } else { DeclarationCategory::Callable })
+    }
+
     /// Classify reachable declarations without selecting a precedence tier.
     /// This finite, cycle-safe inventory distinguishes a valid other-namespace
     /// export from an unresolved named re-export. Selection still happens below.
@@ -814,7 +823,7 @@ impl VbcCodegen {
                 if self.type_name_to_id.get(&path).and_then(|id| self.type_by_id(*id))
                     .and_then(|ty| self.type_declaration_identity(ty)).is_some_and(|key| key.as_str() == path)
                 { found.insert(DeclarationNamespace::Type); }
-                if self.ctx.functions.contains_key(&path) { found.insert(DeclarationNamespace::Value); }
+                if self.archive_value_category(&path).is_some() { found.insert(DeclarationNamespace::Value); }
                 continue;
             };
             if include_declarations && let Some(declarations) = source.declarations.get(name) {
@@ -892,8 +901,10 @@ impl VbcCodegen {
                         if !visible { found.inaccessible = true; continue; }
                     }
                     found.insert(path, DeclarationCategory::Type);
-                } else if namespace == DeclarationNamespace::Value && self.ctx.functions.contains_key(&path) {
-                    found.insert(path, DeclarationCategory::Callable);
+                } else if namespace == DeclarationNamespace::Value
+                    && let Some(category) = self.archive_value_category(&path)
+                {
+                    found.insert(path, category);
                 }
                 continue;
             };
@@ -1110,9 +1121,12 @@ impl VbcCodegen {
                     return Ok(None);
                 };
                 if !ty.exports_value_constructor() { return Ok(None); }
-                return Ok(self.ctx.lookup_qualified_function(key).filter(|info|
-                    info.nominal_constructor_type() == Some(ty.id)).map(|info| SourceValueSelection {
-                    key: key.clone(), function: info, kind: SourceValueKind::NominalConstructor,
+                let Some(function) = self.ctx.lookup_qualified_function(key) else { return Ok(None); };
+                if function.nominal_constructor_type() != Some(ty.id) {
+                    return Err(format!("constructor for mount `{path}` does not belong to `{key}`"));
+                }
+                return Ok(Some(SourceValueSelection {
+                    key: key.clone(), function, kind: SourceValueKind::NominalConstructor,
                 }));
             }
             if !nominal.declarations.is_empty() { return Ok(None); }
@@ -1181,6 +1195,31 @@ impl VbcCodegen {
             return Some(Err(invalid(format!("ambiguous callable binding `{name}` in `{owner}`"))));
         }
         Some(Ok(selected))
+    }
+
+    /// A mounted data read must retain the selected declaration through type
+    /// inference and emission, even if a different dependency owns the bare key.
+    pub(super) fn mounted_data_value(&self, name: &str) -> super::CodegenResult<Option<&FunctionInfo>> {
+        use crate::types::TypeRef;
+        let Some(selected) = self.source_mounted_value(name).transpose()? else { return Ok(None); };
+        let function = selected.function;
+        let valid = match selected.kind {
+            SourceValueKind::Callable | SourceValueKind::Constructor => return Ok(None),
+            SourceValueKind::Value => function.is_const && function.variant_tag.is_none(),
+            SourceValueKind::NominalConstructor => function.nominal_constructor_type()
+                .and_then(|id| self.type_by_id(id)).is_some_and(|ty| {
+                    ty.fields.is_empty() && ty.type_params.is_empty()
+                        && matches!(&function.callable_signature,
+                            Some(TypeRef::Function { is_async: false, params, return_type, contexts })
+                                if params.is_empty() && contexts.is_empty()
+                                    && **return_type == TypeRef::Concrete(ty.id))
+                }),
+        };
+        if !valid || function.param_count != 0 || function.is_async || function.is_generator {
+            return Err(super::CodegenError::new(super::CodegenErrorKind::InvalidSourceSignature(
+                format!("invalid mounted value declaration for `{}`", selected.key))));
+        }
+        Ok(Some(function))
     }
 
     /// Resolve canonical value export targets for a bare name visible in `owner`
