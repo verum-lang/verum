@@ -3709,6 +3709,43 @@ impl TypeChecker {
         Some((ExchangeDestination::Place { location: origin, complete_input }, *inner, replacement))
     }
 
+    /// Attribute the old payload to the returned value before recording the
+    /// closed store. An earlier unknown write still invalidates this proof.
+    pub(super) fn observe_closed_receiver_exchange(
+        &mut self,
+        span: verum_ast::Span,
+        receiver: &Expr,
+        result: &Type,
+    ) -> crate::Result<Option<bool>> {
+        if !self.carries_stored_loan(result)
+            || self.deref_adjustments.contains_key(&receiver.span)
+        {
+            return Ok(None);
+        }
+        let Some((place, _)) = self.call_input_place(receiver) else { return Ok(None); };
+        let Some(place) = self.closed_receiver_exchange(span, result, place) else {
+            return Ok(None);
+        };
+        if !self.check_payload_origin_observation(&place, receiver.span) {
+            return Ok(None);
+        }
+        // When the receiver has conservative bounds only, preserve ordinary
+        // call-result inference. The write proof does not make them complete.
+        let origins = if self.ctx.env.storage_has_payload_origins(place.binding) {
+            self.ctx.env.exchanged_value_origins(&place)
+        } else {
+            None
+        };
+        let complete = origins.is_some();
+        if complete {
+            self.record_owned_value_origins(span, origins, true);
+        }
+        self.retain_addressed_store(
+            Some(List::from_single(place.clone())), Some(&place), &[], true, span,
+        )?;
+        Ok(Some(complete))
+    }
+
     pub(super) fn observe_value_exchange(
         &mut self, span: verum_ast::Span, args: &[Expr], params: &[Type], result: &Type,
     ) -> crate::Result<Option<bool>> {
@@ -4106,6 +4143,17 @@ impl TypeChecker {
         }
     }
 
+    /// The caller may lend a closure its mutable slot even when the slot's
+    /// declared payload cannot store any loans. Check the original binding,
+    /// since a later operand can shadow its name before call checking.
+    fn capture_slot_cannot_retain_loan(&mut self, origin: &RecordReceiver) -> bool {
+        if !origin.fields.is_empty() { return false; }
+        let Some(name) = self.ctx.env.record_storage_name(origin.binding) else { return false };
+        self.ctx.env.binding_place_is_mutable(&name)
+            && self.ctx.env.record_source(&name, false).as_ref() == Some(origin)
+            && self.ctx.env.lookup(&name).is_some_and(|scheme| !self.carries_stored_loan(&scheme.ty))
+    }
+
     pub(super) fn callable_has_readonly_captures(&mut self, value: &Expr) -> bool {
         let value = unparen(value);
         match &value.kind {
@@ -4427,7 +4475,13 @@ impl TypeChecker {
                 {
                     bounded_place = Some((origin.clone(), inline.is_none()));
                 }
+                // A capture remains a source of loans and mutation still
+                // invalidates refinements above. Only its ability to retain
+                // another argument is constrained by its own storage type.
+                let direct_closure = writes_through_value
+                    && matches!(&unparen(argument).kind, ExprKind::Closure { async_: false, contexts, .. } if contexts.is_empty());
                 for origin in origins {
+                    if direct_closure && self.capture_slot_cannot_retain_loan(&origin) { continue; }
                     let exact = inline.as_ref() == Some(&origin);
                     if exact && let Some(fields) = fields {
                         for field in fields {

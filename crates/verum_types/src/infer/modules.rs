@@ -17582,7 +17582,11 @@ impl TypeChecker {
                 && kind == Some(crate::core_metadata::ReceiverKind::SelfMut)
             {
                 if args.is_empty() {
-                    tc.observe_removed_element(span, receiver)
+                    if let Some(complete) = tc.observe_closed_receiver_exchange(span, receiver, &result.ty)? {
+                        Some(complete)
+                    } else {
+                        tc.observe_removed_element(span, receiver)
+                    }
                 } else {
                     tc.observe_indexed_list_transfer(span, receiver, method, args)?
                 }

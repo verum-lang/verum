@@ -1943,6 +1943,82 @@ impl TypeChecker {
         Some(origins)
     }
 
+    /// Prove a destructive read through a selected method, optionally
+    /// forwarded from one inline field. The replacement must be an empty
+    /// variant of the exchanged type. No cleanup, computed arguments, or
+    /// unexamined calls can introduce new payload loans into that slot.
+    pub(super) fn closed_receiver_exchange(
+        &self,
+        span: verum_ast::Span,
+        result: &Type,
+        mut place: RecordReceiver,
+    ) -> Option<RecordReceiver> {
+        use super::callable_properties::{MAX_SOURCE_CALL_STEPS, has_explicit_source_semantics};
+        use verum_ast::PathSegment;
+
+        fn tail(function: &FunctionDecl) -> Option<&Expr> {
+            let [receiver] = function.params.as_slice() else { return None; };
+            if !matches!(receiver.kind, FunctionParamKind::SelfRefMut)
+                || !function.generics.is_empty()
+                || !has_explicit_source_semantics(function)
+            {
+                return None;
+            }
+            TypeChecker::source_forwarding_expression(function)
+        }
+
+        if self.source_type_registration.checking_callable_evidence {
+            return None;
+        }
+        let Type::Reference { mutable: true, inner } = self.type_registry.declared_receiver(span)? else {
+            return None;
+        };
+        let (_, method) = self.type_registry.callable_declaration(span)?;
+        let body = tail(method)?;
+        let slot = match &body.kind {
+            ExprKind::MethodCall { receiver, args, type_args, .. }
+                if args.is_empty() && type_args.is_empty() => {
+                let ExprKind::Field { field, .. } = &unparen(receiver).kind else { return None; };
+                self.lookup_field_type(inner, &field.name)?
+            }
+            ExprKind::Call { args, .. } if args.len() == 2 => inner.as_ref().clone(),
+            _ => return None,
+        };
+        if !self.types_equivalent(&slot, result)
+            || slot.contains_type(|part| matches!(part, Type::Unknown | Type::Placeholder { .. }))
+        {
+            return None;
+        }
+        let graph = Shared::new(parking_lot::RwLock::new(self.module_registry.read().clone()));
+        let mut remaining = MAX_SOURCE_CALL_STEPS;
+        let owner = self.checked_projection_owner(span, &graph, &mut remaining, true)?;
+        let nested;
+        let (checker, exchange) = if let ExprKind::MethodCall { receiver, .. } = &body.kind {
+            place.fields.push(retained_factory::own_field(&owner, receiver)?.clone());
+            if owner.deref_adjustments.contains_key(&body.span) { return None; }
+            let (_, target) = owner.type_registry.callable_declaration(body.span)?;
+            let transfer = tail(target)?;
+            if !matches!(transfer.kind, ExprKind::Call { .. }) { return None; }
+            nested = owner.checked_projection_owner(body.span, &graph, &mut remaining, false)?;
+            (&nested, transfer)
+        } else {
+            (&owner, body)
+        };
+        let ExprKind::Call { args, .. } = &exchange.kind else { return None; };
+        let (destination, Some(incoming)) = checker.exchange_parameters(exchange.span)? else {
+            return None;
+        };
+        if args.len() != 2 || checker.deref_adjustments.contains_key(&exchange.span)
+            || args.iter().any(|arg| checker.deref_adjustments.contains_key(&arg.span))
+            || !matches!(&args.get(destination)?.kind, ExprKind::Path(path)
+                if matches!(path.segments.as_slice(), [PathSegment::SelfValue]))
+            || !is_empty_source_variant(checker, args.get(incoming)?, &slot)
+        {
+            return None;
+        }
+        Some(place)
+    }
+
     /// A checked, argument-free removal transfers an existing element. Scalar
     /// updates to the ring do not install new loans in the remaining slots.
     pub(super) fn observe_removed_element(&mut self, span: verum_ast::Span, receiver: &Expr) -> Option<bool> {

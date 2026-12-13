@@ -3829,3 +3829,175 @@ fn list_appender_and_cubical_refl_closures_exclude_async() {
     );
     assert!(appender_found.is_empty(), "{appender_found:?}");
 }
+
+fn exchange_errors(consumer: &str, take: &str, body: &str) -> List<Text> {
+    let memory = declaration(include_str!("../../../core/base/memory.vr"), "replace");
+    let provider = format!("
+        mount core.base.memory.replace as swap_slot;
+        fn alter<T>(input:&mut T);
+        fn external<T>(input:&mut T, replacement:T)->T;
+        public type Pocket<T> is Empty | Full(T);
+        implement<T> Pocket<T> {{
+            public fn extract(&mut self) -> Pocket<T> {{ {take} }}
+        }}
+        public type Drain is protocol {{
+            type Item;
+            fn advance(&mut self) -> Pocket<Self.Item>;
+        }};
+        public type Cursor<T> is {{ public inner: Pocket<T> }};
+        implement<T> Drain for Cursor<T> {{
+            type Item = T;
+            fn advance(&mut self) -> Pocket<T> {{ {body} }}
+        }}
+    ");
+    registered_errors([
+        ("core.base.memory", memory.into()),
+        ("provider", provider.into()),
+        ("consumer", format!("mount provider.{{Pocket, Cursor, Drain}}; {consumer}").into()),
+    ])
+}
+
+#[test]
+fn closed_exchange_can_be_repeated_after_the_old_payload_leaves_scope() {
+    for (storage, call) in [
+        ("Pocket.Full(&value)", "extract"),
+        ("Cursor { inner: Pocket.Full(&value) }", "advance"),
+    ] {
+        let source = format!("fn valid() {{
+            let value = 73;
+            let mut slot = {storage};
+            {{ let first = slot.{call}(); }}
+            let second = slot.{call}();
+        }}");
+        let found = exchange_errors(&source, "swap_slot(self, Pocket.Empty)", "self.inner.extract()");
+        assert!(found.is_empty(), "{call}: {found:?}");
+    }
+}
+
+#[test]
+fn closed_exchange_keeps_the_outgoing_payload_bound() {
+    for (storage, call) in [
+        ("Pocket.Full(&value)", "extract"),
+        ("Cursor { inner: Pocket.Full(&value) }", "advance"),
+    ] {
+        let source = format!("fn bad() -> Pocket<&Int> {{
+            let value = 73;
+            let mut slot = {storage};
+            slot.{call}()
+        }}");
+        let found = exchange_errors(&source, "swap_slot(self, Pocket.Empty)", "self.inner.extract()");
+        assert!(found.iter().any(|e| e.contains("does not live long enough")), "{call}: {found:?}");
+    }
+}
+
+
+#[test]
+fn closed_exchange_forwards_the_actual_maybe_iterator() {
+    let source = include_str!("../../../core/base/maybe.vr");
+    let memory = declaration(include_str!("../../../core/base/memory.vr"), "replace");
+    let provider = format!(
+        "mount core.base.memory.replace as replace_value;
+         {}
+         {}
+         implement<T> Maybe<T> {{ {} {} {} {} {} {} }}
+         public type Iterator is protocol {{ type Item; fn next(&mut self) -> Maybe<Self.Item>; }};
+         implement<T> Iterator for MaybeIter<T> {{ type Item = T; {} }}",
+        declaration(source, "Maybe"),
+        declaration(source, "MaybeIter"),
+        declaration(source, "as_ref"),
+        declaration(source, "take"),
+        declaration(source, "iter"),
+        declaration(source, "is_some"),
+        declaration(source, "is_none"),
+        declaration(source, "unwrap"),
+        declaration(source, "next"),
+    );
+    let client = "mount core.base.maybe.{Maybe, MaybeIter};
+        fn repeat() {
+            let opt = Maybe.Some(42);
+            let mut iter = opt.iter();
+            {
+                let first = iter.next();
+                assert(first.is_some());
+                assert(*first.unwrap() == 42);
+            }
+            let second = iter.next();
+            assert(second.is_none());
+        }";
+    let check = |source: &str| registered_errors([
+        ("core.base.memory", memory.into()),
+        ("core.base.maybe", provider.as_str().into()),
+        ("consumer", source.into()),
+    ]);
+    let found = check(client);
+    assert!(found.is_empty(), "{found:?}");
+    let bad = client.replace("let opt =", "let mut opt =").replace(
+        "let mut iter = opt.iter();",
+        "let mut iter = opt.iter(); let stolen = opt.take();",
+    );
+    let found = check(&bad);
+    assert!(found.iter().any(|e| e.contains("cannot borrow")), "{found:?}");
+}
+
+#[test]
+fn closed_exchange_does_not_trust_a_name_or_clear_prior_writes() {
+    let read = "let value = 73; let mut slot = Cursor { inner: Pocket.Full(&value) };";
+    let tail = "{ let old = slot.advance(); } let second = slot.advance();";
+    for (take, body, before) in [
+        ("external(self, Pocket.Empty)", "self.inner.extract()", ""),
+        ("swap_slot(self, Pocket.Empty)", "alter(self); self.inner.extract()", ""),
+        ("swap_slot(self, Pocket.Empty)", "self.inner.extract()", "alter(&mut slot);"),
+    ] {
+        let found = exchange_errors(
+            &format!("fn alter<T>(input: &mut T); fn bad() {{ {read} {before} {tail} }}"),
+            take,
+            body,
+        );
+        assert!(found.iter().any(|e| e.contains("after a possible write")), "{take} {body} {before}: {found:?}");
+    }
+}
+
+const FILL: &str = "
+    type Holder is { item: Int };
+    implement Holder {
+        fn fill<F: fn() -> Int>(&mut self, f: F) -> &mut Int {
+            self.item = f();
+            &mut self.item
+        }
+    }";
+
+#[test]
+fn callback_writing_independent_flag_does_not_retain_the_receiver() {
+    let positive = "fn fill_local() -> Int {
+        let mut slot = Holder { item: 0 };
+        let mut called = false;
+        let result = slot.fill(|| { called = true; 42 });
+        if called { *result } else { 0 }
+    }";
+    let found = errors(FILL, positive);
+    assert!(found.is_empty(), "{found:?}");
+}
+
+#[test]
+fn callback_reading_the_mutably_borrowed_receiver_is_rejected() {
+    let negative = "fn conflict() -> Int {
+        let mut slot = Holder { item: 0 };
+        let result = slot.fill(|| slot.item);
+        *result
+    }";
+    let found = errors(FILL, negative);
+    assert!(found.iter().any(|message| message.contains("cannot borrow") && message.contains("slot")), "{found:?}");
+}
+
+#[test]
+fn callback_capturing_an_explicit_receiver_loan_is_rejected() {
+    let negative = "fn conflict() -> Int {
+        let mut slot = Holder { item: 0 };
+        let prior = &slot;
+        let mut called = false;
+        let result = slot.fill(|| { called = true; prior.item });
+        *result + prior.item
+    }";
+    let found = errors(FILL, negative);
+    assert!(found.iter().any(|message| message.contains("cannot borrow") && message.contains("slot")), "{found:?}");
+}
