@@ -151,6 +151,24 @@ impl<'s> CompilationPipeline<'s> {
             .filter(|root| Self::owns_source_dir(root, &src_root))
             .map(|root| (root, Self::project_prefix_for(root)));
 
+        // A metadata-backed checker already observed its projected registry,
+        // including missing modules. An adjacent SDK must not replace those
+        // inputs during the later transitive mount walk. Explicit source
+        // builds use the same root as the eager loader. Only a checker with
+        // no metadata needs to discover a workspace source tree.
+        let stdlib_root = self.stdlib_source_root().or_else(|| {
+            if self.stdlib_metadata.get().is_some() {
+                return None;
+            }
+            let workspace = self.find_workspace_root().ok()?;
+            let core = workspace.join("core");
+            Some(if core.exists() {
+                core
+            } else {
+                workspace.join("stdlib")
+            })
+        });
+
         while let Some((current_module, current_path)) = work_queue.pop() {
             // Collect every module path this file pulls in transitively:
             //
@@ -224,33 +242,9 @@ impl<'s> CompilationPipeline<'s> {
                         | "action"
                     );
                     let (resolved_path, base_dir) = if is_stdlib_import {
-                        // Stdlib import - map to core/ directory
-                        // Both "sys.intrinsics" and "std.sys.intrinsics" resolve to core/sys/intrinsics.vr
-                        let workspace_root = match self.find_workspace_root() {
-                            Ok(root) => root,
-                            Err(_) => {
-                                debug!(
-                                    "Could not find workspace root for stdlib import '{}'",
-                                    import_path
-                                );
-                                continue;
-                            }
-                        };
-                        // Check for core/ first (primary), then stdlib/ (legacy)
-                        let core_path = workspace_root.join("core");
-                        let stdlib_dir = if core_path.exists() {
-                            core_path
-                        } else {
-                            workspace_root.join("stdlib")
-                        };
-                        if !stdlib_dir.exists() {
-                            debug!(
-                                "Stdlib directory not found at {:?} or {:?}",
-                                workspace_root.join("core"),
-                                workspace_root.join("stdlib")
-                            );
+                        let Some(stdlib_dir) = &stdlib_root else {
                             continue;
-                        }
+                        };
                         // Strip stdlib prefixes for file path resolution
                         // - std.sys.intrinsics -> sys.intrinsics
                         // - core.sys.common -> sys.common (since base_dir is already core/)
@@ -263,7 +257,7 @@ impl<'s> CompilationPipeline<'s> {
                         } else {
                             import_path.clone()
                         };
-                        (canonical_path, stdlib_dir)
+                        (canonical_path, stdlib_dir.clone())
                     } else {
                         // User module import - resolve relative paths
                         let resolved_path = match self
