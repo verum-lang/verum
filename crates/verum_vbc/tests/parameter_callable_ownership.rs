@@ -90,6 +90,37 @@ fn callable_declarations_distinguish_lexical_witnesses_from_local_quantifiers() 
 }
 
 #[test]
+fn rejected_callable_reports_its_outer_position_and_preserves_local_binders() {
+    use verum_vbc::types::{TypeParamId, TypeRef, MAX_TYPE_REF_NODES};
+
+    let module = VbcModule::new("signature_parts".into());
+    let integer = TypeRef::Concrete(TypeId::INT);
+    let bound = TypeRef::Generic(TypeParamId(0));
+    let family = |argument| TypeRef::Rank2Function {
+        is_async: false,
+        type_param_count: 1,
+        params: vec![bound.clone(), argument],
+        return_type: Box::new(bound.clone()),
+        contexts: Default::default(),
+    };
+    let closed = family(bound.clone());
+    module.validate_callable_contract(&closed, &closed).unwrap();
+    for (argument, expected) in [
+        (TypeRef::Slice(Box::new(TypeRef::Generic(TypeParamId(1)))),
+            "parameter 2: unbound type parameter"),
+        (TypeRef::RecordFieldProjection { owner: TypeId(900), ordinal: 1 },
+            "parameter 2: unresolved record field type"),
+        (TypeRef::Tuple(vec![integer; MAX_TYPE_REF_NODES]),
+            "parameter 2: type size limit exceeded"),
+    ] {
+        let invalid = family(argument);
+        let reason = module.validate_callable_contract(&closed, &invalid).unwrap_err();
+        assert!(reason.contains(expected), "{reason}");
+        assert!(!reason.contains("TypeParamId"), "{reason}");
+    }
+}
+
+#[test]
 fn copying_and_retiring_a_sum_visits_its_active_callable_or_value() {
     let source = "
         type Action is Number(Int) | Map(fn(Int) -> Int) | Poly(fn<R>(R) -> R);

@@ -27,9 +27,7 @@ impl VbcModule {
         let substitution = crate::mono::TypeSubstitution::new(&declaration.type_params, witnesses);
         let signature = crate::associated_types::instantiate_witness(self, &substitution, &signature)
             .map_err(|_| Text::from("callable ownership cannot instantiate its declared signature"))?;
-        if !crate::mono::closed_signature(&signature) {
-            return Err("callable ownership has an unresolved semantic signature".into());
-        }
+        crate::mono::check_callable_signature(&signature)?;
         Ok(CallableDeclaration { function: declaration, signature })
     }
 }
@@ -46,9 +44,8 @@ pub fn validate_callable_contract(provided: &TypeRef, expected: &TypeRef) -> Res
     }
     // The shared bounded traversal rejects unresolved witnesses and limits
     // structural depth before leaf equality or this explicit work list runs.
-    if !crate::mono::closed_signature(provided) || !crate::mono::closed_signature(expected) {
-        return Err("callable ownership has an unresolved semantic signature".into());
-    }
+    crate::mono::check_callable_signature(provided)?;
+    crate::mono::check_callable_signature(expected)?;
     if !matches!((expected, provided),
         (TypeRef::Function { .. }, TypeRef::Function { .. })
         | (TypeRef::Rank2Function { .. }, TypeRef::Rank2Function { .. })) {
@@ -165,9 +162,7 @@ impl VbcModule {
     pub fn callable_invocation_arguments(&self, provided: &TypeRef, expected: &TypeRef)
         -> Result<List<TypeRef>, Text> {
         let normalize = |ty: &TypeRef| -> Result<TypeRef, Text> {
-            if !crate::mono::closed_signature(ty) {
-                return Err("callable ownership has an unresolved semantic signature".into());
-            }
+            crate::mono::check_callable_signature(ty)?;
             let mut result = ty.clone();
             crate::associated_types::normalize_for(self, &mut result, crate::associated_types::WitnessUse::CallableContract)
                 .map_err(|error| Text::from(error.to_string()))?;

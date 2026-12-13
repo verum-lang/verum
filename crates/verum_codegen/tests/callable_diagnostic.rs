@@ -90,7 +90,7 @@ fn an_open_result_names_the_call_site_without_guessing_a_producer() {
     check(
         "indirect",
         Some(TypeRef::Generic(TypeParamId(1))),
-        "unresolved semantic signature",
+        "unresolved semantic signature (return type: unbound type parameter)",
         false,
     );
 }

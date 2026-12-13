@@ -17,43 +17,67 @@ enum Parameters {
 // An associated projection is still a deferred type, even when its base is
 // concrete. Rank-2 binders need their own substitution scope (T1521).
 pub(crate) fn concrete(ty: &TypeRef) -> bool {
-    admits_term(ty, crate::associated_types::WitnessUse::Signature, Parameters::Monomorphic)
+    check_term(ty, crate::associated_types::WitnessUse::Signature, Parameters::Monomorphic).is_ok()
 }
 
 /// A signature can quantify its own parameters. Such a binder does not
 /// provide a monomorphic specialization for the implementation of its body.
 pub(crate) fn closed_signature(ty: &TypeRef) -> bool {
-    admits_term(ty, crate::associated_types::WitnessUse::Signature, Parameters::LocallyBound)
+    check_term(ty, crate::associated_types::WitnessUse::Signature, Parameters::LocallyBound).is_ok()
 }
 
 /// A typed call in a generic body can refer to the caller's lexical parameters.
 /// The bytecode validator checks their IDs against that function's declaration.
 pub(crate) fn witnessed_signature(ty: &TypeRef) -> bool {
-    admits_term(ty, crate::associated_types::WitnessUse::Signature, Parameters::CallerScope)
+    check_term(ty, crate::associated_types::WitnessUse::Signature, Parameters::CallerScope).is_ok()
 }
 
 /// Storage can own a polymorphic callable. Its local binders are part of
 /// the value's declaration, while free parameters still require witnesses.
 pub(crate) fn closed_storage(ty: &TypeRef) -> bool {
-    admits_term(ty, crate::associated_types::WitnessUse::Storage, Parameters::LocallyBound)
+    check_term(ty, crate::associated_types::WitnessUse::Storage, Parameters::LocallyBound).is_ok()
 }
 
-fn admits_term(
+#[derive(Clone, Copy)]
+enum SignaturePart {
+    Signature,
+    Parameter(usize),
+    Result,
+}
+
+/// Keep the outer callable position in the same bounded walk that checks
+/// binders. Checking a component on its own would lose rank-2 binders.
+pub(crate) fn check_callable_signature(ty: &TypeRef) -> Result<(), verum_common::Text> {
+    check_term(ty, crate::associated_types::WitnessUse::Signature, Parameters::LocallyBound)
+        .map_err(|(part, why)| {
+            let location = match part {
+                SignaturePart::Signature => "signature".into(),
+                SignaturePart::Parameter(index) => format!("parameter {}", index + 1),
+                SignaturePart::Result => "return type".into(),
+            };
+            format!("callable ownership has an unresolved semantic signature ({location}: {why})").into()
+        })
+}
+
+fn check_term(
     ty: &TypeRef,
     scope: crate::associated_types::WitnessUse,
     parameters: Parameters,
-) -> bool {
-    let mut pending = verum_common::List::from_iter([(ty, 0u32, 0usize, scope)]);
+) -> Result<(), (SignaturePart, &'static str)> {
+    let mut pending = verum_common::List::from_iter([(ty, 0u32, 0usize, scope, SignaturePart::Signature)]);
     let mut remaining = crate::types::MAX_TYPE_REF_NODES - 1;
-    while let Some((ty, binders, depth, scope)) = pending.pop() {
-        if depth >= crate::types::MAX_TYPE_REF_DEPTH { return false; }
+    while let Some((ty, binders, depth, scope, part)) = pending.pop() {
+        if depth >= crate::types::MAX_TYPE_REF_DEPTH {
+            return Err((part, "type nesting limit exceeded"));
+        }
         let child_binders = match ty {
-            TypeRef::Generic(id) if parameters != Parameters::CallerScope && u32::from(id.0) >= binders => return false,
-            TypeRef::AssociatedProjection { .. }
-            | TypeRef::RecordFieldProjection { .. } => return false,
+            TypeRef::Generic(id) if parameters != Parameters::CallerScope && u32::from(id.0) >= binders =>
+                return Err((part, "unbound type parameter")),
+            TypeRef::AssociatedProjection { .. } => return Err((part, "unresolved associated type")),
+            TypeRef::RecordFieldProjection { .. } => return Err((part, "unresolved record field type")),
             TypeRef::Rank2Function { type_param_count, .. } if parameters != Parameters::Monomorphic =>
                 binders + u32::from(*type_param_count),
-            TypeRef::Rank2Function { .. } => return false,
+            TypeRef::Rank2Function { .. } => return Err((part, "expected a monomorphic type")),
             TypeRef::Dynamic(_) => binders + 1,
             _ => binders,
         };
@@ -62,16 +86,28 @@ fn admits_term(
         // subject is local; free caller slots in every bound and equality
         // still require evidence. Layout is checked independently.
         let mut exhausted = false;
+        let mut position = 0;
         ty.for_each_child(|child| {
             if remaining == 0 { exhausted = true; }
             else {
                 remaining -= 1;
-                pending.push((child, child_binders, depth + 1, child_scope));
+                let component = match ty {
+                    // for_each_child visits parameters in order, then the result.
+                    TypeRef::Function { params, .. } | TypeRef::Rank2Function { params, .. }
+                        if depth == 0 => {
+                            let index = position;
+                            position += 1;
+                            if index < params.len() { SignaturePart::Parameter(index) }
+                            else { SignaturePart::Result }
+                        }
+                    _ => part,
+                };
+                pending.push((child, child_binders, depth + 1, child_scope, component));
             }
         });
-        if exhausted { return false; }
+        if exhausted { return Err((part, "type size limit exceeded")); }
     }
-    true
+    Ok(())
 }
 
 #[cfg(test)]
