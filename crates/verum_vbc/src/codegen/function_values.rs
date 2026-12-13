@@ -335,6 +335,24 @@ impl VbcCodegen {
         bindings.apply(signature).ok()
     }
 
+    /// Infer a stored generic producer from a direct call whose operands
+    /// already have declared binding identities. An enclosing result is not
+    /// evidence for an unused binder of this separate local.
+    pub(super) fn local_function_application(&self, function: &FunctionInfo, args: &[Expr]) -> Option<TypeRef> {
+        let signature = function.callable_signature.as_ref()?;
+        let TypeRef::Function { params, .. } = signature else { return None };
+        if params.len() != args.len() { return None; }
+        let mut bindings = crate::mono::TypeSubstitution::empty();
+        for (formal, argument) in params.iter().zip(args) {
+            let local = self.ctx.lookup_var(Self::named_place_binding(argument)?)?;
+            let actual = self.ctx.registers.value_uses.captured_declaration(local)?;
+            if !self.bind_callable_operand(formal, &actual, &mut bindings) { return None; }
+        }
+        if function.type_param_ids.iter().any(|id| bindings.get(*id).is_none()) { return None; }
+        let instance = bindings.apply(signature).ok()?;
+        self.declared_type_in_scope(&instance).then_some(instance)
+    }
+
     /// Match the callback's bound and the selected function item in their
     /// own declaration scopes. Each may determine arguments of the other,
     /// but only a type already in the caller's scope can cross between them.

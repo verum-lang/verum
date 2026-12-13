@@ -673,6 +673,10 @@ impl VbcCodegen {
                 return (declared == *expected).then_some(declared);
             }
             let expected = context.argument?;
+            if matches!(expected, crate::types::TypeRef::Function { .. }) {
+                let function = self.selected_function_value(value).ok()??;
+                return self.function_value_signature(function, Some(expected)).filter(|ty| ty == expected);
+            }
             let crate::types::TypeRef::Instantiated { base, .. } = expected else { return None };
             if self.type_by_id(*base)?.kind != crate::types::TypeKind::Sum
                 || self.constructor_declaration(value, None, None, 0).is_some()

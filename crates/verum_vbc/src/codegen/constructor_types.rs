@@ -10,15 +10,20 @@ use std::borrow::Cow;
 use verum_ast::{Expr, ExprKind};
 
 impl VbcCodegen {
-    /// A direct, unambiguous call can constrain the open arguments of a sum
-    /// constructor stored in a local. The declaration index keeps shadowed
-    /// bindings independent. Nested scopes collect their own demands.
-    pub(super) fn constructor_binding_demands(
+    /// Collect requirements on immutable initializers before they allocate
+    /// owned storage. A direct call constrains a named function by its
+    /// operands, or a sum constructor by its destination. Shadowing starts
+    /// a new binding and conflicting uses supply no declaration.
+    pub(super) fn initializer_binding_demands(
         &self, block: &verum_ast::Block,
     ) -> verum_common::Map<usize, Option<TypeRef>> {
         use verum_ast::{PatternKind, StmtKind};
+        enum Candidate<'a> {
+            Constructor(usize),
+            Callable(usize, &'a FunctionInfo),
+        }
         let mut demands = verum_common::Map::new();
-        let mut locals = verum_common::Map::<&str, Option<usize>>::new();
+        let mut locals = verum_common::Map::<&str, Option<Candidate<'_>>>::new();
         let mut patterns = verum_common::List::<&verum_ast::Pattern>::new();
         let mut pending = verum_common::List::new();
         let mut has_candidate = false;
@@ -60,10 +65,22 @@ impl VbcCodegen {
                     continue;
                 };
                 pending.extend(args.iter());
-                if !type_args.is_empty() || args.iter().any(|arg| matches!(arg.kind, ExprKind::NamedArg { .. })) { continue; }
-                if !args.iter().any(|arg| Self::named_place_binding(arg).is_some_and(|name|
-                    locals.get(&name).is_some_and(Option::is_some))) { continue; }
                 let Some(name) = Self::named_place_binding(func) else { continue };
+                let positional = type_args.is_empty() && !args.iter().any(|arg| matches!(arg.kind, ExprKind::NamedArg { .. }));
+                if let Some(Some(Candidate::Callable(slot, producer))) = locals.get(&name) {
+                    // This pass runs before the block is emitted. A local or
+                    // destructured shadow cannot borrow an outer argument's type.
+                    let known = positional && args.iter().all(|arg| {
+                        Self::named_place_binding(arg).is_some_and(|arg|
+                            !locals.contains_key(&arg) && !patterns.iter().any(|pattern| pattern.binds_name(arg)))
+                    });
+                    let expected = known.then(|| self.local_function_application(producer, args)).flatten();
+                    let previous = demands.entry(*slot).or_insert_with(|| expected.clone());
+                    if *previous != expected { *previous = None; }
+                    continue;
+                }
+                if !positional || !args.iter().any(|arg| Self::named_place_binding(arg).is_some_and(|name|
+                    matches!(locals.get(&name), Some(Some(Candidate::Constructor(_)))))) { continue; }
                 if locals.contains_key(&name) || patterns.iter().any(|pattern| pattern.binds_name(name)) { continue; }
                 let Some(function) = self.selected_function_value(func).ok().flatten() else { continue };
                 if !function.type_param_ids.is_empty() || function.param_count != args.len()
@@ -75,18 +92,31 @@ impl VbcCodegen {
                 if params.len() != args.len() { continue; }
                 for (arg, param) in args.iter().zip(params) {
                     let Some(local) = Self::named_place_binding(arg) else { continue };
-                    let Some(&Some(slot)) = locals.get(&local) else { continue };
+                    let Some(Some(Candidate::Constructor(slot))) = locals.get(&local) else { continue };
                     let expected = (!param.is_generic() && self.declared_type_in_scope(param)).then(|| param.clone());
-                    let previous = demands.entry(slot).or_insert_with(|| expected.clone());
+                    let previous = demands.entry(*slot).or_insert_with(|| expected.clone());
                     if *previous != expected { *previous = None; }
                 }
             }
             if let Some((pattern, infer)) = binds {
                 if let PatternKind::Ident { name, by_ref: false, mutable, subpattern: None } = &pattern.kind {
-                    let constructor = infer && !mutable && value.is_some_and(|expr|
-                        matches!(Self::normalized_place(expr).kind, ExprKind::MethodCall { .. } | ExprKind::Call { .. } | ExprKind::Field { .. }));
-                    has_candidate |= constructor;
-                    locals.insert(name.as_str(), constructor.then_some(index));
+                    let candidate = value.filter(|_| infer && !mutable).and_then(|expr| {
+                        let expr = Self::normalized_place(expr);
+                        match &expr.kind {
+                            ExprKind::MethodCall { .. } | ExprKind::Call { .. } | ExprKind::Field { .. } =>
+                                Some(Candidate::Constructor(index)),
+                            ExprKind::Path(_) => {
+                                if let Some(source) = Self::named_place_binding(expr)
+                                    && (locals.contains_key(&source) || patterns.iter().any(|pattern| pattern.binds_name(source)))
+                                { return None; }
+                                let function = self.selected_function_value(expr).ok()??;
+                                (!function.type_param_ids.is_empty()).then_some(Candidate::Callable(index, function))
+                            }
+                            _ => None,
+                        }
+                    });
+                    has_candidate |= candidate.is_some();
+                    locals.insert(name.as_str(), candidate);
                 } else {
                     locals.retain(|name, _| !pattern.binds_name(name));
                     patterns.push(pattern);

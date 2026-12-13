@@ -20854,7 +20854,7 @@ impl VbcCodegen {
         });
         let block_start = self.ctx.instructions.len();
         let result_bindings = self.result_binding_statements(block, demand);
-        let argument_demands = self.constructor_binding_demands(block);
+        let argument_demands = self.initializer_binding_demands(block);
 
         // Compile statements.
         // Only update result when a statement produces a value (Some).
