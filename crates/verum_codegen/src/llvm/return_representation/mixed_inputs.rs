@@ -43,6 +43,65 @@ pub(super) fn all_uses_are_calls(function: FunctionValue<'_>, calls: &Set<usize>
     count == calls.len()
 }
 
+/// Compute the direct call sites whose parent cannot be entered. Do this before
+/// editing the sealed IR. Removing bodies here would invalidate call receipts.
+/// Unrecorded users, escaped addresses, externally visible roots and recursive
+/// components stay live. Each recorded edge is removed at most once.
+pub(super) fn unreachable_calls<'ctx>(
+    calls: impl Iterator<Item = verum_llvm::values::CallSiteValue<'ctx>>,
+) -> Set<usize> {
+    use verum_llvm::values::InstructionValue;
+
+    let mut parents = Map::new();
+    let mut outgoing = Map::<usize, List<(usize, usize)>>::new();
+    let mut users = Map::<usize, Set<usize>>::new();
+    for call in calls {
+        let Some(target) = call.get_called_fn_value() else { continue };
+        // SAFETY: The resolved call is a live instruction in this module.
+        // The graph is built before any of the planned edits are applied.
+        let instruction = unsafe { InstructionValue::new(call.as_value_ref()) };
+        let Some(function) = instruction.get_parent().and_then(|block| block.get_parent()) else {
+            continue;
+        };
+        let parent = function.as_value_ref() as usize;
+        let callee = target.as_value_ref() as usize;
+        let site = call.as_value_ref() as usize;
+        parents.insert(parent, function);
+        if users.entry(callee).or_default().insert(site) {
+            outgoing.entry(parent).or_default().push((site, callee));
+        }
+    }
+    let mut pending = List::new();
+    let mut remaining = Map::new();
+    for (id, function) in parents {
+        if !matches!(function.get_linkage(), Linkage::Internal | Linkage::Private) {
+            continue;
+        }
+        if let Some(sites) = users.get(&id) {
+            if all_uses_are_calls(function, sites) {
+                remaining.insert(id, sites.len());
+            }
+        } else if function.as_global_value().as_pointer_value().get_first_use().is_none() {
+            pending.push(id);
+        }
+    }
+    let mut inactive = Set::new();
+    while let Some(id) = pending.pop() {
+        if let Some(edges) = outgoing.remove(&id) {
+            for (site, target) in edges {
+                inactive.insert(site);
+                if let Some(left) = remaining.get_mut(&target) {
+                    *left -= 1;
+                    if *left == 0 {
+                        pending.push(target);
+                    }
+                }
+            }
+        }
+    }
+    inactive
+}
+
 pub(super) fn resolve(
     calls: &Map<u32, List<(u32, NativeCallReceipt<'_>)>>,
     summaries: &Map<u32, BodyFacts>,
@@ -58,9 +117,13 @@ pub(super) fn resolve(
             }
         }
     }
+    if edges.is_empty() {
+        return Map::new();
+    }
+    let inactive = unreachable_calls(calls.values().flatten().map(|(_, receipt)| receipt.call));
     let mut requirements = Map::new();
     let mut budget = 1_000_000;
-    for (target, entries) in edges {
+    for (target, mut entries) in edges {
         let Some(function) = entries[0].1.call.get_called_fn_value() else {
             continue;
         };
@@ -69,6 +132,12 @@ pub(super) fn resolve(
             .map(|(_, r)| r.call.as_value_ref() as usize)
             .collect();
         if !all_uses_are_calls(function, &users) {
+            continue;
+        }
+        // Verify completeness against every use before discounting any edge.
+        // Dead-only inputs cannot establish an incoming representation.
+        entries.retain(|(_, receipt)| !inactive.contains(&(receipt.call.as_value_ref() as usize)));
+        if entries.is_empty() {
             continue;
         }
         for (index, &demand) in summaries[&target].parameter_uses.iter().enumerate() {

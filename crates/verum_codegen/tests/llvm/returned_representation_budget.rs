@@ -692,3 +692,45 @@ fn a_returned_layout_must_agree_on_every_incoming_path() {
         assert_eq!(matches!(facts.result, R::InlineRecord { .. }), eligible);
     }
 }
+
+#[test]
+fn mixed_input_proof_excludes_only_closed_unused_call_chains() {
+    use verum_llvm::{context::Context, module::Linkage, values::AsValueRef};
+    let context = Context::create();
+    let module = context.create_module("call_reachability");
+    let sig = context.void_type().fn_type(&[], false);
+    let root = module.add_function("root", sig, Some(Linkage::Internal));
+    let bridge = module.add_function("bridge", sig, Some(Linkage::Private));
+    let live = module.add_function("live", sig, None);
+    let target = module.add_function("target", sig, Some(Linkage::Internal));
+    let builder = context.create_builder();
+    let edge = |caller, callee| {
+        builder.position_at_end(context.append_basic_block(caller, "entry"));
+        let site = builder.build_call(callee, &[], "").unwrap();
+        builder.build_return(None).unwrap();
+        site
+    };
+    let through = edge(bridge, target);
+    let direct = edge(live, target);
+    let outer = edge(root, bridge);
+    let all = || mixed_inputs::unreachable_calls([through, direct, outer].into_iter());
+    let dead = all();
+    assert_eq!(dead.len(), 2);
+    assert!(dead.contains(&(outer.as_value_ref() as usize)));
+    assert!(dead.contains(&(through.as_value_ref() as usize)));
+    assert!(!dead.contains(&(direct.as_value_ref() as usize)));
+    // If a call is missing from the sealed receipts, its target stays live.
+    assert!(mixed_inputs::unreachable_calls([through, direct].into_iter()).is_empty());
+    root.set_linkage(Linkage::External);
+    assert!(all().is_empty());
+    root.set_linkage(Linkage::Internal);
+    let address = root.as_global_value().as_pointer_value();
+    module.add_global(address.get_type(), None, "export").set_initializer(&address);
+    assert!(all().is_empty());
+
+    // A cycle cannot serve as a root of non-reachability.
+    let a = module.add_function("a", sig, Some(Linkage::Private));
+    let b = module.add_function("b", sig, Some(Linkage::Internal));
+    let cycle = [edge(a, b), edge(b, a)];
+    assert!(mixed_inputs::unreachable_calls(cycle.into_iter()).is_empty());
+}
