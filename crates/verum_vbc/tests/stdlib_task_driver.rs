@@ -201,18 +201,25 @@ fn local_futures_follow_their_wakers_and_can_submit_during_poll() {
 #[path = "fixtures/joined_task.rs"]
 mod joined_task;
 
-#[test]
-fn ready_future_output_survives_the_select_modules_alias() {
-    let module = joined_task::module_from_units(
+fn ready_future_module(probe: &str) -> verum_vbc::VbcModule {
+    joined_task::module_from_units(
         "base/memory.vr replace
 base/maybe.vr Maybe Maybe<T>.take mount:replace_value
 base/mod.vr Maybe
 async/poll.vr Poll
 async/waker.vr RawWakerVTable RawWakerVTable.new RawWaker RawWaker.new Waker Context Context.from_waker noop_clone noop_wake noop_wake_by_ref noop_drop noop_vtable NOOP_WAKER noop_context
-async/future.vr Future ReadyFuture Future@ReadyFuture<T>.poll ready
+async/future.vr Future ReadyFuture Future@ReadyFuture<T>.poll ready IntoFuture IntoFuture@F.into_future
 async/select.vr SelectReadyFuture ReadyFuture mount:Maybe
 async/executor.vr MainPollStep MainPollDriver MainPollFrame MainPollFrame<F>.new MainPollDriver@MainPollFrame<F>.poll_once",
         "async/executor.vr",
+        probe,
+        &[],
+    )
+}
+
+#[test]
+fn ready_future_output_survives_the_select_modules_alias() {
+    let module = ready_future_module(
         r#"
             fn probe_ready_output() -> Int {
                 let frame = MainPollFrame<ReadyFuture<Int>>.new(ready(37), noop_context());
@@ -222,7 +229,25 @@ async/executor.vr MainPollStep MainPollDriver MainPollFrame MainPollFrame<F>.new
                 }
             }
         "#,
-        &[],
+    );
+    joined_task::check_both_images(module, "core.async.executor.probe_ready_output", 37);
+}
+
+#[test]
+fn generic_poll_return_uses_the_future_output_witness() {
+    // ReadyFuture implements both Future and IntoFuture. The bound on F
+    // selects the declaring protocol for the returned Output.
+    let module = ready_future_module(
+        r#"
+            fn drive<F: Future>(future: F) -> F.Output {
+                let frame = MainPollFrame<F>.new(future, noop_context());
+                match frame.step() {
+                    MainPollStep.Finished(value) => { return value; },
+                    MainPollStep.Waiting(_) => unreachable(),
+                }
+            }
+            fn probe_ready_output() -> Int { drive(ready(37)) }
+        "#,
     );
     joined_task::check_both_images(module, "core.async.executor.probe_ready_output", 37);
 }

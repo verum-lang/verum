@@ -1236,6 +1236,9 @@ impl super::VbcCodegen {
     }
 
     fn copy_declared_value(&mut self, value: Reg, ty: TypeRef) -> Reg {
+        // A generic return crosses the frame boundary before its projection
+        // can be reduced. Retain the same declaring protocol as the handoff.
+        let ty = self.runtime_member_witness(ty);
         let received = self.ctx.alloc_temp();
         self.ctx.emit(Instruction::CloneTyped { dst: received, src: value, type_ref: ty });
         received
