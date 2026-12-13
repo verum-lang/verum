@@ -46,11 +46,14 @@ function fixture() {
     entry.addEventListener('click', () => navigated.push(path ?? 'src/main.vr'));
     element.append(entry);
     const details = diagnosticContext(document, diagnostic);
-    const links = diagnosticRelatedList(document, diagnostic, { navigate: target => navigated.push(target.uri) });
+    const owner = path ?? 'src/main.vr';
+    const links = diagnosticRelatedList(document, diagnostic, {
+      currentPath: owner, workspaceRoot: '/root', navigate: target => navigated.push(target.uri),
+    });
     if (details) element.append(details);
     if (links) element.append(links);
     list.append(element);
-    return diagnosticRow(element, entry, diagnostic, path ?? 'src/main.vr', path === undefined);
+    return diagnosticRow(element, entry, diagnostic, owner, path === undefined, '/root');
   }
   const rows = [row(bad), row(warning), row(dependency, 'lib/dep.vr')];
   let current = true;
@@ -102,6 +105,30 @@ test('module and dependency results use literal terms, code, paths and severity 
   assert.ok(f.reset.disabled);
   assert.deepEqual(f.visible(), [bad, warning, dependency]);
   assert.equal(f.state.count, '3');
+});
+
+test('related paths match their visible spelling without changing the navigation URI', () => {
+  const f = fixture();
+  const uri = new URL('file:///root/lib/моя схема.vr').href;
+  const item: Diagnostic = { ...bad, relatedInformation: [
+    { message: 'declared here', location: { uri, range } },
+    { message: 'invalid separator', location: { uri: 'file:///root/lib%2Falias.vr', range } },
+  ] };
+  const row = f.row(item);
+  f.show([row, f.rows[1]]);
+  const link = row.element.querySelector<HTMLButtonElement>('.diagnostic-related-item')!;
+  assert.equal(link.querySelector('.diagnostic-related-loc')!.textContent, 'lib/моя схема.vr:1:2');
+  f.search('"lib/МОЯ СХЕМА.vr"');
+  assert.equal(f.state.count, '1/2');
+  assert.deepEqual(f.state.editor, [item]);
+  assert.ok(f.key('Enter'));
+  link.click();
+  assert.deepEqual(f.navigated, ['src/main.vr', uri]);
+  f.search(uri);
+  assert.equal(f.state.count, '1/2');
+  f.search('lib/alias.vr');
+  assert.equal(f.state.count, '0/2');
+  assert.equal(f.key('Enter'), false);
 });
 
 test('module queries combine literal phrases with unordered terms while typing', () => {

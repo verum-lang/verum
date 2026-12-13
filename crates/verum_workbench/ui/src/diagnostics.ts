@@ -1,5 +1,5 @@
 import { m, setAttribute, setText, t, type Content } from './i18n.ts';
-import { diagnosticDetails, type Diagnostic, type Position } from './language.ts';
+import { diagnosticDetails, formatRelatedLocation, type Diagnostic, type Position } from './language.ts';
 import { workspaceFilePath } from './project-tree.ts';
 
 export const diagnosticLevels = ['Error', 'Warning', 'Information', 'Hint'] as const;
@@ -27,10 +27,12 @@ export function diagnosticFilter(query: string, level: number) {
 // Keep each finding, its expanded compiler context and its related links together.
 // Index once per analysis; filtering must not rebuild buttons or reorder findings.
 export function diagnosticRow(element: HTMLElement, entry: HTMLButtonElement, diagnostic: Diagnostic,
-  path: string, local: boolean) {
+  path: string, local: boolean, workspaceRoot = '') {
   const terms = [path, diagnostic.code, diagnostic.message, diagnostic.source,
     ...diagnosticDetails(diagnostic).flatMap(detail => detail.lines),
-    ...(diagnostic.relatedInformation ?? []).flatMap(info => [info.message, info.location.uri])];
+    // Keep URI searches, but also match the decoded location displayed on the link.
+    ...(diagnostic.relatedInformation ?? []).flatMap(({ message, location }) =>
+      [message, location.uri, formatRelatedLocation(location.uri, location.range, path, workspaceRoot)])];
   // The editor treats missing severity as information.
   const severity = diagnostic.severity ?? 3;
   const level = diagnosticLevels[severity - 1] ? severity : 3;

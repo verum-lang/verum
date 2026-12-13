@@ -985,7 +985,7 @@ function renderAnalysis(snapshot: Analysis) {
     list.append(diagnostics);
     const ownerPath = path ?? revision.path;
     const entry = button('', checked(navigate), 'diagnostic-item');
-    const row = diagnosticRow(diagnostics, entry, diagnostic, ownerPath, path === undefined);
+    const row = diagnosticRow(diagnostics, entry, diagnostic, ownerPath, path === undefined, workspaceRoot);
     rows.push(row);
     const message = node('span', 'diagnostic-message');
     message.append(diagnostic.message);
