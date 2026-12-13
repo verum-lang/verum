@@ -24826,7 +24826,7 @@ impl VbcCodegen {
         let mut current_type = chain.first().cloned().unwrap_or(base_type);
         for target in chain.iter().skip(1) {
             if let Some(borrow) = self.semantic_type_in_current_scope(&current_type)
-                .and_then(|ty| self.heap_borrow_projection(&ty, false))
+                .and_then(|ty| self.declared_deref_method(&ty, false))
             {
                 let reference = self.emit_projection_method(current_reg, borrow, None);
                 if current_reg != base_reg { self.ctx.free_temp(current_reg); }

@@ -564,3 +564,36 @@ fn archived_generic_fields_preserve_nominal_segments_in_both_orders() {
         assert_eq!(slots.as_slice(), [0, 1, 0, 2], "{operations:?}");
     }
 }
+
+#[test]
+fn borrowed_shared_fields_follow_the_declared_borrow_before_reading_the_payload() {
+    let source = format!(
+        "module consumer;
+         mount core.base.memory.Shared;
+         {RECORDS}
+         fn probe(x: &Shared<Inner>) -> Int {{ x.config.label }}"
+    );
+    let module = compile_consumer(
+        VbcCodegen::with_config(CodegenConfig::new("consumer")),
+        &shared_dependencies(),
+        &source,
+    )
+    .unwrap();
+    let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+    let decoded = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+    for image in [module, decoded] {
+        let ops = body(&image);
+        let first = ops
+            .iter()
+            .position(|op| matches!(op, Instruction::GetF { .. }))
+            .unwrap();
+        assert!(
+            ops.iter().take(first).any(|op| matches!(op,
+                Instruction::CallM { method_id, .. }
+                    if image.get_string(verum_vbc::types::StringId(*method_id)) == Some("core.base.memory.Shared.deref")
+            )),
+            "reading a field off the Shared wrapper would use the wrong slot: {ops:?}"
+        );
+        exact_projection(&image, 2);
+    }
+}
