@@ -1,9 +1,8 @@
 // =============================================================================
 // compress/mod_gzip.vr — gzip / deflate / zlib (RFC 1950/1951/1952)
 // =============================================================================
-// Gzip and raw DEFLATE decoding use the bounded Verum implementation below.
-// Encoding and the zlib adapter still name unimplemented intrinsics;
-// no bundled C/miniz or system-zlib backend is selected by this module.
+// The three containers share a stored/fixed DEFLATE encoder and a bounded
+// stored/fixed/dynamic decoder. Only the framing and checksum rules differ.
 // =============================================================================
 
 @arch_module(
@@ -27,8 +26,21 @@ implement Gzip {
     public fn encode(input: &[Byte], level: Int, out: &mut List<Byte>)
         -> Result<Int, CompressError>
     {
-        let l = if level < 0 || level > 9 { GZIP_DEFAULT_LEVEL } else { level };
-        @intrinsic("verum.compress.gzip_encode", input, l, out)
+        let effort = deflate_level(level);
+        let base = out.len();
+        deflate_check_size(input.len(), 18, base)?;
+        out.push(31_u8);
+        out.push(139_u8);
+        out.push(8_u8);
+        out.push(0_u8);
+        deflate_write_word(0_u32, true, out);
+        let xfl = if effort == 9 { 2_u8 } else if effort == 1 { 4_u8 } else { 0_u8 };
+        out.push(xfl);
+        out.push(255_u8);
+        deflate_stream(input, effort, out);
+        deflate_write_word(crc32(input), true, out);
+        deflate_write_word((input.len() & 4294967295) as UInt32, true, out);
+        Result.Ok(out.len() - base)
     }
 
     /// Validate and decode every gzip member, consuming all input. Non-member
@@ -58,8 +70,10 @@ implement Deflate {
     public fn encode(input: &[Byte], level: Int, out: &mut List<Byte>)
         -> Result<Int, CompressError>
     {
-        let l = if level < 0 || level > 9 { GZIP_DEFAULT_LEVEL } else { level };
-        @intrinsic("verum.compress.deflate_encode", input, l, out)
+        let base = out.len();
+        deflate_check_size(input.len(), 0, base)?;
+        deflate_stream(input, deflate_level(level), out);
+        Result.Ok(out.len() - base)
     }
 
     /// Decode one complete raw stream. Nonpositive limits and trailing bytes
@@ -71,12 +85,215 @@ implement Deflate {
             return Result.Err(CompressError.OutputTooLarge { limit: max_output_bytes });
         }
         let mut decoded: List<Byte> = List.new();
-        let consumed = inflate_stream(input, 0, max_output_bytes, &mut decoded)?;
+        let consumed = inflate_stream(input, 0, DEFLATE_WINDOW, max_output_bytes, &mut decoded)?;
         if consumed != input.len() {
             return Result.Err(CompressError.CorruptInput("trailing DEFLATE bytes"));
         }
         append_decoded(&decoded, max_output_bytes, out)
     }
+}
+
+// Stored blocks have a 16-bit LEN. Positive levels search a bounded hash
+// chain and use fixed Huffman blocks unless storing the bytes takes less room.
+const DEFLATE_BLOCK_SIZE: Int = 65535;
+const DEFLATE_WINDOW: Int = 32768;
+
+fn deflate_level(level: Int) -> Int {
+    if level < 0 || level > 9 { GZIP_DEFAULT_LEVEL } else { level }
+}
+
+fn deflate_check_size(size: Int, wrapper: Int, used: Int) -> Result<(), CompressError> {
+    let blocks = if size == 0 { 1 } else { 1 + (size - 1) / DEFLATE_BLOCK_SIZE };
+    // Stored LEN/NLEN, the block header and a possible partial byte.
+    let overhead = blocks * 6 + wrapper;
+    let room = Int.max_value() - used;
+    if size > room || overhead > room - size {
+        return Result.Err(CompressError.OutputTooLarge { limit: room });
+    }
+    Result.Ok(())
+}
+
+fn deflate_write_word(value: UInt32, little: Bool, out: &mut List<Byte>) {
+    let mut i = 0;
+    while i < 4 {
+        let shift = if little { i * 8 } else { 24 - i * 8 };
+        out.push(((value >> (shift as UInt32)) & 255_u32) as Byte);
+        i = i + 1;
+    }
+}
+
+// RFC 1950. Reduce both sums after each octet so neither can overflow.
+fn zlib_adler32(input: &[Byte]) -> UInt32 {
+    let mut a = 1;
+    let mut b = 0;
+    let mut i = 0;
+    while i < input.len() {
+        a = (a + (input[i] as Int)) % 65521;
+        b = (b + a) % 65521;
+        i = i + 1;
+    }
+    ((b << 16) | a) as UInt32
+}
+
+type DeflateBits is { pending: Int, count: Int };
+
+// Non-Huffman fields start with the least significant bit. The widest
+// field here is 13 bits and at most seven bits carry over between calls.
+fn deflate_bits(bits: &mut DeflateBits, value: Int, width: Int, out: &mut List<Byte>) {
+    bits.pending = bits.pending | (value << bits.count);
+    bits.count = bits.count + width;
+    while bits.count >= 8 {
+        out.push((bits.pending & 255) as Byte);
+        bits.pending = bits.pending >> 8;
+        bits.count = bits.count - 8;
+    }
+}
+
+fn deflate_flush(bits: &mut DeflateBits, out: &mut List<Byte>) {
+    if bits.count != 0 {
+        out.push(bits.pending as Byte);
+        bits.pending = 0;
+        bits.count = 0;
+    }
+}
+
+// Canonical Huffman codes, unlike extra bits, are emitted most significant bit first.
+fn deflate_code(bits: &mut DeflateBits, code: Int, width: Int, out: &mut List<Byte>) {
+    let mut reversed = 0;
+    let mut i = 0;
+    while i < width {
+        reversed = (reversed << 1) | ((code >> i) & 1);
+        i = i + 1;
+    }
+    deflate_bits(bits, reversed, width, out);
+}
+
+fn deflate_symbol(bits: &mut DeflateBits, symbol: Int, out: &mut List<Byte>) {
+    if symbol < 144 {
+        deflate_code(bits, 48 + symbol, 8, out);
+    } else if symbol < 256 {
+        deflate_code(bits, 400 + symbol - 144, 9, out);
+    } else if symbol < 280 {
+        deflate_code(bits, symbol - 256, 7, out);
+    } else {
+        deflate_code(bits, 192 + symbol - 280, 8, out);
+    }
+}
+
+fn deflate_match(bits: &mut DeflateBits, length: Int, distance: Int, out: &mut List<Byte>) {
+    // Invert the length and distance groups used by inflate_codes.
+    if length <= 10 {
+        deflate_symbol(bits, length + 254, out);
+    } else if length == 258 {
+        deflate_symbol(bits, 285, out);
+    } else {
+        let x = length - 3;
+        let mut extra = 1;
+        while x >= (8 << extra) { extra = extra + 1; }
+        deflate_symbol(bits, 257 + 4 * extra + (x >> extra), out);
+        deflate_bits(bits, x & ((1 << extra) - 1), extra, out);
+    }
+    let d = distance - 1;
+    if d < 4 {
+        deflate_code(bits, d, 5, out);
+    } else {
+        let mut extra = 1;
+        while d >= (4 << extra) { extra = extra + 1; }
+        deflate_code(bits, 2 * extra + (d >> extra), 5, out);
+        deflate_bits(bits, d & ((1 << extra) - 1), extra, out);
+    }
+}
+
+fn deflate_fixed(input: &[Byte], start: Int, end: Int, level: Int,
+                 bits: &mut DeflateBits, out: &mut List<Byte>) {
+    // Store block-relative positions plus one so zero means no candidate.
+    // The encoder resets its search at each block. The decoder accepts
+    // references across blocks within the advertised stream window.
+    let size = end - start;
+    let mut slots = 16;
+    while slots < size && slots < 8192 { slots = slots * 2; }
+    let mut heads = zero_counts(slots);
+    let depth = level * level;
+    let mut links = zero_counts(if depth > 1 { size } else { 0 });
+    let mut pos = start;
+    while pos < end {
+        let mut best = 0;
+        let mut distance = 0;
+        if end - pos >= 3 {
+            let key = ((input[pos] as Int) * 251 + (input[pos + 1] as Int)) * 251
+                + (input[pos + 2] as Int);
+            let slot = key & (slots - 1);
+            let mut candidate = heads[slot];
+            if depth > 1 { links[pos - start] = candidate; }
+            heads[slot] = pos - start + 1;
+            let cap = if end - pos < 258 { end - pos } else { 258 };
+            let mut probes = 0;
+            while candidate > 0 && probes < depth {
+                let prior = start + (candidate - 1);
+                if pos - prior > DEFLATE_WINDOW { break; }
+                let mut n = 0;
+                while n < cap && input[prior + n] == input[pos + n] { n = n + 1; }
+                if n >= 3 && n > best {
+                    best = n;
+                    distance = pos - prior;
+                    if best == cap { break; }
+                }
+                probes = probes + 1;
+                if probes < depth { candidate = links[candidate - 1]; }
+            }
+        }
+        if best >= 3 {
+            deflate_match(bits, best, distance, out);
+            pos = pos + best;
+        } else {
+            deflate_symbol(bits, input[pos] as Int, out);
+            pos = pos + 1;
+        }
+    }
+    deflate_symbol(bits, 256, out);
+}
+
+fn deflate_stream(input: &[Byte], level: Int, out: &mut List<Byte>) {
+    let mut bits = DeflateBits { pending: 0, count: 0 };
+    let mut start = 0;
+    loop {
+        let left = input.len() - start;
+        let size = if left > DEFLATE_BLOCK_SIZE { DEFLATE_BLOCK_SIZE } else { left };
+        let end = start + size;
+        let last = if end == input.len() { 1 } else { 0 };
+        let mut stored = true;
+        if level > 0 {
+            // Fixed blocks can start and end mid-byte. Trial output includes
+            // pending bits from the previous block, without changing that block.
+            let mut trial = DeflateBits { pending: bits.pending, count: bits.count };
+            let mut encoded: List<Byte> = List.new();
+            deflate_bits(&mut trial, last | 2, 3, &mut encoded);
+            deflate_fixed(input, start, end, level, &mut trial, &mut encoded);
+            let stored_size = size + 4 + (bits.count + 3 + 7) / 8;
+            if encoded.len() * 8 + trial.count <= stored_size * 8 {
+                out.extend_from_slice(encoded.as_slice());
+                bits = trial;
+                stored = false;
+            }
+        }
+        if stored {
+            deflate_bits(&mut bits, last, 3, out);
+            deflate_flush(&mut bits, out);
+            let complement = size ^ 65535;
+            out.push((size & 255) as Byte);
+            out.push((size >> 8) as Byte);
+            out.push((complement & 255) as Byte);
+            out.push((complement >> 8) as Byte);
+            let mut i = start;
+            while i < end {
+                out.push(input[i]);
+                i = i + 1;
+            }
+        }
+        if last == 1 { break; }
+        start = end;
+    }
+    deflate_flush(&mut bits, out);
 }
 
 // The reader never speculatively fetches another byte while decoding a Huffman
@@ -124,7 +341,7 @@ fn append_decoded(decoded: &List<Byte>, limit: Int, out: &mut List<Byte>)
 {
     // Decoding is transactional with respect to the caller's output. Check the
     // actual append count, not out.len() + the potentially much larger limit.
-    if decoded.len() > Int.MAX - out.len() {
+    if out.len().checked_add(decoded.len()) is Maybe.None {
         return Result.Err(CompressError.OutputTooLarge { limit: limit });
     }
     let mut i = 0;
@@ -299,7 +516,7 @@ fn dynamic_trees(input: &[Byte], cursor: &mut BitCursor) -> Result<HuffmanPair, 
 }
 
 fn inflate_codes(input: &[Byte], cursor: &mut BitCursor, trees: &HuffmanPair,
-                 history_start: Int, limit: Int, out: &mut List<Byte>)
+                 history_start: Int, window: Int, limit: Int, out: &mut List<Byte>)
     -> Result<(), CompressError>
 {
     loop {
@@ -331,7 +548,7 @@ fn inflate_codes(input: &[Byte], cursor: &mut BitCursor, trees: &HuffmanPair,
                                (1 << (extra + 1)) + 1 + ((distance_symbol & 1) << extra)
                                    + read_bits(input, cursor, extra)?
                            };
-            if distance > 32768 || distance > out.len() - history_start {
+            if distance > window || distance > out.len() - history_start {
                 return Result.Err(CompressError.CorruptInput("DEFLATE distance exceeds member history"));
             }
             ensure_room(out, count, limit)?;
@@ -347,7 +564,7 @@ fn inflate_codes(input: &[Byte], cursor: &mut BitCursor, trees: &HuffmanPair,
     }
 }
 
-fn inflate_stream(input: &[Byte], start: Int, limit: Int, out: &mut List<Byte>)
+fn inflate_stream(input: &[Byte], start: Int, window: Int, limit: Int, out: &mut List<Byte>)
     -> Result<Int, CompressError>
 {
     let mut cursor = BitCursor { byte: start, bit: 0 };
@@ -375,7 +592,7 @@ fn inflate_stream(input: &[Byte], start: Int, limit: Int, out: &mut List<Byte>)
             }
         } else if kind == 1 || kind == 2 {
             let trees = if kind == 1 { fixed_trees()? } else { dynamic_trees(input, &mut cursor)? };
-            inflate_codes(input, &mut cursor, &trees, history_start, limit, out)?;
+            inflate_codes(input, &mut cursor, &trees, history_start, window, limit, out)?;
         } else {
             return Result.Err(CompressError.CorruptInput("reserved DEFLATE block kind"));
         }
@@ -464,7 +681,7 @@ fn decode_gzip(input: &[Byte], limit: Int, single_member: Bool, out: &mut List<B
     while position < input.len() {
         let payload_start = gzip_header(input, position)?;
         let history_start = decoded.len();
-        let trailer = inflate_stream(input, payload_start, limit, &mut decoded)?;
+        let trailer = inflate_stream(input, payload_start, DEFLATE_WINDOW, limit, &mut decoded)?;
         require_bytes(input, trailer, 8)?;
         let expected_crc = read_le32(input, trailer)?;
         let expected_size = read_le32(input, trailer + 4)?;
@@ -486,7 +703,7 @@ fn decode_gzip(input: &[Byte], limit: Int, single_member: Bool, out: &mut List<B
 }
 
 /// zlib container (RFC 1950) — deflate + 2-byte header + 4-byte Adler-32.
-/// Distinct from gzip framing; used in PNG, HTTP (rare), zip.
+/// Used for zlib data streams such as the compressed image data in PNG.
 public type Zlib is ();
 
 implement Zlib {
@@ -495,13 +712,53 @@ implement Zlib {
     public fn encode(input: &[Byte], level: Int, out: &mut List<Byte>)
         -> Result<Int, CompressError>
     {
-        let l = if level < 0 || level > 9 { GZIP_DEFAULT_LEVEL } else { level };
-        @intrinsic("verum.compress.zlib_encode", input, l, out)
+        let effort = deflate_level(level);
+        let base = out.len();
+        deflate_check_size(input.len(), 6, base)?;
+        // CM=8, CINFO=7, no dictionary. FCHECK covers the whole header.
+        let flevel = if effort <= 1 { 0 } else if effort <= 5 { 1 }
+                     else if effort == 6 { 2 } else { 3 };
+        let flags = flevel << 6;
+        let check = (31 - ((0x7800 | flags) % 31)) % 31;
+        out.push(0x78_u8);
+        out.push((flags | check) as Byte);
+        deflate_stream(input, effort, out);
+        deflate_write_word(zlib_adler32(input), false, out);
+        Result.Ok(out.len() - base)
     }
 
+    /// Decode exactly one zlib stream. No preset dictionary is supplied by
+    /// this API. A bad header, body, checksum or suffix leaves out unchanged.
     public fn decode(input: &[Byte], max_output_bytes: Int, out: &mut List<Byte>)
         -> Result<Int, CompressError>
     {
-        @intrinsic("verum.compress.zlib_decode", input, max_output_bytes, out)
+        if max_output_bytes <= 0 {
+            return Result.Err(CompressError.OutputTooLarge { limit: max_output_bytes });
+        }
+        if input.len() < 6 {
+            return Result.Err(CompressError.CorruptInput("truncated zlib stream"));
+        }
+        let cmf = input[0] as Int;
+        let flags = input[1] as Int;
+        if (cmf & 15) != 8 || (cmf >> 4) > 7 || ((cmf << 8) | flags) % 31 != 0 {
+            return Result.Err(CompressError.CorruptInput("invalid zlib header"));
+        }
+        if (flags & 32) != 0 { return Result.Err(CompressError.DictionaryMismatch); }
+        let window = 1 << (8 + (cmf >> 4));
+        let mut decoded: List<Byte> = List.new();
+        let trailer = inflate_stream(input, 2, window, max_output_bytes, &mut decoded)?;
+        if input.len() - trailer != 4 {
+            return Result.Err(CompressError.CorruptInput("invalid zlib trailer size"));
+        }
+        let mut expected = 0_u32;
+        let mut i = trailer;
+        while i < input.len() {
+            expected = (expected << 8_u32) | (input[i] as UInt32);
+            i = i + 1;
+        }
+        if expected != zlib_adler32(decoded.as_slice()) {
+            return Result.Err(CompressError.CorruptInput("zlib Adler-32 mismatch"));
+        }
+        append_decoded(&decoded, max_output_bytes, out)
     }
 }

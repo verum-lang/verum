@@ -26,25 +26,21 @@
 // 3. `Algorithm` sum-type — runtime-selectable (negotiated at wire-level).
 //
 
-// Gzip and raw DEFLATE decoding are implemented in Verum by mod_gzip. Their
-// positive output limit bounds bytes appended; decode failure preserves out.
-// Gzip.decode consumes and validates all concatenated members, refusing
-// non-member trailing bytes including zero padding. Gzip.decode_single also
-// refuses a second member.
+// Gzip, raw DEFLATE, zlib and LZ4 share bounded decoding and append-only
+// output. Decode failures preserve the previous contents of the destination.
+// Gzip.decode accepts concatenated members. Gzip.decode_single accepts one.
+// The zlib and LZ4 entry points have no preset dictionary argument.
 //
-// The concrete codec encoders, zlib adapter and other compressed codecs call
-// `verum.compress.*` intrinsics without registered implementations. Reaching
-// those calls traps; these declarations do not select a system library or a
-// bundled C backend, and UnsupportedAlgorithm is not an availability probe.
+// Brotli and Zstd still call unregistered intrinsics. These calls trap.
+// UnsupportedAlgorithm is not an availability probe.
 //
-
 // # Levels
 //
 
 // Each codec exposes a numeric `level: Int` parameter:
 //
 
-// - gzip: 0 (store only) .. 9 (slowest, smallest); 6 is default.
+// - gzip, raw DEFLATE, zlib: 0 stores bytes, 1..9 select search depth. Default 6.
 // - brotli: 0..11; 4 default (reasonable speed/ratio).
 // - zstd: 1..22; 3 default; negative levels (-1..-131072) are "fast" mode.
 // - lz4: 1..12; 1 default (pure speed).

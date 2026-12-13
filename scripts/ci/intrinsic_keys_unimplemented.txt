@@ -37,14 +37,6 @@ verum.bpf.map_update
 verum.compress.brotli_decode
 verum.compress.brotli_encode
 verum.compress.brotli_encode_windowed
-verum.compress.deflate_encode
-verum.compress.gzip_encode
-verum.compress.lz4_decode
-verum.compress.lz4_decode_raw
-verum.compress.lz4_encode
-verum.compress.lz4_encode_raw
-verum.compress.zlib_decode
-verum.compress.zlib_encode
 verum.compress.zstd_decode
 verum.compress.zstd_decode_dict
 verum.compress.zstd_encode

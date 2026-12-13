@@ -1,9 +1,5 @@
-// =============================================================================
-// compress/mod_lz4.vr — LZ4 (pure speed)
-// =============================================================================
-// Backend: `compress-lz4` feature — FFI to liblz4.
-// Dense I/O hot paths: QUIC key offload, RDMA payloads, in-process IPC.
-// =============================================================================
+// LZ4 block and frame formats. All offsets are relative to the selected
+// block or frame, never to bytes already present in the caller's buffer.
 
 @arch_module(
     foundation: Foundation.ZfcTwoInacc,
@@ -11,43 +7,478 @@
     lifecycle: Lifecycle.Definition
 )
 module core.compress.mod_lz4;
+
+mount core.collections.list.{List};
 mount core.compress.{Algorithm, CompressError};
 
 const LZ4_DEFAULT_LEVEL: Int = 1;
 const LZ4_MAX_LEVEL: Int = 12;
+const LZ4_BLOCK_BYTES: Int = 65536;
+const LZ4_MAGIC: UInt32 = 0x184d2204_u32;
 
-/// LZ4 codec.
+/// One-shot LZ4. Success returns the number of bytes appended.
+/// Decoding requires a positive output limit and commits only complete input.
 public type Lz4 is ();
 
 implement Lz4 {
     public const ALGORITHM: Algorithm = Algorithm.Lz4;
 
+    /// Write independent 64 KiB blocks, content size, block and content checksums.
+    /// Levels 1..12 increase the candidate search depth. Other levels select 1.
     public fn encode(input: &[Byte], level: Int, out: &mut List<Byte>)
         -> Result<Int, CompressError>
     {
-        let l = if level < 1 || level > LZ4_MAX_LEVEL {
-            LZ4_DEFAULT_LEVEL
-        } else { level };
-        @intrinsic("verum.compress.lz4_encode", input, l, out)
+        let effort = if level < 1 || level > LZ4_MAX_LEVEL { LZ4_DEFAULT_LEVEL } else { level };
+        let count = input.len() / LZ4_BLOCK_BYTES +
+            (if input.len() % LZ4_BLOCK_BYTES == 0 { 0 } else { 1 });
+        // Stored blocks bound the payload. Each block adds size and checksum.
+        lz4_encode_room(input.len(), 23 + count * 8, out.len())?;
+        let base = out.len();
+        lz4_write_word(LZ4_MAGIC, out);
+        out.push(0x7c_u8);
+        out.push(0x40_u8);
+        let mut i = 0;
+        while i < 8 {
+            out.push(((input.len() >> (i * 8)) & 255) as Byte);
+            i = i + 1;
+        }
+        let hc = lz4_header_checksum(out.as_slice(), base + 4, out.len());
+        out.push(hc);
+        let mut start = 0;
+        while start < input.len() {
+            let left = input.len() - start;
+            let size = if left < LZ4_BLOCK_BYTES { left } else { LZ4_BLOCK_BYTES };
+            let end = start + size;
+            let mut block: List<Byte> = List.new();
+            lz4_pack(input, start, end, effort, &mut block);
+            if block.len() < size {
+                lz4_write_word(block.len() as UInt32, out);
+                lz4_copy(block.as_slice(), 0, block.len(), out);
+                lz4_write_word(lz4_xxh32(block.as_slice(), 0, block.len()), out);
+            } else {
+                lz4_write_word(0x80000000_u32 | (size as UInt32), out);
+                lz4_copy(input, start, end, out);
+                lz4_write_word(lz4_xxh32(input, start, end), out);
+            }
+            start = end;
+        }
+        lz4_write_word(0_u32, out);
+        lz4_write_word(lz4_xxh32(input, 0, input.len()), out);
+        Result.Ok(out.len() - base)
     }
 
+    /// Consume complete standard frames and skippable frames. No dictionary
+    /// is supplied by this API, so a dictionary ID is rejected explicitly.
     public fn decode(input: &[Byte], max_output_bytes: Int, out: &mut List<Byte>)
         -> Result<Int, CompressError>
     {
-        @intrinsic("verum.compress.lz4_decode", input, max_output_bytes, out)
+        lz4_check_limit(max_output_bytes)?;
+        if input.len() == 0 { return Result.Err(CompressError.CorruptInput("empty LZ4 frame input")); }
+        let mut decoded: List<Byte> = List.new();
+        let mut pos = 0;
+        while pos < input.len() {
+            lz4_require(input, pos, 4)?;
+            let magic = lz4_word(input, pos);
+            pos = pos + 4;
+            if magic == LZ4_MAGIC {
+                pos = lz4_frame(input, pos, max_output_bytes, &mut decoded)?;
+            } else if (magic & 0xfffffff0_u32) == 0x184d2a50_u32 {
+                lz4_require(input, pos, 4)?;
+                let skip = lz4_word(input, pos) as Int;
+                pos = pos + 4;
+                lz4_require(input, pos, skip)?;
+                pos = pos + skip;
+            } else {
+                return Result.Err(CompressError.CorruptInput("invalid LZ4 frame magic"));
+            }
+        }
+        lz4_commit(&decoded, max_output_bytes, out)
     }
 
-    /// Raw-block encode for LZ4-frame-less messaging — frame header
-    /// handled by caller (e.g., QUIC frame's own length prefix).
+    /// Write one raw LZ4 block without a stored-size prefix.
     public fn encode_raw(input: &[Byte], out: &mut List<Byte>)
         -> Result<Int, CompressError>
     {
-        @intrinsic("verum.compress.lz4_encode_raw", input, out)
+        lz4_encode_room(input.len(), input.len() / 255 + 16, out.len())?;
+        let base = out.len();
+        lz4_pack(input, 0, input.len(), LZ4_DEFAULT_LEVEL, out);
+        Result.Ok(out.len() - base)
     }
 
     public fn decode_raw(input: &[Byte], max_output_bytes: Int, out: &mut List<Byte>)
         -> Result<Int, CompressError>
     {
-        @intrinsic("verum.compress.lz4_decode_raw", input, max_output_bytes, out)
+        lz4_check_limit(max_output_bytes)?;
+        let mut decoded: List<Byte> = List.new();
+        lz4_unpack(input, 0, input.len(), 0, max_output_bytes, max_output_bytes, &mut decoded)?;
+        lz4_commit(&decoded, max_output_bytes, out)
     }
+}
+
+fn lz4_encode_room(size: Int, overhead: Int, used: Int) -> Result<(), CompressError> {
+    let room = Int.max_value() - used;
+    if size > room || overhead > room - size {
+        return Result.Err(CompressError.OutputTooLarge { limit: room });
+    }
+    Result.Ok(())
+}
+
+fn lz4_check_limit(limit: Int) -> Result<(), CompressError> {
+    if limit <= 0 { return Result.Err(CompressError.OutputTooLarge { limit: limit }); }
+    Result.Ok(())
+}
+
+fn lz4_commit(data: &List<Byte>, limit: Int, out: &mut List<Byte>)
+    -> Result<Int, CompressError>
+{
+    if out.len().checked_add(data.len()) is Maybe.None {
+        return Result.Err(CompressError.OutputTooLarge { limit: limit });
+    }
+    lz4_copy(data.as_slice(), 0, data.len(), out);
+    Result.Ok(data.len())
+}
+
+fn lz4_require(input: &[Byte], pos: Int, count: Int) -> Result<(), CompressError> {
+    if pos < 0 || count < 0 || pos > input.len() || count > input.len() - pos {
+        return Result.Err(CompressError.CorruptInput("truncated LZ4 frame"));
+    }
+    Result.Ok(())
+}
+
+fn lz4_copy(input: &[Byte], start: Int, end: Int, out: &mut List<Byte>) {
+    let mut i = start;
+    while i < end {
+        out.push(input[i]);
+        i = i + 1;
+    }
+}
+
+// Callers have established a four-byte span before reading a word.
+fn lz4_word(input: &[Byte], pos: Int) -> UInt32 {
+    (input[pos] as UInt32) | ((input[pos + 1] as UInt32) << 8_u32) |
+        ((input[pos + 2] as UInt32) << 16_u32) | ((input[pos + 3] as UInt32) << 24_u32)
+}
+
+fn lz4_write_word(word: UInt32, out: &mut List<Byte>) {
+    let mut i = 0;
+    while i < 4 {
+        out.push(((word >> ((8 * i) as UInt32)) & 255_u32) as Byte);
+        i = i + 1;
+    }
+}
+
+// XXH32 with seed zero. Frame descriptors, stored block payloads and
+// decompressed content each have their own checksum span.
+const XXH32_P1: UInt32 = 0x9e3779b1_u32;
+const XXH32_P2: UInt32 = 0x85ebca77_u32;
+const XXH32_P3: UInt32 = 0xc2b2ae3d_u32;
+const XXH32_P4: UInt32 = 0x27d4eb2f_u32;
+const XXH32_P5: UInt32 = 0x165667b1_u32;
+
+fn lz4_xxh_round(acc: UInt32, word: UInt32) -> UInt32 {
+    let x = acc + word * XXH32_P2;
+    x.rotate_left(13) * XXH32_P1
+}
+
+fn lz4_xxh32(input: &[Byte], start: Int, end: Int) -> UInt32 {
+    let mut pos = start;
+    let mut h = XXH32_P5;
+    if end - pos >= 16 {
+        let mut a = XXH32_P1 + XXH32_P2;
+        let mut b = XXH32_P2;
+        let mut c = 0_u32;
+        let mut d = 0_u32 - XXH32_P1;
+        while end - pos >= 16 {
+            a = lz4_xxh_round(a, lz4_word(input, pos));
+            b = lz4_xxh_round(b, lz4_word(input, pos + 4));
+            c = lz4_xxh_round(c, lz4_word(input, pos + 8));
+            d = lz4_xxh_round(d, lz4_word(input, pos + 12));
+            pos = pos + 16;
+        }
+        h = a.rotate_left(1) + b.rotate_left(7) + c.rotate_left(12) + d.rotate_left(18);
+    }
+    h = h + ((end - start) as UInt32);
+    while end - pos >= 4 {
+        h = h + lz4_word(input, pos) * XXH32_P3;
+        h = h.rotate_left(17) * XXH32_P4;
+        pos = pos + 4;
+    }
+    while pos < end {
+        h = h + (input[pos] as UInt32) * XXH32_P5;
+        h = h.rotate_left(11) * XXH32_P1;
+        pos = pos + 1;
+    }
+    h = (h ^ (h >> 15_u32)) * XXH32_P2;
+    h = (h ^ (h >> 13_u32)) * XXH32_P3;
+    h ^ (h >> 16_u32)
+}
+
+fn lz4_header_checksum(input: &[Byte], start: Int, end: Int) -> Byte {
+    ((lz4_xxh32(input, start, end) >> 8_u32) & 255_u32) as Byte
+}
+
+// Raw block compression. A token contains a literal length and a match
+// length minus four. A nibble of 15 always has an extension, even for zero.
+fn lz4_write_length(length: Int, out: &mut List<Byte>) {
+    if length < 15 { return; }
+    let mut extra = length - 15;
+    while extra >= 255 {
+        out.push(255_u8);
+        extra = extra - 255;
+    }
+    out.push(extra as Byte);
+}
+
+fn lz4_sequence(input: &[Byte], anchor: Int, pos: Int, distance: Int, run: Int,
+                out: &mut List<Byte>) {
+    let literals = pos - anchor;
+    let matched = if run == 0 { 0 } else { run - 4 };
+    let hi = if literals < 15 { literals } else { 15 };
+    let lo = if matched < 15 { matched } else { 15 };
+    out.push(((hi << 4) | lo) as Byte);
+    lz4_write_length(literals, out);
+    lz4_copy(input, anchor, pos, out);
+    if run > 0 {
+        out.push((distance & 255) as Byte);
+        out.push((distance >> 8) as Byte);
+        lz4_write_length(matched, out);
+    }
+}
+
+fn lz4_pack(input: &[Byte], start: Int, end: Int, level: Int, out: &mut List<Byte>) {
+    let size = end - start;
+    if size < 13 {
+        lz4_sequence(input, start, end, 0, 0, out);
+        return;
+    }
+    // A multiplicative hash selects the newest candidate. At higher levels
+    // follow a bounded chain through the previous 64 KiB, from newest to oldest.
+    let mut slots = 16;
+    while slots < size && slots < 4096 { slots = slots * 2; }
+    let mut heads: List<Int> = List.with_capacity(slots);
+    while heads.len() < slots { heads.push(-1); }
+    let depth = level * level;
+    let window = if size < LZ4_BLOCK_BYTES { size } else { LZ4_BLOCK_BYTES };
+    let mut links: List<Int> = List.new();
+    if depth > 1 {
+        while links.len() < window { links.push(-1); }
+    }
+    let mut anchor = start;
+    let mut pos = start;
+    // The last match starts at least 12 bytes before the end. Reserve the
+    // final five literals even if a candidate would match the whole suffix.
+    while pos <= end - 12 {
+        let key = lz4_word(input, pos);
+        let slot = (((key * XXH32_P1) >> 20_u32) as Int) & (slots - 1);
+        let mut earlier = heads[slot];
+        heads[slot] = pos;
+        if depth > 1 { links[(pos - start) % window] = earlier; }
+        let mut probes = 0;
+        let mut best = 0;
+        let mut distance = 0;
+        let max_run = end - pos - 5;
+        while earlier >= start && pos - earlier <= 65535 && probes < depth {
+            if lz4_word(input, earlier) == key {
+                let mut run = 4;
+                while run < max_run && input[earlier + run] == input[pos + run] {
+                    run = run + 1;
+                }
+                if run > best {
+                    best = run;
+                    distance = pos - earlier;
+                    if best == max_run { break; }
+                }
+            }
+            probes = probes + 1;
+            if probes < depth { earlier = links[(earlier - start) % window]; }
+        }
+        if best >= 4 {
+            lz4_sequence(input, anchor, pos, distance, best, out);
+            pos = pos + best;
+            anchor = pos;
+        } else {
+            pos = pos + 1;
+        }
+    }
+    lz4_sequence(input, anchor, end, 0, 0, out);
+}
+
+// Raw block decompression. Length extensions are untrusted bytes. Keep
+// edits local until every sequence and frame trailer has been validated.
+fn lz4_length(input: &[Byte], start: Int, end: Int, nibble: Int, minimum: Int)
+    -> Result<(Int, Int), CompressError>
+{
+    let mut count = minimum + nibble;
+    let mut pos = start;
+    if nibble == 15 {
+        loop {
+            if pos >= end {
+                return Result.Err(CompressError.CorruptInput("truncated LZ4 length"));
+            }
+            let more = input[pos] as Int;
+            pos = pos + 1;
+            count = match count.checked_add(more) {
+                Maybe.Some(next_count) => next_count,
+                Maybe.None => return Result.Err(CompressError.CorruptInput("LZ4 length overflow")),
+            };
+            if more < 255 { break; }
+        }
+    }
+    Result.Ok((count, pos))
+}
+
+fn lz4_room(used: Int, count: Int, block_start: Int, block_limit: Int, limit: Int)
+    -> Result<(), CompressError>
+{
+    if used > limit || count > limit - used {
+        return Result.Err(CompressError.OutputTooLarge { limit: limit });
+    }
+    if count > block_limit - (used - block_start) {
+        return Result.Err(CompressError.CorruptInput("LZ4 block exceeds declared size"));
+    }
+    Result.Ok(())
+}
+
+fn lz4_unpack(input: &[Byte], start: Int, end: Int, history: Int, block_limit: Int,
+              limit: Int, out: &mut List<Byte>) -> Result<(), CompressError>
+{
+    let block_start = out.len();
+    let mut last_match = -1;
+    let mut pos = start;
+    while pos < end {
+        let token = input[pos] as Int;
+        let (literals, begin) = lz4_length(input, pos + 1, end, token >> 4, 0)?;
+        if literals > end - begin {
+            return Result.Err(CompressError.CorruptInput("truncated LZ4 literals"));
+        }
+        lz4_room(out.len(), literals, block_start, block_limit, limit)?;
+        pos = begin + literals;
+        lz4_copy(input, begin, pos, out);
+        if pos == end {
+            // The final token's low nibble is unused. A block made entirely
+            // of literals is also the only valid representation below 5 bytes.
+            if last_match >= 0 && (literals < 5 || out.len() - last_match < 12) {
+                return Result.Err(CompressError.CorruptInput("invalid LZ4 final sequence"));
+            }
+            return Result.Ok(());
+        }
+        if end - pos < 2 {
+            return Result.Err(CompressError.CorruptInput("truncated LZ4 offset"));
+        }
+        let distance = (input[pos] as Int) | ((input[pos + 1] as Int) << 8);
+        if distance == 0 || distance > out.len() - history {
+            return Result.Err(CompressError.CorruptInput("invalid LZ4 offset"));
+        }
+        let (run, next) = lz4_length(input, pos + 2, end, token & 15, 4)?;
+        pos = next;
+        lz4_room(out.len(), run, block_start, block_limit, limit)?;
+        last_match = out.len();
+        let mut i = 0;
+        while i < run {
+            // Overlapping runs read from the growing destination.
+            let byte = out[out.len() - distance];
+            out.push(byte);
+            i = i + 1;
+        }
+    }
+    Result.Err(CompressError.CorruptInput("missing LZ4 final sequence"))
+}
+
+// Standard frame descriptor. A size of -1 denotes an absent content size.
+type Lz4Descriptor is {
+    flags: Int,
+    max_block: Int,
+    size: Int,
+    first_block: Int,
+};
+
+fn lz4_descriptor(input: &[Byte], start: Int, used: Int, limit: Int)
+    -> Result<Lz4Descriptor, CompressError>
+{
+    lz4_require(input, start, 3)?;
+    let flags = input[start] as Int;
+    let bd = input[start + 1] as Int;
+    if (flags & 0xc2) != 0x40 || (bd & 0x8f) != 0 || (bd >> 4) < 4 {
+        return Result.Err(CompressError.CorruptInput("invalid LZ4 descriptor"));
+    }
+    let has_size = (flags & 8) != 0;
+    let has_dict = (flags & 1) != 0;
+    let header_size = 2 + (if has_size { 8 } else { 0 }) + (if has_dict { 4 } else { 0 });
+    lz4_require(input, start, header_size + 1)?;
+    let hc = start + header_size;
+    if input[hc] != lz4_header_checksum(input, start, hc) {
+        return Result.Err(CompressError.CorruptInput("LZ4 descriptor checksum mismatch"));
+    }
+    if has_dict { return Result.Err(CompressError.DictionaryMismatch); }
+    let mut size = -1;
+    if has_size {
+        // An unsigned 64-bit size may not fit in Int. Never allocate from it.
+        let hi = lz4_word(input, start + 6) as Int;
+        if hi > 0x7fffffff {
+            return Result.Err(CompressError.OutputTooLarge { limit: limit });
+        }
+        size = (hi << 32) | (lz4_word(input, start + 2) as Int);
+        if size > limit - used {
+            return Result.Err(CompressError.OutputTooLarge { limit: limit });
+        }
+    }
+    Result.Ok(Lz4Descriptor {
+        flags: flags,
+        max_block: 1 << (8 + 2 * (bd >> 4)),
+        size: size,
+        first_block: hc + 1,
+    })
+}
+
+fn lz4_frame(input: &[Byte], start: Int, limit: Int, out: &mut List<Byte>)
+    -> Result<Int, CompressError>
+{
+    let base = out.len();
+    let descriptor = lz4_descriptor(input, start, base, limit)?;
+    let mut pos = descriptor.first_block;
+    loop {
+        lz4_require(input, pos, 4)?;
+        let word = lz4_word(input, pos);
+        pos = pos + 4;
+        if word == 0_u32 { break; }
+        let size = (word & 0x7fffffff_u32) as Int;
+        if size > descriptor.max_block {
+            return Result.Err(CompressError.CorruptInput("oversized LZ4 wire block"));
+        }
+        lz4_require(input, pos, size)?;
+        let block = pos;
+        let end = pos + size;
+        pos = end;
+        if (descriptor.flags & 16) != 0 {
+            lz4_require(input, pos, 4)?;
+            if lz4_word(input, pos) != lz4_xxh32(input, block, end) {
+                return Result.Err(CompressError.CorruptInput("LZ4 block checksum mismatch"));
+            }
+            pos = pos + 4;
+        }
+        let mut cap = descriptor.max_block;
+        if descriptor.size >= 0 {
+            let left = descriptor.size - (out.len() - base);
+            if left < cap { cap = left; }
+        }
+        if (word & 0x80000000_u32) != 0_u32 {
+            // A stored block of size zero still has a block checksum when enabled.
+            lz4_room(out.len(), size, out.len(), cap, limit)?;
+            lz4_copy(input, block, end, out);
+        } else {
+            let history = if (descriptor.flags & 32) != 0 { out.len() } else { base };
+            lz4_unpack(input, block, end, history, cap, limit, out)?;
+        }
+    }
+    if descriptor.size >= 0 && out.len() - base != descriptor.size {
+        return Result.Err(CompressError.CorruptInput("LZ4 content size mismatch"));
+    }
+    if (descriptor.flags & 4) != 0 {
+        lz4_require(input, pos, 4)?;
+        if lz4_word(input, pos) != lz4_xxh32(out.as_slice(), base, out.len()) {
+            return Result.Err(CompressError.CorruptInput("LZ4 content checksum mismatch"));
+        }
+        pos = pos + 4;
+    }
+    Result.Ok(pos)
 }

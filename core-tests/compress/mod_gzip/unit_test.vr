@@ -1,0 +1,243 @@
+// RFC 1950/1951/1952 interoperability. The "hello" streams, preset
+// dictionary, empty stream and dynamic block come from Python zlib/gzip.
+// Explicit fixed-code vectors exercise the largest run and a small window.
+mount core.compress.{Algorithm, CompressError, encode as compress_encode, decode as compress_decode};
+mount core.compress.mod_gzip.{Deflate, Gzip, Zlib};
+
+fn equal_deflate_bytes(actual: &[Byte], expected: &[Byte]) {
+    assert_eq(actual.len(), expected.len());
+    let mut i = 0;
+    while i < expected.len() {
+        assert_eq(actual[i], expected[i]);
+        i = i + 1;
+    }
+}
+
+fn reject_zlib(data: &[Byte]) {
+    let mut out: List<Byte> = [0x21_u8];
+    assert(Zlib.decode(data, 8192, &mut out) is Result.Err(CompressError.CorruptInput(_)));
+    equal_deflate_bytes(out.as_slice(), b"!");
+}
+
+@test
+fn test_deflate_raw_stored_and_fixed_vectors_with_existing_output() {
+    let stored: List<Byte> = [0x01_u8, 0x05_u8, 0x00_u8, 0xfa_u8, 0xff_u8, 0x68_u8, 0x65_u8, 0x6c_u8, 0x6c_u8, 0x6f_u8];
+    let expected: List<Byte> = [0x21_u8, 0xcb_u8, 0x48_u8, 0xcd_u8, 0xc9_u8, 0xc9_u8, 0x07_u8, 0x00_u8];
+    let mut raw: List<Byte> = [];
+    assert(Deflate.encode(b"hello", 0, &mut raw) is Result.Ok(10));
+    equal_deflate_bytes(raw.as_slice(), stored.as_slice());
+    let mut encoded: List<Byte> = [0x21_u8];
+    assert(Deflate.encode(b"hello", 6, &mut encoded) is Result.Ok(7));
+    equal_deflate_bytes(encoded.as_slice(), expected.as_slice());
+    let mut out: List<Byte> = [];
+    let fixed: List<Byte> = [0xcb_u8, 0x48_u8, 0xcd_u8, 0xc9_u8, 0xc9_u8, 0x07_u8, 0x00_u8];
+    assert(Deflate.decode(fixed.as_slice(), 5, &mut out) is Result.Ok(5));
+    equal_deflate_bytes(out.as_slice(), b"hello");
+}
+
+@test
+fn test_deflate_distance_one_maximum_run() {
+    let mut data: List<Byte> = [];
+    while data.len() < 259 { data.push(65_u8); }
+    let expected: List<Byte> = [0x73_u8, 0x1c_u8, 0x05_u8, 0x00_u8];
+    let mut raw: List<Byte> = [];
+    assert(Deflate.encode(data.as_slice(), 1, &mut raw) is Result.Ok(4));
+    equal_deflate_bytes(raw.as_slice(), expected.as_slice());
+    let mut decoded: List<Byte> = [];
+    assert(Deflate.decode(raw.as_slice(), 258, &mut decoded) is Result.Err(CompressError.OutputTooLarge { limit: 258 }));
+    assert_eq(decoded.len(), 0);
+    assert(Deflate.decode(raw.as_slice(), 259, &mut decoded) is Result.Ok(259));
+    equal_deflate_bytes(decoded.as_slice(), data.as_slice());
+}
+
+@test
+fn test_deflate_level_changes_search_effort() {
+    let data = b"abc0123456789!abcZabc0123456789!END!!";
+    let mut fast: List<Byte> = [];
+    let mut deep: List<Byte> = [];
+    assert(Deflate.encode(data, 1, &mut fast) is Result.Ok(_));
+    assert(Deflate.encode(data, 9, &mut deep) is Result.Ok(_));
+    assert(deep.len() < fast.len());
+    let mut out: List<Byte> = [];
+    assert(Deflate.decode(deep.as_slice(), 37, &mut out) is Result.Ok(37));
+    equal_deflate_bytes(out.as_slice(), data);
+}
+
+@test
+fn test_deflate_stored_boundary_and_fixed_to_stored_alignment() {
+    let mut data: List<Byte> = [];
+    while data.len() < 65535 { data.push(65_u8); }
+    let mut high = 144;
+    while high < 256 { data.push(high as Byte); high = high + 1; }
+    let mut stored: List<Byte> = [];
+    assert(Deflate.encode(data.as_slice(), 0, &mut stored) is Result.Ok(65657));
+    assert_eq(stored[0], 0_u8);
+    assert_eq(stored[1], 255_u8);
+    assert_eq(stored[2], 255_u8);
+    assert_eq(stored[65540], 1_u8);
+    let mut first: List<Byte> = [];
+    assert(Deflate.decode(stored.as_slice(), 65647, &mut first) is Result.Ok(65647));
+    equal_deflate_bytes(first.as_slice(), data.as_slice());
+    // High literals cost nine bits apiece and select a stored second block.
+    let mut mixed: List<Byte> = [];
+    assert(Deflate.encode(data.as_slice(), 6, &mut mixed) is Result.Ok(_));
+    assert(mixed.len() < 1024);
+    let mut second: List<Byte> = [];
+    assert(Deflate.decode(mixed.as_slice(), 65647, &mut second) is Result.Ok(65647));
+    equal_deflate_bytes(second.as_slice(), data.as_slice());
+}
+
+@test
+fn test_gzip_deterministic_member_and_concatenation() {
+    let expected: List<Byte> = [
+        0x1f_u8, 0x8b_u8, 0x08_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0xff_u8,
+        0xcb_u8, 0x48_u8, 0xcd_u8, 0xc9_u8, 0xc9_u8, 0x07_u8, 0x00_u8, 0x86_u8, 0xa6_u8, 0x10_u8,
+        0x36_u8, 0x05_u8, 0x00_u8, 0x00_u8, 0x00_u8
+    ];
+    let mut wire: List<Byte> = [];
+    assert(compress_encode(Algorithm.Gzip, b"hello", 6, &mut wire) is Result.Ok(25));
+    equal_deflate_bytes(wire.as_slice(), expected.as_slice());
+    assert(Gzip.encode(b"hello", -1, &mut wire) is Result.Ok(25));
+    let mut decoded: List<Byte> = [0x21_u8];
+    assert(Gzip.decode_single(wire.as_slice(), 10, &mut decoded) is Result.Err(CompressError.CorruptInput(_)));
+    assert(Gzip.decode(wire.as_slice(), 9, &mut decoded) is Result.Err(CompressError.OutputTooLarge { limit: 9 }));
+    equal_deflate_bytes(decoded.as_slice(), b"!");
+    assert(Gzip.decode(wire.as_slice(), 10, &mut decoded) is Result.Ok(10));
+    equal_deflate_bytes(decoded.as_slice(), b"!hellohello");
+}
+
+@test
+fn test_gzip_rejects_bad_crc_and_member_size() {
+    let mut wire: List<Byte> = [
+        0x1f_u8, 0x8b_u8, 0x08_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0xff_u8,
+        0xcb_u8, 0x48_u8, 0xcd_u8, 0xc9_u8, 0xc9_u8, 0x07_u8, 0x00_u8, 0x86_u8, 0xa6_u8, 0x10_u8,
+        0x36_u8, 0x05_u8, 0x00_u8, 0x00_u8, 0x00_u8
+    ];
+    let mut decoded: List<Byte> = [0x21_u8];
+    wire[17] = 0_u8;
+    assert(Gzip.decode(wire.as_slice(), 5, &mut decoded) is Result.Err(CompressError.CorruptInput(_)));
+    wire[17] = 0x86_u8;
+    wire[21] = 6_u8;
+    assert(Gzip.decode(wire.as_slice(), 5, &mut decoded) is Result.Err(CompressError.CorruptInput(_)));
+    equal_deflate_bytes(decoded.as_slice(), b"!");
+}
+
+@test
+fn test_zlib_header_and_adler_are_wire_exact() {
+    let expected: List<Byte> = [
+        0x78_u8, 0x9c_u8, 0xcb_u8, 0x48_u8, 0xcd_u8, 0xc9_u8, 0xc9_u8, 0x07_u8, 0x00_u8, 0x06_u8,
+        0x2c_u8, 0x02_u8, 0x15_u8
+    ];
+    let mut wire: List<Byte> = [];
+    assert(compress_encode(Algorithm.Zlib, b"hello", 6, &mut wire) is Result.Ok(13));
+    equal_deflate_bytes(wire.as_slice(), expected.as_slice());
+    let mut fallback: List<Byte> = [];
+    assert(Zlib.encode(b"hello", 10, &mut fallback) is Result.Ok(13));
+    equal_deflate_bytes(fallback.as_slice(), expected.as_slice());
+    let stored: List<Byte> = [
+        0x78_u8, 0x01_u8, 0x01_u8, 0x05_u8, 0x00_u8, 0xfa_u8, 0xff_u8, 0x68_u8, 0x65_u8, 0x6c_u8,
+        0x6c_u8, 0x6f_u8, 0x06_u8, 0x2c_u8, 0x02_u8, 0x15_u8
+    ];
+    let mut plain: List<Byte> = [];
+    assert(Zlib.encode(b"hello", 0, &mut plain) is Result.Ok(16));
+    equal_deflate_bytes(plain.as_slice(), stored.as_slice());
+    let mut decoded: List<Byte> = [0x21_u8];
+    assert(compress_decode(Algorithm.Zlib, expected.as_slice(), 5, &mut decoded) is Result.Ok(5));
+    assert(Zlib.decode(stored.as_slice(), 5, &mut decoded) is Result.Ok(5));
+    equal_deflate_bytes(decoded.as_slice(), b"!hellohello");
+}
+
+@test
+fn test_zlib_empty_and_nonpositive_limit() {
+    let empty: List<Byte> = [0x78_u8, 0x9c_u8, 0x03_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x01_u8];
+    let mut wire: List<Byte> = [];
+    assert(Zlib.encode(b"", 6, &mut wire) is Result.Ok(8));
+    equal_deflate_bytes(wire.as_slice(), empty.as_slice());
+    let mut out: List<Byte> = [0x21_u8];
+    assert(Zlib.decode(empty.as_slice(), 0, &mut out) is Result.Err(CompressError.OutputTooLarge { limit: 0 }));
+    assert(Zlib.decode(empty.as_slice(), -1, &mut out) is Result.Err(CompressError.OutputTooLarge { .. }));
+    assert(Zlib.decode(empty.as_slice(), 1, &mut out) is Result.Ok(0));
+    equal_deflate_bytes(out.as_slice(), b"!");
+}
+
+@test
+fn test_zlib_dynamic_tree_and_limit() {
+    let compressed: List<Byte> = [
+        0x78_u8, 0x9c_u8, 0xed_u8, 0xc1_u8, 0x01_u8, 0x0d_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0xc2_u8,
+        0xa0_u8, 0x6c_u8, 0xef_u8, 0x5f_u8, 0xca_u8, 0x1e_u8, 0x0e_u8, 0x28_u8, 0x00_u8, 0x00_u8,
+        0x00_u8, 0xe0_u8, 0xdd_u8, 0x00_u8, 0xff_u8, 0xad_u8, 0x10_u8, 0x3d_u8
+    ];
+    let mut out: List<Byte> = [];
+    assert(Zlib.decode(compressed.as_slice(), 4095, &mut out) is Result.Err(CompressError.OutputTooLarge { limit: 4095 }));
+    assert_eq(out.len(), 0);
+    assert(Zlib.decode(compressed.as_slice(), 4096, &mut out) is Result.Ok(4096));
+    let mut i = 0;
+    while i < out.len() { assert_eq(out[i], 65_u8); i = i + 1; }
+}
+
+@test
+fn test_zlib_window_limits_match_distance() {
+    // Both headers pass FCHECK. A distance of 257 needs the 512-byte window.
+    let small: List<Byte> = [
+        0x08_u8, 0x1d_u8, 0x8b_u8, 0x48_u8, 0x1c_u8, 0xe1_u8, 0x00_u8, 0x1a_u8, 0x00_u8, 0x00_u8,
+        0xc0_u8, 0xa2_u8, 0x63_u8, 0xf7_u8
+    ];
+    let larger: List<Byte> = [
+        0x18_u8, 0x19_u8, 0x8b_u8, 0x48_u8, 0x1c_u8, 0xe1_u8, 0x00_u8, 0x1a_u8, 0x00_u8, 0x00_u8,
+        0xc0_u8, 0xa2_u8, 0x63_u8, 0xf7_u8
+    ];
+    reject_zlib(small.as_slice());
+    let mut out: List<Byte> = [];
+    assert(Zlib.decode(larger.as_slice(), 264, &mut out) is Result.Ok(264));
+    assert_eq(out[0], 88_u8);
+    assert_eq(out[257], 88_u8);
+    assert_eq(out[263], 97_u8);
+}
+
+@test
+fn test_zlib_rejects_corruption_and_trailing_data() {
+    let method: List<Byte> = [
+        0x77_u8, 0x85_u8, 0xcb_u8, 0x48_u8, 0xcd_u8, 0xc9_u8, 0xc9_u8, 0x07_u8, 0x00_u8, 0x06_u8,
+        0x2c_u8, 0x02_u8, 0x15_u8
+    ];
+    let info: List<Byte> = [
+        0x88_u8, 0x98_u8, 0xcb_u8, 0x48_u8, 0xcd_u8, 0xc9_u8, 0xc9_u8, 0x07_u8, 0x00_u8, 0x06_u8,
+        0x2c_u8, 0x02_u8, 0x15_u8
+    ];
+    let flags: List<Byte> = [
+        0x78_u8, 0x9d_u8, 0xcb_u8, 0x48_u8, 0xcd_u8, 0xc9_u8, 0xc9_u8, 0x07_u8, 0x00_u8, 0x06_u8,
+        0x2c_u8, 0x02_u8, 0x15_u8
+    ];
+    let sum: List<Byte> = [
+        0x78_u8, 0x9c_u8, 0xcb_u8, 0x48_u8, 0xcd_u8, 0xc9_u8, 0xc9_u8, 0x07_u8, 0x00_u8, 0x06_u8,
+        0x2c_u8, 0x02_u8, 0x14_u8
+    ];
+    let invalid_block: List<Byte> = [0x78_u8, 0x9c_u8, 0x07_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x01_u8];
+    reject_zlib(b"");
+    reject_zlib(method.as_slice());
+    reject_zlib(info.as_slice());
+    reject_zlib(flags.as_slice());
+    reject_zlib(sum.as_slice());
+    reject_zlib(invalid_block.as_slice());
+    let mut stream_bytes: List<Byte> = [
+        0x78_u8, 0x9c_u8, 0xcb_u8, 0x48_u8, 0xcd_u8, 0xc9_u8, 0xc9_u8, 0x07_u8, 0x00_u8, 0x06_u8,
+        0x2c_u8, 0x02_u8, 0x15_u8
+    ];
+    stream_bytes.pop();
+    reject_zlib(stream_bytes.as_slice());
+    stream_bytes.push(0x15_u8);
+    stream_bytes.push(0_u8);
+    reject_zlib(stream_bytes.as_slice());
+}
+
+@test
+fn test_zlib_rejects_dictionary_without_mutating_output() {
+    let data: List<Byte> = [
+        0x78_u8, 0xbb_u8, 0x06_u8, 0x11_u8, 0x02_u8, 0x13_u8, 0x4b_u8, 0x02_u8, 0x11_u8, 0x0a_u8,
+        0x05_u8, 0x89_u8, 0x95_u8, 0x39_u8, 0xf9_u8, 0x89_u8, 0x29_u8, 0x00_u8, 0x23_u8, 0x7f_u8,
+        0x05_u8, 0x1d_u8
+    ];
+    let mut out: List<Byte> = [0x21_u8];
+    assert(Zlib.decode(data.as_slice(), 64, &mut out) is Result.Err(CompressError.DictionaryMismatch));
+    equal_deflate_bytes(out.as_slice(), b"!");
+}
