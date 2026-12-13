@@ -177,3 +177,23 @@ public type OuterError is | TooLarge | Nested(InnerError);
         "a private foreign declaration is not a public export"
     );
 }
+
+#[test]
+fn renamed_constructor_belongs_to_the_mounted_sum_under_a_collision() {
+    for imports in [
+        "mount app.stranger.InnerError; mount app.inner.{InnerError as Expected};",
+        "mount app.inner.InnerError as Expected; mount app.stranger.InnerError;",
+    ] {
+        for (body, accepts) in [
+            ("fn ok() -> Expected { Expected.Invalid(7) }", true),
+            ("fn wrong() -> Expected { Expected.Invalid(true) }", false),
+            ("fn foreign() -> InnerError { Expected.Invalid(7) }", false),
+            ("fn missing() -> InnerError { Expected.Stranger(true) }", false),
+            ("fn arity() -> Expected { Expected.Invalid(1, 2) }", false),
+        ] {
+            let consumer = format!("{imports} {body}");
+            let issues = errors(INNER, "", &consumer);
+            assert_eq!(issues.is_empty(), accepts, "{consumer}: {issues:?}");
+        }
+    }
+}

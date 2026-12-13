@@ -17849,6 +17849,21 @@ impl TypeChecker {
             // the variant (T0244) — canonicalize once and accept
             // either spelling below.
             let canonical_recv_type_name = self.canonical_alias_target(recv_type_name);
+            // A mounted spelling can name a different declaration than
+            // the visible short name. Instantiate the declaring sum just
+            // as in value position, before consulting ambient constructors.
+            if !self.ctx.env.is_locally_bound_value(recv_type_name)
+                && let Some(owner) = self.declared_sum_key(&canonical_recv_type_name)
+                && self.owner_declares_constructor(&owner, &method.name)
+            {
+                let ctor = self.selected_constructor_value(&owner, &method.name, span)?;
+                self.check_selected_constructor_type_visibility(&ctor, &method.name, span)?;
+                return match ctor {
+                    Type::Function { params, return_type, .. } =>
+                        self.check_constructor_call(args, &params, &return_type, span),
+                    unit => self.check_constructor_call(args, &[], &unit, span),
+                };
+            }
             let variant_text = verum_common::Text::from(method.name.as_str());
             let is_variant_of_recv = self
                 .variant_constructor_parents

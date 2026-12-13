@@ -567,6 +567,21 @@ fn short_archive_variant_and_mounted_owner_share_ordered_parameters() {
                 true,
             ),
             (
+                "renamed",
+                r#"mount core.demo.bounds.{Packet as Answer}; fn ok() -> Answer<Int, Text> { Answer.Reply("ok") }"#,
+                true,
+            ),
+            (
+                "renamed-payload",
+                "mount core.demo.bounds.Packet as Answer; fn wrong() -> Answer<Int, Text> { Answer.Reply(15) }",
+                false,
+            ),
+            (
+                "renamed-foreign",
+                r#"mount core.demo.foreign.Packet as Answer; fn wrong() -> core.demo.bounds.Packet<Int, Text> { Answer.Reply("ok") }"#,
+                false,
+            ),
+            (
                 "payload",
                 "mount core.demo.bounds.Packet; fn wrong() -> Packet<Int, Text> { Packet.Reply(15) }",
                 false,
