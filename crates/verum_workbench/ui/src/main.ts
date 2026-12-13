@@ -991,7 +991,7 @@ function renderAnalysis(snapshot: Analysis) {
     message.append(diagnostic.message);
     const marker = node('span', 'diagnostic-marker lint-severity severity-' + row.level, row.label);
     setAttribute(marker, 'title', row.label);
-    entry.append(marker, message, node('span', 'muted', `${path ? path + ':' : ''}${diagnostic.range.start.line + 1}:${diagnostic.range.start.character + 1}`));
+    entry.append(marker, message, node('span', 'muted', diagnosticPosition(diagnostic.range.start, path)));
     const actionable = row.local && revision.path.endsWith('.vr');
     const context = diagnosticContext(document, diagnostic, actionable ? fix =>
       button(fix.message, checked(() => showCodeActions({ diagnostic, current, fix })), 'diagnostic-related') : undefined);

@@ -107,6 +107,43 @@ test('module and dependency results use literal terms, code, paths and severity 
   assert.equal(f.state.count, '3');
 });
 
+test('a copied primary location selects one of two E400 findings without reordering or reviving stale actions', async () => {
+  const f = fixture();
+  const receiver: Diagnostic = {
+    code: 'E400', severity: 1, message: 'cannot infer the receiver type for method `message`',
+    range: { start: { line: 6, character: 50 }, end: { line: 6, character: 64 } },
+    data: { verum: { notes: ['while checking function `direct_catch`'] } },
+  };
+  const callback: Diagnostic = {
+    code: 'E400', severity: 1, message: 'Type mismatch',
+    range: { start: { line: 5, character: 63 }, end: { line: 5, character: 98 } },
+    data: { verum: { help: ['This position requires a provably synchronous callable'] } },
+  };
+  const rows = [f.row(receiver), f.row(callback)];
+  const selected: Diagnostic[] = [];
+  for (const row of rows) row.entry.addEventListener('click', () => selected.push(row.diagnostic));
+  f.show(rows);
+  f.search('E400');
+  assert.deepEqual(f.state.editor, [receiver, callback]);
+  f.search('E400 7:51 direct_catch');
+  assert.equal(f.state.count, '1/2');
+  assert.deepEqual(f.state.editor, [receiver]);
+  assert.ok(f.key('Enter'));
+  f.search('"src\\main.vr:6:64" E400 synchronous');
+  assert.deepEqual(f.state.editor, [callback]);
+  assert.ok(f.key('Enter'));
+  assert.deepEqual(selected, [receiver, callback]);
+  f.search('E400 6:64 direct_catch');
+  assert.equal(f.state.count, '0/2');
+  assert.equal(f.key('Enter'), false);
+  f.search('src/main.vr:6:64');
+  f.stale();
+  assert.equal(f.key('Enter'), false);
+  await f.write();
+  assert.deepEqual(selected, [receiver, callback]);
+  assert.deepEqual(f.notices, ['Diagnostics changed. Select a current finding.']);
+});
+
 test('related paths match their visible spelling without changing the navigation URI', () => {
   const f = fixture();
   const uri = new URL('file:///root/lib/моя схема.vr').href;

@@ -1,4 +1,4 @@
-import { diagnosticFilter, diagnosticLevels, diagnosticText, findingReport } from './diagnostics.ts';
+import { diagnosticFilter, diagnosticLevels, diagnosticPosition, diagnosticText, findingReport } from './diagnostics.ts';
 import { m, setText, t } from './i18n.ts';
 import type { Position } from './language.ts';
 
@@ -58,7 +58,8 @@ export function lintPage(report: LintReport, query: string, limit: number, level
     const needsParseNotice = !file.parsed && !file.findings.some(finding => finding.rule === 'parse-error');
     for (const finding of needsParseNotice ? [null, ...file.findings] : file.findings) {
       total++;
-      const text = diagnosticText([file.path, finding?.rule ?? 'parse-error',
+      const location = finding?.position ? diagnosticPosition(finding.position, file.path) : file.path;
+      const text = diagnosticText([location, finding?.rule ?? 'parse-error',
         t(lintMessage(finding)), lintSuggestion(finding)]);
       if (!filter.matches(text, lintLevel(finding))) continue;
       matched++;

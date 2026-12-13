@@ -28,7 +28,7 @@ export function diagnosticFilter(query: string, level: number) {
 // Index once per analysis; filtering must not rebuild buttons or reorder findings.
 export function diagnosticRow(element: HTMLElement, entry: HTMLButtonElement, diagnostic: Diagnostic,
   path: string, local: boolean, workspaceRoot = '') {
-  const terms = [path, diagnostic.code, diagnostic.message, diagnostic.source,
+  const terms = [diagnosticPosition(diagnostic.range.start, path), diagnostic.code, diagnostic.message, diagnostic.source,
     ...diagnosticDetails(diagnostic).flatMap(detail => detail.lines),
     // Keep URI searches, but also match the decoded location displayed on the link.
     ...(diagnostic.relatedInformation ?? []).flatMap(({ message, location }) =>
@@ -51,8 +51,10 @@ function reportPath(path: string, root: string): string {
   return relative;
 }
 
-export function diagnosticPosition(position: Position) {
-  return String(position.line + 1) + ':' + String(position.character + 1);
+// Use the same one-based location for navigation labels, search and copied reports.
+export function diagnosticPosition(position: Position, path?: string) {
+  const coordinates = String(position.line + 1) + ':' + String(position.character + 1);
+  return path ? path + ':' + coordinates : coordinates;
 }
 
 // Serialize only this finding's compiler fields. Do not copy DOM text, editor
@@ -71,8 +73,8 @@ export function findingReport(path: string, root: string, finding: {
 }) {
   const owner = reportPath(path, root);
   const title = t(finding.label) + (finding.code == null ? '' : ' ' + finding.code);
-  const suffix = finding.position ? ':' + diagnosticPosition(finding.position) : '';
-  const lines = [title + ' · ' + owner + suffix, t(finding.message)];
+  const location = finding.position ? diagnosticPosition(finding.position, owner) : owner;
+  const lines = [title + ' · ' + location, t(finding.message)];
   for (const detail of finding.details) {
     lines.push('', t(detail.title), ...detail.lines.map(line => '• ' + line));
   }
@@ -80,7 +82,7 @@ export function findingReport(path: string, root: string, finding: {
     lines.push('', t(m('Related locations')));
     for (const { location, message } of finding.relatedInformation) {
       const file = location.uri ? reportPath(location.uri, root) : owner;
-      lines.push('• ' + file + ':' + diagnosticPosition(location.range.start) + ' · ' + message);
+      lines.push('• ' + diagnosticPosition(location.range.start, file) + ' · ' + message);
     }
   }
   // Compiler messages may themselves quote local file URIs.

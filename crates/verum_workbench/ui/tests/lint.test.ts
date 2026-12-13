@@ -33,6 +33,20 @@ test('project lint filters across files and preserves partial parser coverage un
   assert.equal(lintPage(report, 'missing', 3).groups.length, 0);
 });
 
+test('project location searches use one-based positions before paging and omit unlocated findings', () => {
+  const base = { rule: 'unused-import', severity: 2, message: 'Unused mount', position: null, edits: [] };
+  const first = { ...base, position: { line: 6, character: 50 } };
+  const second = { ...base, position: { line: 5, character: 63 } };
+  const file = { path: 'src/one.vr', parsed: false, source_hash: 'a', findings: [base, first, second] };
+  const report = { schema_version: 1, files: [file] };
+  const page = lintPage(report, 'src/one.vr:6:64 unused-import', 1);
+  assert.equal(page.count, '1/4');
+  assert.deepEqual(page.groups, [{ file, findings: [second] }]);
+  assert.deepEqual(lintReports(page, '/root'), ['Warning unused-import · src/one.vr:6:64\nUnused mount']);
+  assert.equal(lintPage(report, '7:51', 1).count, '1/4');
+  assert.equal(lintPage(report, '1:1', 1).count, '0/4');
+});
+
 test('project phrases filter individual findings before counting, paging and copying', () => {
   const finding = { rule: 'unused-import', severity: 2, message: 'Unused mount', position: null, edits: [],
     suggestion: 'Remove the mount' };
