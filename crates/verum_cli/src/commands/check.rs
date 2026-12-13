@@ -71,26 +71,11 @@ pub fn execute(_workspace: bool, strict: bool, verbose: bool) -> Result<()> {
             let warning_count = result.warnings;
 
             if error_count > 0 {
-                // Display diagnostics first
-                ui::output("");
+                // The command owns the individual diagnostics. main_inner
+                // prints the returned failure once and selects its exit code.
                 session.display_diagnostics().map_err(|e| {
                     CliError::Custom(format!("Failed to display diagnostics: {}", e))
                 })?;
-
-                ui::output("");
-                // ONE spelling of the summary line, shared with the
-                // single-file path's emitter
-                // (`verum_diagnostics::emitter`). This path used to
-                // print "{n} type errors found", and the CliError
-                // carried a third spelling — so a corpus counter keyed
-                // on the canonical line read ZERO on a project-mode
-                // failure. "0" that means "the instrument did not
-                // answer" is the failure mode this repo has paid for
-                // repeatedly; a summary line is only useful if there is
-                // exactly one of it.
-                ui::error(&verum_diagnostics::compilation_failure_summary(error_count));
-                ui::output("");
-
                 return Err(CliError::CompilationFailed(
                     verum_diagnostics::compilation_failure_summary(error_count),
                 ));
@@ -141,9 +126,9 @@ pub fn execute(_workspace: bool, strict: bool, verbose: bool) -> Result<()> {
             // Display any accumulated diagnostics
             let _ = session.display_diagnostics();
 
-            ui::error(&format!("could not check `{}`: {}", manifest.cog.name, e));
-
-            Err(CliError::CompilationFailed(e.to_string()))
+            Err(CliError::CompilationFailed(format!(
+                "could not check `{}`: {e}", manifest.cog.name
+            )))
         }
     }
 }

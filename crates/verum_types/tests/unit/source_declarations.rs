@@ -605,3 +605,29 @@ fn prelude_selection_follows_the_immutable_source_even_at_the_same_file_id() {
         assert_eq!(selection.path(module, || panic!("same snapshot selected twice")), expected);
     }
 }
+
+#[test]
+fn only_identical_deferred_registration_failures_share_a_report() {
+    use crate::TypeError::{SourceRegistration, UniverseBinding};
+    use verum_ast::{FileId, Span};
+    let mut checker = TypeChecker::new();
+    let site = Span::new(1, 2, FileId::new(5));
+    let other = Span::new(1, 2, FileId::new(6));
+    let conflict = |span| SourceRegistration { message: "inconsistent dependency".into(), span };
+    checker.deferred_soundness_errors.extend([
+        conflict(site),
+        conflict(other),
+        conflict(site),
+        SourceRegistration { message: "different declaration".into(), span: site },
+        UniverseBinding { message: "unbound".into(), span: site },
+        UniverseBinding { message: "unbound".into(), span: site },
+    ]);
+    let errors = checker.take_deferred_errors();
+    assert_eq!(errors.len(), 5);
+    assert_eq!((errors[0].span(), errors[1].span()), (site, other));
+    assert_eq!(errors[2].to_string(), "different declaration");
+    assert!(errors.iter().all(crate::TypeError::is_soundness_critical));
+    assert!(checker.take_deferred_errors().is_empty());
+    checker.deferred_soundness_errors.push(conflict(site));
+    assert_eq!(checker.take_deferred_errors().len(), 1);
+}

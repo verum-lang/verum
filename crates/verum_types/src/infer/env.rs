@@ -2940,6 +2940,16 @@ impl TypeChecker {
     /// read, exactly the outcome the comment said it prevented.
     pub fn take_deferred_errors(&mut self) -> Vec<TypeError> {
         let mut out = std::mem::take(&mut self.deferred_soundness_errors);
+        // A failed declaration may be revisited by several import passes.
+        // Leave the journal intact during checking. Only collapse repeated
+        // reports of the same refusal at the same original site on drain.
+        let mut registrations = Set::new();
+        out.retain(|error| match error {
+            TypeError::SourceRegistration { message, span } => {
+                registrations.insert((*span, message.clone()))
+            }
+            _ => true,
+        });
         let mut scopes = Map::new();
         for (owner, name, span) in std::mem::take(&mut self.deferred_refinement_names) {
             let names = scopes.entry(owner.clone())

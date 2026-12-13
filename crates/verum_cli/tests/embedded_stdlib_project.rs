@@ -102,4 +102,33 @@ fn check_and_run_project_with_nested_results_from_the_embedded_library() {
         diagnostic.contains("Bool") && diagnostic.contains("Int"),
         "{diagnostic}"
     );
+    assert_eq!(
+        diagnostic.matches("compilation failed with 1 error").count(),
+        1,
+        "{diagnostic}"
+    );
+}
+
+#[test]
+fn single_file_check_reports_only_the_requested_phase_and_each_failure_site() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("entry.vr"), "fn main() { print(42); }\n").unwrap();
+    for (args, phase, absent) in [
+        (&["check", "entry.vr"][..], "Checking", "Parsing"),
+        (&["check", "entry.vr", "--parse-only"][..], "Parsing", "Checking"),
+    ] {
+        let (_, err) = invoke(root, args, true);
+        assert_eq!(err.matches(phase).count(), 1, "{err}");
+        assert!(!err.contains(absent), "{err}");
+    }
+    fs::write(
+        root.join("entry.vr"),
+        "fn main() {\n    let x: Bool = 42;\n    let y: Bool = 43;\n    print(x); print(y);\n}\n",
+    ).unwrap();
+    let (_, err) = invoke(root, &["check", "entry.vr"], false);
+    assert_eq!(err.matches("Checking").count(), 1, "{err}");
+    assert_eq!(err.matches("error<E400>").count(), 2, "{err}");
+    assert!(err.contains("entry.vr:2:19") && err.contains("entry.vr:3:19"), "{err}");
+    assert_eq!(err.matches("compilation failed with 2 errors").count(), 1, "{err}");
 }

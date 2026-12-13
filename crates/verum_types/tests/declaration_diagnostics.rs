@@ -31,3 +31,14 @@ fn invalid_universes_still_require_the_universe_diagnostic() {
         "invalid universe annotation: undeclared universe variable"
     );
 }
+
+#[test]
+fn a_missing_declaration_site_does_not_invent_a_location() {
+    let error = TypeError::SourceRegistration {
+        span: Span::dummy(),
+        message: "conflicting source declarations".into(),
+    };
+    let diagnostic = error.to_diagnostic_with_span(Some(|_| panic!("missing source")));
+    assert!(diagnostic.primary_span().is_none());
+    assert_eq!(diagnostic.message(), "conflicting source declarations");
+}

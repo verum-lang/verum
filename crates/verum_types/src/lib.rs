@@ -3499,7 +3499,7 @@ impl TypeError {
             }
             SourceRegistration { message, span } => {
                 let mut builder = DiagnosticBuilder::error().message(message.as_str());
-                if let Some(diag_span) = convert_span(*span) {
+                if let Some(diag_span) = related_span(*span) {
                     builder = builder.span(diag_span);
                 }
                 builder.build()

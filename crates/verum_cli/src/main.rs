@@ -3370,7 +3370,6 @@ fn run_command(cli: Cli) -> Result<()> {
             feature_overrides::install(feature_overrides);
             match resolve_path(path.as_ref())? {
                 PathTarget::SingleFile(file_path) => {
-                    ui::status("Checking", file_path.as_str());
                     commands::file::check(file_path.as_str(), false, parse_only, script)
                 }
                 PathTarget::Project if script => Err(CliError::InvalidArgument("--script requires an entry file, not a project".into())),
