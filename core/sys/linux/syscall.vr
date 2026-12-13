@@ -1316,6 +1316,12 @@ public const TCP_KEEPIDLE: Int = 4;
 public const TCP_KEEPINTVL: Int = 5;
 public const TCP_KEEPCNT: Int = 6;
 
+// Linux IPv4 and IPv6 traffic class socket options.
+const IP_TOS: Int = 1;
+const IP_RECVTOS: Int = 13;
+const IPV6_TCLASS: Int = 67;
+const IPV6_RECVTCLASS: Int = 66;
+
 /// IP-level multicast options (SOL_IP = 0, IPPROTO_IP = 0).
 public const IP_MULTICAST_IF: Int = 32;
 public const IP_MULTICAST_TTL: Int = 33;
@@ -1597,6 +1603,26 @@ public fn setsockopt_int(fd: FileDesc, level: Int, optname: Int, value: Int) -> 
     optval[2] = ((value >> 16) & 0xFF) as Byte;
     optval[3] = ((value >> 24) & 0xFF) as Byte;
     setsockopt(fd, level, optname, &optval[..], 4)
+}
+
+/// Set the IPv4 TOS byte and propagate any OS refusal.
+public fn set_ip_tos(fd: FileDesc, tos: Int) -> Result<(), OSError> {
+    setsockopt_int(fd, IPPROTO_IP, IP_TOS, tos)
+}
+
+/// Request the IPv4 TOS value in received ancillary data.
+public fn set_ip_recvtos(fd: FileDesc, enable: Bool) -> Result<(), OSError> {
+    setsockopt_int(fd, IPPROTO_IP, IP_RECVTOS, if enable { 1 } else { 0 })
+}
+
+/// Set the outgoing IPv6 traffic class.
+public fn set_ipv6_tclass(fd: FileDesc, tc: Int) -> Result<(), OSError> {
+    setsockopt_int(fd, IPPROTO_IPV6, IPV6_TCLASS, tc)
+}
+
+/// Request the incoming IPv6 traffic class in ancillary data.
+public fn set_ipv6_recvtclass(fd: FileDesc, enable: Bool) -> Result<(), OSError> {
+    setsockopt_int(fd, IPPROTO_IPV6, IPV6_RECVTCLASS, if enable { 1 } else { 0 })
 }
 
 /// Get a socket option.
