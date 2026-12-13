@@ -63,10 +63,10 @@ use std::borrow::Cow;
 /// Section offsets and counts, in `u32` slots.
 const MAGIC: &[u8; 4] = b"VSG1";
 
-/// Identifies the graph layout and its reachability semantics. Version 4
-/// collects free annotation dependencies in their lexical binder scopes.
-/// Readers rebuild older graphs from the archive.
-pub const FORMAT_VERSION: u32 = 4;
+/// Identifies the graph layout and its reachability semantics. Version 5
+/// preserves receiver-qualified methods for builtin nominal types without
+/// duplicating their bare leaves. Readers rebuild older graphs.
+pub const FORMAT_VERSION: u32 = 5;
 
 const H_MAGIC: usize = 0;
 const H_VERSION: usize = 1;

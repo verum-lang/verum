@@ -1613,7 +1613,15 @@ impl SymbolGraph {
         let mut prefix_index: HashMap<String, Vec<String>> = HashMap::new();
         let mut aliases = std::collections::BTreeMap::<String, (u32, Option<String>)>::new();
 
+        let mut builtin_methods = verum_common::OrderedMap::new();
         for (idx, view) in per_module {
+            for (owner, spelling, target) in view.builtin_methods {
+                builtin_methods.entry(spelling).and_modify(|previous: &mut Option<(u32, Text, Text)>| {
+                    if previous.as_ref().is_some_and(|(entry, _, name)| *entry != idx || name != &target) {
+                        *previous = None;
+                    }
+                }).or_insert(Some((idx, owner, target)));
+            }
             for (alias, target) in view.qualified_aliases {
                 aliases.entry(alias).and_modify(|(_, existing)| {
                     if existing.as_ref() != Some(&target) { *existing = None; }
@@ -1694,6 +1702,22 @@ impl SymbolGraph {
         for (alias, (module, target)) in aliases {
             if let Some(target) = target && seen.insert(alias.clone()) {
                 funcs.push(EncodedFunction { name: alias, module, callees: vec![target] });
+            }
+        }
+        // Keep both spellings visible even on transitive calls to the canonical name.
+        // Adding a second leaf would change the polymorphic fanout budget.
+        let mut projections = verum_common::Map::new();
+        for (alias, candidate) in builtin_methods {
+            let Some((module, owner, target)) = candidate else { continue };
+            if seen.insert(alias.to_string()) {
+                projections.insert(target.clone(), alias.clone());
+                prefix_index.entry(owner.to_string()).or_default().push(alias.to_string());
+                funcs.push(EncodedFunction { name: alias.into_string(), module, callees: vec![target.into_string()] });
+            }
+        }
+        for row in &mut funcs {
+            if let Some(alias) = projections.get_borrowed(row.name.as_str()) {
+                row.callees.push(alias.to_string());
             }
         }
         let leaf_rows: Vec<(String, Vec<String>)> = leaf_index.into_iter().collect();
@@ -2199,6 +2223,37 @@ struct ModuleSymbolView {
     functions: Vec<ModuleFunction>,
     declarations: List<ModuleFunction>,
     qualified_aliases: Vec<(String, String)>,
+    // Source spellings whose receiver is a language-defined nominal.
+    builtin_methods: List<(Text, Text, Text)>,
+}
+
+/// A bundled entry can contain unrelated types with the same leaf. Project
+/// a short receiver only from its own declaring file and matching definition.
+/// Keep the original route for archives whose descriptor is already short.
+fn builtin_method_spelling<'a>(
+    module: &'a VbcModule,
+    function: &verum_vbc::module::FunctionDescriptor,
+) -> Option<(&'a str, &'a str)> {
+    let parent = function.parent_type?;
+    let owner = module.get_type(parent)?;
+    let name = module.get_string(owner.name)?;
+    let origin = verum_common::well_known_types::WellKnownType::declaring_source_module(name)?;
+    let declaration = function.declaration_identity.as_ref()?;
+    let signature = function.source_signature.as_ref()?;
+    let spelling = module.get_string(function.name)?.strip_prefix(origin)?.strip_prefix('.')?;
+    let (receiver, member) = spelling.split_once('.')?;
+    if receiver != name || member != signature.name.name.as_str()
+        || module.get_string(declaration.source_name) != Some(member)
+        || declaration.lexical_parent.is_some()
+        || function.origin_module.and_then(|id| module.get_string(id)) != Some(origin)
+        || owner.origin_module.and_then(|id| module.get_string(id)) != Some(origin)
+        || !function.has_source_body || !function.has_definition()
+        || function.source_receiver.as_ref().and_then(TypeRef::base_type_id) != Some(parent)
+        || function.source_definition.and_then(|d| d.implementation_scope).is_none()
+    {
+        return None;
+    }
+    Some((name, spelling))
 }
 
 /// Decode each function's bytecode and harvest its call edges.
@@ -2277,6 +2332,7 @@ fn scan_module_symbols(module: &VbcModule) -> ModuleSymbolView {
         });
     }
     let mut functions = Vec::with_capacity(module.functions.len());
+    let mut builtin_methods = List::new();
     for fn_desc in &module.functions {
         let name = match name_by_id.get(&fn_desc.name) {
             Some(n) => n.clone(),
@@ -2342,6 +2398,9 @@ fn scan_module_symbols(module: &VbcModule) -> ModuleSymbolView {
         let origin_module = fn_desc.origin_module
             .and_then(|id| module.strings.get(id))
             .map(Text::from);
+        if let Some((owner, alias)) = builtin_method_spelling(module, fn_desc) {
+            builtin_methods.push((Text::from(owner), Text::from(alias), Text::from(name.as_str())));
+        }
         functions.push(ModuleFunction { name, origin_module, callees });
     }
     let qualified_aliases = module.mount_aliases.iter().filter_map(|(alias, _, target)| {
@@ -2368,7 +2427,7 @@ fn scan_module_symbols(module: &VbcModule) -> ModuleSymbolView {
             calls.dedup();
         }
     }
-    ModuleSymbolView { functions, declarations, qualified_aliases }
+    ModuleSymbolView { functions, declarations, qualified_aliases, builtin_methods }
 }
 
 /// Source annotations can execute predicates when another module constructs or
@@ -6785,6 +6844,12 @@ fn register_module_filtered(
         // wanted entry, so the `Type.method` form is guaranteed to
         // correspond to a wanted type.  The `lookup_function(...).is_none()`
         // gate preserves first-wins for cross-module name collisions.
+        if let Some((receiver, alias)) = builtin_method_spelling(module, fn_desc)
+            && (wanted.contains(receiver) || wanted.contains(alias))
+            && ctx.lookup_function(alias).is_none()
+        {
+            ctx.register_function(alias.to_owned(), info.clone());
+        }
         if let Some(first_dot_idx) = simple_name_str.find('.') {
             let type_prefix = &simple_name_str[..first_dot_idx];
             if wanted.contains(type_prefix)
@@ -7968,6 +8033,20 @@ mod tests {
         let module = archive
             .load_module_by_index(text_new_module_idx as usize)
             .expect("entry must decode");
+        let canonical = "core.text.text.Text.new";
+        let target = module.find_function_by_name(canonical).expect("canonical constructor");
+        let body = module.get_function(target).unwrap();
+        assert_eq!(builtin_method_spelling(&module, body), Some(("Text", "Text.new")));
+        let mut impostor = body.clone();
+        impostor.origin_module = None;
+        assert!(builtin_method_spelling(&module, &impostor).is_none());
+        let mut impostor = body.clone();
+        impostor.parent_type = Some(TypeId::INT);
+        assert!(builtin_method_spelling(&module, &impostor).is_none());
+        assert!(reached.contains(canonical));
+        assert!(graph.baked.leaf_matches("new").unwrap().all(|index|
+            graph.baked.function_name(index) != "Text.new"));
+
         let mut ctx = CodegenContext::new();
         let mut next_id: u32 = 0;
         let _remap = register_module_filtered(
@@ -8030,7 +8109,8 @@ mod tests {
                 .unwrap_or(0),
         );
         assert!(
-            reached.contains("Maybe.is_some") || reached.contains("Map.contains_key"),
+            (reached.contains("Maybe.is_some") && reached.contains("core.base.maybe.Maybe.is_some"))
+                || (reached.contains("Map.contains_key") && reached.iter().any(|name| name.ends_with(".Map.contains_key"))),
             "transitive reachability MUST reach at least one of \
              Maybe.is_some / Map.contains_key (transitively called from \
              Text impl methods); reached={} entries",
