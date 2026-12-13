@@ -1,0 +1,16 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @tags: net, weft, ownership
+// @expected-error: E310
+// @expected-error-count: 1
+
+mount core.net.weft.handler.{Next, WeftRequest};
+mount core.net.http.Response;
+
+async fn twice(next: Next, first: WeftRequest, req: WeftRequest) -> Response {
+    let ignored = next.call(first).await;
+    next.call(req).await
+}
+
+fn main() {}

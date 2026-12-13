@@ -1,0 +1,13 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @tags: net, weft, ownership
+// @expected-error: E707
+// @expected-error-count: 1
+
+mount core.net.weft.handler.{Next, WeftRequest};
+mount core.net.http.Response;
+
+fn forge(f: async fn(WeftRequest) -> Response) -> Next { Next { downstream: f } }
+
+fn main() {}

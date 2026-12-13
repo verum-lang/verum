@@ -12,6 +12,7 @@
 )
 module core.net.weft.handler;
 
+mount core.base.panic.{catch_unwind_async};
 mount core.text.builder.{TextBuilder};
 mount core.collections.map.{Map};
 mount core.collections.list.{List};
@@ -338,50 +339,48 @@ implement<F> Handler for ClosureHandler<F>
 // -----------------------------------------------------------------------------
 // Middleware / Next
 // -----------------------------------------------------------------------------
-//
-// Conventional ASGI/tower-style middleware: a `Middleware` wraps the
-// request/response cycle.  It receives an opaque `Next` continuation
-// representing "everything that comes after" — when invoked via
-// `next.call(req).await`, the inner middleware chain runs and returns
-// the downstream `Response`.  The middleware may inspect/replace the
-// request beforehand and/or post-process the response.
-//
-// `Next` is an opaque newtype over a runtime-managed continuation
-// handle.  Call sites only interact with it through `next.call(req)`;
-// the runtime threads the chain through a per-request stack so each
-// middleware can be `&self` and the Service surface stays type-safe.
-//
-// Spec: net-framework spec §5.5 (middleware contract).
 
-/// Opaque continuation passed to a `Middleware` invocation.  Calling
-/// `next.call(req).await` advances to the next middleware (or to the
-/// terminal route handler) and returns its `Response`.
-public type Next is {
-    chain: Int,
+/// The remainder of a request's middleware chain. The middleware may
+/// consume this continuation once, or return a response without calling it.
+public type affine Next is {
+    downstream: async fn(WeftRequest) -> Response,
 };
 
 implement Next {
-    /// Forward `req` to the remainder of the middleware chain.
+    /// Bind one request continuation. Captured state belongs to this value.
+    public fn new(downstream: async fn(WeftRequest) -> Response) -> Next {
+        Next { downstream: downstream }
+    }
+
+    /// Convert a terminal handler's domain error at the HTTP boundary.
+    public fn from_handler<H: Handler>(handler: H) -> Next {
+        Next.new(async move |req: WeftRequest| -> Response {
+            match handler.handle(req).await {
+                Result.Ok(response) => response,
+                Result.Err(error) => error.into_response(),
+            }
+        })
+    }
+
+    /// Forward the supplied request to the selected continuation.
     public async fn call(self, req: WeftRequest) -> Response {
-        @intrinsic("verum.weft.next.call", self, req)
+        (self.downstream)(req).await
     }
 }
 
-/// Composable HTTP middleware.  An impl wraps the inner request/
-/// response flow exposed by `next` and may perform pre- and
-/// post-processing (logging, metrics, auth, headers, panic-catching,
-/// rate-limiting, …).
+/// A middleware can transform the request, process the downstream response,
+/// or short-circuit the request by returning its own response.
 public type Middleware is protocol {
     async fn call(&self, req: WeftRequest, next: Next) -> Response;
 };
 
-/// Runtime hook used by the listener to catch unwinding panics
-/// surfaced from a middleware/handler chain and return a 500 response
-/// instead of letting the request task die.  The actual implementation
-/// lives in the runtime; this declaration is the visible Verum
-/// surface that middleware authors invoke.
+/// Keep a panic local to the selected operation. The caller decides which
+/// response to return and whether to record the message.
 public async fn catch_panic<F>(f: F) -> Result<Response, Text>
     where F: async fn() -> Response
 {
-    @intrinsic("verum.weft.catch_panic", f)
+    match catch_unwind_async(async || -> Response { f().await }).await {
+        Result.Ok(response) => Result.Ok(response),
+        Result.Err(raised) => Result.Err(raised.message().clone()),
+    }
 }

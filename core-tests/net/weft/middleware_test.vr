@@ -1,0 +1,75 @@
+mount core.net.weft.handler.{Next, Middleware, Handler, WeftRequest, catch_panic};
+mount core.net.http.{Headers, Method, Response, StatusCode};
+
+fn inbound() -> WeftRequest {
+    WeftRequest.new(Method.Get, "/start", Maybe.None, Headers.new(), List.new())
+}
+
+type Rewrite is ();
+implement Middleware for Rewrite {
+    async fn call(&self, req: WeftRequest, next: Next) -> Response {
+        next.call(WeftRequest { path: "/changed", ..req }).await
+    }
+}
+
+type Deny is ();
+implement Middleware for Deny {
+    async fn call(&self, req: WeftRequest, next: Next) -> Response {
+        Response.new(StatusCode.new(403))
+    }
+}
+
+type Route is { reply: Int };
+implement Handler for Route {
+    type Error = StatusCode;
+    async fn handle(&self, req: WeftRequest) -> Result<Response, StatusCode> {
+        if req.path == "/changed" {
+            Result.Ok(Response.new(StatusCode.new(self.reply)))
+        } else {
+            Result.Err(StatusCode.new(404))
+        }
+    }
+}
+
+@test
+async fn test_weft_next_forwards_the_supplied_request_and_keeps_captures() {
+    let code = 206;
+    let downstream = Next.new(async move |req: WeftRequest| -> Response {
+        if req.path == "/changed" { Response.new(StatusCode.new(code)) }
+        else { Response.new(StatusCode.new(400)) }
+    });
+    let reply = Rewrite.call(inbound(), downstream).await;
+    assert_eq(reply.status_code().code(), 206);
+}
+
+@test
+async fn test_weft_next_may_be_skipped() {
+    let downstream = Next.new(async |req: WeftRequest| -> Response { panic("not reached") });
+    let reply = Deny.call(inbound(), downstream).await;
+    assert_eq(reply.status_code().code(), 403);
+}
+
+@test
+async fn test_weft_terminal_handler_preserves_success_and_converts_failure() {
+    let first = Next.from_handler(Route { reply: 201 });
+    let second = Next.from_handler(Route { reply: 202 });
+    let success = Rewrite.call(inbound(), first).await;
+    let failure = second.call(inbound()).await;
+    assert_eq(success.status_code().code(), 201);
+    assert_eq(failure.status_code().code(), 404);
+}
+
+async fn failed_reply() -> Response { panic("isolated request") }
+
+@test
+async fn test_weft_catch_panic_is_local_to_the_awaited_request() {
+    match catch_panic(async || -> Response { failed_reply().await }).await {
+        Result.Err(message) => assert_eq(message, "isolated request"),
+        Result.Ok(_) => panic("panic was lost"),
+    }
+    let code = 204;
+    match catch_panic(async move || -> Response { Response.new(StatusCode.new(code)) }).await {
+        Result.Ok(reply) => assert_eq(reply.status_code().code(), 204),
+        Result.Err(_) => panic("a previous request poisoned this one"),
+    }
+}
