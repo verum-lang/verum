@@ -259,8 +259,10 @@ public fn null_ptr_mut<T>() -> *mut T { @intrinsic("null_ptr_mut") }
 /// Check if pointer is null
 public fn ptr_is_null<T>(ptr: *const T) -> Bool { @intrinsic("ptr_is_null", ptr) }
 
-/// Check if pointer is aligned
-public fn ptr_is_aligned<T>(ptr: *const T) -> Bool { @intrinsic("ptr_is_aligned", ptr) }
+/// Test the declared alignment of T without reading the pointed-to value.
+public fn ptr_is_aligned<T>(ptr: *const T) -> Bool {
+    ptr_is_aligned_to<T>(ptr, T.alignment as USize)
+}
 
 /// Check if pointer is aligned to given alignment
 public fn ptr_is_aligned_to<T>(ptr: *const T, align: USize) -> Bool { @intrinsic("ptr_is_aligned_to", ptr, align) }

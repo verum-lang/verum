@@ -669,8 +669,7 @@ pub enum InlineSequenceId {
     /// it fell through to `LoadNil`; this synthesises the `0` operand.
     PtrIsNull,
     /// ptr_is_aligned_to: `(ptr & (align - 1)) == 0`.  Width-free — the
-    /// alignment is an explicit operand (MEM-PTR-ALIGN-NIL-1; the generic
-    /// `ptr_is_aligned<T>` needs the call-site width channel, task #16).
+    /// generic callers supply T.alignment through the layout witness.
     PtrIsAlignedTo,
     /// rotate_left: bit rotation
     RotateLeft,
@@ -2798,9 +2797,6 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
         ],
         param_count: 2, // ptr, align
         return_count: 1,
-        // MEM-PTR-ALIGN-NIL-1: was unregistered (LoadNil).  The generic
-        // `ptr_is_aligned<T>` (alignment from T) still needs the
-        // call-site width channel — task #16.
         strategy: CodegenStrategy::InlineSequence(InlineSequenceId::PtrIsAlignedTo),
         mlir_op: None,
         doc: "Check if pointer is aligned to the given power-of-two alignment",

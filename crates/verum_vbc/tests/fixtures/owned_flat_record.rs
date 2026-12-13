@@ -13,7 +13,7 @@ pub fn source_module() -> VbcModule {
     let source = r#"
         mount core.base.protocols.Drop;
         mount core.intrinsics.memory.{
-            ptr_write, ptr_read, ptr_offset_mut, ptr_read_unaligned, ptr_write_unaligned,
+            ptr_write, ptr_read, ptr_offset_mut, ptr_is_aligned, ptr_read_unaligned, ptr_write_unaligned,
         };
         static mut RELEASED: Int = 0;
         type affine Ticket is { number: Int };
@@ -39,6 +39,9 @@ pub fn source_module() -> VbcModule {
         }
         fn wire_values(bytes: *mut Byte) -> Int {
             let at = unsafe { ptr_offset_mut<Byte>(bytes, 1) };
+            if !ptr_is_aligned<UInt64>(bytes as *const UInt64) { return 4; }
+            if ptr_is_aligned<UInt64>(at as *const UInt64) { return 5; }
+            if !ptr_is_aligned<Byte>(at as *const Byte) { return 6; }
             unsafe {
                 ptr_write_unaligned<UInt64>(at as *mut UInt64, 0x7ff8000000000031_u64);
                 if ptr_read_unaligned<UInt64>(at as *const UInt64) != 0x7ff8000000000031_u64 { return 1; }
@@ -87,7 +90,7 @@ pub fn source_module() -> VbcModule {
     let ast = Parser::new(source).parse_module().unwrap();
     let mut generator = VbcCodegen::new();
     canonical_drop::initialize(&mut generator);
-    let memory = selected_stdlib::source_unit("intrinsics/memory.vr", "ptr_read ptr_write ptr_offset_mut ptr_read_unaligned ptr_write_unaligned", 1);
+    let memory = selected_stdlib::source_unit("intrinsics/memory.vr", "ptr_read ptr_write ptr_offset_mut ptr_is_aligned ptr_is_aligned_to ptr_read_unaligned ptr_write_unaligned", 1);
     let units = [&memory, &ast];
     generator.collect_unit_declarations(&units).unwrap();
     generator.resolve_pending_imports();
