@@ -799,6 +799,7 @@ struct PendingConstant {
     source_module: Option<String>,
     info: FunctionInfo,
     result_type: crate::types::TypeRef,
+    semantic_return: Option<crate::types::TypeRef>,
     lexical_scopes: Vec<ConstantScope>,
 }
 
@@ -16732,6 +16733,14 @@ impl VbcCodegen {
             self.current_count_module_scope().map(Into::into), bindings));
         let intrinsic_name = Self::extract_const_literal_value(expr).map(|v| format!("__const_val_{v}"));
         let result_type = self.ast_type_to_type_ref(ty)?;
+        // A constant has a zero-argument initializer. Its ABI erases managed
+        // and checked references, but a use of the name binds the declared
+        // borrow, including when a later call unwinds past the local.
+        let semantic_return = match &ty.kind {
+            verum_ast::ty::TypeKind::Reference { .. } | verum_ast::ty::TypeKind::CheckedReference { .. } =>
+                Some(self.resolve_signature_type_ref(ty, &self.ctx.current_generic_param_ids)?),
+            _ => None,
+        };
         let return_type_name = self.extract_type_name(ty);
         let info = FunctionInfo {
             has_source_body: false,
@@ -16746,7 +16755,7 @@ impl VbcCodegen {
             is_async: false,
             is_generator: false,
             contexts: vec![],
-            return_type: Some(result_type.clone()),
+            return_type: Some(semantic_return.clone().unwrap_or_else(|| result_type.clone())),
             yield_type: None,
             intrinsic_name,
             variant_tag: None,
@@ -16773,6 +16782,7 @@ impl VbcCodegen {
             descriptor.id = id;
             descriptor.is_const = true;
             descriptor.return_type = result_type;
+            descriptor.semantic_return = semantic_return;
             descriptor.return_type_name = info.return_type_name.as_ref().map(|n| StringId(self.intern_string(n)));
             descriptor.intrinsic_name = info.intrinsic_name.as_ref().map(|n| StringId(self.intern_string(n)));
             descriptor.register_count = 1;
@@ -16788,6 +16798,7 @@ impl VbcCodegen {
                 descriptor.id = id;
                 descriptor.is_const = true;
                 descriptor.return_type = result_type.clone();
+                descriptor.semantic_return = semantic_return.clone();
                 descriptor.return_type_name = info
                     .return_type_name
                     .as_ref()
@@ -16803,7 +16814,7 @@ impl VbcCodegen {
             }
             self.pending_constants.push(PendingConstant {
                 name, expr: expr.clone(), source_module: self.ctx.current_source_module.clone(),
-                info: info.clone(), result_type, lexical_scopes: Vec::new(),
+                info: info.clone(), result_type, semantic_return, lexical_scopes: Vec::new(),
             });
         }
         Ok(info)
@@ -16883,7 +16894,10 @@ impl VbcCodegen {
         let mut first_error = None;
 
         while let Some(pending) = constants.next() {
-            let PendingConstant { name, expr, info: func_info, result_type, source_module: queued_source_module, lexical_scopes } = pending;
+            let PendingConstant {
+                name, expr, info: func_info, result_type, semantic_return,
+                source_module: queued_source_module, lexical_scopes,
+            } = pending;
             let previous_scope = std::mem::replace(&mut self.lexical_constant_scopes, lexical_scopes);
             let previous_module = std::mem::replace(&mut self.ctx.current_source_module, queued_source_module.clone());
             self.begin_source_initializer(&name);
@@ -16928,7 +16942,10 @@ impl VbcCodegen {
                             // failure. Keep newly queued entries after the
                             // original failed initializer and unvisited tail.
                             let added = std::mem::take(&mut self.pending_constants);
-                            self.pending_constants.push(PendingConstant { name, expr, source_module: queued_source_module, info: func_info, result_type, lexical_scopes });
+                            self.pending_constants.push(PendingConstant {
+                                name, expr, source_module: queued_source_module, info: func_info,
+                                result_type, semantic_return, lexical_scopes,
+                            });
                             self.pending_constants.extend(constants);
                             self.pending_constants.extend(added);
                             self.ctx.current_source_module = previous_module;
@@ -16972,6 +16989,7 @@ impl VbcCodegen {
             }
 
             descriptor.return_type = result_type;
+            descriptor.semantic_return = semantic_return;
 
             let vbc_func = VbcFunction::new(descriptor, instructions);
             self.functions.push(vbc_func);

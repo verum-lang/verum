@@ -86,3 +86,43 @@ fn changing_the_version_label_does_not_migrate_function_descriptors() {
         "a version label cannot remove newer fields"
     );
 }
+
+#[test]
+fn archived_borrowed_constants_require_the_source_return_declaration() {
+    use verum_vbc::types::{CbgrTier, Mutability, TypeId, TypeRef};
+
+    let ast = Parser::new(r#"public const MARKER: &[Byte] = b"AB";"#)
+        .parse_module()
+        .unwrap();
+    let mut module = VbcCodegen::with_config(CodegenConfig::new("bytes_archive"))
+        .compile_module(&ast)
+        .unwrap();
+    let name = "bytes_archive.MARKER";
+    let id = module.find_function_by_name(name).unwrap();
+    let slice = TypeRef::Slice(verum_common::Heap::new(TypeRef::Concrete(TypeId::U8)));
+    let borrowed = TypeRef::reference(slice.clone(), Mutability::Immutable, CbgrTier::Tier0);
+    for preserved in [true, false] {
+        let marker = module.get_function_mut(id).unwrap();
+        assert_eq!(marker.return_type, slice);
+        if !preserved {
+            // Keep the identical ABI and name. Neither can recreate a borrow.
+            assert_eq!(marker.semantic_return.take(), Some(borrowed.clone()));
+        }
+        let mut builder = ArchiveBuilder::new();
+        builder.add_module_data("bytes_archive", serialize_module(&module).unwrap(), &[]).unwrap();
+        let archive = builder.finish();
+        let loaded = archive.load_module("bytes_archive").unwrap();
+        let mut full = CodegenContext::new();
+        populate_ctx_from_archive(&archive, &mut full, &mut 0).unwrap();
+        let mut filtered = CodegenContext::new();
+        let wanted = ["MARKER", name].into_iter().map(str::to_owned).collect();
+        register_module_filtered(&loaded, "bytes_archive", &mut filtered, &wanted, &mut 0);
+        for context in [&full, &filtered] {
+            let info = context.lookup_qualified_function(name).unwrap();
+            assert!(info.is_const);
+            let actual = info.return_type.as_ref().unwrap();
+            assert_eq!(actual, if preserved { &borrowed } else { &slice });
+            assert_eq!(verum_vbc::drop_plan::build(&loaded, actual).is_ok(), preserved);
+        }
+    }
+}

@@ -233,3 +233,62 @@ fn byte_strings_retain_their_shared_slice_and_structural_length() {
         assert!(compile(&source).is_err(), "accepted incompatible byte string: {call}");
     }
 }
+
+#[test]
+fn byte_slice_constants_keep_their_borrow_on_normal_and_unwind_paths() {
+    use verum_vbc::{Instruction, TypeId, TypeRef, bytecode::decode_instructions, drop_plan};
+    use verum_vbc::types::{CbgrTier, Mutability};
+
+    let module = compile(r#"
+        const MAGIC: &[Byte] = b"ustar\0";
+        const VERSION: &[Byte] = b"00";
+        fn count(n: Int) -> Int { n }
+        fn probe() -> Int {
+            let magic = MAGIC;
+            let version = VERSION;
+            count(magic.len() + version.len()) + (magic[0] as Int) + (version[1] as Int)
+        }
+    "#).unwrap();
+    let slice = TypeRef::Slice(verum_common::Heap::new(TypeRef::Concrete(TypeId::U8)));
+    let borrowed = TypeRef::reference(slice.clone(), Mutability::Immutable, CbgrTier::Tier0);
+    let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+    let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+    for image in [&module, &wire] {
+        let probe = image.get_function(image.find_function_by_name("fixture.probe").unwrap()).unwrap();
+        let start = probe.bytecode_offset as usize;
+        let body = decode_instructions(&image.bytecode[start..start + probe.bytecode_length as usize]).unwrap();
+        for instruction in &body {
+            if let Instruction::DropTyped { type_ref, .. } = instruction {
+                drop_plan::build(image, type_ref).expect("all cleanup paths need a concrete owner");
+            }
+        }
+        for name in ["fixture.MAGIC", "fixture.VERSION"] {
+            let constant = image.get_function(image.find_function_by_name(name).unwrap()).unwrap();
+            assert!(constant.is_const);
+            assert_eq!(constant.return_type, slice);
+            assert_eq!(constant.semantic_return.as_ref(), Some(&borrowed));
+        }
+        assert!(drop_plan::build(image, &slice).is_err(), "bare storage is not a borrow");
+    }
+    source_and_wire(module, 173);
+}
+
+#[test]
+fn only_compatible_slice_parameters_accept_a_borrowed_constant() {
+    let source = r#"
+        const BYTES: &[Byte] = b"AB";
+        fn first(bytes: &[Byte]) -> Int { bytes[0] as Int }
+        fn change(bytes: &mut [Byte]) { bytes[0] = 0_u8; }
+        fn words(data: &[UInt16]) -> Int { data.len() }
+    "#;
+    source_and_wire(compile(&format!(r#"{source}
+        fn probe() -> Int {{
+            let named: &[Byte] = BYTES;
+            first(named) + first(BYTES)
+        }}
+    "#)).unwrap(), 130);
+    for call in ["change(BYTES)", "words(BYTES)"] {
+        let rejected = format!("{source} fn probe() {{ {call}; }}");
+        assert!(compile(&rejected).is_err(), "accepted incompatible constant: {call}");
+    }
+}
