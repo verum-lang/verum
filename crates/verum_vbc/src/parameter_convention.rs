@@ -87,11 +87,30 @@ pub fn ranked_invocation(provided: &TypeRef, expected: &TypeRef) -> Result<List<
     { return Err(mismatch()); }
     let pattern = TypeRef::Function { is_async: *is_async, params: params.clone(),
         return_type: return_type.clone(), contexts: contexts.clone() };
+    let inferred = callable_instance_bindings(&pattern, expected)?;
+    (0..*type_param_count).map(|slot| inferred.get(crate::types::TypeParamId(slot))
+        .filter(|ty| crate::mono::closed_signature(ty)).cloned().ok_or_else(mismatch)).collect()
+}
+
+/// Named function values and ranked calls both specialize a declaration
+/// against a concrete storage or invocation requirement. A type parameter
+/// is fixed by the same declaration everywhere it occurs.
+pub(crate) fn callable_instance_bindings(
+    pattern: &TypeRef,
+    expected: &TypeRef,
+) -> Result<crate::mono::TypeSubstitution, Text> {
+    let mismatch = || Text::from("callable does not admit this specialization");
+    if !matches!((pattern, expected), (TypeRef::Function { .. }, TypeRef::Function { .. }))
+        || !crate::mono::witnessed_signature(pattern)
+        || !crate::mono::closed_signature(expected)
+    {
+        return Err(mismatch());
+    }
     let mut inferred = crate::mono::TypeSubstitution::empty();
     // A producer can be more synchronous than its consumer. Discover variables
     // at corresponding type positions first, then apply the ordinary directional
     // callable contract to the complete specialization, including nested callbacks.
-    let mut corresponding = List::from_iter([(&pattern, expected)]);
+    let mut corresponding = List::from_iter([(pattern, expected)]);
     while let Some((formal, actual)) = corresponding.pop() {
         match (formal, actual) {
             (TypeRef::Function { params: fp, return_type: fr, .. },
@@ -103,10 +122,9 @@ pub fn ranked_invocation(provided: &TypeRef, expected: &TypeRef) -> Result<List<
             _ => return Err(mismatch()),
         }
     }
-    let instance = inferred.apply(&pattern).map_err(|_| mismatch())?;
+    let instance = inferred.apply(pattern).map_err(|_| mismatch())?;
     validate_callable_contract(&instance, expected)?;
-    (0..*type_param_count).map(|slot| inferred.get(crate::types::TypeParamId(slot))
-        .filter(|ty| crate::mono::closed_signature(ty)).cloned().ok_or_else(mismatch)).collect()
+    Ok(inferred)
 }
 
 /// A declaration flag cannot manufacture an executable parameter lifecycle.

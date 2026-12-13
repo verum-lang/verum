@@ -2423,7 +2423,18 @@ impl VbcCodegen {
                 .and_then(|name| self.type_name_to_type_ref_mono(name)));
         let Some(expected) = expected else { return Vec::new() };
         let mut substitution = crate::mono::TypeSubstitution::empty();
-        if !self.bind_source_declaration(declared, &expected, &mut substitution) { return Vec::new(); }
+        if !self.bind_source_declaration(declared, &expected, &mut substitution) {
+            // A synchronous producer can occupy an async-permitting slot. Keep
+            // exact declaration matching for ordinary generic equations, then
+            // check variance against the actual storage contract as a whole.
+            let Some(storage) = self.ctx.expected_value_type.as_ref()
+                .and_then(|ty| self.body_declaration_type(ty))
+            else { return Default::default(); };
+            let Ok(bindings) = crate::parameter_convention::callable_instance_bindings(declared, &storage)
+            else { return Default::default(); };
+            if bindings.len() != info.type_param_ids.len() { return Default::default(); }
+            substitution = bindings;
+        }
         info.type_param_ids.iter().map(|id| substitution.get(*id).cloned())
             .collect::<Option<Vec<_>>>().unwrap_or_default()
     }
