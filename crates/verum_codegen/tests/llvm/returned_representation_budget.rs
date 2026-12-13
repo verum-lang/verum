@@ -734,3 +734,71 @@ fn mixed_input_proof_excludes_only_closed_unused_call_chains() {
     let cycle = [edge(a, b), edge(b, a)];
     assert!(mixed_inputs::unreachable_calls(cycle.into_iter()).is_empty());
 }
+
+#[test]
+fn a_loaded_field_can_supply_its_retained_address_only_with_write_permission() {
+    use verum_vbc::{instruction::CbgrSubOpcode, value::Capabilities};
+
+    let ast = verum_fast_parser::Parser::new("fn check(value: Int) -> Int { value }")
+        .parse_module()
+        .unwrap();
+    let mut module = verum_vbc::codegen::VbcCodegen::new()
+        .compile_module(&ast)
+        .unwrap();
+    let id = module.find_function_by_name("check").unwrap();
+    let calls = Map::from_iter([(id.0, List::new())]);
+    let sites = Map::from_iter([(
+        id.0,
+        List::from_iter([
+            ReferenceSite {
+                instruction: 0,
+                kind: ReferenceSiteKind::FieldOutput {
+                    register: 1,
+                    base: 0,
+                    slot: false,
+                },
+                anchor: None,
+            },
+            ReferenceSite {
+                instruction: 1,
+                kind: ReferenceSiteKind::PassthroughOutput {
+                    register: 2,
+                    source: 1,
+                },
+                anchor: None,
+            },
+        ]),
+    )]);
+    for (mask, expected) in [
+        (Capabilities::MUT_EXCLUSIVE.0, R::LoadedField),
+        (Capabilities::READ_ONLY.0, R::Unknown),
+        (0, R::Unknown),
+    ] {
+        let mut operands = vec![2, 1];
+        operands.extend_from_slice(&mask.to_le_bytes());
+        module
+            .functions
+            .iter_mut()
+            .find(|f| f.id == id)
+            .unwrap()
+            .instructions = Some(vec![
+            I::CbgrExtended {
+                sub_op: CbgrSubOpcode::RefField.to_byte(),
+                operands: vec![1, 0, 0],
+            },
+            I::CbgrExtended {
+                sub_op: CbgrSubOpcode::CapAttenuate.to_byte(),
+                operands,
+            },
+            I::Mov {
+                dst: Reg(3),
+                src: Reg(2),
+            },
+            I::Ret { value: Reg(3) },
+        ]);
+        let result = Analysis::new(&module, &calls, &sites).body(id).result;
+        assert_eq!(result, expected);
+        assert!(!result.permits_object_view());
+        assert_eq!(result.substitute(&[], 0), R::Unknown);
+    }
+}

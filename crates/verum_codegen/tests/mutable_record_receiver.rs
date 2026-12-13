@@ -62,6 +62,35 @@ fn erased_methods_read_a_fresh_shared_argument_while_updating_the_receiver() {
 }
 
 #[test]
+fn projected_field_and_local_share_a_callee_that_replaces_and_rereads() {
+    source_image::run(
+        r#"
+        type Cell is { value: Int };
+        type Pair is { left: Cell, right: Cell };
+
+        fn replace_and_read(cell: &mut Cell, delta: Int) -> Int {
+            let previous = cell.value;
+            *cell = Cell { value: previous + delta };
+            cell.value
+        }
+        fn relay(cell: &mut Cell, delta: Int) -> Int {
+            replace_and_read(cell, delta)
+        }
+        fn increment(cell: &mut Cell) { cell.value = cell.value + 1; }
+        fn main() -> Int {
+            let mut local = Cell { value: 7 };
+            let mut pair = Pair { left: Cell { value: 11 }, right: Cell { value: 17 } };
+            if relay(&mut local, 13) != 20 || local.value != 20 { return 1; }
+            if relay(&mut pair.right, 5) != 22 || pair.right.value != 22 { return 2; }
+            increment(&mut pair.left);
+            if pair.left.value != 12 || pair.right.value != 22 { return 3; }
+            73
+        }
+        "#,
+    );
+}
+
+#[test]
 fn environment_iterators_advance_the_original_snapshot() {
     const CHILD: &str = "VERUM_VARS_ITERATOR_FIXTURE";
     const TEST: &str = "environment_iterators_advance_the_original_snapshot";

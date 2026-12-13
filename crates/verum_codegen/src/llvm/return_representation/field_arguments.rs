@@ -1,6 +1,9 @@
-//! Select the original borrowed field when the emitted callee uses the
-//! argument exclusively as a storage address.
-use super::{Analysis, ArgumentView, NativeCallReceipt, ReferenceSite, ReferenceSiteKind};
+//! Supply the original field address to a place-consuming parameter. When the
+//! same parameter also reads objects, both caller and callee edits require
+//! a complete proof for the selected native body.
+use super::{
+    Analysis, ArgumentView, NativeCallReceipt, ReferenceSite, ReferenceSiteKind, mixed_inputs,
+};
 use crate::llvm::error::{BuildExt, LlvmLoweringError, Result};
 use verum_common::{List, Map};
 use verum_llvm::{
@@ -17,15 +20,17 @@ pub(super) struct FieldArgument<'ctx> {
     index: u32,
     original: BasicValueEnum<'ctx>,
     address_slot: PointerValue<'ctx>,
+    mixed_target: Option<u32>,
 }
 
 pub(super) fn plan<'ctx>(
     context: &'ctx Context,
-    analysis: &Analysis<'_, 'ctx>,
+    analysis: &mut Analysis<'_, 'ctx>,
     sites: &Map<u32, List<ReferenceSite<'ctx>>>,
     calls: &Map<u32, List<(u32, NativeCallReceipt<'ctx>)>>,
 ) -> List<FieldArgument<'ctx>> {
     let mut plans = List::new();
+    let mut projected = List::new();
     for (caller, edges) in calls {
         let slots: Map<_, _> = sites
             .get(caller)
@@ -67,7 +72,14 @@ pub(super) fn plan<'ctx>(
                     .semantic_parameter_types()
                     .and_then(|params| params.get(index)?.as_ref())
                     .or_else(|| decl.params.get(index).map(|param| &param.type_ref));
-                if body.parameter_uses.get(index) != Some(&2)
+                let mixed = analysis
+                    .cache
+                    .get(caller)
+                    .and_then(|facts| facts.projected_inputs.get(&receipt.instruction))
+                    .and_then(|targets| targets.get(target))
+                    .and_then(|arguments| arguments.get(&index))
+                    == Some(&reg);
+                if (!mixed && body.parameter_uses.get(index) != Some(&2))
                     || !matches!(
                         declared,
                         Some(TypeRef::Reference {
@@ -86,28 +98,56 @@ pub(super) fn plan<'ctx>(
                     && (original.is_pointer_value()
                         || original.get_type() == context.i64_type().into())
                 {
+                    if mixed {
+                        projected.push((*caller, receipt.instruction, *target, index as usize));
+                    }
                     plans.push(FieldArgument {
                         call,
                         index,
                         original,
                         address_slot,
+                        mixed_target: mixed.then_some(*target),
                     });
                 }
             }
         }
     }
+    // Supply only realizable field conversions to the all-callers proof.
+    // They are commitments conditional on that proof, not ordinary cell facts.
+    for (caller, pc, target, index) in projected {
+        if let Some(body) = analysis.cache.get_mut(&caller) {
+            body.receiving_cells
+                .entry(pc)
+                .or_default()
+                .entry(target)
+                .or_default()
+                .insert(index, mixed_inputs::Incoming::Cell { indexed: false });
+        }
+    }
     plans
 }
 
-pub(super) fn apply<'ctx>(context: &'ctx Context, plans: List<FieldArgument<'ctx>>) -> Result<()> {
+pub(super) fn apply<'ctx>(
+    context: &'ctx Context,
+    plans: List<FieldArgument<'ctx>>,
+    incoming: &Map<u32, Map<usize, bool>>,
+) -> Result<()> {
     let builder = context.create_builder();
     for FieldArgument {
         call,
         index,
         original,
         address_slot,
+        mixed_target,
     } in plans
     {
+        if let Some(target) = mixed_target
+            && !incoming
+                .get(&target)
+                .is_some_and(|inputs| inputs.contains_key(&(index as usize)))
+        {
+            continue;
+        }
         builder.position_before(&call);
         let int = context.i64_type();
         let address = builder

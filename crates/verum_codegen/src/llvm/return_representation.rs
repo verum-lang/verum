@@ -20,6 +20,8 @@ pub(super) enum Representation {
     Value,
     /// The selected shared indexed projection already read the backing slot.
     LoadedElement,
+    /// A preloaded field word with a separately retained address in this frame.
+    LoadedField,
     Slot,
     /// The selected native producer computed the address of a boxed field.
     ObjectFieldSlot,
@@ -188,7 +190,8 @@ impl R {
                 }
                 // A native local cannot outlive its issuing frame. A forwarded
                 // caller slot enters through the Parameter substitution above.
-                R::MutableLocalSlot | R::SharedLocalSlot | R::Allocation(_) | R::Test(..) | R::RegisterTest(..) => R::Unknown,
+                R::LoadedField | R::MutableLocalSlot | R::SharedLocalSlot
+                | R::Allocation(_) | R::Test(..) | R::RegisterTest(..) => R::Unknown,
                 leaf => leaf.clone(),
             })
         }
@@ -258,6 +261,8 @@ pub(super) struct BodyFacts {
     /// Physical word passed to a selected formal that needs both the owning
     /// place and its current object. An absent fact is an unknown carrier.
     receiving_cells: SelectedArguments<mixed_inputs::Incoming>,
+    /// A loaded word is only a candidate until its exact address operand is checked.
+    projected_inputs: SelectedArguments<u16>,
     pub may_write: bool,
 }
 impl BodyFacts {
@@ -271,6 +276,7 @@ impl BodyFacts {
             call_inputs: Map::new(),
             private_foreign_spills: Map::new(),
             receiving_cells: Map::new(),
+            projected_inputs: Map::new(),
             may_write: true,
         }
     }
@@ -731,6 +737,7 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
         let mut call_inputs: SelectedArguments<bool> = Map::new();
         let mut private_foreign_spills = Map::new();
         let mut receiving_cells: SelectedArguments<mixed_inputs::Incoming> = Map::new();
+        let mut projected_inputs: SelectedArguments<u16> = Map::new();
         let mut may_write = false;
         let sites: Map<usize, List<ReferenceSiteKind>> = self
             .sites
@@ -783,6 +790,7 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
             call_inputs.remove(&pc);
             private_foreign_spills.remove(&pc);
             receiving_cells.remove(&pc);
+            projected_inputs.remove(&pc);
             let mut edges: List<(usize, State)> = List::new();
             if let Some(&handler) = readonly_recoveries.get(&pc) {
                 // The selected callee cannot write through an alias. The
@@ -1384,6 +1392,8 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                                 {
                                     if let Some(incoming) = value.incoming_place() {
                                         receiving_cells.entry(pc).or_default().entry(*id).or_default().insert(index, incoming);
+                                    } else if value == R::LoadedField && state.cells.get(&reg) == Some(&true) {
+                                        projected_inputs.entry(pc).or_default().entry(*id).or_default().insert(index, reg);
                                     }
                                 }
                                 // An adapted cell is not the caller register's carrier.
@@ -1781,7 +1791,7 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                         {
                             use_input(Reg(*base), 1, &state);
                             write =
-                                Some((Reg(*register), if *slot { R::ObjectFieldSlot } else { R::Unknown }));
+                                Some((Reg(*register), if *slot { R::ObjectFieldSlot } else { R::LoadedField }));
                             written_cell = Some(true);
                         }
                     }
@@ -1822,7 +1832,7 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                     // same instruction. A word's carrier and argument origins
                     // survive, but a previous allocation's tag cannot prove it.
                     incoming.registers.retain(|_, value| {
-                        matches!(value, R::Value | R::LoadedElement | R::Slot | R::IndexedSlot | R::ObjectFieldSlot | R::ReadOnlyFieldSlot | R::MutableLocalSlot | R::SharedLocalSlot | R::Parameter(..))
+                        matches!(value, R::Value | R::LoadedElement | R::LoadedField | R::Slot | R::IndexedSlot | R::ObjectFieldSlot | R::ReadOnlyFieldSlot | R::MutableLocalSlot | R::SharedLocalSlot | R::Parameter(..))
                     });
                     incoming.guards.clear();
                     incoming.objects.clear();
@@ -1857,6 +1867,7 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
             call_inputs,
             private_foreign_spills,
             receiving_cells,
+            projected_inputs,
             may_write,
         }
     }
@@ -1895,7 +1906,7 @@ pub(super) fn apply<'ctx>(
         if !analysis.cache.contains_key(&id) { analysis.emitted_body(id); }
     }
     let foreign_operands = foreign_records::plan(&sites, &calls, &analysis.cache);
-    let field_arguments = field_arguments::plan(context, &analysis, &sites, &calls);
+    let field_arguments = field_arguments::plan(context, &mut analysis, &sites, &calls);
     let mut refined = Map::new();
     let incoming = mixed_inputs::resolve(&calls, &analysis.cache);
     let mut observation_budget = 1_000_000;
@@ -1991,7 +2002,7 @@ pub(super) fn apply<'ctx>(
         }
     }
     foreign_records::apply(context, foreign_operands)?;
-    field_arguments::apply(context, field_arguments)?;
+    field_arguments::apply(context, field_arguments, &incoming)?;
     for (gep, offset) in field_offsets {
         if !gep.set_operand(1, context.i64_type().const_int(offset, false)) {
             return Err(LlvmLoweringError::internal("validated record offset disappeared"));
