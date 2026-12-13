@@ -795,3 +795,50 @@ fn executable_discovers_a_generic_call_behind_a_concrete_destructor_after_substi
     assert_eq!(routed(&body(&image, destructor)[0]), selected.0);
     assert!(image.specialized_function_id(FunctionId(identity), &[concrete(TypeId::BOOL)]).is_none());
 }
+
+#[test]
+fn heap_destruction_keeps_the_selected_body_without_rooting_borrows() {
+    use verum_vbc::instruction::HeapSlotAction as Action;
+    use verum_vbc::types::{CbgrTier, Mutability, TypeKind};
+
+    for (action, requires_drop) in [
+        (Action::Init(Reg(1)), true),
+        (Action::Drop, true),
+        (Action::Borrow { mutable: false }, false),
+        (Action::Take, false),
+    ] {
+        let mut m = VbcModule::new("program".into());
+        let owner = TypeId(900);
+        let receiver = T::Reference {
+            inner: Box::new(concrete(owner)),
+            mutability: Mutability::Mutable,
+            tier: CbgrTier::Tier0,
+        };
+        let destructor = add_function(
+            &mut m, "Token.drop", &[], vec![receiver.clone()], concrete(TypeId::UNIT),
+            vec![I::RetV],
+        );
+        m.functions[destructor as usize].semantic_params = Some(vec![Some(receiver)].into());
+        let name = m.intern_string("Token");
+        m.types.push(TypeDescriptor {
+            id: owner,
+            name,
+            kind: TypeKind::Record,
+            drop_fn: Some(destructor),
+            ..Default::default()
+        });
+        let main = add_function(
+            &mut m, "main", &[], vec![], concrete(TypeId::UNIT),
+            vec![I::HeapSlot {
+                dst: Reg(2), address: Reg(0), action, type_ref: concrete(owner),
+            }, I::RetV],
+        );
+        for wire in [false, true] {
+            if wire {
+                m.functions[main as usize].instructions = None;
+            }
+            let live = verum_vbc::reachability::analyze_with_roots(&m, &[main]).unwrap();
+            assert_eq!(live.reachable_ids.contains(&destructor), requires_drop, "wire={wire}");
+        }
+    }
+}

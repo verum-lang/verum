@@ -8,6 +8,22 @@ use crate::{
 };
 use verum_common::{Heap, List, Text};
 
+/// Sites that can require an executable destructor, shared by discovery and
+/// final native body selection. An allocating site still owns the concrete
+/// element declaration when a later Heap drop sees only a protocol object.
+pub(crate) fn destruction_operand(instruction: &crate::Instruction) -> Option<&TypeRef> {
+    use crate::instruction::{HeapSlotAction, Instruction};
+    match instruction {
+        Instruction::DropTyped { type_ref, .. }
+        | Instruction::HeapSlot {
+            action: HeapSlotAction::Init(_) | HeapSlotAction::Drop,
+            type_ref,
+            ..
+        } => Some(type_ref),
+        _ => None,
+    }
+}
+
 /// A complete cleanup operation. Explicit Drop implementations own their body;
 /// structural cleanup visits only components with carried declaration types.
 #[derive(Clone, Debug)]

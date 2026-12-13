@@ -484,13 +484,8 @@ pub(super) fn concrete_drop_calls(
     module: &VbcModule,
     instr: &Instruction,
 ) -> Vec<(FunctionId, Vec<TypeRef>)> {
-    let type_ref = match instr {
-        Instruction::DropTyped { type_ref, .. } => type_ref,
-        // The allocating instruction still knows the concrete argument after
-        // a consumer erases it to a protocol object.
-        Instruction::HeapSlot { action: crate::instruction::HeapSlotAction::Init(_)
-            | crate::instruction::HeapSlotAction::Drop, type_ref, .. } => type_ref,
-        _ => return Vec::new(),
+    let Some(type_ref) = crate::drop_plan::destruction_operand(instr) else {
+        return Vec::new();
     };
     if !concrete(type_ref) {
         return Vec::new();

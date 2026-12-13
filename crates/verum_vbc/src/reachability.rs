@@ -188,6 +188,18 @@ pub(crate) fn analyze_body_roots<'a>(
     let mut visit_body = |instrs: &[Instruction], function_base: u32, bytecode_offset: usize,
                           out: &mut Reachability, queue: &mut VecDeque<u32>| -> VbcResult<()> {
         for (index, instr) in instrs.iter().enumerate() {
+            if let Some(ty) = crate::drop_plan::destruction_operand(instr)
+                && !scanned_drops.contains(ty)
+            {
+                scanned_drops.insert(ty.clone());
+                if let Ok(plan) = crate::drop_plan::build(module, ty) {
+                    plan.visit_glue(|function, args| {
+                        if let Some(target) = crate::drop_plan::native_glue(module, function, args) {
+                            push(target.0, out, queue);
+                        }
+                    });
+                }
+            }
             match instr {
                 Instruction::ProvideContextMethods { ctx_type, receiver, methods, .. } => {
                     for (member, target) in methods.iter().enumerate() {
@@ -211,18 +223,6 @@ pub(crate) fn analyze_body_roots<'a>(
                             if let Some(id) = family.activation(module, type_ref) {
                                 push(id.0, out, queue);
                             }
-                        }
-                    }
-                }
-                Instruction::DropTyped { type_ref, .. } => {
-                    if !scanned_drops.contains(type_ref) {
-                        scanned_drops.insert(type_ref.clone());
-                        if let Ok(plan) = crate::drop_plan::build(module, type_ref) {
-                            plan.visit_glue(|function, args| {
-                                if let Some(target) = crate::drop_plan::native_glue(module, function, args) {
-                                    push(target.0, out, queue);
-                                }
-                            });
                         }
                     }
                 }
