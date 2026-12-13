@@ -2,16 +2,14 @@
 // simd/bytes.vr — High-level byte-scan primitives built on portable SIMD
 // =============================================================================
 // Layer: 3 (SIMD helpers)
-// Dependencies: core, core/simd/mod
+// Dependencies: core.collections.slice, core.encoding, core.hash.checksum
 // =============================================================================
 //
 
-// Byte-level SIMD helpers for parsers (HTTP, JSON, CSV), serialisation
-// (base64, hex, CRC32), and string operations. Built on `Vec<UInt8, N>` —
-// compiles to SSE2/AVX2/AVX-512 on x86_64, NEON on aarch64, SWAR on
-// targets without SIMD.
+// Byte scans for parsers and byte-buffer adapters for Base64, hexadecimal
+// and CRC-32C. Scans are scalar. Encoding and checksumming share the
+// implementations used by the text and streaming interfaces.
 //
-
 // # Design
 //
 
@@ -21,8 +19,7 @@
 // startup from runtime CPU-feature detection; until a consumer exists, the
 // single written body is what runs.
 //
-// NO PRIMITIVE IN THIS FILE DOES THAT TODAY — every one is a plain scalar
-// loop. See § Status.
+// The current paths use portable scalar operations.
 //
 
 // # Status
@@ -70,6 +67,9 @@
 module core.simd.bytes;
 
 mount core.collections.slice.*;
+mount core.encoding.base64;
+mount core.encoding.hex;
+mount core.hash.checksum.crc32c as checksum;
 
 // =============================================================================
 // SINGLE-BYTE SEARCH
@@ -276,53 +276,60 @@ public fn skip_whitespace(bytes: &[Byte]) -> Int {
 }
 
 // =============================================================================
-// CRC32 (Castagnoli, SSE4.2 hardware-accelerated when available)
+// CRC-32C and byte encodings
 // =============================================================================
 
-/// Compute CRC-32C (Castagnoli polynomial) over `bytes`. Uses `crc32q/d/w/b`
-/// instructions on x86_64 with SSE4.2, or a software table on other targets.
-/// Used for QUIC header integrity, Parquet pages, RocksDB block checksums.
+// Keep a single scalar implementation for each wire format. These helpers
+// accept byte slices, including input that is not UTF-8. Decoding validates
+// the whole input before appending anything to the caller's buffer.
+
+/// Compute CRC-32C (Castagnoli) over the complete byte slice.
 @multiversion
 public fn crc32c(bytes: &[Byte]) -> u32 {
-    @intrinsic("simd.crc32c", bytes)
+    checksum.crc32c(bytes)
 }
 
-/// Update an existing CRC32C with more data.
+/// Continue from a finalized CRC-32C. Use zero for the first chunk.
 @multiversion
 public fn crc32c_update(crc: u32, bytes: &[Byte]) -> u32 {
-    @intrinsic("simd.crc32c_update", crc, bytes)
+    checksum.crc32c_continue(crc, bytes)
 }
 
-// =============================================================================
-// BASE64 (SIMD encode/decode, ~4-5× scalar speed)
-// =============================================================================
+fn append_bytes(bytes: &[Byte], out: &mut List<Byte>) -> Int {
+    let count = bytes.len();
+    out.extend_from_slice(bytes);
+    count
+}
 
-/// SIMD base64 encode. Writes encoded output to `out`; returns bytes written.
+fn append_decoded(decoded: Result<List<Byte>, Int>, out: &mut List<Byte>) -> Result<Int, Int> {
+    match decoded {
+        Result.Ok(bytes) => Result.Ok(append_bytes(bytes.as_slice(), out)),
+        Result.Err(position) => Result.Err(position),
+    }
+}
+
+/// Append padded standard Base64 and return the number of bytes appended.
 @multiversion
 public fn base64_encode(input: &[Byte], out: &mut List<Byte>) -> Int {
-    @intrinsic("simd.base64_encode", input, out)
+    let encoded = base64.encode(input);
+    append_bytes(encoded.as_bytes(), out)
 }
 
-/// SIMD base64 decode. Returns Err on invalid input character.
+/// Decode standard Base64. On error return the byte position without appending.
 @multiversion
 public fn base64_decode(input: &[Byte], out: &mut List<Byte>) -> Result<Int, Int> {
-    @intrinsic("simd.base64_decode", input, out)
+    append_decoded(base64.decode_bytes(input), out)
 }
 
-// =============================================================================
-// HEX (SIMD encode/decode)
-// =============================================================================
-
-/// SIMD hex encode (lowercase). Writes encoded output to `out`; returns bytes
-/// written (= 2 × input.len()).
+/// Append lowercase hexadecimal digits and return the number of bytes appended.
 @multiversion
 public fn hex_encode(input: &[Byte], out: &mut List<Byte>) -> Int {
-    @intrinsic("simd.hex_encode", input, out)
+    let encoded = hex.encode(input);
+    append_bytes(encoded.as_bytes(), out)
 }
 
-/// SIMD hex decode. Accepts both uppercase and lowercase. Returns number of
-/// bytes written to `out`, or Err on invalid character.
+/// Accept either case. On error return the byte position without appending.
 @multiversion
 public fn hex_decode(input: &[Byte], out: &mut List<Byte>) -> Result<Int, Int> {
-    @intrinsic("simd.hex_decode", input, out)
+    append_decoded(hex.decode_bytes(input), out)
 }

@@ -44,21 +44,22 @@ every IANA-conformant peer.
 
 Subject to precompile-cascade SIGSEGV class. Wire-constant
 data-surface compiles and tests pass. Functional surface (frame
-encode/decode, varint round-trip, QPACK encoder/decoder,
+encode/decode, varint round-trip,
 connection state machine) gated on harness landing.
 
-### §3.2 HTTP3-2 — HTTP3 vs h3 — duplicate implementation
+### §3.2 Shared QPACK state
 
-`core.net.http3` and `core.net.h3` are parallel implementations.
-The newer pure-Verum `h3` covers QPACK + push + WebTransport;
-roadmap is to subsume `http3` into `h3`. Test surface here is
-maintained alongside `h3` until the merge lands.
+HTTP/3 exposes the HTTP/2 HeaderField type at its API boundary.
+Both entry points use the same RFC 9204 codec in core.net.h3.qpack.
+The transport and HTTP/3 connection APIs remain separate.
 
-### §3.3 QPACK static + dynamic table coverage
+### §3.3 QPACK static and dynamic table coverage
 
-RFC 9204 §3.1 defines a 99-entry static table; the dynamic
-table is built per-connection. Encoder/decoder behaviour not
-yet covered at this layer — deferred to L2 specs.
+The tests in qpack/unit_test.vr exercise Appendix B examples, fragmented
+instructions, relative and Post-Base indices, wrapped insertion counts,
+blocking limits, cancellation, acknowledgments, eviction and malformed
+inputs. They operate directly on the two control streams and field sections.
+They do not require a live QUIC transport.
 
 ## 4. Action items landed in this branch
 

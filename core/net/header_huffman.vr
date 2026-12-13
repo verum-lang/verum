@@ -1,0 +1,209 @@
+// Shared HPACK and QPACK Huffman code (RFC 7541 §5.2 and Appendix B).
+// Each byte and EOS have one codeword. Both directions use the same table.
+
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LFnd,
+    lifecycle: Lifecycle.Definition
+)
+module core.net.header_huffman;
+
+mount core.collections.list.{List};
+
+public(in core.net) type HeaderHuffmanError is
+      InvalidPadding
+    | EosInString
+    | Truncated
+    | OutputTooLarge;
+
+/// Number of Huffman-encoded bits in `input`.
+public(in core.net) fn bit_length(input: &[Byte]) -> Int {
+    let mut bits = 0;
+    let mut i = 0;
+    while i < input.len() {
+        bits = bits + HUFFMAN_CODES[input[i] as Int].1;
+        i = i + 1;
+    }
+    bits
+}
+
+/// Huffman-encoded byte length (padded up to byte boundary).
+public(in core.net) fn byte_length(input: &[Byte]) -> Int {
+    let b = bit_length(input);
+    (b + 7) / 8
+}
+
+/// Append the MSB-first code and finish only the last partial byte.
+public(in core.net) fn encode_into(input: &[Byte], out: &mut List<Byte>) {
+    let mut bit_buf: UInt64 = 0_u64;
+    let mut bit_count: Int = 0;
+    let mut i: Int = 0;
+    while i < input.len() {
+        let sym = input[i] as Int;
+        let (code, nbits) = HUFFMAN_CODES[sym];
+        bit_buf = (bit_buf << (nbits as UInt64)) | (code as UInt64);
+        bit_count = bit_count + nbits;
+        while bit_count >= 8 {
+            let shift = (bit_count - 8) as UInt64;
+            let b = ((bit_buf >> shift) & 0xFF_u64) as Byte;
+            out.push(b);
+            bit_count = bit_count - 8;
+            // Mask off the bits we just emitted.
+            let mask = if bit_count > 0 { (1_u64 << (bit_count as UInt64)) - 1_u64 } else { 0_u64 };
+            bit_buf = bit_buf & mask;
+        }
+        i = i + 1;
+    }
+    // Pad with EOS prefix (all-1s) to the next byte boundary.
+    if bit_count > 0 {
+        let pad_bits = 8 - bit_count;
+        let padded = (bit_buf << (pad_bits as UInt64)) | ((1_u64 << (pad_bits as UInt64)) - 1_u64);
+        out.push((padded & 0xFF_u64) as Byte);
+    }
+}
+
+/// Decode exactly [start, end). The limit counts decoded octets, excluding
+/// header prefixes and any bytes already in the caller's destination.
+/// Start with zero capacity: neither the wire size nor the limit is a safe
+/// allocation request. Check each symbol before growing the output.
+public(in core.net) fn decode_span(input: &[Byte], start: Int, end: Int, max_output: Int)
+    -> Result<List<Byte>, HeaderHuffmanError>
+{
+    if max_output < 0 { return Result.Err(HeaderHuffmanError.OutputTooLarge); }
+    if start < 0 || start > end || end > input.len() {
+        return Result.Err(HeaderHuffmanError.Truncated);
+    }
+    let mut out: List<Byte> = List.new();
+    if start == end { return Result.Ok(out); }
+    let mut edges: [Int; 512] = [0; 512];
+    build_decoding_tree(&mut edges);
+    let mut node = 0;
+    let mut tail_bits = 0;
+    let mut all_ones = true;
+    let mut i = start;
+    while i < end {
+        let byte = input[i];
+        i = i + 1;
+        let mut shift = 8;
+        while shift > 0 {
+            shift = shift - 1;
+            let bit = ((byte >> (shift as UInt8)) & 1_u8) as Int;
+            tail_bits = tail_bits + 1;
+            all_ones = all_ones && bit == 1;
+            let edge = edges[2 * node + bit];
+            if edge < 0 {
+                let symbol = -edge - 1;
+                if symbol == 256 { return Result.Err(HeaderHuffmanError.EosInString); }
+                if out.len() >= max_output {
+                    return Result.Err(HeaderHuffmanError.OutputTooLarge);
+                }
+                out.push(symbol as Byte);
+                node = 0;
+                tail_bits = 0;
+                all_ones = true;
+            } else {
+                node = edge;
+            }
+        }
+    }
+    if tail_bits > 7 && !all_ones { return Result.Err(HeaderHuffmanError.Truncated); }
+    if tail_bits > 7 || !all_ones { return Result.Err(HeaderHuffmanError.InvalidPadding); }
+    Result.Ok(out)
+}
+
+// A complete binary prefix tree with 257 leaves has 256 internal nodes.
+// Each pair gives the branches for zero and one. A negative edge stores
+// -(symbol + 1), including EOS; a positive edge indexes another node.
+fn build_decoding_tree(edges: &mut [Int; 512]) {
+    let mut next_node = 1;
+    let mut symbol = 0;
+    while symbol < 257 {
+        let (code, length) = HUFFMAN_CODES[symbol];
+        let mut node = 0;
+        let mut shift = length;
+        while shift > 0 {
+            shift = shift - 1;
+            let bit = ((code >> (shift as UInt32)) & 1_u32) as Int;
+            let slot = 2 * node + bit;
+            if shift == 0 {
+                edges[slot] = -(symbol + 1);
+            } else {
+                if edges[slot] == 0 {
+                    edges[slot] = next_node;
+                    next_node = next_node + 1;
+                }
+                node = edges[slot];
+            }
+        }
+        symbol = symbol + 1;
+    }
+}
+
+/// Symbol order is bytes 0 through 255, followed by EOS.
+const HUFFMAN_CODES: [(UInt32, Int); 257] = [
+    (0x1ff8_u32, 13), (0x7fffd8_u32, 23), (0xfffffe2_u32, 28), (0xfffffe3_u32, 28),
+    (0xfffffe4_u32, 28), (0xfffffe5_u32, 28), (0xfffffe6_u32, 28), (0xfffffe7_u32, 28),
+    (0xfffffe8_u32, 28), (0xffffea_u32, 24), (0x3ffffffc_u32, 30), (0xfffffe9_u32, 28),
+    (0xfffffea_u32, 28), (0x3ffffffd_u32, 30), (0xfffffeb_u32, 28), (0xfffffec_u32, 28),
+    (0xfffffed_u32, 28), (0xfffffee_u32, 28), (0xfffffef_u32, 28), (0xffffff0_u32, 28),
+    (0xffffff1_u32, 28), (0xffffff2_u32, 28), (0x3ffffffe_u32, 30), (0xffffff3_u32, 28),
+    (0xffffff4_u32, 28), (0xffffff5_u32, 28), (0xffffff6_u32, 28), (0xffffff7_u32, 28),
+    (0xffffff8_u32, 28), (0xffffff9_u32, 28), (0xffffffa_u32, 28), (0xffffffb_u32, 28),
+    (0x14_u32, 6), (0x3f8_u32, 10), (0x3f9_u32, 10), (0xffa_u32, 12),
+    (0x1ff9_u32, 13), (0x15_u32, 6), (0xf8_u32, 8), (0x7fa_u32, 11),
+    (0x3fa_u32, 10), (0x3fb_u32, 10), (0xf9_u32, 8), (0x7fb_u32, 11),
+    (0xfa_u32, 8), (0x16_u32, 6), (0x17_u32, 6), (0x18_u32, 6),
+    (0x0_u32, 5), (0x1_u32, 5), (0x2_u32, 5), (0x19_u32, 6),
+    (0x1a_u32, 6), (0x1b_u32, 6), (0x1c_u32, 6), (0x1d_u32, 6),
+    (0x1e_u32, 6), (0x1f_u32, 6), (0x5c_u32, 7), (0xfb_u32, 8),
+    (0x7ffc_u32, 15), (0x20_u32, 6), (0xffb_u32, 12), (0x3fc_u32, 10),
+    (0x1ffa_u32, 13), (0x21_u32, 6), (0x5d_u32, 7), (0x5e_u32, 7),
+    (0x5f_u32, 7), (0x60_u32, 7), (0x61_u32, 7), (0x62_u32, 7),
+    (0x63_u32, 7), (0x64_u32, 7), (0x65_u32, 7), (0x66_u32, 7),
+    (0x67_u32, 7), (0x68_u32, 7), (0x69_u32, 7), (0x6a_u32, 7),
+    (0x6b_u32, 7), (0x6c_u32, 7), (0x6d_u32, 7), (0x6e_u32, 7),
+    (0x6f_u32, 7), (0x70_u32, 7), (0x71_u32, 7), (0x72_u32, 7),
+    (0xfc_u32, 8), (0x73_u32, 7), (0xfd_u32, 8), (0x1ffb_u32, 13),
+    (0x7fff0_u32, 19), (0x1ffc_u32, 13), (0x3ffc_u32, 14), (0x22_u32, 6),
+    (0x7ffd_u32, 15), (0x3_u32, 5), (0x23_u32, 6), (0x4_u32, 5),
+    (0x24_u32, 6), (0x5_u32, 5), (0x25_u32, 6), (0x26_u32, 6),
+    (0x27_u32, 6), (0x6_u32, 5), (0x74_u32, 7), (0x75_u32, 7),
+    (0x28_u32, 6), (0x29_u32, 6), (0x2a_u32, 6), (0x7_u32, 5),
+    (0x2b_u32, 6), (0x76_u32, 7), (0x2c_u32, 6), (0x8_u32, 5),
+    (0x9_u32, 5), (0x2d_u32, 6), (0x77_u32, 7), (0x78_u32, 7),
+    (0x79_u32, 7), (0x7a_u32, 7), (0x7b_u32, 7), (0x7ffe_u32, 15),
+    (0x7fc_u32, 11), (0x3ffd_u32, 14), (0x1ffd_u32, 13), (0xffffffc_u32, 28),
+    (0xfffe6_u32, 20), (0x3fffd2_u32, 22), (0xfffe7_u32, 20), (0xfffe8_u32, 20),
+    (0x3fffd3_u32, 22), (0x3fffd4_u32, 22), (0x3fffd5_u32, 22), (0x7fffd9_u32, 23),
+    (0x3fffd6_u32, 22), (0x7fffda_u32, 23), (0x7fffdb_u32, 23), (0x7fffdc_u32, 23),
+    (0x7fffdd_u32, 23), (0x7fffde_u32, 23), (0xffffeb_u32, 24), (0x7fffdf_u32, 23),
+    (0xffffec_u32, 24), (0xffffed_u32, 24), (0x3fffd7_u32, 22), (0x7fffe0_u32, 23),
+    (0xffffee_u32, 24), (0x7fffe1_u32, 23), (0x7fffe2_u32, 23), (0x7fffe3_u32, 23),
+    (0x7fffe4_u32, 23), (0x1fffdc_u32, 21), (0x3fffd8_u32, 22), (0x7fffe5_u32, 23),
+    (0x3fffd9_u32, 22), (0x7fffe6_u32, 23), (0x7fffe7_u32, 23), (0xffffef_u32, 24),
+    (0x3fffda_u32, 22), (0x1fffdd_u32, 21), (0xfffe9_u32, 20), (0x3fffdb_u32, 22),
+    (0x3fffdc_u32, 22), (0x7fffe8_u32, 23), (0x7fffe9_u32, 23), (0x1fffde_u32, 21),
+    (0x7fffea_u32, 23), (0x3fffdd_u32, 22), (0x3fffde_u32, 22), (0xfffff0_u32, 24),
+    (0x1fffdf_u32, 21), (0x3fffdf_u32, 22), (0x7fffeb_u32, 23), (0x7fffec_u32, 23),
+    (0x1fffe0_u32, 21), (0x1fffe1_u32, 21), (0x3fffe0_u32, 22), (0x1fffe2_u32, 21),
+    (0x7fffed_u32, 23), (0x3fffe1_u32, 22), (0x7fffee_u32, 23), (0x7fffef_u32, 23),
+    (0xfffea_u32, 20), (0x3fffe2_u32, 22), (0x3fffe3_u32, 22), (0x3fffe4_u32, 22),
+    (0x7ffff0_u32, 23), (0x3fffe5_u32, 22), (0x3fffe6_u32, 22), (0x7ffff1_u32, 23),
+    (0x3ffffe0_u32, 26), (0x3ffffe1_u32, 26), (0xfffeb_u32, 20), (0x7fff1_u32, 19),
+    (0x3fffe7_u32, 22), (0x7ffff2_u32, 23), (0x3fffe8_u32, 22), (0x1ffffec_u32, 25),
+    (0x3ffffe2_u32, 26), (0x3ffffe3_u32, 26), (0x3ffffe4_u32, 26), (0x7ffffde_u32, 27),
+    (0x7ffffdf_u32, 27), (0x3ffffe5_u32, 26), (0xfffff1_u32, 24), (0x1ffffed_u32, 25),
+    (0x7fff2_u32, 19), (0x1fffe3_u32, 21), (0x3ffffe6_u32, 26), (0x7ffffe0_u32, 27),
+    (0x7ffffe1_u32, 27), (0x3ffffe7_u32, 26), (0x7ffffe2_u32, 27), (0xfffff2_u32, 24),
+    (0x1fffe4_u32, 21), (0x1fffe5_u32, 21), (0x3ffffe8_u32, 26), (0x3ffffe9_u32, 26),
+    (0xffffffd_u32, 28), (0x7ffffe3_u32, 27), (0x7ffffe4_u32, 27), (0x7ffffe5_u32, 27),
+    (0xfffec_u32, 20), (0xfffff3_u32, 24), (0xfffed_u32, 20), (0x1fffe6_u32, 21),
+    (0x3fffe9_u32, 22), (0x1fffe7_u32, 21), (0x1fffe8_u32, 21), (0x7ffff3_u32, 23),
+    (0x3fffea_u32, 22), (0x3fffeb_u32, 22), (0x1ffffee_u32, 25), (0x1ffffef_u32, 25),
+    (0xfffff4_u32, 24), (0xfffff5_u32, 24), (0x3ffffea_u32, 26), (0x7ffff4_u32, 23),
+    (0x3ffffeb_u32, 26), (0x7ffffe6_u32, 27), (0x3ffffec_u32, 26), (0x3ffffed_u32, 26),
+    (0x7ffffe7_u32, 27), (0x7ffffe8_u32, 27), (0x7ffffe9_u32, 27), (0x7ffffea_u32, 27),
+    (0x7ffffeb_u32, 27), (0xffffffe_u32, 28), (0x7ffffec_u32, 27), (0x7ffffed_u32, 27),
+    (0x7ffffee_u32, 27), (0x7ffffef_u32, 27), (0x7fffff0_u32, 27), (0x3ffffee_u32, 26),
+    (0x3fffffff_u32, 30),
+];

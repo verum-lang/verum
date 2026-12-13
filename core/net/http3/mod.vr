@@ -21,7 +21,7 @@
 // ├── mod.vr — this file
 // ├── error.vr — Http3Error + error codes (§8)
 // ├── frame.vr — HTTP/3 frame types (DATA, HEADERS, SETTINGS, ...)
-// ├── qpack.vr — QPACK encoder/decoder (intrinsic-backed)
+// ├── qpack.vr — QPACK via core.net.h3.qpack
 // └── client.vr — Client high-level API
 // └── server.vr — Server high-level API
 // ```

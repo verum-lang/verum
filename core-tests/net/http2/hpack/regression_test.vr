@@ -34,8 +34,8 @@ fn regression_hpack_decode_literal_deferred_init() {
     match dec.decode(block.as_slice()) {
         Ok(fields) => {
             assert_eq(fields.len(), 1);
-            assert(fields[0].name == "n");
-            assert(fields[0].value == "v");
+            assert_eq(fields[0].name().clone(), "n");
+            assert_eq(fields[0].value().clone(), "v");
         }
         Err(_) => panic("deferred-init decode_literal must produce the header"),
     }
@@ -109,7 +109,19 @@ fn regression_hpack_dynamic_table_eviction_size_bound() {
     t.insert(HeaderField.new("a", "b"));   // 34 bytes
     t.insert(HeaderField.new("c", "d"));   // 34 bytes — evicts the first
     assert_eq(t.len(), 1);
-    assert(t.total_size <= 64);
+    match t.lookup(STATIC_TABLE_SIZE + 1) {
+        Maybe.Some(field) => {
+            assert_eq(field.name().clone(), "c");
+            assert_eq(field.value().clone(), "d");
+            assert_eq(field.size(), 34);
+        },
+        Maybe.None => panic("the newest entry must survive eviction"),
+    }
+    // Check the accounting at the exact boundary and one byte below it.
+    t.resize(34);
+    assert_eq(t.len(), 1);
+    t.resize(33);
+    assert_eq(t.len(), 0);
 }
 
 @test

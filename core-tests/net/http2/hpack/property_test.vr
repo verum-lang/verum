@@ -9,8 +9,8 @@
 //   * encode is canonical-minimal: the byte count matches the §5.1
 //     length formula at and around each prefix boundary.
 //   * String codec round-trip: decode ∘ encode == id (raw form, §5.2).
-//   * Dynamic table invariant: total_size never exceeds max_size, and
-//     len shrinks monotonically under repeated over-capacity inserts (§4.4).
+//   * Dynamic table entries stay within the byte budget and fill the
+//     available capacity under repeated equal-size inserts (§4.4).
 // =============================================================================
 
 mount core.net.http2.hpack.{
@@ -97,18 +97,8 @@ fn property_hpack_integer_prefix_boundary_byte_count() {
 }
 
 // -----------------------------------------------------------------------------
-// String codec round-trip (raw form).
-// -----------------------------------------------------------------------------
-
-// NOTE: a string-codec round-trip / length-law property over a length
-// sweep is intentionally OMITTED here. Calling `encode_string` (or
-// `decode_string`) inside a `while` loop trips a compile-time codegen
-// SIGABRT (ENCSTR-LOOP-1, see audit §3.5) — the string codec carries the
-// Huffman-intrinsic + `extend_from_slice` branch, and instantiating it in a
-// loop body aborts the compiler. The string codec is fully covered by the
-// unit suite's single-call tests (test_hpack_encode_string_raw_length_prefix,
-// test_hpack_decode_string_raw_round_trip, _empty_payload,
-// _exceeding_max_length_rejected).
+// The unit suite covers both raw and Huffman string literals. See audit §3.5
+// for the separate code-generation issue with a loop over string lengths.
 
 // -----------------------------------------------------------------------------
 // Dynamic table size invariant (§4.4).
@@ -116,12 +106,28 @@ fn property_hpack_integer_prefix_boundary_byte_count() {
 
 @test
 fn property_hpack_dynamic_table_never_exceeds_max() {
-    // After every insert the total_size must stay ≤ max_size.
+    // Three 40-byte entries fit. The fourth must evict exactly one.
     let mut t = Http2DynamicTable.new(128);
     let mut i = 0;
     while i < 20 {
         t.insert(HeaderField.new("key", "value"));   // size = 3+5+32 = 40
-        assert(t.total_size <= 128);
+        let expected = if i < 3 { i + 1 } else { 3 };
+        assert_eq(t.len(), expected);
+        let mut occupied = 0;
+        let mut j = 0;
+        while j < expected {
+            match t.lookup(STATIC_TABLE_SIZE + 1 + j) {
+                Maybe.Some(field) => { occupied = occupied + field.size(); },
+                Maybe.None => panic("missing dynamic entry"),
+            }
+            j = j + 1;
+        }
+        assert_eq(occupied, expected * 40);
+        assert(occupied <= 128);
+        // A stale overcount would evict an entry at the exact fit.
+        t.resize(occupied);
+        assert_eq(t.len(), expected);
+        t.resize(128);
         i = i + 1;
     }
 }

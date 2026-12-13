@@ -4,7 +4,7 @@
 //
 // `core/net/h3/qpack/decoder.vr`:
 //   * QpackDecodeError : Truncated | InvalidIndex(UInt64) | DynamicTableNotSupported
-//                      | HuffmanError | IntegerError
+//                      | HuffmanError | IntegerError | InvalidText
 // Qualified `Type.Variant` form (BAREVAR-ADT-1 discipline).
 // =============================================================================
 
@@ -45,6 +45,15 @@ fn test_qpack_decode_error_variants_pairwise_distinct() {
     assert(QpackDecodeError.DynamicTableNotSupported != QpackDecodeError.HuffmanError);
     assert(QpackDecodeError.HuffmanError != QpackDecodeError.IntegerError);
     assert(QpackDecodeError.IntegerError != QpackDecodeError.Truncated);
+    assert(QpackDecodeError.InvalidText != QpackDecodeError.HuffmanError);
+}
+
+@test
+fn invalid_utf8_is_rejected_without_value_substitution() {
+    let bad_value: List<Byte> = [0_u8, 0_u8, 0x50_u8, 1_u8, 0xff_u8];
+    assert(decode_field_section(bad_value.as_slice()) is Result.Err(QpackDecodeError.InvalidText));
+    let bad_name: List<Byte> = [0_u8, 0_u8, 0x21_u8, 0xff_u8, 0_u8];
+    assert(decode_field_section(bad_name.as_slice()) is Result.Err(QpackDecodeError.InvalidText));
 }
 
 @test

@@ -8,7 +8,7 @@
 //
 //   * HeaderField.new / .size  (§4.1 entry size = name + value + 32).
 //   * encode_integer / decode_integer — N-bit-prefix integer codec (§5.1).
-//   * encode_string / decode_string — string literal codec (§5.2, raw).
+//   * encode_string / decode_string — string literal codec (§5.2, raw and Huffman).
 //   * Http2DynamicTable — FIFO ring buffer with size-bounded eviction (§4.4).
 //   * HpackError — 6-variant ADT + Display/Debug/Eq.
 //   * HpackEncoder / HpackDecoder — full header-block round-trip.
@@ -22,6 +22,10 @@ mount core.net.http2.hpack.{
     HpackError, HpackEncoder, HpackDecoder
 };
 mount core.net.http2.static_table.{STATIC_TABLE_SIZE};
+mount core.net.http2.huffman.{encode as hp_encode, decode as hp_decode, encoded_length, DecodeError};
+mount core.net.h3.qpack.huffman.{
+    encode as qp_encode, decode as qp_decode, encoded_bit_length, encoded_byte_length, HuffError
+};
 
 // =============================================================================
 // Section 1: HeaderField — construction + §4.1 size accounting
@@ -30,13 +34,13 @@ mount core.net.http2.static_table.{STATIC_TABLE_SIZE};
 @test
 fn test_hpack_header_field_new_preserves_name() {
     let f = HeaderField.new("content-type", "text/html");
-    assert(f.name == "content-type");
+    assert_eq(f.name().clone(), "content-type");
 }
 
 @test
 fn test_hpack_header_field_new_preserves_value() {
     let f = HeaderField.new("content-type", "text/html");
-    assert(f.value == "text/html");
+    assert_eq(f.value().clone(), "text/html");
 }
 
 @test
@@ -198,7 +202,7 @@ fn test_hpack_decode_integer_overflow_after_ten_continuation_bytes() {
 }
 
 // =============================================================================
-// Section 4: String literal codec — raw (§5.2, H bit clear)
+// Section 4: String literal codec (§5.2)
 // =============================================================================
 
 @test
@@ -286,7 +290,10 @@ fn test_hpack_dynamic_table_lookup_static_index() {
     // Combined index space: 1..=61 resolves to the static table.
     let t = Http2DynamicTable.new(4096);
     match t.lookup(2) {
-        Maybe.Some(f) => { assert(f.name == ":method"); assert(f.value == "GET"); }
+        Maybe.Some(f) => {
+            assert_eq(f.name().clone(), ":method");
+            assert_eq(f.value().clone(), "GET");
+        },
         Maybe.None    => panic("static index 2 must resolve to :method GET"),
     }
 }
@@ -297,7 +304,7 @@ fn test_hpack_dynamic_table_lookup_dynamic_front() {
     let mut t = Http2DynamicTable.new(4096);
     t.insert(HeaderField.new("x-custom", "v1"));
     match t.lookup(STATIC_TABLE_SIZE + 1) {
-        Maybe.Some(f) => assert(f.name == "x-custom"),
+        Maybe.Some(f) => assert_eq(f.name().clone(), "x-custom"),
         Maybe.None    => panic("first dynamic entry must be at index 62"),
     }
 }
@@ -315,7 +322,7 @@ fn test_hpack_dynamic_table_insert_at_front() {
     t.insert(HeaderField.new("first", "1"));
     t.insert(HeaderField.new("second", "2"));
     match t.lookup(STATIC_TABLE_SIZE + 1) {
-        Maybe.Some(f) => assert(f.name == "second"),
+        Maybe.Some(f) => assert_eq(f.name().clone(), "second"),
         Maybe.None    => panic("front must hold most recent insert"),
     }
 }
@@ -329,7 +336,7 @@ fn test_hpack_dynamic_table_eviction_on_overflow() {
     t.insert(HeaderField.new("c", "d"));
     assert_eq(t.len(), 1);
     match t.lookup(STATIC_TABLE_SIZE + 1) {
-        Maybe.Some(f) => assert(f.name == "c"),
+        Maybe.Some(f) => assert_eq(f.name().clone(), "c"),
         Maybe.None    => panic("survivor must be the most recent entry"),
     }
 }
@@ -407,42 +414,37 @@ fn test_hpack_decode_literal_block() {
     match dec.decode(block.as_slice()) {
         Ok(fields) => {
             assert_eq(fields.len(), 1);
-            assert(fields[0].name == "x");
-            assert(fields[0].value == "y");
+            assert_eq(fields[0].name().clone(), "x");
+            assert_eq(fields[0].value().clone(), "y");
         }
         Err(_) => panic("hand-built literal must decode"),
     }
 }
 
-@test
-fn test_hpack_encoder_construct() {
-    // HpackEncoder construction + set_huffman (no encode call).
-    let mut enc = HpackEncoder.new();
-    enc.set_huffman(false);
-    assert(true);
+// =============================================================================
+// Section 7: Header blocks, both literal forms and the shared Huffman codec.
+// =============================================================================
+
+fn assert_hpack_bytes(actual: &[Byte], expected: &[Byte]) {
+    assert_eq(actual.len(), expected.len());
+    let mut i = 0;
+    while i < expected.len() {
+        assert_eq(actual[i], expected[i]);
+        i = i + 1;
+    }
 }
 
-// =============================================================================
-// Section 7: HpackEncoder.encode round-trip (ENCODE-1 CLOSED 2026-05-30)
-// =============================================================================
-//
-// `HpackEncoder.encode_one` calls `encode_string(field.name.as_bytes(), ...)`.
-// Passing a `Text.as_bytes()` `&[Byte]` across a call boundary previously
-// SIGSEGV'd (ENCODE-1).  The real root cause was NOT a small-string slice
-// dangling — `as_bytes()`'s FatRef is valid (`.len()` and index `[i]` both
-// read correct bytes for small AND heap Text).  The crash was `slice.iter()`
-// inside `List.extend_from_slice`: `SliceIter` yields `&self.slice[front]`
-// element-REFERENCES whose backing derivation is wrong for a parameter slice
-// whose provenance is not a List backing array.  Fixed by rewriting
-// `core/collections/list.vr.extend_from_slice` to index-by-value
-// (`slice[i].clone()`).  See defect-class-catalogue §9.
-//
-// These exercise the RAW codec.  `HpackEncoder.new()` now DEFAULTS to raw
-// (HPACK-HUFFMAN-1 fix: the Tier-0 Huffman codec is unimplemented, and
-// RFC 7541 makes Huffman optional, so the default encoder emits the raw
-// form and round-trips correctly).  The explicit `set_huffman(false)` below
-// is therefore redundant-but-explicit.  The Huffman PATH (`set_huffman(true)`)
-// remains a tracked feature gap — pinned by `_huffman_path_unimplemented`.
+@test
+fn test_hpack_encoder_can_disable_huffman_again() {
+    let mut enc = HpackEncoder.with_max_table_size(4096);
+    enc.set_huffman(true);
+    enc.set_huffman(false);
+    let mut block: List<Byte> = [];
+    let headers: List<HeaderField> = [HeaderField.new("x", "y")];
+    enc.encode(&headers, &mut block);
+    let expected: List<Byte> = [0x40_u8, 0x01_u8, 0x78_u8, 0x01_u8, 0x79_u8];
+    assert_hpack_bytes(block.as_slice(), expected.as_slice());
+}
 
 @test
 fn test_hpack_encoder_decoder_round_trip_single_header() {
@@ -455,8 +457,8 @@ fn test_hpack_encoder_decoder_round_trip_single_header() {
     match dec.decode(block.as_slice()) {
         Ok(fields) => {
             assert_eq(fields.len(), 1);
-            assert(fields[0].name == "x");
-            assert(fields[0].value == "y");
+            assert_eq(fields[0].name().clone(), "x");
+            assert_eq(fields[0].value().clone(), "y");
         }
         Err(_) => panic("raw encode→decode round-trip must succeed"),
     }
@@ -476,56 +478,181 @@ fn test_hpack_encoder_decoder_round_trip_multiple_headers() {
     match dec.decode(block.as_slice()) {
         Ok(fields) => {
             assert_eq(fields.len(), 2);
-            assert(fields[0].name == "aa");
-            assert(fields[0].value == "11");
-            assert(fields[1].name == "bbb");
-            assert(fields[1].value == "222");
+            assert_eq(fields[0].name().clone(), "aa");
+            assert_eq(fields[0].value().clone(), "11");
+            assert_eq(fields[1].name().clone(), "bbb");
+            assert_eq(fields[1].value().clone(), "222");
         }
         Err(_) => panic("raw multi-header round-trip must succeed"),
     }
 }
 
-// HPACK-HUFFMAN-1 (default-correctness CLOSED): `HpackEncoder.new()` now
-// defaults to the raw codec, so the DEFAULT encoder round-trips correctly
-// without any `set_huffman` call.  This pins that fix.
 @test
 fn test_hpack_encoder_default_is_raw_round_trip() {
-    let mut enc = HpackEncoder.new();   // default: huffman_enabled = false
+    let mut enc = HpackEncoder.new();
     let mut block: List<Byte> = [];
     let headers: List<HeaderField> = [HeaderField.new("x", "y")];
     enc.encode(&headers, &mut block);
+    let expected: List<Byte> = [0x40_u8, 0x01_u8, 0x78_u8, 0x01_u8, 0x79_u8];
+    assert_hpack_bytes(block.as_slice(), expected.as_slice());
     let mut dec = HpackDecoder.new();
     match dec.decode(block.as_slice()) {
         Ok(fields) => {
             assert_eq(fields.len(), 1);
-            assert(fields[0].name == "x");
-            assert(fields[0].value == "y");
+            assert_eq(fields[0].name().clone(), "x");
+            assert_eq(fields[0].value().clone(), "y");
         }
         Err(_) => panic("default (raw) round-trip must succeed"),
     }
 }
 
-// HPACK-HUFFMAN-1 (feature gap): the Tier-0 Huffman codec
-// (`core.net.http2.huffman` intrinsics) is unimplemented, so explicitly
-// opting into it via `set_huffman(true)` emits an H-bit literal the decoder
-// cannot reconstruct.  Gated until the codec lands. NOT a default-correctness
-// bug — `HpackEncoder.new()` is raw and correct (test above).
-@ignore("HPACK-HUFFMAN-1: Tier-0 Huffman codec unimplemented; set_huffman(true) emits undecodable output. Default (raw) is green. See audit.md §3.3.")
 @test
-fn test_hpack_encoder_huffman_path_unimplemented() {
+fn test_hpack_encoder_huffman_round_trip() {
     let mut enc = HpackEncoder.new();
     enc.set_huffman(true);
     let mut block: List<Byte> = [];
     let headers: List<HeaderField> = [HeaderField.new("x", "y")];
     enc.encode(&headers, &mut block);
+    let expected: List<Byte> = [0x40_u8, 0x81_u8, 0xf3_u8, 0x81_u8, 0xf5_u8];
+    assert_hpack_bytes(block.as_slice(), expected.as_slice());
     let mut dec = HpackDecoder.new();
     match dec.decode(block.as_slice()) {
         Ok(fields) => {
             assert_eq(fields.len(), 1);
-            assert(fields[0].name == "x");
+            assert_eq(fields[0].name().clone(), "x");
+            assert_eq(fields[0].value().clone(), "y");
         }
-        Err(_) => panic("huffman round-trip"),
+        Err(_) => panic("both Huffman literals must decode"),
     }
+}
+
+@test
+fn test_hpack_huffman_rfc_c4_authority_and_literal_boundaries() {
+    // RFC 7541 Appendix C.4.1. The neighbouring octets belong to other fields.
+    let mut wire: List<Byte> = [0x41_u8];
+    encode_string(b"www.example.com", true, &mut wire);
+    wire.push(0x82_u8);
+    let expected: List<Byte> = [
+        0x41_u8, 0x8c_u8, 0xf1_u8, 0xe3_u8, 0xc2_u8, 0xe5_u8, 0xf2_u8,
+        0x3a_u8, 0x6b_u8, 0xa0_u8, 0xab_u8, 0x90_u8, 0xf4_u8, 0xff_u8, 0x82_u8
+    ];
+    assert_hpack_bytes(wire.as_slice(), expected.as_slice());
+    assert_eq(encoded_bit_length(b"www.example.com"), 89);
+    assert_eq(encoded_length(b"www.example.com"), 12);
+    match decode_string(expected.as_slice(), 1, 15) {
+        Ok((bytes, next)) => {
+            assert_hpack_bytes(bytes.as_slice(), b"www.example.com");
+            assert_eq(next, 14);
+        }
+        Err(_) => panic("the decoder must stop before the next field"),
+    }
+    assert(decode_string(expected.as_slice(), 1, 14) is Result.Err(HpackError.InvalidHuffman));
+}
+
+@test
+fn test_hpack_huffman_appends_after_existing_bytes() {
+    let mut wire: List<Byte> = [0x25_u8];
+    hp_encode(b"", &mut wire);
+    assert_eq(wire.len(), 1);
+    hp_encode(b"no-cache", &mut wire);
+    let expected: List<Byte> = [0x25_u8, 0xa8_u8, 0xeb_u8, 0x10_u8, 0x64_u8, 0x9c_u8, 0xbf_u8];
+    assert_hpack_bytes(wire.as_slice(), expected.as_slice());
+    let mut plain: List<Byte> = [0x21_u8];
+    assert_eq(encoded_length(b""), 0);
+    assert(hp_decode(b"", 0, &mut plain) is Result.Ok(0));
+    let payload: List<Byte> = [0xa8_u8, 0xeb_u8, 0x10_u8, 0x64_u8, 0x9c_u8, 0xbf_u8];
+    assert(hp_decode(payload.as_slice(), 8, &mut plain) is Result.Ok(8));
+    assert_hpack_bytes(plain.as_slice(), b"!no-cache");
+}
+
+@test
+fn test_hpack_qpack_huffman_share_the_complete_octet_alphabet() {
+    let mut input: List<Byte> = [];
+    let mut i = 0;
+    while i < 256 { input.push(i as Byte); i = i + 1; }
+    let mut hp: List<Byte> = [];
+    let mut qp: List<Byte> = [];
+    hp_encode(input.as_slice(), &mut hp);
+    qp_encode(input.as_slice(), &mut qp);
+    assert_eq(hp.len(), encoded_length(input.as_slice()));
+    assert_eq(qp.len(), encoded_byte_length(input.as_slice()));
+    assert_hpack_bytes(hp.as_slice(), qp.as_slice());
+    match qp_decode(hp.as_slice()) {
+        Ok(bytes) => assert_hpack_bytes(bytes.as_slice(), input.as_slice()),
+        Err(_) => panic("QPACK must decode HPACK octets"),
+    }
+    let mut decoded: List<Byte> = [];
+    assert(hp_decode(qp.as_slice(), 256, &mut decoded) is Result.Ok(256));
+    assert_hpack_bytes(decoded.as_slice(), input.as_slice());
+}
+
+fn assert_hpack_huffman_limit(error: DecodeError, expected: Int) {
+    // The variant is public. Display reports the exact configured byte limit.
+    assert(error is DecodeError.OutputTooLarge);
+    assert_eq(f"{error}", f"HPACK Huffman: output exceeds limit {expected}");
+}
+
+@test
+fn test_hpack_huffman_limit_is_on_decoded_octets() {
+    // Octet 10 uses 30 code bits and two padding bits.
+    let wire: List<Byte> = [0x84_u8, 0xff_u8, 0xff_u8, 0xff_u8, 0xf3_u8];
+    match decode_string(wire.as_slice(), 0, 1) {
+        Ok((bytes, next)) => {
+            assert_eq(next, 5);
+            assert_eq(bytes.len(), 1);
+            assert_eq(bytes[0], 10_u8);
+        }
+        Err(_) => panic("four wire octets fit one decoded octet"),
+    }
+    let pair: List<Byte> = [0x18_u8, 0xff_u8];
+    let mut out: List<Byte> = [0x21_u8];
+    match hp_decode(pair.as_slice(), 1, &mut out) {
+        Err(e) => assert_hpack_huffman_limit(e, 1),
+        Ok(_) => panic("only the first of two symbols fits"),
+    }
+    match hp_decode(pair.as_slice(), 0, &mut out) {
+        Err(e) => assert_hpack_huffman_limit(e, 0),
+        Ok(_) => panic("a zero limit must reject nonempty output"),
+    }
+    match hp_decode(b"", -1, &mut out) {
+        Err(e) => assert_hpack_huffman_limit(e, -1),
+        Ok(_) => panic("negative output limits must be rejected"),
+    }
+    assert_hpack_bytes(out.as_slice(), b"!");
+    assert(hp_decode(pair.as_slice(), 2, &mut out) is Result.Ok(2));
+    assert_hpack_bytes(out.as_slice(), b"!aa");
+}
+
+@test
+fn test_hpack_huffman_rejects_eos_padding_and_truncation_atomically() {
+    let eos: List<Byte> = [0xff_u8, 0xff_u8, 0xff_u8, 0xfc_u8];
+    let padding: List<Byte> = [0xff_u8];
+    let unfinished: List<Byte> = [0xfe_u8];
+    let bad_tail: List<Byte> = [0x18_u8]; // 'a' followed by three zeroes
+    let mut out: List<Byte> = [0x21_u8];
+    assert(hp_decode(eos.as_slice(), 1, &mut out) is Result.Err(DecodeError.Invalid));
+    assert(hp_decode(padding.as_slice(), 1, &mut out) is Result.Err(DecodeError.Invalid));
+    assert(hp_decode(unfinished.as_slice(), 1, &mut out) is Result.Err(DecodeError.Invalid));
+    assert(hp_decode(bad_tail.as_slice(), 1, &mut out) is Result.Err(DecodeError.Invalid));
+    assert_hpack_bytes(out.as_slice(), b"!");
+    assert(qp_decode(eos.as_slice()) is Result.Err(HuffError.EosInString));
+    assert(qp_decode(padding.as_slice()) is Result.Err(HuffError.InvalidPadding));
+    assert(qp_decode(unfinished.as_slice()) is Result.Err(HuffError.Truncated));
+    assert(qp_decode(bad_tail.as_slice()) is Result.Err(HuffError.InvalidPadding));
+}
+
+@test
+fn test_hpack_huffman_rejects_bad_wire_lengths_before_allocation() {
+    let short: List<Byte> = [0x82_u8, 0x1f_u8];
+    assert(decode_string(short.as_slice(), 0, 8) is Result.Err(HpackError.Truncated));
+    assert(decode_string(short.as_slice(), -1, 8) is Result.Err(HpackError.Truncated));
+    let bad_tail: List<Byte> = [0x81_u8, 0x18_u8];
+    assert(decode_string(bad_tail.as_slice(), 0, 1) is Result.Err(HpackError.InvalidHuffman));
+    let mut overflow: List<Byte> = [0xff_u8];
+    let mut i = 0;
+    while i < 9 { overflow.push(0x80_u8); i = i + 1; }
+    overflow.push(0x02_u8);
+    assert(decode_string(overflow.as_slice(), 0, 1) is Result.Err(HpackError.IntegerOverflow));
 }
 
 @test

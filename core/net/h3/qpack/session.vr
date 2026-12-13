@@ -1,43 +1,5 @@
-// =============================================================================
-// net/h3/qpack/session.vr — Connection-scoped QPACK state (RFC 9204)
-// =============================================================================
-// Layer: 5 (Network — HTTP/3 / QPACK)
-// Dependencies: core, collections, .{dynamic_table, instructions, static_table,
-//  integer, huffman, decoder (for QpackHeaderField)}
-// =============================================================================
-//
-
-// One side of a QPACK session is exactly two tables + two streams:
-//
-
-//  * encoder_table — our outgoing dynamic table; peer mirrors it via
-//  the encoder-stream instructions we emit.
-//  * decoder_table — peer's outgoing dynamic table; we mirror it via
-//  the encoder-stream instructions peer emits.
-//  * our encoder-stream output (bytes we push onto the peer's
-//  encoder-stream view — actually our encoder stream).
-//  * our decoder-stream output (acks we send back to peer).
-//
-
-// `QpackSession` carries both tables and emits / consumes both
-// instruction streams. High-level `encode_field_section` /
-// `decode_field_section` methods accept/produce QpackHeaderField lists
-// with the full dynamic-table plus static-table matching path.
-//
-
-// # Blocked streams (RFC 9204 §2.1.2)
-//
-
-// If an encoded section references dynamic-table entries that have
-// not yet arrived on the decoder side, the decoder blocks that
-// stream until the needed inserts land. `qpack_blocked_streams`
-// SETTINGS bounds this — v0.2 ships with strict non-blocking
-// encoding (Required Insert Count never exceeds the peer's
-// confirmed Insert Count) so streams never block regardless of
-// ordering.
-//
-
-// =============================================================================
+// Connection-scoped RFC 9204 encoder and decoder. Each direction has
+// its own dynamic table, control stream input and output queues.
 
 @arch_module(
     foundation: Foundation.ZfcTwoInacc,
@@ -48,16 +10,16 @@ module core.net.h3.qpack.session;
 
 mount core.collections.list.{List};
 mount core.base.memory.replace;
-mount core.net.h3.qpack.dynamic_table.{DynamicTable, DynEntry, DynamicTableError};
+mount core.net.h3.qpack.dynamic_table.{DynamicTable, DynamicTableError};
 mount core.net.h3.qpack.instructions.{
     EncoderInstruction, DecoderInstruction, InstrError,
-    encode_encoder, decode_encoder, decode_all_encoder,
-    encode_decoder, decode_decoder, decode_all_decoder,
+    encode_encoder, decode_encoder,
+    encode_decoder, decode_decoder,
 };
 mount core.net.h3.qpack.static_table as stat;
-mount core.net.h3.qpack.integer.{encode, decode};
-mount core.net.h3.qpack.huffman as huff;
-mount core.net.h3.qpack.decoder.{QpackHeaderField, QpackDecodeError};
+mount core.net.h3.qpack.integer.{encode};
+mount core.net.h3.qpack.encoder.{emit_header, sensitive_name};
+mount core.net.h3.qpack.decoder.{QpackHeaderField, QpackDecodeError, decode_prefix, decode_lines, field_text};
 
 // =============================================================================
 // Error type
@@ -117,272 +79,321 @@ implement PartialEq for QpackSessionError {
 
 implement Eq for QpackSessionError {}
 
-// =============================================================================
-// QpackSession — connection-scoped state
-// =============================================================================
+public type QpackProgress is
+      Ready(List<QpackHeaderField>)
+    | Blocked
+    | BlockedLimit;
+
+// One entry per sent section containing dynamic references. Multiple
+// sections on the same stream are acknowledged in emission order.
+type SentSection is {
+    stream_id: UInt64,
+    required: UInt64,
+    refs: List<UInt64>,
+};
+
+// The caller retains the field section and retries it in stream order.
+type WaitingSection is { stream_id: UInt64, required: UInt64 };
 
 public type QpackSession is {
-    /// Our dynamic table — the one *we* publish via encoder stream.
     encoder_table: DynamicTable,
-    /// Peer's dynamic table, mirrored from their encoder stream.
     decoder_table: DynamicTable,
-
-    /// Pending encoder-stream bytes to emit (our Insert / Duplicate /
-    /// SetCapacity instructions).
-    encoder_out:   List<Byte>,
-    /// Pending decoder-stream bytes to emit (our acks).
-    decoder_out:   List<Byte>,
-
-    /// Peer's confirmed Insert Count for our outbound table — up to
-    /// this many inserts have been persisted peer-side, so we can
-    /// freely reference entries below this bound without risking
-    /// peer-side block.
+    encoder_out: List<Byte>,
+    decoder_out: List<Byte>,
+    encoder_in: List<Byte>,
+    decoder_in: List<Byte>,
+    encoder_failed: Bool,
+    decoder_failed: Bool,
     peer_insert_count: UInt64,
+    sent: List<SentSection>,
+    waiting: List<WaitingSection>,
 };
 
 implement QpackSession {
     public fn new(max_table_cap: UInt64, peer_max_table_cap: UInt64) -> QpackSession {
-        let mut encoder_table = DynamicTable.new(max_table_cap);
-        let decoder_table     = DynamicTable.new(peer_max_table_cap);
-        // Default capacity = 0; we raise it via SetCapacity instruction
-        // once we want to use dynamic compression.
-        let _ = encoder_table;
         QpackSession {
-            encoder_table:     DynamicTable.new(max_table_cap),
-            decoder_table:     DynamicTable.new(peer_max_table_cap),
-            encoder_out:       [],
-            decoder_out:       [],
+            encoder_table: DynamicTable.new(max_table_cap),
+            decoder_table: DynamicTable.new(peer_max_table_cap),
+            encoder_out: [],
+            decoder_out: [],
+            encoder_in: [],
+            decoder_in: [],
+            encoder_failed: false,
+            decoder_failed: false,
             peer_insert_count: 0_u64,
+            sent: [],
+            waiting: [],
         }
     }
 
-    // ==================== capacity management ====================
-
-    /// Raise our own encoder-side table capacity. Emits a SetCapacity
-    /// instruction on the encoder stream.
     public fn set_encoder_capacity(&mut self, cap: UInt64) -> Result<(), QpackSessionError> {
-        self.encoder_table.set_capacity(cap)
-            .map_err(|e| QpackSessionError.DynamicTable(e))?;
+        if self.decoder_failed || cap > 0x3fff_ffff_ffff_ffff_u64 {
+            return Result.Err(QpackSessionError.InvalidState);
+        }
+        table_result(self.encoder_table.set_capacity(cap))?;
         encode_encoder(&EncoderInstruction.SetCapacity(cap), &mut self.encoder_out);
         Result.Ok(())
     }
 
-    // ==================== encoding a field section ====================
-
-    /// Encode a list of headers into a field section. Returns the
-    /// wire bytes. Any new dynamic-table inserts are queued onto
-    /// `encoder_out` — caller drains separately.
+    // Stream zero, with no potentially blocking references.
     public fn encode_field_section(
-        &mut self,
-        headers: &List<QpackHeaderField>,
+        &mut self, headers: &List<QpackHeaderField>,
     ) -> Result<List<Byte>, QpackSessionError> {
-        // Heuristic 32 bytes/header for typical name+value with
-        // Huffman coding (cf. encoder.encode_field_section).
-        let mut body: List<Byte> = List.with_capacity(headers.len() * 32 + 16);
+        self.encode_stream(0_u64, headers, 0_u64)
+    }
 
-        // Plan per-header emission:
-        //  1. exact (name, value) in static table → Indexed Field Line, static
-        //  2. exact in dynamic table, abs < peer_insert_count → Indexed Field Line, dynamic
-        //  3. name match in static → Literal Field Line with static name ref
-        //  4. name match in dynamic + abs < peer_insert_count → Literal with dynamic name ref
-        //  5. else:
-        //  a. encoder_table.can_insert(entry) → Insert on encoder stream; emit Indexed ref post-base
-        //  b. otherwise → Literal with Literal Name
-        //
+    // RFC 9204 §2.1.2 counts distinct streams, not outstanding sections.
+    fn can_block(&self, stream_id: UInt64, limit: UInt64) -> Bool {
+        if limit == 0_u64 { return false; }
+        let mut blocked: List<UInt64> = [];
+        let mut i: Int = 0;
+        while i < self.sent.len() {
+            if self.sent[i].required > self.peer_insert_count {
+                let sid = self.sent[i].stream_id;
+                if sid == stream_id { return true; }
+                if !blocked.contains(&sid) { blocked.push(sid); }
+            }
+            i = i + 1;
+        }
+        (blocked.len() as UInt64) < limit
+    }
 
-        // For v0.2 we never block, so we keep Required Insert Count = 0
-        // and Delta Base = 0. Insert instructions still propagate the
-        // peer-side table for future sections.
+    // An unconfirmed insertion has its own eviction pin, independent
+    // of references that will be released by section ack/cancellation.
+    fn find_or_insert(&mut self, h: &QpackHeaderField) -> Result<Maybe<UInt64>, QpackSessionError> {
+        match self.encoder_table.find(&h.name, &h.value) {
+            Maybe.Some(abs) => return Result.Ok(Maybe.Some(abs)),
+            Maybe.None => {},
+        }
+        let size = (h.name.as_bytes().len() as UInt64) + (h.value.as_bytes().len() as UInt64) + 32_u64;
+        if !self.encoder_table.can_insert(size) ||
+                self.encoder_table.insert_count() >= 0x3fff_ffff_ffff_ffff_u64 {
+            return Result.Ok(Maybe.None);
+        }
+        let abs = table_result(self.encoder_table.insert(h.name.clone(), h.value.clone()))?;
+        table_result(self.encoder_table.add_ref(abs))?;
+        let instruction = match stat.find_name(&h.name) {
+            Maybe.Some(idx) => EncoderInstruction.InsertWithNameRef {
+                is_static: true, name_index: idx as UInt64, value: text_bytes(&h.value),
+            },
+            Maybe.None => EncoderInstruction.InsertWithLiteralName {
+                name: text_bytes(&h.name), value: text_bytes(&h.value),
+            },
+        };
+        encode_encoder(&instruction, &mut self.encoder_out);
+        Result.Ok(Maybe.Some(abs))
+    }
 
+    public fn encode_stream(
+        &mut self, stream_id: UInt64, headers: &List<QpackHeaderField>, max_blocked: UInt64,
+    ) -> Result<List<Byte>, QpackSessionError> {
+        if self.decoder_failed || stream_id > 0x3fff_ffff_ffff_ffff_u64 {
+            return Result.Err(QpackSessionError.InvalidState);
+        }
+        let base = self.encoder_table.insert_count();
+        let may_block = self.can_block(stream_id, max_blocked);
+        let mut required = 0_u64;
+        let mut refs: List<UInt64> = [];
+        let mut body: List<Byte> = [];
         let mut i: Int = 0;
         while i < headers.len() {
             let h = &headers[i];
-            // 1: static (n,v)
-            match stat.find(&h.name, &h.value) {
-                Maybe.Some(idx) => {
-                    core.net.h3.qpack.integer.encode(&mut body, 6, 0xC0_u8, idx as UInt64);
-                    i = i + 1; continue;
-                },
-                Maybe.None => {},
-            }
-            // 2: dynamic (n,v) within peer's known table
-            match self.encoder_table.find(&h.name, &h.value) {
-                Maybe.Some(abs) => {
-                    if abs < self.peer_insert_count {
-                        // Indexed Field Line, dynamic — 1Txxxxxx with T=0 (dynamic),
-                        // value = abs relative to base (base=0 → abs itself).
-                        core.net.h3.qpack.integer.encode(&mut body, 6, 0x80_u8, abs);
-                        i = i + 1; continue;
-                    }
-                },
-                Maybe.None => {},
-            }
-            // 3: static name match
-            match stat.find_name(&h.name) {
-                Maybe.Some(idx) => {
-                    core.net.h3.qpack.integer.encode(&mut body, 4, 0x50_u8, idx as UInt64);
-                    encode_string(&mut body, h.value.as_bytes());
-                    i = i + 1; continue;
-                },
-                Maybe.None => {},
-            }
-            // 5b: Literal Field Line with Literal Name.
-            encode_literal_name(&mut body, h.name.as_bytes());
-            encode_string(&mut body, h.value.as_bytes());
             i = i + 1;
+            if self.encoder_table.capacity() > 0_u64 && !sensitive_name(&h.name) {
+                if let Maybe.Some(idx) = stat.find(&h.name, &h.value) {
+                    core.net.h3.qpack.integer.encode(&mut body, 6, 0xc0_u8, idx as UInt64);
+                    continue;
+                }
+                if let Maybe.Some(abs) = self.find_or_insert(h)? {
+                    if abs < self.peer_insert_count || may_block {
+                        table_result(self.encoder_table.add_ref(abs))?;
+                        refs.push(abs);
+                        if abs + 1_u64 > required { required = abs + 1_u64; }
+                        if abs < base {
+                            core.net.h3.qpack.integer.encode(&mut body, 6, 0x80_u8, base - abs - 1_u64);
+                        } else {
+                            core.net.h3.qpack.integer.encode(&mut body, 4, 0x10_u8, abs - base);
+                        }
+                        continue;
+                    }
+                }
+            }
+            emit_header(h, &mut body);
         }
-
-        // Assemble full field section: Required Insert Count (0) +
-        // Delta Base (0, sign=0) + body. ICN+DB ≤ 16 bytes total.
-        let mut out: List<Byte> = List.with_capacity(16 + body.len());
-        core.net.h3.qpack.integer.encode(&mut out, 8, 0_u8, 0_u64);
-        core.net.h3.qpack.integer.encode(&mut out, 7, 0_u8, 0_u64);
+        let mut out: List<Byte> = [];
+        if required == 0_u64 {
+            out.push(0_u8);
+            out.push(0_u8);
+        } else {
+            let full = 2_u64 * (self.encoder_table.max_capacity() / 32_u64);
+            core.net.h3.qpack.integer.encode(&mut out, 8, 0_u8, (required % full) + 1_u64);
+            if base >= required {
+                core.net.h3.qpack.integer.encode(&mut out, 7, 0_u8, base - required);
+            } else {
+                core.net.h3.qpack.integer.encode(&mut out, 7, 0x80_u8, required - base - 1_u64);
+            }
+            self.sent.push(SentSection { stream_id: stream_id, required: required, refs: refs });
+        }
         out.extend_from_slice(body.as_slice());
         Result.Ok(out)
     }
 
-    // ==================== decoding a field section ====================
-
-    /// Decode a field section. Any dynamic-table references require
-    /// `peer.encoder_table` to already have the needed entries —
-    /// bytes arriving on the encoder stream must have been processed
-    /// before this call for streams that reference recent inserts.
     public fn decode_field_section(
-        &mut self,
-        buf: &[Byte],
+        &mut self, buf: &[Byte],
     ) -> Result<List<QpackHeaderField>, QpackSessionError> {
-        // Inline the RFC 9204 §4.5 walk — shares shape with
-        // qpack.decoder.decode_field_section but with dynamic-table
-        // references resolved against `self.decoder_table`.
+        match self.decode_stream(0_u64, buf, 0_u64)? {
+            QpackProgress.Ready(fields) => Result.Ok(fields),
+            _ => Result.Err(QpackSessionError.InvalidState),
+        }
+    }
 
-        let (required_insert_count, p1) = core.net.h3.qpack.integer.decode(buf, 0, 8)
-            .map_err(|_| QpackSessionError.IntegerError)?;
-        if p1 >= buf.len() { return Result.Err(QpackSessionError.FieldDecode(QpackDecodeError.Truncated)); }
-        let sign = (buf[p1] & 0x80_u8) != 0_u8;
-        let _ = sign;
-        let (delta_base, p2) = core.net.h3.qpack.integer.decode(buf, p1, 7)
-            .map_err(|_| QpackSessionError.IntegerError)?;
-        let _ = delta_base;
-
-        // If required_insert_count > 0 and peer-provided inserts
-        // haven't all landed → caller must have buffered already. We
-        // expose a `blocked` signal via return Err; v0.2 rejects.
-        if required_insert_count > self.decoder_table.insert_count() {
+    /// Retry the same block after feeding peer encoder bytes. Until
+    /// then it consumes one blocked-stream slot, even on repeated calls.
+    public fn decode_stream(
+        &mut self, stream_id: UInt64, buf: &[Byte], max_blocked: UInt64,
+    ) -> Result<QpackProgress, QpackSessionError> {
+        if self.encoder_failed || stream_id > 0x3fff_ffff_ffff_ffff_u64 {
             return Result.Err(QpackSessionError.InvalidState);
         }
-
-        let mut headers: List<QpackHeaderField> = [];
-        let mut cur: Int = p2;
-        while cur < buf.len() {
-            let b0 = buf[cur];
-            if (b0 & 0x80_u8) != 0_u8 {
-                // Indexed Field Line
-                let is_static = (b0 & 0x40_u8) != 0_u8;
-                let (idx, next) = core.net.h3.qpack.integer.decode(buf, cur, 6)
-                    .map_err(|_| QpackSessionError.IntegerError)?;
-                let header = if is_static {
-                    match stat.get(idx as Int) {
-                        Maybe.Some(e) => QpackHeaderField { name: e.name, value: e.value },
-                        Maybe.None    => return Result.Err(QpackSessionError.FieldDecode(
-                            QpackDecodeError.InvalidIndex(idx))),
-                    }
-                } else {
-                    match self.decoder_table.get_by_absolute(idx) {
-                        Maybe.Some(e) => QpackHeaderField { name: e.name, value: e.value },
-                        Maybe.None    => return Result.Err(QpackSessionError.FieldDecode(
-                            QpackDecodeError.InvalidIndex(idx))),
-                    }
-                };
-                headers.push(header);
-                cur = next;
-            } else if (b0 & 0x40_u8) != 0_u8 {
-                // Literal Field Line with Name Reference
-                let is_static = (b0 & 0x10_u8) != 0_u8;
-                let (name_idx, p1) = core.net.h3.qpack.integer.decode(buf, cur, 4)
-                    .map_err(|_| QpackSessionError.IntegerError)?;
-                let name = if is_static {
-                    match stat.get(name_idx as Int) {
-                        Maybe.Some(e) => e.name,
-                        Maybe.None    => return Result.Err(QpackSessionError.FieldDecode(
-                            QpackDecodeError.InvalidIndex(name_idx))),
-                    }
-                } else {
-                    match self.decoder_table.get_by_absolute(name_idx) {
-                        Maybe.Some(e) => e.name,
-                        Maybe.None    => return Result.Err(QpackSessionError.FieldDecode(
-                            QpackDecodeError.InvalidIndex(name_idx))),
-                    }
-                };
-                let (value, next) = read_string(buf, p1)?;
-                headers.push(QpackHeaderField { name: name, value: value });
-                cur = next;
-            } else if (b0 & 0x20_u8) != 0_u8 {
-                // Literal Field Line with Literal Name
-                let (name, p1) = read_name_literal(buf, cur)?;
-                let (value, next) = read_string(buf, p1)?;
-                headers.push(QpackHeaderField { name: name, value: value });
-                cur = next;
-            } else {
-                // Post-Base Index or Literal Post-Base Name Reference — v0.2 rejects.
-                return Result.Err(QpackSessionError.InvalidState);
+        let (required, base, start) = field_result(decode_prefix(buf, &self.decoder_table))?;
+        let count = self.decoder_table.insert_count();
+        let mut blocked = 0_u64;
+        let mut waiting_index: Int = -1;
+        let mut i: Int = 0;
+        while i < self.waiting.len() {
+            if self.waiting[i].stream_id == stream_id {
+                if self.waiting[i].required != required {
+                    return Result.Err(QpackSessionError.InvalidState);
+                }
+                waiting_index = i;
             }
+            if self.waiting[i].required > count { blocked = blocked + 1_u64; }
+            i = i + 1;
         }
-        Result.Ok(headers)
+        if required > count {
+            if waiting_index < 0 {
+                if blocked >= max_blocked { return Result.Ok(QpackProgress.BlockedLimit); }
+                self.waiting.push(WaitingSection { stream_id: stream_id, required: required });
+            }
+            return Result.Ok(QpackProgress.Blocked);
+        }
+
+        let fields = field_result(decode_lines(buf, start, required, base, &self.decoder_table))?;
+        if waiting_index >= 0 { let _ = self.waiting.remove(waiting_index); }
+        if required > 0_u64 {
+            encode_decoder(&DecoderInstruction.SectionAck(stream_id), &mut self.decoder_out);
+        }
+        Result.Ok(QpackProgress.Ready(fields))
     }
 
-    // ==================== peer encoder-stream ingest ====================
+    public fn cancel_stream(&mut self, stream_id: UInt64) -> Result<(), QpackSessionError> {
+        if self.encoder_failed || stream_id > 0x3fff_ffff_ffff_ffff_u64 {
+            return Result.Err(QpackSessionError.InvalidState);
+        }
+        let mut i: Int = 0;
+        while i < self.waiting.len() {
+            if self.waiting[i].stream_id == stream_id {
+                let _ = self.waiting.remove(i);
+                break;
+            }
+            i = i + 1;
+        }
+        if self.decoder_table.max_capacity() > 0_u64 {
+            encode_decoder(&DecoderInstruction.StreamCancel(stream_id), &mut self.decoder_out);
+        }
+        Result.Ok(())
+    }
 
-    /// Consume a chunk of bytes from peer's encoder stream. Each
-    /// decoded instruction mutates `self.decoder_table` and (for
-    /// Insert variants) triggers an Insert Count Increment on our
-    /// decoder stream.
+    // QUIC reads can split either an integer or a literal. Commit
+    // complete instructions exactly once. A malformed control stream is
+    // fatal, so subsequent reads must not replay its valid prefix.
     public fn on_peer_encoder_bytes(&mut self, buf: &[Byte]) -> Result<(), QpackSessionError> {
-        let instrs = decode_all_encoder(buf)
-            .map_err(|e| QpackSessionError.EncoderInstrError(e))?;
-        let mut new_inserts: UInt64 = 0_u64;
-        let mut i: Int = 0;
-        while i < instrs.len() {
-            let apply = apply_encoder_instr(&mut self.decoder_table, &instrs[i])
-                .map_err(|e| QpackSessionError.DynamicTable(e))?;
-            if apply { new_inserts = new_inserts + 1_u64; }
-            i = i + 1;
-        }
-        if new_inserts > 0_u64 {
-            encode_decoder(
-                &DecoderInstruction.InsertCountIncrement(new_inserts),
-                &mut self.decoder_out,
-            );
-        }
-        Result.Ok(())
-    }
-
-    /// Consume a chunk of bytes from peer's decoder stream — SectionAck
-    /// / StreamCancel / InsertCountIncrement. Advances our
-    /// `peer_insert_count` and manages ref counts.
-    public fn on_peer_decoder_bytes(&mut self, buf: &[Byte]) -> Result<(), QpackSessionError> {
-        let instrs = decode_all_decoder(buf)
-            .map_err(|e| QpackSessionError.DecoderInstrError(e))?;
-        let mut i: Int = 0;
-        while i < instrs.len() {
-            match &instrs[i] {
-                DecoderInstruction.SectionAck(_) => {
-                    // Per-stream ack — at v0.2 we don't ref-count
-                    // per-section; no-op on encoder_table state.
+        if self.encoder_failed { return Result.Err(QpackSessionError.InvalidState); }
+        self.encoder_failed = true;
+        self.encoder_in.extend_from_slice(buf);
+        let before = self.decoder_table.insert_count();
+        let mut pos: Int = 0;
+        while pos < self.encoder_in.len() {
+            match decode_encoder(self.encoder_in.as_slice(), pos) {
+                Result.Ok((instr, next)) => {
+                    apply_encoder_instr(&mut self.decoder_table, instr)?;
+                    pos = next;
                 },
-                DecoderInstruction.StreamCancel(_) => {
-                    // Cancel — likewise v0.2 no-op until section-ref
-                    // tracking lands.
-                },
-                DecoderInstruction.InsertCountIncrement(n) => {
-                    self.peer_insert_count = self.peer_insert_count + n;
-                },
+                Result.Err(InstrError.Truncated) => break,
+                Result.Err(e) => return Result.Err(QpackSessionError.EncoderInstrError(e)),
             }
-            i = i + 1;
+        }
+        // A pending literal can contain at most two prefix integers
+        // and 30 Huffman bits per octet of a legal table entry.
+        if self.encoder_in.len() - pos > 20 &&
+                ((self.encoder_in.len() - pos - 20) as UInt64) > self.decoder_table.capacity() * 4_u64 {
+            return Result.Err(QpackSessionError.DynamicTable(DynamicTableError.EntryTooLarge));
+        }
+        retain_suffix(&mut self.encoder_in, pos);
+        let added = self.decoder_table.insert_count() - before;
+        if added > 0_u64 {
+            encode_decoder(&DecoderInstruction.InsertCountIncrement(added), &mut self.decoder_out);
+        }
+        self.encoder_failed = false;
+        Result.Ok(())
+    }
+
+    public fn on_peer_decoder_bytes(&mut self, buf: &[Byte]) -> Result<(), QpackSessionError> {
+        if self.decoder_failed { return Result.Err(QpackSessionError.InvalidState); }
+        self.decoder_failed = true;
+        self.decoder_in.extend_from_slice(buf);
+        let mut pos: Int = 0;
+        while pos < self.decoder_in.len() {
+            match decode_decoder(self.decoder_in.as_slice(), pos) {
+                Result.Ok((instr, next)) => {
+                    match instr {
+                        DecoderInstruction.SectionAck(sid) => self.release_sections(sid, false)?,
+                        DecoderInstruction.StreamCancel(sid) => self.release_sections(sid, true)?,
+                        DecoderInstruction.InsertCountIncrement(n) => {
+                            if n == 0_u64 || n > self.encoder_table.insert_count() - self.peer_insert_count {
+                                return Result.Err(QpackSessionError.InvalidState);
+                            }
+                            self.confirm(self.peer_insert_count + n)?;
+                        },
+                    }
+                    pos = next;
+                },
+                Result.Err(InstrError.Truncated) => break,
+                Result.Err(e) => return Result.Err(QpackSessionError.DecoderInstrError(e)),
+            }
+        }
+        retain_suffix(&mut self.decoder_in, pos);
+        self.decoder_failed = false;
+        Result.Ok(())
+    }
+
+    fn confirm(&mut self, count: UInt64) -> Result<(), QpackSessionError> {
+        while self.peer_insert_count < count {
+            table_result(self.encoder_table.release_ref(self.peer_insert_count))?;
+            self.peer_insert_count = self.peer_insert_count + 1_u64;
         }
         Result.Ok(())
     }
 
-    // ==================== drain ====================
+    fn release_sections(&mut self, sid: UInt64, cancel: Bool) -> Result<(), QpackSessionError> {
+        let mut i: Int = 0;
+        while i < self.sent.len() {
+            if self.sent[i].stream_id != sid {
+                i = i + 1;
+                continue;
+            }
+            let section = self.sent.remove(i);
+            let mut j: Int = 0;
+            while j < section.refs.len() {
+                table_result(self.encoder_table.release_ref(section.refs[j]))?;
+                j = j + 1;
+            }
+            if !cancel { return self.confirm(section.required); }
+        }
+        // Cancellation is also valid when no dynamic sections remain.
+        if !cancel { return Result.Err(QpackSessionError.InvalidState); }
+        Result.Ok(())
+    }
 
     public fn drain_encoder_out(&mut self) -> List<Byte> {
         replace(&mut self.encoder_out, List.new())
@@ -397,105 +408,67 @@ implement QpackSession {
     public fn decoder_capacity(&self) -> UInt64  { self.decoder_table.capacity() }
 }
 
-// =============================================================================
-// Instruction application
-// =============================================================================
+fn table_result<T>(op: Result<T, DynamicTableError>) -> Result<T, QpackSessionError> {
+    match op {
+        Result.Ok(value) => Result.Ok(value),
+        Result.Err(e) => Result.Err(QpackSessionError.DynamicTable(e)),
+    }
+}
 
-/// Apply one encoder-stream instruction to the receiver-side table.
-/// Returns `true` if the instruction added an entry (for Insert Count
-/// Increment accounting).
+fn field_result<T>(op: Result<T, QpackDecodeError>) -> Result<T, QpackSessionError> {
+    match op {
+        Result.Ok(value) => Result.Ok(value),
+        Result.Err(e) => Result.Err(QpackSessionError.FieldDecode(e)),
+    }
+}
+
+fn text_bytes(text: &Text) -> List<Byte> {
+    let mut bytes: List<Byte> = [];
+    bytes.extend_from_slice(text.as_bytes());
+    bytes
+}
+
+fn retain_suffix(bytes: &mut List<Byte>, pos: Int) {
+    if pos == 0 { return; }
+    let n = bytes.len() - pos;
+    let mut i: Int = 0;
+    while i < n {
+        bytes[i] = bytes[pos + i];
+        i = i + 1;
+    }
+    bytes.truncate(n);
+}
+
+// Encoder-stream indices are relative to the most recent insertion,
+// whereas the dynamic table itself only accepts absolute indices.
+fn relative_entry(table: &DynamicTable, idx: UInt64) -> Result<UInt64, QpackSessionError> {
+    if idx >= table.insert_count() {
+        return Result.Err(QpackSessionError.DynamicTable(DynamicTableError.InvalidNameRef));
+    }
+    Result.Ok(table.insert_count() - idx - 1_u64)
+}
+
 fn apply_encoder_instr(
-    table: &mut DynamicTable,
-    instr: &EncoderInstruction,
-) -> Result<Bool, DynamicTableError> {
+    table: &mut DynamicTable, instr: EncoderInstruction,
+) -> Result<(), QpackSessionError> {
     match instr {
         EncoderInstruction.SetCapacity(cap) => {
-            table.set_capacity(*cap)?;
-            Result.Ok(false)
+            table_result(table.set_capacity(cap))?;
         },
         EncoderInstruction.InsertWithNameRef { is_static, name_index, value } => {
-            let _ = table.insert_with_name_ref(*is_static, *name_index,
-                Text.from_utf8_lossy(value.as_slice()))?;
-            Result.Ok(true)
+            let idx = if is_static { name_index } else { relative_entry(table, name_index)? };
+            let text = field_result(field_text(value.as_slice()))?;
+            let _ = table_result(table.insert_with_name_ref(is_static, idx, text))?;
         },
         EncoderInstruction.InsertWithLiteralName { name, value } => {
-            let _ = table.insert(
-                Text.from_utf8_lossy(name.as_slice()),
-                Text.from_utf8_lossy(value.as_slice()),
-            )?;
-            Result.Ok(true)
+            let name_text = field_result(field_text(name.as_slice()))?;
+            let value_text = field_result(field_text(value.as_slice()))?;
+            let _ = table_result(table.insert(name_text, value_text))?;
         },
         EncoderInstruction.Duplicate(idx) => {
-            let _ = table.duplicate(*idx)?;
-            Result.Ok(true)
+            let abs = relative_entry(table, idx)?;
+            let _ = table_result(table.duplicate(abs))?;
         },
     }
-}
-
-// =============================================================================
-// Local string codec helpers (mirror qpack.decoder / encoder)
-// =============================================================================
-
-fn encode_string(out: &mut List<Byte>, s: &[Byte]) {
-    let huff_bytes = huff.encoded_byte_length(s);
-    if huff_bytes < s.len() {
-        core.net.h3.qpack.integer.encode(out, 7, 0x80_u8, huff_bytes as UInt64);
-        huff.encode(s, out);
-    } else {
-        core.net.h3.qpack.integer.encode(out, 7, 0x00_u8, s.len() as UInt64);
-        out.extend_from_slice(s);
-    }
-}
-
-fn encode_literal_name(out: &mut List<Byte>, s: &[Byte]) {
-    let huff_bytes = huff.encoded_byte_length(s);
-    if huff_bytes < s.len() {
-        core.net.h3.qpack.integer.encode(out, 3, 0x28_u8, huff_bytes as UInt64);
-        huff.encode(s, out);
-    } else {
-        core.net.h3.qpack.integer.encode(out, 3, 0x20_u8, s.len() as UInt64);
-        out.extend_from_slice(s);
-    }
-}
-
-fn read_string(buf: &[Byte], pos: Int) -> Result<(Text, Int), QpackSessionError> {
-    if pos >= buf.len() {
-        return Result.Err(QpackSessionError.FieldDecode(QpackDecodeError.Truncated));
-    }
-    let huffman = (buf[pos] & 0x80_u8) != 0_u8;
-    let (length, p1) = core.net.h3.qpack.integer.decode(buf, pos, 7)
-        .map_err(|_| QpackSessionError.IntegerError)?;
-    let end = p1 + (length as Int);
-    if end > buf.len() {
-        return Result.Err(QpackSessionError.FieldDecode(QpackDecodeError.Truncated));
-    }
-    // Bytes copy is exactly end - p1 bytes.
-    let mut bytes: List<Byte> = List.with_capacity(end - p1);
-    bytes.extend_from_slice(&buf[p1..end]);
-    let plain: List<Byte> = if huffman {
-        huff.decode(bytes.as_slice())
-            .map_err(|_| QpackSessionError.HuffmanError)?
-    } else { bytes };
-    Result.Ok((Text.from_utf8_lossy(plain.as_slice()), end))
-}
-
-fn read_name_literal(buf: &[Byte], pos: Int) -> Result<(Text, Int), QpackSessionError> {
-    if pos >= buf.len() {
-        return Result.Err(QpackSessionError.FieldDecode(QpackDecodeError.Truncated));
-    }
-    let huffman = (buf[pos] & 0x08_u8) != 0_u8;
-    let (length, p1) = core.net.h3.qpack.integer.decode(buf, pos, 3)
-        .map_err(|_| QpackSessionError.IntegerError)?;
-    let end = p1 + (length as Int);
-    if end > buf.len() {
-        return Result.Err(QpackSessionError.FieldDecode(QpackDecodeError.Truncated));
-    }
-    // Bytes copy is exactly end - p1 bytes.
-    let mut bytes: List<Byte> = List.with_capacity(end - p1);
-    bytes.extend_from_slice(&buf[p1..end]);
-    let plain: List<Byte> = if huffman {
-        huff.decode(bytes.as_slice())
-            .map_err(|_| QpackSessionError.HuffmanError)?
-    } else { bytes };
-    Result.Ok((Text.from_utf8_lossy(plain.as_slice()), end))
+    Result.Ok(())
 }

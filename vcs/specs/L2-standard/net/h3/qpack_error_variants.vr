@@ -11,7 +11,7 @@
 //   * IntError            (integer.vr)        — 2 variants
 //   * HuffError           (huffman.vr)        — TBD variants
 //   * InstrError          (instructions.vr)   — 4 variants
-//   * QpackDecodeError    (decoder.vr)        — 5 variants
+//   * QpackDecodeError    (decoder.vr)        — 6 variants
 //   * DynamicTableError   (dynamic_table.vr)  — 7 variants
 //   * QpackSessionError   (session.vr)        — 7 variants with wraps
 //
@@ -68,30 +68,32 @@ fn instr_error_four_variants_distinct() {
     }
 }
 
-fn qpack_decode_error_five_variants_distinct() {
-    let errs: [QpackDecodeError; 5] = [
+fn qpack_decode_error_six_variants_distinct() {
+    let errs: [QpackDecodeError; 6] = [
         QpackDecodeError.Truncated,
         QpackDecodeError.InvalidIndex(42_u64),
         QpackDecodeError.DynamicTableNotSupported,
         QpackDecodeError.HuffmanError,
         QpackDecodeError.IntegerError,
+        QpackDecodeError.InvalidText,
     ];
-    let mut tags: [Int; 5] = [0; 5];
+    let mut tags: [Int; 6] = [0; 6];
     let mut i: Int = 0;
-    while i < 5 {
+    while i < 6 {
         tags[i] = match errs[i] {
             QpackDecodeError.Truncated                => 1,
             QpackDecodeError.InvalidIndex(_)          => 2,
             QpackDecodeError.DynamicTableNotSupported => 3,
             QpackDecodeError.HuffmanError             => 4,
             QpackDecodeError.IntegerError             => 5,
+            QpackDecodeError.InvalidText              => 6,
         };
         i = i + 1;
     }
     let mut j: Int = 0;
-    while j < 5 {
+    while j < 6 {
         let mut k: Int = j + 1;
-        while k < 5 {
+        while k < 6 {
             assert(tags[j] != tags[k]);
             k = k + 1;
         }
@@ -195,7 +197,7 @@ fn qpack_session_error_payload_extraction() {
 public fn main() -> Int {
     int_error_two_variants_distinct();
     instr_error_four_variants_distinct();
-    qpack_decode_error_five_variants_distinct();
+    qpack_decode_error_six_variants_distinct();
     qpack_decode_invalid_index_carries_payload();
     dynamic_table_error_seven_variants_distinct();
     qpack_session_error_wraps_nested_enums();

@@ -1,18 +1,5 @@
-// =============================================================================
-// net/http3/qpack.vr — RFC 9204 QPACK
-// =============================================================================
-// QPACK is HPACK's QUIC-friendly successor: it keeps the same static +
-// dynamic table model but routes the dynamic-table mutations through
-// two dedicated unidirectional streams (encoder-stream, decoder-stream)
-// so header blocks on bidirectional streams can be decoded in any
-// order without head-of-line blocking.
-//
-
-// This module provides the Verum-level API; the encode / decode
-// operations call into `verum.qpack.*` intrinsics that wrap a
-// canonical QPACK implementation (typically the same quiche / lsquic
-// that backs core.net.quic).
-// =============================================================================
+// RFC 9204 QPACK for HTTP/3 HeaderField callers. The connection state,
+// wire representations and both control streams live in h3.qpack.
 
 @arch_module(
     foundation: Foundation.ZfcTwoInacc,
@@ -22,8 +9,9 @@
 module core.net.http3.qpack;
 
 mount core.net.http2.hpack.{HeaderField};
-// Reached through ambient visibility rather than a request
-// until now (T0780 census).
+mount core.net.h3.qpack.session.{QpackSession, QpackProgress, QpackSessionError};
+mount core.net.h3.qpack.decoder.{QpackHeaderField};
+mount core.net.h3.qpack.dynamic_table.{DynamicTableError};
 mount core.collections.list.{List};
 
 // =============================================================================
@@ -80,85 +68,118 @@ implement PartialEq for QpackError {
 
 implement Eq for QpackError {}
 
-// =============================================================================
-// QpackEncoder
-// =============================================================================
-
 public type QpackEncoder is {
-    handle: UInt64,
-}
+    session: QpackSession,
+    capacity: UInt64,
+    max_blocked: UInt64,
+};
 
 implement QpackEncoder {
     public fn new(max_table_capacity: UInt64, max_blocked_streams: UInt64) -> QpackEncoder {
-        @intrinsic("verum.qpack.encoder_new", max_table_capacity, max_blocked_streams)
+        QpackEncoder {
+            session: QpackSession.new(max_table_capacity, 0_u64),
+            capacity: max_table_capacity,
+            max_blocked: max_blocked_streams,
+        }
     }
 
-    /// Encode a header block for `stream_id`. Writes the block body to
-    /// `block_out` and any required encoder-stream updates to
-    /// `encoder_stream_out`.
+    /// Append the field section and the ordered encoder-stream updates.
     public fn encode(
-        &self,
+        &mut self,
         stream_id: UInt64,
         headers: &List<HeaderField>,
         block_out: &mut List<Byte>,
         encoder_stream_out: &mut List<Byte>,
     ) -> Result<(), QpackError> {
-        @intrinsic("verum.qpack.encoder_encode",
-            self.handle, stream_id, headers, block_out, encoder_stream_out)
+        if self.capacity > 0_u64 && self.session.encoder_capacity() == 0_u64 {
+            if let Result.Err(_) = self.session.set_encoder_capacity(self.capacity) {
+                return Result.Err(QpackError.TableSizeError);
+            }
+        }
+        let mut fields: List<QpackHeaderField> = [];
+        let mut i: Int = 0;
+        while i < headers.len() {
+            fields.push(QpackHeaderField {
+                name: headers[i].name().clone(), value: headers[i].value().clone(),
+            });
+            i = i + 1;
+        }
+        let block = match self.session.encode_stream(stream_id, &fields, self.max_blocked) {
+            Result.Ok(bytes) => bytes,
+            Result.Err(e) => return Result.Err(QpackError.EncodeError(f"{e}")),
+        };
+        let updates = self.session.drain_encoder_out();
+        block_out.extend_from_slice(block.as_slice());
+        encoder_stream_out.extend_from_slice(updates.as_slice());
+        Result.Ok(())
     }
 
-    /// Feed an incoming decoder-stream update (peer's acks /
-    /// insert-count-increments / stream-cancellations).
-    public fn feed_decoder_stream(&self, data: &[Byte]) -> Result<(), QpackError> {
-        @intrinsic("verum.qpack.encoder_feed_decoder_stream", self.handle, data)
+    /// Input may end partway through an instruction.
+    public fn feed_decoder_stream(&mut self, data: &[Byte]) -> Result<(), QpackError> {
+        match self.session.on_peer_decoder_bytes(data) {
+            Result.Ok(()) => Result.Ok(()),
+            Result.Err(e) => Result.Err(QpackError.DecoderStreamError(f"{e}")),
+        }
     }
 }
-
-implement Drop for QpackEncoder {
-    fn drop(&mut self) {
-        let _ = @intrinsic("verum.qpack.encoder_drop", self.handle);
-    }
-}
-
-// =============================================================================
-// QpackDecoder
-// =============================================================================
 
 public type QpackDecoder is {
-    handle: UInt64,
-}
+    session: QpackSession,
+    max_blocked: UInt64,
+};
 
 implement QpackDecoder {
     public fn new(max_table_capacity: UInt64, max_blocked_streams: UInt64) -> QpackDecoder {
-        @intrinsic("verum.qpack.decoder_new", max_table_capacity, max_blocked_streams)
+        QpackDecoder {
+            session: QpackSession.new(0_u64, max_table_capacity),
+            max_blocked: max_blocked_streams,
+        }
     }
 
-    /// Decode a single header block. May return `Blocked` if the block
-    /// references dynamic-table entries that have not yet arrived over
-    /// the encoder stream.
+    /// A blocked field section stays with the caller. Resubmit it on
+    /// the same stream after feeding encoder updates, or cancel the stream.
     public fn decode(
-        &self,
-        stream_id: UInt64,
-        block: &[Byte],
+        &mut self, stream_id: UInt64, block: &[Byte],
     ) -> Result<DecodeOutput, QpackError> {
-        @intrinsic("verum.qpack.decoder_decode", self.handle, stream_id, block)
+        match self.session.decode_stream(stream_id, block, self.max_blocked) {
+            Result.Ok(QpackProgress.Ready(fields)) => {
+                let mut out: List<HeaderField> = [];
+                let mut i: Int = 0;
+                while i < fields.len() {
+                    out.push(HeaderField.new(fields[i].name.clone(), fields[i].value.clone()));
+                    i = i + 1;
+                }
+                Result.Ok(DecodeOutput.Ready(out))
+            },
+            Result.Ok(QpackProgress.Blocked) => Result.Ok(DecodeOutput.Blocked),
+            Result.Ok(QpackProgress.BlockedLimit) => Result.Err(QpackError.BlockedStreamLimitExceeded),
+            Result.Err(e) => Result.Err(QpackError.DecodeError(f"{e}")),
+        }
     }
 
-    /// Feed an incoming encoder-stream update.
-    public fn feed_encoder_stream(&self, data: &[Byte]) -> Result<(), QpackError> {
-        @intrinsic("verum.qpack.decoder_feed_encoder_stream", self.handle, data)
+    public fn cancel_stream(&mut self, stream_id: UInt64) -> Result<(), QpackError> {
+        match self.session.cancel_stream(stream_id) {
+            Result.Ok(()) => Result.Ok(()),
+            Result.Err(e) => Result.Err(QpackError.DecodeError(f"{e}")),
+        }
     }
 
-    /// Produce pending decoder-stream bytes for transmission (acks /
-    /// stream-cancellations / insert-count-increments).
-    public fn take_decoder_stream(&self, out: &mut List<Byte>) -> Int {
-        @intrinsic("verum.qpack.decoder_take_decoder_stream", self.handle, out) as Int
+    /// Input may end partway through an instruction.
+    public fn feed_encoder_stream(&mut self, data: &[Byte]) -> Result<(), QpackError> {
+        match self.session.on_peer_encoder_bytes(data) {
+            Result.Ok(()) => Result.Ok(()),
+            Result.Err(QpackSessionError.DynamicTable(DynamicTableError.CapacityExceedsSettings)) =>
+                Result.Err(QpackError.TableSizeError),
+            Result.Err(e) => Result.Err(QpackError.EncoderStreamError(f"{e}")),
+        }
     }
-}
 
-implement Drop for QpackDecoder {
-    fn drop(&mut self) {
-        let _ = @intrinsic("verum.qpack.decoder_drop", self.handle);
+    /// Append pending acknowledgments, increments and cancellations
+    /// to the caller's buffer and return the number of bytes appended.
+    public fn take_decoder_stream(&mut self, out: &mut List<Byte>) -> Int {
+        let bytes = self.session.drain_decoder_out();
+        out.extend_from_slice(bytes.as_slice());
+        bytes.len()
     }
 }
 

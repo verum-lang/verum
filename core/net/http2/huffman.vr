@@ -1,23 +1,4 @@
-// =============================================================================
-// net/http2/huffman.vr — HPACK Huffman codec (RFC 7541 Appendix B)
-// =============================================================================
-// The HPACK Huffman table is fixed — 256 code-length pairs plus an EOS
-// symbol (257). Rather than duplicating the 300-line constant table in
-// Verum source, this module delegates to the canonical runtime-level
-// intrinsics; each intrinsic wraps the same constant table.
-//
-
-// # Contract
-//
-
-// - `encode` produces the minimum number of bytes with EOS padding up
-//  to the nearest byte boundary (all-ones padding, per RFC 7541 §5.2).
-// - `decode` returns Result.Err(DecodeError.Invalid) if a prefix doesn't match
-//  any code or the trailing padding exceeds 7 bits / uses EOS.
-// - Maximum expansion during encode: a pathological string of 255-byte
-//  values (30-bit codes) produces 30/8 = 3.75× output. The decoder's
-//  `max_output` parameter caps this.
-// =============================================================================
+// HPACK Huffman API (RFC 7541 §5.2 and Appendix B).
 
 @arch_module(
     foundation: Foundation.ZfcTwoInacc,
@@ -26,6 +7,9 @@
 )
 module core.net.http2.huffman;
 
+mount core.collections.list.{List};
+mount core.net.header_huffman;
+mount core.net.header_huffman.{HeaderHuffmanError};
 
 public type DecodeError is
     | Invalid
@@ -61,23 +45,34 @@ implement PartialEq for DecodeError {
 
 implement Eq for DecodeError {}
 
-/// Encode `input` with the HPACK Huffman code. The result is appended
-/// to `out` with the standard all-ones padding on the trailing byte.
+/// Append one independently padded Huffman string.
 public fn encode(input: &[Byte], out: &mut List<Byte>) {
-    @intrinsic("verum.http2.hpack_huffman_encode", input, out)
+    header_huffman.encode_into(input, out)
 }
 
-/// Produce the encoded length without allocating the bytes (used by
-/// the encoder to decide whether the Huffman form is actually shorter
-/// than the literal per RFC 7541 §5.2).
+/// Encoded octets, including any EOS-prefix padding.
 public fn encoded_length(input: &[Byte]) -> Int {
-    @intrinsic("verum.http2.hpack_huffman_encoded_length", input) as Int
+    header_huffman.byte_length(input)
 }
 
-/// Decode `input` into `out`, appending at most `max_output` bytes
-/// before raising OutputTooLarge.
+/// Append up to max_output decoded octets. Return the number appended.
+/// A rejected string leaves the destination unchanged.
 public fn decode(input: &[Byte], max_output: Int, out: &mut List<Byte>)
     -> Result<Int, DecodeError>
 {
-    @intrinsic("verum.http2.hpack_huffman_decode", input, max_output, out)
+    let bytes = decode_literal_bytes(input, 0, input.len(), max_output)?;
+    out.extend_from_slice(bytes.as_slice());
+    Result.Ok(bytes.len())
+}
+
+/// Decode in place in the input block, without copying the wire representation.
+public(in core.net.http2) fn decode_literal_bytes(input: &[Byte], start: Int, end: Int, max_output: Int)
+    -> Result<List<Byte>, DecodeError>
+{
+    match header_huffman.decode_span(input, start, end, max_output) {
+        Result.Ok(bytes) => Result.Ok(bytes),
+        Result.Err(HeaderHuffmanError.OutputTooLarge) =>
+            Result.Err(DecodeError.OutputTooLarge { limit: max_output }),
+        Result.Err(_) => Result.Err(DecodeError.Invalid),
+    }
 }

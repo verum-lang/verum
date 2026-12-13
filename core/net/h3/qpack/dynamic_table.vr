@@ -111,6 +111,10 @@ implement DynamicTable {
         if new_cap > self.max_capacity {
             return Result.Err(DynamicTableError.CapacityExceedsSettings);
         }
+        // A failed resize must leave both the old capacity and entries intact.
+        if self.current_size > new_cap && self.current_size - self.evictable_size() > new_cap {
+            return Result.Err(DynamicTableError.EvictionBlocked);
+        }
         self.capacity = new_cap;
         self.evict_to_fit(0_u64)?;
         Result.Ok(())
@@ -120,8 +124,8 @@ implement DynamicTable {
     /// fit — caller checks before emitting Insert instructions.
     public fn can_insert(&self, entry_size: UInt64) -> Bool {
         // Compute what we could evict (unreferenced FIFO prefix).
-        let evictable_size = self.evictable_size();
-        self.current_size + entry_size <= self.capacity + evictable_size
+        if entry_size <= self.capacity - self.current_size { return true; }
+        entry_size <= self.capacity - (self.current_size - self.evictable_size())
     }
 
     // ==================== inserts ====================
@@ -134,6 +138,9 @@ implement DynamicTable {
             // RFC 9204 §3.2.2: entries larger than current capacity are
             // rejected; encoder MUST NOT emit them.
             return Result.Err(DynamicTableError.EntryTooLarge);
+        }
+        if !self.can_insert(entry.size) {
+            return Result.Err(DynamicTableError.EvictionBlocked);
         }
         self.evict_to_fit(entry.size)?;
         self.entries.push(entry.clone());
@@ -250,11 +257,10 @@ implement DynamicTable {
         if abs_idx < self.dropped_count {
             return Result.Err(DynamicTableError.EntryEvicted);
         }
-        let slot = (abs_idx - self.dropped_count) as Int;
-        if slot >= self.entries.len() {
+        if abs_idx >= self.insert_count {
             return Result.Err(DynamicTableError.InvalidAbsIndex);
         }
-        Result.Ok(slot)
+        Result.Ok((abs_idx - self.dropped_count) as Int)
     }
 
     /// Total size in bytes of the unreferenced (and therefore
@@ -273,7 +279,7 @@ implement DynamicTable {
     /// Evict oldest entries (no-ref FIFO prefix) until we have room
     /// for `incoming` additional bytes.
     fn evict_to_fit(&mut self, incoming: UInt64) -> Result<(), DynamicTableError> {
-        while self.current_size + incoming > self.capacity {
+        while self.current_size > self.capacity || incoming > self.capacity - self.current_size {
             if self.entries.len() == 0 {
                 return Result.Err(DynamicTableError.EntryTooLarge);
             }

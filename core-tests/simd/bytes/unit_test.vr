@@ -1,0 +1,78 @@
+mount core.simd.bytes.{crc32c, crc32c_update, base64_encode, base64_decode, hex_encode, hex_decode};
+mount core.base.result.{Result};
+
+@test
+fn crc32c_uses_castagnoli_and_finalized_continuations() {
+    let text = "123456789";
+    let bytes = text.as_bytes();
+    let empty: [Byte; 0] = [];
+    assert_eq(crc32c(&empty), 0_u32);
+    assert_eq(crc32c(bytes), 0xE3069283_u32);
+    let mut i = 0;
+    while i <= bytes.len() {
+        let prefix = crc32c(&bytes[..i]);
+        assert_eq(crc32c_update(prefix, &empty), prefix);
+        assert_eq(crc32c_update(prefix, &bytes[i..]), 0xE3069283_u32);
+        i = i + 1;
+    }
+}
+
+@test
+fn codecs_keep_prefixes_and_return_only_bytes_appended() {
+    let data: [Byte; 2] = [0xFB_u8, 0xFF_u8];
+    let mut out: List<Byte> = List.new();
+    out.push(42_u8);
+    assert_eq(base64_encode(&data, &mut out), 4);
+    assert_eq(hex_encode(&data, &mut out), 4);
+    let reference_text = "*+/8=fbff";
+    let expected = reference_text.as_bytes();
+    assert_eq(out.len(), expected.len());
+    let mut i = 0;
+    while i < expected.len() {
+        assert_eq(out[i], expected[i]);
+        i = i + 1;
+    }
+    assert_eq(base64_decode("+/8=".as_bytes(), &mut out).unwrap(), 2);
+    assert_eq(hex_decode("fBFf".as_bytes(), &mut out).unwrap(), 2);
+    assert_eq(out.len(), 13);
+    assert_eq(out[0], 42_u8);
+    assert_eq(out[9], 0xFB_u8);
+    assert_eq(out[10], 0xFF_u8);
+    assert_eq(out[11], 0xFB_u8);
+    assert_eq(out[12], 0xFF_u8);
+}
+
+@test
+fn invalid_input_reports_byte_offset_without_partial_output() {
+    let invalid: [Byte; 4] = [65_u8, 65_u8, 255_u8, 65_u8];
+    let mut out: List<Byte> = List.new();
+    out.push(42_u8);
+    assert_eq(hex_decode(&invalid, &mut out).unwrap_err(), 2);
+    assert_eq(base64_decode(&invalid, &mut out).unwrap_err(), 2);
+    assert_eq(hex_decode("012".as_bytes(), &mut out).unwrap_err(), 3);
+    assert_eq(base64_decode("Zg".as_bytes(), &mut out).unwrap_err(), 2);
+    assert_eq(base64_decode("YWJjZh==".as_bytes(), &mut out).unwrap_err(), 5);
+    assert_eq(hex_decode("00af0Z".as_bytes(), &mut out).unwrap_err(), 5);
+    assert_eq(out.len(), 1);
+    assert_eq(out[0], 42_u8);
+}
+
+@test
+fn arbitrary_octets_roundtrip_across_encoding_boundaries() {
+    let mut bytes: List<Byte> = List.new();
+    let mut n = 0;
+    while n <= 256 {
+        let mut encoded: List<Byte> = List.new();
+        let mut plain: List<Byte> = List.new();
+        assert_eq(base64_encode(bytes.as_slice(), &mut encoded), ((n + 2) / 3) * 4);
+        assert_eq(base64_decode(encoded.as_slice(), &mut plain).unwrap(), n);
+        assert_eq(plain, bytes);
+        encoded.clear();
+        plain.clear();
+        assert_eq(hex_encode(bytes.as_slice(), &mut encoded), n * 2);
+        assert_eq(hex_decode(encoded.as_slice(), &mut plain).unwrap(), n);
+        assert_eq(plain, bytes);
+        bytes.push((n % 256) as Byte);
+        n = n + 1;
+    }
+}

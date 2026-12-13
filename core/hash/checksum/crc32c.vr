@@ -76,7 +76,12 @@ public const CRC32C_POLYNOMIAL: UInt32 = 0x82F63B78_u32;
 // =============================================================================
 
 public fn crc32c(data: &[Byte]) -> UInt32 {
-    let mut h = Crc32c.new();
+    crc32c_continue(0_u32, data)
+}
+
+/// Resume from the finalized checksum returned for the preceding bytes.
+public(in core) fn crc32c_continue(previous: UInt32, data: &[Byte]) -> UInt32 {
+    let mut h = Crc32c { state: previous ^ 0xFFFFFFFF_u32 };
     h.update(data);
     h.finalize()
 }

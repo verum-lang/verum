@@ -26,8 +26,10 @@
 )
 module core.encoding.hex;
 
-mount collections.List;
-mount base.{Result, Ok, Err, Text};
+mount core.collections.list.{List};
+mount core.base.result.{Result};
+mount core.base.protocols.{Formatter, FormatError, Debug, Display, Eq, PartialEq};
+mount core.text.text.{Text};
 
 public type HexError is {
     kind: HexErrorKind,
@@ -129,7 +131,17 @@ fn nibble(n: Int, upper: Bool) -> Byte {
 
 // Decode a hex-encoded string. Accepts both lowercase and uppercase digits.
 public fn decode(input: &Text) -> Result<List<Byte>, HexError> {
-    let bytes = input.as_bytes();
+    decode_slice(input.as_bytes())
+}
+
+public(in core) fn decode_bytes(input: &[Byte]) -> Result<List<Byte>, Int> {
+    match decode_slice(input) {
+        Result.Ok(bytes) => Result.Ok(bytes),
+        Result.Err(problem) => Result.Err(problem.position),
+    }
+}
+
+fn decode_slice(bytes: &[Byte]) -> Result<List<Byte>, HexError> {
     let n = bytes.len();
     if n % 2 != 0 {
         return Result.Err(HexError {

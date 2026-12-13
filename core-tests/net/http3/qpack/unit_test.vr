@@ -1,0 +1,312 @@
+// RFC 9204 Appendix B control bytes are independent of our encoder.
+mount core.collections.list.{List};
+mount core.net.http2.hpack.{HeaderField};
+mount core.net.http3.qpack.{QpackEncoder, QpackDecoder, QpackError, DecodeOutput};
+mount core.net.h3.qpack.session.{QpackSession};
+mount core.net.h3.qpack.decoder.{QpackHeaderField};
+mount core.net.h3.qpack.instructions.{decode_all_encoder, InstrError};
+
+fn ready(decoder: &mut QpackDecoder, sid: UInt64, wire: &List<Byte>) -> List<HeaderField> {
+    match decoder.decode(sid, wire.as_slice()) {
+        Result.Ok(DecodeOutput.Ready(fields)) => fields,
+        _ => panic("expected a complete QPACK field section"),
+    }
+}
+
+fn feed_b2(decoder: &mut QpackDecoder) {
+    // Split the capacity varint and a name-reference instruction.
+    let first: List<Byte> = [0x3f_u8, 0xbd_u8];
+    let second: List<Byte> = [0x01_u8, 0xc0_u8, 0x0f_u8, 0x77_u8];
+    let mut last: List<Byte> = [];
+    last.extend_from_slice("ww.example.com".as_bytes());
+    last.push(0xc1_u8);
+    last.push(0x0c_u8);
+    last.extend_from_slice("/sample/path".as_bytes());
+    assert(decoder.feed_encoder_stream(first.as_slice()).is_ok());
+    assert(decoder.feed_encoder_stream(second.as_slice()).is_ok());
+    assert(decoder.feed_encoder_stream(last.as_slice()).is_ok());
+}
+
+@test
+fn rfc9204_blocked_section_resumes_and_acks_once() {
+    let mut decoder = QpackDecoder.new(220_u64, 1_u64);
+    let block: List<Byte> = [3_u8, 0x81_u8, 0x10_u8, 0x11_u8];
+    assert(decoder.decode(4_u64, block.as_slice()) is Result.Ok(DecodeOutput.Blocked));
+    assert(decoder.decode(4_u64, block.as_slice()) is Result.Ok(DecodeOutput.Blocked));
+    assert(decoder.decode(8_u64, block.as_slice()) is Result.Err(QpackError.BlockedStreamLimitExceeded));
+    let mut feedback: List<Byte> = [0xaa_u8];
+    assert_eq(decoder.take_decoder_stream(&mut feedback), 0);
+    feed_b2(&mut decoder);
+    let fields = ready(&mut decoder, 4_u64, &block);
+    assert_eq(fields.len(), 2);
+    assert_eq(fields[0].name().clone(), ":authority");
+    assert_eq(fields[0].value().clone(), "www.example.com");
+    assert_eq(fields[1].name().clone(), ":path");
+    assert_eq(fields[1].value().clone(), "/sample/path");
+    assert_eq(decoder.take_decoder_stream(&mut feedback), 2);
+    assert_eq(feedback[0], 0xaa_u8);
+    assert_eq(feedback[1], 2_u8);
+    assert_eq(feedback[2], 0x84_u8);
+    assert_eq(decoder.take_decoder_stream(&mut feedback), 0);
+}
+
+@test
+fn rfc9204_duplicate_and_relative_name_inserts_use_latest_base() {
+    let mut decoder = QpackDecoder.new(220_u64, 1_u64);
+    feed_b2(&mut decoder);
+    let mut third: List<Byte> = [0x4a_u8];
+    third.extend_from_slice("custom-key".as_bytes());
+    third.push(0x0c_u8);
+    third.extend_from_slice("custom-value".as_bytes());
+    third.push(2_u8); // B.4 Duplicate relative 2 -> absolute 0
+    assert(decoder.feed_encoder_stream(third.as_slice()).is_ok());
+    let fourth: List<Byte> = [5_u8, 0_u8, 0x80_u8, 0xc1_u8, 0x81_u8];
+    let fields = ready(&mut decoder, 8_u64, &fourth);
+    assert_eq(fields.len(), 3);
+    assert_eq(fields[0].value().clone(), "www.example.com");
+    assert_eq(fields[1].value().clone(), "/");
+    assert_eq(fields[2].name().clone(), "custom-key");
+    assert_eq(fields[2].value().clone(), "custom-value");
+    let mut fifth: List<Byte> = [0x81_u8, 0x0d_u8];
+    fifth.extend_from_slice("custom-value2".as_bytes());
+    assert(decoder.feed_encoder_stream(fifth.as_slice()).is_ok());
+    let latest: List<Byte> = [6_u8, 0_u8, 0x80_u8];
+    let item = ready(&mut decoder, 12_u64, &latest);
+    assert_eq(item[0].name().clone(), "custom-key");
+    assert_eq(item[0].value().clone(), "custom-value2");
+    // Required = 5, Base = 4. Post-Base name 0 and relative name 0.
+    let names: List<Byte> = [6_u8, 0x80_u8, 0_u8, 1_u8, 97_u8, 0x40_u8, 1_u8, 98_u8];
+    let named = ready(&mut decoder, 16_u64, &names);
+    assert_eq(named[0].name().clone(), "custom-key");
+    assert_eq(named[0].value().clone(), "a");
+    assert_eq(named[1].name().clone(), ":authority");
+    assert_eq(named[1].value().clone(), "b");
+}
+
+@test
+fn encoder_appends_b2_post_base_then_uses_known_relative_entries() {
+    let headers: List<HeaderField> = [
+        HeaderField.new(":authority", "www.example.com"),
+        HeaderField.new(":path", "/sample/path"),
+    ];
+    let mut encoder = QpackEncoder.new(220_u64, 1_u64);
+    let mut decoder = QpackDecoder.new(220_u64, 1_u64);
+    let mut block: List<Byte> = [];
+    let mut updates: List<Byte> = [];
+    assert(encoder.encode(4_u64, &headers, &mut block, &mut updates).is_ok());
+    assert_eq(block.len(), 4);
+    assert_eq(block[0], 3_u8);
+    assert_eq(block[1], 0x81_u8);
+    assert_eq(block[2], 0x10_u8);
+    assert_eq(block[3], 0x11_u8);
+    assert_eq(updates[0], 0x3f_u8);
+    assert_eq(updates[1], 0xbd_u8);
+    assert_eq(updates[2], 1_u8);
+
+    // Stream 4 occupies the only blocking slot, so another stream
+    // must initially be decodable without these table insertions.
+    let mut other: List<Byte> = [];
+    let mut more: List<Byte> = [];
+    assert(encoder.encode(8_u64, &headers, &mut other, &mut more).is_ok());
+    assert_eq(other[0], 0_u8);
+    assert_eq(more.len(), 0);
+    let literal = ready(&mut decoder, 8_u64, &other);
+    assert_eq(literal[0].value().clone(), "www.example.com");
+    assert(decoder.feed_encoder_stream(updates.as_slice()).is_ok());
+    let decoded = ready(&mut decoder, 4_u64, &block);
+    assert_eq(decoded[1].value().clone(), "/sample/path");
+    let mut ack: List<Byte> = [];
+    assert_eq(decoder.take_decoder_stream(&mut ack), 2);
+    assert(encoder.feed_decoder_stream(ack.as_slice()).is_ok());
+
+    let mut appended: List<Byte> = [0xab_u8];
+    assert(encoder.encode(12_u64, &headers, &mut appended, &mut more).is_ok());
+    assert_eq(appended.len(), 5);
+    assert_eq(appended[0], 0xab_u8);
+    assert_eq(appended[1], 3_u8);
+    assert_eq(appended[2], 0_u8);
+    assert_eq(appended[3], 0x81_u8);
+    assert_eq(appended[4], 0x80_u8);
+    assert_eq(more.len(), 0);
+}
+
+@test
+fn no_blocking_budget_and_credentials_never_require_new_references() {
+    let mut encoder = QpackEncoder.new(128_u64, 0_u64);
+    let mut decoder = QpackDecoder.new(128_u64, 0_u64);
+    let headers: List<HeaderField> = [HeaderField.new("authorization", "secret")];
+    let mut block: List<Byte> = [];
+    let mut updates: List<Byte> = [9_u8];
+    assert(encoder.encode(0_u64, &headers, &mut block, &mut updates).is_ok());
+    assert_eq(updates.len(), 3); // sentinel and capacity only
+    assert_eq(updates[0], 9_u8);
+    assert_eq(block[0], 0_u8);
+    assert_eq(block[2] & 0xf0_u8, 0x70_u8);
+    let fields = ready(&mut decoder, 0_u64, &block);
+    assert_eq(fields[0].value().clone(), "secret");
+    let future: List<Byte> = [2_u8, 0_u8, 0x80_u8];
+    assert(decoder.decode(4_u64, future.as_slice()) is Result.Err(QpackError.BlockedStreamLimitExceeded));
+
+    let mut stateless = QpackEncoder.new(0_u64, 0_u64);
+    let get: List<HeaderField> = [HeaderField.new(":method", "GET")];
+    let mut wire: List<Byte> = [];
+    let mut none: List<Byte> = [];
+    assert(stateless.encode(0_u64, &get, &mut wire, &mut none).is_ok());
+    assert_eq(none.len(), 0);
+    assert_eq(wire.len(), 3);
+    assert_eq(wire[2], 0xd1_u8);
+}
+
+@test
+fn wrapped_insert_counts_use_settings_and_reject_evicted_indices() {
+    // SETTINGS=64 -> full range 4. Set current capacity to 34 so
+    // each new entry evicts precisely its predecessor.
+    let mut decoder = QpackDecoder.new(64_u64, 0_u64);
+    let controls: List<Byte> = [
+        0x3f_u8, 3_u8,
+        0x41_u8, 120_u8, 1_u8, 97_u8,
+        0x41_u8, 120_u8, 1_u8, 98_u8,
+        0x41_u8, 120_u8, 1_u8, 99_u8,
+        0x41_u8, 120_u8, 1_u8, 100_u8,
+    ];
+    assert(decoder.feed_encoder_stream(controls.as_slice()).is_ok());
+    let fourth: List<Byte> = [1_u8, 0_u8, 0x80_u8];
+    let fields = ready(&mut decoder, 4_u64, &fourth);
+    assert_eq(fields[0].value().clone(), "d");
+    let evicted: List<Byte> = [4_u8, 0_u8, 0x80_u8];
+    assert(decoder.decode(8_u64, evicted.as_slice()).is_err());
+    let excessive: List<Byte> = [5_u8, 0_u8, 0x80_u8];
+    assert(decoder.decode(8_u64, excessive.as_slice()).is_err());
+}
+
+@test
+fn acknowledgment_releases_one_section_and_cancellation_releases_the_rest() {
+    let mut session = QpackSession.new(64_u64, 0_u64);
+    assert(session.set_encoder_capacity(64_u64).is_ok());
+    let headers: List<QpackHeaderField> = [QpackHeaderField { name: "x", value: "y" }];
+    assert(session.encode_stream(256_u64, &headers, 1_u64).is_ok());
+    assert(session.encode_stream(256_u64, &headers, 1_u64).is_ok());
+    assert(session.encode_stream(256_u64, &headers, 1_u64).is_ok());
+    let ack_head: List<Byte> = [0xff_u8, 0x81_u8];
+    let ack_tail: List<Byte> = [1_u8];
+    assert(session.on_peer_decoder_bytes(ack_head.as_slice()).is_ok());
+    assert_eq(session.peer_insert_count(), 0_u64);
+    assert(session.on_peer_decoder_bytes(ack_tail.as_slice()).is_ok());
+    assert_eq(session.peer_insert_count(), 1_u64);
+    assert(session.set_encoder_capacity(0_u64).is_err());
+    assert_eq(session.encoder_capacity(), 64_u64);
+    let cancel: List<Byte> = [0x7f_u8, 0xc1_u8, 1_u8];
+    assert(session.on_peer_decoder_bytes(cancel.as_slice()).is_ok());
+    assert(session.set_encoder_capacity(0_u64).is_ok());
+    let extra: List<Byte> = [0xff_u8, 0x81_u8, 1_u8];
+    assert(session.on_peer_decoder_bytes(extra.as_slice()).is_err());
+}
+
+@test
+fn cancellation_does_not_confirm_unreceived_insertions() {
+    let mut decoder = QpackDecoder.new(64_u64, 1_u64);
+    let mut session = QpackSession.new(64_u64, 0_u64);
+    assert(session.set_encoder_capacity(64_u64).is_ok());
+    let headers: List<QpackHeaderField> = [QpackHeaderField { name: "x", value: "y" }];
+    let block = session.encode_stream(8_u64, &headers, 1_u64).unwrap();
+    assert(decoder.decode(8_u64, block.as_slice()) is Result.Ok(DecodeOutput.Blocked));
+    assert(decoder.cancel_stream(8_u64).is_ok());
+    let mut feedback: List<Byte> = [];
+    assert_eq(decoder.take_decoder_stream(&mut feedback), 1);
+    assert_eq(feedback[0], 0x48_u8);
+    assert(session.on_peer_decoder_bytes(feedback.as_slice()).is_ok());
+    assert_eq(session.peer_insert_count(), 0_u64);
+    assert(session.set_encoder_capacity(0_u64).is_err());
+    let increment: List<Byte> = [1_u8];
+    assert(session.on_peer_decoder_bytes(increment.as_slice()).is_ok());
+    assert(session.set_encoder_capacity(0_u64).is_ok());
+    assert(decoder.decode(12_u64, block.as_slice()) is Result.Ok(DecodeOutput.Blocked));
+}
+
+@test
+fn reject_malformed_field_sections_before_acknowledging() {
+    let mut decoder = QpackDecoder.new(220_u64, 0_u64);
+    feed_b2(&mut decoder);
+    let mut feedback: List<Byte> = [];
+    assert_eq(decoder.take_decoder_stream(&mut feedback), 1);
+    let invalid: List<List<Byte>> = [
+        [0_u8],
+        [0_u8, 0x80_u8],
+        [3_u8, 0x82_u8, 0x10_u8],
+        [3_u8, 0_u8, 0x82_u8],
+        [3_u8, 0_u8, 0x81_u8],
+        [3_u8, 0_u8, 0x10_u8],
+        [2_u8, 0_u8, 0xd1_u8],
+        [0_u8, 0_u8, 0xff_u8, 36_u8],
+        [0_u8, 0_u8, 0x50_u8, 3_u8, 97_u8],
+        [0_u8, 0_u8, 0x50_u8, 0x81_u8, 0xff_u8],
+        [0_u8, 0_u8, 0x50_u8, 1_u8, 0xff_u8],
+    ];
+    let mut i: Int = 0;
+    while i < invalid.len() {
+        assert(decoder.decode(4_u64, invalid[i].as_slice()).is_err());
+        i = i + 1;
+    }
+    assert_eq(decoder.take_decoder_stream(&mut feedback), 0);
+}
+
+@test
+fn malformed_control_streams_are_fatal_but_truncated_chunks_can_resume() {
+    let mut decoder = QpackDecoder.new(64_u64, 0_u64);
+    let prefix: List<Byte> = [0x3f_u8];
+    assert(decode_all_encoder(prefix.as_slice()) is Result.Err(InstrError.Truncated));
+    assert(decoder.feed_encoder_stream(prefix.as_slice()).is_ok());
+    let tail: List<Byte> = [34_u8]; // capacity 65
+    assert(decoder.feed_encoder_stream(tail.as_slice()) is Result.Err(QpackError.TableSizeError));
+    assert(decoder.feed_encoder_stream(prefix.as_slice()).is_err());
+    let bad_encoder: List<List<Byte>> = [
+        [0_u8],
+        [0x80_u8, 0_u8],
+        [0x3f_u8, 33_u8, 0x41_u8, 0xff_u8, 0_u8],
+        [0x3f_u8, 33_u8, 0xc0_u8, 0x81_u8, 0xff_u8],
+        [0x3f_u8, 0x80_u8, 0x80_u8, 0x80_u8, 0x80_u8,
+         0x80_u8, 0x80_u8, 0x80_u8, 0x80_u8, 0x80_u8],
+    ];
+    let mut i: Int = 0;
+    while i < bad_encoder.len() {
+        let mut peer = QpackDecoder.new(64_u64, 0_u64);
+        assert(peer.feed_encoder_stream(bad_encoder[i].as_slice()).is_err());
+        i = i + 1;
+    }
+    let bad_decoder: List<List<Byte>> = [[0_u8], [1_u8], [0x84_u8]];
+    i = 0;
+    while i < bad_decoder.len() {
+        let mut encoder = QpackEncoder.new(64_u64, 0_u64);
+        assert(encoder.feed_decoder_stream(bad_decoder[i].as_slice()) is Result.Err(QpackError.DecoderStreamError(_)));
+        i = i + 1;
+    }
+}
+
+@test
+fn a_nonblocking_encoder_learns_from_insert_count_increments() {
+    let mut encoder = QpackEncoder.new(64_u64, 0_u64);
+    let mut decoder = QpackDecoder.new(64_u64, 0_u64);
+    let headers: List<HeaderField> = [HeaderField.new("x", "y")];
+    let mut initial: List<Byte> = [];
+    let mut controls: List<Byte> = [];
+    assert(encoder.encode(4_u64, &headers, &mut initial, &mut controls).is_ok());
+    assert_eq(initial[0], 0_u8);
+    let literal = ready(&mut decoder, 4_u64, &initial);
+    assert_eq(literal[0].value().clone(), "y");
+    assert(decoder.feed_encoder_stream(controls.as_slice()).is_ok());
+    let mut ack: List<Byte> = [];
+    assert_eq(decoder.take_decoder_stream(&mut ack), 1);
+    assert_eq(ack[0], 1_u8);
+    assert(encoder.feed_decoder_stream(ack.as_slice()).is_ok());
+    let mut next: List<Byte> = [];
+    let mut more: List<Byte> = [];
+    assert(encoder.encode(8_u64, &headers, &mut next, &mut more).is_ok());
+    assert_eq(more.len(), 0);
+    assert_eq(next.len(), 3);
+    assert_eq(next[0], 2_u8);
+    assert_eq(next[1], 0_u8);
+    assert_eq(next[2], 0x80_u8);
+    let indexed = ready(&mut decoder, 8_u64, &next);
+    assert_eq(indexed[0].name().clone(), "x");
+    assert_eq(indexed[0].value().clone(), "y");
+}

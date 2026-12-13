@@ -25,8 +25,10 @@
 )
 module core.encoding.base64;
 
-mount collections.List;
-mount base.{Result, Ok, Err, Text};
+mount core.collections.list.{List};
+mount core.base.result.{Result};
+mount core.base.protocols.{Formatter, FormatError, Debug, Display, Eq, PartialEq};
+mount core.text.text.{Text};
 
 public type Base64Error is {
     kind: Base64ErrorKind,
@@ -191,7 +193,19 @@ public fn decode_url_no_pad(input: &Text) -> Result<List<Byte>, Base64Error> {
 }
 
 fn decode_with(input: &Text, url_safe: Bool) -> Result<List<Byte>, Base64Error> {
-    let bytes = input.as_bytes();
+    decode_slice(input.as_bytes(), url_safe)
+}
+
+// Byte consumers need the same canonical padding and tail validation even
+// when the input is not UTF-8. Keep errors relative to the original slice.
+public(in core) fn decode_bytes(input: &[Byte]) -> Result<List<Byte>, Int> {
+    match decode_slice(input, false) {
+        Result.Ok(bytes) => Result.Ok(bytes),
+        Result.Err(problem) => Result.Err(problem.position),
+    }
+}
+
+fn decode_slice(bytes: &[Byte], url_safe: Bool) -> Result<List<Byte>, Base64Error> {
     let n = bytes.len();
     // Output upper bound: 3n/4. Pre-allocate so the push loop runs
     // against a single sized buffer.
