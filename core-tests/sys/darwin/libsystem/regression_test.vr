@@ -6,8 +6,9 @@
 // =============================================================================
 
 mount core.prelude.*;
+mount core.sys.darwin.errno.{EINVAL, ENAMETOOLONG};
 mount core.sys.darwin.libsystem.{
-    O_CREAT, O_CLOEXEC, MAP_ANON, PROT_READ, PROT_WRITE, PROT_EXEC,
+    safe_rename, O_CREAT, O_CLOEXEC, MAP_ANON, PROT_READ, PROT_WRITE, PROT_EXEC,
 };
 
 // =============================================================================
@@ -62,3 +63,14 @@ fn regression_prot_universal_values() {
 }
 
 fn main() {}
+
+@test
+fn rename_rejects_invalid_paths_before_the_system_call() {
+    let empty: [Byte; 1] = [0];
+    let bad: [Byte; 3] = [97, 0, 98];
+    let long: [Byte; 4096] = [97 as Byte; 4096];
+    assert_eq(safe_rename(&bad[..], &empty[..]).unwrap_err().code, EINVAL);
+    assert_eq(safe_rename(&empty[..], &bad[..]).unwrap_err().code, EINVAL);
+    assert_eq(safe_rename(&long[..], &empty[..]).unwrap_err().code, ENAMETOOLONG);
+    assert_eq(safe_rename(&empty[..], &long[..]).unwrap_err().code, ENAMETOOLONG);
+}

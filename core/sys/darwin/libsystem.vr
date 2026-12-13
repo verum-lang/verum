@@ -1413,7 +1413,7 @@ public fn safe_mmap(
         let err = errno();
         Result.Err(OSError.new(err, errno_to_message(err)))
     } else {
-        let ptr: &unsafe Byte = transmute(raw_result);
+        let ptr = unsafe { raw_result as &unsafe Byte };
         Result.Ok(ptr)
     }
 }
@@ -1863,9 +1863,15 @@ public fn safe_unlink_raw(path: &Byte) -> Result<(), OSError> {
 
 /// Rename a file or directory
 public fn safe_rename(oldpath: &[Byte], newpath: &[Byte]) -> Result<(), OSError> {
-    let old_p: &Byte = transmute(oldpath);
-    let new_p: &Byte = transmute(newpath);
-    let result = unsafe { rename_ffi(old_p, new_p) };
+    let mut old_buf: [Byte; 4096] = [0 as Byte; 4096];
+    let mut new_buf: [Byte; 4096] = [0 as Byte; 4096];
+    copy_path_nul(&mut old_buf, oldpath)?;
+    copy_path_nul(&mut new_buf, newpath)?;
+
+    // Both buffers stay live and NUL-terminated throughout the system call.
+    let result = unsafe {
+        rename_ffi((&old_buf[..]).as_ptr() as &Byte, (&new_buf[..]).as_ptr() as &Byte)
+    };
     if result < 0 {
         let err = errno();
         Result.Err(OSError.new(err, errno_to_message(err)))
@@ -1876,21 +1882,7 @@ public fn safe_rename(oldpath: &[Byte], newpath: &[Byte]) -> Result<(), OSError>
 
 /// Create a symbolic link
 public fn safe_symlink(src: &[Byte], dst: &[Byte]) -> Result<(), OSError> {
-    // `transmute(slice)` HANDS THE FAT-REF STRUCT BITS TO C AS A
-    // `char*`, which the FFI byte-buffer contract forbids by name in
-    // its §4 — and this was the one wrapper still doing it on a live
-    // path. Measured 2026-09-12: `symlink("target/t.bin",
-    // "target/link")` answered **Ok**, `exists("target/link")` was
-    // false, and a dangling symlink with a two-byte CONTROL-CHARACTER
-    // name appeared in the process's CURRENT DIRECTORY — whatever
-    // those struct bits happened to spell. Later calls then answered
-    // Err because that garbage name already existed.
-    //
-    // Sixteen wrappers in this file copy through `copy_path_nul`,
-    // which also supplies the terminating NUL a C string needs; this
-    // one now does the same. `safe_rename` still uses the old form and
-    // is harmless only because `rename` is intercepted before its body
-    // runs — it is NOT evidence that the form is safe.
+    // Pass the first bytes of both terminated paths through the same ABI as safe_rename.
     let mut src_buf: [Byte; 4096] = [0 as Byte; 4096];
     copy_path_nul(&mut src_buf, src)?;
 
