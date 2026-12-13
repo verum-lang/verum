@@ -159,31 +159,46 @@ fn direct_call_ir(vbc: &VbcModule, name: &str) -> Text {
 fn direct_call_ir_with_target(
     vbc: &VbcModule, name: &str, publish_target: bool,
 ) -> verum_codegen::llvm::error::Result<Text> {
-    let id = vbc.find_function_by_name(name).expect("selected callee");
-    let descriptor = vbc.get_function(id).expect("descriptor");
+    let mut image = vbc.clone();
+    let id = image.find_function_by_name(name).expect("selected callee");
+    let call = Instruction::Call {
+        dst: Reg(1),
+        func_id: id.0,
+        args: RegRange { start: Reg(0), count: 1 },
+    };
+    // Supply the caller of this isolated instruction with the same eager
+    // value-parameter convention as an emitted source function.
+    let caller = FunctionId(image.functions.len() as u32);
+    let probe = image.intern_string("probe");
+    assert_eq!(image.add_function(verum_vbc::module::FunctionDescriptor {
+        id: caller,
+        name: probe,
+        has_source_body: true,
+        owned_value_parameters: true,
+        register_count: 2,
+        return_type: verum_vbc::TypeRef::Concrete(verum_vbc::TypeId::INT),
+        instructions: Some(vec![
+            Instruction::LoadI { dst: Reg(0), value: 7 },
+            call.clone(),
+            Instruction::Ret { value: Reg(1) },
+        ].into()),
+        ..Default::default()
+    }), caller);
     let context = Context::create();
     let module = context.create_module("direct_hash");
     let i64_type = context.i64_type();
     let target = module.add_function(name, i64_type.fn_type(&[i64_type.into()], false), None);
     let function = module.add_function("probe", i64_type.fn_type(&[], false), None);
-    let mut ctx = FunctionContext::with_vbc_module(&context, &module, vbc, function, "probe");
+    let mut ctx = FunctionContext::with_vbc_module(&context, &module, &image, function, "probe");
+    ctx.set_vbc_function_id(caller);
+    ctx.set_current_vbc_instr_idx(1);
     if publish_target {
-        ctx.set_func_id_map(std::sync::Arc::new([(descriptor.id.0, target)].into_iter().collect()));
+        ctx.set_func_id_map(std::sync::Arc::new([(id.0, target)].into_iter().collect()));
     }
     ctx.builder()
         .position_at_end(context.append_basic_block(function, "entry"));
     ctx.set_register(0, i64_type.const_int(7, false).into());
-    lower_instruction(
-        &mut ctx,
-        &Instruction::Call {
-            dst: Reg(1),
-            func_id: descriptor.id.0,
-            args: RegRange {
-                start: Reg(0),
-                count: 1,
-            },
-        },
-    )?;
+    lower_instruction(&mut ctx, &call)?;
     ctx.builder()
         .build_return(Some(&ctx.get_register(1).expect("result")))
         .expect("return");
@@ -242,10 +257,7 @@ fn absent_optional_spelling_does_not_replace_the_selected_regular_body() {
         .type_name = StringId::EMPTY;
     // Optional display spelling is not authority for replacing the selected
     // callable. The actual declaration remains a Regular source parameter.
-    assert!(
-        vbc.get_string(StringId::EMPTY)
-            .is_some_and(|s| !s.is_empty())
-    );
+    assert_eq!(vbc.get_string(StringId::EMPTY), Some(""));
     let ir = direct_call_ir(&vbc, "hash_value");
     assert!(ir.contains("@hash_value("));
     assert!(!ir.contains("@verum_generic_hash("));
@@ -275,12 +287,9 @@ fn import_bodies(source: &VbcModule) -> VbcModule {
 #[test]
 fn actual_archive_body_merge_keeps_self_and_regular_selected_bodies() {
     let defaults = canonical_hash_declarations();
-    assert!(
-        defaults
-            .get_string(StringId::EMPTY)
-            .is_some_and(|text| !text.is_empty())
-    );
+    assert_eq!(defaults.get_string(StringId::EMPTY), Some(""));
     let imported = import_bodies(&defaults);
+    assert_eq!(imported.get_string(StringId::EMPTY), Some(""));
     for name in ["Int.hash_value", "Unit.hash_value"] {
         let descriptor = imported
             .get_function(imported.find_function_by_name(name).unwrap())
@@ -297,16 +306,13 @@ fn actual_archive_body_merge_keeps_self_and_regular_selected_bodies() {
 }
 
 #[test]
-fn unresolved_or_empty_optional_spelling_cannot_replace_a_selected_body() {
+fn missing_or_misleading_optional_spelling_cannot_replace_a_selected_body() {
     let source = compile("fn hash_value(value: Int) -> Int { value + 30 }");
-    for invalid in [false, true] {
+    for spelling in [None, Some(""), Some("Self")] {
         let mut module = source.clone();
-        let marker = if invalid {
-            StringId(u32::MAX)
-        } else {
-            module.strings.intern("")
-        };
-        assert_ne!(marker, StringId::EMPTY);
+        let marker = spelling.map_or(StringId(u32::MAX), |name| module.strings.intern(name));
+        assert_eq!(module.get_string(marker), spelling);
+        assert_eq!(marker == StringId::EMPTY, spelling == Some(""));
         let id = module.find_function_by_name("hash_value").unwrap();
         module
             .functions
