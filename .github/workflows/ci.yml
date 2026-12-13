@@ -802,6 +802,12 @@ jobs:
         timeout-minutes: 5
         run: cargo test --locked --release -p verum_cli --test run_manifest_tier --test embedded_stdlib_project --test explain_fields
 
+      - name: Project module discovery and independent test entries
+        timeout-minutes: 10
+        run: |
+          cargo test --locked --release -p verum_compiler --test multi_file_project_runs
+          cargo test --locked --release -p verum_cli --test test_entry_selection
+
       - name: Cancel and resume terminal input on a real pipe
         timeout-minutes: 5
         run: cargo test --locked --release -p verum_cli --test terminal_pipe_events

@@ -15,7 +15,7 @@
 //!  * `load_project_modules` — discovers + parses sibling .vr
 //!  files in multi-file projects (cross-file `mount foo.bar`
 //!  resolution).
-//!  * `discover_vr_files_recursive` — directory walker.
+//!  * `discover_source_files` — directory walker.
 //!  * `extract_all_exports` — module → ExportTable conversion.
 //!  * `discover_stdlib_files` + `discover_stdlib_files_recursive`
 //!  — embedded-stdlib unpacking helpers.
@@ -401,7 +401,8 @@ impl<'s> CompilationPipeline<'s> {
                 )
             })?;
             let mut files = List::new();
-            Self::discover_vr_files_recursive(&root, &None, &mut files)?;
+            let package = location.root_path.canonicalize()?;
+            Self::discover_source_files(&root, &package, None, &mut files)?;
             anyhow::ensure!(
                 !files.is_empty(),
                 "Source cog '{}' at {} contains no .vr files",
@@ -637,7 +638,9 @@ impl<'s> CompilationPipeline<'s> {
         // Discover all .vr files in the project directory (recursive)
         let canonical_input = input_path.canonicalize().ok();
         let mut project_files = List::new();
-        Self::discover_vr_files_recursive(&enumerate_from, &canonical_input, &mut project_files)?;
+        Self::discover_source_files(
+            &enumerate_from, &input_dir, canonical_input.as_deref(), &mut project_files,
+        )?;
         if uses_source_tree && mod_file.is_file() {
             // Retain declarations in the cog root without walking its siblings.
             project_files.push(mod_file);
@@ -917,40 +920,50 @@ impl<'s> CompilationPipeline<'s> {
         ModulePath::for_source_file(source_root, project_prefix, file_path).to_string()
     }
 
-    fn discover_vr_files_recursive(
+    fn discover_source_files(
         dir: &Path,
-        canonical_input: &Option<PathBuf>,
+        package: &Path,
+        canonical_input: Option<&Path>,
         out: &mut List<PathBuf>,
     ) -> Result<()> {
-        let mut entries: List<std::fs::DirEntry> = std::fs::read_dir(dir)
-            .with_context(|| format!("Cannot read source directory {}", dir.display()))?
-            .collect::<std::io::Result<_>>()?;
-        entries.sort_by_key(|entry| entry.path());
-        for entry in entries {
-            let path = entry.path();
-            let kind = entry.file_type()?;
-            // Match Session's project discovery: symlinks are not source
-            // entries, and must not lead the walk outside the source tree.
-            if kind.is_symlink() {
+        // The selected test is already an input. Loading its neighbours would
+        // merge independent entry points (and their private helpers) into it.
+        // Only package-level roots are special. src/tests is a regular module.
+        let test_roots = crate::module_utils::TEST_SOURCE_DIRS.map(|name| package.join(name));
+        let mut pending = List::from_single(dir.to_owned());
+        while let Some(directory) = pending.pop() {
+            if test_roots.iter().any(|root| directory.starts_with(root)) {
                 continue;
             }
-            if kind.is_dir() {
-                let name = entry.file_name();
-                let name = name.to_str().unwrap_or("");
-                if name.starts_with('.') || name == "target" || name == "node_modules" {
+            let entries = std::fs::read_dir(&directory)
+                .with_context(|| format!("Cannot read source directory {}", directory.display()))?;
+            for entry in entries {
+                let entry = entry?;
+                let path = entry.path();
+                let kind = entry.file_type()?;
+                if kind.is_symlink() {
                     continue;
                 }
-                Self::discover_vr_files_recursive(&path, canonical_input, out)?;
-            } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "vr") {
-                if canonical_input.is_some() && path.canonicalize().ok().as_ref() == canonical_input.as_ref() {
-                    continue;
-                }
-                let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-                if !stem.starts_with("test_") {
-                    out.push(path);
+                if kind.is_dir() {
+                    let name = entry.file_name();
+                    let name = name.to_str().unwrap_or("");
+                    if !name.starts_with('.') && name != "target" && name != "node_modules" {
+                        pending.push(path);
+                    }
+                } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "vr") {
+                    if let Some(input) = canonical_input
+                        && path.canonicalize().ok().as_deref() == Some(input)
+                    {
+                        continue;
+                    }
+                    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+                    if !stem.starts_with("test_") {
+                        out.push(path);
+                    }
                 }
             }
         }
+        out.sort();
         Ok(())
     }
 

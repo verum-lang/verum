@@ -139,6 +139,54 @@ fn missing_and_ambiguous_test_bodies_are_compile_errors() {
 }
 
 #[test]
+fn independent_test_files_can_each_own_main_and_private_helpers() {
+    let dir = suite();
+    std::fs::write(
+        dir.path().join("tests/first.vr"),
+        "@test fn selected() { assert_eq(value(), 7); }\nfn value() -> Int { 7 }\nfn main() { panic(\"not the test\"); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("tests/second.vr"),
+        "fn value() -> Int { 11 }\nfn main() { assert_eq(value(), 11); }\n",
+    )
+    .unwrap();
+    for application in [false, true] {
+        if application {
+            std::fs::create_dir(dir.path().join("src")).unwrap();
+            std::fs::write(
+                dir.path().join("src/main.vr"),
+                "fn main() { panic(\"application main\"); }\n",
+            )
+            .unwrap();
+        }
+        let rows = run(&dir, &[], true);
+        summary(&rows, 2, 0);
+        assert_eq!(rows[1]["name"], "first::selected");
+        assert_eq!(rows[2]["name"], "second");
+    }
+}
+
+#[test]
+fn test_without_its_own_main_keeps_application_declarations() {
+    let dir = suite();
+    std::fs::create_dir(dir.path().join("src")).unwrap();
+    std::fs::write(
+        dir.path().join("src/main.vr"),
+        "fn answer() -> Int { 42 }\nfn main() { panic(\"application main\"); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("tests/use_root.vr"),
+        "@test fn uses_root() { assert_eq(answer(), 42); }\n",
+    )
+    .unwrap();
+    let rows = run(&dir, &[], true);
+    summary(&rows, 1, 0);
+    assert_eq!(rows[1]["name"], "use_root::uses_root");
+}
+
+#[test]
 fn whole_file_uses_its_own_main_and_workers_keep_the_release_selection() {
     let dir = suite();
     std::fs::write(

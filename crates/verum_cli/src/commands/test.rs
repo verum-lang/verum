@@ -2606,10 +2606,19 @@ fn build_test_module(
             let mut root = pipeline
                 .phase_parse(id)
                 .with_context(|| format!("parsing {}", path.display()))?;
-            root.items.append(&mut module.items);
-            // The cog root owns the combined namespace; every item retains
-            // its own physical file coordinates for checking and diagnostics.
-            module = root;
+            // A standalone test and an application may both define main.
+            // Keep each executable in its own namespace. A shared library
+            // root still participates in the test as an ordinary source.
+            let has_main = |unit: &verum_ast::Module| {
+                unit.items.iter().any(|item| matches!(
+                    &item.kind, ItemKind::Function(function) if function.name.as_str() == "main"
+                ))
+            };
+            if !path.ends_with("src/main.vr") || !has_main(&module) || !has_main(&root) {
+                root.items.append(&mut module.items);
+                // Every item retains its own physical coordinates.
+                module = root;
+            }
         }
         pipeline
             .compile_test_unit_to_vbc(module)
@@ -3137,7 +3146,7 @@ fn extract_fn_name(line: &str) -> Option<Text> {
 /// `verum test` (interp + AOT) without explicit manifest configuration.
 fn test_source_dirs(project_dir: &Path) -> List<PathBuf> {
     let mut dirs = List::new();
-    for name in &["tests", "core-tests"] {
+    for name in verum_compiler::module_utils::TEST_SOURCE_DIRS {
         let d = project_dir.join(name);
         if d.exists() && d.is_dir() {
             dirs.push(d);

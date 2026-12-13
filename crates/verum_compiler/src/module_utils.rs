@@ -24,6 +24,10 @@ use verum_ast::cfg::{CfgEvaluator, TargetConfig};
 
 pub(crate) use verum_ast::cfg::SourceModuleSelection;
 
+/// Each file below a package test root is a separate test entry point.
+/// The test runner and implicit project loading must agree on these roots.
+pub const TEST_SOURCE_DIRS: [&str; 2] = ["tests", "core-tests"];
+
 /// Parse the source, then use the same declaration selection as VBC consumers.
 pub(crate) fn source_module_selection(
     content: &str,

@@ -226,3 +226,32 @@ fn a_nested_source_entry_keeps_the_source_tree_boundary() {
     paths.sort();
     assert_eq!(paths, ["demo.helper", "demo.main"]);
 }
+
+#[test]
+fn flat_packages_keep_test_entries_out_of_the_application() {
+    let root = scaffold("separate-test-roots", "demo", false);
+    for subdir in ["tests", "core-tests"] {
+        write(&root.join(subdir).join("nested/example.vr"), "fn main() { panic(\"test\"); }");
+    }
+    write(&root.join("util/tests/value.vr"), "module demo.util.tests.value;");
+    let paths = derived_module_paths(&root, false);
+    assert_eq!(paths, ["demo", "demo.helper", "demo.util.tests.value"]);
+    std::fs::remove_file(root.join("mod.vr")).unwrap();
+    assert_eq!(derived_module_paths(&root, false), ["demo.helper", "demo.util.tests.value"]);
+}
+
+#[test]
+fn selecting_a_test_without_a_source_root_does_not_import_its_neighbours() {
+    use verum_compiler::{CompilationPipeline, CompilerOptions, Session};
+    let root = scaffold("independent-test-entry", "demo", false);
+    std::fs::remove_file(root.join("mod.vr")).unwrap();
+    for subdir in ["tests", "core-tests"] {
+        let input = root.join(subdir).join("one.vr");
+        write(&input, "fn main() {}");
+        write(&input.with_file_name("two.vr"), "fn main() {}");
+        let mut session = Session::new(CompilerOptions { input, ..Default::default() });
+        let mut pipeline = CompilationPipeline::new(&mut session);
+        pipeline.load_project_modules_for_testing().unwrap();
+        assert!(pipeline.loaded_project_module_paths_for_testing().is_empty());
+    }
+}
