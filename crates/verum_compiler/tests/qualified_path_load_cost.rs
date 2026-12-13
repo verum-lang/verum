@@ -93,3 +93,129 @@ fn a_qualified_path_costs_the_same_order_as_a_mount() {
          and it read as a hang."
     );
 }
+
+/// The dependency copy in a retained body can identify a protocol
+/// implementation, but only the declaring archive owns the function.
+#[test]
+fn print_retains_checked_iterator_slots_without_publishing_a_sibling() {
+    use verum_vbc::codegen::{CodegenConfig, VbcCodegen};
+    use verum_vbc::{FunctionId, TypeRef, types::TypeId};
+    let archive =
+        verum_compiler::embedded_stdlib_vbc::get_runtime_archive().expect("fresh embedded runtime");
+    let source = Parser::new("fn main() { print(\"smoke\"); }\n")
+        .parse_module()
+        .unwrap();
+    let mut config = CodegenConfig::new("main");
+    config.strict_codegen = true;
+    let mut codegen = VbcCodegen::with_config(config);
+    codegen.initialize();
+    codegen.register_builtin_variants();
+    codegen.register_stdlib_constants();
+    codegen.register_stdlib_intrinsics();
+    codegen.register_runtime_io_functions();
+    let cache = verum_compiler::archive_ctx_loader::ArchiveCtxCache::new(archive);
+    let (loaded, _) = cache
+        .apply_lazy_with_types(&mut codegen, &source, &[])
+        .unwrap();
+    assert!(
+        loaded > 0 && loaded <= 60 && loaded < archive.module_count(),
+        "unexpected closure of {loaded} groups"
+    );
+    codegen.collect_protocol_definitions(&source);
+    codegen.collect_unit_declarations(&[&source]).unwrap();
+    codegen.mark_user_defined_types(&source);
+    codegen.resolve_pending_imports();
+    codegen.compile_pending_default_methods().unwrap();
+    codegen.compile_module_items(&source).unwrap();
+    let mut module = codegen.finalize_module().expect("strict assembly");
+    module.synthesize_intrinsic_band_wrappers();
+    module.resolve_protocol_dispatch();
+    let next = module
+        .strings
+        .lookup("dyn:core.base.iterator.Iterator.next")
+        .unwrap();
+    let receiver = |arg| TypeRef::instantiated(TypeId::RANGE, [TypeRef::Concrete(arg)]);
+    let method = |arg| {
+        let expected = receiver(arg);
+        let (id, args) = module
+            .try_bound_method(&expected, next, 0)
+            .unwrap()
+            .unwrap();
+        let body = module.get_function(id).unwrap();
+        assert_eq!(body.source_receiver.as_ref(), Some(&expected));
+        assert!(args.is_empty() && body.has_source_body && body.has_definition());
+        id
+    };
+    let signed = method(TypeId::INT);
+    let unsigned = method(TypeId::U64);
+    assert_ne!(signed, unsigned);
+    assert!(
+        module
+            .try_bound_method(&receiver(TypeId::BOOL), next, 0)
+            .is_err()
+    );
+    use verum_vbc::{
+        Instruction,
+        mono::{InstantiationGraph, discover_call_instantiations},
+    };
+    let mut calls = verum_common::List::new();
+    for function in &module.functions {
+        if !module
+            .get_string(function.name)
+            .is_some_and(|name| name.starts_with("core.io."))
+        {
+            continue;
+        }
+        let start = function.bytecode_offset as usize;
+        let bytes = &module.bytecode[start..start + function.bytecode_length as usize];
+        let body = verum_vbc::bytecode::decode_instructions(bytes).unwrap();
+        for pair in body.windows(2) {
+            if let [
+                Instruction::BindMethodReceiver { type_ref },
+                Instruction::CallM { method_id, .. },
+            ] = pair
+                && *method_id == next.0
+                && *type_ref == receiver(TypeId::INT)
+            {
+                discover_call_instantiations(
+                    &module,
+                    pair,
+                    function.func_id_base,
+                    &mut InstantiationGraph::new(),
+                )
+                .expect("an actual retained call needs its dependency's body");
+                calls.push(([pair[0].clone(), pair[1].clone()], function.func_id_base));
+            }
+        }
+    }
+    assert!(
+        !calls.is_empty(),
+        "expected an actual Range<Int> call from an imported body"
+    );
+
+    // A real retained call must need that exact slot. Substituting another
+    // implementation of the same protocol member cannot satisfy it.
+    let mut replaced = 0;
+    for owner in module.types.iter_mut().filter(|ty| ty.id == TypeId::RANGE) {
+        for row in &mut owner.protocols {
+            for id in &mut row.methods {
+                if FunctionId(*id) == signed {
+                    *id = unsigned.0;
+                    replaced += 1;
+                }
+            }
+        }
+    }
+    assert!(replaced > 0);
+    assert!(
+        module
+            .try_bound_method(&receiver(TypeId::INT), next, 0)
+            .is_err()
+    );
+    for (pair, base) in calls {
+        let failure =
+            discover_call_instantiations(&module, &pair, base, &mut InstantiationGraph::new())
+                .expect_err("wrong concrete receiver");
+        assert!(failure.to_string().contains("Iterator.next"), "{failure}");
+    }
+}

@@ -3362,7 +3362,7 @@ impl<'a> ArchiveCtxCache<'a> {
                 target_entries.iter().map(|(_, n)| n).collect::<Vec<_>>(),
             );
         }
-        let decoded = loadcost::timed("decode_entries", || {
+        let mut decoded = loadcost::timed("decode_entries", || {
             decode_archive_entries(archive, &target_entries)
         })?;
         // Split borrows: ctx and next_func_id are separate fields, but
@@ -3394,27 +3394,6 @@ impl<'a> ArchiveCtxCache<'a> {
         let mut registered_ids_by_entry: std::collections::HashMap<String, std::collections::HashSet<u32>> =
             std::collections::HashMap::new();
         let prune_disabled = std::env::var("VERUM_NO_MOUNT_PRUNE").is_ok();
-        let t_register = std::time::Instant::now();
-        for (entry_name, module) in &decoded {
-            // Function side first so Pass 4 (variant ctors) sees
-            // the stable function-id namespace.
-            // SAFETY: ctx and next_func_id are non-overlapping fields
-            // on the same VbcCodegen — splitting via raw pointer keeps
-            // the borrow checker out of the way without breaking
-            // aliasing rules.
-            let next_id_ref: &mut u32 = unsafe { &mut *next_id_ptr };
-            let (func_id_remap, registered_ids) = register_module_filtered(
-                module,
-                entry_name,
-                codegen.ctx_mut(),
-                &wanted,
-                next_id_ref,
-            );
-            fn_modules += 1;
-            registered_ids_by_entry.insert(entry_name.clone(), registered_ids);
-            per_archive_remaps.push((entry_name.clone(), func_id_remap));
-        }
-        loadcost::record("register_filtered", t_register.elapsed());
         // ── UMBRELLA-MOUNT-PRUNE-1: function-granular merge pruning ──
         //
         // `func_id_remap` is TOTAL over each entry's function table (id
@@ -3433,19 +3412,63 @@ impl<'a> ArchiveCtxCache<'a> {
         //
         // NOTE: the keep computation reads the ORIGINAL archive-local
         // glue ids off the unchanged decoded type tables.
-        let keep_by_entry: Option<std::collections::HashMap<String, std::collections::HashSet<u32>>> =
-            if prune_disabled {
-                None
-            } else {
-                Some(loadcost::timed("keep_set_fixpoint", || {
-                    compute_merge_keep_sets(
-                        &decoded,
-                        &registered_ids_by_entry,
-                        &reached_qualified,
-                        &wanted,
-                    )
-                }))
-            };
+        // Preserve the registered names and IDs of every original group.
+        // Extra groups are dependencies of retained calls, not new mounts.
+        // Each nonempty wave adds a previously undecoded archive entry.
+        let primary = decoded.len();
+        let mut registered = 0;
+        let keep_by_entry = loop {
+            let t_register = std::time::Instant::now();
+            for (entry_name, module) in &decoded[registered..] {
+                // Function side first so Pass 4 (variant ctors) sees
+                // the stable function-id namespace.
+                // SAFETY: ctx and next_func_id are non-overlapping fields
+                // on the same VbcCodegen — splitting via raw pointer keeps
+                // the borrow checker out of the way without breaking
+                // aliasing rules.
+                let next_id_ref: &mut u32 = unsafe { &mut *next_id_ptr };
+                let (func_id_remap, registered_ids) = register_module_filtered(
+                    module,
+                    entry_name,
+                    codegen.ctx_mut(),
+                    &wanted,
+                    next_id_ref,
+                );
+                fn_modules += 1;
+                registered_ids_by_entry.insert(entry_name.clone(), registered_ids);
+                per_archive_remaps.push((entry_name.clone(), func_id_remap));
+            }
+            loadcost::record("register_filtered", t_register.elapsed());
+            registered = decoded.len();
+            let mut owners = verum_common::Set::new();
+            let kept = loadcost::timed("keep_set_fixpoint", || {
+                compute_merge_keep_sets(
+                    &decoded,
+                    &registered_ids_by_entry,
+                    &reached_qualified,
+                    &wanted,
+                    &mut owners,
+                    primary,
+                    prune_disabled,
+                )
+            });
+            let needed: verum_common::Set<_> = owners.iter().filter_map(|origin| {
+                graph.baked.entry_index(origin.as_str())
+                    .or_else(|| graph.baked.home_module_of(origin.as_str()))
+            }).collect();
+            let extra: List<_> = archive.index.iter().enumerate()
+                .filter(|(index, entry)| needed.contains(&(*index as u32))
+                    && wanted_module_prefixes.insert(entry.name.clone()))
+                .map(|(index, entry)| (index, entry.name.clone()))
+                .collect();
+            if extra.is_empty() {
+                break (!prune_disabled).then_some(kept);
+            }
+            if std::env::var_os("VERUM_TRACE_DECODE").is_some() {
+                eprintln!("[decode] witness owners={extra:?}");
+            }
+            decoded.extend(decode_archive_entries(archive, extra.as_slice())?);
+        };
         // Type side — push every non-protocol descriptor.  MUST happen
         // before body merge so the body's TypeId remap (consults
         // `codegen.type_name_to_id`) sees the imported descriptors.
@@ -3877,6 +3900,9 @@ impl<'a> ArchiveCtxCache<'a> {
                     &registered_ids_by_entry,
                     &supplemental_seeds,
                     &wanted,
+                    &mut Default::default(),
+                    primary,
+                    false,
                 );
                 for (entry_name, total) in &per_archive_remaps {
                     let k1 = keep1.get(entry_name);
@@ -4216,13 +4242,16 @@ fn install_mount_alias_archive_names(
 /// The fixpoint is demand-driven: only kept bodies are decoded, so the
 /// cost scales with the kept set (~5-8K functions), not the archive.
 ///
-/// Kill switch: callers skip this entirely (and hand the merge the
-/// total remaps) when `VERUM_NO_MOUNT_PRUNE=1`.
+/// With pruning disabled the entire table is a root. Witnesses in
+/// otherwise unselected bodies still need their declaring groups.
 fn compute_merge_keep_sets(
     decoded: &[(String, VbcModule)],
     registered_by_entry: &HashMap<String, HashSet<u32>>,
     reached_names: &HashSet<String>,
     wanted: &HashSet<String>,
+    owners: &mut verum_common::Set<Text>,
+    primary: usize,
+    keep_all: bool,
 ) -> HashMap<String, HashSet<u32>> {
     use verum_vbc::module::FunctionDescriptor;
     use verum_vbc::types::TypeDescriptor;
@@ -4303,7 +4332,7 @@ fn compute_merge_keep_sets(
             if let Some(n) = name_by_id.get(&f.name) {
                 fn_name_by_id.insert(f.id.0, *n);
                 let segs: Vec<&str> = n.split('.').collect();
-                if segs.len() >= 2 {
+                if idx < primary && segs.len() >= 2 {
                     let suffix2 =
                         format!("{}.{}", segs[segs.len() - 2], segs[segs.len() - 1]);
                     methods_by_suffix2.entry(suffix2).or_default().push((idx, f.id.0));
@@ -4461,7 +4490,7 @@ fn compute_merge_keep_sets(
     let mut seen_types: HashSet<(usize, u32)> = HashSet::new();
     macro_rules! keep_type_surface {
         ($idx:expr, $tid:expr) => {
-            if seen_types.insert(($idx, $tid)) {
+            if $idx < primary && seen_types.insert(($idx, $tid)) {
                 if let Some(ty) = aux[$idx].type_by_id.get(&$tid).copied() {
                     for pi in ty.protocols.iter() {
                         for raw in pi.methods.iter().copied() {
@@ -4494,11 +4523,39 @@ fn compute_merge_keep_sets(
         };
     }
 
+    // Extra entries contribute implementation bodies only.  Index their
+    // declared members by implementation scope, never by bare method name.
+    let mut witnesses = Map::<([u8; 32], Text), List<(usize, u32)>>::new();
+    for (idx, (_, module)) in decoded.iter().enumerate().skip(primary) {
+        for owner in &module.types {
+            for row in owner.protocols.iter().chain(&owner.blanket_implementations) {
+                let Some(application) = &row.application else { continue; };
+                let Some(protocol) = module.get_type(TypeId(row.protocol.0)) else { continue; };
+                for member in &protocol.variants {
+                    let Some(&raw) = row.methods.get(member.tag as usize) else { continue; };
+                    let Some(body) = aux[idx].desc_by_id.get(&raw) else { continue; };
+                    if body.source_definition.and_then(|d| d.implementation_scope) != Some(application.scope) {
+                        continue;
+                    }
+                    if let Some(name) = module.get_string(member.name) {
+                        witnesses.entry((application.scope, Text::from(name)))
+                            .or_default().push((idx, raw));
+                    }
+                }
+            }
+        }
+    }
+
     // ---- seeds ----
     for (idx, (entry_name, _module)) in decoded.iter().enumerate() {
         if let Some(reg) = registered_by_entry.get(entry_name) {
             for fid in reg {
                 push_fn!(idx, *fid);
+            }
+        }
+        if keep_all {
+            for id in aux[idx].desc_by_id.keys() {
+                push_fn!(idx, *id);
             }
         }
         let named: Vec<u32> = aux[idx]
@@ -4512,7 +4569,9 @@ fn compute_merge_keep_sets(
         for fid in named {
             push_fn!(idx, fid);
         }
-        // **Type-glue surface of EVERY imported descriptor.**  The
+        // Witness-only groups retain lifecycle glue and explicit protocol
+        // slots via the scope index above. Their unrelated implementations
+        // are not roots. For groups on the original import surface the
         // caller imports ALL type descriptors of every decoded entry
         // (`import_archive_module_types` is unconditional), and each
         // descriptor carries archive-local `drop_fn` / `clone_fn` /
@@ -4531,7 +4590,7 @@ fn compute_merge_keep_sets(
         let glue_tids: Vec<u32> = aux[idx].type_by_id.keys().copied().collect();
         for tid in glue_tids {
             if let Some(ty) = aux[idx].type_by_id.get(&tid).copied() {
-                for pi in ty.protocols.iter() {
+                for pi in ty.protocols.iter().filter(|_| idx < primary) {
                     for raw in pi.methods.iter().copied() {
                         if aux[idx].desc_by_id.contains_key(&raw) {
                             push_fn!(idx, raw);
@@ -4618,7 +4677,9 @@ fn compute_merge_keep_sets(
         }
     }
     for (idx, (_entry_name, _module)) in decoded.iter().enumerate() {
-        let _ = idx;
+        if idx >= primary {
+            continue;
+        }
         // CALLM-KEEP-CLOSURE-1 seed: PRIMITIVE-impl method surface is
         // unconditionally live.  Primitives (Int / Float / Bool / Char /
         // Text / Byte / sized ints) carry NO TypeDescriptor in
@@ -4687,6 +4748,14 @@ fn compute_merge_keep_sets(
                 Err(_) => continue,
             }
         };
+        visit_witness_owners(aux[idx].module, instrs, |origin, scope, member| {
+            owners.insert(Text::from(origin));
+            if let Some(candidates) = witnesses.get(&(scope, Text::from(member))) {
+                for &(target, id) in candidates {
+                    push_fn!(target, id);
+                }
+            }
+        });
         for ins in instrs {
             for func_id in ins.direct_callable_operands() {
                 if let Some(needle) = trace_needle.as_deref() {
@@ -4898,6 +4967,65 @@ fn compute_merge_keep_sets(
             (entry_name.clone(), std::mem::take(&mut keep[idx]))
         })
         .collect()
+}
+
+/// A retained protocol call can cross archive groups even when the
+/// enclosing function was reached only by type glue.  Ask each candidate
+/// implementation where it was declared.  This expands availability only.
+/// Slot ownership and receiver matching stay with the VBC importer.
+fn visit_witness_owners(
+    module: &VbcModule,
+    instructions: &[Instruction],
+    mut require: impl FnMut(&str, [u8; 32], &str),
+) {
+    for pair in instructions.windows(2) {
+        let [witness, Instruction::CallM { method_id, .. }] = pair else {
+            continue;
+        };
+        let receiver = match witness {
+            Instruction::BindMethodReceiver { type_ref } => type_ref,
+            Instruction::BindProtocolReceiver { receiver, .. } => receiver,
+            _ => continue,
+        };
+        let Some((qualifier, member)) = module
+            .get_string(StringId(*method_id))
+            .and_then(|name| name.strip_prefix("dyn:"))
+            .and_then(|name| name.rsplit_once('.'))
+        else {
+            continue;
+        };
+        let Some(head) = receiver.base_type_id().and_then(|id| module.get_type(id)) else {
+            continue;
+        };
+        for row in &head.protocols {
+            let (Some(source), Some(application)) = (&row.source_implementation, &row.application)
+            else {
+                continue;
+            };
+            let Some(protocol) = module.get_type(TypeId(row.protocol.0)) else {
+                continue;
+            };
+            let Some(name) = module.get_string(protocol.name) else {
+                continue;
+            };
+            let origin = protocol
+                .origin_module
+                .and_then(|id| module.get_string(id))
+                .unwrap_or(&module.name);
+            let identity = verum_vbc::module::qualify_module_name(origin, name);
+            if qualifier
+                .split('+')
+                .map(str::trim)
+                .any(|q| q == identity || (!q.contains('.') && q == name))
+                && protocol
+                    .variants
+                    .iter()
+                    .any(|v| module.get_string(v.name) == Some(member))
+            {
+                require(source.origin_module(), application.scope, member);
+            }
+        }
+    }
 }
 
 /// UMBRELLA-MOUNT-PRUNE-1: harvest a decoded module's cross-module

@@ -42,8 +42,15 @@ fn named_external_glue_is_kept_by_exact_declaring_file_identity() {
         if reversed {
             decoded.reverse();
         }
-        let keep =
-            compute_merge_keep_sets(&decoded, &HashMap::new(), &HashSet::new(), &HashSet::new());
+        let keep = compute_merge_keep_sets(
+            &decoded,
+            &HashMap::new(),
+            &HashSet::new(),
+            &HashSet::new(),
+            &mut Default::default(),
+            decoded.len(),
+            false,
+        );
         assert_eq!(keep["alpha"], HashSet::from([0, 1]));
         assert!(
             keep["beta"].is_empty(),
@@ -58,7 +65,15 @@ fn missing_qualified_glue_does_not_borrow_an_ancestor_or_sibling() {
         owner("beta"),
         consumer("alpha.child.memory"),
     ];
-    let keep = compute_merge_keep_sets(&decoded, &HashMap::new(), &HashSet::new(), &HashSet::new());
+    let keep = compute_merge_keep_sets(
+        &decoded,
+        &HashMap::new(),
+        &HashSet::new(),
+        &HashSet::new(),
+        &mut Default::default(),
+        decoded.len(),
+        false,
+    );
     assert!(keep["alpha"].is_empty());
     assert!(keep["beta"].is_empty());
 }
