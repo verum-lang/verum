@@ -432,6 +432,26 @@ impl VbcCodegen {
                 && !crate::stub_ranges::is_stub_id(*id)
                 && self.declared_callable_descriptors.contains_key(&FunctionId(*id))
         };
+        // Stage IDs are only a namespace. A forward and the body replacing
+        // it must witness the very same source definition and receiver.
+        let proves_replacement = |row: &crate::types::ProtocolImpl, before, after| {
+            let Some(head) = &row.application else { return false };
+            let Some(previous) = self.declared_callable_descriptors.get(&FunctionId(before)) else { return false };
+            let Some(local) = self.declared_callable_descriptors.get(&FunctionId(after)) else { return false };
+            previous.has_source_body && local.has_source_body
+                && previous.source_definition.is_some_and(|identity| {
+                    identity.implementation_scope == Some(head.scope)
+                        && local.source_definition == Some(identity)
+                })
+                && previous.origin_module == local.origin_module
+                && previous.parent_type == local.parent_type
+                && previous.declaration_identity.is_some()
+                && previous.declaration_identity == local.declaration_identity
+                && previous.source_receiver.is_some()
+                && previous.source_receiver == local.source_receiver
+                && previous.source_signature.is_some()
+                && previous.source_signature == local.source_signature
+        };
         for ty in &mut self.types {
             if !resolved.is_empty() {
                 for implementation in &mut ty.protocols {
@@ -456,6 +476,7 @@ impl VbcCodegen {
             super::protocol_attachments::prune_superseded_provisional_protocol_rows(
                 ty,
                 &has_local_callable,
+                &proves_replacement,
             );
         }
     }

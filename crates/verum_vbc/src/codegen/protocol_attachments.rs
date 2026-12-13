@@ -38,38 +38,51 @@ impl ImplementationAttachment {
         }
     }
 }
-/// A bootstrap interface can contribute the same source row with provisional
-/// function IDs. Only a complete local definition of that very declaration can
-/// replace it. Distinct local bodies and conflicting associated facts stay visible.
+/// A conditional default can be inapplicable to this implementation. Matching
+/// absent slots carry no code; they do not prevent an explicit forward method
+/// from being superseded by the same definition in the declaring unit.
 pub(super) fn prune_superseded_provisional_protocol_rows(
     target: &mut TypeDescriptor,
     is_local: impl Fn(&u32) -> bool,
+    proves_replacement: impl Fn(&ProtocolImpl, u32, u32) -> bool,
 ) {
-    let completed = |row: &ProtocolImpl| !row.methods.is_empty() && row.methods.iter().all(&is_local);
-    if target.protocols.len() > 1 && target.protocols.iter().any(|row| !completed(row)) {
-        let mut definitions: std::collections::HashMap<_, Vec<_>> = std::collections::HashMap::new();
-        for row in target.protocols.iter().filter(|row| completed(row)) {
-            if let Some(source) = &row.source_implementation {
-                definitions.entry((row.protocol, source)).or_default().push(row);
-            }
-        }
-        let keep: Vec<_> = target.protocols.iter().map(|row| {
-            if completed(row) || row.methods.is_empty() { return true; }
-            let matches = row.source_implementation.as_ref()
-                .and_then(|source| definitions.get(&(row.protocol, source)));
-            !matches.is_some_and(|candidates| candidates.iter().any(|definition| {
-                row.application == definition.application
-                    && row.protocol_args_text == definition.protocol_args_text
-                    && row.associated_types == definition.associated_types
-                    && row.type_param_fn_bounds == definition.type_param_fn_bounds
-                    && row.methods.len() == definition.methods.len()
-                    && row.methods.iter().zip(&definition.methods)
-                        .all(|(before, after)| !is_local(before) || before == after)
-            }))
-        }).collect();
-        let mut keep = keep.into_iter();
-        target.protocols.retain(|_| keep.next().expect("one decision per protocol row"));
+    use verum_common::{List, Map};
+    let complete = |row: &ProtocolImpl| row.methods.iter().all(&is_local);
+    if target.protocols.len() < 2 || target.protocols.iter().all(complete) {
+        return;
     }
+    let mut definitions: Map<_, List<_>> = Map::new();
+    for row in &target.protocols {
+        if let Some(source) = &row.source_implementation
+            && row.methods.iter().any(&is_local)
+            && row.methods.iter().all(|id| *id == u32::MAX || is_local(id))
+        {
+            definitions.entry((row.protocol, source)).or_default().push(row);
+        }
+    }
+    let keep: List<_> = target.protocols.iter().map(|row| {
+        if complete(row) { return true; }
+        let matches = row.source_implementation.as_ref()
+            .and_then(|source| definitions.get(&(row.protocol, source)));
+        !matches.is_some_and(|candidates| candidates.iter().any(|definition| {
+            row.application == definition.application
+                && row.protocol_args_text == definition.protocol_args_text
+                && row.associated_types == definition.associated_types
+                && row.type_param_fn_bounds == definition.type_param_fn_bounds
+                && row.methods.len() == definition.methods.len()
+                && row.methods != definition.methods
+                && row.methods.iter().zip(&definition.methods).all(|(before, after)| {
+                    before == after || (!is_local(before) && is_local(after)
+                        && if *before == u32::MAX {
+                            complete(definition)
+                        } else {
+                            proves_replacement(definition, *before, *after)
+                        })
+                })
+        }))
+    }).collect();
+    let mut keep = keep.into_iter();
+    target.protocols.retain(|_| keep.next().expect("one decision per protocol row"));
 }
 
 pub(super) fn finish_protocol_slots(
@@ -77,7 +90,17 @@ pub(super) fn finish_protocol_slots(
     functions: &std::collections::HashMap<u32, u32>,
     external_band: &std::collections::HashMap<u32, u32>,
 ) {
-    prune_superseded_provisional_protocol_rows(target, |id| *id != u32::MAX && functions.contains_key(id));
+    // Final relocation has no source definitions. Only a named, linkable
+    // external can be displaced here, and only by a complete local row.
+    prune_superseded_provisional_protocol_rows(
+        target,
+        |id| *id != u32::MAX && functions.contains_key(id),
+        |definition, before, _| {
+            !definition.methods.contains(&u32::MAX)
+                && external_band.get(&before)
+                    .is_some_and(|id| !crate::stub_ranges::is_remap_poison(*id))
+        },
+    );
     for row in target.protocols.iter_mut().chain(&mut target.blanket_implementations) {
         for slot in &mut row.methods {
             if *slot == u32::MAX || crate::stub_ranges::is_stub_id(*slot) {
