@@ -926,36 +926,22 @@ fn coop_wait(
     readable: bool,
     timeout_ms: i64,
 ) -> i64 {
-    if timeout_ms == 0 {
+    if !(0..=i64::from(i32::MAX)).contains(&fd) {
+        return -1;
+    }
+    if timeout_ms <= 0 {
         return if readable { io_wait_readable(fd, 0) } else { io_wait_writable(fd, 0) };
     }
-    // Beyond max depth, fall back to plain blocking — preserves
-    // correctness while preventing unbounded recursion in
-    // pathological many-task scenarios.
-    if state.coop_pump_depth >= MAX_COOP_PUMP_DEPTH {
-        return if readable {
-            io_wait_readable(fd, timeout_ms)
-        } else {
-            io_wait_writable(fd, timeout_ms)
-        };
-    }
 
-    let deadline = std::time::Instant::now()
-        + Duration::from_millis(timeout_ms.max(0) as u64);
-
+    // Measure elapsed time so that even Int.MAX never overflows an Instant.
+    // At the nesting limit, keep the deadline but stop pumping further tasks.
+    let start = std::time::Instant::now();
+    let timeout = Duration::from_millis(timeout_ms as u64);
+    let pump = state.coop_pump_depth < MAX_COOP_PUMP_DEPTH;
+    let limit = if pump { COOP_PUMP_SLICE_MS } else { i64::from(i32::MAX) };
+    let mut remaining = timeout;
     loop {
-        let now = std::time::Instant::now();
-        if now >= deadline {
-            return 0; // timeout
-        }
-        let remaining = deadline - now;
-        // Per-slice wait — short enough to interleave task pumps
-        // responsively, never longer than the user-requested
-        // remainder of the deadline.
-        let slice_ms = remaining
-            .as_millis()
-            .min(COOP_PUMP_SLICE_MS as u128)
-            .max(1) as i64;
+        let slice_ms = remaining.as_millis().min(limit as u128).max(1) as i64;
         let r = if readable {
             io_wait_readable(fd, slice_ms)
         } else {
@@ -964,18 +950,18 @@ fn coop_wait(
         match r {
             1 => return 1, // ready
             0 => {
-                // Slice timed out — try to drain ONE pending task.
-                // Bound by depth counter to prevent stack overflow.
-                state.coop_pump_depth += 1;
-                let _pumped = pump_one_ready_task(state);
-                state.coop_pump_depth -= 1;
-                if state.blocking_pools.has_dispatch_error() {
-                    // The intrinsic boundary forwards the worker's original
-                    // error before publishing any socket result to its caller.
-                    return -1;
+                if pump {
+                    state.coop_pump_depth += 1;
+                    let _pumped = pump_one_ready_task(state);
+                    state.coop_pump_depth -= 1;
+                    if state.blocking_pools.has_dispatch_error() {
+                        return -1;
+                    }
                 }
-                // Loop continues; deadline check at the top exits
-                // when the user-requested total timeout elapses.
+                remaining = timeout.saturating_sub(start.elapsed());
+                if remaining.is_zero() {
+                    return 0;
+                }
             }
             other => return other, // -1 reactor error
         }

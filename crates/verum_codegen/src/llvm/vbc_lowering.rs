@@ -755,6 +755,7 @@ pub struct VbcToLlvmLowering<'ctx> {
     /// declaration pass, avoiding O(F²) HashMap cloning across functions.
     functions_arc: Option<std::sync::Arc<HashMap<u32, FunctionValue<'ctx>>>>,
     signal_runtime: std::cell::OnceCell<FunctionValue<'ctx>>,
+    readiness_runtime: std::cell::OnceCell<FunctionValue<'ctx>>,
     x25519_runtime: std::cell::OnceCell<FunctionValue<'ctx>>,
     float_math_runtime: std::cell::OnceCell<[FunctionValue<'ctx>; 2]>,
     retained_counters: std::cell::OnceCell<super::retained_counter::EmittedCounters<'ctx>>,
@@ -1007,6 +1008,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             functions: HashMap::new(),
             functions_arc: None,
             signal_runtime: Default::default(),
+            readiness_runtime: Default::default(),
             x25519_runtime: Default::default(),
             float_math_runtime: Default::default(),
             retained_counters: Default::default(),
@@ -1429,7 +1431,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                         return Err(LlvmLoweringError::TypeLowering(message));
                     }
                     let body = verum_vbc::intrinsics::expand::expand_intrinsic_wrapper(intr.intrinsic)
-                        .ok_or_else(|| LlvmLoweringError::internal("missing unary opcode expansion"))?;
+                        .ok_or_else(|| LlvmLoweringError::internal("missing registered opcode expansion"))?;
                     let mut desc = func_desc.clone();
                     desc.register_count = body.register_count;
                     self.lower_vbc_function(vbc_module, &VbcFunction::new(desc, body.instructions))?;
@@ -2863,6 +2865,8 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             func_name,
         );
         ctx.signal_runtime = Some(&self.signal_runtime);
+        ctx.readiness_runtime = Some(&self.readiness_runtime);
+        ctx.body_register_count = Some(vbc_func.descriptor.register_count);
         ctx.x25519_runtime = Some(&self.x25519_runtime);
         ctx.float_math_runtime = Some(&self.float_math_runtime);
         ctx.callable_entries = Some(&self.callable_entries);

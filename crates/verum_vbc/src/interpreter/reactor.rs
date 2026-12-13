@@ -437,7 +437,7 @@ fn wait(fd: i64, kind: InterestKind, timeout: Duration) -> WaitOutcome {
     if !reactor.healthy.load(Ordering::Acquire) {
         return WaitOutcome::Error;
     }
-    if fd < 0 {
+    if fd < 0 || fd > i64::from(i32::MAX) {
         return WaitOutcome::Error;
     }
     let shard_idx = shard_for(fd);

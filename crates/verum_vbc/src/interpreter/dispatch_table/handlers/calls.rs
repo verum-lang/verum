@@ -2700,24 +2700,6 @@ fn try_dispatch_intrinsic_named(
 
         // --- VBC-NET-RT-2 + VBC-COOP-SCHED-1: reactor-backed,
         //     cooperatively-scheduled timeout-bound I/O ---
-        // Generic readiness primitives.  At the intrinsic boundary
-        // we use the COOPERATIVE variants — they pump pending
-        // ready tasks during the wait, so a Verum task parked on
-        // I/O doesn't starve concurrent tasks.  Direct Rust callers
-        // that want plain blocking behaviour reach for the non-
-        // _coop variants in net_runtime directly.
-        "__io_wait_readable_raw" | "io_wait_readable" => {
-            let fd = get_i64_arg(state, 0);
-            let timeout_ms = get_i64_arg(state, 1);
-            let r = super::net_runtime::io_wait_readable_coop(state, fd, timeout_ms);
-            Ok(Some(Value::from_i64(r)))
-        }
-        "__io_wait_writable_raw" | "io_wait_writable" => {
-            let fd = get_i64_arg(state, 0);
-            let timeout_ms = get_i64_arg(state, 1);
-            let r = super::net_runtime::io_wait_writable_coop(state, fd, timeout_ms);
-            Ok(Some(Value::from_i64(r)))
-        }
         // Timeout-bound TCP/UDP variants.  Status codes:
         //   >0 = bytes transferred / new fd
         //   0  = empty body (UDP zero-length / no-op)

@@ -236,7 +236,9 @@ pub const VERSION_MAJOR: u16 = 2;
 /// VBC 2.143 adds scalar-width volatile block transfers.
 /// VBC 2.144 permits dictionary references in large lexical type environments.
 /// VBC 2.145 preserves the issuing type of a Shared payload through erasure.
-pub const VERSION_MINOR: u16 = 145;
+/// VBC 2.146 registers readable and writable descriptor waits under SysExtended.
+pub const VERSION_MINOR: u16 = 146;
+pub const IO_READINESS_VERSION: u16 = 146;
 pub const SHARED_SLOT_VERSION: u16 = 145;
 /// First minor that can read dictionary-backed declaration type bindings.
 pub const INDEXED_BINDINGS_VERSION: u16 = 144;

@@ -8,6 +8,7 @@ mod ffi_callback;
 mod x25519;
 mod structural_context;
 mod control_hint;
+mod io_readiness;
 mod ranked_closure;
 use verum_llvm::types::{BasicMetadataTypeEnum, BasicType, BasicTypeEnum};
 use verum_llvm::values::{BasicMetadataValueEnum, BasicValue, BasicValueEnum, FunctionValue, IntValue, PointerValue};
@@ -13646,7 +13647,7 @@ fn lower_call<'ctx>(
         || intrinsic_key == "udp_send"
         || intrinsic_key == "udp_recv"
         || intrinsic_key == "udp_close"
-        // Timeout-bound + readiness intrinsics (interpreter↔AOT parity).
+        // Timeout-bound networking intrinsics.
         // The runtime helpers (`verum_tcp_recv_timeout`, …) are
         // emitted unconditionally in `emit_networking`; here we just
         // wire call sites to invoke them.
@@ -13655,8 +13656,6 @@ fn lower_call<'ctx>(
         || intrinsic_key == "tcp_accept_timeout"
         || intrinsic_key == "tcp_connect_timeout"
         || intrinsic_key == "udp_recv_timeout"
-        || intrinsic_key == "io_wait_readable"
-        || intrinsic_key == "io_wait_writable"
     {
         let i64_type = ctx.types().i64_type();
         let ptr_type = ctx.types().ptr_type();
@@ -14368,38 +14367,6 @@ fn lower_call<'ctx>(
                     .unwrap_or_else(|| i64_type.const_int(0, false).into());
                 ctx.set_register(dst.0, result);
                 ctx.mark_text_register(dst.0);
-                return Ok(());
-            }
-
-            "io_wait_readable" => {
-                let fd_val = as_i64(ctx, ctx.get_register(args.start.0)?, "iwr_fd")?;
-                let to_val = as_i64(ctx, ctx.get_register(args.start.0 + 1)?, "iwr_to")?;
-                let fn_type = i64_type.fn_type(&[i64_type.into(), i64_type.into()], false);
-        let helper = super::error::get_or_declare_function(module, "verum_io_wait_readable", fn_type);
-                let result = ctx
-                    .builder()
-                    .build_call(helper, &[fd_val.into(), to_val.into()], "iwr_r")
-                    .or_llvm_err()?
-                    .try_as_basic_value()
-                    .basic()
-                    .unwrap_or_else(|| i64_type.const_int(0, false).into());
-                ctx.set_register(dst.0, result);
-                return Ok(());
-            }
-
-            "io_wait_writable" => {
-                let fd_val = as_i64(ctx, ctx.get_register(args.start.0)?, "iww_fd")?;
-                let to_val = as_i64(ctx, ctx.get_register(args.start.0 + 1)?, "iww_to")?;
-                let fn_type = i64_type.fn_type(&[i64_type.into(), i64_type.into()], false);
-        let helper = super::error::get_or_declare_function(module, "verum_io_wait_writable", fn_type);
-                let result = ctx
-                    .builder()
-                    .build_call(helper, &[fd_val.into(), to_val.into()], "iww_r")
-                    .or_llvm_err()?
-                    .try_as_basic_value()
-                    .basic()
-                    .unwrap_or_else(|| i64_type.const_int(0, false).into());
-                ctx.set_register(dst.0, result);
                 return Ok(());
             }
 
@@ -32594,6 +32561,8 @@ fn lower_sys_extended<'ctx>(
 ) -> Result<()> {
     let sub_opcode = SysSubOpcode::from_byte(sub_op);
     match sub_opcode {
+        Some(SysSubOpcode::IoWaitReadable) => io_readiness::lower(ctx, operands, true),
+        Some(SysSubOpcode::IoWaitWritable) => io_readiness::lower(ctx, operands, false),
         Some(SysSubOpcode::LinuxSignalWatch) => {
             use verum_vbc::signal_watch::SignalWatchOp;
             let (op, dst, arg) = SignalWatchOp::decode_operands(operands)

@@ -29,6 +29,42 @@ fn sys_extended_body(
     sub_op_byte: u8,
 ) -> InterpreterResult<DispatchResult> {
     match SysSubOpcode::from_byte(sub_op_byte) {
+        Some(op @ (SysSubOpcode::IoWaitReadable | SysSubOpcode::IoWaitWritable)) => {
+            let pc = state.pc() as usize;
+            let invalid = |message: &str| InterpreterError::InvalidBytecode {
+                pc,
+                message: message.to_string(),
+            };
+            if state.module.header.version_minor < crate::format::IO_READINESS_VERSION {
+                return Err(invalid("descriptor waits require VBC 2.146"));
+            }
+            let [dst, fd, timeout] = super::bytecode_io::read_operand(state, |bytes, cursor| {
+                let registers = crate::encoding::decode_io_wait_operands(&bytes[*cursor..])?;
+                *cursor = bytes.len();
+                Ok(registers)
+            })?;
+            let frame = state.call_stack.current().ok_or_else(|| invalid("missing descriptor wait frame"))?;
+            let function = state.module.get_function(frame.function)
+                .ok_or_else(|| invalid("missing descriptor wait function"))?;
+            if [dst, fd, timeout].iter().any(|reg| reg.0 >= function.register_count) {
+                return Err(invalid("invalid descriptor wait operands"));
+            }
+            let read_int = |reg| {
+                state.get_reg(reg).try_as_i64().ok_or(InterpreterError::TypeMismatch {
+                    expected: "Int", got: "non-Int", operation: "descriptor wait",
+                })
+            };
+            let fd = read_int(fd)?;
+            let timeout_ms = read_int(timeout)?;
+            let status = if op == SysSubOpcode::IoWaitReadable {
+                super::net_runtime::io_wait_readable_coop(state, fd, timeout_ms)
+            } else {
+                super::net_runtime::io_wait_writable_coop(state, fd, timeout_ms)
+            };
+            state.blocking_pools.check_dispatch()?;
+            state.set_reg(dst, Value::from_i64(status));
+            Ok(DispatchResult::Continue)
+        }
         Some(SysSubOpcode::LinuxSignalWatch) => {
             let byte = super::bytecode_io::read_u8(state)?;
             let op = crate::signal_watch::SignalWatchOp::decode(byte).ok_or_else(|| InterpreterError::InvalidBytecode {

@@ -4629,15 +4629,13 @@ impl<'ctx> PlatformIR<'ctx> {
         self.emit_udp_send_text(module)?;
         self.emit_udp_recv_text(module)?;
         self.emit_udp_close(module)?;
-        // Timeout-bound + readiness intrinsics — close interpreter↔AOT
+        // Timeout-bound intrinsics — close interpreter↔AOT
         // parity for `core/intrinsics/runtime/os.vr` net helpers.
         self.emit_tcp_recv_timeout(module)?;
         self.emit_tcp_send_timeout(module)?;
         self.emit_tcp_accept_timeout(module)?;
         self.emit_tcp_connect_timeout(module)?;
         self.emit_udp_recv_timeout(module)?;
-        self.emit_io_wait_readable(module)?;
-        self.emit_io_wait_writable(module)?;
         Ok(())
     }
 
@@ -5839,181 +5837,6 @@ impl<'ctx> PlatformIR<'ctx> {
             .or_llvm_err()?
             .basic_value_or("expected basic value")?;
         builder.build_return(Some(&result)).or_llvm_err()?;
-        Ok(())
-    }
-
-    /// verum_io_wait_readable(fd: i64, timeout_ms: i64) -> i64
-    ///
-    /// Returns: 1 = readable, 0 = timeout, -1 = error/EOF.
-    ///
-    /// Implementation: SO_RCVTIMEO + `recv(fd, &b, 1, MSG_PEEK)`.
-    /// MSG_PEEK doesn't consume bytes, so the caller's subsequent
-    /// recv reads the same data.  `recv` returns 1 if data is
-    /// available, 0 on EOF, -1 on timeout (errno=EAGAIN) — we map
-    /// to {1, -1, 0} respectively to match the interpreter contract
-    /// in `net_runtime::io_wait_readable_coop`.
-    fn emit_io_wait_readable(&self, module: &Module<'ctx>) -> super::error::Result<()> {
-        let ctx = self.context;
-        let i64_type = ctx.i64_type();
-        let i32_type = ctx.i32_type();
-        let i8_type = ctx.i8_type();
-        let fn_type = i64_type.fn_type(&[i64_type.into(), i64_type.into()], false);
-        if aot_trace_runtime_enabled() { eprintln!("[platform-ir]   net:verum_io_wait_readable"); }
-        let func = self.get_or_declare_fn(module, "verum_io_wait_readable", fn_type);
-        if func.count_basic_blocks() > 0 {
-            return Ok(());
-        }
-
-        let builder = ctx.create_builder();
-        let entry = ctx.append_basic_block(func, "entry");
-        let bb_eof = ctx.append_basic_block(func, "eof");
-        let bb_timeout = ctx.append_basic_block(func, "timeout");
-        let bb_ready = ctx.append_basic_block(func, "ready");
-        let bb_check_neg = ctx.append_basic_block(func, "check_neg");
-        let bb_check_zero = ctx.append_basic_block(func, "check_zero");
-
-        builder.position_at_end(entry);
-        let fd = func
-            .get_nth_param(0)
-            .or_internal("missing param 0")?
-            .into_int_value();
-        let timeout_ms = func
-            .get_nth_param(1)
-            .or_internal("missing param 1")?
-            .into_int_value();
-
-        let (sol, rcv, _snd) = self.target_socket_timeout_consts(module);
-        self.emit_setsockopt_timeval_ms(module, &builder, fd, sol, rcv, timeout_ms)?;
-
-        // 1-byte peek buffer
-        let peek_buf = builder.build_alloca(i8_type, "peek").or_llvm_err()?;
-        // MSG_PEEK = 0x2 on both Linux and Darwin.
-        let recv_fn = module.get_function("recv").or_missing_fn("recv")?;
-        let n = self.call_native_i64(
-            &builder,
-            recv_fn,
-            &[
-                fd.into(),
-                peek_buf.into(),
-                i64_type.const_int(1, false).into(),
-                i64_type.const_int(2, false).into(),
-            ],
-            "n",
-        )?;
-        let _ = i32_type; // suppress unused
-
-        // n > 0 → ready; n == 0 → EOF; n < 0 → timeout (we don't
-        // distinguish EAGAIN from other errors here — both produce
-        // 0 in our return contract since the caller will retry or
-        // surface the error via a separate mechanism).
-        let is_pos = builder
-            .build_int_compare(IntPredicate::SGT, n, i64_type.const_zero(), "ip")
-            .or_llvm_err()?;
-        builder
-            .build_conditional_branch(is_pos, bb_ready, bb_check_zero)
-            .or_llvm_err()?;
-
-        builder.position_at_end(bb_check_zero);
-        let is_zero = builder
-            .build_int_compare(IntPredicate::EQ, n, i64_type.const_zero(), "iz")
-            .or_llvm_err()?;
-        builder
-            .build_conditional_branch(is_zero, bb_eof, bb_check_neg)
-            .or_llvm_err()?;
-
-        builder.position_at_end(bb_check_neg);
-        // Negative — timeout (or other recv error). Map to 0
-        // ("not ready / timed out") to match the interpreter's
-        // io_wait_readable_coop contract.
-        builder
-            .build_unconditional_branch(bb_timeout)
-            .or_llvm_err()?;
-
-        builder.position_at_end(bb_ready);
-        builder
-            .build_return(Some(&i64_type.const_int(1, false)))
-            .or_llvm_err()?;
-
-        builder.position_at_end(bb_eof);
-        builder
-            .build_return(Some(&i64_type.const_all_ones())) // -1
-            .or_llvm_err()?;
-
-        builder.position_at_end(bb_timeout);
-        builder
-            .build_return(Some(&i64_type.const_zero()))
-            .or_llvm_err()?;
-        Ok(())
-    }
-
-    /// verum_io_wait_writable(fd: i64, timeout_ms: i64) -> i64
-    ///
-    /// Returns: 1 = writable, 0 = timeout, -1 = error.
-    ///
-    /// Implementation: SO_SNDTIMEO + `send(fd, _, 0, MSG_DONTWAIT)`
-    /// to probe writability without enqueuing data.  `send` of 0
-    /// bytes returns 0 if the socket is writable (or the kernel
-    /// accepts an empty send), -1 on EAGAIN/error.  We map to
-    /// {1 if n >= 0, 0 if EAGAIN-like}.  Imperfect — a true
-    /// poll(POLLOUT) is the correct primitive; this is the
-    /// pragmatic shim that matches `io_wait_readable`'s structure.
-    fn emit_io_wait_writable(&self, module: &Module<'ctx>) -> super::error::Result<()> {
-        let ctx = self.context;
-        let i64_type = ctx.i64_type();
-        let i8_type = ctx.i8_type();
-        let fn_type = i64_type.fn_type(&[i64_type.into(), i64_type.into()], false);
-        if aot_trace_runtime_enabled() { eprintln!("[platform-ir]   net:verum_io_wait_writable"); }
-        let func = self.get_or_declare_fn(module, "verum_io_wait_writable", fn_type);
-        if func.count_basic_blocks() > 0 {
-            return Ok(());
-        }
-
-        let builder = ctx.create_builder();
-        let entry = ctx.append_basic_block(func, "entry");
-        let bb_writable = ctx.append_basic_block(func, "writable");
-        let bb_timeout = ctx.append_basic_block(func, "timeout");
-
-        builder.position_at_end(entry);
-        let fd = func
-            .get_nth_param(0)
-            .or_internal("missing param 0")?
-            .into_int_value();
-        let timeout_ms = func
-            .get_nth_param(1)
-            .or_internal("missing param 1")?
-            .into_int_value();
-
-        let (sol, _rcv, snd) = self.target_socket_timeout_consts(module);
-        self.emit_setsockopt_timeval_ms(module, &builder, fd, sol, snd, timeout_ms)?;
-
-        let buf = builder.build_alloca(i8_type, "wb").or_llvm_err()?;
-        let send_fn = module.get_function("send").or_missing_fn("send")?;
-        let n = self.call_native_i64(
-            &builder,
-            send_fn,
-            &[
-                fd.into(),
-                buf.into(),
-                i64_type.const_zero().into(),
-                i64_type.const_int(0, false).into(),
-            ],
-            "n",
-        )?;
-        let is_ok = builder
-            .build_int_compare(IntPredicate::SGE, n, i64_type.const_zero(), "iok")
-            .or_llvm_err()?;
-        builder
-            .build_conditional_branch(is_ok, bb_writable, bb_timeout)
-            .or_llvm_err()?;
-
-        builder.position_at_end(bb_writable);
-        builder
-            .build_return(Some(&i64_type.const_int(1, false)))
-            .or_llvm_err()?;
-        builder.position_at_end(bb_timeout);
-        builder
-            .build_return(Some(&i64_type.const_zero()))
-            .or_llvm_err()?;
         Ok(())
     }
 

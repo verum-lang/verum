@@ -234,6 +234,17 @@ fn transfer(
         I::SetF { .. } => facts.retain(|slot, origins| !exposed.contains(slot)
             && origins.as_slice() == [Origin::IndexedPlace]),
         I::SysExtended { sub_op, operands }
+            if matches!(verum_vbc::instruction::SysSubOpcode::from_byte(*sub_op),
+                Some(verum_vbc::instruction::SysSubOpcode::IoWaitReadable
+                    | verum_vbc::instruction::SysSubOpcode::IoWaitWritable)) =>
+        {
+            if let Ok([dst, _, _]) = verum_vbc::encoding::decode_io_wait_operands(operands) {
+                facts.remove(&dst);
+            } else {
+                facts.clear();
+            }
+        }
+        I::SysExtended { sub_op, operands }
             if verum_vbc::instruction::SysSubOpcode::from_byte(*sub_op)
                 == Some(verum_vbc::instruction::SysSubOpcode::LinuxSignalWatch) =>
         {

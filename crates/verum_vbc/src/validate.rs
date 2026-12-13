@@ -1249,6 +1249,23 @@ impl<'a> Validator<'a> {
             Instruction::SysExtended { sub_op, operands } => {
                 use crate::instruction::SysSubOpcode;
                 let Some(operation) = SysSubOpcode::from_byte(*sub_op) else { return };
+                if matches!(operation, SysSubOpcode::IoWaitReadable | SysSubOpcode::IoWaitWritable) {
+                    if self.module.header.version_minor < crate::format::IO_READINESS_VERSION {
+                        self.errors.push(VbcError::InvalidInstructionEncoding {
+                            offset: instr_start,
+                            reason: "descriptor waits require VBC 2.146".into(),
+                        });
+                    }
+                    match crate::encoding::decode_io_wait_operands(operands) {
+                        Ok(registers) => {
+                            for reg in registers {
+                                self.check_reg(reg, max_reg, &func_name);
+                            }
+                        }
+                        Err(error) => self.errors.push(error),
+                    }
+                    return;
+                }
                 let Some(count) = operation.context_register_count() else { return };
                 let required = match operation {
                     SysSubOpcode::ContextSlotGetPointer | SysSubOpcode::ContextSlotSetPointer =>

@@ -1703,7 +1703,9 @@ impl Intrinsic {
             CodegenStrategy::IntegerConstant(_) => Some((&[], INT)),
             CodegenStrategy::SystemRegisters(SysSubOpcode::ContextSlotGet | SysSubOpcode::ContextSlotClear) =>
                 Some((&[INT], INT)),
-            CodegenStrategy::SystemRegisters(SysSubOpcode::ContextSlotSet) => Some((&[INT, INT], INT)),
+            CodegenStrategy::SystemRegisters(
+                SysSubOpcode::ContextSlotSet | SysSubOpcode::IoWaitReadable | SysSubOpcode::IoWaitWritable,
+            ) => Some((&[INT, INT], INT)),
             CodegenStrategy::SystemRegisters(SysSubOpcode::ContextSlotGetPointer) => Some((&[INT], RawBytePointer)),
             CodegenStrategy::SystemRegisters(SysSubOpcode::ContextSlotSetPointer) => Some((&[INT, RawBytePointer], INT)),
             CodegenStrategy::SystemRegisters(SysSubOpcode::ContextFramePush | SysSubOpcode::ContextFramePop
@@ -4389,6 +4391,29 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
         strategy: CodegenStrategy::OpcodeWithMode(Opcode::SyscallLinux, 6),
         mlir_op: Some("verum.sys.syscall"),
         doc: "Raw syscall with 6 arguments",
+    },
+    // =========================================================================
+    // Descriptor readiness
+    // =========================================================================
+    Intrinsic {
+        name: "io_wait_readable",
+        category: IntrinsicCategory::Syscall,
+        hints: &[IntrinsicHint::IoEffect],
+        param_count: 2,
+        return_count: 1,
+        strategy: CodegenStrategy::SystemRegisters(crate::instruction::SysSubOpcode::IoWaitReadable),
+        mlir_op: None,
+        doc: "Wait for descriptor readability, returning 1 for ready, 0 for timeout or -1 for error",
+    },
+    Intrinsic {
+        name: "io_wait_writable",
+        category: IntrinsicCategory::Syscall,
+        hints: &[IntrinsicHint::IoEffect],
+        param_count: 2,
+        return_count: 1,
+        strategy: CodegenStrategy::SystemRegisters(crate::instruction::SysSubOpcode::IoWaitWritable),
+        mlir_op: None,
+        doc: "Wait for descriptor writability, returning 1 for ready, 0 for timeout or -1 for error",
     },
     // =========================================================================
     // TLS Intrinsics

@@ -5429,6 +5429,10 @@ pub enum SysSubOpcode {
     ContextSlotGetPointer = 0x3b,
     /// Store a raw pointer without converting its managed carrier to an integer.
     ContextSlotSetPointer = 0x3c,
+    /// Wait for a readable descriptor. Registers are status, descriptor and timeout in ms.
+    IoWaitReadable = 0x3d,
+    /// Wait for a writable descriptor with the same register layout.
+    IoWaitWritable = 0x3e,
     // 0x3D-0x3F  RESERVED for execution environment operations.
     // 0x40-0xFF  RESERVED.
 }
@@ -5462,6 +5466,8 @@ impl SysSubOpcode {
             0x3a => Some(Self::ContextFramePop),
             0x3b => Some(Self::ContextSlotGetPointer),
             0x3c => Some(Self::ContextSlotSetPointer),
+            0x3d => Some(Self::IoWaitReadable),
+            0x3e => Some(Self::IoWaitWritable),
             _ => None,
         }
     }
@@ -17900,7 +17906,7 @@ mod tests {
         );
         assert_eq!(
             sweep(SysSubOpcode::from_byte, SysSubOpcode::to_byte),
-            25,
+            27,
             "SysSubOpcode variant count drift"
         );
         for (byte, operation) in [
@@ -17915,6 +17921,8 @@ mod tests {
             (0x3a, SysSubOpcode::ContextFramePop),
             (0x3b, SysSubOpcode::ContextSlotGetPointer),
             (0x3c, SysSubOpcode::ContextSlotSetPointer),
+            (0x3d, SysSubOpcode::IoWaitReadable),
+            (0x3e, SysSubOpcode::IoWaitWritable),
         ] {
             assert_eq!(SysSubOpcode::from_byte(byte), Some(operation));
             assert_eq!(operation.to_byte(), byte);

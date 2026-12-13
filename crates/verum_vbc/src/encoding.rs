@@ -307,6 +307,30 @@ pub fn decode_raw_pointer_operands(data: &[u8]) -> VbcResult<(Reg, Reg, verum_co
     Ok((dst, src, layout))
 }
 
+/// Decode a complete descriptor wait payload before observing the descriptor.
+/// Only the shortest register encoding is valid, including for the destination.
+pub fn decode_io_wait_operands(data: &[u8]) -> VbcResult<[Reg; 3]> {
+    let mut cursor = 0;
+    let mut registers = [Reg(0); 3];
+    for reg in &mut registers {
+        let start = cursor;
+        *reg = decode_reg(data, &mut cursor)?;
+        if reg.0 > Reg::MAX || cursor - start != reg_size(*reg) {
+            return Err(VbcError::InvalidInstructionEncoding {
+                offset: start,
+                reason: "invalid descriptor wait register".into(),
+            });
+        }
+    }
+    if cursor != data.len() {
+        return Err(VbcError::InvalidInstructionEncoding {
+            offset: cursor,
+            reason: "unexpected descriptor wait operands".into(),
+        });
+    }
+    Ok(registers)
+}
+
 /// RDTSCP has one canonical destination register and no input operands.
 /// Both the archive validator and the interpreter supply the envelope end.
 pub fn decode_rdtscp(data: &[u8], offset: &mut usize) -> VbcResult<Reg> {

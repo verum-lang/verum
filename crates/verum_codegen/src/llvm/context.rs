@@ -683,6 +683,9 @@ pub struct FunctionContext<'a, 'ctx> {
     /// Shared via `Arc` so every lowered function in the module sees
     /// the same policy without any cloning of the underlying tables.
     pub(super) signal_runtime: Option<&'a std::cell::OnceCell<FunctionValue<'ctx>>>,
+    pub(super) readiness_runtime: Option<&'a std::cell::OnceCell<FunctionValue<'ctx>>>,
+    /// The selected body can be a registry expansion of a bodyless declaration.
+    pub(super) body_register_count: Option<u16>,
     pub(super) x25519_runtime: Option<&'a std::cell::OnceCell<FunctionValue<'ctx>>>,
     pub(super) float_math_runtime: Option<&'a std::cell::OnceCell<[FunctionValue<'ctx>; 2]>>,
     /// Exact atomic ownership helpers emitted by this module's lowering run.
@@ -1007,6 +1010,8 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
             pending_branch_hint: None,
             vbc_escape_tiers: HashMap::new(),
             signal_runtime: None,
+            readiness_runtime: None,
+            body_register_count: None,
             x25519_runtime: None,
             float_math_runtime: None,
             retained_counters: Some(super::retained_counter::RetainedCounters::new(module)),
@@ -1145,6 +1150,8 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
             pending_branch_hint: None,
             vbc_escape_tiers: HashMap::new(),
             signal_runtime: None,
+            readiness_runtime: None,
+            body_register_count: None,
             x25519_runtime: None,
             float_math_runtime: None,
             retained_counters: Some(super::retained_counter::RetainedCounters::new(module)),
