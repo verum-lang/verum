@@ -26089,15 +26089,8 @@ fn lower_cbgr_extended<'ctx>(
         0x32 => {
             // ToRawPtr consumes the address of a referenced field, not its
             // preloaded value. Other pointer producers already hold addresses.
-            let mut cursor = 0;
-            let dst = read_reg_varlen(operands, &mut cursor)?;
-            let src = read_reg_varlen(operands, &mut cursor)?;
-            if cursor < operands.len() {
-                let _source_scalar = read_reg_varlen(operands, &mut cursor)?;
-            }
-            if cursor != operands.len() {
-                return Err(LlvmLoweringError::unsupported("unexpected ToRawPtr operands"));
-            }
+            let (Reg(dst), Reg(src), _) = verum_vbc::encoding::decode_raw_pointer_operands(operands)
+                .map_err(|_| LlvmLoweringError::unsupported("unexpected ToRawPtr operands"))?;
             let original = ctx.get_register(src)?;
             let address = field_address_or_value(ctx, src, original, "refield_raw_addr")?;
             let raw = super::element_reference::decode(ctx, as_i64(ctx, address, "raw_reference")?)?.0;

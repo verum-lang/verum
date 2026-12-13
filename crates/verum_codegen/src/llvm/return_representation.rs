@@ -1045,13 +1045,11 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                 I::CbgrExtended { sub_op, operands }
                     if *sub_op == verum_vbc::instruction::CbgrSubOpcode::ToRawPtr.to_byte() =>
                 {
-                    let mut cursor = 0;
-                    let mut reg = || verum_vbc::encoding::decode_reg(operands, &mut cursor);
-                    let (Ok(dst), Ok(src)) = (reg(), reg()) else {
+                    let Ok((dst, src, layout)) = verum_vbc::encoding::decode_raw_pointer_operands(operands) else {
                         return BodyFacts::unknown(instructions.len());
                     };
-                    if cursor != operands.len() {
-                        return BodyFacts::unknown(instructions.len());
+                    if let Some(layout) = layout {
+                        use_input(layout, 8, &state);
                     }
                     // An unchanged address still designates the selected field
                     // or local cell. Local slots keep their original access and scope.

@@ -287,6 +287,26 @@ pub fn decode_reg(data: &[u8], offset: &mut usize) -> VbcResult<Reg> {
     }
 }
 
+/// Decode the complete ToRawPtr envelope. The optional third register
+/// supplies the scalar layout, never a second source of pointer provenance.
+pub fn decode_raw_pointer_operands(data: &[u8]) -> VbcResult<(Reg, Reg, verum_common::Maybe<Reg>)> {
+    let mut cursor = 0;
+    let dst = decode_reg(data, &mut cursor)?;
+    let src = decode_reg(data, &mut cursor)?;
+    let layout = if cursor < data.len() {
+        Some(decode_reg(data, &mut cursor)?)
+    } else {
+        None
+    };
+    if cursor != data.len() {
+        return Err(VbcError::InvalidInstructionEncoding {
+            offset: cursor,
+            reason: "unexpected ToRawPtr operands".into(),
+        });
+    }
+    Ok((dst, src, layout))
+}
+
 /// RDTSCP has one canonical destination register and no input operands.
 /// Both the archive validator and the interpreter supply the envelope end.
 pub fn decode_rdtscp(data: &[u8], offset: &mut usize) -> VbcResult<Reg> {

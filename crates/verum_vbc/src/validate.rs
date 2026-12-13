@@ -1108,16 +1108,7 @@ impl<'a> Validator<'a> {
             Instruction::CbgrExtended { sub_op, operands }
                 if *sub_op == crate::instruction::CbgrSubOpcode::ToRawPtr as u8 =>
             {
-                let mut cursor = 0;
-                let decoded = (|| {
-                    let dst = crate::encoding::decode_reg(operands, &mut cursor).ok()?;
-                    let src = crate::encoding::decode_reg(operands, &mut cursor).ok()?;
-                    let layout = if cursor < operands.len() {
-                        Some(crate::encoding::decode_reg(operands, &mut cursor).ok()?)
-                    } else { None };
-                    (cursor == operands.len()).then_some((dst, src, layout))
-                })();
-                if let Some((dst, src, layout)) = decoded {
+                if let Ok((dst, src, layout)) = crate::encoding::decode_raw_pointer_operands(operands) {
                     self.check_reg(dst, max_reg, &func_name);
                     self.check_reg(src, max_reg, &func_name);
                     if let Some(register) = layout {
