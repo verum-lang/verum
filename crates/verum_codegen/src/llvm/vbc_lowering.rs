@@ -1632,7 +1632,9 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             let function_id = vbc_module.functions[index].id.0;
             let entry_function = self.functions.get(&function_id).copied()
                 .or_internal("selected program entry has no native declaration")?;
-            platform.emit_program_entry(&self.module, entry_function)?;
+            platform.emit_program_entry(
+                &self.module, entry_function, vbc_module.functions[index].arity() == 1,
+            )?;
         }
         // The final dump includes native runtime and source bodies.
         if let Ok(path) = std::env::var("VERUM_DUMP_IR_FINAL") {

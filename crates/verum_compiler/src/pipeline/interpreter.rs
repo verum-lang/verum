@@ -124,8 +124,7 @@ impl<'s> CompilationPipeline<'s> {
     ) -> Result<()> {
         crate::api::ensure_scripting_compiler_installed();
         let mut interpreter = VbcInterpreter::try_new(module)?;
-        let arguments = self.program_arguments(args);
-        interpreter.state.config.program_arguments = arguments.clone();
+        interpreter.state.config.program_arguments = self.program_arguments(args);
         interpreter.state.config.target_capabilities = Some(std::sync::Arc::new(self.session.target_settings()?.capabilities()?));
         let rt = &self.session.language_features().runtime;
         interpreter.state.config.async_scheduler = rt.async_scheduler.as_str().to_string();
@@ -152,15 +151,7 @@ impl<'s> CompilationPipeline<'s> {
             let main = self.find_main_function_id(&interpreter.state.module, entry_name)?;
             interpreter.run_global_ctors()
                 .map_err(|error| anyhow::anyhow!("VBC global_ctors error: {error:?}"))?;
-            let parameters = interpreter.state.module.get_function(main)
-                .map(|function| function.params.len()).unwrap_or(0);
-            let result = if parameters == 0 {
-                interpreter.execute_function(main)
-            } else {
-                let value = interpreter.alloc_string_list(&arguments[1..])
-                    .map_err(|error| anyhow::anyhow!("Failed to allocate args: {error:?}"))?;
-                interpreter.call(main, &[value])
-            };
+            let result = Self::invoke_application(&mut interpreter, main);
             self.finalize_run_result(result)
         })();
         if let Some(cbgr) = interpreter.state.cbgr_report()
@@ -170,6 +161,21 @@ impl<'s> CompilationPipeline<'s> {
             self.session.record_runtime_report(crate::session::RuntimeMeasurements { cbgr, method_dispatch, async_tasks });
         }
         result
+    }
+
+    /// Entry discovery has established the ABI. A list is still required
+    /// when no arguments were supplied, including under the test harness.
+    fn invoke_application(
+        interpreter: &mut VbcInterpreter,
+        main: VbcFunctionId,
+    ) -> verum_vbc::interpreter::InterpreterResult<verum_vbc::Value> {
+        if interpreter.state.module.get_function(main).is_some_and(|f| f.arity() == 1) {
+            let arguments = interpreter.state.config.program_arguments.clone();
+            let list = interpreter.alloc_string_list(&arguments[1..])?;
+            interpreter.call(main, &[list])
+        } else {
+            interpreter.execute_function(main)
+        }
     }
 
     /// Tier-parity exit-code propagation.
@@ -317,9 +323,11 @@ impl<'s> CompilationPipeline<'s> {
             declared.next().is_none(),
             "ambiguous entry point: multiple main declarations in the project entry source"
         );
+        // Parameter identity belongs to VBC after resolving source mounts.
+        // A source name alone cannot distinguish the actual List<Text>.
         anyhow::ensure!(
-            main.body.is_some() && main.params.is_empty(),
-            "No zero-argument main function in the project entry source"
+            main.body.is_some(),
+            "No main function body in the project entry source"
         );
         let owner = self.project_entry_owner(entry);
         let name = owner
@@ -369,7 +377,9 @@ impl<'s> CompilationPipeline<'s> {
                 ))
             }
             verum_vbc::module::EntryMain::None => {
-                Err(anyhow::anyhow!("No main function found in VBC module"))
+                Err(anyhow::anyhow!(
+                    "No main function found in VBC module. Expected main() or main(args: List<Text>)"
+                ))
             }
         }
     }
@@ -589,7 +599,7 @@ impl<'s> CompilationPipeline<'s> {
                 "Executing main function via VBC interpreter (function ID: {})",
                 main_func_id.0
             );
-            let result = interpreter.execute_function(main_func_id);
+            let result = Self::invoke_application(&mut interpreter, main_func_id);
 
             let stdout = interpreter.state.take_stdout();
             let stderr = interpreter.state.take_stderr();

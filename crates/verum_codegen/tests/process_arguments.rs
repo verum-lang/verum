@@ -72,3 +72,54 @@ fn linked_program_reads_its_own_environment() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn typed_main_owns_the_arguments_after_the_program_name() {
+    use std::ffi::OsStr;
+
+    let module = source_image::module(
+        r#"
+        module program;
+        @intrinsic("process_arg_count") fn count() -> Int;
+        fn main(rows: List<Text>) -> Int {
+            if count() != 4 || rows.len() != 3 { return 1; }
+            if rows[0] != "" || rows[1] != "λ" || rows[2] != "--" { return 2; }
+            73
+        }
+        "#,
+    );
+    let arguments = [OsStr::new(""), OsStr::new("λ"), OsStr::new("--")];
+    let output = source_image::execute_with_arguments(module, |_| {}, &arguments);
+    assert_eq!(output.status.code(), Some(73), "{output:?}");
+}
+
+#[test]
+fn empty_typed_main_receives_an_owned_empty_list() {
+    source_image::run(
+        "module program; fn main(rows: List<Text>) -> Int { 73 + rows.len() }",
+    );
+}
+
+#[test]
+fn invalid_utf8_never_reaches_a_typed_argument() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    let module = source_image::module(
+        "module program; fn main(rows: List<Text>) -> Int { rows.len() }",
+    );
+    for raw in [
+        &[0xC0, 0x80][..],
+        &[0xED, 0xA0, 0x80],
+        &[0xF4, 0x90, 0x80, 0x80],
+        &[0xE2, 0x82],
+    ] {
+        let output =
+            source_image::execute_with_arguments(module.clone(), |_| {}, &[OsStr::from_bytes(raw)]);
+        assert!(!output.status.success());
+        assert!(
+            verum_common::Text::from_utf8_lossy(&output.stderr)
+                .contains("process argument is not valid UTF-8"),
+            "{output:?}"
+        );
+    }
+}

@@ -463,10 +463,6 @@ impl<'ctx> PlatformIR<'ctx> {
         if aot_trace_runtime_enabled() { eprintln!("[platform-ir] emit_futex_ir"); }
         self.emit_futex_ir(module)?;
 
-        // Args list construction (extern C)
-        if aot_trace_runtime_enabled() { eprintln!("[platform-ir] emit_args_list_decl"); }
-        self.emit_args_list_decl(module)?;
-
         // Defer cleanup
         if aot_trace_runtime_enabled() { eprintln!("[platform-ir] emit_defer"); }
         self.emit_defer(module)?;
@@ -570,9 +566,7 @@ impl<'ctx> PlatformIR<'ctx> {
         if aot_trace_runtime_enabled() { eprintln!("[platform-ir] emit_context_provide_pop_ir"); }
         self.emit_context_provide_pop_ir(module)?;
 
-        // GROUP 5: Text helpers + args list
-        if aot_trace_runtime_enabled() { eprintln!("[platform-ir] emit_create_args_list_ir"); }
-        self.emit_create_args_list_ir(module)?;
+        // GROUP 5: Text helpers
         if aot_trace_runtime_enabled() { eprintln!("[platform-ir] emit_i64_to_str_ir"); }
         self.emit_i64_to_str_ir(module)?;
 
@@ -1779,18 +1773,29 @@ impl<'ctx> PlatformIR<'ctx> {
     // ========================================================================
 
     /// Emit process entry points for the application's selected declaration.
+    /// The caller provides the argument convention proven by VBC entry discovery.
     /// Runtime helpers alone do not give a library an executable entry point.
     pub fn emit_program_entry(
         &self,
         module: &Module<'ctx>,
         entry_function: FunctionValue<'ctx>,
+        takes_argument_list: bool,
     ) -> super::error::Result<()> {
-        if entry_function.count_params() != 0 {
+        let expected = u32::from(takes_argument_list);
+        if entry_function.count_params() != expected
+            || (takes_argument_list && entry_function.get_type().get_param_types()
+                != [self.context.i64_type().into()])
+        {
             return Err(super::error::LlvmLoweringError::type_lowering(
-                "Program entry must take no parameters",
+                "Native entry parameters disagree with the selected VBC application entry",
             ));
         }
-        self.emit_main_entry(module, entry_function)?;
+        if takes_argument_list && target_is_windows(module) {
+            return Err(super::error::LlvmLoweringError::type_lowering(
+                "main(List<Text>) requires an argv provider on Windows",
+            ));
+        }
+        self.emit_main_entry(module, entry_function, takes_argument_list)?;
         if target_is_windows(module) {
             self.emit_windows_entry(module)?;
         }
@@ -1798,7 +1803,12 @@ impl<'ctx> PlatformIR<'ctx> {
     }
 
     /// Emit main(argc, argv) → int as LLVM IR around an exact entry identity.
-    fn emit_main_entry(&self, module: &Module<'ctx>, entry_function: FunctionValue<'ctx>) -> super::error::Result<()> {
+    fn emit_main_entry(
+        &self,
+        module: &Module<'ctx>,
+        entry_function: FunctionValue<'ctx>,
+        takes_argument_list: bool,
+    ) -> super::error::Result<()> {
         // Only emit if main doesn't already exist
         if module
             .get_function("main")
@@ -1847,8 +1857,15 @@ impl<'ctx> PlatformIR<'ctx> {
             builder.build_call(static_init, &[], "").or_llvm_err()?;
         }
 
-        let result = builder
-            .build_call(entry_function, &[], "result")
+        let call = if takes_argument_list {
+            let arguments = self.emit_application_arguments(
+                module, &builder, main_fn, argc.into_int_value(), argv.into_pointer_value(),
+            )?;
+            builder.build_call(entry_function, &[arguments.into()], "result")
+        } else {
+            builder.build_call(entry_function, &[], "result")
+        };
+        let result = call
             .or_llvm_err()?
             .try_as_basic_value()
             .basic()
@@ -1882,6 +1899,70 @@ impl<'ctx> PlatformIR<'ctx> {
         };
         builder.build_return(Some(&ret_val)).or_llvm_err()?;
         Ok(())
+    }
+
+    /// Build an owned List<Text> after runtime startup. Keep argv[0] for
+    /// the process API, while application parameters start at argv[1].
+    fn emit_application_arguments(
+        &self,
+        module: &Module<'ctx>,
+        builder: &Builder<'ctx>,
+        main: FunctionValue<'ctx>,
+        argc: IntValue<'ctx>,
+        argv: verum_llvm::values::PointerValue<'ctx>,
+    ) -> super::error::Result<IntValue<'ctx>> {
+        let ctx = self.context;
+        let int = ctx.i64_type();
+        let ptr = ctx.ptr_type(AddressSpace::default());
+        let one = int.const_int(1, false);
+        let count = builder.build_int_s_extend(argc, int, "argc64").or_llvm_err()?;
+        let present = builder.build_int_compare(IntPredicate::SGT, count, one, "has_arguments")
+            .or_llvm_err()?;
+        let users = builder.build_int_sub(count, one, "users").or_llvm_err()?;
+        let capacity = builder.build_select(present, users, int.const_zero(), "capacity")
+            .or_llvm_err()?.into_int_value();
+        let runtime = super::runtime::RuntimeLowering::new(ctx);
+        let list = runtime.lower_new_list_storage(
+            builder, module, capacity, verum_vbc::types::TypeId::LIST,
+        )?;
+        let initial = builder.get_insert_block().or_internal("missing process entry")?;
+        let check = ctx.append_basic_block(main, "argument_check");
+        let read = ctx.append_basic_block(main, "argument_read");
+        let append = ctx.append_basic_block(main, "argument_append");
+        let invalid = ctx.append_basic_block(main, "argument_invalid");
+        let done = ctx.append_basic_block(main, "arguments_ready");
+        builder.build_unconditional_branch(check).or_llvm_err()?;
+        builder.position_at_end(check);
+        let index = builder.build_phi(int, "argument_index").or_llvm_err()?;
+        index.add_incoming(&[(&one, initial)]);
+        let i = index.as_basic_value().into_int_value();
+        let more = builder.build_int_compare(IntPredicate::SLT, i, count, "more").or_llvm_err()?;
+        builder.build_conditional_branch(more, read, done).or_llvm_err()?;
+
+        builder.position_at_end(read);
+        // SAFETY: The process ABI supplies argc pointers. Here 1 <= i < argc.
+        let slot = unsafe { builder.build_gep(ptr, argv, &[i], "argument_slot") }.or_llvm_err()?;
+        let bytes = builder.build_load(ptr, slot, "argument_bytes").or_llvm_err()?;
+        let copy = module.get_function("verum_text_from_cstr").or_missing_fn("verum_text_from_cstr")?;
+        let text = builder.build_call(copy, &[bytes.into()], "argument_text")
+            .or_llvm_err()?.basic_value_or("missing argument text")?;
+        let validate = module.get_function("verum_text_is_utf8").or_missing_fn("verum_text_is_utf8")?;
+        let valid = builder.build_call(validate, &[text.into()], "argument_valid")
+            .or_llvm_err()?.basic_value_or("missing argument validity")?.into_int_value();
+        let ok = builder.build_int_compare(IntPredicate::NE, valid, int.const_zero(), "valid_utf8")
+            .or_llvm_err()?;
+        builder.build_conditional_branch(ok, append, invalid).or_llvm_err()?;
+        builder.position_at_end(invalid);
+        self.emit_runtime_failure(module, builder, "process argument is not valid UTF-8")?;
+
+        builder.position_at_end(append);
+        runtime.lower_list_push(builder, module, list, text)?;
+        let next = builder.build_int_add(i, one, "next_argument").or_llvm_err()?;
+        let tail = builder.get_insert_block().or_internal("missing argument loop tail")?;
+        index.add_incoming(&[(&next, tail)]);
+        builder.build_unconditional_branch(check).or_llvm_err()?;
+        builder.position_at_end(done);
+        builder.build_ptr_to_int(list, int, "arguments").or_llvm_err()
     }
 
     /// On Windows without CRT, emit `mainCRTStartup` as the PE entry point.
@@ -15041,24 +15122,6 @@ impl<'ctx> PlatformIR<'ctx> {
     }
 
     // ========================================================================
-    // Args list — extern C declaration
-    // ========================================================================
-
-    /// Declare verum_create_args_list as extern (complex list construction stays in C).
-    fn emit_args_list_decl(&self, module: &Module<'ctx>) -> super::error::Result<()> {
-        let ctx = self.context;
-        let i64_type = ctx.i64_type();
-        let ptr_type = ctx.ptr_type(AddressSpace::default());
-
-        // verum_create_args_list(argc: i64, argv: ptr) -> i64
-        let fn_type = i64_type.fn_type(&[i64_type.into(), ptr_type.into()], false);
-        if module.get_function("verum_create_args_list").is_none() {
-            module.add_function("verum_create_args_list", fn_type, None);
-        }
-        Ok(())
-    }
-
-    // ========================================================================
     // Context system — LLVM IR implementations
     // ========================================================================
 
@@ -17207,141 +17270,6 @@ impl<'ctx> PlatformIR<'ctx> {
     // ========================================================================
     // GROUP 5: Text helpers + args list
     // ========================================================================
-
-    // 19. verum_create_args_list(argc: i64, argv: ptr) -> i64
-    fn emit_create_args_list_ir(&self, module: &Module<'ctx>) -> super::error::Result<()> {
-        let ctx = self.context;
-        let i64_type = ctx.i64_type();
-        let i8_type = ctx.i8_type();
-        let ptr_type = ctx.ptr_type(AddressSpace::default());
-
-        let fn_type = i64_type.fn_type(&[i64_type.into(), ptr_type.into()], false);
-        let func = self.get_or_declare_fn(module, "verum_create_args_list", fn_type);
-        if func.count_basic_blocks() > 0 {
-            return Ok(());
-        }
-
-        let alloc_fn = self.get_or_declare_fn(
-            module,
-            "verum_alloc",
-            ptr_type.fn_type(&[i64_type.into()], false),
-        );
-        let text_from_cstr_fn = self.get_or_declare_fn(
-            module,
-            "verum_text_from_cstr",
-            i64_type.fn_type(&[ptr_type.into()], false),
-        );
-
-        let builder = ctx.create_builder();
-        let entry = ctx.append_basic_block(func, "entry");
-        let loop_check = ctx.append_basic_block(func, "loop_check");
-        let loop_body = ctx.append_basic_block(func, "loop_body");
-        let done = ctx.append_basic_block(func, "done");
-        builder.position_at_end(entry);
-        let argc = func
-            .get_nth_param(0)
-            .or_internal("missing param 0")?
-            .into_int_value();
-        let argv = func
-            .get_nth_param(1)
-            .or_internal("missing param 1")?
-            .into_pointer_value();
-
-        // Alloc 48-byte list header: [24-byte obj header][ptr:i64][len:i64][cap:i64]
-        let list_ptr = builder
-            .build_call(alloc_fn, &[i64_type.const_int(48, false).into()], "list")
-            .or_llvm_err()?
-            .basic_value_or("expected basic value")?
-            .into_pointer_value();
-        // Alloc backing array: argc * 8 bytes
-        let arr_sz = builder
-            .build_int_mul(argc, i64_type.const_int(8, false), "asz")
-            .or_llvm_err()?;
-        let arr_ptr = builder
-            .build_call(alloc_fn, &[arr_sz.into()], "arr")
-            .or_llvm_err()?
-            .basic_value_or("expected basic value")?
-            .into_pointer_value();
-        // Store ptr at offset 24 (LIST_PTR_IDX=3, 3*8=24)
-        // SAFETY: GEP into the 48-byte list header at offset 24 (data pointer field)
-        let ptr_field = unsafe {
-            builder
-                .build_gep(i8_type, list_ptr, &[i64_type.const_int(24, false)], "pf")
-                .or_llvm_err()?
-        };
-        let arr_as_i64 = builder
-            .build_ptr_to_int(arr_ptr, i64_type, "ai")
-            .or_llvm_err()?;
-        builder.build_store(ptr_field, arr_as_i64).or_llvm_err()?;
-        // Store len at offset 32 (LIST_LEN_IDX=4)
-        // SAFETY: GEP into the 48-byte list header at offset 32 (len field)
-        let len_field = unsafe {
-            builder
-                .build_gep(i8_type, list_ptr, &[i64_type.const_int(32, false)], "lf")
-                .or_llvm_err()?
-        };
-        builder.build_store(len_field, argc).or_llvm_err()?;
-        // Store cap at offset 40 (LIST_CAP_IDX=5)
-        // SAFETY: GEP into the 48-byte list header at offset 40 (cap field)
-        let cap_field = unsafe {
-            builder
-                .build_gep(i8_type, list_ptr, &[i64_type.const_int(40, false)], "cf")
-                .or_llvm_err()?
-        };
-        builder.build_store(cap_field, argc).or_llvm_err()?;
-        builder
-            .build_unconditional_branch(loop_check)
-            .or_llvm_err()?;
-
-        builder.position_at_end(loop_check);
-        let i_phi = builder.build_phi(i64_type, "i").or_llvm_err()?;
-        i_phi.add_incoming(&[(&i64_type.const_zero(), entry)]);
-        let i_val = i_phi.as_basic_value().into_int_value();
-        let cond = builder
-            .build_int_compare(IntPredicate::ULT, i_val, argc, "cond")
-            .or_llvm_err()?;
-        builder
-            .build_conditional_branch(cond, loop_body, done)
-            .or_llvm_err()?;
-
-        builder.position_at_end(loop_body);
-        // Load argv[i]
-        // SAFETY: GEP into the argv pointer array at index i; i < argc is checked by the loop condition
-        let argv_elem = unsafe {
-            builder
-                .build_gep(ptr_type, argv, &[i_val], "ae")
-                .or_llvm_err()?
-        };
-        let cstr = builder
-            .build_load(ptr_type, argv_elem, "cs")
-            .or_llvm_err()?;
-        let text = builder
-            .build_call(text_from_cstr_fn, &[cstr.into()], "txt")
-            .or_llvm_err()?
-            .basic_value_or("expected basic value")?;
-        // Store in arr[i]
-        // SAFETY: GEP into the backing i64 array at index i to store the converted Text value
-        let arr_elem = unsafe {
-            builder
-                .build_gep(i64_type, arr_ptr, &[i_val], "arri")
-                .or_llvm_err()?
-        };
-        builder.build_store(arr_elem, text).or_llvm_err()?;
-        let next_i = builder
-            .build_int_add(i_val, i64_type.const_int(1, false), "ni")
-            .or_llvm_err()?;
-        i_phi.add_incoming(&[(&next_i, loop_body)]);
-        builder
-            .build_unconditional_branch(loop_check)
-            .or_llvm_err()?;
-
-        builder.position_at_end(done);
-        let result = builder
-            .build_ptr_to_int(list_ptr, i64_type, "result")
-            .or_llvm_err()?;
-        builder.build_return(Some(&result)).or_llvm_err()?;
-        Ok(())
-    }
 
     // 20. verum_i64_to_str(value: i64, buf: ptr, bufsize: i64) -> i64
     fn emit_i64_to_str_ir(&self, module: &Module<'ctx>) -> super::error::Result<()> {
@@ -19506,7 +19434,7 @@ mod program_entry_tests {
                 builder.build_return(Some(&ty.const_int(result, false))).unwrap();
             }
             let platform = PlatformIR::new(&context);
-            platform.emit_program_entry(&module, selected).unwrap();
+            platform.emit_program_entry(&module, selected, false).unwrap();
             module.verify().unwrap();
             let main = module.get_function("main").unwrap();
             let calls: Vec<_> = main.get_basic_blocks().into_iter()
@@ -19525,7 +19453,7 @@ mod program_entry_tests {
         let module = context.create_module("invalid-entry");
         let ty = context.i64_type();
         let selected = module.add_function("requires_input", ty.fn_type(&[ty.into()], false), None);
-        assert!(PlatformIR::new(&context).emit_program_entry(&module, selected).is_err());
+        assert!(PlatformIR::new(&context).emit_program_entry(&module, selected, false).is_err());
         assert!(module.get_function("main").is_none());
         module.verify().unwrap();
     }

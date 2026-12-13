@@ -468,7 +468,7 @@ fn malformed_or_ambiguous_root_cannot_delegate_entry_to_a_dependency() {
         "module greeting.main; fn main() {}",
     );
     for (declarations, error) in [
-        ("fn main(value: Int) {}", "No zero-argument main"),
+        ("fn helper() {}", "No main function in the project entry source"),
         ("fn main() {} fn main() {}", "ambiguous entry point"),
     ] {
         write(
@@ -487,5 +487,34 @@ fn malformed_or_ambiguous_root_cannot_delegate_entry_to_a_dependency() {
                 .to_string()
                 .contains(error)
         );
+    }
+}
+
+#[test]
+fn project_argument_entry_excludes_program_name_and_dependency_mains() {
+    let fixture = Fixture::new();
+    write(
+        &fixture.dependency.join("src/main.vr"),
+        "module greeting.main; fn main() -> Int { 93 }",
+    );
+    for (parameter, count) in [("List<Text>", Some(2)), ("Int", None), ("List<Int>", None)] {
+        let body = if count.is_some() { "rows.len()" } else { "42" };
+        write(
+            &fixture.consumer.join("src/main.vr"),
+            &format!("module consumer.main; mount core.collections.list.List; mount core.text.text.Text;\n\
+                    fn main(rows: {parameter}) -> Int {{ {body} }}"),
+        );
+        let mut session = fixture.session(fixture.dependency.clone());
+        session.options_mut().check_only = false;
+        let result = CompilationPipeline::new_interpreter(&mut session)
+            .run_interpreter(["".into(), "два".into()].into_iter().collect());
+        if let Some(expected) = count {
+            result.expect("the exact selected main must receive both arguments");
+            assert_eq!(session.take_exit_code(), Some(expected));
+        } else {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("No main function found"), "{parameter}: {error}");
+            assert_eq!(session.take_exit_code(), None);
+        }
     }
 }

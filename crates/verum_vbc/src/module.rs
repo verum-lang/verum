@@ -933,6 +933,40 @@ impl VbcModule {
         self.strings.intern(s)
     }
 
+    /// Check the declared ABI, never a parameter name or a formatted type.
+    /// Archive import relocates the source List record, while a standalone
+    /// module can use the canonical value-slot collection directly.
+    fn accepts_program_arguments(&self, function: &FunctionDescriptor) -> bool {
+        use verum_common::well_known_types::WellKnownType;
+
+        let [parameter] = function.params.as_slice() else {
+            return function.params.is_empty();
+        };
+        let TypeRef::Instantiated { base, args } = &parameter.type_ref else {
+            return false;
+        };
+        if !matches!(args.as_slice(), [TypeRef::Concrete(TypeId::TEXT)])
+            || !function.type_params.is_empty()
+            || function.is_generic
+            || function.is_generator
+            || !function.contexts.is_empty()
+        {
+            return false;
+        }
+        let Some(record) = self.get_type(*base) else {
+            return *base == TypeId::LIST;
+        };
+        let (Some(name), Some(owner)) = (
+            self.get_string(record.name),
+            record.origin_module.and_then(|id| self.get_string(id)),
+        ) else {
+            return false;
+        };
+        record.kind == TypeKind::Record
+            && record.type_params.len() == 1
+            && WellKnownType::from_declaration(name, owner) == Some(WellKnownType::List)
+    }
+
     /// The module's application entry point, by ONE rule both tiers
     /// share: a bare `main`, or — when a `module X;` header qualified
     /// the file's functions — the UNIQUE `*.main`. Ambiguity is
@@ -966,19 +1000,10 @@ impl VbcModule {
             if func.is_method() || expected.is_some_and(|entry| name != entry) {
                 continue;
             }
-            // An entry point takes no arguments, because that is how
-            // the runtime calls it. A `main` that REQUIRES parameters
-            // could not be invoked as the entry even if chosen, so it
-            // is not a candidate to choose between.
-            //
-            // The standard library's platform shim is exactly that
-            // shape: `darwin_entry.main(argc: Int32, argv: &&Byte)` is
-            // the C-ABI process entry that dyld calls, and it forwards
-            // to the user's program. Counting it as a candidate made
-            // every program that declares `module X;` ambiguous —
-            // "2 qualified candidates: darwin_entry.main, X.main.main"
-            // — with the platform's own shim as the rival.
-            if func.arity() != 0 {
+            // Both runtimes supply either no arguments or an owned list
+            // of command-line texts. In particular the C ABI shim
+            // darwin_entry.main(argc, argv) is not an application entry.
+            if !self.accepts_program_arguments(func) {
                 continue;
             }
             if name == "main" {

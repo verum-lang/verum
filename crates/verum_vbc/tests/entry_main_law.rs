@@ -81,14 +81,80 @@ fn suffix_lookalikes_are_not_entries() {
 }
 
 // ---------------------------------------------------------------------
-// A `main` that takes arguments is not this program's entry
+// A platform shim must never compete with the program entry
 // ---------------------------------------------------------------------
 //
-// The runtime calls the entry with no arguments, so a `main` that
-// REQUIRES parameters could not be invoked as one even if it were
-// chosen. The standard library ships exactly such a function: the
-// platform's C-ABI process entry, `darwin_entry.main(argc, argv)`,
-// which dyld calls and which forwards to the user's program.
+// An executable can supply only an owned List<Text> or no arguments.
+// It must still exclude the platform main(argc, argv) and unrelated
+// functions that happen to be named main.
+
+fn application_arguments(base: TypeId) -> TypeRef {
+    TypeRef::Instantiated {
+        base,
+        args: vec![TypeRef::Concrete(TypeId::TEXT)],
+    }
+}
+
+#[test]
+fn argument_list_competes_only_with_real_application_entries() {
+    let mut module = module_with_arities(&[("darwin_entry.main", 2), ("app.main", 1)]);
+    module.functions[1].params[0].type_ref = application_arguments(TypeId::LIST);
+    assert_eq!(module.entry_main(), EntryMain::Unique { index: 1 });
+    let name = module.intern_string("other.main");
+    module.functions.push(FunctionDescriptor::new(name));
+    assert!(matches!(module.entry_main(), EntryMain::Ambiguous { .. }));
+    assert_eq!(
+        module.entry_main_for(Some("app.main")),
+        EntryMain::Unique { index: 1 }
+    );
+}
+
+#[test]
+fn relocated_list_requires_its_exact_source_owner() {
+    use verum_vbc::types::{TypeDescriptor, TypeKind};
+
+    let mut module = module_with_arities(&[("main", 1)]);
+    let base = TypeId(3937);
+    let mut list = TypeDescriptor {
+        id: base,
+        name: module.intern_string("List"),
+        origin_module: Some(module.intern_string("core.collections.list")),
+        kind: TypeKind::Record,
+        ..TypeDescriptor::default()
+    };
+    list.type_params.push(Default::default());
+    module.types.push(list);
+    module.functions[0].params[0].type_ref = application_arguments(base);
+    assert_eq!(module.entry_main(), EntryMain::Unique { index: 0 });
+    for impostor in ["core.collections", "project.collections.list", ""] {
+        module.types[0].origin_module = Some(module.intern_string(impostor));
+        assert_eq!(module.entry_main(), EntryMain::None);
+    }
+}
+
+#[test]
+fn pretty_spelling_cannot_make_an_incompatible_parameter_callable() {
+    let mut module = module_with_arities(&[("main", 1)]);
+    module.functions[0].params[0].type_name = module.intern_string("List<Text>");
+    for ty in [
+        TypeRef::Concrete(TypeId::LIST),
+        application_arguments(TypeId::BYTE_LIST),
+        TypeRef::Instantiated {
+            base: TypeId::LIST,
+            args: vec![TypeRef::Concrete(TypeId::INT)],
+        },
+        TypeRef::Instantiated {
+            base: TypeId::LIST,
+            args: vec![application_arguments(TypeId::LIST)],
+        },
+    ] {
+        module.functions[0].params[0].type_ref = ty;
+        assert_eq!(module.entry_main(), EntryMain::None);
+    }
+    module.functions[0].params[0].type_ref = application_arguments(TypeId::LIST);
+    module.functions[0].parent_type = Some(TypeId::INT);
+    assert_eq!(module.entry_main(), EntryMain::None);
+}
 
 #[test]
 fn a_parameterised_main_is_not_a_candidate() {

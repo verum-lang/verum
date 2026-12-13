@@ -12575,25 +12575,9 @@ pub fn define_text_ir_helpers<'ctx>(context: &'ctx Context, module: &Module<'ctx
 
     // --- verum_text_is_utf8(text_obj: i64) -> i64 ---
     // Validates the UTF-8 byte sequence stored in the Text object.
-    // Returns 1 iff every continuation byte matches the leading-
-    // byte's stated length.  This is a streaming validator —
-    // walks bytes once.
-    //
-    // Algorithm (canonical): for each leading byte b at index i:
-    //   0xxx_xxxx                → 1-byte ASCII, advance 1.
-    //   110x_xxxx 10xx_xxxx      → 2-byte, advance 2.
-    //   1110_xxxx 10xx_xxxx ×2   → 3-byte, advance 3.
-    //   1111_0xxx 10xx_xxxx ×3   → 4-byte, advance 4.
-    //   anything else              → invalid, return 0.
-    //
-    // Continuation bytes must each have the high two bits `10`
-    // (mask 0xC0, expected value 0x80).
-    //
-    // The implementation uses a single outer loop with nested
-    // continuation-byte checks per code-point class.  At each
-    // step we compute the expected length from the leading
-    // byte's high bits and verify that many continuation bytes
-    // exist within `len` AND each carries the `10` high bits.
+    // Every sequence must be the shortest encoding of a Unicode scalar.
+    // The first continuation byte narrows E0, ED, F0 and F4 so that
+    // surrogate code points and values above U+10FFFF are excluded.
     if module.get_function("verum_text_is_utf8").is_none() {
         let fn_type = i64_type.fn_type(&[i64_type.into()], false);
         let func = super::error::get_or_declare_function(module, "verum_text_is_utf8", fn_type);
@@ -12702,16 +12686,19 @@ pub fn define_text_ir_helpers<'ctx>(context: &'ctx Context, module: &Module<'ctx
             .or_llvm_err()?;
         builder.build_unconditional_branch(advance).or_llvm_err()?;
 
-        // ^cls_2: test if (lead & 0xE0) == 0xC0
+        // C0 and C1 could encode only overlong sequences.
         builder.position_at_end(cls_2);
-        let mask_e0 = i64_type.const_int(0xE0, false);
-        let high_e = builder
-            .build_and(lead_i64, mask_e0, "high_e")
-            .or_llvm_err()?;
-        let val_c0 = i64_type.const_int(0xC0, false);
-        let is_2 = builder
-            .build_int_compare(verum_llvm::IntPredicate::EQ, high_e, val_c0, "is_2")
-            .or_llvm_err()?;
+        use verum_llvm::IntPredicate::{EQ, UGE, ULE};
+        let lead_in = |low, high| -> Result<_> {
+            let above = builder.build_int_compare(
+                UGE, lead_i64, i64_type.const_int(low, false), "lead_min",
+            ).or_llvm_err()?;
+            let below = builder.build_int_compare(
+                ULE, lead_i64, i64_type.const_int(high, false), "lead_max",
+            ).or_llvm_err()?;
+            builder.build_and(above, below, "lead_in_range").or_llvm_err()
+        };
+        let is_2 = lead_in(0xC2, 0xDF)?;
         let cls_2_yes = context.append_basic_block(func, "cls_2_yes");
         builder
             .build_conditional_branch(is_2, cls_2_yes, cls_3)
@@ -12742,16 +12729,8 @@ pub fn define_text_ir_helpers<'ctx>(context: &'ctx Context, module: &Module<'ctx
             .or_llvm_err()?;
         builder.build_unconditional_branch(cont_check).or_llvm_err()?;
 
-        // ^cls_4: test if (lead & 0xF8) == 0xF0
         builder.position_at_end(cls_4);
-        let mask_f8 = i64_type.const_int(0xF8, false);
-        let high_f8 = builder
-            .build_and(lead_i64, mask_f8, "high_f8")
-            .or_llvm_err()?;
-        let val_f0 = i64_type.const_int(0xF0, false);
-        let is_4 = builder
-            .build_int_compare(verum_llvm::IntPredicate::EQ, high_f8, val_f0, "is_4")
-            .or_llvm_err()?;
+        let is_4 = lead_in(0xF0, 0xF4)?;
         let cls_4_yes = context.append_basic_block(func, "cls_4_yes");
         builder
             .build_conditional_branch(is_4, cls_4_yes, ret_bad)
@@ -12826,6 +12805,26 @@ pub fn define_text_ir_helpers<'ctx>(context: &'ctx Context, module: &Module<'ctx
         let cb_ok = builder
             .build_int_compare(verum_llvm::IntPredicate::EQ, cb_high, val_80, "cb_ok")
             .or_llvm_err()?;
+        let first = builder.build_int_compare(EQ, j_cur, j_init, "first_continuation")
+            .or_llvm_err()?;
+        let mut cb_ok = cb_ok;
+        for (prefix, bound, predicate) in [
+            (0xE0, 0xA0, UGE),
+            (0xED, 0x9F, ULE),
+            (0xF0, 0x90, UGE),
+            (0xF4, 0x8F, ULE),
+        ] {
+            let matches = builder.build_int_compare(
+                EQ, lead_i64, i64_type.const_int(prefix, false), "restricted_prefix",
+            ).or_llvm_err()?;
+            let applies = builder.build_and(first, matches, "restricted_byte").or_llvm_err()?;
+            let allowed = builder.build_int_compare(
+                predicate, cb_i64, i64_type.const_int(bound, false), "in_scalar_range",
+            ).or_llvm_err()?;
+            let valid = builder.build_select(applies, allowed, context.bool_type().const_all_ones(), "valid_scalar")
+                .or_llvm_err()?.into_int_value();
+            cb_ok = builder.build_and(cb_ok, valid, "valid_continuation").or_llvm_err()?;
+        }
         let cb_advance = context.append_basic_block(func, "cb_advance");
         builder
             .build_conditional_branch(cb_ok, cb_advance, ret_bad)
