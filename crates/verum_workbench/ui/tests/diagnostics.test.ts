@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { NodeFilter, parseHTML } from 'linkedom';
-import { diagnosticRow, moduleDiagnosticFilters } from '../src/diagnostics.ts';
+import { diagnosticFilterControls, diagnosticRow, moduleDiagnosticFilters } from '../src/diagnostics.ts';
 import { initializeLanguage, setLocale } from '../src/i18n.ts';
 import { diagnosticContext, diagnosticRelatedList, type Diagnostic } from '../src/language.ts';
 
@@ -81,6 +81,38 @@ test('module and dependency results use literal terms, code, paths and severity 
   assert.ok(f.reset.disabled);
   assert.deepEqual(f.visible(), [bad, warning, dependency]);
   assert.equal(f.state.count, '3');
+});
+
+test('project search, severity and Escape cannot overwrite module filters or restrict project F8', () => {
+  const f = fixture();
+  f.search('lib/dep.vr');
+  f.level(1);
+  assert.deepEqual(f.state.editor, []);
+  f.filters.setProjectScope(true);
+  assert.deepEqual(f.state.editor, [bad, warning]);
+  const updates = f.state.updates;
+  const window = document.defaultView!;
+  const controls = document.getElementById('lint-filters')!;
+  controls.hidden = false;
+  const project = diagnosticFilterControls(controls, () => {});
+  project.query.value = 'absent';
+  project.query.dispatchEvent(new window.Event('input'));
+  project.severity.options[2].selected = true;
+  project.severity.dispatchEvent(new window.Event('change'));
+  for (const key of ['F8', 'Escape']) {
+    const event = Object.assign(new window.Event('keydown', { bubbles: true, cancelable: true }), { key });
+    project.query.dispatchEvent(event);
+    assert.equal(event.defaultPrevented, key === 'Escape');
+  }
+  assert.equal(project.query.value, '');
+  assert.equal(project.severity.value, '');
+  assert.equal(f.state.updates, updates);
+  assert.deepEqual(f.state.editor, [bad, warning]);
+  f.filters.setProjectScope(false);
+  assert.equal(f.query.value, 'lib/dep.vr');
+  assert.equal(f.controls.querySelector('select')!.value, '1');
+  assert.deepEqual(f.visible(), [dependency]);
+  assert.deepEqual(f.state.editor, []);
 });
 
 test('filtering keeps expanded notes and related navigation with their parent and never parses markup', () => {

@@ -82,6 +82,7 @@ try {
     "    const snapshot = (await response.clone().json()).result?.result;",
     "    if (snapshot) analyses.push({snapshot, source:request.params.source, path:request.params.path});",
     "  }",
+    "  if (request?.method === 'workspace.lint') window.savedLint = (await response.clone().json()).result;",
     "  return response;",
     "};",
     "window.byId = id => document.getElementById(id);",
@@ -290,6 +291,62 @@ try {
   await wait("analyses.at(-1)?.source === " + JSON.stringify(renamed), 60000);
   assert.equal(await readFile(join(workspace, 'experiment.vr'), 'utf8'), source);
   console.log('Passed code action context, cancel and atomic rename preview checks.');
+  // Inspect saved sources through the real host, independently of the editor draft.
+  // Place the rejected file after a full page of warning rows.
+  await writeFile(join(workspace, 'notes.vr'), '// TODO review\n'.repeat(61) + 'fn noted() {}\n');
+  await writeFile(join(workspace, 'unparsed.vr'), 'fn broken( -> {');
+  await evaluate([
+    "window.choose = (id, value) => { const el = byId(id); el.value = value; el.dispatchEvent(new Event('change')); };",
+    "window.lintSearch = text => { const el = byId('lint-filter'); el.value = text; el.dispatchEvent(new Event('input')); };",
+    "window.lintRows = () => byId('lint-results').querySelectorAll('.lint-row').length;",
+    "filter('dependency.vr MissingType'); level('1'); choose('diagnostics-scope', 'project');",
+  ].join('\n'));
+  await wait("window.savedLint && !byId('inspect-project').disabled", 60000);
+  const files = await evaluate("savedLint.files");
+  const failed = files.filter(file => !file.parsed);
+  assert.deepEqual(failed.map(file => file.path), ['unparsed.vr']);
+  const parseErrors = failed[0].findings.filter(f => f.rule === 'parse-error' && f.severity === 1);
+  assert.ok(parseErrors.length > 0);
+  const warnings = files.find(file => file.path === 'notes.vr').findings.filter(f =>
+    f.rule === 'todo-in-code' && f.severity === 2);
+  assert.equal(warnings.length, 61);
+  assert.ok(warnings.every(f => f.suggestion === 'TODO(#0000)' && !f.message.includes('#0000')));
+  const savedTotal = files.reduce((total, file) => total + file.findings.length, 0);
+  assert.equal(await evaluate("byId('diagnostics-count').textContent"), String(savedTotal));
+  assert.equal(await evaluate("lintRows()"), 60);
+  assert.equal(await evaluate("byId('lint-unparsed').hidden"), false);
+  await evaluate("byId('lint-unparsed').querySelector('summary').click()");
+  await wait("byId('lint-unparsed').querySelector('button')?.textContent === 'unparsed.vr'");
+  await evaluate("lintSearch('NOTES.VR todo-in-code #0000'); choose('lint-level', '2')");
+  const suggestion = await evaluate([
+    "{ const entry = byId('lint-results').querySelector('.diagnostic-item');",
+    "  const details = byId(entry.getAttribute('aria-describedby'));",
+    "  [details.querySelector('dt').textContent, details.querySelector('dd').textContent]; }",
+  ].join('\n'));
+  assert.deepEqual(suggestion, ['Suggested action', warnings[0].suggestion]);
+  assert.equal(await evaluate("byId('diagnostics-count').textContent"), '61/' + savedTotal);
+  assert.equal(await evaluate("byId('mobile-result-count').textContent"), '61/' + savedTotal);
+  assert.equal(await evaluate("byId('lint-summary').textContent"),
+    'Shown 60 · Matches 61 · Total ' + savedTotal + ' · Files parsed ' + (files.length - 1) + '/' + files.length);
+  await evaluate("byId('lint-results').querySelector(':scope > button').click()");
+  await wait('lintRows() === 61');
+  assert.equal(await evaluate("byId('lint-unparsed').open"), true);
+  await evaluate("lintSearch('unparsed.vr parse-error')");
+  assert.equal(await evaluate("byId('diagnostics-count').textContent"), '0/' + savedTotal);
+  assert.equal(await evaluate("byId('lint-results').textContent"), 'No matching findings');
+  assert.equal(await evaluate("byId('lint-unparsed').querySelector('button').textContent"), 'unparsed.vr');
+  await evaluate("choose('lint-level', '1')");
+  assert.equal(await evaluate("lintRows()"), parseErrors.length);
+  await evaluate("choose('diagnostics-scope', 'file')");
+  assert.deepEqual(await evaluate("[byId('diagnostic-query').value, byId('diagnostic-level').value]"),
+    ['dependency.vr MissingType', '1']);
+  await evaluate("choose('diagnostics-scope', 'project')");
+  assert.equal(await evaluate("byId('diagnostics-count').textContent"), parseErrors.length + '/' + savedTotal);
+  await evaluate("byId('lint-reset').click()");
+  assert.equal(await evaluate("lintRows()"), 60);
+  assert.equal(await evaluate("byId('diagnostics-count').textContent"), String(savedTotal));
+  assert.equal(await readFile(join(workspace, 'experiment.vr'), 'utf8'), source);
+  console.log('Passed saved project lint severity, pagination, coverage and scope checks.');
   console.log('Passed Studio diagnostic revision, navigation, copy and stale action checks with ' +
     (mode ? 'local dist assets.' : 'embedded assets.'));
 } finally {

@@ -2,8 +2,18 @@ import { m, setAttribute, setText, t, type Content } from './i18n.ts';
 import { diagnosticDetails, type Diagnostic, type Range } from './language.ts';
 import { workspaceFilePath } from './project-tree.ts';
 
-const levels = ['Error', 'Warning', 'Information', 'Hint'] as const;
-const normalize = (text: string) => text.replaceAll('\\', '/').toLowerCase();
+export const diagnosticLevels = ['Error', 'Warning', 'Information', 'Hint'] as const;
+export const diagnosticText = (text: string) => text.replaceAll('\\', '/').toLowerCase();
+
+export function diagnosticFilter(query: string, level: number) {
+  const terms = diagnosticText(query.trim()).split(/\s+/).filter(Boolean);
+  return {
+    matches: (text: string, severity: number) =>
+      (!level || severity === level) && terms.every(term => text.includes(term)),
+    count: (matched: number, total: number) =>
+      total && (terms.length || level) ? matched + '/' + total : String(total),
+  };
+}
 
 // Keep each finding, its expanded compiler context and its related links together.
 // Index once per analysis; filtering must not rebuild buttons or reorder findings.
@@ -13,8 +23,8 @@ export function diagnosticRow(element: HTMLElement, diagnostic: Diagnostic, path
     ...(diagnostic.relatedInformation ?? []).flatMap(info => [info.message, info.location.uri])];
   // The editor treats missing severity as information.
   const severity = diagnostic.severity ?? 3;
-  const level = levels[severity - 1] ? severity : 3;
-  return { element, diagnostic, path, local, text: normalize(terms.join(' ')), level, label: m(levels[level - 1]) };
+  const level = diagnosticLevels[severity - 1] ? severity : 3;
+  return { element, diagnostic, path, local, text: diagnosticText(terms.join(' ')), level, label: m(diagnosticLevels[level - 1]) };
 }
 
 type Row = ReturnType<typeof diagnosticRow>;
@@ -85,36 +95,15 @@ export function diagnosticCopyButton(row: Row, root: string, actions: CopyAction
 
 type Changed = (count: string, editorDiagnostics: Diagnostic[]) => void;
 
-export function moduleDiagnosticFilters(controls: HTMLElement, status: HTMLElement) {
+export function diagnosticFilterControls(controls: HTMLElement, changed: () => void) {
   const query = controls.querySelector<HTMLInputElement>('input')!;
   const severity = controls.querySelector<HTMLSelectElement>('select')!;
   const reset = controls.querySelector<HTMLButtonElement>('button')!;
-  let snapshot: { rows: Row[]; current: () => boolean; changed: Changed } | undefined;
 
   function refresh() {
     reset.disabled = !query.value && !severity.value;
-    if (!snapshot?.current()) return;
-    const { rows, changed } = snapshot;
-    const terms = normalize(query.value.trim()).split(/\s+/).filter(Boolean);
-    const level = Number(severity.value);
-    const local: Diagnostic[] = [];
-    let visible = 0;
-    for (const row of rows) {
-      const hidden = (level !== 0 && level !== row.level) || !terms.every(term => row.text.includes(term));
-      if (row.element.hidden !== hidden) row.element.hidden = hidden;
-      if (!hidden) visible++;
-      // The existing F8 commands navigate CodeMirror's current document only.
-      // In project lint mode, the hidden module filters must not limit navigation.
-      if (row.local && (!hidden || controls.hidden)) local.push(row.diagnostic);
-    }
-    const total = rows.length;
-    status.hidden = false;
-    status.classList.toggle('sr-only', visible !== 0);
-    setText(status, total === 0 ? m('No module diagnostics') : visible === 0 ? m('No matching findings')
-      : m('{shown} of {total} diagnostics', { shown: visible, total }));
-    changed(total && (terms.length || severity.value) ? visible + '/' + total : String(total), local);
+    changed();
   }
-
   function clear() {
     query.value = '';
     severity.options[0].selected = true;
@@ -131,6 +120,35 @@ export function moduleDiagnosticFilters(controls: HTMLElement, status: HTMLEleme
     clear();
     query.focus();
   });
+  return { query, severity, clear };
+}
+
+export function moduleDiagnosticFilters(controls: HTMLElement, status: HTMLElement) {
+  const { query, severity, clear } = diagnosticFilterControls(controls, refresh);
+  let snapshot: { rows: Row[]; current: () => boolean; changed: Changed } | undefined;
+
+  function refresh() {
+    if (!snapshot?.current()) return;
+    const { rows, changed } = snapshot;
+    const filter = diagnosticFilter(query.value, Number(severity.value));
+    const local: Diagnostic[] = [];
+    let visible = 0;
+    for (const row of rows) {
+      const hidden = !filter.matches(row.text, row.level);
+      if (row.element.hidden !== hidden) row.element.hidden = hidden;
+      if (!hidden) visible++;
+      // The existing F8 commands navigate CodeMirror's current document only.
+      // In project lint mode, the hidden module filters must not limit navigation.
+      if (row.local && (!hidden || controls.hidden)) local.push(row.diagnostic);
+    }
+    const total = rows.length;
+    status.hidden = false;
+    status.classList.toggle('sr-only', visible !== 0);
+    setText(status, total === 0 ? m('No module diagnostics') : visible === 0 ? m('No matching findings')
+      : m('{shown} of {total} diagnostics', { shown: visible, total }));
+    changed(filter.count(visible, total), local);
+  }
+
   return {
     show(rows: Row[], current: () => boolean, changed: Changed) {
       snapshot = { rows, current, changed };

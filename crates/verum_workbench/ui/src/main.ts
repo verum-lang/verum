@@ -5,8 +5,8 @@ import { renderSequence, type ActionSequence } from './sequence-view';
 import { continueSourcePage, projectSourceIndex, workspaceFilePath, type SourcePage } from './project-tree';
 import './style.css';
 import { runtimeSourceLine, runtimeSourceRange } from './runtime';
-import { diagnosticCopyButton, diagnosticRow, moduleDiagnosticFilters } from './diagnostics';
-import { lintPage, type LintFile, type LintFinding, type LintReport } from './lint';
+import { diagnosticCopyButton, diagnosticFilterControls, diagnosticLevels, diagnosticRow, moduleDiagnosticFilters } from './diagnostics';
+import { lintCoverage, lintLevel, lintPage, lintRow, type LintFile, type LintFinding, type LintReport } from './lint';
 import { diagnosticsAt, documentEditChanges, diagnosticCodeButton, diagnosticContext, formatRelatedLocation, renderDiagnosticExplanation, textEditChanges, type DiagnosticExplanation } from './language';
 import { proofSourceRange } from './proof';
 import { ProofTargets, declarationProfile, type ProofProfile } from './proof-targets';
@@ -735,6 +735,7 @@ for (const entry of RESULT_TABS) {
 }
 const lintScope = $<HTMLSelectElement>('diagnostics-scope');
 let lintReport: LintReport | null = null, lintRun = 0, lintBusy = false, lintLimit = 60;
+const lintFilters = diagnosticFilterControls($('lint-filters'), () => { lintLimit = 60; renderLint(); });
 const moduleFilters = moduleDiagnosticFilters($('diagnostic-filters'), $('diagnostic-status'));
 let fileCount = '…', lintCount = '…';
 function updateFindingCount(count = fileCount) {
@@ -746,7 +747,7 @@ function showDiagnosticScope(project: boolean) {
   lintScope.value = project ? 'project' : 'file';
   moduleFilters.setProjectScope(project);
   $('file-findings').hidden = project; $('project-findings').hidden = !project;
-  $('inspect-project').hidden = !project; $('lint-filter').hidden = !project;
+  $('inspect-project').hidden = !project; $('lint-filters').hidden = !project;
   updateFindingCount();
 }
 async function reviewEdits(title: Content, path: string, message: Content, source: string,
@@ -784,47 +785,51 @@ async function openFinding(file: LintFile, finding: LintFinding | null, review =
   if (!current() || editor.source() !== source) throw stale();
   editor.applyLintFix(changes);
 }
+function setLintReport(report: LintReport | null) {
+  lintReport = report;
+  lintLimit = 60;
+  lintCoverage($<HTMLDetailsElement>('lint-unparsed'), report,
+    file => button(file.path, () => openFinding(file, null), 'diagnostic-related'));
+  if (!report) $('lint-results').replaceChildren();
+}
 function renderLint() {
   if (!lintReport) return;
-  const page = lintPage(lintReport, input('lint-filter').value, lintLimit);
-  lintCount = String(page.total); updateFindingCount();
-  setText($('lint-summary'), m('{findings} findings · {parsed}/{files} files parsed', {
-    findings: page.total, parsed: page.parsed, files: lintReport.files.length }));
+  const page = lintPage(lintReport, lintFilters.query.value, lintLimit, Number(lintFilters.severity.value));
+  lintCount = page.count; updateFindingCount();
+  setText($('lint-summary'), page.summary);
   const list = $('lint-results'); list.replaceChildren();
+  let rowIndex = 0;
   for (const { file, findings } of page.groups) {
     const group = node('section', 'lint-file'), heading = node('h3', '', file.path);
     group.append(heading);
     for (const finding of findings) {
-      const row = node('div', 'lint-row');
       const entry = button('', () => openFinding(file, finding), 'diagnostic-item');
-      const marker = node('span', 'diagnostic-marker severity-' + (finding?.severity ?? 1), finding?.severity === 1 ? '●' : '◇');
-      const severity = m((['Error', 'Warning', 'Information', 'Hint'] as const)[(finding?.severity ?? 1) - 1]);
-      setText(marker, severity); marker.classList.add('lint-severity');
+      const level = lintLevel(finding);
+      const marker = node('span', 'diagnostic-marker lint-severity severity-' + level, m(diagnosticLevels[level - 1]));
       const description = node('span', 'diagnostic-message');
       if (finding) description.append(node('code', 'lint-rule', finding.rule));
       description.append(node('span', '', finding?.message ?? m('Source could not be parsed')));
       entry.append(marker, description);
       if (finding?.position) entry.append(node('span', 'muted', `${finding.position.line + 1}:${finding.position.character + 1}`));
-      row.append(entry);
-      if (finding?.edits.length) row.append(iconButton('changes', m('Review suggested edit'), () => openFinding(file, finding, true)));
-      group.append(row);
+      group.append(lintRow(entry, finding, ++rowIndex, () =>
+        iconButton('changes', m('Review suggested edit'), () => openFinding(file, finding, true))));
     }
     list.append(group);
   }
-  if (!page.matched) list.append(node('p', 'muted', input('lint-filter').value ? m('No matching findings') : m('No findings in saved sources')));
-  if (page.matched > lintLimit) list.append(button(m('Show more findings'), () => { lintLimit += 60; renderLint(); }));
+  if (page.empty) list.append(node('p', 'muted', page.empty));
+  if (page.matched > page.shown) list.append(button(m('Show more findings'), () => { lintLimit += 60; renderLint(); }));
 }
 async function inspectProjectLint() {
   showDiagnosticScope(true); resultView(true); setPane('results');
   if (lintBusy) return;
-  const run = ++lintRun; lintBusy = true; lintReport = null; lintLimit = 60;
+  const run = ++lintRun; lintBusy = true; setLintReport(null);
   lintCount = '…'; updateFindingCount();
   const refresh = $<HTMLButtonElement>('inspect-project'); refresh.disabled = true;
-  $('lint-results').replaceChildren(); setText($('lint-summary'), m('Inspecting saved sources…'));
+  setText($('lint-summary'), m('Inspecting saved sources…'));
   try {
     const report = await api<LintReport>('workspace.lint');
     if (run !== lintRun) return;
-    lintReport = report; renderLint();
+    setLintReport(report); renderLint();
   } catch (error) {
     if (run === lintRun && !sessionFailure(error)) {
       lintCount = '—'; updateFindingCount(); setText($('lint-summary'), errorText(error));
@@ -836,7 +841,7 @@ lintScope.addEventListener('change', () => {
   const project = lintScope.value === 'project'; showDiagnosticScope(project);
   if (project && !lintReport) void inspectProjectLint().catch(fail);
 });
-input('lint-filter').addEventListener('input', () => { lintLimit = 60; renderLint(); });
+document.addEventListener('studio:language', renderLint);
 bind('language-status', () => { showDiagnosticScope(false); resultView(true); setPane('results'); });
 function scheduleAnalysis() {
   ++analysisGeneration; currentAnalysis = null; moduleFilters.invalidate(); $('module-topology').replaceChildren();
@@ -1249,7 +1254,7 @@ function renderResultSummary(receipt = receipts.find(receipt => receipt.id === s
   setText(summary, diagnostics ? m('Diagnostics · {count}', { count }) : receipt
     ? m('{kind} · {status}', { kind: operationLabel(receipt.kind), status: m(receipt.status) })
     : m('No operations yet'));
-  setText($('mobile-result-count'), Number(count) > 0 ? count : '');
+  setText($('mobile-result-count'), count.includes('/') || Number(count) > 0 ? count : '');
 }
 function renderResults() {
   const receipt = receipts.find(receipt => receipt.id === selectedReceipt);
@@ -2840,9 +2845,9 @@ onSessionChange(state => {
   }
   if (!unlocked) {
     moduleFilters.invalidate(true);
-    ++lintRun; lintReport = null; lintBusy = false; showDiagnosticScope(false);
+    ++lintRun; setLintReport(null); lintBusy = false; lintFilters.clear(); showDiagnosticScope(false);
     $<HTMLButtonElement>('inspect-project').disabled = false;
-    $('lint-summary').replaceChildren(); $('lint-results').replaceChildren(); input('lint-filter').value = '';
+    $('lint-summary').replaceChildren();
     navigationRequests.invalidate(); navigation.clear(); updateNavigation();
     projectRequest++; lastProject = null; currentAnalysis = null; $('module-topology').replaceChildren();
     proofTargets.clear(); renderProofTargets();

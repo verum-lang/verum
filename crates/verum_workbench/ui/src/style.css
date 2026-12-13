@@ -986,16 +986,18 @@ dialog:has(.change-review) h2 { font-size: 15px; overflow-wrap: anywhere; }
 .lint-toolbar { flex-wrap: wrap; margin-block-end: 10px; }
 .lint-toolbar select { width: auto; }
 .lint-toolbar input { flex: 1 1 12ch; min-width: 8ch; }
-#diagnostic-filters { display: flex; flex: 1 1 38ch; min-width: 0; align-items: center; flex-wrap: wrap; gap: 6px; }
-#diagnostic-query { flex-basis: 21ch; }
-#diagnostic-level { max-width: 100%; }
+#diagnostic-filters, #lint-filters { display: flex; flex: 1 1 38ch; min-width: 0; align-items: center; flex-wrap: wrap; gap: 6px; }
+#diagnostic-query, #lint-filter { flex-basis: 21ch; }
+#diagnostic-level, #lint-level { max-width: 100%; }
 #diagnostics-list .diagnostic-item .muted { max-width: 45%; overflow-wrap: anywhere; }
 #diagnostics-list .diagnostic-related .muted { min-width: 0; }
+#lint-unparsed summary { cursor: pointer; color: var(--warning); }
+#lint-unparsed button { font-family: var(--font-code); }
 .lint-file h3, .lint-rule, .lint-preview code, .lint-patch pre { font-family: var(--font-code); overflow-wrap: anywhere; }
 .lint-file h3 { font-size: 12px; margin: 14px 0 4px; }
 .lint-rule { display: block; color: var(--accent-text); font-size: 11px; }
-.lint-row { border-top: 1px solid var(--subtle-border); }
-.lint-row .diagnostic-item { border: 0; min-width: 0; }
+.lint-row { flex-wrap: wrap; row-gap: 0; border-top: 1px solid var(--subtle-border); }
+.lint-row .diagnostic-item { flex: 1 1 0; border: 0; min-width: 0; }
 .lint-row .icon-button { flex: none; }
 .lint-severity { min-width: 1ch; font-size: 0; }
 .lint-severity::before { content: '◇'; font-size: var(--font-size-caption); }
@@ -1022,6 +1024,8 @@ dialog:has(.change-review) h2 { font-size: 15px; overflow-wrap: anywhere; }
 .diagnostic-context { flex-basis: 100%; margin: 0; padding: 0 0 8px 12px; overflow-wrap: anywhere; }
 .diagnostic-context dt { margin-top: 4px; color: var(--muted); font-size: 0.9em; }
 .diagnostic-context dd { margin: 0; white-space: pre-wrap; }
+.lint-suggestion { padding-inline-start: 18px; font-size: 12px; user-select: text; }
+.lint-suggestion dt { margin-top: 0; font-weight: 500; }
 .cm-verum-diagnostic { display: flex; flex-direction: column; gap: 6px; max-width: 480px; }
 .cm-verum-diagnostic-header { display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; }
 .cm-verum-diagnostic-message { overflow-wrap: anywhere; }
