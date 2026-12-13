@@ -184,8 +184,206 @@ fn an_erased_parameter_without_an_identity_cannot_authorize_a_native_type_test()
     let error = lowering
         .lower_module(&wire)
         .expect_err("missing runtime witness");
-    assert!(
-        error.to_string().contains("requires runtime identity"),
-        "{error}"
+    let reason = error.to_string();
+    for part in ["test at VBC instruction ", "(IsType)", "requires runtime identity", "Quota"] {
+        assert!(reason.contains(part), "{reason}");
+    }
+}
+
+#[test]
+fn an_unproven_drop_names_the_exact_body_site_and_source_type() {
+    use verum_vbc::TypeRef;
+    let mut image = compile("fn inspect(items: [Int]) -> Int { 42 }");
+    let id = image.find_function_by_name("inspect").unwrap();
+    let mut body = image.get_function(id).unwrap().instructions.clone().unwrap();
+    body.insert(0, I::DropTyped {
+        src: Reg(0),
+        type_ref: TypeRef::Slice(Box::new(TypeRef::Concrete(TypeId::INT))),
+    });
+    let descriptor = image.get_function_mut(id).unwrap();
+    descriptor.instructions = Some(body);
+    image.bytecode.clear();
+    for f in &mut image.functions {
+        f.bytecode_offset = image.bytecode.len() as u32;
+        f.bytecode_length = encode_instructions_with_fixup(
+            f.instructions.as_ref().unwrap(),
+            &mut image.bytecode,
+        ) as u32;
+    }
+    for module in [reload(&image), image] {
+        let module = source_image::specialize(module);
+        let context = Context::create();
+        let mut lowering = VbcToLlvmLowering::new(
+            &context,
+            LoweringConfig::debug("drop_site").with_debug_info(false),
+        );
+        let reason = lowering.lower_module(&module).expect_err("missing owner").to_string();
+        for part in ["inspect at VBC instruction 0 (DropTyped, r0)", "concrete owned declaration", "[Int]"] {
+            assert!(reason.contains(part), "{reason}");
+        }
+        assert!(!reason.contains("TypeId("), "{reason}");
+    }
+}
+fn variant_image() -> VbcModule {
+    compile(
+        r#"
+        type Packet<T> is Empty | Full(T);
+        type Record<T> is { number: T };
+        fn probe(x: Packet<Record<Int>>) -> Int {
+            match x {
+                Packet.Full(Record { number }) => number,
+                Packet.Empty => 0,
+            }
+        }
+        fn main() -> Int {
+            let item: Packet<Record<Int>> = Packet.Full(Record { number: 73 });
+            probe(item)
+        }
+    "#,
+    )
+}
+
+#[test]
+fn nested_record_pattern_retains_the_variant_payload_identity() {
+    run_all(variant_image());
+}
+
+#[test]
+fn payload_identity_does_not_come_from_the_test_operand_or_a_stale_argument() {
+    // Change the requested record without changing the producing declaration.
+    let mut image = compile(
+        r#"
+        type Packet<T> is Empty | Full(T);
+        type Record<T> is { number: T };
+        type Audit is { number: Int };
+        fn probe(x: Packet<Record<Int>>) -> Int {
+            match x {
+                Packet.Full(Record { number }) => 0,
+                _ => 73,
+            }
+        }
+        fn main() -> Int {
+            let item: Packet<Record<Int>> = Packet.Full(Record { number: 12 });
+            probe(item)
+        }
+    "#,
     );
+    let audit = image
+        .types
+        .iter()
+        .find(|ty| image.get_string(ty.name) == Some("Audit"))
+        .unwrap()
+        .id;
+    let id = image.find_function_by_name("probe").unwrap();
+    let body = image
+        .get_function_mut(id)
+        .unwrap()
+        .instructions
+        .as_mut()
+        .unwrap();
+    let pc = body
+        .iter()
+        .position(|op| matches!(op, I::IsType { .. }))
+        .unwrap();
+    let I::IsType { type_id, .. } = &mut body[pc] else {
+        unreachable!()
+    };
+    *type_id = audit.0;
+    image.bytecode.clear();
+    for f in &mut image.functions {
+        f.bytecode_offset = image.bytecode.len() as u32;
+        f.bytecode_length =
+            encode_instructions_with_fixup(f.instructions.as_ref().unwrap(), &mut image.bytecode)
+                as u32;
+    }
+    run_all(image);
+
+    for mutation in 0..4 {
+        let mut image = variant_image();
+        let id = image.find_function_by_name("probe").unwrap();
+        let descriptor = image.get_function_mut(id).unwrap();
+        match mutation {
+            0 => descriptor.semantic_params = None,
+            1 => {
+                let body = descriptor.instructions.as_mut().unwrap();
+                body.insert(0, I::LoadTrue { dst: Reg(0) });
+            }
+            2 => {
+                let sum = image
+                    .types
+                    .iter_mut()
+                    .find(|ty| {
+                        ty.kind == verum_vbc::types::TypeKind::Sum
+                            && ty
+                                .variants
+                                .iter()
+                                .any(|v| v.tag == 1 && v.fields.len() == 1)
+                    })
+                    .unwrap();
+                sum.variants.iter_mut().find(|v| v.tag == 1).unwrap().fields[0].declaration_type =
+                    None;
+            }
+            _ => {
+                let body = descriptor.instructions.as_mut().unwrap();
+                body.insert(
+                    0,
+                    I::SetVariantData {
+                        variant: Reg(0),
+                        field: 0,
+                        value: Reg(0),
+                    },
+                );
+            }
+        }
+        let context = Context::create();
+        let mut lowering = VbcToLlvmLowering::new(
+            &context,
+            LoweringConfig::debug("variant_identity").with_debug_info(false),
+        );
+        let error = lowering
+            .lower_module(&image)
+            .expect_err("missing payload evidence");
+        let required = if mutation == 2 {
+            "has no resolved ownership type for _0"
+        } else {
+            "requires runtime identity"
+        };
+        assert!(
+            error.to_string().contains(required),
+            "mutation {mutation}: {error}"
+        );
+    }
+}
+
+#[test]
+fn competing_nominal_payloads_do_not_prove_a_shared_field_identity() {
+    let image = compile(
+        r#"
+        type Debit is { amount: Int };
+        type Credit is { amount: Int };
+        type Entry is Paid(Debit) | Received(Credit);
+        fn inspect(entry: Entry) -> Int {
+            match entry {
+                Entry.Paid(Debit { amount }) => amount,
+                _ => 0,
+            }
+        }
+    "#,
+    );
+    for module in [reload(&image), image] {
+        let wire = source_image::specialize(module);
+        let context = Context::create();
+        let mut lowering = VbcToLlvmLowering::new(
+            &context,
+            LoweringConfig::debug("mixed_payload").with_debug_info(false),
+        );
+        let error = lowering
+            .lower_module(&wire)
+            .expect_err("ambiguous field identity");
+        let reason = error.to_string();
+        assert!(
+            reason.contains("requires runtime identity") && reason.contains("Debit"),
+            "{reason}"
+        );
+    }
 }

@@ -3192,7 +3192,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
         }
         ctx.initialize_integer_width_flags(&width_flags)?;
         let type_tests = instruction_flow::type_tests::TypeTests::prepare(
-            &flow, vbc_module, &vbc_func.instructions, &ctx,
+            &flow, vbc_module, &vbc_func.descriptor, &vbc_func.instructions, &ctx,
         )?;
         ctx.initialize_addressed_scalars(vbc_module, &vbc_func.instructions)?;
 

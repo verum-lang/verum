@@ -406,14 +406,24 @@ fn erased_and_ambiguous_receiver_assignments_cannot_supply_witnesses() {
         }
         let numeric = TypeRef::Concrete(module.types[index].id);
         assert_eq!(verum_vbc::associated_types::resolve_projection(&module, &numeric, None, "Product", &[]).unwrap(), None);
+        // A missing or ambiguous witness must fail even when reflection is
+        // requested separately from the ownership checks in the interpreter.
+        let product = TypeRef::AssociatedProjection {
+            base: Box::new(numeric),
+            qualifier: None,
+            assoc: "Product".into(),
+            args: vec![],
+        };
+        assert_eq!(
+            module.type_identity(&product).unwrap_err(),
+            "type reflection requires a resolved projection witness",
+        );
         let error = replay_receiver(module).unwrap_err();
-        let InterpreterError::Panic { message } = &error else { panic!("{error}") };
-        if ambiguous {
-            assert!(message.starts_with("typed destruction lacks a concrete owned declaration:")
-                && message.contains("Product") && message.contains("Job<Numeric>"), "{error}");
-        } else {
-            assert_eq!(message, "type reflection requires a resolved projection witness");
-        }
+        let InterpreterError::InvalidOperand { message } = &error else { panic!("{error}") };
+        assert_eq!(
+            message,
+            "typed destruction lacks a concrete owned declaration: Numeric.Product for Job<Numeric> in app.main",
+        );
     }
 }
 

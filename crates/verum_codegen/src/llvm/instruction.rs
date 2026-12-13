@@ -2773,7 +2773,17 @@ fn lower_instruction_impl<'ctx>(
         }
         Instruction::HeapSlot { dst, address, action, type_ref } =>
             heap_slot::lower(ctx, *dst, *address, *action, type_ref),
-        Instruction::DropTyped { src, type_ref } => drop_typed::lower(ctx, *src, type_ref),
+        Instruction::DropTyped { src, type_ref } => {
+            drop_typed::lower(ctx, *src, type_ref).map_err(|error| match error {
+                LlvmLoweringError::UnprovenOwnedDestruction(reason) => {
+                    LlvmLoweringError::UnprovenOwnedDestruction(format!(
+                        "{} at VBC instruction {} (DropTyped, r{}): {reason}",
+                        ctx.function_name(), ctx.current_vbc_instr_idx(), src.0,
+                    ).into())
+                }
+                other => other,
+            })
+        }
 
         Instruction::TypeResource { dst, type_ref } => {
             let module = ctx.vbc_module().or_internal("TypeResource requires declaration metadata")?;

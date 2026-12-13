@@ -773,7 +773,7 @@ impl<'s> CompilationPipeline<'s> {
 
         lowering
             .lower_module_with_entry(vbc_module, entry_name)
-            .map_err(|e| anyhow::anyhow!("Failed to lower VBC to LLVM IR: {:?}", e))?;
+            .map_err(|e| anyhow::anyhow!("Failed to lower VBC to LLVM IR: {e}"))?;
 
         // Report CBGR statistics
         let stats = lowering.cbgr_stats();

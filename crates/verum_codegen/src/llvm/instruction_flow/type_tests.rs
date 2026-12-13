@@ -10,6 +10,147 @@ use verum_common::{List, Map, Set};
 use verum_llvm::values::PointerValue;
 use verum_vbc::{ConstId, Instruction, Reg, TypeId, VbcModule, module::Constant};
 
+// A field of a declared sum parameter has a stable nominal identity only
+// when all constructors supplying that field agree. A generic record keeps
+// its nominal head even when one of its own type arguments is still open.
+// Erased values, transparent representations and ABI-only fields supply
+// no identity. The IsType operand itself never enters this decision.
+fn payload_record(
+    module: &VbcModule,
+    function: &verum_vbc::module::FunctionDescriptor,
+    input: Reg,
+    field: u32,
+) -> Option<TypeId> {
+    use verum_vbc::mono::TypeSubstitution;
+    use verum_vbc::source_declaration_integrity::transparent_value_type;
+    use verum_vbc::types::{TypeKind, TypeRef, VariantKind};
+
+    fn owner(ty: &TypeRef) -> Option<(TypeId, &[TypeRef])> {
+        match ty {
+            TypeRef::Concrete(id) => Some((*id, &[])),
+            TypeRef::Instantiated { base, args } => Some((*base, args)),
+            _ => None,
+        }
+    }
+
+    let slot = input.0 as usize;
+    let params = function.semantic_params.as_ref()?;
+    let declared = params.get(slot)?.as_ref()?;
+    if function.closure_capture_count.is_some()
+        || params.len() != function.params.len()
+        || &function.params.get(slot)?.type_ref != declared
+    {
+        return None;
+    }
+    let (id, args) = owner(declared)?;
+    let sum = module.get_type(id)?;
+    if sum.kind != TypeKind::Sum || sum.type_params.len() != args.len() {
+        return None;
+    }
+    let substitution = TypeSubstitution::new(&sum.type_params, args);
+    let mut nominal = None;
+    for variant in &sum.variants {
+        let width = match variant.kind {
+            VariantKind::Unit => 0,
+            VariantKind::Tuple => usize::from(variant.arity),
+            VariantKind::Record => variant.fields.len(),
+        };
+        if variant.fields.len() != width {
+            return None;
+        }
+        let Some(member) = variant.fields.get(field as usize) else {
+            continue;
+        };
+        let source = member.declaration_type.as_ref()?;
+        if source != &member.type_ref {
+            return None;
+        }
+        let value = substitution.apply(source).ok()?;
+        let (target, arguments) = owner(&value)?;
+        let record = module.get_type(target)?;
+        if record.kind != TypeKind::Record
+            || arguments.len() != record.type_params.len()
+            || transparent_value_type(record, &module.strings)
+                .ok()?
+                .is_some()
+            || nominal.is_some_and(|prior| prior != target)
+        {
+            return None;
+        }
+        nominal = Some(target);
+    }
+    nominal
+}
+
+// Register numbers are reused. Intersect the live input positions at each
+// join, and discard them on mutation, opaque operations and recovery edges.
+// Do this before pruning assignments for unrelated tested registers.
+fn classify_payloads(
+    flow: &InstructionFlow,
+    module: &VbcModule,
+    function: &verum_vbc::module::FunctionDescriptor,
+    body: &[Instruction],
+    assignments: &mut [Assignment],
+) -> Result<()> {
+    let mut candidates = Map::new();
+    let mut inputs = Set::new();
+    for (pc, op) in body.iter().enumerate() {
+        if let Instruction::GetVariantData {
+            dst,
+            variant,
+            field,
+        } = *op
+            && flow.reachable[pc]
+            && let Some(id) = payload_record(module, function, variant, field)
+        {
+            inputs.insert(variant);
+            candidates.insert(pc, (variant, Assignment::Tag(dst, u64::from(id.0))));
+        }
+    }
+    if inputs.is_empty() {
+        return Ok(());
+    }
+    flow.propagate(
+        body,
+        inputs,
+        &Set::new(),
+        |block, available| {
+            for pc in block {
+                if let Some((source, _)) = candidates.get(&pc)
+                    && !available.contains(source)
+                {
+                    candidates.remove(&pc);
+                }
+                if matches!(
+                    body[pc],
+                    Instruction::SetVariantData { .. } | Instruction::SetF { .. }
+                ) {
+                    available.clear();
+                    continue;
+                }
+                match assignments[pc] {
+                    Assignment::Tag(dst, _)
+                    | Assignment::Move(dst, _)
+                    | Assignment::Forget(dst) => {
+                        available.remove(&dst);
+                    }
+                    Assignment::Invalidate => available.clear(),
+                    Assignment::Preserve => {}
+                }
+            }
+        },
+        |prior, incoming| {
+            let count = prior.len();
+            prior.retain(|reg| incoming.contains(reg));
+            count != prior.len()
+        },
+    )?;
+    for (pc, (_, assignment)) in candidates {
+        assignments[pc] = assignment;
+    }
+    Ok(())
+}
+
 const NO_TYPE: u64 = u64::MAX;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -104,6 +245,7 @@ impl<'ctx> TypeTests<'ctx> {
     pub(in crate::llvm::vbc_lowering) fn prepare(
         flow: &InstructionFlow,
         module: &VbcModule,
+        function: &verum_vbc::module::FunctionDescriptor,
         body: &[Instruction],
         ctx: &FunctionContext<'_, 'ctx>,
     ) -> Result<Self> {
@@ -129,6 +271,7 @@ impl<'ctx> TypeTests<'ctx> {
             .iter()
             .map(|op| Assignment::for_instruction(module, op))
             .collect();
+        classify_payloads(flow, module, function, body, &mut plan.assignments)?;
         let mut moves: Map<Reg, List<Reg>> = Map::new();
         for (pc, op) in plan.assignments.iter().enumerate() {
             if let Assignment::Move(dst, src) = *op
@@ -288,9 +431,12 @@ impl<'ctx> TypeTests<'ctx> {
                     .or_llvm_err()?
             }
             None => {
+                let target = ctx.vbc_module()
+                    .map(|module| module.display_type_id(TypeId(expected)))
+                    .unwrap_or_else(|| format!("type #{expected}"));
                 return Err(LlvmLoweringError::unsupported(format!(
-                    "native type test requires runtime identity for r{} at instruction {pc}",
-                    value.0
+                    "{} at VBC instruction {pc} (IsType): native type test requires runtime identity for r{} against `{target}`",
+                    ctx.function_name(), value.0,
                 )));
             }
         };

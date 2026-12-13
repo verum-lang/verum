@@ -236,7 +236,10 @@ fn build_inner(
         }
         _ => {
             return Err(
-                format!("typed destruction lacks a concrete owned declaration: {ty:?}").into(),
+                format!(
+                    "typed destruction lacks a concrete owned declaration: {}",
+                    module.display_type_ref(ty)
+                ).into(),
             );
         }
     };
