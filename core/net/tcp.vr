@@ -293,6 +293,27 @@ implement Drop for TcpReadLease {
     fn drop(&mut self) { drop(self.state.get().replace_recover(Retired)); }
 }
 
+/// Connect an existing descriptor. The caller retains ownership on every path.
+public(in core) fn connect_descriptor(fd: FileDesc, addr: &SocketAddr) -> Result<(), OSError> {
+    // Serialize + pack the sockaddr in-scope (FFI-BYTE-BUFFER-STRIDE-1):
+    // `&sa[0]` is contiguous ABI bytes; a NaN-boxed `List.as_ptr()`
+    // is 8-byte-strided.
+    let addr_bytes = serialize_socket_addr(addr);
+    let addr_n = addr_bytes.len();
+    let mut sa: [Byte; 28] = [0; 28];
+    let mut pi = 0;
+    while pi < addr_n { sa[pi] = addr_bytes[pi]; pi = pi + 1; }
+    let addr_ptr = &sa[0] as &unsafe Byte;
+
+    // Connect to remote host
+    @cfg(any(target_os = "linux", target_os = "windows"))
+    let connect_result = connect(fd, addr_ptr, addr_n as Int);
+
+    @cfg(target_os = "macos")
+    let connect_result = sys_connect(fd, addr_ptr, addr_n as Int);
+    connect_result
+}
+
 implement TcpStream {
     /// Create a TCP connection to the specified address.
     ///
@@ -374,23 +395,7 @@ implement TcpStream {
         @cfg(target_os = "macos")
         let _ = safe_set_nosigpipe(fd, true);
 
-        // Serialize + pack the sockaddr in-scope (FFI-BYTE-BUFFER-STRIDE-1):
-        // `&sa[0]` is contiguous ABI bytes; a NaN-boxed `List.as_ptr()`
-        // is 8-byte-strided.
-        let addr_bytes = serialize_socket_addr(addr);
-        let addr_n = addr_bytes.len();
-        let mut sa: [Byte; 28] = [0; 28];
-        let mut pi = 0;
-        while pi < addr_n { sa[pi] = addr_bytes[pi]; pi = pi + 1; }
-        let addr_ptr = &sa[0] as &unsafe Byte;
-
-        // Connect to remote host
-        @cfg(any(target_os = "linux", target_os = "windows"))
-        let connect_result = connect(fd, addr_ptr, addr_n as Int);
-
-        @cfg(target_os = "macos")
-        let connect_result = sys_connect(fd, addr_ptr, addr_n as Int);
-
+        let connect_result = connect_descriptor(fd, addr);
         match connect_result {
             Result.Ok(()) => {
                 Result.Ok(TcpStream {
@@ -470,17 +475,8 @@ implement TcpStream {
             }
         }
 
-        // Step 4: connect(peer). FFI-BYTE-BUFFER-STRIDE-1: pack in-scope.
-        let peer_bytes = serialize_socket_addr(&peer);
-        let peer_n = peer_bytes.len();
-        let mut peer_sa: [Byte; 28] = [0; 28];
-        let mut ppi = 0;
-        while ppi < peer_n { peer_sa[ppi] = peer_bytes[ppi]; ppi = ppi + 1; }
-        let peer_ptr = &peer_sa[0] as &unsafe Byte;
-        @cfg(any(target_os = "linux", target_os = "windows"))
-        let connect_result = connect(fd, peer_ptr, peer_n as Int);
-        @cfg(target_os = "macos")
-        let connect_result = sys_connect(fd, peer_ptr, peer_n as Int);
+        // Step 4: connect(peer) on the bound descriptor.
+        let connect_result = connect_descriptor(fd, &peer);
         match connect_result {
             Result.Ok(()) => {
                 Result.Ok(TcpStream {
@@ -553,16 +549,7 @@ implement TcpStream {
 
     /// True when the socket needs a readiness wait and a subsequent SO_ERROR check.
     fn begin_connect(&self) -> Result<Bool, IoError> {
-        let addr_bytes = serialize_socket_addr(&self.peer_addr);
-        let addr_n = addr_bytes.len();
-        let mut sa: [Byte; 28] = [0; 28];
-        let mut i = 0;
-        while i < addr_n { sa[i] = addr_bytes[i]; i += 1; }
-        let addr_ptr = &sa[0] as &unsafe Byte;
-        @cfg(any(target_os = "linux", target_os = "windows"))
-        let result = connect(self.fd, addr_ptr, addr_n);
-        @cfg(target_os = "macos")
-        let result = sys_connect(self.fd, addr_ptr, addr_n);
+        let result = connect_descriptor(self.fd, &self.peer_addr);
         match result {
             Result.Ok(()) => Result.Ok(false),
             Result.Err(e) if e.code == CONNECT_PENDING || e.would_block() || e.interrupted() => Result.Ok(true),

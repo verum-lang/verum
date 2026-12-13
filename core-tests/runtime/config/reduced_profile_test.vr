@@ -1,0 +1,67 @@
+// Run against the selected host archive. Each profile must expose its own
+// scheduler and use the same layout contract and completion ownership.
+@cfg(any(runtime = "single_thread", runtime = "no_async"))
+mount core.runtime.config.{RuntimeAllocator, RuntimeConfig};
+@cfg(runtime = "single_thread")
+mount core.runtime.SingleThreadRuntime;
+@cfg(runtime = "no_async")
+mount core.runtime.SyncRuntime;
+@cfg(runtime = "no_async")
+mount core.runtime.pool.ThreadPool;
+@cfg(all(runtime = "single_thread", feature = "async"))
+mount core.runtime.config.{ProfileExecutor, AsyncExecutor, RuntimeExecutor};
+@cfg(all(runtime = "single_thread", feature = "async"))
+mount core.async.future.ready;
+@cfg(all(any(runtime = "single_thread", runtime = "no_async"), feature = "io"))
+mount core.runtime.config.{IoOp, RuntimeIoDriver, RuntimeIoError, PlatformIOEngine};
+
+@cfg(all(any(runtime = "single_thread", runtime = "no_async"), feature = "io"))
+fn check_reduced_driver(driver: &PlatformIOEngine) {
+    let handle = driver.submit(IoOp.Close { fd: -1 }).unwrap();
+    assert(driver.wait(handle).err().unwrap() == RuntimeIoError.InvalidFd);
+    assert(driver.wait(handle).err().unwrap() == RuntimeIoError.WouldBlock);
+}
+
+@cfg(runtime = "no_async")
+fn transform_payload(value: Int) -> Int { value + 1 }
+
+@cfg(runtime = "no_async")
+@test
+fn sync_runtime_owns_and_retires_its_pool() {
+    let mut profile = SyncRuntime.init().unwrap();
+    let _allocator: &RuntimeAllocator = profile.allocator_ref();
+    {
+        let pool: &ThreadPool = profile.thread_pool().unwrap();
+        let mut work = pool.submit(transform_payload, 36);
+        assert_eq(work.join(), 37);
+    }
+    @cfg(feature = "io")
+    check_reduced_driver(profile.io_driver_ref());
+    profile.shutdown();
+    assert(profile.thread_pool().is_none());
+}
+
+@cfg(runtime = "single_thread")
+@test
+fn single_thread_runtime_can_be_reopened() {
+    let mut profile = SingleThreadRuntime.init().unwrap();
+    let _allocator: &RuntimeAllocator = profile.allocator_ref();
+    @cfg(feature = "io")
+    check_reduced_driver(profile.io_driver_ref());
+    profile.shutdown();
+    let mut next = SingleThreadRuntime.init().unwrap();
+    next.shutdown();
+}
+
+@cfg(all(runtime = "single_thread", feature = "async"))
+@test
+fn cooperative_executor_drives_ready_future() {
+    let mut profile = SingleThreadRuntime.init().unwrap();
+    {
+        let executor: &ProfileExecutor = profile.executor_handle();
+        assert_eq(executor.active_tasks(), 0);
+        assert_eq(executor.block_on(ready(37)), 37);
+        assert_eq(executor.active_tasks(), 0);
+    }
+    profile.shutdown();
+}

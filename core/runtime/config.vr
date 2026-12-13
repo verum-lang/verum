@@ -9,9 +9,9 @@
 
 /// | Configuration | Async | Heap | Threads | IO Driver | Target |
 /// |--------------------|-------|-------|---------|-----------|----------------------------|
-/// | FullRuntime | ✓ | ✓ | ✓ | Completion| Desktop/Server |
-/// | SingleThreadRuntime| ✓ | ✓ | ✗ | Poll | WASM, Single-core embedded |
-/// | SyncRuntime | ✗ | ✓ | ✓ | Blocking | Legacy, Simple utilities |
+/// | FullRuntime | ✓ | ✓ | ✓ | Blocking submission, queued completions | Desktop/Server |
+/// | SingleThreadRuntime| ✓ | ✓ | ✗ | Blocking submission, queued completions | Single-threaded host |
+/// | SyncRuntime | ✗ | ✓ | ✓ | Blocking submission, queued completions | Synchronous host |
 /// | EmbeddedRuntime | ✗ | ✗ | ✗ | Maybe.None | Microcontrollers (Cortex-M)|
 ///
 
@@ -47,15 +47,51 @@
 )
 module core.runtime.config;
 
-mount sys.{
-    num_cpus,
-    monotonic_nanos,
-    mmap,
-    munmap,
-    PageSize,
-};
-mount sys.common.init_runtime;
+@cfg(any(runtime = "full", runtime = "no_async"))
+mount core.sys.num_cpus;
+@cfg(any(runtime = "full", runtime = "single_thread", runtime = "no_async"))
+mount core.sys.common.init_runtime;
+@cfg(any(runtime = "full", runtime = "no_async"))
+mount core.mem.allocator.TieredAllocator as ProfileAllocator;
+@cfg(runtime = "single_thread")
+mount core.mem.allocator.SimpleAllocator as ProfileAllocator;
 mount core.net.addr.SocketAddr;
+@cfg(any(runtime = "full", runtime = "single_thread", runtime = "no_async"))
+mount core.collections.deque.Deque;
+@cfg(any(runtime = "full", runtime = "single_thread", runtime = "no_async"))
+mount core.sync.mutex.{Mutex, MutexGuard};
+@cfg(any(runtime = "full", runtime = "single_thread", runtime = "no_async"))
+mount core.sync.atomic.{AtomicU64, MemoryOrdering};
+@cfg(any(runtime = "full", runtime = "single_thread", runtime = "no_async"))
+mount core.sys.common.{FileDesc, OSError, pread, pwrite};
+@cfg(any(runtime = "full", runtime = "single_thread", runtime = "no_async"))
+mount core.sys.error.OSErrorKind;
+@cfg(any(runtime = "full", runtime = "single_thread", runtime = "no_async"))
+mount core.net.tcp.connect_descriptor;
+@cfg(any(runtime = "full", runtime = "single_thread", runtime = "no_async"))
+mount core.mem.allocator.AllocationProvider;
+@cfg(all(any(runtime = "full", runtime = "single_thread", runtime = "no_async"), target_os = "macos"))
+mount core.sys.darwin.libsystem.{
+    safe_read as driver_read, safe_write as driver_write, safe_close as driver_close,
+    safe_accept as driver_accept, safe_set_nosigpipe,
+};
+@cfg(all(any(runtime = "full", runtime = "single_thread", runtime = "no_async"), target_os = "macos"))
+mount core.sys.darwin.errno.EBADF;
+@cfg(all(any(runtime = "full", runtime = "single_thread", runtime = "no_async"), target_os = "linux"))
+mount core.sys.linux.syscall.{
+    read as driver_read, write as driver_write, close as driver_close, accept4, SOCK_CLOEXEC,
+};
+@cfg(all(any(runtime = "full", runtime = "single_thread", runtime = "no_async"), target_os = "linux"))
+mount core.sys.linux.errno.EBADF;
+@cfg(all(any(runtime = "full", runtime = "single_thread", runtime = "no_async"), target_os = "windows"))
+mount core.sys.windows.kernel32.{
+    read_descriptor as driver_read, write_descriptor as driver_write, descriptor_handle,
+    safe_close as close_handle, GetLastError,
+};
+@cfg(all(any(runtime = "full", runtime = "single_thread", runtime = "no_async"), target_os = "windows"))
+mount core.sys.windows.winsock2.{winsock_accept, winsock_close};
+@cfg(all(any(runtime = "full", runtime = "single_thread", runtime = "no_async"), target_os = "windows"))
+mount core.sys.windows.winerror.ERROR_INVALID_HANDLE;
 public mount core.runtime.executor.{RuntimeExecutor, NoopExecutor};
 mount core.async.executor.{AsyncRuntime, AsyncRuntimeConfig};
 mount core.async.future.Future;
@@ -63,7 +99,7 @@ mount core.async.task.JoinHandle;
 mount core.base.protocols.Send;
 mount core.runtime.pool.ThreadPool;
 mount core.runtime.stack_alloc.StackAllocator;
-mount mem.{Alloc, Layout, AllocError, TieredAllocator, SimpleAllocator};
+mount mem.{Alloc, Layout, AllocError};
 mount core.{Result, Text};
 // =============================================================================
 // Initialization Errors
@@ -367,6 +403,59 @@ implement RuntimeIoDriver for NoopDriver {
 }
 
 // =============================================================================
+// Shared host services
+// =============================================================================
+
+/// Adapt the selected profile allocator to the layout interface. All three
+/// operations use the same CBGR provider, including a change in alignment.
+@cfg(any(runtime = "full", runtime = "single_thread", runtime = "no_async"))
+public type RuntimeAllocator is { provider: ProfileAllocator };
+
+@cfg(any(runtime = "full", runtime = "single_thread", runtime = "no_async"))
+implement Alloc for RuntimeAllocator {
+    fn alloc(&mut self, layout: Layout) -> Result<*mut Byte, AllocError> {
+        let provider = AllocationProvider.new(&self.provider);
+        let (ptr, _, _) = provider.alloc(layout.size(), layout.align())?;
+        Result.Ok(ptr)
+    }
+
+    fn dealloc(&mut self, ptr: *mut Byte, layout: Layout) {
+        let provider = AllocationProvider.new(&self.provider);
+        // SAFETY: Alloc transfers an exclusively owned live block back to its provider.
+        match unsafe { provider.dealloc(ptr) } {
+            Result.Ok(()) => {},
+            Result.Err(error) => panic(f"Runtime allocation release failed: {error}"),
+        }
+    }
+
+    fn realloc(&mut self, ptr: *mut Byte, old_layout: Layout, new_layout: Layout)
+        -> Result<*mut Byte, AllocError> {
+        let provider = AllocationProvider.new(&self.provider);
+        // SAFETY: old_layout describes the live block. On failure it remains owned.
+        let (next, _, _) = unsafe {
+            provider.realloc(ptr, old_layout.size(), new_layout.size(), new_layout.align())
+        }?;
+        Result.Ok(next)
+    }
+}
+
+/// TLS belongs to the calling thread. On Darwin, its pthread destructor
+/// owns cleanup even when a nested profile borrows the existing mapping.
+@cfg(any(runtime = "full", runtime = "single_thread", runtime = "no_async"))
+fn init_host_services() -> Result<(RuntimeAllocator, PlatformIOEngine), RuntimeInitError> {
+    @cfg(target_os = "macos")
+    if !core.sys.common.is_runtime_initialized() {
+        init_runtime().map_err(|_| RuntimeInitError.TlsInitFailed)?;
+    }
+    @cfg(not(target_os = "macos"))
+    init_runtime().map_err(|_| RuntimeInitError.TlsInitFailed)?;
+
+    let provider = ProfileAllocator.init()
+        .map_err(|e| RuntimeInitError.AllocatorInitFailed(e))?;
+    Result.Ok((RuntimeAllocator { provider }, PlatformIOEngine.init()))
+}
+
+// =============================================================================
 // FullRuntime - Desktop/Server Configuration
 // =============================================================================
 
@@ -378,49 +467,29 @@ implement RuntimeIoDriver for NoopDriver {
 
 /// Features:
 /// - Work-stealing async executor with multiple workers
-/// - Tiered allocator (thread-local + global pools)
-/// - Completion-based I/O (io_uring/kqueue/IOCP)
+/// - Tiered allocator backed by the global CBGR provider
+/// - Blocking I/O with owned, single-delivery completions
 /// - Full CBGR memory safety
-///
-
-/// Performance:
-/// - Context switch: ~50ns
-/// - I/O submission: ~100ns
 @cfg(runtime = "full")
 public type FullRuntime is {
-    /// Tiered allocator for optimal performance
-    allocator: TieredAllocator,
+    /// Allocator for layout-based runtime requests
+    allocator: RuntimeAllocator,
 
     /// Work-stealing executor
     executor: ProfileExecutor,
 
     /// Platform-specific I/O driver
     io_driver: PlatformIOEngine,
-
-    /// Number of worker threads
-    worker_count: Int,
 };
 
 @cfg(runtime = "full")
 implement RuntimeConfig for FullRuntime {
-    type Allocator = TieredAllocator;
+    type Allocator = RuntimeAllocator;
     type Executor = ProfileExecutor;
     type IoDriver = PlatformIOEngine;
 
     fn init() -> Result<Self, RuntimeInitError> {
-        // 1. Initialize TLS
-        init_runtime()
-            .map_err(|_| RuntimeInitError.TlsInitFailed)?;
-
-        // 2. Initialize allocator
-        let allocator = TieredAllocator.init()
-            .map_err(|e| RuntimeInitError.AllocatorInitFailed(e))?;
-
-        // 3. Initialize I/O driver
-        let io_driver = PlatformIOEngine.init()
-            .map_err(|e| RuntimeInitError.IoDriverInitFailed(e))?;
-
-        // 4. Initialize executor with worker count based on CPU cores
+        let (allocator, io_driver) = init_host_services()?;
         let worker_count = num_cpus();
         let executor = ProfileExecutor.with_workers(worker_count)
             .map_err(|e| RuntimeInitError.ExecutorInitFailed(e))?;
@@ -429,7 +498,6 @@ implement RuntimeConfig for FullRuntime {
             allocator,
             executor,
             io_driver,
-            worker_count,
         })
     }
 
@@ -437,10 +505,10 @@ implement RuntimeConfig for FullRuntime {
         // Reverse order of initialization
         self.executor.shutdown();
         self.io_driver.shutdown();
-        self.allocator.shutdown();
+        self.allocator.provider.shutdown();
     }
 
-    fn allocator_ref(&self) -> &TieredAllocator {
+    fn allocator_ref(&self) -> &RuntimeAllocator {
         &self.allocator
     }
 
@@ -456,56 +524,30 @@ implement RuntimeConfig for FullRuntime {
 }
 
 // =============================================================================
-// SingleThreadRuntime - WASM/Single-core Configuration
+// SingleThreadRuntime - Cooperative scheduling on one host thread
 // =============================================================================
 
-/// Single-threaded async runtime
-///
-
-/// Target: WASM, single-core embedded systems
-///
-
-/// Features:
-/// - Single-threaded async executor
-/// - Simple allocator (bump + freelist)
-/// - Poll-based I/O (for WASM) or completion (for native)
-/// - CBGR with simplified threading model
-///
-
-/// Performance:
-/// - Context switch: ~30ns (no thread sync)
+/// No worker threads are started. I/O consumes borrowed buffers before
+/// returning to the caller, so polling never retains a suspended task's slice.
 @cfg(runtime = "single_thread")
 public type SingleThreadRuntime is {
-    /// Simple allocator (no thread-local optimization needed)
-    allocator: SimpleAllocator,
+    /// Counted allocations from the single-thread profile provider.
+    allocator: RuntimeAllocator,
 
     /// Single-threaded executor
     executor: ProfileExecutor,
 
-    /// Poll-based I/O driver
-    io_driver: PollDriver,
+    io_driver: PlatformIOEngine,
 };
 
 @cfg(runtime = "single_thread")
 implement RuntimeConfig for SingleThreadRuntime {
-    type Allocator = SimpleAllocator;
+    type Allocator = RuntimeAllocator;
     type Executor = ProfileExecutor;
-    type IoDriver = PollDriver;
+    type IoDriver = PlatformIOEngine;
 
     fn init() -> Result<Self, RuntimeInitError> {
-        // 1. Initialize TLS (still needed for context system)
-        init_runtime()
-            .map_err(|_| RuntimeInitError.TlsInitFailed)?;
-
-        // 2. Initialize simple allocator
-        let allocator = SimpleAllocator.init()
-            .map_err(|e| RuntimeInitError.AllocatorInitFailed(e))?;
-
-        // 3. Initialize poll-based I/O driver
-        let io_driver = PollDriver.init()
-            .map_err(|e| RuntimeInitError.IoDriverInitFailed(e))?;
-
-        // 4. Initialize single-threaded executor
+        let (allocator, io_driver) = init_host_services()?;
         let executor = ProfileExecutor.with_workers(0)
             .map_err(|e| RuntimeInitError.ExecutorInitFailed(e))?;
 
@@ -519,10 +561,10 @@ implement RuntimeConfig for SingleThreadRuntime {
     fn shutdown(&mut self) {
         self.executor.shutdown();
         self.io_driver.shutdown();
-        self.allocator.shutdown();
+        self.allocator.provider.shutdown();
     }
 
-    fn allocator_ref(&self) -> &SimpleAllocator {
+    fn allocator_ref(&self) -> &RuntimeAllocator {
         &self.allocator
     }
 
@@ -532,7 +574,7 @@ implement RuntimeConfig for SingleThreadRuntime {
     }
 
     @cfg(feature = "io")
-    fn io_driver_ref(&self) -> &PollDriver {
+    fn io_driver_ref(&self) -> &PlatformIOEngine {
         &self.io_driver
     }
 }
@@ -557,8 +599,8 @@ implement RuntimeConfig for SingleThreadRuntime {
 /// Note: Async code is automatically transformed to blocking calls.
 @cfg(runtime = "no_async")
 public type SyncRuntime is {
-    /// Tiered allocator
-    allocator: TieredAllocator,
+    allocator: RuntimeAllocator,
+    io_driver: PlatformIOEngine,
 
     /// Thread pool for parallel work
     thread_pool: Maybe<ThreadPool>,
@@ -566,34 +608,28 @@ public type SyncRuntime is {
 
 @cfg(runtime = "no_async")
 implement RuntimeConfig for SyncRuntime {
-    type Allocator = TieredAllocator;
+    type Allocator = RuntimeAllocator;
     type Executor = NoopExecutor;
-    type IoDriver = NoopDriver;
+    type IoDriver = PlatformIOEngine;
 
     fn init() -> Result<Self, RuntimeInitError> {
-        // 1. Initialize TLS
-        init_runtime()
-            .map_err(|_| RuntimeInitError.TlsInitFailed)?;
-
-        // 2. Initialize allocator
-        let allocator = TieredAllocator.init()
-            .map_err(|e| RuntimeInitError.AllocatorInitFailed(e))?;
-
-        // 3. Initialize thread pool
+        let (allocator, io_driver) = init_host_services()?;
         let thread_pool = ThreadPool.new(num_cpus());
 
         Result.Ok(Self {
             allocator,
+            io_driver,
             thread_pool: Maybe.Some(thread_pool),
         })
     }
 
     fn shutdown(&mut self) {
         drop(self.thread_pool.take());
-        self.allocator.shutdown();
+        self.io_driver.shutdown();
+        self.allocator.provider.shutdown();
     }
 
-    fn allocator_ref(&self) -> &TieredAllocator {
+    fn allocator_ref(&self) -> &RuntimeAllocator {
         &self.allocator
     }
 
@@ -603,8 +639,8 @@ implement RuntimeConfig for SyncRuntime {
     }
 
     @cfg(feature = "io")
-    fn io_driver_ref(&self) -> &NoopDriver {
-        &NoopDriver
+    fn io_driver_ref(&self) -> &PlatformIOEngine {
+        &self.io_driver
     }
 }
 
@@ -737,42 +773,229 @@ implement AsyncExecutor for ProfileExecutor {
 // I/O Driver Implementations
 // =============================================================================
 
-/// Platform-specific I/O engine
-///
+/// Borrowed IoOp buffers must be used before submit returns. Perform a
+/// bounded blocking transfer, then publish only its owned completion.
+/// No operation retains a caller's slice or holds the queue while waiting
+/// for the OS. Poll only drains already completed operations.
+@cfg(any(runtime = "full", runtime = "single_thread", runtime = "no_async"))
+public type PlatformIOEngine is { state: Mutex<DriverState> };
 
-/// Selects optimal completion-based I/O for each platform:
-/// - Linux: io_uring (kernel 5.1+)
-/// - macOS: kqueue
-/// - Windows: IOCP
-@cfg(all(runtime = "full", target_os = "linux"))
-public type PlatformIOEngine is { inner: IoUringDriver };
-
-@cfg(all(runtime = "full", target_os = "macos"))
-public type PlatformIOEngine is { inner: KqueueDriver };
-
-@cfg(all(runtime = "full", target_os = "windows"))
-public type PlatformIOEngine is { inner: IocpDriver };
-
-/// Poll-based I/O driver for single-threaded runtime
-@cfg(runtime = "single_thread")
-public type PollDriver is {
-    /// File descriptor set for polling
-    fds: &[PollFd],
-
-    /// Registered operations
-    pending: &Map<IoHandle, IoOp>,
+@cfg(any(runtime = "full", runtime = "single_thread", runtime = "no_async"))
+type DriverState is {
+    closed: Bool,
+    ready: Deque<ReadyOperation>,
 };
 
-/// Poll file descriptor for poll-based I/O.
-///
-
-/// Matches the POSIX `struct pollfd` layout.
-@repr(C)
-type PollFd is {
-    /// File descriptor
-    fd: Int32,
-    /// Requested events (POLLIN, POLLOUT, etc.)
-    events: Int16,
-    /// Returned events
-    revents: Int16,
+/// Until delivery the driver owns the descriptor created by a successful accept.
+@cfg(any(runtime = "full", runtime = "single_thread", runtime = "no_async"))
+type ReadyOperation is {
+    completion: IoCompletion,
+    accepted: Bool,
 };
+
+@cfg(any(runtime = "full", runtime = "single_thread", runtime = "no_async"))
+implement ReadyOperation {
+    fn discard(self) {
+        if self.accepted {
+            match self.completion.result {
+                Result.Ok(raw) => { let _ = driver_close(FileDesc.from_raw(raw)); },
+                Result.Err(_) => {},
+            }
+        }
+    }
+}
+
+@cfg(all(any(runtime = "full", runtime = "single_thread", runtime = "no_async"), target_os = "windows"))
+fn driver_close(fd: FileDesc) -> Result<(), OSError> {
+    match winsock_close(fd) {
+        Result.Ok(()) => Result.Ok(()),
+        // Only a non-socket or uninitialized Winsock permits the file-handle path.
+        Result.Err(e) if e.code == 10038 || e.code == 10093 => {
+            if close_handle(descriptor_handle(fd)) == 0 {
+                return Result.Err(OSError.from_code(GetLastError() as Int));
+            }
+            Result.Ok(())
+        },
+        Result.Err(e) => Result.Err(e),
+    }
+}
+
+@cfg(any(runtime = "full", runtime = "single_thread", runtime = "no_async"))
+fn driver_error(error: OSError) -> RuntimeIoError {
+    @cfg(any(target_os = "linux", target_os = "macos"))
+    if error.code == EBADF { return RuntimeIoError.InvalidFd; }
+    @cfg(target_os = "windows")
+    if error.code == ERROR_INVALID_HANDLE as Int { return RuntimeIoError.InvalidFd; }
+    match error.kind() {
+        OSErrorKind.WouldBlock => RuntimeIoError.WouldBlock,
+        OSErrorKind.Interrupted => RuntimeIoError.Interrupted,
+        OSErrorKind.PermissionDenied => RuntimeIoError.PermissionDenied,
+        OSErrorKind.ConnectionRefused => RuntimeIoError.ConnectionRefused,
+        OSErrorKind.ConnectionReset => RuntimeIoError.ConnectionReset,
+        OSErrorKind.NotConnected => RuntimeIoError.NotConnected,
+        OSErrorKind.TimedOut => RuntimeIoError.TimedOut,
+        _ => RuntimeIoError.Other(error.code as Int32),
+    }
+}
+
+@cfg(any(runtime = "full", runtime = "single_thread", runtime = "no_async"))
+fn accept_descriptor(fd: FileDesc) -> Result<Int, OSError> {
+    let mut address: [Byte; 128] = [0; 128];
+    let mut length: UInt32 = 128;
+    @cfg(target_os = "linux")
+    let client = accept4(fd, &mut address[..], &mut length, SOCK_CLOEXEC)?;
+    @cfg(target_os = "macos")
+    let client = driver_accept(fd, &mut address[..], &mut length)?;
+    @cfg(target_os = "macos")
+    {
+        match client.enable_close_on_exec() {
+            Result.Ok(()) => {},
+            Result.Err(e) => { let _ = driver_close(client); return Result.Err(e); },
+        }
+        match safe_set_nosigpipe(client, true) {
+            Result.Ok(()) => {},
+            Result.Err(e) => { let _ = driver_close(client); return Result.Err(e); },
+        }
+    }
+    @cfg(target_os = "windows")
+    let client = winsock_accept(fd, &mut address[..], &mut length)?;
+    Result.Ok(client.as_raw())
+}
+
+// An opaque handle from a different or retired driver must never match
+// an outstanding completion here. Exhaustion cannot wrap into a live ID.
+@cfg(any(runtime = "full", runtime = "single_thread", runtime = "no_async"))
+static NEXT_RUNTIME_IO_HANDLE: AtomicU64 = AtomicU64.new(1);
+
+@cfg(any(runtime = "full", runtime = "single_thread", runtime = "no_async"))
+fn allocate_io_handle() -> Result<IoHandle, RuntimeIoError> {
+    let mut id = NEXT_RUNTIME_IO_HANDLE.load(MemoryOrdering.Relaxed);
+    loop {
+        if id == UInt64.MAX { return Result.Err(RuntimeIoError.WouldBlock); }
+        match NEXT_RUNTIME_IO_HANDLE.compare_exchange(
+            id, id + 1_u64, MemoryOrdering.Relaxed, MemoryOrdering.Relaxed,
+        ) {
+            Result.Ok(_) => return Result.Ok(IoHandle { id }),
+            Result.Err(actual) => { id = actual; },
+        }
+    }
+}
+
+@cfg(any(runtime = "full", runtime = "single_thread", runtime = "no_async"))
+implement PlatformIOEngine {
+    fn init() -> Self {
+        let state = DriverState { closed: false, ready: Deque.new() };
+        Self { state: Mutex.new(state) }
+    }
+
+    fn reserve(&self) -> Result<IoHandle, RuntimeIoError> {
+        let state: MutexGuard<DriverState> = self.state.lock_recover();
+        if (*state).closed { return Result.Err(RuntimeIoError.NotConnected); }
+        allocate_io_handle()
+    }
+
+    // Logical byte slices may use value slots. Only packed arrays cross
+    // the OS boundary. Offset -1 uses the current descriptor position.
+    fn transfer(op: IoOp) -> Result<Int, RuntimeIoError> {
+        match op {
+            IoOp.Read { fd, buf, offset } => {
+                let file = FileDesc.from_raw(fd as Int);
+                let mut packed: [Byte; 4096] = [0_u8; 4096];
+                let count = buf.len().min(packed.len());
+                let read = if offset == -1 {
+                    driver_read(file, &mut packed[..count])
+                } else {
+                    pread(file, &mut packed[..count], offset as Int)
+                };
+                let n = read.map_err(driver_error)?;
+                if n < 0 || n > count { return Result.Err(RuntimeIoError.Other(-1)); }
+                let mut i = 0;
+                while i < n { buf[i] = packed[i]; i += 1; }
+                Result.Ok(n)
+            },
+            IoOp.Write { fd, buf, offset } => {
+                let file = FileDesc.from_raw(fd as Int);
+                let mut packed: [Byte; 4096] = [0_u8; 4096];
+                let count = buf.len().min(packed.len());
+                let mut i = 0;
+                while i < count { packed[i] = buf[i]; i += 1; }
+                let written = if offset == -1 {
+                    driver_write(file, &packed[..count])
+                } else {
+                    pwrite(file, &packed[..count], offset as Int)
+                };
+                let n = written.map_err(driver_error)?;
+                if n < 0 || n > count { return Result.Err(RuntimeIoError.Other(-1)); }
+                Result.Ok(n)
+            },
+            IoOp.Accept { fd } => accept_descriptor(FileDesc.from_raw(fd as Int)).map_err(driver_error),
+            IoOp.Connect { fd, addr } => {
+                connect_descriptor(FileDesc.from_raw(fd as Int), addr).map_err(driver_error)?;
+                Result.Ok(0)
+            },
+            IoOp.Close { fd } => {
+                driver_close(FileDesc.from_raw(fd as Int)).map_err(driver_error)?;
+                Result.Ok(0)
+            },
+        }
+    }
+}
+
+@cfg(any(runtime = "full", runtime = "single_thread", runtime = "no_async"))
+implement RuntimeIoDriver for PlatformIOEngine {
+    fn submit(&self, op: IoOp) -> Result<IoHandle, RuntimeIoError> {
+        let handle = self.reserve()?;
+        let accepted = match &op { IoOp.Accept { fd: _ } => true, _ => false };
+        let result = PlatformIOEngine.transfer(op);
+        let pending = ReadyOperation { completion: IoCompletion { handle, result }, accepted };
+        let mut state: MutexGuard<DriverState> = self.state.lock_recover();
+        if (*state).closed {
+            drop(state);
+            pending.discard();
+            return Result.Err(RuntimeIoError.NotConnected);
+        }
+        (*state).ready.push_back(pending);
+        Result.Ok(handle)
+    }
+
+    fn wait(&self, handle: IoHandle) -> Result<Int, RuntimeIoError> {
+        let mut state: MutexGuard<DriverState> = self.state.lock_recover();
+        if (*state).closed { return Result.Err(RuntimeIoError.NotConnected); }
+        let mut index = 0;
+        while index < (*state).ready.len() {
+            if (*state).ready.index(index).completion.handle.id == handle.id {
+                return (*state).ready.remove(index).unwrap().completion.result;
+            }
+            index += 1;
+        }
+        Result.Err(RuntimeIoError.WouldBlock)
+    }
+
+    fn poll(&self, completions: &mut [IoCompletion]) -> Int {
+        let mut state: MutexGuard<DriverState> = match self.state.try_lock() {
+            Result.Ok(guard) => guard,
+            Result.Err(_) => return 0,
+        };
+        let mut count = 0;
+        while count < completions.len() {
+            match (*state).ready.pop_front() {
+                Maybe.Some(item) => { completions[count] = item.completion; count += 1; },
+                Maybe.None => break,
+            }
+        }
+        count
+    }
+
+    fn shutdown(&self) {
+        let mut state: MutexGuard<DriverState> = self.state.lock_recover();
+        (*state).closed = true;
+        let mut ready = core.base.memory.replace(&mut (*state).ready, Deque.new());
+        drop(state);
+        while let Maybe.Some(item) = ready.pop_front() { item.discard(); }
+    }
+}
+
+@cfg(any(runtime = "full", runtime = "single_thread", runtime = "no_async"))
+implement Drop for PlatformIOEngine {
+    fn drop(&mut self) { self.shutdown(); }
+}

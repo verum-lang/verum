@@ -121,7 +121,7 @@ public module ctx_bridge;
 /// see core-tests/runtime/stack_alloc/audit.md §A.
 public module stack_alloc;
 
-/// Lock-free task queue for work-stealing scheduler
+/// Shared generic work queues with owner pop and remote stealing.
 @cfg(any(runtime = "full", runtime = "single_thread"))
 public module task_queue;
 

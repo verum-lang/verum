@@ -1,0 +1,101 @@
+// Exercise the public facade and the declaring module in one client.
+mount core.runtime.{BoundedQueue, WorkDeque, WorkStealingPool};
+mount core.runtime.task_queue.{Stealer, StealResult};
+
+@test
+fn work_deque_moves_each_wrapped_task_once() {
+    let owner: WorkDeque<Text> = WorkDeque.with_capacity(15);
+    let first = owner.stealer();
+    let next = first.clone();
+    assert_eq(owner.capacity(), 16);
+    assert(owner.try_pop().is_none());
+    assert(first.steal().is_empty());
+
+    for i in range(0, 16) { owner.push(f"job-{i}"); }
+    for i in range(0, 9) { assert_eq(first.steal_retry().unwrap(), f"job-{i}"); }
+    // The logical head is nonzero at the first resize.
+    for i in range(16, 50) { owner.push(f"job-{i}"); }
+    assert_eq(owner.capacity(), 64);
+    assert_eq(next.len(), 41);
+    assert_eq(owner.pop().unwrap(), "job-49");
+    let mut batch: List<Text> = ["kept"];
+    assert_eq(first.steal_batch(&mut batch, 0), 0);
+    assert_eq(first.steal_batch(&mut batch, -1), 0);
+    assert_eq(first.steal_batch(&mut batch, 3), 3);
+    assert_eq(batch.len(), 4);
+    assert_eq(batch[0], "kept");
+    for i in range(1, 4) { assert_eq(batch[i], f"job-{i + 8}"); }
+
+    match next.steal() {
+        StealResult.Success(task) => assert_eq(task, "job-12"),
+        _ => panic("expected the oldest pending task"),
+    }
+    for i in range(0, 36) { assert_eq(owner.try_pop().unwrap(), f"job-{48 - i}"); }
+    assert(owner.is_empty());
+    assert(first.is_empty());
+    assert(next.steal_retry().is_none());
+}
+
+fn pending_after_owner_returns() -> Stealer<Text> {
+    let owner: WorkDeque<Text> = WorkDeque.new();
+    owner.push("last");
+    owner.stealer()
+}
+
+@test
+fn stealer_keeps_unclaimed_storage_alive() {
+    let first = pending_after_owner_returns();
+    let other = first.clone();
+    assert_eq(first.steal_retry().unwrap(), "last");
+    assert(other.steal().is_empty());
+}
+
+@test
+fn bounded_queue_returns_rejected_value_and_reuses_space() {
+    let queue: BoundedQueue<Text> = BoundedQueue.new(3);
+    assert_eq(queue.capacity(), 4);
+    assert(queue.try_pop().is_none());
+    for i in range(0, 4) { assert(queue.try_push(f"job-{i}").is_ok()); }
+    assert(queue.is_full());
+    let rejected = queue.try_push("overflow").err().unwrap();
+    assert_eq(rejected, "overflow");
+    assert_eq(queue.len(), 4);
+    assert_eq(queue.try_pop().unwrap(), "job-0");
+    assert(queue.try_push(rejected).is_ok());
+    for i in range(1, 4) { assert_eq(queue.try_pop().unwrap(), f"job-{i}"); }
+    assert_eq(queue.try_pop().unwrap(), "overflow");
+    assert(queue.is_empty());
+    assert(queue.try_pop().is_none());
+}
+
+@test
+fn worker_pool_excludes_home_and_rotates_after_success() {
+    let pool: WorkStealingPool<Int> = WorkStealingPool.new(3);
+    assert_eq(pool.stealers_for(1).len(), 2);
+    pool.deque(1).push(11);
+    pool.deque(0).push(1);
+    pool.deque(0).push(2);
+    pool.deque(2).push(21);
+    assert_eq(pool.total_tasks(), 4);
+    let mut start = 0;
+    assert_eq(pool.try_steal(1, &mut start).unwrap(), 1);
+    assert_eq(start, 1);
+    assert_eq(pool.try_steal(1, &mut start).unwrap(), 21);
+    assert_eq(start, 0);
+    assert_eq(pool.try_steal(1, &mut start).unwrap(), 2);
+    assert(pool.try_steal(1, &mut start).is_none());
+    assert_eq(start, 1);
+    assert_eq(pool.deque(1).pop().unwrap(), 11);
+    assert_eq(pool.total_tasks(), 0);
+}
+
+@test
+fn worker_without_peers_retains_its_task() {
+    let pool: WorkStealingPool<Int> = WorkStealingPool.new(1);
+    let mut start = -1;
+    pool.deque(0).push(7);
+    assert(pool.stealers_for(0).is_empty());
+    assert(pool.try_steal(0, &mut start).is_none());
+    assert_eq(start, -1);
+    assert_eq(pool.deque(0).pop().unwrap(), 7);
+}

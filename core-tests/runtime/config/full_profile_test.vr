@@ -1,0 +1,53 @@
+// Import the profile through the facade and check its actual declaring owner.
+mount core.runtime.{FullRuntime, ExecutionEnv, is_initialized, with_runtime};
+mount core.runtime.config.{RuntimeConfig, ProfileExecutor, RuntimeAllocator};
+mount core.sync.atomic.{AtomicInt, MemoryOrdering};
+@cfg(feature = "io")
+mount core.runtime.config.{IoOp, RuntimeIoDriver, RuntimeIoError};
+
+static PROFILE_VISITS: AtomicInt = AtomicInt.new(0);
+
+fn observe_full_runtime(profile: &FullRuntime, env: &mut ExecutionEnv) {
+    let _allocator: &RuntimeAllocator = profile.allocator_ref();
+    assert(is_initialized());
+    assert(env.parent_id().is_none());
+    PROFILE_VISITS.fetch_add(1, MemoryOrdering.SeqCst);
+}
+
+@test
+fn full_runtime_releases_its_scope() {
+    let before = is_initialized();
+    let visits = PROFILE_VISITS.load(MemoryOrdering.SeqCst);
+    assert(with_runtime<FullRuntime>(observe_full_runtime).is_ok());
+    assert_eq(is_initialized(), before);
+    assert(with_runtime<FullRuntime>(observe_full_runtime).is_ok());
+    assert_eq(is_initialized(), before);
+    assert_eq(PROFILE_VISITS.load(MemoryOrdering.SeqCst), visits + 2);
+}
+
+@test
+fn profile_rejects_negative_worker_count() {
+    match ProfileExecutor.with_workers(-1) {
+        Result.Err(reason) => assert_eq(reason, "worker count must be nonnegative"),
+        Result.Ok(_) => panic("negative worker count was accepted"),
+    }
+}
+
+// Use only driver operations on opaque handles. A failed operation is still
+// a completion and can be consumed exactly once, in either submission order.
+@cfg(feature = "io")
+@test
+fn full_runtime_wait_consumes_only_the_requested_failure() {
+    let mut profile = FullRuntime.init().unwrap();
+    {
+        let driver = profile.io_driver_ref();
+        let first = driver.submit(IoOp.Close { fd: -1 }).unwrap();
+        let second = driver.submit(IoOp.Close { fd: -1 }).unwrap();
+        assert(driver.wait(second).err().unwrap() == RuntimeIoError.InvalidFd);
+        assert(driver.wait(second).err().unwrap() == RuntimeIoError.WouldBlock);
+        assert(driver.wait(first).err().unwrap() == RuntimeIoError.InvalidFd);
+        driver.shutdown();
+        assert(driver.submit(IoOp.Close { fd: -1 }).err().unwrap() == RuntimeIoError.NotConnected);
+    }
+    profile.shutdown();
+}
