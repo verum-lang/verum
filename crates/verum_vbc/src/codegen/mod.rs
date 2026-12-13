@@ -19800,13 +19800,20 @@ impl VbcCodegen {
             && let crate::intrinsics::registry::CodegenStrategy::InlineSequence(operation) = info.intrinsic.strategy
             && let Some(access) = volatile_access::VolatileAccess::from_registry(operation)
         {
-            let pointer = func.params.first().and_then(|param| match &param.kind {
+            if access.block() && (!func.is_unsafe || func_info.return_type.as_ref()
+                .is_some_and(|ty| *ty != crate::types::TypeRef::Concrete(TypeId::UNIT)))
+            {
+                return Err(CodegenError::unsupported_expr(
+                    "volatile block declaration must be unsafe and return Unit",
+                ));
+            }
+            let declarations: verum_common::List<_> = func.params.iter().map(|param| match &param.kind {
                 verum_ast::decl::FunctionParamKind::Regular { ty, .. } => self.source_type_in_current_scope(ty),
                 _ => None,
-            });
+            }).collect();
             let arguments: verum_common::List<_> = (0..u16::from(info.intrinsic.param_count)).map(Reg).collect();
             let result = self.ctx.alloc_temp();
-            self.emit_declared_volatile(access, &arguments, result, pointer)?;
+            self.emit_declared_volatile(access, &arguments, result, &declarations, true)?;
             self.emit_parameter_return(Some(result));
         } else if let Some(info) = self.extract_intrinsic_name(func)
             .and_then(|name| crate::intrinsics::lookup_intrinsic(&name))

@@ -272,3 +272,122 @@ fn raw_pointer_arithmetic_refuses_missing_pointee_authority() {
     assert_eq!(owners.len(), 1);
     assert_ne!(owners[0], &TypeRef::Concrete(TypeId::U8));
 }
+
+fn volatile_block_source() -> verum_common::Text {
+    let source = include_str!("../../../core/intrinsics/memory.vr");
+    let mut program = verum_common::Text::new();
+    for marker in [r#"@intrinsic("volatile_copy")"#, r#"@intrinsic("volatile_set")"#] {
+        let start = source.find(marker).unwrap();
+        let end = start + source[start..].find(';').unwrap();
+        program.push_str(&source[start..=end]);
+        program.push_str("\n");
+    }
+    program.push_str(r#"
+        fn words(src: *const UInt16, dst: *mut UInt16, n: USize) {
+            unsafe { volatile_copy<UInt16>(src, dst, n); }
+        }
+        fn fill(dst: *mut UInt16, x: UInt16, n: USize) {
+            unsafe { volatile_set<UInt16>(dst, x, n); }
+        }
+        fn floats(dst: *mut Float32, x: Float32, n: USize) {
+            unsafe { volatile_set<Float32>(dst, x, n); }
+        }
+        fn bits(src: *const Float64, dst: *mut Float64, n: USize) {
+            unsafe { volatile_copy<Float64>(src, dst, n); }
+        }
+    "#);
+    program
+}
+
+#[test]
+fn volatile_blocks_preserve_element_width_bits_and_both_overlap_directions() {
+    use verum_vbc::Value;
+    let source = volatile_block_source();
+    for unit in [false, true] {
+        for module in variants(compile(source.as_str(), unit)) {
+            let entry = |name| module.find_function_by_name(&format!("pointer_layout.{name}")).unwrap();
+            let mut vm = Interpreter::try_new_validated(module.clone().into()).unwrap();
+            let integer = Value::from_i64;
+            let null = integer(0);
+            vm.execute_function_with_args(entry("words"), &[null, null, integer(0)]).unwrap();
+            vm.execute_function_with_args(entry("fill"), &[null, integer(1), integer(0)]).unwrap();
+
+            let mut data = [1_u16, 2, 3, 4, 5, 6];
+            let base = data.as_mut_ptr();
+            let ptr = |i| Value::from_ptr(base.wrapping_add(i));
+            vm.execute_function_with_args(entry("words"), &[ptr(1), ptr(1), integer(3)]).unwrap();
+            assert_eq!(data, [1, 2, 3, 4, 5, 6]);
+            vm.execute_function_with_args(entry("words"), &[ptr(1), ptr(2), integer(3)]).unwrap();
+            assert_eq!(data, [1, 2, 2, 3, 4, 6]);
+            vm.execute_function_with_args(entry("words"), &[ptr(2), ptr(1), integer(3)]).unwrap();
+            assert_eq!(data, [1, 2, 3, 4, 4, 6]);
+            vm.execute_function_with_args(entry("fill"), &[ptr(1), integer(0x1234), integer(3)]).unwrap();
+            assert_eq!(data, [1, 0x1234, 0x1234, 0x1234, 4, 6]);
+
+            let mut floats = [0_f32; 4];
+            vm.execute_function_with_args(entry("floats"), &[
+                Value::from_ptr(floats.as_mut_ptr().wrapping_add(1)), Value::from_f64(-17.25), integer(2),
+            ]).unwrap();
+            assert_eq!(floats, [0.0, -17.25, -17.25, 0.0]);
+            let mut raw = [0x7ff8_1234_5678_90ab_u64, 0, 3];
+            let start = raw.as_mut_ptr();
+            vm.execute_function_with_args(entry("bits"), &[
+                Value::from_ptr(start), Value::from_ptr(start.wrapping_add(1)), integer(1),
+            ]).unwrap();
+            assert_eq!(raw, [0x7ff8_1234_5678_90ab_u64, 0x7ff8_1234_5678_90ab_u64, 3]);
+        }
+    }
+}
+
+#[test]
+fn volatile_blocks_validate_the_complete_transfer_before_writing() {
+    use verum_vbc::Value;
+    let module = compile(volatile_block_source().as_str(), true);
+    let mut data = [0x1234_u16, 0x5678, 0x9abc, 0xdef0];
+    let base = data.as_mut_ptr();
+    let pointer = Value::from_ptr(base);
+    let short = Value::from_ptr(base.wrapping_add(2));
+    let unaligned = Value::from_ptr(base.cast::<u8>().wrapping_add(1));
+    let n = Value::from_i64;
+    for (name, args, expected) in [
+        ("words", [pointer, short, n(2)], "exceeds live storage"),
+        ("words", [short, pointer, n(2)], "exceeds live storage"),
+        ("fill", [short, n(55), n(2)], "exceeds live storage"),
+        ("fill", [Value::from_ptr(base.wrapping_add(3)), n(55), n(1)], "exceeds live storage"),
+        ("fill", [unaligned, n(55), n(1)], "misaligned"),
+        ("fill", [pointer, n(55), n(i64::MAX)], "size overflow"),
+        ("fill", [pointer, n(55), n(-1)], "element count"),
+        ("fill", [n(-2), n(55), n(1)], "address overflow"),
+    ] {
+        let mut vm = Interpreter::new(module.clone().into());
+        // Only the first three words are live. The final canary is physically
+        // present so the negative test cannot write outside this Rust array.
+        vm.state.cbgr_bridge_extents.insert(base.addr(), 6);
+        let entry = module.find_function_by_name(&format!("pointer_layout.{name}")).unwrap();
+        let err = vm.execute_function_with_args(entry, &args).unwrap_err();
+        vm.state.cbgr_bridge_extents.remove(&base.addr());
+        assert!(err.to_string().contains(expected), "{err:?}");
+        assert_eq!(data, [0x1234, 0x5678, 0x9abc, 0xdef0]);
+    }
+}
+
+#[test]
+fn volatile_blocks_reject_incompatible_declarations_before_execution() {
+    let mut declared = volatile_block_source();
+    declared.push_str("fn owned(p: *mut Text, v: Text, n: USize) { unsafe { volatile_set<Text>(p, v, n); } }");
+    for (source, reason) in [
+        (declared.as_str(), "native scalar"),
+        (r#"fn bad(p: *mut Text, v: Text, n: USize) { unsafe { @intrinsic("volatile_set", p, v, n); } }"#, "native scalar"),
+        (r#"fn bad(p: *const UInt128, q: *mut UInt128, n: USize) { unsafe { @intrinsic("volatile_copy", p, q, n); } }"#, "native scalar"),
+        (r#"fn bad(p: *const Int32, q: *mut UInt32, n: USize) { unsafe { @intrinsic("volatile_copy", p, q, n); } }"#, "element types"),
+        (r#"fn bad(p: *const UInt16, q: *const UInt16, n: USize) { unsafe { @intrinsic("volatile_copy", p, q, n); } }"#, "mutable raw destination"),
+        (r#"fn bad(p: *mut UInt16, x: Int16, n: USize) { unsafe { @intrinsic("volatile_set", p, x, n); } }"#, "element types"),
+        (r#"fn bad(p: *mut Byte, x: Byte, n: Int) { unsafe { @intrinsic("volatile_set", p, x, n); } }"#, "count must be USize"),
+        (r#"fn bad(p: *mut Byte, x: Byte, n: USize) { @intrinsic("volatile_set", p, x, n); }"#, "requires unsafe"),
+    ] {
+        let ast = Parser::new(source).parse_module().unwrap();
+        let mut compiler = VbcCodegen::with_config(CodegenConfig::new("negative").with_strict_codegen());
+        let err = compiler.compile_module(&ast).unwrap_err();
+        assert!(err.to_string().contains(reason), "{source}: {err:?}");
+    }
+}

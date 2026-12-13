@@ -233,7 +233,9 @@ pub const VERSION_MAJOR: u16 = 2;
 /// VBC 2.140 retains the declared floating operand for exp10 and remquo.
 /// VBC 2.141 adds TimeExtended.Rdtscp with one tuple destination.
 /// VBC 2.142 distinguishes unaligned owned record transfers on the wire.
-pub const VERSION_MINOR: u16 = 142;
+/// VBC 2.143 adds scalar-width volatile block transfers.
+pub const VERSION_MINOR: u16 = 143;
+pub const VOLATILE_BLOCK_VERSION: u16 = 143;
 pub const UNALIGNED_RECORD_VERSION: u16 = 142;
 pub const RDTSCP_VERSION: u16 = 141;
 pub const FLOAT_MATH_VERSION: u16 = 140;

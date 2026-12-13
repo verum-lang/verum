@@ -47,6 +47,7 @@ mod environment;
 mod field_carrier;
 mod foreign_record;
 mod flat_record;
+mod volatile_block;
 mod integer_width;
 mod tensor_indices;
 mod inverse_trig;
@@ -27564,6 +27565,7 @@ fn lower_mem_extended<'ctx>(
             Ok(())
         }
 
+        0x55 | 0x56 => volatile_block::lower(ctx, sub_op, operands),
         0x18 => {
             let (&size_bytes, registers) = operands.split_last()
                 .ok_or_else(|| LlvmLoweringError::unsupported("missing volatile read width"))?;

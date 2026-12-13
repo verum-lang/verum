@@ -16,6 +16,8 @@ pub(super) enum VolatileAccess {
     WriteRelease,
     RawRead,
     RawWrite,
+    Copy,
+    Set,
 }
 
 impl VolatileAccess {
@@ -27,12 +29,18 @@ impl VolatileAccess {
             InlineSequenceId::VolatileStoreRelease => Self::WriteRelease,
             InlineSequenceId::PtrReadVolatile => Self::RawRead,
             InlineSequenceId::PtrWriteVolatile => Self::RawWrite,
+            InlineSequenceId::VolatileCopy => Self::Copy,
+            InlineSequenceId::VolatileSet => Self::Set,
             _ => return None,
         })
     }
 
+    pub(super) fn block(self) -> bool {
+        matches!(self, Self::Copy | Self::Set)
+    }
+
     pub(super) fn writes(self) -> bool {
-        matches!(self, Self::Write | Self::WriteRelease | Self::RawWrite)
+        self.block() || matches!(self, Self::Write | Self::WriteRelease | Self::RawWrite)
     }
 }
 
@@ -72,8 +80,10 @@ impl VbcCodegen {
         access: VolatileAccess,
         args: &[Reg],
         dst: Reg,
-        pointer: Option<TypeRef>,
+        declarations: &[Option<TypeRef>],
+        template: bool,
     ) -> CodegenResult<()> {
+        let pointer = declarations.first().cloned().flatten();
         let Some(TypeRef::Reference {
             inner,
             tier: CbgrTier::Tier2,
@@ -84,10 +94,62 @@ impl VbcCodegen {
                 "volatile access requires a declared raw pointee",
             ));
         };
-        if access.writes() && mutability != Mutability::Mutable {
+        if access.writes()
+            && !matches!(access, VolatileAccess::Copy)
+            && mutability != Mutability::Mutable
+        {
             return Err(CodegenError::unsupported_expr(
                 "volatile write requires a mutable raw pointer",
             ));
+        }
+        if access.block() {
+            let [_, second, count] = declarations else {
+                return Err(CodegenError::unsupported_expr(
+                    "volatile block operation requires declared operands",
+                ));
+            };
+            let resolve = |ty: &TypeRef| {
+                self.expand_declared_alias(ty.clone()).ok_or_else(|| {
+                    CodegenError::unsupported_expr("unresolved volatile block operand")
+                })
+            };
+            // Contextual operand selection also returns None for a known
+            // declaration that contradicts its expected type.
+            if count.as_ref().map(resolve).transpose()? != Some(TypeRef::Concrete(TypeId::U64)) {
+                return Err(CodegenError::unsupported_expr(
+                    "volatile block count must be USize",
+                ));
+            }
+            let element = resolve(&inner)?;
+            // Only the registered generic definition can dispatch on its
+            // type argument. A use site must prove the concrete scalar now.
+            if element.is_generic() && !(template && matches!(element, TypeRef::Generic(_))) {
+                return Err(CodegenError::unsupported_expr(
+                    "volatile block operation requires a concrete scalar at the call site",
+                ));
+            }
+            let mismatch = || {
+                CodegenError::unsupported_expr("volatile block element types must match")
+            };
+            let other = match (access, resolve(second.as_ref().ok_or_else(mismatch)?)?) {
+                (
+                    VolatileAccess::Copy,
+                    TypeRef::Reference {
+                        tier: CbgrTier::Tier2,
+                        mutability: Mutability::Mutable,
+                        inner,
+                    },
+                ) => resolve(&inner)?,
+                (VolatileAccess::Set, value) => value,
+                _ => {
+                    return Err(CodegenError::unsupported_expr(
+                        "volatile copy requires a mutable raw destination",
+                    ));
+                }
+            };
+            if element != other {
+                return Err(mismatch());
+            }
         }
         self.emit_volatile_access(access, args, dst, &inner)
     }
@@ -99,9 +161,19 @@ impl VbcCodegen {
         dst: Reg,
         pointee: &TypeRef,
     ) -> CodegenResult<()> {
-        let (&address, value) = match args {
-            [address] if !access.writes() => (address, None),
-            [address, value] if access.writes() => (address, Some(*value)),
+        let (address, value, block) = match (access, args) {
+            (VolatileAccess::Copy, [src, dst, count]) => {
+                (*dst, Some(*src), Some((MemSubOpcode::VolatileCopy, *count)))
+            }
+            (VolatileAccess::Set, [dst, value, count]) => (
+                *dst,
+                Some(*value),
+                Some((MemSubOpcode::VolatileSet, *count)),
+            ),
+            (_, [address]) if !access.writes() => (*address, None, None),
+            (_, [address, value]) if access.writes() && !access.block() => {
+                (*address, Some(*value), None)
+            }
             _ => return Err(CodegenError::internal("invalid volatile memory operands")),
         };
         if matches!(access, VolatileAccess::WriteRelease) {
@@ -113,7 +185,7 @@ impl VbcCodegen {
             .expand_declared_alias(pointee.clone())
             .ok_or_else(|| CodegenError::unsupported_expr("unresolved volatile pointee"))?;
         if pointee.is_generic() {
-            self.emit_generic_volatile(access, dst, address, value, &pointee)?;
+            self.emit_generic_volatile(access, dst, address, value, &pointee, block)?;
         } else {
             let packed =
                 crate::type_layout::query_with(&pointee, LayoutProperty::PackedArrayFormat, |id| {
@@ -130,7 +202,7 @@ impl VbcCodegen {
                         .map(|(_, scalar)| *scalar)
                 });
             if let Some(scalar) = scalar {
-                self.emit_volatile_scalar(dst, address, value, &pointee, scalar)?;
+                self.emit_volatile_scalar(dst, address, value, &pointee, scalar, block)?;
             } else {
                 self.emit_volatile_non_scalar(access, dst, address, value, false)?;
             }
@@ -153,6 +225,7 @@ impl VbcCodegen {
         address: Reg,
         value: Option<Reg>,
         pointee: &TypeRef,
+        block: Option<(MemSubOpcode, Reg)>,
     ) -> CodegenResult<()> {
         let format = self.ctx.alloc_temp();
         let candidate = self.ctx.alloc_temp();
@@ -180,7 +253,7 @@ impl VbcCodegen {
                     cond: matched,
                     offset,
                 });
-            self.emit_volatile_scalar(dst, address, value, pointee, scalar)?;
+            self.emit_volatile_scalar(dst, address, value, pointee, scalar, block)?;
             self.ctx
                 .emit_forward_jump(&done, |offset| Instruction::Jmp { offset });
             self.ctx.define_label(&next);
@@ -207,7 +280,7 @@ impl VbcCodegen {
                     cond: matched,
                     offset,
                 });
-            self.emit_volatile_scalar(dst, address, value, pointee, scalar)?;
+            self.emit_volatile_scalar(dst, address, value, pointee, scalar, block)?;
             self.ctx
                 .emit_forward_jump(&done, |offset| Instruction::Jmp { offset });
             self.ctx.define_label(&next);
@@ -233,7 +306,11 @@ impl VbcCodegen {
             self.emit_volatile_memory(dst, address, value, 8);
             return Ok(());
         }
-        let message = "MMIO requires a register with a supported native scalar representation";
+        let message = if access.block() {
+            "volatile block operation requires native scalar elements without ownership"
+        } else {
+            "MMIO requires a register with a supported native scalar representation"
+        };
         if !generic {
             return Err(CodegenError::unsupported_expr(message));
         }
@@ -249,10 +326,13 @@ impl VbcCodegen {
         value: Option<Reg>,
         pointee: &TypeRef,
         scalar: Scalar,
+        block: Option<(MemSubOpcode, Reg)>,
     ) -> CodegenResult<()> {
         let width = scalar.width();
         if let Some(value) = value {
             let source = match scalar {
+                // A copy transfers the native bits directly, including NaN payloads.
+                _ if matches!(block, Some((MemSubOpcode::VolatileCopy, _))) => value,
                 Scalar::Integer(_) => value,
                 Scalar::Float32 | Scalar::Float64 => {
                     let op = if matches!(scalar, Scalar::Float32) {
@@ -272,7 +352,24 @@ impl VbcCodegen {
                     dst
                 }
             };
-            self.emit_volatile_memory(dst, address, Some(source), width);
+            if let Some((op, count)) = block {
+                let (first, second) = if op == MemSubOpcode::VolatileCopy {
+                    (source, address)
+                } else {
+                    (address, source)
+                };
+                let mut operands = List::with_capacity(7).into();
+                for reg in [first, second, count] {
+                    encode_reg(reg, &mut operands);
+                }
+                operands.push(width);
+                self.ctx.emit(Instruction::MemExtended {
+                    sub_op: op.to_byte(),
+                    operands,
+                });
+            } else {
+                self.emit_volatile_memory(dst, address, Some(source), width);
+            }
             return Ok(());
         }
         self.emit_volatile_memory(dst, address, None, width);

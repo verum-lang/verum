@@ -598,6 +598,10 @@ pub enum InlineSequenceId {
     PtrReadRaw,
     /// Volatile pointer write (T0188) — crate::instruction::MemSubOpcode::PtrWriteVolatile.
     PtrWriteVolatile,
+    /// Copy scalar elements through volatile accesses in overlap-safe order.
+    VolatileCopy,
+    /// Repeat a scalar value in volatile native storage.
+    VolatileSet,
     /// Plain raw-pointer write — non-volatile twin of the above.
     PtrWriteRaw,
     /// Generic RMW. The mutable reference declaration supplies the cell format.
@@ -1914,6 +1918,7 @@ impl Intrinsic {
                 | InlineSequenceId::HeapSlotBorrow { .. } | InlineSequenceId::Forget
                 | InlineSequenceId::PtrReadRaw | InlineSequenceId::PtrReadVolatile
                 | InlineSequenceId::PtrWriteRaw | InlineSequenceId::PtrWriteVolatile
+                | InlineSequenceId::VolatileCopy | InlineSequenceId::VolatileSet
                 | InlineSequenceId::CbgrDeallocUser
                 // The old and incoming owners exchange places without invoking
                 // either owner's Clone or Drop implementation.
@@ -2463,6 +2468,36 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
         doc: "Write value to pointer (alias for ptr_write)",
     },
     // === Volatile Memory Operations (MMIO support) ===
+    Intrinsic {
+        name: "volatile_copy",
+        category: IntrinsicCategory::Memory,
+        hints: &[
+            IntrinsicHint::Unsafe,
+            IntrinsicHint::MemoryEffect,
+            IntrinsicHint::Generic,
+            IntrinsicHint::Inline,
+        ],
+        param_count: 3,
+        return_count: 0,
+        strategy: CodegenStrategy::InlineSequence(InlineSequenceId::VolatileCopy),
+        mlir_op: None,
+        doc: "Copy overlapping native scalars with one volatile read and write per element",
+    },
+    Intrinsic {
+        name: "volatile_set",
+        category: IntrinsicCategory::Memory,
+        hints: &[
+            IntrinsicHint::Unsafe,
+            IntrinsicHint::MemoryEffect,
+            IntrinsicHint::Generic,
+            IntrinsicHint::Inline,
+        ],
+        param_count: 3,
+        return_count: 0,
+        strategy: CodegenStrategy::InlineSequence(InlineSequenceId::VolatileSet),
+        mlir_op: None,
+        doc: "Fill native scalar storage with one volatile write per element",
+    },
     Intrinsic {
         name: "volatile_load",
         category: IntrinsicCategory::Memory,

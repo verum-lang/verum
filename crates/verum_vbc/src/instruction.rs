@@ -5099,6 +5099,10 @@ pub enum MemSubOpcode {
     DequeStorageSliceMut = 0x51,
     /// X25519: dst receives [Byte; 32] from eight scalar and eight coordinate words.
     X25519ScalarMult = 0x54,
+    /// Source, destination, element count, validated scalar width.
+    VolatileCopy = 0x55,
+    /// Destination, scalar bits, element count, validated scalar width.
+    VolatileSet = 0x56,
     /// Make an empty List from a validated owner's encoding and initialized length (dst, owner).
     ListStorageEmptyLike = 0x52,
     /// Resize the ring and place its first live element at zero (dst, owner, capacity).
@@ -5240,6 +5244,8 @@ impl MemSubOpcode {
             0x52 => Some(Self::ListStorageEmptyLike),
             0x53 => Some(Self::DequeStorageResize),
             0x54 => Some(Self::X25519ScalarMult),
+            0x55 => Some(Self::VolatileCopy),
+            0x56 => Some(Self::VolatileSet),
             0x10 => Some(Self::DerefRaw),
             0x11 => Some(Self::DerefMutRaw),
             0x12 => Some(Self::DerefRawPtr),
@@ -17909,9 +17915,11 @@ mod tests {
             MemSubOpcode::from_byte(0x1F),
             Some(MemSubOpcode::DerefScalarRef)
         );
+        assert_eq!(MemSubOpcode::from_byte(0x55), Some(MemSubOpcode::VolatileCopy));
+        assert_eq!(MemSubOpcode::from_byte(0x56), Some(MemSubOpcode::VolatileSet));
         assert_eq!(
             sweep(MemSubOpcode::from_byte, MemSubOpcode::to_byte),
-            58, // Includes checked Heap slots and owned ring resize.
+            64, // 0x00..=0x2e, 0x30..=0x37, 0x40..=0x41 and 0x50..=0x56.
             "MemSubOpcode variant count drift"
         );
     }

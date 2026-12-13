@@ -1353,6 +1353,23 @@ impl<'a> Validator<'a> {
             Instruction::MemExtended { sub_op, operands } => {
                 use crate::instruction::MemSubOpcode;
                 let layout = match MemSubOpcode::from_byte(*sub_op) {
+                    Some(MemSubOpcode::VolatileCopy | MemSubOpcode::VolatileSet) => {
+                        if self.module.header.version_minor < crate::format::VOLATILE_BLOCK_VERSION {
+                            self.errors.push(VbcError::InvalidInstructionEncoding {
+                                offset: instr_start,
+                                reason: "volatile block transfer requires VBC minor 143 or newer".into(),
+                            });
+                        }
+                        match crate::encoding::PackedArrayLayout::Access.decode(operands, &mut 0) {
+                            Ok(block) => {
+                                for reg in block.regs {
+                                    self.check_reg(reg, max_reg, &func_name);
+                                }
+                            }
+                            Err(error) => self.errors.push(error),
+                        }
+                        return;
+                    }
                     Some(MemSubOpcode::ListStorageEmptyLike) =>
                         Some(("ListStorageEmptyLike", crate::format::LIST_STORAGE_EMPTY_LIKE_VERSION, 2)),
                     Some(MemSubOpcode::DequeStorageResize) =>

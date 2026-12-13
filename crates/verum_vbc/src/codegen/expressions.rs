@@ -37919,7 +37919,26 @@ impl VbcCodegen {
             && let Some(access) = super::volatile_access::VolatileAccess::from_registry(*operation)
         {
             let declaration = pointer.and_then(|operand| self.projection_operand_declaration(operand));
-            self.emit_declared_volatile(access, args, dest, declaration)?;
+            if access.block() {
+                if !self.ctx.is_unsafe() {
+                    return Err(CodegenError::unsupported_expr("volatile block transfer requires unsafe"));
+                }
+                let [_, second, count] = operands else {
+                    return Err(CodegenError::internal("volatile block transfer requires three operands"));
+                };
+                let expected = match (&declaration, access) {
+                    (Some(TypeRef::Reference { inner, .. }), super::volatile_access::VolatileAccess::Set) =>
+                        Some(inner.as_ref()),
+                    _ => None,
+                };
+                let other = self.source_expression_declaration(second, expected, 0);
+                let count = self.source_expression_declaration(
+                    count, Some(&TypeRef::Concrete(crate::types::TypeId::U64)), 0,
+                );
+                self.emit_declared_volatile(access, args, dest, &[declaration, other, count], false)?;
+            } else {
+                self.emit_declared_volatile(access, args, dest, &[declaration], false)?;
+            }
             return Ok(true);
         }
         if let CodegenStrategy::InlineSequence(operation @ (
@@ -40696,7 +40715,8 @@ impl VbcCodegen {
 
             InlineSequenceId::VolatileLoad | InlineSequenceId::VolatileStore
             | InlineSequenceId::VolatileLoadAcquire | InlineSequenceId::VolatileStoreRelease
-            | InlineSequenceId::PtrReadVolatile | InlineSequenceId::PtrWriteVolatile => {
+            | InlineSequenceId::PtrReadVolatile | InlineSequenceId::PtrWriteVolatile
+            | InlineSequenceId::VolatileCopy | InlineSequenceId::VolatileSet => {
                 return Err(CodegenError::internal("volatile access requires its source pointee declaration"));
             }
 

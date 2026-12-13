@@ -862,3 +862,26 @@ The VBC sequence checks the signed index against the table's capacity before
 computing an address. The instantiated slot declaration supplies the stride
 and the complete record consumed by `PtrWriteRecord`. During displacement,
 the caller retires the old bucket's control fields before filling the gap.
+
+## Volatile scalar blocks
+
+The unsafe declarations `core.intrinsics.memory.volatile_copy` and
+`volatile_set` count elements. Concrete callers must establish an exact raw
+pointer type, a mutable destination, matching scalar types, and an unsigned
+pointer-sized count. Supported elements are native 8, 16, 32 and 64 bit
+integers, Float32, Float64, Bool and Char. A record with the same layout
+cannot supply this evidence. An open generic call lacks a concrete element
+witness and is rejected. The generic intrinsic declaration itself uses the
+same checked scalar dispatch as a single volatile access.
+
+VBC 2.143 carries three registers in source order and the scalar width.
+`VolatileCopy` preserves bit patterns and copies backwards only for an
+overlapping destination above the source. A self-copy still performs the
+accesses. `VolatileSet` repeats the native scalar bits. Both operations accept
+null addresses for a zero count, check alignment, count and address overflow
+before accessing storage, and reject a short known extent. The VM checks
+tracked bridge and backing storage. LLVM uses the selected target address
+width and `llvm.objectsize`. For external addresses without a known extent,
+the caller must guarantee readable initialized source bytes, writable
+destination storage and valid lifetimes. Volatile operations provide no
+atomicity or synchronization.

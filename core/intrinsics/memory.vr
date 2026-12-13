@@ -336,15 +336,23 @@ public fn maybe_uninit_is_init<T>(val: &T) -> Bool { @intrinsic("maybe_uninit_is
 // arguments are typically generic byte buffers, not single-
 // register volatile slots.
 
-/// Volatile copy memory
-public fn volatile_copy<T>(src: *const T, dst: *mut T, count: USize) {
-    @intrinsic("volatile_copy", src, dst, count)
-}
+/// Copy count scalar elements, preserving overlapping ranges. Each element
+/// receives one volatile load and one volatile store, including self-copies.
+/// # Safety
+/// For a nonempty range both pointers must be aligned for T. The source must
+/// hold count readable initialized elements and the destination must hold
+/// count writable elements. Null pointers are permitted for an empty range.
+/// T must be a native 8, 16, 32 or 64 bit integer, Float32, Float64, Bool
+/// or Char. Volatile access does not make concurrent writes atomic.
+@intrinsic("volatile_copy")
+public unsafe fn volatile_copy<T>(src: *const T, dst: *mut T, count: USize);
 
-/// Volatile set memory
-public fn volatile_set<T>(dst: *mut T, val: T, count: USize) {
-    @intrinsic("volatile_set", dst, val, count)
-}
+/// Store val once per element with a volatile store at the width of T.
+/// # Safety
+/// The same scalar and destination requirements as volatile_copy apply.
+/// The count is in elements. An empty range does not touch the pointer.
+@intrinsic("volatile_set")
+public unsafe fn volatile_set<T>(dst: *mut T, val: T, count: USize);
 
 // =============================================================================
 // SECTION 7: Pointer-to-Reference Conversion

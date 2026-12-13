@@ -350,3 +350,33 @@ fn log_info_logs_the_message_operand_not_the_dst_temp() {
         "log must emit the message operand; stderr was: {stderr}"
     );
 }
+
+#[test]
+fn volatile_transfer_encoding_checks_version_width_registers_and_exact_arity() {
+    use verum_vbc::{instruction::MemSubOpcode, validate::validate_module};
+    for op in [MemSubOpcode::VolatileCopy, MemSubOpcode::VolatileSet] {
+        let image = |operands: &[u8], limit| {
+            let mut code = verum_common::List::new().into();
+            bytecode::encode_instructions(
+                &[Instruction::MemExtended {
+                    sub_op: op.to_byte(),
+                    operands: operands.into(),
+                }, Instruction::RetV],
+                &mut code,
+            );
+            create_module(code, limit)
+        };
+        let valid = [127, 0x80, 128, 0x81, 0, 4];
+        let mut module = image(&valid, 257);
+        validate_module(&module).unwrap();
+        Arc::make_mut(&mut module).header.version_minor = verum_vbc::format::VOLATILE_BLOCK_VERSION - 1;
+        assert!(validate_module(&module).is_err());
+        assert!(validate_module(&image(&valid, 256)).is_err());
+        for malformed in [&[0, 1, 2][..], &[0, 1, 2, 0], &[0, 1, 2, 3], &[0, 1, 2, 0x84], &[0, 1, 2, 4, 5]] {
+            let module = image(malformed, 3);
+            assert!(validate_module(&module).is_err());
+            let err = Interpreter::new(module).execute_function(FunctionId(0)).unwrap_err();
+            assert!(matches!(err, InterpreterError::InvalidBytecode { .. }), "{err:?}");
+        }
+    }
+}

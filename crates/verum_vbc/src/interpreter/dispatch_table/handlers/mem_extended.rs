@@ -249,6 +249,79 @@ fn write_owned_record(state: &mut InterpreterState, unaligned: bool) -> Interpre
     Ok(DispatchResult::Continue)
 }
 
+/// Validate both spans before the first observable access. Managed references
+/// and boxed owner slots cannot substitute for raw scalar storage.
+fn volatile_block(state: &mut InterpreterState, copy: bool) -> InterpreterResult<DispatchResult> {
+    let invalid = |message: &str| InterpreterError::InvalidOperand { message: message.into() };
+    if state.module.header.version_minor < crate::format::VOLATILE_BLOCK_VERSION {
+        return Err(invalid("volatile block transfer requires VBC minor 143 or newer"));
+    }
+    let block = read_packed_array(state, PackedArrayLayout::Access)?;
+    let [first, second, count] = block.regs.map(|r| state.get_reg(r));
+    let count = count.try_as_i64().and_then(|n| usize::try_from(n).ok())
+        .ok_or_else(|| invalid("invalid volatile block element count"))?;
+    if count == 0 { return Ok(DispatchResult::Continue); }
+    let width = usize::from(block.format);
+    let bytes = count.checked_mul(width).filter(|n| *n <= isize::MAX as usize)
+        .ok_or_else(|| invalid("volatile block size overflow"))?;
+    let range = |value: Value| -> InterpreterResult<*mut u8> {
+        if value.is_cbgr_ref() || super::cbgr_helpers::is_cbgr_ref(&value) {
+            return Err(invalid("volatile block requires raw scalar storage"));
+        }
+        let start = value_as_addr(value);
+        if start == 0 { return Err(InterpreterError::NullPointer); }
+        if start % width != 0 { return Err(invalid("misaligned volatile block")); }
+        start.checked_add(bytes).ok_or_else(|| invalid("volatile block address overflow"))?;
+        let pointer = start as *mut u8;
+        let backing = state.heap.backing_view(pointer);
+        let bridge_room = super::cbgr::bridge_extent_room(state, start).or_else(|| {
+            // The one-past address cannot begin a nonempty transfer.
+            let (&base, &len) = state.cbgr_bridge_extents.range(..=start).next_back()?;
+            (start - base == len).then_some(0)
+        });
+        if bridge_room.is_some_and(|room| room < bytes)
+            || state.static_scalars.at_address(pointer).is_some_and(|cell| cell.native_layout().width() < bytes)
+            || (backing.owner.is_some() && (pointer != backing.data
+                || backing.payload_size.is_none_or(|room| room < bytes)))
+        {
+            return Err(invalid("volatile block exceeds live storage"));
+        }
+        Ok(pointer)
+    };
+    let destination = range(if copy { second } else { first })?;
+    let source = if copy { Some(range(first)?) } else { None };
+    let bits = if copy { 0 } else {
+        second.try_as_i64().ok_or_else(|| invalid("volatile fill requires scalar bits"))?
+    };
+    let reverse = source.is_some_and(|src| src < destination
+        && (destination as usize) - (src as usize) < bytes);
+    macro_rules! transfer {
+        ($word:ty) => {{
+            for step in 0..count {
+                let index = if reverse { count - 1 - step } else { step };
+                // SAFETY: the checks establish aligned, nonwrapping ranges of
+                // count words within known extents. External raw storage and
+                // initialized source bytes are the unsafe caller's contract.
+                unsafe {
+                    let word = match source {
+                        Some(src) => src.cast::<$word>().wrapping_add(index).read_volatile(),
+                        None => bits as $word,
+                    };
+                    destination.cast::<$word>().wrapping_add(index).write_volatile(word);
+                }
+            }
+        }};
+    }
+    match width {
+        1 => transfer!(u8),
+        2 => transfer!(u16),
+        4 => transfer!(u32),
+        8 => transfer!(u64),
+        _ => return Err(invalid("invalid volatile block width")),
+    }
+    Ok(DispatchResult::Continue)
+}
+
 fn mem_extended_body(
     state: &mut InterpreterState,
     sub_op: u8,
@@ -261,6 +334,7 @@ fn mem_extended_body(
         0x0B => super::list_storage::resize(state),
         0x52 => super::list_storage::empty_like(state),
         0x53 => super::deque_storage::resize(state),
+        0x55 | 0x56 => volatile_block(state, sub_op == crate::instruction::MemSubOpcode::VolatileCopy.to_byte()),
         0x54 => {
             if state.module.header.version_minor < crate::format::X25519_SCALAR_MULT_VERSION {
                 return Err(InterpreterError::InvalidOperand { message: "X25519 requires VBC 2.100".into() });
