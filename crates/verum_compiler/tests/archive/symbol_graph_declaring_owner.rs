@@ -112,6 +112,58 @@ fn assert_exact_beta_closure(graph: &SymbolGraph, archive: &VbcArchive) {
 }
 
 #[test]
+fn retained_calls_request_their_exact_providers_until_the_chain_is_complete() {
+    for reverse in [false, true] {
+        let archive = sibling_archive(reverse);
+        let graph = SymbolGraph::build(&archive).unwrap();
+        let mut decoded = vec![("client".to_owned(), archive.load_module("client").unwrap())];
+        // A body retained after the initial graph walk has no reached-name seed.
+        let roots = HashMap::from([("client".to_owned(), HashSet::from([0]))]);
+        for expected in [Some("beta"), Some("beta_tail"), None] {
+            let mut required = RequiredArchiveOwners::default();
+            let keep = compute_merge_keep_sets(
+                &decoded,
+                &roots,
+                &HashSet::new(),
+                &HashSet::new(),
+                &mut required,
+                1,
+                false,
+            );
+            for (name, _) in &decoded {
+                assert!(keep[name].contains(&0), "{name} lost its retained body");
+            }
+            let entries = required.entries(&graph);
+            assert_eq!(entries.len(), usize::from(expected.is_some()));
+            if let Some(name) = expected {
+                assert!(entries.contains(&graph.baked.entry_index(name).unwrap()));
+                decoded.push((name.to_owned(), archive.load_module(name).unwrap()));
+            }
+        }
+    }
+}
+
+#[test]
+fn dead_or_missing_calls_do_not_request_a_same_leaf_provider() {
+    let archive = sibling_archive(false);
+    let graph = SymbolGraph::build(&archive).unwrap();
+    let mut client = module("client", "missing", None, Some("absent.owner.Counter.new"));
+    add_function(&mut client, "unused", None, Some("beta.owner.Counter.new"));
+    let mut required = RequiredArchiveOwners::default();
+    let keep = compute_merge_keep_sets(
+        &[("client".to_owned(), client)],
+        &HashMap::from([("client".to_owned(), HashSet::from([0]))]),
+        &HashSet::new(),
+        &HashSet::new(),
+        &mut required,
+        1,
+        false,
+    );
+    assert_eq!(keep["client"], HashSet::from([0]));
+    assert!(required.entries(&graph).is_empty());
+}
+
+#[test]
 fn scan_retains_declaring_owner_and_existing_descriptor_spellings() {
     for reverse in [false, true] {
         let archive = sibling_archive(reverse);

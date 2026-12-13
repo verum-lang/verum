@@ -3479,7 +3479,7 @@ impl<'a> ArchiveCtxCache<'a> {
             }
             loadcost::record("register_filtered", t_register.elapsed());
             registered = decoded.len();
-            let mut owners = verum_common::Set::new();
+            let mut owners = RequiredArchiveOwners::default();
             let kept = loadcost::timed("keep_set_fixpoint", || {
                 compute_merge_keep_sets(
                     &decoded,
@@ -3491,10 +3491,7 @@ impl<'a> ArchiveCtxCache<'a> {
                     prune_disabled,
                 )
             });
-            let needed: verum_common::Set<_> = owners.iter().filter_map(|origin| {
-                graph.baked.entry_index(origin.as_str())
-                    .or_else(|| graph.baked.home_module_of(origin.as_str()))
-            }).collect();
+            let needed = owners.entries(graph);
             let extra: List<_> = archive.index.iter().enumerate()
                 .filter(|(index, entry)| needed.contains(&(*index as u32))
                     && wanted_module_prefixes.insert(entry.name.clone()))
@@ -3504,7 +3501,7 @@ impl<'a> ArchiveCtxCache<'a> {
                 break (!prune_disabled).then_some(kept);
             }
             if std::env::var_os("VERUM_TRACE_DECODE").is_some() {
-                eprintln!("[decode] witness owners={extra:?}");
+                eprintln!("[decode] additional owners={extra:?}");
             }
             decoded.extend(decode_archive_entries(archive, extra.as_slice())?);
         };
@@ -4121,6 +4118,35 @@ fn install_mount_alias_archive_names(
     }
 }
 
+/// A retained body may be discovered through a type or protocol after
+/// the initial symbol walk. Bring its dependencies into the next decode
+/// wave before any operand is remapped. Loading an entry grants no name.
+#[derive(Default)]
+struct RequiredArchiveOwners {
+    witnesses: verum_common::Set<Text>,
+    calls: verum_common::Set<Text>,
+}
+
+impl RequiredArchiveOwners {
+    fn require_call(&mut self, name: &str) {
+        if name.contains('.') {
+            self.calls.insert(Text::from(name));
+        }
+    }
+
+    fn entries(&self, graph: &SymbolGraph) -> verum_common::Set<u32> {
+        let baked = &graph.baked;
+        let witnesses = self.witnesses.iter().filter_map(|origin| {
+            baked.entry_index(origin.as_str())
+                .or_else(|| baked.home_module_of(origin.as_str()))
+        });
+        // A declaring file can live in a differently named archive group.
+        // Only a graph match establishes the provider of a direct call.
+        let calls = self.calls.iter().filter_map(|name| baked.module_of(name.as_str()));
+        witnesses.chain(calls).collect()
+    }
+}
+
 /// UMBRELLA-MOUNT-PRUNE-1 — function-granular merge pruning.
 ///
 /// Background: `register_module_filtered` allocates a codegen-local id
@@ -4178,7 +4204,7 @@ fn compute_merge_keep_sets(
     registered_by_entry: &HashMap<String, HashSet<u32>>,
     reached_names: &HashSet<String>,
     wanted: &HashSet<String>,
-    owners: &mut verum_common::Set<Text>,
+    owners: &mut RequiredArchiveOwners,
     primary: usize,
     keep_all: bool,
 ) -> HashMap<String, HashSet<u32>> {
@@ -4418,6 +4444,8 @@ fn compute_merge_keep_sets(
             if let Some(name) = aux[$idx].external_name_by_id.get(&$fid) {
                 if let Some(&(owner, fid)) = name_to_loc.get(*name) {
                     push_fn!(owner, fid);
+                } else {
+                    owners.require_call(name);
                 }
             } else if aux[$idx].desc_by_id.contains_key(&$fid) {
                 push_fn!($idx, $fid);
@@ -4721,7 +4749,7 @@ fn compute_merge_keep_sets(
             }
         };
         visit_witness_owners(idx, aux[idx].module, instrs, &mut static_requests, |origin, scope, member| {
-            owners.insert(Text::from(origin));
+            owners.witnesses.insert(Text::from(origin));
             if let Some(candidates) = witnesses.get(&(scope, Text::from(member))) {
                 for &(target, id) in candidates {
                     push_fn!(target, id);
@@ -4789,6 +4817,9 @@ fn compute_merge_keep_sets(
                     // target; the keep set only guarantees the
                     // body is PRESENT.
                     let loc = name_to_loc.get(name).copied().or_else(|| {
+                        // A suffix match may keep a homonym alive but cannot
+                        // satisfy the external declaration's qualified edge.
+                        owners.require_call(name);
                         let segs: Vec<&str> = name.split('.').collect();
                         if segs.len() >= 3 {
                             name_to_loc
