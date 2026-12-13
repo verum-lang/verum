@@ -1012,7 +1012,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             retained_counters: Default::default(),
             callable_entries: Default::default(),
             native_calls: super::native_call::NativeCallAuthority::default(),
-            array_returns: verum_common::Shared::new(Map::new()),
+            array_returns: verum_common::Shared::new(Default::default()),
             closure_capture_kinds: std::cell::RefCell::new(HashMap::new()),
             stats: LoweringStats::default(),
             func_name_index: None,
@@ -3018,11 +3018,6 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             .clone();
         ctx.set_func_id_map(func_id_map);
         ctx.set_vbc_function_id(vbc_func.descriptor.id);
-        ctx.initialize_array_storage(
-            self.array_returns.clone(),
-            &vbc_func.instructions,
-            &vbc_func.descriptor.params,
-        )?;
 
         // Set function ID base for merged stdlib modules.
         // Call func_ids in merged bytecode are relative to the source module;
@@ -3033,7 +3028,14 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
         // decoded instruction offsets, including recovery and comparison branches.
         let flow = InstructionFlow::build(vbc_module, &vbc_func.instructions)?;
         flow.check_context_scopes(&vbc_func.instructions)?;
-        let packed_projections = flow.packed_projections(&vbc_func.instructions)?;
+        let mut packed_projections = flow.packed_projections(&vbc_func.instructions)?;
+        ctx.initialize_array_storage(
+            self.array_returns.clone(),
+            &mut packed_projections,
+            &flow,
+            &vbc_func.instructions,
+            &vbc_func.descriptor.params,
+        )?;
         ctx.foreign_record_inputs = flow.foreign_record_inputs(vbc_module, &vbc_func.instructions, &vbc_func.descriptor)?;
         let callable_inputs = flow.callable_inputs(vbc_module, &vbc_func.instructions, inputs, places)?;
         let entry_is_jump_target = flow.entry_is_target;

@@ -15,7 +15,19 @@ use verum_vbc::{
 
 use super::error::{LlvmLoweringError, Result};
 
-pub(super) type ArrayReturns<'ctx> = Map<FunctionValue<'ctx>, ArrayResultFact>;
+pub(super) type ContainerInputs = Map<usize, (Reg, Maybe<ArrayResultFact>)>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SelectedContainer {
+    Text,
+    Array(ArrayResultFact),
+}
+
+#[derive(Default)]
+pub(super) struct ArrayReturns<'ctx> {
+    pub arrays: Map<FunctionValue<'ctx>, ArrayResultFact>,
+    pub text: Set<u32>,
+}
 
 fn generic_container(instruction: &Instruction) -> Maybe<Reg> {
     match instruction {
@@ -68,25 +80,34 @@ pub(super) fn selected_source_returns<'ctx>(
             .and_modify(|owner| *owner = None)
             .or_insert(Some(index));
     }
-    owners
-        .into_iter()
-        .filter_map(|(target, owner)| {
-            let descriptor = &module.functions[owner?];
-            if !descriptor.has_source_body
-                || !matches!(descriptor.return_type, TypeRef::Array { .. })
-                || target.count_basic_blocks() != 0
-                || target.count_params() as usize != descriptor.params.len()
-            {
-                return None;
+    let mut returns = ArrayReturns::default();
+    for (target, owner) in owners {
+        let Some(index) = owner else { continue };
+        let descriptor = &module.functions[index];
+        if !descriptor.has_source_body || target.count_basic_blocks() != 0
+            || target.count_params() as usize != descriptor.params.len()
+        {
+            continue;
+        }
+        let Some(body) = descriptor.instructions.as_deref().filter(|body| !body.is_empty()) else {
+            continue;
+        };
+        match &descriptor.return_type {
+            TypeRef::Array { .. } => {
+                if let Some(fact) = straight_line_array_return(body) {
+                    returns.arrays.insert(target, fact);
+                }
             }
-            // A pre-existing native definition or arity-mismatched declaration
-            // cannot be attributed to this source body. Native lowering consumes
-            // these very decoded instructions. A wire
-            // descriptor without a loaded body cannot establish executable proof.
-            let body = descriptor.instructions.as_deref()?;
-            straight_line_array_return(body).map(|fact| (target, fact))
-        })
-        .collect()
+            TypeRef::Concrete(verum_vbc::types::TypeId::TEXT)
+                if !descriptor.is_generic && descriptor.type_params.is_empty()
+                && descriptor.semantic_return.as_ref().is_none_or(|ty| ty == &descriptor.return_type) =>
+            {
+                returns.text.insert(descriptor.id.0);
+            }
+            _ => {}
+        }
+    }
+    returns
 }
 
 /// A fresh packed allocation can cross an opaque call while no argument,
@@ -217,8 +238,9 @@ impl ArrayStorage {
             | Instruction::CallM { .. }
             // Destruction can run user glue, just like a call, but it does not
             // branch within this VBC body. Instruction transfer still discards
-            // every fact at DropRef; a later read needs a fresh producer proof.
+            // unproven facts at either drop; a later read needs a fresh producer proof.
             | Instruction::DropRef { .. }
+            | Instruction::DropTyped { .. }
             | Instruction::Ret { .. }
             | Instruction::RetV => true,
             _ => probe.observe(instruction),
@@ -235,6 +257,22 @@ impl ArrayStorage {
             straight_line,
             ..Self::default()
         }
+    }
+
+    pub(super) fn classify_inputs(
+        &mut self,
+        flow: &super::vbc_lowering::instruction_flow::InstructionFlow,
+        body: &[Instruction],
+        inputs: &mut ContainerInputs,
+        selected: impl Fn(u32, u8) -> Maybe<SelectedContainer>,
+    ) -> Result<()> {
+        if self.has_generic_access && !self.straight_line
+            && let Some(proven) = flow.selected_container_inputs(body, selected)?
+        {
+            inputs.extend(proven);
+            self.has_generic_access = false;
+        }
+        Ok(())
     }
 
     pub(super) fn check_parameters(
@@ -297,7 +335,7 @@ impl ArrayStorage {
         destination: Reg,
         fact: Maybe<ArrayResultFact>,
     ) -> Result<()> {
-        // A CFG meet is not implemented by the legacy native register maps.
+        // Any generic access still lacking a proof must remain conservative.
         // Refuse the entire callable instead of letting a later branch's List
         // mark authorize an earlier packed/unknown value's container probe.
         if fact != Some(ArrayResultFact::List) && self.has_generic_access && !self.straight_line {

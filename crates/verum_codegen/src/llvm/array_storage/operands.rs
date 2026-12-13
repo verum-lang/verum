@@ -58,6 +58,13 @@ impl Operands {
             | I::MakeVariantTyped { dst, .. }
             | I::Len { dst, .. } => Overwrite(*dst),
             I::Mov { dst, src } => Move(*dst, *src),
+            I::Pack { dst, src_start, count } => {
+                // Tuple formation publishes the inputs before replacing dst,
+                // even if dst is itself in the source range.
+                src_start.0.checked_add(u16::from(count.saturating_sub(1)))?;
+                escapes.extend(RegRange::new(*src_start, *count).iter());
+                Overwrite(*dst)
+            }
             I::Unpack { dst_start, tuple, count } => {
                 dst_start.0.checked_add(u16::from(count.saturating_sub(1)))?;
                 escapes.push(*tuple);

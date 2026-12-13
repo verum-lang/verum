@@ -16,7 +16,7 @@ use super::{LlvmLoweringError, Result};
 use verum_common::List;
 use verum_vbc::{Instruction, VbcModule};
 
-pub(super) struct InstructionFlow {
+pub(in crate::llvm) struct InstructionFlow {
     pub starts: List<usize>,
     pub reachable: List<bool>,
     pub entry_is_target: bool,

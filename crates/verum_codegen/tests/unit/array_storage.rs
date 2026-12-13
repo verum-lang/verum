@@ -33,7 +33,7 @@ fn listed() -> [Byte; 2] { [7 as Byte, 9 as Byte] }
         .unwrap();
     let packed_target = targets[&module.functions[packed].id.0];
     let listed_target = targets[&module.functions[listed].id.0];
-    let summaries = selected_source_returns(&module, |id| targets.get(&id).copied());
+    let summaries = selected_source_returns(&module, |id| targets.get(&id).copied()).arrays;
     assert_eq!(
         summaries.get(&packed_target),
         Some(&ArrayResultFact::Packed {
@@ -45,14 +45,14 @@ fn listed() -> [Byte; 2] { [7 as Byte, 9 as Byte] }
     assert_eq!(summaries.get(&listed_target), Some(&ArrayResultFact::List));
     module.functions[packed].has_source_body = false;
     assert!(
-        !selected_source_returns(&module, |id| targets.get(&id).copied())
+        !selected_source_returns(&module, |id| targets.get(&id).copied()).arrays
             .contains_key(&packed_target)
     );
     module.functions[packed].has_source_body = true;
     let saved_body = module.functions[packed].instructions.clone();
     module.functions[packed].instructions = None;
     assert!(
-        !selected_source_returns(&module, |id| targets.get(&id).copied())
+        !selected_source_returns(&module, |id| targets.get(&id).copied()).arrays
             .contains_key(&packed_target)
     );
     module.functions[packed].instructions = saved_body;
@@ -63,12 +63,12 @@ fn listed() -> [Byte; 2] { [7 as Byte, 9 as Byte] }
         .build_return(Some(&context.i64_type().const_zero()))
         .unwrap();
     assert!(
-        !selected_source_returns(&module, |id| targets.get(&id).copied())
+        !selected_source_returns(&module, |id| targets.get(&id).copied()).arrays
             .contains_key(&packed_target)
     );
     // Matching signatures or names cannot select one of two descriptors that
     // the actual backend map resolves to the same native function.
-    assert!(selected_source_returns(&module, |_| Some(listed_target)).is_empty());
+    assert!(selected_source_returns(&module, |_| Some(listed_target)).arrays.is_empty());
 }
 
 #[test]
@@ -371,4 +371,50 @@ fn only_unpublished_packed_allocations_keep_their_geometry_across_a_call() {
     ] {
         assert_eq!(simulate(&prior, &after), (None, None), "{prior:?}, {after:?}");
     }
+}
+
+#[test]
+fn text_length_proof_intersects_incoming_edges_and_rechecks_backedges() {
+    use crate::llvm::vbc_lowering::instruction_flow::InstructionFlow;
+    use verum_vbc::instruction::RegRange;
+    let module = VbcModule::new("text_lengths".into());
+    let call = Instruction::Call {
+        dst: Reg(1), func_id: 8, args: RegRange { start: Reg(0), count: 0 },
+    };
+    let read = Instruction::Len { dst: Reg(3), arr: Reg(1), type_hint: 5 };
+    let test = |body: &[Instruction]| {
+        let flow = InstructionFlow::build(&module, body).unwrap();
+        flow.selected_container_inputs(body, |id, argc| {
+            (id == 8 && argc == 0).then_some(SelectedContainer::Text)
+        }).unwrap().is_some()
+    };
+    let mut body = [
+        call.clone(), Instruction::JmpNot { cond: Reg(0), offset: 2 },
+        call.clone(), read.clone(), Instruction::RetV,
+    ];
+    assert!(test(&body));
+    body[2] = Instruction::Mov { dst: Reg(1), src: Reg(4) };
+    assert!(!test(&body));
+    body[2] = Instruction::RefMut { dst: Reg(2), src: Reg(1) };
+    assert!(!test(&body));
+    let mut repeat = [
+        call, read, Instruction::Nop,
+        Instruction::JmpIf { cond: Reg(0), offset: -2 }, Instruction::RetV,
+    ];
+    assert!(test(&repeat));
+    repeat[2] = Instruction::LoadUnit { dst: Reg(1) };
+    assert!(!test(&repeat));
+}
+
+#[test]
+fn tuple_formation_exposes_all_sources_and_overwrites_the_destination() {
+    use super::operands::{Assignment, Operands};
+    let packet = |dst, start, count| Instruction::Pack { dst: Reg(dst), src_start: Reg(start), count };
+    let decoded = Operands::decode(&packet(8, 7, 3)).unwrap();
+    assert!(matches!(decoded.assignment, Assignment::Overwrite(Reg(8))));
+    assert_eq!(decoded.escapes.as_slice(), &[Reg(7), Reg(8), Reg(9)]);
+    assert!(decoded.preserves_slice_parameters(&Set::from_iter([Reg(6), Reg(10)])));
+    assert!(!decoded.preserves_slice_parameters(&Set::from_iter([Reg(9)])));
+    assert!(Operands::decode(&packet(0, u16::MAX, 2)).is_none());
+    assert!(Operands::decode(&packet(0, u16::MAX, 0)).is_some());
 }

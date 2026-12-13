@@ -1,6 +1,7 @@
 //! Provenance of fresh packed allocations at a range projection. An element
 //! view can modify the elements but cannot replace the source array's storage.
 use super::InstructionFlow;
+use crate::llvm::array_storage::{ContainerInputs, SelectedContainer};
 use crate::llvm::Result;
 use crate::llvm::array_storage::operands::{Assignment, Operands};
 use verum_common::{List, Map, Maybe, Set};
@@ -168,5 +169,85 @@ impl InstructionFlow {
             merge,
         )?;
         Ok(inputs)
+    }
+}
+
+/// A declared length hint cannot establish physical storage. Intersect
+/// selected return facts at each join, including backedges. Recovery gets
+/// no facts from the protected region, even for an apparently direct call.
+impl InstructionFlow {
+    pub(in crate::llvm) fn selected_container_inputs(
+        &self,
+        body: &[I],
+        selected: impl Fn(u32, u8) -> Maybe<SelectedContainer>,
+    ) -> Result<Maybe<ContainerInputs>> {
+        const TEXT_HINT: u8 = 5; // Instruction::Len
+        if body.is_empty() || body.len() > 4096 {
+            return Ok(None);
+        }
+        let mut inputs = ContainerInputs::new();
+        let mut proven = true;
+        self.propagate(
+            body,
+            Map::<Reg, SelectedContainer>::new(),
+            &Map::new(),
+            |block, state| {
+                for pc in block {
+                    let op = &body[pc];
+                    match op {
+                        I::Len { arr, .. } | I::GetE { arr, .. } | I::SetE { arr, .. } => {
+                            match state.get(arr) {
+                                Some(SelectedContainer::Text)
+                                    if matches!(op, I::Len { type_hint: TEXT_HINT, .. }) => {}
+                                Some(SelectedContainer::Array(fact)) => {
+                                    inputs.insert(pc, (*arr, Some(*fact)));
+                                }
+                                _ => proven = false,
+                            }
+                            if let I::Len { dst, .. } = op {
+                                state.remove(dst);
+                            } else {
+                                // Element access may invoke ownership operations.
+                                state.clear();
+                            }
+                        }
+                        I::Call { dst, func_id, args } => {
+                            state.clear();
+                            if let Some(result) = selected(*func_id, args.count) {
+                                state.insert(*dst, result);
+                            }
+                        }
+                        I::Mov { dst, src } => {
+                            let known = state.get(src).copied();
+                            state.remove(dst);
+                            if let Some(result) = known && state.len() < 64 {
+                                state.insert(*dst, result);
+                            }
+                        }
+                        I::LoadI { dst, .. } | I::LoadSmallI { dst, .. }
+                        | I::LoadK { dst, .. } | I::LoadUnit { dst }
+                        | I::LoadTrue { dst } | I::LoadFalse { dst }
+                        | I::CmpI { dst, .. } | I::CmpU { dst, .. } => {
+                            state.remove(dst);
+                        }
+                        I::DropTyped { src, type_ref } if verum_vbc::drop_plan::has_trivial_cleanup(type_ref) => {
+                            state.remove(src);
+                        }
+                        I::Jmp { .. } | I::JmpIf { .. } | I::JmpNot { .. }
+                        | I::JmpCmp { .. } | I::Switch { .. } | I::Nop
+                        | I::TryBegin { .. } | I::TryEnd => {}
+                        // Includes indirect writes, references, calls through a
+                        // value and destruction that can invoke user code.
+                        _ => state.clear(),
+                    }
+                }
+            },
+            |prior, incoming| {
+                let count = prior.len();
+                prior.retain(|register, result| incoming.get(register) == Some(&*result));
+                count != prior.len()
+            },
+        )?;
+        Ok(proven.then_some(inputs))
     }
 }

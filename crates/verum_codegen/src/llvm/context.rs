@@ -904,7 +904,7 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
             func_name_index: None,
             type_name_index: None,
             func_id_map: None,
-            array_returns: Shared::new(Map::new()),
+            array_returns: Shared::new(Default::default()),
             array_storage: Default::default(),
             builder,
             types,
@@ -1042,7 +1042,7 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
             func_name_index: None,
             type_name_index: None,
             func_id_map: None,
-            array_returns: Shared::new(Map::new()),
+            array_returns: Shared::new(Default::default()),
             array_storage: Default::default(),
             builder,
             types,
@@ -3141,16 +3141,46 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
         }
     }
 
+    // Parameter admission precedes the first instruction. Only a transfer
+    // inside the body has an active VBC program counter.
+    fn array_storage_error(&self, error: LlvmLoweringError, index: Maybe<usize>) -> LlvmLoweringError {
+        let LlvmLoweringError::UnprovenArrayStorage(reason) = error else {
+            return error;
+        };
+        let name = self.function_name();
+        let detail = match index {
+            Some(pc) => format!("{name} at VBC instruction {pc}: {reason}"),
+            None => format!("{name} while checking parameters: {reason}"),
+        };
+        LlvmLoweringError::UnprovenArrayStorage(detail.into())
+    }
+
     /// Install the completed selected-body contracts once at function setup.
     pub(super) fn initialize_array_storage(
         &mut self,
         returns: Shared<super::array_storage::ArrayReturns<'ctx>>,
+        inputs: &mut super::array_storage::ContainerInputs,
+        flow: &super::vbc_lowering::instruction_flow::InstructionFlow,
         body: &[Instruction],
         parameters: &[ParamDescriptor],
     ) -> Result<()> {
+        let mut storage = super::array_storage::ArrayStorage::for_body(body, parameters);
+        storage.classify_inputs(flow, body, inputs, |id, arity| {
+            use super::array_storage::SelectedContainer;
+            let callee = self.resolve_call_declaration(id).ok()?;
+            if callee.params.len() != usize::from(arity) {
+                return None;
+            }
+            if returns.text.contains(&callee.id.0) {
+                return Some(SelectedContainer::Text);
+            }
+            let target = self.resolve_func_id(callee.id.0)?;
+            returns.arrays.get(&target).copied().map(SelectedContainer::Array)
+        })?;
         self.array_returns = returns;
-        self.array_storage = super::array_storage::ArrayStorage::for_body(body, parameters);
+        self.array_storage = storage;
         self.array_storage.check_parameters(parameters)
+            .map_err(|error| self.array_storage_error(error, None))
     }
 
     /// Snapshot instruction inputs before native helpers overwrite registers.
@@ -3161,6 +3191,7 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
     /// Apply exactly one transfer after the native instruction was emitted.
     pub(super) fn finish_array_storage_instruction(&mut self, instruction: &Instruction) -> Result<()> {
         self.array_storage.finish_instruction(instruction)
+            .map_err(|error| self.array_storage_error(error, Some(self.current_vbc_instr_idx())))
     }
 
     pub(super) fn clear_array_storage_at_join(&mut self) {
@@ -3191,18 +3222,19 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
         target: FunctionValue<'ctx>,
         declared_array: bool,
     ) -> Result<()> {
-        let fact = self.array_returns.get(&target).copied();
+        let fact = self.array_returns.arrays.get(&target).copied();
         if fact.is_some() || declared_array {
-            self.array_storage.call_result(destination, fact)?;
+            self.array_storage.call_result(destination, fact)
+                .map_err(|error| self.array_storage_error(error, Some(self.current_vbc_instr_idx())))?;
         }
         Ok(())
     }
 
     /// Called by the primitive emitter after allocating exactly `count` bytes.
     pub(super) fn record_packed_byte_result(&mut self, destination: Reg, count: u64) -> Result<()> {
-        self.array_storage.call_result(destination, Some(ArrayResultFact::Packed {
-            width: 1, float: false, count,
-        }))
+        let fact = ArrayResultFact::Packed { width: 1, float: false, count };
+        self.array_storage.call_result(destination, Some(fact))
+            .map_err(|error| self.array_storage_error(error, Some(self.current_vbc_instr_idx())))
     }
 
     /// Propagate a failure recorded by the legacy infallible set_register API.
