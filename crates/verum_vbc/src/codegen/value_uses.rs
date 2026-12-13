@@ -144,8 +144,20 @@ impl BindingFact {
             .or(self.refinement_storage.as_deref())
     }
 }
+/// Information established at the emitting instruction, independent of the
+/// optional bounded report of earlier value uses.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum OperandRole {
+    Ordinary,
+    Transfer(Reg),
+    BorrowedProjection,
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct ReturnUseCapture {
+    /// A receiver borrow keeps the owner's cleanup live on the exit edge.
+    /// It cannot serve as evidence of ownership of an affine result.
+    borrowed_projection: bool,
     pub unhandled: bool,
     pub transferred: bool,
     pub call_transferred: bool,
@@ -236,8 +248,7 @@ impl ValueUseRecorder {
     pub fn finish_return_use_capture(&mut self) -> ReturnUseCapture {
         self.return_use_capture.pop().unwrap_or(ReturnUseCapture {
             unhandled: true,
-            transferred: false,
-            call_transferred: false,
+            ..Default::default()
         })
     }
     fn capture_owned_call_argument(&mut self) {
@@ -248,8 +259,8 @@ impl ValueUseRecorder {
             captured.call_transferred = true;
         }
     }
-    fn capture_affine_operand(&mut self, reg: Reg) {
-        if !self.return_use_capture.is_empty()
+    fn affine_return_input(&self, reg: Reg) -> bool {
+        !self.return_use_capture.is_empty()
             && self
                 .active
                 .get(&reg)
@@ -260,19 +271,21 @@ impl ValueUseRecorder {
                         ResourceDiscipline::Affine | ResourceDiscipline::Linear
                     )
                 })
-        {
+    }
+    fn capture_affine_operand(&mut self, reg: Reg) {
+        if self.affine_return_input(reg) {
             for captured in &mut self.return_use_capture {
                 captured.unhandled = true;
             }
         }
     }
-    fn capture_return_inputs(&mut self, instruction: &Instruction, transferred: Maybe<Reg>) {
+    fn capture_return_inputs(&mut self, instruction: &Instruction, role: OperandRole) {
         if self.return_use_capture.is_empty() {
             return;
         }
         if let Some(value) = owning_store_source(instruction) {
             // A selected aggregate store installs the value before clearing its source.
-            if transferred == Some(value) {
+            if role == OperandRole::Transfer(value) {
                 for captured in &mut self.return_use_capture {
                     captured.transferred = true;
                 }
@@ -282,7 +295,7 @@ impl ValueUseRecorder {
             return;
         }
         match instruction {
-            Instruction::Mov { src, .. } if transferred == Some(*src) => {
+            Instruction::Mov { src, .. } if role == OperandRole::Transfer(*src) => {
                 for captured in &mut self.return_use_capture { captured.transferred = true; }
             }
             // A named destination is handled by the existing local producer.
@@ -300,7 +313,15 @@ impl ValueUseRecorder {
                 }
             }
             Instruction::CallM { receiver, args, .. } => {
-                self.capture_affine_operand(*receiver);
+                if role == OperandRole::BorrowedProjection {
+                    if self.affine_return_input(*receiver) {
+                        for captured in &mut self.return_use_capture {
+                            captured.borrowed_projection = true;
+                        }
+                    }
+                } else {
+                    self.capture_affine_operand(*receiver);
+                }
                 for i in 0..args.count {
                     self.capture_affine_operand(Reg(args.start.0 + u16::from(i)));
                 }
@@ -356,12 +377,12 @@ impl ValueUseRecorder {
         });
     }
     pub fn observe(&mut self, instruction: &Instruction, index: usize) {
-        self.observe_with_transfer(instruction, index, None);
+        self.observe_with_role(instruction, index, OperandRole::Ordinary);
     }
-    pub(super) fn observe_with_transfer(
-        &mut self, instruction: &Instruction, index: usize, transferred: Maybe<Reg>,
+    pub(super) fn observe_with_role(
+        &mut self, instruction: &Instruction, index: usize, role: OperandRole,
     ) {
-        self.capture_return_inputs(instruction, transferred);
+        self.capture_return_inputs(instruction, role);
         match instruction {
             Instruction::Mov { dst, src } => {
                 let fact = self.fact(*src);
@@ -1423,8 +1444,9 @@ impl super::VbcCodegen {
         // fresh sum/record result must not be rejected merely because one of
         // its possible components is affine. Only a use of an existing named
         // source obligation enters this bounded return handoff.
+        let unproved_handoff = capture.unhandled || capture.borrowed_projection;
         if !fact.is_some_and(|fact| constrained(fact.discipline)) && !capture.transferred {
-            if !declared_affine || !capture.unhandled { return Ok(false); }
+            if !declared_affine || !unproved_handoff { return Ok(false); }
         }
         let bindings = self.ctx.registers.function_exit_bindings();
         let exact_local = bindings.iter().any(|(_, binding)| {
@@ -1434,7 +1456,7 @@ impl super::VbcCodegen {
         // A consumed argument cannot establish a resource-bearing result.
         // An unrestricted result needs no resource handoff of its own, but
         // still leaves the remaining lexical locals to clean up on this edge.
-        let supported_temporary = capture.transferred && !capture.unhandled && fact.is_none()
+        let supported_temporary = capture.transferred && !unproved_handoff && fact.is_none()
             && (!capture.call_transferred || declared_discipline == Some(ResourceDiscipline::Unrestricted));
         let unsupported = if !direct_local && !supported_temporary {
             Some(verum_common::Text::from("the selected result has no proved ownership handoff"))

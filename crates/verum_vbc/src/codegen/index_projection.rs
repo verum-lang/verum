@@ -887,7 +887,8 @@ impl VbcCodegen {
                 type_args: method.witnesses,
             });
         }
-        self.ctx.emit(Instruction::CallM {
+        // bind_projection_method requires a reference to the selected owner.
+        self.ctx.emit_borrowed_projection(Instruction::CallM {
             dst: result,
             receiver,
             method_id,

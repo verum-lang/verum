@@ -10,6 +10,7 @@
 
 use super::error::{CodegenError, CodegenErrorKind, CodegenOptionExt, CodegenResult};
 use super::registers::{RegisterAllocator, RegisterInfo};
+use super::value_uses::OperandRole;
 use crate::cbgr::DereferenceCodegen;
 use crate::instruction::{Instruction, Reg};
 use crate::module::{ConstId, FunctionId};
@@ -2286,12 +2287,19 @@ impl CodegenContext {
             // The exceptional edge pops its own handler before invoking its cleanup.
             self.leave_handlers_to(0);
         }
-        self.emit_with_transfer(instr, None);
+        self.emit_with_role(instr, OperandRole::Ordinary);
+    }
+
+    /// The projection selector has bound a reference receiver. Only that
+    /// operand is borrowed. An index still follows its own argument contract.
+    pub(super) fn emit_borrowed_projection(&mut self, instr: Instruction) {
+        assert!(matches!(instr, Instruction::CallM { .. }));
+        self.emit_with_role(instr, OperandRole::BorrowedProjection);
     }
 
     pub(super) fn leave_handlers_to(&mut self, remaining: u32) {
         for _ in remaining..self.try_recover_depth + self.unwind_cleanup_depth {
-            self.emit_with_transfer(Instruction::TryEnd, None);
+            self.emit_with_role(Instruction::TryEnd, OperandRole::Ordinary);
         }
     }
 
@@ -2299,14 +2307,14 @@ impl CodegenContext {
     /// Callers select it only from the exact source declaration, never receipts.
     pub(super) fn emit_transferring_store(&mut self, instr: Instruction, source: Reg) {
         assert_eq!(super::value_uses::owning_store_source(&instr), Some(source));
-        self.emit_with_transfer(instr, Some(source));
+        self.emit_with_role(instr, OperandRole::Transfer(source));
         self.clear_transferred_source(source);
     }
 
     /// A receiving argument/local slot takes ownership before the source clears.
     pub(super) fn emit_transferring_value(&mut self, destination: Reg, source: Reg) {
         assert_ne!(destination, source);
-        self.emit_with_transfer(Instruction::Mov { dst: destination, src: source }, Some(source));
+        self.emit_with_role(Instruction::Mov { dst: destination, src: source }, OperandRole::Transfer(source));
         self.clear_transferred_source(source);
     }
 
@@ -2347,7 +2355,7 @@ impl CodegenContext {
         }
     }
 
-    fn emit_with_transfer(&mut self, instr: Instruction, transferred: Option<Reg>) {
+    fn emit_with_role(&mut self, instr: Instruction, role: OperandRole) {
         // A raw pointer remains an address when returned by ordinary source
         // code, just as at an extern boundary. PTR's erased ABI type also
         // represents integers, so only the selected declaration establishes
@@ -2368,13 +2376,7 @@ impl CodegenContext {
             self.mark_raw_pointer(destination);
         }
         self.array_result_facts.observe(&instr);
-        if transferred.is_some() {
-            self.registers.value_uses.observe_with_transfer(
-                &instr, self.instructions.len(), transferred,
-            );
-        } else {
-            self.registers.value_uses.observe(&instr, self.instructions.len());
-        }
+        self.registers.value_uses.observe_with_role(&instr, self.instructions.len(), role);
         self.instructions.push(instr);
         self.instruction_spans.push(self.current_span);
         self.stats.instructions_generated += 1;
