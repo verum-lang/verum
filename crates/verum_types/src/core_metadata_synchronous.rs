@@ -272,6 +272,9 @@ fn local_instruction(module: &VbcModule, instruction: &Instruction) -> bool {
         | Not { .. }
         | CmpI { .. }
         | Ret { .. }
+        | RetV
+        | PanicValue { .. }
+        | PanicAt { .. }
         | Panic { .. }
         | TryBegin { .. }
         | TryEnd
@@ -309,6 +312,13 @@ fn local_instruction(module: &VbcModule, instruction: &Instruction) -> bool {
 
 fn immediate_storage(module: &VbcModule, ty: &TypeRef) -> bool {
     if drop_plan::has_trivial_cleanup(ty) {
+        return true;
+    }
+    // Canonical Text cleanup releases storage locally. A callable can
+    // own captures with arbitrary destructors and still needs separate proof.
+    if let TypeRef::Concrete(owner) = ty
+        && matches!(drop_plan::builtin_drop_plan(*owner), Some(DropPlan::Text))
+    {
         return true;
     }
     let Ok(DropPlan::Sum { owner, variants }) = drop_plan::build(module, ty) else {

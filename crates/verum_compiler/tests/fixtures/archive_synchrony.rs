@@ -141,3 +141,47 @@ fn implicit_prelude_keeps_the_builtin_but_lexical_assertions_have_their_own_boun
         );
     }
 }
+
+#[test]
+fn panic_text_retirement_in_an_archive_is_synchronous_only_with_checked_code() {
+    let source = r#"
+        module archive.equalities;
+        public fn signal(message: Text) -> ! { @intrinsic("panic", message) }
+        public fn located(message: Text, file: Text, line: Int, column: Int) -> ! {
+            @intrinsic("panic_impl", message, file, line, column)
+        }
+    "#;
+    let client = r#"
+        module archive.client;
+        mount archive.equalities.{signal, located};
+        fn use_signal() {
+            let first: fn() -> Int = || { signal("fail"); 73 };
+            let second: fn() -> Int = || { located("fail", "client", 5, 4); 73 };
+        }
+    "#;
+    let mut actual = produce(source, false);
+    let metadata = publish(&actual).unwrap();
+    let signature_only = publish(&produce(source, true)).unwrap();
+    for eager in [false, true] {
+        let issues = consumer_errors(&metadata, client, eager);
+        assert!(issues.is_empty(), "eager={eager} {issues:?}");
+        let errors = consumer_errors(&signature_only, client, eager);
+        assert!(errors.iter().any(|e| e.starts_with("E400")), "{errors:?}");
+    }
+    let id = actual
+        .functions
+        .iter()
+        .find(|f| {
+            actual
+                .get_string(f.name)
+                .is_some_and(|name| name.ends_with(".signal"))
+        })
+        .unwrap()
+        .id;
+    actual.get_function_mut(id).unwrap().properties |= PropertySet::ASYNC;
+    let changed = publish(&actual).unwrap();
+    for eager in [false, true] {
+        let errors = consumer_errors(&changed, client, eager);
+        assert!(errors.iter().any(|e| e.starts_with("E400")), "{errors:?}");
+    }
+}
