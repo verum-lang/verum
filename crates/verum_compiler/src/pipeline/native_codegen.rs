@@ -109,7 +109,7 @@ impl<'s> CompilationPipeline<'s> {
         // and resolving cross-module dependencies before compilation.
         let vbc_module = self
             .compile_ast_to_vbc(module)
-            .map_err(|e| anyhow::anyhow!("Failed to compile AST to VBC: {:?}", e))?;
+            .map_err(|e| anyhow::anyhow!("Failed to compile AST to VBC: {e:#}"))?;
 
         info!(
             "  VBC bytecode: {} functions ({} with instructions)",

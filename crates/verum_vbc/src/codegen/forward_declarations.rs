@@ -20,6 +20,19 @@ impl VbcCodegen {
             .and_then(|descriptor| self.declared_callable_identity(descriptor))
     }
 
+    /// Emitted bodies can identify a failing edge even if its declaration is
+    /// absent. Their names are diagnostic only and never select a contract.
+    pub(super) fn callable_diagnostic_name(&self, id: FunctionId) -> Text {
+        self.declared_callable_name(id)
+            .or_else(|| {
+                self.functions
+                    .iter()
+                    .find(|body| body.descriptor.id == id)
+                    .and_then(|body| self.declared_callable_identity(&body.descriptor))
+            })
+            .unwrap_or_else(|| "<unknown>".into())
+    }
+
     pub(super) fn retain_declared_callable(&mut self, descriptor: FunctionDescriptor) -> CodegenResult<()> {
         if let Some(previous) = self.declared_callable_descriptors.get(&descriptor.id) {
             let previous_owner = self.declared_callable_identity(previous);

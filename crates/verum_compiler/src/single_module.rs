@@ -107,7 +107,7 @@ pub(crate) fn compile_unit_with_stdlib(
 
     let mut vbc_module = codegen
         .finalize_module()
-        .map_err(|e| anyhow!("VBC codegen: finalize: {:?}", e))?;
+        .map_err(|e| anyhow!("VBC codegen error (finalize): {e}"))?;
 
     // T0146 LEG-R: this is an EXECUTION assembly (test runner, REPL,
     // direct AST→VBC) — precompute the carried-fact protocol-dispatch

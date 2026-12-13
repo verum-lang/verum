@@ -623,7 +623,7 @@ impl VbcCodegen {
                 .source_callable_rosters
                 .get(&caller.descriptor.id)
                 .and_then(Option::as_ref);
-            for instruction in &caller.instructions {
+            for (position, instruction) in caller.instructions.iter().enumerate() {
                 let (target, arguments): (u32, &[TypeRef]) = match instruction {
                     Instruction::CallG {
                         func_id, type_args, ..
@@ -647,16 +647,33 @@ impl VbcCodegen {
                 {
                     continue;
                 }
-                let declared = self.ctx.lookup_function_by_id(target).ok_or_else(|| {
-                    CodegenError::new(CodegenErrorKind::TypeInference(
-                        "value-generic call has no selected declaration".into(),
-                    ))
-                })?;
+                let site = || {
+                    format!(
+                        "caller {} {:?}, instruction {position}, callee {} {:?}",
+                        self.callable_diagnostic_name(caller.descriptor.id),
+                        caller.descriptor.id,
+                        self.callable_diagnostic_name(target),
+                        target,
+                    )
+                };
+                // Archive relocation selects every retained dependency, while
+                // source lookup publishes only the mounted names. The selected
+                // declaration owns the ABI slot order in both source and archive.
+                let declared = self
+                    .declared_callable_descriptors
+                    .get(&target)
+                    .filter(|descriptor| descriptor.id == target)
+                    .ok_or_else(|| {
+                        CodegenError::new(CodegenErrorKind::TypeInference(
+                            "value-generic call has no selected declaration".into(),
+                        ))
+                        .with_context(site())
+                    })?;
                 let bindings = declared
-                    .type_param_ids
+                    .type_params
                     .iter()
                     .zip(arguments)
-                    .map(|(id, argument)| (id.0, argument.clone()))
+                    .map(|(parameter, argument)| (parameter.id.0, argument.clone()))
                     .collect();
                 Self::check_value_bindings(roster, &bindings, |argument, carrier| {
                     let TypeRef::Generic(id) = argument else {
@@ -669,7 +686,8 @@ impl VbcCodegen {
                                 && parameter.value_carrier.as_ref() == Some(carrier)
                         })
                     })
-                })?;
+                })
+                .map_err(|error| error.with_context(site()))?;
             }
         }
         Ok(())
