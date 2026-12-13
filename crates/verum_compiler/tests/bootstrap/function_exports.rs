@@ -44,7 +44,7 @@ fn source_publication_replaces_stubs_and_keeps_existing_real_entries() {
     )
     .parse_module()
     .unwrap();
-    let (artifact, count) = pipeline
+    let (artifact, count, unavailable) = pipeline
         .compile_core_module_from_ast(
             &module,
             &[("bundle.alpha", &alpha), ("bundle.beta", &beta)],
@@ -53,6 +53,7 @@ fn source_publication_replaces_stubs_and_keeps_existing_real_entries() {
             &[],
         )
         .expect("small source-driven bootstrap unit");
+    assert!(unavailable.is_empty(), "unexpected operations: {unavailable:?}");
     assert!(count >= 2);
     let selected = &pipeline.global_function_registry["bundle.alpha.select"];
     assert!(!verum_vbc::stub_ranges::is_stub_id(selected.id.0));
@@ -103,7 +104,7 @@ implement<T> Bag<T> {
     )
     .parse_module()
     .unwrap();
-    let (_artifact, count) = pipeline
+    let (_artifact, count, unavailable) = pipeline
         .compile_core_module_from_ast(
             &module,
             &[("bundle.bag", &bag)],
@@ -112,6 +113,7 @@ implement<T> Bag<T> {
             &[],
         )
         .expect("compile bag");
+    assert!(unavailable.is_empty(), "unexpected operations: {unavailable:?}");
     assert!(count >= 3);
 
     let push = &pipeline.global_function_registry["bundle.bag.Bag.push"];
@@ -161,7 +163,7 @@ implement FileDesc {
     )
     .parse_module()
     .unwrap();
-    let (_artifact, count) = pipeline
+    let (_artifact, count, unavailable) = pipeline
         .compile_core_module_from_ast(
             &module,
             &[("bundle.sys", &sys)],
@@ -170,6 +172,7 @@ implement FileDesc {
             &[],
         )
         .expect("compile sys");
+    assert!(unavailable.is_empty(), "unexpected operations: {unavailable:?}");
     assert!(count >= 2);
     assert!(
         !pipeline.global_function_registry.contains_key("FileDesc"),
@@ -185,4 +188,39 @@ implement FileDesc {
             .contains_key("bundle.sys.FileDesc.raw"),
         "real methods on the newtype must still be published"
     );
+}
+
+#[test]
+fn unavailable_operation_keeps_the_file_owner_and_byte_offset_in_a_group() {
+    let mut session = Session::new(Default::default());
+    let config = CoreConfig::new(".");
+    let mut pipeline = CompilationPipeline::new_core(&mut session, config.clone());
+    let module = StdlibModule {
+        name: "bundle".into(),
+        source_files: List::new().into(),
+        dependencies: List::new().into(),
+    };
+    let other = Parser::new("module other; public fn answer() -> Int { 42 }")
+        .parse_module()
+        .unwrap();
+    let source = r#"module nested;
+        // Кириллица puts the byte offset beyond the character offset.
+        public fn probe(n: Int) -> Int { @intrinsic("unregistered.bootstrap_probe", n) }
+    "#;
+    let nested = Parser::new(source).parse_module().unwrap();
+    let (_, _, unavailable) = pipeline
+        .compile_core_module_from_ast(
+            &module,
+            &[("bundle.other", &other), ("bundle.nested", &nested)],
+            &config,
+            &verum_ast::cfg::TargetConfig::host(),
+            &[],
+        )
+        .expect("record a trap for an unavailable operation");
+    assert_eq!(unavailable.len(), 1);
+    let site = &unavailable[0];
+    assert_eq!(site.module.as_str(), "bundle.nested");
+    assert_eq!(site.offset as usize, source.find("@intrinsic").unwrap());
+    assert_eq!(site.operation.as_str(), r#"@intrinsic("unregistered.bootstrap_probe")"#);
+    assert_eq!(site.function.as_str().rsplit('.').next(), Some("probe"));
 }

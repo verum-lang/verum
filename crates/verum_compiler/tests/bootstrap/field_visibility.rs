@@ -17,7 +17,7 @@ fn source_module(owner: &str, source: &str) -> verum_vbc::module::VbcModule {
         source_files: List::new().into(),
         dependencies: List::new().into(),
     };
-    let (module, _) = pipeline
+    let (module, _, unavailable) = pipeline
         .compile_core_module_from_ast(
             &unit,
             &[(unit.name.as_str(), &ast)],
@@ -26,6 +26,7 @@ fn source_module(owner: &str, source: &str) -> verum_vbc::module::VbcModule {
             &[],
         )
         .expect("actual bootstrap source producer");
+    assert!(unavailable.is_empty(), "unexpected operations: {unavailable:?}");
     module
 }
 

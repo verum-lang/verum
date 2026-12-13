@@ -96,7 +96,7 @@ fn forward_result_case(serialized: bool, relative: bool) {
             source_files: vec![],
             dependencies: vec![],
         };
-        let (compiled, _) = pipeline
+        let (compiled, _, unavailable) = pipeline
             .compile_core_module_from_ast(
                 &module,
                 &[(files[0].owner.as_str(), &files[0].ast)],
@@ -105,6 +105,7 @@ fn forward_result_case(serialized: bool, relative: bool) {
                 &interfaces,
             )
             .unwrap();
+        assert!(unavailable.is_empty(), "unexpected operations: {unavailable:?}");
         if index == 4 {
             let function = compiled
                 .find_function_by_name("core.consumer.probe")
