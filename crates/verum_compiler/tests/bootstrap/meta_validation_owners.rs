@@ -4,6 +4,9 @@ use crate::Session;
 use verum_common::Text;
 use verum_fast_parser::Parser;
 
+#[path = "../support/test_process.rs"]
+mod test_process;
+
 const CHILD: &str = "VERUM_TEST_META_VALIDATION_OWNERS_CHILD";
 
 #[test]
@@ -11,10 +14,7 @@ fn meta_validation_uses_each_file_owner_and_reports_its_real_failure() {
     if std::env::var_os(CHILD).is_none() {
         // Configure the child process only. No process-global environment
         // mutation races with the other tests in this executable.
-        let thread = std::thread::current();
-        let test_name = thread.name().expect("libtest supplies the exact test name");
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", test_name, "--nocapture", "--test-threads=1"])
+        let output = test_process::command!(meta_validation_uses_each_file_owner_and_reports_its_real_failure)
             .env(CHILD, "1")
             .env("VERUM_BAKE_VALIDATION", "verify")
             .env_remove("VERUM_META_ENGINE")

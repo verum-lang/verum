@@ -2,24 +2,17 @@
 use std::{fs, path::PathBuf, process::Command};
 use verum_compiler::precompile::{PrecompileConfig, precompile_stdlib};
 
+#[path = "support/test_process.rs"]
+mod test_process;
+
 const CHILD: &str = "VERUM_TEST_STDLIB_VALIDATION_CHILD";
 
-fn isolated(modes: &[&str]) -> bool {
+fn isolated(mut child: Command, modes: &[&str]) -> bool {
     if std::env::var_os(CHILD).is_some() {
         return false;
     }
-    let thread = std::thread::current();
+    child.env(CHILD, "1").env_remove("VERUM_META_ENGINE");
     for mode in modes {
-        let mut child = Command::new(std::env::current_exe().unwrap());
-        child
-            .args([
-                "--exact",
-                thread.name().unwrap(),
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .env(CHILD, "1")
-            .env_remove("VERUM_META_ENGINE");
         if mode.is_empty() {
             child.env_remove("VERUM_BAKE_VALIDATION");
         } else {
@@ -55,7 +48,10 @@ fn artifacts(config: &PrecompileConfig) -> [PathBuf; 4] {
 
 #[test]
 fn failed_validation_preserves_published_archive_and_sidecars() {
-    if isolated(&["", "report", "strict", "verify"]) {
+    if isolated(
+        test_process::command!(failed_validation_preserves_published_archive_and_sidecars),
+        &["", "report", "strict", "verify"],
+    ) {
         return;
     }
     let root = tempfile::tempdir().unwrap();
@@ -99,7 +95,10 @@ fn failed_validation_preserves_published_archive_and_sidecars() {
 
 #[test]
 fn invalid_modes_cannot_disable_mandatory_validation() {
-    if isolated(&["off", "unrecognized"]) {
+    if isolated(
+        test_process::command!(invalid_modes_cannot_disable_mandatory_validation),
+        &["off", "unrecognized"],
+    ) {
         return;
     }
     let root = tempfile::tempdir().unwrap();

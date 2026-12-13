@@ -6,6 +6,9 @@ use verum_ast::expr::{Expr, ExprKind};
 use verum_common::{Maybe, Text};
 use verum_fast_parser::Parser;
 
+#[path = "../support/test_process.rs"]
+mod test_process;
+
 fn evaluate_body(source: &str) -> Result<ConstValue, MetaError> {
     let module = Parser::new(source).parse_module().unwrap();
     let ItemKind::Function(function) = &module.items[0].kind else {
@@ -69,14 +72,7 @@ fn unsupported_evaluation_is_not_an_implicit_quote() {
 fn zero_argument_phase_reports_all_errors_and_preserves_explicit_quote() {
     const CHILD: &str = "VERUM_TEST_META_EVALUATION_FAILURES_CHILD";
     if std::env::var_os(CHILD).is_none() {
-        let thread = std::thread::current();
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                thread.name().unwrap(),
-                "--nocapture",
-                "--test-threads=1",
-            ])
+        let output = test_process::command!(zero_argument_phase_reports_all_errors_and_preserves_explicit_quote)
             .env(CHILD, "1")
             .env_remove("VERUM_META_ENGINE")
             .output()

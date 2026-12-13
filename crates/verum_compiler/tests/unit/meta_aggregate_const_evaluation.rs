@@ -6,6 +6,9 @@ use verum_ast::expr::{Expr, ExprKind};
 use verum_common::{List, Maybe, Text};
 use verum_fast_parser::Parser;
 
+#[path = "../support/test_process.rs"]
+mod test_process;
+
 fn evaluate_body(source: &str) -> Result<ConstValue, MetaError> {
     let module = Parser::new(source).parse_module().unwrap();
     let ItemKind::Function(function) = &module.items[0].kind else {
@@ -81,19 +84,12 @@ fn aggregate_errors_follow_source_order() {
     }
 }
 
-fn isolated_const_child() -> bool {
+fn isolated_const_child(mut child: std::process::Command) -> bool {
     const CHILD: &str = "VERUM_TEST_META_AGGREGATE_CONST_CHILD";
     if std::env::var_os(CHILD).is_some() {
         return true;
     }
-    let thread = std::thread::current();
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            thread.name().unwrap(),
-            "--nocapture",
-            "--test-threads=1",
-        ])
+    let output = child
         .env(CHILD, "1")
         .env_remove("VERUM_META_ENGINE")
         .output()
@@ -119,7 +115,7 @@ fn phase_check(source: &str, failures: usize) -> String {
 
 #[test]
 fn const_phase_reports_other_and_unsupported_errors() {
-    if !isolated_const_child() {
+    if !isolated_const_child(test_process::command!(const_phase_reports_other_and_unsupported_errors)) {
         return;
     }
     for source in [
@@ -147,7 +143,7 @@ fn const_phase_reports_other_and_unsupported_errors() {
 
 #[test]
 fn const_search_traverses_nested_expressions_without_evaluating_quotes() {
-    if !isolated_const_child() {
+    if !isolated_const_child(test_process::command!(const_search_traverses_nested_expressions_without_evaluating_quotes)) {
         return;
     }
     for source in [
@@ -279,7 +275,7 @@ fn quote_splice_aggregate_construction_obeys_memory_budget() {
 
 #[test]
 fn quote_splice_aggregate_actual_phase_controls() {
-    if !isolated_const_child() {
+    if !isolated_const_child(test_process::command!(quote_splice_aggregate_actual_phase_controls)) {
         return;
     }
     phase_check("meta fn probe() { quote { ${[1, 2][0]} } }", 0);
