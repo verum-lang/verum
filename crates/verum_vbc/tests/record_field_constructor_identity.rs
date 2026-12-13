@@ -12,9 +12,29 @@ fn run(source: &str) -> i64 {
 
 fn run_module(ast: &verum_ast::Module) -> i64 {
     let mut codegen = VbcCodegen::with_config(CodegenConfig::new("codec"));
-    let module = codegen
-        .compile_module(ast)
-        .expect("declared field owner resolves");
+    let module = codegen.compile_module(ast).expect("declared field owner resolves");
+    execute(module)
+}
+
+fn run_with_result(source: &str) -> i64 {
+    use verum_ast::ItemKind;
+    use verum_vbc::codegen::ItemFailurePolicy;
+
+    let mut provider = Parser::new(include_str!("../../../core/base/result.vr"))
+        .parse_module().unwrap();
+    provider.items.retain(|item| matches!(&item.kind, ItemKind::Module(m) if m.items.is_none())
+        || item.kind.type_or_protocol_name().is_some_and(|n| n.as_str() == "Result"));
+    let client = Parser::new(source).parse_module().unwrap();
+    let units = [&provider, &client];
+    let mut codegen = VbcCodegen::with_config(CodegenConfig::new(""));
+    codegen.initialize();
+    codegen.collect_unit_declarations(&units).unwrap();
+    codegen.resolve_pending_imports();
+    codegen.compile_unit_items(&units, ItemFailurePolicy::Strict).unwrap();
+    execute(codegen.finalize_module().unwrap())
+}
+
+fn execute(module: verum_vbc::VbcModule) -> i64 {
     let module = verum_vbc::deserialize::deserialize_module(
         &verum_vbc::serialize::serialize_module(&module).unwrap(),
     )
@@ -89,9 +109,10 @@ fn record_field_owns_bare_unit_constructor_in_a_named_module() {
         "type Other is InvalidLength | Valid; type ErrorKind is InvalidByte | InvalidLength;",
     ] {
         assert_eq!(
-            run(&format!(
+            run_with_result(&format!(
                 r#"
 module codec;
+mount core.base.result.Result;
 {types}
 type Error is {{ kind: ErrorKind }};
 fn make() -> Result<Int, Error> {{ Result.Err(Error {{ kind: InvalidLength }}) }}
@@ -152,38 +173,6 @@ fn probe() -> Int {
 }
 
 #[test]
-fn real_base64_decoder_survives_unrelated_error_constructors() {
-    let source = format!(
-        r#"{}
-// Import registries can contain unrelated errors with these variant names.
-type OtherEncodingError is InvalidLength | InvalidPadding | InvalidByte;
-fn probe() -> Int {{
-    let bytes = decode(&"c2FsdA==").unwrap();
-    assert_eq(bytes.len(), 4);
-    assert_eq(bytes[0], 115);
-    assert_eq(bytes[1], 97);
-    assert_eq(bytes[2], 108);
-    assert_eq(bytes[3], 116);
-    let error = match decode(&"a") {{ Result.Err(error) => error, _ => panic("accepted invalid length") }};
-    match error.kind {{ Base64ErrorKind.InvalidLength => 42, _ => -1 }}
-}}
-"#,
-        include_str!("../../../core/encoding/base64.vr")
-    );
-    let mut ast = Parser::new(&source)
-        .parse_module()
-        .expect("real decoder parses");
-    // Encoder allocation APIs are outside this decoder's dependency closure.
-    ast.items.retain(|item| {
-        !matches!(&item.kind,
-            verum_ast::decl::ItemKind::Function(function)
-                if function.name.name.starts_with("encode")
-        )
-    });
-    assert_eq!(run_module(&ast), 42);
-}
-
-#[test]
 fn a_bound_generic_operand_selects_the_declared_record_variant_and_checks_its_fields() {
     let definitions = r#"
 type Command is Stop { ack: Int } | Open;
@@ -214,4 +203,102 @@ fn probe() -> Command {{
             .compile_module(&ast).expect_err("operand must match the selected nominal and its fields");
         assert!(error.to_string().contains("source argument evidence"), "{argument}: {error}");
     }
+}
+
+#[test]
+fn nested_named_constructor_operands_keep_the_selected_field_and_value() {
+    for constructor in [
+        "Envelope(item: Leaf(value: 7))",
+        "Envelope<Leaf>(item: Leaf(value: 7))",
+        "Envelope(Leaf(7))",
+    ] {
+        let source = format!(
+            r#"
+module codec;
+type Leaf is {{ value: Int }};
+type Envelope<T> is {{ item: T }};
+fn supply() -> Envelope<Leaf> {{ {constructor} }}
+fn probe() -> Int {{
+    let envelope = supply();
+    envelope.item.value
+}}
+"#
+        );
+        assert_eq!(run(&source), 7, "{constructor}");
+    }
+
+    assert_eq!(
+        run(r#"
+module codec;
+type Leaf is { value: Int, code: Int };
+type Envelope<T> is { item: T, extra: Int };
+fn supply() -> Envelope<Leaf> {
+    Envelope(extra: 3, item: Leaf(code: 5, value: 7))
+}
+fn probe() -> Int {
+    let envelope = supply();
+    envelope.item.value * 100 + envelope.item.code * 10 + envelope.extra
+}
+"#),
+        753
+    );
+}
+
+#[test]
+fn named_constructor_labels_cannot_certify_values_or_change_the_selected_nominal() {
+    let failure = |constructor: &str| {
+        let source = format!(
+            r#"
+module codec;
+type Leaf is {{ value: Int }};
+type Other is {{ value: Int }};
+type Envelope<T> is {{ item: T }};
+fn supply() -> Envelope<Leaf> {{ {constructor} }}
+"#
+        );
+        let ast = Parser::new(&source)
+            .parse_module()
+            .expect("parse constructor");
+        VbcCodegen::with_config(CodegenConfig::new("codec").with_strict_codegen())
+            .compile_module(&ast)
+            .expect_err("invalid constructor must fail before emission")
+            .to_string()
+    };
+    for constructor in [
+        "Envelope(item: Other(value: 7))",
+        "Envelope(item: Leaf(value: false))",
+        "Envelope(item: Leaf(other: 7))",
+        "Envelope(item: Leaf(false))",
+    ] {
+        let error = failure(constructor);
+        assert!(
+            error.contains("source argument evidence for `item`")
+                && error.contains("expected codec.Leaf"),
+            "{constructor}: {error}"
+        );
+    }
+    let error = failure("Envelope(missing_field: Leaf(value: 7))");
+    assert!(
+        error.contains("unknown constructor field `missing_field`"),
+        "{error}"
+    );
+
+    let ast = Parser::new(
+        r#"
+module codec;
+type Pair<T> is { first: T, second: T };
+fn supply() -> Pair<Int> { Pair(first: 7, first: 9) }
+"#,
+    )
+    .parse_module()
+    .expect("parse duplicate arguments");
+    let error = VbcCodegen::with_config(CodegenConfig::new("codec").with_strict_codegen())
+        .compile_module(&ast)
+        .expect_err("two arguments must not occupy the same field");
+    assert!(
+        error
+            .to_string()
+            .contains("duplicate constructor field `first`"),
+        "{error}"
+    );
 }

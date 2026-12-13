@@ -8084,7 +8084,7 @@ impl VbcCodegen {
             // slot — same shape `compile_record` produces for the
             // literal `Type { f1: a, f2: b }` form, here applied to
             // the call form `Type(a, b)`.
-            return self.compile_record_call_form(&func_name, &func_info, args, None);
+            return self.compile_record_call_form(&func_name, &func_info, args.iter().enumerate(), None);
         }
 
         self.compile_resolved_function_call(&func_info, Some(&func_name), &resolved_name, args, type_args)
@@ -9424,16 +9424,12 @@ impl VbcCodegen {
         &mut self, function: &FunctionInfo, args: &verum_common::List<Expr>,
         explicit: &verum_common::List<verum_ast::ty::GenericArg>,
     ) -> CodegenResult<Option<Reg>> {
-        if args.len() != function.param_count {
-            return Err(CodegenError::new(CodegenErrorKind::WrongArgumentCount {
-                expected: function.param_count, found: args.len(), function: function.return_type_name.clone().unwrap_or_default(),
-            }));
-        }
+        let fields = self.constructor_operands(function, args)?;
         let result_span = self.ctx.selected_call_result_span;
         self.prepare_nominal_constructor(function)?;
         let mut bindings = crate::mono::TypeSubstitution::empty();
         let selected = self.bind_source_type_arguments(function, explicit, &mut bindings)
-            .and_then(|()| self.selected_argument_bindings_in(function, args.len(), args.iter(), None, bindings)).map(Some);
+            .and_then(|()| self.bind_indexed_operands(function, fields.len(), fields.iter().copied(), None, bindings)).map(Some);
         let inferred = Some(CallInstantiation::declared(function, selected));
         let witnesses = self.apply_explicit_generic_args(Some(function), explicit, inferred)?;
         let name = function.return_type_name.as_deref().ok_or_else(|| CodegenError::internal("constructor has no declared name"))?;
@@ -9446,10 +9442,10 @@ impl VbcCodegen {
                 .map(|args| crate::types::TypeRef::Instantiated { base: nominal, args })
         };
         let owner = owner.or_internal("nominal constructor result requires complete declaration witnesses")?;
-        let output = if function.is_transparent_wrapper && args.len() == 1 {
-            self.compile_transparent_operand(&args[0])?
+        let output = if function.is_transparent_wrapper && fields.len() == 1 {
+            self.compile_transparent_operand(fields[0].1)?
         } else {
-            self.compile_record_call_form(name, function, args, Some(&owner))?
+            self.compile_record_call_form(name, function, fields.into_iter(), Some(&owner))?
         };
         if output.is_some() && let Some(span) = result_span {
             self.ctx.declared_result_types.insert(span, Some(owner));
@@ -27591,7 +27587,20 @@ impl VbcCodegen {
                         "record construction selected an undeclared field".into()), field.name.span))?;
                 let field_type = self.declared_field_at(&applied_owner, field_idx as usize)
                     .filter(|ty| self.declared_type_in_scope(ty));
-                let saved_field_type = self.push_field_type_context(&type_name, &field.name.name);
+                // The field's source spelling can be a bare sum name shared
+                // by sibling modules. Select the constructor (both tag and
+                // heap owner) in the applied field's declaration instead.
+                let sum_owner = field_type.as_ref()
+                    .and_then(|ty| self.expand_declared_alias(ty.clone()))
+                    .and_then(|ty| ty.base_type_id())
+                    .and_then(|id| self.type_by_id(id))
+                    .filter(|desc| desc.kind == crate::types::TypeKind::Sum)
+                    .and_then(|desc| self.type_declaration_identity(desc));
+                let saved_field_type = if let Some(owner) = sum_owner {
+                    self.ctx.push_disambig_context(Some(owner.into_string()))
+                } else {
+                    self.push_field_type_context(&type_name, &field.name.name)
+                };
                 self.ctx.expected_value_type = field_type.clone();
                 self.ctx.expected_value_span = field.value.as_ref().map(|expr| Self::normalized_place(expr).span);
 
@@ -27713,21 +27722,18 @@ impl VbcCodegen {
     /// `compile_record`.
     ///
     /// Allocates a heap record with the type's actual `type_id` and
-    /// declared field count, then sets each positional arg into the
-    /// corresponding field slot.  Field-name resolution uses the
-    /// `func_info.param_names` registered by `compile_type_decl`'s
-    /// Record arm — those names are the declared field names, in
-    /// declaration order.
+    /// declared field count, then stores each operand at its selected
+    /// declaration index, preserving source evaluation order.
     ///
     /// Single-field records flow through here too: a record like
     /// `type Duration is { nanos: Int }` allocates a one-field heap
     /// object so the type identity survives for method dispatch and
     /// `self.nanos` field accesses resolve to slot 0.
-    fn compile_record_call_form(
+    fn compile_record_call_form<'a>(
         &mut self,
         type_name: &str,
         func_info: &crate::codegen::context::FunctionInfo,
-        args: &verum_common::List<Expr>,
+        args: impl Iterator<Item = (usize, &'a Expr)>,
         application: Option<&crate::types::TypeRef>,
     ) -> CodegenResult<Option<Reg>> {
         let result = self.ctx.alloc_temp();
@@ -27754,22 +27760,18 @@ impl VbcCodegen {
             field_count: alloc_slots,
         });
 
-        // Compile each arg and SetF into the corresponding field slot.
-        // Field name → slot mapping comes from `func_info.param_names`
-        // (filled at type-decl time with the declared field names in
-        // declaration order). When that's absent or short, fall back
-        // to positional indices — same shape `compile_record`'s
-        // plain-record arm uses.
-        for (idx, arg_expr) in args.iter().enumerate() {
+        for (idx, arg_expr) in args {
             let value_reg = self
                 .compile_expr(arg_expr)?
                 .or_internal("record ctor arg has no value")?;
 
-            let field_idx = func_info
-                .param_names
-                .get(idx)
-                .map(|name| self.resolve_field_index(Some(type_name), name))
-                .unwrap_or(idx as u32);
+            let field_idx = if application.is_some() {
+                idx as u32
+            } else {
+                func_info.param_names.get(idx)
+                    .map(|name| self.resolve_field_index(Some(type_name), name))
+                    .unwrap_or(idx as u32)
+            };
 
             self.emit_field_refinement_assert(value_reg, &owner, field_idx)?;
 

@@ -367,3 +367,170 @@ fn shared_strings_do_not_publish_declarations() {
         assert!(ctx.lookup_qualified_function("decoy.unrelated").is_none());
     }
 }
+
+#[test]
+fn qualified_result_patterns_load_the_same_owners_as_mounts() {
+    use verum_compiler::archive_ctx_loader::ArchiveCtxCache;
+    use verum_vbc::codegen::{CodegenConfig, VbcCodegen};
+
+    let archive = verum_compiler::embedded_stdlib_vbc::get_runtime_archive().unwrap();
+    let cache = ArchiveCtxCache::new(archive);
+    let load = |mount: &str, path: &str| {
+        let source = format!(
+            r#"@no_implicit_prelude module app;
+            {mount}
+            fn item(accept: Bool) -> {path}<Int, Text> {{
+                if accept {{ {path}.Ok(42) }} else {{ {path}.Err("invalid") }}
+            }}
+            fn main() {{
+                match item(true) {{
+                    {path}.Ok(amount) => print(amount),
+                    {path}.Err(_) => panic("valid item rejected"),
+                }}
+                match item(false) {{
+                    {path}.Err(message) => print(message),
+                    {path}.Ok(_) => panic("invalid item accepted"),
+                }}
+            }}"#
+        );
+        let app = Parser::new(&source).parse_module().unwrap();
+        let mut codegen = VbcCodegen::with_config(CodegenConfig::new("app"));
+        codegen.initialize();
+        let counts = cache
+            .apply_lazy_with_types(&mut codegen, &app, &[])
+            .unwrap();
+        assert!(
+            counts.0 > 0 && counts.0 < archive.module_count(),
+            "{path}: {counts:?}"
+        );
+        // Builtin constructor slots alone cannot prove the declaration was imported.
+        assert!(
+            codegen.type_origin_modules().iter().any(|(name, owner)| {
+                name == "Result" && owner.as_deref() == Some("core.base.result")
+            }),
+            "{path} lost the declaring module"
+        );
+        counts
+    };
+    let mounted = load("mount core.base.result.Result;", "Result");
+    let renamed = load("mount core.base.result.{Result as Answer};", "Answer");
+    let qualified = load("", "core.base.result.Result");
+    assert_eq!(renamed, mounted);
+    assert_eq!(qualified, mounted);
+}
+
+#[test]
+fn pattern_segments_are_not_calls_but_an_independent_bare_call_is_retained() {
+    use verum_compiler::archive_ctx_loader::ArchiveCtxCache;
+    use verum_vbc::{
+        archive::ArchiveBuilder,
+        codegen::{CodegenConfig, VbcCodegen},
+    };
+
+    let mut builder = ArchiveBuilder::new();
+    for (owner, source) in [
+        (
+            "meter.samples",
+            "module meter.samples;
+            public type Gauge is Reading(Int) | Missing;
+            public type Packet is { public gauge: Gauge };",
+        ),
+        (
+            "meter.stats",
+            "module meter.stats; public fn samples() -> Int { 42 }",
+        ),
+    ] {
+        let ast = Parser::new(source).parse_module().unwrap();
+        let unit = VbcCodegen::with_config(CodegenConfig::new(owner))
+            .compile_module(&ast)
+            .unwrap();
+        builder.add_module(owner, &unit, &[]).unwrap();
+    }
+    let archive = builder.finish();
+    let cache = ArchiveCtxCache::new(&archive);
+    // Exercise the loader before source binding. Only the pattern names
+    // Gauge and Reading. A separate bare request names the sibling function.
+    for (extra, called) in [("", false), ("fn probe() -> Int { samples() }", true)] {
+        let source = format!(
+            "module app;
+             fn read(packet: meter.samples.Packet) -> Int {{
+                 match packet.gauge {{ meter.samples.Gauge.Reading(n) => n, _ => 0 }}
+             }}
+             {extra}"
+        );
+        let app = Parser::new(&source).parse_module().unwrap();
+        let mut codegen = VbcCodegen::with_config(CodegenConfig::new("app"));
+        let (loaded, _) = cache
+            .apply_lazy_with_types(&mut codegen, &app, &[])
+            .unwrap();
+        assert_eq!(loaded, 1 + usize::from(called));
+        let reading = codegen
+            .ctx_mut()
+            .lookup_qualified_function("Gauge.Reading")
+            .unwrap();
+        assert!(reading.variant_tag.is_some() && reading.param_count == 1);
+        assert_eq!(
+            codegen
+                .lookup_archive_function_name("meter.stats.samples")
+                .is_some(),
+            called
+        );
+    }
+}
+
+#[test]
+fn real_base64_decoder_survives_unrelated_error_constructors() {
+    use verum_vbc::codegen::{CodegenConfig, ItemFailurePolicy, VbcCodegen};
+    use verum_vbc::interpreter::Interpreter;
+    let source = format!(
+        r#"{}
+// Import registries can contain unrelated errors with these variant names.
+type OtherEncodingError is InvalidLength | InvalidPadding | InvalidByte;
+fn probe() -> Int {{
+    let bytes = decode(&"c2FsdA==").unwrap();
+    assert_eq(bytes.len(), 4);
+    assert_eq(bytes[0], 115);
+    assert_eq(bytes[1], 97);
+    assert_eq(bytes[2], 108);
+    assert_eq(bytes[3], 116);
+    let error = match decode(&"a") {{ Result.Err(error) => error, _ => panic("accepted invalid length") }};
+    match error.kind {{ Base64ErrorKind.InvalidLength => 42, _ => -1 }}
+}}
+"#,
+        include_str!("../../../core/encoding/base64.vr")
+            .replace("module core.encoding.base64;", "module core.encoding.decoder;")
+    );
+    let mut ast = Parser::new(&source)
+        .parse_module()
+        .expect("real decoder parses");
+    // Encoder allocation APIs are outside this decoder's dependency closure.
+    ast.items.retain(|item| {
+        !matches!(&item.kind,
+            verum_ast::decl::ItemKind::Function(function)
+                if function.name.name.starts_with("encode")
+        )
+    });
+    let archive = verum_compiler::embedded_stdlib_vbc::get_runtime_archive()
+        .expect("decoder requires the declarations of Result, Formatter, List and Text");
+    let mut codegen = VbcCodegen::with_config(CodegenConfig::new("core.encoding.decoder").with_strict_codegen());
+    codegen.initialize();
+    codegen.register_builtin_variants();
+    codegen.register_stdlib_constants();
+    codegen.register_stdlib_intrinsics();
+    codegen.register_runtime_io_functions();
+    verum_compiler::archive_ctx_loader::ArchiveCtxCache::new(archive)
+        .apply_lazy_with_types(&mut codegen, &ast, &[]).unwrap();
+    codegen.collect_protocol_definitions(&ast);
+    codegen.collect_unit_declarations(&[&ast]).unwrap();
+    codegen.mark_user_defined_types(&ast);
+    codegen.resolve_pending_imports();
+    codegen.compile_pending_default_methods().unwrap();
+    codegen.compile_unit_items(&[&ast], ItemFailurePolicy::Strict).unwrap();
+    let mut module = codegen.finalize_module().unwrap();
+    module.synthesize_intrinsic_band_wrappers();
+    module.resolve_protocol_dispatch();
+    let entry = module.find_function_by_name("core.encoding.decoder.probe").unwrap();
+    let mut vm = Interpreter::try_new(module.into()).unwrap();
+    vm.run_global_ctors().unwrap();
+    assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(42));
+}

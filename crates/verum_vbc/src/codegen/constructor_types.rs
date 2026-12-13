@@ -821,8 +821,13 @@ impl VbcCodegen {
         if let Some(ty) = self.constructor_declaration(expr, expected, None, depth + 1) {
             return Some(ty);
         }
-        let ty = self
-            .source_call_declaration(expr, expected, depth + 1)
+        // A selected constructor with invalid operands cannot be recovered
+        // from the printable result name of its declaration.
+        let call = match self.source_call_output(expr, expected, depth + 1, false) {
+            Some(None) => return None,
+            result => result.flatten(),
+        };
+        let ty = call
             .or_else(|| {
                 (!matches!(expr.kind, ExprKind::Record { .. }))
                     .then(|| self.declared_expression_result(expr, None, 0, 0))
@@ -1097,7 +1102,52 @@ impl VbcCodegen {
         self.bind_indexed_operands(info, count, args.enumerate(), captured, bindings)
     }
 
-    fn bind_indexed_operands<'a>(
+    /// Interpret labels against the selected nominal declaration. Both the
+    /// pre-emission witness pass and the stores visit values in source order.
+    pub(super) fn constructor_operands<'a>(
+        &self, function: &FunctionInfo, args: &'a [Expr],
+    ) -> CodegenResult<verum_common::List<(usize, &'a Expr)>> {
+        if args.len() != function.param_count {
+            return Err(CodegenError::new(CodegenErrorKind::WrongArgumentCount {
+                expected: function.param_count, found: args.len(),
+                function: function.return_type_name.clone().unwrap_or_default(),
+            }));
+        }
+        if !args.iter().any(|arg| matches!(arg.kind, ExprKind::NamedArg { .. })) {
+            return Ok(args.iter().enumerate().collect());
+        }
+        let invalid = || CodegenError::new(CodegenErrorKind::InvalidSourceSignature(
+            "constructor labels require the selected nominal field declaration".into()));
+        let owner = function.nominal_constructor_type().and_then(|id| self.type_by_id(id))
+            .filter(|owner| owner.fields.len() == args.len()).ok_or_else(invalid)?;
+        let mut fields = verum_common::Map::with_capacity(args.len());
+        for (index, field) in owner.fields.iter().enumerate() {
+            let name = self.ctx.strings.get(field.name.0 as usize).ok_or_else(invalid)?.as_str();
+            if name.is_empty() || function.param_names.get(index).map(String::as_str) != Some(name)
+                || fields.insert(name, index).is_some() {
+                return Err(invalid());
+            }
+        }
+        let mut used = verum_common::Set::with_capacity(args.len());
+        args.iter().enumerate().map(|(position, arg)| {
+            let (index, value) = match &arg.kind {
+                ExprKind::NamedArg { name, value } => {
+                    let index = fields.get(&name.as_str()).copied().ok_or_else(|| CodegenError::with_span(
+                        CodegenErrorKind::InvalidSourceSignature(
+                            format!("unknown constructor field `{}`", name.as_str())), arg.span))?;
+                    (index, value.as_ref())
+                }
+                _ => (position, arg),
+            };
+            if !used.insert(index) {
+                return Err(CodegenError::with_span(CodegenErrorKind::InvalidSourceSignature(
+                    format!("duplicate constructor field `{}`", function.param_names[index])), arg.span));
+            }
+            Ok((index, value))
+        }).collect()
+    }
+
+    pub(super) fn bind_indexed_operands<'a>(
         &self, info: &FunctionInfo, count: usize, args: impl Iterator<Item = (usize, &'a Expr)>,
         captured: Option<&[Option<TypeRef>]>, mut bindings: TypeSubstitution,
     ) -> CodegenResult<TypeSubstitution> {
@@ -1534,7 +1584,7 @@ impl VbcCodegen {
         expected: Option<&TypeRef>,
         depth: usize,
     ) -> Option<TypeRef> {
-        self.source_call_output(expr, expected, depth, false)
+        self.source_call_output(expr, expected, depth, false).flatten()
     }
 
     /// An eager async callable produces its declared output at the first await.
@@ -1543,25 +1593,28 @@ impl VbcCodegen {
         &self, expr: &Expr, expected: Option<&TypeRef>, depth: usize,
     ) -> CodegenResult<Option<TypeRef>> {
         if depth >= 64 { return Ok(None); }
-        if let Some(output) = self.source_call_output(expr, expected, depth, true) {
+        if let Some(Some(output)) = self.source_call_output(expr, expected, depth, true) {
             return Ok(Some(output));
         }
         self.bound_async_method_output(expr).transpose()
     }
 
+    /// Some(None) is a selected binding whose operands failed to establish
+    /// a result. In particular a nominal constructor owns its field evidence.
     fn source_call_output(
         &self, expr: &Expr, expected: Option<&TypeRef>, depth: usize, awaited: bool,
-    ) -> Option<TypeRef> {
+    ) -> Option<Option<TypeRef>> {
         if depth >= 64 {
             return None;
         }
         if let Some(result) = self.lexical_call_output(expr, awaited) {
-            return result;
+            return Some(result);
         }
         let output = |function: &FunctionInfo, owner: Option<&TypeRef>,
                       type_args: &[verum_ast::ty::GenericArg], args: &[Expr]| {
             if awaited && !function.is_async { return None; }
-            self.source_call_result(function, owner, type_args, args, expected, depth)
+            let result = self.source_call_result(function, owner, type_args, args, expected, depth);
+            (result.is_some() || function.nominal_constructor_type().is_some()).then_some(result)
         };
         let (name, type_args, args) = match &expr.kind {
             ExprKind::Call {
@@ -1631,9 +1684,9 @@ impl VbcCodegen {
                         super::expressions::index_projection::DeclaredReceiverMethod::Function(function, owner) =>
                             output(function, Some(&owner), type_args, args),
                         super::expressions::index_projection::DeclaredReceiverMethod::Application(selected) =>
-                            (!awaited || selected.is_async).then_some(selected.output),
+                            (!awaited || selected.is_async).then_some(Some(selected.output)),
                         super::expressions::index_projection::DeclaredReceiverMethod::Protocol(member) =>
-                            (member.is_async == awaited).then_some(member.output),
+                            (member.is_async == awaited).then_some(Some(member.output)),
                     };
                 }
                 // Dotted free functions and static methods use the same source
@@ -1746,7 +1799,11 @@ impl VbcCodegen {
                 return None;
             }
         }
-        for (index, (formal, argument)) in params.iter().skip(receiver_slots).zip(args).enumerate() {
+        let fields = function.nominal_constructor_type()
+            .map(|_| self.constructor_operands(function, args)).transpose().ok()?;
+        for (position, argument) in args.iter().enumerate() {
+            let (index, argument) = fields.as_ref().map_or((position, argument), |fields| fields[position]);
+            let formal = params.get(index + receiver_slots)?;
             let contextual = bindings.apply(formal).ok()?;
             let expected = fully_bound(formal, &bindings).then_some(&contextual);
             let actual = self.compiled_callable_signature(argument).cloned()

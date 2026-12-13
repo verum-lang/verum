@@ -4984,22 +4984,11 @@ fn harvest_names_in_pattern(
     use verum_ast::pattern::{PatternKind, VariantPatternData};
     match &pat.kind {
         PatternKind::Variant { path, data } => {
-            for seg in path.segments.iter() {
-                if let verum_ast::ty::PathSegment::Name(id) = seg {
-                    out.insert(id.name.to_string());
-                }
-            }
-            if path.segments.len() >= 2 {
-                let dotted: Vec<&str> = path
-                    .segments
-                    .iter()
-                    .filter_map(|s| match s {
-                        verum_ast::ty::PathSegment::Name(id) => Some(id.name.as_str()),
-                        _ => None,
-                    })
-                    .collect();
-                out.insert(dotted.join("."));
-            }
+            // Match the path rules for expressions and types. A module
+            // segment used as a bare seed expands its entire prefix in the
+            // symbol graph. Filter here, before unrelated uses of the same
+            // spelling (such as a free call) join the wanted set.
+            harvest_names_in_path(path, out);
             if let verum_common::Maybe::Some(data) = data {
                 match data {
                     VariantPatternData::Tuple(pats) => {
@@ -5018,11 +5007,7 @@ fn harvest_names_in_pattern(
             }
         }
         PatternKind::Record { path, fields, .. } => {
-            for seg in path.segments.iter() {
-                if let verum_ast::ty::PathSegment::Name(id) = seg {
-                    out.insert(id.name.to_string());
-                }
-            }
+            harvest_names_in_path(path, out);
             for f in fields.iter() {
                 if let Some(ref p) = f.pattern {
                     harvest_names_in_pattern(p, out);
