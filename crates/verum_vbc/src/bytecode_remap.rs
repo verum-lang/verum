@@ -199,6 +199,7 @@ pub fn rewrite_instruction_ids(instr: &mut Instruction, remap: &dyn IdRemap) {
         // --- Type table index ---
         Instruction::New { type_id, .. }
         | Instruction::NewG { type_id, .. }
+        | Instruction::IsType { type_id, .. }
         | Instruction::MetaReflect { type_id, .. }
         | Instruction::MakeVariantTyped { type_id, .. } => {
             *type_id = remap.map_type_id(TypeId(*type_id)).0;

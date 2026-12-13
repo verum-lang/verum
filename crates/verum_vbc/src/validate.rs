@@ -1893,18 +1893,17 @@ impl<'a> Validator<'a> {
             // a non-existent user type would otherwise surface only
             // when the runtime tried to consult the type's layout.
             // -----------------------------------------------------------
+            Instruction::IsType { dst, value, type_id } => {
+                self.check_type_operand(*type_id);
+                self.check_reg(*dst, max_reg, &func_name);
+                self.check_reg(*value, max_reg, &func_name);
+            }
             Instruction::New {
                 dst,
                 type_id,
                 field_count: _,
             } => {
-                let tid = TypeId(*type_id);
-                if !tid.is_builtin()
-                    && !tid.is_semantic_type()
-                    && self.module.get_type(tid).is_none()
-                {
-                    self.errors.push(VbcError::InvalidTypeId(*type_id));
-                }
+                self.check_type_operand(*type_id);
                 self.check_reg(*dst, max_reg, &func_name);
             }
             Instruction::NewG {
@@ -1912,13 +1911,7 @@ impl<'a> Validator<'a> {
                 type_id,
                 type_args,
             } => {
-                let tid = TypeId(*type_id);
-                if !tid.is_builtin()
-                    && !tid.is_semantic_type()
-                    && self.module.get_type(tid).is_none()
-                {
-                    self.errors.push(VbcError::InvalidTypeId(*type_id));
-                }
+                self.check_type_operand(*type_id);
                 self.check_reg(*dst, max_reg, &func_name);
                 for r in type_args {
                     self.check_reg(*r, max_reg, &func_name);
@@ -1934,6 +1927,13 @@ impl<'a> Validator<'a> {
             // interpreter's `state.get_reg` panic-free read paths.
             // -----------------------------------------------------------
             _ => {}
+        }
+    }
+
+    fn check_type_operand(&mut self, id: u32) {
+        let tid = TypeId(id);
+        if !tid.is_builtin() && !tid.is_semantic_type() && self.module.get_type(tid).is_none() {
+            self.errors.push(VbcError::InvalidTypeId(id));
         }
     }
 

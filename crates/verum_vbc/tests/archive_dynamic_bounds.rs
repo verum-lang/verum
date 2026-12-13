@@ -114,3 +114,84 @@ fn copied_generic_bodies_use_the_imported_protocol_for_all_declaration_roots() {
         "{message}"
     );
 }
+
+#[test]
+fn copied_type_tests_distinguish_the_source_record_from_a_colliding_local_id() {
+    use verum_vbc::{Instruction, bytecode::decode_instructions, interpreter::Interpreter};
+    let padding = compile("before", "module before; public type Other is { limit: Int };");
+    let provider = compile("provider", r#"
+        module provider;
+        public type Quota is { limit: Int };
+        public type Audit is { limit: Int };
+        public fn probe() -> Int {
+            let item = Quota { limit: 900 };
+            match item { v is Audit => 0, v is Quota => 42, _ => 1 }
+        }
+    "#);
+    let id = named(&provider, "Quota");
+    assert_eq!(id, named(&padding, "Other"));
+    let wire = deserialize_module(&serialize_module(&provider).unwrap()).unwrap();
+    for source in [provider, wire] {
+        let entry = source.functions.iter().find(|f|
+            source.get_string(f.name).unwrap().rsplit('.').next() == Some("probe")
+        ).unwrap().id;
+        let mut cg = VbcCodegen::new();
+        cg.import_archive_module_types(&padding);
+        cg.import_archive_module_types(&source);
+        let ids: Map<_, _> = [(entry.0, FunctionId(4000))].into_iter().collect();
+        assert_eq!(cg.merge_archive_function_bodies(&source, &ids.into()), 1);
+        let merged = cg.finalize_module_from_state().unwrap();
+        let quota = named(&merged, "Quota");
+        let audit = named(&merged, "Audit");
+        assert_ne!(quota, id);
+        let raw = serialize_module(&merged).unwrap();
+        for image in [merged, deserialize_module(&raw).unwrap()] {
+            validate_module(&image).unwrap();
+            let f = image.functions.iter().find(|f|
+                image.get_string(f.name).unwrap().rsplit('.').next() == Some("probe")
+            ).unwrap();
+            let start = f.bytecode_offset as usize;
+            let body = decode_instructions(&image.bytecode[start..start + f.bytecode_length as usize]).unwrap();
+            let checks: verum_common::List<_> = body.iter().filter_map(|op| match op {
+                Instruction::IsType { type_id, .. } => Some(TypeId(*type_id)),
+                _ => None,
+            }).collect();
+            assert_eq!(checks.as_slice(), [audit, quota]);
+            let entry = f.id;
+            let mut vm = Interpreter::try_new_validated(image.into()).unwrap();
+            assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(42));
+        }
+    }
+}
+
+#[test]
+fn type_tests_reject_missing_owners_and_out_of_range_registers() {
+    use verum_vbc::{Instruction, Reg, bytecode::encode_instructions_with_fixup};
+    let source = compile("test_ids", "module test_ids; public fn probe(value: Int) -> Bool { false }");
+    let id = source.functions.iter().find(|f|
+        source.get_string(f.name).unwrap().rsplit('.').next() == Some("probe")
+    ).unwrap().id;
+    for (dst, value, type_id, valid) in [
+        (1, 0, TypeId::INT.0, true),
+        (1, 0, 991_337, false),
+        (2, 0, TypeId::INT.0, false),
+        (1, 2, TypeId::INT.0, false),
+    ] {
+        let mut image = source.clone();
+        let probe = image.get_function_mut(id).unwrap();
+        probe.register_count = 2;
+        probe.instructions = Some([
+            Instruction::IsType { dst: Reg(dst), value: Reg(value), type_id },
+            Instruction::Ret { value: Reg(1) },
+        ].into());
+        image.bytecode.clear();
+        for f in &mut image.functions {
+            f.bytecode_offset = image.bytecode.len() as u32;
+            f.bytecode_length = encode_instructions_with_fixup(
+                f.instructions.as_ref().unwrap(), &mut image.bytecode,
+            ) as u32;
+        }
+        let validation = validate_module(&image);
+        assert_eq!(validation.is_ok(), valid, "{validation:?}");
+    }
+}
