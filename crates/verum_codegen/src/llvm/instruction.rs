@@ -15233,6 +15233,34 @@ fn lower_default_hash_value<'ctx>(
     Ok(())
 }
 
+fn missing_method_specialization(
+    ctx: &FunctionContext<'_, '_>,
+    module: &verum_vbc::VbcModule,
+    function: FunctionId,
+    arguments: &[TypeRef],
+    kind: &str,
+) -> LlvmLoweringError {
+    let mut name = module.get_function(function)
+        .and_then(|target| module.get_string(target.name))
+        .filter(|name| !name.is_empty())
+        .map(verum_common::Text::from)
+        .unwrap_or_else(|| format!("function #{}", function.0).into());
+    if !arguments.is_empty() {
+        name.push_str("<");
+        for (index, argument) in arguments.iter().enumerate() {
+            if index != 0 {
+                name.push_str(", ");
+            }
+            name.push_str(&module.display_type_ref(argument));
+        }
+        name.push_str(">");
+    }
+    LlvmLoweringError::unsupported(format!(
+        "in {} at VBC instruction {}: missing {kind} specialization for {name}",
+        ctx.function_name(), ctx.current_vbc_instr_idx(),
+    ))
+}
+
 fn lower_call_method<'ctx>(
     ctx: &mut FunctionContext<'_, 'ctx>,
     dst: Reg,
@@ -15282,8 +15310,8 @@ fn lower_call_method<'ctx>(
                     .specialized_function_id(body, &parameters)
                     .and_then(|id| vbc_mod.get_function(id))
                     .ok_or_else(|| {
-                        LlvmLoweringError::unsupported(
-                            "missing specialized dynamic protocol implementation",
+                        missing_method_specialization(
+                            ctx, vbc_mod, body, &parameters, "dynamic protocol method",
                         )
                     })?;
                 let name = vbc_mod
@@ -15309,9 +15337,9 @@ fn lower_call_method<'ctx>(
     if let Some((function, arguments)) = selection {
         let target = vbc_mod.specialized_function_id(function, &arguments)
             .and_then(|id| vbc_mod.get_function(id))
-            .ok_or_else(|| LlvmLoweringError::unsupported(format!(
-                "missing exact bound method specialization for {:?} with {arguments:?}", function
-            )))?;
+            .ok_or_else(|| missing_method_specialization(
+                ctx, vbc_mod, function, &arguments, "exact bound method",
+            ))?;
         if target.params.len() == usize::from(args.count) {
             let name = vbc_mod.get_string(target.name).or_internal("static method has no name")?;
             return lower_selected_method(
