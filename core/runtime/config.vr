@@ -248,12 +248,10 @@ public type RuntimeConfig is protocol {
     /// Get reference to allocator
     fn allocator_ref(&self) -> &Self.Allocator;
 
-    /// Get executor handle (async runtimes only)
-    @cfg(feature = "async")
+    /// Borrow this profile’s executor, including NoopExecutor on synchronous profiles.
     fn executor_handle(&self) -> &Self.Executor;
 
-    /// Get I/O driver reference
-    @cfg(feature = "io")
+    /// Borrow this profile’s I/O driver, including NoopDriver on embedded profiles.
     fn io_driver_ref(&self) -> &Self.IoDriver;
 };
 
@@ -583,12 +581,10 @@ implement RuntimeConfig for FullRuntime {
         &self.allocator
     }
 
-    @cfg(feature = "async")
     fn executor_handle(&self) -> &ProfileExecutor {
         &self.executor
     }
 
-    @cfg(feature = "io")
     fn io_driver_ref(&self) -> &PlatformIOEngine {
         &self.io_driver
     }
@@ -639,12 +635,10 @@ implement RuntimeConfig for SingleThreadRuntime {
         &self.allocator
     }
 
-    @cfg(feature = "async")
     fn executor_handle(&self) -> &ProfileExecutor {
         &self.executor
     }
 
-    @cfg(feature = "io")
     fn io_driver_ref(&self) -> &PlatformIOEngine {
         &self.io_driver
     }
@@ -704,12 +698,10 @@ implement RuntimeConfig for SyncRuntime {
         &self.allocator
     }
 
-    @cfg(feature = "async")
     fn executor_handle(&self) -> &NoopExecutor {
         &NoopExecutor
     }
 
-    @cfg(feature = "io")
     fn io_driver_ref(&self) -> &PlatformIOEngine {
         &self.io_driver
     }
@@ -772,12 +764,10 @@ implement RuntimeConfig for EmbeddedRuntime {
         &self.allocator
     }
 
-    @cfg(feature = "async")
     fn executor_handle(&self) -> &NoopExecutor {
         &NoopExecutor
     }
 
-    @cfg(feature = "io")
     fn io_driver_ref(&self) -> &NoopDriver {
         &NoopDriver
     }

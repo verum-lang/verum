@@ -1,0 +1,20 @@
+// A consumer with no package features must see both services of the baked profile.
+@cfg(runtime = "full")
+mount core.runtime.FullRuntime;
+@cfg(runtime = "full")
+mount core.runtime.config.{RuntimeConfig, RuntimeExecutor, RuntimeIoDriver, IoOp, RuntimeIoError};
+
+@cfg(runtime = "full")
+@test
+fn full_profile_exposes_its_own_executor_and_driver() {
+    let mut profile = FullRuntime.init().unwrap();
+    {
+        let executor = profile.executor_handle();
+        assert_eq(executor.active_tasks(), 0);
+        let handle = profile.io_driver_ref().submit(IoOp.Close { fd: -1 }).unwrap();
+        let driver = profile.io_driver_ref();
+        assert(driver.wait(handle).err().unwrap() == RuntimeIoError.InvalidFd);
+        assert(driver.wait(handle).err().unwrap() == RuntimeIoError.WouldBlock);
+    }
+    profile.shutdown();
+}
