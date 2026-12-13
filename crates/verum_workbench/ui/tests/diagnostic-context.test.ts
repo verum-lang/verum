@@ -7,6 +7,7 @@ import {
   formatRelatedLocation,
   renderDiagnosticExplanation,
   renderDiagnosticTooltip,
+  stderrDiagnosticLinks,
   type Diagnostic,
   type DiagnosticExplanation,
   type SourceLocation,
@@ -199,4 +200,39 @@ test('review needs one matching current UTF-16 edit including the exact replacem
   assert.equal(currentSuggestedAction(revision, '/repo', { ...fix, range: { ...range, start: { line: 0, character: 1 } } }, [action]), null);
   assert.equal(currentSuggestedAction(revision, '/repo', { ...fix, uri: file }, [action]), null);
   assert.equal(currentSuggestedAction(revision, '/repo', { ...fix, range: {} as typeof range }, [action]), null);
+});
+
+test('recorded stderr offers exact, distinct lookups only after a click', () => {
+  const { document } = parseHTML('<html></html>');
+  const requests: string[] = [];
+  const text = [
+    '\x1b[31merror<E0801>\x1b[0m: unresolved witness',
+    'error<E801>: ABI mismatch',
+    '  error<E0801>: repeated',
+    'warning<W0319>: unused',
+    'error<M100>: macro',
+    'user text error<E312>: later on the line',
+    'error<E12345>: outside the code format',
+    'error<E404 onclick="x">: bad',
+    'error<E310> missing colon',
+  ].join('\r\n');
+  const links = stderrDiagnosticLinks(document, text, code => requests.push(code))!;
+  const buttons = Array.from(links.querySelectorAll('button'));
+  assert.deepEqual(buttons.map(b => b.textContent), ['E0801', 'E801', 'W0319', 'M100']);
+  assert.ok(buttons.every(b => b.type === 'button' && b.getAttribute('aria-label')?.includes(b.textContent!)));
+  assert.equal(links.querySelector('a, [onclick]'), null);
+  assert.deepEqual(requests, []);
+  buttons[1]!.click();
+  buttons[0]!.click();
+  assert.deepEqual(requests, ['E801', 'E0801']);
+});
+
+test('stderr shortcuts are bounded and ordinary text has none', () => {
+  const { document } = parseHTML('<html></html>');
+  const explain = () => assert.fail('no automatic lookups');
+  assert.equal(stderrDiagnosticLinks(document, 'failure E404\nerror: no code', explain), null);
+  const stderr = Array.from({ length: 100 }, (_, i) => 'error<E' + (100 + i) + '>: text').join('\n');
+  const links = stderrDiagnosticLinks(document, stderr, explain)!;
+  assert.equal(links.childElementCount, 8);
+  assert.equal(links.lastElementChild!.textContent, 'E107');
 });

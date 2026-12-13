@@ -2204,6 +2204,38 @@ bounds on the selected implementation."#.into(),
         },
     );
 
+    map.insert(
+        "E0801".into(),
+        ErrorExplanation {
+            code: "E0801".into(),
+            title: "Native compilation could not specialize a function".into(),
+            description: r#"The compiler was preparing a concrete version of a generic function.
+Read the detail after “Monomorphization failed” to identify the operation and
+the concrete types involved. A successful type check alone does not establish
+that the native compiler can generate that version.
+
+Keep the leading zero when looking up E0801. E801 describes an ABI mismatch."#.into(),
+            examples: List::from_single(Example {
+                description: "An invalid function range produces a diagnostic like this. The function number can vary between builds.".into(),
+                code: "body of FunctionId(0) exceeds module bytecode".into(),
+                correct: None,
+            }),
+            solutions: List::from_iter([
+                Solution {
+                    title: "Check the selected implementation".into(),
+                    description: "For a missing protocol witness, compare the receiver and its type arguments with the bounds on the selected method. If all bounds hold, keep the smallest call that reproduces the failure.".into(),
+                    code: None,
+                },
+                Solution {
+                    title: "Check the input bytecode".into(),
+                    description: "For a missing function body or invalid bytecode range, rebuild the affected library from source with the same compiler. If it still fails, report the exact command, compiler version and first error line.".into(),
+                    code: None,
+                },
+            ]),
+            see_also: List::from_single("E400 — type mismatch".into()),
+        },
+    );
+
     map
 });
 

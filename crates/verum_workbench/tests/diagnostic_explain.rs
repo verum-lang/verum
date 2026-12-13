@@ -258,3 +258,15 @@ fn diagnostic_explain_works_over_http_api_and_embedded_ui_includes_drawer() {
             .is_some_and(|d| d.contains("Unverified payload loan"))
     );
 }
+
+#[tokio::test]
+async fn diagnostic_explain_preserves_the_leading_zero_in_native_failures() {
+    let (_dir, studio) = test_studio();
+    let failure = studio.call("diagnostic.explain", json!({ "code": "0801" })).await.unwrap();
+    assert_eq!(failure["code"], "E0801");
+    assert_eq!(failure["source"], "explanation");
+    assert!(failure["solutions"][0]["description"].as_str().unwrap().contains("protocol witness"));
+    let abi = studio.call("diagnostic.explain", json!({ "code": "E801" })).await.unwrap();
+    assert_eq!(abi["code"], "E801");
+    assert_eq!(abi["title"], "ABI mismatch");
+}

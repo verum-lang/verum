@@ -7,7 +7,7 @@ import './style.css';
 import { runtimeSourceLine, runtimeSourceRange } from './runtime';
 import { diagnosticCopyButton, diagnosticFilterControls, diagnosticLevels, diagnosticRow, moduleDiagnosticFilters } from './diagnostics';
 import { lintCoverage, lintLevel, lintPage, lintRow, type LintFile, type LintFinding, type LintReport } from './lint';
-import { currentSuggestedAction, type CodeActionItem, type SuggestedEdit, diagnosticsAt, documentEditChanges, diagnosticCodeButton, diagnosticContext, formatRelatedLocation, renderDiagnosticExplanation, textEditChanges, type DiagnosticExplanation } from './language';
+import { currentSuggestedAction, type CodeActionItem, type SuggestedEdit, diagnosticsAt, documentEditChanges, diagnosticCodeButton, stderrDiagnosticLinks, diagnosticContext, formatRelatedLocation, renderDiagnosticExplanation, textEditChanges, type DiagnosticExplanation } from './language';
 import { proofSourceRange } from './proof';
 import { ProofTargets, declarationProfile, type ProofProfile } from './proof-targets';
 import { sourceHash as sha256, sourceRevision } from './source';
@@ -1360,8 +1360,15 @@ function renderResults() {
   if (oldId === receipt.id) { detail.querySelectorAll<HTMLDetailsElement>('details').forEach(item => { item.open = expanded.has(item.dataset.key); }); detail.scrollTop = scroll; }
   restoreFocus();
 }
-function appendStream(parent: HTMLElement, label: Content, text: string, className: string) {
-  const stream = node('div', `result-stream ${className}`); stream.append(node('span', 'stream-label', label), node('pre', '', text)); parent.append(stream);
+function appendStream(parent: HTMLElement, label: Content, text: string, channel: 'stdout' | 'stderr') {
+  const stream = node('div', `result-stream ${channel}`);
+  stream.append(node('span', 'stream-label', label));
+  if (channel === 'stderr') {
+    const links = stderrDiagnosticLinks(document, text, explainDiagnostic);
+    if (links) stream.append(links);
+  }
+  stream.append(node('pre', '', text));
+  parent.append(stream);
 }
 function appendDetails(parent: HTMLElement, label: Content, value: unknown, key: string, open = false) {
   const details = node('details'); details.dataset.key = key; details.open = open;

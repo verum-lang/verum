@@ -1160,6 +1160,12 @@ dialog.explain-drawer:not([open]) { display: none; }
   text-transform: uppercase;
   margin-bottom: 4px;
 }
+.stream-codes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-bottom: 6px;
+}
 .result-stream.stderr pre {
   color: var(--danger);
 }

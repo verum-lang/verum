@@ -52,3 +52,22 @@ fn e404_examples_fail_at_the_named_code_and_recheck_after_the_edit() {
         }
     }
 }
+
+#[test]
+fn the_leading_zero_distinguishes_specialization_from_an_abi_mismatch() {
+    for (input, expected) in [
+        ("E0801", "Native compilation could not specialize a function"),
+        ("0801", "Native compilation could not specialize a function"),
+        ("E801", "ABI mismatch"),
+    ] {
+        let result = Command::new(env!("CARGO_BIN_EXE_verum"))
+            .args(["explain", input])
+            .env("NO_COLOR", "1")
+            .output()
+            .unwrap();
+        assert!(result.status.success());
+        let output = std::str::from_utf8(&result.stdout).unwrap();
+        assert!(output.contains(expected), "{output}");
+        assert_eq!(output.contains("protocol witness"), input != "E801", "{output}");
+    }
+}

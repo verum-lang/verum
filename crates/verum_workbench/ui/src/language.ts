@@ -52,6 +52,25 @@ export function diagnosticCodeButton(doc: Document, code: string | number, onExp
   return button;
 }
 
+// A child can print arbitrary text. Offer lookups only, never editor actions,
+// source locations or changes to the recorded outcome. Preserve leading zeros.
+export function stderrDiagnosticLinks(doc: Document, stderr: string, explain: (code: string) => unknown) {
+  const links = doc.createElement('div');
+  links.className = 'stream-codes';
+  const seen = new Set<string>();
+  const plain = stderr.replace(/\x1b\[[\d;]*m/g, '');
+  for (const match of plain.matchAll(/^[ \t]*(?:error|warning)<([EWM]\d{3,4})>:/gm)) {
+    const code = match[1]!;
+    if (seen.has(code)) continue;
+    seen.add(code);
+    const button = diagnosticCodeButton(doc, code, explain);
+    button.dataset.focusKey = 'stderr-' + code;
+    links.append(button);
+    if (seen.size === 8) break;
+  }
+  return seen.size ? links : null;
+}
+
 export function diagnosticRelatedList(
   doc: Document,
   diagnostic: Diagnostic,
