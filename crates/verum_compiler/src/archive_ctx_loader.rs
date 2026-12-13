@@ -4396,6 +4396,8 @@ fn compute_merge_keep_sets(
     // Extra entries contribute implementation bodies only.  Index their
     // declared members by implementation scope, never by bare method name.
     let mut witnesses = Map::<([u8; 32], Text), List<(usize, u32)>>::new();
+    // Both type and selector ids are local to the decoded entry.
+    let mut static_requests = verum_common::Set::new();
     for (idx, (_, module)) in decoded.iter().enumerate().skip(primary) {
         for owner in &module.types {
             for row in owner.protocols.iter().chain(&owner.blanket_implementations) {
@@ -4636,7 +4638,7 @@ fn compute_merge_keep_sets(
                 Err(_) => continue,
             }
         };
-        visit_witness_owners(aux[idx].module, instrs, |origin, scope, member| {
+        visit_witness_owners(idx, aux[idx].module, instrs, &mut static_requests, |origin, scope, member| {
             owners.insert(Text::from(origin));
             if let Some(candidates) = witnesses.get(&(scope, Text::from(member))) {
                 for &(target, id) in candidates {
@@ -4862,14 +4864,58 @@ fn compute_merge_keep_sets(
 /// implementation where it was declared.  This expands availability only.
 /// Slot ownership and receiver matching stay with the VBC importer.
 fn visit_witness_owners(
+    entry: usize,
     module: &VbcModule,
     instructions: &[Instruction],
+    static_requests: &mut verum_common::Set<(usize, TypeId, StringId, Option<TypeId>)>,
     mut require: impl FnMut(&str, [u8; 32], &str),
 ) {
     for pair in instructions.windows(2) {
         let [witness, Instruction::CallM { method_id, .. }] = pair else {
             continue;
         };
+        if let Instruction::BindProtocolReceiver { receiver, application } = witness
+            && let Some(selector) = module.get_string(StringId(*method_id))
+                .and_then(|name| name.strip_prefix("static:"))
+        {
+            let (base, arity) = match application {
+                TypeRef::Instantiated { base, args } => (*base, args.len()),
+                TypeRef::Concrete(base) => (*base, 0),
+                _ => continue,
+            };
+            let head = receiver.base_type_id();
+            let Some((qualifier, member)) = selector.rsplit_once('.') else { continue };
+            let Some(protocol) = module.get_type(base).filter(|ty|
+                ty.kind == verum_vbc::types::TypeKind::Protocol && ty.type_params.len() == arity)
+            else { continue };
+            let Some(name) = module.get_string(protocol.name) else { continue };
+            let Ok(origin) = verum_vbc::module::declaration_origin(
+                &module.name, protocol.origin_module, |id| module.get_string(id),
+            ) else { continue };
+            if qualifier != verum_vbc::module::qualify_module_name(origin, name)
+                || !protocol.variants.iter().any(|slot| module.get_string(slot.name) == Some(member)
+                    && slot.method_dispatch.is_some_and(|dispatch|
+                        dispatch.receiver == verum_ast::method_dispatch::ReceiverKind::None))
+                || !static_requests.insert((entry, base, StringId(*method_id), head))
+            {
+                continue;
+            }
+            // A default method may call a static member through an open
+            // receiver. Its head is supplied only at specialization. Keep
+            // just this member of the visible implementation scopes. The
+            // consumer still has to prove receiver and argument agreement.
+            let rows = module.types.iter().filter(|ty| head.is_none_or(|id| id == ty.id))
+                .flat_map(|ty| &ty.protocols)
+                .chain(&protocol.blanket_implementations);
+            for row in rows.filter(|row| row.protocol.0 == base.0) {
+                if let (Some(source), Some(applied)) = (&row.source_implementation, &row.application)
+                    && applied.arguments.len() == arity
+                {
+                    require(source.origin_module(), applied.scope, member);
+                }
+            }
+            continue;
+        }
         let receiver = match witness {
             Instruction::BindMethodReceiver { type_ref } => type_ref,
             Instruction::BindProtocolReceiver { receiver, .. } => receiver,

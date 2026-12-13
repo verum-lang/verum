@@ -94,12 +94,8 @@ fn a_qualified_path_costs_the_same_order_as_a_mount() {
     );
 }
 
-/// The dependency copy in a retained body can identify a protocol
-/// implementation, but only the declaring archive owns the function.
-#[test]
-fn print_retains_checked_iterator_slots_without_publishing_a_sibling() {
+fn print_archive() -> verum_vbc::module::VbcModule {
     use verum_vbc::codegen::{CodegenConfig, VbcCodegen};
-    use verum_vbc::{FunctionId, TypeRef, types::TypeId};
     let archive =
         verum_compiler::embedded_stdlib_vbc::get_runtime_archive().expect("fresh embedded runtime");
     let source = Parser::new("fn main() { print(\"smoke\"); }\n")
@@ -130,6 +126,77 @@ fn print_retains_checked_iterator_slots_without_publishing_a_sibling() {
     let mut module = codegen.finalize_module().expect("strict assembly");
     module.synthesize_intrinsic_band_wrappers();
     module.resolve_protocol_dispatch();
+    module
+}
+
+#[test]
+fn print_retains_the_static_implementation_for_chars_collect() {
+    use verum_vbc::{Instruction, TypeId, TypeRef, mono::TypeSubstitution};
+
+    let mut module = print_archive();
+    let list = module.types.iter().find(|ty| {
+        module.get_string(ty.name) == Some("List")
+            && ty.origin_module.and_then(|id| module.get_string(id)) == Some("core.collections.list")
+    }).expect("the imported nominal List").id;
+    let expected = TypeRef::instantiated(list, [TypeRef::Concrete(TypeId::CHAR)]);
+    let collect = module.get_function(
+        module.find_function_by_name("core.text.text.Chars.collect").unwrap(),
+    ).unwrap();
+    let start = collect.bytecode_offset as usize;
+    let body = verum_vbc::bytecode::decode_instructions(
+        &module.bytecode[start..start + collect.bytecode_length as usize],
+    ).unwrap();
+    let selector = module.strings.lookup("static:core.base.iterator.FromIterator.from_iter").unwrap();
+    let (receiver, application, method_args, argc) = body.windows(3).find_map(|call| match call {
+        [Instruction::SetCallWitness { type_args },
+         Instruction::BindProtocolReceiver { receiver, application },
+         Instruction::CallM { method_id, args, .. }] if *method_id == selector.0 =>
+            Some((receiver, application, type_args, args.count)),
+        _ => None,
+    }).expect("actual static call in the archived generic default");
+    assert!(matches!(receiver, TypeRef::Generic(_)));
+    let bindings = TypeSubstitution::from_function(collect, std::slice::from_ref(&expected));
+    let receiver = bindings.apply(receiver).unwrap();
+    assert_eq!(receiver, expected);
+    let application = bindings.apply(application).unwrap();
+    let args: verum_common::List<_> = method_args.iter().map(|ty| bindings.apply(ty).unwrap()).collect();
+    assert_eq!(args.as_slice(), std::slice::from_ref(collect.source_receiver.as_ref().unwrap()));
+    let (selected, arguments) = module.try_applied_bound_method(
+        &receiver, selector, argc, Some(&application), &args,
+    ).unwrap().expect("retained implementation");
+    let target = module.get_function(selected).unwrap();
+    assert!(target.has_source_body && target.has_definition());
+    assert_eq!(target.parent_type, Some(list));
+    let substitution = TypeSubstitution::from_function(target, &arguments);
+    assert_eq!(substitution.apply(target.source_receiver.as_ref().unwrap()).unwrap(), receiver);
+
+    let wrong = TypeRef::instantiated(application.base_type_id().unwrap(), [TypeRef::Concrete(TypeId::INT)]);
+    assert!(module.try_applied_bound_method(&receiver, selector, argc, Some(&wrong), &args).is_err());
+    // Text has the same static member and item type. Its body cannot
+    // discharge the List implementation's declaration or receiver.
+    let (other, _) = module.try_applied_bound_method(
+        &TypeRef::Concrete(TypeId::TEXT), selector, argc, Some(&application), &args,
+    ).unwrap().unwrap();
+    assert_ne!(other, selected);
+    let mut replaced = 0;
+    for owner in module.types.iter_mut().filter(|ty| ty.id == list) {
+        for id in owner.protocols.iter_mut().flat_map(|row| &mut row.methods) {
+            if *id == selected.0 {
+                *id = other.0;
+                replaced += 1;
+            }
+        }
+    }
+    assert!(replaced > 0);
+    assert!(module.try_applied_bound_method(&receiver, selector, argc, Some(&application), &args).is_err());
+}
+
+/// The dependency copy in a retained body can identify a protocol
+/// implementation, but only the declaring archive owns the function.
+#[test]
+fn print_retains_checked_iterator_slots_without_publishing_a_sibling() {
+    use verum_vbc::{FunctionId, TypeRef, types::TypeId};
+    let mut module = print_archive();
     let next = module
         .strings
         .lookup("dyn:core.base.iterator.Iterator.next")
