@@ -18,6 +18,10 @@ const ALIAS: (&str, &str) = (
 const MISSING_ROOT: (&str, &str) = ("fixture.buffer", "mount core.Result;");
 
 fn bootstrap(files: &[(&str, &str)], root_reexport: bool) -> (VbcModule, VbcArchive) {
+    try_bootstrap(files, root_reexport).expect("actual bootstrap producer accepts the source unit")
+}
+
+fn try_bootstrap(files: &[(&str, &str)], root_reexport: bool) -> Result<(VbcModule, VbcArchive)> {
     let mut units: List<(&str, List<(&str, &str)>)> = List::from_iter([
         (
             "core.base.result",
@@ -90,16 +94,15 @@ fn bootstrap(files: &[(&str, &str)], root_reexport: bool) -> (VbcModule, VbcArch
             source_files: List::new().into(),
             dependencies: List::new().into(),
         };
-        let asts: List<_> = files.iter().map(|(_, ast)| ast).collect();
-        let (module, _) = pipeline
-            .compile_core_module_from_ast(
-                &unit,
-                &asts.iter().map(|ast| (*bundle, *ast)).collect::<Vec<_>>(),
-                &config,
-                &verum_ast::cfg::TargetConfig::host(),
-                &[],
-            )
-            .expect("actual bootstrap producer accepts the source unit");
+        let asts: List<_> = files.iter().map(|(owner, ast)| (*owner, ast)).collect();
+        let (module, _, unavailable) = pipeline.compile_core_module_from_ast(
+            &unit,
+            asts.as_slice(),
+            &config,
+            &verum_ast::cfg::TargetConfig::host(),
+            &[],
+        )?;
+        assert!(unavailable.is_empty(), "unexpected operations: {unavailable:?}");
         builder.add_module(bundle, &module, &[]).unwrap();
         pipeline
             .compiled_stdlib_modules
@@ -109,7 +112,7 @@ fn bootstrap(files: &[(&str, &str)], root_reexport: bool) -> (VbcModule, VbcArch
     let mut bytes = List::new();
     verum_vbc::archive::write_archive(&builder.finish(), &mut bytes).unwrap();
     let archive = verum_vbc::archive::read_archive(std::io::Cursor::new(bytes.as_slice())).unwrap();
-    (produced.unwrap(), archive)
+    Ok((produced.unwrap(), archive))
 }
 
 fn declaration<'a>(module: &'a VbcModule, owner: &str, leaf: &str) -> &'a TypeDescriptor {
@@ -260,24 +263,24 @@ fn exact_mounts_to_same_leaf_declarations_keep_both_owners_in_both_orders() {
 
 #[test]
 fn missing_owner_mount_never_borrows_a_known_generic_head() {
-    let (module, archive) = bootstrap(
+    // Both same-leaf declarations are available. An unresolved explicit
+    // mount must fail in the declaring scope before any alias is published.
+    let error = try_bootstrap(
         &[(
             ALIAS.0,
             "mount missing.owner.Result; public type IoResult<T> is Result<T, Int>;",
         )],
         false,
+    )
+    .err()
+    .expect("unresolved explicit mount must not produce an archive")
+    .to_string();
+    assert!(
+        error.contains("invalid source signature")
+            && error.contains("unresolved nominal type 'Result'")
+            && error.contains("declaration scope 'fixture.protocols'"),
+        "{error}"
     );
-    let decoded = archive.load_module("fixture").unwrap();
-    for module in [&module, &decoded] {
-        let TypeRef::Instantiated { base, .. } = target(module, ALIAS.0, "IoResult") else {
-            panic!("generic target");
-        };
-        // This is an identity-refusal control, not a claim that lenient
-        // bootstrap validates an unknown source type (separate T0811).
-        assert_ne!(base, TypeId::RESULT);
-        assert!(!module.types.iter().any(|ty| ty.id == base
-            && ty.origin_module.and_then(|id| module.get_string(id)) == Some("foreign.result")));
-    }
 }
 
 #[test]
@@ -325,9 +328,13 @@ fn genuine_usize_alias_remains_a_scalar_carrier() {
     let (module, archive) = bootstrap(&[(ALIAS.0, "public type Address<T> is USize;")], false);
     let decoded = archive.load_module("fixture").unwrap();
     for module in [&module, &decoded] {
+        // TypeId::USIZE shares the pointer ABI slot. Declarations preserve
+        // USize's unsigned numeric identity and its original spelling.
+        let address = declaration(module, ALIAS.0, "Address");
+        assert_eq!(address.alias_target, Some(TypeRef::Concrete(TypeId::U64)));
         assert_eq!(
-            target(module, ALIAS.0, "Address"),
-            TypeRef::Concrete(TypeId::USIZE)
+            address.alias_target_name.and_then(|id| module.get_string(id)),
+            Some("USize")
         );
     }
 }

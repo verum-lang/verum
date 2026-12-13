@@ -1,19 +1,15 @@
 //! T1663: complete current SemVer source → bootstrap unit → archive → metadata.
 //!
-//! This is a producer gate, not a runtime or full-stdlib-bake gate. It uses the
-//! normal bootstrap builtin/intrinsic seed, real Result/Maybe/Ordering files,
-//! and the normal canonical-method interface prepass over complete Text/List/
-//! memory sources. Later dependency bodies are not emitted or executed here.
-//! No embedded SemVer bodies, fabricated declarations or edited field policies
-//! are used. Every SemVer body must emit rather than become a lenient panic stub.
+//! Use the same target-selected source graph and interface prepass as
+//! compile_core. Emit only the SemVer files and their local support files.
+//! All SemVer bodies must have source provenance before and after the wire.
 use super::*;
 use crate::Session;
 use verum_ast::{
     ItemKind, TypeKind, Visibility,
     decl::{ImplItemKind, ImplKind},
 };
-use verum_common::{List, Text};
-use verum_fast_parser::Parser;
+use verum_common::{List, Map, Text};
 use verum_types::core_metadata::{CoreMetadata, TypeDescriptorKind, VariantPayload};
 use verum_vbc::{
     Instruction, VbcModule,
@@ -23,59 +19,13 @@ use verum_vbc::{
 
 const VERSION_OWNER: &str = "core.base.semver";
 const REQUIREMENT_OWNER: &str = "core.base.semver_constraint";
-const SOURCES: &[(&str, &str)] = &[
-    (
-        "core.base.result",
-        include_str!("../../../../core/base/result.vr"),
-    ),
-    (
-        "core.base.maybe",
-        include_str!("../../../../core/base/maybe.vr"),
-    ),
-    (
-        "core.base.ordering",
-        include_str!("../../../../core/base/ordering.vr"),
-    ),
-    (
-        VERSION_OWNER,
-        include_str!("../../../../core/base/semver.vr"),
-    ),
-    (
-        REQUIREMENT_OWNER,
-        include_str!("../../../../core/base/semver_constraint.vr"),
-    ),
+const BODY_OWNERS: &[&str] = &[
+    "core.base.result",
+    "core.base.maybe",
+    "core.base.ordering",
+    VERSION_OWNER,
+    REQUIREMENT_OWNER,
 ];
-
-// These complete files supply the same declaration interfaces that compile_core
-// registers before compiling core.base. They are not a linked runtime closure.
-const BOOTSTRAP_INTERFACES: &[(&str, &str)] = &[
-    (
-        "core.text.text",
-        include_str!("../../../../core/text/text.vr"),
-    ),
-    (
-        "core.collections.list",
-        include_str!("../../../../core/collections/list.vr"),
-    ),
-    (
-        "core.base.memory",
-        include_str!("../../../../core/base/memory.vr"),
-    ),
-];
-
-fn parse_sources(sources: &[(&'static str, &str)]) -> List<(&'static str, verum_ast::Module)> {
-    sources
-        .iter()
-        .map(|(owner, source)| {
-            (
-                *owner,
-                Parser::new(source).parse_module().unwrap_or_else(|error| {
-                    panic!("complete current source {owner} does not parse: {error:?}")
-                }),
-            )
-        })
-        .collect()
-}
 
 fn declared_bodies(owner: &str, ast: &verum_ast::Module) -> List<(Text, Text)> {
     let mut expected = List::new();
@@ -299,54 +249,111 @@ fn assert_metadata(metadata: &CoreMetadata) {
 
 #[test]
 fn current_semver_sources_publish_real_bodies_signatures_and_private_fields() {
-    let parsed = parse_sources(SOURCES);
-    let interfaces = parse_sources(BOOTSTRAP_INTERFACES);
-    // Support files supply real declarations, but only the two changed APIs'
-    // body completeness is accepted by this narrowly scoped producer gate.
-    let expected: List<_> = parsed
-        .iter()
-        .filter(|(owner, _)| *owner == VERSION_OWNER || *owner == REQUIREMENT_OWNER)
-        .flat_map(|(owner, ast)| declared_bodies(owner, ast))
-        .collect();
     let mut session = Session::new(Default::default());
-    {
-        let registry = session.module_registry();
-        let mut registry = registry.write();
-        for (owner, ast) in parsed.iter().chain(interfaces.iter()) {
-            let id = registry.allocate_id();
-            let path = ModulePath::from_str(owner);
-            let mut info = ModuleInfo::new(id, path.clone(), ast.clone(), ast.file_id, Text::new());
-            info.exports = extract_exports_from_module(ast, id, &path).unwrap();
-            registry.register(info);
-        }
-        resolve_specific_reexport_kinds(&mut registry).unwrap();
-        resolve_glob_reexports(&mut registry).unwrap();
-    }
-    let config = CoreConfig::new(".");
+    let config = CoreConfig::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../core"));
+    let target = session.cfg_evaluator().config().clone();
     let mut pipeline = CompilationPipeline::new_core(&mut session, config.clone());
-    // Match compile_core's declaration prepass before the unit producer. The
-    // prepass carries actual arity/return declarations for later modules; it
-    // does not supply their runtime bodies or excuse a missing SemVer body.
-    let interface_modules: List<_> = ["core.base", "core.text", "core.collections"]
-        .into_iter()
-        .map(|module| {
-            let asts: List<_> = parsed
-                .iter()
-                .chain(interfaces.iter())
-                .filter(|(owner, _)| owner.rsplit_once('.').unwrap().0 == module)
-                .map(|(owner, ast)| {
-                    OwnedSourceFile {
-                        path: PathBuf::from(owner.replace('.', "/")).with_extension("vr"),
-                        owner: (*owner).into(), ast: ast.clone(),
-                    }
-                })
-                .collect();
-            (module.into(), asts.into())
-        })
-        .collect();
+    let BootstrapSources {
+        mut groups,
+        selected,
+        ..
+    } = pipeline
+        .read_bootstrap_sources(
+            &config,
+            None,
+            &mut pipeline.session.measure_phase("Stdlib discovery"),
+        )
+        .expect("target-selected standard library sources");
+
+    // Admit the bodies against the complete declaration graph just like
+    // check_core_sources. Parsing alone cannot supply checked purity evidence.
+    let graph = crate::phases::semantic_analysis::SemanticAnalysisPhase::source_admission_registry(
+        &selected,
+        pipeline.session,
+    )
+    .expect("declaration registry for admission");
+    // This archive emits only the SemVer unit. Collect its real support
+    // interfaces from source, including the container and allocator owners.
+    // Importing the complete platform here would also publish signatures
+    // whose nominal types are only emitted by other executable units.
+    let mut selected = selected;
+    selected.retain(|(owner, _, _)| {
+        BODY_OWNERS.contains(&owner.as_str())
+            || matches!(
+                owner.as_str(),
+                "core"
+                    | "core.base"
+                    | "core.base.cell"
+                    | "core.base.coercion"
+                    | "core.base.error"
+                    | "core.base.iterator"
+                    | "core.base.memory"
+                    | "core.base.ops"
+                    | "core.base.panic"
+                    | "core.base.primitives"
+                    | "core.base.protocols"
+                    | "core.collections"
+                    | "core.collections.list"
+                    | "core.collections.map"
+                    | "core.collections.set"
+                    | "core.collections.slice"
+                    | "core.intrinsics.atomic"
+                    | "core.intrinsics.memory"
+                    | "core.mem.allocator"
+                    | "core.mem.capability"
+                    | "core.mem.epoch"
+                    | "core.mem.header"
+                    | "core.sync.atomic"
+                    | "core.text"
+                    | "core.text.text"
+            )
+    });
     pipeline
-        .pre_register_canonical_static_methods(interface_modules.as_slice())
+        .bootstrap_semantics()
+        .admit_registered_sources(selected.as_mut_slice(), pipeline.session, &graph)
+        .expect("admit real SemVer and its declaration dependencies");
+    drop(graph);
+
+    // Preserve the actual lexical exports, including reexports.
+    crate::owned_source_semantics::register_sources_with_text(
+        &pipeline.session.module_registry(),
+        selected
+            .iter()
+            .map(|(owner, path, ast)| (owner.as_str(), path.as_str(), ast)),
+        |id| {
+            pipeline
+                .session
+                .get_source(id)
+                .map(|file| file.source.clone())
+        },
+    )
+    .expect("register selected source owners");
+    let mut selected: Map<_, _> = selected
+        .into_iter()
+        .map(|(owner, _, ast)| (owner, ast))
+        .collect();
+    for (_, files) in &mut groups {
+        files.retain_mut(|file| {
+            let Some(ast) = selected.remove(&Text::from(file.owner.as_str())) else {
+                return false;
+            };
+            file.ast = ast;
+            true
+        });
+    }
+    assert!(
+        selected.is_empty(),
+        "every selected source belongs to a bootstrap group"
+    );
+    pipeline
+        .pre_register_canonical_static_methods(&groups)
         .expect("normal source-derived canonical method interfaces");
+    pipeline
+        .pre_register_source_free_functions(&groups)
+        .expect("source-owned free function interfaces");
+    let interfaces = pipeline
+        .collect_core_declaration_interfaces(&groups, &config, &target)
+        .expect("source-owned declaration graph");
     for (name, arity) in [
         ("Text.new", 0),
         ("Text.from_bytes", 1),
@@ -364,21 +371,39 @@ fn current_semver_sources_publish_real_bodies_signatures_and_private_fields() {
             "actual dependency interface {name}"
         );
     }
+    let (_, base) = groups
+        .iter()
+        .find(|(name, _)| name == "core.base")
+        .expect("core.base");
+    let files: List<_> = BODY_OWNERS
+        .iter()
+        .map(|owner| {
+            base.iter()
+                .find(|file| file.owner == *owner)
+                .unwrap_or_else(|| panic!("missing selected body owner {owner}"))
+        })
+        .collect();
+    let expected: List<_> = files
+        .iter()
+        .filter(|file| matches!(file.owner.as_str(), VERSION_OWNER | REQUIREMENT_OWNER))
+        .flat_map(|file| declared_bodies(&file.owner, &file.ast))
+        .collect();
     let unit = StdlibModule {
         name: "core.base".into(),
-        source_files: List::new().into(),
+        source_files: files.iter().map(|file| file.path.clone()).collect(),
         dependencies: List::new().into(),
     };
-    let asts: List<_> = parsed.iter().map(|(_, ast)| ast).collect();
-    let (module, count) = pipeline
-        .compile_core_module_from_ast(
-            &unit,
-            &asts.iter().map(|ast| (unit.name.as_str(), *ast)).collect::<Vec<_>>(),
-            &config,
-            &verum_ast::cfg::TargetConfig::host(),
-            &[],
-        )
+    let asts: List<_> = files
+        .iter()
+        .map(|file| (file.owner.as_str(), &file.ast))
+        .collect();
+    let (module, count, unavailable) = pipeline
+        .compile_core_module_from_ast(&unit, asts.as_slice(), &config, &target, &interfaces)
         .expect("actual source bootstrap producer");
+    assert!(
+        unavailable.is_empty(),
+        "unexpected operations: {unavailable:?}"
+    );
     assert!(
         count >= expected.len(),
         "source declarations cannot silently disappear"
@@ -393,7 +418,26 @@ fn current_semver_sources_publish_real_bodies_signatures_and_private_fields() {
     let decoded = archive.load_module("core.base").unwrap();
     assert_signatures(&decoded);
     assert_bodies(&decoded, expected.as_slice(), "decoded archive");
-    let metadata = crate::archive_metadata::archive_to_core_metadata(&archive).expect("valid archive metadata");
+    // Check the standalone artifact first. A dependency's copy of the
+    // declaration must not mask a missing field or widen private visibility.
+    let own = crate::archive_metadata::archive_to_core_metadata_raw(&archive)
+        .expect("project the decoded SemVer unit without any other metadata");
+    assert_metadata(&own);
+
+    // The standalone unit imports implementation contracts, not dependency
+    // bodies. Project its metadata with the actual declaration interface so
+    // every imported method has its declaring signature. The executable unit
+    // above has already been checked on its own, before this metadata step.
+    let mut projection = ArchiveBuilder::new();
+    projection.add_module("core.base", &decoded, &[]).unwrap();
+    for interface in &interfaces {
+        assert!(interface.bytecode.is_empty());
+        projection
+            .add_module(&interface.name, interface, &[])
+            .unwrap();
+    }
+    let metadata = crate::archive_metadata::archive_to_core_metadata(&projection.finish())
+        .expect("valid metadata for SemVer and its source declaration dependencies");
     let metadata: CoreMetadata =
         bincode::deserialize(&bincode::serialize(&metadata).unwrap()).unwrap();
     assert_metadata(&metadata);
