@@ -46,7 +46,7 @@ fn selected_stdlib(
     module
 }
 
-fn compile(result_implementations: &[&str]) -> CodegenResult<VbcModule> {
+fn compile(result_implementations: &[&str], extra: Option<&Module>) -> CodegenResult<VbcModule> {
     let ops = selected_stdlib(
         1,
         include_str!("../../../core/base/ops.vr"),
@@ -112,7 +112,10 @@ public async fn probe() -> Int {
 }
     "#,
     );
-    let files = [&ops, &protocols, &maybe, &result, &caller];
+    let files = extra
+        .into_iter()
+        .chain([&ops, &protocols, &maybe, &result, &caller])
+        .collect::<verum_common::List<_>>();
     let mut codegen = VbcCodegen::with_config(CodegenConfig::new("core"));
     codegen.collect_unit_declarations(&files)?;
     codegen.resolve_pending_imports();
@@ -122,13 +125,13 @@ public async fn probe() -> Int {
 
 #[test]
 fn missing_residual_implementation_refuses_the_conversion() {
-    let error = compile(&["Try"]).unwrap_err().to_string();
+    let error = compile(&["Try"], None).unwrap_err().to_string();
     assert!(error.contains("no declared FromResidual"), "{error}");
 }
 
 #[test]
 fn awaited_dynamic_result_preserves_its_error_and_converts_a_distinct_error() {
-    let module = compile(&["Try", "FromResidual"]).unwrap();
+    let module = compile(&["Try", "FromResidual"], None).unwrap();
     let wire = verum_vbc::serialize::serialize_module(&module).unwrap();
     for artifact in [
         module,
@@ -184,5 +187,109 @@ fn awaited_dynamic_result_preserves_its_error_and_converts_a_distinct_error() {
             .execute_function(id)
             .unwrap();
         assert_eq!(value.try_as_i64(), Some(1));
+    }
+}
+
+#[test]
+fn independent_archives_relocate_try_bindings_before_merging_implementations() {
+    let generate = |extra: Option<&Module>| {
+        let core = compile(&["Try", "FromResidual"], extra).unwrap();
+        let bytes = verum_vbc::serialize::serialize_module(&core).unwrap();
+        verum_vbc::deserialize::deserialize_module(&bytes).unwrap()
+    };
+    let first = generate(None);
+    let extra = source(6, "module extras; public type Never is !;");
+    let second = generate(Some(&extra));
+    let never = |m: &VbcModule, owner: &str| {
+        m.types
+            .iter()
+            .find(|ty| {
+                m.get_string(ty.name) == Some("Never")
+                    && ty.origin_module.and_then(|id| m.get_string(id)) == Some(owner)
+            })
+            .unwrap()
+            .id
+    };
+    assert_ne!(
+        never(&first, "core.base.ops"),
+        never(&second, "core.base.ops")
+    );
+    let load = |other: &VbcModule| {
+        let mut c = VbcCodegen::new();
+        c.initialize();
+        c.register_builtin_variants();
+        c.import_archive_module_types(&first);
+        c.import_archive_module_types(other);
+        c.check_source_declaration_error().unwrap();
+        c
+    };
+    let m = load(&second).finalize_module_from_state().unwrap();
+    let target = TypeRef::Concrete(never(&m, "core.base.ops"));
+    for carrier in [TypeId::MAYBE, TypeId::RESULT] {
+        let ty = m.get_type(carrier).unwrap();
+        let mut bindings = ty
+            .protocols
+            .iter()
+            .flat_map(|p| &p.associated_types)
+            .filter(|(name, _)| m.get_string(*name) == Some("Residual"));
+        let Some((_, TypeRef::Instantiated { base, args })) = bindings.next() else {
+            panic!("missing residual on {carrier:?}");
+        };
+        assert_eq!(base, &carrier);
+        assert_eq!(args.first(), Some(&target));
+        assert!(bindings.next().is_none());
+        let mut conversions = ty
+            .protocols
+            .iter()
+            .filter_map(|row| row.application.as_ref())
+            .flat_map(|head| &head.arguments)
+            .filter_map(|arg| match arg {
+                TypeRef::Instantiated { base, args } if args.first() == Some(&target) => {
+                    Some(*base)
+                }
+                _ => None,
+            })
+            .collect::<verum_common::List<_>>();
+        conversions.sort_by_key(|id| id.0);
+        assert_eq!(conversions.as_slice(), &[TypeId::MAYBE, TypeId::RESULT]);
+    }
+
+    let caller = source(
+        7,
+        r#"
+        mount core.base.result.Result;
+        mount core.base.maybe.Maybe;
+        fn maybe_value(input: Result<Int, Text>) -> Maybe<Int> {
+            let value = input?;
+            Maybe.Some(value)
+        }
+    "#,
+    );
+    // Change only the second archive. Neither a distinct owner with the
+    // same leaf nor a different error substitution can be merged away.
+    let foreign = never(&second, "core.extras");
+    for (slot, replacement) in [(0, foreign), (1, TypeId::BOOL)] {
+        let mut altered = second.clone();
+        let residual = altered.strings.lookup("Residual").unwrap();
+        let result = altered
+            .types
+            .iter_mut()
+            .find(|ty| ty.id == TypeId::RESULT)
+            .unwrap();
+        let (_, binding) = result
+            .protocols
+            .iter_mut()
+            .flat_map(|p| &mut p.associated_types)
+            .find(|(name, _)| *name == residual)
+            .unwrap();
+        let TypeRef::Instantiated { args, .. } = binding else {
+            unreachable!()
+        };
+        args[slot] = TypeRef::Concrete(replacement);
+        let mut c = load(&altered);
+        c.collect_unit_declarations(&[&caller]).unwrap();
+        c.resolve_pending_imports();
+        let err = c.compile_module_items(&caller).unwrap_err().to_string();
+        assert!(err.contains("Try has no unique declared Residual"), "{err}");
     }
 }

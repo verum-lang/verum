@@ -1038,7 +1038,7 @@ impl VbcCodegen {
                 Some(remap),
                 Some(owner),
                 Some(carrier_eligible),
-                true,
+                super::ArchiveProtocols::Relocated,
             );
             self.check_source_declaration_error()?;
             if self.source_type_visibility.contains_key(key) {

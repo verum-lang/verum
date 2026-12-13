@@ -459,6 +459,21 @@ use verum_ast::ffi::{CallingConvention as AstCallingConvention, FFIBoundary};
 use verum_ast::ty::PathSegment;
 use verum_ast::{Block, FunctionBody, FunctionDecl, Item, ItemKind, Module, StmtKind};
 
+/// Type-only imports have no callable slots. Whole-module imports also
+/// need all forward identities before comparing implementation evidence.
+enum ArchiveProtocols<'a> {
+    TypeOnly,
+    Relocated,
+    Deferred(&'a mut verum_common::List<PendingArchiveProtocol>),
+}
+
+struct PendingArchiveProtocol {
+    owner: TypeId,
+    name: StringId,
+    blanket: bool,
+    row: crate::types::ProtocolImpl,
+}
+
 /// Bitfield layout information for a type.
 ///
 /// Tracks the bit layout of fields in a @bitfield type, enabling
@@ -25229,7 +25244,7 @@ impl VbcCodegen {
         module_prefix: Option<&str>,
     ) {
         self.import_archive_type_with_carrier_eligibility(
-            ty, archive_strings, protocol_id_remap, None, module_prefix, None, false,
+            ty, archive_strings, protocol_id_remap, None, module_prefix, None, ArchiveProtocols::TypeOnly,
         );
     }
 
@@ -25241,7 +25256,7 @@ impl VbcCodegen {
         data_type_remap: Option<&std::collections::HashMap<u32, u32>>,
         module_prefix: Maybe<&str>,
         original_carrier_eligible: Maybe<bool>,
-        preserve_protocol_methods: bool,
+        protocols: ArchiveProtocols<'_>,
     ) {
         if self.check_source_declaration_error().is_err() {
             return;
@@ -25524,14 +25539,13 @@ impl VbcCodegen {
             crate::types::ProtocolImpl {
                 source_implementation: pi.source_implementation.clone(),
                 protocol: new_protocol,
-                methods: if preserve_protocol_methods {
+                methods: if matches!(protocols, ArchiveProtocols::Relocated) {
                     pi.methods.clone()
                 } else {
                     Vec::new()
                 },
-                // Import-remap preserves the carried bindings as-is
-                // (TypeParamIds are parent-type-local, unaffected by
-                // the protocol-id remap).
+                // Parent TypeParamIds are stable. The module importer relocates
+                // nominal references after registering every forward identity.
                 associated_types: pi.associated_types.iter()
                     .map(|(name, ty)| (intern(self, *name), ty.clone())).collect(),
                 application: pi.application.clone(),
@@ -25819,6 +25833,13 @@ impl VbcCodegen {
         // archive-local TypeIds that codegen-side `self.types`
         // doesn't have at this point in the per-type-import loop).
 
+        if let ArchiveProtocols::Deferred(pending) = protocols {
+            for (blanket, row) in imported.protocols.drain(..).map(|row| (false, row))
+                .chain(imported.blanket_implementations.drain(..).map(|row| (true, row)))
+            {
+                pending.push(PendingArchiveProtocol { owner: new_id, name: new_name_id, blanket, row });
+            }
+        }
         self.index_archive_variants(&imported);
         self.push_type_with_carrier_eligibility(imported, carrier_eligible, false);
     }
@@ -26026,15 +26047,19 @@ impl VbcCodegen {
         }
         // SECOND PASS — data and semantic protocol descriptors, with the
         // complete protocol-ID map and one shared string-pool remapper.
+        let mut pending = verum_common::List::new();
         for ty in module.types.iter() {
             if ty.kind == crate::types::TypeKind::Protocol && ty.source_declaration.is_none() {
                 continue;
             }
-            self.import_archive_type_with_protocol_remap_qualified(
+            self.import_archive_type_with_carrier_eligibility(
                 ty,
                 &module.strings,
                 &protocol_id_remap,
+                None,
                 module_prefix,
+                None,
+                ArchiveProtocols::Deferred(&mut pending),
             );
             if self.source_declaration_error.is_some() {
                 return;
@@ -26046,6 +26071,40 @@ impl VbcCodegen {
         let type_id_remap = self.archive_type_id_remap(module);
         if self.source_declaration_error.is_some() {
             return;
+        }
+        // Archive-local IDs can differ for identical associated bindings and
+        // collide for distinct declarations. Relocate each row exactly once,
+        // before deduplication, without rewriting rows from earlier producers.
+        for PendingArchiveProtocol { owner, name, blanket, mut row } in pending {
+            // The assigned local ID owns the row. Scalar aliases can share
+            // one ID, so also require the exact imported descriptor spelling.
+            let Some(index) = self.type_index_of(owner)
+                .filter(|&i| self.types[i].name == name)
+                .or_else(|| self.types.iter().position(|ty| ty.id == owner && ty.name == name))
+            else {
+                let label = self.ctx.strings.get(name.0 as usize);
+                let _ = self.reject_source_declaration(format!(
+                    "archive {} lost implementation owner {label:?} ({owner:?}) during import",
+                    module.name,
+                ).into());
+                return;
+            };
+            if let Some(head) = &mut row.application {
+                for arg in &mut head.arguments {
+                    *arg = remap_type_ref_archive(arg, &type_id_remap);
+                }
+            }
+            for (_, binding) in &mut row.associated_types {
+                *binding = remap_type_ref_archive(binding, &type_id_remap);
+            }
+            let target = &mut self.types[index];
+            if blanket {
+                if !target.blanket_implementations.contains(&row) {
+                    target.blanket_implementations.push(row);
+                }
+            } else {
+                target.register_implementation(row);
+            }
         }
         for source in &module.types {
             if source.kind == crate::types::TypeKind::Protocol && source.source_declaration.is_none() {
@@ -26071,17 +26130,6 @@ impl VbcCodegen {
                 }
                 let target = &mut self.types[index];
                 copy_remapped_data_type_carriers(source, target, &type_id_remap);
-                if source.protocols.iter().chain(&source.blanket_implementations).any(|row| row.application.is_some()) {
-                    let applications: HashMap<_, _> = source.protocols.iter().chain(&source.blanket_implementations).filter_map(|row| {
-                        let head = row.application.as_ref()?;
-                        Some((head.scope, &head.arguments))
-                    }).collect();
-                    for head in target.protocols.iter_mut().chain(&mut target.blanket_implementations).filter_map(|row| row.application.as_mut()) {
-                        if let Some(arguments) = applications.get(&head.scope) {
-                            head.arguments = arguments.iter().map(|ty| remap_type_ref_archive(ty, &type_id_remap)).collect();
-                        }
-                    }
-                }
                 self.archive_data_sources.insert(local, priority);
             }
         }
