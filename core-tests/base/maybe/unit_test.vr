@@ -281,7 +281,7 @@ fn test_and_then_some_some() {
 @test
 fn test_and_then_some_none() {
     let opt = Maybe.Some(42);
-    let result = opt.and_then(|_| Maybe.None as Maybe<Int>);
+    let result: Maybe<Int> = opt.and_then(|_| Maybe.None);
     assert(result.is_none());
 }
 
@@ -798,9 +798,11 @@ implement Default for DefaultPayload {
 fn get_or_insert_default_borrows_the_installed_payload() {
     unsafe { DEFAULT_CALLS = 0; }
     let mut cell: Maybe<DefaultPayload> = Maybe.None;
-    let installed = cell.get_or_insert_default();
-    assert_eq(installed.value, 73);
-    installed.value = 11;
+    {
+        let installed = cell.get_or_insert_default();
+        assert_eq(installed.value, 73);
+        installed.value = 11;
+    }
     let retained = cell.get_or_insert_default();
     assert_eq(retained.value, 11);
     assert_eq(unsafe { DEFAULT_CALLS }, 1);
@@ -811,13 +813,14 @@ fn get_or_insert_default_borrows_the_installed_payload() {
 fn test_get_or_insert_with_some() {
     let mut opt = Maybe.Some(42);
     let mut called = false;
-    let val = opt.get_or_insert_with(|| {
-        called = true;
-        100
-    });
-
+    {
+        let val = opt.get_or_insert_with(|| {
+            called = true;
+            100
+        });
+        assert_eq(*val, 42);
+    }
     assert(!called, "Closure should not be called for Some");
-    assert_eq(*val, 42);
 }
 
 /// Test get_or_insert_with on Maybe.None
@@ -825,13 +828,14 @@ fn test_get_or_insert_with_some() {
 fn test_get_or_insert_with_none() {
     let mut opt: Maybe<Int> = Maybe.None;
     let mut called = false;
-    let val = opt.get_or_insert_with(|| {
-        called = true;
-        42
-    });
-
+    {
+        let val = opt.get_or_insert_with(|| {
+            called = true;
+            42
+        });
+        assert_eq(*val, 42);
+    }
     assert(called, "Closure should be called for Maybe.None");
-    assert_eq(*val, 42);
 }
 
 // =============================================================================
@@ -911,9 +915,11 @@ fn test_iter_some() {
     let opt = Maybe.Some(42);
     let mut iter = opt.iter();
 
-    let first = iter.next();
-    assert(first.is_some());
-    assert_eq(*first.unwrap(), 42);
+    {
+        let first = iter.next();
+        assert(first.is_some());
+        assert_eq(*first.unwrap(), 42);
+    }
 
     let second = iter.next();
     assert(second.is_none());
