@@ -10989,11 +10989,13 @@ impl VbcCodegen {
         let callable_signature = self.source_callable_signature(
             func, &signature_scope, &dense, &Self::ordered_generic_param_ids(&dense, &shadow),
         );
+        let type_param_ids = Self::ordered_generic_param_ids(&dense, &shadow);
+        let yield_type = self.source_generator_yield(func, &signature_scope, &type_param_ids);
         let info = FunctionInfo {
             has_source_body: func.body.is_some(),
             foreign_declaration: None,
             callable_signature,
-            type_param_ids: Self::ordered_generic_param_ids(&dense, &shadow),
+            type_param_ids,
             explicit_type_param_ids: Self::explicit_generic_param_ids(func, &dense, &shadow),
             id,
             param_count: param_names.len(),
@@ -11003,7 +11005,7 @@ impl VbcCodegen {
             is_generator: func.is_generator, // fn* syntax
             contexts,
             return_type,
-            yield_type: None, // Will be inferred from yield expressions
+            yield_type,
             intrinsic_name,
             variant_tag: None,
             parent_type_name: None,
@@ -11633,7 +11635,7 @@ impl VbcCodegen {
             is_generator: func.is_generator,
             contexts: Vec::new(),
             return_type: result,
-            yield_type: None,
+            yield_type: self.source_generator_yield(func, &scope, &[]),
             intrinsic_name: None,
             variant_tag: None,
             parent_type_name: None,
@@ -13563,6 +13565,8 @@ impl VbcCodegen {
         let callable_signature = self.source_callable_signature(
             func, &signature_scope, &dense, &Self::ordered_generic_param_ids(&dense, &shadow),
         );
+        let type_param_ids = Self::ordered_generic_param_ids(&dense, &shadow);
+        let yield_type = self.source_generator_yield(func, &signature_scope, &type_param_ids);
         self.ctx.current_impl_type_name = saved_impl;
         parameter_types?;
         let return_type = return_type?;
@@ -13571,7 +13575,7 @@ impl VbcCodegen {
             has_source_body: func.body.is_some(),
             foreign_declaration: None,
             callable_signature,
-            type_param_ids: Self::ordered_generic_param_ids(&dense, &shadow),
+            type_param_ids,
             explicit_type_param_ids: Self::explicit_generic_param_ids(func, &dense, &shadow),
             id,
             param_count: param_names.len(),
@@ -13581,7 +13585,7 @@ impl VbcCodegen {
             is_generator: func.is_generator,
             contexts,
             return_type,
-            yield_type: None,
+            yield_type,
             intrinsic_name,
             variant_tag: None,
             parent_type_name: None,
@@ -26870,7 +26874,11 @@ impl VbcCodegen {
                 Some(&fid) => fid,
                 None => continue, // not in wanted set
             };
-            if already_emitted.contains(&codegen_fid.0) {
+            // The body and its declaration must come from the same
+            // selected source when several archive names share a slot.
+            if already_emitted.contains(&codegen_fid.0)
+                || signatures.get(&codegen_fid.0).is_none_or(|selected| selected.id != archive_desc.id)
+            {
                 continue;
             }
             let mut instructions = match archive_body(archive_module, archive_desc) {
@@ -27060,70 +27068,24 @@ impl VbcCodegen {
                 }
             }
 
-            // Build the new descriptor with codegen-namespace ids /
-            // strings. Param + return types pull from the
-            // (already-remapped) codegen type table.
-            let mut new_desc = archive_desc.clone();
-            new_desc.id = codegen_fid;
-            // Keep the body's lexical owner and callable identity in the same
-            // destination pools as its validated forward declaration.
+            // Import the signature only once. Repeating part of the relocation
+            // on a clone of the archive descriptor leaves module-local IDs in
+            // generic defaults, protocol constraints, context slots and yields.
             let Some(declared) = self.declared_callable_descriptors.get(&codegen_fid) else {
                 self.record_source_declaration_error(CodegenError::internal("archive body has no imported declaration"));
                 continue;
             };
-            new_desc.origin_module = declared.origin_module;
-            new_desc.declaration_identity = declared.declaration_identity.clone();
-            // Re-intern the function name into the codegen string
-            // table so the finalize-time `string_id_map` can resolve
-            // it to the final-module StringId.
-            if let Some(name_text) = archive_module.strings.get(archive_desc.name) {
-                let codegen_sid = self.ctx.intern_string_raw(name_text);
-                new_desc.name = StringId(codegen_sid);
+            let mut new_desc = declared.clone();
+            new_desc.owned_value_parameters = archive_desc.owned_value_parameters;
+            new_desc.register_type_hints = archive_desc.register_type_hints.clone();
+            new_desc.debug_variables = archive_desc.debug_variables.clone();
+            for variable in &mut new_desc.debug_variables {
+                let Some(name) = archive_module.strings.get(variable.name) else {
+                    self.record_source_declaration_error(CodegenError::internal("invalid archive debug variable name"));
+                    return 0;
+                };
+                variable.name = StringId(self.ctx.intern_string_raw(name));
             }
-            // Param names → re-intern; param type refs → remap; and the
-            // PARAMNAME-CARRY spelling → re-intern too (T1263).
-            //
-            // That last one was missing while its siblings in this very
-            // loop had it: the register-type hints below say "unremapped
-            // ids resolved to None and the hint was silently dead for
-            // every archive-loaded fn", and RETNAME-CARRY below that says
-            // "an in-range stale id resolved to an unrelated string
-            // (`Chars.next` carrying "RenderCell")". The param carry had
-            // exactly the second symptom, measured 2026-09-11:
-            //
-            //     safe_write p0  fd: FileDesc  spelling="core.term.widget.barchart"
-            //     safe_open  p1  flags: Int    spelling="processor"
-            //
-            // It matters because `type_ref` is LOSSY for a nominal type
-            // reached across modules — `FileDesc` arrives as
-            // `Concrete(TypeId::PTR)` while its `Int`/slice/reference
-            // neighbours keep theirs — and the carry is the only thing
-            // that can name it afterwards. With the carry unreadable,
-            // `lower_get_field`'s newtype branch cannot fire and `fd.0`
-            // lowers as an object field read at +24: for `FileDesc(3)`,
-            // address 27. That is the one constant-address load in the
-            // module, and it is why `File.write` fails at Tier 1 while
-            // every ingredient works from user code.
-            for param in new_desc.params.iter_mut() {
-                if let Some(pname_text) = archive_module.strings.get(param.name) {
-                    let pname_id = self.ctx.intern_string_raw(pname_text);
-                    param.name = StringId(pname_id);
-                }
-                // Optional parameter spelling uses zero as an absence marker,
-                // even when the source string table has real text at slot zero.
-                if param.type_name != StringId::EMPTY
-                    && let Some(tname_text) = archive_module.strings.get(param.type_name)
-                {
-                    let tname_id = self.ctx.intern_string_raw(tname_text);
-                    param.type_name = StringId(tname_id);
-                }
-                param.type_ref = remap_type_ref_archive(&param.type_ref, &type_id_remap);
-            }
-            new_desc.semantic_params = formal_parameters::remapped_parameters(archive_desc, &type_id_remap);
-            new_desc.semantic_return = formal_parameters::remapped_result(archive_desc, &type_id_remap);
-            new_desc.source_receiver = formal_parameters::remapped_receiver(archive_desc, &type_id_remap);
-            new_desc.return_type =
-                remap_type_ref_archive(&new_desc.return_type, &type_id_remap);
             new_desc.value_uses = archive_module.value_use_receipts(archive_desc.id)
                 .and_then(|uses| {
                     let uses = uses.iter().cloned().map(|mut receipt| {
@@ -27144,35 +27106,6 @@ impl VbcCodegen {
                     hint.type_name = StringId(sid);
                 }
             }
-            if let Some(parent) = new_desc.parent_type {
-                if let Some(&codegen_parent) = type_id_remap.get(&parent.0) {
-                    new_desc.parent_type = Some(crate::types::TypeId(codegen_parent));
-                }
-            }
-            // RETNAME-CARRY-1 (merge leg) + #87 intrinsic marker: these
-            // two descriptor-level STRING facts arrive as ARCHIVE-pool
-            // ids, but finalize's `string_id_map` translation treats
-            // them as CODEGEN-pool indices.  An in-range stale id
-            // resolved to an unrelated string (`Chars.next` carrying
-            // "RenderCell"), an out-of-range one to `None`
-            // (`ListIter.next` carrying nothing) — either way the
-            // carried fact died at this boundary.  Re-intern from the
-            // archive pool exactly like name/params/hints above.
-            let rt_text = new_desc
-                .return_type_name
-                .and_then(|sid| archive_module.strings.get(sid).map(|s| s.to_string()));
-            new_desc.return_type_name =
-                rt_text.map(|t| StringId(self.ctx.intern_string_raw(&t)));
-            let in_text = new_desc
-                .intrinsic_name
-                .and_then(|sid| archive_module.strings.get(sid).map(|s| s.to_string()));
-            new_desc.intrinsic_name =
-                in_text.map(|t| StringId(self.ctx.intern_string_raw(&t)));
-            // The codegen finalize re-encodes from `instructions` —
-            // clear bytecode_offset / bytecode_length so finalize
-            // doesn't try to use stale archive offsets.
-            new_desc.bytecode_offset = 0;
-            new_desc.bytecode_length = 0;
             new_desc.instructions = Some(instructions.clone());
             self.functions
                 .push(crate::module::VbcFunction::new(new_desc, instructions));
@@ -27839,10 +27772,11 @@ impl crate::bytecode_remap::IdRemap for ArchiveBodyRemap<'_> {
             .map(crate::module::ConstId)
             .unwrap_or(src)
     }
-    // String / Protocol use the IdRemap default (identity) — strings
-    // don't appear as instruction operands, and protocol ids in the
-    // user codegen's namespace match the archive's namespace for
-    // built-in protocols (Eq/Ord/Hash/...).
+    // Dynamic type operands and associated projections refer to the
+    // protocol declaration in the same archive-local table as nominal types.
+    fn map_protocol(&self, src: crate::types::ProtocolId) -> crate::types::ProtocolId {
+        crate::types::ProtocolId(self.map_type_id(TypeId(src.0)).0)
+    }
 }
 
 /// Rebuild structured data references from their declaration's namespace.

@@ -237,6 +237,30 @@ impl VbcCodegen {
         if bounds.is_empty() { Some(signature) } else { self.qualify_bound_projections(&signature, &bounds) }
     }
 
+    // The result annotation on fn* describes an element, not the
+    // generator object. Preserve references, binders and protocol bounds
+    // before lowering the callable's runtime representation.
+    fn declared_output(
+        &self,
+        function: &FunctionDecl,
+        scope: &std::collections::HashMap<String, u16>,
+        declared_ids: &[TypeParamId],
+    ) -> Option<TypeRef> {
+        self.semantic_formal_type_with_values(
+            function.return_type.as_ref()?, scope, declared_ids, &Self::source_value_binders(function),
+        ).and_then(|ty| self.deferred_protocol_result(ty))
+    }
+
+    pub(super) fn source_generator_yield(
+        &self,
+        function: &FunctionDecl,
+        scope: &std::collections::HashMap<String, u16>,
+        declared_ids: &[TypeParamId],
+    ) -> Option<TypeRef> {
+        if !function.is_generator { return None; }
+        self.declared_output(function, scope, declared_ids)
+    }
+
     pub(super) fn source_semantic_result(
         &self,
         function: &FunctionDecl,
@@ -246,10 +270,8 @@ impl VbcCodegen {
         if function.is_generator {
             return None;
         }
-        if let Some(result) = &function.return_type {
-            return self.semantic_formal_type_with_values(
-                result, scope, declared_ids, &Self::source_value_binders(function),
-            ).and_then(|ty| self.deferred_protocol_result(ty));
+        if function.return_type.is_some() {
+            return self.declared_output(function, scope, declared_ids);
         }
         // A written empty block has one possible result. An omitted type on
         // a forward declaration or a body with a value still needs evidence.

@@ -119,12 +119,10 @@ fn mounted_and_qualified_free_returns_use_only_the_declaring_module_in_both_orde
 
 #[test]
 fn parameter_and_yield_only_nominals_enter_the_same_dependency_closure() {
-    let (mut alpha, mut registry) = producer("alpha", 1000);
-    // AST generator compilation currently leaves yield_type absent. Model a
-    // populated archive carrier without claiming to fix yield inference here.
+    let (alpha, registry) = producer("alpha", 1000);
     let stream = alpha
         .functions
-        .iter_mut()
+        .iter()
         .find(|f| {
             alpha
                 .strings
@@ -132,8 +130,8 @@ fn parameter_and_yield_only_nominals_enter_the_same_dependency_closure() {
                 .is_some_and(|name| name.ends_with("stream"))
         })
         .unwrap();
-    stream.yield_type = Some(stream.return_type.clone());
-    registry.get_mut("alpha.api.stream").unwrap().yield_type = stream.yield_type.clone();
+    assert_eq!(stream.yield_type.as_ref(), Some(&stream.return_type));
+    assert_eq!(registry["alpha.api.stream"].yield_type, stream.yield_type);
     let (mut cg, source) = consumer(
         "module consumer; mount alpha.api.{accept, stream}; fn probe() -> Int { 7 }",
         &[&registry],
@@ -303,7 +301,17 @@ fn bootstrap_signature_updates_follow_live_alias_ids_across_repeated_imports() {
             cg.ctx_mut().functions["make#0"].return_type,
             foreign.return_type
         );
-        assert_eq!(cg.ctx_mut().scoped_functions.len(), scoped_before.len());
+        // The import owns two lexical keys: the declaration and its
+        // arity. Rebinding ambient aliases must not create lexical rows.
+        let mut added = 0;
+        for leaf in ["supply", "supply#0"] {
+            let key = ("alpha.api".to_owned(), leaf.to_owned());
+            let scoped = &cg.ctx_mut().scoped_functions[&key];
+            assert_eq!(scoped.id, target.id);
+            assert_eq!(scoped.return_type, expected);
+            added += usize::from(!scoped_before.contains_key(&key));
+        }
+        assert_eq!(cg.ctx_mut().scoped_functions.len(), scoped_before.len() + added);
         for (key, before) in scoped_before {
             let after = &cg.ctx_mut().scoped_functions[&key];
             assert_eq!(after.id, before.id);
@@ -314,81 +322,40 @@ fn bootstrap_signature_updates_follow_live_alias_ids_across_repeated_imports() {
 }
 
 #[test]
-fn shared_consumer_id_keeps_ordered_signature_and_parameter_cache_last_wins() {
-    let (mut alpha, ar) = producer("alpha", 1000);
+fn distinct_declarations_cannot_share_a_consumer_id_in_either_order() {
+    let (alpha, ar) = producer("alpha", 1000);
     let (beta, br) = producer("beta", 2000);
-    let generic = ar["alpha.api.identity"].clone();
-    let mut concrete = br["beta.api.supply"].clone();
-    concrete.id = generic.id;
-    // As in the existing yield-carrier import pin, populate the optional
-    // archive fact explicitly: generator yield inference is outside this unit.
-    let descriptor = alpha
-        .functions
-        .iter_mut()
-        .find(|function| alpha.strings.get(function.name) == Some("alpha.api.identity"))
-        .unwrap();
-    descriptor.yield_type = Some(descriptor.return_type.clone());
-    for reverse in [false, true] {
-        let available = if reverse {
-            [&beta, &alpha]
-        } else {
-            [&alpha, &beta]
-        };
-        let (mut cg, source) = consumer(
-            "module consumer; mount alpha.api.identity; mount beta.api.supply; fn probe() -> Int { 7 }",
-            &[&ar, &br],
+    let generic = &ar["alpha.api.identity"];
+    let concrete = &br["beta.api.supply"];
+    let source = "module consumer; mount alpha.api.identity; mount beta.api.supply;
+                  fn probe() -> Int { 7 }";
+    for available in [[&alpha, &beta], [&beta, &alpha]] {
+        let (mut cg, ast) = consumer(source, &[&ar, &br]);
+        cg.import_bootstrap_nominal_dependencies(&[&ast], &available)
+            .expect("independent declarations");
+        assert_eq!(
+            cg.ctx_mut().functions["alpha.api.identity"].return_type,
+            Some(TypeRef::Generic(TypeParamId(0)))
         );
-        // Two exact source roots deliberately resolve to one consumer ID.
-        // Preserve the old ordered-site contract even for this alias state.
-        cg.ctx_mut()
-            .register_function_authoritative("alpha.api.identity".into(), generic.clone());
-        cg.ctx_mut()
-            .register_function_authoritative("beta.api.supply".into(), concrete.clone());
-        cg.ctx_mut()
-            .register_function_authoritative("shared".into(), generic.clone());
-        cg.import_bootstrap_nominal_dependencies(&[&source], &available)
-            .unwrap();
-        let result = cg.ctx_mut().functions["shared"]
-            .return_type
-            .clone()
-            .unwrap();
-        let yield_type = cg.ctx_mut().functions["shared"].yield_type.clone();
-        if reverse {
-            assert_eq!(result, TypeRef::Generic(TypeParamId(0)));
-            assert_eq!(yield_type, Some(result.clone()));
-            assert_eq!(
-                cg.ctx_mut().archive_fn_param_types[&generic.id.0].as_slice(),
-                &[result.clone()]
-            );
-            assert_eq!(
-                cg.ctx_mut().archive_fn_parameter_generics[&generic.id.0].as_slice(),
-                &[Some(TypeParamId(0))]
-            );
-        } else {
-            assert!(matches!(result, TypeRef::Instantiated { .. }));
-            assert_eq!(
-                yield_type, None,
-                "later non-generator clears the earlier yield"
-            );
-            assert!(cg.ctx_mut().archive_fn_param_types[&generic.id.0].is_empty());
-            assert!(cg.ctx_mut().archive_fn_parameter_generics[&generic.id.0].is_empty());
-        }
-        for alias in [
-            "alpha.api.identity",
-            "beta.api.supply",
-            "shared",
-            "shared#1",
-        ] {
-            assert_eq!(
-                cg.ctx_mut().functions[alias].return_type,
-                Some(result.clone()),
-                "{alias}"
-            );
-            assert_eq!(
-                cg.ctx_mut().functions[alias].yield_type,
-                yield_type,
-                "{alias}"
-            );
+        assert!(matches!(
+            cg.ctx_mut().functions["beta.api.supply"].return_type,
+            Some(TypeRef::Instantiated { .. })
+        ));
+        assert_eq!(
+            cg.ctx_mut().archive_fn_parameter_generics[&generic.id.0].as_slice(),
+            &[Some(TypeParamId(0))]
+        );
+        assert!(cg.ctx_mut().archive_fn_param_types[&concrete.id.0].is_empty());
+
+        let (mut cg, ast) = consumer(source, &[&ar, &br]);
+        let mut conflict = concrete.clone();
+        conflict.id = generic.id;
+        cg.ctx_mut().register_function_authoritative("beta.api.supply".into(), conflict);
+        let error = cg.import_bootstrap_nominal_dependencies(&[&ast], &available)
+            .expect_err("the last declaration must not overwrite an unrelated signature")
+            .to_string();
+        for part in ["conflicting callable declarations", "alpha.api.identity", "beta.api.supply"] {
+            assert!(error.contains(part), "{error}");
         }
     }
 }

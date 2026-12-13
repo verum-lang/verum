@@ -64,9 +64,16 @@ fn declaration<'a>(
     application: &ProtocolApplication,
     lookup: &impl Fn(TypeId) -> Option<&'a TypeDescriptor>,
 ) -> Result<&'a verum_ast::decl::ProtocolBody, Text> {
-    let descriptor = lookup(TypeId(application.protocol.0))
-        .filter(|descriptor| descriptor.kind == TypeKind::Protocol)
-        .ok_or_else(|| Text::from("dynamic bound requires an exact protocol declaration"))?;
+    let id = application.protocol.0;
+    let descriptor = lookup(TypeId(id)).ok_or_else(|| {
+        Text::from(format!("dynamic bound requires an exact protocol declaration, missing type #{id}"))
+    })?;
+    if descriptor.kind != TypeKind::Protocol {
+        return Err(format!(
+            "dynamic bound requires an exact protocol declaration, type #{id} is {:?}",
+            descriptor.kind,
+        ).into());
+    }
     let source = descriptor
         .source_declaration
         .as_ref()
@@ -78,8 +85,12 @@ fn declaration<'a>(
         .generics
         .iter()
         .filter(|parameter| !matches!(parameter.kind, GenericParamKind::Lifetime { .. }));
-    if parameters.clone().count() != application.args.len() {
-        return Err("dynamic protocol application has incomplete declaration arguments".into());
+    let expected = parameters.clone().count();
+    if expected != application.args.len() {
+        return Err(format!(
+            "dynamic protocol application has incomplete declaration arguments for protocol #{id}, expected {expected}, found {}",
+            application.args.len(),
+        ).into());
     }
     for (parameter, argument) in parameters.zip(&application.args) {
         match &parameter.kind {
