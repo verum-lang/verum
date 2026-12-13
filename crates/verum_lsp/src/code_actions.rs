@@ -12,13 +12,12 @@
 //! - Quick fixes from syntax tree ERROR nodes
 
 use crate::diagnostics::{
-    code_actions_from_verum_diagnostic, extract_suggested_fix_actions, generate_error_node_fixes,
+    extract_suggested_fix_actions, generate_error_node_fixes, project_diagnostics,
 };
 use crate::document::DocumentState;
-use crate::position_utils::verum_span_to_range;
 use crate::quick_fixes;
 use tower_lsp::lsp_types::*;
-use verum_common::{List, Maybe, Set, Text};
+use verum_common::{List, Maybe};
 
 /// Generate code actions for a given position and diagnostics
 pub fn code_actions(
@@ -29,8 +28,37 @@ pub fn code_actions(
 ) -> List<CodeActionOrCommand> {
     let mut actions = List::new();
 
-    // Add quick fixes for diagnostics
+    // A client may strip data or send a diagnostic from an earlier revision.
+    // Reconstruct edits from the same document and dependency texts used to
+    // publish diagnostics. A client-supplied replacement is never authoritative.
+    let live = if !context.diagnostics.is_empty()
+        && document.diagnostics.iter().any(|issue| !issue.suggested_fixes().is_empty())
+    {
+        project_diagnostics(
+            &document.diagnostics, &document.text, uri, &document.diagnostic_sources,
+        ).0
+    } else {
+        List::new()
+    };
     for diagnostic in &context.diagnostics {
+        let current = live.iter().filter(|issue| {
+            issue.range == diagnostic.range && issue.code == diagnostic.code
+                && issue.source == diagnostic.source && issue.message == diagnostic.message
+        });
+        for issue in current {
+            for fix in extract_suggested_fix_actions(issue, uri) {
+                let action = CodeActionOrCommand::CodeAction(fix);
+                if !actions.contains(&action) {
+                    actions.push(action);
+                }
+            }
+        }
+        // A label cannot be fixed by importing a similarly named module.
+        if diagnostic.source.as_deref() == Some("verum")
+            && matches!(&diagnostic.code, Some(NumberOrString::String(code)) if code == "E404")
+        {
+            continue;
+        }
         add_diagnostic_quick_fixes(&mut actions, document, diagnostic, uri);
     }
 
@@ -113,61 +141,6 @@ fn add_diagnostic_quick_fixes(
     let message_lower = message.to_lowercase();
     let mut emitted_import = false;
     let mut emitted_type_cast = false;
-
-    // 1. Emit structured compiler SuggestedFix code actions from diagnostic.data
-    //    (exact UTF-16 ranges produced by `diagnostics::to_lsp_diagnostic`).
-    let mut seen_suggested: Set<Text> = Set::new();
-    let mut push_suggested = |action: CodeAction| {
-        let key = action
-            .edit
-            .as_ref()
-            .and_then(|e| e.changes.as_ref())
-            .and_then(|changes| changes.iter().next())
-            .and_then(|(edit_uri, edits)| {
-                edits.first().map(|te| {
-                    Text::from(format!(
-                        "{}|{}|{}:{}-{}:{}|{}",
-                        action.title,
-                        edit_uri,
-                        te.range.start.line,
-                        te.range.start.character,
-                        te.range.end.line,
-                        te.range.end.character,
-                        te.new_text
-                    ))
-                })
-            })
-            .unwrap_or_else(|| Text::from(action.title.as_str()));
-        if seen_suggested.insert(key) {
-            actions.push(CodeActionOrCommand::CodeAction(action));
-        }
-    };
-
-    for fix_action in extract_suggested_fix_actions(diagnostic, uri) {
-        push_suggested(fix_action);
-    }
-
-    // Fallback for LSP clients that omit `diagnostic.data` in codeAction requests:
-    // match against the document's live Verum diagnostics and convert their
-    // `SuggestedFix` spans with accurate UTF-16 ranges.
-    for verum_diag in &document.diagnostics {
-        if verum_diag.suggested_fixes().is_empty() {
-            continue;
-        }
-        if verum_diag.message() != diagnostic.message {
-            continue;
-        }
-        let span_matches = verum_diag
-            .primary_span()
-            .is_none_or(|span| verum_span_to_range(span, &document.text) == diagnostic.range);
-        if span_matches {
-            for fix_action in
-                code_actions_from_verum_diagnostic(verum_diag, &document.text, uri, Some(diagnostic))
-            {
-                push_suggested(fix_action);
-            }
-        }
-    }
 
     // Check for syntax ERROR node fixes (Phase 6 enhancement)
     // These are diagnostics from the parser's ERROR nodes
