@@ -4983,7 +4983,10 @@ impl TypeChecker {
                     self.validate_impl_target(&actual, expected, impl_decl.span)?;
                     self.validate_transparent_alias_target_owner(target, &actual, expected, impl_decl.span)?;
                 }
-                self.register_inherent_impl_methods(impl_decl, &names, &clauses, &callables)
+                self.register_inherent_impl_methods(
+                    impl_decl, &names, &clauses, &callables,
+                    matches!(expected, Some(ExpectedImplementation::Inherent(_))),
+                )
             }
             ImplKind::Protocol { .. } => self.register_protocol_impl_methods(
                 impl_decl, &names, owner, clauses, callables,
@@ -5084,6 +5087,7 @@ impl TypeChecker {
         type_param_names: &List<verum_common::Text>,
         conditions: &[crate::protocol::WhereClause],
         callables: &Map<TypeVar, Type>,
+        archived_inherent: bool,
     ) -> Result<()> {
         use verum_ast::decl::{FunctionParamKind, ImplItemKind, ImplKind};
         use verum_common::Text;
@@ -5260,6 +5264,20 @@ impl TypeChecker {
                                     func_scheme.impl_self_type = Some(self_type.clone());
                                     func_scheme.receiver_kind = Some(crate::core_metadata::ReceiverKind::from_declaration(func));
                                     checker.record_inherent_method_declaration(&mut func_scheme, func);
+                                    // Replay only this exact selected header. A local
+                                    // bodyless declaration must not inherit the fact.
+                                    func_scheme.defined_nullary_factory = archived_inherent
+                                        && func.params.is_empty() && impl_decl.generics.is_empty()
+                                        && !impl_decl.is_unsafe && func.body.is_none()
+                                        && super::callable_properties::has_explicit_source_semantics(func)
+                                        && matches!(&func_scheme.ty, Type::Function { return_type, .. }
+                                            if checker.types_equivalent(return_type, &self_type))
+                                        && checker.core_metadata.as_ref().is_some_and(|metadata| {
+                                            metadata.nullary_record_factories.get(&Text::from(qualified_name.as_str())) == Some(&func.span)
+                                                && metadata.matches_nullary_record_factory(
+                                                    &type_name_str, &checker.current_module_path, func,
+                                                )
+                                        });
                                     // Record how many ordered vars are impl-level so method-level params
                                     // (e.g., method's own <U>) aren't bound from receiver type args at call time.
                                     func_scheme.impl_var_count = type_param_names.len();

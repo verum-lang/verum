@@ -604,6 +604,7 @@ pub(crate) fn archive_to_core_metadata_raw(archive: &VbcArchive) -> Result<CoreM
         module_reexports: OrderedMap::new(),
         declaration_type_bindings: OrderedMap::new(),
         inherent_implementations: OrderedMap::new(),
+        nullary_record_factories: OrderedMap::new(),
         // Module-level statics are captured at archive precompile time
         // (T1088), from a source walk in `precompile.rs`. This
         // archive→metadata convert path has no source to walk, so it
@@ -2724,6 +2725,24 @@ fn register_module_metadata(
             // `register_inherent_methods_from_metadata`'s
             // `metadata.functions.get("Text.with_capacity")` finds it.
             // Keep the simple-name slot first-wins for free fns.
+            // The archive strips bodies from source signatures. Retain the
+            // presence of the selected definition independently of that
+            // signature. A forward declaration can also contain a return stub.
+            if stored_under_declared && fn_desc.params.is_empty()
+                && fn_desc.has_source_body && fn_desc.has_definition()
+                && fn_desc.intrinsic_name.is_none() && !fn_desc.is_generator
+                && let (Some(parent), Some(source)) = (receiver, &fn_desc.source_signature)
+                && parent.kind == TypeKind::Record && parent.type_params.is_empty()
+                && fn_desc.semantic_return.as_ref().unwrap_or(&fn_desc.return_type)
+                    == &TypeRef::Concrete(parent.id)
+                && meta.matches_nullary_record_factory(declaring_parent, &fn_module_path, source)
+                && parent.source_inherent_implementations.iter().any(|header|
+                    header.origin_module() == fn_module_path.as_str()
+                        && header.declaration().is_ok_and(|block| block.items.iter().any(|item|
+                            matches!(&item.kind, verum_ast::decl::ImplItemKind::Function(function) if function == source))))
+            {
+                meta.nullary_record_factories.insert(declaring_key.clone(), source.span);
+            }
             let qualified_key: Text =
                 format!("{}.{}", parent_name, simple_method_name).into();
             if !meta.functions.contains_key(&qualified_key) {

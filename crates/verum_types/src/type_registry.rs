@@ -568,6 +568,10 @@ impl TypeRegistry {
                 && source.extern_abi.is_none()
                 && !source.is_variadic
                 && (source.body.is_some()
+                    || (scheme.declared_inherent && scheme.defined_nullary_factory
+                        && source.params.is_empty()
+                        && matches!(&ty, Type::Function { params, contexts, .. }
+                            if params.is_empty() && contexts.as_ref().is_none_or(|items| items.is_empty())))
                     || (scheme.impl_self_type.is_some()
                         && (verum_ast::source_signature::checked_static_borrowed_parameter_results(source).is_some()
                     || verum_ast::source_signature::checked_implementation_parameter_results(source).is_some())))

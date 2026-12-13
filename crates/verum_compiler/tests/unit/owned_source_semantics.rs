@@ -812,6 +812,111 @@ fn release_stdlib_graph(session: &crate::Session) -> (SourceRegistry, crate::pha
 }
 
 #[test]
+fn archived_shutdown_factory_preserves_the_observer_but_not_a_borrow_of_the_controller() {
+    let metadata = crate::embedded_stdlib_metadata::get_runtime_metadata()
+        .expect("production metadata, with no source provider for the controller");
+    let check = |source: &str| {
+        let app = Parser::new(source).parse_module().unwrap();
+        let registry = source_registry([("application", "application.vr", &app)]).unwrap();
+        let mut checker = TypeChecker::new_with_core(metadata.clone());
+        checker.register_builtins();
+        check_source_module(&mut checker, "application", &app, &registry)
+    };
+    check(include_str!(
+        "../../../../vcs/specs/L2-standard/net/shutdown/basic.vr"
+    ))
+    .expect("return both the shutdown controller and its observer through archived declarations");
+    check(
+        "mount core.async.cancellation.{CancellationToken, CancellationTokenSource};
+        fn pair() -> (CancellationTokenSource, CancellationToken) {
+            let owner = CancellationTokenSource.new();
+            let observer = owner.token();
+            (owner, observer)
+        }",
+    )
+    .expect("independent owner and token from a second factory");
+
+    for source in [
+        "mount core.net.shutdown.GracefulShutdown;
+         fn bad() -> &GracefulShutdown { let owner = GracefulShutdown.new(); &owner }",
+        "mount core.net.shutdown.GracefulShutdown;
+         mount core.async.cancellation.CancellationToken;
+         type Other is ();
+         implement Other { fn opaque() -> GracefulShutdown; }
+         fn bad() -> (GracefulShutdown, CancellationToken) {
+             let owner = Other.opaque();
+             let observer = owner.token();
+             (owner, observer)
+         }",
+    ] {
+        let errors = check(source).expect_err(source);
+        assert!(
+            errors.iter().any(|e| e.code() == Some("E312")
+                && e.message().contains("`owner` does not live long enough")),
+            "{errors:#?}"
+        );
+    }
+}
+
+#[test]
+fn a_nullary_factory_needs_its_own_executable_definition() {
+    use verum_vbc::{
+        archive::ArchiveBuilder,
+        codegen::{CodegenConfig, VbcCodegen},
+    };
+    let ast = Parser::new(
+        "module fixtures.owner;
+        public type Record is { public n: Int };
+        implement Record {
+            public fn create() -> Record { Record { n: 1 } }
+            public fn other() -> Record { Record { n: 2 } }
+        }",
+    )
+    .parse_module()
+    .unwrap();
+    let mut unit = VbcCodegen::with_config(CodegenConfig::new("fixtures.owner"))
+        .compile_module(&ast)
+        .unwrap();
+    let publish = |unit: &verum_vbc::module::VbcModule| {
+        let mut builder = ArchiveBuilder::new();
+        builder.add_module("fixtures.owner", unit, &[]).unwrap();
+        let metadata = verum_compiler_metadata(&builder.finish());
+        let bytes = verum_types::core_metadata::encode_metadata(&metadata).unwrap();
+        verum_types::core_metadata::decode_metadata(&bytes).unwrap()
+    };
+    let create = verum_common::Text::from("fixtures.owner.Record.create");
+    let other = verum_common::Text::from("fixtures.owner.Record.other");
+    let mut metadata = publish(&unit);
+    let sibling = *metadata.nullary_record_factories.get(&other).unwrap();
+    assert_ne!(
+        *metadata.nullary_record_factories.get(&create).unwrap(),
+        sibling
+    );
+    metadata
+        .nullary_record_factories
+        .insert(create.clone(), sibling);
+    assert!(verum_types::core_metadata::encode_metadata(&metadata).is_err());
+
+    let index = unit
+        .functions
+        .iter()
+        .position(|function| {
+            function
+                .source_signature
+                .as_ref()
+                .is_some_and(|header| header.name.name.as_str() == "create")
+        })
+        .unwrap();
+    // A nonempty instruction stream alone does not distinguish a forward stub.
+    unit.functions[index].owned_value_parameters = false;
+    unit.functions[index].has_source_body = false;
+    unit.functions[index].source_definition = None;
+    let metadata = publish(&unit);
+    assert!(!metadata.nullary_record_factories.contains_key(&create));
+    assert!(metadata.nullary_record_factories.contains_key(&other));
+}
+
+#[test]
 fn scoped_smart_pointer_projection_retains_payload_loans() {
     let session = crate::Session::new(crate::CompilerOptions::default());
     let (registry, phase) = release_stdlib_graph(&session);

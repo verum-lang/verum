@@ -47,7 +47,8 @@ mod source_signature_wire;
 // Schema 42 requires checked assignment storage on exported purity contracts.
 // Schema 43 carries archive-owned context declaration identities for lexical using-clause validation.
 // Schema 44 publishes evaluated integer module constants used by archived array extents.
-pub const CORE_METADATA_VERSION: u32 = 44;
+// Schema 45 distinguishes defined nullary record factories from declaration-only slots.
+pub const CORE_METADATA_VERSION: u32 = 45;
 
 /// Framed sidecars reject stale schemas before decoding their AST payloads.
 pub const CORE_METADATA_MAGIC: &[u8; 8] = b"VRMETA\0\0";
@@ -203,6 +204,7 @@ pub fn validate_source_callable_owners(metadata: &CoreMetadata) -> Result<(), Te
         pending.entry((nominal_declaring_key(target), origin.clone(), signature.span))
             .or_insert_with(Vec::new).push(signature);
     }
+    let mut unmatched_factories = metadata.nullary_record_factories.clone();
     let mut record = |target: &Text, source: &verum_ast::source_implementation::AssociatedImplementationSource| -> Result<(), Text> {
         let origin = Text::from(source.origin_module());
         let declaration = source.declaration()?;
@@ -219,6 +221,14 @@ pub fn validate_source_callable_owners(metadata: &CoreMetadata) -> Result<(), Te
             if let verum_ast::decl::ImplItemKind::Function(method) = &item.kind {
                 verum_ast::source_signature::check_pure_write_evidence(method, false)?;
                 pure_outputs.check(&origin, method, Some(target.as_str()), false)?;
+                if inherent && method.params.is_empty() && !unmatched_factories.is_empty() {
+                    let key = Text::from(format!("{target}.{}", method.name.name));
+                    if unmatched_factories.get(&key) == Some(&method.span)
+                        && metadata.matches_nullary_record_factory(target, &origin, method)
+                    {
+                        unmatched_factories.remove(&key);
+                    }
+                }
             }
             if let verum_ast::decl::ImplItemKind::Function(method) = &item.kind
                 && (verum_ast::source_signature::needs_checked_consumed_results(method)
@@ -248,6 +258,9 @@ pub fn validate_source_callable_owners(metadata: &CoreMetadata) -> Result<(), Te
             protocols.entry((target, Text::from(source.origin_module())))
                 .or_insert_with(Vec::new).push(&implementation.protocol);
         }
+    }
+    if let Some(key) = unmatched_factories.keys().next() {
+        return Err(format!("nullary record factory {key} lacks its exact inherent declaration").into());
     }
     for ((target, origin, _), signatures) in pending {
         if signatures.is_empty() { continue; }
@@ -426,6 +439,11 @@ pub struct CoreMetadata {
     /// Exact inherent declarations indexed by the target declaration owner.
     #[serde(default)]
     pub inherent_implementations: OrderedMap<Text, List<verum_ast::source_implementation::AssociatedImplementationSource>>,
+
+    /// Exact declaration spans of implemented static record factories with no
+    /// operands. A body-free implementation header alone cannot establish this.
+    #[serde(default)]
+    pub nullary_record_factories: OrderedMap<Text, verum_ast::Span>,
 
     /// Module-level `static` declarations, keyed by qualified name
     /// (`core.mem.epoch.GLOBAL_EPOCH`) exactly as `functions` is.
@@ -1392,6 +1410,29 @@ mod tests {
 }
 
 impl CoreMetadata {
+    /// A declaration in a sibling module, a renamed lookup key, or a method
+    /// with a receiver cannot stand in for the selected static definition.
+    pub fn matches_nullary_record_factory(
+        &self, target: &Text, origin: &Text, method: &verum_ast::FunctionDecl,
+    ) -> bool {
+        let key = Text::from(format!("{target}.{}", method.name.name));
+        let Some(descriptor) = self.functions.get(&key) else { return false };
+        let Some((owner, name)) = target.rsplit_once('.') else { return false };
+        owner == origin.as_str()
+            && !method.span.is_empty()
+            && method.params.is_empty() && method.generics.is_empty()
+            && method.contexts.is_empty() && !method.is_async && !method.is_generator
+            && !method.is_unsafe && !method.is_variadic && method.extern_abi.is_none()
+            && descriptor.parent_type.as_ref() == Some(target)
+            && descriptor.origin_module_path.as_ref().unwrap_or(&descriptor.module_path) == origin
+            && descriptor.source_signature.as_ref() == Some(method)
+            && descriptor.params.is_empty() && descriptor.contexts.is_empty()
+            && !descriptor.is_async && !descriptor.is_unsafe && descriptor.intrinsic_id.is_none()
+            && (descriptor.return_type == *target || descriptor.return_type.as_str() == name)
+            && self.types.get(target).is_some_and(|ty| nominal_declaring_key(ty) == *target
+                && matches!(ty.kind, TypeDescriptorKind::Record { .. }))
+    }
+
     /// Keys starting with `prefix.` and ending with `.item`, in map order.
     /// This range scan remains valid while callers mutate the declaration map.
     /// Installed immutable snapshots use `MetadataNameIndex` to avoid scanning
