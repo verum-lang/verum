@@ -26728,9 +26728,6 @@ impl VbcCodegen {
             };
             let drop_fn = source.drop_fn.and_then(resolve);
             let clone_fn = source.clone_fn.and_then(resolve);
-            if drop_fn.is_none() && clone_fn.is_none() {
-                continue;
-            }
             // Scalar aliases share a runtime ID but still own independent
             // implementation rows until finalization. Resolve both writes
             // to the same spelling, including when a sibling arrived first.
@@ -26741,6 +26738,21 @@ impl VbcCodegen {
                 self.type_index_of(local)
             };
             let Some(target) = target else { continue; };
+            if let Err(error) = self.complete_imported_protocol_slots(
+                archive_module, source, target,
+                |raw| {
+                    let &id = func_id_remap.get(&raw)?;
+                    let &selected = signatures.get(&id.0)?;
+                    (selected.id.0 == raw).then_some((id, selected))
+                },
+                |ty| remap_type_ref_archive(ty, &type_id_remap),
+            ) {
+                self.record_source_declaration_error(error);
+                return 0;
+            }
+            if drop_fn.is_none() && clone_fn.is_none() {
+                continue;
+            }
             if let Err(error) = self.complete_imported_lifecycle_slots(
                 archive_module, source, target, drop_fn, clone_fn,
             ) {
@@ -26755,26 +26767,6 @@ impl VbcCodegen {
                 target.clone_fn = clone_fn;
             }
         }
-
-        // **T0378 producer-side remap: ATTEMPTED AND REVERTED (T0277,
-        // 2026-08-01).** `pi.methods` carries archive-local FunctionIds
-        // cloned verbatim at type import; remapping them HERE through
-        // THIS module's ranked resolution (`remap.map_function` over
-        // every non-u32::MAX slot, gated on the user list still being
-        // element-equal to the archive's) LAUNDERS entries that were
-        // already stale/cross-module AT BAKE TIME into confidently-wrong
-        // live ids: verifier-caught on a 3-line probe as
-        // `call @"__band_wrapper$core$base$memory$cbgr_dealloc"(i64 %r7)`
-        // — a protocol-method slot resolved to an arity-mismatched free
-        // function, which the dispatch consumers then TRUST (the
-        // list-equality provenance test proves the LIST came from this
-        // archive clone, not that each ID inside is in this module's id
-        // space — cross-module impl methods are foreign ids at bake).
-        // A sound producer-side fix needs PER-SLOT provenance (which
-        // module owns each method id) threaded from the importer — the
-        // deeper surgery, not attempted here. Until then the
-        // consumer-side guard (dyn-switch name-prefix check, 9ef39351f)
-        // plus the by-name probe fallback remain the working defense.
 
         // ----- TLS slot remap — fixes cross-archive slot collisions -----
         //

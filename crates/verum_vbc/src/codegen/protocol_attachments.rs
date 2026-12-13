@@ -241,6 +241,72 @@ impl VbcCodegen {
         self.attach_impl_to_undeclared_target(name, fact)
     }
 
+    /// Restore explicit methods only after this archive's relocation has
+    /// selected their declarations. Dependency copies also carry provisional
+    /// IDs, so neither the numeric slot nor a same-spelled method is evidence.
+    pub(super) fn complete_imported_protocol_slots<'a>(
+        &mut self,
+        module: &'a crate::module::VbcModule,
+        source: &TypeDescriptor,
+        index: usize,
+        relocate: impl Fn(u32) -> Maybe<(crate::module::FunctionId, &'a crate::module::FunctionDescriptor)>,
+        remap_type: impl Fn(&crate::types::TypeRef) -> crate::types::TypeRef,
+    ) -> CodegenResult<()> {
+        for (blanket, row) in source.protocols.iter().map(|row| (false, row))
+            .chain(source.blanket_implementations.iter().map(|row| (true, row)))
+        {
+            let (Some(carrier), Some(application)) = (&row.source_implementation, &row.application)
+                else { continue };
+            if !row.methods.iter().any(|id| relocate(*id).is_some()) { continue; }
+            let Some(declaration) = module.get_type(TypeId(row.protocol.0))
+                .filter(|ty| ty.kind == crate::types::TypeKind::Protocol) else { continue };
+            let Some(key) = super::bootstrap_types::identity(module, declaration) else { continue };
+            let Some(&protocol) = self.type_name_to_id.get(&key) else { continue };
+            let implementation = carrier.declaration().map_err(|message|
+                CodegenError::new(CodegenErrorKind::InvalidSourceSignature(message.to_string())))?;
+            let mut relocated = application.clone();
+            relocated.arguments = application.arguments.iter().map(&remap_type).collect();
+            for member in &declaration.variants {
+                let slot = member.tag as usize;
+                let Some(&raw) = row.methods.get(slot).filter(|id| **id != u32::MAX) else { continue };
+                let Some((id, function)) = relocate(raw) else { continue };
+                if !function.has_definition() || !function.has_source_body
+                    || function.source_receiver.is_none()
+                    || function.source_definition.and_then(|d| d.implementation_scope) != Some(application.scope)
+                    || !Self::implementation_declares_slot(
+                        module, source, row, member, &implementation, function,
+                    )
+                {
+                    continue;
+                }
+                let target = &mut self.types[index];
+                let rows = if blanket {
+                    target.blanket_implementations.as_mut_slice()
+                } else {
+                    target.protocols.as_mut_slice()
+                };
+                for imported in rows.iter_mut().filter(|candidate|
+                    candidate.protocol.0 == protocol.0
+                        && candidate.application.as_ref() == Some(&relocated)
+                        && candidate.source_implementation == row.source_implementation
+                ) {
+                    if imported.methods.is_empty() {
+                        imported.methods.resize(row.methods.len(), u32::MAX);
+                    }
+                    let Some(destination) = imported.methods.get_mut(slot)
+                        .filter(|previous| **previous == u32::MAX || **previous == id.0)
+                    else {
+                        return Err(CodegenError::new(CodegenErrorKind::InvalidSourceSignature(
+                            format!("conflicting imported implementations for {key} slot {slot}"),
+                        )));
+                    };
+                    *destination = id.0;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Archive body transport changes the selected function ID. Carry the
     /// corresponding lifecycle slot only when the existing importer proves
     /// its source member, target and complete callable signature. Numeric ID
