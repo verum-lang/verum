@@ -11,6 +11,22 @@ use verum_vbc::types::{StringId, TypeId, TypeRef};
 
 const BAND: u32 = XMOD_CALL_ID_BAND_BASE + 43;
 
+#[test]
+fn new_wrappers_publish_section_counts_but_a_noop_cannot_repair_a_forged_header() {
+    let mut module = VbcModule::new("wrapper_header".into());
+    call(&mut module, "core.base.primitives.eq", 2);
+    let before = module.functions.len();
+    module.header.function_table_count = before as u32;
+    assert_eq!(module.resolve_external_bands().len(), 1);
+    assert_eq!(module.synthesize_intrinsic_band_wrappers(), 1);
+    assert_eq!(module.functions.len(), before + 1);
+    assert_eq!(module.header.function_table_count as usize, module.functions.len());
+    module.header.function_table_count = before as u32;
+    assert_eq!(module.synthesize_intrinsic_band_wrappers(), 0);
+    assert!(verum_vbc::validate::validate_module(&module).unwrap_err()
+        .to_string().contains("function_table_count"));
+}
+
 fn function(module: &mut VbcModule, name: &str, params: usize, instructions: List<Instruction>, decoded: bool) -> FunctionId {
     let mut descriptor = FunctionDescriptor::new(module.intern_string(name));
     descriptor.bytecode_offset = module.bytecode.len() as u32;

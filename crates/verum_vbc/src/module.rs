@@ -2764,6 +2764,7 @@ impl VbcModule {
                 synthesized_by_name.insert(n.to_string(), FunctionId(idx as u32));
             }
         }
+        let original_len = self.functions.len();
         let mut bound = 0usize;
         for (band_id, name) in pending {
             if !name.starts_with("core.") {
@@ -2909,6 +2910,9 @@ impl VbcModule {
             if trace {
                 eprintln!("[band-wrapper] band id {:#x} -> fn#{}", band_id, fid.0);
             }
+        }
+        if self.functions.len() != original_len {
+            self.finalize_header();
         }
         bound
     }
