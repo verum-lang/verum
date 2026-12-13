@@ -642,6 +642,14 @@ fn ffi_extended_body(
                         message: format!("StructFieldAddr: offset {offset} exceeds {room} bytes of raw storage"),
                     });
                 }
+                // Only an address of a declared inline Verum field denotes a
+                // Value slot here. Foreign layouts and plain word pointers
+                // keep their native representation, even for tag-like bits.
+                if scalar.is_none() && matches!(storage, FieldAddressStorage::Headerless) {
+                    let (allocation, len) = super::cbgr::bridge_extent(state, owner)
+                        .expect("live allocation established by bridge_extent_room");
+                    state.heap.expose_raw_field(allocation, len, owner - allocation + offset)?;
+                }
                 (obj_ptr.wrapping_add(offset), true)
             } else if state.heap.contains(obj_ptr.cast()) {
                 // SAFETY: exact membership proves a live allocation header.

@@ -300,7 +300,7 @@ fn scalar_cell(
                     message: "integer access exceeds its live allocation".into(),
                 });
             }
-            (address, IntegerWordStorage::MachineWord)
+            (address, IntegerWordStorage::at(state, address))
         } else {
             let address = if reference.is_regular_ptr() {
                 reference.as_ptr::<u8>() as usize

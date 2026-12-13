@@ -669,3 +669,47 @@ fn public_word_operations_preserve_all_bits_in_native_memory() {
         assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(73));
     }
 }
+
+#[test]
+fn raw_word_access_uses_the_exposed_inline_record_slot() {
+    let mut vm = interpreter(
+        "fn read(p: *const Int) -> Int { unsafe { *p } }
+         fn write(p: *mut Int, n: Int) { unsafe { *p = n; } }
+         fn probe(p: &unsafe mut Record, n: Int) -> Int {
+             let field = unsafe { &mut (*p).second as *mut Int };
+             let before = read(field);
+             write(field, n);
+             before
+         }",
+        false,
+    );
+    let [probe, read] = ["probe", "read"].map(|name| {
+        vm.state
+            .module
+            .find_function_by_name(&format!("raw_fields.{name}"))
+            .unwrap()
+    });
+    // The projected record is the second one in its allocation.
+    let mut storage = [1, 2, 3, 4, 73, 6].map(Value::from_i64);
+    let base = storage.as_mut_ptr() as usize;
+    let bytes = std::mem::size_of_val(&storage);
+    let stride = std::mem::size_of::<Value>();
+    let word = Value::from_ptr((base + 4 * stride) as *mut u8);
+    vm.state.cbgr_bridge_extents.insert(base, bytes);
+    // A word that merely resembles a tagged Int is still a native word.
+    let raw = vm.execute_function_with_args(read, &[word]).unwrap();
+    assert_eq!(raw.try_as_i64(), Some(storage[4].bits() as i64));
+    let interior = Value::from_ptr((base + 3 * stride) as *mut u8);
+    let observed = vm
+        .execute_function_with_args(probe, &[interior, Value::from_i64(-317)])
+        .unwrap();
+    assert_eq!(observed.try_as_i64(), Some(73));
+    assert_eq!(storage.map(|v| v.as_i64()), [1, 2, 3, 4, -317, 6]);
+    assert_eq!(
+        vm.execute_function_with_args(read, &[word])
+            .unwrap()
+            .try_as_i64(),
+        Some(-317)
+    );
+    vm.state.cbgr_bridge_extents.remove(&base);
+}

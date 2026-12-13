@@ -332,6 +332,21 @@ impl Heap {
         Ok(())
     }
 
+    /// Inline Verum records in a live raw allocation use the same Value
+    /// slots as a heap record, without a header. Keep the allocation base
+    /// (not an interior record address) as the revocation owner.
+    pub(crate) fn expose_raw_field(
+        &mut self,
+        owner: usize,
+        len: usize,
+        offset: usize,
+    ) -> InterpreterResult<()> {
+        let access = Capabilities::new(Capabilities::READ | Capabilities::WRITE);
+        let reference = self.project_raw_slot(owner, len, offset, access)?;
+        self.projections.exposed_fields.insert(owner + offset, reference);
+        Ok(())
+    }
+
     pub(crate) fn borrow_exposed_field(
         &mut self,
         address: usize,
@@ -444,13 +459,15 @@ impl Heap {
                 for (_, id) in grants {
                     self.projections.slots.remove(&id);
                 }
-                if let SlotStorage::Object { backing_field: None, backing, .. } = target.storage
-                    && backing == owner
-                    && !self.projections.exposed_fields.is_empty()
-                {
-                    let address = owner + OBJECT_HEADER_SIZE + target.offset;
-                    self.projections.exposed_fields.remove(&address);
-                }
+                if self.projections.exposed_fields.is_empty() { continue; }
+                let base = match target.storage {
+                    SlotStorage::Object { backing_field: None, backing, .. } if backing == owner => {
+                        owner + OBJECT_HEADER_SIZE
+                    }
+                    SlotStorage::Raw { .. } => owner,
+                    _ => continue,
+                };
+                self.projections.exposed_fields.remove(&(base + target.offset));
             }
         }
     }
