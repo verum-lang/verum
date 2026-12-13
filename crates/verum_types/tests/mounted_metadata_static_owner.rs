@@ -538,3 +538,104 @@ fn shared_method_access_uses_the_selected_archive_receivers_permission() {
         }
     }
 }
+
+fn protocol_factory() -> CoreMetadata {
+    use verum_ast::decl::ImplItemKind;
+    use verum_ast::source_implementation::AssociatedImplementationSource;
+
+    let provider = FastParser::new()
+        .parse_module_str(
+            "public type Factory is protocol { fn new() -> Self; };
+             implement Factory for Builder { fn new() -> Self { Builder { value: 1 } } }",
+            FileId::new(73),
+        )
+        .unwrap();
+    let ItemKind::Type(factory) = &provider.items[0].kind else {
+        unreachable!()
+    };
+    let ItemKind::Impl(block) = &provider.items[1].kind else {
+        unreachable!()
+    };
+    let implementation = AssociatedImplementationSource::new("core.alpha".into(), block).unwrap();
+    let retained = implementation.declaration().unwrap();
+    let ImplItemKind::Function(function) = &retained.items[0].kind else {
+        unreachable!()
+    };
+
+    let mut metadata = CoreMetadata::default();
+    let mut protocol = declaration("core.alpha", true);
+    protocol.name = "Factory".into();
+    protocol.source_declaration = Some(factory.clone());
+    protocol.methods.clear();
+    protocol.kind = TypeDescriptorKind::Protocol {
+        super_protocols: List::new(),
+        associated_types: List::new(),
+        required_methods: List::from_single(MethodSignature {
+            dispatch: MethodDispatch::from_declaration(function),
+            name: "new".into(),
+            params: List::new(),
+            return_type: "Self".into(),
+            contexts: List::new(),
+        }),
+        default_methods: List::new(),
+    };
+    let mut builder = declaration("core.alpha", true);
+    builder.methods.clear();
+    builder.implements.push("core.alpha.Factory".into());
+    metadata.types.insert("core.alpha.Factory".into(), protocol);
+    metadata.types.insert(ALPHA.into(), builder);
+    metadata
+        .type_declaration_order
+        .extend([Text::from("core.alpha.Factory"), ALPHA.into()]);
+
+    let mut descriptor = method("core.alpha", "new", true);
+    descriptor.name = "core.alpha.Builder.new".into();
+    descriptor.return_type = ALPHA.into();
+    descriptor.source_signature = Some(function.clone());
+    metadata.implementations.push(ImplementationDescriptor {
+        source_implementation: Some(implementation),
+        protocol: "core.alpha.Factory".into(),
+        target_type: ALPHA.into(),
+        generic_params: List::new(),
+        where_clause: List::new(),
+        associated_types: Default::default(),
+        methods: List::from_single(descriptor.name.clone()),
+        protocol_args: List::new(),
+    });
+    metadata
+        .functions
+        .insert(descriptor.name.clone(), descriptor);
+    metadata
+}
+
+#[test]
+fn archived_static_protocol_factory_uses_its_implementation_scope() {
+    let metadata = protocol_factory();
+    let mut checker = checker(metadata, false, true, &[]);
+    let errors = check_source(
+        &mut checker,
+        "mount core.alpha.{Builder, Factory}; fn make() -> Builder { Builder.new() }",
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_owner(&mut checker, "Builder.new()", ALPHA);
+    assert!(checker.take_deferred_errors().is_empty());
+}
+
+#[test]
+fn archived_static_protocol_factory_rejects_an_unrelated_header() {
+    let mut metadata = protocol_factory();
+    metadata.version = CORE_METADATA_VERSION;
+    let bytes = encode_metadata(&metadata).expect("well-formed factory archive");
+    let mut forged = decode_metadata(&bytes).unwrap();
+    let descriptor = forged
+        .functions
+        .get_mut(&Text::from("core.alpha.Builder.new"))
+        .unwrap();
+    let signature = descriptor.source_signature.as_mut().unwrap();
+    signature.span.file_id = FileId::new(74);
+    let error = encode_metadata(&forged).unwrap_err();
+    assert!(
+        error.contains("lacks its declaration-owned implementation header"),
+        "{error}"
+    );
+}

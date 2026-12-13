@@ -644,6 +644,27 @@ impl TypeChecker {
                     return Some(scheme);
                 }
             }
+            // Static protocol implementations also carry a parent-qualified
+            // descriptor. Replay its implementation telescope even when there
+            // are no borrowed parameter results. A matching leaf cannot prove
+            // the declaring module, receiver or selected source signature.
+            if let Some(source) = fd.source_signature.as_ref()
+                && !source.is_method() && !fd.is_const
+                && fd.name == verum_common::qualified_name::qualify_module_name(&key, &source.name.name)
+            {
+                let origin = fd.origin_module_path.as_ref().filter(|path| !path.is_empty())
+                    .unwrap_or(&fd.module_path);
+                self.register_stdlib_impls_for_target(&key);
+                let slot: Text = format!("$static${}", source.name.name).into();
+                if let Some(scheme) = self.inherent_methods.read().get(&key)
+                    .and_then(|methods| methods.get(&slot))
+                    .filter(|scheme| scheme.protocol_implementation.is_some()
+                        && scheme.callable_source.as_ref().is_some_and(|(path, declaration)|
+                            path == origin && &**declaration == source))
+                {
+                    return Some(scheme.clone());
+                }
+            }
         }
         let Some(source) = &fd.source_signature else {
             return Some(Self::legacy_scheme_from_function_descriptor(fd, metadata));
@@ -656,7 +677,12 @@ impl TypeChecker {
                 .unwrap_or(&fd.module_path);
             let declared = verum_common::qualified_name::qualify_module_name(owner, &source.name.name);
             if fd.is_const || (fd.name != source.name.name && fd.name != declared) {
-                return Err(failure("typed source signature does not match its function descriptor".into()));
+                return Err(failure(format!(
+                    "typed source signature does not match its function descriptor: `{}` in `{}`, source `{}` in `{}`, parent `{}`, const={}",
+                    fd.name, fd.module_path, source.name.name, owner,
+                    fd.parent_type.as_ref().map(Text::as_str).unwrap_or("<none>"),
+                    fd.is_const,
+                ).into()));
             }
             self.scheme_from_source_function(source, owner.as_str())
         })();
