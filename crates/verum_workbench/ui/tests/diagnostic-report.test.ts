@@ -147,3 +147,13 @@ test('unavailable or refused clipboard reports a visible localized error and all
     assert.equal(ui.status.textContent, 'Diagnostic copied');
   }
 });
+
+test('structured fix titles are searchable without indexing or copying replacement data', () => {
+  const fix = { message: 'Use count', replacement: 'private code', range, uri: 'file:///elsewhere.vr' };
+  const result = row({ ...finding, data: { verum: { suggestedFixes: [fix] } } }, 'report.vr');
+  assert.match(result.text, /use count/);
+  assert.match(diagnosticReport(result, root), /Use count/);
+  for (const text of [result.text, diagnosticReport(result, root)]) {
+    assert.doesNotMatch(text, /private code|elsewhere/);
+  }
+});

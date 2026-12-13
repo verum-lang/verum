@@ -7,7 +7,7 @@ import './style.css';
 import { runtimeSourceLine, runtimeSourceRange } from './runtime';
 import { diagnosticCopyButton, diagnosticFilterControls, diagnosticLevels, diagnosticRow, moduleDiagnosticFilters } from './diagnostics';
 import { lintCoverage, lintLevel, lintPage, lintRow, type LintFile, type LintFinding, type LintReport } from './lint';
-import { diagnosticsAt, documentEditChanges, diagnosticCodeButton, diagnosticContext, formatRelatedLocation, renderDiagnosticExplanation, textEditChanges, type DiagnosticExplanation } from './language';
+import { currentSuggestedAction, type CodeActionItem, type SuggestedEdit, diagnosticsAt, documentEditChanges, diagnosticCodeButton, diagnosticContext, formatRelatedLocation, renderDiagnosticExplanation, textEditChanges, type DiagnosticExplanation } from './language';
 import { proofSourceRange } from './proof';
 import { ProofTargets, declarationProfile, type ProofProfile } from './proof-targets';
 import { sourceHash as sha256, sourceRevision } from './source';
@@ -965,14 +965,16 @@ function renderAnalysis(snapshot: Analysis) {
     const marker = node('span', 'diagnostic-marker lint-severity severity-' + row.level, row.label);
     setAttribute(marker, 'title', row.label);
     entry.append(marker, message, node('span', 'muted', `${path ? path + ':' : ''}${diagnostic.range.start.line + 1}:${diagnostic.range.start.character + 1}`));
-    const context = diagnosticContext(document, diagnostic);
+    const actionable = row.local && revision.path.endsWith('.vr');
+    const context = diagnosticContext(document, diagnostic, actionable ? fix =>
+      button(fix.message, checked(() => showCodeActions({ diagnostic, current, fix })), 'diagnostic-related') : undefined);
     const codeButton = diagnostic.code != null
       ? diagnosticCodeButton(document, diagnostic.code, checked(explainDiagnostic))
       : null;
     const group = node('div', 'diagnostic-finding');
     if (codeButton) group.append(codeButton);
     group.append(entry);
-    if (row.local && revision.path.endsWith('.vr')) {
+    if (actionable) {
       const actions = iconButton('changes', m('Quick fix / Code actions'),
         checked(() => showCodeActions({ diagnostic, current })));
       setAttribute(actions, 'aria-label', m('Code actions for {message}', { message: diagnostic.message }));
@@ -2091,9 +2093,9 @@ function editSession(currentFinding?: () => boolean) {
     editor.applyEdits(changes, event);
     return changes.length;
   }
-  return { revision, check, checkResponse, apply };
+  return { revision, root, check, checkResponse, apply };
 }
-async function showCodeActions(finding?: { diagnostic: Analysis['diagnostics'][number]; current: () => boolean }) {
+async function showCodeActions(finding?: { diagnostic: Analysis['diagnostics'][number]; current: () => boolean; fix?: SuggestedEdit }) {
   if (!currentPath.endsWith('.vr')) return;
   const session = editSession(finding?.current), { revision } = session;
   const sel = editor.selection();
@@ -2102,31 +2104,40 @@ async function showCodeActions(finding?: { diagnostic: Analysis['diagnostics'][n
   // only its own diagnostic, even when the editor selection is elsewhere.
   const range: Range = finding?.diagnostic.range ??
     { start: positionAt(revision.source, from), end: positionAt(revision.source, to) };
-  type CodeActionItem = { title: string; kind?: string; edit?: unknown; command?: unknown; disabled?: unknown };
   const diagnostics = finding ? [finding.diagnostic] : diagnosticsAt(currentAnalysis?.diagnostics ?? [], range);
   const reply = await languageRequest<CodeActionItem[] | null>(revision, 'textDocument/codeAction', { range, diagnostics });
   await session.checkResponse(reply.source_hash);
   const items = Array.isArray(reply.result) ? reply.result : [];
-  if (!items.length) {
-    announce(finding ? m('No code actions available for this diagnostic.') : m('No code actions available at cursor.'));
-    return;
+  let chosen: CodeActionItem;
+  if (finding?.fix) {
+    const item = currentSuggestedAction(revision, session.root, finding.fix, items);
+    if (!item) {
+      notice(m('Diagnostics changed. Select a current finding.'));
+      return;
+    }
+    chosen = item;
+  } else {
+    if (!items.length) {
+      announce(finding ? m('No code actions available for this diagnostic.') : m('No code actions available at cursor.'));
+      return;
+    }
+    const box = node('div', 'studio-picker');
+    const list = node('div', 'studio-picker-list');
+    const picked: { value: CodeActionItem | null } = { value: null };
+    for (const item of items) {
+      const row = document.createElement('button');
+      row.type = 'button'; row.className = 'studio-picker-item';
+      const title = document.createElement('span'); title.textContent = item.title;
+      const meta = document.createElement('span'); meta.className = 'studio-picker-meta'; meta.textContent = item.kind || 'action';
+      row.append(title, meta);
+      row.addEventListener('click', () => { picked.value = item; $<HTMLDialogElement>('dialog').close('apply'); });
+      list.append(row);
+    }
+    box.append(list);
+    const res = await dialog(m('Code actions'), box, [{ value: 'cancel', label: m('Cancel') }]);
+    if (res !== 'apply' || !picked.value) return;
+    chosen = picked.value;
   }
-  const box = node('div', 'studio-picker');
-  const list = node('div', 'studio-picker-list');
-  const picked: { value: CodeActionItem | null } = { value: null };
-  for (const item of items) {
-    const row = document.createElement('button');
-    row.type = 'button'; row.className = 'studio-picker-item';
-    const title = document.createElement('span'); title.textContent = item.title;
-    const meta = document.createElement('span'); meta.className = 'studio-picker-meta'; meta.textContent = item.kind || 'action';
-    row.append(title, meta);
-    row.addEventListener('click', () => { picked.value = item; $<HTMLDialogElement>('dialog').close('apply'); });
-    list.append(row);
-  }
-  box.append(list);
-  const res = await dialog(m('Code actions'), box, [{ value: 'cancel', label: m('Cancel') }]);
-  const chosen = picked.value;
-  if (res !== 'apply' || !chosen) return;
   if (chosen.command != null || chosen.disabled != null || !chosen.edit) {
     notice(m('This action cannot be applied as a text edit.'));
     return;

@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parseHTML } from 'linkedom';
 import {
+  currentSuggestedAction,
   diagnosticContext,
   formatRelatedLocation,
   renderDiagnosticExplanation,
@@ -156,4 +157,46 @@ test('formatRelatedLocation prefixes cross-file locations with workspace path an
   assert.equal(formatRelatedLocation('file:///ws/src/main.vr', range, 'src/main.vr', '/ws'), '10:4');
   assert.equal(formatRelatedLocation('file:///ws/src/helper.vr', range, 'src/main.vr', '/ws'), 'src/helper.vr:10:4');
   assert.equal(formatRelatedLocation('file:///other/ext.vr', range, 'src/main.vr', '/ws'), 'file:///other/ext.vr:10:4');
+});
+
+test('compiler edit titles are plain text and only local rows can request a review', () => {
+  const { document } = parseHTML('<html></html>');
+  const fix = { message: '<i>Use count</i>', replacement: 'count', range: diagnostic.range };
+  const sibling = { ...fix, message: 'dependency', uri: 'file:///other.vr' };
+  const issue = { ...diagnostic, data: { verum: { suggestedFixes: [fix, sibling] } } };
+  const plain = diagnosticContext(document, issue)!;
+  assert.equal(plain.querySelector('button, i'), null);
+  const local = diagnosticContext(document, issue, item => {
+    assert.equal(item, fix);
+    const button = document.createElement('button'); button.textContent = item.message; return button;
+  })!;
+  assert.equal(local.querySelectorAll('button').length, 1);
+  assert.equal(local.querySelector('button')!.textContent, fix.message);
+  assert.equal(local.querySelector('i'), null);
+  assert.ok(local.textContent?.includes('dependency'));
+  assert.ok(!local.textContent?.includes('file:///'));
+});
+
+test('review needs one matching current UTF-16 edit including the exact replacement and target', () => {
+  const revision = { source: '🚀 cout', path: 'report.vr' };
+  const range = { start: { line: 0, character: 3 }, end: { line: 0, character: 7 } };
+  const fix = { message: 'Use count', replacement: 'count: cout', range };
+  const edit = { changes: { 'file:///repo/report.vr': [{ range, newText: fix.replacement }] } };
+  const action = { title: fix.message, kind: 'quickfix', edit };
+  const find = (items: Parameters<typeof currentSuggestedAction>[3]) =>
+    currentSuggestedAction(revision, '/repo', fix, items);
+  assert.equal(find([action]), action);
+  assert.equal(find([]), null);
+  assert.equal(find([action, action]), null);
+  assert.equal(find([{ ...action, kind: 'refactor' }]), null);
+  assert.equal(find([{ ...action, title: 'other' }]), null);
+  assert.equal(find([{ ...action, disabled: {} }]), null);
+  assert.equal(find([{ ...action, command: {} }]), null);
+  const file = 'file:///repo/report.vr';
+  assert.equal(find([{ ...action, edit: { changes: { [file]: [{ range, newText: 'count' }] } } }]), null);
+  assert.equal(find([{ ...action, edit: { changes: { 'file:///repo/other.vr': edit.changes[file] } } }]), null);
+  assert.equal(find([{ ...action, edit: { changes: { [file]: [...edit.changes[file], ...edit.changes[file]] } } }]), null);
+  assert.equal(currentSuggestedAction(revision, '/repo', { ...fix, range: { ...range, start: { line: 0, character: 1 } } }, [action]), null);
+  assert.equal(currentSuggestedAction(revision, '/repo', { ...fix, uri: file }, [action]), null);
+  assert.equal(currentSuggestedAction(revision, '/repo', { ...fix, range: {} as typeof range }, [action]), null);
 });

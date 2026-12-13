@@ -6,8 +6,10 @@ export type Position = { line: number; character: number };
 export type Range = { start: Position; end: Position };
 export type FormattingOptions = { tabSize: number; insertSpaces: boolean };
 export type SourceLocation = { uri: string; range: Range };
+export type SuggestedEdit = { message: string; replacement: string; range: Range; uri?: string | null };
+export type CodeActionItem = { title: string; kind?: string; edit?: unknown; command?: unknown; disabled?: unknown };
 export type Diagnostic = { relatedInformation?: Array<{ location: SourceLocation; message: string }>; range: Range; severity?: number; message: string; source?: string; code?: string | number;
-  data?: { verum?: { notes?: string[]; help?: string[] } };
+  data?: { verum?: { notes?: string[]; help?: string[]; suggestedFixes?: SuggestedEdit[] } };
 };
 export type DiagnosticExplanationExample = { description: string; code: string; correct?: string | null };
 export type DiagnosticExplanationSolution = { title: string; description: string; code?: string | null };
@@ -231,24 +233,37 @@ export function renderDiagnosticExplanation(doc: Document, explanation: Diagnost
 // The disclosure and the copied report use the same ordered compiler details.
 export function diagnosticDetails(diagnostic: Diagnostic) {
   const evidence = diagnostic.data?.verum;
-  const details = [];
+  const details: Array<{ title: ReturnType<typeof m>; lines: string[]; fixes?: SuggestedEdit[] }> = [];
   for (const [title, messages] of [[m('Context'), evidence?.notes], [m('Suggested action'), evidence?.help]] as const) {
     if (!Array.isArray(messages)) continue;
     const lines = messages.filter(message => typeof message === 'string' && message.trim());
     if (lines.length) details.push({ title, lines });
   }
+  const fixes = evidence?.suggestedFixes;
+  if (Array.isArray(fixes)) {
+    const named = fixes.filter(fix => typeof fix?.message === 'string' && fix.message.trim());
+    if (named.length) details.push({ title: m('Quick fix / Code actions'), lines: named.map(fix => fix.message), fixes: named });
+  }
   return details;
 }
 
-export function diagnosticContext(doc: Document, diagnostic: Diagnostic): HTMLElement | null {
+export function diagnosticContext(doc: Document, diagnostic: Diagnostic,
+  review?: (fix: SuggestedEdit) => HTMLButtonElement): HTMLElement | null {
   const details = diagnosticDetails(diagnostic);
   if (!details.length) return null;
   const context = doc.createElement('dl');
   context.className = 'diagnostic-context';
-  for (const { title, lines } of details) {
+  for (const { title, lines, fixes } of details) {
     const term = doc.createElement('dt'); term.textContent = t(title); context.append(term);
-    for (const message of lines) {
-      const detail = doc.createElement('dd'); detail.textContent = message; context.append(detail);
+    for (const [index, message] of lines.entries()) {
+      const detail = doc.createElement('dd');
+      const fix = fixes?.[index];
+      if (review && fix && fix.uri == null && typeof fix.replacement === 'string' && fix.range) {
+        detail.append(review(fix));
+      } else {
+        detail.textContent = message;
+      }
+      context.append(detail);
     }
   }
   return context;
@@ -331,6 +346,22 @@ export function documentEditChanges(revision: DocumentRevision, root: string, ed
   if (!uri.startsWith('file://') || /[?#]/.test(uri) || workspaceFilePath(uri, root) !== revision.path ||
       !Array.isArray(edits) || edits.some(e => e && typeof e === 'object' && 'annotationId' in e)) return null;
   return textEditChanges(revision.source, edits);
+}
+
+// Only a live, single-file code action can open the review. The stored
+// suggestion identifies the edit the user chose; it is never applied directly.
+export function currentSuggestedAction(revision: DocumentRevision, root: string,
+  fix: SuggestedEdit, items: CodeActionItem[]): CodeActionItem | null {
+  if (fix.uri != null) return null;
+  const expected = textEditChanges(revision.source, [{ range: fix.range, newText: fix.replacement }])?.[0];
+  if (!expected) return null;
+  const matches = items.filter(item => {
+    if (item?.title !== fix.message || item.kind !== 'quickfix' || item.disabled != null || item.command != null) return false;
+    const edits = documentEditChanges(revision, root, item.edit);
+    return edits?.length === 1 && edits[0].from === expected.from && edits[0].to === expected.to &&
+      edits[0].insert === expected.insert;
+  });
+  return matches.length === 1 ? matches[0] : null;
 }
 
 // Use LSP coordinates directly. Treat a caret and a zero-width diagnostic
