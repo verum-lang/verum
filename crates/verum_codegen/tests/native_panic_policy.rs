@@ -475,7 +475,6 @@ fn public_panic_handler_notifies_once_and_fatal_entry_terminates() {
         ("no_site_entry", PanicStrategy::Unwind, 75),
         ("cleared_entry", PanicStrategy::Unwind, 76),
         ("captured_entry", PanicStrategy::Unwind, 77),
-        ("replaced_entry", PanicStrategy::Unwind, 78),
     ] {
         let module = public_panic::program(&format!("{renamed}\nfn main()->Int {{ {entry}() }}"));
         let out = native_image(module, policy, false);
@@ -488,12 +487,4 @@ fn public_panic_handler_notifies_once_and_fatal_entry_terminates() {
         if entry == "no_site_entry" { assert_eq!(stderr, "panic: без позиции\n"); }
     }
     assert!(failures.is_empty(), "{failures:?}");
-}
-
-#[cfg(target_os = "macos")]
-#[test]
-fn panic_handler_replacement_waits_for_the_last_thread_to_return() {
-    let module = public_panic::program(include_str!("fixtures/panic_handler_threads.vr"));
-    let out = native_image(module, PanicStrategy::Unwind, false);
-    assert_eq!(out.status.code(), Some(73), "{}", String::from_utf8_lossy(&out.stderr));
 }

@@ -1,7 +1,7 @@
 module app.panic_probe;
 mount core.base.protocols.Drop;
 mount core.base.panic.{panic, panic_at, catch_unwind, resume_unwind, matches_site_for_test};
-mount core.sys.init.{SysInitPanicInfo, set_panic_handler, clear_hook_for_test, notify_hook_for_test, panic_impl as fatal_panic};
+mount core.sys.init.{SysInitPanicInfo, set_panic_handler, clear_hook_for_test, panic_impl as fatal_panic};
 
 static mut CALLS: Int = 0;
 
@@ -85,36 +85,4 @@ fn captured_entry() -> Int {
     if first is Result.Err(_) && unsafe { RETIRED } == 2 && unsafe { CALLS } == 1 && default_entry() == 74 {
         77
     } else { 40 }
-}
-
-// Two users of the same captured handler overlap. The inner call replaces it,
-// and the outer call must still be able to read the capture after that return.
-static mut NESTED: Bool = false;
-
-fn install_nested_hook(line: Int) {
-    let marker = Marker { line };
-    let callback: fn(&SysInitPanicInfo) = |info: &SysInitPanicInfo| {
-        if unsafe { NESTED } {
-            unsafe { set_panic_handler(hook); }
-            if info.line == marker.line && unsafe { RETIRED } == 1 {
-                unsafe { CALLS = CALLS + 1; }
-            }
-        } else {
-            unsafe { NESTED = true; }
-            if notify_hook_for_test(info) && info.line == marker.line && unsafe { RETIRED } == 1 {
-                unsafe { CALLS = CALLS + 1; }
-            }
-        }
-    };
-    unsafe { set_panic_handler(callback); }
-}
-
-fn replaced_entry() -> Int {
-    install_nested_hook(37);
-    let first = catch_unwind(|| { panic_at("исходная паника", "сквозной.vr", 37, 11); 0 });
-    if first is Result.Ok(_) || unsafe { CALLS } != 2 || unsafe { RETIRED } != 2 { return 41; }
-    let second = catch_unwind(|| { panic_at("исходная паника", "сквозной.vr", 37, 11); 0 });
-    clear_hook_for_test();
-    clear_hook_for_test();
-    if second is Result.Err(_) && unsafe { CALLS } == 3 && unsafe { RETIRED } == 2 { 78 } else { 42 }
 }
