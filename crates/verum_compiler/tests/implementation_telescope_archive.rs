@@ -108,6 +108,78 @@ fn consumer_errors(metadata: &CoreMetadata, source: &str, eager: bool) -> Vec<St
 }
 
 #[test]
+fn eager_member_signatures_require_the_completed_receiver_implementations() {
+    let source = r#"
+        module core.impl_telescope;
+        public type Peer is protocol { fn peek(&self) -> Int; };
+        public type StreamProtocol is protocol { fn poll_next(&self) -> Int; };
+        public type StreamNext<S: StreamProtocol> is { public stream: S };
+        public type AsyncEventStream is { public value: Int };
+        implement Peer for AsyncEventStream {
+            fn peek(&self) -> Int { self.value }
+        }
+        implement StreamProtocol for AsyncEventStream {
+            fn poll_next(&self) -> Int { self.value }
+        }
+        implement AsyncEventStream {
+            public fn next_event(self) -> StreamNext<AsyncEventStream> {
+                StreamNext { stream: self }
+            }
+        }
+    "#;
+    let mut metadata = publish(&source_module(source)).expect("bounded member archive");
+    let load = |snapshot: &CoreMetadata| {
+        let mut registry = verum_modules::ModuleRegistry::new();
+        let modules = verum_types::module_projection::project_modules(snapshot, None, |_| {
+            registry.allocate_id()
+        })
+        .unwrap();
+        for module in modules {
+            registry.register(module);
+        }
+        let mut checker = TypeChecker::with_minimal_context();
+        checker.set_current_module_path("outside");
+        checker.set_module_registry_direct(registry);
+        checker.register_builtins();
+        checker.load_core_eager(Arc::new(snapshot.clone()));
+        checker
+    };
+
+    // Both positions of the required implementation must work, including
+    // when an unrelated sibling first resolves the common receiver.
+    assert_eq!(metadata.implementations.len(), 2);
+    for _ in 0..2 {
+        let mut checker = load(&metadata);
+        let errors = diagnostics(&mut checker, "fn main() {}");
+        assert!(errors.is_empty(), "eager registration: {errors:?}");
+        let errors = diagnostics(
+            &mut checker,
+            "mount core.impl_telescope.{AsyncEventStream, StreamNext};
+             fn use_next(s: AsyncEventStream) -> StreamNext<AsyncEventStream> { s.next_event() }",
+        );
+        assert!(errors.is_empty(), "bounded method: {errors:?}");
+        metadata.implementations.reverse();
+    }
+
+    // Keep Peer, the receiver and the method intact. Its result type must
+    // still be checked even when the consumer never references the receiver.
+    metadata.implementations.retain(|implementation| {
+        !matches!(
+            implementation.protocol.as_str(),
+            "StreamProtocol" | "core.impl_telescope.StreamProtocol"
+        )
+    });
+    assert_eq!(metadata.implementations.len(), 1);
+    let errors = diagnostics(&mut load(&metadata), "fn main() {}");
+    assert!(
+        errors.iter().any(|error| error.contains("no implementation proves")
+            && error.contains("AsyncEventStream:")
+            && error.contains("StreamProtocol under its declared assumptions")),
+        "missing StreamProtocol evidence: {errors:?}"
+    );
+}
+
+#[test]
 fn cyclic_member_signatures_load_on_an_ordinary_stack_and_reject_a_missing_owner() {
     const COUNT: usize = 48;
     let mut source = Text::from("module core.impl_telescope;\n");

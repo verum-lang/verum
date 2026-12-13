@@ -2590,11 +2590,19 @@ impl TypeChecker {
             queue.schedule(name, descriptor_key, &self.current_module_path);
             return;
         }
-        let ambient = self.current_module_path.clone();
         let mut queue = super::source_type_registration::MetadataMemberQueue::default();
-        queue.schedule(name, descriptor_key, &ambient);
+        queue.schedule(name, descriptor_key, &self.current_module_path);
         self.source_type_registration.metadata_members = Some(queue);
-        let mut admitted_owners = Set::new();
+        self.drain_metadata_members(metadata, pending, Set::new());
+    }
+
+    fn drain_metadata_members(
+        &mut self,
+        metadata: &crate::core_metadata::CoreMetadata,
+        pending: &mut impl Extend<Text>,
+        mut admitted_owners: Set<Text>,
+    ) {
+        let ambient = self.current_module_path.clone();
         while let Some(job) = self.source_type_registration.metadata_members.as_mut().and_then(|q| q.pop()) {
             // Preserve the original visibility decision, including a public
             // descriptor reached through a private simple-name collision.
@@ -3428,8 +3436,23 @@ impl TypeChecker {
         if candidates.iter().any(|position| self.metadata_source_impl_loading.contains(position)) {
             return proto_deps;
         }
+        // Eager loading and bound resolution can enter here outside a member
+        // drain. Resolving a header then loads its own nominal receiver. A
+        // method returning Next<Self> may require a sibling implementation,
+        // which cannot be selected until the ordered walk below has finished.
+        // Share the lazy queue so each signature keeps its declaring scope.
+        let owns_queue = !candidates.is_empty()
+            && self.source_type_registration.depth == 0
+            && self.source_type_registration.metadata_members.is_none();
+        if owns_queue {
+            self.source_type_registration.metadata_members = Some(Default::default());
+        }
+        let errors = self.deferred_soundness_errors.len();
         for position in candidates {
             if self.check_analysis_control().is_err() {
+                if owns_queue {
+                    self.source_type_registration.metadata_members = None;
+                }
                 return proto_deps;
             }
             self.metrics.metadata_impl_candidates += 1;
@@ -3617,6 +3640,13 @@ impl TypeChecker {
                 Some(position),
             );
             proto_deps.push(impl_desc.protocol.clone());
+        }
+        if owns_queue {
+            let mut admitted_owners = Set::new();
+            if self.deferred_soundness_errors.len() == errors {
+                admitted_owners.insert(requested_owner);
+            }
+            self.drain_metadata_members(&metadata, &mut proto_deps, admitted_owners);
         }
         proto_deps
     }
