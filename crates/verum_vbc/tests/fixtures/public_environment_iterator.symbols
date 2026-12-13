@@ -8,7 +8,7 @@ base/protocols.vr Drop Clone
 base/iterator.vr Iterator Iterator#next
 base/memory.vr alloc is_null try_alloc
 base/primitives.vr Int.checked_mul Int.MAX
-collections/list.vr List Drop@List<T>.drop List<T>.as_slice List<T>.new List<T>.with_capacity List<T>.len List<T>.grow List<T>.next_cap List<T>.push List<T>.resize_buffer List<T>.try_resize_buffer List<T>.free_buffer List<T>.clear List<T>.truncate List<T>.pop List<T>.is_empty list_max_len
+collections/list.vr List Drop@List<T>.drop List<T>.as_slice List<T>.new List<T>.with_capacity List<T>.len List<T>.grow List<T>.next_cap List<T>.push List<T>.append_within_capacity List<T>.resize_buffer List<T>.try_resize_buffer List<T>.free_buffer List<T>.clear List<T>.truncate List<T>.pop List<T>.is_empty list_max_len
 text/text.vr Text Text.as_bytes Text.len Text.new Text.from_utf8_lossy Text.from_utf8_unchecked utf8_sequence utf8_valid_prefix_len
 mem/allocator.vr AllocError AllocError.message cbgr_alloc
 intrinsics/arithmetic.vr checked_mul
