@@ -899,6 +899,12 @@ pub enum TypeError {
         span: verum_ast::span::Span,
     },
 
+    #[error("cannot infer the receiver type for method `{method}`")]
+    UnresolvedMethodReceiver {
+        method: Text,
+        span: verum_ast::span::Span,
+    },
+
     #[error("method `{method}` not found for type `{ty}`")]
     MethodNotFound {
         ty: Text,
@@ -2153,7 +2159,7 @@ impl TypeError {
             DirectNegativeContextViolation { usage_span, .. } => *usage_span,
             ContextAliasConflict { second_span, .. } => *second_span,
             InvalidCast { span, .. } => *span,
-            MethodNotFound { span, .. } => *span,
+            MethodNotFound { span, .. } | UnresolvedMethodReceiver { span, .. } => *span,
             CapabilityViolation { span, .. } => *span,
             ProtocolNotImplemented { span, .. } => *span,
             WrongArgCount { span, .. } => *span,
@@ -2865,6 +2871,17 @@ impl TypeError {
                              help: or ensure types are compatible for casting",
                     from, to, reason
                 ));
+                if let Some(diag_span) = convert_span(*span) {
+                    builder = builder.span(diag_span);
+                }
+                builder.build()
+            }
+
+            UnresolvedMethodReceiver { span, .. } => {
+                let mut builder = DiagnosticBuilder::error()
+                    .code("E400")
+                    .message(self.to_string())
+                    .help("check for an earlier error where the receiver is defined, or add a type annotation there");
                 if let Some(diag_span) = convert_span(*span) {
                     builder = builder.span(diag_span);
                 }

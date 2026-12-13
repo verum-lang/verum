@@ -174,6 +174,9 @@ impl From<TypeError> for VerumError {
             } => VerumError::Other {
                 message: format!("invalid cast from {} to {}: {}", from, to, reason).into(),
             },
+            TypeError::UnresolvedMethodReceiver { .. } => VerumError::Other {
+                message: err.to_string().into(),
+            },
             TypeError::MethodNotFound { ty, method, .. } => VerumError::Other {
                 message: format!("method {} not found for type {}", method, ty).into(),
             },

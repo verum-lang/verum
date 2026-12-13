@@ -23066,7 +23066,8 @@ impl TypeChecker {
                 DEREF_COERCION_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
                 match retry {
                     Ok(result) => return Ok(result),
-                    Err(TypeError::MethodNotFound { .. }) => {
+                    Err(TypeError::MethodNotFound { .. }
+                        | TypeError::UnresolvedMethodReceiver { .. }) => {
                         // Keep walking — maybe a later hop has the method.
                     }
                     Err(other) => return Err(other),
@@ -23078,6 +23079,19 @@ impl TypeChecker {
                 target_ty_opt = next;
                 hop += 1;
             }
+        }
+
+        // A failed let initializer and an unannotated closure parameter
+        // can both leave a fresh variable here. A rigid parameter has a
+        // declared identity, as does a named receiver with unsolved arguments.
+        // Classify only after dispatch (including deref retries) has failed.
+        if let Type::Var(variable) = &recv_ty
+            && !self.unifier.is_rigid(*variable)
+        {
+            return Err(TypeError::UnresolvedMethodReceiver {
+                method: method.name.clone(),
+                span,
+            });
         }
 
         // Smart-pointer auto-deref hint: if the receiver is a
