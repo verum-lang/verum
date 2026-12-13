@@ -278,6 +278,7 @@ fn build_inner(
     if declaration.type_params.len() != args.len() {
         return Err("typed destruction generic arity does not match its declaring owner".into());
     }
+    crate::shared_payload::validate(module, declaration)?;
     if module.declares_tensor_storage(owner) {
         return Ok(DropPlan::TensorStorage);
     }

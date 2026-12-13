@@ -11062,7 +11062,7 @@ fn peel_shared_carrier<'ctx>(
             .build_in_bounds_gep(
                 i8_type,
                 inner_ptr,
-                &[i64_type.const_int(SHARED_INNER_VALUE_OFFSET, false)],
+                &[i64_type.const_int(verum_vbc::shared_payload::VALUE_OFFSET, false)],
                 &format!("{}_value_slot", what),
             )
             .or_llvm_err()?
@@ -24561,19 +24561,6 @@ fn returned_register_kind(
 /// `returns_slot_address` above, which has to recognise the same opcode
 /// in a CALLEE's instruction list.
 const CBGR_SUB_REF_FIELD: u8 = 0x0C;
-
-/// Byte offset of `SharedInner<T>.value` from the start of the
-/// `cbgr_alloc` block that holds it — `{ strong_count: UInt32,
-/// weak_count: UInt32, value: T }`, so slot 2, and the block is
-/// HEADERLESS (`FIELDADDR-HEADERLESS-1`, T1159) so no header size is
-/// added. Taken from what `Shared.deref` itself emits, not computed
-/// here: its `StructFieldAddr` operands are `[dst, obj, 16, 0, 1]`.
-///
-/// This is a CONTRACT, not a magic number. If `core/base/memory.vr`
-/// changes `SharedInner`'s field order, this must change with it, and
-/// `vcs/specs/L0-critical/vbc/shared-field-read-reaches-the-value.vr`
-/// is what fails if it does not.
-const SHARED_INNER_VALUE_OFFSET: u64 = 16;
 
 /// Shared indexed borrows preload the element; writable borrows retain its place.
 const CBGR_SUB_REF_LIST_ELEMENT: u8 = 0x0B;

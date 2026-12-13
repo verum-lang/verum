@@ -739,6 +739,93 @@ fn container_copy_authority_comes_from_real_source_declarations() {
 }
 
 #[test]
+fn shared_cleanup_checks_the_allocation_before_selecting_its_drop() {
+    use verum_vbc::drop_plan::{DropPlan, build};
+
+    for (route, module) in resource_images(
+        r#"
+mount core.base.protocols.Drop;
+type Report is protocol { fn amount(&self) -> Int; };
+type First is { digit: Int };
+type Second is { digit: Int };
+implement Drop for First { fn drop(&mut self) { self.digit = 0; } }
+implement Drop for Second { fn drop(&mut self) { self.digit = 1; } }
+implement Report for First { fn amount(&self) -> Int { self.digit } }
+implement Report for Second { fn amount(&self) -> Int { self.digit } }
+fn owners(a: Shared<First>, b: Shared<Second>, c: Shared<dyn Report>) {}
+"#,
+    ) {
+        let id = module
+            .find_function_by_name("explicit_copy.owners")
+            .unwrap();
+        let params = module
+            .get_function(id)
+            .unwrap()
+            .semantic_parameter_types()
+            .unwrap();
+        let payload = |index: usize| {
+            let ty = params[index].as_ref().unwrap();
+            let TypeRef::Instantiated { base, args } = ty else {
+                panic!("{route}: {ty:?}")
+            };
+            let DropPlan::Glue {
+                owner, type_args, ..
+            } = build(&module, ty).unwrap()
+            else {
+                panic!("{route}: expected Shared.drop")
+            };
+            assert_eq!(owner, *base);
+            assert_eq!(type_args.as_slice(), args.as_slice());
+            args[0].clone()
+        };
+        let (first, second, erased) = (payload(0), payload(1), payload(2));
+        let release = |issued: &TypeRef| {
+            assert!(module.heap_element_matches(issued, &erased).unwrap());
+            let DropPlan::Glue { function, .. } = build(&module, issued).unwrap() else {
+                panic!("{route}: expected concrete Drop")
+            };
+            function
+        };
+        assert_ne!(release(&first), release(&second));
+        assert!(build(&module, &erased).is_err(), "{route}");
+
+        let requested = params[2].as_ref().unwrap();
+        let owner = requested.base_type_id().unwrap();
+        let pointer = module.get_type(owner).unwrap().fields[0]
+            .declaration_type
+            .as_ref()
+            .unwrap();
+        let TypeRef::Reference { inner, .. } = pointer else {
+            panic!("{route}")
+        };
+        let allocation = inner.base_type_id().unwrap();
+        for mutation in 0..5 {
+            let mut damaged = module.clone();
+            let handle = damaged.types.iter_mut().find(|ty| ty.id == owner).unwrap();
+            if mutation == 0 {
+                handle.drop_fn = None;
+            }
+            if mutation == 1 {
+                handle.fields[0].declaration_type = None;
+            }
+            let storage = damaged
+                .types
+                .iter_mut()
+                .find(|ty| ty.id == allocation)
+                .unwrap();
+            match mutation {
+                2 => storage.fields.swap(0, 1),
+                3 => storage.fields[2].offset = 0,
+                4 => storage.fields[2].declaration_type = Some(first.clone()),
+                _ => {}
+            }
+            let error = build(&damaged, requested).unwrap_err();
+            assert!(error.contains("Shared"), "{route} {mutation}: {error}");
+        }
+    }
+}
+
+#[test]
 fn incomplete_container_declarations_do_not_authorize_copy_operations() {
     // The records alone do not declare a bound, an insertion method or a
     // retain operation. Check the original failure at each distinct boundary.

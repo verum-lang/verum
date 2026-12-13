@@ -335,8 +335,8 @@ pub(super) fn shared_inner_cell_result(
     // `Deref` and the `GetF` of a field read.  An earlier attempt changed
     // both, moved the construction path, and regressed `s.deref()` — so the
     // two peels are fixed one at a time, each against its own measurement.
-    const VALUE_SLOT: usize = 2;
-    Ok(unsafe { shared_extent_base(state, base_ptr)?.add(VALUE_SLOT) })
+    // SAFETY: shared_extent_base checks the complete allocation through the payload slot.
+    Ok(unsafe { shared_extent_base(state, base_ptr)?.add(crate::shared_payload::VALUE_SLOT) })
 }
 
 /// The base of a `Shared` carrier's `SharedInner` extent — slot 0 is
@@ -408,7 +408,7 @@ fn shared_extent_base(
     let Some(room) = bridge_extent_room(state, addr) else {
         return Err("extent is not live (absent from cbgr_bridge_extents) — freed under a live carrier");
     };
-    if room < 3 * std::mem::size_of::<Value>() {
+    if room < (crate::shared_payload::VALUE_SLOT + 1) * std::mem::size_of::<Value>() {
         return Err("extent is shorter than the three slots SharedInner declares");
     }
     // SAFETY: the extent proves three readable `Value` slots.

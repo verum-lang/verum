@@ -80,6 +80,7 @@ pub mod copy_plan;
 pub mod closure_inputs;
 pub mod retain_copy;
 pub mod retain_forward;
+pub mod shared_payload;
 pub mod types;
 mod dynamic_protocol;
 mod resource_discipline;
