@@ -8,6 +8,7 @@ import {
   renderDiagnosticExplanation,
   renderDiagnosticTooltip,
   stderrDiagnosticLinks,
+  stderrSourceRange,
   type Diagnostic,
   type DiagnosticExplanation,
   type SourceLocation,
@@ -235,4 +236,100 @@ test('stderr shortcuts are bounded and ordinary text has none', () => {
   const links = stderrDiagnosticLinks(document, stderr, explain)!;
   assert.equal(links.childElementCount, 8);
   assert.equal(links.lastElementChild!.textContent, 'E107');
+});
+
+test('stderr links preserve help and navigate literal workspace paths only on click', () => {
+  const { document } = parseHTML('<html></html>');
+  const requests: string[] = [], targets: unknown[] = [];
+  const text = [
+    '\x1b[31merror<E310>\x1b[0m: value used after move',
+    '  moved at: 313', '  used at: 341', '  help: affine values cannot be used after being moved',
+    '  \x1b[34m-->\x1b[0m /work tree/src/next duplicate.vr:12:19',
+    '   │', '12 │     let ignored = next.call(first).await;', '   │                   ^^^^^^^^^^^^^^^^',
+    '  --> src/другой файл.vr:2:4',
+    'warning<W0319>: unused', '  --> src/next duplicate.vr:12:19',
+    'error<E310>: repeated', '  --> src/next duplicate.vr:13:5',
+  ].join('\r\n');
+  const links = stderrDiagnosticLinks(document, text, code => requests.push(code), {
+    workspaceRoot: '/work tree', receipt: { kind: 'run', path: 'src/next duplicate.vr' },
+    navigate: location => targets.push(location),
+  })!;
+  const buttons = Array.from(links.querySelectorAll<HTMLButtonElement>('.stderr-location'));
+  assert.deepEqual(buttons.map(b => b.textContent), ['src/next duplicate.vr:12:19', 'src/другой файл.vr:2:4', 'src/next duplicate.vr:13:5']);
+  assert.ok(buttons.every(b => b.type === 'button' && b.getAttribute('aria-label')?.includes(b.textContent!)));
+  assert.equal(links.querySelector('a, [onclick]'), null);
+  assert.deepEqual(targets, []);
+  assert.deepEqual(requests, []);
+  buttons[1].click();
+  assert.deepEqual(targets, [{ path: 'src/другой файл.vr', line: 2, column: 4 }]);
+  assert.deepEqual(requests, []);
+  const help = Array.from(links.querySelectorAll<HTMLButtonElement>('.diagnostic-code-button'));
+  assert.deepEqual(help.map(b => b.textContent), ['E310', 'W0319']);
+  help[1].click();
+  assert.deepEqual(requests, ['W0319']);
+  assert.equal(targets.length, 1);
+});
+
+test('stderr rejects unscoped, ambiguous, malformed and external locations without losing code help', () => {
+  const { document } = parseHTML('<html></html>');
+  const never = () => assert.fail('no automatic navigation');
+  const options = { workspaceRoot: '/repo', receipt: { kind: 'run' as const, path: 'entry.vr' }, navigate: never };
+  const invalid = [
+    '../entry.vr:1:1', 'src/../../entry.vr:1:1', '/repo/../entry.vr:1:1', '/repo2/entry.vr:1:1',
+    '/outside/entry.vr:1:1', '//repo/entry.vr:1:1', '/repo//entry.vr:1:1', 'src//entry.vr:1:1',
+    'file:///repo/entry.vr:1:1', 'https://other/a.vr:1:1', 'C:\\src\\entry.vr:1:1', 'src\\..\\entry.vr:1:1',
+    'src/%2e%2e/a.vr:1:1', '.verum-studio/runs/a.vr:1:1', 'src/\x1b[32ma.vr:1:1', 'a\u202eb.vr:1:1',
+    'x\0.vr:1:1', 'x.txt:1:1', 'x.vr:0:1', 'x.vr:1:0', 'x.vr:1:9007199254740992',
+    'x.vr:-1:1', 'x.vr:1', 'x.vr:1:2:3', 'x.vr:1:2 y.vr:3:4', 'x.vr:1:2 trailing',
+    '--> x.vr:1:2', '<no source location attached to this diagnostic>',
+  ];
+  const text = ['  --> entry.vr:1:1', 'error<E0801>: test', ...invalid.map(loc => '  --> ' + loc),
+    'unrelated output', '  --> entry.vr:1:1'].join('\n');
+  const links = stderrDiagnosticLinks(document, text, never, options)!;
+  assert.equal(links.childElementCount, 1);
+  assert.equal(links.textContent, 'E0801');
+  assert.equal(stderrDiagnosticLinks(document, 'error: test\n  --> entry.vr:1:1', never, { ...options, workspaceRoot: '' }), null);
+});
+
+test('only the exact check snapshot in the recorded source directory maps to the entry', () => {
+  const { document } = parseHTML('<html></html>');
+  const receipt = { kind: 'check' as const, path: 'src/main file.vr', check_snapshot: '.verum-workbench-abc123.vr' };
+  const text = ['error<E404>: unknown field', '  --> /repo/src/.verum-workbench-abc123.vr:2:8',
+    '  --> other/.verum-workbench-abc123.vr:4:5', '  --> src/.verum-workbench-xyz987.vr:6:9'].join('\n');
+  const never = () => assert.fail('no automatic navigation');
+  const controls = { workspaceRoot: '/repo', receipt, navigate: never };
+  const links = stderrDiagnosticLinks(document, text, never, controls)!;
+  assert.equal(links.querySelector('.stderr-location')?.textContent, 'src/main file.vr:2:8');
+  assert.equal(links.childElementCount, 2);
+  for (const candidate of [{ ...receipt, kind: 'run' as const }, { ...receipt, check_snapshot: undefined },
+    { ...receipt, path: 'src/../main.vr' }]) {
+    assert.equal(stderrDiagnosticLinks(document, text, never, { ...controls, receipt: candidate })!.textContent, 'E404');
+  }
+});
+
+test('stderr scalar columns become exact UTF-16 cursors, without clamping or crossing revisions', () => {
+  const receipt = { path: 'entry.vr', source_hash: 'original' };
+  const range = (line: number, column: number, path = receipt.path, hash = receipt.source_hash) =>
+    stderrSourceRange(receipt, { path: receipt.path, line, column }, path, hash, 'one\r\n😀éx\n');
+  assert.deepEqual(range(2, 3), { start: { line: 1, character: 3 }, end: { line: 1, character: 3 } });
+  assert.deepEqual(range(2, 4)?.start, { line: 1, character: 4 });
+  assert.deepEqual(range(3, 1)?.start, { line: 2, character: 0 });
+  assert.equal(range(2, 5), null);
+  assert.equal(range(4, 1), null);
+  assert.equal(range(2, 1, 'other.vr'), null);
+  assert.equal(range(2, 1, receipt.path, 'edited'), null);
+});
+
+test('source links and explanations have independent limits and exact Windows workspace boundaries', () => {
+  const { document } = parseHTML('<html></html>');
+  const text = ['error<E100>: test', '  --> C:\\repo-copy\\bad.vr:1:1', '  --> D:\\repo\\bad.vr:1:1',
+    ...Array.from({ length: 10 }, (_, n) => '  --> C:\\repo\\source dir\\a.vr:1:' + (n + 1)),
+    ...Array.from({ length: 10 }, (_, n) => 'error<E' + (101 + n) + '>: test')].join('\n');
+  const never = () => assert.fail('no automatic actions');
+  const links = stderrDiagnosticLinks(document, text, never, {
+    workspaceRoot: 'C:\\repo', receipt: { kind: 'run', path: 'entry.vr' }, navigate: never,
+  })!;
+  assert.equal(links.querySelectorAll('.diagnostic-code-button').length, 8);
+  assert.deepEqual(Array.from(links.querySelectorAll('.stderr-location'), b => b.textContent),
+    Array.from({ length: 8 }, (_, n) => 'source dir/a.vr:1:' + (n + 1)));
 });

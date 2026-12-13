@@ -33,6 +33,9 @@ pub struct Receipt {
     pub status: Text,
     pub stdout: Text,
     pub stderr: Text,
+    /// Exact sibling filename passed to check. Never infer it from child output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_snapshot: Option<Text>,
     pub exit_code: Option<i32>,
     pub elapsed_ms: u64,
     pub proof: Option<Value>,
@@ -213,6 +216,9 @@ impl Jobs {
             status: "running".into(),
             stdout: Text::new(),
             stderr: Text::new(),
+            check_snapshot: snapshot.as_ref()
+                .and_then(|file| file.path().file_name()?.to_str())
+                .map(Text::from),
             exit_code: None,
             elapsed_ms: 0,
             proof: None,

@@ -71,6 +71,16 @@ async fn explicit_script_mode_is_part_of_both_run_and_check_contracts() {
         let receipt = done(&jobs).await;
         assert_eq!(receipt["source_mode"], "script");
         let arguments = receipt["stdout"].as_str().unwrap();
+        if kind == "check" {
+            let snapshot = Path::new(arguments.lines().nth(1).unwrap());
+            assert_eq!(snapshot.parent(), Some(dir.path()));
+            assert_eq!(receipt["check_snapshot"], snapshot.file_name().unwrap().to_str().unwrap());
+            let mut restored = runner(dir.path(), "exit 0");
+            restored.restore().unwrap();
+            assert_eq!(restored.list().await[0]["check_snapshot"], receipt["check_snapshot"]);
+        } else {
+            assert!(receipt.get("check_snapshot").is_none());
+        }
         assert!(arguments.contains(if kind == "run" { "--stdin-mode\nscript\n" } else { "--script\n" }), "{receipt}");
     }
 }

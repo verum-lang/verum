@@ -7,7 +7,7 @@ import './style.css';
 import { runtimeSourceLine, runtimeSourceRange } from './runtime';
 import { diagnosticCopyButton, diagnosticFilterControls, diagnosticLevels, diagnosticRow, moduleDiagnosticFilters } from './diagnostics';
 import { lintCoverage, lintLevel, lintPage, lintRow, type LintFile, type LintFinding, type LintReport } from './lint';
-import { currentSuggestedAction, type CodeActionItem, type SuggestedEdit, diagnosticsAt, documentEditChanges, diagnosticCodeButton, stderrDiagnosticLinks, diagnosticContext, formatRelatedLocation, renderDiagnosticExplanation, textEditChanges, type DiagnosticExplanation } from './language';
+import { currentSuggestedAction, type CodeActionItem, type SuggestedEdit, diagnosticsAt, documentEditChanges, diagnosticCodeButton, stderrDiagnosticLinks, stderrSourceRange, diagnosticContext, formatRelatedLocation, renderDiagnosticExplanation, textEditChanges, type DiagnosticExplanation } from './language';
 import { proofSourceRange } from './proof';
 import { ProofTargets, declarationProfile, type ProofProfile } from './proof-targets';
 import { sourceHash as sha256, sourceRevision } from './source';
@@ -1223,21 +1223,28 @@ function restoreFocusAfterRender(container: HTMLElement) {
     else { container.tabIndex = -1; container.focus({ preventScroll: true }); }
   };
 }
-async function revealRecordedSource(receipt: Receipt, locate: (path: string, hash: string, source: string) => Range | null | Promise<Range | null>) {
-  const path = relativeVerumPath(receipt.path);
-  if (path === null || path !== receipt.path) return;
+async function revealRecordedSource(receipt: Receipt,
+  locate: (path: string, hash: string, source: string) => Range | null | Promise<Range | null>, path = receipt.path) {
+  if (relativeVerumPath(path) !== path || selectedReceipt !== receipt.id || !isConnected()) return;
+  const ticket = navigationRequests.begin(switching || navigatingHistory);
+  if (ticket === null) return;
+  const current = () => navigationRequests.current(ticket) && selectedReceipt === receipt.id && isConnected();
   const unavailable = () => new Error(t(m('The recorded location does not match this source revision.')));
+  let checkedHash: string | undefined;
   if (path !== currentPath) {
     const before = documentRevision();
-    const file = await api<SourceFile>('document.read', { path });
-    const source = file.source.replace(/\r\n?/g, '\n');
-    if (!await locate(path, await sha256(source), source)) throw unavailable();
-    if (!sameDocumentRevision(before, documentRevision()) || selectedReceipt !== receipt.id || !await openFile(path)) return;
+    const source = tabs.get(path)?.snapshot?.state.doc.toString()
+      ?? (await api<SourceFile>('document.read', { path })).source.replace(/\r\n?/g, '\n');
+    checkedHash = await sha256(source);
+    const target = await locate(path, checkedHash, source);
+    if (!current() || !sameDocumentRevision(before, documentRevision())) return;
+    if (!target) throw unavailable();
+    if (!await openFile(path, true, ticket) || !current() || currentPath !== path) return;
   }
-  const revision = documentRevision(), source = editor.source();
-  const range = await locate(path, await sha256(source), source);
-  if (!sameDocumentRevision(revision, documentRevision()) || selectedReceipt !== receipt.id || !isConnected()) return;
-  if (!range) throw unavailable();
+  const revision = documentRevision(), source = editor.source(), hash = await sha256(source);
+  const range = await locate(path, hash, source);
+  if (!current() || !sameDocumentRevision(revision, documentRevision())) return;
+  if (!range || (checkedHash !== undefined && checkedHash !== hash)) throw unavailable();
   showRange(range);
 }
 function appendProofLocation(parent: HTMLElement, receipt: Receipt, span: unknown, key: string) {
@@ -1347,9 +1354,9 @@ function renderResults() {
   if (receipt.stdout) {
     if (receipt.kind === 'proof' && receipt.proof) {
       const stream = node('details'); stream.dataset.key = 'raw-proof'; const summary = node('summary', '', m('Raw checker output')); summary.dataset.focusKey = 'raw-proof'; stream.append(summary, node('pre', '', receipt.stdout)); detail.append(stream);
-    } else appendStream(detail, m('Standard output'), receipt.stdout, 'stdout');
+    } else appendStream(detail, m('Standard output'), receipt, 'stdout');
   }
-  if (receipt.stderr) appendStream(detail, m('Diagnostics / standard error'), receipt.stderr, 'stderr');
+  if (receipt.stderr) appendStream(detail, m('Diagnostics / standard error'), receipt, 'stderr');
   if (!receipt.stdout && !receipt.stderr) detail.append(node('p', 'muted', receipt.status === 'running' ? m('Waiting for process output…') : m('The process produced no text output.')));
   const runtime = runtimeView(receipt,
     event => relativeVerumPath(receipt.path) !== null && runtimeSourceLine(receipt, event) !== null,
@@ -1360,11 +1367,22 @@ function renderResults() {
   if (oldId === receipt.id) { detail.querySelectorAll<HTMLDetailsElement>('details').forEach(item => { item.open = expanded.has(item.dataset.key); }); detail.scrollTop = scroll; }
   restoreFocus();
 }
-function appendStream(parent: HTMLElement, label: Content, text: string, channel: 'stdout' | 'stderr') {
+function appendStream(parent: HTMLElement, label: Content, receipt: Receipt, channel: 'stdout' | 'stderr') {
+  const text = receipt[channel];
   const stream = node('div', `result-stream ${channel}`);
   stream.append(node('span', 'stream-label', label));
   if (channel === 'stderr') {
-    const links = stderrDiagnosticLinks(document, text, explainDiagnostic);
+    // A streaming line may still acquire another suffix. Wait for the complete
+    // output before offering locations, while keeping code help available.
+    const workspaceRoot = $('workspace-root').dataset.root || '';
+    const links = stderrDiagnosticLinks(document, text, explainDiagnostic, receipt.status === 'running' ? undefined : {
+      workspaceRoot, receipt,
+      navigate(location) {
+        if (workspaceRoot !== $('workspace-root').dataset.root || !stream.isConnected) return;
+        void revealRecordedSource(receipt, (path, hash, source) =>
+          stderrSourceRange(receipt, location, path, hash, source), location.path).catch(fail);
+      },
+    });
     if (links) stream.append(links);
   }
   stream.append(node('pre', '', text));

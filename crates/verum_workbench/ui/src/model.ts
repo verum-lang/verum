@@ -16,7 +16,7 @@ export type Receipt = {
   id: string; kind: 'run' | 'check' | 'proof'; path: string; source_hash: string;
   status: 'running' | 'succeeded' | 'failed' | 'cancelled' | 'exhausted' | 'inconclusive' | 'unsupported';
   stdout: string; stderr: string; exit_code: number | null; elapsed_ms: number; proof?: unknown;
-  timeout_ms?: number; evidence_path?: string; version?: number;
+  timeout_ms?: number; evidence_path?: string; version?: number; check_snapshot?: string;
   started_unix_ms?: number; termination?: string;
   runtime_diagnostics?: boolean | null; runtime?: RuntimeReport | null; runtime_error?: string | null;
   permissions?: RunPermissions | null; declaration?: string | null;

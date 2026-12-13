@@ -80,6 +80,19 @@ export function retainedTreeFocus(previous: TreeRow[], next: TreeRow[], focused:
   return paths.has(current) ? current : next[0]?.path ?? '';
 }
 
+/** Relativize literal compiler filenames without interpreting URL escapes or dot segments.
+ * The child runs in the workspace root. Callers still validate the resulting document key. */
+export function workspacePath(path: string, root: string): string | null {
+  if (!root) return null;
+  if (/^[a-z]:[\\/]/i.test(root) || root.startsWith('\\\\')) {
+    path = path.replaceAll('\\', '/');
+    root = root.replaceAll('\\', '/');
+  }
+  if (!path.startsWith('/') && !/^[a-z]:/i.test(path)) return path;
+  const base = root.replace(/\/$/, '') + '/';
+  return path.startsWith(base) && path.length > base.length ? path.slice(base.length) : null;
+}
+
 /** Translate a compiler file URI into the same workspace key used by the explorer. */
 export function workspaceFilePath(uri: string, root: string): string | null {
   if (!root) return null;
@@ -94,8 +107,7 @@ export function workspaceFilePath(uri: string, root: string): string | null {
     } else if (windows && /^\/[a-z]:\//i.test(path)) {
       path = path.slice(1);
     }
-    const base = (windows ? root.replaceAll('\\', '/') : root).replace(/\/$/, '') + '/';
-    return path.startsWith(base) && path.length > base.length ? path.slice(base.length) : null;
+    return workspacePath(path, root);
   } catch {
     return null;
   }

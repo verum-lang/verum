@@ -1019,8 +1019,10 @@ dialog:has(.change-review) h2 { font-size: 15px; overflow-wrap: anywhere; }
 .diagnostic-finding .diagnostic-item { flex: 1 1 0; min-width: 0; border-top: 0; }
 .diagnostic-finding > [aria-expanded="true"] svg { transform: rotate(90deg); }
 .diagnostic-code { color: var(--muted); font-size: 0.9em; font-family: var(--font-code); }
-.diagnostic-code-button { flex: none; padding: 2px 6px; border-radius: 4px; border: 1px solid var(--border); background: var(--surface); color: var(--accent-text); font-family: var(--font-code); font-size: 11px; line-height: 1.3; cursor: pointer; }
-.diagnostic-code-button:hover, .diagnostic-code-button:focus-visible { background: var(--accent-soft); border-color: var(--accent); outline: 2px solid var(--accent); outline-offset: 1px; }
+.stderr-location { max-width: 100%; overflow-wrap: anywhere; white-space: pre-wrap; }
+.diagnostic-code-button, .stderr-location { flex: none; padding: 2px 6px; border-radius: 4px; border: 1px solid var(--border); background: var(--surface); color: var(--accent-text); font-family: var(--font-code); font-size: 11px; line-height: 1.3; cursor: pointer; }
+.diagnostic-code-button:hover, .diagnostic-code-button:focus-visible,
+.stderr-location:hover, .stderr-location:focus-visible { background: var(--accent-soft); border-color: var(--accent); outline: 2px solid var(--accent); outline-offset: 1px; }
 .diagnostic-context { flex-basis: 100%; margin: 0; padding: 0 0 8px 12px; overflow-wrap: anywhere; }
 .diagnostic-context dt { margin-top: 4px; color: var(--muted); font-size: 0.9em; }
 .diagnostic-context dd { margin: 0; white-space: pre-wrap; }

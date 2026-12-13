@@ -1,6 +1,6 @@
 import { m, t } from './i18n.ts';
-import type { SourceMode } from './model.ts';
-import { workspaceFilePath } from './project-tree.ts';
+import { relativeVerumPath, type Receipt, type SourceMode } from './model.ts';
+import { fileName, parentPath, workspaceFilePath, workspacePath } from './project-tree.ts';
 
 export type Position = { line: number; character: number };
 export type Range = { start: Position; end: Position };
@@ -52,23 +52,90 @@ export function diagnosticCodeButton(doc: Document, code: string | number, onExp
   return button;
 }
 
-// A child can print arbitrary text. Offer lookups only, never editor actions,
-// source locations or changes to the recorded outcome. Preserve leading zeros.
-export function stderrDiagnosticLinks(doc: Document, stderr: string, explain: (code: string) => unknown) {
+type StderrLocation = { path: string; line: number; column: number };
+type StderrNavigation = {
+  workspaceRoot: string;
+  receipt: Pick<Receipt, 'kind' | 'path' | 'check_snapshot'>;
+  navigate: (location: StderrLocation) => unknown;
+};
+
+function stderrLocation(raw: string, { workspaceRoot, receipt }: StderrNavigation): StderrLocation | null {
+  // The compiler colors the arrow only. Never strip control codes from filenames.
+  const match = /^[ \t]*(?:\x1b\[[\d;]*m)*-->(?:\x1b\[[\d;]*m)* (.+\.vr):([1-9]\d*):([1-9]\d*)$/.exec(raw);
+  if (!match) return null;
+  const line = Number(match[2]), column = Number(match[3]);
+  if (!Number.isSafeInteger(line) || !Number.isSafeInteger(column)) return null;
+  let path = workspacePath(match[1], workspaceRoot);
+  if (!path) return null;
+  if (receipt.kind === 'check' && receipt.check_snapshot?.startsWith('.verum-workbench-')
+    && receipt.check_snapshot === fileName(path) && path === [parentPath(receipt.path), receipt.check_snapshot].filter(Boolean).join('/')) {
+    path = receipt.path;
+  }
+  if (relativeVerumPath(path) !== path || /[:<>?#\x7f-\x9f\u202a-\u202e\u2066-\u2069\ufffd]|%[\da-f]{2}/i.test(path)) return null;
+  return { path, line, column };
+}
+
+// Compiler LineColSpan uses one-based Unicode scalar columns. The editor uses
+// zero-based UTF-16 positions and would otherwise clamp an out-of-range column.
+export function stderrSourceRange(receipt: Pick<Receipt, 'path' | 'source_hash'>, location: StderrLocation,
+  path: string, hash: string, source: string): Range | null {
+  if (path !== location.path || (path === receipt.path && hash !== receipt.source_hash)) return null;
+  const line = location.line - 1, text = source.split(/\r\n|\r|\n/)[line];
+  if (text === undefined) return null;
+  let character = 0, column = 1;
+  for (const scalar of text) {
+    if (column === location.column) break;
+    character += scalar.length; column++;
+  }
+  if (column !== location.column) return null;
+  const start = { line, character };
+  return { start, end: start };
+}
+
+// Child output is untrusted. Keep the stream intact and offer bounded, explicit
+// lookups and workspace navigation, never automatic actions or outcome changes.
+export function stderrDiagnosticLinks(doc: Document, stderr: string, explain: (code: string) => unknown,
+  navigation?: StderrNavigation) {
   const links = doc.createElement('div');
   links.className = 'stream-codes';
-  const seen = new Set<string>();
-  const plain = stderr.replace(/\x1b\[[\d;]*m/g, '');
-  for (const match of plain.matchAll(/^[ \t]*(?:error|warning)<([EWM]\d{3,4})>:/gm)) {
-    const code = match[1]!;
-    if (seen.has(code)) continue;
-    seen.add(code);
-    const button = diagnosticCodeButton(doc, code, explain);
-    button.dataset.focusKey = 'stderr-' + code;
+  const codes = new Set<string>(), locations = new Set<string>();
+  let inDiagnostic = false;
+  for (const raw of stderr.split(/\r?\n/)) {
+    const line = raw.replace(/\x1b\[[\d;]*m/g, '');
+    const header = /^[ \t]*(?:error|warning)(?:<([EWM]\d{3,4})>)?:/.exec(line);
+    if (header) {
+      inDiagnostic = true;
+      const code = header[1];
+      if (!code || codes.has(code) || codes.size === 8) continue;
+      codes.add(code);
+      const button = diagnosticCodeButton(doc, code, explain);
+      button.dataset.focusKey = 'stderr-' + code;
+      links.append(button);
+      continue;
+    }
+    if (!navigation || !inDiagnostic || locations.size === 8) continue;
+    // A multiline diagnostic can include indented notes before its first
+    // location, and source gutters before locations in other files.
+    if (!/^[ \t]*--> /.test(line)) {
+      inDiagnostic = /^[ \t]*(?:[a-zA-Z][\w ]+: |(?:\d+[ \t]*)?[│|])/.test(line);
+      continue;
+    }
+    const location = stderrLocation(raw, navigation);
+    if (!location) continue;
+    const label = location.path + ':' + location.line + ':' + location.column;
+    if (locations.has(label)) continue;
+    locations.add(label);
+    const button = doc.createElement('button');
+    button.type = 'button';
+    button.className = 'stderr-location';
+    button.dataset.focusKey = 'stderr-source-' + label;
+    button.textContent = label;
+    button.title = t(m('Reveal source line')) + ' · ' + label;
+    button.setAttribute('aria-label', button.title);
+    button.addEventListener('click', event => { event.stopPropagation(); navigation.navigate(location); });
     links.append(button);
-    if (seen.size === 8) break;
   }
-  return seen.size ? links : null;
+  return links.childElementCount ? links : null;
 }
 
 export function diagnosticRelatedList(
