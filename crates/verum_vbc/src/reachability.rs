@@ -17,7 +17,8 @@
 //!  candidate's declared parent identifies its implementation, not whether
 //!  a receiver can arrive through a parameter, foreign call, or stored value.
 //!  Absence of `New`/`NewG` cannot exclude that candidate. A constructed type
-//!  also pulls its implicit drop, clone and protocol dispatch-table edges.
+//!  also pulls its implicit drop and clone edges. Each reachable `CallV`
+//!  pulls the requested protocol slot on every possible receiver.
 //!  * Function references materialised as VALUES (`Constant::Function`
 //!  entries, `FfiExtended::CreateCallback` payloads) are roots —
 //!  anything that can flow into an indirect call stays.
@@ -49,8 +50,7 @@ pub struct Reachability {
     pub called_method_names: HashSet<String>,
     /// Type ids whose instances are constructed in reachable code
     /// (`New` / `NewG`). Marking a type reachable also pulls its
-    /// implicit function edges: `drop_fn`, `clone_fn`, and protocol
-    /// dispatch-table methods.
+    /// implicit function edges: `drop_fn` and `clone_fn`.
     pub reachable_type_ids: HashSet<u32>,
     /// Runtime lexical installations reachable from these roots, in declared member order.
     pub structural_context_targets: verum_common::Map<(u32, u16), verum_common::OrderedSet<u32>>,
@@ -185,6 +185,7 @@ pub(crate) fn analyze_body_roots<'a>(
         .map_err(|err| VbcError::InvalidInstructionEncoding { offset: 0, reason: err.to_string() })?;
     let mut scanned_invocations = verum_common::Set::new();
     let mut scanned_drops = HashSet::new();
+    let mut virtual_slots = verum_common::Set::new();
     let mut visit_body = |instrs: &[Instruction], function_base: u32, bytecode_offset: usize,
                           out: &mut Reachability, queue: &mut VecDeque<u32>| -> VbcResult<()> {
         for (index, instr) in instrs.iter().enumerate() {
@@ -247,21 +248,29 @@ pub(crate) fn analyze_body_roots<'a>(
                     }
                 }
                 Instruction::New { type_id, .. } | Instruction::NewG { type_id, .. } => {
-                    if out.reachable_type_ids.insert(*type_id) {
-                        // Implicit function edges of a live type:
-                        // drop glue, clone glue, and protocol
-                        // dispatch-table methods can all be invoked
-                        // without a textual call site.
-                        if let Some(td) = type_by_id.get(type_id) {
-                            for f in td
-                                .drop_fn
-                                .iter()
-                                .chain(td.clone_fn.iter())
-                                .chain(td.protocols.iter().flat_map(|p| p.methods.iter()))
+                    // Allocation can entail implicit lifecycle calls. Other
+                    // methods require a dispatch site or a function value.
+                    if out.reachable_type_ids.insert(*type_id)
+                        && let Some(td) = type_by_id.get(type_id)
+                    {
+                        for &f in td.drop_fn.iter().chain(td.clone_fn.iter()) {
+                            push(f, out, queue);
+                        }
+                    }
+                }
+                Instruction::CallV { vtable_slot, .. } => {
+                    // A receiver may arrive via an argument, a foreign call or
+                    // a stored value. Include all providers, even when this
+                    // walk never visits an allocation of their declaring type.
+                    if virtual_slots.insert(*vtable_slot) {
+                        let (protocol, method) =
+                            crate::instruction::virtual_dispatch_indices(*vtable_slot);
+                        for td in &module.types {
+                            if let Some(id) = td.protocols.get(protocol)
+                                .and_then(|table| table.methods.get(method))
+                                .and_then(|&id| resolve(id))
                             {
-                                if out.reachable_ids.insert(*f) {
-                                    queue.push_back(*f);
-                                }
+                                push(id, out, queue);
                             }
                         }
                     }

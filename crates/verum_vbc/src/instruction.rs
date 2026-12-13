@@ -28,6 +28,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::types::TypeRef;
 
+/// Indices in a concrete type's protocol table for a VBC `CallV` operand.
+pub(crate) fn virtual_dispatch_indices(slot: u32) -> (usize, usize) {
+    ((slot >> 16) as usize, (slot & 0xffff) as usize)
+}
+
 /// Register reference.
 ///
 /// Registers are encoded as:

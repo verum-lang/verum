@@ -113,3 +113,47 @@ fn records_copy_only_live_owning_callable_formations() {
         }
     }
 }
+
+#[test]
+fn generic_callback_calls_close_only_in_the_selected_instances() {
+    use verum_vbc::{Instruction, TypeId, TypeRef, mono};
+
+    let original = fixture::generic_field_program();
+    for input in [wire(&original), original] {
+        let graph = mono::module_instantiations(&input).unwrap();
+        let image = mono::monomorphize_minimal(input, &graph).unwrap().module;
+        let generic = image.find_function_by_name("stored.invoke").unwrap();
+        let signature = |id| {
+            let function = image.get_function(id).unwrap();
+            let decoded;
+            let body = if let Some(instructions) = &function.instructions {
+                instructions
+            } else {
+                let start = function.bytecode_offset as usize;
+                let end = start + function.bytecode_length as usize;
+                decoded = verum_vbc::bytecode::decode_instructions(&image.bytecode[start..end]).unwrap();
+                &decoded
+            };
+            body.iter().find_map(|op| match op {
+                Instruction::CallClosureTyped { type_ref, .. } => Some(type_ref.clone()),
+                _ => None,
+            }).expect("indirect call must retain its declared signature")
+        };
+        let open = signature(generic);
+        assert!(image.validate_callable_contract(&open, &open).is_err());
+        let int = TypeRef::Concrete(TypeId::INT);
+        for output in [TypeRef::Concrete(TypeId::BOOL), int.clone()] {
+            let selected = image.specialized_function_id(generic, &[int.clone(), output.clone()]).unwrap();
+            let actual = signature(selected);
+            let expected = TypeRef::Function {
+                is_async: false,
+                params: vec![int.clone()],
+                return_type: Box::new(output),
+                contexts: Default::default(),
+            };
+            assert_eq!(actual, expected);
+            image.validate_callable_contract(&actual, &expected).unwrap();
+            assert!(image.validate_callable_contract(&actual, &open).is_err());
+        }
+    }
+}

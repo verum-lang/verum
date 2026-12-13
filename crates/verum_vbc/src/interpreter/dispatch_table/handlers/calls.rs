@@ -917,9 +917,7 @@ fn resolve_vtable_method(
 ) -> InterpreterResult<FunctionId> {
     use super::super::super::heap::OBJECT_HEADER_SIZE;
 
-    // Extract protocol and method indices from vtable_slot
-    let protocol_index = (vtable_slot >> 16) as usize;
-    let method_index = (vtable_slot & 0xFFFF) as usize;
+    let (protocol_index, method_index) = crate::instruction::virtual_dispatch_indices(vtable_slot);
 
     // Get receiver's runtime type
     let type_id = if recv_val.is_ptr() && !recv_val.is_nil() {

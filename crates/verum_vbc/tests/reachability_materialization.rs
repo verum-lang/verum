@@ -162,3 +162,92 @@ fn unresolved_receiver_evidence_cannot_be_bypassed_by_a_qualified_selector() {
     };
     assert_named_call(&named_call("First.tick", 0, Some(witness)), false);
 }
+
+#[test]
+fn construction_preserves_lifecycle_but_only_dispatch_enters_a_protocol_method() {
+    use verum_vbc::types::{ProtocolId, ProtocolImpl};
+
+    for allocation in [
+        Instruction::New { dst: Reg(0), type_id: RECORD.0, field_count: 0 },
+        Instruction::NewG { dst: Reg(0), type_id: RECORD.0, type_args: vec![Reg(0)] },
+    ] {
+        let mut module = fixture();
+        let owner = module.types.iter_mut().find(|ty| ty.id == RECORD).unwrap();
+        owner.drop_fn = Some(2);
+        owner.clone_fn = Some(5);
+        owner.protocols.push(ProtocolImpl {
+            source_implementation: None,
+            protocol: ProtocolId(701),
+            methods: vec![1, 4],
+            associated_types: Default::default(),
+            application: None,
+            protocol_args_text: Default::default(),
+            type_param_fn_bounds: Default::default(),
+        });
+
+        let body = module.functions[0].instructions.as_mut().unwrap();
+        let dispatch = body.pop().unwrap();
+        body.push(allocation);
+        let built = reachability::analyze(&module).unwrap();
+        assert!(built.reachable_type_ids.contains(&RECORD.0));
+        for id in [2, 5] {
+            assert!(built.reachable_ids.contains(&id), "missing lifecycle function {id}");
+        }
+        for id in [1, 3, 4] {
+            assert!(!built.reachable_ids.contains(&id), "construction reached {id}");
+        }
+
+        // Restoring the original dynamic tick must pull its transitive dependency,
+        // while leaving its neighbour in the same protocol table uncalled.
+        module.functions[0].instructions.as_mut().unwrap().push(dispatch);
+        let called = reachability::analyze(&module).unwrap();
+        assert!(called.reachable_ids.contains(&1));
+        assert!(called.reachable_ids.contains(&3));
+        assert!(!called.reachable_ids.contains(&4));
+    }
+}
+
+#[test]
+fn virtual_call_follows_the_selected_slot_even_for_unconstructed_receivers() {
+    use verum_vbc::types::{ProtocolId, ProtocolImpl};
+
+    let mut module = fixture();
+    for (receiver, implementation) in [(RECORD, 1), (TypeId(701), 2)] {
+        let mut descriptor = TypeDescriptor {
+            id: receiver,
+            kind: TypeKind::Record,
+            ..Default::default()
+        };
+        for (index, slot) in [4, implementation].into_iter().enumerate() {
+            descriptor.protocols.push(ProtocolImpl {
+                source_implementation: None,
+                protocol: ProtocolId(80 + index as u32),
+                methods: vec![5, slot],
+                associated_types: Default::default(),
+                application: None,
+                protocol_args_text: Default::default(),
+                type_param_fn_bounds: Default::default(),
+            });
+        }
+        if receiver == RECORD {
+            let first = module.types.iter_mut().find(|ty| ty.id == RECORD).unwrap();
+            first.protocols = descriptor.protocols;
+        } else {
+            module.types.push(descriptor);
+        }
+    }
+
+    module.functions[0].instructions = Some(List::from_single(Instruction::CallV {
+        dst: Reg(0),
+        receiver: Reg(0),
+        vtable_slot: (1 << 16) | 1,
+        args: RegRange { start: Reg(0), count: 0 },
+    }).into());
+    let reach = reachability::analyze(&module).unwrap();
+    assert!(reach.reachable_type_ids.is_empty());
+    for provider_or_dependency in [1, 2, 3] {
+        assert!(reach.reachable_ids.contains(&provider_or_dependency));
+    }
+    assert!(!reach.reachable_ids.contains(&4), "unrelated protocol");
+    assert!(!reach.reachable_ids.contains(&5), "unrelated method slot");
+}
