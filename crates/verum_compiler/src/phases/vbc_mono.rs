@@ -82,6 +82,11 @@ use verum_vbc::mono::{module_instantiations, MonoPhaseConfig, MonomorphizationPh
 // Monomorphization Phase
 // ============================================================================
 
+enum DiscoveryScope<'a> {
+    Module,
+    Program { expected: Option<&'a str> },
+}
+
 /// VBC monomorphization phase.
 ///
 /// Specializes generic VBC functions with concrete type arguments.
@@ -172,6 +177,22 @@ impl VbcMonomorphizationPhase {
     ///
     /// Returns the monomorphized module on success, or diagnostic errors on failure.
     pub fn monomorphize(&mut self, module: &VbcModule) -> Result<VbcModule, List<Diagnostic>> {
+        self.monomorphize_in(module, DiscoveryScope::Module)
+    }
+
+    pub(crate) fn monomorphize_program(
+        &mut self,
+        module: &VbcModule,
+        expected: Option<&str>,
+    ) -> Result<VbcModule, List<Diagnostic>> {
+        self.monomorphize_in(module, DiscoveryScope::Program { expected })
+    }
+
+    fn monomorphize_in(
+        &mut self,
+        module: &VbcModule,
+        scope: DiscoveryScope<'_>,
+    ) -> Result<VbcModule, List<Diagnostic>> {
         // T1526: CallG is itself an instantiation fact. The optional producer
         // seed table may be empty; the graph's emptiness is the fast path.
         let mut cloned = module.clone();
@@ -233,7 +254,7 @@ impl VbcMonomorphizationPhase {
                 promotion_rate: 0.0,
             },
         };
-        let result = self.process_module(&module_data)?;
+        let result = self.process_module(&module_data, scope)?;
         Ok(result.module)
     }
 
@@ -241,6 +262,7 @@ impl VbcMonomorphizationPhase {
     fn process_module(
         &mut self,
         module_data: &VbcModuleData,
+        scope: DiscoveryScope<'_>,
     ) -> Result<VbcModuleData, List<Diagnostic>> {
         let module = &module_data.module;
 
@@ -282,7 +304,10 @@ impl VbcMonomorphizationPhase {
         // sites that carry a `ConstValue` type argument (see
         // `analyze_function_bytecode`) — through the specializer.  The scan is
         // O(total bytecode) and small next to LLVM lowering.
-        let graph = module_instantiations(module).map_err(|error| {
+        let graph = match scope {
+            DiscoveryScope::Module => module_instantiations(module),
+            DiscoveryScope::Program { expected } => verum_vbc::mono::program_instantiations(module, expected),
+        }.map_err(|error| {
             let mut diagnostics = List::new();
             diagnostics.push(
                 verum_diagnostics::DiagnosticBuilder::error()
@@ -416,7 +441,7 @@ impl CompilationPhase for VbcMonomorphizationPhase {
         let mut processed_modules = List::new();
 
         for module_data in vbc_modules.iter() {
-            let processed = phase.process_module(module_data)?;
+            let processed = phase.process_module(module_data, DiscoveryScope::Module)?;
             processed_modules.push(processed);
         }
 

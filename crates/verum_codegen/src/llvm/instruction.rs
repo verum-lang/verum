@@ -15330,20 +15330,8 @@ fn lower_call_method<'ctx>(
     // An exact source-owned instance declaration is already a dispatch result.
     // Its body must run before any legacy name-based runtime interception. The
     // declaration, not a suffix or a register-layout guess, owns this choice.
-    let source_target = vbc_mod.find_function_by_name(&method_name_str)
-        .and_then(|id| vbc_mod.get_function(id))
-        .filter(|target| {
-            vbc_mod.get_string(target.name) == Some(method_name_str.as_str())
-                && target.has_source_body
-                && target.source_receiver.is_some()
-                && target.source_signature.is_some()
-                && !target.is_generic
-                && target.type_params.is_empty()
-                && target.params.len() == usize::from(args.count) + 1
-                && target.params.first().is_some_and(|parameter| {
-                    vbc_mod.get_string(parameter.name) == Some("self")
-                })
-        });
+    let source_target = vbc_mod.source_instance_method(&method_name_str, args.count)
+        .and_then(|id| vbc_mod.get_function(id));
     let source_target = source_target.or_else(|| {
         vbc_mod.scalar_instance_method(&method_name_str, args.count)
             .and_then(|id| vbc_mod.get_function(id))

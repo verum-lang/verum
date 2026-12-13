@@ -687,3 +687,35 @@ fn main() -> Int {
     vm.run_global_ctors().unwrap();
     assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(73));
 }
+
+#[test]
+fn print_keeps_private_calls_of_supplemental_list_cleanup() {
+    use verum_vbc::mono::{MonoPhaseConfig, MonomorphizationPhase, program_instantiations};
+    let module = print_archive();
+    let chain = ["drop", "clear", "free_buffer", "truncate"].map(|member| {
+        let selector = format!("core.collections.list.List.{member}");
+        let function = module.find_function_by_name(&selector).expect(&selector);
+        let body = module.get_function(function).expect(&selector);
+        assert!(body.has_source_body && body.has_definition(), "{selector}");
+        assert_eq!(module.get_string(body.name), Some(selector.as_str()));
+        (function, selector)
+    });
+    let requests = program_instantiations(&module, None).expect("executable roots");
+    let mut phase = MonomorphizationPhase::new(MonoPhaseConfig {
+        use_stdlib: false,
+        use_cache: false,
+        ..Default::default()
+    });
+    let output = phase.execute(module, &requests).expect("specialize implicit cleanup").module;
+    let entry = output.find_function_by_name("main").expect("program entry");
+    let reach = verum_vbc::reachability::analyze_with_roots(&output, &[entry.0]).unwrap();
+    // List.drop becomes concrete only inside a generic initializer.
+    // Test the witnesses actually emitted by the archive, independent of id order.
+    let drop = output.specializations.iter()
+        .find(|row| row.generic_fn == chain[0].0)
+        .expect("drop specialization");
+    for (generic, selector) in chain {
+        let body = output.specialized_function_id(generic, &drop.type_args).expect(&selector);
+        assert!(reach.reachable_ids.contains(&body.0), "{selector}");
+    }
+}

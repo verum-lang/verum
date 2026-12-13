@@ -165,7 +165,7 @@ impl<'s> CompilationPipeline<'s> {
                 mono
             };
             let mut mono = mono;
-            match mono.monomorphize(&vbc_module) {
+            match mono.monomorphize_program(&vbc_module, entry_name.as_deref()) {
                 Ok(mut mono_module) => {
                     info!(
                         "  Monomorphization complete: {} functions",

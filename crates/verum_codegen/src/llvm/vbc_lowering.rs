@@ -896,21 +896,8 @@ fn coerce_to_i64_for_switch<'ctx>(
 }
 
 
-/// Whether Phase 2 scopes body lowering to the reachable set (T0682).
-///
-/// Split out so the gate cannot be silently disabled by a refactor:
-/// the whole memory saving (82GB -> 5GB on a suite run, measured)
-/// rests on this returning `true` for ordinary program builds.
-///
-///  * `kill_switch` — `VERUM_NO_REACHABILITY_LOWERING=1`, the A/B
-///    escape hatch; when set, lower everything as before.
-///  * `has_entry` — the module declares `main`. Without an entry
-///    point the reachability roots (ctors/dtors/constant-pool refs/
-///    mount aliases) would UNDER-approximate what a library must
-///    export, so library builds lower everything.
-pub(crate) fn scoped_lowering_enabled(kill_switch: bool, has_entry: bool) -> bool {
-    !kill_switch && has_entry
-}
+#[cfg(test)]
+use verum_vbc::reachability::scoped_lowering_enabled;
 
 impl<'ctx> VbcToLlvmLowering<'ctx> {
     /// Create a new VBC → LLVM lowering context.
@@ -1301,10 +1288,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             // missed surfaces as a LOUD undefined symbol at link time
             // rather than as a miscompile. The walk is conservative by
             // contract (over-approximates, never under-approximates).
-            let kill_switch =
-                std::env::var("VERUM_NO_REACHABILITY_LOWERING").as_deref() == Ok("1");
-            let has_entry = entry_index.is_some();
-            if scoped_lowering_enabled(kill_switch, has_entry) {
+            if verum_vbc::reachability::scope_program_bodies(entry_index.is_some()) {
                 if let Some(index) = &self.func_name_index {
                     let _ = index.structural_context_targets.set(Ok(reach.structural_context_targets));
                 }

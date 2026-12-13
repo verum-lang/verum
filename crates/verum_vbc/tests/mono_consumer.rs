@@ -684,3 +684,56 @@ fn module_discovery_rejects_an_unreadable_function_extent_and_truncated_operands
         ));
     }
 }
+
+#[test]
+fn executable_specialization_follows_project_entry_and_implicit_roots() {
+    use verum_vbc::mono::{module_instantiations, program_instantiations};
+    let mut m = VbcModule::new("program".into());
+    let identity = add_function(
+        &mut m, "identity", &[0], vec![generic(0)], generic(0), vec![I::Ret { value: Reg(0) }],
+    );
+    let mut site = |name, ty| add_function(
+        &mut m, name, &[], vec![], concrete(ty),
+        vec![call(identity, vec![concrete(ty)]), I::Ret { value: Reg(1) }],
+    );
+    site("app.main", TypeId::INT);
+    let sibling = site("other.main", TypeId::TEXT);
+    let ctor = site("boot", TypeId::BOOL);
+    m.global_ctors.push((FunctionId(ctor), 0));
+
+    for serialized in [false, true] {
+        if serialized {
+            for f in &mut m.functions { f.instructions = None; }
+        }
+        let program = program_instantiations(&m, Some("app.main")).unwrap();
+        let requests = program.get_instantiations(FunctionId(identity)).unwrap();
+        assert_eq!(requests.len(), 2);
+        for ty in [TypeId::INT, TypeId::BOOL] {
+            assert!(requests.iter().any(|r| r.type_args.as_slice() == [concrete(ty)]));
+        }
+        assert_eq!(module_instantiations(&m).unwrap().len(), 3);
+        assert_eq!(program_instantiations(&m, None).unwrap().len(), 3);
+        assert!(program_instantiations(&m, Some("absent.main")).is_err());
+    }
+    m.global_dtors.push((FunctionId(sibling), 1));
+    assert_eq!(program_instantiations(&m, Some("app.main")).unwrap().len(), 3);
+    m.functions[sibling as usize].bytecode_offset = u32::MAX;
+    m.global_dtors.clear();
+    assert!(program_instantiations(&m, Some("app.main")).is_err());
+}
+
+#[test]
+fn executable_specialization_follows_a_relocated_direct_call() {
+    use verum_vbc::mono::program_instantiations;
+    let mut m = VbcModule::new("program".into());
+    let id = add_function(&mut m, "id", &[0], vec![generic(0)], generic(0), vec![I::Ret { value: Reg(0) }]);
+    let helper = add_function(&mut m, "helper", &[], vec![], concrete(TypeId::INT),
+        vec![call(id, vec![concrete(TypeId::INT)]), I::Ret { value: Reg(1) }]);
+    let main = add_function(&mut m, "main", &[], vec![], concrete(TypeId::INT),
+        vec![I::Call { dst: Reg(0), func_id: 0, args: RegRange { start: Reg(0), count: 0 } },
+             I::Ret { value: Reg(0) }]);
+    m.functions[main as usize].func_id_base = helper;
+    let graph = program_instantiations(&m, None).unwrap();
+    assert_eq!(graph.len(), 1);
+    assert!(graph.get_instantiations(FunctionId(id)).is_some());
+}

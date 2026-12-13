@@ -11,10 +11,9 @@
 //!  `GenCreate` / `NewClosure`) follow the function id; band / stub
 //!  ids are chased through `external_function_names` the same way
 //!  the runtime does (exact name first).
-//!  * `CallM` dispatches by NAME at runtime (with runtime type
-//!  switches over every same-name candidate), so every function
-//!  whose bare method name matches a called method name is kept. This
-//!  function-level walk has no selected receiver proof at each CallM. A
+//!  * A concrete call witness and an exact source selector can identify
+//!  one already emitted body. Without this evidence, method dispatch
+//!  retains every function matching the bare method name. A
 //!  candidate's declared parent identifies its implementation, not whether
 //!  a receiver can arrive through a parameter, foreign call, or stored value.
 //!  Absence of `New`/`NewG` cannot exclude that candidate. A constructed type
@@ -55,6 +54,18 @@ pub struct Reachability {
     pub reachable_type_ids: HashSet<u32>,
     /// Runtime lexical installations reachable from these roots, in declared member order.
     pub structural_context_targets: verum_common::Map<(u32, u16), verum_common::OrderedSet<u32>>,
+}
+
+/// Native specialization and body emission must agree on library and
+/// whole-module builds. Every export remains a potential library entry.
+pub fn scope_program_bodies(has_entry: bool) -> bool {
+    let whole_module = std::env::var("VERUM_NO_REACHABILITY_LOWERING").as_deref() == Ok("1");
+    scoped_lowering_enabled(whole_module, has_entry)
+}
+
+/// Scope only executables with an unambiguous entry unless explicitly disabled.
+pub fn scoped_lowering_enabled(whole_module: bool, has_entry: bool) -> bool {
+    has_entry && !whole_module
 }
 
 /// Compute the conservative reachable set for `module`.
@@ -184,7 +195,7 @@ pub fn analyze_with_roots(module: &VbcModule, extra_roots: &[u32]) -> VbcResult<
             decoded = crate::bytecode::decode_instructions(bytes)?;
             decoded.as_slice()
         };
-        for instr in instrs {
+        for (index, instr) in instrs.iter().enumerate() {
             match instr {
                 Instruction::ProvideContextMethods { ctx_type, receiver, methods, .. } => {
                     for (member, target) in methods.iter().enumerate() {
@@ -229,10 +240,18 @@ pub fn analyze_with_roots(module: &VbcModule, extra_roots: &[u32]) -> VbcResult<
                 | Instruction::CallG { func_id, .. }
                 | Instruction::GenCreate { func_id, .. }
                 | Instruction::Spawn { func_id, .. } => {
-                    if let Some(rid) = resolve(*func_id) {
-                        if out.reachable_ids.insert(rid) {
-                            queue.push_back(rid);
+                    // An imported function can still carry entry-local
+                    // operands before specialization rewrites its calls.
+                    if let Some(id) = module.resolve_band_id(*func_id) {
+                        push(id.0, out, queue);
+                    } else if crate::stub_ranges::is_stub_id(*func_id)
+                        || crate::stub_ranges::is_xmod_name_reference(*func_id)
+                    {
+                        if let Some(id) = resolve(*func_id) {
+                            push(id, out, queue);
                         }
+                    } else if let Some(id) = func_id.checked_add(f.func_id_base).and_then(resolve) {
+                        push(id, out, queue);
                     }
                 }
                 Instruction::New { type_id, .. } | Instruction::NewG { type_id, .. } => {
@@ -255,8 +274,23 @@ pub fn analyze_with_roots(module: &VbcModule, extra_roots: &[u32]) -> VbcResult<
                         }
                     }
                 }
-                Instruction::CallM { method_id, .. } => {
-                    if let Some(name) = module.strings.get(crate::types::StringId(*method_id)) {
+                Instruction::CallM { method_id, args, .. } => {
+                    let method = crate::types::StringId(*method_id);
+                    // Only an adjacent witness can select a source body.
+                    // A qualified spelling by itself is insufficient evidence.
+                    if let Some(Instruction::SetCallWitness { type_args }) = index.checked_sub(1).map(|i| &instrs[i])
+                        && let Ok(Some((generic, arguments))) =
+                            module.witnessed_source_method(method, args.count, type_args)
+                        && let Some(id) = module.specialized_function_id(generic, &arguments)
+                        && let Some(target) = module.get_function(id)
+                        && (target.params.len() == usize::from(args.count)
+                            || module.get_string(target.name).is_some_and(|name|
+                                module.source_instance_method(name, args.count) == Some(id)))
+                    {
+                        push(id.0, out, queue);
+                        continue;
+                    }
+                    if let Some(name) = module.strings.get(method) {
                         // Dispatch tokens like `dyn:Proto.method` and
                         // qualified spellings both floor to the bare
                         // method segment.

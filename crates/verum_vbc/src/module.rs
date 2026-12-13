@@ -1694,6 +1694,26 @@ impl VbcModule {
         bodies.next().is_none().then_some(target)
     }
 
+    /// Identify an exact source-owned instance before name-based native
+    /// dispatch. Reachability uses the same receiver and arity evidence.
+    pub fn source_instance_method(&self, selector: &str, argc: u8) -> Option<FunctionId> {
+        self.find_function_by_name(selector)
+            .and_then(|id| self.get_function(id))
+            .filter(|target| {
+                self.get_string(target.name) == Some(selector)
+                    && target.has_source_body
+                    && target.source_receiver.is_some()
+                    && target.source_signature.is_some()
+                    && !target.is_generic
+                    && target.type_params.is_empty()
+                    && target.params.len() == usize::from(argc) + 1
+                    && target.params.first().is_some_and(|parameter| {
+                        self.get_string(parameter.name) == Some("self")
+                    })
+            })
+            .map(|target| target.id)
+    }
+
     /// Resolve a source instance method encoded with the short spelling of a scalar.
     /// A competing declaration requires an exact selector from the producer.
     pub fn scalar_instance_method(&self, selector: &str, argc: u8) -> Option<FunctionId> {

@@ -141,9 +141,42 @@ pub(super) fn call_target(module: &VbcModule, raw: u32, base: u32) -> Option<Fun
 /// Collect the concrete roots for a complete module, including declared
 /// specializations and call-site witnesses in decoded or serialized bodies.
 pub fn module_instantiations(module: &VbcModule) -> Result<InstantiationGraph, MonoPhaseError> {
+    collect_instantiations(module, None)
+}
+
+/// Use the same entry and conservative implicit roots as executable lowering.
+/// Library consumers must continue to consider every potential export.
+pub fn program_instantiations(
+    module: &VbcModule,
+    expected: Option<&str>,
+) -> Result<InstantiationGraph, MonoPhaseError> {
+    let entry = match module.entry_main_for(expected) {
+        crate::module::EntryMain::Unique { index } => Some(module.functions[index].id.0),
+        verdict if expected.is_some() => {
+            return Err(super::SpecializationError::InvalidWitness(
+                format!("cannot resolve project entry {expected:?}: {verdict:?}"),
+            ).into());
+        }
+        _ => None,
+    };
+    if !crate::reachability::scope_program_bodies(entry.is_some()) {
+        return module_instantiations(module);
+    }
+    let reach = crate::reachability::analyze_with_roots(module, entry.as_slice())
+        .map_err(|error| super::SpecializationError::InvalidWitness(
+            format!("cannot determine executable roots: {error}"),
+        ))?;
+    collect_instantiations(module, Some(&reach))
+}
+
+fn collect_instantiations(
+    module: &VbcModule,
+    reach: Option<&crate::reachability::Reachability>,
+) -> Result<InstantiationGraph, MonoPhaseError> {
+    let live = |id: FunctionId| reach.is_none_or(|r| r.reachable_ids.contains(&id.0));
     let mut graph = InstantiationGraph::new();
     let limit = MonoPhaseConfig::default().max_instantiations;
-    for entry in &module.specializations {
+    for entry in module.specializations.iter().filter(|entry| live(entry.generic_fn)) {
         if let Some(declaration) = module.get_function(entry.generic_fn)
             && let Some(args) = canonical_type_args(declaration, &entry.type_args)
         {
@@ -167,6 +200,14 @@ pub fn module_instantiations(module: &VbcModule) -> Result<InstantiationGraph, M
                 .map_err(|error| invalid(format!("cannot decode body of {:?}: {error}", function.id)))?;
             &decoded
         };
+        // Decode every body and check the shape budget for every witness.
+        // Unreachable call sites cannot request executable specializations.
+        if !live(function.id) {
+            for instruction in body {
+                validate_instruction_witness(instruction)?;
+            }
+            continue;
+        }
         discover_with_limit(module, body, function.func_id_base, &mut graph, limit)
             .map_err(|error| witness_in_caller(module, function.id, &[], error))?;
     }
@@ -215,6 +256,29 @@ pub fn discover_call_instantiations(
     discover_with_limit(module, instructions, function_base, graph, MonoPhaseConfig::default().max_instantiations)
 }
 
+fn validate_instruction_witness(instr: &Instruction) -> Result<(), MonoPhaseError> {
+    // Oversized evidence is an error even if its last leaf would make
+    // the call generic. Check before canonicalization can defer the edge.
+    let operands = match instr {
+        Instruction::CallG { type_args, .. } | Instruction::SetCallWitness { type_args } => type_args.as_slice(),
+        Instruction::NewClosure { lexical_types, .. }
+        | Instruction::Spawn { lexical_types, .. } => lexical_types.as_slice(),
+        Instruction::BindProtocolReceiver { receiver, application } => {
+            super::substitution::validate_witness_shape(application).map_err(super::SpecializationError::from)?;
+            std::slice::from_ref(receiver)
+        }
+        Instruction::CallClosureTyped { type_ref, .. } | Instruction::BindMethodReceiver { type_ref } | Instruction::DropTyped { type_ref, .. }
+        | Instruction::HeapSlot { type_ref, .. } =>
+            std::slice::from_ref(type_ref),
+        Instruction::ProvideContextMethods { receiver, .. } => std::slice::from_ref(receiver),
+        _ => return Ok(()),
+    };
+    for ty in operands {
+        super::substitution::validate_witness_shape(ty).map_err(super::SpecializationError::from)?;
+    }
+    Ok(())
+}
+
 pub(super) fn discover_with_limit(
     module: &VbcModule,
     instructions: &[Instruction],
@@ -223,25 +287,7 @@ pub(super) fn discover_with_limit(
     limit: usize,
 ) -> Result<(), MonoPhaseError> {
     for (index, instr) in instructions.iter().enumerate() {
-        // Oversized evidence is an error even if its last leaf would make
-        // the call generic. Check before canonicalization can defer the edge.
-        let operands = match instr {
-            Instruction::CallG { type_args, .. } | Instruction::SetCallWitness { type_args } => type_args.as_slice(),
-            Instruction::NewClosure { lexical_types, .. }
-            | Instruction::Spawn { lexical_types, .. } => lexical_types.as_slice(),
-            Instruction::BindProtocolReceiver { receiver, application } => {
-                super::substitution::validate_witness_shape(application).map_err(super::SpecializationError::from)?;
-                std::slice::from_ref(receiver)
-            }
-            Instruction::CallClosureTyped { type_ref, .. } | Instruction::BindMethodReceiver { type_ref } | Instruction::DropTyped { type_ref, .. }
-            | Instruction::HeapSlot { type_ref, .. } =>
-                std::slice::from_ref(type_ref),
-            Instruction::ProvideContextMethods { receiver, .. } => std::slice::from_ref(receiver),
-            _ => continue,
-        };
-        for ty in operands {
-            super::substitution::validate_witness_shape(ty).map_err(super::SpecializationError::from)?;
-        }
+        validate_instruction_witness(instr)?;
         if let Instruction::ProvideContextMethods { ctx_type, receiver, methods, .. } = instr
             && concrete(receiver) {
             let context = module.structural_context(*ctx_type)

@@ -4247,6 +4247,10 @@ fn compute_merge_keep_sets(
     // dispatch tiers could legitimately pick.  Presence-only guarantee:
     // over-keeping is safe (the merge remap still routes dispatch);
     // under-keeping is the defect class this closes.
+    // Auxiliary groups can contain private callees of Drop/Clone and
+    // implementation bodies. Retain their full source selector only.
+    // Publishing a short alias would enlarge unrelated dispatch sets.
+    let mut auxiliary_methods = Map::<Text, List<(usize, u32)>>::new();
     let mut methods_by_suffix2: HashMap<String, Vec<(usize, u32)>> = HashMap::new();
     let mut methods_by_bare: HashMap<String, Vec<(usize, u32)>> = HashMap::new();
     for (idx, (_entry_name, module)) in decoded.iter().enumerate() {
@@ -4261,6 +4265,14 @@ fn compute_merge_keep_sets(
             if let Some(n) = name_by_id.get(&f.name) {
                 fn_name_by_id.insert(f.id.0, *n);
                 let segs: Vec<&str> = n.split('.').collect();
+                if idx >= primary && f.has_source_body && f.has_definition()
+                    && f.source_receiver.is_some() && f.source_signature.is_some()
+                    && let Some(origin) = f.origin_module.and_then(|id| module.get_string(id))
+                    && !origin.is_empty()
+                    && n.strip_prefix(origin).is_some_and(|tail| tail.starts_with('.'))
+                {
+                    auxiliary_methods.entry(Text::from(*n)).or_default().push((idx, f.id.0));
+                }
                 if idx < primary && segs.len() >= 2 {
                     let suffix2 =
                         format!("{}.{}", segs[segs.len() - 2], segs[segs.len() - 1]);
@@ -4786,6 +4798,11 @@ fn compute_merge_keep_sets(
                     if let Some(raw) =
                         aux[idx].name_by_id.get(&StringId(*method_id)).copied()
                     {
+                        if let Some(targets) = auxiliary_methods.get_borrowed(raw) {
+                            for &(entry, id) in targets {
+                                push_fn!(entry, id);
+                            }
+                        }
                         let name = raw
                             .strip_prefix("dyn:")
                             .or_else(|| raw.strip_prefix("ctx:"))
