@@ -690,7 +690,13 @@ fn main() -> Int {
 
 #[test]
 fn print_keeps_private_calls_of_supplemental_list_cleanup() {
-    use verum_vbc::mono::{MonoPhaseConfig, MonomorphizationPhase, program_instantiations};
+    use verum_vbc::{
+        Instruction,
+        mono::{
+            InstantiationGraph, MonoPhaseConfig, MonomorphizationPhase,
+            discover_call_instantiations, program_instantiations,
+        },
+    };
     let module = print_archive();
     let chain = ["drop", "clear", "free_buffer", "truncate"].map(|member| {
         let selector = format!("core.collections.list.List.{member}");
@@ -709,13 +715,73 @@ fn print_keeps_private_calls_of_supplemental_list_cleanup() {
     let output = phase.execute(module, &requests).expect("specialize implicit cleanup").module;
     let entry = output.find_function_by_name("main").expect("program entry");
     let reach = verum_vbc::reachability::analyze_with_roots(&output, &[entry.0]).unwrap();
-    // List.drop becomes concrete only inside a generic initializer.
-    // Test the witnesses actually emitted by the archive, independent of id order.
-    let drop = output.specializations.iter()
-        .find(|row| row.generic_fn == chain[0].0)
-        .expect("drop specialization");
-    for (generic, selector) in chain {
-        let body = output.specialized_function_id(generic, &drop.type_args).expect(&selector);
-        assert!(reach.reachable_ids.contains(&body.0), "{selector}");
+
+    let instructions = |function: &verum_vbc::module::FunctionDescriptor| {
+        let start = function.bytecode_offset as usize;
+        let body = &output.bytecode[start..start + function.bytecode_length as usize];
+        verum_vbc::bytecode::decode_instructions(body).expect("compiled instruction stream")
+    };
+
+    // Specialization may also retain receipts for dead functions. Determine
+    // the required List.drop witnesses from the reachable destruction sites,
+    // independently of the order (or presence) of their specialized bodies.
+    let mut cleanup = InstantiationGraph::new();
+    for function in output
+        .functions
+        .iter()
+        .filter(|f| reach.reachable_ids.contains(&f.id.0))
+    {
+        for op in instructions(function) {
+            if matches!(
+                op,
+                Instruction::DropTyped { .. } | Instruction::HeapSlot { .. }
+            ) {
+                discover_call_instantiations(
+                    &output,
+                    std::slice::from_ref(&op),
+                    function.func_id_base,
+                    &mut cleanup,
+                )
+                .expect("implicit cleanup site");
+            }
+        }
+    }
+    let required = cleanup
+        .get_instantiations(chain[0].0)
+        .expect("reachable List destruction");
+    assert!(!required.is_empty());
+    for request in required {
+        let args = &request.type_args;
+        let [drop, clear, _, _] = chain.each_ref().map(|(generic, selector)| {
+            let id = output
+                .specialized_function_id(*generic, args)
+                .unwrap_or_else(|| panic!("missing {selector} for {args:?}"));
+            assert!(
+                reach.reachable_ids.contains(&id.0),
+                "unreachable {selector} for {args:?}"
+            );
+            let body = output.get_function(id).expect("specialized cleanup body");
+            let mut calls = InstantiationGraph::new();
+            discover_call_instantiations(
+                &output,
+                &instructions(body),
+                body.func_id_base,
+                &mut calls,
+            )
+            .expect("specialized cleanup calls");
+            calls
+        });
+        // A second caller cannot mask a missing edge in the cleanup chain.
+        for (caller, (generic, selector)) in
+            [(&drop, &chain[1]), (&drop, &chain[2]), (&clear, &chain[3])]
+        {
+            assert!(
+                caller
+                    .all_instantiations()
+                    .iter()
+                    .any(|target| target.function_id == *generic && target.type_args == *args),
+                "missing call to {selector} for {args:?}"
+            );
+        }
     }
 }
