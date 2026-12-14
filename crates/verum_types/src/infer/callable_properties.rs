@@ -763,6 +763,10 @@ struct CallInstance {
     /// The matching producer is independently checked with retire_result.
     /// Include this fact in the visited specialization key.
     retired_slot: bool,
+    /// Concrete input declarations available in the checked caller's scope.
+    /// A declaration key is not a proof of cleanup. Specializations that
+    /// need it must discharge the ordinary obligation in that same scope.
+    caller_records: List<(usize, Text)>,
     /// An ordinary call has a contextual result. Implicit protocol calls
     /// obtain their result from the checked implementation and its receiver.
     result: Option<Type>,

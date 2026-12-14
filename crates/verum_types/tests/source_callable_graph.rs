@@ -1562,3 +1562,51 @@ fn explicit_slot_retirement_tracks_the_selected_owner_not_the_consumer_name() {
         assert_callback_check(graph, accepts, &format!("{program} / {cleanup} / {sink} / {returned}"));
     }
 }
+
+#[test]
+fn generic_cleanup_uses_the_declaring_scope_of_each_value_argument() {
+    let protocol = "public type Drop is protocol { fn drop(&mut self); };";
+    let client = "mount provider.run; fn check() { let required: fn(Int) -> Int = run; }";
+    for (visibility, action, cleanup, sink, accepted) in [
+        ("", "retire(slot, line);", "", "", true),
+        ("public", "retire(line, slot);", "", "", true),
+        ("", "retire(line, slot);", "self.line = self.line + 1;", "", true),
+        ("", "retire(slot, line);", "later();", "", false),
+        ("", "retire(line, slot);", r#"@intrinsic("syscall0", 1);"#, "", false),
+        ("", "retire(slot, line);", "", "wait_for_value();", false),
+        ("", "retire(slot, line); retire(line, pending);", "", "", false),
+        ("", "retire(pending, slot);", "", "", false),
+    ] {
+        let endpoint = format!(r#"
+            type Slot is {{ line: Int }};
+            async fn wait_for_value() {{}}
+            public fn retire<A, B>(first: A, second: B) {{ {sink} }}
+        "#);
+        let late = if action.contains("pending") {
+            "let pending = Pending { line };"
+        } else {
+            ""
+        };
+        let provider = format!(r#"
+            mount core.base.protocols.Drop;
+            mount endpoint.retire;
+            async fn later() {{}}
+            type Token is {{ line: Int }};
+            implement Drop for Token {{ fn drop(&mut self) {{ {cleanup} }} }}
+            {visibility} type Slot is {{ token: Token }};
+            type Pending is {{ line: Int }};
+            implement Drop for Pending {{ fn drop(&mut self) {{ later(); }} }}
+            public fn run(line: Int) -> Int {{
+                let slot = Slot {{ token: Token {{ line }} }};
+                {late}
+                {action}
+                7
+            }}
+        "#);
+        let graph = registry(&[
+            ("core.base.protocols", protocol), ("endpoint", &endpoint),
+            ("provider", &provider), ("client", client),
+        ]);
+        assert_callback_check(graph, accepted, &format!("{visibility} / {action} / {cleanup} / {sink}"));
+    }
+}

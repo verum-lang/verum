@@ -406,6 +406,7 @@ impl TypeChecker {
         );
         let instance = CallInstance {
             retired_slot: false,
+            caller_records: List::new(),
             default_arguments: List::new(),
             supplied_arguments: 0,
             protocol_arguments: List::new(),

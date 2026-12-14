@@ -121,6 +121,7 @@ impl TypeChecker {
             .map(|ty| self.unifier.apply(ty));
         let instance = CallInstance {
             retired_slot: false,
+            caller_records: List::new(),
             default_arguments: List::new(),
             supplied_arguments: arguments.len(),
             protocol_arguments: self.borrowed_protocol_arguments(arguments, &params),
@@ -396,6 +397,7 @@ impl TypeChecker {
         };
         let mut instance = CallInstance {
             retired_slot: false,
+            caller_records: List::new(),
             default_arguments: List::new(),
             supplied_arguments: params.len(),
             protocol_arguments: List::new(),
@@ -556,6 +558,7 @@ impl TypeChecker {
                 ));
             }
             let (nested, default_parameters) = &checked_bodies[&checked_item];
+            let mut caller_cleanup = List::new();
             if !checker.collect_callable_evidence(
                 &declaration,
                 &specialization.0,
@@ -563,10 +566,17 @@ impl TypeChecker {
                 nested,
                 default_parameters,
                 &mut pending,
+                &mut caller_cleanup,
             ) {
                 tracing::debug!(target: "verum_types::callable_contract", %owner, name = %declaration.name.name,
                     "selected source body retains an open callback contract");
                 return false;
+            }
+            for (caller, ty, site) in caller_cleanup {
+                let Some(scope) = prepared.get_mut(&caller) else { return false; };
+                if !scope.checker.storage_cleanup(&ty, site, Some(&mut pending)) {
+                    return false;
+                }
             }
             visited
                 .entry(key)
@@ -1428,6 +1438,7 @@ impl TypeChecker {
         nested: &[CallObligation],
         default_parameters: &[Type],
         pending: &mut List<CallObligation>,
+        caller_cleanup: &mut List<(Text, Type, Span)>,
     ) -> bool {
         let Some(body) = &function.body else {
             return false;
@@ -1544,6 +1555,15 @@ impl TypeChecker {
                 slot_environment = retire_result && result.is_some_and(|ty|
                     self.returns_initialized_callable_slot(function, &formal, ty).is_some());
                 retired.extend(captures.iter().map(|ty| (ty.clone(), parameter.span)));
+            } else if let Some(index) = index
+                && let Some((_, caller)) = instance.caller_records.iter().find(|(input, _)| *input == index)
+                && self.returned_input_type_matches(&formal, actual)
+                && let Some((name, [])) = self.conversion_nominal_head(&formal)
+                && !self.source_type_registration.is_completed(&name)
+            {
+                // The generic body has no lexical access to the concrete
+                // declaration. Its caller owns both the fields and Drop.
+                caller_cleanup.push((caller.clone(), formal, parameter.span));
             } else {
                 retired.push((formal, parameter.span));
             }
@@ -1615,6 +1635,18 @@ impl TypeChecker {
         }
         for call in pending.iter_mut().skip(first) {
             call.instance.specialize(&matcher);
+            if call.target.0 == self.current_module_path { continue; }
+            let instance = &mut call.instance;
+            for (index, ty) in instance.parameters.iter().take(instance.supplied_arguments).enumerate() {
+                let Some((name, [])) = self.conversion_nominal_head(ty) else { continue; };
+                if let Some(declaration) = self.source_type_registration.completed_declaration(&name)
+                    && declaration.generics.is_empty()
+                    && matches!(declaration.body, verum_ast::TypeDeclBody::Record(_))
+                    && name == Self::source_type_declaration_key(&self.current_module_path, &declaration.name.name)
+                {
+                    instance.caller_records.push((index, self.current_module_path.clone()));
+                }
+            }
         }
         if members.len() > MAX_SOURCE_CALL_STEPS.saturating_sub(pending.len()) { return false; }
         for (span, inputs) in members {
@@ -1654,6 +1686,7 @@ impl TypeChecker {
             else { return None; };
         let instance = CallInstance {
             retired_slot: false,
+            caller_records: List::new(),
             default_arguments: List::new(),
             supplied_arguments: arguments.len(),
             protocol_arguments: self.borrowed_protocol_arguments(arguments, &params),
