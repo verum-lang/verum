@@ -396,7 +396,7 @@ fn source_errors_with_metadata(metadata: CoreMetadata, source: &str, eager: bool
     errors.extend(checker.take_deferred_errors());
     // The driver retains the source errors for every rendered diagnostic.
     assert_eq!(checker.diagnostic_sources().len(), checker.diagnostics().len());
-    errors.extend(checker.diagnostic_sources);
+    errors.extend(checker.diagnostic_sources.into_errors());
     errors
 }
 

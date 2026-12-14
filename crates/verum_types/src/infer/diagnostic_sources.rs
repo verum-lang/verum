@@ -15,6 +15,11 @@ impl DiagnosticSources {
         &self.errors
     }
 
+    #[cfg(test)]
+    pub(super) fn into_errors(self) -> List<TypeError> {
+        self.errors
+    }
+
     pub(super) fn push(&mut self, diagnostics: &mut List<Diagnostic>, error: TypeError) {
         self.positions.push(diagnostics.len());
         diagnostics.push(error.to_diagnostic());
