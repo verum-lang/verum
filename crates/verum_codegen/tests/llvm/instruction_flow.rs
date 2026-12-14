@@ -347,3 +347,33 @@ fn lexical_context_cleanup_uses_reachable_paths() {
     let err = flow(&join).unwrap().check_context_scopes(&join).unwrap_err();
     assert!(err.to_string().contains("incompatible lexical context scopes"));
 }
+
+#[test]
+fn an_opaque_operation_only_blocks_projections_it_can_reach() {
+    use verum_vbc::{array_storage::ArrayResultFact, instruction::{CbgrSubOpcode, MemSubOpcode}};
+    let project = I::CbgrExtended {
+        sub_op: CbgrSubOpcode::RefSlice.to_byte(), operands: vec![6, 3, 2, 1, 1, 1],
+    };
+    // This invalid register range cannot be given a decoded operand role.
+    let opaque = I::Unpack { dst_start: Reg(u16::MAX), tuple: Reg(4), count: 2 };
+    let inputs = |tail: &[I]| {
+        let mut body = List::from_iter([
+            I::LoadI { dst: Reg(1), value: 4 },
+            I::LoadI { dst: Reg(2), value: 0 },
+            I::MemExtended { sub_op: MemSubOpcode::NewByteArray.to_byte(), operands: vec![3, 1, 2] },
+        ]);
+        body.extend_from_slice(tail);
+        body.push(I::RetV);
+        flow(&body).unwrap().packed_projections(&body).unwrap()
+    };
+    let known = inputs(&[project.clone(), opaque.clone(), project.clone()]);
+    let bytes = ArrayResultFact::Packed { width: 1, float: false, count: 4 };
+    assert_eq!(known.get(&3), Some(&(Reg(3), Some(bytes))));
+    assert!(!known.contains_key(&5));
+
+    let jump = |offset| I::JmpIf { cond: Reg(0), offset };
+    assert!(inputs(&[project.clone(), opaque.clone(), jump(-2)]).is_empty());
+    assert!(inputs(&[jump(2), opaque.clone(), project.clone()]).is_empty());
+    let separate = inputs(&[jump(3), opaque, I::RetV, project]);
+    assert_eq!(separate.get(&6), Some(&(Reg(3), Some(bytes))));
+}

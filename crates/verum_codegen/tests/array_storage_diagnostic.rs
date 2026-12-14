@@ -367,3 +367,81 @@ fn protected_array_analysis_has_a_body_budget() {
         Err(LlvmLoweringError::UnprovenArrayStorage(_))
     ));
 }
+
+const REPORT_BYTE: &str = r#"
+fn read_bytes(bytes: &[Byte; 4]) -> Byte { bytes[2] }
+
+fn main() {
+    let bytes: [Byte; 4] = [1, 2, 4, 8];
+    assert_eq(read_bytes(&bytes), 4);
+    print("application-ok");
+}
+"#;
+
+const REPORT_LOOP: &str = r#"
+fn read_bytes(bytes: &[Byte; 4]) -> Byte {
+    let mut bits: Byte = 0;
+    let mut i: Int = 0;
+    while i < 4 { bits = bits | bytes[i]; i = i + 1; }
+    bits
+}
+
+fn main() {
+    let bytes: [Byte; 4] = [1, 2, 4, 8];
+    assert_eq(read_bytes(&bytes), 15);
+    print("application-ok");
+}
+"#;
+
+#[test]
+fn reporting_after_a_byte_borrow_preserves_the_selected_carrier() {
+    for source in [REPORT_BYTE, REPORT_LOOP] {
+        lower(&image(source)).expect("the report cannot reach the earlier borrow");
+    }
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn a_native_borrow_can_be_checked_before_printing_the_result() {
+    for source in [REPORT_BYTE, REPORT_LOOP] {
+        let output = source_image::execute_module(source_image::module(source), |_| {});
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, b"application-ok\n");
+    }
+}
+
+#[test]
+fn copying_a_byte_must_not_read_or_replace_the_borrowed_cell() {
+    use verum_vbc::{Reg, TypeId, TypeRef};
+    let original = image(REPORT_BYTE);
+    let reader = original.find_function_by_name("read_bytes").unwrap();
+    for change in ["source", "destination", "non-scalar"] {
+        let mut module = original.clone();
+        let body = module.functions[reader.0 as usize]
+            .instructions
+            .as_mut()
+            .unwrap();
+        let copy = body
+            .iter_mut()
+            .find(|op| matches!(op, Instruction::CloneTyped { .. }))
+            .unwrap();
+        let Instruction::CloneTyped { src, dst, type_ref } = copy else {
+            unreachable!()
+        };
+        assert_eq!(*type_ref, TypeRef::Concrete(TypeId::U8));
+        match change {
+            "source" => *src = Reg(0),
+            "destination" => *dst = Reg(0),
+            "non-scalar" => *type_ref = TypeRef::Concrete(TypeId::TEXT),
+            _ => unreachable!(),
+        }
+        let err = lower(&module).expect_err(change);
+        let LlvmLoweringError::UnprovenArrayStorage(detail) = err else {
+            panic!("{change}: {err}")
+        };
+        assert!(
+            detail.starts_with("read_bytes while checking parameters:"),
+            "{change}: {detail}"
+        );
+    }
+}

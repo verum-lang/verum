@@ -79,7 +79,7 @@ impl InstructionFlow {
         let cleanups = super::unwind_cleanup_ranges(body);
         for (pc, op) in body.iter().enumerate() {
             if !self.reachable[pc] {
-                operations.push(Operands::default());
+                operations.push(None);
                 continue;
             }
             // A compiler cleanup ends in rethrow and has no normal successor.
@@ -92,7 +92,12 @@ impl InstructionFlow {
                 _ => false,
             };
             let Some(operands) = (if cleanup_control { Some(Operands::default()) } else { Operands::decode(op) }) else {
-                return Ok(inputs);
+                // An opaque instruction may expose any place. Its successors
+                // cannot acquire new authority, even from a fresh allocation.
+                // Earlier projections are unaffected unless a path leads back.
+                local.clear();
+                operations.push(None);
+                continue;
             };
             if self.starts.binary_search(&pc).is_ok() {
                 local.clear();
@@ -108,15 +113,24 @@ impl InstructionFlow {
             if operands.takes_places {
                 exposed.extend(operands.escapes.iter().copied());
             }
-            operations.push(operands);
+            operations.push(Some(operands));
         }
         self.propagate(
             body,
-            Slots::new(),
-            &Slots::new(),
-            |block, slots| {
+            Some(Slots::new()),
+            &None,
+            |block, state| {
                 for pc in block {
-                    let op = &operations[pc];
+                    let Some(op) = &operations[pc] else {
+                        *state = None;
+                        continue;
+                    };
+                    let Some(slots) = state.as_mut() else {
+                        // Retract a tentative result if a later predecessor
+                        // reaches this block through an opaque instruction.
+                        inputs.remove(&pc);
+                        continue;
+                    };
                     if let Some(source) = op.projection {
                         if let Some(origin) = slots.get(&source) {
                             let shape = origin.exact.checked_ilog2()
@@ -166,7 +180,14 @@ impl InstructionFlow {
                     }
                 }
             },
-            merge,
+            |previous, incoming| match (previous.as_mut(), incoming) {
+                (Some(prior), Some(next)) => merge(prior, next),
+                (Some(_), None) => {
+                    *previous = None;
+                    true
+                }
+                (None, _) => false,
+            },
         )?;
         Ok(inputs)
     }

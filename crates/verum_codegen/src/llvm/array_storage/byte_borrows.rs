@@ -54,6 +54,9 @@ pub(super) fn required(body: &[I], parameters: &[ParamDescriptor]) -> Maybe<Map<
             | I::LoadUnit { .. }
             | I::LoadTrue { .. }
             | I::LoadFalse { .. }
+            // Returning a byte place by value emits an explicit scalar
+            // copy. Neither operand may alias a borrowed parameter.
+            | I::CloneTyped { type_ref: TypeRef::Concrete(TypeId::U8), .. }
             | I::GetE { .. }
             | I::CmpI { .. }
             | I::CmpU { .. }
