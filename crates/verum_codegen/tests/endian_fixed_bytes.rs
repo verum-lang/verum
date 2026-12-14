@@ -1,7 +1,7 @@
 //! T1698: native numeric endian producers and consumers share fixed byte storage.
 //! The JIT uses a bounded host allocation substrate; this is not an AOT or
 //! allocator-lifecycle acceptance test. Production lowering and helpers are real.
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use verum_codegen::llvm::{LoweringConfig, VbcToLlvmLowering};
 use verum_common::{Heap, List, Set, Text};
 use verum_fast_parser::Parser;
@@ -21,17 +21,58 @@ use verum_vbc::{
     serialize::serialize_module,
 };
 
+struct Allocation {
+    size: u64,
+    words: Heap<[u64]>,
+}
+
 thread_local! {
-    static ALLOCATIONS: RefCell<List<Heap<[u64]>>> = RefCell::new(List::new());
+    static ALLOCATIONS: RefCell<List<Allocation>> = RefCell::new(List::new());
+    static RELEASES: Cell<usize> = const { Cell::new(0) };
 }
 extern "C" fn allocate(size: u64) -> *mut u64 {
     assert!(size <= 4096, "bounded endian fixture allocation");
     ALLOCATIONS.with(|allocations| {
         let mut bytes = List::from_elem(0u64, size.max(8).div_ceil(8) as usize).into_boxed_slice();
         let pointer = bytes.as_mut_ptr();
-        allocations.borrow_mut().push(bytes);
+        allocations
+            .borrow_mut()
+            .push(Allocation { size, words: bytes });
         pointer
     })
+}
+
+// The JIT fixture must retire its own storage. The platform release
+// routine would unmap pages belonging to the host allocator.
+fn retire(pointer: *const u64, size: u64) -> bool {
+    ALLOCATIONS.with(|allocations| {
+        let mut live = allocations.borrow_mut();
+        let Some(index) = live
+            .iter()
+            .position(|a| a.size == size && a.words.as_ptr() == pointer)
+        else {
+            return false;
+        };
+        live.swap_remove(index);
+        true
+    })
+}
+
+extern "C" fn release(pointer: *const u64, size: u64) {
+    assert!(
+        retire(pointer, size),
+        "unknown JIT fixture release {pointer:p} ({size} bytes)"
+    );
+    RELEASES.set(RELEASES.get() + 1);
+}
+
+#[test]
+fn fixture_release_requires_the_live_owner_and_requested_size() {
+    let pointer = allocate(9);
+    assert!(!retire(pointer, 16));
+    assert!(!retire(pointer.wrapping_add(1), 9));
+    assert!(retire(pointer, 9));
+    assert!(!retire(pointer, 9));
 }
 
 fn source(source: &str) -> VbcModule {
@@ -67,12 +108,13 @@ fn reachable_ir(module: &Module, root: &str) -> Text {
         }
     }
     text.push_str(
-        "declare ptr @verum_cbgr_allocate(i64)\ndeclare ptr @verum_checked_malloc(i64)\n",
+        "declare ptr @verum_cbgr_allocate(i64)\ndeclare ptr @verum_checked_malloc(i64)\ndeclare void @verum_os_free(ptr, i64)\n",
     );
     let mut pending: List<Text> = [Text::from(root)].into_iter().collect();
     let mut seen: Set<Text> = [
         Text::from("verum_cbgr_allocate"),
         Text::from("verum_checked_malloc"),
+        Text::from("verum_os_free"),
     ]
     .into_iter()
     .collect();
@@ -181,6 +223,11 @@ fn native_case_with_ir(
                 allocate as *const () as usize,
             );
         }
+        engine.add_global_mapping(
+            &executable.get_function("verum_os_free").unwrap(),
+            release as *const () as usize,
+        );
+        RELEASES.set(0);
         check(&engine);
         ALLOCATIONS.with(|allocations| allocations.borrow_mut().clear());
     }
@@ -204,17 +251,17 @@ fn packed_result(body: &str, declarations: &str, expected: &[u8]) {
             let allocations = allocations.borrow();
             let allocation = allocations
                 .iter()
-                .find(|allocation| allocation.as_ptr() as *const u8 == pointer)
+                .find(|allocation| allocation.words.as_ptr() as *const u8 == pointer)
                 .unwrap_or_else(|| {
                     panic!(
                         "result {pointer:p} outside live allocations {:?}",
                         allocations
                             .iter()
-                            .map(|value| (value.as_ptr(), value.len()))
+                            .map(|value| (value.words.as_ptr(), value.size))
                             .collect::<List<_>>()
                     )
                 });
-            assert!(allocation.len() * 8 >= expected.len());
+            assert!(allocation.size >= expected.len() as u64);
             let bytes = unsafe { std::slice::from_raw_parts(pointer, expected.len()) };
             assert_eq!(bytes, expected, "{body}");
         });
@@ -635,7 +682,7 @@ fn native_packed_array_addresses_use_the_declared_stride_with_wide_registers() {
                 assert_eq!(allocations.len(), 1);
                 assert_eq!(
                     actual,
-                    allocations[0]
+                    allocations[0].words
                         .as_ptr()
                         .cast::<u8>()
                         .wrapping_add(width)
@@ -900,5 +947,7 @@ fn probe() -> Int { let v = Atom.Real(73.75); read(&v) }
             engine.get_function::<unsafe extern "C" fn() -> i64>("probe").unwrap().call()
         };
         assert_eq!(value, 73);
+        assert_eq!(RELEASES.get(), 1, "the owned variant must retire exactly once");
+        ALLOCATIONS.with(|live| assert!(live.borrow().is_empty()));
     });
 }
