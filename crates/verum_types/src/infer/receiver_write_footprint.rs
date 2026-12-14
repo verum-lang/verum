@@ -136,6 +136,7 @@ fn queue_body_pattern<'a>(pattern: &'a Pattern, forbidden: Option<&Text>, pendin
 #[derive(Default)]
 pub(in crate::infer) struct ReceiverProofs {
     prepared: Option<PreparedReceiver>,
+    pub(in crate::infer) projection: Option<CheckedProjection>,
 }
 
 impl std::fmt::Debug for ReceiverProofs {

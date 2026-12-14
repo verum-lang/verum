@@ -617,6 +617,16 @@ struct SourceFunction {
     member: Option<usize>,
 }
 
+/// One fully checked method, held only within a caller item. The projection
+/// walk can borrow the checked environment, but must consume it before a
+/// mutable query. Caller-owned substitutions and field paths never enter it.
+pub(in crate::infer) struct CheckedProjection {
+    owner: Text,
+    selected: SourceFunction,
+    registry: verum_modules::ModuleRegistry,
+    pub(in crate::infer) checker: verum_common::Heap<TypeChecker>,
+}
+
 struct SourceProtocol<'a> {
     name: &'a verum_ast::Ident,
     parameters: &'a [verum_ast::GenericParam],

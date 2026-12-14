@@ -19,6 +19,9 @@ mod copied_cursor_items;
 #[path = "fixtures/scoped_static_writes.rs"]
 mod scoped_static_writes;
 
+#[path = "fixtures/forwarded_projection_owners.rs"]
+mod forwarded_projection_owners;
+
 fn errors(declarations: &str, caller: &str) -> List<Text> {
     let source = format!(
         "type Cell is {{ public pointer:&Int, public value:Int }}; {declarations} {caller}"

@@ -2204,6 +2204,18 @@ impl TypeChecker {
         remaining: &mut usize,
         include_protocol_impl: bool,
     ) -> Option<TypeChecker> {
+        let prepared = self.projection_context(call, graph, remaining, include_protocol_impl, None)?;
+        Some(*prepared.checker)
+    }
+
+    pub(in crate::infer) fn projection_context(
+        &self,
+        call: Span,
+        graph: &Shared<parking_lot::RwLock<verum_modules::ModuleRegistry>>,
+        remaining: &mut usize,
+        include_protocol_impl: bool,
+        previous: Option<CheckedProjection>,
+    ) -> Option<CheckedProjection> {
         let (owner, declaration) = self.type_registry.callable_declaration(call)?;
         let selected = self.selected_callable_source(call, owner, declaration)?;
         let module = selected.source.module();
@@ -2219,12 +2231,39 @@ impl TypeChecker {
             *remaining = remaining.checked_sub(implementation.items.len())?;
             item.clone()
         };
+        // Selection, visibility, protocol admission and budget charges still
+        // apply to each use. Identity includes the observer and the exact
+        // immutable AST, even for declarations sharing a name and span.
+        let registry = graph.read().clone();
+        self.check_analysis_control().ok()?;
+        if let Some(prior) = previous
+            && prior.owner == *owner
+            && prior.selected.item == selected.item
+            && prior.selected.member == selected.member
+            && std::ptr::eq(prior.selected.source.module(), module)
+            && prior.registry.shares_read_context(&registry)
+            && prior.checker.module_registry.read().shares_read_context(&registry)
+            && prior.checker.cfg_evaluator.config() == self.cfg_evaluator.config()
+            && {
+                // Protocol policy is shared and may change without updating
+                // the module registry or the implementation cache revision.
+                let current = self.protocol_checker.read();
+                let prepared = prior.checker.protocol_checker.read();
+                current.resolution_strategy() == prepared.resolution_strategy()
+                    && current.blanket_impls_allowed() == prepared.blanket_impls_allowed()
+                    && current.coherence_mode() == prepared.coherence_mode()
+            }
+        {
+            return Some(prior);
+        }
         let mut checker = self.prepare_callable_evidence(owner, module, graph)?;
         checker.check_item(&item).ok()?;
         (checker.take_deferred_errors().is_empty()
             && checker.diagnostic_sources().is_empty()
             && !checker.diagnostics().iter().any(|error| error.is_error()))
-        .then_some(checker)
+        .then(|| CheckedProjection {
+            checker: verum_common::Heap::new(checker), registry, selected, owner: owner.clone(),
+        })
     }
 
     pub(in crate::infer) fn schedule_evidence_receiver(

@@ -3,6 +3,7 @@ mod static_callback;
 mod selected_shared_origin;
 mod retained_factory;
 use super::TypeChecker;
+use super::callable_properties::CheckedProjection;
 use crate::context::{BorrowedVariantCase, CounterAccess, CounterAddress, InputFieldWrite, ReturnedValue, ReturnedValueNode};
 use crate::ty::{RecordReceiver, Type};
 use verum_ast::{
@@ -1392,8 +1393,25 @@ impl TypeChecker {
     /// No detached structural type or method spelling identifies a place.
     fn forwarded_receiver_field(
         &mut self,
+        span: verum_ast::Span,
+        projection: ReceiverProjection,
+    ) -> Option<List<Text>> {
+        let mut available = self.source_type_registration.receiver_proofs.as_mut()
+            .and_then(|scope| scope.projection.take());
+        let mut provider = None;
+        let result = self.trace_receiver_field(span, projection, &mut available, &mut provider);
+        if let Some(scope) = &mut self.source_type_registration.receiver_proofs {
+            scope.projection = provider.or(available);
+        }
+        result
+    }
+
+    fn trace_receiver_field(
+        &mut self,
         mut span: verum_ast::Span,
         projection: ReceiverProjection,
+        available: &mut Option<CheckedProjection>,
+        provider: &mut Option<CheckedProjection>,
     ) -> Option<List<Text>> {
         let checking_evidence = self.source_type_registration.checking_callable_evidence;
         let registry = self.module_registry.clone();
@@ -1401,13 +1419,12 @@ impl TypeChecker {
         let mut fields = List::new();
         let mut budget = MAX_RETURNED_VALUE_STEPS;
         let mut graph = None;
-        let mut provider = None;
         let mut instance: Option<crate::unify::Unifier> = None;
         loop {
             if !seen.insert(span) {
                 return None;
             }
-            let checker = provider.as_mut().unwrap_or(&mut *self);
+            let checker = provider.as_ref().map_or(&*self, |scope| &*scope.checker);
             let body = checker.type_registry.returned_value(span)?.clone();
             budget = budget.checked_sub(body.nodes.len().max(1))?;
             let Type::Function {
@@ -1433,6 +1450,8 @@ impl TypeChecker {
                 && checker.result_reads_receiver_storage(inner, span, true)
                 && !body.nodes.iter().any(|node| matches!(node, ReturnedValueNode::SelectedCall { .. }))
             {
+                let mut owned = provider.take();
+                let checker = owned.as_mut().map_or(&mut *self, |scope| &mut *scope.checker);
                 let facts = checker.returned_body_types(&body, &params, Some(&receiver), Some(&returned), span)?;
                 // Every return reads an existing reference from the selected
                 // field. Scalar bookkeeping may advance the cursor without
@@ -1484,6 +1503,8 @@ impl TypeChecker {
                     }
                     // This is the selected retain intrinsic. Validate the handle, the
                     // counter path, and the cleanup of every local in its real body.
+                    let mut owned = provider.take();
+                    let checker = owned.as_mut().map_or(&mut *self, |scope| &mut *scope.checker);
                     let facts = checker.returned_body_types(
                         &body,
                         &params,
@@ -1603,11 +1624,12 @@ impl TypeChecker {
                         let graph = graph.get_or_insert_with(|| {
                             Shared::new(parking_lot::RwLock::new(registry.read().clone()))
                         });
-                        provider = Some(checker.checked_projection_owner(
+                        *provider = Some(checker.projection_context(
                             span, graph, &mut budget, projection == ReceiverProjection::StoredLoan,
+                            available.take(),
                         )?);
                     }
-                    let checker = provider.as_mut().unwrap_or(&mut *self);
+                    let checker = provider.as_ref().map_or(&*self, |scope| &*scope.checker);
                     let nested = checker.type_registry.declared_receiver(next)?;
                     let Type::Reference {
                         mutable: needed,
