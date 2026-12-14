@@ -97,7 +97,10 @@ fn merge(prior: &mut Maybe<State>, incoming: &Maybe<State>) -> bool {
 // Storage operations mutate the List header or backing allocation, never
 // the caller's cell. No other operand can carry this loan.
 fn source_roles(op: &I, root: Reg, aliases: &Set<Reg>, receiver: bool) -> Maybe<Operands> {
-    use verum_vbc::{encoding::decode_reg, instruction::TextSubOpcode};
+    use verum_vbc::{
+        encoding::{decode_record_field_projection, decode_reg},
+        instruction::{CbgrSubOpcode, TextSubOpcode},
+    };
     let mut roles = Operands::default();
     roles.assignment = match op {
         I::GetF {
@@ -113,11 +116,35 @@ fn source_roles(op: &I, root: Reg, aliases: &Set<Reg>, receiver: bool) -> Maybe<
         I::Concat { dst, a, b } if !aliases.contains(a) && !aliases.contains(b) => {
             Assignment::Overwrite(*dst)
         }
-        I::TextExtended { sub_op, operands } if *sub_op == TextSubOpcode::IntToText as u8 => {
+        I::TextExtended { sub_op, operands }
+            if matches!(TextSubOpcode::from_byte(*sub_op), Some(TextSubOpcode::IntToText | TextSubOpcode::AsBytes)) =>
+        {
             let mut cursor = 0;
             let dst = decode_reg(operands, &mut cursor).ok()?;
             let src = decode_reg(operands, &mut cursor).ok()?;
             if cursor != operands.len() || aliases.contains(&src) {
+                return None;
+            }
+            Assignment::Overwrite(dst)
+        }
+        // An unrelated record field or capability view can coexist with
+        // the loan. Neither operation may derive a new alias from it.
+        I::CbgrExtended { sub_op, operands } if matches!(
+            CbgrSubOpcode::from_byte(*sub_op),
+            Some(CbgrSubOpcode::RefField | CbgrSubOpcode::CapAttenuate)
+        ) => {
+            let [dst, source] = if *sub_op == CbgrSubOpcode::RefField.to_byte() {
+                decode_record_field_projection(operands, &mut 0).ok()?.0
+            } else {
+                let mut cursor = 0;
+                let dst = decode_reg(operands, &mut cursor).ok()?;
+                let src = decode_reg(operands, &mut cursor).ok()?;
+                if operands.len() != cursor + 2 {
+                    return None;
+                }
+                [dst, src]
+            };
+            if aliases.contains(&source) {
                 return None;
             }
             Assignment::Overwrite(dst)

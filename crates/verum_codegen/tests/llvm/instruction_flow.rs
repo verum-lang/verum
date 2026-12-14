@@ -1082,3 +1082,39 @@ fn tuple_unpack_must_be_disjoint_from_a_forwarded_list() {
         assert!(inspect(4, source).is_none(), "source {source}");
     }
 }
+
+#[test]
+fn forwarded_list_does_not_authorize_an_unrelated_view_of_its_owner() {
+    use verum_vbc::instruction::{CbgrSubOpcode, TextSubOpcode};
+    let inspect = |view| {
+        let body = [
+            I::Mov { dst: Reg(7), src: Reg(2) },
+            view,
+            I::Len { dst: Reg(4), arr: Reg(2), type_hint: 1 },
+            I::Ret { value: Reg(4) },
+        ];
+        flow(&body).unwrap().forwarded_list_uses(&body, Reg(2), false).unwrap()
+    };
+    for (kind, bytes) in [(0, &[4, 3][..]), (1, &[4, 3, 0]), (2, &[4, 3, 65, 0])] {
+        let op = |bytes: &[u8]| match kind {
+            0 => I::TextExtended {
+                sub_op: TextSubOpcode::AsBytes as u8,
+                operands: bytes.iter().copied().collect(),
+            },
+            _ => I::CbgrExtended {
+                sub_op: if kind == 1 { CbgrSubOpcode::RefField } else { CbgrSubOpcode::CapAttenuate }.to_byte(),
+                operands: bytes.iter().copied().collect(),
+            },
+        };
+        assert!(inspect(op(bytes)).is_some());
+        assert!(inspect(op(&bytes[..bytes.len() - 1])).is_none());
+        let mut changed: List<_> = bytes.iter().copied().collect();
+        changed.push(0);
+        assert!(inspect(op(&changed)).is_none());
+        changed.pop();
+        for source in [2, 7] {
+            changed[1] = source;
+            assert!(inspect(op(&changed)).is_none());
+        }
+    }
+}
