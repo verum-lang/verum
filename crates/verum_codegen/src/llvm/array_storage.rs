@@ -231,6 +231,7 @@ pub(super) struct ArrayStorage {
     facts: ArrayResultFacts,
     pub(super) byte_reads: Map<Reg, u64>,
     pub(super) byte_views: Map<Reg, u64>,
+    pub(super) has_byte_lists: bool,
     pub(super) list_uses: Set<super::vbc_lowering::instruction_flow::byte_lists::Obligation>,
     private_packed: Maybe<PrivatePackedArrays>,
     array_values: Set<Reg>,
@@ -321,6 +322,8 @@ impl ArrayStorage {
         let byte_reads = byte_borrows::required(body, parameters).unwrap_or_default();
         Self {
             first_packed,
+            has_byte_lists: body.iter().any(|op| matches!(op, Instruction::MemExtended { sub_op, .. }
+                if *sub_op == MemSubOpcode::NewByteList.to_byte())),
             private_packed: (body.len() <= 1024 && first_packed.is_some()
                 && super::vbc_lowering::has_linear_fallthrough(body))
                 .then(PrivatePackedArrays::default),

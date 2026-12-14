@@ -741,12 +741,12 @@ fn owned_list_drop_tracks_every_physical_call_to_the_shared_helper() {
     let complete = authority.owned_list_drops(&sites);
     assert_eq!(complete.len(), 2);
     authority
-        .verify_list_uses(&image, &calls, complete)
+        .verify_list_uses(&image, &calls, complete, &sites)
         .unwrap();
 
     // Suppressing every receipt reproduces the unproved helper edge.
     let missing = authority
-        .verify_list_uses(&image, &calls, List::new())
+        .verify_list_uses(&image, &calls, List::new(), &sites)
         .unwrap_err();
     assert!(
         matches!(missing, LlvmLoweringError::UnprovenArrayStorage(ref msg)
@@ -763,7 +763,7 @@ fn owned_list_drop_tracks_every_physical_call_to_the_shared_helper() {
         }
         let partial = authority.owned_list_drops(&incomplete);
         let error = authority
-            .verify_list_uses(&image, &calls, partial)
+            .verify_list_uses(&image, &calls, partial, &incomplete)
             .unwrap_err();
         assert!(
             matches!(error, LlvmLoweringError::UnprovenArrayStorage(ref msg)
@@ -777,7 +777,7 @@ fn owned_list_drop_tracks_every_physical_call_to_the_shared_helper() {
     let operand = call.get_operand(0).unwrap().value().unwrap();
     assert!(call.set_operand(0, operand.get_type().const_zero()));
     let changed = authority
-        .verify_list_uses(&image, &calls, captured)
+        .verify_list_uses(&image, &calls, captured, &sites)
         .unwrap_err();
     assert!(
         matches!(changed, LlvmLoweringError::UnprovenArrayStorage(_)),
@@ -981,4 +981,42 @@ fn independent_list_loans_follow_the_selected_call_graph() {
         matches!(failure,LlvmLoweringError::UnprovenArrayStorage(ref detail) if detail.contains("replacement or unsupported use")),
         "{failure}"
     );
+}
+
+#[test]
+fn prior_receiver_requires_a_unique_private_live_register_cell() {
+    use crate::llvm::native_call::{NativeCallAuthority, ReferenceSite, ReferenceSiteKind};
+    use verum_vbc::Reg;
+    let ctx = Context::create();
+    let module = ctx.create_module("reuse");
+    let builder = ctx.create_builder();
+    let ty = ctx.void_type().fn_type(&[], false);
+    let f = module.add_function("caller", ty, None);
+    let other = module.add_function("other", ty, None);
+    builder.position_at_end(ctx.append_basic_block(other, "entry"));
+    builder.build_return(None).unwrap();
+    builder.position_at_end(ctx.append_basic_block(f, "entry"));
+    let word = ctx.i64_type();
+    let slot = builder.build_alloca(word, "cell").unwrap();
+    builder.build_store(slot, word.const_zero()).unwrap();
+    let value = builder.build_load(word, slot, "old").unwrap();
+    builder.build_store(slot, value).unwrap();
+    let site = ReferenceSite {
+        instruction: 4,
+        kind: ReferenceSiteKind::MethodReceiverSlot(3),
+        anchor: slot.as_instruction_value(),
+    };
+    let prove = NativeCallAuthority::private_receiver_slot;
+    let sites = std::slice::from_ref(&site);
+    assert!(prove(f, sites, 4, Reg(3), &mut 64).is_ok());
+    assert!(prove(f, sites, 4, Reg(3), &mut 1).is_err());
+    assert!(prove(f, sites, 5, Reg(3), &mut 64).is_err());
+    assert!(prove(f, sites, 4, Reg(2), &mut 64).is_err());
+    assert!(prove(other, sites, 4, Reg(3), &mut 64).is_err());
+    assert!(prove(f, &[], 4, Reg(3), &mut 64).is_err());
+    assert!(prove(f, &[site.clone(), site.clone()], 4, Reg(3), &mut 64).is_err());
+    builder.build_ptr_to_int(slot, word, "exposed").unwrap();
+    builder.build_return(None).unwrap();
+    module.verify().unwrap();
+    assert!(prove(f, sites, 4, Reg(3), &mut 64).is_err());
 }

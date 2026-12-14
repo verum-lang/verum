@@ -116,6 +116,8 @@ pub(crate) enum ReferenceSiteKind {
     /// A selected direct argument still carries the emitted shared byte cell.
     WholeByteView { register: verum_vbc::Reg, count: u64 },
     ListSlotAppend(u16, bool),
+    /// Actual register cell before method dispatch, independent of its selector.
+    MethodReceiverSlot(u16),
     /// A physical call to declaration-selected Drop glue with the checked
     /// byte List object. This consumes the owner, never a borrowed slot.
     OwnedByteListDrop { owner: verum_vbc::TypeId, target: verum_vbc::FunctionId },

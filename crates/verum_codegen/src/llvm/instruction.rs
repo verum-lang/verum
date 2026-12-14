@@ -15265,6 +15265,18 @@ fn lower_call_method<'ctx>(
     method_id: u32,
     args: &verum_vbc::instruction::RegRange,
 ) -> Result<()> {
+    // A later local List loan can be discovered only after native calls
+    // have been selected. Capture the cell now, before dispatch can write
+    // the result back to the same register. This emits no IR.
+    if ctx.array_storage.has_byte_lists
+        && let Some(slot) = ctx.get_alloca_ptr(receiver.0)
+    {
+        use verum_llvm::values::BasicValue as _;
+        ctx.record_reference_site_at(
+            super::native_call::ReferenceSiteKind::MethodReceiverSlot(receiver.0),
+            slot.as_instruction_value(),
+        );
+    }
     // #24 CALLM-WITNESS-CONSUME-1: consume the staged generic-call
     // witness EXACTLY once per CallM.  VBC emits `SetCallWitness` only
     // before CallM today; before this take() the witness stayed pending

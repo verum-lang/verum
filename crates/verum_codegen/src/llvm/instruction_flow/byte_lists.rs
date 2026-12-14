@@ -20,7 +20,7 @@ pub(in crate::llvm) enum Obligation {
     Slot(usize, Reg),
     ReadElement(usize, Reg),
     Object(usize, Reg, Reg),
-    Append(usize, Reg, bool),
+    PriorReceiver(usize, Reg),
     // Source and runtime dispatch are distinguished only after lowering.
     Receiver {
         pc: usize,
@@ -159,14 +159,14 @@ struct Region {
 
 impl Region {
     // A receiver from an earlier use of the same register may have been
-    // passed by address. Only an actual, non-capturing builtin is safe.
+    // passed by address. Require a non-capturing builtin or a private slot.
     fn check_place(&mut self, state: &State, dst: Reg) -> Maybe<()> {
         if state.addressed.contains(&dst) || dst != self.root && self.cleanup_slots.contains(&dst) {
             return None;
         }
         for &(site, reg) in &state.receivers {
             if reg == dst {
-                self.required.insert(Obligation::Append(site, reg, true));
+                self.required.insert(Obligation::PriorReceiver(site, reg));
             }
         }
         Some(())

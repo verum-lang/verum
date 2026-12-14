@@ -1881,7 +1881,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             self.context, &self.module, vbc_module, &self.native_calls, &native_calls, &sites,
         )?;
         self.native_calls.verify_byte_views(&native_calls)?;
-        self.native_calls.verify_list_uses(vbc_module, &native_calls, list_drops)?;
+        self.native_calls.verify_list_uses(vbc_module, &native_calls, list_drops, &sites)?;
 
         // Phase 4: Verify the module
         // Skip verification here — GlobalDCE in pipeline.rs will remove dead

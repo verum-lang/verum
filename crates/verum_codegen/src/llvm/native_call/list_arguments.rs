@@ -199,11 +199,76 @@ impl<'ctx> NativeCallAuthority<'ctx> {
         }
     }
 
+    /// A method may retain the old *value* without gaining access to
+    /// future contents of its register. Validate the physical cell after
+    /// argument adaptations. A direct load/store is the only use that
+    /// cannot expose the cell's address. Never follow a stale anchor.
+    pub(in crate::llvm) fn private_receiver_slot(
+        function: FunctionValue<'ctx>,
+        sites: &[ReferenceSite<'ctx>],
+        pc: usize,
+        register: Reg,
+        budget: &mut usize,
+    ) -> Result<(), &'static str> {
+        use verum_llvm::values::{AnyValueEnum, BasicValue, BasicValueEnum, InstructionOpcode as Op};
+        let mut charge = |n| {
+            *budget = budget.checked_sub(n).ok_or("receiver observation limit")?;
+            Ok::<_, &'static str>(())
+        };
+        charge(sites.len())?;
+        let mut matches = sites.iter().filter(|site| {
+            site.instruction == pc && site.kind == ReferenceSiteKind::MethodReceiverSlot(register.0)
+        });
+        let anchor = matches.next().and_then(|site| site.anchor).ok_or("missing receiver slot")?;
+        if matches.next().is_some() {
+            return Err("ambiguous receiver slot");
+        }
+        let entry = function.get_first_basic_block().ok_or("missing entry")?;
+        let mut instructions = entry.get_instructions();
+        let slot = loop {
+            charge(1)?;
+            let inst = instructions.next().ok_or("stale receiver slot")?;
+            if inst.as_value_ref() == anchor.as_value_ref() {
+                break inst;
+            }
+        };
+        if slot.get_opcode() != Op::Alloca {
+            return Err("receiver is not a local slot");
+        }
+        let (mut read, mut written) = (false, false);
+        let mut usage = slot.get_first_use();
+        while let Some(u) = usage {
+            charge(1)?;
+            let user = match u.get_user() {
+                AnyValueEnum::InstructionValue(inst) => inst,
+                value => BasicValueEnum::try_from(value).ok()
+                    .and_then(|value| value.as_instruction_value())
+                    .ok_or("unknown receiver slot use")?,
+            };
+            if user.get_parent().and_then(|block| block.get_parent()) != Some(function) {
+                return Err("foreign receiver slot use");
+            }
+            let operand = |index| user.get_operand(index).and_then(|op| op.value())
+                .map(|value| value.as_value_ref());
+            let address = Some(slot.as_value_ref());
+            match user.get_opcode() {
+                Op::Load if user.get_volatile().ok() == Some(false)
+                    && operand(0) == address => read = true,
+                Op::Store if user.get_volatile().ok() == Some(false)
+                    && operand(1) == address && operand(0).is_some() && operand(0) != address => written = true,
+                _ => return Err("receiver slot address exposed"),
+            }
+            usage = u.get_next_use();
+        }
+        (read && written).then_some(()).ok_or("incomplete receiver slot")
+    }
+
     pub(in crate::llvm) fn verify_list_uses(
         &self,
         module: &VbcModule,
         calls: &Map<u32, List<(u32, NativeCallReceipt<'ctx>)>>,
         drops: List<OwnedListDrop<'ctx>>,
+        sites: &Map<u32, List<ReferenceSite<'ctx>>>,
     ) -> crate::llvm::Result<()> {
         if self.list_uses.is_empty() {
             return Ok(());
@@ -313,9 +378,9 @@ impl<'ctx> NativeCallAuthority<'ctx> {
                             source: src.0,
                         }),
                     ),
-                    Obligation::Append(pc, receiver, slot) => (
+                    Obligation::PriorReceiver(pc, receiver) => (
                         pc,
-                        Some(ReferenceSiteKind::ListSlotAppend(receiver.0, slot)),
+                        Some(ReferenceSiteKind::ListSlotAppend(receiver.0, true)),
                     ),
                     Obligation::Receiver {
                         pc, source, slot, ..
@@ -338,6 +403,19 @@ impl<'ctx> NativeCallAuthority<'ctx> {
                         .iter()
                         .any(|site| site.instruction == pc && site.kind == kind)
                     {
+                        if let Obligation::PriorReceiver(_, reg) = use_site {
+                            let op = module.get_function(body.declaration)
+                                .and_then(|f| f.instructions.as_deref())
+                                .and_then(|ops| ops.get(pc));
+                            if !matches!(op, Some(I::CallM { receiver, .. }) if *receiver == reg) {
+                                return Err(fail("wrong prior receiver"));
+                            }
+                            let recorded = sites.get(&id).ok_or_else(|| fail("missing body"))?;
+                            Self::private_receiver_slot(
+                                body.function, recorded, pc, reg, &mut observation_budget,
+                            ).map_err(fail)?;
+                            continue;
+                        }
                         return Err(fail("missing producer or builtin observation"));
                     }
                     continue;
