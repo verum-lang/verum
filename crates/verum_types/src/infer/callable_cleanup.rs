@@ -6,6 +6,7 @@ use super::*;
 /// own execution scope.
 pub(super) enum Retirement {
     Value(Span, Option<Span>, List<ArgumentSite>),
+    Initializer(Span, Option<Span>, List<ArgumentSite>),
     ConsumedReceiver { call: Span, value: Span, receiver: Option<Span>, arguments: List<ArgumentSite> },
     Iterator(Span),
     Match(Span, Option<Span>, List<ArgumentSite>, List<ReturnedCase>),
@@ -162,7 +163,17 @@ impl Visitor for ScopeCleanup<'_> {
             _ => None,
         };
         if let Some(value) = value {
-            self.sites.push(Retirement::value(value));
+            let immutable = match &stmt.kind {
+                StmtKind::Expr { .. } => true,
+                StmtKind::Let { pattern, .. } => matches!(pattern.kind,
+                    PatternKind::Wildcard | PatternKind::Ident { mutable: false, by_ref: false, subpattern: None, .. }),
+                _ => false,
+            };
+            if immutable && matches!(value.kind, ExprKind::Call { .. } | ExprKind::MethodCall { .. }) {
+                self.sites.push(Retirement::Initializer(value.span, method_receiver_site(value), argument_sites(value)));
+            } else {
+                self.sites.push(Retirement::value(value));
+            }
         }
         walk_stmt(self, stmt);
     }
@@ -244,7 +255,8 @@ impl TypeChecker {
                     }
                     (*value, *receiver, arguments.as_slice())
                 }
-                Retirement::Value(site, receiver, arguments) | Retirement::Match(site, receiver, arguments, _) =>
+                Retirement::Initializer(site, receiver, arguments)
+                | Retirement::Value(site, receiver, arguments) | Retirement::Match(site, receiver, arguments, _) =>
                     (*site, *receiver, arguments.as_slice()),
                 Retirement::Iterator(site) => (*site, None, &[][..]),
             };
@@ -267,7 +279,24 @@ impl TypeChecker {
             };
             let checked = if matches!(retirement, Retirement::Iterator(_)) {
                 pending.as_deref_mut().is_some_and(|pending| self.iteration_cleanup(&ty, site, pending))
-            } else if matches!(retirement, Retirement::Value(..) | Retirement::ConsumedReceiver { .. }) && matches!(ty, Type::Function { .. })
+            } else if matches!(retirement, Retirement::Initializer(..))
+                && let [argument] = arguments
+                && self.source_type_registration.callable_inputs.get(&argument.span).is_some_and(Option::is_some)
+                && let Some((owner, [Type::Function { .. }])) = self.conversion_nominal_head(&ty)
+                && self.declared_runtime_storage_carrier(&owner) == Some(verum_common::well_known_types::WellKnownType::Heap)
+                && let Some(pending) = pending.as_deref_mut()
+                && let Some(mut call) = self.call_obligation(site, receiver, arguments, true, instance)
+            {
+                // The selected constructor must prove what it stored. Neither
+                // a result type nor the argument's capture list suffices alone.
+                if pending.len() >= MAX_SOURCE_CALL_STEPS { return false; }
+                if let Some(matcher) = instance { call.instance.specialize(matcher); }
+                if call.instance.result.as_ref().is_none_or(|result| !self.returned_input_type_matches(&ty, result)) {
+                    return false;
+                }
+                pending.push(call);
+                true
+            } else if matches!(retirement, Retirement::Value(..) | Retirement::Initializer(..) | Retirement::ConsumedReceiver { .. }) && matches!(ty, Type::Function { .. })
                 && self.write_value_has_no_selected_drop(&ty, site)
                 && let Some(Some(captures)) = self.source_type_registration.callable_inputs.get(&site).cloned()
             {

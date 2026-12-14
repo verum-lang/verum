@@ -1447,3 +1447,55 @@ fn synchronous_invocation_does_not_authorize_retiring_an_erased_environment() {
         assert_callback_check(graph, accepts, target);
     }
 }
+
+#[test]
+fn retiring_a_fresh_slot_requires_the_selected_installation_and_all_its_captures() {
+    let protocol = "public type Drop is protocol { fn drop(&mut self); };";
+    let client = "mount provider.run;
+        fn check() { let required: fn(Int) -> Int = run; }";
+    let synchronous = "self.line = self.line + 1;";
+    for (cleanup, prefix, installed, returned, binding, accepted) in [
+        (synchronous, "", "slot", "slot", "owner", true),
+        (synchronous, "", "slot", "slot", "_", true),
+        ("pending_cleanup();", "", "slot", "slot", "owner", false),
+        (r#"@intrinsic("syscall0", 1);"#, "", "slot", "slot", "owner", false),
+        (synchronous, "", "slot", "slot", "mut owner", false),
+        (synchronous, "", "other", "other", "owner", false),
+        (synchronous, "", "other", "slot", "owner", false),
+        (synchronous, "", "slot", "other", "owner", false),
+        (synchronous, "let value = value;", "slot", "slot", "owner", false),
+        (synchronous, "let flag = if true { return Heap { ptr: other }; } else { false };", "slot", "slot", "owner", false),
+    ] {
+        let memory = format!(r#"
+            @opaque
+            public type affine Heap<T> is {{ ptr: &unsafe mut T }};
+            implement<T> Heap<T> {{
+                public fn store(value: T) -> Heap<T> {{
+                    let other = 8192 as &unsafe mut T;
+                    {prefix}
+                    let slot = 4096 as &unsafe mut T;
+                    unsafe {{ @intrinsic("heap_slot_init", {installed}, value); }}
+                    Heap {{ ptr: {returned} }}
+                }}
+            }}
+        "#);
+        let provider = format!(r#"
+            mount core.base.protocols.Drop;
+            mount core.base.memory.Heap;
+            async fn pending_cleanup() {{}}
+            type Token is {{ line: Int }};
+            implement Drop for Token {{ fn drop(&mut self) {{ {cleanup} }} }}
+            public fn run(line: Int) -> Int {{
+                let token = Token {{ line }};
+                let action: fn(Int) -> Int = move |index: Int| token.line + index;
+                let {binding} = Heap.store(action);
+                7
+            }}
+        "#);
+        let graph = registry(&[
+            ("core.base.protocols", protocol), ("core.base.memory", &memory),
+            ("provider", &provider), ("client", client),
+        ]);
+        assert_callback_check(graph, accepted, &format!("{cleanup} / {prefix} / {installed} / {returned} / {binding}"));
+    }
+}

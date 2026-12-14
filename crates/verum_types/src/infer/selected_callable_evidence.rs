@@ -1348,6 +1348,76 @@ impl TypeChecker {
         self.call_obligation(tail.span, Some(receiver.span), &argument_sites(tail), false, None)
     }
 
+    /// A freshly returned unique allocation can be retired using the input's
+    /// actual capture inventory only when the checked body initializes the very
+    /// slot whose address it returns. No such fact escapes to a recovered pointer.
+    fn returns_initialized_callable_slot(
+        &self, function: &FunctionDecl, payload: &Type, result: &Type,
+    ) -> Option<()> {
+        use verum_ast::{FunctionBody, FunctionParamKind, StmtKind};
+        use verum_vbc::intrinsics::registry::{CodegenStrategy, InlineSequenceId};
+        let (owner, [element]) = self.conversion_nominal_head(result)? else { return None; };
+        if self.declared_runtime_storage_carrier(&owner)? != verum_common::well_known_types::WellKnownType::Heap
+            || !self.type_contains_affine(result)
+            || !self.returned_input_type_matches(payload, element)
+        { return None; }
+        let [input] = function.params.as_slice() else { return None; };
+        let FunctionParamKind::Regular { pattern, default_value: None, .. } = &input.kind else { return None; };
+        let PatternKind::Ident { name, mutable: false, by_ref: false, subpattern: None, .. } = &pattern.kind
+            else { return None; };
+        let FunctionBody::Block(body) = function.body.as_ref()? else { return None; };
+        let (last, setup) = body.stmts.split_last()?;
+        // Keep the slot local and immutable until its address is returned.
+        // A global or a second lookup could name another allocation.
+        let binding = |pattern: &Pattern| matches!(&pattern.kind,
+            PatternKind::Ident { name: local, mutable: false, by_ref: false, subpattern: None }
+                if local.name != name.name);
+        if !last.attributes.is_empty() || setup.len() > MAX_SOURCE_CALL_STEPS
+            || !setup.iter().all(|stmt| {
+                let StmtKind::Let { pattern, value: Some(_), .. } = &stmt.kind else { return false; };
+                stmt.attributes.is_empty() && (binding(pattern)
+                    || matches!(&pattern.kind, PatternKind::Tuple(parts)
+                        if parts.len() <= MAX_SOURCE_CALL_STEPS && parts.iter().all(binding)))
+            })
+            || !no_alternative_return(setup, Some(&name.name))
+        { return None; }
+        let StmtKind::Let { pattern, .. } = &setup.last()?.kind else { return None; };
+        let PatternKind::Ident { name: local, .. } = &pattern.kind else { return None; };
+        let StmtKind::Expr { expr, .. } = &last.kind else { return None; };
+        let ExprKind::Unsafe(block) = &expr.kind else { return None; };
+        let ([init], None) = (block.stmts.as_slice(), block.expr.as_ref()) else { return None; };
+        let StmtKind::Expr { expr, .. } = &init.kind else { return None; };
+        let ExprKind::MetaFunction { name: op, args, parenthesized: true } = &expr.kind else { return None; };
+        let [_, slot, incoming] = args.as_slice() else { return None; };
+        let operation = intrinsic_operation_name(op.as_str(), args)?;
+        if !init.attributes.is_empty() || forwarded_parameter_index(function, incoming)? != 0
+            || !matches!(lookup_intrinsic(&operation)?.intrinsic.strategy,
+                CodegenStrategy::InlineSequence(InlineSequenceId::HeapSlotInit))
+        { return None; }
+        let ExprKind::Path(address) = &slot.kind else { return None; };
+        let address = &address.as_ident()?.name;
+        if *address != local.name { return None; }
+        let ExprKind::Record { fields, base: None, .. } = &body.expr.as_ref()?.kind else { return None; };
+        let Type::Record(mut layout) = self.expand_generic_to_record(result)? else { return None; };
+        if fields.len() != layout.len() || fields.len() > MAX_SOURCE_CALL_STEPS { return None; }
+        let mut stored = false;
+        for field in fields {
+            if !field.attributes.is_empty() { return None; }
+            let source = match &field.value {
+                Some(Expr { kind: ExprKind::Path(path), .. }) => &path.as_ident()?.name,
+                None => &field.name.name,
+                _ => return None,
+            };
+            match layout.swap_remove(&field.name.name)? {
+                Type::UnsafeReference { mutable: true, inner }
+                    if !stored && source == address && self.returned_input_type_matches(payload, &inner) => stored = true,
+                ty if self.forwarding_scalar(&ty) && source != address => (),
+                _ => return None,
+            }
+        }
+        stored.then_some(())
+    }
+
     fn collect_callable_evidence(
         &mut self,
         function: &FunctionDecl,
@@ -1396,6 +1466,7 @@ impl TypeChecker {
         let self_name = Text::from("self");
         let mut retired = List::new();
         let mut protocol_referents = Map::new();
+        let mut slot_environment = false;
         for (position, parameter) in function.params.iter().enumerate() {
             use verum_ast::FunctionParamKind::*;
             let (name, actual, index) = match &parameter.kind {
@@ -1458,6 +1529,10 @@ impl TypeChecker {
                 && let Some(index) = index
                 && let Some((_, captures)) = instance.environments.iter().find(|(position, _)| *position == index)
             {
+                // Checking the concrete captures below covers both the input
+                // and the returned slot only for this exact constructor call.
+                slot_environment = retire_result && result.is_some_and(|ty|
+                    self.returns_initialized_callable_slot(function, &formal, ty).is_some());
                 retired.extend(captures.iter().map(|ty| (ty.clone(), parameter.span)));
             } else {
                 retired.push((formal, parameter.span));
@@ -1474,7 +1549,7 @@ impl TypeChecker {
             {
                 return false;
             }
-            if retire_result {
+            if retire_result && !slot_environment {
                 retired.push((matcher.apply(&formal), function.span));
             }
         } else if retire_result {

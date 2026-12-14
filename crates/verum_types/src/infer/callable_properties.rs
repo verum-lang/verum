@@ -118,12 +118,23 @@ pub(super) fn statement_only_unit_result(declaration: &FunctionDecl) -> Option<T
             return None;
         }
     }
-    struct ValueReturnScan {
+    no_alternative_return(&block.stmts, None).then_some(Type::Unit)
+}
+
+/// A slot constructor must reach its final installation on every successful
+/// exit. Earlier code cannot bind, move, or replace the incoming environment.
+fn no_alternative_return(statements: &[verum_ast::Stmt], protected: Option<&Text>) -> bool {
+    struct ValueReturnScan<'a> {
+        protected: Option<&'a Text>,
         uncertain: bool,
         depth: usize,
         budget: usize,
     }
-    impl Visitor for ValueReturnScan {
+    impl Visitor for ValueReturnScan<'_> {
+        fn visit_ident(&mut self, ident: &verum_ast::Ident) {
+            if self.protected == Some(&ident.name) { self.uncertain = true; }
+        }
+
         fn visit_item(&mut self, _item: &verum_ast::Item) {}
 
         fn visit_stmt(&mut self, stmt: &verum_ast::Stmt) {
@@ -143,7 +154,15 @@ pub(super) fn statement_only_unit_result(declaration: &FunctionDecl) -> Option<T
                 return;
             }
             match &expr.kind {
-                ExprKind::Closure { .. } | ExprKind::Async(_) | ExprKind::Spawn { .. } => return,
+                ExprKind::Closure { .. } | ExprKind::Async(_) | ExprKind::Spawn { .. } => {
+                    self.uncertain = self.protected.is_some();
+                    return;
+                }
+                ExprKind::Path(path) if self.protected.is_some_and(|input|
+                    path.as_ident().is_some_and(|ident| &ident.name == input)) => {
+                    self.uncertain = true;
+                    return;
+                }
                 ExprKind::Return(Maybe::Some(_))
                 | ExprKind::Throw(_)
                 | ExprKind::Try(_)
@@ -160,17 +179,16 @@ pub(super) fn statement_only_unit_result(declaration: &FunctionDecl) -> Option<T
         }
     }
     let mut scan = ValueReturnScan {
+        protected,
         uncertain: false,
         depth: 0,
         budget: 2048,
     };
-    for stmt in &block.stmts {
+    for stmt in statements {
         scan.visit_stmt(stmt);
-        if scan.uncertain {
-            return None;
-        }
+        if scan.uncertain { return false; }
     }
-    Some(Type::Unit)
+    true
 }
 
 fn top_level_stmt_may_diverge(mut expr: &Expr) -> bool {
