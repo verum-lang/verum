@@ -1,6 +1,7 @@
 //! Array storage follows the selected allocation or callable. Slice parameters
 //! use their own ABI, and range projections can carry a proven producer across
 //! native basic blocks.
+mod byte_borrows;
 #[path = "array_storage/operands.rs"]
 pub(in crate::llvm) mod operands;
 
@@ -220,6 +221,8 @@ pub(super) struct ArrayStorage {
     // Facts describe VBC instruction inputs. Native helper set_register calls
     // do not advance them; finish_instruction performs one atomic transfer.
     facts: ArrayResultFacts,
+    pub(super) byte_reads: Map<Reg, u64>,
+    pub(super) byte_views: Map<Reg, u64>,
     private_packed: Maybe<PrivatePackedArrays>,
     array_values: Set<Reg>,
     projection: Maybe<(Reg, Maybe<ArrayResultFact>)>,
@@ -248,12 +251,14 @@ impl ArrayStorage {
         let has_packed_producer = body.iter().any(|op| matches!(op,
             Instruction::MemExtended { sub_op, .. } if matches!(MemSubOpcode::from_byte(*sub_op),
                 Some(MemSubOpcode::NewByteArray | MemSubOpcode::NewTypedArray | MemSubOpcode::X25519ScalarMult))));
+        let byte_reads = byte_borrows::required(body, parameters).unwrap_or_default();
         Self {
             private_packed: (body.len() <= 1024 && has_packed_producer
                 && super::vbc_lowering::has_linear_fallthrough(body))
                 .then(PrivatePackedArrays::default),
             has_generic_access: body.iter().any(|i| generic_container(i).is_some())
-                && !only_stable_slice_operands(body, parameters),
+                && byte_reads.is_empty() && !only_stable_slice_operands(body, parameters),
+            byte_reads,
             straight_line,
             ..Self::default()
         }
@@ -321,6 +326,7 @@ impl ArrayStorage {
     }
 
     pub(super) fn begin_instruction(&mut self, instruction: &Instruction) {
+        self.advance_views(instruction);
         self.pending_result = None;
         self.moved_array = match instruction {
             Instruction::Mov { dst, src }
@@ -349,6 +355,7 @@ impl ArrayStorage {
     }
 
     pub(super) fn finish_instruction(&mut self, instruction: &Instruction) -> Result<()> {
+        if matches!(instruction, Instruction::Call { .. }) { self.byte_views.clear(); }
         self.facts.observe(instruction);
         if self.private_packed.as_mut().is_some_and(|private| !private.observe(instruction, &self.facts)) {
             self.private_packed = None;
@@ -379,6 +386,7 @@ impl ArrayStorage {
     }
 
     pub(super) fn clear_at_join(&mut self) {
+        self.byte_views.clear();
         self.facts.clear();
         self.private_packed = None;
     }

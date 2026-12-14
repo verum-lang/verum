@@ -12,6 +12,8 @@ use verum_llvm::{
     },
 };
 
+mod byte_arguments;
+
 /// Physical adaptation performed by call lowering, before the native call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ArgumentView {
@@ -110,6 +112,8 @@ pub(crate) struct NativeCallReceipt<'ctx> {
 /// Actual non-call producer/adaptation or a deferred object-consuming view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReferenceSiteKind {
+    /// A selected direct argument still carries the emitted shared byte cell.
+    WholeByteView { register: verum_vbc::Reg, count: u64 },
     /// Entry alloca holding the current original field address for this register.
     FieldAddressSlot(u16),
     ValueInput(u16),
@@ -194,6 +198,7 @@ struct SourceBody<'ctx> {
 pub(crate) struct NativeCallAuthority<'ctx> {
     bodies: Map<Text, SourceBody<'ctx>>,
     next_instance: u32,
+    byte_reads: List<(Text, u32, Map<verum_vbc::Reg, u64>)>,
     receipt_count: usize,
     argument_count: usize,
     reference_count: usize,
@@ -259,6 +264,7 @@ fn body_seal(function: FunctionValue<'_>) -> Option<blake3::Hash> {
 impl<'ctx> NativeCallAuthority<'ctx> {
     pub(crate) fn clear(&mut self) {
         self.bodies.clear();
+        self.byte_reads.clear();
         self.next_instance = 0;
         self.receipt_count = 0;
         self.argument_count = 0;

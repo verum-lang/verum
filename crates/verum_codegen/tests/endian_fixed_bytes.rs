@@ -762,11 +762,40 @@ fn native_selected_typed_array_results_keep_integer_and_float_geometry() {
 }
 
 #[test]
+fn selected_byte_views_support_fixed_array_parameter_reads() {
+    for (input, expected) in [
+        (
+            "fn read(bytes: &[Byte; 2]) -> Int { bytes[1] as Int } fn probe() -> Int { let bytes: [Byte; 2] = [7, 9]; read(&bytes) }",
+            9,
+        ),
+        (
+            "fn read(bytes: &[Byte; 4]) -> Byte { let mut bits: Byte = 0; let mut i: Int = 0; while i < 4 { bits = bits | bytes[i]; i = i + 1; } bits } fn probe() -> Int { let bytes: [Byte; 4] = [1,2,4,128]; read(&bytes) as Int }",
+            135,
+        ),
+        (
+            "fn read(a: &[Byte; 2], b: &[Byte; 4]) -> Int { (a[0] as Int) + (b[3] as Int) } fn probe() -> Int { let a: [Byte; 2] = [1, 0]; let b: [Byte; 4] = [2, 3, 4, 72]; read(&a, &b) }",
+            73,
+        ),
+    ] {
+        native(&source(input), |engine| {
+            // SAFETY: probe has no parameters and returns the native Int ABI.
+            let actual = unsafe {
+                engine
+                    .get_function::<unsafe extern "C" fn() -> i64>("probe")
+                    .unwrap()
+                    .call()
+            };
+            assert_eq!(actual, expected, "{input}");
+        });
+    }
+}
+
+#[test]
 fn native_fixed_array_parameters_require_an_actual_argument_contract() {
     for source_text in [
         "fn read(bytes: [Byte; 2]) -> Int { bytes[1] as Int } fn probe() -> Int { let bytes: [Byte; 2] = [7, 9]; read(bytes) }",
         "fn read(bytes: [Byte; 2]) -> Int { bytes[1] as Int } fn probe() -> Int { read([7 as Byte, 9 as Byte]) }",
-        "fn read(bytes: &[Byte; 2]) -> Int { bytes[1] as Int } fn probe() -> Int { let bytes: [Byte; 2] = [7, 9]; read(&bytes) }",
+        "fn read(bytes: &[Byte; 2]) -> Int { bytes[1] as Int } fn probe(bytes: &[Byte; 2]) -> Int { read(bytes) }",
         "fn read(bytes: [Byte; 2]) -> Int { bytes[1] as Int } fn forwarded(bytes: [Byte; 2]) -> Int { read(bytes) } fn probe() -> Int { let bytes: [Byte; 2] = [7, 9]; forwarded(bytes) }",
     ] {
         let module = source(source_text);

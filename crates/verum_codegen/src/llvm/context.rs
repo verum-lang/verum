@@ -234,7 +234,7 @@ pub struct FunctionContext<'a, 'ctx> {
 
     /// Final executable source-body summaries, keyed by the actual native target.
     array_returns: Shared<super::array_storage::ArrayReturns<'ctx>>,
-    array_storage: super::array_storage::ArrayStorage,
+    pub(super) array_storage: super::array_storage::ArrayStorage,
 
     /// LLVM builder for instruction generation.
     builder: Builder<'ctx>,
@@ -2999,6 +2999,15 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
             || arguments.len() > super::native_call::MAX_ARGUMENTS
             || arguments.len() > super::native_call::MAX_ARGUMENT_WORDS.saturating_sub(self.native_argument_count) {
             return None;
+        }
+        if !self.array_storage.byte_views.is_empty() {
+            for arg in &arguments {
+                if let Some(register) = arg.carrier_register()
+                    && let Some(&count) = self.array_storage.byte_views.get(&register)
+                {
+                    self.record_reference_site(super::native_call::ReferenceSiteKind::WholeByteView { register, count });
+                }
+            }
         }
         self.native_argument_count += arguments.len();
         let index = self.native_calls.len();

@@ -24,7 +24,7 @@ pub(super) enum Incoming {
 
 /// Every use must be one directly selected call. Taking the address, exposing
 /// the function externally, or omitting an edge from the receipts defeats proof.
-pub(super) fn all_uses_are_calls(function: FunctionValue<'_>, calls: &Set<usize>) -> bool {
+pub(in crate::llvm) fn all_uses_are_calls(function: FunctionValue<'_>, calls: &Set<usize>) -> bool {
     if !matches!(function.get_linkage(), Linkage::Internal | Linkage::Private) || calls.is_empty() {
         return false;
     }

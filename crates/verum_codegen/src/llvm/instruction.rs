@@ -25040,6 +25040,7 @@ fn lower_cbgr_extended<'ctx>(
             } else {
                 src
             };
+            let bounds = (start, len);
             let start = ctx.get_register(start.0)?;
             let len = ctx.get_register(len.0)?;
             let i64_ty = ctx.types().i64_type();
@@ -25116,6 +25117,9 @@ fn lower_cbgr_extended<'ctx>(
                     .or_llvm_err()?;
                 let fat_ref =
                     emit_slice_fatref_alloc(ctx, new_base, len_i, elem_c, "fat_ref_static")?;
+                if layout.stride == 1 && layout.access == verum_vbc::encoding::ProjectionAccess::Shared {
+                    ctx.array_storage.observe_byte_view(Reg(dst), source, bounds.0, bounds.1);
+                }
                 ctx.set_register(dst, fat_ref.into());
                 ctx.mark_slice_register(dst);
                 if std::env::var("VERUM_TRACE_SLICE_STRIDE").is_ok() {
@@ -37123,6 +37127,23 @@ fn lower_get_element<'ctx>(
     arr: Reg,
     idx: Reg,
 ) -> Result<()> {
+    if let Some(&count) = ctx.array_storage.byte_reads.get(&arr) {
+        // All callers must ultimately prove the shared cell emitted by
+        // emit_slice_fatref_alloc. Its first word is the packed data address.
+        check_packed_array_index(ctx, idx, count)?;
+        let cell = as_ptr(ctx, ctx.get_register(arr.0)?, "byte_view")?;
+        let word = ctx.types().i64_type();
+        let data = ctx.builder().build_load(word, cell, "byte_view_data")
+            .or_llvm_err()?.into_int_value();
+        let index = as_i64(ctx, ctx.get_register(idx.0)?, "byte_index")?;
+        let address = ctx.builder().build_int_add(data, index, "byte_address").or_llvm_err()?;
+        let ptr = ctx.builder().build_int_to_ptr(address, ctx.types().ptr_type(), "byte_ptr").or_llvm_err()?;
+        let byte = ctx.builder().build_load(ctx.llvm_context().i8_type(), ptr, "byte_value")
+            .or_llvm_err()?.into_int_value();
+        let result = ctx.builder().build_int_z_extend(byte, word, "byte_unsigned").or_llvm_err()?;
+        ctx.set_register(dst.0, result.into());
+        return Ok(());
+    }
     match ctx.array_storage_fact(arr) {
         Some(ArrayResultFact::Packed { width, float, count }) => {
             // Count/geometry come from the selected allocation, never TypeRef.

@@ -125,3 +125,95 @@ fn text_length_across_a_branch_requires_a_selected_text_producer() {
         assert!(matches!(lower(&changed), Err(LlvmLoweringError::UnprovenArrayStorage(_))));
     }
 }
+
+const SHARED_READ: &str = r#"
+fn read_octet(bytes: &[Byte; 2]) -> Int { bytes[1] as Int }
+fn left() -> Int { let bytes: [Byte; 2] = [0, 9]; read_octet(&bytes) }
+fn right() -> Int { let bytes: [Byte; 2] = [4, 64]; read_octet(&bytes) }
+fn main() -> Int { left() + right() }
+"#;
+
+#[test]
+fn every_selected_caller_must_supply_the_whole_shared_byte_view() {
+    use verum_vbc::{encoding::SliceProjectionLayout, instruction::CbgrSubOpcode};
+    let original = image(SHARED_READ);
+    lower(&original).expect("two independent full-width cells");
+    for change in ["raw", "offset", "length", "stride", "access", "extent"] {
+        // Preserve the declaration, callee and first caller. Change one
+        // producer on the other incoming edge only.
+        let mut module = original.clone();
+        let right = module.find_function_by_name("right").unwrap();
+        let body = module.functions[right.0 as usize]
+            .instructions
+            .as_mut()
+            .unwrap();
+        let projection = body
+            .iter()
+            .position(|op| {
+                matches!(op, Instruction::CbgrExtended { sub_op, .. }
+            if *sub_op == CbgrSubOpcode::RefSlice.to_byte())
+            })
+            .unwrap();
+        let Instruction::CbgrExtended { operands, .. } = &mut body[projection] else {
+            unreachable!()
+        };
+        let ([dst, base, start, len], layout) =
+            SliceProjectionLayout::decode(operands, &mut 0).unwrap();
+        assert_eq!(layout.stride, 1);
+        match change {
+            "raw" => body[projection] = Instruction::Mov { dst, src: base },
+            "offset" => {
+                body[projection - 2] = Instruction::LoadI {
+                    dst: start,
+                    value: 1,
+                }
+            }
+            "length" => body[projection - 1] = Instruction::LoadI { dst: len, value: 1 },
+            "stride" => {
+                let stride = operands.len() - 2;
+                operands[stride] = 2;
+            }
+            "access" => {
+                assert_eq!(operands.pop(), Some(1));
+            }
+            "extent" => {
+                let Instruction::LoadI { value, .. } = &mut body[0] else {
+                    panic!("allocation length")
+                };
+                assert_eq!(*value, 2);
+                *value = 3;
+            }
+            _ => unreachable!(),
+        }
+        let err = lower(&module).expect_err(change);
+        let LlvmLoweringError::UnprovenArrayStorage(detail) = err else {
+            panic!("{change}: {err}")
+        };
+        assert!(
+            detail.starts_with("read_octet while checking parameters: fixed-array parameter"),
+            "{change}: {detail}"
+        );
+    }
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn native_shared_byte_parameters_check_the_selected_extent() {
+    source_image::run(SHARED_READ);
+    let input = r#"
+        fn read_octet(bytes: &[Byte; 4], i: Int) -> Int { bytes[i] as Int }
+        fn main() -> Int { let bytes: [Byte; 4] = [1, 73, 0, 255]; read_octet(&bytes, 1) }
+    "#;
+    source_image::run(input);
+    for index in ["-1", "4"] {
+        let out = source_image::execute_module(
+            source_image::module(&input.replace("bytes, 1", &format!("bytes, {index}"))),
+            |_| {},
+        );
+        assert!(!out.status.success());
+        assert!(
+            verum_common::Text::from_utf8_lossy(&out.stderr).contains("Array index out of bounds"),
+            "{index}: {out:?}"
+        );
+    }
+}

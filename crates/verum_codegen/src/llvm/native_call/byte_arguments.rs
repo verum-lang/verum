@@ -1,0 +1,102 @@
+//! Final admission of deferred private byte-view reads. A stale callee,
+//! an unrecorded caller or a changed argument invalidates the whole proof.
+use super::{NativeCallAuthority, NativeCallReceipt, ReferenceSiteKind};
+use crate::llvm::{error::LlvmLoweringError, return_representation::all_uses_are_calls};
+use verum_common::{List, Map, Set, Text};
+use verum_llvm::values::{AsValueRef, FunctionValue, InstructionValue};
+use verum_vbc::Reg;
+
+impl<'ctx> NativeCallAuthority<'ctx> {
+    pub(in crate::llvm) fn require_byte_views(
+        &mut self,
+        function: FunctionValue<'ctx>,
+        reads: Map<Reg, u64>,
+    ) {
+        if !reads.is_empty() {
+            let name: Text = function.get_name().to_string_lossy().as_ref().into();
+            self.byte_reads.push((name, self.next_instance, reads));
+        }
+    }
+
+    pub(in crate::llvm) fn verify_byte_views(
+        &self,
+        calls: &Map<u32, List<(u32, NativeCallReceipt<'ctx>)>>,
+    ) -> crate::llvm::Result<()> {
+        if self.byte_reads.is_empty() {
+            return Ok(());
+        }
+        let required: Set<_> = self
+            .byte_reads
+            .iter()
+            .map(|(_, instance, _)| *instance)
+            .collect();
+        let mut incoming = Map::<_, List<_>>::new();
+        let mut suppliers = Set::new();
+        for (&caller, edges) in calls {
+            for (callee, receipt) in edges {
+                if required.contains(callee) {
+                    incoming.entry(*callee).or_default().push((caller, receipt));
+                    suppliers.insert(caller);
+                }
+            }
+        }
+        let mut proven = Map::new();
+        for body in self
+            .bodies
+            .values()
+            .filter(|b| suppliers.contains(&b.instance))
+        {
+            for site in &body.reference_sites {
+                if let ReferenceSiteKind::WholeByteView { register, count } = site.kind {
+                    proven.insert((body.instance, site.instruction, register), count);
+                }
+            }
+        }
+        for (name, instance, reads) in &self.byte_reads {
+            let fail = || {
+                let detail = format!(
+                    "{name} while checking parameters: fixed-array parameter needs a selected argument storage contract"
+                );
+                LlvmLoweringError::UnprovenArrayStorage(detail.into())
+            };
+            let body = self
+                .bodies
+                .get(name)
+                .filter(|b| b.instance == *instance)
+                .ok_or_else(fail)?;
+            let entries = incoming.get(instance).ok_or_else(fail)?;
+            let mut users = Set::new();
+            for &(caller, receipt) in entries {
+                users.insert(receipt.call.as_value_ref() as usize);
+                for (param, count) in reads {
+                    // Reference adaptation runs after the seal check. Require the
+                    // actual call to still carry the original operand. The saved
+                    // value is only an identity until this check succeeds.
+                    let arg = receipt
+                        .arguments
+                        .get(usize::from(param.0))
+                        .ok_or_else(fail)?;
+                    // SAFETY: This call came from the live body snapshot.
+                    // Reference adaptation edits operands and removes only
+                    // loads or placeholders. It does not erase calls.
+                    let call = unsafe { InstructionValue::new(receipt.call.as_value_ref()) };
+                    let current = call
+                        .get_operand(u32::from(param.0))
+                        .and_then(|op| op.value())
+                        .ok_or_else(fail)?;
+                    if current.as_value_ref() != arg.value.as_value_ref() {
+                        return Err(fail());
+                    }
+                    let source = arg.carrier_register().ok_or_else(fail)?;
+                    if proven.get(&(caller, receipt.instruction, source)) != Some(count) {
+                        return Err(fail());
+                    }
+                }
+            }
+            if !all_uses_are_calls(body.function, &users) {
+                return Err(fail());
+            }
+        }
+        Ok(())
+    }
+}
