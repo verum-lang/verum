@@ -12659,62 +12659,37 @@ impl TypeChecker {
             }
 
             // -----------------------------------------------------------------
-            // Generic opaque-intrinsic rule for `@builtin_*`.
-            //
-
-            // Any meta-function whose name begins with `builtin_` is a
-            // compiler-level intrinsic whose semantics — and whose
-            // return type — are attached to the *declaration site* in
-            // stdlib code, not embedded in a table inside the
-            // compiler. Examples (see core/math/hott.vr,
-            // core/math/cubical.vr, core/math/epistemic.vr):
-            //
-
-            //  public let i0: I = @builtin_i0;
-            //  public let i1: I = @builtin_i1;
-            //  public fn refl<A>(x: A) -> Path<A>(x, x) { @builtin_refl(x) }
-            //  public fn hcomp<A>(phi, walls, base) -> A { @builtin_hcomp(...) }
-            //  public fn join(i: I, j: I) -> I { @builtin_interval_join(i, j) }
-            //
-
-            // The use-site already carries the intended return type
-            // via the surrounding let-annotation / fn-signature. We
-            // therefore return a fresh type variable; bidirectional
-            // checking unifies it against the declared type via
-            // `synth_and_check`, and synthesis-mode callers receive a
-            // generalizable variable instead of a wrong concrete
-            // Unit.
-            //
-
-            // This keeps the compiler free of per-intrinsic name
-            // tables — the only special-casing is the `builtin_`
-            // prefix, which is the declared namespace for
-            // compiler-bound meta-symbols. Two other judges of "is
-            // this `@name` known" carry the same prefix rule and have
-            // to keep carrying it: `attr_validation.rs`
-            // (`@name` on a DECLARATION) and `is_known_meta_function`
-            // in verum_fast_parser/src/expr.rs (`@name(...)` in
-            // EXPRESSION position, which did not have it until T1352 —
-            // nine `@builtin_*` calls in core/math/hott.vr were
-            // reported as unknown while this arm accepted them).
-            //
-            // What does NOT mirror it is codegen. This comment used to
-            // claim the rule was "mirrored on the codegen side in
-            // verum_vbc/src/codegen/expressions.rs §4077+"; that
-            // address is a `deref_mut` emit, and a tree-wide search for
-            // the prefix returns only the three sites named above. The
-            // consequence is visible rather than theoretical: accepting
-            // the name here with a fresh type variable lets
-            // `let x: Int = @builtin_refl(7)` type-check and print
-            // `nil`, because `compile_meta_function` has no arm for it.
-            // The diagnostic for that belongs where implementedness is
-            // known — that catch-all, which now says so (T1352).
-            // Argument expressions are still synthesised for their
-            // side-effects on the checker state (diagnostic
-            // accumulation, constraint generation).
             "builtin_i0" | "builtin_i1" | "builtin_interval_rev" | "builtin_interval_meet"
             | "builtin_interval_join" => Type::Interval,
             "builtin_interval_eq" => Type::bool(),
+
+            // The source type of elimination is fixed by the argument,
+            // never by the result requested by its caller. This does not
+            // discharge the kernel's outstanding boundary obligations.
+            "builtin_unglue" => {
+                use verum_ast::ty::CubicalTypePrimitive;
+                let [argument] = args.as_slice() else {
+                    return Err(TypeError::wrong_arg_count("@builtin_unglue".into(), 1, args.len(), expr.span));
+                };
+                let value = self.synth_expr(argument)?;
+                let domain = self.unifier.apply(&value.ty);
+                if let Type::Named { path, args } = &domain
+                    && let Some(marker) = path.as_ident()
+                    && CubicalTypePrimitive::from_marker(&marker.name) == Some(CubicalTypePrimitive::Glue)
+                    && let [carrier] = args.as_slice()
+                {
+                    carrier.clone()
+                } else {
+                    return Err(TypeError::OtherWithCodeSpanned {
+                        code: "E0444".into(),
+                        msg: format!("@builtin_unglue requires a cubical Glue argument, found {domain}").into(),
+                        span: argument.span,
+                    });
+                }
+            }
+
+            // The other open-namespace operations retain their existing
+            // contextual result and best-effort operand inference (T5233).
             n if n.starts_with("builtin_") => {
                 for arg in args.iter() {
                     let _ = self.synth_expr(arg);

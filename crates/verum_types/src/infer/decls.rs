@@ -289,6 +289,80 @@ impl TypeChecker {
     /// A declaration can refer to a known nominal before its body is complete.
     /// Keep its resolved owner in stored fields and alias targets so subsequent
     /// operations use the completed declaration in its original namespace.
+    /// An opaque cubical constructor is not a constant alias. Both passes
+    /// must substitute the declared carrier at each use, including through
+    /// renamed aliases. Keep the reserved marker as the head: a source
+    /// record called Glue has no authority to introduce this primitive.
+    fn declared_alias_target(&mut self, declaration: &TypeDecl, target: &verum_ast::Type) -> Result<Type> {
+        use verum_ast::ty::{CubicalTypePrimitive, GenericParamKind, TypeKind};
+        if CubicalTypePrimitive::of_target(target) != Some(CubicalTypePrimitive::Glue) {
+            return self.declared_type_reference(target);
+        }
+        let TypeKind::Path(marker) = &target.kind else { unreachable!("cubical marker") };
+        let [carrier] = declaration.generics.as_slice() else {
+            return Err(TypeError::OtherWithCodeSpanned {
+                code: "E405".into(),
+                msg: "@builtin_glue requires one carrier type parameter".into(),
+                span: declaration.span,
+            });
+        };
+        let GenericParamKind::Type { name, .. } = &carrier.kind else {
+            return Err(TypeError::OtherWithCodeSpanned {
+                code: "E405".into(),
+                msg: "@builtin_glue requires a type as its carrier".into(),
+                span: carrier.span,
+            });
+        };
+        let [face, family, equivalence] = declaration.value_params.as_slice() else {
+            return Err(TypeError::OtherWithCodeSpanned {
+                code: "E405".into(),
+                msg: "@builtin_glue requires three value parameters for the face, family and equivalence".into(),
+                span: declaration.span,
+            });
+        };
+        // Check the interval and the unary domains, without interpreting
+        // the equivalence as a proof of its own coherence.
+        let interval = |checker: &mut Self, ty: &verum_ast::Type| -> Result<()> {
+            let domain = checker.declared_type_reference(ty)?;
+            if !checker.types_equivalent(&domain, &Type::Interval) {
+                return Err(TypeError::OtherWithCodeSpanned {
+                    code: "E405".into(),
+                    msg: "@builtin_glue requires an interval face and interval domains".into(),
+                    span: ty.span,
+                });
+            }
+            Ok(())
+        };
+        for (index, parameter) in [face, family, equivalence].into_iter().enumerate() {
+            let invalid = || TypeError::OtherWithCodeSpanned {
+                code: "E405".into(),
+                msg: "@builtin_glue requires an interval, a unary type family and a unary equivalence family".into(),
+                span: parameter.span,
+            };
+            let FunctionParamKind::Regular { ty, .. } = &parameter.kind else {
+                return Err(invalid());
+            };
+            if index == 0 {
+                interval(self, ty)?;
+                continue;
+            }
+            let TypeKind::Function { params, return_type, is_async: false, .. } = ty.kind.callable_form() else {
+                return Err(invalid());
+            };
+            let [domain] = params.as_slice() else { return Err(invalid()) };
+            let domain = match &domain.kind {
+                TypeKind::CallableInput { domain, .. } => domain.as_ref(),
+                _ => domain,
+            };
+            interval(self, domain)?;
+            if index == 1 && !matches!(return_type.kind, TypeKind::Universe { .. }) {
+                return Err(invalid());
+            }
+        }
+        let carrier = Type::Named { path: Path::single(name.clone()), args: List::new() };
+        Ok(Type::Named { path: marker.clone(), args: List::from_single(carrier) })
+    }
+
     fn declared_type_reference(&mut self, source: &verum_ast::Type) -> Result<Type> {
         match self.declared_type(source)? {
             Type::Placeholder { name, .. } => Ok(Type::Named {
@@ -809,7 +883,7 @@ impl TypeChecker {
         match effective_body {
             TypeDeclBody::Alias(aliased_type) => {
                 // Register the type alias in the type context
-                let resolved_type = self.declared_type_reference(aliased_type)?;
+                let resolved_type = self.declared_alias_target(type_decl, aliased_type)?;
 
                 // CRITICAL: Store the RESOLVED type in the alias table, but store a NAMED type
                 // reference in type_defs. This ensures that when `Reducer<Int, Int>` is looked up:
@@ -2578,7 +2652,7 @@ impl TypeChecker {
 
         match effective_body {
             TypeDeclBody::Alias(aliased_type) => {
-                let resolved_type = self.declared_type_reference(aliased_type)?;
+                let resolved_type = self.declared_alias_target(type_decl, aliased_type)?;
                 // Register as alias for proper resolution (stores resolved type)
                 self.declare_type_alias_target(type_name.clone(), resolved_type.clone());
                 // Also register in the unifier for transparent alias unification

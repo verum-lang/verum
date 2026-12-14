@@ -138,3 +138,47 @@ fn interval_operations_require_the_declared_domain_and_arity() {
         assert!(!errors(&source(body)).is_empty(), "accepted {body}");
     }
 }
+
+#[test]
+fn cubical_elimination_rejects_forged_values_and_invalid_arity() {
+    for source in [
+        "fn bad() -> Int { @builtin_unglue(37) }",
+        "fn bad() -> Int { @builtin_unglue() }",
+        "fn bad() -> Int { @builtin_unglue }",
+        "fn bad() -> Int { @builtin_unglue(1, 2) }",
+        "fn bad() -> Int { @builtin_unglue(no_such_argument) }",
+        "type Glue is { value: Int }; fn bad(x: Glue) -> Int { @builtin_unglue(x) }",
+        "type Glue<A> is { value: A }; fn bad(x: Glue<Int>) -> Int { @builtin_unglue(x) }",
+        "type Bad<A> is @builtin_glue;",
+        "type Bad<A>(i: Int, t: fn(Int) -> Type, e: fn(Int) -> A) is @builtin_glue;",
+        "type I is @builtin_interval; type Bad<A>(i: I, t: Int, e: Int) is @builtin_glue;",
+        "type I is @builtin_interval; type Bad<A>(i: I, t: fn(I) -> Bool, e: fn(I) -> A) is @builtin_glue;",
+        "type I is @builtin_interval; type Bad<A>(i: I, t: fn(I) -> Type, e: fn(Int) -> A) is @builtin_glue;",
+        "type Bad(x: Int, y: Int, z: Int) is @builtin_glue;",
+    ] {
+        assert!(!errors(source).is_empty(), "accepted {source}");
+    }
+    let ordinary = "type Glue is { value: Int }; fn unglue(x: Glue) -> Int { x.value }";
+    assert!(errors(ordinary).is_empty());
+}
+
+#[test]
+fn cubical_elimination_preserves_the_declared_carrier() {
+    let primitive = r#"
+type I is @builtin_interval;
+type Equiv<A, B> is { forward: fn(A) -> B, inverse: fn(B) -> A };
+type Join<A>(phi: I, family: fn(I) -> Type, equiv: fn(i: I) -> Equiv<family(i), A>) is @builtin_glue;
+"#;
+    let source = |result: &str| format!(
+        "{primitive} fn take(i: I, t: fn(I) -> Type, e: fn(I) -> Equiv<Int, Int>, x: Join<Int>(i, t, e)) -> {result} {{ @builtin_unglue(x) }}"
+    );
+    let found = errors(&source("Int"));
+    assert!(found.is_empty(), "{found:?}");
+    let found = errors(&source("Bool"));
+    assert!(found.iter().any(|err| err.contains("Mismatch")), "{found:?}");
+    let exchange = format!(
+        "{primitive} fn bad(i: I, t: fn(I) -> Type, e: fn(I) -> Equiv<Int, Int>, x: Join<Int>(i, t, e)) -> Join<Bool>(i, t, e) {{ x }}"
+    );
+    let found = errors(&exchange);
+    assert!(found.iter().any(|err| err.contains("Mismatch")), "{found:?}");
+}
