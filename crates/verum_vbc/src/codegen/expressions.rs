@@ -15738,11 +15738,14 @@ impl VbcCodegen {
         let mut declared_size_method = owner.and_then(crate::types::TypeRef::base_type_id)
             .is_some_and(|id| self.type_by_id(id).is_some()
                 && matches!(self.declared_runtime_carrier(id), None | Some(WKT::Set)));
-        if let Some(slice @ crate::types::TypeRef::Slice(_)) = owner {
-            // An explicit extension can own a size query even on a genuine
-            // slice. A structural carrier never overrides a selected method.
+        let is_sequence = |ty: &crate::types::TypeRef| {
+            matches!(ty, crate::types::TypeRef::Slice(_)) || ty.fixed_array_parts().is_some()
+        };
+        if let Some(sequence) = owner.filter(|ty| is_sequence(ty)) {
+            // A declared method takes precedence over both a static array
+            // extent and a slice length. The carrier alone cannot select it.
             declared_size_method = self.declared_receiver_call(
-                slice, method.as_str(), args, type_args, 0,
+                sequence, method.as_str(), args, type_args, 0,
             )?.is_some();
         }
         if matches!(owner, Some(crate::types::TypeRef::Slice(_))) && !declared_size_method {
@@ -15926,9 +15929,9 @@ impl VbcCodegen {
             self.declared_receiver_call(receiver, method.name.as_str(), args, type_args, 0)).transpose()?.flatten();
         // Structural catalogues can publish a short lookup key. Preserve the
         // selected declaration's identity independently of that spelling.
-        let selected_slice = match &selected {
-            Some(index_projection::DeclaredReceiverMethod::Function(function, crate::types::TypeRef::Slice(_))) =>
-                Some(function.id),
+        let selected_sequence = match &selected {
+            Some(index_projection::DeclaredReceiverMethod::Function(function, owner))
+                if is_sequence(owner) => Some(function.id),
             _ => None,
         };
         let (member, function_owner, applied_method) = match selected {
@@ -16745,10 +16748,10 @@ impl VbcCodegen {
         } else { effective_method_name };
         // The VM and native graph resolve witnessed CallM by exact linkage.
         // A later specialization must not inherit another method's identity.
-        let slice_selector = instance_method.as_ref()
-            .filter(|function| Some(function.id) == selected_slice)
+        let sequence_selector = instance_method.as_ref()
+            .filter(|function| Some(function.id) == selected_sequence)
             .and_then(|function| self.declared_callable_name(function.id));
-        let method_id = self.intern_string(slice_selector.as_deref().unwrap_or(&effective_method_name));
+        let method_id = self.intern_string(sequence_selector.as_deref().unwrap_or(&effective_method_name));
         let receiver_slots = usize::from(static_method.is_none());
         let resolved_method = instance_method.or_else(|| static_method.map(|(function, _)| function));
         let resolvable_fid = resolved_method.as_ref()

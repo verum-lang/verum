@@ -161,3 +161,108 @@ fn a_module_name_cannot_authorize_another_slice_implementation() {
         0,
     );
 }
+
+#[test]
+fn a_fixed_array_size_query_preserves_its_declared_methods() {
+    verify(
+        r#"
+    implement<T> [T;3] {
+        public fn is_empty(&self) -> Bool { true }
+        public fn len(&self) -> Int { 73 }
+    }
+    fn probe() -> Int {
+        let data: [Int; 3] = [1, 2, 3];
+        if data.is_empty() { data.len() } else { 0 }
+    }
+    "#,
+        "probe",
+        0,
+    );
+}
+
+#[test]
+fn a_packed_array_method_precedes_the_slice_extension() {
+    verify_in(
+        "core.collections.slice",
+        r#"
+    module core.collections.slice;
+    implement<T> [T] {
+        public fn is_empty(&self) -> Bool { false }
+        public fn len(&self) -> Int { 1 }
+    }
+    implement<T> [T;3] {
+        public fn is_empty(&self) -> Bool { true }
+        public fn len(&self) -> Int { 73 }
+    }
+    fn probe() -> Int {
+        let data: [Byte; 3] = [1_u8, 2_u8, 3_u8];
+        if data.is_empty() { data.len() } else { 0 }
+    }
+    "#,
+        "probe",
+        0,
+    );
+}
+
+#[test]
+fn unextended_packed_arrays_keep_their_zero_and_nonzero_extents() {
+    // The packed receiver is projected to a view for each of the four queries.
+    verify(
+        r#"
+    fn probe() -> Int {
+        let values: [Int; 3] = [1, 2, 3];
+        let empty: [Int; 0] = [];
+        if empty.is_empty() && !values.is_empty() { 70 + values.len() + empty.len() } else { 0 }
+    }
+    "#,
+        "probe",
+        4,
+    );
+}
+
+#[test]
+fn an_array_extension_requires_the_declared_extent() {
+    use verum_vbc::codegen::CodegenErrorKind;
+    let ast = Parser::new(
+        r#"
+    implement<T> [T;4] { public fn is_empty(&self) -> Bool { true } }
+    fn probe() -> Bool {
+        let data: [Int;3] = [1, 2, 3];
+        data.is_empty()
+    }
+    "#,
+    )
+    .parse_module()
+    .unwrap();
+    let error = VbcCodegen::with_config(CodegenConfig::new("measure"))
+        .compile_module(&ast)
+        .expect_err("incompatible structural receiver");
+    assert!(
+        matches!(&error.kind, CodegenErrorKind::InvalidSourceSignature(reason)
+        if reason.contains("no declared structural receiver of is_empty")),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn two_array_extents_do_not_share_a_size_implementation() {
+    verify(
+        r#"
+    implement<T> [T;4] {
+        public fn is_empty(&self) -> Bool { false }
+        public fn len(&self) -> Int { 46 }
+    }
+    implement<T> [T;3] {
+        public fn is_empty(&self) -> Bool { true }
+        public fn len(&self) -> Int { 27 }
+    }
+    fn probe() -> Int {
+        let left: [Int; 3] = [1, 2, 3];
+        let right: [Int; 4] = [4, 5, 6, 7];
+        if left.is_empty() && !right.is_empty() { left.len() + right.len() } else { 0 }
+    }
+    "#,
+        "probe",
+        0,
+    );
+}
