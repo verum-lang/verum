@@ -217,3 +217,153 @@ fn native_shared_byte_parameters_check_the_selected_extent() {
         );
     }
 }
+
+const PROTECTED_OCTETS: &str = r#"
+fn packed() -> [Byte; 2] { let raw: [Byte; 2] = [7, 9]; raw }
+fn main() -> Int { let mut bytes = packed(); bytes[1] = 71; (bytes[1] as Int) + 2 }
+"#;
+
+#[test]
+fn protected_access_requires_a_linear_body_and_a_live_producer() {
+    let original = image(PROTECTED_OCTETS);
+    lower(&original).expect("the normal edge keeps selected storage");
+    for change in ["recovery", "skip", "released", "escaped"] {
+        let mut changed = original.clone();
+        let main = changed.find_function_by_name("main").unwrap();
+        let body = changed.functions[main.0 as usize]
+            .instructions
+            .as_mut()
+            .unwrap();
+        let entry = body
+            .iter()
+            .position(|op| matches!(op, Instruction::TryBegin { .. }))
+            .unwrap();
+        let exit = body
+            .iter()
+            .position(|op| matches!(op, Instruction::TryEnd))
+            .unwrap();
+        let read = body
+            .iter()
+            .position(|op| matches!(op, Instruction::GetE { .. }))
+            .unwrap();
+        assert!(entry < read && read < exit);
+        let Instruction::GetE { dst, arr, .. } = body[read] else {
+            unreachable!()
+        };
+        match change {
+            "recovery" => {
+                let rethrow = body
+                    .iter()
+                    .position(|op| matches!(op, Instruction::RethrowException))
+                    .unwrap();
+                body[rethrow] = Instruction::Ret { value: dst };
+            }
+            "skip" => {
+                let Instruction::Jmp { offset } = &mut body[exit + 1] else {
+                    unreachable!()
+                };
+                *offset -= 1;
+            }
+            "released" | "escaped" => {
+                let invalidation = if change == "released" {
+                    body.iter()
+                        .find(|op| matches!(op, Instruction::DropTyped { src, .. } if *src == arr))
+                        .unwrap()
+                        .clone()
+                } else {
+                    Instruction::RefMut { dst, src: arr }
+                };
+                let Instruction::TryBegin { handler_offset } = &mut body[entry] else {
+                    unreachable!()
+                };
+                *handler_offset += 1;
+                body.insert(read, invalidation);
+            }
+            _ => unreachable!(),
+        }
+        let error = lower(&changed).expect_err(change);
+        assert!(
+            matches!(error, LlvmLoweringError::UnprovenArrayStorage(_)),
+            "{change}: {error}"
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn protected_byte_store_reaches_the_actual_native_program() {
+    source_image::run(PROTECTED_OCTETS);
+}
+
+#[test]
+fn cleanup_prologue_only_preserves_unrelated_integer_operations() {
+    let input = image(
+        "fn packed() -> [Byte; 2] { let raw: [Byte; 2] = [7, 9]; raw }
+         fn listed() -> [Byte; 2] { [2 as Byte, 5 as Byte] }
+         fn main() -> Int {
+             let a = packed(); let first = a[1] as Int;
+             let b = listed(); first * 100 + (b[1] as Int)
+         }",
+    );
+    lower(&input).expect("integer multiplication between selected result and read");
+    let main = input.find_function_by_name("main").unwrap();
+    for overwrite in [false, true] {
+        let mut changed = input.clone();
+        let body = changed.functions[main.0 as usize]
+            .instructions
+            .as_mut()
+            .unwrap();
+        assert!(
+            body.iter()
+                .any(|op| matches!(op, Instruction::Jmp { offset } if *offset < 0))
+        );
+        let reg = body
+            .iter()
+            .rev()
+            .find_map(|op| match op {
+                Instruction::GetE { arr, .. } => Some(*arr),
+                _ => None,
+            })
+            .unwrap();
+        let op = body
+            .iter_mut()
+            .find(|op| matches!(op, Instruction::BinaryI { .. }))
+            .unwrap();
+        let Instruction::BinaryI { dst, a, .. } = op else {
+            unreachable!()
+        };
+        if overwrite {
+            *dst = reg;
+        } else {
+            *a = reg;
+        }
+        assert!(matches!(
+            lower(&changed),
+            Err(LlvmLoweringError::UnprovenArrayStorage(_))
+        ));
+    }
+}
+
+#[test]
+fn protected_array_analysis_has_a_body_budget() {
+    let mut input = image(PROTECTED_OCTETS);
+    let main = input.find_function_by_name("main").unwrap();
+    let body = input.functions[main.0 as usize]
+        .instructions
+        .as_mut()
+        .unwrap();
+    let end = body.pop().unwrap();
+    assert!(matches!(end, Instruction::Ret { .. }));
+    body.resize(4095, Instruction::Nop);
+    body.push(end);
+    lower(&input).expect("within budget");
+    let body = input.functions[main.0 as usize]
+        .instructions
+        .as_mut()
+        .unwrap();
+    body.insert(4095, Instruction::Nop);
+    assert!(matches!(
+        lower(&input),
+        Err(LlvmLoweringError::UnprovenArrayStorage(_))
+    ));
+}

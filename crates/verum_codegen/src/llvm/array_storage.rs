@@ -232,22 +232,78 @@ pub(super) struct ArrayStorage {
     straight_line: bool,
 }
 
+/// The normal edge of a generated drop-and-rethrow scope is still linear.
+/// Validate the nesting, the skip jump and the entire exceptional arm before
+/// retaining any selected fact at the beginning of a protected block.
+fn linear_array_path(body: &[Instruction], parameter_count: usize) -> bool {
+    use Instruction as I;
+    let mut probe = ArrayResultFacts::default();
+    // Passing the same register through a protected scope does not
+    // establish a parameter ABI. Keep the independent slice admission
+    // check, including its exceptional handler operands.
+    let observes_parameter = parameter_count != 0
+        && body
+            .iter()
+            .filter_map(generic_container)
+            .any(|reg| usize::from(reg.0) < parameter_count);
+    let mut handlers = verum_common::List::new();
+    let mut cleanups = None;
+    let mut resume = 0;
+    for (pc, op) in body.iter().enumerate() {
+        if pc < resume {
+            continue;
+        }
+        match op {
+            I::TryBegin { handler_offset } => {
+                if observes_parameter || body.len() > 4096 || handlers.len() >= 64 {
+                    return false;
+                }
+                let Some(entry) = pc.checked_add_signed(*handler_offset as isize) else {
+                    return false;
+                };
+                if entry <= pc || handlers.last().is_some_and(|outer| entry >= *outer) {
+                    return false;
+                }
+                handlers.push(entry);
+            }
+            I::TryEnd => {
+                let Some(entry) = handlers.pop() else {
+                    return false;
+                };
+                let Some(I::Jmp { offset }) = body.get(pc + 1) else {
+                    return false;
+                };
+                let ranges = cleanups.get_or_insert_with(|| {
+                    super::vbc_lowering::instruction_flow::unwind_cleanup_ranges(body)
+                });
+                let Some(&rethrow) = ranges.get(&entry) else {
+                    return false;
+                };
+                resume = rethrow + 1;
+                if entry != pc + 2
+                    || resume >= body.len()
+                    || (pc + 1).checked_add_signed(*offset as isize) != Some(resume)
+                {
+                    return false;
+                }
+            }
+            // Calls and drops still discard storage at instruction transfer.
+            I::Call { .. }
+            | I::CallG { .. }
+            | I::CallM { .. }
+            | I::DropRef { .. }
+            | I::DropTyped { .. } => {}
+            I::Ret { .. } | I::RetV if handlers.is_empty() => {}
+            _ if probe.observe(op) => {}
+            _ => return false,
+        }
+    }
+    handlers.is_empty()
+}
+
 impl ArrayStorage {
     pub(super) fn for_body(body: &[Instruction], parameters: &[verum_vbc::module::ParamDescriptor]) -> Self {
-        let mut probe = ArrayResultFacts::default();
-        let straight_line = body.iter().all(|instruction| match instruction {
-            Instruction::Call { .. }
-            | Instruction::CallG { .. }
-            | Instruction::CallM { .. }
-            // Destruction can run user glue, just like a call, but it does not
-            // branch within this VBC body. Instruction transfer still discards
-            // unproven facts at either drop; a later read needs a fresh producer proof.
-            | Instruction::DropRef { .. }
-            | Instruction::DropTyped { .. }
-            | Instruction::Ret { .. }
-            | Instruction::RetV => true,
-            _ => probe.observe(instruction),
-        });
+        let straight_line = linear_array_path(body, parameters.len());
         let has_packed_producer = body.iter().any(|op| matches!(op,
             Instruction::MemExtended { sub_op, .. } if matches!(MemSubOpcode::from_byte(*sub_op),
                 Some(MemSubOpcode::NewByteArray | MemSubOpcode::NewTypedArray | MemSubOpcode::X25519ScalarMult))));
@@ -385,9 +441,13 @@ impl ArrayStorage {
         Ok(())
     }
 
-    pub(super) fn clear_at_join(&mut self) {
+    pub(super) fn enter_block(&mut self, previous: &Instruction) {
         self.byte_views.clear();
-        self.facts.clear();
+        // Only the normal successor of a validated TryBegin has exactly
+        // this predecessor. No facts are carried into its cleanup handler.
+        if !self.straight_line || !matches!(previous, Instruction::TryBegin { .. }) {
+            self.facts.clear();
+        }
         self.private_packed = None;
     }
 }

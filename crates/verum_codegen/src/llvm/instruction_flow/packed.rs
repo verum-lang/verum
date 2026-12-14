@@ -224,6 +224,15 @@ impl InstructionFlow {
                                 state.insert(*dst, result);
                             }
                         }
+                        // A compiler-generated cleanup prologue may make the
+                        // successful path non-linear in emission order. Integer
+                        // arithmetic on unrelated registers cannot alter the
+                        // selected result, but always kills its destination.
+                        I::BinaryI { dst, a, b, .. }
+                            if !state.contains_key(a) && !state.contains_key(b) =>
+                        {
+                            state.remove(dst);
+                        }
                         I::LoadI { dst, .. } | I::LoadSmallI { dst, .. }
                         | I::LoadK { dst, .. } | I::LoadUnit { dst }
                         | I::LoadTrue { dst } | I::LoadFalse { dst }

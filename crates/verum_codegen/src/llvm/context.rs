@@ -3210,8 +3210,8 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
             .map_err(|error| self.array_storage_error(error, Some(self.current_vbc_instr_idx())))
     }
 
-    pub(super) fn clear_array_storage_at_join(&mut self) {
-        self.array_storage.clear_at_join();
+    pub(super) fn enter_array_storage_block(&mut self, previous: &Instruction) {
+        self.array_storage.enter_block(previous);
     }
 
     pub(super) fn set_array_projection(&mut self, input: Maybe<(Reg, Maybe<ArrayResultFact>)>) {

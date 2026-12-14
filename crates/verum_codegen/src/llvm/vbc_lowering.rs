@@ -4621,7 +4621,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                         let _ = ctx.builder().build_unconditional_branch(block);
                     }
                     ctx.position_at_end(block);
-                    ctx.clear_array_storage_at_join();
+                    ctx.enter_array_storage_block(&vbc_func.instructions[instr_idx - 1]);
                     ctx.clear_callable_producers();
                     _current_block_start_idx = instr_idx;
                 }
