@@ -1,7 +1,7 @@
 //! Chained calls carry witnesses from the temporary receiver's declaration.
 #![cfg(feature = "codegen")]
 use std::sync::Arc;
-use verum_common::Map;
+use verum_common::{List, Map};
 use verum_fast_parser::Parser;
 use verum_vbc::{
     codegen::{CodegenConfig, ItemFailurePolicy, VbcCodegen},
@@ -107,7 +107,7 @@ fn imported_temporary_receiver_and_callback_supply_all_declared_witnesses() {
 /// Supply the nominal signatures a cold source bundle can read before the
 /// other bundles' callables have been published. Preserve file/inline module
 /// ownership, mounts, generic binders, protocol methods, and actual layouts.
-fn cold_text_nominal_sources() -> Vec<verum_ast::Module> {
+fn cold_text_nominal_sources() -> List<verum_ast::Module> {
     fn retain_nominal_declarations(items: &mut verum_common::List<verum_ast::Item>) {
         items.retain_mut(|item| match &mut item.kind {
             verum_ast::ItemKind::Module(module) => {
@@ -136,6 +136,7 @@ fn cold_text_nominal_sources() -> Vec<verum_ast::Module> {
         include_str!("../../../core/collections/list.vr"),
         include_str!("../../../core/mem/allocator.vr"),
         include_str!("../../../core/mem/header.vr"),
+        include_str!("../../../core/sync/atomic.vr"),
     ].iter().map(|source| {
         let mut module = Parser::new(source).parse_module().expect("physical signature owner");
         retain_nominal_declarations(&mut module.items);
@@ -143,15 +144,89 @@ fn cold_text_nominal_sources() -> Vec<verum_ast::Module> {
     }).collect()
 }
 
-#[test]
-fn cold_constructor_signature_imports_its_reserved_result_declaration() {
-    // Parsing the full standard-library owners exceeds libtest's 2 MiB stack.
-    std::thread::Builder::new().stack_size(32 << 20)
-        .spawn(check_cold_text_constructor)
-        .unwrap().join().unwrap();
+// Check the real bodies which supply purity to Text's serialized interface.
+// Their implementation depends on the declared text intrinsics, even when
+// the containing compilation exports only signatures.
+fn check_text_suppliers(text: &mut verum_ast::Module) {
+    use verum_ast::{
+        ItemKind,
+        decl::{ImplItemKind, MountTreeKind},
+        source_signature::needs_pure_write_evidence,
+    };
+    use verum_modules::{ModuleInfo, ModulePath, ModuleRegistry, extract_exports_from_module};
+    let runtime = verum_fast_parser::FastParser::new()
+        .parse_module_str(
+            include_str!("../../../core/intrinsics/runtime/text.vr"),
+            verum_ast::FileId::new(1),
+        )
+        .unwrap();
+    let mut registry = ModuleRegistry::new();
+    let path = ModulePath::from_str("core.intrinsics.runtime.text");
+    let id = registry.allocate_id();
+    let exports = extract_exports_from_module(&runtime, id, &path).unwrap();
+    let file = runtime.file_id;
+    let mut info = ModuleInfo::new(id, path, runtime, file, verum_common::Text::new());
+    info.exports = exports;
+    registry.register(info);
+
+    let mut suppliers = text.clone();
+    suppliers.items.retain_mut(|item| match &mut item.kind {
+        ItemKind::Module(_) => true,
+        ItemKind::Type(decl) => decl.name.as_str() == "Text",
+        ItemKind::Function(f) => needs_pure_write_evidence(f),
+        ItemKind::Impl(decl) => {
+            decl.items.retain(|entry| {
+                matches!(&entry.kind,
+                ImplItemKind::Function(f) if needs_pure_write_evidence(f))
+            });
+            !decl.items.is_empty()
+        }
+        ItemKind::Mount(m) => {
+            let MountTreeKind::Nested { prefix, trees } = &mut m.tree.kind else {
+                return false;
+            };
+            if prefix.last_segment_name() != "text" {
+                return false;
+            }
+            trees.retain(|leaf| {
+                matches!(&leaf.kind,
+                MountTreeKind::Path(path) if path.last_segment_name() == "text_copy")
+            });
+            !trees.is_empty()
+        }
+        _ => false,
+    });
+    let mut checker = verum_types::TypeChecker::new();
+    checker.set_current_cog("core");
+    checker.register_primitives();
+    checker.register_builtins();
+    let mut protocols = verum_fast_parser::FastParser::new()
+        .parse_module_str(
+            include_str!("../../../core/base/protocols.vr"),
+            verum_ast::FileId::new(2),
+        )
+        .unwrap();
+    protocols.items.retain(|item| {
+        matches!(&item.kind,
+        ItemKind::Type(ty) if ty.name.as_str() == "Clone")
+    });
+    checker.set_current_module_path("core.base.protocols");
+    let mut errors = checker.prepare_module_declarations(&protocols);
+    checker.set_current_module_path("core.text.text");
+    checker.set_module_registry_direct(registry);
+    let preparation = checker.with_prepared_module(&suppliers, |checker| {
+        errors.extend(checker.check_prepared_module_bodies(&suppliers));
+    });
+    errors.extend(preparation);
+    errors.extend(checker.take_deferred_errors());
+    assert!(errors.is_empty(), "{errors:?}");
+    let diagnostics = checker.diagnostic_sources();
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    checker.commit_resolved_call_targets(text);
 }
 
-fn check_cold_text_constructor() {
+#[test]
+fn cold_constructor_signature_imports_its_reserved_result_declaration() {
     let result = Parser::new(r#"
 module core.base.result;
 public type Result<T, E> is Ok(T) | Err(E);
@@ -161,15 +236,29 @@ implement<T, E> Result<T, E> {
     }
 }
 "#).parse_module().unwrap();
-    let text = Parser::new(include_str!("../../../core/text/text.vr"))
+    let mut text = Parser::new(include_str!("../../../core/text/text.vr"))
         .parse_module().unwrap();
+    check_text_suppliers(&mut text);
     let mut results = VbcCodegen::with_config(CodegenConfig::new("core.base"));
     let result_interface = results.collect_declaration_interface(&[&result]).unwrap();
     let mut texts = VbcCodegen::with_config(CodegenConfig::new("core.text"));
     let nominal_sources = cold_text_nominal_sources();
-    let text_sources: Vec<_> = std::iter::once(("core.text", &text))
+    let text_sources: List<_> = std::iter::once(("core.text", &text))
         .chain(nominal_sources.iter().map(|module| ("core", module)))
         .collect();
+    // The allocator cannot declare its counters without core.sync.atomic.
+    let incomplete: List<_> = text_sources.iter().copied().filter(|(_, unit)| {
+        !unit.items.iter().any(|item| matches!(&item.kind,
+            verum_ast::ItemKind::Module(m) if m.name.as_str() == "core.sync.atomic"))
+    }).collect();
+    assert_eq!(incomplete.len() + 1, text_sources.len());
+    let error = VbcCodegen::with_config(CodegenConfig::new("core.text"))
+        .collect_owned_declaration_interface(&incomplete)
+        .expect_err("an incomplete allocator signature must be refused");
+    assert!(matches!(&error.kind,
+        verum_vbc::codegen::CodegenErrorKind::InvalidSourceSignature(message)
+            if message.contains("AtomicInt") && message.contains("core.mem.allocator")),
+        "{error:?}");
     let text_interface = texts.collect_owned_declaration_interface(&text_sources).unwrap();
     assert!(!text_interface.types.iter().any(|ty| ty.id == TypeId::RESULT),
         "a cold producer references Result before importing its descriptor");
@@ -206,10 +295,17 @@ fn shadow(Text: Result<Text, Int>) -> Int {
     }
     let text_interface = deserialize_module(&serialize_module(&text_interface).unwrap()).unwrap();
     let result_interface = deserialize_module(&serialize_module(&result_interface).unwrap()).unwrap();
-    let allocator_error = text_interface.types.iter().find(|ty|
-        text_interface.strings.get(ty.name) == Some("AllocError")
-            && ty.origin_module.and_then(|origin| text_interface.strings.get(origin)) == Some("core.mem.allocator")
-    ).expect("the declared allocation error must survive the wire");
+    let owned_type = |owner: &str, name: &str| text_interface.types.iter().find(|ty|
+        text_interface.strings.get(ty.name) == Some(name)
+            && ty.origin_module.and_then(|origin| text_interface.strings.get(origin)) == Some(owner)
+    ).unwrap_or_else(|| panic!("missing {owner}.{name} on the wire"));
+    let atomic = owned_type("core.sync.atomic", "AtomicInt");
+    let allocator = owned_type("core.mem.allocator", "SimpleAllocator");
+    let counter = allocator.fields.iter().find(|field|
+        text_interface.strings.get(field.name) == Some("active_allocs")
+    ).expect("allocator counter declaration");
+    assert_eq!(counter.declaration_type, Some(TypeRef::Concrete(atomic.id)));
+    let allocator_error = owned_type("core.mem.allocator", "AllocError");
     let capacity = text_interface.functions.iter().find(|function|
         text_interface.strings.get(function.name).is_some_and(|name| name.ends_with("Text.try_with_capacity"))
     ).unwrap();
