@@ -368,7 +368,7 @@ impl<'ctx> NativeCallAuthority<'ctx> {
             for use_site in uses {
                 let (pc, kind) = match use_site {
                     Obligation::Slot(pc, dst) => (pc, Some(ReferenceSiteKind::SlotOutput(dst.0))),
-                    Obligation::ReadElement(pc, reg) => {
+                    Obligation::ValueInput(pc, reg) => {
                         (pc, Some(ReferenceSiteKind::ValueInput(reg.0)))
                     }
                     Obligation::Object(pc, dst, src) => (

@@ -1028,3 +1028,37 @@ fn byte_list_literals_preserve_the_owner_through_initialization_and_a_loan() {
     };
     assert!(inspect(&replaced).is_none());
 }
+
+#[test]
+fn forwarded_byte_list_slice_requires_a_shared_object_read() {
+    use super::byte_lists::Obligation;
+    use verum_vbc::instruction::CbgrSubOpcode;
+    let inspect = |bytes: &[u8], type_hint| {
+        let body = [
+            I::LoadI { dst: Reg(1), value: 0 },
+            I::Len { dst: Reg(2), arr: Reg(0), type_hint },
+            I::CbgrExtended {
+                sub_op: CbgrSubOpcode::RefSlice.to_byte(),
+                operands: bytes.iter().copied().collect(),
+            },
+            I::Ret { value: Reg(3) },
+        ];
+        flow(&body).unwrap().forwarded_list_uses(&body, Reg(0), true).unwrap()
+    };
+    let shared = &[3, 0, 1, 2, 0, 1];
+    let uses = inspect(shared, 0).expect("unspecified hint needs an object read");
+    assert!(uses.contains(&Obligation::ValueInput(1, Reg(0))));
+    assert!(inspect(shared, 2).is_none());
+    let uses = inspect(shared, 1).expect("shared view of the selected object");
+    assert!(uses.contains(&Obligation::ValueInput(2, Reg(0))));
+    for invalid in [
+        &[3, 0, 1, 2][..],       // inherited authority
+        &[3, 0, 1, 2, 1, 1],     // static stride
+        &[3, 0, 0, 2, 0, 1],     // start aliases the owner
+        &[3, 0, 1, 0, 0, 1],     // length aliases the owner
+        &[0, 0, 1, 2, 0, 1],     // overwrites the owner
+        &[3, 0, 1, 2, 0, 1, 0],  // trailing operand
+    ] {
+        assert!(inspect(invalid, 1).is_none(), "{invalid:?}");
+    }
+}

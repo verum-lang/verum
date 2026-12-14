@@ -18,7 +18,7 @@ use verum_vbc::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(in crate::llvm) enum Obligation {
     Slot(usize, Reg),
-    ReadElement(usize, Reg),
+    ValueInput(usize, Reg),
     Object(usize, Reg, Reg),
     PriorReceiver(usize, Reg),
     // Source and runtime dispatch are distinguished only after lowering.
@@ -339,6 +339,15 @@ impl Region {
                     }
                 }
             }
+            // Generic range lowering can omit the length hint. A selected
+            // byte List parameter still needs an observed object read at
+            // this PC. Do not infer a local allocation from an absent hint.
+            I::Len { arr, type_hint: 0, .. }
+                if *arr == root && state.certain.contains(arr)
+                    && matches!(self.source, Source::Parameter { .. }) =>
+            {
+                self.required.insert(Obligation::ValueInput(pc, *arr));
+            }
             I::Len { arr, type_hint, .. }
                 if aliases.contains(arr)
                     && (*type_hint != 1 || !state.certain.contains(arr) || *arr != root) =>
@@ -349,12 +358,36 @@ impl Region {
             I::JmpIf { cond, .. } | I::JmpNot { cond, .. } if aliases.contains(cond) => {
                 return None;
             }
+            I::CbgrExtended { sub_op, operands }
+                if *sub_op == verum_vbc::instruction::CbgrSubOpcode::RefSlice.to_byte()
+                    && decoded.projection.is_some_and(|reg| aliases.contains(&reg)) =>
+            {
+                use verum_vbc::encoding::{ProjectionAccess, SliceProjectionLayout};
+                let mut cursor = 0;
+                let ([_, base, start, len], layout) =
+                    SliceProjectionLayout::decode(operands, &mut cursor).ok()?;
+                // A shared dynamic view reads the object's backing storage.
+                // It never projects from the caller's register cell. Require
+                // the emitted object read as well as the VBC borrow mode.
+                if !matches!(self.source, Source::Parameter { .. })
+                    || cursor != operands.len()
+                    || layout.stride != 0
+                    || layout.access != ProjectionAccess::Shared
+                    || base != root
+                    || !state.certain.contains(&base)
+                    || aliases.contains(&start)
+                    || aliases.contains(&len)
+                {
+                    return None;
+                }
+                self.required.insert(Obligation::ValueInput(pc, base));
+            }
             I::GetE { arr, idx, .. } if aliases.contains(arr) => {
                 if *arr != root || !state.certain.contains(arr) || aliases.contains(idx) {
                     return None;
                 }
                 if !handle(root) {
-                    self.required.insert(Obligation::ReadElement(pc, *arr));
+                    self.required.insert(Obligation::ValueInput(pc, *arr));
                 }
             }
             I::SetE { arr, idx, value }
