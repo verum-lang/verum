@@ -1969,6 +1969,17 @@ impl VbcCodegen {
             // holds the thunk/closure for the corresponding observation.
             ExprKind::CopatternBody { arms, .. } => self.compile_copattern_body(arms),
         }?;
+        // A scalar accessor is a value producer. Its owner register remains
+        // a callable, even when this expression is the return of a closure.
+        if let Some(reg) = result
+            && let Some(name) = Self::named_place_binding(expr)
+            && let Some(cell) = self.ctx.lookup_var(name).and_then(|info| info.scalar_capture)
+            && self.ctx.instructions.len() > start
+            && let Some(Instruction::CallClosureTyped { dst, closure, .. }) = self.ctx.instructions.last()
+            && *dst == reg && *closure == cell.owner
+        {
+            self.ctx.declared_result_types.insert(expr.span, Some(crate::TypeRef::Concrete(cell.payload)));
+        }
         if let Some(reg) = result
             && matches!(expr.kind, ExprKind::Path(_) | ExprKind::Field { .. })
             && self.ctx.instructions.len() > start
@@ -2468,10 +2479,13 @@ impl VbcCodegen {
 
                 // First, try to find as a local variable
                 if let Ok(reg) = self.ctx.get_var_reg(name) {
-                    // Cell-wrapped mutable capture: dereference through GetF
+                    // Route mutable reads through the selected capture storage.
                     if let Some(info) = self.ctx.lookup_var(name)
                         && info.is_cell
                     {
+                        if let Some(cell) = info.scalar_capture {
+                            return Ok(Some(self.scalar_access(cell, None)));
+                        }
                         let temp = self.ctx.alloc_temp();
                         self.ctx.emit(Instruction::GetF {
                             dst: temp,
@@ -4426,7 +4440,10 @@ impl VbcCodegen {
                         info.is_initialized = true;
                     }
 
-                    if replaces_live_value && var_is_cell {
+                    if let Some(cell) = self.ctx.lookup_var(name).and_then(|info| info.scalar_capture) {
+                        let written = self.scalar_access(cell, Some(value_reg));
+                        self.ctx.free_temp(written);
+                    } else if replaces_live_value && var_is_cell {
                         self.emit_declared_replacement(value_reg, destination_declaration.as_ref(),
                             |dst| Instruction::GetF { dst, obj: target_reg, field_idx: 0 },
                             |value| Instruction::SetF { obj: target_reg, field_idx: 0, value })?;
@@ -4776,7 +4793,7 @@ impl VbcCodegen {
     fn compound_binding_declaration(&self, name: &str, binding: Reg) -> Option<crate::types::TypeRef> {
         let variable = self.ctx.lookup_var(name)?;
         let declared = if variable.is_cell && variable.reg == binding {
-            // The following GetF reads the captured value, not the cell handle.
+            // Arithmetic applies to the payload returned by the read.
             self.ctx.registers.value_uses.captured_declaration(variable)
         } else {
             self.declared_named_binding_type(name, binding)
@@ -4785,6 +4802,9 @@ impl VbcCodegen {
     }
 
     fn load_compound_binding(&mut self, name: &str, binding: Reg) -> Reg {
+        if let Some(cell) = self.ctx.lookup_var(name).and_then(|info| info.scalar_capture) {
+            return self.scalar_access(cell, None);
+        }
         if self.ctx.lookup_var(name).is_some_and(|variable| variable.is_cell) {
             let value = self.ctx.alloc_temp();
             self.ctx.emit(Instruction::GetF { dst: value, obj: binding, field_idx: 0 });
@@ -4794,8 +4814,12 @@ impl VbcCodegen {
         }
     }
 
-    fn store_compound_binding(&mut self, binding: Reg, value: Reg) {
-        if value != binding {
+    fn store_compound_binding(&mut self, name: &str, binding: Reg, value: Reg) {
+        if let Some(cell) = self.ctx.lookup_var(name).and_then(|info| info.scalar_capture) {
+            let written = self.scalar_access(cell, Some(value));
+            self.ctx.free_temp(written);
+            self.ctx.free_temp(value);
+        } else if value != binding {
             self.ctx.emit(Instruction::SetF { obj: binding, field_idx: 0, value });
             self.ctx.free_temp(value);
         }
@@ -4913,7 +4937,7 @@ impl VbcCodegen {
                     if var_is_cell { self.ctx.free_temp(op_reg); }
                     self.retire_observed_operand(value, right_reg, right_declaration.as_ref());
                 } else {
-                    self.store_compound_binding(target_reg, result_reg);
+                    self.store_compound_binding(name, target_reg, result_reg);
                 }
 
                 if !addassign_is_text { self.ctx.free_temp(right_reg); }
@@ -23716,7 +23740,7 @@ impl VbcCodegen {
                 let scalar = self.load_compound_binding(var_name, binding);
                 self.emit_compound_numeric(Self::compound_to_binary_op(op)?, destination.as_ref(),
                     pattern.span, scalar, scalar, value_reg)?;
-                self.store_compound_binding(binding, scalar);
+                self.store_compound_binding(var_name, binding, scalar);
                 Ok(())
             }
 
@@ -24918,7 +24942,7 @@ impl VbcCodegen {
         let declarations = params.into_iter().map(Some).collect::<Vec<_>>();
         let lexical = self.current_callable_param_ids()?;
         let id = self.compile_closure_body_with_patterns(
-            &lexical, 0, &[(capture_name.into(), cell.is_some())], &types, &parameters, &names, &declarations,
+            &lexical, 0, &[(capture_name.into(), cell.is_some())], &types, &[None], &parameters, &names, &declarations,
             &[], &call, None, None, Some(*return_type), true, is_async,
         )?;
         let dst = self.ctx.alloc_temp();
@@ -33688,10 +33712,13 @@ impl VbcCodegen {
         let mut capture_regs = Vec::with_capacity(free_vars.len());
         let mut captures_with_mut: Vec<(String, bool)> = Vec::with_capacity(free_vars.len());
         let mut capture_types = Vec::with_capacity(free_vars.len());
+        let mut scalar_cells = Vec::with_capacity(free_vars.len());
         for var_name in &free_vars {
             if let Some((register, mutable, declaration)) = self.capture_closure_binding(var_name) {
-                capture_regs.push(register);
+                let cell = self.ctx.lookup_var(var_name).and_then(|info| info.scalar_capture);
+                capture_regs.push(cell.map_or(register, |cell| cell.owner));
                 captures_with_mut.push((var_name.to_string(), mutable));
+                scalar_cells.push(cell);
                 capture_types.push(declaration);
             }
             // If variable not found, it's a builtin/global - don't add as capture
@@ -33737,6 +33764,7 @@ impl VbcCodegen {
             &body_parameters, invocation_type_params,
             &captures_with_mut,
             &capture_types,
+            &scalar_cells,
             &param_names,
             &param_type_names,
             &param_type_refs,
@@ -33756,12 +33784,14 @@ impl VbcCodegen {
         // Step 5: Emit NewClosure instruction
         let result = self.ctx.alloc_temp();
         self.ctx.emit(Instruction::NewClosure {
-            owns_captures: captures_with_mut.iter().all(|(_, mutable)| !mutable),
+            owns_captures: captures_with_mut.iter().zip(&scalar_cells)
+                .all(|((_, mutable), cell)| !mutable || cell.is_some()),
             lexical_types: lexical_param_ids.into_iter().map(crate::types::TypeRef::Generic).collect(),
             dst: result,
             func_id: closure_func_id,
             captures: capture_regs,
-            capture_types: Some(capture_types),
+            capture_types: Some(capture_types.into_iter().zip(scalar_cells)
+                .map(|(ty, cell)| cell.map(|cell| cell.signature()).or(ty)).collect()),
         });
 
         Ok(Some(result))
@@ -33790,6 +33820,7 @@ impl VbcCodegen {
         invocation_type_params: u16,
         captures: &[(String, bool)],
         capture_types: &[Option<crate::types::TypeRef>],
+        scalar_cells: &[Option<super::scalar_capture::ScalarCapture>],
         params: &[String],
         param_type_names: &[Option<String>],
         param_type_refs: &[Option<crate::types::TypeRef>],
@@ -33961,13 +33992,15 @@ impl VbcCodegen {
         for (i, (cap_name, is_mutable)) in captures.iter().enumerate() {
             if let Some(info) = self.ctx.lookup_var_mut(cap_name) {
                 info.kind = super::RegisterKind::Captured;
-                // Mutable captures are passed as cell pointers — mark as cell
-                // so reads/writes go through GetF/SetF indirection.
+                // Each closure receives the accessor in its own capture slot.
                 if *is_mutable {
                     info.is_cell = true;
+                    info.scalar_capture = scalar_cells[i].map(|mut cell| {
+                        cell.owner = info.reg;
+                        cell
+                    });
                 }
             }
-            let _ = i;
         }
 
         // REFL-CLOSURE-XREC-1 (runtime leg): type the adapter-closure's

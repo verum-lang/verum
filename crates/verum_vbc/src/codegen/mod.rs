@@ -53,6 +53,7 @@
 pub mod context;
 pub mod error;
 pub mod registers;
+mod scalar_capture;
 
 mod bootstrap_types;
 mod type_queries;
@@ -20855,6 +20856,7 @@ impl VbcCodegen {
         let block_start = self.ctx.instructions.len();
         let result_bindings = self.result_binding_statements(block, demand);
         let argument_demands = self.initializer_binding_demands(block);
+        let scalar_captures = scalar_capture::CaptureScan::in_block(block);
 
         // Compile statements.
         // Only update result when a statement produces a value (Some).
@@ -20876,6 +20878,9 @@ impl VbcCodegen {
                 cg.compile_stmt_with_demand(stmt, statement_demand, binding_result))?;
             if let Some(reg) = statement_result {
                 result = Some(reg);
+            }
+            if self.ctx.registers.scope_declaration_count() > declaration_start {
+                self.install_scalar_capture(stmt, &scalar_captures);
             }
             if local_unwind.is_none() && self.ctx.registers.scope_declaration_count() > declaration_start {
                 local_unwind = self.begin_local_unwind(declaration_start);

@@ -144,10 +144,10 @@ pub struct RegisterInfo {
     /// Kind of binding.
     pub kind: RegisterKind,
 
-    /// Whether this variable is a heap-allocated cell for mutable closure captures.
-    /// When true, the register holds a pointer to a 1-field object, and reads/writes
-    /// must go through GetF/SetF at field index 0.
+    /// Mutable captures require indirect access. An owned scalar uses its
+    /// accessor, while other cells access field zero of their carrier.
     pub is_cell: bool,
+    pub(super) scalar_capture: Option<super::scalar_capture::ScalarCapture>,
     /// The owning register is cleared only on paths which install a capture cell.
     pub(super) unboxed_home: Option<Reg>,
 
@@ -274,6 +274,7 @@ impl RegisterAllocator {
                     kind: RegisterKind::Parameter,
                     conditional_owner: false,
                     is_cell: false,
+                    scalar_capture: None,
                     unboxed_home: None,
                     pattern_alias: None,
                 },
@@ -335,6 +336,7 @@ impl RegisterAllocator {
                 kind: RegisterKind::Local,
                 conditional_owner: false,
                 is_cell: false,
+                scalar_capture: None,
                 unboxed_home: None,
                 pattern_alias: None,
             },

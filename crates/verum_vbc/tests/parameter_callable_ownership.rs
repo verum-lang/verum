@@ -208,14 +208,15 @@ fn copying_a_captured_environment_requires_its_owned_lifecycle() {
     check_capture_lifecycle(COPIES, "duplicate", "");
 }
 
-// An immutable capture has an owned environment. A writable capture cell
-// still borrows storage, and its carrier cannot cross an owning boundary.
+// Scalar captures can retain an owned cell. A writable record still
+// borrows storage and must be refused at the same consuming boundary.
 fn check_capture_lifecycle(declarations: &str, consumer: &str, tail: &str) {
     for (capture, closure, owned) in [
         ("let value: Int = 73;", "|| value", true),
-        ("let mut value: Int = 72;", "|| { value = value + 1; value }", false),
+        ("let mut value: Int = 72;", "|| { value = value + 1; value }", true),
+        ("let mut record = Counter { value: 72 };", "|| { record.value += 1; record.value }", false),
     ] {
-        let source = format!("{declarations} fn probe()->Int {{ {capture} {consumer}({closure}){tail} }}");
+        let source = format!("type Counter is {{ value: Int }}; {declarations} fn probe()->Int {{ {capture} {consumer}({closure}){tail} }}");
         for unit in [false, true] {
             let module = compile(&source, unit);
             let entry = module.find_function_by_name("callable_parameter.probe").unwrap();
