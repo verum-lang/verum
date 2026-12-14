@@ -6,7 +6,7 @@ use super::{
 };
 use crate::module::{FunctionDescriptor, FunctionId, VbcModule};
 use crate::types::{TypeDescriptor, TypeId, TypeKind, TypeRef};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, btree_map::Entry};
 use verum_ast::{ItemKind, Visitor};
 use super::source_mounts::{visit_named_mounts, mount_path_parts};
 use verum_common::{Map, Set, Text};
@@ -328,15 +328,15 @@ impl VbcCodegen {
             self.config.module_name = previous;
             result?;
         }
-        let mut catalog = BTreeMap::<String, (usize, usize)>::new();
+        let mut catalog = BTreeMap::<String, (usize, usize, _)>::new();
         let mut functions = BTreeMap::<String, (usize, usize)>::new();
         let mut source_keys = HashMap::new();
         let score = |index: usize, key: &str| {
-            let name = &available[index].name;
+            let name = available[index].name.as_str();
             (
-                key.starts_with(&format!("{name}.")),
+                key.strip_prefix(name).is_some_and(|tail| tail.starts_with('.')),
                 name.len(),
-                name.clone(),
+                name,
             )
         };
         // Pre-index each available module's authored callable IDs and per-type
@@ -416,14 +416,26 @@ impl VbcCodegen {
                 if !source_keys.contains_key(&(mi, ty.id)) || is_canonical_scalar {
                     source_keys.insert((mi, ty.id), key.clone());
                 }
-                // Prefer the defining unit over an imported copy. Resolve ties
-                // independently of the caller's module iteration order.
-                if catalog.get(&key).is_none_or(|&(old, old_type)| {
-                    type_rank(mi, ty, &key)
-                        > type_rank(old, &available[old].types[old_type], &key)
-                })
-                {
-                    catalog.insert(key, (mi, ti));
+                // A unique key needs no ranking. After the first collision,
+                // retain the winner's full rank. Available modules and their
+                // witness sets stay fixed throughout this catalog construction.
+                match catalog.entry(key) {
+                    Entry::Vacant(slot) => {
+                        slot.insert((mi, ti, None));
+                    }
+                    Entry::Occupied(mut slot) => {
+                        let &(old, old_type, cached) = slot.get();
+                        let best = cached.unwrap_or_else(|| {
+                            type_rank(old, &available[old].types[old_type], slot.key())
+                        });
+                        let candidate = type_rank(mi, ty, slot.key());
+                        // An exact tie retains the previous descriptor.
+                        if candidate > best {
+                            slot.insert((mi, ti, Some(candidate)));
+                        } else if cached.is_none() {
+                            slot.get_mut().2 = Some(best);
+                        }
+                    }
                 }
             }
             for (fi, function) in module.functions.iter().enumerate() {
@@ -549,7 +561,7 @@ impl VbcCodegen {
                             if let Some(visibility) = self.source_type_visibility.get(key) {
                                 return visibility.is_public();
                             }
-                            catalog.get(key).is_some_and(|&(mi, ti)| {
+                            catalog.get(key).is_some_and(|&(mi, ti, _)| {
                                 matches!(available[mi].types[ti].visibility, crate::types::Visibility::Public)
                             })
                         };
@@ -600,7 +612,7 @@ impl VbcCodegen {
         for protocol in self.protocol_registry.values() {
             let key = crate::module::qualify_module_name(&protocol.source_module, &protocol.name);
             if self.type_name_to_id.contains_key(&key)
-                && catalog.get(&key).is_some_and(|&(mi, ti)| {
+                && catalog.get(&key).is_some_and(|&(mi, ti, _)| {
                     available[mi].types[ti].source_declaration.is_some()
                 })
             {
@@ -608,7 +620,7 @@ impl VbcCodegen {
             }
         }
 
-        for (key, &(mi, ti)) in &catalog {
+        for (key, &(mi, ti, _)) in &catalog {
             if let Some(kind) = available[mi].types[ti].structural_method_kind()
                 && structural_kinds.contains(&kind)
             {
@@ -626,7 +638,7 @@ impl VbcCodegen {
         for &raw_scalar_id in &scalar_ids {
             let scalar_id = TypeId(raw_scalar_id);
             let mut best_by_spelling: BTreeMap<String, _> = BTreeMap::new();
-            for (key, &(mi, ti)) in &catalog {
+            for (key, &(mi, ti, _)) in &catalog {
                 if !key.starts_with("core.base.") {
                     continue;
                 }
@@ -805,7 +817,7 @@ impl VbcCodegen {
         // interfaces can retain several IDs for the same declaration.
         let mut methods_by_owner = HashMap::<usize, HashMap<String, Vec<usize>>>::new();
         while let Some(key) = pending.pop() {
-            let (mi, ti) = catalog[&key];
+            let (mi, ti, _) = catalog[&key];
             let module = available[mi];
             let ty = &module.types[ti];
             // Inherited default bodies and their where-clauses carry source
@@ -924,7 +936,7 @@ impl VbcCodegen {
         }
         let mut target_ids = HashMap::new();
         for key in &selected {
-            let (mi, ti) = catalog[key];
+            let (mi, ti, _) = catalog[key];
             let source = &available[mi].types[ti];
             let leaf = declared_name(available[mi], source).unwrap();
             let id = source.canonical_scalar_type_id(leaf)
@@ -997,7 +1009,7 @@ impl VbcCodegen {
             .map(|remap| remap.iter().map(|(&src, &dst)| (TypeId(src), TypeId(dst))).collect())
             .collect();
         for key in &selected {
-            let (mi, ti) = catalog[key];
+            let (mi, ti, _) = catalog[key];
             let module = available[mi];
             self.retain_type_declaration_scopes(module, &module.types[ti])?;
             let mut ty = module.types[ti].clone();

@@ -6355,3 +6355,58 @@ public fn wrap_bad() -> FileDesc {
         .compile_owned_unit_items(&[("core.consumer_bad", &bad_consumer_src)], ItemFailurePolicy::Strict)
         .expect_err("wrong-arity FileDesc(1_i32, 2_i32) must fail closed");
 }
+
+#[test]
+fn repeated_nominal_candidates_keep_the_first_exact_tie_and_refresh_the_winner() {
+    let make = |field: &str| {
+        producer(
+            "alpha.catalog",
+            &format!("module alpha.catalog; public type Token is {{ public {field}: Int }};"),
+        )
+    };
+    let first = make("one");
+    let second = make("two");
+    let mut stale = make("missing");
+    let id = named_id(&stale, "Token");
+    stale
+        .types
+        .iter_mut()
+        .find(|ty| ty.id == id)
+        .unwrap()
+        .drop_fn = Some(7812);
+    let mut umbrella = make("copy");
+    umbrella.name = "alpha".to_owned();
+    let mut unrelated = make("foreign");
+    unrelated.name = "alpha.catalogue".to_owned();
+
+    let select = |available: &[&VbcModule]| {
+        let image = import(
+            "module consumer; mount alpha.catalog.Token; fn accept(x: Token) -> Int { 1 }",
+            available,
+        );
+        let accept = image
+            .get_function(image.find_function_by_name("consumer.accept").unwrap())
+            .unwrap();
+        let ty = accept.semantic_parameter_types().unwrap()[0]
+            .as_ref()
+            .unwrap();
+        let owner = image.get_type(ty.base_type_id().unwrap()).unwrap();
+        assert_eq!(
+            image.get_string(owner.origin_module.unwrap()),
+            Some("alpha.catalog")
+        );
+        image.get_string(owner.fields[0].name).unwrap().to_owned()
+    };
+    assert_eq!(select(&[&first, &second]), "one");
+    assert_eq!(select(&[&second, &first]), "two");
+    assert_eq!(
+        select(&[&stale, &umbrella, &first, &second, &unrelated]),
+        "one"
+    );
+    assert_eq!(
+        select(&[&second, &umbrella, &unrelated, &first, &stale]),
+        "two"
+    );
+    assert_eq!(select(&[&unrelated, &umbrella]), "copy");
+    assert_eq!(select(&[&stale, &first, &stale]), "one");
+}
