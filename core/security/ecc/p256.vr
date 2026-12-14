@@ -100,7 +100,7 @@
 )
 module core.security.ecc.p256;
 
-mount core.security.ecc.sample_scalar_le;
+mount core.security.ecc.{sample_scalar_le, scalar_below_order_le};
 
 // =============================================================================
 // Sizes
@@ -223,11 +223,27 @@ implement P256 {
         @intrinsic("verum.p256.public_key", sk)
     }
 
-    /// Accept a user-supplied 32-byte scalar. Validates that the
+    /// Accept a big-endian 32-byte scalar. Validates that the
     /// scalar is in [1, n-1]; returns `InvalidPrivateKey` for zero
     /// or out-of-range scalars.
     public fn private_key_from_bytes(raw: &[Byte; 32]) -> Result<P256PrivateKey, P256Error> {
-        @intrinsic("verum.p256.private_key_from_bytes", raw)
+        // Compare all 32 bytes with the sampler's little-endian order.
+        // Preserve the caller's big-endian encoding, including leading zeros.
+        let mut scalar: [Byte; 32] = [0; 32];
+        let mut bits: Byte = 0;
+        for i in 0..32 {
+            scalar[31 - i] = raw[i];
+            bits = bits | raw[i];
+        }
+        let below_order = scalar_below_order_le(&scalar, &GROUP_ORDER_LE);
+        let nonzero = bits != 0;
+        // Combine both decisions before branching on the public result.
+        let valid = (below_order as Int) & (nonzero as Int);
+        if valid == 1 {
+            Result.Ok(*raw)
+        } else {
+            Result.Err(P256Error.InvalidPrivateKey("scalar out of range"))
+        }
     }
 
     /// Accept a SEC 1-encoded public-key blob (33 or 65 bytes).

@@ -7,6 +7,7 @@
 // =============================================================================
 
 mount core.security.ecc.p256.{
+    P256, P256Error,
     PRIVATE_KEY_SIZE, PUBLIC_KEY_UNCOMPRESSED_SIZE,
     PUBLIC_KEY_COMPRESSED_SIZE, SHARED_SECRET_SIZE, SIGNATURE_SIZE,
 };
@@ -75,6 +76,84 @@ fn test_p256_constants_positive() {
     assert(PUBLIC_KEY_COMPRESSED_SIZE > 0);
     assert(SHARED_SECRET_SIZE > 0);
     assert(SIGNATURE_SIZE > 0);
+}
+
+@test
+fn test_p256_private_key_import_bounds() {
+    // Independent big-endian encoding of the P-256 subgroup order.
+    let order: [Byte; 32] = [
+        0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17, 0x9e, 0x84,
+        0xf3, 0xb9, 0xca, 0xc2, 0xfc, 0x63, 0x25, 0x51,
+    ];
+    let zero: [Byte; 32] = [0; 32];
+    match P256.private_key_from_bytes(&zero) {
+        Result.Err(P256Error.InvalidPrivateKey(_)) => {},
+        _ => assert(false),
+    }
+    for i in 0..32 { assert_eq(zero[i], 0); }
+
+    let mut input: [Byte; 32] = [0; 32];
+    for i in 0..32 { input[i] = order[i]; }
+    input[31] = 0x50;
+    match P256.private_key_from_bytes(&input) {
+        Result.Ok(key) => {
+            for i in 0..31 { assert_eq(key[i], order[i]); }
+            assert_eq(key[31], 0x50);
+        },
+        _ => assert(false),
+    }
+    for i in 0..31 { assert_eq(input[i], order[i]); }
+    assert_eq(input[31], 0x50);
+
+    input[31] = 0x51;
+    match P256.private_key_from_bytes(&input) {
+        Result.Err(P256Error.InvalidPrivateKey(_)) => {},
+        _ => assert(false),
+    }
+    for i in 0..32 { assert_eq(input[i], order[i]); }
+    input[31] = 0x52;
+    match P256.private_key_from_bytes(&input) {
+        Result.Err(P256Error.InvalidPrivateKey(_)) => {},
+        _ => assert(false),
+    }
+    for i in 0..31 { assert_eq(input[i], order[i]); }
+    assert_eq(input[31], 0x52);
+}
+
+@test
+fn test_p256_private_key_import_byte_order() {
+    // Reversing the same bytes changes which side of the order we are on.
+    let mut high: [Byte; 32] = [0; 32];
+    let mut low: [Byte; 32] = [0; 32];
+    for i in 0..5 {
+        high[i] = 255;
+        low[31 - i] = 255;
+    }
+    match P256.private_key_from_bytes(&high) {
+        Result.Err(P256Error.InvalidPrivateKey(_)) => {},
+        _ => assert(false),
+    }
+    match P256.private_key_from_bytes(&low) {
+        Result.Ok(key) => {
+            for i in 0..32 { assert_eq(key[i], high[31 - i]); }
+        },
+        _ => assert(false),
+    }
+
+    // Exercise 1 and a nonzero byte in every other position.
+    let mut single: [Byte; 32] = [0; 32];
+    for i in 0..32 {
+        single[i] = 1;
+        match P256.private_key_from_bytes(&single) {
+            Result.Ok(key) => {
+                for j in 0..32 { assert_eq(key[j], single[j]); }
+            },
+            _ => assert(false),
+        }
+        single[i] = 0;
+    }
 }
 
 fn main() {}
