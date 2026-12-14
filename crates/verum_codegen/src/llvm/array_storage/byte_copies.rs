@@ -1,0 +1,317 @@
+//! Whole shared byte inputs may supply the source of a typed copy.
+//! A returned object belongs to the copy, never to the borrowed cell.
+//! The independent native argument audit must still accept every caller.
+use super::{ArrayResultFact, ArrayStorage};
+use verum_common::Maybe;
+use verum_vbc::{
+    instruction::{Instruction as I, Reg},
+    module::{CallingConvention, FunctionDescriptor, FunctionId, VbcModule},
+    types::{TypeId, TypeKind, TypeRef},
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ByteCopy {
+    pub target: FunctionId,
+    pub count: u64,
+    pub deref: usize,
+    pub guarded: bool,
+    pub raw: Reg,
+    pub output: Reg,
+    pub variant: Maybe<(TypeId, u32)>,
+}
+
+impl ByteCopy {
+    pub(in crate::llvm) fn fact(self) -> ArrayResultFact {
+        ArrayResultFact::Packed {
+            width: 1,
+            float: false,
+            count: self.count,
+        }
+    }
+}
+
+/// Resolve the exact constructor and payload type. A numeric tag, a
+/// declaration name or a different variant of the same type is insufficient.
+fn payload_matches(
+    module: &VbcModule,
+    declared: &TypeRef,
+    owner: TypeId,
+    tag: u32,
+    input: &TypeRef,
+) -> Maybe<()> {
+    let args: &[TypeRef] = match declared {
+        TypeRef::Instantiated { base, args } if *base == owner => args.as_slice(),
+        TypeRef::Concrete(id) if *id == owner => &[],
+        _ => return None,
+    };
+    let record = module.get_type(owner)?;
+    if args.len() > 64
+        || record.id != owner
+        || record.kind != TypeKind::Sum
+        || record.type_params.len() != args.len()
+        || record.variants.len() > 256
+    {
+        return None;
+    }
+    let mut choices = record.variants.iter().filter(|v| v.tag == tag);
+    let chosen = choices.next()?;
+    let [field] = chosen.fields.as_slice() else {
+        return None;
+    };
+    if choices.next().is_some()
+        || chosen.arity != 1
+        || chosen.kind != verum_vbc::types::VariantKind::Tuple
+    {
+        return None;
+    }
+    let ty = match &field.type_ref {
+        TypeRef::Generic(param) => {
+            let mut bindings = record
+                .type_params
+                .iter()
+                .zip(args)
+                .filter(|(decl, _)| decl.id == *param);
+            let (_, value) = bindings.next()?;
+            if bindings.next().is_some() {
+                return None;
+            }
+            value
+        }
+        concrete => concrete,
+    };
+    (ty == input).then_some(())
+}
+
+/// A conditional producer may first inspect its shared input and reject it
+/// with another, independently checked constructor. Its only live exit from
+/// the guard must land before the fresh constructor, never inside the copy.
+fn guard(
+    module: &VbcModule,
+    f: &FunctionDescriptor,
+    prefix: &[I],
+    owner: TypeId,
+    tag: u32,
+) -> Maybe<()> {
+    let branch = prefix
+        .iter()
+        .position(|op| matches!(op, I::JmpNot { .. } | I::JmpIf { .. }))?;
+    let (tests, rest) = prefix.split_at(branch);
+    if tests
+        .iter()
+        .any(|op| matches!(op, I::Jmp { .. } | I::Ret { .. } | I::RetV))
+    {
+        return None;
+    }
+    // The same proof as for ordinary immutable byte reads covers the
+    // condition, including its final branch operand. No slot escapes.
+    super::byte_borrows::required(&prefix[..=branch], &f.params)?;
+    let [
+        I::JmpNot { offset, .. } | I::JmpIf { offset, .. },
+        I::MakeVariantTyped {
+            dst: shell,
+            type_id,
+            tag: other,
+            field_count: 1,
+        },
+        I::LoadI { dst: code, .. },
+        I::SetVariantData {
+            variant,
+            field: 0,
+            value,
+        },
+        I::Ret { value: returned },
+        padding @ ..,
+    ] = rest
+    else {
+        return None;
+    };
+    let local = |reg: Reg| reg.0 > 0 && reg.0 < f.register_count;
+    if TypeId(*type_id) != owner
+        || *other == tag
+        || shell == code
+        || shell != variant
+        || shell != returned
+        || code != value
+        || !local(*shell)
+        || !local(*code)
+    {
+        return None;
+    }
+    payload_matches(
+        module,
+        &f.return_type,
+        owner,
+        *other,
+        &TypeRef::Concrete(TypeId::INT),
+    )?;
+    let resume = usize::try_from(*offset).ok()?.checked_sub(5)?;
+    if resume > padding.len() {
+        return None;
+    }
+    // Source lowering may keep the dead unit result of a terminating arm.
+    // Only an unreachable jump to the checked constructor is harmless.
+    for (index, op) in padding.iter().enumerate() {
+        match op {
+            I::LoadUnit { dst } if local(*dst) => {}
+            I::Nop => {}
+            I::Jmp { offset }
+                if index < resume
+                    && index.checked_add_signed(*offset as isize) == Some(padding.len()) => {}
+            _ => return None,
+        }
+    }
+    Some(())
+}
+
+/// The temporary address has exactly one consumer. From that point only
+/// the independent copy can be moved, installed into a fresh single-field
+/// constructor, or returned. No jump, second call, cleanup or extra use is
+/// admitted, including on paths that would skip the copy.
+pub(super) fn selected(module: &VbcModule, f: &FunctionDescriptor, body: &[I]) -> Maybe<ByteCopy> {
+    let [parameter] = f.params.as_slice() else {
+        return None;
+    };
+    let TypeRef::Array { element, length } = &parameter.type_ref else {
+        return None;
+    };
+    if body.len() > 128
+        || parameter.is_mut
+        || !matches!(element.as_ref(), TypeRef::Concrete(TypeId::U8))
+        || *length == 0
+        || !f.contexts.is_empty()
+        || f.parent_type.is_some()
+        || f.source_receiver.is_some()
+        || f.closure_capture_count.is_some()
+        || f.is_generic
+        || !f.type_params.is_empty()
+        || f.invocation_type_params != 0
+        || f.is_generator
+        || f.is_gpu_only
+        || f.suspend_point_count != 0
+        || f.intrinsic_name.is_some()
+        || !f.has_source_body
+        || !f.has_definition()
+        || f.calling_convention != CallingConvention::C
+        || f.semantic_return
+            .as_ref()
+            .is_some_and(|ty| ty != &f.return_type)
+        || !module
+            .get_function(f.id)
+            .is_some_and(|selected| std::ptr::eq(selected, f))
+    {
+        return None;
+    }
+    let local = |reg: Reg| reg.0 > 0 && reg.0 < f.register_count;
+    let checked = body.iter().position(|op| matches!(op, I::ChkRef { .. }))?;
+    let (prefix, suffix) = body.split_at(checked.saturating_sub(1));
+    let (variant, remaining) = match suffix {
+        [
+            I::MakeVariantTyped {
+                dst,
+                type_id,
+                tag,
+                field_count: 1,
+            },
+            tail @ ..,
+        ] if local(*dst) => {
+            let owner = TypeId(*type_id);
+            payload_matches(module, &f.return_type, owner, *tag, &parameter.type_ref)?;
+            if !prefix.is_empty() {
+                guard(module, f, prefix, owner, *tag)?;
+            }
+            (Some((*dst, owner, *tag)), tail)
+        }
+        _ if checked == 0 && f.return_type == parameter.type_ref => (None, body),
+        _ => return None,
+    };
+    let [
+        I::ChkRef { ref_reg: Reg(0) },
+        I::Deref {
+            dst: raw,
+            ref_reg: Reg(0),
+        },
+        I::CloneTyped {
+            dst: output,
+            src,
+            type_ref,
+        },
+        transfers @ ..,
+        I::Ret { value },
+    ] = remaining
+    else {
+        return None;
+    };
+    if *type_ref != parameter.type_ref
+        || src != raw
+        || raw == output
+        || !local(*raw)
+        || !local(*output)
+        || variant.is_some_and(|(dst, _, _)| dst == *raw || dst == *output)
+    {
+        return None;
+    }
+    let mut owner = *output;
+    let mut shell = variant.map(|(dst, _, _)| dst);
+    for op in transfers {
+        match *op {
+            I::Mov { dst, src } if local(dst) && src == owner && Some(dst) != shell => owner = dst,
+            I::SetVariantData {
+                variant,
+                field: 0,
+                value,
+            } if Some(variant) == shell && value == owner => {
+                shell = None;
+                owner = variant;
+            }
+            _ => return None,
+        }
+    }
+    (owner == *value && shell.is_none()).then_some(ByteCopy {
+        target: f.id,
+        guarded: !prefix.is_empty(),
+        count: *length,
+        deref: body.len() - remaining.len() + 1,
+        raw: *raw,
+        output: *output,
+        variant: variant.map(|(_, ty, tag)| (ty, tag)),
+    })
+}
+
+impl ArrayStorage {
+    pub(in crate::llvm) fn install_copy(
+        &mut self,
+        module: &VbcModule,
+        function: FunctionId,
+        body: &[I],
+        copy: ByteCopy,
+    ) {
+        if copy.target == function
+            && module
+                .get_function(function)
+                .is_some_and(|f| f.instructions.as_deref() == Some(body))
+        {
+            self.byte_reads.insert(Reg(0), copy.count);
+            if copy.guarded {
+                // The prefix was checked by byte_borrows::required. It
+                // contains the only generic accesses in this exact body.
+                self.has_generic_access = false;
+            }
+            self.byte_copy = Some(copy);
+        }
+    }
+
+    pub(in crate::llvm) fn stage_copy_source(&mut self, copy: ByteCopy) {
+        // The borrow must not become the owner of an array. Give only
+        // CloneTyped the layout, and retire that fact after it consumes it.
+        self.pending_result = Some((copy.raw, copy.fact()));
+    }
+
+    pub(super) fn finish_copy(&mut self, instruction: &I) {
+        if let Some(copy) = self.byte_copy
+            && matches!(instruction, I::CloneTyped { .. })
+        {
+            self.facts.forget(copy.raw);
+            self.mark_array(copy.output);
+        }
+    }
+}

@@ -2,6 +2,7 @@
 //! use their own ABI, and range projections can carry a proven producer across
 //! native basic blocks.
 mod byte_borrows;
+pub(in crate::llvm) mod byte_copies;
 mod fresh_results;
 #[path = "array_storage/operands.rs"]
 pub(in crate::llvm) mod operands;
@@ -24,12 +25,14 @@ pub(super) enum SelectedContainer {
     Text,
     LocalList,
     FreshPacked(ArrayResultFact),
+    ByteCopy(byte_copies::ByteCopy),
     Array(ArrayResultFact),
 }
 
 #[derive(Default)]
 pub(super) struct ArrayReturns<'ctx> {
     pub arrays: Map<FunctionValue<'ctx>, ArrayResultFact>,
+    pub copies: Map<FunctionValue<'ctx>, byte_copies::ByteCopy>,
     /// Result comes from an unescaped allocation on every normal return.
     pub fresh_packed: Set<FunctionValue<'ctx>>,
     pub text: Set<u32>,
@@ -99,6 +102,11 @@ pub(super) fn selected_source_returns<'ctx>(
         let Some(body) = descriptor.instructions.as_deref().filter(|body| !body.is_empty()) else {
             continue;
         };
+        if let Some(copy) = byte_copies::selected(module, descriptor, body)
+            && !target.get_type().is_var_arg()
+        {
+            returns.copies.insert(target, copy);
+        }
         match &descriptor.return_type {
             TypeRef::Array { .. } => {
                 if let Some(fact) = straight_line_array_return(body) {
@@ -230,6 +238,9 @@ pub(super) struct ArrayStorage {
     // do not advance them; finish_instruction performs one atomic transfer.
     facts: ArrayResultFacts,
     pub(super) byte_reads: Map<Reg, u64>,
+    pub(super) byte_copy: Maybe<byte_copies::ByteCopy>,
+    pub(super) has_copy_returns: bool,
+    pub(super) copy_reads: Set<super::vbc_lowering::instruction_flow::copied_arrays::Read>,
     pub(super) byte_views: Map<Reg, u64>,
     pub(super) has_byte_lists: bool,
     pub(super) list_uses: Set<super::vbc_lowering::instruction_flow::byte_lists::Obligation>,
@@ -352,9 +363,16 @@ impl ArrayStorage {
             inputs.extend(proven);
             self.has_generic_access = false;
         } else if self.has_generic_access && !self.straight_line
-            && let Some(proven) = flow.selected_container_inputs(body, selected)?
+            && let Some(proven) = flow.selected_container_inputs(body, &selected)?
         {
             inputs.extend(proven);
+            self.has_generic_access = false;
+        } else if self.has_generic_access && !self.straight_line
+            && self.has_copy_returns
+            && let Some((proven, reads)) = flow.copied_byte_inputs(body, &selected)?
+        {
+            inputs.extend(proven);
+            self.copy_reads = reads;
             self.has_generic_access = false;
         } else if self.has_generic_access && !self.straight_line
             && let Some((proven, required)) = flow.byte_list_inputs(body)?
@@ -464,6 +482,7 @@ impl ArrayStorage {
     pub(super) fn finish_instruction(&mut self, instruction: &Instruction) -> Result<()> {
         if matches!(instruction, Instruction::Call { .. }) { self.byte_views.clear(); }
         self.facts.observe(instruction);
+        self.finish_copy(instruction);
         if self.private_packed.as_mut().is_some_and(|private| !private.observe(instruction, &self.facts)) {
             self.private_packed = None;
         }

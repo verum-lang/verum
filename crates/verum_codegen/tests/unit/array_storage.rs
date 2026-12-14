@@ -1191,3 +1191,164 @@ fn private_typed_tables_do_not_change_the_carriers_of_loop_inputs() {
             "unexpected admission for {change:?}: {result:?}");
     }
 }
+
+#[test]
+fn shared_byte_copy_has_one_borrowed_input_and_one_owned_result() {
+    use verum_vbc::{Instruction as I, TypeId};
+    let source = r#"
+        fn snapshot(raw: &[Byte; 4]) -> [Byte; 4] { *raw }
+    "#;
+    let module = VbcCodegen::new()
+        .compile_module(&Parser::new(source).parse_module().unwrap())
+        .unwrap();
+    let descriptor = module
+        .functions
+        .iter()
+        .find(|f| module.get_string(f.name) == Some("snapshot"))
+        .unwrap();
+    let code = descriptor.instructions.as_deref().unwrap();
+    let inspect = |body: &[I]| byte_copies::selected(&module, descriptor, body);
+    let copy = inspect(code).expect("checked byte copy");
+    let mut proof = ArrayStorage::for_body(code, &descriptor.params);
+    proof.install_copy(&module, descriptor.id, code, copy);
+    assert_eq!(proof.byte_reads.get(&Reg(0)), Some(&4));
+    for (pc, instruction) in code.iter().enumerate() {
+        proof.begin_instruction(instruction);
+        if pc == copy.deref {
+            proof.stage_copy_source(copy);
+        }
+        proof.finish_instruction(instruction).unwrap();
+        if pc == copy.deref {
+            assert_eq!(proof.get(copy.raw), Some(copy.fact()));
+            assert!(!proof.is_array(copy.raw));
+        }
+        if pc == copy.deref + 1 {
+            assert_eq!(proof.get(copy.raw), None);
+            assert_eq!(proof.get(copy.output), Some(copy.fact()));
+            assert!(proof.is_array(copy.output));
+        }
+    }
+    let clone = |src, ty, length| I::CloneTyped {
+        dst: copy.output,
+        src,
+        type_ref: TypeRef::Array {
+            length,
+            element: Box::new(TypeRef::Concrete(ty)),
+        },
+    };
+    for (index, changed) in [
+        (copy.deref - 1, I::Nop),
+        (
+            copy.deref,
+            I::Deref {
+                dst: copy.raw,
+                ref_reg: copy.output,
+            },
+        ),
+        (copy.deref + 1, clone(Reg(0), TypeId::U8, 4)),
+        (copy.deref + 1, clone(copy.raw, TypeId::U8, 5)),
+        (copy.deref + 1, clone(copy.raw, TypeId::U16, 4)),
+        (code.len() - 1, I::Ret { value: copy.raw }),
+        (code.len() - 1, I::Ret { value: Reg(0) }),
+    ] {
+        let mut forged = code.to_vec();
+        forged[index] = changed;
+        assert!(inspect(&forged).is_none(), "{forged:?}");
+        let mut storage = ArrayStorage::for_body(&forged, &descriptor.params);
+        storage.install_copy(&module, descriptor.id, &forged, copy);
+        assert!(storage.byte_copy.is_none());
+    }
+}
+
+#[test]
+fn copied_byte_inputs_do_not_merge_equal_layouts_from_distinct_owners() {
+    use crate::llvm::vbc_lowering::instruction_flow::InstructionFlow;
+    use verum_vbc::{FunctionId, Instruction as I, instruction::RegRange};
+    let module = VbcModule::new("copy_joins".into());
+    let call = |func_id| I::Call {
+        func_id,
+        dst: Reg(1),
+        args: RegRange {
+            start: Reg(0),
+            count: 1,
+        },
+    };
+    let inspect = |body: &[I]| {
+        let flow = InstructionFlow::build(&module, body).unwrap();
+        flow.copied_byte_inputs(body, |id, argc| {
+            (id < 2 && argc == 1).then_some(SelectedContainer::ByteCopy(byte_copies::ByteCopy {
+                target: FunctionId(id),
+                count: 4,
+                deref: 1,
+                guarded: false,
+                raw: Reg(1),
+                output: Reg(2),
+                variant: None,
+            }))
+        })
+        .unwrap()
+    };
+    let mut body = [
+        call(0),
+        I::Mov {
+            dst: Reg(5),
+            src: Reg(1),
+        },
+        I::JmpNot {
+            cond: Reg(2),
+            offset: 2,
+        },
+        I::Nop,
+        I::GetE {
+            dst: Reg(3),
+            arr: Reg(1),
+            idx: Reg(4),
+        },
+        I::Ret { value: Reg(3) },
+    ];
+    let (inputs, reads) = inspect(&body).expect("same owner on both paths");
+    assert_eq!(reads.len(), 1);
+    assert_eq!(
+        inputs[&4],
+        (
+            Reg(1),
+            Some(ArrayResultFact::Packed {
+                count: 4,
+                width: 1,
+                float: false,
+            })
+        )
+    );
+    for alternative in [
+        call(1), // different producer, same extent
+        call(0), // same producer, different allocation
+        call(2), // unavailable producer
+        I::DropTyped {
+            src: Reg(5),
+            type_ref: TypeRef::Concrete(verum_vbc::TypeId::INT),
+        },
+        I::Mov {
+            dst: Reg(1),
+            src: Reg(3),
+        },
+    ] {
+        body[3] = alternative;
+        assert!(inspect(&body).is_none(), "{body:?}");
+    }
+    let mut looping = [
+        call(0),
+        body[4].clone(),
+        I::Nop,
+        I::JmpNot {
+            cond: Reg(2),
+            offset: -2,
+        },
+        I::Ret { value: Reg(3) },
+    ];
+    assert!(inspect(&looping).is_some());
+    looping[2] = I::LoadI {
+        dst: Reg(1),
+        value: 0,
+    };
+    assert!(inspect(&looping).is_none());
+}

@@ -5944,6 +5944,15 @@ fn lower_instruction_impl<'ctx>(
         Instruction::RefObj { dst, src } => lower_ref_obj(ctx, *dst, *src),
 
         Instruction::Deref { dst, ref_reg } => {
+            if let Some(copy) = ctx.array_storage.byte_copy
+                && copy.deref == ctx.current_vbc_instr_idx()
+                && copy.raw == *dst && *ref_reg == Reg(0)
+            {
+                let data = byte_view_data(ctx, *ref_reg)?;
+                ctx.set_register(dst.0, data.into());
+                ctx.array_storage.stage_copy_source(copy);
+                return Ok(());
+            }
             let val = ctx.get_register(ref_reg.0)?;
 
             // Diagnostic (VERUM_TRACE_DEREF=<fn-name substring>): name the
@@ -37148,6 +37157,14 @@ fn lower_const_sequence<'ctx>(
     Ok(list)
 }
 
+/// Only for sealed whole-byte views. The first word of the selected
+/// emit_slice_fatref_alloc cell is the address of the packed bytes.
+fn byte_view_data<'ctx>(ctx: &FunctionContext<'_, 'ctx>, arr: Reg) -> Result<IntValue<'ctx>> {
+    let cell = as_ptr(ctx, ctx.get_register(arr.0)?, "byte_view")?;
+    Ok(ctx.builder().build_load(ctx.types().i64_type(), cell, "byte_view_data")
+        .or_llvm_err()?.into_int_value())
+}
+
 fn lower_get_element<'ctx>(
     ctx: &mut FunctionContext<'_, 'ctx>,
     dst: Reg,
@@ -37155,13 +37172,9 @@ fn lower_get_element<'ctx>(
     idx: Reg,
 ) -> Result<()> {
     if let Some(&count) = ctx.array_storage.byte_reads.get(&arr) {
-        // All callers must ultimately prove the shared cell emitted by
-        // emit_slice_fatref_alloc. Its first word is the packed data address.
         check_packed_array_index(ctx, idx, count)?;
-        let cell = as_ptr(ctx, ctx.get_register(arr.0)?, "byte_view")?;
         let word = ctx.types().i64_type();
-        let data = ctx.builder().build_load(word, cell, "byte_view_data")
-            .or_llvm_err()?.into_int_value();
+        let data = byte_view_data(ctx, arr)?;
         let index = as_i64(ctx, ctx.get_register(idx.0)?, "byte_index")?;
         let address = ctx.builder().build_int_add(data, index, "byte_address").or_llvm_err()?;
         let ptr = ctx.builder().build_int_to_ptr(address, ctx.types().ptr_type(), "byte_ptr").or_llvm_err()?;

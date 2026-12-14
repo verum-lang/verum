@@ -784,3 +784,212 @@ fn selected_list_receiver_checks_the_emitted_method_instead_of_its_selector() {
         );
     }
 }
+
+#[path = "../../verum_vbc/tests/support/stdlib_client.rs"]
+mod stdlib_client;
+
+const SHARED_SNAPSHOT: &str = r#"
+    mount core.base.result.Result;
+    fn snapshot(raw: &[Byte; 4]) -> Result<[Byte; 4], Int> { Result.Ok(*raw) }
+    fn main() -> Int {
+        let mut original: [Byte; 4] = [1, 2, 4, 8];
+        let reply = snapshot(&original);
+        original[2] = 7;
+        match reply {
+            Result.Ok(copy) => {
+                assert_eq(copy[0], 1);
+                assert_eq(copy[1], 2);
+                assert_eq(copy[2], 4);
+                assert_eq(copy[3], 8);
+            },
+            _ => assert(false),
+        }
+        assert_eq(original[2], 7);
+        73
+    }
+"#;
+
+const WHOLE_SNAPSHOT: &str = r#"
+    fn snapshot(raw: &[Byte; 4]) -> [Byte; 4] { *raw }
+    fn main() -> Int {
+        let mut original: [Byte; 4] = [1, 2, 4, 8];
+        let copied = snapshot(&original);
+        original[2] = 7;
+        assert_eq(copied[2], 4);
+        assert_eq(original[2], 7);
+        73
+    }
+"#;
+
+fn snapshot_module() -> VbcModule {
+    let module = stdlib_client::module("base/result.vr Result", SHARED_SNAPSHOT);
+    let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+    verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap()
+}
+
+#[test]
+fn selected_copy_must_match_the_checked_source_destination_and_payload() {
+    use verum_vbc::{Instruction as I, Reg, TypeId, TypeRef};
+    let image = source_image::specialize(snapshot_module());
+    lower(&image).expect("serialized typed byte snapshot");
+    for change in [
+        "owner", "tag", "source", "length", "expose", "field", "payload", "dropped", "mixed",
+    ] {
+        let mut mutated = image.clone();
+        let producer = mutated
+            .functions
+            .iter()
+            .position(|f| mutated.get_string(f.name) == Some("snapshot"))
+            .unwrap();
+        let consumer = mutated
+            .functions
+            .iter()
+            .position(|f| mutated.get_string(f.name) == Some("main"))
+            .unwrap();
+        let body = mutated.functions[producer].instructions.as_mut().unwrap();
+        let mut altered = false;
+        let mut raw = None;
+        for op in body.iter_mut() {
+            match op {
+                I::Deref { dst, .. } => {
+                    raw = Some(*dst);
+                    continue;
+                }
+                I::MakeVariantTyped { type_id, .. } if change == "owner" => {
+                    *type_id = TypeId::INT.0
+                }
+                I::MakeVariantTyped { tag, .. } if change == "tag" => *tag += 1,
+                I::CloneTyped { src, .. } if change == "source" => *src = Reg(0),
+                I::CloneTyped {
+                    type_ref: TypeRef::Array { length, .. },
+                    ..
+                } if change == "length" => *length += 1,
+                I::SetVariantData { value, .. } if change == "expose" => *value = raw.unwrap(),
+                I::SetVariantData { field, .. } if change == "field" => *field += 1,
+                _ => continue,
+            }
+            altered = true;
+        }
+        if matches!(change, "payload" | "dropped" | "mixed") {
+            let body = mutated.functions[consumer].instructions.as_mut().unwrap();
+            let pc = body
+                .iter()
+                .position(|op| matches!(op, I::GetVariantData { .. }))
+                .unwrap();
+            let I::GetVariantData { field, variant, .. } = &mut body[pc] else {
+                unreachable!()
+            };
+            let owner = *variant;
+            match change {
+                "payload" => *field += 1,
+                "mixed" => {
+                    *variant = Reg(0);
+                    assert_ne!(*variant, owner);
+                }
+                "dropped" => {
+                    let drop = body
+                        .iter()
+                        .find(|op| matches!(op, I::DropTyped { src, .. } if *src == owner))
+                        .unwrap()
+                        .clone();
+                    let release = body
+                        .iter()
+                        .position(|op| matches!(op, I::Assert { .. }))
+                        .unwrap();
+                    assert!(
+                        release > pc
+                            && body[release + 1..]
+                                .iter()
+                                .any(|op| matches!(op, I::GetE { .. }))
+                    );
+                    body[release] = drop;
+                }
+                _ => unreachable!(),
+            }
+            altered = true;
+        }
+        assert!(altered);
+        assert!(
+            matches!(
+                lower(&mutated),
+                Err(LlvmLoweringError::UnprovenArrayStorage(_))
+            ),
+            "{change}"
+        );
+    }
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn native_copy_is_independent_after_mutating_the_borrowed_input() {
+    source_image::run(WHOLE_SNAPSHOT);
+    source_image::run_module(snapshot_module(), |_| {});
+}
+
+fn guarded_snapshot() -> VbcModule {
+    let source = SHARED_SNAPSHOT.replace("Result.Ok(*raw)",
+        "if raw[0] != 1 { return Result.Err(1); } Result.Ok(*raw)");
+    let module = stdlib_client::module("base/result.vr Result", &source);
+    let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+    verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap()
+}
+
+#[test]
+fn only_the_checked_success_arm_can_read_a_conditional_copy() {
+    use verum_vbc::{Instruction as I, Reg};
+    let image = source_image::specialize(guarded_snapshot());
+    lower(&image).expect("typed byte snapshot with an early scalar rejection");
+    for change in ["tag", "owner", "operand", "skip", "inverted", "incoming", "inner", "overwrite"] {
+        let mut mutated = image.clone();
+        let input = matches!(change, "inner" | "overwrite");
+        let name = if input { "snapshot" } else { "main" };
+        let index = mutated.functions.iter().position(|f| mutated.get_string(f.name) == Some(name)).unwrap();
+        let body = mutated.functions[index].instructions.as_mut().unwrap();
+        let pc = body.iter().position(|op| matches!(op, I::JmpNot { .. })).unwrap();
+        let I::JmpNot { cond, offset } = body[pc] else { unreachable!() };
+        if input {
+            match change {
+                "inner" => {
+                    let deref = body.iter().position(|op| matches!(op, I::Deref { .. })).unwrap();
+                    body[pc] = I::JmpNot {cond, offset: (deref - pc) as i32};
+                }
+                "overwrite" => body[0] = I::LoadI { dst: Reg(0), value: 0 },
+                _ => unreachable!(),
+            }
+        } else {
+            let I::IsVar { value, dst, tag } = body[pc - 1] else { unreachable!() };
+            match change {
+                "tag" => body[pc - 1] = I::IsVar { value, dst, tag: tag+1 },
+                "owner" => body[pc - 1] = I::IsVar { value: Reg(4), dst, tag },
+                "operand" => body[pc] = I::JmpNot { cond: value, offset },
+                "skip" => body[pc] = I::Nop,
+                "inverted" => body[pc] = I::JmpIf { cond, offset },
+                "incoming" => body[pc] = I::JmpNot { cond, offset: 1 },
+                _ => unreachable!(),
+            }
+        }
+        assert!(matches!(lower(&mutated), Err(LlvmLoweringError::UnprovenArrayStorage(_))), "{change}");
+    }
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn native_guard_preserves_the_copy_and_the_alternate_result() {
+    source_image::run_module(guarded_snapshot(), |_| {});
+    let rejected = r#"
+        mount core.base.result.Result;
+        fn snapshot(raw: &[Byte; 4]) -> Result<[Byte; 4], Int> {
+            if raw[0] != 1 { return Result.Err(11); }
+            Result.Ok(*raw)
+        }
+        fn main() -> Int {
+            let original: [Byte; 4] = [9, 2, 4, 8];
+            match snapshot(&original) {
+                Result.Err(reason) => assert_eq(reason, 11),
+                _ => assert(false),
+            }
+            73
+        }
+    "#;
+    source_image::run_module(stdlib_client::module("base/result.vr Result",rejected), |_| {});
+}

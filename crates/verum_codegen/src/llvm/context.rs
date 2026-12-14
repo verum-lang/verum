@@ -3181,6 +3181,7 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
         parameters: &[ParamDescriptor],
     ) -> Result<()> {
         let mut storage = super::array_storage::ArrayStorage::for_body(body, parameters);
+        storage.has_copy_returns = !returns.copies.is_empty();
         storage.classify_inputs(flow, body, parameters, inputs, |id, arity| {
             use super::array_storage::SelectedContainer;
             let callee = self.resolve_call_declaration(id).ok()?;
@@ -3191,6 +3192,11 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
                 return Some(SelectedContainer::Text);
             }
             let target = self.resolve_func_id(callee.id.0)?;
+            if let Some(&copy) = returns.copies.get(&target)
+                && copy.target == callee.id
+            {
+                return Some(SelectedContainer::ByteCopy(copy));
+            }
             let fact = returns.arrays.get(&target).copied()?;
             Some(if returns.fresh_packed.contains(&target) {
                 SelectedContainer::FreshPacked(fact)
@@ -3198,6 +3204,11 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
                 SelectedContainer::Array(fact)
             })
         })?;
+        if let Some(&copy) = returns.copies.get(&self.function())
+            && let (Some(module), Some(id)) = (self.vbc_module(), self.vbc_function_id)
+        {
+            storage.install_copy(module, id, body, copy);
+        }
         self.array_returns = returns;
         self.array_storage = storage;
         self.array_storage.check_parameters(parameters)

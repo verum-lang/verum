@@ -1881,6 +1881,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             self.context, &self.module, vbc_module, &self.native_calls, &native_calls, &sites,
         )?;
         self.native_calls.verify_byte_views(&native_calls)?;
+        self.native_calls.verify_byte_copies(&native_calls)?;
         self.native_calls.verify_list_uses(vbc_module, &native_calls, list_drops, &sites)?;
 
         // Phase 4: Verify the module
@@ -4937,6 +4938,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
         // A speculative byte load is admissible only after every actual use
         // of this exact sealed body has supplied a full shared cell.
         self.native_calls.require_byte_views(llvm_fn, std::mem::take(&mut ctx.array_storage.byte_reads));
+        self.native_calls.require_byte_copies(llvm_fn, std::mem::take(&mut ctx.array_storage.copy_reads));
         self.native_calls.require_list_uses(llvm_fn, std::mem::take(&mut ctx.array_storage.list_uses));
         self.native_calls.capture(func_id, llvm_fn, std::mem::take(&mut ctx.native_calls),
             std::mem::take(&mut ctx.reference_sites));

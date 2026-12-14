@@ -13,6 +13,7 @@ use verum_llvm::{
 };
 
 mod byte_arguments;
+mod byte_copies;
 mod list_arguments;
 
 /// Physical adaptation performed by call lowering, before the native call.
@@ -115,6 +116,8 @@ pub(crate) struct NativeCallReceipt<'ctx> {
 pub(crate) enum ReferenceSiteKind {
     /// A selected direct argument still carries the emitted shared byte cell.
     WholeByteView { register: verum_vbc::Reg, count: u64 },
+    /// Emitted only after allocating and copying the actual packed bytes.
+    OwnedByteCopy(super::array_storage::byte_copies::ByteCopy),
     ListSlotAppend(u16, bool),
     /// Actual register cell before method dispatch, independent of its selector.
     MethodReceiverSlot(u16),
@@ -208,6 +211,8 @@ pub(crate) struct NativeCallAuthority<'ctx> {
     bodies: Map<Text, SourceBody<'ctx>>,
     next_instance: u32,
     byte_reads: List<(Text, u32, Map<verum_vbc::Reg, u64>)>,
+    byte_copies: List<(Text, u32,
+        verum_common::Set<super::vbc_lowering::instruction_flow::copied_arrays::Read>)>,
     list_uses: List<(Text, u32,
         verum_common::Set<super::vbc_lowering::instruction_flow::byte_lists::Obligation>)>,
     receipt_count: usize,
@@ -276,6 +281,7 @@ impl<'ctx> NativeCallAuthority<'ctx> {
     pub(crate) fn clear(&mut self) {
         self.bodies.clear();
         self.byte_reads.clear();
+        self.byte_copies.clear();
         self.list_uses.clear();
         self.next_instance = 0;
         self.receipt_count = 0;

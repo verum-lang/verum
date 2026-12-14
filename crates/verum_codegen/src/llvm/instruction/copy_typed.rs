@@ -2015,6 +2015,13 @@ pub(super) fn lower<'ctx>(
                         ctx.builder().build_call(RuntimeLowering::new(ctx.llvm_context()).get_or_declare_memcpy(module),
                             &[copy.into(), input.into(), size.into()], "").or_llvm_err()?;
                     }
+                    if let Some(proof) = ctx.array_storage.byte_copy
+                        && proof.deref + 1 == ctx.current_vbc_instr_idx()
+                        && proof.output == dst && proof.raw == src
+                        && proof.count == count && width == 1 && !float
+                    {
+                        ctx.record_reference_site(crate::llvm::native_call::ReferenceSiteKind::OwnedByteCopy(proof));
+                    }
                     ctx.set_register(dst.0, copy.into());
                     return Ok(());
                 }
