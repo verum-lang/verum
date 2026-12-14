@@ -1,16 +1,16 @@
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 
 use std::io::Write;
-use std::net::{TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 use verum_vbc::interpreter::reactor::{WaitOutcome, wait_readable, wait_writable};
 
-fn pair() -> (TcpStream, TcpStream) {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let client = TcpStream::connect(listener.local_addr().expect("address")).expect("connect");
-    let (server, _) = listener.accept().expect("accept");
-    (client, server)
+// These probes need connected stream descriptors before the timer starts.
+// A loopback handshake can time out before the first poll. The registered
+// and stdlib readiness suites exercise TCP through source and validated VBC.
+fn pair() -> (UnixStream, UnixStream) {
+    UnixStream::pair().expect("connected stream descriptors")
 }
 
 #[test]
