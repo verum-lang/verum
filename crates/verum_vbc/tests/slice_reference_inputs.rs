@@ -247,3 +247,43 @@ fn subslices_of_projected_fixed_arrays_use_the_selected_container() {
         assert_eq!(value.try_as_i64(), Some(35));
     }
 }
+
+#[test]
+fn list_length_requires_evidence_for_its_own_pure_body() {
+    use verum_ast::source_signature::{PureWriteEvidence, pure_write_evidence};
+    use verum_ast::ty::WherePredicateKind;
+    use verum_vbc::serialize::serialize_module;
+
+    let source = declared_list::compile_consumer("module consumer;");
+    let len = source
+        .find_function_by_name("core.collections.list.List.len")
+        .expect("List.len");
+    serialize_module(&source).expect("checked List.len");
+    for strip in [true, false] {
+        let mut altered = source.clone();
+        let signature = altered
+            .get_function_mut(len)
+            .unwrap()
+            .source_signature
+            .as_mut()
+            .unwrap();
+        assert_eq!(
+            pure_write_evidence(signature),
+            Some(PureWriteEvidence::Body)
+        );
+        let expected = if strip {
+            signature
+                .generic_where_clause
+                .as_mut()
+                .unwrap()
+                .predicates
+                .retain(|p| !matches!(p.kind, WherePredicateKind::CheckedPureWrites));
+            "len lacks checked pure write evidence"
+        } else {
+            signature.is_pure = false;
+            "unexpected or duplicate pure write contract"
+        };
+        let error = serialize_module(&altered).expect_err("invalid List.len signature");
+        assert!(error.to_string().contains(expected), "{error}");
+    }
+}

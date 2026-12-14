@@ -1,3 +1,6 @@
+#[path = "../support/checked_stdlib.rs"]
+mod checked_stdlib;
+
 use verum_ast::{
     FileId, ItemKind, Module,
     decl::{ImplItemKind, ImplKind},
@@ -88,7 +91,7 @@ pub fn compile_consumer(source: &str) -> VbcModule {
             ],
         )),
     );
-    let units = [
+    let mut units = [
         core,
         select(
             parse(include_str!("../../../../core/base/protocols.vr")),
@@ -124,6 +127,7 @@ pub fn compile_consumer(source: &str) -> VbcModule {
         list,
         parse(source),
     ];
+    checked_stdlib::check_pure_declarations(&mut units);
     let units: List<_> = units.iter().collect();
     // Both core and consumer are top-level modules in the source namespace.
     let mut codegen = VbcCodegen::with_config(CodegenConfig::new(""));
