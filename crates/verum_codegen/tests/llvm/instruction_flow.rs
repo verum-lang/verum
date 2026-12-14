@@ -1193,3 +1193,35 @@ fn direct_byte_list_receivers_need_a_live_literal_and_the_exact_call() {
         assert!(inspect(&bad, 4, 100).is_empty());
     }
 }
+
+#[test]
+fn shared_local_list_arguments_keep_their_physical_carrier() {
+    use super::byte_lists::Obligation;
+    use verum_vbc::instruction::{MemSubOpcode, RegRange};
+    let body = [
+        I::LoadI { dst: Reg(1), value: 16 },
+        I::MemExtended { sub_op: MemSubOpcode::NewByteList.to_byte(), operands: vec![2, 1] },
+        I::Mov { dst: Reg(3), src: Reg(2) },
+        I::Ref { dst: Reg(4), src: Reg(3) },
+        I::Nop,
+        I::Nop,
+        I::Mov { dst: Reg(5), src: Reg(4) },
+        I::Call { dst: Reg(4), func_id: 0, args: RegRange::new(Reg(5), 1) },
+        I::RetV,
+    ];
+    let inspect = |ops: &[I]| {
+        flow(ops).unwrap().local_list_loans(ops, &mut 4096).unwrap()
+    };
+    let proofs = inspect(&body);
+    assert_eq!(proofs.len(), 1);
+    assert!(proofs[0].1.contains(&Obligation::SharedObject(3, Reg(4), Reg(3))));
+    assert!(proofs[0].1.contains(&Obligation::SharedForward { pc: 7, source: Reg(5), index: 0 }));
+    let mut bad = body.clone();
+    bad[5] = I::LoadI { dst: Reg(4), value: 1 };
+    assert!(inspect(&bad).is_empty());
+    bad[4] = I::JmpIf { cond: Reg(0), offset: 2 };
+    bad[5] = I::RefLocal { dst: Reg(4), src: Reg(3) };
+    assert!(inspect(&bad).is_empty());
+    bad[5] = I::Ref { dst: Reg(4), src: Reg(4) };
+    assert!(inspect(&bad).is_empty());
+}

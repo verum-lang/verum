@@ -44115,6 +44115,12 @@ fn lower_ref<'ctx>(ctx: &mut FunctionContext<'_, 'ctx>, dst: Reg, src: Reg) -> R
             // Heap object or inline struct — value IS the pointer. Pass through.
             let ptr = as_ptr(ctx, ctx.get_register(src.0)?, "ptr")?;
             ctx.set_register(dst.0, ptr.into());
+            if ctx.array_storage.has_byte_lists {
+                ctx.record_reference_site(super::native_call::ReferenceSiteKind::SharedObjectWord {
+                    register: dst.0,
+                    source: src.0,
+                });
+            }
         }
     } else {
         // Non-alloca mode: create CBGR ref struct

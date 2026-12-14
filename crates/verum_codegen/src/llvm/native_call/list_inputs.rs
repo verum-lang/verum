@@ -21,6 +21,7 @@ use verum_vbc::{Instruction as I, Reg, VbcModule, instruction::MemSubOpcode};
 
 fn edge(item: &Obligation) -> Option<(usize, usize, Reg, Reg)> {
     match *item {
+        Obligation::SharedForward { pc, index, source } => Some((pc, index, source, source)),
         Obligation::Forward {
             pc,
             index,
@@ -273,16 +274,14 @@ impl<'ctx> NativeCallAuthority<'ctx> {
                 continue;
             }
             for (root, uses) in flow.local_list_loans(instructions, &mut budget)? {
-                let Some(slot) = local_cell(
+                let slot = local_cell(
                     context,
                     selected.function,
                     instructions,
                     root,
                     &uses,
                     observed,
-                ) else {
-                    continue;
-                };
+                );
                 let mut required = false;
                 for (pc, index, source, carrier) in uses.iter().filter_map(edge) {
                     let Some(&Some(pos)) = positions.get(&pc) else {
@@ -290,7 +289,6 @@ impl<'ctx> NativeCallAuthority<'ctx> {
                     };
                     let (target, receipt) = &mut outgoing[pos];
                     if !needed.contains(target)
-                        || root != carrier
                         || source == root
                         || !eligible
                             .get(target)
@@ -298,6 +296,15 @@ impl<'ctx> NativeCallAuthority<'ctx> {
                     {
                         continue;
                     }
+                    // A shared borrow already passes the object word. Its
+                    // observation and formal are checked on the sealed graph.
+                    if source == carrier {
+                        required = true;
+                        continue;
+                    }
+                    let Some(slot) = slot.filter(|_| root == carrier) else {
+                        continue;
+                    };
                     required |=
                         supply_object(context, &builder, receipt, index, source, root, slot)?;
                 }

@@ -135,6 +135,8 @@ pub(crate) enum ReferenceSiteKind {
     StaticObjectOutput(u16),
     /// The emitted shared borrow copied its complete word into a fresh private alloca.
     FreshSharedSpill(u16),
+    /// A shared reference received the owner word directly, without a spill.
+    SharedObjectWord { register: u16, source: u16 },
     /// This projection has already read the element's physical storage.
     LoadedElement(u16),
     /// The native word and the proposed narrow load from that same VBC use.

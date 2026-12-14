@@ -833,13 +833,19 @@ fn independent_list_loans_follow_the_selected_call_graph() {
             input.measured();
         }
         fn sibling(input: &mut List<Byte>) -> Int { input.len() }
+        fn read_word(input: &List<Byte>) -> Int { input.len() }
+        fn shared_owner() -> Int {
+            let owned: List<Byte> = List.new();
+            read_word(&owned)
+        }
         fn literal_owner() -> Int {
             let mut local: List<Byte> = List.new();
             local.measured()
         }
         fn other_owner() -> Int {
             let mut another: List<Byte> = List.new();
-            sibling(&mut another)
+            sibling(&mut another);
+            read_word(&another)
         }
         fn route(flag: Bool, input: &mut List<Byte>) {
             if flag { shared(input); } else { observe(input); }
@@ -856,6 +862,7 @@ fn independent_list_loans_follow_the_selected_call_graph() {
             independently(false);
             other_owner();
             literal_owner();
+            shared_owner();
             output.len()
         }
     "#;
@@ -954,6 +961,21 @@ fn independent_list_loans_follow_the_selected_call_graph() {
     assert!(cells[0].is_some());
     assert_eq!(cells[0], cells[1]);
 
+    // Both owners pass an object word. One of them has no mutable slot.
+    // Changing a selected formal must invalidate the shared edges even
+    // though the two reference types have identical native widths.
+    let read = id(&image, "core.collections.list.read_word") as usize;
+    let word = image.functions[read].semantic_params.clone();
+    let verum_vbc::TypeRef::Reference { mutability, .. } =
+        image.functions[read].semantic_params.as_mut().unwrap()[0].as_mut().unwrap() else { panic!("expected &List") };
+    *mutability = verum_vbc::types::Mutability::Mutable;
+    let failure = lower(&image).err().expect("a shared input cannot supply a mutable formal");
+    assert!(matches!(failure, LlvmLoweringError::UnprovenArrayStorage(ref detail)
+        if detail.contains("shared object requires an immutable List reference")), "{failure}");
+    image.functions[read].semantic_params = None;
+    let missing = lower(&image).err().expect("no shared mode without retained evidence");
+    assert!(matches!(missing, LlvmLoweringError::UnprovenArrayStorage(_)), "{missing}");
+    image.functions[read].semantic_params = word;
     let caller = id(&image, "core.collections.list.independently") as usize;
     let original = image.functions[caller]
         .instructions

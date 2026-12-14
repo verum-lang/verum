@@ -48,6 +48,24 @@ fn byte_list<'a>(module: &VbcModule, formal: &'a TypeRef) -> Option<&'a TypeRef>
     canonical.then_some(value)
 }
 
+/// The physical descriptor may erase a reference around a heap
+/// object. Require the retained semantic mode and the same closed owner.
+fn shared_formal(
+    selected: &FunctionDescriptor,
+    index: usize,
+    physical: &TypeRef,
+    owner: &TypeRef,
+) -> bool {
+    let Some(Some(declared)) = selected.semantic_parameter_types().and_then(|p| p.get(index)) else {
+        return false;
+    };
+    matches!(declared, TypeRef::Reference {
+        inner,
+        mutability: verum_vbc::types::Mutability::Immutable,
+        tier: CbgrTier::Tier0,
+    } if inner.as_ref() == owner && (physical == owner || physical == declared))
+}
+
 /// This receipt must be an instance call with the very same selected
 /// declaration and witness. Never use the spelling of a collection member
 /// as a substitute for the called body.
@@ -139,6 +157,7 @@ impl<'ctx> NativeCallAuthority<'ctx> {
                 matches!(
                     item,
                     Obligation::Receiver { .. } | Obligation::Forward { .. }
+                        | Obligation::SharedForward { .. }
                 )
             })
         }) {
@@ -390,6 +409,13 @@ impl<'ctx> NativeCallAuthority<'ctx> {
                     Obligation::ValueInput(pc, reg) => {
                         (pc, Some(ReferenceSiteKind::ValueInput(reg.0)))
                     }
+                    Obligation::SharedObject(pc, dst, src) => (
+                        pc,
+                        Some(ReferenceSiteKind::SharedObjectWord {
+                            register: dst.0,
+                            source: src.0,
+                        }),
+                    ),
                     Obligation::Object(pc, dst, src) => (
                         pc,
                         Some(ReferenceSiteKind::PassthroughOutput {
@@ -406,7 +432,8 @@ impl<'ctx> NativeCallAuthority<'ctx> {
                     } if !edges.contains_key(&(id, pc)) => {
                         (pc, Some(ReferenceSiteKind::ListSlotAppend(source.0, slot)))
                     }
-                    Obligation::Receiver { pc, .. } | Obligation::Forward { pc, .. } => (pc, None),
+                    Obligation::Receiver { pc, .. } | Obligation::Forward { pc, .. }
+                    | Obligation::SharedForward { pc, .. } => (pc, None),
                 };
                 let fail = |why: &str| {
                     LlvmLoweringError::UnprovenArrayStorage(format!(
@@ -440,6 +467,7 @@ impl<'ctx> NativeCallAuthority<'ctx> {
                     continue;
                 }
                 let (index, reg, receiver) = match use_site {
+                    Obligation::SharedForward { index, source, .. } => (index, source, None),
                     Obligation::Forward { index, carrier, .. } => (index, carrier, None),
                     Obligation::Receiver {
                         source, carrier, ..
@@ -482,6 +510,11 @@ impl<'ctx> NativeCallAuthority<'ctx> {
                     .type_ref;
                 let owner =
                     byte_list(module, formal).ok_or_else(|| fail("not a declared byte List"))?;
+                if matches!(use_site, Obligation::SharedForward { .. })
+                    && !shared_formal(selected, index, formal, owner)
+                {
+                    return Err(fail("shared object requires an immutable List reference"));
+                }
                 if let Some(source) = receiver {
                     let caller = module
                         .get_function(body.declaration)

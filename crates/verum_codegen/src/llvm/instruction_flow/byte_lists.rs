@@ -21,6 +21,8 @@ pub(in crate::llvm) enum Obligation {
     ValueInput(usize, Reg),
     Retire(usize, Reg, verum_vbc::TypeId),
     Object(usize, Reg, Reg),
+    SharedObject(usize, Reg, Reg),
+    SharedForward { pc: usize, index: usize, source: Reg },
     PriorReceiver(usize, Reg),
     // Source and runtime dispatch are distinguished only after lowering.
     Receiver {
@@ -56,6 +58,8 @@ struct State {
     // A possible alias is enough to require a proof, including at joins.
     aliases: Set<Reg>,
     addressed: Set<Reg>,
+    // A shared object word must never be adapted like a mutable local slot.
+    shared: Set<Reg>,
     // Substitution requires a handle from the same owner on every path.
     certain: Set<Reg>,
     // Only operations able to reach a read or a forwarded loan carry
@@ -75,19 +79,24 @@ fn merge(prior: &mut Maybe<State>, incoming: &Maybe<State>) -> bool {
     let before = (
         old.aliases.len(),
         old.addressed.len(),
+        old.shared.len(),
         old.certain.len(),
         old.pending.len(),
         old.receivers.len(),
     );
     old.aliases.extend(new.aliases.iter().copied());
     old.addressed.extend(new.addressed.iter().copied());
-    old.certain.retain(|reg| new.certain.contains(reg));
+    old.certain.retain(|reg| {
+        new.certain.contains(reg) && old.shared.contains(reg) == new.shared.contains(reg)
+    });
+    old.shared.extend(new.shared.iter().copied());
     old.pending.extend(new.pending.iter().copied());
     old.receivers.extend(new.receivers.iter().copied());
     before
         != (
             old.aliases.len(),
             old.addressed.len(),
+            old.shared.len(),
             old.certain.len(),
             old.pending.len(),
             old.receivers.len(),
@@ -208,6 +217,7 @@ impl Region<'_> {
             Source::Parameter { .. } => false,
         };
         let mut alias = false;
+        let mut shared = false;
         let decoded = match op {
             I::TryBegin { .. } | I::TryEnd | I::RethrowException => return Some(()),
             I::AsVar { dst, value, .. } if !state.aliases.contains(value) => {
@@ -268,6 +278,7 @@ impl Region<'_> {
                     return None;
                 }
                 state.live = true;
+                state.shared.remove(&temporary);
                 state.aliases.insert(temporary);
                 state.certain.insert(temporary);
                 return Some(());
@@ -286,6 +297,7 @@ impl Region<'_> {
                 if !state.live || !state.certain.contains(&temporary) {
                     return None;
                 }
+                state.shared.remove(&root);
                 state.aliases.insert(root);
                 state.certain.insert(root);
                 return Some(());
@@ -321,6 +333,17 @@ impl Region<'_> {
                     return None;
                 }
                 alias = true;
+                shared = state.shared.contains(src);
+            }
+            I::Ref { dst, src } if aliases.contains(src) => {
+                if *src != root || handle(*dst) || !state.certain.contains(src)
+                    || !matches!(self.source, Source::Local { mixed: false, .. })
+                {
+                    return None;
+                }
+                alias = true;
+                shared = true;
+                state.pending.insert(Obligation::SharedObject(pc, *dst, *src));
             }
             I::RefLocal { dst, src } | I::RefMut { dst, src } if aliases.contains(src) => {
                 if *src != root
@@ -339,6 +362,7 @@ impl Region<'_> {
             }
             I::CallM { receiver, args, .. } if aliases.contains(receiver) => {
                 if !state.certain.contains(receiver)
+                    || state.shared.contains(receiver)
                     || (handle(*receiver) && *receiver != root)
                     || args.iter().any(|arg| aliases.contains(&arg))
                 {
@@ -387,11 +411,10 @@ impl Region<'_> {
                             root
                         };
                         self.required.extend(state.pending.iter().copied());
-                        self.required.insert(Obligation::Forward {
-                            pc,
-                            source: reg,
-                            index,
-                            carrier,
+                        self.required.insert(if state.shared.contains(&reg) {
+                            Obligation::SharedForward { pc, source: reg, index }
+                        } else {
+                            Obligation::Forward { pc, source: reg, index, carrier }
                         });
                     } else {
                         state.addressed.insert(reg);
@@ -473,10 +496,14 @@ impl Region<'_> {
             }
         }
         if let Some(dst) = dst {
+            state.shared.remove(&dst);
             state.aliases.remove(&dst);
             state.certain.remove(&dst);
             if alias {
                 self.check_place(state, dst)?;
+                if shared {
+                    state.shared.insert(dst);
+                }
                 state.aliases.insert(dst);
                 state.certain.insert(dst);
             }
@@ -590,7 +617,8 @@ impl InstructionFlow {
                     *state = None;
                     if forwarded || reads_owner || matches!(op, I::Call { .. } | I::CallM { .. })
                         && region.required.iter().any(|item| matches!(item,
-                            Obligation::Forward { pc: site, .. } | Obligation::Receiver { pc: site, .. }
+                            Obligation::Forward { pc: site, .. } | Obligation::SharedForward { pc: site, .. }
+                            | Obligation::Receiver { pc: site, .. }
                             if *site == pc)) {
                         ok = false;
                         return;
@@ -667,7 +695,8 @@ impl InstructionFlow {
                 && uses.iter().any(|item| {
                     matches!(
                         item,
-                        Obligation::Forward { .. } | Obligation::Receiver { slot: true, .. }
+                        Obligation::Forward { .. } | Obligation::SharedForward { .. }
+                            | Obligation::Receiver { slot: true, .. }
                     )
                 })
             {
