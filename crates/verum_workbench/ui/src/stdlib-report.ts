@@ -85,6 +85,72 @@ const messages = {
   unreadable: m('Could not read the selected file. Select it again.'),
 } as const;
 
+// Scope the filter and its state to a single validated, non-empty report.
+function showOperations(listing: HTMLElement, report: Report) {
+  const label = element('label', m('Filter by module, function or operation'));
+  const search = element('input'), clear = element('button', m('Clear filter'));
+  search.type = 'search';
+  search.id = 'stdlib-report-filter';
+  search.autocomplete = 'off';
+  search.spellcheck = false;
+  label.setAttribute('for', search.id);
+  clear.type = 'button';
+  clear.className = 'button';
+  const controls = element('div'), count = element('p');
+  controls.className = 'button-row stdlib-report-filter';
+  controls.append(search, clear);
+  count.id = 'stdlib-report-matches';
+  count.setAttribute('role', 'status');
+  count.setAttribute('aria-atomic', 'true');
+  search.setAttribute('aria-describedby', count.id);
+  listing.append(label, controls, count);
+
+  const groups = Array.from(report.rows, ([owner, rows]) => {
+    const group = element('details'), summary = element('summary');
+    group.append(summary);
+    const entries = rows.map(row => {
+      const item = element('p');
+      item.append(element('code', row.operation), element('br'), element('code', row.function),
+        element('br'), element('span', m('Byte offset {offset}', { offset: row.offset })));
+      group.append(item);
+      return { item, fn: row.function.toLowerCase(), operation: row.operation.toLowerCase() };
+    });
+    listing.append(group);
+    return { group, summary, owner, module: owner.toLowerCase(), entries, wasOpen: false };
+  });
+
+  let filtering = false;
+  function filter() {
+    const query = search.value.trim().toLowerCase();
+    let shown = 0;
+    for (const row of groups) {
+      const wholeModule = row.module.includes(query);
+      let matches = 0;
+      for (const { item, fn, operation } of row.entries) {
+        item.hidden = !(wholeModule || fn.includes(query) || operation.includes(query));
+        if (!item.hidden) matches++;
+      }
+      row.group.hidden = !matches;
+      row.summary.textContent = row.owner + ' (' + matches + ')';
+      // Reveal hits while searching, restore the reader's place on reset.
+      if (query && !filtering) row.wasOpen = row.group.open;
+      if (query || filtering) row.group.open = query ? matches > 0 : row.wasOpen;
+      shown += matches;
+    }
+    filtering = !!query;
+    clear.disabled = !search.value;
+    setText(count, shown ? m('Showing {shown} of {total}.', { shown, total: report.count })
+      : m('No matching operations (0 of {total}).', { total: report.count }));
+  }
+  search.addEventListener('input', filter);
+  clear.addEventListener('click', () => {
+    search.value = '';
+    filter();
+    search.focus();
+  });
+  filter();
+}
+
 export function stdlibReportSection() {
   const section = element('section'), heading = element('h3', m('Standard library report'));
   section.className = 'settings-section';
@@ -122,17 +188,7 @@ export function stdlibReportSection() {
     setText(status, m('Affected modules: {modules}. Unavailable operations: {operations}.', {
       modules: result.rows.size, operations: result.count,
     }));
-    for (const [owner, rows] of result.rows) {
-      const group = element('details');
-      group.append(element('summary', owner + ' (' + rows.length + ')'));
-      for (const row of rows) {
-        const item = element('p');
-        item.append(element('code', row.operation), element('br'), element('code', row.function),
-          element('br'), element('span', m('Byte offset {offset}', { offset: row.offset })));
-        group.append(item);
-      }
-      listing.append(group);
-    }
+    showOperations(listing, result);
     operations.hidden = listing.hidden = false;
   });
   return section;

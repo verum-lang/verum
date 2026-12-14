@@ -1,10 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseHTML } from 'linkedom';
+import { NodeFilter, parseHTML } from 'linkedom';
+import { setLocale } from '../src/i18n.ts';
 import { parseStdlibReport, stdlibReportSection } from '../src/stdlib-report.ts';
 
-const { document, Node, Event } = parseHTML('<html><body></body></html>');
-Object.assign(globalThis, { document, Node });
+const { document, Node, Event, Element, CustomEvent } = parseHTML('<html><body></body></html>');
+Object.assign(globalThis, { document, Node, NodeFilter, Element, CustomEvent });
 const op = { module: 'core.math.cubical', function: 'unglue', offset: 40, operation: '@builtin_unglue' };
 const other = { module: 'core.intrinsics.memory', function: 'transmute', offset: 0, operation: '@intrinsic("transmute")' };
 const raw = JSON.stringify({ affected_modules: 2, operations: [op, other, { ...op, offset: 77 }] });
@@ -94,4 +95,115 @@ test('a slow prior read cannot replace a newer report', async () => {
   finish(await stale.arrayBuffer());
   await new Promise(resolve => setImmediate(resolve));
   assert.match(status.textContent!, /Affected modules: 2/);
+});
+
+function filters(section: HTMLElement) {
+  const search = section.querySelector<HTMLInputElement>('input[type=search]')!;
+  const clear = section.querySelector('button')!;
+  const count = section.querySelector('#' + search.getAttribute('aria-describedby'))!;
+  const apply = (query: string) => {
+    search.value = query;
+    search.dispatchEvent(new Event('input'));
+  };
+  const owners = () => [...section.querySelectorAll('details:not([hidden]) summary')].map(node => node.textContent);
+  const offsets = () => [...section.querySelectorAll('details:not([hidden]) p:not([hidden]) span')].map(node => node.textContent);
+  return { search, clear, count, apply, owners, offsets };
+}
+
+test('filter module, function and literal operation names without changing build totals or counting hidden sites', async () => {
+  const { section, select, status } = view();
+  const extra = { ...op, function: 'normalize', operation: '@apply("x.y")', offset: 81 };
+  await select(new File([JSON.stringify({ affected_modules: 2, operations: [op, other, { ...op, offset: 77 }, extra] })], 'log.json'));
+  const { search, clear, count, apply, owners, offsets } = filters(section);
+  assert.equal(section.querySelector('label[for="' + search.id + '"]')!.textContent, 'Filter by module, function or operation');
+  assert.equal(count.getAttribute('role'), 'status');
+  assert.equal(count.textContent, 'Showing 4 of 4.');
+  assert.ok(clear.disabled);
+  const [first, second] = section.querySelectorAll('details');
+  first.open = false;
+  second.open = true;
+  apply('  MATH.CuB  ');
+  assert.deepEqual(owners(), [op.module + ' (3)']);
+  assert.equal(count.textContent, 'Showing 3 of 4.');
+  assert.ok(first.open);
+  apply('NORMALIZE');
+  assert.deepEqual(owners(), [op.module + ' (1)']);
+  assert.deepEqual(offsets(), ['Byte offset 81']);
+  apply('@BUILTIN_');
+  assert.deepEqual(offsets(), ['Byte offset 40', 'Byte offset 77']);
+  assert.equal(count.textContent, 'Showing 2 of 4.');
+  apply('x.y');
+  assert.deepEqual(offsets(), ['Byte offset 81']);
+  apply('   ');
+  assert.equal(offsets().length, 4);
+  apply('.*');
+  assert.deepEqual(owners(), []);
+  assert.equal(count.textContent, 'No matching operations (0 of 4).');
+  assert.equal(status.textContent, 'Affected modules: 2. Unavailable operations: 4.');
+  assert.equal(clear.disabled, false);
+  clear.click();
+  assert.equal(search.value, '');
+  assert.equal(count.textContent, 'Showing 4 of 4.');
+  assert.deepEqual(owners(), [op.module + ' (3)', other.module + ' (1)']);
+  assert.equal(offsets().length, 4);
+  assert.equal(first.open, false);
+  assert.equal(second.open, true);
+  assert.ok(clear.disabled);
+});
+
+test('switching languages updates the live filter without translating the evidence or losing the query', async () => {
+  const { section, select, status } = view();
+  document.body.append(section);
+  try {
+    await select(new File([line], 'build.log'));
+    const { search, clear, count, apply, owners, offsets } = filters(section);
+    apply('MeMory');
+    setLocale('ru');
+    assert.equal(search.value, 'MeMory');
+    assert.equal(section.querySelector('label[for="' + search.id + '"]')!.textContent, 'Поиск по модулю, функции или операции');
+    assert.equal(clear.textContent, 'Сбросить фильтр');
+    assert.equal(count.textContent, 'Показано 1 из 3.');
+    assert.equal(status.textContent, 'Затронуто модулей: 2. Недоступных операций: 3.');
+    assert.deepEqual(owners(), [other.module + ' (1)']);
+    assert.deepEqual(offsets(), ['Смещение в байтах 0']);
+    apply('does not exist');
+    assert.equal(count.textContent, 'Совпадений нет (0 из 3).');
+    setLocale('en');
+    assert.equal(count.textContent, 'No matching operations (0 of 3).');
+  } finally {
+    section.remove();
+    setLocale('en');
+  }
+});
+
+test('loading, replacing or rejecting a report drops the old query and results', async () => {
+  const { section, select, status } = view();
+  const valid = new File([line], 'log');
+  const fresh = new File([JSON.stringify({ affected_modules: 1, operations: [other] })], 'fresh.json');
+  const absent = () => assert.equal(section.querySelector('input[type=search], button, #stdlib-report-matches, details'), null);
+  absent();
+  await select(valid);
+  filters(section).apply('cubical');
+  let finish!: (bytes: ArrayBuffer) => void;
+  await select({ size: valid.size, arrayBuffer: () => new Promise(resolve => { finish = resolve; }) });
+  assert.match(status.textContent!, /Reading/);
+  absent();
+  await select(fresh);
+  const { search, apply, count, owners } = filters(section);
+  assert.equal(search.value, '');
+  assert.deepEqual(owners(), [other.module + ' (1)']);
+  assert.equal(count.textContent, 'Showing 1 of 1.');
+  apply('missing');
+  finish(await valid.arrayBuffer());
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(filters(section).count.textContent, 'No matching operations (0 of 1).');
+  await select(new File(['{'], 'bad.json'));
+  assert.match(status.textContent!, /Invalid/);
+  absent();
+  await select(valid);
+  assert.equal(filters(section).search.value, '');
+  await select(new File([empty], 'zero.json'));
+  absent();
+  await select();
+  absent();
 });
