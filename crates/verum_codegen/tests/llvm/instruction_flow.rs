@@ -1157,3 +1157,39 @@ fn repeated_local_list_loans_require_retirement_and_fresh_aliases() {
         assert!(inspect(&bad).is_empty(), "{bad:?}");
     }
 }
+
+#[test]
+fn direct_byte_list_receivers_need_a_live_literal_and_the_exact_call() {
+    use super::byte_lists::Obligation;
+    use verum_common::{Map, Set};
+    use verum_vbc::instruction::{MemSubOpcode, RegRange};
+    let body = [
+        I::LoadI { dst: Reg(1), value: 16 },
+        I::MemExtended { sub_op: MemSubOpcode::NewByteList.to_byte(), operands: vec![2, 1] },
+        I::Mov { dst: Reg(3), src: Reg(2) },
+        I::Nop,
+        I::CallM {
+            dst: Reg(4), receiver: Reg(3), method_id: 0, args: RegRange::new(Reg(0), 0),
+        },
+        I::RetV,
+    ];
+    let inspect = |body: &[I], pc, mut budget| {
+        let mut selected = Map::<Reg, Set<usize>>::new();
+        selected.entry(Reg(3)).or_default().insert(pc);
+        flow(body).unwrap().owned_list_receivers(body, &selected, &mut budget).unwrap()
+    };
+    assert!(inspect(&body, 4, 100).contains(&Obligation::Receiver {
+        pc: 4, source: Reg(3), carrier: Reg(3), slot: false,
+    }));
+    assert!(inspect(&body, 2, 100).is_empty());
+    assert!(inspect(&body, 4, 1).is_empty());
+    for (pc, op) in [
+        (1, I::Nop),
+        (3, I::LoadUnit { dst: Reg(3) }),
+        (3, I::Mov { dst: Reg(5), src: Reg(3) }),
+    ] {
+        let mut bad = body.clone();
+        bad[pc] = op;
+        assert!(inspect(&bad, 4, 100).is_empty());
+    }
+}

@@ -833,6 +833,10 @@ fn independent_list_loans_follow_the_selected_call_graph() {
             input.measured();
         }
         fn sibling(input: &mut List<Byte>) -> Int { input.len() }
+        fn literal_owner() -> Int {
+            let mut local: List<Byte> = List.new();
+            local.measured()
+        }
         fn other_owner() -> Int {
             let mut another: List<Byte> = List.new();
             sibling(&mut another)
@@ -851,6 +855,7 @@ fn independent_list_loans_follow_the_selected_call_graph() {
             shared(&mut output);
             independently(false);
             other_owner();
+            literal_owner();
             output.len()
         }
     "#;

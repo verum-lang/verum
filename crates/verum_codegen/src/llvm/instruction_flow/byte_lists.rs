@@ -178,14 +178,15 @@ fn source_roles(op: &I, root: Reg, aliases: &Set<Reg>, receiver: bool) -> Maybe<
     Some(roles)
 }
 
-struct Region {
+struct Region<'a> {
+    direct: Maybe<&'a Set<usize>>,
     root: Reg,
     source: Source,
     required: Set<Obligation>,
     cleanup_slots: Set<Reg>,
 }
 
-impl Region {
+impl Region<'_> {
     // A receiver from an earlier use of the same register may have been
     // passed by address. Require a non-capturing builtin or a private slot.
     fn check_place(&mut self, state: &State, dst: Reg) -> Maybe<()> {
@@ -351,6 +352,7 @@ impl Region {
                     slot: local && !handle(*receiver),
                 };
                 if matches!(self.source, Source::Parameter { .. })
+                    || (*receiver == root && self.direct.is_some_and(|pcs| pcs.contains(&pc)))
                     || (matches!(self.source, Source::Local { mixed: false, .. })
                         && !handle(*receiver))
                 {
@@ -530,7 +532,7 @@ impl InstructionFlow {
         None
     }
 
-    fn list_region(&self, body: &[I], root: Reg, source: Source) -> Result<Maybe<Set<Obligation>>> {
+    fn list_region(&self, body: &[I], root: Reg, source: Source, direct: Maybe<&Set<usize>>) -> Result<Maybe<Set<Obligation>>> {
         let cleanup = super::unwind_cleanup_ranges(body);
         // Exceptional successors have no normal continuation. They may
         // destroy the owner but must not destroy a borrowed argument or a
@@ -544,6 +546,7 @@ impl InstructionFlow {
             }
         }
         let mut region = Region {
+            direct,
             root,
             source,
             required: Set::new(),
@@ -604,7 +607,39 @@ impl InstructionFlow {
         reg: Reg,
         receiver: bool,
     ) -> Result<Maybe<Set<Obligation>>> {
-        self.list_region(body, reg, Source::Parameter { receiver })
+        self.list_region(body, reg, Source::Parameter { receiver }, None)
+    }
+
+    /// A selected method may receive the same object representation from
+    /// an owned literal without a local loan. Reuse the lifetime proof and
+    /// its pending obligations. A receiver alone cannot prove an owner.
+    pub(in crate::llvm) fn owned_list_receivers(
+        &self,
+        body: &[I],
+        selected: &verum_common::Map<Reg, Set<usize>>,
+        budget: &mut usize,
+    ) -> Result<Set<Obligation>> {
+        let mut required = Set::new();
+        let mut seen = Set::new();
+        for pc in 0..body.len() {
+            let Some((root, source)) = self.local_byte_list(body, pc, false) else {
+                continue;
+            };
+            let Some(sites) = selected.get(&root) else { continue };
+            let Some(left) = budget.checked_sub(body.len()) else { break };
+            *budget = left;
+            if !seen.insert(root) {
+                return Ok(Set::new());
+            }
+            if let Some(uses) = self.list_region(body, root, source, Some(sites))?
+                && uses.iter().any(|op| matches!(op,
+                    Obligation::Receiver { pc, source, slot: false, .. }
+                        if *source == root && sites.contains(pc)))
+            {
+                required.extend(uses);
+            }
+        }
+        Ok(required)
     }
 
     /// A function outside the mixed array region can still lend its
@@ -628,7 +663,7 @@ impl InstructionFlow {
                 return Ok(List::new());
             };
             *budget = left;
-            if let Some(uses) = self.list_region(body, dst, source)?
+            if let Some(uses) = self.list_region(body, dst, source, None)?
                 && uses.iter().any(|item| {
                     matches!(
                         item,
@@ -684,7 +719,7 @@ impl InstructionFlow {
             let Some(&source) = sources.get(&root) else {
                 return Ok(None);
             };
-            let Some(uses) = self.list_region(body, root, source)? else {
+            let Some(uses) = self.list_region(body, root, source, None)? else {
                 return Ok(None);
             };
             required.extend(uses);

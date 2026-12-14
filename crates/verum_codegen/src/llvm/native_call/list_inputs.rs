@@ -216,13 +216,12 @@ impl<'ctx> NativeCallAuthority<'ctx> {
         // select candidates only. Every operand still needs its own proof.
         let needed = closure(seeds, neighbors);
         let mut budget = 65_536usize;
+        let mut direct_budget = 65_536usize;
         let builder = context.create_builder();
         let mut callers: List<_> = self
             .bodies
             .iter()
-            .filter(|(_, body)| {
-                needed.contains(&body.instance) && !initial.contains(&body.instance)
-            })
+            .filter(|(_, body)| needed.contains(&body.instance))
             .collect();
         callers.sort_unstable_by_key(|(_, body)| body.instance);
         for (name, selected) in callers {
@@ -255,6 +254,24 @@ impl<'ctx> NativeCallAuthority<'ctx> {
                     .or_insert(Some(index));
             }
             let flow = InstructionFlow::build(module, instructions)?;
+            let mut direct = Map::<Reg, Set<usize>>::new();
+            for (target, receipt) in outgoing.iter() {
+                let pc = receipt.instruction;
+                if eligible.get(target).is_some_and(|params| params.contains(&0))
+                    && let Some(I::CallM { receiver, .. }) = instructions.get(pc)
+                {
+                    direct.entry(*receiver).or_default().insert(pc);
+                }
+            }
+            if !direct.is_empty() {
+                let uses = flow.owned_list_receivers(instructions, &direct, &mut direct_budget)?;
+                if !uses.is_empty() {
+                    self.list_uses.push((name.clone(), id, uses));
+                }
+            }
+            if initial.contains(&id) {
+                continue;
+            }
             for (root, uses) in flow.local_list_loans(instructions, &mut budget)? {
                 let Some(slot) = local_cell(
                     context,
