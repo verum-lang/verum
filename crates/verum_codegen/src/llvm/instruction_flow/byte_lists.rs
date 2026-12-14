@@ -421,12 +421,13 @@ impl Region<'_> {
                     }
                 }
             }
-            // Generic range lowering can omit the length hint. A selected
-            // byte List parameter still needs an observed object read at
-            // this PC. Do not infer a local allocation from an absent hint.
+            // Range lowering can omit the hint even for a local owner.
+            // Both forwarded parameters and independent allocations must
+            // already be proven and the native object read must be present.
+            // Mixed accesses keep their separate container requirements.
             I::Len { arr, type_hint: 0, .. }
-                if *arr == root && state.certain.contains(arr)
-                    && matches!(self.source, Source::Parameter { .. }) =>
+                if *arr == root && state.live && state.certain.contains(arr)
+                    && !matches!(self.source, Source::Local { mixed: true, .. }) =>
             {
                 self.required.insert(Obligation::ValueInput(pc, *arr));
             }

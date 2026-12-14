@@ -1159,6 +1159,42 @@ fn repeated_local_list_loans_require_retirement_and_fresh_aliases() {
 }
 
 #[test]
+fn length_in_a_repeated_local_loan_requires_the_live_owner_word() {
+    use super::byte_lists::Obligation;
+    use verum_vbc::{TypeId, TypeRef, instruction::{MemSubOpcode, RegRange}};
+    let body = [
+        I::LoadI { dst: Reg(1), value: 16 },
+        I::MemExtended { sub_op: MemSubOpcode::NewByteList.to_byte(), operands: vec![2, 1] },
+        I::Mov { dst: Reg(3), src: Reg(2) },
+        I::RefLocal { dst: Reg(4), src: Reg(3) },
+        I::Mov { dst: Reg(5), src: Reg(4) },
+        I::Call { dst: Reg(4), func_id: 0, args: RegRange::new(Reg(5), 1) },
+        I::Len { dst: Reg(6), arr: Reg(3), type_hint: 0 },
+        I::DropTyped {
+            src: Reg(3),
+            type_ref: TypeRef::instantiated(TypeId::LIST, [TypeRef::Concrete(TypeId::U8)]),
+        },
+        I::JmpIf { cond: Reg(0), offset: -7 },
+        I::RetV,
+    ];
+    let inspect = |ops: &[I]| {
+        flow(ops).unwrap().local_list_loans(ops, &mut 4096).unwrap()
+    };
+    let proofs = inspect(&body);
+    assert_eq!(proofs.len(), 1);
+    assert!(proofs[0].1.contains(&Obligation::ValueInput(6, Reg(3))));
+    assert!(proofs[0].1.contains(&Obligation::Retire(7, Reg(3), TypeId::LIST)));
+    for (arr, type_hint) in [(Reg(3), 2), (Reg(2), 0), (Reg(5), 0)] {
+        let mut bad = body.clone();
+        bad[6] = I::Len { dst: Reg(6), arr, type_hint };
+        assert!(inspect(&bad).is_empty());
+    }
+    let mut bad = body;
+    bad.swap(6, 7);
+    assert!(inspect(&bad).is_empty());
+}
+
+#[test]
 fn direct_byte_list_receivers_need_a_live_literal_and_the_exact_call() {
     use super::byte_lists::Obligation;
     use verum_common::{Map, Set};
