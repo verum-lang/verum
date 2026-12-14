@@ -56,6 +56,8 @@ import pathlib
 import re
 import sys
 
+from intrinsic_declarations import declarations, sources, tokens
+
 REPO = pathlib.Path(__file__).resolve().parents[2]
 CORE = REPO / "core"
 
@@ -68,16 +70,41 @@ _DOCS_ROOT = os.environ.get("VERUM_DOCS_DIR")
 DOCS = pathlib.Path(_DOCS_ROOT) if _DOCS_ROOT else REPO.parent / "website" / "docs"
 ROSTER = pathlib.Path(__file__).resolve().parent / "intrinsic_keys_unimplemented.txt"
 
-KEY = re.compile(r'@intrinsic\(\s*"(verum\.[A-Za-z0-9_.]+)"')
-FN = re.compile(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)")
 MOUNT = re.compile(r"mount\s+((?:core|cog)[A-Za-z0-9_.]*)")
 ADMONITION = re.compile(r"^:::(caution|warning|danger)", re.M)
 
 
-def code_only(text: str) -> str:
-    """Strip `//` comments.  Not cosmetic: without this the census names
-    modules whose only `verum.*` mention is prose about history."""
-    return "\n".join(l.split("//", 1)[0] for l in text.splitlines())
+def site_owners(text: str, offsets: set[int]) -> set[str]:
+    """A body call belongs to its function, an attribute to the following declaration."""
+    owners: set[str] = set()
+    scopes: list[str | None] = [None]
+    header = None
+    pending = False
+    previous = ""
+    for pos, token in tokens(text):
+        if previous == "fn" and token.isidentifier():
+            header = token
+            if pending:
+                owners.add(token)
+                pending = False
+        if pos in offsets:
+            owner = header or scopes[-1]
+            if owner:
+                owners.add(owner)
+            else:
+                pending = True
+        if token == "{":
+            scopes.append(header or scopes[-1])
+            header = None
+        elif token == "}":
+            scopes.pop()
+            header = None
+            pending = False
+        elif token == ";":
+            header = None
+            pending = False
+        previous = token
+    return owners
 
 
 def module_path(p: pathlib.Path) -> str:
@@ -90,24 +117,11 @@ def module_path(p: pathlib.Path) -> str:
 def trapping_functions(keys: set[str]) -> dict[str, set[str]]:
     """module path -> function names whose body reaches an unimplemented key."""
     out: dict[str, set[str]] = {}
-    for p in sorted(CORE.rglob("*.vr")):
-        try:
-            text = p.read_text(encoding="utf-8", errors="replace")
-        except OSError:
+    for p, text, calls in sources(CORE):
+        offsets = {pos for pos, key in calls if key in keys}
+        if not offsets:
             continue
-        if "verum." not in text:
-            continue
-        lines = code_only(text).splitlines()
-        fns: set[str] = set()
-        for i, line in enumerate(lines):
-            for k in KEY.findall(line):
-                if k not in keys:
-                    continue
-                for j in range(i, max(-1, i - 60), -1):
-                    m = FN.search(lines[j])
-                    if m:
-                        fns.add(m.group(1))
-                        break
+        fns = site_owners(text, offsets)
         if fns:
             out[module_path(p)] = fns
     return out
@@ -138,8 +152,10 @@ def offending_pages(mod_fns: dict[str, set[str]]) -> list[tuple[str, list[str], 
 
 
 def self_test() -> int:
-    if code_only("a // b\nc") != "a \nc":
-        print("[FAIL] self-test: comment stripping")
+    src = ('fn before(); @intrinsic("verum.attribute") public fn after(); '
+           'fn caller() { let s = "http://host"; @intrinsic("verum.live") } // @intrinsic("verum.comment")')
+    if site_owners(src, {pos for pos, _ in declarations(src)}) != {"after", "caller"}:
+        print("[FAIL] self-test: declaration and body owners")
         return 2
     if not ADMONITION.search("intro\n:::caution X\nbody\n:::\n"):
         print("[FAIL] self-test: admonition not detected")
@@ -182,7 +198,11 @@ def main() -> int:
         if l.strip() and not l.startswith("#")
     }
 
-    mod_fns = trapping_functions(keys)
+    try:
+        mod_fns = trapping_functions(keys)
+    except ValueError as error:
+        print(f"[FAIL] {error}")
+        return 2
     if not mod_fns:
         print("[FAIL] no trapping functions found in core/ at all — the scan "
               "did not run, and an empty scan would pass this gate vacuously.")

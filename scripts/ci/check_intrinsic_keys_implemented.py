@@ -27,8 +27,8 @@ carry their status in `core-tests/INVENTORY.md` ("@ignore'd — backend not
 yet implemented"), so a reader can find out.  `core/math/ieee754_deterministic`
 does not, and it is publicly mountable:
 
-    mount core.math.ieee754_deterministic.{sqrt};  sqrt(2.0)
-      -> Panic: @intrinsic("verum.libm_deterministic.sqrt") is not
+    mount core.math.ieee754_deterministic.{sin};  sin(2.0)
+      -> Panic: @intrinsic("verum.libm_deterministic.sin") is not
          implemented in this build
 
 WHY A SET AND NOT A COUNT.  A count agrees while the membership changes:
@@ -52,23 +52,17 @@ import pathlib
 import re
 import sys
 
+from intrinsic_declarations import declarations, sources
+
 REPO = pathlib.Path(__file__).resolve().parents[2]
 CORE = REPO / "core"
 REGISTRY = REPO / "crates" / "verum_vbc" / "src" / "intrinsics" / "registry.rs"
 ROSTER = pathlib.Path(__file__).resolve().parent / "intrinsic_keys_unimplemented.txt"
 
-KEY_RE = re.compile(r'@intrinsic\(\s*"(verum\.[A-Za-z0-9_.]+)"')
-
 
 def declared_keys(root: pathlib.Path) -> set[str]:
     """Every `verum.*` intrinsic key named by a `@intrinsic(...)` in `core/`."""
-    keys: set[str] = set()
-    for p in sorted(root.rglob("*.vr")):
-        try:
-            keys.update(KEY_RE.findall(p.read_text(encoding="utf-8", errors="replace")))
-        except OSError:
-            continue
-    return keys
+    return {key for _, _, sites in sources(root) for _, key in sites}
 
 
 def registered_names(source: str) -> set[str]:
@@ -132,19 +126,33 @@ def write_roster(keys: set[str]) -> None:
 
 
 def self_test() -> int:
-    """The extractor must find a key, and must not find one that is absent."""
-    sample = 'fn f() { @intrinsic("verum.quic.connect", a) }\n// @intrinsic("verum.not.real")\n'
-    got = set(KEY_RE.findall(sample))
-    # The regex does NOT exempt comments — stated rather than hidden: a key
-    # named in a comment is still a key someone may uncomment, and a false
-    # PLUS here costs a deletion review, while a false minus costs a silent
-    # gap. Both sample keys must be found.
-    want = {"verum.quic.connect", "verum.not.real"}
-    if got != want:
-        print(f"[FAIL] self-test: extractor returned {sorted(got)}, want {sorted(want)}")
-        return 2
-    if KEY_RE.findall('@intrinsic("add", a, b)'):
-        print("[FAIL] self-test: a bare (non-`verum.`) key must not be collected")
+    """Exercise both declarations and decoys where matching lines is ambiguous."""
+    cases = [
+        ('fn f() { @intrinsic("verum.real", a) } // @intrinsic("verum.comment")', ['verum.real']),
+        ('/* @intrinsic("verum.old") /* nested */ */ @intrinsic /* note */ (\n"verum.new", a)', ['verum.new']),
+        ('@cfg(target_os = "windows") @intrinsic("verum.platform") fn x();', ['verum.platform']),
+        ('let url = "https://x/*"; @intrinsic("verum.live") /* @intrinsic("verum.gone") */', ['verum.live']),
+        (r'let s = "a\" // @intrinsic(\"verum.fake\")"; @intrinsic("verum.live")', ['verum.live']),
+        ('let s = """\n@intrinsic("verum.raw")\n"""; @intrinsic("""verum.actual""")', ['verum.actual']),
+        ('let x = tag#"""@intrinsic("verum.tag")"""; json#[ @intrinsic("verum.data") ]', []),
+        (r"""let q = '"'; let b = b'/'; let c = '\''; @intrinsic("verum.char")""", ['verum.char']),
+        (r'f"{{ignored}} {@intrinsic(\"verum.expr\", x)}"', ['verum.expr']),
+        ('f"""@intrinsic("verum.text") { @intrinsic("verum.code") }"""', ['verum.code']),
+        (r'@intrinsic("ve\x72um.\u{66}oo", @intrinsic("verum.bar"))', ['verum.foo', 'verum.bar']),
+        ('@intrinsic("add", a, b) @intrinsic_extra("verum.other")', []),
+    ]
+    for sample, expected in cases:
+        actual = [key for _, key in declarations(sample)]
+        if actual != expected:
+            print(f"[FAIL] self-test: expected {expected}, got {actual} for {sample!r}")
+            return 2
+    for broken in ('/* @intrinsic("verum.key")', '"""@intrinsic("verum.key")', '@intrinsic("verum.key"',
+                   '@intrinsic("verum.key" + x)', '@intrinsic(name)', r'@intrinsic("verum.\x")'):
+        try:
+            list(declarations(broken))
+        except ValueError:
+            continue
+        print(f"[FAIL] self-test: accepted damaged source {broken!r}")
         return 2
     registry = '''
 const QUERY: &str = "verum.real.query";
@@ -183,7 +191,11 @@ def main() -> int:
         print("[FAIL] the standard library or VBC registry is missing.")
         return 2
 
-    declared = declared_keys(CORE)
+    try:
+        declared = declared_keys(CORE)
+    except ValueError as error:
+        print(f"[FAIL] {error}")
+        return 2
     if not declared:
         print("[FAIL] no `verum.*` intrinsic keys found in core/ at all — the "
               "scan did not run, and an empty scan would pass this gate "

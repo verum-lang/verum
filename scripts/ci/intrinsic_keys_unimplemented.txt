@@ -34,15 +34,6 @@ verum.bpf.map_delete
 verum.bpf.map_iterate
 verum.bpf.map_lookup
 verum.bpf.map_update
-verum.compress.brotli_decode
-verum.compress.brotli_encode
-verum.compress.brotli_encode_windowed
-verum.compress.zstd_decode
-verum.compress.zstd_decode_dict
-verum.compress.zstd_encode
-verum.compress.zstd_encode_dict
-verum.crypto.blake3_compress
-verum.crypto.blake3_finalize_xof
 verum.crypto.bls12_381_aggregate_pks
 verum.crypto.bls12_381_aggregate_sigs
 verum.crypto.bls12_381_aggregate_verify
@@ -93,7 +84,6 @@ verum.crypto.halo2_synth_copy
 verum.crypto.halo2_synth_enable
 verum.crypto.halo2_verify
 verum.crypto.halo2_verify_batch
-verum.crypto.random_bytes
 verum.crypto.stark_air_digest
 verum.crypto.stark_prove
 verum.crypto.stark_verify
@@ -117,7 +107,6 @@ verum.h3.server_reset
 verum.h3.server_send_headers
 verum.h3.server_write_body
 verum.h3.server_write_trailers
-verum.hash.xxh64_fast
 verum.io.write_stderr
 verum.k8s.close
 verum.k8s.connect
@@ -139,8 +128,6 @@ verum.libm_deterministic.atan
 verum.libm_deterministic.atan2
 verum.libm_deterministic.atan2f
 verum.libm_deterministic.atanf
-verum.libm_deterministic.cbrt
-verum.libm_deterministic.cbrtf
 verum.libm_deterministic.cos
 verum.libm_deterministic.cosf
 verum.libm_deterministic.cosh
@@ -151,8 +138,6 @@ verum.libm_deterministic.exp2f
 verum.libm_deterministic.expf
 verum.libm_deterministic.expm1
 verum.libm_deterministic.expm1f
-verum.libm_deterministic.hypot
-verum.libm_deterministic.hypotf
 verum.libm_deterministic.ln
 verum.libm_deterministic.ln1p
 verum.libm_deterministic.ln1pf
@@ -167,8 +152,6 @@ verum.libm_deterministic.sin
 verum.libm_deterministic.sinf
 verum.libm_deterministic.sinh
 verum.libm_deterministic.sinhf
-verum.libm_deterministic.sqrt
-verum.libm_deterministic.sqrtf
 verum.libm_deterministic.tan
 verum.libm_deterministic.tanf
 verum.libm_deterministic.tanh
@@ -181,7 +164,6 @@ verum.p256.ecdsa_sign_random
 verum.p256.ecdsa_sign_rfc6979
 verum.p256.ecdsa_verify
 verum.p256.ecdsa_verify_prehashed
-verum.p256.private_key_from_bytes
 verum.p256.public_key
 verum.p256.public_key_from_bytes
 verum.p256.signature_from_der
@@ -212,7 +194,6 @@ verum.quic.stream_read
 verum.quic.stream_reset
 verum.quic.stream_stop_sending
 verum.quic.stream_write
-verum.rng.fill_secure
 verum.spiffe.fetch_jwt_svid
 verum.spiffe.fetch_x509_svid
 verum.spiffe.jwt_bundles_stream
@@ -241,7 +222,6 @@ verum.tls.read
 verum.tls.server_handshake
 verum.tls.shutdown
 verum.tls.write
-verum.udp.sendmmsg
 verum.vault.close
 verum.vault.connect
 verum.vault.kv_delete

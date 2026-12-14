@@ -47,11 +47,12 @@ import pathlib
 import re
 import sys
 
+from intrinsic_declarations import sources
+
 REPO = pathlib.Path(__file__).resolve().parents[2]
 CORE = REPO / "core"
 ROSTER = pathlib.Path(__file__).resolve().parent / "intrinsic_keys_unimplemented.txt"
 
-KEY_RE = re.compile(r'@intrinsic\(\s*"(verum\.[A-Za-z0-9_.]+)"')
 # A markdown table row: `| cell | cell | … |`.
 ROW_RE = re.compile(r"^\|(?P<cells>.+)\|\s*$")
 PRODUCTION = "✅"
@@ -114,13 +115,9 @@ def load_roster() -> set[str]:
 def key_sites(root: pathlib.Path) -> dict[str, set[str]]:
     """key -> the set of `core/**` file STEMS that declare it."""
     sites: dict[str, set[str]] = {}
-    for p in sorted(root.rglob("*.vr")):
-        try:
-            src = p.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        for key in KEY_RE.findall(src):
-            sites.setdefault(key, set()).add(p.stem)
+    for path, _, calls in sources(root):
+        for _, key in calls:
+            sites.setdefault(key, set()).add(path.stem)
     return sites
 
 
@@ -208,9 +205,9 @@ def self_test() -> int:
     # for. If it stops doing so the gate is measuring nothing, and saying
     # "ok" then would be the failure the docstring describes.
     roster = load_roster()
-    if roster and "verum.x25519.scalar_mult" not in roster:
+    if roster and "verum.ed25519.sign" not in roster:
         print(
-            "[note] self-test anchor: verum.x25519.scalar_mult has LEFT the "
+            "[note] self-test anchor: verum.ed25519.sign has LEFT the "
             "roster — if it was implemented this is progress; re-point the "
             "anchor at another rostered key."
         )
@@ -250,7 +247,11 @@ def main() -> int:
         print("[FAIL] core/ not found — refusing to judge.")
         return 2
 
-    findings, joined, unjoined = judge(docs)
+    try:
+        findings, joined, unjoined = judge(docs)
+    except ValueError as error:
+        print(f"[FAIL] {error}")
+        return 2
     print(
         f"check-production-claims: {joined} row(s) joined to a core module, "
         f"{unjoined} not joinable (unchecked), {len(findings)} contradiction(s)"
