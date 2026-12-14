@@ -13,11 +13,78 @@ mod selected_stdlib;
 #[path = "support/checked_stdlib.rs"]
 mod checked_stdlib;
 
+fn assert_gzip_input_size(module: &verum_vbc::VbcModule) {
+    use verum_vbc::{
+        Instruction as I,
+        types::{StringId, TypeId, TypeRef},
+    };
+    let method = module
+        .functions
+        .iter()
+        .find(|body| module.get_string(body.name) == Some("core.compress.mod_gzip.decode_gzip"))
+        .expect("production gzip decoder");
+    let start = method.bytecode_offset as usize;
+    let end = start + method.bytecode_length as usize;
+    let body = verum_vbc::bytecode::decode_instructions(&module.bytecode[start..end]).unwrap();
+    let expected = "core.collections.slice.Slice.is_empty";
+    let target = module
+        .find_function_by_name(expected)
+        .expect("standard slice declaration");
+    let mut selected = false;
+    for window in body.windows(2) {
+        let [
+            I::SetCallWitness { type_args },
+            I::CallM {
+                receiver,
+                method_id,
+                args,
+                ..
+            },
+        ] = window
+        else {
+            continue;
+        };
+        let selector = StringId(*method_id);
+        if receiver.0 != 0
+            || module
+                .get_string(selector)
+                .and_then(|s| s.rsplit('.').next())
+                != Some("is_empty")
+        {
+            continue;
+        }
+        assert_eq!(module.get_string(selector), Some(expected));
+        assert_eq!(type_args.as_slice(), &[TypeRef::Concrete(TypeId::U8)]);
+        let (actual, _) = module
+            .witnessed_source_method(selector, args.count, type_args)
+            .unwrap()
+            .expect("exact selected source method");
+        assert_eq!(actual, target);
+        let mut altered = module.clone();
+        let short = altered.intern_string("Slice.is_empty");
+        assert!(
+            altered
+                .witnessed_source_method(short, args.count, type_args)
+                .unwrap()
+                .is_none()
+        );
+        selected = true;
+    }
+    assert!(
+        selected,
+        "gzip must call the declared slice method with the byte witness"
+    );
+}
+
 fn run(caller: &str) {
     run_with_dispatch(caller, false);
 }
 
 fn run_with_dispatch(caller: &str, dispatch: bool) {
+    run_inspected(caller, dispatch, |_| {});
+}
+
+fn run_inspected(caller: &str, dispatch: bool, inspect: impl Fn(&verum_vbc::VbcModule)) {
     // Link the production codec and the stdlib bodies it calls. Register and
     // lower the same source units so no private dependency can be satisfied
     // by a declaration from a second parse of the file.
@@ -102,6 +169,7 @@ fn run_with_dispatch(caller: &str, dispatch: bool) {
     let wire = verum_vbc::deserialize::deserialize_module_validated(&image)
         .expect("validate serialized VBC");
     for (route, module) in [("source", module), ("wire", wire)] {
+        inspect(&module);
         let entry = module.find_function_by_name("main").expect("fixture main");
         let mut interpreter =
             Interpreter::try_new_validated(module.into()).expect("validated source VBC");
@@ -210,4 +278,21 @@ fn main() {{
         bytes(compressed),
         bytes(expected),
     ));
+}
+
+
+#[test]
+fn gzip_rejects_an_empty_input_slice_without_touching_the_output() {
+    run_inspected(r#"
+        mount core.compress.mod_gzip.Gzip;
+        mount core.compress.CompressError;
+        fn main() {
+            let bytes: [Byte; 1] = [31_u8];
+            let mut output: List<Byte> = [17_u8];
+            match Gzip.decode(&bytes[1..1], 32, &mut output) {
+                Result.Err(CompressError.CorruptInput(_)) => assert(output.len() == 1 && output[0] == 17_u8),
+                _ => panic("expected a missing gzip member"),
+            };
+        }
+    "#, false, assert_gzip_input_size);
 }

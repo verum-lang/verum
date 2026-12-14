@@ -13611,6 +13611,25 @@ impl VbcCodegen {
         })
     }
 
+    /// Consume the temporary length register and return the comparison.
+    fn emit_length_is_zero(&mut self, len_result: Reg) -> Reg {
+        let zero_reg = self.ctx.alloc_temp();
+        self.ctx.emit(Instruction::LoadI {
+            dst: zero_reg,
+            value: 0,
+        });
+        let result = self.ctx.alloc_temp();
+        self.ctx.emit(Instruction::CmpI {
+            op: crate::instruction::CompareOp::Eq,
+            dst: result,
+            a: len_result,
+            b: zero_reg,
+        });
+        self.ctx.free_temp(zero_reg);
+        self.ctx.free_temp(len_result);
+        result
+    }
+
     fn compile_method_call_inner(
         &mut self,
         receiver: &Expr,
@@ -15708,29 +15727,40 @@ impl VbcCodegen {
             }
         }
 
+        // Use the same declared carrier for both size queries. A structural
+        // slice already carries its length, independently of a method name.
+        let size_declaration = if args.is_empty() && matches!(method.as_str(), "len" | "is_empty") {
+            receiver_result_declaration.clone()
+                .or_else(|| self.projection_operand_declaration(receiver))
+                .and_then(|ty| self.expand_declared_alias(ty))
+        } else { None };
+        let owner = size_declaration.as_ref().map(crate::receiver_methods::pointee);
+        let mut declared_size_method = owner.and_then(crate::types::TypeRef::base_type_id)
+            .is_some_and(|id| self.type_by_id(id).is_some()
+                && matches!(self.declared_runtime_carrier(id), None | Some(WKT::Set)));
+        if let Some(slice @ crate::types::TypeRef::Slice(_)) = owner {
+            // An explicit extension can own a size query even on a genuine
+            // slice. A structural carrier never overrides a selected method.
+            declared_size_method = self.declared_receiver_call(
+                slice, method.as_str(), args, type_args, 0,
+            )?.is_some();
+        }
+        if matches!(owner, Some(crate::types::TypeRef::Slice(_))) && !declared_size_method {
+            let intrinsic = lookup_intrinsic("slice_len")
+                .or_internal("slice length is absent from the intrinsic registry")?;
+            let length = self.ctx.alloc_temp();
+            self.emit_intrinsic_instructions(&intrinsic, &[receiver_reg], length, 1, None)?;
+            let result = if method.name == "is_empty" {
+                self.emit_length_is_zero(length)
+            } else { length };
+            self.ctx.free_temp(receiver_reg);
+            return Ok(Some(result));
+        }
+
         // A declared Set stores its Map in a field. Its size queries must enter
         // the selected method, as must those of foreign nominal records.
-        let declared_size_method = args.is_empty() && matches!(method.as_str(), "len" | "is_empty")
-            && receiver_result_declaration.clone().or_else(|| self.projection_operand_declaration(receiver))
-                .and_then(|ty| self.expand_declared_alias(ty))
-                .and_then(|ty| crate::receiver_methods::pointee(&ty).base_type_id())
-                .is_some_and(|id| self.type_by_id(id).is_some()
-                    && matches!(self.declared_runtime_carrier(id), None | Some(WKT::Set)));
         if method.name == "len" && args.is_empty() && !declared_size_method {
             use crate::types::{TypeId, TypeRef};
-
-            let declaration = receiver_result_declaration.clone()
-                .or_else(|| self.projection_operand_declaration(receiver))
-                .and_then(|ty| self.expand_declared_alias(ty));
-            let owner = declaration.as_ref().map(crate::receiver_methods::pointee);
-            if matches!(owner, Some(TypeRef::Slice(_))) {
-                let intrinsic = lookup_intrinsic("slice_len")
-                    .or_internal("slice length is absent from the intrinsic registry")?;
-                let result = self.ctx.alloc_temp();
-                self.emit_intrinsic_instructions(&intrinsic, &[receiver_reg], result, 1, None)?;
-                self.ctx.free_temp(receiver_reg);
-                return Ok(Some(result));
-            }
 
             // Packed arrays have no native header. The local binding also
             // retains concrete zero extents, which a legacy array declaration
@@ -15883,21 +15913,7 @@ impl VbcCodegen {
                         type_hint: is_empty_type_hint,
                     });
                 }
-                // Emit a proper comparison with zero
-                let zero_reg = self.ctx.alloc_temp();
-                self.ctx.emit(Instruction::LoadI {
-                    dst: zero_reg,
-                    value: 0,
-                });
-                let result = self.ctx.alloc_temp();
-                self.ctx.emit(Instruction::CmpI {
-                    op: crate::instruction::CompareOp::Eq,
-                    dst: result,
-                    a: len_result,
-                    b: zero_reg,
-                });
-                self.ctx.free_temp(zero_reg);
-                self.ctx.free_temp(len_result);
+                let result = self.emit_length_is_zero(len_result);
                 self.ctx.free_temp(receiver_reg);
                 return Ok(Some(result));
             }
@@ -15908,6 +15924,13 @@ impl VbcCodegen {
         // For named struct types (MapFlags, MemProt, etc.), use Type:: prefix.
         let selected = receiver_result_declaration.as_ref().map(|receiver|
             self.declared_receiver_call(receiver, method.name.as_str(), args, type_args, 0)).transpose()?.flatten();
+        // Structural catalogues can publish a short lookup key. Preserve the
+        // selected declaration's identity independently of that spelling.
+        let selected_slice = match &selected {
+            Some(index_projection::DeclaredReceiverMethod::Function(function, crate::types::TypeRef::Slice(_))) =>
+                Some(function.id),
+            _ => None,
+        };
         let (member, function_owner, applied_method) = match selected {
             Some(index_projection::DeclaredReceiverMethod::Protocol(member)) => (Some(member), None, None),
             Some(index_projection::DeclaredReceiverMethod::Function(_, owner)) => (None, Some(owner), None),
@@ -16720,7 +16743,12 @@ impl VbcCodegen {
                 .and_then(|name| self.registered_receiver_method(&name, method.name.as_str()))
                 .or_internal("selected static member lost its declared owner")?
         } else { effective_method_name };
-        let method_id = self.intern_string(&effective_method_name);
+        // The VM and native graph resolve witnessed CallM by exact linkage.
+        // A later specialization must not inherit another method's identity.
+        let slice_selector = instance_method.as_ref()
+            .filter(|function| Some(function.id) == selected_slice)
+            .and_then(|function| self.declared_callable_name(function.id));
+        let method_id = self.intern_string(slice_selector.as_deref().unwrap_or(&effective_method_name));
         let receiver_slots = usize::from(static_method.is_none());
         let resolved_method = instance_method.or_else(|| static_method.map(|(function, _)| function));
         let resolvable_fid = resolved_method.as_ref()
