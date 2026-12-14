@@ -1062,3 +1062,23 @@ fn forwarded_byte_list_slice_requires_a_shared_object_read() {
         assert!(inspect(invalid, 1).is_none(), "{invalid:?}");
     }
 }
+
+#[test]
+fn tuple_unpack_must_be_disjoint_from_a_forwarded_list() {
+    let inspect = |first, tuple| {
+        let body = [
+            I::Mov { dst: Reg(7), src: Reg(2) },
+            I::Unpack { dst_start: Reg(first), tuple: Reg(tuple), count: 2 },
+            I::Len { dst: Reg(12), arr: Reg(2), type_hint: 1 },
+            I::Ret { value: Reg(12) },
+        ];
+        flow(&body).unwrap().forwarded_list_uses(&body, Reg(2), false).unwrap()
+    };
+    assert!(inspect(4, 0).is_some());
+    for first in [1, 2, 6, 7, u16::MAX] {
+        assert!(inspect(first, 0).is_none(), "destination {first}");
+    }
+    for source in [2, 7] {
+        assert!(inspect(4, source).is_none(), "source {source}");
+    }
+}

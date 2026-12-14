@@ -213,6 +213,15 @@ impl Region {
             Assignment::Move(dst, _) | Assignment::Allocate(dst) | Assignment::Overwrite(dst) => {
                 Some(dst)
             }
+            // Tuple unpack has multiple simultaneous destinations. A
+            // disjoint range preserves every alias of a forwarded loan.
+            // The ordinary escape check below still checks its input.
+            Assignment::OverwriteRange(range)
+                if matches!(self.source, Source::Parameter { .. })
+                    && !range.iter().any(|reg| reg == root || state.aliases.contains(&reg)) =>
+            {
+                None
+            }
             Assignment::OverwriteRange(_) => return None,
         };
 
