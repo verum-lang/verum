@@ -334,6 +334,19 @@ fn a_recovered_owned_value_can_escape_the_handler() {
 }
 
 #[test]
+fn nested_recovery_blocks_transfer_the_whole_selected_binding() {
+    check(
+        r#"
+        fn probe() -> Int {
+            let first = try { throw 31 } recover |payload| { { (payload) } };
+            let second = try { throw 42 } recover { payload => { payload } };
+            first + second
+        }
+    "#,
+    );
+}
+
+#[test]
 fn copied_results_join_the_protected_body_and_every_returning_handler() {
     check(r#"
         fn select_value(fail: Bool) -> Int {

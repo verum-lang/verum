@@ -113,6 +113,21 @@ const PROBES: &str = r#"
         *owner.get()
     }
 
+    fn observed_block() -> Int {
+        let owner: Shared<Int> = Shared.new(73);
+        {
+            let slot: Maybe<Shared<Int>> = Maybe.Some(owner);
+            let value = match unsafe { slot } {
+                Maybe.Some(item) => *item.get(),
+                Maybe.None => 0,
+            };
+            if value != 73 || owner.strong_count() != 2 { return 1; }
+            if ({ slot }) is Maybe.None || owner.strong_count() != 2 { return 2; }
+        }
+        if owner.strong_count() != 1 { return 3; }
+        *owner.get()
+    }
+
     fn wildcard_owner() -> Int {
         let owner: Shared<Int> = Shared.new(73);
         let _ = owner;
@@ -227,6 +242,11 @@ fn ignored_fields_remain_in_the_tuple_until_cleanup() {
 #[test]
 fn matching_a_local_keeps_the_original_tuple_alive() {
     check("matched_local");
+}
+
+#[test]
+fn observing_a_block_retires_its_result_and_keeps_the_original_place() {
+    check("observed_block");
 }
 
 #[test]

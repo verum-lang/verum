@@ -2028,7 +2028,7 @@ impl VbcCodegen {
                 && binding.pattern_alias == Some(super::registers::PatternAlias::Scrutinee));
         let projection = pattern_projection || matches!(expr.kind, ExprKind::Field { .. } | ExprKind::TupleIndex { .. }
             | ExprKind::Index { .. } | ExprKind::Unary { op: UnOp::Deref, .. });
-        let branch = matches!(demand, ResultDemand::Branch(_));
+        let branch = matches!(demand, ResultDemand::Branch(..));
         if ((projection || persistent) && (branch || demand.is_callable_return()))
             || (branch && matches!(expr.kind, ExprKind::Path(_))) {
             let declared = self.copy_source_type(expr, reg, start, self.ctx.instructions.len());
@@ -35017,6 +35017,27 @@ impl VbcCodegen {
         Ok((value, declaration))
     }
 
+    /// A handler's whole by-value parameter can leave with its result.
+    /// Preserve lexical identity through nested blocks. A shadow, a
+    /// projection or a reference must still establish its own ownership.
+    fn recovery_result_demand(
+        &self,
+        pattern: &verum_ast::Pattern,
+        body: &Expr,
+        demand: ResultDemand,
+    ) -> ResultDemand {
+        if matches!(Self::normalized_place(body).kind, ExprKind::Block(_) | ExprKind::Unsafe(_))
+            && let verum_ast::PatternKind::Ident { name, by_ref: false, subpattern: None, .. } = &pattern.kind
+            && let Some((_, binding)) = self.ctx.registers.scope_declarations_after(0)
+                .find(|(bound, _)| *bound == name.as_str())
+            && let ResultDemand::Branch(boundary, _) = demand.for_branch()
+        {
+            ResultDemand::Branch(boundary, Some(binding.binding_id))
+        } else {
+            demand
+        }
+    }
+
     /// Shared recovery dispatch for try/recover and nurseries. Guards select
     /// a handler only after its pattern matched; exhaustion propagates the
     /// original error instead of manufacturing a result.
@@ -35059,6 +35080,7 @@ impl VbcCodegen {
                                 });
                             self.ctx.free_temp(condition);
                         }
+                        let demand = self.recovery_result_demand(&arm.pattern, &arm.body, demand);
                         self.compile_recovery_value(owner, &arm.body, demand)
                     })();
                     let (_, defers) = self.ctx.exit_scope(false);
@@ -35091,6 +35113,7 @@ impl VbcCodegen {
                     } else {
                         self.compile_pattern_bind(&param.pattern, error)?;
                     }
+                    let demand = self.recovery_result_demand(&param.pattern, body, demand);
                     let observed = match &param.pattern.kind {
                         verum_ast::PatternKind::Ident { name, by_ref: false, subpattern: None, .. }
                             if pending.is_some() => self.ctx.registers.observe_binding_lookups(name.as_str()),

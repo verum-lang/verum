@@ -906,6 +906,7 @@ impl super::VbcCodegen {
         match &value.kind {
             ExprKind::Call { .. } | ExprKind::MethodCall { .. } | ExprKind::Record { base: None, .. } => true,
             ExprKind::Tuple(elements) => !elements.is_empty(),
+            ExprKind::Block(_) | ExprKind::Unsafe(_) => self.observation_owns_temporary(value, reg),
             ExprKind::Await(_) => self.ctx.declared_result_types.get(&value.span)
                 .and_then(Option::as_ref)
                 .is_some_and(|output| self.can_extract_pattern_field(output)),
@@ -1149,14 +1150,9 @@ impl super::VbcCodegen {
     pub(super) fn observation_owns_temporary(&self, expr: &verum_ast::Expr, reg: Reg) -> bool {
         use verum_ast::{ExprKind, UnOp};
         if self.ctx.registers.is_local_register(reg) { return false; }
-        let mut expr = Self::normalized_place(expr);
-        // An observation of a persistent cell through a transparent scope
-        // still borrows that cell. Its MOV out of the scope creates no owner.
-        while let ExprKind::Unsafe(block) | ExprKind::Block(block) = &expr.kind {
-            if !block.stmts.is_empty() { break; }
-            let Some(tail) = block.expr.as_deref() else { break };
-            expr = Self::normalized_place(tail);
-        }
+        // A block acquires its tail place before exiting its lexical scope.
+        // The resulting temporary is independent of that original binding.
+        let expr = Self::normalized_place(expr);
         let named = Self::named_place_binding(expr)
             .is_some_and(|name| self.ctx.lookup_var(name).is_some() || self.static_place_slot(name).is_some());
         let projection = !self.is_produced_member_value(expr, None)
