@@ -19,13 +19,13 @@ type Envelope<T> is { value: T };
 type Named<T> is Held { value: T } | Empty;
 type Choice<T> is Held(T) | Empty;
 "#;
-fn compile(body: &str, bootstrap: bool) -> VbcModule {
+fn compile_source(body: &str, bootstrap: bool) -> VbcModule {
     let ast = Parser::new(&format!("{DECLARATIONS}\n{body}"))
         .parse_module()
         .unwrap();
     let mut codegen = VbcCodegen::with_config(CodegenConfig::new("generic_transfer"));
     canonical_drop::initialize(&mut codegen);
-    let mut module = if bootstrap {
+    if bootstrap {
         codegen.collect_unit_declarations(&[&ast]).unwrap();
         codegen
             .compile_unit_items(&[&ast], ItemFailurePolicy::Strict)
@@ -33,15 +33,23 @@ fn compile(body: &str, bootstrap: bool) -> VbcModule {
         codegen.finalize_module_from_state().unwrap()
     } else {
         codegen.compile_additional_module(&ast).unwrap()
-    };
+    }
+}
+
+fn roundtrip(mut module: VbcModule) -> VbcModule {
     for f in &mut module.functions {
         f.value_uses = None;
     }
-    verum_vbc::deserialize::deserialize_module(
+    verum_vbc::deserialize::deserialize_module_validated(
         &verum_vbc::serialize::serialize_module(&module).unwrap(),
     )
     .unwrap()
 }
+
+fn compile(body: &str, bootstrap: bool) -> VbcModule {
+    roundtrip(compile_source(body, bootstrap))
+}
+
 fn run(body: &str, bootstrap: bool) -> i64 {
     let module = compile(body, bootstrap);
     let id = module
@@ -122,24 +130,51 @@ fn probe() -> Int {
 
 #[test]
 fn missing_generic_witness_refuses_copy_and_transfer() {
+    use verum_common::ResourceDiscipline;
+    use verum_vbc::{TypeRef, Value, interpreter::InterpreterError, types::TypeParamId};
+
     for bootstrap in [false, true] {
-        let module = compile(
-            "fn unresolved<T>(item: T) -> T { let local: T = item; local }",
+        let module = compile_source(
+            "fn unresolved<T>(item: T) -> T { let local: T = item; local }
+             fn probe() -> Int { unresolved<Int>(42) }",
             bootstrap,
         );
-        let id = module
-            .find_function_by_name("generic_transfer.unresolved")
-            .unwrap();
-        let error = Interpreter::new(Arc::new(module))
-            .execute_function_with_args(id, &[verum_vbc::Value::from_i64(42)])
-            .expect_err("unbound generic declaration must not authorize a handoff");
-        assert!(
-            matches!(
-                error,
-                verum_vbc::interpreter::InterpreterError::AssertionFailed { .. }
-            ),
-            "{error:?}"
-        );
+        let archived = roundtrip(module.clone());
+        for image in [module, archived] {
+            // A missing declaration authorizes neither branch of the handoff.
+            // The exception handler must also refuse to retire the untyped input.
+            let unknown = TypeRef::Generic(TypeParamId(0));
+            assert_eq!(
+                image.resource_discipline(&unknown),
+                ResourceDiscipline::Unknown
+            );
+            assert!(verum_vbc::copy_plan::build(&image, &unknown).is_err());
+            assert!(verum_vbc::drop_plan::build(&image, &unknown).is_err());
+
+            let entry = image
+                .find_function_by_name("generic_transfer.probe")
+                .unwrap();
+            let id = image
+                .find_function_by_name("generic_transfer.unresolved")
+                .unwrap();
+            let image = Arc::new(image);
+            let mut bound = Interpreter::try_new_validated(image.clone()).unwrap();
+            assert_eq!(
+                bound.execute_function(entry).unwrap().try_as_i64(),
+                Some(42)
+            );
+
+            let error = Interpreter::try_new_validated(image)
+                .unwrap()
+                .execute_function_with_args(id, &[Value::from_i64(42)])
+                .expect_err("unbound generic declaration must not authorize a handoff");
+            assert!(
+                matches!(&error, InterpreterError::InvalidOperand { message }
+                    if message.contains("typed destruction has unresolved declaration witnesses for T0")
+                        && message.contains("generic_transfer.unresolved")),
+                "{error:?}"
+            );
+        }
     }
 }
 
