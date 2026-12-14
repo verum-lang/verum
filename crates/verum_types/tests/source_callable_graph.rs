@@ -1338,3 +1338,85 @@ fn scalar_comparison_assertions_require_the_selected_builtin_and_synchronous_ope
         assert_callback_check(registry(&[("client", client)]), accepts, client);
     }
 }
+
+#[test]
+fn immutable_callable_uses_retain_their_own_capture_cleanup() {
+    for (cleanup, synchronous) in [
+        ("self.line = self.line + 1;", true),
+        ("pending_cleanup();", false),
+        ("@intrinsic(\"syscall0\", 1);", false),
+    ] {
+        for body in [
+            "consume(move |i: Int| marker.line + i)",
+            "let action = move |i: Int| marker.line + i; consume(action)",
+            "let action: fn(Int) -> Int = move |i: Int| marker.line + i; consume(action)",
+            "let action = move |i: Int| marker.line + i; let alias = action; consume(alias)",
+            "let action = move |i: Int| marker.line + i; let action = action; consume(action)",
+            "let a = |n: Int| n; let b = move |i: Int| marker.line + i; consume(a) + consume(b)",
+            "let b = |n: Int| n; let a = move |i: Int| marker.line + i; consume(a) + consume(b)",
+            "let action = |i: Int| i; let action = move |i: Int| marker.line + i; consume(action)",
+            "let action = move |i: Int| marker.line + i; consume(action) + consume(action)",
+        ] {
+            let provider = format!(
+                r#"
+                mount core.base.protocols.Drop;
+                async fn pending_cleanup() {{}}
+                type Marker is {{ line: Int }};
+                implement Drop for Marker {{ fn drop(&mut self) {{ {cleanup} }} }}
+                fn consume(handler: fn(Int) -> Int) -> Int {{ handler(7) }}
+                public fn run(line: Int) -> Int {{
+                    let marker = Marker {{ line }};
+                    {body}
+                }}
+            "#
+            );
+            let graph = registry(&[
+                (
+                    "core.base.protocols",
+                    "public type Drop is protocol { fn drop(&mut self); };",
+                ),
+                ("provider", &provider),
+                (
+                    "client",
+                    "mount provider.run; fn check() { let required: fn(Int) -> Int = run; }",
+                ),
+            ]);
+            assert_callback_check(graph, synchronous, &format!("{cleanup} / {body}"));
+        }
+    }
+}
+
+#[test]
+fn indirect_or_mutable_bindings_cannot_borrow_an_environment_proof() {
+    for (input, body) in [
+        (
+            "Int",
+            "let mut action = move |n: Int| n + value; consume(action)",
+        ),
+        (
+            "Int",
+            "let mut counter = value; let action = |n: Int| { counter = n; counter }; consume(action)",
+        ),
+        (
+            "Int",
+            "let action = if value == 0 { |i: Int| i } else { |j: Int| j + 1 }; consume(action)",
+        ),
+        (
+            "fn(Int) -> Int",
+            "let action = |n: Int| n; let action = value; consume(action)",
+        ),
+        ("fn(Int) -> Int", "let action = value; consume(action)"),
+    ] {
+        let provider = format!(
+            "fn consume(handler: fn(Int) -> Int) -> Int {{ handler(7) }}
+            public fn run(value: {input}) -> Int {{ {body} }}"
+        );
+        let client =
+            format!("mount provider.run; fn check() {{ let required: fn({input}) -> Int = run; }}");
+        assert_callback_check(
+            registry(&[("provider", &provider), ("client", &client)]),
+            false,
+            body,
+        );
+    }
+}

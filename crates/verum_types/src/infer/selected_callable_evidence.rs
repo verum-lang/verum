@@ -353,11 +353,18 @@ impl TypeChecker {
             self.require_unsafe_callable(name, span)?;
         }
         if receiver.is_none() && !span.is_empty() && self.source_type_registration.direct_callee != Some(span)
-            && (scheme.value_declaration.as_ref().is_some_and(|value| value.constructor.is_some())
-                || scheme.callable_source.as_ref().is_some_and(|(_, declaration)| declaration.params.iter().all(
-                    |p| matches!(p.kind, verum_ast::FunctionParamKind::Regular { .. }))))
         {
-            self.source_type_registration.observe_callable_inputs(span, Some(List::new()));
+            if let Some(origin) = scheme.local_closure_site {
+                // Preserve the owner's capture types for cleanup. A missing
+                // or conflicting inventory never denotes an empty environment.
+                let inputs = self.source_type_registration.callable_inputs.get(&origin).cloned().flatten();
+                self.source_type_registration.observe_callable_inputs(span, inputs);
+            } else if scheme.value_declaration.as_ref().is_some_and(|value| value.constructor.is_some())
+                || scheme.callable_source.as_ref().is_some_and(|(_, declaration)| declaration.params.iter().all(
+                    |p| matches!(p.kind, verum_ast::FunctionParamKind::Regular { .. })))
+            {
+                self.source_type_registration.observe_callable_inputs(span, Some(List::new()));
+            }
         }
         let Type::Function {
             params,

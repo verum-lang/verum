@@ -10026,6 +10026,21 @@ impl TypeChecker {
                         self.ctx.env.generalize(resolved_ty)
                     };
 
+                    // Resolve the initializer before introducing its pattern. Even
+                    // a same-named outer binding denotes a different owner.
+                    scheme.local_closure_site = if matches!(pattern.kind, verum_ast::PatternKind::Ident {
+                        mutable: false, by_ref: false, subpattern: None, ..
+                    }) && matches!(scheme.ty, Type::Function { .. }) && scheme.vars.is_empty() {
+                        let mut source = val;
+                        while let ExprKind::Paren(inner) = &source.kind { source = inner; }
+                        match &source.kind {
+                            ExprKind::Closure { .. } if !source.span.is_empty() => Some(source.span),
+                            ExprKind::Path(path) => path.as_ident()
+                                .and_then(|name| self.ctx.env.lookup(name.name.as_str()))
+                                .and_then(|binding| binding.local_closure_site),
+                            _ => None,
+                        }
+                    } else { None };
                     scheme.returns_shared_capture = !is_mutable_binding
                         && matches!(scheme.ty, Type::Function { .. })
                         && self.is_stored_shared_reference_callable(val);

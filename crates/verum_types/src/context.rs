@@ -353,6 +353,9 @@ pub struct TypeScheme {
     /// An immutable local callable identified by its checked body returns a
     /// shared reference stored in its capture, independently of its arguments.
     pub(crate) returns_shared_capture: bool,
+    /// Exact closure literal that initializes this immutable local. Its checked
+    /// environment remains in the current source pass, outside the function type.
+    pub(crate) local_closure_site: Option<Span>,
     /// A callable at one of these field paths may return a loan of its own
     /// captured receiver. A path also bounds any uninspected descendants.
     pub(crate) lending_callable_fields: List<List<Text>>,
@@ -766,6 +769,7 @@ impl TypeScheme {
             receiver_kind: None,
             returned_value: None,
             returns_shared_capture: false,
+            local_closure_site: None,
             lending_callable_fields: List::new(),
             independent_callable_fields: List::new(),
             payload_only_callback_inputs: List::new(),
