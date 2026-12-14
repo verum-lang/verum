@@ -183,6 +183,23 @@ fn run_inspected(caller: &str, dispatch: bool, inspect: impl Fn(&verum_vbc::VbcM
 }
 
 #[test]
+fn brotli_streams_transforms_and_output_limits() {
+    let client = concat!(
+        include_str!("../../../core-tests/compress/mod_brotli/unit_test.vr"),
+        r#"
+        fn main() {
+            test_brotli_compressed_and_limits();
+            test_brotli_context_switches();
+            test_brotli_dictionary_words();
+            test_brotli_malformed_streams();
+            test_brotli_encoder_windows_and_history();
+            test_brotli_dictionary_transforms_and_rollback();
+        }"#
+    );
+    run_with_dispatch(client, true);
+}
+
+#[test]
 fn zstd_frames_history_and_output_limits() {
     let client = concat!(
         include_str!("../../../core-tests/compress/mod_zstd/unit_test.vr"),

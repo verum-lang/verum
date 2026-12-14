@@ -26,13 +26,11 @@
 // 3. `Algorithm` sum-type — runtime-selectable (negotiated at wire-level).
 //
 
-// Gzip, raw DEFLATE, zlib, LZ4 and Zstd share bounded decoding and append-only
+// Gzip, raw DEFLATE, zlib, LZ4, Brotli and Zstd share bounded decoding and append-only
 // output. Decode failures preserve the previous contents of the destination.
 // Gzip.decode accepts concatenated members. Gzip.decode_single accepts one.
 // The zlib and LZ4 entry points have no preset dictionary argument.
-//
-// Brotli still calls unregistered intrinsics. These calls trap.
-// UnsupportedAlgorithm is not an availability probe.
+// Brotli.decode expects one complete stream with no trailing bytes.
 //
 // # Levels
 //
