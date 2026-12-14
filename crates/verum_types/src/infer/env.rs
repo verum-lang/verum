@@ -329,6 +329,55 @@ impl TypeChecker {
         self.ctx.register_inductive_type("Unit", unit_constructors);
     }
 
+    /// Global primitive receivers have no declaring module. Only an admitted
+    /// implementation can supply the module prefix of an associated constant.
+    fn owned_primitive_constant(
+        &mut self,
+        owner: &crate::core_metadata::TypeDescriptor,
+        metadata: &crate::core_metadata::CoreMetadata,
+        member: &str,
+        leaf: &str,
+    ) -> crate::Result<Option<TypeScheme>> {
+        let Some(sources) = metadata.inherent_implementations.get(&owner.name) else { return Ok(None) };
+        let mut found = None;
+        for (position, source) in sources.iter().enumerate() {
+            let path = verum_common::qualified_name::qualify_module_name(source.origin_module(), member);
+            let Some(fd) = metadata.functions.get(&path) else { continue };
+            let declaration = source.declaration().map_err(TypeError::Other)?;
+            for item in &declaration.items {
+                let verum_ast::decl::ImplItemKind::Const { name, ty, .. } = &item.kind else { continue };
+                if name.name.as_str() != leaf || !item.visibility.is_public() { continue; }
+                self.register_metadata_inherent_sources(&owner.name, owner)?;
+                let declared = self.with_metadata_implementation_source(source, |checker| checker.ast_to_type(ty))?;
+                if found.is_some() || !self.metadata_inherent_receipts.contains(&(owner.name.clone(), position))
+                    || declaration.specialize_attr.is_some() || !declaration.generics.is_empty()
+                    || verum_ast::source_implementation::has_applicability_predicates(&declaration)
+                    || !fd.is_const || !fd.is_public || !fd.params.is_empty() || !fd.generic_params.is_empty()
+                    || !fd.contexts.is_empty() || !fd.impl_generic_names.is_empty()
+                    || fd.is_async || fd.is_unsafe || fd.intrinsic_id.is_some()
+                    || fd.name != path || fd.parent_type.is_some() || fd.source_signature.is_some()
+                    || fd.origin_module_path.as_ref().unwrap_or(&fd.module_path).as_str() != source.origin_module()
+                    || declared != crate::infer::helpers::parse_function_descriptor_type(fd.return_type.as_str(), fd, metadata)
+                {
+                    return Err(TypeError::UniverseBinding {
+                        message: "primitive constant differs from its owned source declaration".into(),
+                        span: item.span,
+                    });
+                }
+                let mut scheme = TypeScheme::mono(declared);
+                scheme.value_declaration = Some(verum_common::Shared::new(crate::context::ValueDeclaration {
+                    name: name.name.clone(), owner: source.origin_module().into(),
+                    visibility: item.visibility.clone(), constructor: None,
+                }));
+                found = Some(scheme);
+            }
+        }
+        if let Some(scheme) = &found {
+            self.ctx.env.insert_value(member, scheme.clone());
+        }
+        Ok(found)
+    }
+
     /// Load one static-method scheme at its lookup site. Exact source env
     /// registrations take precedence; metadata requests retain their declaring
     /// owner and cache only the requested spelling. A legacy bare descriptor
@@ -366,8 +415,32 @@ impl TypeChecker {
             .unwrap_or_else(|| Text::from(head));
         let owner_is_qualified = head.contains('.');
         let bare: Text = format!("{type_part}.{method_part}").into();
-        let fd = metadata.functions.get(&Text::from(qualified_name))
-            .or_else(|| metadata.functions.get(&bare))?;
+        let primitive = requested_type.filter(|owner| !owner_is_qualified
+            && owner.name.as_str() == head && Self::global_opaque_owner(owner)
+            && Self::metadata_implementation_target(owner).primitive_name().is_some());
+        let Some(fd) = metadata.functions.get(&Text::from(qualified_name))
+            .or_else(|| metadata.functions.get(&bare))
+        else {
+            return match self.owned_primitive_constant(primitive?, &metadata, qualified_name, method_part) {
+                Ok(scheme) => scheme,
+                Err(error) => {
+                    self.deferred_soundness_errors.push(error);
+                    None
+                }
+            };
+        };
+        // The compatibility index is not a second declaration. Reject a
+        // genuine method from a different owner or member under this key.
+        if let Some(owner) = primitive
+            && let Some(source) = fd.source_signature.as_ref().filter(|source| !source.is_method())
+            && (fd.parent_type.as_ref() != Some(&owner.name) || source.name.name.as_str() != method_part)
+        {
+            self.deferred_soundness_errors.push(TypeError::UniverseBinding {
+                message: "primitive method differs from its lookup key".into(),
+                span: source.span,
+            });
+            return None;
+        }
         if fd.is_const {
             return None;
         }
@@ -623,8 +696,12 @@ impl TypeChecker {
                     let origin = fd.origin_module_path.as_ref().filter(|path| !path.is_empty())
                         .unwrap_or(&fd.module_path);
                     let slot: Text = format!("$static${}", source.name.name).into();
+                    let member = verum_common::qualified_name::qualify_module_name(&key, &source.name.name);
+                    let expected = if Self::global_opaque_owner(owner) {
+                        verum_common::qualified_name::qualify_module_name(origin, &member)
+                    } else { member };
                     if !fd.is_const
-                        && fd.name == verum_common::qualified_name::qualify_module_name(&key, &source.name.name)
+                        && fd.name == expected
                         && let Some(scheme) = self.inherent_methods.read().get(&Text::from(primitive))
                             .and_then(|methods| methods.get(&slot))
                             .filter(|scheme| scheme.callable_source.as_ref().is_some_and(|(path, declaration)|

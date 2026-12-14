@@ -91,13 +91,16 @@ impl TypeChecker {
         Ok(())
     }
 
+    pub(super) fn global_opaque_owner(descriptor: &TypeDescriptor) -> bool {
+        descriptor.module_path.is_empty() && descriptor.origin_module_path.is_none()
+            && descriptor.source_declaration.is_none()
+            && matches!(descriptor.kind, crate::core_metadata::TypeDescriptorKind::Opaque)
+    }
+
     pub(super) fn metadata_implementation_target(descriptor: &TypeDescriptor) -> Type {
         // Only the global opaque catalogue represents a structural receiver.
         // Its element, extent and product components are bound by the header.
-        if descriptor.module_path.is_empty() && descriptor.origin_module_path.is_none()
-            && descriptor.source_declaration.is_none()
-            && matches!(descriptor.kind, crate::core_metadata::TypeDescriptorKind::Opaque)
-        {
+        if Self::global_opaque_owner(descriptor) {
             if let Some(arity) = verum_ast::source_implementation::product_method_arity(&descriptor.name) {
                 return Type::Tuple(std::iter::repeat_n(Type::Unknown, arity).collect());
             }

@@ -177,6 +177,17 @@ fn absent_scalar_methods_fail_in_source_and_both_metadata_modes() {
 }
 
 #[test]
+fn undeclared_reference_getter_does_not_supply_a_packed_integer() {
+    let mut checker = TypeChecker::new();
+    checker.register_primitives();
+    let errors = check(&mut checker, "fn probe(x: &Int) -> Int { x.epoch_caps() }");
+    assert!(
+        errors.iter().any(|error| error.contains("epoch_caps")),
+        "{errors:?}"
+    );
+}
+
+#[test]
 fn declared_scalar_and_reference_operations_keep_their_receiver_types() {
     let mut checker = TypeChecker::new();
     checker.register_primitives();
@@ -192,7 +203,10 @@ fn declared_scalar_and_reference_operations_keep_their_receiver_types() {
             checker.register_impl_block(decl).unwrap();
         }
     }
-    let source = "implement Float { fn rounded(self) -> Float { self.floor() } }
+    // Projections on the packed integer consume the result of a declared
+    // accessor. A reference alone must not invent that accessor (T2735).
+    let source = "implement Int { fn epoch_caps(&self) -> Int { *self } }
+                  implement Float { fn rounded(self) -> Float { self.floor() } }
                   fn apply(x: Float) -> Float { x.floor() }
                   fn explicit(x: Float) -> Float { Float.floor(x) }
                   fn minimum(x: Int, y: Int) -> Int { Int.min(x, y) }
@@ -211,5 +225,136 @@ fn declared_scalar_and_reference_operations_keep_their_receiver_types() {
     ] {
         let errors = check(&mut checker, invalid);
         assert!(!errors.is_empty(), "{invalid}");
+    }
+}
+
+fn primitive_catalogue() -> CoreMetadata {
+    let mut meta = CoreMetadata::default();
+    declare_metadata_method(&mut meta, "Int", "ceiling", "Int");
+    meta.types.get_mut(&Text::from("Int")).unwrap().kind = TypeDescriptorKind::Opaque;
+    let ast = Parser::new(
+        "implement Int {
+            public const LIMIT: Int = 73;
+            public meta fn ceiling() -> Int { 73 }
+        }",
+    )
+    .parse_module()
+    .unwrap();
+    let ItemKind::Impl(declaration) = &ast.items[0].kind else {
+        panic!("implementation")
+    };
+    let source = verum_ast::source_implementation::AssociatedImplementationSource::new(
+        "math.scalars".into(),
+        declaration,
+    )
+    .unwrap();
+    let header = source.declaration().unwrap();
+    let ImplItemKind::Function(function) = &header.items[1].kind else {
+        panic!("method")
+    };
+    let method = meta.functions.get_mut(&Text::from("Int.ceiling")).unwrap();
+    method.name = "math.scalars.Int.ceiling".into();
+    method.origin_module_path = Some("math.scalars".into());
+    method.module_path = "math".into();
+    method.params.clear();
+    method.source_signature = Some(function.clone());
+    let mut limit = method.clone();
+    limit.name = "math.scalars.Int.LIMIT".into();
+    limit.source_signature = None;
+    limit.is_const = true;
+    limit.parent_type = None;
+    meta.functions.insert(limit.name.clone(), limit);
+    meta.inherent_implementations
+        .insert("Int".into(), List::from_single(source));
+    meta
+}
+
+fn catalogue_client(meta: CoreMetadata, source: &str, eager: bool) -> List<Text> {
+    let mut checker = if eager {
+        TypeChecker::new_with_core_eager(Arc::new(meta))
+    } else {
+        TypeChecker::new_with_core(Arc::new(meta))
+    };
+    checker.register_primitives();
+    checker.set_current_module_path("client.main");
+    check(&mut checker, source)
+        .into_iter()
+        .map(Text::from)
+        .collect()
+}
+
+#[test]
+fn global_primitive_members_use_the_implementation_owner() {
+    for source in [
+        "fn bound() -> Int { Int.LIMIT }",
+        "fn bound() -> Int { Int.ceiling() }",
+        "fn bound() -> Int { Int.ceiling() + Int.LIMIT }",
+    ] {
+        for eager in [false, true] {
+            let errors = catalogue_client(primitive_catalogue(), source, eager);
+            assert!(errors.is_empty(), "{source} eager={eager} {errors:?}");
+        }
+    }
+    for source in [
+        "fn bound() -> Bool { Int.LIMIT }",
+        "fn bound() -> Bool { Int.ceiling() }",
+        "fn bound() -> Int { Int.NOT_PRESENT }",
+    ] {
+        assert!(
+            !catalogue_client(primitive_catalogue(), source, false).is_empty(),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn global_primitive_members_reject_substituted_declarations() {
+    for (key, source) in [
+        ("math.scalars.Int.LIMIT", "fn bound() -> Int { Int.LIMIT }"),
+        ("Int.ceiling", "fn bound() -> Int { Int.ceiling() }"),
+    ] {
+        for tamper in 0..3 {
+            let mut meta = primitive_catalogue();
+            let member = meta.functions.get_mut(&Text::from(key)).unwrap();
+            match tamper {
+                0 => member.name = format!("unrelated.{}", member.name).into(),
+                1 => member.origin_module_path = Some("unrelated".into()),
+                _ if member.is_const => member.return_type = "Bool".into(),
+                _ => member.source_signature.as_mut().unwrap().name.name = "other".into(),
+            }
+            let errors = catalogue_client(meta, source, false);
+            assert!(!errors.is_empty(), "{key} mutation {tamper} was accepted");
+        }
+    }
+}
+
+#[test]
+fn global_primitive_lookup_rejects_another_members_descriptor() {
+    let mut meta = primitive_catalogue();
+    let member = meta
+        .functions
+        .get(&Text::from("Int.ceiling"))
+        .unwrap()
+        .clone();
+    meta.functions.insert("Int.another".into(), member);
+    let errors = catalogue_client(meta, "fn bound() -> Int { Int.another() }", false);
+    assert!(!errors.is_empty(), "inconsistent lookup alias accepted");
+}
+
+#[test]
+fn global_primitive_constants_require_a_unique_implementation() {
+    for duplicate in [false, true] {
+        let mut meta = primitive_catalogue();
+        let headers = meta
+            .inherent_implementations
+            .get_mut(&Text::from("Int"))
+            .unwrap();
+        if duplicate {
+            headers.push(headers[0].clone());
+        } else {
+            headers.clear();
+        }
+        let errors = catalogue_client(meta, "fn bound() -> Int { Int.LIMIT }", false);
+        assert!(!errors.is_empty(), "duplicate={duplicate}");
     }
 }
