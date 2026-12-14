@@ -1,6 +1,7 @@
 // Square roots use width-specific VBC instructions. Hypotenuses and cube
-// roots use exact integer arithmetic on IEEE encodings. Functions that
-// still name absent deterministic operations trap at the call site.
+// roots use exact integer arithmetic on IEEE encodings. Base-two exponentials
+// use adaptive fixed-point enclosures. Calls to remaining unavailable
+// deterministic operations trap at the call site.
 // Host transcendental functions cannot establish a bit-exact contract.
 
 @arch_module(
@@ -90,10 +91,191 @@ public fn exp(x: Float) -> Float {
     @intrinsic("verum.libm_deterministic.exp", x)
 }
 
-/// Correctly-rounded `2^x`.
+// Little-endian digits in radix 2^22. A multiply with both carries is
+// at most (B-1)^2 + 2(B-1) = B^2-1. Buffer sizes stay fixed in a pass.
+@deterministic_fp(strict)
+fn exp2_digits(count: Int) -> List<Int> {
+    let mut digits: List<Int> = List.with_capacity(count);
+    let mut i = 0;
+    while i < count {
+        digits.push(0);
+        i = i + 1;
+    }
+    digits
+}
+
+// S = 2^(22*size). For x = floor(x) + f, form F with 0 <= S*f-F <= 1.
+// For negative x the fraction is 1 - residue/2^shift. Complementing
+// every digit gives S-1-floor(S*residue/2^shift), a lower endpoint.
+@deterministic_fp(strict)
+fn exp2_fraction(digits: &mut [Int], size: Int, residue: Int, shift: Int, negative: Bool) {
+    let mut i = 0;
+    while i < size {
+        let offset = shift - 22 * (size - i);
+        let digit = if offset >= 53 || offset <= -22 { 0 }
+                    else if offset >= 0 { (residue >> offset) & 0x3fffff }
+                    else { ((residue & 0x3fffff) << (0 - offset)) & 0x3fffff };
+        digits[i] = if negative { 0x3fffff - digit } else { digit };
+        i = i + 1;
+    }
+}
+
+// ln(2) = 2*atanh(1/3) = sum_j 2 / ((6j+3)*9^j).
+// Evaluate from the tail, rounding both divisions down. With k = ceil(P/3)
+// and P = 22*size, 9^k >= S. The omitted tail costs < 3/4 of a fixed-point
+// unit, the divisions < 2*9/8 and the input < 1. Thus 0 <= S*f*ln(2)-z < 4.
+@deterministic_fp(strict)
+fn exp2_argument(fraction: &[Int], z: &mut [Int], size: Int) {
+    let mut j = (22 * size + 2) / 3;
+    while j >= 0 {
+        let divisor = 6 * j + 3;
+        let mut first = 0;
+        let mut second = 0;
+        let mut i = size;
+        while i > 0 {
+            i = i - 1;
+            let a = (first << 22) + 2 * fraction[i];
+            let b = (second << 22) + z[i];
+            first = a % divisor;
+            second = b % 9;
+            z[i] = a / divisor + b / 9;
+        }
+        let mut carry = 0;
+        while i < size {
+            let digit = z[i] + carry;
+            z[i] = digit & 0x3fffff;
+            carry = digit >> 22;
+            i = i + 1;
+        }
+        // The value is bounded by (2/3)*(9/8)*S < S.
+        j = j - 1;
+    }
+}
+
+// Horner evaluation of exp(z/S), scaled by S. Both stages of the
+// division round down, so each step loses < 1 unit. These errors add
+// to < e < 3 units. For degree N = 14 + ceil(P/4), factors 16..N+1
+// give (N+1)! >= S. The omitted Taylor tail costs < 2 units. Since
+// exp' is at most 2 here, the argument error adds < 8 units.
+@deterministic_fp(strict)
+fn exp2_series(z: &[Int], value: &mut [Int], product: &mut [Int], size: Int) {
+    let mut i = 0;
+    while i < size { value[i] = 0; i = i + 1; }
+    value[size] = 1;
+    let mut j = 14 + (22 * size + 3) / 4;
+    while j > 0 {
+        i = 0;
+        while i < size { product[i] = 0; i = i + 1; }
+        i = 0;
+        while i <= size {
+            let mut carry = 0;
+            let mut k = 0;
+            while k < size {
+                let digit = product[i + k] + value[i] * z[k] + carry;
+                product[i + k] = digit & 0x3fffff;
+                carry = digit >> 22;
+                k = k + 1;
+            }
+            product[i + size] = carry;
+            i = i + 1;
+        }
+        let mut rest = 0;
+        while i > 0 {
+            i = i - 1;
+            let digit = (rest << 22) + product[i + size];
+            value[i] = digit / j;
+            rest = digit % j;
+        }
+        value[size] = value[size] + 1;
+        j = j - 1;
+    }
+}
+
+// Keep one guard bit in the output format's actual unit, including
+// the fixed subnormal spacing. All remaining digits supply the sticky bit.
+@deterministic_fp(strict)
+fn exp2_round(value: &[Int], size: Int, places: Int) -> Int {
+    let mut head = value[size];
+    let mut need = places + 1;
+    let mut sticky = false;
+    let mut i = size;
+    while i > 0 {
+        i = i - 1;
+        let take = if need > 22 { 22 } else { need };
+        let left = 22 - take;
+        head = (head << take) + (value[i] >> left);
+        if (value[i] & ((1 << left) - 1)) != 0 { sticky = true; }
+        need = need - take;
+    }
+    round_root(head, 1, sticky)
+}
+
+@deterministic_fp(strict)
+fn exp2_interval(residue: Int, shift: Int, negative: Bool, places: Int, size: Int) -> Int {
+    let mut value = exp2_digits(size + 1);
+    let mut z = exp2_digits(size);
+    let mut product = exp2_digits(2 * size + 1);
+    exp2_fraction(&mut value[..], size, residue, shift, negative);
+    exp2_argument(&value[..], &mut z[..], size);
+    exp2_series(&z[..], &mut value[..], &mut product[..], size);
+    let lower = exp2_round(&value[..], size, places);
+    let mut carry = 16;
+    let mut i = 0;
+    while i <= size {
+        let digit = value[i] + carry;
+        value[i] = digit & 0x3fffff;
+        carry = digit >> 22;
+        i = i + 1;
+    }
+    let upper = exp2_round(&value[..], size, places);
+    if lower == upper { lower } else { -1 }
+}
+
+@deterministic_fp(strict)
+fn exp2_magnitude(bits: Int, negative: Bool, width: Int, bias: Int) -> Int {
+    let infinity = (2 * bias + 1) << width;
+    let unit = 1 << width;
+    if bits > infinity { return infinity | (unit >> 1); }
+    let exponent = (bits >> width) - bias;
+    // Below this threshold |2^x-1| < 2*|x| < half the smaller gap at 1.
+    if exponent < 0 - width - 3 { return bias << width; }
+    if exponent >= 11 { return if negative { 0 } else { infinity }; }
+    let significand = unit + (bits & (unit - 1));
+    let shift = width - exponent;
+    let whole = if shift > width { 0 } else { significand >> shift };
+    let residue = if shift > width { significand } else { significand & ((1 << shift) - 1) };
+    let scale = if !negative { whole } else if residue == 0 { 0 - whole } else { 0 - whole - 1 };
+    if scale > bias { return infinity; }
+    if scale < 0 - bias - width { return 0; }
+    // In the half-unit binade only the exact power of two is a tie.
+    if scale == 0 - bias - width { return if residue == 0 { 0 } else { 1 }; }
+    let normal = scale + bias >= 1;
+    let places = if normal { width } else { width + scale + bias - 1 };
+    let prefix = if normal { (scale + bias - 1) << width } else { 0 };
+    if residue == 0 { return prefix + (1 << places); }
+
+    // A nonintegral dyadic exponent gives an irrational result. Raising
+    // a rational candidate to the reduced denominator would require the
+    // exponent of the prime 2 to be both odd and even. More precision
+    // therefore separates the endpoints from any rounding boundary.
+    // The workspace limit also keeps both long divisions below 2^44.
+    let mut size = if width > 23 { 3 } else { 2 };
+    while size <= 4096 {
+        let rounded = exp2_interval(residue, shift, negative, places, size);
+        if rounded >= 0 { return prefix + rounded; }
+        size = 2 * size;
+    }
+    panic("exp2 exhausted the precision budget before proving rounding")
+}
+
+/// Correctly-rounded base-two exponential. If the endpoints still round
+/// differently at the workspace limit, signal a precision failure.
 @deterministic_fp(strict)
 public fn exp2(x: Float) -> Float {
-    @intrinsic("verum.libm_deterministic.exp2", x)
+    let bits = @intrinsic("f64_to_bits", x);
+    let magnitude = exp2_magnitude((bits & 0x7fffffffffffffff_u64) as Int,
+        (bits & 0x8000000000000000_u64) != 0_u64, 52, 1023);
+    @intrinsic("f64_from_bits", magnitude as UInt64)
 }
 
 /// Correctly-rounded `e^x − 1` — accurate for small `x` where direct
@@ -310,7 +492,15 @@ public fn cbrt(x: Float) -> Float {
 @deterministic_fp(strict) public fn coshf(x: Float32) -> Float32 { @intrinsic("verum.libm_deterministic.coshf", x) }
 @deterministic_fp(strict) public fn tanhf(x: Float32) -> Float32 { @intrinsic("verum.libm_deterministic.tanhf", x) }
 @deterministic_fp(strict) public fn expf(x: Float32)  -> Float32 { @intrinsic("verum.libm_deterministic.expf", x) }
-@deterministic_fp(strict) public fn exp2f(x: Float32) -> Float32 { @intrinsic("verum.libm_deterministic.exp2f", x) }
+/// Correctly-rounded binary32 base-two exponential. As with exp2, a
+/// precision limit failure traps instead of returning an unproved value.
+@deterministic_fp(strict)
+public fn exp2f(x: Float32) -> Float32 {
+    let bits = @intrinsic("f32_to_bits", x);
+    let magnitude = exp2_magnitude((bits & 0x7fffffff_u32) as Int,
+        (bits & 0x80000000_u32) != 0_u32, 23, 127);
+    @intrinsic("f32_from_bits", magnitude as UInt32)
+}
 @deterministic_fp(strict) public fn expm1f(x: Float32) -> Float32 { @intrinsic("verum.libm_deterministic.expm1f", x) }
 @deterministic_fp(strict) public fn lnf(x: Float32)   -> Float32 { @intrinsic("verum.libm_deterministic.lnf", x) }
 @deterministic_fp(strict) public fn log2f(x: Float32) -> Float32 { @intrinsic("verum.libm_deterministic.log2f", x) }

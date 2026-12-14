@@ -172,3 +172,31 @@ fn integer_root_rounding_survives_serialization_and_native_lowering() {
     #[cfg(target_os = "macos")]
     source_image::run_module(wire, |_| {});
 }
+
+#[test]
+fn base_two_exponentials_agree_across_serialization_and_native_lowering() {
+    let client = concat!(
+        include_str!("../../../core-tests/math/ieee754_deterministic/unit_test.vr"),
+        r#"
+        fn main() -> Int {
+            test_exp2_special_values();
+            test_exp2_subnormal_rounding();
+            test_exp2_overflow_and_fractions();
+            test_exp2_adjacent_inputs_near_one();
+            73
+        }
+        "#,
+    );
+    let module = stdlib_client::module(
+        "math/ieee754_deterministic.vr round_root exp2_digits exp2_fraction exp2_argument exp2_series exp2_round exp2_interval exp2_magnitude exp2 exp2f",
+        client,
+    );
+    let wire = deserialize_module_validated(&serialize_module(&module).unwrap()).unwrap();
+    for image in [module, wire.clone()] {
+        let entry = image.find_function_by_name("main").unwrap();
+        let mut vm = verum_vbc::interpreter::Interpreter::try_new_validated(image.into()).unwrap();
+        assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(73));
+    }
+    #[cfg(target_os = "macos")]
+    source_image::run_module(wire, |_| {});
+}

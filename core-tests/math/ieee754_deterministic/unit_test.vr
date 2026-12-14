@@ -1,0 +1,97 @@
+// Expected IEEE encodings use an independent 256-bit interval oracle.
+// Repeated integer square roots enclose 2^(1/2^j). Multiplying the
+// factors selected by the exact fractional bits gives the target values.
+mount core.math.ieee754_deterministic.{exp2, exp2f};
+
+fn result64(x: UInt64) -> UInt64 {
+   @intrinsic("f64_to_bits", exp2(@intrinsic("f64_from_bits", x)))
+}
+fn result32(x: UInt32) -> UInt32 {
+   @intrinsic("f32_to_bits", exp2f(@intrinsic("f32_from_bits", x)))
+}
+
+@test
+fn test_exp2_special_values() {
+    assert_eq(result64(0x0000000000000000_u64), 0x3ff0000000000000_u64);
+    assert_eq(result64(0x8000000000000000_u64), 0x3ff0000000000000_u64);
+    assert_eq(result64(0x0000000000000001_u64), 0x3ff0000000000000_u64);
+    assert_eq(result64(0x8000000000000001_u64), 0x3ff0000000000000_u64);
+    assert_eq(result64(0x7fefffffffffffff_u64), 0x7ff0000000000000_u64);
+    assert_eq(result64(0xffefffffffffffff_u64), 0x0000000000000000_u64);
+    assert_eq(result64(0x7ff0000000000000_u64), 0x7ff0000000000000_u64);
+    assert_eq(result64(0xfff0000000000000_u64), 0x0000000000000000_u64);
+    assert_eq(result64(0x7ff0000000000001_u64), 0x7ff8000000000000_u64);
+    assert_eq(result64(0xfff0000000000001_u64), 0x7ff8000000000000_u64);
+    assert_eq(result64(0x7ff8000000000000_u64), 0x7ff8000000000000_u64);
+    assert_eq(result32(0x00000000_u32), 0x3f800000_u32);
+    assert_eq(result32(0x80000000_u32), 0x3f800000_u32);
+    assert_eq(result32(0x00000001_u32), 0x3f800000_u32);
+    assert_eq(result32(0x80000001_u32), 0x3f800000_u32);
+    assert_eq(result32(0x7f7fffff_u32), 0x7f800000_u32);
+    assert_eq(result32(0xff7fffff_u32), 0x00000000_u32);
+    assert_eq(result32(0x7f800000_u32), 0x7f800000_u32);
+    assert_eq(result32(0xff800000_u32), 0x00000000_u32);
+    assert_eq(result32(0x7f800001_u32), 0x7fc00000_u32);
+    assert_eq(result32(0xff800001_u32), 0x7fc00000_u32);
+    assert_eq(result32(0x7fc00000_u32), 0x7fc00000_u32);
+}
+
+// The exact half-unit power rounds to zero. Its upper neighbor rounds to one unit.
+@test
+fn test_exp2_subnormal_rounding() {
+    assert_eq(result64(0xc090cbffffffffff_u64), 0x0000000000000001_u64);
+    assert_eq(result64(0xc090cc0000000000_u64), 0x0000000000000000_u64);
+    assert_eq(result64(0xc090cc0000000001_u64), 0x0000000000000000_u64);
+    assert_eq(result64(0xc090c80000000000_u64), 0x0000000000000001_u64);
+    assert_eq(result64(0xc090c3ffffffffff_u64), 0x0000000000000002_u64);
+    assert_eq(result64(0xc08fefffffffffff_u64), 0x0010000000000163_u64);
+    assert_eq(result64(0xc08ff00000000000_u64), 0x0010000000000000_u64);
+    assert_eq(result64(0xc08ff00000000001_u64), 0x000ffffffffffe9d_u64);
+    assert_eq(result64(0xc090c60000000000_u64), 0x0000000000000001_u64);
+    assert_eq(result64(0xc08ff40000000000_u64), 0x000b504f333f9de6_u64);
+    assert_eq(result32(0xc315ffff_u32), 0x00000001_u32);
+    assert_eq(result32(0xc3160000_u32), 0x00000000_u32);
+    assert_eq(result32(0xc3160001_u32), 0x00000000_u32);
+    assert_eq(result32(0xc3150000_u32), 0x00000001_u32);
+    assert_eq(result32(0xc313ffff_u32), 0x00000002_u32);
+    assert_eq(result32(0xc2fbffff_u32), 0x0080002c_u32);
+    assert_eq(result32(0xc2fc0000_u32), 0x00800000_u32);
+    assert_eq(result32(0xc2fc0001_u32), 0x007fffd4_u32);
+    assert_eq(result32(0xc3148000_u32), 0x00000001_u32);
+    assert_eq(result32(0xc2fd0000_u32), 0x005a827a_u32);
+}
+
+@test
+fn test_exp2_overflow_and_fractions() {
+    assert_eq(result64(0x408ff80000000000_u64), 0x7fe0000000000000_u64);
+    assert_eq(result64(0x408fffffffffffff_u64), 0x7feffffffffffd3a_u64);
+    assert_eq(result64(0x4090000000000000_u64), 0x7ff0000000000000_u64);
+    assert_eq(result64(0x4090000000000001_u64), 0x7ff0000000000000_u64);
+    assert_eq(result64(0xbfe0000000000000_u64), 0x3fe6a09e667f3bcd_u64);
+    assert_eq(result64(0x3fe0000000000000_u64), 0x3ff6a09e667f3bcd_u64);
+    assert_eq(result64(0x3fec000000000000_u64), 0x3ffd5818dcfba487_u64);
+    assert_eq(result64(0xbfe4000000000000_u64), 0x3fe4bfdad5362a27_u64);
+    assert_eq(result64(0x408ffc0000000000_u64), 0x7fe6a09e667f3bcd_u64);
+    assert_eq(result32(0x42fe0000_u32), 0x7f000000_u32);
+    assert_eq(result32(0x42ffffff_u32), 0x7f7fffa7_u32);
+    assert_eq(result32(0x43000000_u32), 0x7f800000_u32);
+    assert_eq(result32(0x43000001_u32), 0x7f800000_u32);
+    assert_eq(result32(0xbf000000_u32), 0x3f3504f3_u32);
+    assert_eq(result32(0x3f000000_u32), 0x3fb504f3_u32);
+    assert_eq(result32(0x3f600000_u32), 0x3feac0c7_u32);
+    assert_eq(result32(0xbf200000_u32), 0x3f25fed7_u32);
+    assert_eq(result32(0x42ff0000_u32), 0x7f3504f3_u32);
+}
+
+// Consecutive inputs bracket the two rounding boundaries next to one.
+@test
+fn test_exp2_adjacent_inputs_near_one() {
+    assert_eq(result64(0x3ca71547652b82fd_u64), 0x3ff0000000000000_u64);
+    assert_eq(result64(0x3ca71547652b82fe_u64), 0x3ff0000000000001_u64);
+    assert_eq(result64(0xbc971547652b82fe_u64), 0x3ff0000000000000_u64);
+    assert_eq(result64(0xbc971547652b82ff_u64), 0x3fefffffffffffff_u64);
+    assert_eq(result32(0x33b8aa3a_u32), 0x3f800000_u32);
+    assert_eq(result32(0x33b8aa3b_u32), 0x3f800001_u32);
+    assert_eq(result32(0xb338aa3b_u32), 0x3f800000_u32);
+    assert_eq(result32(0xb338aa3c_u32), 0x3f7fffff_u32);
+}
