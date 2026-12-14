@@ -120,6 +120,7 @@ impl TypeChecker {
             })
             .map(|ty| self.unifier.apply(ty));
         let instance = CallInstance {
+            retired_slot: false,
             default_arguments: List::new(),
             supplied_arguments: arguments.len(),
             protocol_arguments: self.borrowed_protocol_arguments(arguments, &params),
@@ -394,6 +395,7 @@ impl TypeChecker {
             return Ok(());
         };
         let mut instance = CallInstance {
+            retired_slot: false,
             default_arguments: List::new(),
             supplied_arguments: params.len(),
             protocol_arguments: List::new(),
@@ -1512,6 +1514,14 @@ impl TypeChecker {
                 return false;
             }
             let formal = matcher.apply(&formal);
+            if instance.retired_slot {
+                // Only the owner evaluated for this call is covered by the
+                // other obligation. A different inferred input stays open.
+                if position != 0 || function.params.len() != 1
+                    || !self.returned_input_type_matches(&formal, actual)
+                { return false; }
+                continue;
+            }
             if Some(position) == transferred && result.is_some_and(|ty| self.returned_input_type_matches(&formal, ty)) {
                 continue;
             }
@@ -1643,6 +1653,7 @@ impl TypeChecker {
         let Type::Function { params, return_type, .. } = specialize(self.type_registry.lookup_call_target(span)?)
             else { return None; };
         let instance = CallInstance {
+            retired_slot: false,
             default_arguments: List::new(),
             supplied_arguments: arguments.len(),
             protocol_arguments: self.borrowed_protocol_arguments(arguments, &params),

@@ -760,6 +760,9 @@ struct CallInstance {
     protocol_arguments: List<(usize, Type)>,
     /// Actual argument environments, indexed without the method receiver.
     environments: List<(usize, List<Type>)>,
+    /// The matching producer is independently checked with retire_result.
+    /// Include this fact in the visited specialization key.
+    retired_slot: bool,
     /// An ordinary call has a contextual result. Implicit protocol calls
     /// obtain their result from the checked implementation and its receiver.
     result: Option<Type>,
@@ -836,7 +839,95 @@ fn scalar_text_conversion(checker: &TypeChecker, expression: &Expr) -> bool {
     }
 }
 
+/// Prove explicit retirement from two adjacent source edges. An empty,
+/// ordinary by-value consumer does exactly the cleanup the caller would
+/// perform at scope exit. The selected constructor must prove the slot and
+/// every capture before either edge can be accepted.
+fn pair_slot_retirement(
+    checker: &TypeChecker,
+    expression: &Expr,
+    previous: Option<(&verum_ast::Stmt, usize)>,
+    first: usize,
+    calls: &mut [CallObligation],
+) {
+    use verum_ast::{FunctionBody, FunctionParamKind, StmtKind};
+    let ExprKind::Call { func, args, .. } = &expression.kind else { return; };
+    let [argument] = args.as_slice() else { return; };
+    if !matches!(func.kind, ExprKind::Path(_)) { return; }
+    let (consumer, initializer, origin) = match &argument.kind {
+        ExprKind::Call { .. } | ExprKind::MethodCall { .. } => {
+            let [consumer, initializer] = &mut calls[first..] else { return; };
+            (consumer, initializer, argument)
+        }
+        ExprKind::Path(path) => {
+            let Some((prior, start)) = previous else { return; };
+            let StmtKind::Let { pattern, value: Some(origin), .. } = &prior.kind else { return; };
+            let PatternKind::Ident { name, mutable: false, by_ref: false, subpattern: None, .. } =
+                &pattern.kind else { return; };
+            if !prior.attributes.is_empty() || path.as_ident().is_none_or(|binding| binding.name != name.name)
+                || !matches!(origin.kind, ExprKind::Call { .. } | ExprKind::MethodCall { .. })
+            { return; }
+            let (before, after) = calls.split_at_mut(first);
+            let ([initializer], [consumer]) = (&mut before[start..], after) else { return; };
+            (consumer, initializer, origin)
+        }
+        _ => return,
+    };
+    if consumer.span != expression.span || initializer.span != origin.span
+        || consumer.span == initializer.span || consumer.instance.supplied_arguments != 1
+        || consumer.span.is_empty() || initializer.span.is_empty()
+        || consumer.instance.receiver.is_some() || consumer.instance.result != Some(Type::Unit)
+        || !has_explicit_source_semantics(&consumer.target.1)
+    { return; }
+    let [parameter] = consumer.target.1.params.as_slice() else { return; };
+    if !parameter.attributes.is_empty()
+        || !matches!(&parameter.kind, FunctionParamKind::Regular { pattern, default_value: None, .. }
+            if matches!(pattern.kind, PatternKind::Ident { mutable: false, by_ref: false, subpattern: None, .. }))
+        || !matches!(&consumer.target.1.body, Some(FunctionBody::Block(body)) if body.stmts.is_empty() && body.expr.is_none())
+    { return; }
+    let [actual] = consumer.instance.parameters.as_slice() else { return; };
+    let Some(result) = initializer.instance.result.as_ref() else { return; };
+    let Some((owner, [Type::Function { .. }])) = checker.conversion_nominal_head(result) else { return; };
+    let Some(argument_type) = checker.type_registry.lookup_expr(argument.span) else { return; };
+    if !checker.returned_input_type_matches(&checker.unifier.apply(argument_type), result)
+        || checker.declared_runtime_storage_carrier(&owner) != Some(verum_common::well_known_types::WellKnownType::Heap)
+        || !checker.returned_input_type_matches(actual, result)
+        || !checker.type_contains_affine(result) || !result.free_vars().is_empty()
+        || !matches!(initializer.instance.environments.as_slice(), [(0, _)])
+    { return; }
+    initializer.retire_result = true;
+    consumer.instance.retired_slot = true;
+}
+
 impl Visitor for Calls<'_> {
+    fn visit_block(&mut self, block: &verum_ast::Block) {
+        let Some(calls) = self.obligations.as_ref() else {
+            return verum_ast::visitor::walk_block(self, block);
+        };
+        // Calls are recorded in expression order. Keep the contiguous range
+        // for each statement so a prior use, reassignment, or another block
+        // cannot supply an unrelated constructor. No search by binding name.
+        let mut first = calls.len();
+        let mut previous = None;
+        for stmt in &block.stmts {
+            self.visit_stmt(stmt);
+            if let Some(calls) = self.obligations.as_deref_mut() {
+                if first < calls.len() && stmt.attributes.is_empty()
+                    && let verum_ast::StmtKind::Expr { expr, .. } = &stmt.kind
+                {
+                    pair_slot_retirement(self.checker, expr, previous, first, calls.as_mut_slice());
+                }
+                previous = Some((stmt, first));
+                first = calls.len();
+            }
+        }
+        if let Some(expr) = &block.expr {
+            self.visit_expr(expr);
+            if let Some(calls) = self.obligations.as_deref_mut() && first < calls.len() {
+                pair_slot_retirement(self.checker, expr, previous, first, calls.as_mut_slice());
+            }
+        }
+    }
     fn visit_stmt(&mut self, statement: &verum_ast::Stmt) {
         if self.checker.cfg_evaluator.should_include(&statement.attributes) {
             walk_stmt(self, statement);

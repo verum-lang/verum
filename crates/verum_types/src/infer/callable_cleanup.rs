@@ -405,6 +405,7 @@ impl TypeChecker {
             Self::text_to_path(&self.source_operator_name(role)?),
         );
         let instance = CallInstance {
+            retired_slot: false,
             default_arguments: List::new(),
             supplied_arguments: 0,
             protocol_arguments: List::new(),

@@ -1499,3 +1499,66 @@ fn retiring_a_fresh_slot_requires_the_selected_installation_and_all_its_captures
         assert_callback_check(graph, accepted, &format!("{cleanup} / {prefix} / {installed} / {returned} / {binding}"));
     }
 }
+
+#[test]
+fn explicit_slot_retirement_tracks_the_selected_owner_not_the_consumer_name() {
+    let protocol = "public type Drop is protocol { fn drop(&mut self); };";
+    let client = "mount provider.run; fn check() { let required: fn(Int) -> Int = run; }";
+    let sync = "self.line = self.line + 1;";
+    let local = "let owner = Heap.store(action); consume(owner);";
+    let direct = "consume(Heap.store(action));";
+    for (cleanup, program, sink, returned, accepts) in [
+        (sync, local, "", "slot", true),
+        (sync, direct, "", "slot", true),
+        (sync, "let owner = Heap.store(action); consume(owner); pending_cleanup();", "", "slot", false),
+        (sync, "let owner = Heap.store(action); let owner = foreign(); consume(owner);", "", "slot", false),
+        (sync, "let owner = Heap.store(action); { let owner = foreign(); consume(owner); };", "", "slot", false),
+        ("pending_cleanup();", local, "", "slot", false),
+        ("pending_cleanup();", direct, "", "slot", false),
+        (r#"@intrinsic("syscall0", 1);"#, local, "", "slot", false),
+        (sync, direct, "pending_cleanup();", "slot", false),
+        (sync, local, "pending_cleanup();", "slot", false),
+        (sync, local, "", "other", false),
+        (sync, direct, "", "other", false),
+        (sync, "let mut owner = Heap.store(action); consume(owner);", "", "slot", false),
+        (sync, "let owner = Heap.store(action); consume(foreign());", "", "slot", false),
+        (sync, "let owner = Heap.store(action); let moved = foreign(); consume(moved);", "", "slot", false),
+        (sync, "consume(Heap.store(action)); consume(foreign());", "", "slot", false),
+        (sync, "consume(foreign()); consume(Heap.store(action));", "", "slot", false),
+    ] {
+        let memory = format!(r#"
+            @opaque
+            public type affine Heap<T> is {{ ptr: &unsafe mut T }};
+            implement<T> Heap<T> {{
+                public fn store(value: T) -> Heap<T> {{
+                    let other = 8192 as &unsafe mut T;
+                    let slot = 4096 as &unsafe mut T;
+                    unsafe {{ @intrinsic("heap_slot_init", slot, value); }}
+                    Heap {{ ptr: {returned} }}
+                }}
+            }}
+        "#);
+        let provider = format!(r#"
+            mount core.base.protocols.Drop;
+            mount core.base.memory.Heap;
+            async fn pending_cleanup() {{}}
+            fn consume<T>(value: T) {{ {sink} }}
+            fn foreign() -> Heap<fn(Int) -> Int> {{
+                Heap {{ ptr: 12288 as &unsafe mut fn(Int) -> Int }}
+            }}
+            type Token is {{ line: Int }};
+            implement Drop for Token {{ fn drop(&mut self) {{ {cleanup} }} }}
+            public fn run(line: Int) -> Int {{
+                let token = Token {{ line }};
+                let action: fn(Int) -> Int = move |index: Int| token.line + index;
+                {program}
+                7
+            }}
+        "#);
+        let graph = registry(&[
+            ("core.base.protocols", protocol), ("core.base.memory", &memory),
+            ("provider", &provider), ("client", client),
+        ]);
+        assert_callback_check(graph, accepts, &format!("{program} / {cleanup} / {sink} / {returned}"));
+    }
+}
