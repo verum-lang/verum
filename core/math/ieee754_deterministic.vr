@@ -1,6 +1,6 @@
-// Square roots use the width-specific VBC instructions. Other functions
-// declare the intended round-to-nearest-even interface. They still trap
-// where their deterministic operations are absent from the registry.
+// Square roots use width-specific VBC instructions. Hypotenuses and cube
+// roots use exact integer arithmetic on IEEE encodings. Functions that
+// still name absent deterministic operations trap at the call site.
 // Host transcendental functions cannot establish a bit-exact contract.
 
 @arch_module(
@@ -139,18 +139,159 @@ public fn pow(x: Float, y: Float) -> Float {
     @intrinsic("verum.libm_deterministic.pow", x, y)
 }
 
+// Two base-2^54 limbs suffice for a squared 55-bit integer. Split each
+// input at bit 27 so the cross products and their carries fit in Int.
+@deterministic_fp(strict)
+fn square_low(n: Int) -> Int {
+    let a = n >> 27;
+    let b = n & 0x7ffffff;
+    (b * b + (((2 * a * b) & 0x7ffffff) << 27)) & 0x3fffffffffffff
+}
+
+@deterministic_fp(strict)
+fn square_high(n: Int) -> Int {
+    let a = n >> 27;
+    let b = n & 0x7ffffff;
+    a * a + ((2 * a * b + ((b * b) >> 27)) >> 27)
+}
+
+// The root contains one or two guard bits. At a midpoint any nonzero
+// remainder puts the exact value above the midpoint, otherwise choose even.
+@deterministic_fp(strict)
+fn round_root(root: Int, guard_bits: Int, remainder: Bool) -> Int {
+    let kept = root >> guard_bits;
+    let midpoint = 1 << (guard_bits - 1);
+    let removed = root & ((1 << guard_bits) - 1);
+    if removed > midpoint || (removed == midpoint && (remainder || (kept & 1) != 0)) {
+        return kept + 1;
+    }
+    kept
+}
+
+// Inputs are signless encodings, ordered by magnitude after handling
+// infinities and NaNs. Subnormals share the smallest normal's unit.
+@deterministic_fp(strict)
+fn hypot_magnitude(x: Int, y: Int, width: Int, infinity: Int) -> Int {
+    if x == infinity || y == infinity { return infinity; }
+    let unit = 1 << width;
+    // A quieted signalling payload can overlap a VM tag. Use the same
+    // canonical quiet NaN in both tiers, with infinity taking precedence.
+    if x > infinity || y > infinity { return infinity | (unit >> 1); }
+    let larger = if x >= y { x } else { y };
+    let smaller = if x >= y { y } else { x };
+    if smaller == 0 { return larger; }
+    let ex = if larger < unit { 1 } else { larger >> width };
+    let ey = if smaller < unit { 1 } else { smaller >> width };
+    let shift = 2 * (ex - ey);
+    // A gap this large gives b^2 / 2^shift < unit/2. Since a >= unit
+    // in that case, the sum cannot reach (a + 1/2)^2.
+    if shift >= width + 3 { return larger; }
+    let a = if larger < unit { larger } else { unit + (larger & (unit - 1)) };
+    let b = if smaller < unit { smaller } else { unit + (smaller & (unit - 1)) };
+
+    // Align the squares in quarter units. The discarded fraction is
+    // strictly less than one, so only an exact tie can depend on it.
+    let mask = (1 << shift) - 1;
+    let b_high = square_high(2 * b);
+    let b_low = square_low(2 * b);
+    let sticky = (b_low & mask) != 0;
+    let sum = square_low(2 * a) + (b_low >> shift) + ((b_high & mask) << (54 - shift));
+    let high = square_high(2 * a) + (b_high >> shift) + (sum >> 54);
+    let low = sum & 0x3fffffffffffff;
+
+    // Consume one pair of bits per iteration. At each step the exact
+    // prefix is root^2 + rest with 0 <= rest < 2 * root + 1.
+    let mut root = 0;
+    let mut rest = 0;
+    let mut pos = 2 * width + 4;
+    while pos >= 0 {
+        let pair = if pos >= 54 { (high >> (pos - 54)) & 3 } else { (low >> pos) & 3 };
+        rest = 4 * rest + pair;
+        let trial = 4 * root + 1;
+        root = 2 * root;
+        if rest >= trial {
+            rest = rest - trial;
+            root = root + 1;
+        }
+        pos = pos - 2;
+    }
+    let carry = if root >= 4 * unit { 1 } else { 0 };
+    let result = ((ex - 1 + carry) << width) + round_root(root, 1 + carry, sticky || rest != 0);
+    if result >= infinity { infinity } else { result }
+}
+
+// Normalize even the smallest subnormal, then split the exponent into
+// 3q + r. Adding 3 * bias before division avoids negative division.
+@deterministic_fp(strict)
+fn cbrt_magnitude(x: Int, width: Int, bias: Int) -> Int {
+    let unit = 1 << width;
+    let infinity = (2 * bias + 1) << width;
+    if x == 0 || x == infinity { return x; }
+    if x > infinity { return infinity | (unit >> 1); }
+    let mut exponent = x >> width;
+    let mut significand = x & (unit - 1);
+    if exponent == 0 {
+        exponent = 1;
+        while significand < unit {
+            exponent = exponent - 1;
+            significand = 2 * significand;
+        }
+    } else {
+        significand = significand + unit;
+    }
+    let biased = exponent + 2 * bias;
+    let scale = biased / 3;
+    let prefix = significand << (biased - 3 * scale);
+
+    // Take the integer cube root of prefix * 2^(2*width + 3) one
+    // three-bit group at a time. Keep only the two-limb remainder.
+    // The next bit costs (2*root + 1)^3 - (2*root)^3.
+    let mut root = 0;
+    let mut high = 0;
+    let mut low = 0;
+    let mut pos = width;
+    while pos >= -2 * width - 3 {
+        let digit = if pos >= 0 { (prefix >> pos) & 7 }
+                    else if pos >= -2 { (prefix << (0 - pos)) & 7 }
+                    else { 0 };
+        let shifted = 8 * low + digit;
+        high = 8 * high + (shifted >> 54);
+        low = shifted & 0x3fffffffffffff;
+        let trial = 12 * square_low(root) + 6 * root + 1;
+        let cost_high = 12 * square_high(root) + (trial >> 54);
+        let cost_low = trial & 0x3fffffffffffff;
+        root = 2 * root;
+        if high > cost_high || (high == cost_high && low >= cost_low) {
+            if low < cost_low {
+                low = low + (1 << 54);
+                high = high - 1;
+            }
+            low = low - cost_low;
+            high = high - cost_high;
+            root = root + 1;
+        }
+        pos = pos - 3;
+    }
+    // Every finite nonzero cube root is normal in the input format.
+    ((scale - 1) << width) + round_root(root, 1, high != 0 || low != 0)
+}
+
 /// Correctly-rounded `√(x² + y²)` without intermediate overflow /
 /// underflow. Used in geometric / linear-algebra paths.
 @deterministic_fp(strict)
 public fn hypot(x: Float, y: Float) -> Float {
-    @intrinsic("verum.libm_deterministic.hypot", x, y)
+    let a = @intrinsic("f64_to_bits", x) & 0x7fffffffffffffff_u64;
+    let b = @intrinsic("f64_to_bits", y) & 0x7fffffffffffffff_u64;
+    @intrinsic("f64_from_bits", hypot_magnitude(a as Int, b as Int, 52, 0x7ff0000000000000) as UInt64)
 }
 
 /// Correctly-rounded `cbrt(x)` — cube root, defined for all x ∈ ℝ
 /// (no domain branch).
 @deterministic_fp(strict)
 public fn cbrt(x: Float) -> Float {
-    @intrinsic("verum.libm_deterministic.cbrt", x)
+    let bits = @intrinsic("f64_to_bits", x);
+    let magnitude = cbrt_magnitude((bits & 0x7fffffffffffffff_u64) as Int, 52, 1023);
+    @intrinsic("f64_from_bits", (bits & 0x8000000000000000_u64) | (magnitude as UInt64))
 }
 
 // =============================================================================
@@ -176,5 +317,16 @@ public fn cbrt(x: Float) -> Float {
 @deterministic_fp(strict) public fn log10f(x: Float32) -> Float32 { @intrinsic("verum.libm_deterministic.log10f", x) }
 @deterministic_fp(strict) public fn ln1pf(x: Float32) -> Float32 { @intrinsic("verum.libm_deterministic.ln1pf", x) }
 @deterministic_fp(strict) public fn powf(x: Float32, y: Float32) -> Float32 { @intrinsic("verum.libm_deterministic.powf", x, y) }
-@deterministic_fp(strict) public fn hypotf(x: Float32, y: Float32) -> Float32 { @intrinsic("verum.libm_deterministic.hypotf", x, y) }
-@deterministic_fp(strict) public fn cbrtf(x: Float32) -> Float32 { @intrinsic("verum.libm_deterministic.cbrtf", x) }
+@deterministic_fp(strict)
+public fn hypotf(x: Float32, y: Float32) -> Float32 {
+    let a = @intrinsic("f32_to_bits", x) & 0x7fffffff_u32;
+    let b = @intrinsic("f32_to_bits", y) & 0x7fffffff_u32;
+    @intrinsic("f32_from_bits", hypot_magnitude(a as Int, b as Int, 23, 0x7f800000) as UInt32)
+}
+
+@deterministic_fp(strict)
+public fn cbrtf(x: Float32) -> Float32 {
+    let bits = @intrinsic("f32_to_bits", x);
+    let magnitude = cbrt_magnitude((bits & 0x7fffffff_u32) as Int, 23, 127);
+    @intrinsic("f32_from_bits", (bits & 0x80000000_u32) | (magnitude as UInt32))
+}
