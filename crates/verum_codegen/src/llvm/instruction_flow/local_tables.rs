@@ -153,13 +153,22 @@ impl InstructionFlow {
         const OWNED: u8 = 4;
         const DROPPED: u8 = 8;
         const CLEANUP: u8 = 16;
+        // A handler installed after the handoff sees a live owner. Its
+        // normal path may not unwind back to the handler once it drops it.
+        const GUARDED: u8 = 32;
+        const RETIRING: u8 = 64;
+        const LIVE: u8 = OWNED | GUARDED | CLEANUP | RETIRING;
 
         let mut allowed = Set::new();
         if body.len() > 4096 || body.is_empty() {
             return Ok(allowed);
         }
         let mut unique = Set::new();
+        let mut handlers = 0;
         for op in body {
+            if matches!(op, I::TryBegin { .. }) {
+                handlers += 1;
+            }
             if let I::MemExtended { sub_op, .. } = op
                 && *sub_op == M::NewTypedArray.to_byte()
             {
@@ -197,9 +206,27 @@ impl InstructionFlow {
                         }
                         let op = &body[i];
                         // A final fallthrough cannot retire a live allocation.
-                        if i + 1 == body.len() && *state & (OWNED | CLEANUP) != 0 {
+                        if i + 1 == body.len() && *state & LIVE != 0 {
                             valid = false;
                             return;
+                        }
+                        // Only non-throwing scalar drops may precede the
+                        // matching TryEnd. A second drop, branch or call in
+                        // this window could re-enter the same cleanup.
+                        if *state & RETIRING != 0 {
+                            valid = *state == RETIRING
+                                && match op {
+                                    I::TryEnd => {
+                                        *state = DROPPED;
+                                        true
+                                    }
+                                    I::DropTyped {
+                                        src,
+                                        type_ref: TypeRef::Concrete(id),
+                                    } => id.is_numeric() && !both.contains(src),
+                                    _ => false,
+                                };
+                            continue;
                         }
                         if i == t.site {
                             valid = *state == BEFORE || *state == UNIT;
@@ -209,7 +236,7 @@ impl InstructionFlow {
                         if (t.site + 1..=t.moved).contains(&i) {
                             continue;
                         }
-                        if *state & (OWNED | CLEANUP) != 0
+                        if *state & LIVE != 0
                             && matches!(op, I::Ret { .. } | I::RetV | I::RethrowException)
                         {
                             valid = false;
@@ -221,16 +248,28 @@ impl InstructionFlow {
                                 true
                             }
                             I::TryBegin { handler_offset } => {
-                                *state == UNIT
-                                    && i.checked_add_signed(*handler_offset as isize)
-                                        .is_some_and(|target| cleanup.contains_key(&target))
+                                // The exceptional edge is checked separately
+                                // from CLEANUP, including release type and size.
+                                // Never merge a live and uninitialized owner or
+                                // infer the active handler for nested scopes.
+                                i.checked_add_signed(*handler_offset as isize).is_some_and(
+                                    |target| target != i + 1 && cleanup.contains_key(&target),
+                                ) && match *state {
+                                    UNIT => true,
+                                    OWNED if handlers == 1 => {
+                                        *state = GUARDED;
+                                        true
+                                    }
+                                    _ => false,
+                                }
                             }
+                            I::TryEnd if *state & GUARDED != 0 => false,
                             I::DropTyped {
                                 src,
                                 type_ref: TypeRef::Array { element, length },
                             } if *src == t.owner => {
-                                let live = *state == OWNED || *state == CLEANUP;
-                                *state = DROPPED;
+                                let live = matches!(*state, OWNED | GUARDED | CLEANUP);
+                                *state = if *state == GUARDED { RETIRING } else { DROPPED };
                                 live && *length == t.length
                                     && PackedElement::for_element(element)
                                         == Some(PackedElement {
@@ -242,7 +281,7 @@ impl InstructionFlow {
                                 && load.regs[1] == t.owner =>
                             {
                                 read = true;
-                                *state == OWNED
+                                matches!(*state, OWNED | GUARDED)
                                     && load.format == t.width
                                     && !both.contains(&load.regs[0])
                                     && !both.contains(&load.regs[2])

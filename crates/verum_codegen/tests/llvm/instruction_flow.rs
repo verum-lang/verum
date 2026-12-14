@@ -738,3 +738,131 @@ fn independent_loan_needs_the_same_live_owner_on_every_path() {
         assert!(!admitted(&body), "{mutation:?}");
     }
 }
+
+#[test]
+fn a_live_table_at_try_entry_needs_a_non_throwing_release_tail() {
+    use verum_vbc::{
+        instruction::{MemSubOpcode as Mem, RegRange},
+        types::{TypeId, TypeRef},
+    };
+
+    let release = |src| I::DropTyped {
+        src,
+        type_ref: TypeRef::Array {
+            element: Box::new(TypeRef::Concrete(TypeId::INT)),
+            length: 1,
+        },
+    };
+    // The table is live before installing the cleanup handler. The normal
+    // path still needs to release a scalar before leaving the protected scope.
+    let body = [
+        I::LoadUnit { dst: Reg(5) },
+        I::Nop,
+        I::LoadI {
+            dst: Reg(2),
+            value: 1,
+        },
+        I::LoadI {
+            dst: Reg(3),
+            value: 0,
+        },
+        I::MemExtended {
+            sub_op: Mem::NewTypedArray.to_byte(),
+            operands: vec![4, 2, 8, 3],
+        },
+        I::Mov {
+            dst: Reg(5),
+            src: Reg(4),
+        },
+        I::TryBegin { handler_offset: 7 },
+        I::MemExtended {
+            sub_op: Mem::TypedArrayLoad.to_byte(),
+            operands: vec![6, 5, 3, 8],
+        },
+        I::SetE {
+            arr: Reg(0),
+            idx: Reg(6),
+            value: Reg(2),
+        },
+        release(Reg(5)),
+        I::DropTyped {
+            src: Reg(2),
+            type_ref: TypeRef::Concrete(TypeId::INT),
+        },
+        I::TryEnd,
+        I::RetV,
+        release(Reg(5)),
+        I::RethrowException,
+    ];
+    let admits = |ops: &[I]| {
+        flow(ops)
+            .unwrap()
+            .private_typed_tables(ops, 2)
+            .unwrap()
+            .contains(&Reg(4))
+    };
+    assert!(admits(&body));
+    for (pc, replacement) in [
+        // A call may unwind into the handler after the table was released.
+        (
+            10,
+            I::Call {
+                dst: Reg(7),
+                func_id: 0,
+                args: RegRange::new(Reg(0), 0),
+            },
+        ),
+        (10, release(Reg(5))),
+        (11, I::Nop),
+        (8, I::TryEnd),
+        (8, I::TryBegin { handler_offset: 5 }),
+        (
+            10,
+            I::DropTyped {
+                src: Reg(4),
+                type_ref: TypeRef::Concrete(TypeId::INT),
+            },
+        ),
+        (
+            13,
+            I::DropTyped {
+                src: Reg(5),
+                type_ref: TypeRef::Array {
+                    element: Box::new(TypeRef::Concrete(TypeId::INT)),
+                    length: 2,
+                },
+            },
+        ),
+        (13, release(Reg(4))),
+        (13, I::Nop),
+        (9, I::Nop),
+        (
+            8,
+            I::SetE {
+                arr: Reg(5),
+                idx: Reg(6),
+                value: Reg(2),
+            },
+        ),
+        (
+            8,
+            I::SetE {
+                arr: Reg(0),
+                idx: Reg(6),
+                value: Reg(5),
+            },
+        ),
+        // Bypassing allocation sends UNIT and OWNED to the same TryBegin.
+        (
+            1,
+            I::JmpIf {
+                cond: Reg(1),
+                offset: 5,
+            },
+        ),
+    ] {
+        let mut mutated = body.clone();
+        mutated[pc] = replacement;
+        assert!(!admits(&mutated), "accepted {pc}: {:?}", mutated[pc]);
+    }
+}
