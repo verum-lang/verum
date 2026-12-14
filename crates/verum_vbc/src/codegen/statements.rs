@@ -472,6 +472,43 @@ impl VbcCodegen {
             if id.builtin_value_storage() == Some(crate::types::BuiltinValueStorage::Immediate))
     }
 
+    /// An owned tuple still needs a lexical owner after UNPACK. Transfer
+    /// the named values to their bindings and leave skipped fields on the
+    /// tuple for ordinary typed cleanup, including on an early return.
+    fn owned_tuple_pattern(
+        &mut self,
+        pattern: &verum_ast::Pattern,
+        value: &verum_ast::Expr,
+        reg: Reg,
+        declared: &crate::types::TypeRef,
+    ) -> Option<(Reg, verum_common::List<RecordFieldTransfer>)> {
+        use verum_ast::PatternKind;
+        let PatternKind::Tuple(parts) = &pattern.kind else { return None };
+        let crate::types::TypeRef::Tuple(fields) = declared else { return None };
+        // A used match produces one owned value across its returning arms.
+        // A borrowed tuple or a local read cannot supply this obligation.
+        if fields.is_empty() || self.ctx.registers.is_local_register(reg)
+            || !(self.owns_pattern_temporary(value, reg)
+                || matches!(Self::normalized_place(value).kind, verum_ast::ExprKind::Match { .. }))
+        {
+            return None;
+        }
+        let layout = verum_ast::pattern::TuplePattern::new(parts).ok()?;
+        let mut steps = verum_common::List::new();
+        for (ordinal, part) in layout.fields(fields.len())? {
+            match part.kind {
+                PatternKind::Wildcard => {}
+                PatternKind::Ident { by_ref: false, subpattern: None, .. } => {
+                    if self.declaration_requires_drop(&fields[ordinal]) {
+                        steps.push(RecordFieldTransfer::Take(u32::try_from(ordinal).ok()?));
+                    }
+                }
+                _ => return None,
+            }
+        }
+        Some((self.own_pattern_subject(reg, declared), steps))
+    }
+
     /// Compute the field paths before emitting mutations. Each frame borrows one
     /// record pattern in the AST, so nesting adds work to this list, not the stack.
     fn owned_record_pattern(
@@ -788,6 +825,19 @@ impl VbcCodegen {
         value: Option<&verum_ast::Expr>,
         inferred_result: Option<&crate::types::TypeRef>,
     ) -> CodegenResult<Option<Reg>> {
+        // An unannotated wildcard introduces no place. Propagate discard
+        // demand to the actual producer, including the tail of an unsafe
+        // block, so a returned owner is retired exactly as for a statement.
+        if matches!(pattern.kind, verum_ast::PatternKind::Wildcard)
+            && ty.is_none() && inferred_result.is_none()
+            && let Some(expr) = value
+        {
+            if let Some(reg) = self.compile_expr_with_demand(expr, ResultDemand::Discarded)? {
+                self.ctx.free_temp(reg);
+            }
+            return Ok(None);
+        }
+
         // A LOCAL BINDING CAN HOLD A REFERENCE TOO (T1442).
         //
         // T1438 taught `.0` and `q.rep()` to dereference when their base
@@ -1694,10 +1744,16 @@ impl VbcCodegen {
                 by_ref: false,
                 ..
             }) && value.is_some_and(|expr| self.consumes_named_place(expr, reg));
-            let record = value.zip(pattern_declaration.as_ref()).and_then(|(expr, declaration)|
-                self.owned_record_pattern(pattern, expr, reg, declaration));
+            let aggregate = value.zip(pattern_declaration.as_ref()).and_then(|(expr, declaration)| {
+                if inferred_copy_type.as_ref() == Some(declaration)
+                    && let Some(tuple) = self.owned_tuple_pattern(pattern, expr, reg, declaration)
+                {
+                    return Some(tuple);
+                }
+                self.owned_record_pattern(pattern, expr, reg, declaration)
+            });
             let generic = value.and_then(|expr| self.generic_named_place(expr, reg));
-            let bound = if let Some((owner, _)) = &record {
+            let bound = if let Some((owner, _)) = &aggregate {
                 *owner
             } else if let Some(ty) = generic {
                 self.emit_generic_value_handoff(reg, ty, true)
@@ -1716,7 +1772,7 @@ impl VbcCodegen {
             };
             self.binding_irrefutable_let = previous_irrefutable_let;
             bind_result?;
-            if let Some((owner, steps)) = record {
+            if let Some((owner, steps)) = aggregate {
                 self.retire_record_pattern_fields(owner, steps.as_slice());
             }
             if transfer {
