@@ -106,7 +106,7 @@ fn deflate_check_size(size: Int, wrapper: Int, used: Int) -> Result<(), Compress
     let blocks = if size == 0 { 1 } else { 1 + (size - 1) / DEFLATE_BLOCK_SIZE };
     // Stored LEN/NLEN, the block header and a possible partial byte.
     let overhead = blocks * 6 + wrapper;
-    let room = Int.max_value() - used;
+    let room: Int = Int.MAX - used;
     if size > room || overhead > room - size {
         return Result.Err(CompressError.OutputTooLarge { limit: room });
     }

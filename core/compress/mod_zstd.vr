@@ -1,23 +1,21 @@
-// =============================================================================
-// compress/mod_zstd.vr — zstd (Facebook)
-// =============================================================================
-// Backend: `compress-zstd` feature — FFI to libzstd.
-// Tunable speed/ratio; HTTP `Content-Encoding: zstd`, QUIC keys, RocksDB blocks.
-// =============================================================================
-
+// Zstandard frames (RFC 8878 §§3–5). The decoder's history and entropy
+// tables belong to a single frame. Nothing reaches the caller until the
+// complete concatenation, including checksums and output limits, is valid.
 @arch_module(
     foundation: Foundation.ZfcTwoInacc,
     stratum: MsfsStratum.LCls,
     lifecycle: Lifecycle.Definition
 )
 module core.compress.mod_zstd;
+
+mount core.collections.list.{List};
 mount core.compress.{Algorithm, CompressError};
+mount core.hash.fast.xxhash.{xxh64};
 
-const ZSTD_DEFAULT_LEVEL: Int = 3;
-const ZSTD_MAX_LEVEL: Int = 22;
-const ZSTD_MIN_LEVEL: Int = -131072;      // negative = "fast" mode
+const ZSTD_MAGIC: Int = 0xfd2fb528;
+const DICT_MAGIC: Int = 0xec30a437;
+const BLOCK_MAX: Int = 131072;
 
-/// zstd codec.
 public type Zstd is ();
 
 implement Zstd {
@@ -26,33 +24,820 @@ implement Zstd {
     public fn encode(input: &[Byte], level: Int, out: &mut List<Byte>)
         -> Result<Int, CompressError>
     {
-        let l = if level < ZSTD_MIN_LEVEL || level > ZSTD_MAX_LEVEL {
-            ZSTD_DEFAULT_LEVEL
-        } else { level };
-        @intrinsic("verum.compress.zstd_encode", input, l, out)
+        let empty: List<Byte> = List.new();
+        z_encode(input, empty.as_slice(), level, out)
     }
 
     public fn decode(input: &[Byte], max_output_bytes: Int, out: &mut List<Byte>)
         -> Result<Int, CompressError>
     {
-        @intrinsic("verum.compress.zstd_decode", input, max_output_bytes, out)
+        let empty: List<Byte> = List.new();
+        z_decode(input, empty.as_slice(), max_output_bytes, out)
     }
 
-    /// Encode with a precomputed dictionary. Zstd dictionaries dramatically
-    /// improve ratio for short similar payloads (JSON events, logs).
+    /// Accept a raw history prefix or an RFC 8878 dictionary.
     public fn encode_with_dict(input: &[Byte], dict: &[Byte], level: Int,
-                             out: &mut List<Byte>) -> Result<Int, CompressError>
+                               out: &mut List<Byte>) -> Result<Int, CompressError>
     {
-        let l = if level < ZSTD_MIN_LEVEL || level > ZSTD_MAX_LEVEL {
-            ZSTD_DEFAULT_LEVEL
-        } else { level };
-        @intrinsic("verum.compress.zstd_encode_dict", input, dict, l, out)
+        z_encode(input, dict, level, out)
     }
 
     public fn decode_with_dict(input: &[Byte], dict: &[Byte],
-                             max_output_bytes: Int, out: &mut List<Byte>)
+                               max_output_bytes: Int, out: &mut List<Byte>)
         -> Result<Int, CompressError>
     {
-        @intrinsic("verum.compress.zstd_decode_dict", input, dict, max_output_bytes, out)
+        z_decode(input, dict, max_output_bytes, out)
     }
+}
+
+fn z_copy(src: &[Byte], start: Int, end: Int, dst: &mut List<Byte>) {
+    let mut i = start;
+    while i < end {
+        dst.push(src[i]);
+        i = i + 1;
+    }
+}
+
+fn z_log(n: Int) -> Int {
+    let mut high = 0;
+    let mut x = n;
+    while x > 1 { x = x >> 1; high = high + 1; }
+    high
+}
+
+// All readers work within a previously checked frame, block or table span.
+fn z_le(src: &[Byte], pos: Int, count: Int) -> Int {
+    let mut n = 0;
+    let mut i = 0;
+    while i < count {
+        n = n | ((src[pos + i] as Int) << (8 * i));
+        i = i + 1;
+    }
+    n
+}
+
+fn z_peek(src: &[Byte], bit: Int, n: Int) -> Int {
+    if n == 0 { return 0; }
+    let shift = bit & 7;
+    (z_le(src, bit >> 3, (shift + n + 7) >> 3) >> shift) & ((1 << n) - 1)
+}
+
+type ZBits is { at: Int, edge: Int };
+
+fn z_forward(src: &[Byte], bits: &mut ZBits, n: Int) -> Result<Int, CompressError> {
+    if n > bits.edge - bits.at {
+        return Result.Err(CompressError.CorruptInput("truncated Zstd probabilities"));
+    }
+    let x = z_peek(src, bits.at, n);
+    bits.at = bits.at + n;
+    Result.Ok(x)
+}
+
+fn z_stream(src: &[Byte], start: Int, end: Int) -> Result<ZBits, CompressError> {
+    if start >= end || src[end - 1] == 0_u8 {
+        return Result.Err(CompressError.CorruptInput("missing Zstd bitstream terminator"));
+    }
+    let top = (end - 1) * 8 + z_log(src[end - 1] as Int);
+    Result.Ok(ZBits { at: top, edge: start * 8 })
+}
+
+fn z_pull(src: &[Byte], bits: &mut ZBits, n: Int) -> Result<Int, CompressError> {
+    if n > bits.at - bits.edge {
+        return Result.Err(CompressError.CorruptInput("short Zstd bitstream"));
+    }
+    bits.at = bits.at - n;
+    Result.Ok(z_peek(src, bits.at, n))
+}
+
+// FSE cells encode (symbol, number of bits, next-state base). The table
+// size determines the initial state width, including the one-state RLE case.
+fn z_spread(freq: &mut List<Int>, log: Int, table: &mut List<Int>) -> Result<(), CompressError> {
+    let size = 1 << log;
+    table.clear();
+    let mut i = 0;
+    while i < size { table.push(0); i = i + 1; }
+    let mut high = size;
+    let mut sym = 0;
+    while sym < freq.len() {
+        if freq[sym] < 0 {
+            high = high - 1;
+            table[high] = sym;
+        }
+        sym = sym + 1;
+    }
+    let step = (size >> 1) + (size >> 3) + 3;
+    let mut pos = 0;
+    sym = 0;
+    while sym < freq.len() {
+        let mut count = freq[sym];
+        if count < 0 { freq[sym] = 1; }
+        while count > 0 {
+            table[pos] = sym;
+            pos = (pos + step) & (size - 1);
+            while pos >= high { pos = (pos + step) & (size - 1); }
+            count = count - 1;
+        }
+        sym = sym + 1;
+    }
+    if pos != 0 {
+        return Result.Err(CompressError.CorruptInput("invalid Zstd frequency sum"));
+    }
+    i = 0;
+    while i < size {
+        let symbol = table[i];
+        let next = freq[symbol];
+        let width = log - z_log(next);
+        let base = (next << width) - size;
+        table[i] = symbol | (width << 8) | (base << 12);
+        freq[symbol] = next + 1;
+        i = i + 1;
+    }
+    Result.Ok(())
+}
+
+fn z_distribution(src: &[Byte], pos: Int, end: Int, max_log: Int, max_symbol: Int,
+                  table: &mut List<Int>) -> Result<Int, CompressError> {
+    let mut bits = ZBits { at: pos * 8, edge: end * 8 };
+    let log = 5 + z_forward(src, &mut bits, 4)?;
+    if log > max_log {
+        return Result.Err(CompressError.CorruptInput("oversized Zstd FSE table"));
+    }
+    let mut freq: List<Int> = List.new();
+    let mut remaining = 1 << log;
+    while remaining > 0 {
+        if freq.len() > max_symbol {
+            return Result.Err(CompressError.CorruptInput("too many Zstd symbols"));
+        }
+        let width = z_log(remaining + 1);
+        let split = (2 << width) - remaining - 2;
+        let mut value = z_forward(src, &mut bits, width)?;
+        if value >= split {
+            let extra = z_forward(src, &mut bits, 1)?;
+            if extra != 0 { value = value + (1 << width) - split; }
+        }
+        let probability = value - 1;
+        freq.push(probability);
+        if probability == 0 {
+            let mut run = 3;
+            while run == 3 {
+                run = z_forward(src, &mut bits, 2)?;
+                let mut k = 0;
+                while k < run { freq.push(0); k = k + 1; }
+                if freq.len() > max_symbol {
+                    return Result.Err(CompressError.CorruptInput("Zstd zero run exceeds alphabet"));
+                }
+            }
+        } else {
+            remaining = remaining - (if probability < 0 { 1 } else { probability });
+        }
+    }
+    z_spread(&mut freq, log, table)?;
+    Result.Ok((bits.at + 7) >> 3)
+}
+
+fn z_transition(src: &[Byte], bits: &mut ZBits, cell: Int) -> Result<Int, CompressError> {
+    let delta = z_pull(src, bits, (cell >> 8) & 15)?;
+    Result.Ok((cell >> 12) + delta)
+}
+
+// RFC 8878 §4.2. The two FSE states alternate. On underflow each
+// contributes its final symbol. Zero-bit transitions are bounded by the
+// alphabet size even on an invalid stream.
+fn z_weights(src: &[Byte], pos: Int, end: Int, weights: &mut List<Int>)
+    -> Result<Int, CompressError>
+{
+    if pos >= end { return Result.Err(CompressError.CorruptInput("missing Zstd tree")); }
+    let tag = src[pos] as Int;
+    if tag >= 128 {
+        let count = tag - 127;
+        let next = pos + 1 + ((count + 1) >> 1);
+        if next > end { return Result.Err(CompressError.CorruptInput("short Zstd tree")); }
+        let mut i = 0;
+        while i < count {
+            let pair = src[pos + 1 + (i >> 1)] as Int;
+            weights.push((pair >> (4 - 4 * (i & 1))) & 15);
+            i = i + 1;
+        }
+        return Result.Ok(next);
+    }
+    let stop = pos + 1 + tag;
+    if stop > end { return Result.Err(CompressError.CorruptInput("short Zstd weights")); }
+    let mut table: List<Int> = List.new();
+    let stream = z_distribution(src, pos + 1, stop, 6, 11, &mut table)?;
+    let mut bits = z_stream(src, stream, stop)?;
+    let log = z_log(table.len());
+    let mut a = z_pull(src, &mut bits, log)?;
+    let mut b = z_pull(src, &mut bits, log)?;
+    while weights.len() < 255 {
+        let cell = table[a];
+        weights.push(cell & 255);
+        if ((cell >> 8) & 15) > bits.at - bits.edge {
+            if weights.len() >= 255 { break; }
+            weights.push(table[b] & 255);
+            return Result.Ok(stop);
+        }
+        let next = z_transition(src, &mut bits, cell)?;
+        a = b;
+        b = next;
+    }
+    Result.Err(CompressError.CorruptInput("too many Zstd weights"))
+}
+
+fn z_tree(src: &[Byte], pos: Int, end: Int, tree: &mut List<Int>) -> Result<Int, CompressError> {
+    let mut weights: List<Int> = List.new();
+    let next = z_weights(src, pos, end, &mut weights)?;
+    let mut sum = 0;
+    let mut i = 0;
+    while i < weights.len() {
+        let w = weights[i];
+        if w > 11 { return Result.Err(CompressError.CorruptInput("invalid Zstd weight")); }
+        if w > 0 { sum = sum + (1 << (w - 1)); }
+        i = i + 1;
+    }
+    let depth = z_log(sum) + 1;
+    let rest = (1 << depth) - sum;
+    if sum == 0 || depth > 11 || (rest & (rest - 1)) != 0 {
+        return Result.Err(CompressError.CorruptInput("incomplete Zstd tree"));
+    }
+    weights.push(z_log(rest) + 1);
+    tree.clear();
+    let mut rank = 1;
+    while rank <= depth {
+        i = 0;
+        while i < weights.len() {
+            if weights[i] == rank {
+                let mut span = 1 << (rank - 1);
+                while span > 0 {
+                    tree.push(((depth + 1 - rank) << 8) | i);
+                    span = span - 1;
+                }
+            }
+            i = i + 1;
+        }
+        if rank == 1 && (tree.len() < 2 || (tree.len() & 1) != 0) {
+            return Result.Err(CompressError.CorruptInput("invalid Zstd tree depth"));
+        }
+        rank = rank + 1;
+    }
+    Result.Ok(next)
+}
+
+fn z_huffman(src: &[Byte], pos: Int, end: Int, count: Int, tree: &List<Int>,
+             literals: &mut List<Byte>) -> Result<(), CompressError> {
+    let mut bits = z_stream(src, pos, end)?;
+    let depth = z_log(tree.len());
+    let mut i = 0;
+    while i < count {
+        let left = bits.at - bits.edge;
+        let take = if left < depth { left } else { depth };
+        let index = z_peek(src, bits.at - take, take) << (depth - take);
+        let entry = tree[index];
+        let width = entry >> 8;
+        if width > left { return Result.Err(CompressError.CorruptInput("short Zstd literals")); }
+        literals.push((entry & 255) as Byte);
+        bits.at = bits.at - width;
+        i = i + 1;
+    }
+    if bits.at != bits.edge { return Result.Err(CompressError.CorruptInput("unused Zstd literal bits")); }
+    Result.Ok(())
+}
+
+// An active caller budget can be tighter than the block size limit.
+fn z_excess(limit: Int) -> Result<Int, CompressError> {
+    if limit > 0 { return Result.Err(CompressError.OutputTooLarge { limit: limit }); }
+    Result.Err(CompressError.CorruptInput("Zstd literals exceed block"))
+}
+
+fn z_literals(src: &[Byte], pos: Int, end: Int, room: Int, limit: Int, tree: &mut List<Int>,
+              literals: &mut List<Byte>) -> Result<Int, CompressError> {
+    if pos >= end { return Result.Err(CompressError.CorruptInput("missing Zstd literals")); }
+    let first = src[pos] as Int;
+    let kind = first & 3;
+    let form = (first >> 2) & 3;
+    if kind < 2 {
+        let bytes = if (form & 1) == 0 { 1 } else { (form >> 1) + 2 };
+        if bytes > end - pos { return Result.Err(CompressError.CorruptInput("short Zstd literal header")); }
+        let count = z_le(src, pos, bytes) >> (if bytes == 1 { 3 } else { 4 });
+        if count > room { return z_excess(limit); }
+        let start = pos + bytes;
+        let stop = start + (if kind == 0 { count } else { 1 });
+        if stop > end { return Result.Err(CompressError.CorruptInput("short Zstd raw literals")); }
+        if kind == 0 {
+            z_copy(src, start, stop, literals);
+        } else {
+            while literals.len() < count { literals.push(src[start]); }
+        }
+        return Result.Ok(stop);
+    }
+    let bytes = if form < 2 { 3 } else { form + 2 };
+    if bytes > end - pos { return Result.Err(CompressError.CorruptInput("short Zstd Huffman header")); }
+    let header = z_le(src, pos, bytes) >> 4;
+    let width = 4 * bytes - 2;
+    let count = header & ((1 << width) - 1);
+    let stop = pos + bytes + (header >> width);
+    if count > room { return z_excess(limit); }
+    if stop > end {
+        return Result.Err(CompressError.CorruptInput("bad Zstd compressed literal size"));
+    }
+    let mut start = pos + bytes;
+    if kind == 2 { start = z_tree(src, start, stop, tree)?; }
+    if tree.len() == 0 { return Result.Err(CompressError.CorruptInput("missing previous Zstd tree")); }
+    if form == 0 {
+        z_huffman(src, start, stop, count, tree, literals)?;
+    } else {
+        let part = (count + 3) >> 2;
+        if stop - start < 10 || part * 3 > count {
+            return Result.Err(CompressError.CorruptInput("invalid Zstd jump table"));
+        }
+        let mut stream = start + 6;
+        let mut i = 0;
+        while i < 3 {
+            let next = stream + z_le(src, start + 2 * i, 2);
+            if next > stop { return Result.Err(CompressError.CorruptInput("bad Zstd jump")); }
+            z_huffman(src, stream, next, part, tree, literals)?;
+            stream = next;
+            i = i + 1;
+        }
+        z_huffman(src, stream, stop, count - 3 * part, tree, literals)?;
+    }
+    Result.Ok(stop)
+}
+
+// Sequence alphabets, RFC 8878 §3.1.1.3.2. The length and offset
+// alphabets have different table size limits and predefined distributions.
+const Z_LL: Int = 0;
+const Z_OF: Int = 1;
+const Z_ML: Int = 2;
+
+fn z_default_count(kind: Int, symbol: Int) -> Int {
+    if kind == Z_LL {
+        if symbol == 0 { return 4; }
+        if symbol == 1 || symbol == 25 { return 3; }
+        if symbol >= 32 { return -1; }
+        if (symbol >= 13 && symbol <= 15) || symbol >= 27 { return 1; }
+        return 2;
+    }
+    if kind == Z_OF {
+        if symbol >= 24 { return -1; }
+        if symbol >= 6 && symbol <= 8 { return 2; }
+        return 1;
+    }
+    if symbol >= 46 { return -1; }
+    if symbol == 1 { return 4; }
+    if symbol == 2 { return 3; }
+    if symbol >= 3 && symbol <= 8 { return 2; }
+    1
+}
+
+fn z_table(src: &[Byte], pos: Int, end: Int, kind: Int, mode: Int, table: &mut List<Int>)
+    -> Result<Int, CompressError>
+{
+    let max_code = if kind == Z_LL { 35 } else if kind == Z_OF { 31 } else { 52 };
+    if mode == 0 {
+        let count = if kind == Z_OF { 29 } else { max_code + 1 };
+        let mut freq: List<Int> = List.new();
+        while freq.len() < count {
+            let n = z_default_count(kind, freq.len());
+            freq.push(n);
+        }
+        let log = if kind == Z_OF { 5 } else { 6 };
+        z_spread(&mut freq, log, table)?;
+    } else if mode == 1 {
+        if pos >= end || (src[pos] as Int) > max_code {
+            return Result.Err(CompressError.CorruptInput("bad Zstd sequence code"));
+        }
+        table.clear();
+        table.push(src[pos] as Int);
+        return Result.Ok(pos + 1);
+    } else if mode == 2 {
+        let max_log = if kind == Z_OF { 8 } else { 9 };
+        return z_distribution(src, pos, end, max_log, max_code, table);
+    } else if table.len() == 0 {
+        return Result.Err(CompressError.CorruptInput("missing previous Zstd FSE table"));
+    }
+    Result.Ok(pos)
+}
+
+fn z_ll_bits(code: Int) -> Int {
+    if code <= 15 { return 0; }
+    if code <= 19 { return 1; }
+    if code <= 24 { return 2 + ((code - 20) >> 1); }
+    code - 19
+}
+
+fn z_ll_base(code: Int) -> Int {
+    if code <= 15 { return code; }
+    if code <= 19 { return 16 + (code - 16) * 2; }
+    if code <= 21 { return 24 + (code - 20) * 4; }
+    if code <= 23 { return 32 + (code - 22) * 8; }
+    if code == 24 { return 48; }
+    1 << (code - 19)
+}
+
+fn z_ml_bits(code: Int) -> Int {
+    if code <= 31 { return 0; }
+    if code <= 35 { return 1; }
+    if code <= 42 { return 2 + ((code - 36) >> 1); }
+    code - 36
+}
+
+fn z_ml_base(code: Int) -> Int {
+    if code <= 31 { return code + 3; }
+    if code <= 35 { return 35 + (code - 32) * 2; }
+    if code <= 37 { return 43 + (code - 36) * 4; }
+    if code <= 39 { return 51 + (code - 38) * 8; }
+    if code <= 41 { return 67 + (code - 40) * 16; }
+    if code == 42 { return 99; }
+    (1 << (code - 36)) + 3
+}
+
+type ZHistory is { first: Int, second: Int, third: Int, start: Int };
+
+fn z_distance(hist: &mut ZHistory, offset: Int, ll: Int) -> Int {
+    let mut distance = offset - 3;
+    if offset <= 3 {
+        let repeat = offset + (if ll == 0 { 1 } else { 0 });
+        if repeat == 1 { return hist.first; }
+        if repeat == 2 {
+            distance = hist.second;
+            hist.second = hist.first;
+            hist.first = distance;
+            return distance;
+        }
+        distance = if repeat == 3 { hist.third } else { hist.first - 1 };
+    }
+    hist.third = hist.second;
+    hist.second = hist.first;
+    hist.first = distance;
+    distance
+}
+
+fn z_match_bytes(dict: &[Byte], start: Int, distance: Int, window: Int, size: Int,
+                 frame: &mut List<Byte>) -> Result<(), CompressError> {
+    if distance < 1 || distance - frame.len() > dict.len() - start ||
+        (frame.len() > window && distance > window) {
+        return Result.Err(CompressError.CorruptInput("invalid Zstd history distance"));
+    }
+    let mut i = 0;
+    while i < size {
+        let pos = frame.len() - distance;
+        let value = if pos < 0 { dict[dict.len() + pos] } else { frame[pos] };
+        frame.push(value);
+        i = i + 1;
+    }
+    Result.Ok(())
+}
+
+fn z_block(src: &[Byte], start: Int, end: Int, window: Int, room: Int, limit: Int,
+           dict: &[Byte], hist: &mut ZHistory, tree: &mut List<Int>,
+           lengths: &mut List<Int>, offsets: &mut List<Int>, matches: &mut List<Int>,
+           frame: &mut List<Byte>) -> Result<(), CompressError> {
+    let mut literals: List<Byte> = List.new();
+    let mut pos = z_literals(src, start, end, room, limit, tree, &mut literals)?;
+    if pos >= end { return Result.Err(CompressError.CorruptInput("missing Zstd sequence count")); }
+    let mut count = src[pos] as Int;
+    pos = pos + 1;
+    if count == 0 {
+        if pos != end { return Result.Err(CompressError.CorruptInput("trailing Zstd sequence bytes")); }
+        z_copy(literals.as_slice(), 0, literals.len(), frame);
+        return Result.Ok(());
+    }
+    if count == 255 {
+        if end - pos < 2 { return Result.Err(CompressError.CorruptInput("short Zstd sequence count")); }
+        count = 0x7f00 + z_le(src, pos, 2);
+        pos = pos + 2;
+    } else if count >= 128 {
+        if pos >= end { return Result.Err(CompressError.CorruptInput("short Zstd sequence count")); }
+        count = (count - 128) * 256 + (src[pos] as Int);
+        pos = pos + 1;
+    }
+    if count * 3 > room - literals.len() && limit > 0 {
+        return Result.Err(CompressError.OutputTooLarge { limit: limit });
+    }
+    if count == 0 || count * 3 > room - literals.len() || pos >= end || (src[pos] & 3_u8) != 0_u8 {
+        return Result.Err(CompressError.CorruptInput("bad Zstd sequence header"));
+    }
+    let flags = src[pos] as Int;
+    pos = z_table(src, pos + 1, end, Z_LL, flags >> 6, lengths)?;
+    pos = z_table(src, pos, end, Z_OF, (flags >> 4) & 3, offsets)?;
+    pos = z_table(src, pos, end, Z_ML, (flags >> 2) & 3, matches)?;
+    let mut bits = z_stream(src, pos, end)?;
+    let mut ls = z_pull(src, &mut bits, z_log(lengths.len()))?;
+    let mut os = z_pull(src, &mut bits, z_log(offsets.len()))?;
+    let mut ms = z_pull(src, &mut bits, z_log(matches.len()))?;
+    let mut available = room - literals.len();
+    let mut consumed = 0;
+    while count > 0 {
+        let lc = lengths[ls];
+        let oc = offsets[os];
+        let mc = matches[ms];
+        let offset = (1 << (oc & 255)) + z_pull(src, &mut bits, oc & 255)?;
+        let ml = z_ml_base(mc & 255) + z_pull(src, &mut bits, z_ml_bits(mc & 255))?;
+        let ll = z_ll_base(lc & 255) + z_pull(src, &mut bits, z_ll_bits(lc & 255))?;
+        if ml > available && limit > 0 {
+            return Result.Err(CompressError.OutputTooLarge { limit: limit });
+        }
+        if ll > literals.len() - consumed || ml > available {
+            return Result.Err(CompressError.CorruptInput("Zstd sequence exceeds block"));
+        }
+        z_copy(literals.as_slice(), consumed, consumed + ll, frame);
+        consumed = consumed + ll;
+        available = available - ml;
+        let distance = z_distance(hist, offset, ll);
+        z_match_bytes(dict, hist.start, distance, window, ml, frame)?;
+        count = count - 1;
+        if count != 0 {
+            ls = z_transition(src, &mut bits, lc)?;
+            ms = z_transition(src, &mut bits, mc)?;
+            os = z_transition(src, &mut bits, oc)?;
+        }
+    }
+    if bits.at != bits.edge { return Result.Err(CompressError.CorruptInput("unused Zstd sequence bits")); }
+    z_copy(literals.as_slice(), consumed, literals.len(), frame);
+    Result.Ok(())
+}
+
+// The entropy section of a trained dictionary is never history. A raw
+// dictionary starts at byte zero and has neither tables nor a dictionary ID.
+fn z_dictionary(dict: &[Byte], hist: &mut ZHistory, tree: &mut List<Int>,
+                lengths: &mut List<Int>, offsets: &mut List<Int>, matches: &mut List<Int>)
+    -> Result<Int, CompressError>
+{
+    if dict.len() < 4 || z_le(dict, 0, 4) != DICT_MAGIC { return Result.Ok(0); }
+    if dict.len() < 8 { return Result.Err(CompressError.DictionaryMismatch); }
+    let id = z_le(dict, 4, 4);
+    if id == 0 { return Result.Err(CompressError.DictionaryMismatch); }
+    let mut pos = z_tree(dict, 8, dict.len(), tree)?;
+    pos = z_table(dict, pos, dict.len(), Z_OF, 2, offsets)?;
+    pos = z_table(dict, pos, dict.len(), Z_ML, 2, matches)?;
+    pos = z_table(dict, pos, dict.len(), Z_LL, 2, lengths)?;
+    if dict.len() - pos < 12 { return Result.Err(CompressError.DictionaryMismatch); }
+    hist.start = pos + 12;
+    hist.first = z_le(dict, pos, 4);
+    hist.second = z_le(dict, pos + 4, 4);
+    hist.third = z_le(dict, pos + 8, 4);
+    let size = dict.len() - hist.start;
+    if hist.first < 1 || hist.second < 1 || hist.third < 1 ||
+        hist.first > size || hist.second > size || hist.third > size {
+        return Result.Err(CompressError.DictionaryMismatch);
+    }
+    Result.Ok(id)
+}
+
+fn z_frame(src: &[Byte], start: Int, dict: &[Byte], limit: Int, decoded: &mut List<Byte>)
+    -> Result<Int, CompressError>
+{
+    if start >= src.len() { return Result.Err(CompressError.CorruptInput("short Zstd descriptor")); }
+    let descriptor = src[start] as Int;
+    if (descriptor & 8) != 0 { return Result.Err(CompressError.CorruptInput("reserved Zstd frame bit")); }
+    let single = (descriptor & 32) != 0;
+    let dict_flag = descriptor & 3;
+    let dict_bytes = if dict_flag == 3 { 4 } else { dict_flag };
+    let size_bytes = if !single && descriptor < 64 { 0 } else { 1 << (descriptor >> 6) };
+    let mut pos = start + 1;
+    let mut window = 0;
+    if !single {
+        if pos >= src.len() { return Result.Err(CompressError.CorruptInput("missing Zstd window")); }
+        let wd = src[pos] as Int;
+        let base = 1 << (10 + (wd >> 3));
+        window = base + (base >> 3) * (wd & 7);
+        pos = pos + 1;
+    }
+    if dict_bytes + size_bytes > src.len() - pos {
+        return Result.Err(CompressError.CorruptInput("short Zstd frame header"));
+    }
+    let id = z_le(src, pos, dict_bytes);
+    pos = pos + dict_bytes;
+    let mut size = z_le(src, pos, size_bytes);
+    if size_bytes == 2 { size = size + 256; }
+    pos = pos + size_bytes;
+    if single { window = size; }
+    let budget = limit - decoded.len();
+    if size < 0 || size > budget { return Result.Err(CompressError.OutputTooLarge { limit: limit }); }
+    let mut hist = ZHistory { first: 1, second: 4, third: 8, start: 0 };
+    let mut tree: List<Int> = List.new();
+    let mut offsets: List<Int> = List.new();
+    let mut lengths: List<Int> = List.new();
+    let mut matches: List<Int> = List.new();
+    let actual_id = z_dictionary(dict, &mut hist, &mut tree, &mut lengths, &mut offsets, &mut matches)?;
+    if id != 0 && actual_id != id { return Result.Err(CompressError.DictionaryMismatch); }
+    let bound = if window < BLOCK_MAX { window } else { BLOCK_MAX };
+    let mut frame: List<Byte> = List.new();
+    let mut last = false;
+    while !last {
+        if src.len() - pos < 3 { return Result.Err(CompressError.CorruptInput("short Zstd block header")); }
+        let header = z_le(src, pos, 3);
+        pos = pos + 3;
+        last = (header & 1) != 0;
+        let kind = (header >> 1) & 3;
+        let length = header >> 3;
+        let stored = if kind == 1 { 1 } else { length };
+        if kind == 3 || length > bound || stored > src.len() - pos {
+            return Result.Err(CompressError.CorruptInput("invalid Zstd block"));
+        }
+        let remaining = budget - frame.len();
+        if kind < 2 && length > remaining {
+            return Result.Err(CompressError.OutputTooLarge { limit: limit });
+        }
+        if kind == 0 {
+            z_copy(src, pos, pos + length, &mut frame);
+        } else if kind == 1 {
+            let mut i = 0;
+            while i < length { frame.push(src[pos]); i = i + 1; }
+        } else {
+            let room = if remaining < bound { remaining } else { bound };
+            let active_limit = if remaining < bound { limit } else { 0 };
+            z_block(src, pos, pos + length, window, room, active_limit, dict, &mut hist, &mut tree,
+                    &mut lengths, &mut offsets, &mut matches, &mut frame)?;
+        }
+        pos = pos + stored;
+        if size_bytes > 0 && frame.len() > size {
+            return Result.Err(CompressError.CorruptInput("Zstd frame exceeds content size"));
+        }
+    }
+    if size_bytes > 0 && frame.len() != size {
+        return Result.Err(CompressError.CorruptInput("incorrect Zstd content size"));
+    }
+    if (descriptor & 4) != 0 {
+        if src.len() - pos < 4 { return Result.Err(CompressError.CorruptInput("missing Zstd checksum")); }
+        let checksum = xxh64(frame.as_slice(), 0_u64) & 0xffffffff_u64;
+        if checksum != (z_le(src, pos, 4) as UInt64) {
+            return Result.Err(CompressError.CorruptInput("Zstd checksum mismatch"));
+        }
+        pos = pos + 4;
+    }
+    z_copy(frame.as_slice(), 0, frame.len(), decoded);
+    Result.Ok(pos)
+}
+
+fn z_decode(src: &[Byte], dict: &[Byte], limit: Int, out: &mut List<Byte>)
+    -> Result<Int, CompressError>
+{
+    if limit <= 0 { return Result.Err(CompressError.OutputTooLarge { limit: limit }); }
+    if src.len() == 0 { return Result.Err(CompressError.CorruptInput("empty Zstd input")); }
+    let mut decoded: List<Byte> = List.new();
+    let mut pos = 0;
+    while pos < src.len() {
+        if src.len() - pos < 4 { return Result.Err(CompressError.CorruptInput("short Zstd magic")); }
+        let magic = z_le(src, pos, 4);
+        pos = pos + 4;
+        if magic == ZSTD_MAGIC {
+            pos = z_frame(src, pos, dict, limit, &mut decoded)?;
+        } else if (magic & 0xfffffff0) == 0x184d2a50 {
+            if src.len() - pos < 4 { return Result.Err(CompressError.CorruptInput("short Zstd skip size")); }
+            let skip = z_le(src, pos, 4);
+            pos = pos + 4;
+            if skip > src.len() - pos { return Result.Err(CompressError.CorruptInput("short Zstd skip data")); }
+            pos = pos + skip;
+        } else {
+            return Result.Err(CompressError.CorruptInput("invalid Zstd magic"));
+        }
+    }
+    if out.len().checked_add(decoded.len()) is Maybe.None {
+        return Result.Err(CompressError.OutputTooLarge { limit: limit });
+    }
+    z_copy(decoded.as_slice(), 0, decoded.len(), out);
+    Result.Ok(decoded.len())
+}
+
+// The encoder emits one LZ sequence per compressed block. Each sequence
+// alphabet then has a single RLE state. Literal bytes are stored directly.
+// Short matches never pay for a sequence header. Consecutive blocks share
+// the same history and therefore can refer to earlier blocks.
+fn z_write(n: Int, count: Int, out: &mut List<Byte>) {
+    let mut i = 0;
+    while i < count {
+        out.push(((n >> (8 * i)) & 255) as Byte);
+        i = i + 1;
+    }
+}
+
+fn z_put_match(src: &[Byte], start: Int, ll: Int, ml: Int, distance: Int,
+               last: Int, out: &mut List<Byte>) {
+    let mut lc = 0;
+    while lc < 35 && z_ll_base(lc + 1) <= ll { lc = lc + 1; }
+    let mut mc = 0;
+    while mc < 52 && z_ml_base(mc + 1) <= ml { mc = mc + 1; }
+    let oc = z_log(distance + 3);
+    let low = z_ll_bits(lc);
+    let high = low + z_ml_bits(mc);
+    let bits = (ll - z_ll_base(lc)) | ((ml - z_ml_base(mc)) << low) |
+        ((distance + 3) << high);
+    // The leading one of the biased distance doubles as the end marker.
+    let bytes = ((high + oc) >> 3) + 1;
+    let hdr = if ll < 32 { 1 } else if ll < 4096 { 2 } else { 3 };
+    let block_size = hdr + ll + 5 + bytes;
+    z_write((block_size << 3) | 4 | last, 3, out);
+    if hdr == 1 {
+        z_write(ll << 3, 1, out);
+    } else {
+        let form = if hdr == 2 { 4 } else { 12 };
+        z_write((ll << 4) | form, hdr, out);
+    }
+    z_copy(src, start, start + ll, out);
+    out.push(1_u8);
+    out.push(0x54_u8);
+    out.push(lc as Byte);
+    out.push(oc as Byte);
+    out.push(mc as Byte);
+    z_write(bits, bytes, out);
+}
+
+fn z_slot(src: &[Byte], pos: Int, mask: Int) -> Int {
+    let x = z_le(src, pos, 4);
+    ((x * 0x45d9f3b) >> 16) & mask
+}
+
+// Negative history positions designate dictionary content. The hash is
+// only a candidate selector. Every emitted match compares its source bytes.
+fn z_pack(src: &[Byte], dict: &[Byte], content: Int, level: Int, out: &mut List<Byte>) {
+    if src.len() == 0 { z_write(1, 3, out); return; }
+    let effort = if level < -131072 || level > 22 || level == 0 { 3 } else { level };
+    let capacity = if effort <= 0 { 1024 } else if effort <= 5 { 8192 } else { 65536 };
+    let stride = if effort < -64 { 64 } else if effort < 0 { -effort } else { 1 };
+    let mut width = 64;
+    while width < capacity && width < src.len() + (dict.len() - content) { width = width * 2; }
+    let mask = width - 1;
+    let mut slots: List<Int> = List.new();
+    while slots.len() < width { slots.push(src.len()); }
+    let mut i = content;
+    if dict.len() - i > 0x7fffffff { i = dict.len() - 0x7fffffff; }
+    while i + 4 <= dict.len() {
+        slots[z_slot(dict, i, mask)] = i - dict.len();
+        i = i + 1;
+    }
+    let mut start = 0;
+    while start < src.len() {
+        let end = if src.len() - start < BLOCK_MAX { src.len() } else { start + BLOCK_MAX };
+        let mut pos = start;
+        let mut ml = 0;
+        let mut distance = 0;
+        while pos + 20 <= end {
+            let key = z_slot(src, pos, mask);
+            let candidate = slots[key];
+            slots[key] = pos;
+            if candidate < pos && pos - candidate <= 0x7fffffff {
+                let mut count = 0;
+                while pos + count < end {
+                    let past = candidate + count;
+                    let value = if past < 0 { dict[dict.len() + past] } else { src[past] };
+                    if value != src[pos + count] { break; }
+                    count = count + 1;
+                }
+                if count >= 20 {
+                    ml = count;
+                    distance = pos - candidate;
+                    break;
+                }
+            }
+            pos = pos + stride;
+        }
+        if ml == 0 {
+            let last = if end == src.len() { 1 } else { 0 };
+            z_write(((end - start) << 3) | last, 3, out);
+            z_copy(src, start, end, out);
+            start = end;
+        } else {
+            let last = if pos + ml == src.len() { 1 } else { 0 };
+            if distance == 1 && pos == start + 1 {
+                z_write(((ml + 1) << 3) | 2 | last, 3, out);
+                out.push(src[start]);
+            } else {
+                z_put_match(src, start, pos - start, ml, distance, last, out);
+            }
+            start = pos + ml;
+        }
+    }
+}
+
+fn z_encode(src: &[Byte], dict: &[Byte], level: Int, out: &mut List<Byte>)
+    -> Result<Int, CompressError>
+{
+    // Each match saves at least its block header. Allow one raw block
+    // per full span and a final short raw block, plus the frame header.
+    let overhead = 20 + 3 * (src.len() / BLOCK_MAX);
+    let size_bound = match src.len().checked_add(overhead) {
+        Maybe.Some(n) => n,
+        Maybe.None => return Result.Err(CompressError.IoFailure("Zstd size overflow")),
+    };
+    if out.len().checked_add(size_bound) is Maybe.None {
+        return Result.Err(CompressError.IoFailure("Zstd output size overflow"));
+    }
+    let mut hist = ZHistory { first: 1, second: 4, third: 8, start: 0 };
+    let mut tree: List<Int> = List.new();
+    let mut offsets: List<Int> = List.new();
+    let mut lengths: List<Int> = List.new();
+    let mut matches: List<Int> = List.new();
+    let id = z_dictionary(dict, &mut hist, &mut tree, &mut lengths, &mut offsets, &mut matches)?;
+    let base = out.len();
+    let dict_flag = if id == 0 { 0 } else { 3 };
+    let size_flag = if src.len() < 256 { 0 } else if src.len() < 65792 { 1 }
+        else if src.len() <= 0xffffffff { 2 } else { 3 };
+    z_write(ZSTD_MAGIC, 4, out);
+    out.push((32 | dict_flag | (size_flag << 6)) as Byte);
+    if id != 0 { z_write(id, 4, out); }
+    let size = if size_flag == 1 { src.len() - 256 } else { src.len() };
+    z_write(size, 1 << size_flag, out);
+    z_pack(src, dict, hist.start, level, out);
+    Result.Ok(out.len() - base)
 }

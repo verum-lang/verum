@@ -1,0 +1,124 @@
+// Independent input frames from Zstandard 1.5.7. The encoder vector
+// below was separately decoded with that implementation.
+mount core.compress.{Algorithm, CompressError, decode, encode};
+mount core.compress.mod_zstd.Zstd;
+
+@test
+fn test_zstd_checksum_and_rollback() {
+    // "abcd" repeated 20 times. Check every proper prefix including
+    // incomplete checksums and missing sequence-stream end marks.
+    let mut src: List<Byte> = [
+        40_u8, 181_u8, 47_u8, 253_u8, 36_u8, 80_u8, 85_u8, 0_u8, 0_u8,
+        32_u8, 97_u8, 98_u8, 99_u8, 100_u8, 1_u8, 0_u8, 57_u8, 234_u8,
+        136_u8, 189_u8, 59_u8, 28_u8, 143_u8,
+    ];
+    let mut dst: List<Byte> = [207_u8];
+    let mut i = 0;
+    while i < src.len() {
+        let prefix = Zstd.decode(&src[0..i], 80, &mut dst);
+        assert(prefix is Result.Err(_));
+        assert_eq(dst.len(), 1);
+        i = i + 1;
+    }
+    assert_eq(decode(Algorithm.Zstd, src.as_slice(), 80, &mut dst).unwrap(), 80);
+    assert_eq(dst.len(), 81);
+    src[22] = 142_u8;
+    assert(Zstd.decode(src.as_slice(), 80, &mut dst) is Result.Err(CompressError.CorruptInput(_)));
+    assert_eq(dst.len(), 81);
+    assert_eq(dst[0], 207_u8);
+    i = 0;
+    while i < 80 {
+        assert_eq(dst[i + 1], (97 + (i % 4)) as Byte);
+        i = i + 1;
+    }
+}
+
+@test
+fn test_zstd_dictionary_history() {
+    let dict: List<Byte> = [
+        97_u8, 98_u8, 99_u8, 100_u8, 101_u8, 102_u8, 103_u8, 104_u8, 105_u8,
+        106_u8, 107_u8, 108_u8, 109_u8, 110_u8, 111_u8, 112_u8, 113_u8, 114_u8,
+        115_u8, 116_u8, 117_u8, 118_u8, 119_u8, 120_u8, 121_u8, 122_u8,
+        48_u8, 49_u8, 50_u8, 51_u8, 52_u8, 53_u8, 54_u8, 55_u8, 56_u8, 57_u8,
+    ];
+    let src: List<Byte> = [
+        40_u8, 181_u8, 47_u8, 253_u8, 32_u8, 36_u8, 53_u8, 0_u8, 0_u8,
+        0_u8, 1_u8, 0_u8, 15_u8, 169_u8, 128_u8,
+    ];
+    let mut dst: List<Byte> = List.new();
+    assert(Zstd.decode(src.as_slice(), 36, &mut dst) is Result.Err(_));
+    assert_eq(Zstd.decode_with_dict(src.as_slice(), dict.as_slice(), 36, &mut dst).unwrap(), 36);
+    // Previously appended bytes cannot stand in for the dictionary.
+    assert(Zstd.decode(src.as_slice(), 36, &mut dst) is Result.Err(_));
+    let mut compressed: List<Byte> = List.new();
+    let count = Zstd.encode_with_dict(dict.as_slice(), dict.as_slice(), 3, &mut compressed).unwrap();
+    assert(count < dict.len());
+    assert(Zstd.decode(compressed.as_slice(), 36, &mut dst) is Result.Err(_));
+    let n = Zstd.decode_with_dict(compressed.as_slice(), dict.as_slice(), 36, &mut dst).unwrap();
+    assert_eq(n, 36);
+    assert_eq(dst.len(), 72);
+    let mut i = 0;
+    while i < dst.len() { assert_eq(dst[i], dict[i % 36]); i = i + 1; }
+    let tagged: List<Byte> = [40_u8, 181_u8, 47_u8, 253_u8, 33_u8, 1_u8, 0_u8, 1_u8, 0_u8, 0_u8];
+    assert(Zstd.decode(tagged.as_slice(), 36, &mut dst) is Result.Err(CompressError.DictionaryMismatch));
+    assert_eq(dst.len(), 72);
+}
+
+@test
+fn test_zstd_concatenation_and_budget() {
+    let src: List<Byte> = [
+        40_u8, 181_u8, 47_u8, 253_u8, 0_u8, 0_u8, 67_u8, 0_u8, 0_u8, 1_u8,
+        80_u8, 42_u8, 77_u8, 24_u8, 1_u8, 0_u8, 0_u8, 0_u8, 42_u8,
+        40_u8, 181_u8, 47_u8, 253_u8, 32_u8, 1_u8, 9_u8, 0_u8, 0_u8, 2_u8,
+    ];
+    let mut dst: List<Byte> = [77_u8];
+    match Zstd.decode(src.as_slice(), 8, &mut dst) {
+        Result.Err(CompressError.OutputTooLarge { limit }) => assert_eq(limit, 8),
+        _ => panic("ignored cumulative Zstd output limit"),
+    };
+    assert_eq(dst.len(), 1);
+    assert_eq(Zstd.decode(src.as_slice(), 9, &mut dst).unwrap(), 9);
+    assert_eq(dst.len(), 10);
+    assert_eq(dst[0], 77_u8);
+    assert_eq(dst[8], 1_u8);
+    assert_eq(dst[9], 2_u8);
+}
+
+@test
+fn test_zstd_encoder() {
+    let mut data: List<Byte> = List.new();
+    let mut i = 0;
+    while i < 98 { data.push((97 + (i % 7)) as Byte); i = i + 1; }
+    let mut dst: List<Byte> = [61_u8];
+    let count = encode(Algorithm.Zstd, data.as_slice(), 3, &mut dst).unwrap();
+    let expected: List<Byte> = [
+        40_u8, 181_u8, 47_u8, 253_u8, 32_u8, 98_u8, 117_u8, 0_u8, 0_u8, 56_u8,
+        97_u8, 98_u8, 99_u8, 100_u8, 101_u8, 102_u8, 103_u8, 1_u8, 84_u8,
+        7_u8, 3_u8, 41_u8, 168_u8,
+    ];
+    assert_eq(count, expected.len());
+    assert_eq(dst.len(), count + 1);
+    assert_eq(dst[0], 61_u8);
+    i = 0;
+    while i < count { assert_eq(dst[i + 1], expected[i]); i = i + 1; }
+}
+
+@test
+fn test_zstd_huffman() {
+    // Checksummed frame with FSE-coded Huffman weights and two sequences.
+    let src: List<Byte> = [
+        40_u8, 181_u8, 47_u8, 253_u8, 100_u8, 209_u8, 0_u8, 53_u8, 2_u8, 0_u8,
+        34_u8, 133_u8, 14_u8, 17_u8, 176_u8, 37_u8, 109_u8, 178_u8, 103_u8, 167_u8,
+        116_u8, 150_u8, 12_u8, 145_u8, 148_u8, 147_u8, 84_u8, 168_u8, 76_u8, 9_u8,
+        68_u8, 231_u8, 202_u8, 49_u8, 244_u8, 184_u8, 42_u8, 18_u8, 73_u8, 87_u8,
+        220_u8, 20_u8, 48_u8, 57_u8, 162_u8, 132_u8, 182_u8, 146_u8, 249_u8, 125_u8,
+        160_u8, 4_u8, 61_u8, 215_u8, 79_u8, 24_u8, 152_u8, 67_u8, 135_u8, 155_u8,
+        167_u8, 108_u8, 168_u8, 124_u8, 149_u8, 33_u8, 236_u8, 244_u8, 213_u8, 23_u8,
+        201_u8, 2_u8, 0_u8, 226_u8, 192_u8, 160_u8, 26_u8, 39_u8, 46_u8, 80_u8,
+        63_u8, 85_u8, 12_u8, 185_u8,
+    ];
+    let mut dst: List<Byte> = List.new();
+    assert_eq(Zstd.decode(src.as_slice(), 465, &mut dst).unwrap(), 465);
+    let mut i = 93;
+    while i < dst.len() { assert_eq(dst[i], dst[i - 93]); i = i + 1; }
+}

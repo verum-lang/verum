@@ -116,7 +116,7 @@ implement Lz4 {
 }
 
 fn lz4_encode_room(size: Int, overhead: Int, used: Int) -> Result<(), CompressError> {
-    let room = Int.max_value() - used;
+    let room: Int = Int.MAX - used;
     if size > room || overhead > room - size {
         return Result.Err(CompressError.OutputTooLarge { limit: room });
     }

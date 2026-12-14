@@ -1,4 +1,4 @@
-//! T1740: execute the production gzip decoder with its source CRC implementation.
+//! Exercise the compression codecs with their production checksum implementations.
 #![cfg(feature = "codegen")]
 use verum_ast::FileId;
 use verum_common::List;
@@ -9,6 +9,9 @@ use verum_vbc::interpreter::Interpreter;
 #[allow(dead_code)]
 #[path = "support/selected_stdlib.rs"]
 mod selected_stdlib;
+
+#[path = "support/checked_stdlib.rs"]
+mod checked_stdlib;
 
 fn run(caller: &str) {
     run_with_dispatch(caller, false);
@@ -24,7 +27,7 @@ fn run_with_dispatch(caller: &str, dispatch: bool) {
         ("base/maybe.vr", "Maybe Maybe<T>.unwrap"),
         ("base/result.vr", "Result Result<T,E>.unwrap"),
         ("base/protocols.vr", "Drop Clone"),
-        ("base/primitives.vr", "Int.checked_mul Clone@Byte.clone"),
+        ("base/primitives.vr", "Int.MAX Int.checked_mul Int.checked_add Clone@Byte.clone"),
         ("mem/allocator.vr", "AllocError"),
         ("collections/mod.vr", "List"),
         (
@@ -44,7 +47,7 @@ fn run_with_dispatch(caller: &str, dispatch: bool) {
                 "list_storage_resize slice_len null_ptr_mut slice_from_raw_parts"
             ),
         ),
-        ("intrinsics/arithmetic.vr", "checked_mul"),
+        ("intrinsics/arithmetic.vr", "checked_mul checked_add"),
         ("hash/checksum/crc32.vr", "*"),
         ("compress/mod_gzip.vr", "*"),
         (
@@ -59,6 +62,13 @@ fn run_with_dispatch(caller: &str, dispatch: bool) {
     let companions = [
         ("compress/mod_brotli.vr", "*"),
         ("compress/mod_zstd.vr", "*"),
+        (
+            "hash/fast/xxhash.vr",
+            concat!(
+                "PRIME64_1 PRIME64_2 PRIME64_3 PRIME64_4 PRIME64_5 round merge_round ",
+                "avalanche rotl64 read_u64_le read_u32_le finalize_tail xxh64"
+            ),
+        ),
         ("compress/mod_lz4.vr", "*"),
     ];
     let mut units: List<_> = dependencies
@@ -75,6 +85,7 @@ fn run_with_dispatch(caller: &str, dispatch: bool) {
     for unit in &mut units {
         verum_ast::prelude::inject_implicit_prelude_mount(unit);
     }
+    checked_stdlib::check_pure_declarations(&mut units);
     let modules: List<_> = units.iter().collect();
     let mut codegen = VbcCodegen::new();
     codegen.initialize();
@@ -101,6 +112,22 @@ fn run_with_dispatch(caller: &str, dispatch: bool) {
             .execute_function(entry)
             .unwrap_or_else(|error| panic!("{route}: {error:?}"));
     }
+}
+
+#[test]
+fn zstd_frames_history_and_output_limits() {
+    let client = concat!(
+        include_str!("../../../core-tests/compress/mod_zstd/unit_test.vr"),
+        r#"
+        fn main() {
+            test_zstd_checksum_and_rollback();
+            test_zstd_dictionary_history();
+            test_zstd_concatenation_and_budget();
+            test_zstd_encoder();
+            test_zstd_huffman();
+        }"#
+    );
+    run_with_dispatch(client, true);
 }
 
 #[test]
