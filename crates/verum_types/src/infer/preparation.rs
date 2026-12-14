@@ -286,7 +286,7 @@ impl TypeChecker {
             match &item.kind {
                 ItemKind::Const(decl) => self.pre_register_const(decl),
                 ItemKind::Static(decl) => {
-                    if let Ok(ty) = self.ast_to_type(&decl.ty) {
+                    if let Ok(ty) = self.declared_type(&decl.ty) {
                         self.pre_register_static(&decl.name.name, ty);
                     }
                 }

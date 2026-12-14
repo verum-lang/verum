@@ -268,7 +268,7 @@ impl TypeChecker {
             }
             ItemKind::Const(const_decl) => self.check_constant_declaration(const_decl, false),
             ItemKind::Static(static_decl) => {
-                let expected = self.ast_to_type(&static_decl.ty)?;
+                let expected = self.declared_type(&static_decl.ty)?;
 
                 // Register the static variable BEFORE checking the value expression.
                 // This prevents cascading "unbound variable" errors when the value
@@ -9407,14 +9407,16 @@ impl TypeChecker {
     ) -> Result<Option<Type>> {
         let annotation = ast.items.iter().find_map(|item| match &item.kind {
             verum_ast::ItemKind::Const(declaration) if declaration.name.name == const_name => {
-                Some(&declaration.ty)
+                Some((&declaration.ty, false))
             }
             verum_ast::ItemKind::Static(declaration) if declaration.name.name == const_name => {
-                Some(&declaration.ty)
+                Some((&declaration.ty, true))
             }
             _ => None,
         });
-        annotation.map(|ty| self.ast_to_type(ty)).transpose()
+        annotation.map(|(ty, is_static)| {
+            if is_static { self.declared_type(ty) } else { self.ast_to_type(ty) }
+        }).transpose()
     }
 
     /// Register a stdlib math function

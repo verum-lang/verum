@@ -1422,6 +1422,41 @@ fn indirect_or_mutable_bindings_cannot_borrow_an_environment_proof() {
 }
 
 #[test]
+fn snapshots_preserve_the_generic_sum_owner_and_its_payload_obligations() {
+    let protocol = "public type Drop is protocol { fn drop(&mut self); };";
+    let client = "mount provider.sample; fn check() { let required: fn(Int) -> Int = sample; }";
+    for (payload, cleanup, accepts) in [
+        ("Int", "", true),
+        ("&fn(Int) -> Int", "", true),
+        ("fn(Int) -> Int", "", false),
+        ("Token", "self.line = self.line + 1;", true),
+        ("Token", "pending_cleanup();", false),
+        ("Token", r#"@intrinsic("syscall0", 1);"#, false),
+    ] {
+        for (modifier, read) in [("", "STORED"), ("mut ", "unsafe { STORED }")] {
+            let provider = format!(r#"
+                mount core.base.protocols.Drop;
+                type Entry<T> is Empty | Full(T);
+                type Token is {{ line: Int }};
+                async fn pending_cleanup() {{}}
+                implement Drop for Token {{ fn drop(&mut self) {{ {cleanup} }} }}
+                static {modifier}STORED: Entry<{payload}> = Entry.Empty;
+                public fn sample(line: Int) -> Int {{
+                    let snapshot = {read};
+                    line
+                }}
+            "#);
+            let graph = registry(&[
+                ("core.base.protocols", protocol),
+                ("provider", &provider),
+                ("client", client),
+            ]);
+            assert_callback_check(graph, accepts, &provider);
+        }
+    }
+}
+
+#[test]
 fn synchronous_invocation_does_not_authorize_retiring_an_erased_environment() {
     let provider = r#"
         public type Owner is { callback: fn(Int) -> Int };
