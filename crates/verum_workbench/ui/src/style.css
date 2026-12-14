@@ -1548,6 +1548,15 @@ dialog input {
 .settings-section dl { grid-column: 1 / -1; display: grid; grid-template-columns: auto minmax(0, 1fr); gap: var(--space-2) var(--space-4); margin: 0; font-size: 11px; }
 .settings-section dt { color: var(--muted); }
 .settings-section dd { margin: 0; overflow-wrap: anywhere; }
+.stdlib-report dl { grid-template-columns: minmax(0, 26%) minmax(0, 1fr); }
+.stdlib-report dt, .stdlib-report button { overflow-wrap: anywhere; white-space: normal; }
+.stdlib-report summary { cursor: pointer; padding-block: 3px; }
+.stdlib-report details p { margin: 4px 0 10px var(--space-3); }
+.stdlib-report button { margin-bottom: 4px; }
+@media (max-width: 540px) {
+  .stdlib-report dl { grid-template-columns: minmax(0, 1fr); }
+  .stdlib-report dd { margin-bottom: var(--space-2); }
+}
 .stdlib-report-filter { flex-wrap: wrap; margin-block: 7px 12px; }
 .stdlib-report-filter input { flex: 1 1 18ch; margin: 0; }
 .control-tooltip { position: fixed; z-index: 100; pointer-events: none; width: max-content; max-width: min(320px, calc(100vw - 16px)); padding: 5px var(--space-2); border: 1px solid var(--border); border-radius: 4px; background: var(--surface); color: var(--text); font-size: 11px; font-weight: 400; line-height: 1.5; box-shadow: 0 3px 12px #0002; }

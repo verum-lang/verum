@@ -151,45 +151,151 @@ function showOperations(listing: HTMLElement, report: Report) {
   filter();
 }
 
-export function stdlibReportSection() {
-  const section = element('section'), heading = element('h3', m('Standard library report'));
-  section.className = 'settings-section';
-  heading.id = 'stdlib-report-title';
-  section.setAttribute('aria-labelledby', heading.id);
-  const fields = element('dl'), input = element('input'), name = element('label', m('Local file'));
-  input.type = 'file';
-  input.id = 'stdlib-report-file';
-  name.setAttribute('for', input.id);
-  const help = element('p', m('Choose a build log or the JSON from [stdlib-unavailable]. The file stays in this browser. The report describes that build only.'));
-  help.id = 'stdlib-report-help';
-  input.setAttribute('aria-describedby', help.id);
-  const fileLabel = element('dt'), file = element('dd');
-  fileLabel.append(name);
-  file.append(input, help);
-  const status = element('dd', m('No report selected.'));
-  status.setAttribute('role', 'status');
-  status.setAttribute('aria-atomic', 'true');
-  const operations = element('dt', m('Operations')), listing = element('dd');
-  operations.hidden = listing.hidden = true;
-  fields.append(fileLabel, file, element('dt', m('Status')), status, operations, listing);
-  section.append(heading, fields);
+type Site = Omit<Operation, 'offset'>;
+type Entry = Site & { count: number };
 
+function compareReports(previous: Report, current: Report) {
+  // Offsets are local to a build. Count repeated calls without guessing
+  // which occurrence moved or disappeared when the offsets changed.
+  const sites = new Map<string, Site & { previous: number; current: number }>();
+  for (const [side, report] of [['previous', previous], ['current', current]] as const) {
+    for (const [module, rows] of report.rows) {
+      for (const { function: fn, operation } of rows) {
+        const key = JSON.stringify([module, fn, operation]);
+        const site = sites.get(key) ?? { module, function: fn, operation, previous: 0, current: 0 };
+        site[side]++;
+        sites.set(key, site);
+      }
+    }
+  }
+  const added: Entry[] = [], removed: Entry[] = [], remaining: Entry[] = [];
+  for (const { previous: before, current: after, ...site } of sites.values()) {
+    const common = Math.min(before, after);
+    if (common) remaining.push({ ...site, count: common });
+    if (after > before) added.push({ ...site, count: after - before });
+    if (before > after) removed.push({ ...site, count: before - after });
+  }
+  return { added, removed, remaining };
+}
+
+function showComparison(listing: HTMLElement, previous: Report, current: Report) {
+  const { added, removed, remaining } = compareReports(previous, current);
+  const total = element('p', m('Affected modules: {before} → {after}. Reported sites: {old} → {now}.', {
+    before: previous.rows.size, after: current.rows.size, old: previous.count, now: current.count,
+  }));
+  listing.append(total);
+  function group(title: Content, entries: Entry[]) {
+    const caption = m('{title} · Sites: {sites} · Modules: {modules}', {
+      title, sites: entries.reduce((sum, row) => sum + row.count, 0),
+      modules: new Set(entries.map(row => row.module)).size,
+    });
+    if (!entries.length) { listing.append(element('div', caption)); return; }
+    const details = element('details');
+    details.append(element('summary', caption));
+    for (const row of entries) {
+      const item = element('p');
+      item.append(element('code', row.module), element('br'), element('code', row.function),
+        element('br'), element('code', row.operation), ' ', element('span', m('×{count}', { count: row.count })));
+      details.append(item);
+    }
+    listing.append(details);
+  }
+  group(m('Added'), added);
+  group(m('No longer listed'), removed);
+  group(m('Still listed'), remaining);
+  listing.append(element('p', m('Counts use the module, function and operation, ignoring byte offsets. These reports alone cannot establish language readiness.')));
+}
+
+// Each file picker has its own revision. Invalidate its contribution before
+// awaiting I/O, including on read errors and explicit removal.
+function bindPicker(input: HTMLInputElement, status: HTMLElement, update: (report?: Report) => void, clear?: HTMLButtonElement) {
   let request = 0;
-  input.addEventListener('change', async () => {
-    const sequence = ++request, selected = input.files?.[0];
-    operations.hidden = listing.hidden = true;
-    listing.replaceChildren();
-    if (!selected) { setText(status, m('No report selected.')); return; }
+  async function select(file?: File) {
+    const sequence = ++request;
+    update();
+    if (!file) {
+      clear?.remove();
+      setText(status, m('No report selected.'));
+      return;
+    }
+    if (clear) input.after(clear);
     setText(status, m('Reading report…'));
-    const result = await readReport(selected);
+    const result = await readReport(file);
     if (sequence !== request) return;
     if (typeof result === 'string') { setText(status, messages[result]); return; }
-    if (!result.count) { setText(status, m('The producer listed no unavailable operations for this build.')); return; }
-    setText(status, m('Affected modules: {modules}. Unavailable operations: {operations}.', {
+    setText(status, result.count ? m('Affected modules: {modules}. Unavailable operations: {operations}.', {
       modules: result.rows.size, operations: result.count,
-    }));
-    showOperations(listing, result);
-    operations.hidden = listing.hidden = false;
+    }) : m('The producer listed no unavailable operations for this build.'));
+    update(result);
+  }
+  input.addEventListener('change', () => select(input.files?.[0]));
+  clear?.addEventListener('click', () => {
+    input.value = '';
+    select();
+    input.focus();
   });
+}
+
+export function stdlibReportSection() {
+  const section = element('section'), heading = element('h3', m('Standard library report'));
+  section.className = 'settings-section stdlib-report';
+  heading.id = 'stdlib-report-title';
+  section.setAttribute('aria-labelledby', heading.id);
+  const fields = element('dl');
+  const help = element('p', m('Choose a build log or the JSON from [stdlib-unavailable]. The file stays in this browser. The report describes that build only.'));
+  help.id = 'stdlib-report-help';
+
+  function picker(id: string, label: Content) {
+    const name = element('label', label), input = element('input');
+    name.id = id + '-label';
+    name.setAttribute('for', id);
+    input.type = 'file';
+    input.id = id;
+    const term = element('dt'), value = element('dd'), status = element('div', m('No report selected.'));
+    status.id = id + '-status';
+    status.setAttribute('role', 'status');
+    status.setAttribute('aria-labelledby', name.id);
+    status.setAttribute('aria-atomic', 'true');
+    input.setAttribute('aria-describedby', status.id);
+    term.append(name);
+    value.append(input, status);
+    fields.append(term, value);
+    return { input, status };
+  }
+
+  const current = picker('stdlib-report-file', m('Local file'));
+  current.input.after(help);
+  current.input.setAttribute('aria-describedby', help.id);
+  const previous = picker('stdlib-report-previous', m('Previous report (optional)'));
+  const clear = element('button', m('Remove previous report'));
+  clear.type = 'button';
+  clear.className = 'button';
+
+  const changes = element('dt', m('Comparison')), comparison = element('dd');
+  changes.id = 'stdlib-report-changes';
+  comparison.id = 'stdlib-report-comparison';
+  comparison.setAttribute('aria-labelledby', changes.id);
+  const operations = element('dt', m('Current operations')), listing = element('dd');
+  operations.hidden = listing.hidden = changes.hidden = comparison.hidden = true;
+  fields.append(changes, comparison, operations, listing);
+  section.append(heading, fields);
+
+  let before: Report | undefined, after: Report | undefined;
+  function compare() {
+    comparison.replaceChildren();
+    changes.hidden = comparison.hidden = !before || !after;
+    if (before && after) showComparison(comparison, before, after);
+  }
+  bindPicker(current.input, current.status, report => {
+    after = report;
+    listing.replaceChildren();
+    operations.hidden = listing.hidden = !report?.count;
+    if (report?.count) showOperations(listing, report);
+    compare();
+  });
+  bindPicker(previous.input, previous.status, report => {
+    before = report;
+    compare();
+  }, clear);
   return section;
 }
