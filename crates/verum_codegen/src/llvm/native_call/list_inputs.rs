@@ -37,7 +37,7 @@ fn edge(item: &Obligation) -> Option<(usize, usize, Reg, Reg)> {
     }
 }
 
-// Expand each selected body at most once in each direction. Unknown and
+// Expand each selected body at most once. Unknown and
 // indirect users are never removed from the subsequent physical-use check.
 fn closure(seeds: List<u32>, adjacent: Map<u32, List<u32>>) -> Set<u32> {
     let mut pending = seeds;
@@ -201,21 +201,20 @@ impl<'ctx> NativeCallAuthority<'ctx> {
                 }
             }
         }
-        let mut down = Map::<_, List<_>>::new();
-        let mut up = Map::<_, List<_>>::new();
+        let mut neighbors = Map::<_, List<_>>::new();
         for (&caller, outgoing) in calls.iter() {
             for (target, _) in outgoing {
                 if eligible.contains_key(target) {
-                    down.entry(caller).or_default().push(*target);
-                    up.entry(*target).or_default().push(caller);
+                    neighbors.entry(caller).or_default().push(*target);
+                    neighbors.entry(*target).or_default().push(caller);
                 }
             }
         }
-        // Start from the selected helpers of the mixed region. Only their
-        // transitive byte-List consumers and the callers reaching those
-        // consumers can require another local object.
-        let consumers = closure(seeds, down);
-        let needed = closure(consumers.into_iter().collect(), up);
+        // A newly reached caller may forward the loan to a sibling
+        // consumer, which may have other callers of its own. Compute
+        // the connected component before adapting any argument. Edges
+        // select candidates only. Every operand still needs its own proof.
+        let needed = closure(seeds, neighbors);
         let mut budget = 65_536usize;
         let builder = context.create_builder();
         let mut callers: List<_> = self

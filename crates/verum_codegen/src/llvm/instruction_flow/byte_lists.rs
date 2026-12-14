@@ -405,7 +405,7 @@ impl Region {
                 // A shared dynamic view reads the object's backing storage.
                 // It never projects from the caller's register cell. Require
                 // the emitted object read as well as the VBC borrow mode.
-                if !matches!(self.source, Source::Parameter { .. })
+                if matches!(self.source, Source::Local { mixed: true, .. })
                     || cursor != operands.len()
                     || layout.stride != 0
                     || layout.access != ProjectionAccess::Shared

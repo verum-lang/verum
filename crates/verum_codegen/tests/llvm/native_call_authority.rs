@@ -832,8 +832,14 @@ fn independent_list_loans_follow_the_selected_call_graph() {
             if input.len() > 0 { let byte = input[0]; }
             input.measured();
         }
+        fn sibling(input: &mut List<Byte>) -> Int { input.len() }
+        fn other_owner() -> Int {
+            let mut another: List<Byte> = List.new();
+            sibling(&mut another)
+        }
         fn route(flag: Bool, input: &mut List<Byte>) {
             if flag { shared(input); } else { observe(input); }
+            sibling(input);
         }
         fn independently(flag: Bool) {
             let mut owned: List<Byte> = List.new();
@@ -844,6 +850,7 @@ fn independent_list_loans_follow_the_selected_call_graph() {
             let mut output: List<Byte> = List.new();
             shared(&mut output);
             independently(false);
+            other_owner();
             output.len()
         }
     "#;
@@ -863,6 +870,14 @@ fn independent_list_loans_follow_the_selected_call_graph() {
         Ok::<_, LlvmLoweringError>(lower)
     };
     let lowered = lower(&image).expect("all incoming List calls have independent owners");
+    // Reaching shared, then route, then sibling and its other caller
+    // requires alternating between callers and callees. The other
+    // owner has no direct edge to shared or the original mixed region.
+    let other = lowered.module().get_function("core.collections.list.other_owner").unwrap();
+    let sibling = lowered.module().get_function("core.collections.list.sibling").unwrap();
+    assert!(other.get_basic_blocks().iter().flat_map(|b| b.get_instructions())
+        .filter_map(|inst| CallSiteValue::try_from(inst).ok())
+        .any(|call| call.get_called_fn_value() == Some(sibling)));
     let function = lowered
         .module()
         .get_function("core.collections.list.independently")
