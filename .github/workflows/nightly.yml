@@ -85,7 +85,7 @@ jobs:
         run: |
           unset VERUM_FIELD_GUESS_LEGACY VERUM_FIELD_GUESS_PERMISSIVE
           target/release/verum stdlib precompile \
-            --stdlib-path core -o /tmp/nightly-bake.vbca > /tmp/bake.log 2>&1 || {
+            --verbose --stdlib-path core -o /tmp/nightly-bake.vbca > /tmp/bake.log 2>&1 || {
               tail -n 50 /tmp/bake.log
               exit 1
             }

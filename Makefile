@@ -50,7 +50,7 @@ check-stdlib-proofs: ## Gate (T0230): stdlib theorem-proof ratchet — clean fil
 STDLIB_CHECKS := $(dir $(abspath $(firstword $(MAKEFILE_LIST))))scripts/ci
 
 .PHONY: check-bake-diagnostics
-check-bake-diagnostics: ## Gate (T0723): FIELD-GUESS + panic-stub counts in a bake log
+check-bake-diagnostics: ## Gate (T0723): Check field guesses, panic stubs and unavailable stdlib operations
 	@test -n "$(BAKE_LOG)" || { echo "usage: make check-bake-diagnostics BAKE_LOG=<path>"; exit 2; }
 	python3 "$(STDLIB_CHECKS)/check_bake_diagnostics.py" --self-test
 	python3 "$(STDLIB_CHECKS)/check_bake_diagnostics.py" "$(BAKE_LOG)" --check

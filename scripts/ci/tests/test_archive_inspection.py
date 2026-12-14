@@ -16,6 +16,22 @@ PANIC = CI / "check_archive_panic_stubs.py"
 MIB = 1024 * 1024
 REPORT = dict(is_stdlib=True, module_count=2, modules_scanned=2,
               string_count=5, match_count=0, matches=[])
+BOOTSTRAP = "verum_stdlib_precompiler: 3 modules, 12 functions in 1.234s, 1234 bytes\n"
+CLI_BANNER = "         \x1b[1;36m-->\x1b[0m Precompiling stdlib to VBC archive\n"
+CLI_TOTALS = ("\x1b[1mModules compiled\x1b[0m 3\nFunctions compiled 12\n"
+              "Archive size 1234 bytes\n    Duration 1.23s\n")
+CLI_COUNT = "\x1b[1mModules with unavailable operations\x1b[0m {}\n"
+# Three source sites exercise the count of two distinct lexical owners.
+SITES = [
+    dict(function="first", module="core.alpha", offset=17, operation='@intrinsic("test.first")'),
+    dict(function="second", module="core.alpha", offset=43, operation='@intrinsic("test.second")'),
+    dict(function="third", module="core.beta", offset=19, operation="@builtin_missing"),
+]
+
+
+def roster(affected, operations):
+    report = dict(affected_modules=affected, operations=operations)
+    return "[stdlib-unavailable] " + json.dumps(report, separators=(",", ":")) + "\n"
 
 
 class ArchiveInspectionTests(unittest.TestCase):
@@ -138,7 +154,7 @@ class ArchiveInspectionTests(unittest.TestCase):
 
     def test_completed_bake_refuses_even_previously_allowed_skips(self):
         log = self.cwd / "complete bake.log"
-        summary = "verum_stdlib_precompiler: 3 modules, 12 functions in 1.234s, 1234 bytes\n"
+        summary = roster(0, []) + BOOTSTRAP
         for warning, status, message in (
             ("", 0, "stubbed function(s): 0"),
             ("[lenient] SKIP top-level fn id_geometric: missing body", 1, "NEW id_geometric"),
@@ -150,6 +166,66 @@ class ArchiveInspectionTests(unittest.TestCase):
             result = self.command(sys.executable, CI / "check_bake_diagnostics.py", log, "--check")
             self.assertEqual(result.returncode, status, result.stdout)
             self.assertIn(message, result.stdout)
+
+    def bake(self, text, check):
+        log = self.cwd / "precompile diagnostics.log"
+        log.write_text(text, encoding="utf-8")
+        args = ["--check"] if check else []
+        return self.command(sys.executable, CI / "check_bake_diagnostics.py", log, *args)
+
+    def test_unavailable_modules_fail_the_gate_but_allow_inspection(self):
+        for affected, operations in ((0, []), (2, SITES)):
+            report = roster(affected, operations)
+            cli = CLI_BANNER + CLI_TOTALS + CLI_COUNT.format(affected)
+            plain = cli.replace("\x1b[1;36m", "").replace("\x1b[1m", "").replace("\x1b[0m", "")
+            for producer, text in (
+                ("bootstrap", report + BOOTSTRAP),
+                ("cli", cli),
+                ("cli without colour", plain),
+                ("verbose cli", cli + report),
+            ):
+                for check in (False, True):
+                    with self.subTest(producer=producer, affected=affected, check=check):
+                        result = self.bake(text, check)
+                        expected = 1 if check and affected else 0
+                        self.assertEqual(result.returncode, expected, result.stdout)
+                        if affected:
+                            self.assertIn("unavailable", result.stdout.lower())
+                            self.assertRegex(result.stdout, rf"\b{affected}\b")
+
+    def test_bake_requires_one_complete_consistent_availability_report(self):
+        clean = roster(0, [])
+        failures = roster(2, SITES)
+        cli = CLI_BANNER + CLI_TOTALS
+        count = CLI_COUNT.format(0)
+        for reason, text in (
+            ("missing bootstrap report", BOOTSTRAP),
+            ("missing bootstrap totals", clean),
+            ("late bootstrap report", BOOTSTRAP + clean),
+            ("duplicate bootstrap report", clean + clean + BOOTSTRAP),
+            ("duplicate bootstrap totals", clean + BOOTSTRAP + BOOTSTRAP),
+            ("malformed JSON", "[stdlib-unavailable] {\n" + BOOTSTRAP),
+            ("incomplete JSON", '[stdlib-unavailable] {"affected_modules":0}\n' + BOOTSTRAP),
+            ("boolean module count", roster(False, []) + BOOTSTRAP),
+            ("wrong operations type", roster(0, {}) + BOOTSTRAP),
+            ("missing site owner", roster(1, [{}]) + BOOTSTRAP),
+            ("false clean report", roster(0, SITES) + BOOTSTRAP),
+            ("site count as module count", roster(3, SITES) + BOOTSTRAP),
+            ("missing CLI banner", CLI_TOTALS + count),
+            ("missing CLI count", cli + clean),
+            ("early CLI count", CLI_BANNER + count + CLI_TOTALS),
+            ("negative CLI count", cli + CLI_COUNT.format(-1)),
+            ("duplicate CLI count", cli + count + count),
+            ("duplicate CLI totals", cli + CLI_TOTALS + count),
+            ("duplicate CLI report", cli + count + clean + clean),
+            ("CLI hides unavailable sites", cli + count + failures),
+            ("CLI contradicts empty roster", cli + CLI_COUNT.format(2) + clean),
+            ("mixed producers", clean + BOOTSTRAP + cli + count),
+        ):
+            for check in (False, True):
+                with self.subTest(reason=reason, check=check):
+                    result = self.bake(text, check)
+                    self.assertEqual(result.returncode, 2, result.stdout)
 
     def test_size_limits_inclusive_to_the_byte(self):
         for size, expected in ((5 * MIB - 1, 1), (5 * MIB, 0), (30 * MIB, 0), (30 * MIB + 1, 1)):

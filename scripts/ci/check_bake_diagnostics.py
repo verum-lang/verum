@@ -3,7 +3,9 @@
 
 FIELD-GUESS-HARD-1 reports inferred field positions. The lenient compiler
 logs SKIP when it replaces a function with a runtime panic. Capture stdout
-and stderr together with warnings enabled to include both channels.
+and stderr together with warnings enabled. Check the producer's unavailable
+operations separately. These sites remain in otherwise valid function bodies,
+so neither an empty SKIP roster nor a successful archive proves availability.
 
     check_bake_diagnostics.py <bake-log>            # report
     check_bake_diagnostics.py <bake-log> --check    # reject changes
@@ -11,6 +13,7 @@ and stderr together with warnings enabled to include both channels.
 
 from __future__ import annotations
 
+import json
 import pathlib
 import re
 import sys
@@ -32,24 +35,85 @@ OBSERVED: dict[str, str] = {}
 SKIP_NAME = re.compile(r"\[lenient\] SKIP (?:top-level fn |default-body )?([^\s:(]+)[ \t]*(?:\([^)\n]+\))?:")
 
 
+BOOTSTRAP = re.compile(
+    r"^verum_stdlib_precompiler: [1-9]\d* modules, [1-9]\d* functions in [^,\n]+, [1-9]\d* bytes[ \t]*$",
+    re.MULTILINE,
+)
+CLI_BANNER = "Precompiling stdlib to VBC archive"
+CLI_TOTALS = re.compile(
+    r"^[ \t]*Modules compiled\s+[1-9]\d*\s+Functions compiled\s+[1-9]\d*\s+Archive size\s+[1-9]\d* bytes[ \t]*$",
+    re.MULTILINE,
+)
+SUMMARY = "Modules with unavailable operations"
+REPORT = "[stdlib-unavailable]"
+
+
 def completed_bake(text: str) -> bool:
-    """Recognise the success summaries of both producers, including coloured CLI output."""
+    """One completed producer, including coloured CLI output."""
     plain = re.sub(r"\x1b\[[\d;]*m", "", text)
     if re.search(r"\b(?:precompile_stdlib|stdlib precompile) failed\b", plain, re.IGNORECASE):
         return False
-    # verum_stdlib_precompiler also prefixes *errors* with its name.
-    bootstrap = re.search(
-        r"verum_stdlib_precompiler: [1-9]\d* modules, [1-9]\d* functions in [^,\n]+, [1-9]\d* bytes\s*$",
-        plain, re.MULTILINE,
-    )
-    # "verum cog precompile" prints the same three totals. A stdout-only
-    # transcript also loses warnings, so require the stdlib stderr banner.
-    _, banner, output = plain.rpartition("Precompiling stdlib to VBC archive")
-    cli = banner and re.search(
-        r"^\s*Modules compiled\s+[1-9]\d*\s+Functions compiled\s+[1-9]\d*\s+Archive size\s+[1-9]\d* bytes\s*$",
-        output, re.MULTILINE,
-    )
-    return bool(bootstrap or cli)
+    # A CLI bake of an ordinary package also prints these three totals.
+    bootstrap = list(BOOTSTRAP.finditer(plain))
+    cli = list(CLI_TOTALS.finditer(plain))
+    if bootstrap:
+        return len(bootstrap) == 1 and not cli and CLI_BANNER not in plain
+    return len(cli) == 1 and plain.count(CLI_BANNER) == 1 and plain.index(CLI_BANNER) < cli[0].start()
+
+
+def unique_fields(pairs: list[tuple]) -> dict:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate JSON field")
+    return fields
+
+
+def availability(text: str) -> tuple[int, dict[str, int] | None]:
+    """Validate the producer's source counts without re-reading the archive."""
+    # Strip terminal colour from human output only. Do not repair malformed JSON.
+    rows = [line for line in text.split("\n") if REPORT in line]
+    plain = re.sub(r"\x1b\[[\d;]*m", "", text)
+    summaries = [line.strip() for line in plain.split("\n") if SUMMARY in line]
+    bootstrap = BOOTSTRAP.search(plain)
+    if len(rows) > 1 or len(summaries) > 1:
+        raise ValueError("multiple availability reports")
+    stated = None
+    if bootstrap:
+        if summaries or not rows or plain.index(REPORT) > bootstrap.start():
+            raise ValueError("expected one bootstrap report before the completion line")
+    else:
+        totals = CLI_TOTALS.search(plain)
+        if not summaries or not totals or plain.index(SUMMARY) < totals.end():
+            raise ValueError("missing CLI availability count after archive totals")
+        match = re.fullmatch(rf"{SUMMARY}[ \t]+(0|[1-9][0-9]*)", summaries[0])
+        if not match:
+            raise ValueError("invalid CLI availability count")
+        stated = int(match[1])
+        if not rows:
+            # The non-verbose CLI only emits a source module count.
+            return stated, None
+
+    if not rows[0].startswith(REPORT + " "):
+        raise ValueError("malformed availability report prefix")
+    report = json.loads(rows[0][len(REPORT):], object_pairs_hook=unique_fields)
+    if not isinstance(report, dict) or set(report) != {"affected_modules", "operations"}:
+        raise ValueError("invalid availability report")
+    expected, operations = report["affected_modules"], report["operations"]
+    if type(expected) is not int or not isinstance(operations, list):
+        raise ValueError("invalid availability count or operations")
+    modules: dict[str, int] = {}
+    for site in operations:
+        names = ("module", "function", "operation")
+        if (not isinstance(site, dict) or set(site) != {*names, "offset"}
+                or type(site["offset"]) is not int or site["offset"] < 0
+                or any(not isinstance(site[k], str) or not site[k].strip()
+                       or not site[k].isprintable() for k in names)):
+            raise ValueError("invalid unavailable operation")
+        module = site["module"]
+        modules[module] = modules.get(module, 0) + 1
+    if len(modules) != expected or (stated is not None and stated != expected):
+        raise ValueError("inconsistent unavailable module count")
+    return expected, modules
 
 
 def counts(log_text: str) -> tuple[int, int]:
@@ -154,7 +218,11 @@ def main() -> int:
         print(f"bake log not found: {path}", file=sys.stderr)
         return 2
 
-    text = path.read_text(encoding="utf-8", errors="ignore")
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as error:
+        print(f"cannot read bake log {path} ({error})", file=sys.stderr)
+        return 2
     guesses, stubs = counts(text)
 
     if not completed_bake(text):
@@ -194,6 +262,19 @@ def main() -> int:
         )
         return 2
 
+    try:
+        affected, modules = availability(text)
+    except (ValueError, RecursionError) as error:
+        print(f"cannot verify unavailable operations ({error})", file=sys.stderr)
+        return 2
+    print(f"modules with unavailable operations: {affected}")
+    if modules is not None:
+        print(f"unavailable operation sites: {sum(modules.values())}")
+        for module, count in sorted(modules.items()):
+            print(f"    {module}  {count}")
+    elif affected:
+        print("Run stdlib precompile with --verbose for operation details.")
+
     appeared, disappeared = compare(names, set(OBSERVED))
     for n in sorted(names):
         mark = "NEW " if n in set(appeared) else "    "
@@ -204,7 +285,9 @@ def main() -> int:
     if not check:
         return 0
 
-    failed = False
+    failed = affected != 0
+    if failed:
+        print(f"Incomplete stdlib. {affected} module(s) contain unavailable operations.", file=sys.stderr)
     if appeared or disappeared:
         print(
             f"MEMBERSHIP CHANGED: {len(appeared)} new, {len(disappeared)} gone. "
