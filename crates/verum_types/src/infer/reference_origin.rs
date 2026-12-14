@@ -3726,9 +3726,9 @@ impl TypeChecker {
         // A local payload can be exchanged with the result. Through a
         // reference the binding denotes a loan, not the owned payload slot.
         // Keep the ordinary call and reborrow analysis for that case.
-        let Some((place, _)) = self.record_place_for_auto_borrow(receiver, AutoBorrowRoot::OwnedOnly)
+        let Some((place, owned)) = self.record_place_for_auto_borrow(receiver, AutoBorrowRoot::OwnedOnly)
             else { return Ok(None); };
-        let Some(place) = self.closed_receiver_exchange(span, result, place) else {
+        let Some(place) = self.closed_receiver_exchange(span, result, &owned, place) else {
             return Ok(None);
         };
         if !self.check_payload_origin_observation(&place, receiver.span) {

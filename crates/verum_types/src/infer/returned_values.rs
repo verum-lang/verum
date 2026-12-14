@@ -1951,6 +1951,7 @@ impl TypeChecker {
         &self,
         span: verum_ast::Span,
         result: &Type,
+        owned: &Type,
         mut place: RecordReceiver,
     ) -> Option<RecordReceiver> {
         use super::callable_properties::{MAX_SOURCE_CALL_STEPS, has_explicit_source_semantics};
@@ -1970,10 +1971,33 @@ impl TypeChecker {
         if self.source_type_registration.checking_callable_evidence {
             return None;
         }
+        let (owner, method) = self.type_registry.callable_declaration(span)?;
+        if method.body.is_none() {
+            // Body-free signatures cannot grant this by themselves. Replay only
+            // a declaration-specific proof made from the selected VBC bodies.
+            let receiver = self.unifier.apply(owned);
+            let (parent, receiver_args) = self.conversion_nominal_head(&receiver)?;
+            let metadata = self.core_metadata.as_ref()?;
+            let result = self.unifier.apply(result);
+            let (sum, result_args) = self.conversion_nominal_head(&result)?;
+            if !self.protocol_dispatch_type_is_known(&receiver)
+                || !self.protocol_dispatch_type_is_known(&result)
+                || receiver_args != result_args
+            {
+                return None;
+            }
+            let proof = metadata.checked_receiver_exchange(owner, method, &parent, &sum)?;
+            let slot = if let Some(field) = proof {
+                place.fields.push(field.clone());
+                self.lookup_field_type(&receiver, field)?
+            } else {
+                receiver
+            };
+            return self.types_equivalent(&slot, &result).then_some(place);
+        }
         let Type::Reference { mutable: true, inner } = self.type_registry.declared_receiver(span)? else {
             return None;
         };
-        let (_, method) = self.type_registry.callable_declaration(span)?;
         let body = tail(method)?;
         let slot = match &body.kind {
             ExprKind::MethodCall { receiver, args, type_args, .. }

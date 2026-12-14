@@ -49,9 +49,13 @@ mod source_signature_wire;
 // Schema 44 publishes evaluated integer module constants used by archived array extents.
 // Schema 45 distinguishes defined nullary record factories from declaration-only slots.
 // Schema 46 carries closed synchronous VBC call graphs through signature replay.
-pub const CORE_METADATA_VERSION: u32 = 46;
+// Schema 47 retains declaration-owned receiver exchanges proved from VBC.
+pub const CORE_METADATA_VERSION: u32 = 47;
 #[path = "core_metadata_synchronous.rs"]
 mod synchronous;
+#[path = "core_metadata_exchange.rs"]
+mod exchange;
+pub use exchange::{ArchiveExchanges, ReceiverExchange};
 pub use synchronous::{ArchiveSynchrony, SynchronousBody};
 
 /// Framed sidecars reject stale schemas before decoding their AST payloads.
@@ -123,6 +127,7 @@ fn validate_metadata_descriptors(metadata: &CoreMetadata) -> Result<(), Text> {
     callable::validate_archive_callables(metadata)?;
     validate_source_callable_owners(metadata)?;
     metadata.validate_synchronous_bodies()?;
+    metadata.validate_receiver_exchanges()?;
     validate_archive_array_extents(metadata)?;
     NominalSourceOwners::default().admit(metadata)?;
     for descriptor in metadata.functions.values() {
@@ -631,6 +636,8 @@ pub struct CoreMetadata {
     /// it from this table, since the constant's source is not shipped.
     #[serde(default)]
     pub count_constants: OrderedMap<Text, i64>,
+    /// Closed destructive reads derived from the actual archive bodies.
+    pub receiver_exchanges: OrderedMap<(Text, u32, u32, u32), ReceiverExchange>,
     /// Declaration owner and source span to exact, checked archive definition.
     pub synchronous_bodies: OrderedMap<(Text, u32, u32, u32), SynchronousBody>,
 }

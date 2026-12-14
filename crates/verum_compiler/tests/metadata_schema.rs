@@ -12,7 +12,7 @@ fn sidecar_schema_is_checked_before_payload_decoding() {
         decode_metadata(&current).unwrap().version,
         CORE_METADATA_VERSION
     );
-    for version in [0, 1, CORE_METADATA_VERSION + 1] {
+    for version in [0, 1, CORE_METADATA_VERSION - 1, CORE_METADATA_VERSION + 1] {
         let mut wrong_header = current[..12].to_vec();
         wrong_header[8..12].copy_from_slice(&version.to_le_bytes());
         // Deliberately corrupt payload: version refusal must happen first.
