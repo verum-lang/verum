@@ -238,6 +238,7 @@ pub(super) struct ArrayStorage {
     pending_result: Maybe<(Reg, ArrayResultFact)>,
     moved_array: Maybe<Reg>,
     has_generic_access: bool,
+    first_packed: Maybe<usize>,
     // A private allocation may coexist with unrelated generic operands.
     // No call result or fixed-array parameter inherits this permission.
     private_typed: Set<Reg>,
@@ -316,12 +317,11 @@ fn linear_array_path(body: &[Instruction], parameter_count: usize) -> bool {
 impl ArrayStorage {
     pub(super) fn for_body(body: &[Instruction], parameters: &[verum_vbc::module::ParamDescriptor]) -> Self {
         let straight_line = linear_array_path(body, parameters.len());
-        let has_packed_producer = body.iter().any(|op| matches!(op,
-            Instruction::MemExtended { sub_op, .. } if matches!(MemSubOpcode::from_byte(*sub_op),
-                Some(MemSubOpcode::NewByteArray | MemSubOpcode::NewTypedArray | MemSubOpcode::X25519ScalarMult))));
+        let first_packed = body.iter().position(|op| Self::packed_producer(op).is_some());
         let byte_reads = byte_borrows::required(body, parameters).unwrap_or_default();
         Self {
-            private_packed: (body.len() <= 1024 && has_packed_producer
+            first_packed,
+            private_packed: (body.len() <= 1024 && first_packed.is_some()
                 && super::vbc_lowering::has_linear_fallthrough(body))
                 .then(PrivatePackedArrays::default),
             has_generic_access: body.iter().any(|i| generic_container(i).is_some())
@@ -470,22 +470,57 @@ impl ArrayStorage {
         if let Some(destination) = self.moved_array.take() {
             self.mark_array(destination);
         }
-        if let Instruction::MemExtended { sub_op, operands } = instruction
-            && matches!(
-                MemSubOpcode::from_byte(*sub_op),
-                Some(MemSubOpcode::NewByteArray | MemSubOpcode::NewTypedArray | MemSubOpcode::X25519ScalarMult)
+        if let Some(destination) = self.packed_destination(instruction)? {
+            self.mark_array(destination);
+        }
+        Ok(())
+    }
+
+    fn packed_producer(instruction: &Instruction) -> Maybe<(MemSubOpcode, &[u8])> {
+        let Instruction::MemExtended { sub_op, operands } = instruction else {
+            return None;
+        };
+        match MemSubOpcode::from_byte(*sub_op)? {
+            kind @ (MemSubOpcode::NewByteArray | MemSubOpcode::NewTypedArray
+                | MemSubOpcode::X25519ScalarMult) => Some((kind, operands)),
+            _ => None,
+        }
+    }
+
+    fn packed_destination(&self, instruction: &Instruction) -> Result<Maybe<Reg>> {
+        let Some((kind, operands)) = Self::packed_producer(instruction) else {
+            return Ok(None);
+        };
+        let destination = verum_vbc::encoding::decode_reg(operands, &mut 0).map_err(|_| {
+            LlvmLoweringError::UnprovenArrayStorage(
+                format!("{kind:?} has an invalid destination register").into(),
             )
+        })?;
+        if self.has_generic_access && !self.straight_line
+            && !(kind == MemSubOpcode::NewTypedArray && self.private_typed.contains(&destination))
         {
-            let mut cursor = 0;
-            if let Ok(destination) = verum_vbc::encoding::decode_reg(operands, &mut cursor) {
-                let private = *sub_op == MemSubOpcode::NewTypedArray.to_byte()
-                    && self.private_typed.contains(&destination);
-                if self.has_generic_access && !self.straight_line && !private {
-                    return Err(LlvmLoweringError::UnprovenArrayStorage(
-                        "packed array read crosses unsupported native control flow".into(),
-                    ));
+            return Err(LlvmLoweringError::UnprovenArrayStorage(
+                format!("{kind:?} produces r{} with no proof of separate storage for packed arrays and generic container accesses across control flow", destination.0).into(),
+            ));
+        }
+        Ok(Some(destination))
+    }
+
+    /// All static storage facts are fixed after input classification. Reject
+    /// an unproved allocation before emitting any instruction from this body.
+    /// Skip the scan entirely for functions without a potential conflict.
+    pub(super) fn preflight_allocations(
+        &self,
+        flow: &super::vbc_lowering::instruction_flow::InstructionFlow,
+        body: &[Instruction],
+    ) -> std::result::Result<(), (usize, LlvmLoweringError)> {
+        if self.has_generic_access && !self.straight_line
+            && let Some(start) = self.first_packed
+        {
+            for (pc, op) in body.iter().enumerate().skip(start) {
+                if flow.reachable[pc] {
+                    self.packed_destination(op).map_err(|err| (pc, err))?;
                 }
-                self.mark_array(destination);
             }
         }
         Ok(())

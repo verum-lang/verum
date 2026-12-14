@@ -40,6 +40,7 @@ pub(in crate::llvm) enum Obligation {
 enum Source {
     Local {
         allocation: usize,
+        handoff: usize,
         temporary: Reg,
         mixed: bool,
     },
@@ -217,6 +218,7 @@ impl Region {
 
         if let Source::Local {
             allocation,
+            handoff,
             temporary,
             ..
         } = self.source
@@ -232,8 +234,18 @@ impl Region {
                 state.certain.insert(temporary);
                 return Some(());
             }
-            if pc == allocation + 1 {
-                if !state.live || !state.aliases.contains(&temporary) {
+            // Only the proved literal initializer may populate the
+            // temporary before handoff. Still interpret each LoadI so
+            // that reusing its destination retires any previous alias.
+            if pc > allocation && pc < handoff && let I::ListPush { list, val } = op {
+                return (state.live
+                    && *list == temporary
+                    && state.certain.contains(list)
+                    && !state.aliases.contains(val))
+                    .then_some(());
+            }
+            if pc == handoff {
+                if !state.live || !state.certain.contains(&temporary) {
                     return None;
                 }
                 state.aliases.insert(root);
@@ -387,6 +399,47 @@ impl Region {
 }
 
 impl InstructionFlow {
+    /// Recognize one fresh byte list and its handoff, including literal
+    /// elements. No jump may enter after allocation, even at the final move.
+    /// Each pair belongs to only one allocation, so scans cannot overlap.
+    fn local_byte_list(&self, body: &[I], allocation: usize, mixed: bool) -> Maybe<(Reg, Source)> {
+        let op = &body[allocation];
+        if !matches!(op, I::MemExtended { sub_op, .. } if *sub_op == MemSubOpcode::NewByteList.to_byte())
+            || !self.reachable[allocation]
+        {
+            return None;
+        }
+        let Assignment::Overwrite(temporary) = Operands::decode(op)?.assignment else {
+            return None;
+        };
+        let next_block = self.starts.partition_point(|&pc| pc <= allocation);
+        let end = self.starts.get(next_block).copied().unwrap_or(body.len());
+        let mut pc = allocation + 1;
+        while pc < end {
+            match body[pc] {
+                I::Mov { dst, src } if src == temporary && dst != temporary => {
+                    return Some((dst, Source::Local {
+                        allocation,
+                        handoff: pc,
+                        temporary,
+                        mixed,
+                    }));
+                }
+                I::LoadI { dst, value }
+                    if dst != temporary
+                        && u8::try_from(value).is_ok()
+                        && pc + 1 < end
+                        && matches!(body[pc + 1], I::ListPush { list, val }
+                            if list == temporary && val == dst) =>
+                {
+                    pc += 2;
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
     fn list_region(&self, body: &[I], root: Reg, source: Source) -> Result<Maybe<Set<Obligation>>> {
         let cleanup = super::unwind_cleanup_ranges(body);
         // Exceptional successors have no normal continuation. They may
@@ -474,32 +527,18 @@ impl InstructionFlow {
     ) -> Result<List<(Reg, Set<Obligation>)>> {
         let mut roots = List::new();
         let mut seen = Set::new();
-        for (pc, pair) in body.windows(2).enumerate() {
-            let [I::MemExtended { sub_op, .. }, I::Mov { src, dst }] = pair else {
+        for pc in 0..body.len() {
+            let Some((dst, source)) = self.local_byte_list(body, pc, false) else {
                 continue;
             };
-            if *sub_op != MemSubOpcode::NewByteList.to_byte()
-                || src == dst
-                || !self.reachable[pc]
-                || self.starts.binary_search(&(pc + 1)).is_ok()
-                || !matches!(Operands::decode(&pair[0]).map(|op|op.assignment),
-                    Some(Assignment::Overwrite(reg)) if reg==*src)
-            {
-                continue;
-            }
-            if !seen.insert(*dst) || seen.len() > 8 {
+            if !seen.insert(dst) || seen.len() > 8 {
                 return Ok(List::new());
             }
             let Some(left) = budget.checked_sub(body.len()) else {
                 return Ok(List::new());
             };
             *budget = left;
-            let source = Source::Local {
-                allocation: pc,
-                temporary: *src,
-                mixed: false,
-            };
-            if let Some(uses) = self.list_region(body, *dst, source)?
+            if let Some(uses) = self.list_region(body, dst, source)?
                 && uses.iter().any(|item| {
                     matches!(
                         item,
@@ -507,7 +546,7 @@ impl InstructionFlow {
                     )
                 })
             {
-                roots.push((*dst, uses));
+                roots.push((dst, uses));
             }
         }
         Ok(roots)
@@ -540,35 +579,19 @@ impl InstructionFlow {
             return Ok(None);
         }
         let mut required = Set::new();
-        // Admit the canonical allocation and move only. Neither the name
-        // of the variable nor the declared element type selects a carrier.
-        for root in roots {
-            let mut source = None;
-            for (pc, pair) in body.windows(2).enumerate() {
-                let [I::MemExtended { sub_op, .. }, I::Mov { dst, src }] = pair else {
-                    continue;
-                };
-                if *dst != root
-                    || *src == root
-                    || *sub_op != MemSubOpcode::NewByteList.to_byte()
-                    || !self.reachable[pc]
-                    || self.starts.binary_search(&(pc + 1)).is_ok()
-                {
-                    continue;
-                }
-                if matches!(Operands::decode(&pair[0]).map(|op| op.assignment),Some(Assignment::Overwrite(reg)) if reg==*src)
-                {
-                    if source.is_some() {
-                        return Ok(None);
-                    }
-                    source = Some(Source::Local {
-                        allocation: pc,
-                        temporary: *src,
-                        mixed: true,
-                    });
-                }
+        // Resolve every generic root from its unique concrete producer.
+        // Collect once, independent of the number of reads or list roots.
+        let mut sources = verum_common::Map::new();
+        for pc in 0..body.len() {
+            if let Some((owner, source)) = self.local_byte_list(body, pc, true)
+                && roots.contains(&owner)
+                && sources.insert(owner, source).is_some()
+            {
+                return Ok(None);
             }
-            let Some(source) = source else {
+        }
+        for root in roots {
+            let Some(&source) = sources.get(&root) else {
                 return Ok(None);
             };
             let Some(uses) = self.list_region(body, root, source)? else {

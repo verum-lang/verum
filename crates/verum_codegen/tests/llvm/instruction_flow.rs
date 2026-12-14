@@ -866,3 +866,165 @@ fn a_live_table_at_try_entry_needs_a_non_throwing_release_tail() {
         assert!(!admits(&mutated), "accepted {pc}: {:?}", mutated[pc]);
     }
 }
+
+#[test]
+fn byte_list_literals_preserve_the_owner_through_initialization_and_a_loan() {
+    use super::byte_lists::Obligation;
+    use verum_vbc::{
+        array_storage::ArrayResultFact,
+        instruction::{MemSubOpcode as Mem, RegRange},
+    };
+
+    let load = |dst, value| I::LoadI {
+        dst: Reg(dst),
+        value,
+    };
+    let push = |list, val| I::ListPush {
+        list: Reg(list),
+        val: Reg(val),
+    };
+    let program = |init: &[I]| {
+        let mut body = List::from_iter([
+            load(2, 16),
+            load(3, 0),
+            I::MemExtended {
+                sub_op: Mem::NewByteArray.to_byte(),
+                operands: vec![1, 2, 3],
+            },
+            I::LoadTrue { dst: Reg(4) },
+            I::Nop,
+            I::MemExtended {
+                sub_op: Mem::NewByteList.to_byte(),
+                operands: vec![0, 2],
+            },
+        ]);
+        // Reuse the capacity register for literal bytes, then for a loan.
+        body.extend_from_slice(init);
+        body.extend([
+            I::Mov {
+                dst: Reg(5),
+                src: Reg(0),
+            },
+            I::RefLocal {
+                dst: Reg(2),
+                src: Reg(5),
+            },
+            I::Mov {
+                dst: Reg(9),
+                src: Reg(2),
+            },
+            I::Call {
+                dst: Reg(2),
+                func_id: 0,
+                args: RegRange::new(Reg(9), 1),
+            },
+            I::Len {
+                dst: Reg(6),
+                arr: Reg(5),
+                type_hint: 1,
+            },
+            I::CmpI {
+                op: CompareOp::Lt,
+                dst: Reg(7),
+                a: Reg(3),
+                b: Reg(6),
+            },
+            I::JmpNot {
+                cond: Reg(7),
+                offset: 2,
+            },
+            I::GetE {
+                dst: Reg(8),
+                arr: Reg(5),
+                idx: Reg(3),
+            },
+            I::RetV,
+        ]);
+        body
+    };
+    let inspect = |ops: &[I]| flow(ops).unwrap().byte_list_inputs(ops).unwrap();
+    let one = [load(2, 191), push(0, 2)];
+    let many = [
+        load(2, 0),
+        push(0, 2),
+        load(2, 191),
+        push(0, 2),
+        load(6, 255),
+        push(0, 6),
+    ];
+    for init in [&[][..], &one[..], &many[..]] {
+        let moved = 6 + init.len();
+        let (inputs, required) = inspect(&program(init)).unwrap();
+        assert_eq!(inputs.len(), 2);
+        for pc in [moved + 4, moved + 7] {
+            assert_eq!(
+                inputs.get(&pc),
+                Some(&(Reg(5), Some(ArrayResultFact::List)))
+            );
+        }
+        assert!(required.contains(&Obligation::Slot(moved + 1, Reg(2))));
+        assert!(required.contains(&Obligation::Forward {
+            pc: moved + 3,
+            source: Reg(9),
+            index: 0,
+            carrier: Reg(5),
+        }));
+    }
+
+    for init in [
+        [load(2, -1), push(0, 2)],
+        [load(2, 256), push(0, 2)],
+        [load(0, 191), push(0, 0)],
+        [load(5, 191), push(0, 5)],
+        [load(2, 191), push(1, 2)],
+        [load(2, 191), push(0, 3)],
+        [load(2, 191), push(0, 0)],
+        [
+            I::Mov {
+                dst: Reg(2),
+                src: Reg(3),
+            },
+            push(0, 2),
+        ],
+        [
+            I::Mov {
+                dst: Reg(2),
+                src: Reg(0),
+            },
+            push(0, 2),
+        ],
+        [
+            load(2, 191),
+            I::SetF {
+                obj: Reg(1),
+                field_idx: 0,
+                value: Reg(0),
+            },
+        ],
+    ] {
+        assert!(inspect(&program(&init)).is_none(), "admitted {init:?}");
+    }
+    // Even a second entry into the final move must invalidate the proof.
+    for target in 6..=6 + many.len() {
+        let mut body = program(&many);
+        body[4] = I::JmpIf {
+            cond: Reg(4),
+            offset: (target - 4) as i32,
+        };
+        assert!(inspect(&body).is_none(), "branch into {target}");
+    }
+    for operands in [vec![0], vec![0, 2, 3]] {
+        let mut body = program(&one);
+        body[5] = I::MemExtended {
+            sub_op: Mem::NewByteList.to_byte(),
+            operands,
+        };
+        assert!(inspect(&body).is_none());
+    }
+    let mut replaced = program(&one);
+    replaced[9] = I::Mov {
+        dst: Reg(5),
+        src: Reg(1),
+    };
+    assert!(inspect(&replaced).is_none());
+}

@@ -3201,7 +3201,9 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
         self.array_returns = returns;
         self.array_storage = storage;
         self.array_storage.check_parameters(parameters)
-            .map_err(|error| self.array_storage_error(error, None))
+            .map_err(|error| self.array_storage_error(error, None))?;
+        self.array_storage.preflight_allocations(flow, body)
+            .map_err(|(pc, error)| self.array_storage_error(error, Some(pc)))
     }
 
     /// Snapshot instruction inputs before native helpers overwrite registers.

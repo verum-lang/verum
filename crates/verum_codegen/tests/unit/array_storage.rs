@@ -174,6 +174,12 @@ fn only_an_independent_slice_parameter_can_cross_an_unrelated_array_allocation()
     ] {
         body.push(disputed);
         let mut storage = ArrayStorage::for_body(&body, &parameters);
+        let flow = crate::llvm::vbc_lowering::instruction_flow::InstructionFlow::build(
+            &verum_vbc::VbcModule::new("preflight".into()), &body,
+        ).unwrap();
+        let (pc, error) = storage.preflight_allocations(&flow, &body).unwrap_err();
+        assert_eq!(pc, 0);
+        assert!(error.to_string().contains("NewByteArray produces r8"));
         assert!(matches!(storage.finish_instruction(&allocation), Err(LlvmLoweringError::UnprovenArrayStorage(_))),
             "unproved input accepted: {:?}", body.last());
         body.pop();

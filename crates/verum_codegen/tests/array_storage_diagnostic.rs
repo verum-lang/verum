@@ -55,7 +55,7 @@ fn incompatible_storage_at_a_join_names_the_active_producer_instruction() {
     // representations. The packed producer is either local or a selected call.
     for (producer, reason) in [
         ("packed()", "array call result"),
-        ("let raw: [Byte; 2] = [7, 9]; raw", "packed array read"),
+        ("let raw: [Byte; 2] = [7, 9]; raw", "NewByteArray produces r"),
     ] {
         let image = image(&format!(
             "fn packed() -> [Byte; 2] {{ let raw: [Byte; 2] = [7, 9]; raw }}
@@ -543,6 +543,24 @@ fn main() -> Int {
     (output[1] as Int) + 1
 }
 "#;
+
+#[test]
+fn mixed_byte_list_literal_retains_its_selected_forwarding_contract() {
+    let program = MIXED.replace("List.new();\n    output.push(1_u8);", "[1_u8];");
+    assert_ne!(program, MIXED);
+    let loaded = image(&program);
+    let main = loaded.get_function(loaded.find_function_by_name("main").unwrap()).unwrap();
+    let body = main.instructions.as_ref().unwrap();
+    assert!(body.windows(4).any(|ops| matches!(ops, [
+        Instruction::MemExtended { sub_op, .. },
+        Instruction::LoadI { dst, value: 1 },
+        Instruction::ListPush { list, val },
+        Instruction::Mov { src, .. },
+    ] if *sub_op == MemSubOpcode::NewByteList.to_byte() && val == dst && list == src)));
+    lower(&loaded).expect("initialized list is independent of the packed array");
+    #[cfg(target_os = "macos")]
+    source_image::run(&program);
+}
 
 #[test]
 fn mixed_new_byte_list() {
