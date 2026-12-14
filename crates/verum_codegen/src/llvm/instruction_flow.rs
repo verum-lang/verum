@@ -3,6 +3,8 @@
 //! indirect call. This is conservative reachability, never proof that a call succeeds.
 #[path = "instruction_flow/callable.rs"]
 pub(super) mod callable;
+#[path = "instruction_flow/tables.rs"]
+mod tables;
 #[path = "instruction_flow/packed.rs"]
 mod packed;
 #[path = "instruction_flow/foreign.rs"]

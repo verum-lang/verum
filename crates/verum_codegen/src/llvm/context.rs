@@ -3181,7 +3181,7 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
         parameters: &[ParamDescriptor],
     ) -> Result<()> {
         let mut storage = super::array_storage::ArrayStorage::for_body(body, parameters);
-        storage.classify_inputs(flow, body, inputs, |id, arity| {
+        storage.classify_inputs(flow, body, parameters, inputs, |id, arity| {
             use super::array_storage::SelectedContainer;
             let callee = self.resolve_call_declaration(id).ok()?;
             if callee.params.len() != usize::from(arity) {
@@ -3191,7 +3191,12 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
                 return Some(SelectedContainer::Text);
             }
             let target = self.resolve_func_id(callee.id.0)?;
-            returns.arrays.get(&target).copied().map(SelectedContainer::Array)
+            let fact = returns.arrays.get(&target).copied()?;
+            Some(if returns.fresh_packed.contains(&target) {
+                SelectedContainer::FreshPacked(fact)
+            } else {
+                SelectedContainer::Array(fact)
+            })
         })?;
         self.array_returns = returns;
         self.array_storage = storage;

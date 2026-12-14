@@ -2,6 +2,7 @@
 //! use their own ABI, and range projections can carry a proven producer across
 //! native basic blocks.
 mod byte_borrows;
+mod fresh_results;
 #[path = "array_storage/operands.rs"]
 pub(in crate::llvm) mod operands;
 
@@ -22,12 +23,15 @@ pub(super) type ContainerInputs = Map<usize, (Reg, Maybe<ArrayResultFact>)>;
 pub(super) enum SelectedContainer {
     Text,
     LocalList,
+    FreshPacked(ArrayResultFact),
     Array(ArrayResultFact),
 }
 
 #[derive(Default)]
 pub(super) struct ArrayReturns<'ctx> {
     pub arrays: Map<FunctionValue<'ctx>, ArrayResultFact>,
+    /// Result comes from an unescaped allocation on every normal return.
+    pub fresh_packed: Set<FunctionValue<'ctx>>,
     pub text: Set<u32>,
 }
 
@@ -83,6 +87,7 @@ pub(super) fn selected_source_returns<'ctx>(
             .or_insert(Some(index));
     }
     let mut returns = ArrayReturns::default();
+    let mut forwarders = fresh_results::Forwarders::default();
     for (target, owner) in owners {
         let Some(index) = owner else { continue };
         let descriptor = &module.functions[index];
@@ -99,6 +104,7 @@ pub(super) fn selected_source_returns<'ctx>(
                 if let Some(fact) = straight_line_array_return(body) {
                     returns.arrays.insert(target, fact);
                 }
+                forwarders.observe(module, descriptor, target, &selected, body, &mut returns);
             }
             TypeRef::Concrete(verum_vbc::types::TypeId::TEXT)
                 if !descriptor.is_generic && descriptor.type_params.is_empty()
@@ -109,6 +115,7 @@ pub(super) fn selected_source_returns<'ctx>(
             _ => {}
         }
     }
+    forwarders.finish(&mut returns);
     returns
 }
 
@@ -325,10 +332,16 @@ impl ArrayStorage {
         &mut self,
         flow: &super::vbc_lowering::instruction_flow::InstructionFlow,
         body: &[Instruction],
+        parameters: &[verum_vbc::module::ParamDescriptor],
         inputs: &mut ContainerInputs,
         selected: impl Fn(u32, u8) -> Maybe<SelectedContainer>,
     ) -> Result<()> {
         if self.has_generic_access && !self.straight_line
+            && let Some(proven) = flow.private_table_reads(body, parameters, &selected)?
+        {
+            inputs.extend(proven);
+            self.has_generic_access = false;
+        } else if self.has_generic_access && !self.straight_line
             && let Some(proven) = flow.selected_container_inputs(body, selected)?
         {
             inputs.extend(proven);

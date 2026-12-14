@@ -481,3 +481,360 @@ fn local_list_lengths_need_a_live_producer_on_every_edge() {
     loop_body[1] = Instruction::Len { dst: Reg(3), arr: Reg(2), type_hint: 5 };
     assert!(analyze(&loop_body).is_none());
 }
+
+#[test]
+fn private_returned_table_is_separate_from_stable_slice_arguments() {
+    use crate::llvm::vbc_lowering::instruction_flow::InstructionFlow;
+    use verum_vbc::{
+        instruction::{Instruction as I, RegRange},
+        module::ParamDescriptor,
+        types::TypeId,
+    };
+
+    let module = VbcModule::new("returned_table".into());
+    let params = [ParamDescriptor {
+        type_ref: TypeRef::Slice(Box::new(TypeRef::Concrete(TypeId::U8))),
+        ..Default::default()
+    }];
+    let shape = ArrayResultFact::Packed {
+        width: 4,
+        float: false,
+        count: 16,
+    };
+    let fresh = SelectedContainer::FreshPacked(shape);
+    let empty = RegRange {
+        start: Reg(0),
+        count: 0,
+    };
+    let drop_table = I::DropTyped {
+        src: Reg(2),
+        type_ref: TypeRef::Array {
+            element: Box::new(TypeRef::Concrete(TypeId::U32)),
+            length: 16,
+        },
+    };
+    let body = [
+        I::Call {
+            dst: Reg(1),
+            func_id: 8,
+            args: empty.clone(),
+        },
+        I::Mov {
+            dst: Reg(2),
+            src: Reg(1),
+        },
+        I::LoadI {
+            dst: Reg(3),
+            value: 0,
+        },
+        I::CallM {
+            dst: Reg(4),
+            receiver: Reg(0),
+            method_id: 9,
+            args: empty.clone(),
+        },
+        I::JmpNot {
+            cond: Reg(4),
+            offset: 5,
+        },
+        I::GetE {
+            dst: Reg(5),
+            arr: Reg(0),
+            idx: Reg(3),
+        },
+        I::GetE {
+            dst: Reg(6),
+            arr: Reg(2),
+            idx: Reg(5),
+        },
+        I::Nop,
+        I::Jmp { offset: -5 },
+        drop_table.clone(),
+        I::RetV,
+    ];
+    let inspect = |ops: &[I], source| {
+        InstructionFlow::build(&module, ops)
+            .unwrap()
+            .private_table_reads(ops, &params, |id, argc| {
+                (id == 8 && argc == 0).then_some(source)
+            })
+            .unwrap()
+    };
+    let found = inspect(&body, fresh).expect("read after a loop backedge");
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[&6], (Reg(2), Some(shape)));
+    assert!(inspect(&body, SelectedContainer::Array(shape)).is_none());
+    let slice_len = |bytes: &[u8]| I::CbgrExtended {
+        sub_op: verum_vbc::instruction::CbgrSubOpcode::SliceLen as u8,
+        operands: bytes.iter().copied().collect(),
+    };
+    let mut measured = body.clone();
+    measured[3] = slice_len(&[4, 0]);
+    assert_eq!(inspect(&measured, fresh).unwrap(), found);
+    for mutation in [
+        slice_len(&[2, 0]),
+        slice_len(&[4, 2]),
+        slice_len(&[4, 0, 1]),
+        slice_len(&[4]),
+        I::Mov {
+            dst: Reg(1),
+            src: Reg(2),
+        },
+        I::LoadUnit { dst: Reg(0) },
+        I::RefMut {
+            dst: Reg(8),
+            src: Reg(2),
+        },
+        I::LoadUnit { dst: Reg(2) },
+        I::Mov {
+            dst: Reg(7),
+            src: Reg(1),
+        },
+        I::GetE {
+            arr: Reg(1),
+            dst: Reg(7),
+            idx: Reg(3),
+        },
+        I::CallM {
+            dst: Reg(7),
+            receiver: Reg(2),
+            method_id: 9,
+            args: empty.clone(),
+        },
+        I::CallM {
+            dst: Reg(7),
+            receiver: Reg(0),
+            method_id: 9,
+            args: RegRange {
+                start: Reg(2),
+                count: 1,
+            },
+        },
+        I::JmpIf {
+            cond: Reg(4),
+            offset: -6,
+        },
+        drop_table,
+    ] {
+        let mut invalid = body.clone();
+        invalid[7] = mutation;
+        assert!(
+            inspect(&invalid, fresh).is_none(),
+            "accepted {:?}",
+            invalid[7]
+        );
+    }
+}
+
+#[test]
+fn fresh_packed_counted_builders_require_a_closed_selected_chain() {
+    let source = r#"
+module sample.numeric;
+fn build() -> [UInt32; 7] {
+    let mut cells: [UInt32; 7] = [0; 7];
+    let mut i: Int = 0;
+    while i < 7 {
+        cells[i] = i as UInt32;
+        i = i + 1;
+    }
+    cells
+}
+fn pass() -> [UInt32; 7] { build() }
+fn twice() -> [UInt32; 7] { pass() }
+"#;
+    let module = VbcCodegen::with_config(verum_vbc::codegen::CodegenConfig::new("sample.numeric"))
+        .compile_module(&Parser::new(source).parse_module().expect("grammar"))
+        .expect("source bodies");
+    let context = Context::create();
+    let native = context.create_module("closed_fresh_targets");
+    let signature = context.i64_type().fn_type(&[], false);
+    let mut targets = Map::new();
+    for f in &module.functions {
+        let name = module.get_string(f.name).unwrap();
+        targets.insert(f.id.0, native.add_function(name, signature, None));
+    }
+    let id = |name| module.find_function_by_name(name).unwrap().0;
+    let build = id("sample.numeric.build");
+    let pass = id("sample.numeric.pass");
+    let twice = id("sample.numeric.twice");
+    let summaries = |m: &VbcModule| selected_source_returns(m, |id| targets.get(&id).copied());
+    let facts = summaries(&module);
+    let expected = ArrayResultFact::Packed {
+        width: 4,
+        float: false,
+        count: 7,
+    };
+    for target in [build, pass, twice] {
+        assert!(facts.fresh_packed.contains(&targets[&target]));
+        assert_eq!(facts.arrays.get(&targets[&target]), Some(&expected));
+    }
+    let reject = |m: &VbcModule| {
+        let facts = summaries(m);
+        for target in [pass, twice] {
+            assert!(!facts.fresh_packed.contains(&targets[&target]));
+            assert!(!facts.arrays.contains_key(&targets[&target]));
+        }
+    };
+    // An absent or pre-existing body, a shared target or a different ABI
+    // cannot authorize the selected wrapper through its declared type.
+    for mutation in 0..10 {
+        let mut bad = module.clone();
+        let producer = &mut bad.functions[build as usize];
+        match mutation {
+            0 => producer.has_source_body = false,
+            1 => producer.instructions = None,
+            2 => producer.semantic_return = Some(TypeRef::Concrete(verum_vbc::types::TypeId::INT)),
+            3 => producer.intrinsic_name = Some(producer.name),
+            4 => producer.register_count = 1,
+            5 => producer.instructions.as_mut().unwrap().truncate(4),
+            6 => bad.functions[pass as usize].has_source_body = false,
+            7 => bad.functions[pass as usize].instructions = None,
+            8 => bad.functions[pass as usize].func_id_base = u32::MAX,
+            _ => bad.functions[pass as usize].is_generic = true,
+        }
+        reject(&bad);
+    }
+    let missing = selected_source_returns(&module, |id| (id != build).then(|| targets[&id]));
+    assert!(missing.fresh_packed.is_empty());
+    let shared = selected_source_returns(&module, |id| {
+        Some(targets[&if id == build { twice } else { id }])
+    });
+    assert!(shared.fresh_packed.is_empty());
+    let wrong_word =
+        native.add_function("wrong_word", context.i32_type().fn_type(&[], false), None);
+    let foreign = selected_source_returns(&module, |id| {
+        Some(if id == build {
+            wrong_word
+        } else {
+            targets[&id]
+        })
+    });
+    assert!(foreign.fresh_packed.is_empty());
+
+    for mutation in 0..4 {
+        let mut bad = module.clone();
+        let body = bad.functions[pass as usize].instructions.as_mut().unwrap();
+        let Instruction::Call { func_id, args, .. } = &mut body[0] else {
+            panic!("direct call")
+        };
+        match mutation {
+            0 => *func_id = twice, // a mutually recursive pair has no allocation
+            1 => *func_id = crate::llvm::context::UNRESOLVED_CALL_ID,
+            2 => args.count = 1,
+            _ => {
+                body[1] = Instruction::LoadI {
+                    dst: Reg(1),
+                    value: 0,
+                }
+            }
+        }
+        reject(&bad);
+    }
+    for mutation in 0..8 {
+        let mut bad = module.clone();
+        let body = bad.functions[build as usize].instructions.as_mut().unwrap();
+        let store=body.iter().position(|op|matches!(op,Instruction::MemExtended{sub_op,..} if *sub_op==MemSubOpcode::TypedArrayStore.to_byte())).unwrap();
+        let Instruction::MemExtended { operands, .. } = &mut body[store] else {
+            unreachable!()
+        };
+        match mutation {
+            0 => operands.push(0), // non-canonical width payload
+            1 => *operands.last_mut().unwrap() = 8,
+            2 => operands[0] = 1, // wrong storage
+            3 => operands[1] = 1, // the index no longer comes from the guard
+            4 => {
+                body[store + 1] = Instruction::LoadI {
+                    dst: Reg(5),
+                    value: 2,
+                }
+            }
+            5 => {
+                body[store - 1] = Instruction::Mov {
+                    dst: Reg(5),
+                    src: Reg(3),
+                }
+            }
+            6 => body[store - 1] = Instruction::Jmp { offset: 2 },
+            _ => {
+                body[0] = Instruction::LoadI {
+                    dst: Reg(1),
+                    value: 6,
+                }
+            }
+        }
+        reject(&bad);
+        assert!(!summaries(&bad).fresh_packed.contains(&targets[&build]));
+    }
+    let block = context.append_basic_block(targets[&build], "foreign_implementation");
+    let builder = context.create_builder();
+    builder.position_at_end(block);
+    builder
+        .build_return(Some(&context.i64_type().const_zero()))
+        .unwrap();
+    reject(&module);
+}
+
+#[test]
+fn bare_calls_cannot_certify_a_forwarded_array_before_native_dispatch() {
+    let source = r#"
+fn build() -> [UInt32; 7] {
+    let mut table: [UInt32; 7] = [0; 7];
+    let mut i = 0;
+    while i < 7 {
+        table[i] = i as UInt32;
+        i = i + 1;
+    }
+    table
+}
+fn get_table() -> [UInt32; 7] { build() }
+"#;
+    let mut module = VbcCodegen::new()
+        .compile_module(&Parser::new(source).parse_module().expect("grammar"))
+        .expect("bare source bodies");
+    let build = module.find_function_by_name("build").unwrap();
+    let getter = module.find_function_by_name("get_table").unwrap();
+    let context = Context::create();
+    let native = context.create_module("bare_dispatch");
+    let signature = context.i64_type().fn_type(&[], false);
+    let allocation = native.add_function("allocation", signature, None);
+    let caller = native.add_function("caller", signature, None);
+    let selected = |id| {
+        if id == build.0 {
+            Some(allocation)
+        } else if id == getter.0 {
+            Some(caller)
+        } else {
+            None
+        }
+    };
+
+    // The allocation itself is proven. A direct Call may still be
+    // intercepted before the backend consults its declaration table.
+    // Until dispatch shares a selection predicate, bare source names
+    // cannot propagate that allocation proof through a wrapper.
+    let reject = |m: &VbcModule| {
+        let facts = selected_source_returns(m, selected);
+        assert!(facts.fresh_packed.contains(&allocation));
+        assert_eq!(
+            facts.arrays.get(&allocation),
+            Some(&ArrayResultFact::Packed {
+                width: 4,
+                float: false,
+                count: 7,
+            })
+        );
+        assert!(!facts.fresh_packed.contains(&caller));
+        assert!(!facts.arrays.contains_key(&caller));
+    };
+    reject(&module);
+    for intercepted in [
+        "time_now",
+        "sample.__time_now_ms_raw",
+        "Channel.new",
+        "llvm.sqrt",
+    ] {
+        let name = module.intern_string(intercepted);
+        module.functions[build.0 as usize].name = name;
+        reject(&module);
+    }
+}

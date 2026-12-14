@@ -472,3 +472,51 @@ fn copying_a_byte_must_not_read_or_replace_the_borrowed_cell() {
         );
     }
 }
+
+#[test]
+fn returned_tables_keep_their_layout_when_indexed_from_a_slice() {
+    let program = image(
+        r#"
+        module test.calculations;
+        fn build() -> [UInt32; 7] {
+            let mut table: [UInt32; 7] = [0; 7];
+            let mut i = 0;
+            while i < 7 {
+                table[i] = i as UInt32;
+                i = i + 1;
+            }
+            table
+        }
+        fn get_table() -> [UInt32; 7] { build() }
+        fn sum(keys: &[Byte]) -> Int {
+            let table = get_table();
+            let mut i = 0;
+            let mut total = 0;
+            while i < keys.len() {
+                let key = keys[i] as Int;
+                total = total + (table[key] as Int);
+                i = i + 1;
+            }
+            total
+        }
+        fn main() -> Int {
+            let keys: [Byte; 3] = [2_u8, 6_u8, 4_u8];
+            61 + sum(&keys[..])
+        }
+        "#,
+    );
+    let body = program
+        .functions
+        .iter()
+        .find(|f| program.get_string(f.name) == Some("test.calculations.sum"))
+        .and_then(|f| f.instructions.as_deref())
+        .expect("source table consumer");
+    assert_eq!(
+        body.iter()
+            .filter(|op| matches!(op, Instruction::GetE { .. }))
+            .count(),
+        2
+    );
+    lower(&program).expect("independent slice and table reads");
+    source_image::run_module(program, |_| {});
+}

@@ -225,7 +225,7 @@ impl InstructionFlow {
                                 {
                                     inputs.insert(pc, (*arr, Some(ArrayResultFact::List)));
                                 }
-                                Some(SelectedContainer::Array(fact)) => {
+                                Some(SelectedContainer::Array(fact) | SelectedContainer::FreshPacked(fact)) => {
                                     inputs.insert(pc, (*arr, Some(*fact)));
                                 }
                                 _ => proven = false,
