@@ -238,6 +238,9 @@ pub(super) struct ArrayStorage {
     pending_result: Maybe<(Reg, ArrayResultFact)>,
     moved_array: Maybe<Reg>,
     has_generic_access: bool,
+    // A private allocation may coexist with unrelated generic operands.
+    // No call result or fixed-array parameter inherits this permission.
+    private_typed: Set<Reg>,
     straight_line: bool,
 }
 
@@ -337,6 +340,9 @@ impl ArrayStorage {
         inputs: &mut ContainerInputs,
         selected: impl Fn(u32, u8) -> Maybe<SelectedContainer>,
     ) -> Result<()> {
+        if self.has_generic_access && !self.straight_line {
+            self.private_typed = flow.private_typed_tables(body, parameters.len())?;
+        }
         if self.has_generic_access && !self.straight_line
             && let Some(proven) = flow.private_table_reads(body, parameters, &selected)?
         {
@@ -472,7 +478,9 @@ impl ArrayStorage {
         {
             let mut cursor = 0;
             if let Ok(destination) = verum_vbc::encoding::decode_reg(operands, &mut cursor) {
-                if self.has_generic_access && !self.straight_line {
+                let private = *sub_op == MemSubOpcode::NewTypedArray.to_byte()
+                    && self.private_typed.contains(&destination);
+                if self.has_generic_access && !self.straight_line && !private {
                     return Err(LlvmLoweringError::UnprovenArrayStorage(
                         "packed array read crosses unsupported native control flow".into(),
                     ));

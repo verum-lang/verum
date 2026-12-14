@@ -5,6 +5,8 @@
 pub(super) mod callable;
 #[path = "instruction_flow/tables.rs"]
 mod tables;
+#[path = "instruction_flow/local_tables.rs"]
+mod local_tables;
 #[path = "instruction_flow/packed.rs"]
 mod packed;
 #[path = "instruction_flow/byte_lists.rs"]

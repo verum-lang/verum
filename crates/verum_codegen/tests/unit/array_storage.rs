@@ -1071,3 +1071,117 @@ fn fresh_table_results_and_byte_list_loans_do_not_share_authority() {
         assert!(rejected.call_result(Reg(1), Some(table)).is_err());
     }
 }
+
+#[test]
+fn private_typed_tables_do_not_change_the_carriers_of_loop_inputs() {
+    use crate::llvm::vbc_lowering::instruction_flow::InstructionFlow;
+    use verum_vbc::{
+        instruction::{Instruction as I, RegRange},
+        module::ParamDescriptor,
+        types::TypeId,
+    };
+
+    let module = VbcModule::new("local_tables".into());
+    let list = TypeRef::Instantiated {
+        base: TypeId::LIST,
+        args: vec![TypeRef::Concrete(TypeId::U8)],
+    };
+    let table = TypeRef::Array {
+        element: Box::new(TypeRef::Concrete(TypeId::INT)),
+        length: 1,
+    };
+    let release = |src| I::DropTyped { src, type_ref: table.clone() };
+    let packed = |kind: MemSubOpcode, operands| I::MemExtended {
+        sub_op: kind.to_byte(),
+        operands,
+    };
+    let exercise = |input, backedge, edit: Option<(usize, I)>| -> Result<()> {
+        let params = [
+            ParamDescriptor { type_ref: input, ..Default::default() },
+            ParamDescriptor { type_ref: TypeRef::Concrete(TypeId::BOOL), ..Default::default() },
+        ];
+        // Only the unrelated List parameter and local use generic instructions.
+        // Both table owners are initialized before entering the protected scope.
+        let mut body = [
+            I::LoadI { dst: Reg(2), value: 1 },
+            I::LoadI { dst: Reg(3), value: 0 },
+            I::NewList { dst: Reg(4), capacity_hint: 1 },
+            I::Mov { dst: Reg(5), src: Reg(4) },
+            I::ListPush { list: Reg(5), val: Reg(2) },
+            I::LoadUnit { dst: Reg(7) },
+            I::LoadUnit { dst: Reg(9) },
+            I::TryBegin { handler_offset: 21 },
+            I::LoadI { dst: Reg(2), value: 1 },
+            I::LoadI { dst: Reg(3), value: 0 },
+            packed(MemSubOpcode::NewTypedArray, vec![6, 2, 8, 3]),
+            packed(MemSubOpcode::TypedArrayStore, vec![6, 3, 2, 8]),
+            I::Mov { dst: Reg(7), src: Reg(6) },
+            I::LoadI { dst: Reg(2), value: 1 },
+            I::LoadI { dst: Reg(3), value: 0 },
+            packed(MemSubOpcode::NewTypedArray, vec![8, 2, 8, 3]),
+            packed(MemSubOpcode::TypedArrayStore, vec![8, 3, 3, 8]),
+            I::Mov { dst: Reg(9), src: Reg(8) },
+            I::Len { dst: Reg(10), arr: Reg(0), type_hint: 1 },
+            I::GetE { dst: Reg(11), arr: Reg(5), idx: Reg(3) },
+            packed(MemSubOpcode::TypedArrayLoad, vec![12, 7, 3, 8]),
+            packed(MemSubOpcode::TypedArrayLoad, vec![13, 9, 3, 8]),
+            backedge,
+            I::JmpIf { cond: Reg(1), offset: -5 },
+            release(Reg(9)),
+            release(Reg(7)),
+            I::TryEnd,
+            I::Jmp { offset: 4 },
+            release(Reg(9)),
+            release(Reg(7)),
+            I::RethrowException,
+            I::RetV,
+        ];
+        if let Some((pc, op)) = edit { body[pc] = op; }
+        let flow = InstructionFlow::build(&module, &body)?;
+        let mut inputs = flow.packed_projections(&body)?;
+        let mut storage = ArrayStorage::for_body(&body, &params);
+        storage.classify_inputs(&flow, &body, &params, &mut inputs, |_, _| None)?;
+        storage.check_parameters(&params)?;
+        for op in &body {
+            storage.begin_instruction(op);
+            if let I::Call { dst, .. } = op {
+                storage.call_result(*dst, None)?;
+            }
+            storage.finish_instruction(op)?;
+        }
+        Ok(())
+    };
+
+    let check = |input, backedge| exercise(input, backedge, None);
+    check(list.clone(), I::Nop).unwrap();
+    for (pc, change) in [
+        (11, packed(MemSubOpcode::TypedArrayStore, vec![6, 2, 2, 8])),
+        (8, I::LoadI { dst: Reg(2), value: i64::MAX }),
+        (9, I::LoadI { dst: Reg(3), value: -1 }),
+        (25, I::Nop),
+        (29, I::RethrowException),
+    ] {
+        assert!(matches!(
+            exercise(list.clone(), I::Nop, Some((pc, change))),
+            Err(LlvmLoweringError::UnprovenArrayStorage(_))
+        ), "unexpected admission after changing instruction {pc}");
+    }
+    // Either table can reach an earlier generic operand through the backedge.
+    // An unrelated local proof must not certify an array parameter or result.
+    for (input, change) in [
+        (list.clone(), I::Mov { dst: Reg(5), src: Reg(7) }),
+        (list.clone(), I::Mov { dst: Reg(0), src: Reg(9) }),
+        (list.clone(), I::Call { dst: Reg(5), func_id: 17, args: RegRange::new(Reg(0), 0) }),
+        (list.clone(), I::Len { dst: Reg(14), arr: Reg(7), type_hint: 1 }),
+        (list.clone(), I::RefLocal { dst: Reg(14), src: Reg(7) }),
+        (list.clone(), I::DropTyped { src: Reg(7), type_ref: table.clone() }),
+        (list.clone(), I::Ret { value: Reg(6) }),
+        (list.clone(), I::SetE { arr: Reg(7), idx: Reg(3), value: Reg(2) }),
+        (list.clone(), I::SetE { arr: Reg(6), idx: Reg(3), value: Reg(2) }),
+        (table.clone(), I::Nop),
+    ] {
+        let result = check(input, change.clone());
+        assert!(matches!(result, Err(LlvmLoweringError::UnprovenArrayStorage(_))),
+            "unexpected admission for {change:?}: {result:?}");
+    }
+}
