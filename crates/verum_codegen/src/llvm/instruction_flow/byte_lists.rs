@@ -19,6 +19,7 @@ use verum_vbc::{
 pub(in crate::llvm) enum Obligation {
     Slot(usize, Reg),
     ValueInput(usize, Reg),
+    Retire(usize, Reg, verum_vbc::TypeId),
     Object(usize, Reg, Reg),
     PriorReceiver(usize, Reg),
     // Source and runtime dispatch are distinguished only after lowering.
@@ -262,7 +263,7 @@ impl Region {
             if pc == allocation {
                 self.check_place(state, temporary)?;
                 self.check_place(state, root)?;
-                if state.live {
+                if state.live || decoded.escapes.iter().any(|reg| state.aliases.contains(reg)) {
                     return None;
                 }
                 state.live = true;
@@ -288,6 +289,26 @@ impl Region {
                 state.certain.insert(root);
                 return Some(());
             }
+        }
+        // A loop may allocate another object into the same cell only
+        // after retiring the previous one. Keep possible aliases as
+        // stale until each is overwritten. A later loan must establish
+        // the actual destructor at the precise retirement site.
+        if let Source::Local { mixed: false, .. } = self.source
+            && let I::DropTyped { src, type_ref } = op
+            && *src == root && state.live && state.certain.contains(src)
+        {
+            use verum_vbc::{TypeId, TypeRef};
+            let TypeRef::Instantiated { base, args } = type_ref else {
+                return None;
+            };
+            if !matches!(args.as_slice(), [TypeRef::Concrete(TypeId::U8)]) {
+                return None;
+            }
+            state.live = false;
+            state.certain.clear();
+            state.pending.insert(Obligation::Retire(pc, root, *base));
+            return (state.pending.len() <= 128).then_some(());
         }
         if state.live && dst == Some(root) {
             return None;

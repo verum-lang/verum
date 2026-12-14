@@ -90,6 +90,7 @@ fn receiver_matches(
 /// register and several physical calls may originate at one VBC instruction.
 pub(in crate::llvm) struct OwnedListDrop<'ctx> {
     caller: u32,
+    instruction: usize,
     target: u32,
     owner: verum_vbc::TypeId,
     site: InstructionValue<'ctx>,
@@ -177,6 +178,7 @@ impl<'ctx> NativeCallAuthority<'ctx> {
                 if let Some(argument) = anchor.get_operand(0).and_then(|operand| operand.value()) {
                     drops.push(OwnedListDrop {
                         caller,
+                        instruction: site.instruction,
                         target: body.instance,
                         owner,
                         site: anchor,
@@ -314,6 +316,7 @@ impl<'ctx> NativeCallAuthority<'ctx> {
         // The source destruction path may share private storage helpers
         // with a live loan. It enters those helpers with a consumed object,
         // not a loan that can establish the caller's later List accesses.
+        let mut retired = Set::new();
         for drop in drops {
             let body = by_instance.get(&drop.target).ok_or_else(fail)?;
             let selected = module.get_function(body.declaration).ok_or_else(fail)?;
@@ -346,6 +349,7 @@ impl<'ctx> NativeCallAuthority<'ctx> {
             {
                 return Err(fail());
             }
+            retired.insert((drop.caller, drop.instruction, drop.owner));
             users
                 .entry(drop.target)
                 .or_default()
@@ -367,6 +371,21 @@ impl<'ctx> NativeCallAuthority<'ctx> {
             let body = by_instance.get(&id).ok_or_else(fail)?;
             for use_site in uses {
                 let (pc, kind) = match use_site {
+                    Obligation::Retire(pc, root, owner) => {
+                        let op = module.get_function(body.declaration)
+                            .and_then(|f| f.instructions.as_deref())
+                            .and_then(|ops| ops.get(pc));
+                        if !matches!(op, Some(I::DropTyped { src, type_ref })
+                            if *src == root && type_ref.base_type_id() == Some(owner)
+                                && byte_list(module, type_ref) == Some(type_ref))
+                            || !retired.contains(&(id, pc, owner))
+                        {
+                            return Err(LlvmLoweringError::UnprovenArrayStorage(format!(
+                                "{} at VBC instruction {pc}: unverified byte List retirement",
+                                body.function.get_name().to_string_lossy()).into()));
+                        }
+                        continue;
+                    }
                     Obligation::Slot(pc, dst) => (pc, Some(ReferenceSiteKind::SlotOutput(dst.0))),
                     Obligation::ValueInput(pc, reg) => {
                         (pc, Some(ReferenceSiteKind::ValueInput(reg.0)))
