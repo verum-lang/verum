@@ -20889,6 +20889,13 @@ impl VbcCodegen {
 
         // Compile trailing expression
         if let Some(ref expr) = block.expr {
+            // A block result is a value even when there is only one exit.
+            // Acquire an outer place here, before leaving the lexical scope.
+            // A callable return already has its own transfer checks.
+            let demand = match demand {
+                ResultDemand::Used | ResultDemand::CallArgument => demand.for_branch(),
+                other => other,
+            };
             // The outgoing scope already hands this exact local to its
             // consumer and omits its destructor. A branch must not clone it
             // first; cells, pattern views and outer bindings retain their owner.

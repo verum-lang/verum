@@ -67,6 +67,53 @@ fn a_static_record_retains_its_nested_storage_across_owned_uses() {
 }
 
 #[test]
+fn block_results_copy_static_and_outer_places_before_leaving_the_scope() {
+    let source = r#"
+        type Leaf is { value: Int };
+        type Header is { nested: Leaf };
+        static mut ORIGINAL: Header = Header { nested: Leaf { value: 73 } };
+        fn alter(mut value: Header) -> Int { value.nested.value = 5; value.nested.value }
+        fn main() -> Int {
+            let mut saved = unsafe { ORIGINAL };
+            saved.nested.value = 9;
+            if unsafe { ORIGINAL.nested.value } != 73 { return -1; }
+            if alter(unsafe { ORIGINAL }) != 5 { return -2; }
+            if unsafe { ORIGINAL.nested.value } != 73 { return -3; }
+            let mut second = { (saved) };
+            second.nested.value = 13;
+            if saved.nested.value != 9 { return -4; }
+            let mut leaf = { second.nested };
+            leaf.value = 17;
+            if second.nested.value != 13 { return -5; }
+            unsafe { ORIGINAL.nested.value }
+        }
+    "#;
+    let ast = Parser::new(source).parse_module().unwrap();
+    let product = VbcCodegen::new().compile_module(&ast).unwrap();
+    for module in declared_list::source_and_wire(product) {
+        let main = module.find_function_by_name("main").unwrap();
+        let mut vm = Interpreter::try_new_validated(module.into()).unwrap();
+        vm.run_global_ctors().unwrap();
+        assert_eq!(vm.execute_function(main).unwrap().try_as_i64(), Some(73));
+    }
+}
+
+#[test]
+fn nested_blocks_cannot_transfer_a_static_exclusive_owner() {
+    for use_site in ["let saved = unsafe { ORIGINAL }; saved.value", "use_ticket({ ORIGINAL })"] {
+        let source = format!(
+            "type affine Ticket is {{ value: Int }};
+             static ORIGINAL: Ticket = Ticket {{ value: 73 }};
+             fn use_ticket(ticket: Ticket) -> Int {{ ticket.value }}
+             fn main() -> Int {{ {use_site} }}"
+        );
+        let ast = Parser::new(&source).parse_module().unwrap();
+        let err = VbcCodegen::new().compile_module(&ast).expect_err("cell retains ownership");
+        assert!(err.to_string().contains("exclusive borrowed owner"), "{err}");
+    }
+}
+
+#[test]
 fn imported_static_cells_use_the_relocated_declaration_for_owned_calls() {
     use verum_vbc::codegen::{CodegenConfig, ItemFailurePolicy};
     let mut producer = VbcCodegen::with_config(CodegenConfig::new("provider"));
