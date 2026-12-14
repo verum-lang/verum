@@ -838,3 +838,236 @@ fn get_table() -> [UInt32; 7] { build() }
         reject(&module);
     }
 }
+
+#[test]
+fn mixed_list_fallback_cannot_revive_a_rejected_final_access() {
+    use crate::llvm::vbc_lowering::instruction_flow::InstructionFlow;
+    use verum_vbc::instruction::{CbgrSubOpcode, Instruction as I};
+    let module = VbcModule::new("mixed_final_access".into());
+    let classify = |producer: I, previous: I, read: I| {
+        let body = [
+            I::LoadI {
+                dst: Reg(0),
+                value: 4,
+            },
+            I::LoadI {
+                dst: Reg(1),
+                value: 0,
+            },
+            I::MemExtended {
+                sub_op: MemSubOpcode::NewByteArray.to_byte(),
+                operands: vec![2, 0, 1],
+            },
+            I::CbgrExtended {
+                sub_op: CbgrSubOpcode::RefSlice as u8,
+                operands: vec![8, 2, 1, 0, 1, 1],
+            },
+            producer,
+            I::Mov {
+                dst: Reg(4),
+                src: Reg(3),
+            },
+            I::JmpNot {
+                cond: Reg(1),
+                offset: 2,
+            },
+            previous,
+            read,
+            I::RetV,
+        ];
+        let flow = InstructionFlow::build(&module, &body).unwrap();
+        let mut inputs = flow.packed_projections(&body).unwrap();
+        let mut storage = ArrayStorage::for_body(&body, &[]);
+        storage
+            .classify_inputs(&flow, &body, &[], &mut inputs, |_, _| None)
+            .unwrap();
+        // Earlier unrelated slice evidence survives both admission and refusal.
+        let packed = ArrayResultFact::Packed {
+            width: 1,
+            float: false,
+            count: 4,
+        };
+        assert_eq!(inputs.get(&3), Some(&(Reg(2), Some(packed))));
+        assert!(storage.list_uses.is_empty());
+        let result = inputs.get(&8).copied();
+        assert_eq!(storage.has_generic_access, result.is_none());
+        assert_eq!(
+            storage.finish_instruction(&body[2]).is_ok(),
+            result.is_some()
+        );
+        result
+    };
+    let bytes = I::MemExtended {
+        sub_op: MemSubOpcode::NewByteList.to_byte(),
+        operands: vec![3, 0],
+    };
+    let len = I::Len {
+        dst: Reg(7),
+        arr: Reg(4),
+        type_hint: 1,
+    };
+    let get = I::GetE {
+        dst: Reg(7),
+        arr: Reg(4),
+        idx: Reg(1),
+    };
+    let list = Some((Reg(4), Some(ArrayResultFact::List)));
+    // The local List path proves lengths. Only the separate byte List
+    // analysis can justify element reads in the same mixed body.
+    let local = I::NewList {
+        dst: Reg(3),
+        capacity_hint: 4,
+    };
+    assert_eq!(classify(local.clone(), I::Nop, len.clone()), list);
+    assert!(classify(local, I::Nop, get.clone()).is_none());
+    assert_eq!(classify(bytes.clone(), I::Nop, len.clone()), list);
+    assert_eq!(classify(bytes.clone(), I::Nop, get.clone()), list);
+    for rejected in [
+        I::Len {
+            dst: Reg(7),
+            arr: Reg(4),
+            type_hint: 5,
+        },
+        I::GetE {
+            dst: Reg(7),
+            arr: Reg(4),
+            idx: Reg(4),
+        },
+        I::GetE {
+            dst: Reg(7),
+            arr: Reg(4),
+            idx: Reg(3),
+        },
+        I::GetE {
+            dst: Reg(4),
+            arr: Reg(4),
+            idx: Reg(1),
+        },
+    ] {
+        assert!(classify(bytes.clone(), I::Nop, rejected).is_none());
+    }
+    for change in [
+        I::Mov {
+            dst: Reg(4),
+            src: Reg(2),
+        },
+        I::DropRef { src: Reg(3) },
+    ] {
+        assert!(classify(bytes.clone(), change.clone(), len.clone()).is_none());
+        assert!(classify(bytes.clone(), change, get.clone()).is_none());
+    }
+}
+
+#[test]
+fn fresh_table_results_and_byte_list_loans_do_not_share_authority() {
+    use crate::llvm::vbc_lowering::instruction_flow::InstructionFlow;
+    use verum_vbc::instruction::{Instruction as I, RegRange};
+    let module = VbcModule::new("mixed_table_and_list".into());
+    let table = ArrayResultFact::Packed {
+        width: 4,
+        float: false,
+        count: 7,
+    };
+    let classify = |body: &[I]| {
+        let flow = InstructionFlow::build(&module, body).unwrap();
+        let mut inputs = flow.packed_projections(body).unwrap();
+        let mut storage = ArrayStorage::for_body(body, &[]);
+        storage
+            .classify_inputs(&flow, body, &[], &mut inputs, |id, arity| {
+                (id == 42 && arity == 0).then_some(SelectedContainer::FreshPacked(table))
+            })
+            .unwrap();
+        (storage, inputs)
+    };
+    let mut body = [
+        I::Call {
+            dst: Reg(1),
+            func_id: 42,
+            args: RegRange::new(Reg(0), 0),
+        },
+        I::Mov {
+            dst: Reg(2),
+            src: Reg(1),
+        },
+        I::LoadI {
+            dst: Reg(0),
+            value: 4,
+        },
+        I::LoadI {
+            dst: Reg(8),
+            value: 0,
+        },
+        I::MemExtended {
+            sub_op: MemSubOpcode::NewByteArray.to_byte(),
+            operands: vec![9, 0, 8],
+        },
+        I::MemExtended {
+            sub_op: MemSubOpcode::NewByteList.to_byte(),
+            operands: vec![3, 0],
+        },
+        I::Mov {
+            dst: Reg(4),
+            src: Reg(3),
+        },
+        I::RefLocal {
+            dst: Reg(5),
+            src: Reg(4),
+        },
+        I::Mov {
+            dst: Reg(6),
+            src: Reg(5),
+        },
+        I::Call {
+            dst: Reg(7),
+            func_id: 8,
+            args: RegRange::new(Reg(6), 1),
+        },
+        I::JmpNot {
+            cond: Reg(8),
+            offset: 2,
+        },
+        I::Nop,
+        I::Len {
+            dst: Reg(7),
+            arr: Reg(4),
+            type_hint: 1,
+        },
+        I::RetV,
+    ];
+    let (mut storage, inputs) = classify(&body);
+    assert_eq!(
+        inputs.get(&12),
+        Some(&(Reg(4), Some(ArrayResultFact::List)))
+    );
+    assert_eq!(storage.list_argument(9, 0, Reg(6)), Reg(4));
+    assert_eq!(storage.list_argument(0, 0, Reg(6)), Reg(6));
+    assert!(storage.call_result(Reg(1), Some(table)).is_ok());
+    storage.finish_instruction(&body[0]).unwrap();
+    assert_eq!(storage.get(Reg(1)), Some(table));
+    storage.enter_block(&body[10]);
+    assert_eq!(storage.get(Reg(1)), None);
+    // Static obligations survive block transitions, never a new function.
+    assert_eq!(storage.list_argument(9, 0, Reg(6)), Reg(4));
+    for replacement in [
+        I::Mov {
+            dst: Reg(4),
+            src: Reg(2),
+        },
+        I::GetE {
+            dst: Reg(8),
+            arr: Reg(2),
+            idx: Reg(0),
+        },
+        I::DerefMut {
+            ref_reg: Reg(5),
+            value: Reg(2),
+        },
+    ] {
+        body[11] = replacement;
+        let (mut rejected, inputs) = classify(&body);
+        assert!(inputs.is_empty());
+        assert!(rejected.list_uses.is_empty());
+        assert_eq!(rejected.list_argument(9, 0, Reg(6)), Reg(6));
+        assert!(rejected.call_result(Reg(1), Some(table)).is_err());
+    }
+}

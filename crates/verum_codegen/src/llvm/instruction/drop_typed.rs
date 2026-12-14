@@ -410,8 +410,8 @@ pub(super) fn emit<'ctx>(
             ..
         } => {
             let module = ctx.vbc_module().or_internal("DropTyped requires module")?;
-            let target = verum_vbc::drop_plan::native_glue(module, *function, type_args)
-                .and_then(|id| ctx.resolve_func_id(id.0))
+            let (declaration, target) = verum_vbc::drop_plan::native_glue(module, *function, type_args)
+                .and_then(|id| Some((id, ctx.resolve_func_id(id.0)?)))
                 .ok_or_else(|| {
                     LlvmLoweringError::UnprovenOwnedDestruction(
                         "DropTyped has no exact native destructor specialization".into(),
@@ -431,7 +431,26 @@ pub(super) fn emit<'ctx>(
                     "DropTyped unsupported destructor receiver ABI".into(),
                 ));
             }
-            call_destructor(ctx, owner, target, argument)?;
+            let site = call_destructor(ctx, owner, target, argument)?;
+            // The nominal owner and physical allocation checks above dominate
+            // this exact call, including a protected unwind invocation. Only
+            // a direct, unchanged object word is usable as incoming evidence.
+            if list_element == Some(&TypeRef::Concrete(TypeId::U8))
+                && (argument == BasicValueEnum::PointerValue(pointer)
+                    || super::super::native_call::preserves_address_word(
+                        pointer.into(), argument.into(), ctx.target_machine,
+                    ))
+            {
+                use verum_llvm::values::{AsValueRef, InstructionValue};
+                // SAFETY: call_destructor just emitted this live call instruction.
+                let anchor = unsafe { InstructionValue::new(site.as_value_ref()) };
+                ctx.record_reference_site_at(
+                    super::super::native_call::ReferenceSiteKind::OwnedByteListDrop {
+                        owner, target: declaration,
+                    },
+                    Some(anchor),
+                );
+            }
             if storage_list {
                 // The source destructor retires the elements and their backing.
                 // The native allocator separately owns the descriptor itself.
@@ -512,14 +531,14 @@ fn call_destructor<'ctx>(
     owner: TypeId,
     target: FunctionValue<'ctx>,
     receiver: BasicValueEnum<'ctx>,
-) -> Result<()> {
-    let call = || -> Result<()> {
+) -> Result<verum_llvm::values::CallSiteValue<'ctx>> {
+    let call = || {
         let site = ctx
             .builder()
             .build_call(target, &[receiver.into()], "")
             .or_llvm_err()?;
         site.set_call_convention(target.get_call_conventions());
-        Ok(())
+        Ok(site)
     };
     let Some(unwinding) = ctx.emitting_unwind_cleanup else {
         return call();
@@ -538,7 +557,7 @@ fn call_destructor<'ctx>(
     ctx.position_at_end(install);
     super::super::vbc_lowering::branch_to_handler(ctx, report, invoke)?;
     ctx.position_at_end(invoke);
-    call()?;
+    let site = call()?;
     ctx.builder()
         .build_conditional_branch(unwinding, pop, done)
         .or_llvm_err()?;
@@ -584,5 +603,5 @@ fn call_destructor<'ctx>(
         .build_unconditional_branch(done)
         .or_llvm_err()?;
     ctx.position_at_end(done);
-    Ok(())
+    Ok(site)
 }

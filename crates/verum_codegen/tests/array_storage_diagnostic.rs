@@ -520,3 +520,249 @@ fn returned_tables_keep_their_layout_when_indexed_from_a_slice() {
     lower(&program).expect("independent slice and table reads");
     source_image::run_module(program, |_| {});
 }
+
+const MIXED: &str = r#"
+fn emit_byte(dst: &mut List<Byte>) {
+    dst.push(72_u8);
+}
+fn append(dst: &mut List<Byte>) {
+    assert_eq(dst.len(), 1);
+    emit_byte(dst);
+}
+fn main() -> Int {
+    let expected: [Byte; 2] = [1, 72];
+    let mut output: List<Byte> = List.new();
+    output.push(1_u8);
+    append(&mut output);
+    assert_eq(output.len(), expected.len());
+    let mut i = 0;
+    while i < expected.len() {
+        assert_eq(output[i], expected[i]);
+        i = i + 1;
+    }
+    (output[1] as Int) + 1
+}
+"#;
+
+#[test]
+fn mixed_new_byte_list() {
+    let loaded = image(MIXED);
+    lower(&loaded).expect("independent list");
+}
+#[test]
+#[cfg(target_os = "macos")]
+fn mixed_native_byte_list() {
+    source_image::run(MIXED);
+    source_image::run_module(slot_program(), |_| {});
+}
+
+// Native source projects with typed mutable bindings use the explicit
+// RefLocal variant. Exercise both serialized borrow producers without
+// granting the raw slot address the object ABI of List.push.
+fn slot_program() -> VbcModule {
+    let mut wire = source_image::module(MIXED);
+    let main = wire
+        .get_function(wire.find_function_by_name("main").unwrap())
+        .unwrap();
+    let start = main.bytecode_offset as usize;
+    let end = start + main.bytecode_length as usize;
+    let mut body = verum_vbc::bytecode::decode_instructions(&wire.bytecode[start..end]).unwrap();
+    let mut count = 0;
+    for op in &mut body {
+        if let Instruction::RefMut { dst, src } = *op {
+            *op = Instruction::RefLocal { dst, src };
+            count += 1;
+        }
+    }
+    assert_eq!(count, 1);
+    let mut bytes = vec![];
+    verum_vbc::bytecode::encode_instructions(&body, &mut bytes);
+    assert_eq!(bytes.len(), end - start);
+    wire.bytecode[start..end].copy_from_slice(&bytes);
+    verum_vbc::validate::validate_module(&wire).unwrap();
+    wire
+}
+
+#[test]
+fn mixed_slot_program_requires_every_forwarded_use_to_preserve_the_slot() {
+    use verum_vbc::Reg;
+    let original = source_image::specialize(slot_program());
+    lower(&original).expect("read-only access to the local slot");
+    for change in ["replace", "alias"] {
+        let mut module = original.clone();
+        let reader = module.find_function_by_name("emit_byte").unwrap();
+        let body = module.functions[reader.0 as usize]
+            .instructions
+            .as_mut()
+            .unwrap();
+        let last = body.pop().unwrap();
+        match change {
+            "replace" => body.push(Instruction::DerefMut {
+                ref_reg: Reg(0),
+                value: Reg(1),
+            }),
+            "alias" => {
+                body.push(Instruction::Mov {
+                    dst: Reg(2),
+                    src: Reg(0),
+                });
+                body.push(Instruction::DerefMut {
+                    ref_reg: Reg(2),
+                    value: Reg(1),
+                });
+            }
+            _ => unreachable!(),
+        }
+        body.push(last);
+        let failed = lower(&module).expect_err(change);
+        assert!(
+            matches!(failed, LlvmLoweringError::UnprovenArrayStorage(_)),
+            "{change}: {failed}"
+        );
+    }
+}
+
+#[test]
+fn another_caller_cannot_mix_raw_slots_with_proved_list_handles() {
+    let source = MIXED.replace(
+        "fn main() -> Int {",
+        r#"
+        fn other() {
+            let mut outside: List<Byte> = List.new();
+            append(&mut outside);
+        }
+        fn main() -> Int {
+            other();
+    "#,
+    );
+    let mut module = image(&source);
+    let other = module.find_function_by_name("other").unwrap();
+    let body = module.functions[other.0 as usize]
+        .instructions
+        .as_mut()
+        .unwrap();
+    let borrow = body
+        .iter_mut()
+        .find(|op| matches!(op, Instruction::RefMut { .. }))
+        .unwrap();
+    let Instruction::RefMut { dst, src } = *borrow else {
+        unreachable!()
+    };
+    *borrow = Instruction::RefLocal { dst, src };
+    let failed = lower(&module).expect_err("unproved incoming slot");
+    let LlvmLoweringError::UnprovenArrayStorage(detail) = failed else {
+        panic!("{failed}")
+    };
+    assert!(detail.contains("mutable List slot"), "{detail}");
+}
+
+#[test]
+fn selected_list_receiver_checks_the_emitted_method_instead_of_its_selector() {
+    use verum_vbc::{Reg, TypeId, TypeRef, instruction::RegRange};
+    let mut module = image(
+        r#"
+        module core.collections.list;
+        public type List<T> is { public len: Int };
+        implement<T> List<T> {
+            public fn observed_size(&mut self) -> Int { self.len }
+        }
+        fn observe(dst: &mut List<Byte>) -> Int { dst.observed_size() }
+        fn main() -> Int { 0 }
+    "#,
+    );
+    let entry = module
+        .find_function_by_name("core.collections.list.main")
+        .expect("qualified main");
+    let row = module
+        .specializations
+        .iter()
+        .find(|row| {
+            let target = module.get_function(row.generic_fn).unwrap();
+            module
+                .get_string(target.name)
+                .is_some_and(|name| name.ends_with("List.observed_size"))
+        })
+        .expect("specialized receiver");
+    let selector = module.get_function(row.generic_fn).unwrap().name;
+    let args = row.type_args.to_vec();
+    assert_eq!(args, [TypeRef::Concrete(TypeId::U8)]);
+    let selected = module
+        .specialized_function_id(row.generic_fn, &args)
+        .expect("unique selected method");
+    // Restore the imported CallM shape, retaining the source declaration,
+    // generic witness and exact specialization receipt.
+    let body = vec![
+        Instruction::LoadI {
+            dst: Reg(0),
+            value: 4,
+        },
+        Instruction::LoadI {
+            dst: Reg(1),
+            value: 0,
+        },
+        Instruction::MemExtended {
+            sub_op: MemSubOpcode::NewByteArray.to_byte(),
+            operands: vec![2, 0, 1],
+        },
+        Instruction::MemExtended {
+            sub_op: MemSubOpcode::NewByteList.to_byte(),
+            operands: vec![3, 0],
+        },
+        Instruction::Mov {
+            dst: Reg(4),
+            src: Reg(3),
+        },
+        Instruction::RefLocal {
+            dst: Reg(5),
+            src: Reg(4),
+        },
+        Instruction::SetCallWitness { type_args: args },
+        Instruction::CallM {
+            receiver: Reg(5),
+            args: RegRange::new(Reg(6), 0),
+            dst: Reg(7),
+            method_id: selector.0,
+        },
+        Instruction::Jmp { offset: 1 },
+        Instruction::Len {
+            dst: Reg(8),
+            arr: Reg(4),
+            type_hint: 1,
+        },
+        Instruction::Ret { value: Reg(8) },
+    ];
+    let offset = module.bytecode.len() as u32;
+    let length = verum_vbc::bytecode::encode_instructions_with_fixup(&body, &mut module.bytecode);
+    let main = &mut module.functions[entry.0 as usize];
+    main.register_count = main.register_count.max(9);
+    main.bytecode_offset = offset;
+    main.bytecode_length = length as u32;
+    main.instructions = Some(body);
+    lower(&module).expect("verified selected List method");
+    let original = module.functions[selected.0 as usize]
+        .instructions
+        .as_ref()
+        .unwrap()
+        .clone();
+    for replacement in [
+        Instruction::LoadUnit { dst: Reg(0) },
+        Instruction::SetF {
+            obj: Reg(0),
+            field_idx: 0,
+            value: Reg(0),
+        },
+        Instruction::RefLocal {
+            dst: Reg(1),
+            src: Reg(0),
+        },
+    ] {
+        let mut changed = original.clone();
+        changed.insert(changed.len() - 1, replacement.clone());
+        module.functions[selected.0 as usize].instructions = Some(changed);
+        let error = lower(&module).expect_err("unsafe selected receiver retained its selector");
+        assert!(
+            matches!(error, LlvmLoweringError::UnprovenArrayStorage(_)),
+            "{replacement:?} {error}"
+        );
+    }
+}

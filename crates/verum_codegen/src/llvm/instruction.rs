@@ -11148,6 +11148,10 @@ fn declared_call_arguments<'ctx>(
     let mut receipts = verum_common::List::with_capacity(count);
     let mut callable_args = smallvec::SmallVec::<[Option<Reg>; 4]>::new();
     for (index, register) in arguments.iter().enumerate() {
+        // A proven, non-rebinding mutable List argument uses the object ABI.
+        // The slot remains intact. Sealed caller and callee edges are checked
+        // before accepting the native module.
+        let register = ctx.array_storage.list_argument(ctx.current_vbc_instr_idx(), index, register);
         let mut value = ctx.get_register(register.0)?;
         let mut view = ArgumentView::Register(register.0);
         if parameter_uses_cell_address(declaration, index) {
@@ -17274,6 +17278,9 @@ fn lower_call_method<'ctx>(
                 let push_val = ctx.get_register(args.start.0)?;
                 let runtime = RuntimeLowering::new(ctx.llvm_context());
                 runtime.lower_list_push(ctx.builder(), ctx.get_module(), list_ptr, push_val)?;
+                ctx.record_reference_site(super::native_call::ReferenceSiteKind::ListSlotAppend(
+                    receiver.0, ctx.is_ref_param_register(receiver.0),
+                ));
                 if ctx.is_string_register(args.start.0) || ctx.is_text_register(args.start.0) {
                     ctx.mark_string_list_register(receiver.0);
                     // **TEXT-ARRAY-ITER-REF-1** (task #15): same element
@@ -20825,9 +20832,17 @@ fn lower_selected_method<'ctx>(
     //  → pass [receiver, args...]
     // - Static method: LLVM fn expects (arg0, arg1, ...)
     //  → skip receiver, pass [args...] only
+    let param_count = llvm_fn.count_params() as usize;
+    // A mutable local may lend its List object only to a non-rebinding
+    // receiver. The sealed call graph discharges that obligation before
+    // admitting native output, including the actual argument after adaptation.
+    let receiver = if declaration.is_some() && param_count == usize::from(args.count) + 1 {
+        ctx.array_storage.list_receiver(ctx.current_vbc_instr_idx(), receiver)
+    } else {
+        receiver
+    };
     let mut receiver_val = ctx.get_register(receiver.0)?;
     let mut receiver_view = super::native_call::ArgumentView::Register(receiver.0);
-    let param_count = llvm_fn.count_params() as usize;
     let param_types = llvm_fn.get_type().get_param_types();
 
     // Inline struct adjustment: when calling a method on an inline struct
@@ -44343,7 +44358,12 @@ fn lower_storage_borrow<'ctx>(
                     .or_llvm_err()?;
                 ctx.set_register(dst.0, slot_i64.into());
                 if referent == BorrowStorage::ForcedLocal {
-                    ctx.record_reference_site(super::native_call::ReferenceSiteKind::SlotOutput(dst.0));
+                    // Retain the exact storage cell. An address-shaped register
+                    // or a scalar encoding cannot identify this alloca later.
+                    ctx.record_reference_site_at(
+                        super::native_call::ReferenceSiteKind::SlotOutput(dst.0),
+                        alloca_ptr.as_instruction_value(),
+                    );
                 }
                 // #18: scalar-slot ref — mark for compare-time deref
                 // (deref_if_lone_ref), mirroring scalar-&-param marking.

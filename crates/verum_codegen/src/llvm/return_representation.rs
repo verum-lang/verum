@@ -1886,6 +1886,7 @@ pub(super) fn apply<'ctx>(
     vbc: &VbcModule,
     authority: &super::native_call::NativeCallAuthority<'ctx>,
     calls: &Map<u32, List<(u32, NativeCallReceipt<'ctx>)>>,
+    sites: &Map<u32, List<ReferenceSite<'ctx>>>,
 ) -> super::error::Result<()> {
     use super::error::{BuildExt, LlvmLoweringError};
     use verum_llvm::values::{AsValueRef, BasicValue, BasicValueEnum, InstructionOpcode, InstructionValue, IntValue};
@@ -1896,8 +1897,7 @@ pub(super) fn apply<'ctx>(
     {
         return Ok(());
     }
-    let sites = authority.resolve_reference_sites(calls);
-    let mut analysis = Analysis::for_bodies(vbc, calls, &sites, authority.declarations());
+    let mut analysis = Analysis::for_bodies(vbc, calls, sites, authority.declarations());
     let mut plans: List<(InstructionValue<'ctx>, Option<u32>, BasicValueEnum<'ctx>, bool)> = List::new();
     let mut scalar_reads = List::new();
     let mut field_offsets = List::new();
@@ -1906,8 +1906,8 @@ pub(super) fn apply<'ctx>(
     for &id in &ids {
         if !analysis.cache.contains_key(&id) { analysis.emitted_body(id); }
     }
-    let foreign_operands = foreign_records::plan(&sites, calls, &analysis.cache);
-    let field_arguments = field_arguments::plan(context, &mut analysis, &sites, calls);
+    let foreign_operands = foreign_records::plan(sites, calls, &analysis.cache);
+    let field_arguments = field_arguments::plan(context, &mut analysis, sites, calls);
     let mut refined = Map::new();
     let incoming = mixed_inputs::resolve(calls, &analysis.cache);
     let mut observation_budget = 1_000_000;

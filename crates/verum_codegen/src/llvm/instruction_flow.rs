@@ -7,6 +7,8 @@ pub(super) mod callable;
 mod tables;
 #[path = "instruction_flow/packed.rs"]
 mod packed;
+#[path = "instruction_flow/byte_lists.rs"]
+pub(in crate::llvm) mod byte_lists;
 #[path = "instruction_flow/foreign.rs"]
 pub(in crate::llvm) mod foreign;
 #[path = "instruction_flow/integer.rs"]

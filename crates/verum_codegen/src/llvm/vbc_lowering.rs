@@ -1871,11 +1871,17 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
 
         // Actual runtime replacements are now complete. Source-call evidence
         // survives only for bodies still matching their emission seal.
-        let native_calls = self.native_calls.discard_stale(&self.module);
+        let mut native_calls = self.native_calls.discard_stale(&self.module);
+        let sites = self.native_calls.resolve_reference_sites(&native_calls);
+        let list_drops = self.native_calls.owned_list_drops(&sites);
+        self.native_calls.complete_list_inputs(
+            self.context, &self.module, vbc_module, &sites, &mut native_calls,
+        )?;
         super::return_representation::apply(
-            self.context, &self.module, vbc_module, &self.native_calls, &native_calls,
+            self.context, &self.module, vbc_module, &self.native_calls, &native_calls, &sites,
         )?;
         self.native_calls.verify_byte_views(&native_calls)?;
+        self.native_calls.verify_list_uses(vbc_module, &native_calls, list_drops)?;
 
         // Phase 4: Verify the module
         // Skip verification here — GlobalDCE in pipeline.rs will remove dead
@@ -4931,6 +4937,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
         // A speculative byte load is admissible only after every actual use
         // of this exact sealed body has supplied a full shared cell.
         self.native_calls.require_byte_views(llvm_fn, std::mem::take(&mut ctx.array_storage.byte_reads));
+        self.native_calls.require_list_uses(llvm_fn, std::mem::take(&mut ctx.array_storage.list_uses));
         self.native_calls.capture(func_id, llvm_fn, std::mem::take(&mut ctx.native_calls),
             std::mem::take(&mut ctx.reference_sites));
 

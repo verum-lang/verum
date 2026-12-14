@@ -231,6 +231,7 @@ pub(super) struct ArrayStorage {
     facts: ArrayResultFacts,
     pub(super) byte_reads: Map<Reg, u64>,
     pub(super) byte_views: Map<Reg, u64>,
+    pub(super) list_uses: Set<super::vbc_lowering::instruction_flow::byte_lists::Obligation>,
     private_packed: Maybe<PrivatePackedArrays>,
     array_values: Set<Reg>,
     projection: Maybe<(Reg, Maybe<ArrayResultFact>)>,
@@ -346,8 +347,35 @@ impl ArrayStorage {
         {
             inputs.extend(proven);
             self.has_generic_access = false;
+        } else if self.has_generic_access && !self.straight_line
+            && let Some((proven, required)) = flow.byte_list_inputs(body)?
+        {
+            inputs.extend(proven);
+            self.list_uses = required;
+            self.has_generic_access = false;
         }
         Ok(())
+    }
+
+    pub(super) fn list_argument(&self, pc: usize, index: usize, register: Reg) -> Reg {
+        use super::vbc_lowering::instruction_flow::byte_lists::Obligation;
+        if self.list_uses.is_empty() { return register; }
+        self.list_uses.iter().find_map(|item| match *item {
+            Obligation::Forward { pc: site, source, index: argument, carrier }
+                if site == pc && argument == index && source == register => Some(carrier),
+            _ => None,
+        }).unwrap_or(register)
+    }
+
+    /// Only the selected, receiver-bearing source path uses this object
+    /// argument. An intercepted runtime append has its own receiver handling.
+    pub(super) fn list_receiver(&self, pc: usize, register: Reg) -> Reg {
+        use super::vbc_lowering::instruction_flow::byte_lists::Obligation;
+        self.list_uses.iter().find_map(|item| match *item {
+            Obligation::Receiver { pc: site, source, carrier, .. }
+                if site == pc && source == register => Some(carrier),
+            _ => None,
+        }).unwrap_or(register)
     }
 
     pub(super) fn check_parameters(

@@ -377,3 +377,364 @@ fn an_opaque_operation_only_blocks_projections_it_can_reach() {
     let separate = inputs(&[jump(3), opaque, I::RetV, project]);
     assert_eq!(separate.get(&6), Some(&(Reg(3), Some(bytes))));
 }
+
+#[test]
+fn list_ownership_tracks_every_path_to_the_actual_container_read() {
+    use super::byte_lists::Obligation;
+    use verum_vbc::instruction::{MemSubOpcode, RegRange};
+    let prefix = [
+        I::LoadI {
+            dst: Reg(0),
+            value: 4,
+        },
+        I::LoadI {
+            dst: Reg(1),
+            value: 0,
+        },
+        I::MemExtended {
+            sub_op: MemSubOpcode::NewByteArray.to_byte(),
+            operands: vec![2, 0, 1],
+        },
+        I::MemExtended {
+            sub_op: MemSubOpcode::NewByteList.to_byte(),
+            operands: vec![3, 0],
+        },
+        I::Mov {
+            dst: Reg(4),
+            src: Reg(3),
+        },
+    ];
+    let borrow = I::RefLocal {
+        dst: Reg(5),
+        src: Reg(4),
+    };
+    let pass = I::Mov {
+        dst: Reg(6),
+        src: Reg(5),
+    };
+    let call = I::Call {
+        dst: Reg(7),
+        func_id: 10,
+        args: RegRange::new(Reg(6), 1),
+    };
+    let load = I::Len {
+        dst: Reg(7),
+        arr: Reg(4),
+        type_hint: 1,
+    };
+    let branch = |offset| I::JmpIf {
+        cond: Reg(1),
+        offset,
+    };
+    let read = |tail: &[I]| {
+        let mut body = List::from_iter(prefix.clone());
+        body.extend_from_slice(tail);
+        body.push(load.clone());
+        body.push(I::RetV);
+        flow(&body).unwrap().byte_list_inputs(&body).unwrap()
+    };
+    let (_, required) = read(&[borrow.clone(), pass.clone(), call.clone()]).unwrap();
+    assert!(required.contains(&Obligation::Slot(5, Reg(5))));
+    assert!(required.contains(&Obligation::Forward {
+        pc: 7,
+        source: Reg(6),
+        index: 0,
+        carrier: Reg(4)
+    }));
+
+    let replace = I::Mov {
+        dst: Reg(4),
+        src: Reg(2),
+    };
+    let store = I::DerefMut {
+        ref_reg: Reg(5),
+        value: Reg(2),
+    };
+    assert!(read(&[replace.clone()]).is_none());
+    assert!(read(&[branch(2), replace.clone()]).is_none());
+    assert!(read(&[load.clone(), replace, branch(-2)]).is_none());
+    assert!(read(&[borrow.clone(), branch(2), store]).is_none());
+    assert!(read(&[I::DropRef { src: Reg(3) }]).is_none());
+    // A later worklist visit may bring another representation into the
+    // argument register. Neither incoming ordering authorizes substitution.
+    for other in [
+        I::Mov {
+            dst: Reg(6),
+            src: Reg(2),
+        },
+        I::LoadUnit { dst: Reg(6) },
+    ] {
+        assert!(
+            read(&[
+                borrow.clone(),
+                branch(3),
+                pass.clone(),
+                I::Jmp { offset: 2 },
+                other.clone(),
+                call.clone()
+            ])
+            .is_none()
+        );
+        assert!(
+            read(&[
+                borrow.clone(),
+                branch(3),
+                other,
+                I::Jmp { offset: 2 },
+                pass.clone(),
+                call.clone()
+            ])
+            .is_none()
+        );
+    }
+    let indirect = I::CallClosure {
+        dst: Reg(7),
+        closure: Reg(1),
+        args: RegRange::new(Reg(6), 1),
+    };
+    assert!(read(&[borrow.clone(), pass.clone(), indirect.clone()]).is_none());
+    let expose = I::SetF {
+        obj: Reg(2),
+        field_idx: 0,
+        value: Reg(6),
+    };
+    assert!(read(&[borrow, pass, expose.clone()]).is_none());
+    for forbidden in [indirect, expose, I::Ret { value: Reg(6) }] {
+        let body = [
+            I::Mov {
+                dst: Reg(6),
+                src: Reg(0),
+            },
+            forbidden,
+            I::RetV,
+        ];
+        assert!(
+            flow(&body)
+                .unwrap()
+                .forwarded_list_uses(&body, Reg(0), false)
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+#[test]
+fn list_source_receiver_only_preserves_selected_object_operations() {
+    use super::byte_lists::Obligation;
+    use verum_vbc::instruction::RegRange;
+    let accepted = |ops: &[I], receiver| {
+        flow(ops)
+            .unwrap()
+            .forwarded_list_uses(ops, Reg(0), receiver)
+            .unwrap()
+    };
+    let read = I::GetF {
+        dst: Reg(3),
+        obj: Reg(0),
+        field_idx: 0,
+    };
+    let update = I::SetF {
+        obj: Reg(0),
+        field_idx: 0,
+        value: Reg(2),
+    };
+    let nested = I::CallM {
+        dst: Reg(4),
+        receiver: Reg(0),
+        method_id: 77,
+        args: RegRange::new(Reg(2), 1),
+    };
+    let operations = [read.clone(), update.clone(), nested.clone(), I::RetV];
+    let proof =
+        accepted(&operations, true).expect("track the selected method and its nested receiver");
+    assert!(proof.contains(&Obligation::Receiver {
+        pc: 2,
+        source: Reg(0),
+        carrier: Reg(0),
+        slot: false
+    }));
+    assert!(
+        accepted(&operations, false).is_none(),
+        "no receiver evidence"
+    );
+    for forbidden in [
+        I::Mov {
+            dst: Reg(0),
+            src: Reg(2),
+        },
+        I::SetF {
+            obj: Reg(0),
+            field_idx: 0,
+            value: Reg(0),
+        },
+        I::SetF {
+            obj: Reg(0),
+            field_idx: 1,
+            value: Reg(2),
+        },
+        I::GetF {
+            dst: Reg(2),
+            obj: Reg(0),
+            field_idx: 2,
+        },
+        I::RefLocal {
+            dst: Reg(2),
+            src: Reg(0),
+        },
+        I::DropTyped {
+            src: Reg(0),
+            type_ref: verum_vbc::TypeRef::Concrete(verum_vbc::TypeId::LIST),
+        },
+        I::CallM {
+            dst: Reg(4),
+            receiver: Reg(0),
+            method_id: 77,
+            args: RegRange::new(Reg(0), 1),
+        },
+        I::Ret { value: Reg(0) },
+    ] {
+        let variant = [
+            read.clone(),
+            I::JmpNot {
+                cond: Reg(2),
+                offset: 2,
+            },
+            forbidden.clone(),
+            nested.clone(),
+            I::RetV,
+        ];
+        assert!(accepted(&variant, true).is_none(), "{forbidden:?}");
+    }
+}
+
+#[test]
+fn list_slot_storage_rejects_address_leaks_and_malformed_operands() {
+    use verum_vbc::instruction::MemSubOpcode as Mem;
+    let accepted = |code: Mem, operands| {
+        let body = [
+            I::MemExtended {
+                sub_op: code.to_byte(),
+                operands,
+            },
+            I::RetV,
+        ];
+        flow(&body)
+            .unwrap()
+            .forwarded_list_uses(&body, Reg(0), false)
+            .unwrap()
+            .is_some()
+    };
+    for (code, valid) in [
+        (Mem::ListStorageStride, vec![1, 0]),
+        (Mem::ListStorageRead, vec![1, 0, 2]),
+        (Mem::ListStorageResize, vec![1, 0, 2]),
+        (Mem::ListStorageWrite, vec![1, 0, 2, 3]),
+    ] {
+        assert!(accepted(code, valid.clone()));
+        let mut truncated = valid.clone();
+        truncated.pop();
+        assert!(!accepted(code, truncated));
+        let mut trailing = valid.clone();
+        trailing.push(4);
+        assert!(!accepted(code, trailing));
+        for index in 0..valid.len() {
+            let mut mutated = valid.clone();
+            mutated[index] = if index == 1 { 2 } else { 0 };
+            assert!(!accepted(code, mutated));
+        }
+    }
+}
+
+#[test]
+fn independent_loan_needs_the_same_live_owner_on_every_path() {
+    use super::byte_lists::Obligation;
+    use verum_vbc::instruction::{MemSubOpcode as Mem, RegRange};
+    let mut body = [
+        I::LoadI {
+            dst: Reg(1),
+            value: 4,
+        },
+        I::MemExtended {
+            sub_op: Mem::NewByteList.to_byte(),
+            operands: vec![2, 1],
+        },
+        I::Mov {
+            dst: Reg(3),
+            src: Reg(2),
+        },
+        I::RefLocal {
+            dst: Reg(4),
+            src: Reg(3),
+        },
+        I::JmpIf {
+            cond: Reg(0),
+            offset: 2,
+        },
+        I::Mov {
+            dst: Reg(4),
+            src: Reg(4),
+        },
+        I::Mov {
+            dst: Reg(5),
+            src: Reg(4),
+        },
+        I::Call {
+            dst: Reg(6),
+            func_id: 0,
+            args: RegRange::new(Reg(5), 1),
+        },
+        I::RetV,
+    ];
+    let admitted = |ops: &[I]| {
+        flow(ops)
+            .unwrap()
+            .local_list_loans(ops, &mut 4096)
+            .unwrap()
+            .iter()
+            .any(|(reg, uses)| {
+                *reg == Reg(3)
+                    && uses.contains(&Obligation::Forward {
+                        pc: 7,
+                        index: 0,
+                        source: Reg(5),
+                        carrier: Reg(3),
+                    })
+            })
+    };
+    assert!(admitted(&body));
+    for mutation in [
+        I::Mov {
+            dst: Reg(3),
+            src: Reg(0),
+        },
+        I::Mov {
+            dst: Reg(4),
+            src: Reg(0),
+        },
+        I::RefLocal {
+            dst: Reg(4),
+            src: Reg(1),
+        },
+        I::RefMut {
+            dst: Reg(4),
+            src: Reg(3),
+        },
+        I::SetF {
+            obj: Reg(1),
+            field_idx: 0,
+            value: Reg(4),
+        },
+        I::GetE {
+            dst: Reg(5),
+            arr: Reg(3),
+            idx: Reg(4),
+        },
+        I::CallClosure {
+            dst: Reg(1),
+            closure: Reg(0),
+            args: RegRange::new(Reg(4), 1),
+        },
+    ] {
+        body[5] = mutation.clone();
+        assert!(!admitted(&body), "{mutation:?}");
+    }
+}

@@ -683,3 +683,302 @@ fn record_projection_is_refused_before_function_abi_erasure() {
         }
     }
 }
+
+#[test]
+fn owned_list_drop_tracks_every_physical_call_to_the_shared_helper() {
+    use crate::llvm::{LlvmLoweringError, native_call::ReferenceSiteKind};
+    use verum_common::List;
+    use verum_vbc::{Instruction, TypeId, TypeRef};
+
+    // The two source paths select the very same helper. The loan does
+    // not establish the operand sent through Drop, or vice versa.
+    let module = compile(
+        r#"
+        module core.collections.list;
+        mount core.base.protocols.Drop;
+        public type List<T> is { public len: Int };
+        implement<T> List<T> {
+            public fn measure(&mut self) -> Int { checkpoint(self); self.len }
+            public fn retire(&mut self) { checkpoint(self); }
+        }
+        implement<T> Drop for List<T> {
+            fn drop(&mut self) { self.retire(); }
+        }
+        fn checkpoint<T>(dst: &mut List<T>) {}
+        fn main() -> Int {
+            let packed: [Byte; 2] = [1, 2];
+            let mut input: List<Byte> = List.new();
+            input.measure();
+            input.len()
+        }
+    "#,
+    );
+    let graph = verum_vbc::mono::module_instantiations(&module).unwrap();
+    let mut image = verum_vbc::mono::monomorphize_minimal(module, &graph)
+        .unwrap()
+        .module;
+    let ctx = Context::create();
+    let lower = |image: &VbcModule| {
+        let mut compiler = VbcToLlvmLowering::new(
+            &ctx,
+            LoweringConfig::debug("owned_list").with_debug_info(false),
+        );
+        compiler.lower_module(image)?;
+        compiler.verify()?;
+        Ok::<_, LlvmLoweringError>(compiler)
+    };
+    let compiler = lower(&image).expect("both ordinary and unwind paths");
+    let authority = &compiler.native_calls;
+    let calls = authority.resolve(compiler.module());
+    let sites = authority.resolve_reference_sites(&calls);
+    let drops: List<_> = sites
+        .values()
+        .flatten()
+        .filter(|site| matches!(site.kind, ReferenceSiteKind::OwnedByteListDrop { .. }))
+        .collect();
+    assert_eq!(drops.len(), 2);
+    assert_ne!(drops[0].instruction, drops[1].instruction);
+    let complete = authority.owned_list_drops(&sites);
+    assert_eq!(complete.len(), 2);
+    authority
+        .verify_list_uses(&image, &calls, complete)
+        .unwrap();
+
+    // Suppressing every receipt reproduces the unproved helper edge.
+    let missing = authority
+        .verify_list_uses(&image, &calls, List::new())
+        .unwrap_err();
+    assert!(
+        matches!(missing, LlvmLoweringError::UnprovenArrayStorage(ref msg)
+        if msg.contains("unproved incoming argument")),
+        "{missing}"
+    );
+
+    // Suppressing just one observation leaves a live LLVM use. The
+    // remaining observation cannot cover this physical call.
+    for removed in &drops {
+        let mut incomplete = sites.clone();
+        for body in incomplete.values_mut() {
+            body.retain(|site| site.anchor != removed.anchor);
+        }
+        let partial = authority.owned_list_drops(&incomplete);
+        let error = authority
+            .verify_list_uses(&image, &calls, partial)
+            .unwrap_err();
+        assert!(
+            matches!(error, LlvmLoweringError::UnprovenArrayStorage(ref msg)
+            if msg.contains("unrecorded or indirect caller")),
+            "{error}"
+        );
+    }
+
+    let captured = authority.owned_list_drops(&sites);
+    let call = drops[1].anchor.unwrap();
+    let operand = call.get_operand(0).unwrap().value().unwrap();
+    assert!(call.set_operand(0, operand.get_type().const_zero()));
+    let changed = authority
+        .verify_list_uses(&image, &calls, captured)
+        .unwrap_err();
+    assert!(
+        matches!(changed, LlvmLoweringError::UnprovenArrayStorage(_)),
+        "{changed}"
+    );
+    assert!(call.set_operand(0, operand));
+
+    // Keep the exact declaration, selected witness and helper. Send a
+    // raw cell from only the cleanup path instead of the object word.
+    let retire = image
+        .find_function_by_name("core.collections.list.List.retire")
+        .unwrap();
+    let selected = image
+        .specialized_function_id(retire, &[TypeRef::Concrete(TypeId::U8)])
+        .unwrap();
+    let transfer = &mut image.functions[selected.0 as usize]
+        .instructions
+        .as_mut()
+        .unwrap()[0];
+    let Instruction::Mov { dst, src } = *transfer else {
+        panic!("expected an object transfer")
+    };
+    *transfer = Instruction::RefLocal { dst, src };
+    let failed = lower(&image).err().expect("unproved raw cell");
+    assert!(
+        matches!(failed, LlvmLoweringError::UnprovenArrayStorage(ref msg)
+        if msg.contains("replacement or unsupported use")),
+        "{failed}"
+    );
+}
+
+#[test]
+fn independent_list_loans_follow_the_selected_call_graph() {
+    use crate::llvm::LlvmLoweringError;
+    use verum_llvm::values::{CallSiteValue, InstructionOpcode as Op};
+    use verum_vbc::Instruction;
+
+    // A different owner reaches both the shared helper and its method
+    // through a forwarding parameter. Only main contains a packed array.
+    let source = r#"
+        module core.collections.list;
+        mount core.base.protocols.Drop;
+        public type List<T> is { public len: Int };
+        implement<T> List<T> {
+            public fn measured(&mut self) -> Int { self.len }
+        }
+        implement<T> Drop for List<T> {
+            fn drop(&mut self) {}
+        }
+        fn shared(input: &mut List<Byte>) { input.measured(); }
+        fn observe(input: &mut List<Byte>) {
+            if input.len() > 0 { let byte = input[0]; }
+            input.measured();
+        }
+        fn route(flag: Bool, input: &mut List<Byte>) {
+            if flag { shared(input); } else { observe(input); }
+        }
+        fn independently(flag: Bool) {
+            let mut owned: List<Byte> = List.new();
+            if flag { route(flag, &mut owned); } else { owned.measured(); }
+        }
+        fn main() -> Int {
+            let packed: [Byte; 2] = [2, 3];
+            let mut output: List<Byte> = List.new();
+            shared(&mut output);
+            independently(false);
+            output.len()
+        }
+    "#;
+    let module = compile(source);
+    let graph = verum_vbc::mono::module_instantiations(&module).unwrap();
+    let mut image = verum_vbc::mono::monomorphize_minimal(module, &graph)
+        .unwrap()
+        .module;
+    let context = Context::create();
+    let lower = |module: &VbcModule| {
+        let mut lower = VbcToLlvmLowering::new(
+            &context,
+            LoweringConfig::debug("list_graph").with_debug_info(false),
+        );
+        lower.lower_module(module)?;
+        lower.verify()?;
+        Ok::<_, LlvmLoweringError>(lower)
+    };
+    let lowered = lower(&image).expect("all incoming List calls have independent owners");
+    let function = lowered
+        .module()
+        .get_function("core.collections.list.independently")
+        .unwrap();
+    let selected = lowered
+        .module()
+        .get_function("core.collections.list.route")
+        .unwrap();
+    let method = image
+        .find_function_by_name("core.collections.list.List.measured")
+        .unwrap();
+    let direct = image
+        .specialized_function_id(
+            method,
+            &[verum_vbc::TypeRef::Concrete(verum_vbc::TypeId::U8)],
+        )
+        .unwrap();
+    let selector = image
+        .get_string(image.get_function(direct).unwrap().name)
+        .unwrap();
+    let receiver = lowered.module().get_function(selector).unwrap();
+    let mut cells = [None, None];
+    for instruction in function
+        .get_basic_blocks()
+        .iter()
+        .flat_map(|bb| bb.get_instructions())
+    {
+        let Ok(call) = CallSiteValue::try_from(instruction) else {
+            continue;
+        };
+        let index = match call.get_called_fn_value() {
+            Some(target) if target == selected => 1,
+            Some(target) if target == receiver => 0,
+            _ => continue,
+        };
+        let mut value = instruction.get_operand(index).unwrap().value().unwrap();
+        if let Some(cast) = value.as_instruction_value()
+            && cast.get_opcode() == Op::IntToPtr
+        {
+            value = cast.get_operand(0).unwrap().value().unwrap();
+        }
+        let load = value.as_instruction_value().unwrap();
+        assert_eq!(load.get_opcode(), Op::Load);
+        let address = load
+            .get_operand(0)
+            .unwrap()
+            .value()
+            .unwrap()
+            .into_pointer_value();
+        let cell = address.as_instruction_value().unwrap();
+        assert_eq!(cell.get_opcode(), Op::Alloca);
+        assert_eq!(
+            cell.get_allocated_type().unwrap(),
+            context.i64_type().into()
+        );
+        assert!(
+            function
+                .get_basic_blocks()
+                .iter()
+                .flat_map(|bb| bb.get_instructions())
+                .any(|op| {
+                    op.get_opcode() == Op::PtrToInt
+                        && op.get_operand(0).and_then(|arg| arg.value()) == Some(address.into())
+                }),
+            "the actual forced-local cell must supply the value"
+        );
+        assert!(cells[index as usize].replace(address).is_none());
+    }
+    assert!(cells[0].is_some());
+    assert_eq!(cells[0], cells[1]);
+
+    let caller = id(&image, "core.collections.list.independently") as usize;
+    let original = image.functions[caller]
+        .instructions
+        .as_ref()
+        .unwrap()
+        .clone();
+    let mut tested = 0;
+    for (pc, instruction) in original.iter().enumerate() {
+        let Instruction::RefLocal { dst, src } = *instruction else {
+            continue;
+        };
+        for mutation in [
+            Instruction::RefLocal {
+                dst,
+                src: verum_vbc::Reg(0),
+            },
+            Instruction::RefMut { dst, src },
+        ] {
+            let mut body = original.clone();
+            body[pc] = mutation;
+            image.functions[caller].instructions = Some(body);
+            let err = lower(&image).err().expect("no selected owner");
+            assert!(
+                matches!(err, LlvmLoweringError::UnprovenArrayStorage(_)),
+                "{err}"
+            );
+        }
+        tested += 1;
+    }
+    assert_eq!(tested, 2);
+    image.functions[caller].instructions = Some(original);
+    let route = id(&image, "core.collections.list.route") as usize;
+    let code = image.functions[route].instructions.as_mut().unwrap();
+    code.insert(
+        0,
+        Instruction::DerefMut {
+            ref_reg: verum_vbc::Reg(1),
+            value: verum_vbc::Reg(1),
+        },
+    );
+    let failure = lower(&image)
+        .err()
+        .expect("the selected callee may replace the List");
+    assert!(
+        matches!(failure,LlvmLoweringError::UnprovenArrayStorage(ref detail) if detail.contains("replacement or unsupported use")),
+        "{failure}"
+    );
+}

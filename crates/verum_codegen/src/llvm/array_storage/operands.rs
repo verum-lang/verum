@@ -23,7 +23,7 @@ pub(in crate::llvm) struct Operands {
     pub(in crate::llvm) escapes: SmallVec<[Reg; 3]>,
     pub(in crate::llvm) takes_places: bool,
     pub(in crate::llvm) projection: Maybe<Reg>,
-    packed_base: Maybe<Reg>,
+    pub(in crate::llvm) packed_base: Maybe<Reg>,
 }
 
 impl Operands {

@@ -1,0 +1,581 @@
+//! Keep generic List accesses separate from packed-array projections. The
+//! register carrying a List is not evidence by itself. Require one selected
+//! NewByteList and account for every alias of its local storage.
+use super::InstructionFlow;
+use crate::llvm::{
+    Result,
+    array_storage::{
+        ContainerInputs,
+        operands::{Assignment, Operands},
+    },
+};
+use verum_common::{List, Maybe, Set};
+use verum_vbc::{
+    array_storage::ArrayResultFact,
+    instruction::{Instruction as I, MemSubOpcode, Reg},
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(in crate::llvm) enum Obligation {
+    Slot(usize, Reg),
+    ReadElement(usize, Reg),
+    Object(usize, Reg, Reg),
+    Append(usize, Reg, bool),
+    // Source and runtime dispatch are distinguished only after lowering.
+    Receiver {
+        pc: usize,
+        source: Reg,
+        carrier: Reg,
+        slot: bool,
+    },
+    Forward {
+        pc: usize,
+        source: Reg,
+        index: usize,
+        carrier: Reg,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum Source {
+    Local {
+        allocation: usize,
+        temporary: Reg,
+        mixed: bool,
+    },
+    Parameter {
+        receiver: bool,
+    },
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+struct State {
+    live: bool,
+    // A possible alias is enough to require a proof, including at joins.
+    aliases: Set<Reg>,
+    addressed: Set<Reg>,
+    // Substitution requires a handle from the same owner on every path.
+    certain: Set<Reg>,
+    // Only operations able to reach a read or a forwarded loan carry
+    // requirements. A later unrelated operation must not veto an earlier read.
+    pending: Set<Obligation>,
+    receivers: Set<(usize, Reg)>,
+}
+
+fn merge(prior: &mut Maybe<State>, incoming: &Maybe<State>) -> bool {
+    let Some(old) = prior.as_mut() else {
+        return false;
+    };
+    let Some(new) = incoming.as_ref().filter(|new| old.live == new.live) else {
+        *prior = None;
+        return true;
+    };
+    let before = (
+        old.aliases.len(),
+        old.addressed.len(),
+        old.certain.len(),
+        old.pending.len(),
+        old.receivers.len(),
+    );
+    old.aliases.extend(new.aliases.iter().copied());
+    old.addressed.extend(new.addressed.iter().copied());
+    old.certain.retain(|reg| new.certain.contains(reg));
+    old.pending.extend(new.pending.iter().copied());
+    old.receivers.extend(new.receivers.iter().copied());
+    before
+        != (
+            old.aliases.len(),
+            old.addressed.len(),
+            old.certain.len(),
+            old.pending.len(),
+            old.receivers.len(),
+        )
+}
+
+// Additional conventions for the *selected* source body of a List method.
+// Storage operations mutate the List header or backing allocation, never
+// the caller's cell. No other operand can carry this loan.
+fn source_roles(op: &I, root: Reg, aliases: &Set<Reg>, receiver: bool) -> Maybe<Operands> {
+    use verum_vbc::{encoding::decode_reg, instruction::TextSubOpcode};
+    let mut roles = Operands::default();
+    roles.assignment = match op {
+        I::GetF {
+            obj,
+            field_idx: 0 | 1,
+            dst,
+        } if receiver && *obj == root => Assignment::Overwrite(*dst),
+        I::SetF {
+            obj,
+            field_idx: 0,
+            value,
+        } if receiver && *obj == root && !aliases.contains(value) => Assignment::None,
+        I::Concat { dst, a, b } if !aliases.contains(a) && !aliases.contains(b) => {
+            Assignment::Overwrite(*dst)
+        }
+        I::TextExtended { sub_op, operands } if *sub_op == TextSubOpcode::IntToText as u8 => {
+            let mut cursor = 0;
+            let dst = decode_reg(operands, &mut cursor).ok()?;
+            let src = decode_reg(operands, &mut cursor).ok()?;
+            if cursor != operands.len() || aliases.contains(&src) {
+                return None;
+            }
+            Assignment::Overwrite(dst)
+        }
+        I::MemExtended { sub_op, operands } => {
+            let arity = match MemSubOpcode::from_byte(*sub_op)? {
+                MemSubOpcode::ListStorageWrite => 2,
+                MemSubOpcode::ListStorageRead | MemSubOpcode::ListStorageResize => 1,
+                MemSubOpcode::ListStorageStride => 0,
+                _ => return Operands::decode(op),
+            };
+            let mut cursor = 0;
+            let dst = decode_reg(operands, &mut cursor).ok()?;
+            let owner = decode_reg(operands, &mut cursor).ok()?;
+            if owner != root {
+                return None;
+            }
+            for _ in 0..arity {
+                if aliases.contains(&decode_reg(operands, &mut cursor).ok()?) {
+                    return None;
+                }
+            }
+            if cursor != operands.len() {
+                return None;
+            }
+            Assignment::Overwrite(dst)
+        }
+        _ => return Operands::decode(op),
+    };
+    Some(roles)
+}
+
+struct Region {
+    root: Reg,
+    source: Source,
+    required: Set<Obligation>,
+    cleanup_slots: Set<Reg>,
+}
+
+impl Region {
+    // A receiver from an earlier use of the same register may have been
+    // passed by address. Only an actual, non-capturing builtin is safe.
+    fn check_place(&mut self, state: &State, dst: Reg) -> Maybe<()> {
+        if state.addressed.contains(&dst) || dst != self.root && self.cleanup_slots.contains(&dst) {
+            return None;
+        }
+        for &(site, reg) in &state.receivers {
+            if reg == dst {
+                self.required.insert(Obligation::Append(site, reg, true));
+            }
+        }
+        Some(())
+    }
+
+    fn step(&mut self, state: &mut State, pc: usize, op: &I) -> Maybe<()> {
+        let root = self.root;
+        let handle = |reg: Reg| match self.source {
+            Source::Local { temporary, .. } => reg == root || reg == temporary,
+            Source::Parameter { .. } => false,
+        };
+        let mut alias = false;
+        let decoded = match op {
+            I::TryBegin { .. } | I::TryEnd | I::RethrowException => return Some(()),
+            I::AsVar { dst, value, .. } if !state.aliases.contains(value) => {
+                let mut roles = Operands::default();
+                roles.assignment = Assignment::Overwrite(*dst);
+                roles
+            }
+            I::CbgrExtended { sub_op, operands }
+                if *sub_op == verum_vbc::instruction::CbgrSubOpcode::SliceLen as u8 =>
+            {
+                let mut cursor = 0;
+                let _dst = verum_vbc::encoding::decode_reg(operands, &mut cursor).ok()?;
+                let src = verum_vbc::encoding::decode_reg(operands, &mut cursor).ok()?;
+                if state.aliases.contains(&src) {
+                    return None;
+                }
+                Operands::decode(op)?
+            }
+            I::JmpCmp { a, b, .. } if state.aliases.contains(a) || state.aliases.contains(b) => {
+                return None;
+            }
+            _ if matches!(self.source, Source::Parameter { .. }) => source_roles(
+                op,
+                root,
+                &state.aliases,
+                matches!(self.source, Source::Parameter { receiver: true }),
+            )?,
+            _ => Operands::decode(op)?,
+        };
+        let dst = match decoded.assignment {
+            Assignment::None => None,
+            Assignment::Move(dst, _) | Assignment::Allocate(dst) | Assignment::Overwrite(dst) => {
+                Some(dst)
+            }
+            Assignment::OverwriteRange(_) => return None,
+        };
+
+        if let Source::Local {
+            allocation,
+            temporary,
+            ..
+        } = self.source
+        {
+            if pc == allocation {
+                self.check_place(state, temporary)?;
+                self.check_place(state, root)?;
+                if state.live {
+                    return None;
+                }
+                state.live = true;
+                state.aliases.insert(temporary);
+                state.certain.insert(temporary);
+                return Some(());
+            }
+            if pc == allocation + 1 {
+                if !state.live || !state.aliases.contains(&temporary) {
+                    return None;
+                }
+                state.aliases.insert(root);
+                state.certain.insert(root);
+                return Some(());
+            }
+        }
+        if state.live && dst == Some(root) {
+            return None;
+        }
+        let aliases = &state.aliases;
+        match op {
+            I::Mov { src, .. } if aliases.contains(src) => {
+                if handle(*src) || !state.certain.contains(src) {
+                    return None;
+                }
+                alias = true;
+            }
+            I::RefLocal { dst, src } | I::RefMut { dst, src } if aliases.contains(src) => {
+                if *src != root
+                    || !handle(root)
+                    || (matches!(self.source, Source::Local { mixed: false, .. })
+                        && matches!(op, I::RefMut { .. }))
+                {
+                    return None;
+                }
+                alias = true;
+                self.required.insert(if matches!(op, I::RefLocal { .. }) {
+                    Obligation::Slot(pc, *dst)
+                } else {
+                    Obligation::Object(pc, *dst, *src)
+                });
+            }
+            I::CallM { receiver, args, .. } if aliases.contains(receiver) => {
+                if !state.certain.contains(receiver)
+                    || (handle(*receiver) && *receiver != root)
+                    || args.iter().any(|arg| aliases.contains(&arg))
+                {
+                    return None;
+                }
+                let local = matches!(self.source, Source::Local { .. });
+                let proof = Obligation::Receiver {
+                    pc,
+                    source: *receiver,
+                    carrier: if local { root } else { *receiver },
+                    slot: local && !handle(*receiver),
+                };
+                if matches!(self.source, Source::Parameter { .. })
+                    || (matches!(self.source, Source::Local { mixed: false, .. })
+                        && !handle(*receiver))
+                {
+                    self.required.extend(state.pending.iter().copied());
+                    self.required.insert(proof);
+                } else {
+                    state.pending.insert(proof);
+                }
+            }
+            I::CallM { receiver, args, .. } => {
+                if args.iter().any(|reg| aliases.contains(&reg)) {
+                    return None;
+                }
+                state.receivers.insert((pc, *receiver));
+                state.addressed.extend(args.iter());
+            }
+            I::CallG { args, .. }
+                if matches!(self.source, Source::Local { .. })
+                    && args.iter().any(|reg| aliases.contains(&reg)) =>
+            {
+                return None;
+            }
+            I::Call { args, .. } | I::CallG { args, .. } => {
+                for (index, reg) in args.iter().enumerate() {
+                    if aliases.contains(&reg) {
+                        if handle(reg) || !state.certain.contains(&reg) {
+                            return None;
+                        }
+                        let carrier = if matches!(self.source, Source::Parameter { .. }) {
+                            reg
+                        } else {
+                            root
+                        };
+                        self.required.extend(state.pending.iter().copied());
+                        self.required.insert(Obligation::Forward {
+                            pc,
+                            source: reg,
+                            index,
+                            carrier,
+                        });
+                    } else {
+                        state.addressed.insert(reg);
+                    }
+                }
+            }
+            I::Len { arr, type_hint, .. }
+                if aliases.contains(arr)
+                    && (*type_hint != 1 || !state.certain.contains(arr) || *arr != root) =>
+            {
+                return None;
+            }
+            I::Ret { value } if aliases.contains(value) => return None,
+            I::JmpIf { cond, .. } | I::JmpNot { cond, .. } if aliases.contains(cond) => {
+                return None;
+            }
+            I::GetE { arr, idx, .. } if aliases.contains(arr) => {
+                if *arr != root || !state.certain.contains(arr) || aliases.contains(idx) {
+                    return None;
+                }
+                if !handle(root) {
+                    self.required.insert(Obligation::ReadElement(pc, *arr));
+                }
+            }
+            I::SetE { arr, idx, value }
+                if aliases.contains(arr)
+                    && (*arr != root
+                        || !handle(root)
+                        || aliases.contains(idx)
+                        || aliases.contains(value)) =>
+            {
+                return None;
+            }
+            _ => {
+                if decoded.escapes.iter().any(|reg| aliases.contains(reg))
+                    || decoded.projection.is_some_and(|reg| aliases.contains(&reg))
+                    || decoded
+                        .packed_base
+                        .is_some_and(|reg| aliases.contains(&reg))
+                {
+                    return None;
+                }
+                if decoded.takes_places {
+                    state.addressed.extend(decoded.escapes.iter().copied());
+                }
+            }
+        }
+        if let Some(dst) = dst {
+            state.aliases.remove(&dst);
+            state.certain.remove(&dst);
+            if alias {
+                self.check_place(state, dst)?;
+                state.aliases.insert(dst);
+                state.certain.insert(dst);
+            }
+        }
+        (state.aliases.len() <= 64
+            && state.receivers.len() <= 128
+            && state.pending.len() <= 128
+            && state.addressed.len() <= 128
+            && self.required.len() <= 256)
+            .then_some(())
+    }
+}
+
+impl InstructionFlow {
+    fn list_region(&self, body: &[I], root: Reg, source: Source) -> Result<Maybe<Set<Obligation>>> {
+        let cleanup = super::unwind_cleanup_ranges(body);
+        // Exceptional successors have no normal continuation. They may
+        // destroy the owner but must not destroy a borrowed argument or a
+        // forwarding temporary as though it were another owner.
+        let mut cleanup_slots = Set::new();
+        for (&start, &end) in &cleanup {
+            for op in &body[start..end] {
+                if let I::DropTyped { src, .. } = op {
+                    cleanup_slots.insert(*src);
+                }
+            }
+        }
+        let mut region = Region {
+            root,
+            source,
+            required: Set::new(),
+            cleanup_slots,
+        };
+        let forwarded = matches!(source, Source::Parameter { .. });
+        let observes_reads = matches!(source, Source::Local { mixed: true, .. });
+        let mut entry = State::default();
+        if forwarded {
+            if region.cleanup_slots.contains(&root) {
+                return Ok(None);
+            }
+            entry.live = true;
+            entry.aliases.insert(root);
+            entry.certain.insert(root);
+        }
+        let mut ok = true;
+        let mut budget = 16_384usize;
+        self.propagate(body, Some(entry), &None, |block, state| {
+            if !ok || cleanup.contains_key(&block.start) { return; }
+            for pc in block {
+                let op = &body[pc];
+                if budget == 0 || matches!(op, I::TryBegin { handler_offset } if !pc.checked_add_signed(*handler_offset as isize).is_some_and(|handler| cleanup.contains_key(&handler))) {
+                    ok = false;
+                    return;
+                }
+                budget -= 1;
+                // The read itself must pass the transfer. Just discarding
+                // its outgoing state would admit an invalid final Len/GetE
+                // when no subsequent access needs the same owner.
+                let reads_owner = observes_reads
+                    && matches!(op, I::GetE { arr, .. } | I::Len { arr, .. } if *arr == root);
+                if reads_owner {
+                    let Some(live) = state.as_ref().filter(|s| s.live && s.certain.contains(&root)) else {
+                        ok = false;
+                        return;
+                    };
+                    region.required.extend(live.pending.iter().copied());
+                }
+                if !state.as_mut().is_some_and(|s| region.step(s, pc, op).is_some()) {
+                    *state = None;
+                    if forwarded || reads_owner || matches!(op, I::Call { .. } | I::CallM { .. })
+                        && region.required.iter().any(|item| matches!(item,
+                            Obligation::Forward { pc: site, .. } | Obligation::Receiver { pc: site, .. }
+                            if *site == pc)) {
+                        ok = false;
+                        return;
+                    }
+                }
+            }
+        }, merge)?;
+        Ok(ok.then_some(region.required))
+    }
+
+    pub(in crate::llvm) fn forwarded_list_uses(
+        &self,
+        body: &[I],
+        reg: Reg,
+        receiver: bool,
+    ) -> Result<Maybe<Set<Obligation>>> {
+        self.list_region(body, reg, Source::Parameter { receiver })
+    }
+
+    /// A function outside the mixed array region can still lend its
+    /// independent List to a shared private callee. Only track these
+    /// additional loans, never classify arbitrary reads in that body.
+    pub(in crate::llvm) fn local_list_loans(
+        &self,
+        body: &[I],
+        budget: &mut usize,
+    ) -> Result<List<(Reg, Set<Obligation>)>> {
+        let mut roots = List::new();
+        let mut seen = Set::new();
+        for (pc, pair) in body.windows(2).enumerate() {
+            let [I::MemExtended { sub_op, .. }, I::Mov { src, dst }] = pair else {
+                continue;
+            };
+            if *sub_op != MemSubOpcode::NewByteList.to_byte()
+                || src == dst
+                || !self.reachable[pc]
+                || self.starts.binary_search(&(pc + 1)).is_ok()
+                || !matches!(Operands::decode(&pair[0]).map(|op|op.assignment),
+                    Some(Assignment::Overwrite(reg)) if reg==*src)
+            {
+                continue;
+            }
+            if !seen.insert(*dst) || seen.len() > 8 {
+                return Ok(List::new());
+            }
+            let Some(left) = budget.checked_sub(body.len()) else {
+                return Ok(List::new());
+            };
+            *budget = left;
+            let source = Source::Local {
+                allocation: pc,
+                temporary: *src,
+                mixed: false,
+            };
+            if let Some(uses) = self.list_region(body, *dst, source)?
+                && uses.iter().any(|item| {
+                    matches!(
+                        item,
+                        Obligation::Forward { .. } | Obligation::Receiver { slot: true, .. }
+                    )
+                })
+            {
+                roots.push((*dst, uses));
+            }
+        }
+        Ok(roots)
+    }
+
+    pub(in crate::llvm) fn byte_list_inputs(
+        &self,
+        body: &[I],
+    ) -> Result<Maybe<(ContainerInputs, Set<Obligation>)>> {
+        if body.is_empty() || body.len()>4096 || !body.iter().any(|op| matches!(op,I::MemExtended{sub_op,..} if *sub_op==MemSubOpcode::NewByteArray.to_byte() || *sub_op==MemSubOpcode::NewTypedArray.to_byte())) {return Ok(None);}
+        let mut inputs = ContainerInputs::new();
+        let mut roots = Set::new();
+        for (pc, op) in body.iter().enumerate() {
+            if !self.reachable[pc] {
+                continue;
+            }
+            match op {
+                I::Len { arr, .. } | I::GetE { arr, .. } => {
+                    inputs.insert(pc, (*arr, Some(ArrayResultFact::List)));
+                    roots.insert(*arr);
+                    if roots.len() > 8 {
+                        return Ok(None);
+                    }
+                }
+                I::SetE { .. } => return Ok(None),
+                _ => {}
+            }
+        }
+        if roots.is_empty() {
+            return Ok(None);
+        }
+        let mut required = Set::new();
+        // Admit the canonical allocation and move only. Neither the name
+        // of the variable nor the declared element type selects a carrier.
+        for root in roots {
+            let mut source = None;
+            for (pc, pair) in body.windows(2).enumerate() {
+                let [I::MemExtended { sub_op, .. }, I::Mov { dst, src }] = pair else {
+                    continue;
+                };
+                if *dst != root
+                    || *src == root
+                    || *sub_op != MemSubOpcode::NewByteList.to_byte()
+                    || !self.reachable[pc]
+                    || self.starts.binary_search(&(pc + 1)).is_ok()
+                {
+                    continue;
+                }
+                if matches!(Operands::decode(&pair[0]).map(|op| op.assignment),Some(Assignment::Overwrite(reg)) if reg==*src)
+                {
+                    if source.is_some() {
+                        return Ok(None);
+                    }
+                    source = Some(Source::Local {
+                        allocation: pc,
+                        temporary: *src,
+                        mixed: true,
+                    });
+                }
+            }
+            let Some(source) = source else {
+                return Ok(None);
+            };
+            let Some(uses) = self.list_region(body, root, source)? else {
+                return Ok(None);
+            };
+            required.extend(uses);
+        }
+        Ok(Some((inputs, required)))
+    }
+}

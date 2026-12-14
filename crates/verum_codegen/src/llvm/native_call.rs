@@ -13,6 +13,7 @@ use verum_llvm::{
 };
 
 mod byte_arguments;
+mod list_arguments;
 
 /// Physical adaptation performed by call lowering, before the native call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,7 +55,7 @@ impl ArgumentView {
     }
 }
 
-fn preserves_address_word(
+pub(super) fn preserves_address_word(
     before: BasicMetadataValueEnum<'_>,
     after: BasicMetadataValueEnum<'_>,
     target: Option<&verum_llvm::targets::TargetMachine>,
@@ -114,6 +115,10 @@ pub(crate) struct NativeCallReceipt<'ctx> {
 pub(crate) enum ReferenceSiteKind {
     /// A selected direct argument still carries the emitted shared byte cell.
     WholeByteView { register: verum_vbc::Reg, count: u64 },
+    ListSlotAppend(u16, bool),
+    /// A physical call to declaration-selected Drop glue with the checked
+    /// byte List object. This consumes the owner, never a borrowed slot.
+    OwnedByteListDrop { owner: verum_vbc::TypeId, target: verum_vbc::FunctionId },
     /// Entry alloca holding the current original field address for this register.
     FieldAddressSlot(u16),
     ValueInput(u16),
@@ -199,6 +204,8 @@ pub(crate) struct NativeCallAuthority<'ctx> {
     bodies: Map<Text, SourceBody<'ctx>>,
     next_instance: u32,
     byte_reads: List<(Text, u32, Map<verum_vbc::Reg, u64>)>,
+    list_uses: List<(Text, u32,
+        verum_common::Set<super::vbc_lowering::instruction_flow::byte_lists::Obligation>)>,
     receipt_count: usize,
     argument_count: usize,
     reference_count: usize,
@@ -265,6 +272,7 @@ impl<'ctx> NativeCallAuthority<'ctx> {
     pub(crate) fn clear(&mut self) {
         self.bodies.clear();
         self.byte_reads.clear();
+        self.list_uses.clear();
         self.next_instance = 0;
         self.receipt_count = 0;
         self.argument_count = 0;
