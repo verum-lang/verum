@@ -31,10 +31,19 @@ fn differing_field(expected: &str, observed: &str) -> &'static str {
     "format"
 }
 
+/// Identities of the verified private copy. Keep the digest obtained
+/// during verification so diagnostic reporting needs no further read.
+#[derive(Clone, Copy, Debug)]
+#[allow(dead_code)] // Consumed by the Cargo build script only.
+pub(crate) struct VerifiedCopy {
+    pub archive: blake3::Hash,
+    pub receipt: blake3::Hash,
+}
+
 /// Read the previous producer and source identity only for the explicit stale
 /// development override. Reuse normal verification for the target, complete
 /// receipt format and exact bytes that are about to be embedded.
-pub(crate) fn verify_previous_copy(archive: &Path, copy: &Path, target: &str) -> io::Result<()> {
+pub(crate) fn verify_previous_copy(archive: &Path, copy: &Path, target: &str) -> io::Result<VerifiedCopy> {
     let receipt = fs::read_to_string(path(archive))?;
     let digest = |field: &str| {
         receipt
@@ -211,8 +220,9 @@ impl Inputs<'_> {
     }
 
     /// Check the bytes in a candidate or copied bundle against one receipt.
-    pub(crate) fn verify_copy(&self, archive: &Path, copy: &Path) -> io::Result<()> {
-        let recorded = self.attested_sidecars(archive, file_digest(copy)?)?;
+    pub(crate) fn verify_copy(&self, archive: &Path, copy: &Path) -> io::Result<VerifiedCopy> {
+        let digest = file_digest(copy)?;
+        let recorded = self.attested_sidecars(archive, digest)?;
         let actual = Sidecars::read(copy)?;
         for (extension, expected, found) in [
             ("core_metadata", recorded.metadata, actual.metadata),
@@ -228,10 +238,15 @@ impl Inputs<'_> {
                 ));
             }
         }
-        Ok(())
+        // attested_sidecars required byte-for-byte equality with this encoding.
+        // Do not reopen the shared receipt after checking the copied bytes.
+        Ok(VerifiedCopy {
+            archive: digest,
+            receipt: blake3::hash(self.encode(digest, &recorded).as_bytes()),
+        })
     }
 
     pub(crate) fn verify_file(&self, archive: &Path) -> io::Result<()> {
-        self.verify_copy(archive, archive)
+        self.verify_copy(archive, archive).map(|_| ())
     }
 }

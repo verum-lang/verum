@@ -27,6 +27,10 @@ use std::process::ExitCode;
 
 use anyhow::{Context, Result};
 
+#[allow(dead_code)] // Reader lives in the outer build script.
+#[path = "../../verum_compiler/build_support/availability.rs"]
+mod availability;
+
 fn main() -> ExitCode {
     // Initialise tracing so `tracing::warn!("[lenient] SKIP …")` emissions
     // from `verum_vbc::codegen` are visible at build time.  Honours
@@ -99,6 +103,19 @@ fn run() -> Result<()> {
     // Emit only after the archive, sidecars and receipt pass readback.
     // The full roster must be available even when tracing is filtered.
     eprintln!("{}", result.unavailable_report_line());
+    // Cargo normally hides successful child stderr. Only its private staging
+    // directory receives a summary. Standalone SDK outputs stay unchanged.
+    if std::env::var_os(availability::REQUEST).as_deref() == Some(std::ffi::OsStr::new("1")) {
+        let counts = availability::Counts {
+            operations: result.unavailable_operations.len() as u64,
+            modules: result.unavailable_module_count() as u64,
+        };
+        if let Err(error) = counts.stage(&result.output_path, |data| {
+            *verum_compiler::hash::hash_bytes(data).as_bytes()
+        }) {
+            eprintln!("could not stage stdlib availability counts: {error}");
+        }
+    }
     eprintln!(
         "verum_stdlib_precompiler: {} modules, {} functions in {:?}, {} bytes",
         result.modules_compiled,

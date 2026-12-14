@@ -21,7 +21,40 @@ mod stdlib_cache;
 // The shared receipt also exposes producer-only publication and repair methods.
 #[allow(dead_code)]
 #[path = "build_support/bake_receipt.rs"]
-mod bake_receipt;
+pub(crate) mod bake_receipt;
+
+#[allow(dead_code)] // Writer lives in the nested precompiler.
+#[path = "build_support/availability.rs"]
+pub(crate) mod availability;
+
+/// A failed or older producer may leave the summary absent. Never let an
+/// older summary stand in for a missing one, even for a byte-identical bake.
+pub(crate) fn publish_availability(staged: &Path, archive: &Path) -> bool {
+    let destination = availability::path(archive);
+    if fs::rename(availability::path(staged), &destination).is_ok() {
+        return true;
+    }
+    let _ = fs::remove_file(destination);
+    false
+}
+
+pub(crate) fn availability_warning(
+    archive: &Path,
+    verified: &bake_receipt::VerifiedCopy,
+    published: bool,
+) -> verum_common::Text {
+    let counts = published.then(|| {
+        availability::Counts::read(archive, verified.receipt.as_bytes(), |data| *blake3::hash(data).as_bytes())
+    }).flatten();
+    let message = match counts {
+        Some(counts) => format!(
+            "unavailable_operations={} affected_modules={}",
+            counts.operations, counts.modules,
+        ),
+        None => "unavailable_operations=unknown affected_modules=unknown (missing or invalid availability summary)".into(),
+    };
+    format!("cargo:warning=Stdlib availability archive={} {message}", verified.archive).into()
+}
 
 /// Keep the inode stable. The OS releases this lock on close or process exit,
 /// including a failed bake. A slow publisher cannot lose its lock to a timer.
@@ -363,6 +396,7 @@ pub(crate) fn main() {
     let _publication = (!auto_precompile_disabled)
         .then(|| acquire_bake_lock(&precompile_dir.with_extension("lock")));
     let mut previous_bake = false;
+    let mut summary_published = true;
     if !auto_precompile_disabled {
         if !cache_matches() {
             println!(
@@ -423,6 +457,7 @@ pub(crate) fn main() {
                 .arg(project_root)
                 .current_dir(project_root)
                 .env(bake_receipt::REQUEST_ENV, inputs.request())
+                .env(availability::REQUEST, "1")
                 .env("VERUM_NO_AUTO_PRECOMPILE", "1") // prevent recursion
                 .env("CARGO_TARGET_DIR", &nested_target) // belt-and-braces
                 // LINT-POLICY ISOLATION: the OUTER build's RUSTFLAGS
@@ -448,6 +483,7 @@ pub(crate) fn main() {
                     inputs.verify_file(&staged).unwrap_or_else(|error| {
                         panic!("refusing to publish an inconsistent stdlib bake: {error}")
                     });
+                    summary_published = publish_availability(&staged, &precompile_archive);
                     // Publish the receipt last. Readers must reject a partial
                     // update even if interrupted between two file renames.
                     for source in [
@@ -521,7 +557,7 @@ pub(crate) fn main() {
     for (source, destination, _) in artifacts {
         fs::copy(source, destination).unwrap_or_else(|e| panic!("copy {}: {e}", source.display()));
     }
-    if previous_bake {
+    let verified = if previous_bake {
         bake_receipt::verify_previous_copy(&precompile_archive, &runtime_vbc_path, &target)
     } else {
         inputs.verify_copy(&precompile_archive, &runtime_vbc_path)
@@ -533,6 +569,7 @@ pub(crate) fn main() {
     let vbc_len = artifact_size(&runtime_vbc_path);
     let sym_len = artifact_size(&runtime_symbol_graph_path);
     assert_embedded_budget(vbc_len, zst_meta_len, sym_len);
+    println!("{}", availability_warning(&precompile_archive, &verified, summary_published));
     println!("cargo:rustc-env=STDLIB_RUNTIME_VBC_PATH={}", runtime_vbc_path.display());
     println!("cargo:rustc-env=STDLIB_RUNTIME_CORE_METADATA_PATH={}", runtime_metadata_zst_path.display());
     println!("cargo:rustc-env=STDLIB_SYMBOL_GRAPH_PATH={}", runtime_symbol_graph_path.display());
