@@ -1,6 +1,20 @@
 // English keys are also the English catalog. Values are the Russian catalog.
 // Interpolate named placeholders only; never translate source or evidence payloads.
 export const translations = {
+  'Standard library report': 'Отчёт о стандартной библиотеке',
+  'Local file': 'Локальный файл',
+  'No report selected.': 'Отчёт не выбран.',
+  'Choose a build log or the JSON from [stdlib-unavailable]. The file stays in this browser. The report describes that build only.': 'Выберите журнал сборки или JSON из строки [stdlib-unavailable]. Файл остаётся в браузере. Отчёт относится только к этой сборке.',
+  'Reading report…': 'Чтение отчёта…',
+  'No [stdlib-unavailable] report was found. The number of affected modules is unknown.': 'Отчёт [stdlib-unavailable] не найден. Число затронутых модулей неизвестно.',
+  'The log contains multiple reports. Select one build or its JSON report.': 'В журнале несколько отчётов. Выберите журнал одной сборки или её отчёт в JSON.',
+  'Invalid standard library report. Check the encoding, fields and duplicate entries.': 'Некорректный отчёт о стандартной библиотеке. Проверьте кодировку, поля и повторяющиеся записи.',
+  'The reported module count disagrees with the list of operations.': 'Число модулей в отчёте расходится со списком операций.',
+  'Choose a file up to {size} MiB with up to {count} operations.': 'Выберите файл размером до {size} МиБ с числом операций до {count}.',
+  'Could not read the selected file. Select it again.': 'Не удалось прочитать файл. Выберите его снова.',
+  'The producer listed no unavailable operations for this build.': 'В отчёте сборки список недоступных операций пуст.',
+  'Affected modules: {modules}. Unavailable operations: {operations}.': 'Затронуто модулей: {modules}. Недоступных операций: {operations}.',
+  'Byte offset {offset}': 'Смещение в байтах {offset}',
   'Agent provider': 'Провайдер агента',
   'Shared messages': 'Переданные сообщения',
   'Message history scope': 'Область истории сообщений',

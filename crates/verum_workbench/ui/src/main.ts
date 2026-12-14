@@ -1,3 +1,4 @@
+import { stdlibReportSection } from './stdlib-report';
 import { Conversation } from './conversation';
 import { providerCatalog, type Provider } from './providers';
 import { verifiedHandoff, quotedHandoff, sameAddress, type ConversationAddress, type Handoff } from './handoff';
@@ -2050,6 +2051,7 @@ bind('theme', () => {
   const next = modes[(modes.indexOf(localStorage.getItem('verum.studio.theme') || 'dark') + 1) % modes.length];
   editor.theme(applyTheme(next));
 });
+$('help').before(stdlibReportSection());
 bind('settings', () => { setText($('connection-endpoint'), location.origin); $<HTMLDialogElement>('settings-dialog').showModal(); });
 bind('settings-close', () => $<HTMLDialogElement>('settings-dialog').close());
 bind('explain-close', () => $<HTMLDialogElement>('explain-dialog').close());
