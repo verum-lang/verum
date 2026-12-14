@@ -220,6 +220,11 @@ impl InstructionFlow {
                             match state.get(arr) {
                                 Some(SelectedContainer::Text)
                                     if matches!(op, I::Len { type_hint: TEXT_HINT, .. }) => {}
+                                Some(SelectedContainer::LocalList)
+                                    if matches!(op, I::Len { type_hint: 1, .. }) =>
+                                {
+                                    inputs.insert(pc, (*arr, Some(ArrayResultFact::List)));
+                                }
                                 Some(SelectedContainer::Array(fact)) => {
                                     inputs.insert(pc, (*arr, Some(*fact)));
                                 }
@@ -230,6 +235,30 @@ impl InstructionFlow {
                             } else {
                                 // Element access may invoke ownership operations.
                                 state.clear();
+                            }
+                        }
+                        // The allocation itself establishes the representation.
+                        // The length hint only selects its compatible operation.
+                        // Calls, exposed references and indirect writes still
+                        // discard this proof, including on loop backedges.
+                        I::NewList { dst, .. } => {
+                            state.clear();
+                            state.insert(*dst, SelectedContainer::LocalList);
+                        }
+                        // ListPush can grow the buffer but leaves the
+                        // newly allocated List header in its original slot.
+                        // Publishing a tracked value is not covered here.
+                        I::ListPush { list, val }
+                            if matches!(state.get(list), Some(SelectedContainer::LocalList))
+                                && !state.contains_key(val) => {}
+                        I::MemExtended { sub_op, .. }
+                            if *sub_op == MemSubOpcode::NewByteList.to_byte() =>
+                        {
+                            state.clear();
+                            if let Some(Assignment::Overwrite(dst)) =
+                                Operands::decode(op).map(|roles| roles.assignment)
+                            {
+                                state.insert(dst, SelectedContainer::LocalList);
                             }
                         }
                         I::Call { dst, func_id, args } => {

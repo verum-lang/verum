@@ -21,6 +21,7 @@ pub(super) type ContainerInputs = Map<usize, (Reg, Maybe<ArrayResultFact>)>;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum SelectedContainer {
     Text,
+    LocalList,
     Array(ArrayResultFact),
 }
 

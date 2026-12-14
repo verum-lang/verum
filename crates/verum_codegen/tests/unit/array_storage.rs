@@ -418,3 +418,66 @@ fn tuple_formation_exposes_all_sources_and_overwrites_the_destination() {
     assert!(Operands::decode(&packet(0, u16::MAX, 2)).is_none());
     assert!(Operands::decode(&packet(0, u16::MAX, 0)).is_some());
 }
+
+#[test]
+fn local_list_lengths_need_a_live_producer_on_every_edge() {
+    use crate::llvm::vbc_lowering::instruction_flow::InstructionFlow;
+    use verum_vbc::instruction::{MemSubOpcode, RegRange};
+    let module = VbcModule::new("list_lengths".into());
+    let analyze = |body: &[Instruction]| {
+        let flow = InstructionFlow::build(&module, body).unwrap();
+        flow.selected_container_inputs(body, |_, _| None).unwrap()
+    };
+    let allocate = Instruction::NewList { dst: Reg(1), capacity_hint: 0 };
+    let bytes = Instruction::MemExtended {
+        sub_op: MemSubOpcode::NewByteList.to_byte(),
+        operands: vec![1, 0].into(),
+    };
+    let len = Instruction::Len { dst: Reg(3), arr: Reg(2), type_hint: 1 };
+    let mut body = [
+        allocate.clone(),
+        Instruction::Mov { dst: Reg(2), src: Reg(1) },
+        Instruction::JmpNot { cond: Reg(0), offset: 2 },
+        Instruction::LoadUnit { dst: Reg(1) },
+        len.clone(),
+        Instruction::RetV,
+    ];
+    for producer in [allocate, bytes] {
+        body[0] = producer;
+        let inputs = analyze(&body).expect("live List after branch");
+        assert_eq!(inputs.get(&4), Some(&(Reg(2), Some(ArrayResultFact::List))));
+    }
+    for invalid in [
+        Instruction::LoadUnit { dst: Reg(2) },
+        Instruction::Mov { dst: Reg(2), src: Reg(7) },
+        Instruction::RefMut { dst: Reg(4), src: Reg(2) },
+        Instruction::DropRef { src: Reg(1) },
+        Instruction::ListPush { list: Reg(2), val: Reg(1) },
+        Instruction::ListPush { list: Reg(2), val: Reg(2) },
+        Instruction::Call {
+            dst: Reg(4), func_id: 7, args: RegRange { start: Reg(1), count: 1 },
+        },
+    ] {
+        body[3] = invalid;
+        assert!(analyze(&body).is_none());
+    }
+    body[3] = Instruction::Nop;
+    body[0] = Instruction::MemExtended {
+        sub_op: MemSubOpcode::NewByteList.to_byte(),
+        operands: vec![1, 0, 0].into(),
+    };
+    assert!(analyze(&body).is_none());
+    let mut loop_body = [
+        Instruction::NewList { dst: Reg(2), capacity_hint: 0 },
+        len,
+        Instruction::Nop,
+        Instruction::JmpIf { cond: Reg(0), offset: -2 },
+        Instruction::RetV,
+    ];
+    assert!(analyze(&loop_body).is_some());
+    loop_body[2] = Instruction::LoadUnit { dst: Reg(2) };
+    assert!(analyze(&loop_body).is_none());
+    loop_body[2] = Instruction::Nop;
+    loop_body[1] = Instruction::Len { dst: Reg(3), arr: Reg(2), type_hint: 5 };
+    assert!(analyze(&loop_body).is_none());
+}

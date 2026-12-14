@@ -23,6 +23,33 @@ fn lower(image: &VbcModule) -> Result<(), LlvmLoweringError> {
 }
 
 #[test]
+fn local_list_length_after_a_branch_is_independent_of_a_packed_array() {
+    let program = image(
+        r#"
+        fn count(flag: Bool) -> Int {
+            let key: [Int; 2] = [7, 11];
+            let items: List<Int> = [13, 17, 19];
+            let mut n = 1;
+            if flag { n = 0; }
+            items.len() + key[n]
+        }
+        fn main() -> Int { count(true) + count(false) + 49 }
+        "#,
+    );
+    let body = program.functions.iter()
+        .find(|f| program.get_string(f.name) == Some("count"))
+        .and_then(|f| f.instructions.as_deref())
+        .expect("source body");
+    assert!(body.iter().any(|op| matches!(op, Instruction::NewList { .. })));
+    assert_eq!(body.iter().filter(|op| matches!(op, Instruction::ListPush { .. })).count(), 3);
+    assert!(body.iter().any(|op| matches!(op, Instruction::Len { type_hint: 1, .. })));
+    assert!(body.iter().any(|op| matches!(op, Instruction::MemExtended { sub_op, .. }
+        if *sub_op == MemSubOpcode::NewTypedArray.to_byte())));
+    lower(&program).expect("disjoint producers");
+    source_image::run_module(program, |_| {});
+}
+
+#[test]
 fn incompatible_storage_at_a_join_names_the_active_producer_instruction() {
     // The branches yield the same declared type with incompatible physical
     // representations. The packed producer is either local or a selected call.
