@@ -26532,6 +26532,7 @@ impl VbcCodegen {
             }
         }
         let spawned = callable_generic_rosters::ImportedSpawnBodies::default();
+        let mut declarations = callable_owner_rosters::ImportedImplementations::default();
         // Use archive order for the first diagnostic, keeping the declaration
         // selected by the relocation table if several IDs map to one slot.
         for source in &archive_module.functions {
@@ -26547,7 +26548,7 @@ impl VbcCodegen {
                 return 0;
             }
             let roster = self.imported_callable_generic_roster(
-                archive_module, source, &type_id_remap, &spawned,
+                archive_module, source, &type_id_remap, &spawned, &mut declarations,
             );
             if self.source_declaration_error.is_some() { return 0; }
             self.source_callable_rosters.insert(FunctionId(local), roster);

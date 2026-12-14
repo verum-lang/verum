@@ -240,12 +240,13 @@ impl VbcCodegen {
         Ok(result)
     }
 
-    pub(super) fn imported_callable_generic_roster(
+    pub(super) fn imported_callable_generic_roster<'a>(
         &mut self,
-        module: &VbcModule,
+        module: &'a VbcModule,
         descriptor: &FunctionDescriptor,
         remap: &std::collections::HashMap<u32, u32>,
         spawned: &ImportedSpawnBodies,
+        declarations: &mut super::callable_owner_rosters::ImportedImplementations<'a>,
     ) -> Option<GenericRoster> {
         match spawned.contains(module, descriptor) {
             Ok(false) => {}
@@ -291,7 +292,7 @@ impl VbcCodegen {
             }
         }
         let completion =
-            self.complete_imported_callable_owners(module, descriptor, remap, &mut roster);
+            self.complete_imported_callable_owners(module, descriptor, remap, &mut roster, declarations);
         self.current_source_substitution = previous_substitution;
         self.ctx.lexical_source_module = previous_owner;
         if let Err(error) = completion {
