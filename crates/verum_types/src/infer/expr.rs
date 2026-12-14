@@ -7645,7 +7645,7 @@ impl TypeChecker {
                 builtin_assertion = scheme.builtin_assertion
                     && matches!(&func.kind, ExprKind::Path(path) if path.as_ident().is_some());
             }
-            self.type_registry.register_declared_static_target(expr.span, func_ty.clone(), &scheme);
+            self.register_declared_static_target(expr.span, func_ty.clone(), &scheme);
         } else {
             if self.has_unbound_callable_input(&func_ty) {
                 return Err(TypeError::OtherWithCodeSpanned { code: "E405".into(),

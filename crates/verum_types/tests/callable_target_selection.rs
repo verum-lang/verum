@@ -151,3 +151,59 @@ fn structural_sequence_operations_supply_synchronous_call_evidence() {
         "structural pointer offset accepted a non-integer operand"
     );
 }
+
+#[test]
+fn an_async_static_body_requires_both_known_operations_and_concrete_input_cleanup() {
+    let declarations = r#"
+        type Batch<T> is { item: T };
+        implement<T> Batch<T> {
+            public async fn later(item: T) -> Int { 17 }
+            public async fn opaque(item: T) -> Int { @intrinsic("syscall0", 1); 17 }
+        }
+        type Counts is Batch<Int>;
+        type Jobs is Batch<fn(Int) -> Int>;
+    "#;
+    for (owner, member, input, contract) in [
+        (
+            "Counts",
+            "later",
+            "Int",
+            "bound: at most {Async}; observed: {Async}",
+        ),
+        (
+            "Batch<Int>",
+            "later",
+            "Int",
+            "bound: at most {Async}; observed: {Async}",
+        ),
+        (
+            "Counts",
+            "opaque",
+            "Int",
+            "bound: unrestricted; observed: unknown",
+        ),
+        (
+            "Jobs",
+            "later",
+            "fn(Int) -> Int",
+            "bound: unrestricted; observed: unknown",
+        ),
+    ] {
+        for (permitted, allowed) in [("async fn", true), ("fn", false)] {
+            let source = format!("{declarations}
+                fn mapped() {{ let callback: {permitted}({input}) -> Int = |n| {owner}.{member}(n); }}");
+            let diagnostics = errors(&source, "aarch64-apple-darwin");
+            if allowed {
+                assert!(diagnostics.is_empty(), "{source}\n{diagnostics:?}");
+            } else {
+                assert!(
+                    diagnostics
+                        .iter()
+                        .any(|error| error.contains("excludes {Async}")
+                            && error.ends_with(&format!("[{contract}]'"))),
+                    "{source}\n{diagnostics:?}"
+                );
+            }
+        }
+    }
+}

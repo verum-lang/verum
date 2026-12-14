@@ -998,6 +998,43 @@ impl TypeChecker {
         if !locations.contains(&location) { locations.push(location); }
     }
 
+    /// Keep a checked body's finite footprint separate from the open
+    /// contract of a generic parameter whose destructor is not yet known.
+    fn static_body_properties(&mut self, method: &FunctionDecl, checked: &Type) -> Option<PropertySet> {
+        let Type::Function { params, properties: None, property_requirement: PropertyRequirement::Unrestricted, .. } =
+            checked else { return None };
+        if !method.is_async || method.is_generator || method.is_variadic || method.is_meta
+            || method.is_unsafe || method.extern_abi.is_some() || !method.contexts.is_empty()
+            || method.std_attr.is_some() || method.throws_clause.is_some()
+            || !method.requires.is_empty() || !method.ensures.is_empty()
+            || !params.iter().any(|ty| matches!(ty, Type::Var(_)))
+            || !method.params.iter().all(|param| matches!(param.kind,
+                verum_ast::FunctionParamKind::Regular { default_value: None, .. }))
+        { return None; }
+        let body = self.callable_function_body_bound(method.body.as_ref()?);
+        Self::callable_bound_with_marker(body, method.is_async).finite_footprint().cloned()
+    }
+
+    /// Only an exact, selected source method with concrete, trivially
+    /// retired arguments can use its conditional footprint.
+    pub(super) fn register_declared_static_target(
+        &mut self, span: Span, mut target: Type, scheme: &crate::TypeScheme,
+    ) {
+        if let Some((owner, declaration)) = &scheme.callable_source
+            && let Some(Some((source, known))) = self.source_type_registration.static_body_properties
+                .get(&(owner.clone(), declaration.span))
+            && source == declaration
+            && let Type::Function { params, properties, property_requirement, .. } = &mut target
+            && properties.is_none() && *property_requirement == PropertyRequirement::Unrestricted
+            && params.len() == source.params.len()
+            && params.iter().all(|ty| self.return_value_has_trivial_cleanup(ty))
+        {
+            *property_requirement = PropertyRequirement::AtMost(known.clone());
+            *properties = Some(known.clone());
+        }
+        self.type_registry.register_declared_static_target(span, target, scheme);
+    }
+
     pub(super) fn publish_checked_method_contract(
         &mut self,
         implementation: &verum_ast::decl::ImplDecl,
@@ -1005,6 +1042,7 @@ impl TypeChecker {
         checked: &Type,
     ) -> Result<()> {
         let owner = self.current_module_path.clone();
+        let conditional = self.static_body_properties(declaration, checked);
         if let Some(locations) = self.source_type_registration.method_publications
             .get(&(owner.clone(), declaration.span))
         {
@@ -1012,6 +1050,15 @@ impl TypeChecker {
             for (receiver, name) in locations {
                 if let Some(scheme) = methods.get_mut(receiver).and_then(|entries| entries.get_mut(name)) {
                     scheme.refine_callable_contract(&owner, declaration, checked);
+                    if let Some((actual, source)) = &scheme.callable_source
+                        && actual == &owner && &**source == declaration && !declaration.span.is_empty()
+                        && let Some(known) = &conditional
+                    {
+                        let evidence = Some((source.clone(), known.clone()));
+                        self.source_type_registration.static_body_properties.entry((owner.clone(), declaration.span))
+                            .and_modify(|previous| { if *previous != evidence { *previous = None; } })
+                            .or_insert(evidence);
+                    }
                 }
                 if let Some(method) = name.strip_prefix("$static$") {
                     self.ctx.env.refine_callable_contract(
