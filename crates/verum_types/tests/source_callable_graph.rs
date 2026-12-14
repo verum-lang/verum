@@ -1420,3 +1420,30 @@ fn indirect_or_mutable_bindings_cannot_borrow_an_environment_proof() {
         );
     }
 }
+
+#[test]
+fn synchronous_invocation_does_not_authorize_retiring_an_erased_environment() {
+    let provider = r#"
+        public type Owner is { callback: fn(Int) -> Int };
+        public fn borrow(handler: &fn(Int) -> Int) -> Int { (*handler)(7) }
+        public fn forward(handler: fn(Int) -> Int) -> fn(Int) -> Int { handler }
+        public fn invoke(handler: fn(Int) -> Int) -> Int { handler(7) }
+        public fn discard(handler: fn(Int) -> Int) -> Int { 7 }
+        public fn transfer(owner: Owner) -> Owner { owner }
+        public fn release(owner: Owner) -> Int { 7 }
+    "#;
+    for (target, signature, accepts) in [
+        ("borrow", "fn(&fn(Int) -> Int) -> Int", true),
+        ("forward", "fn(fn(Int) -> Int) -> fn(Int) -> Int", true),
+        ("invoke", "fn(fn(Int) -> Int) -> Int", false),
+        ("discard", "fn(fn(Int) -> Int) -> Int", false),
+        ("transfer", "fn(Owner) -> Owner", true),
+        ("release", "fn(Owner) -> Int", false),
+    ] {
+        let client = format!(
+            "mount provider.{{Owner, {target}}}; fn check() {{ let required: {signature} = {target}; }}"
+        );
+        let graph = registry(&[("provider", provider), ("client", &client)]);
+        assert_callback_check(graph, accepts, target);
+    }
+}
