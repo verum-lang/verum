@@ -32954,14 +32954,14 @@ fn lower_sys_extended<'ctx>(
                 .basic()
                 .or_internal("from_cstr returns i64 text handle")?
                 .into_int_value();
-            let some_v = emit_env_variant(ctx, TypeId::MAYBE.0, 1, Some(text_i), "envget_s")?;
+            let some_v = emit_env_variant(ctx, TypeId::MAYBE, 1, Some(text_i), "envget_s")?;
             let some_end = ctx.builder().get_insert_block().unwrap();
             ctx.builder()
                 .build_unconditional_branch(merge_bb)
                 .or_llvm_err()?;
             // None: tag=0, no payload
             ctx.builder().position_at_end(none_bb);
-            let none_v = emit_env_variant(ctx, TypeId::MAYBE.0, 0, None, "envget_n")?;
+            let none_v = emit_env_variant(ctx, TypeId::MAYBE, 0, None, "envget_n")?;
             let none_end = ctx.builder().get_insert_block().unwrap();
             ctx.builder()
                 .build_unconditional_branch(merge_bb)
@@ -32996,7 +32996,7 @@ fn lower_sys_extended<'ctx>(
                 )
                 .or_llvm_err()?;
             environment::darwin_lock(ctx, false)?;
-            let ok = emit_env_variant(ctx, TypeId::RESULT.0, 0, Some(ctx.types().i64_type().const_zero()), "envset_ok")?;
+            let ok = emit_env_variant(ctx, TypeId::RESULT, 0, Some(ctx.types().i64_type().const_zero()), "envset_ok")?;
             ctx.set_register(dst, ok.into());
             Ok(())
         }
@@ -33017,7 +33017,7 @@ fn lower_sys_extended<'ctx>(
                 .build_call(unsetenv_fn, &[name_c.into()], "")
                 .or_llvm_err()?;
             environment::darwin_lock(ctx, false)?;
-            let ok = emit_env_variant(ctx, TypeId::RESULT.0, 0, Some(ctx.types().i64_type().const_zero()), "envunset_ok")?;
+            let ok = emit_env_variant(ctx, TypeId::RESULT, 0, Some(ctx.types().i64_type().const_zero()), "envunset_ok")?;
             ctx.set_register(dst, ok.into());
             Ok(())
         }
@@ -38519,74 +38519,26 @@ fn emit_env_bytes_to_cstr<'ctx>(
     Ok(cstr)
 }
 
-/// ENV-IMPL-TRIO-1 helper: build a stamped 40-byte variant
-/// {tid@0(u32), size@12(u32), tag@24(i32), payload@32(i64)} — the
-/// ListIter.next shape — and return it as i64.
+/// EnvGet returns Maybe<Text> and EnvSet/EnvUnset return Result<(), Text>.
+/// All three enter ordinary typed cleanup, including a discarded result.
+/// Use the MakeVariantTyped producer so the allocator and exact extent
+/// (zero payload slots for None, one for Some and Ok) agree with DropTyped.
 fn emit_env_variant<'ctx>(
     ctx: &mut FunctionContext<'_, 'ctx>,
-    tid: u32,
+    owner: TypeId,
     tag: u32,
     payload: Option<verum_llvm::values::IntValue<'ctx>>,
     name: &str,
 ) -> Result<verum_llvm::values::IntValue<'ctx>> {
-    let i64_ty = ctx.types().i64_type();
-    let i32_ty = ctx.types().i32_type();
-    let ptr_ty = ctx.types().ptr_type();
-    let i8_ty = ctx.types().i8_type();
-    let module = ctx.get_module();
-    let malloc_ty = ptr_ty.fn_type(&[i64_ty.into()], false);
-    let malloc_fn =
-        super::error::get_or_declare_function(&module, "verum_checked_malloc", malloc_ty);
-    let obj = ctx
-        .builder()
-        .build_call(malloc_fn, &[i64_ty.const_int(40, false).into()], name)
-        .or_llvm_err()?
-        .try_as_basic_value()
-        .basic()
-        .or_internal("malloc returns ptr")?
-        .into_pointer_value();
-    let memset_ty = ptr_ty.fn_type(
-        &[ptr_ty.into(), i32_ty.into(), i64_ty.into()],
-        false,
-    );
-    let memset_fn =
-        super::error::get_or_declare_function(&module, "verum_internal_memset", memset_ty);
-    ctx.builder()
-        .build_call(
-            memset_fn,
-            &[obj.into(), i32_ty.const_zero().into(), i64_ty.const_int(40, false).into()],
-            "",
-        )
-        .or_llvm_err()?;
-    ctx.builder()
-        .build_store(obj, i32_ty.const_int(tid as u64, false))
-        .or_llvm_err()?;
-    let size_slot = unsafe {
-        ctx.builder()
-            .build_in_bounds_gep(i8_ty, obj, &[i64_ty.const_int(12, false)], "env_v_size")
-            .or_llvm_err()?
-    };
-    ctx.builder()
-        .build_store(size_slot, i32_ty.const_int(40, false))
-        .or_llvm_err()?;
-    let tag_slot = unsafe {
-        ctx.builder()
-            .build_in_bounds_gep(i8_ty, obj, &[i64_ty.const_int(24, false)], "env_v_tag")
-            .or_llvm_err()?
-    };
-    ctx.builder()
-        .build_store(tag_slot, i32_ty.const_int(tag as u64, false))
-        .or_llvm_err()?;
-    if let Some(p) = payload {
-        let pay_slot = unsafe {
-            ctx.builder()
-                .build_in_bounds_gep(i8_ty, obj, &[i64_ty.const_int(32, false)], "env_v_pay")
-                .or_llvm_err()?
-        };
-        ctx.builder().build_store(pay_slot, p).or_llvm_err()?;
+    let runtime = RuntimeLowering::new(ctx.llvm_context());
+    let variant = runtime.lower_make_typed_variant(
+        ctx.builder(), ctx.get_module(), owner, tag, u32::from(payload.is_some()),
+    )?;
+    if let Some(value) = payload {
+        runtime.lower_set_variant_data(ctx.builder(), variant, 0, value)?;
     }
     ctx.builder()
-        .build_ptr_to_int(obj, i64_ty, &format!("{}_i", name))
+        .build_ptr_to_int(variant, ctx.types().i64_type(), name)
         .or_llvm_err()
 }
 

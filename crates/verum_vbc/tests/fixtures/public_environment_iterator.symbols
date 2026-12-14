@@ -1,7 +1,7 @@
 mod.vr
 collections/mod.vr
 base/mod.vr Maybe Result Text
-base/env.vr Vars Iterator@Vars.next vars next_environment_entry set_var set_env_impl remove_var unset_env_impl
+base/env.vr Vars Iterator@Vars.next vars next_environment_entry get_env_impl set_var set_env_impl remove_var unset_env_impl
 base/maybe.vr Maybe Maybe<T>.is_none
 base/result.vr Result
 base/protocols.vr Drop Clone

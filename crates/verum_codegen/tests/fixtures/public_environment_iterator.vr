@@ -3,8 +3,12 @@ module core.base.env;
 public fn probe_public_environment() -> Int {
     let mut iter = vars();
     set_var(&"C", &"added");
+    // Discard both shapes of Maybe<Text> as well as the mutation results.
+    let name = "C";
+    let _ = get_env_impl(name.as_bytes());
     let mut after = vars();
     remove_var(&"C");
+    let _ = get_env_impl(name.as_bytes());
     let mut appeared = 0;
     loop {
         match after.next() {

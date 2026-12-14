@@ -102,10 +102,17 @@ fn environment_iterators_advance_the_original_snapshot() {
     );
     if std::env::var_os(CHILD).is_some() {
         joined_task::check_both_images(module, "core.base.env.main", 73);
+        eprintln!("verified environment VM and wire images");
         return;
     }
+    // Under a combined test harness the test name includes the module
+    // prefix. An unmatched --exact filter also exits successfully.
+    let selected = match module_path!().split_once("::") {
+        Some((_, path)) => format!("{path}::{TEST}"),
+        None => TEST.to_owned(),
+    };
     let vm = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", TEST, "--nocapture"])
+        .args(["--exact", &selected, "--nocapture"])
         .env_clear()
         .env(CHILD, "1")
         .env("A", "")
@@ -113,7 +120,7 @@ fn environment_iterators_advance_the_original_snapshot() {
         .output()
         .unwrap();
     assert!(
-        vm.status.success(),
+        vm.status.success() && Text::from_utf8_lossy(&vm.stderr).contains("verified environment VM and wire images"),
         "{}\n{}",
         Text::from_utf8_lossy(&vm.stdout),
         Text::from_utf8_lossy(&vm.stderr)
