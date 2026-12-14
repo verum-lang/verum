@@ -259,7 +259,13 @@ mod protected {
         }
     }
     fn run_child(count: usize, expected: i32) {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        // This test already isolates the guarded call in a child. In the
+        // nightly panic-abort harness, a second libtest runner would translate
+        // the diagnostic's deliberate exit into a generic test failure.
+        #[cfg(panic = "abort")]
+        command.args(["-Z", "unstable-options", "--force-run-in-process"]);
+        let output = command
             .args([
                 "--exact",
                 "llvm::platform_ir::spawn_pack_bounds_tests::protected::protected_pack_child",
