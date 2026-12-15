@@ -266,3 +266,93 @@ fn two_array_extents_do_not_share_a_size_implementation() {
         0,
     );
 }
+
+#[test]
+fn runtime_array_queries_keep_their_exact_operation_with_a_fixed_array_catalogue() {
+    // A method on [T; N] installs the Array catalogue. It cannot turn
+    // [T; _].len into open dispatch to every nominal len implementation.
+    let source = Parser::new(
+        r#"
+        implement<T, const N: Int> [T; N] {
+            public fn mark(&self) -> Int { 1 }
+        }
+        type Other is { value: Int };
+        implement Other {
+            fn len(&self) -> Int { self.value }
+            fn is_empty(&self) -> Bool { false }
+        }
+        fn count_items<T>(items: [T; _]) -> Int {
+            if items.is_empty() { 70 } else { items.len() }
+        }
+        fn count_pairs<K, V>(pairs: [(K, V); _]) -> Int { pairs.len() }
+        fn probe() -> Int {
+            count_items<Int>([]) + count_items<Int>([7])
+                + count_pairs<Int, Int>([(1, 2), (2, 3)])
+        }
+    "#,
+    )
+    .parse_module()
+    .unwrap();
+    let module = VbcCodegen::with_config(CodegenConfig::new("measure"))
+        .compile_module(&source)
+        .unwrap();
+    let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+    let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+    for (route, image) in [("source", module), ("wire", wire)] {
+        let entry = image.find_function_by_name("measure.probe").unwrap();
+        let reach = verum_vbc::reachability::analyze_with_roots(&image, &[entry.0]).unwrap();
+        for method in ["len", "is_empty"] {
+            assert!(
+                !reach.called_method_names.contains(method),
+                "{route}: {method}"
+            );
+            let other = image
+                .find_function_by_name(&format!("measure.Other.{method}"))
+                .unwrap();
+            assert!(!reach.reachable_ids.contains(&other.0), "{route}: {method}");
+        }
+        for (name, count) in [("count_items", 2), ("count_pairs", 1)] {
+            let id = image
+                .find_function_by_name(&format!("measure.{name}"))
+                .unwrap();
+            assert!(reach.reachable_ids.contains(&id.0), "{route}: {name}");
+            let function = image.get_function(id).unwrap();
+            let start = function.bytecode_offset as usize;
+            let body = verum_vbc::bytecode::decode_instructions(
+                &image.bytecode[start..start + function.bytecode_length as usize],
+            )
+            .unwrap();
+            assert_eq!(
+                body.iter()
+                    .filter(|op| matches!(op, Instruction::Len { .. }))
+                    .count(),
+                count,
+                "{route}: {name}",
+            );
+        }
+        let mut vm = Interpreter::try_new_validated(image.into()).unwrap();
+        assert_eq!(
+            vm.execute_function(entry).unwrap().try_as_i64(),
+            Some(73),
+            "{route}"
+        );
+    }
+}
+
+#[test]
+fn explicit_runtime_array_size_methods_keep_their_own_bodies() {
+    verify(
+        r#"
+        implement<T> [T; _] {
+            public fn is_empty(&self) -> Bool { true }
+            public fn len(&self) -> Int { 73 }
+        }
+        fn measure_input<T>(items: [T; _]) -> Int {
+            if items.is_empty() { items.len() } else { 0 }
+        }
+        fn probe() -> Int { measure_input<Int>([1, 2]) }
+        "#,
+        "measure_input",
+        0,
+    );
+}

@@ -15767,9 +15767,10 @@ impl VbcCodegen {
         let is_sequence = |ty: &crate::types::TypeRef| {
             matches!(ty, crate::types::TypeRef::Slice(_)) || ty.fixed_array_parts().is_some()
         };
-        if let Some(sequence) = owner.filter(|ty| is_sequence(ty)) {
-            // A declared method takes precedence over both a static array
-            // extent and a slice length. The carrier alone cannot select it.
+        // The fixed-array method catalogue shares TypeId::ARRAY with [T; _].
+        // Its presence alone cannot give a runtime-sized array a size method.
+        // Resolve the actual declaration before using the existing Len path.
+        if let Some(sequence) = owner.filter(|ty| is_sequence(ty) || ty.runtime_array_element().is_some()) {
             declared_size_method = self.declared_receiver_call(
                 sequence, method.as_str(), args, type_args, 0,
             )?.is_some();
