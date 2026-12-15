@@ -217,6 +217,12 @@ impl TypeChecker {
         self.stored_loan_shape(ty, StorageInspection::Stored)
     }
 
+    /// Positive evidence that an element stores a reference. An opaque
+    /// callable or parameter alone proves neither presence nor absence.
+    pub(super) fn has_declared_stored_loan(&self, ty: &Type) -> bool {
+        self.storage_shape(ty, StorageInspection::Stored) == Some(true)
+    }
+
     /// An opaque call can re-expose a raw address or a borrowed view even if
     /// reading its elements would yield only scalars.
     pub(super) fn may_supply_call_borrow(&self, ty: &Type) -> bool {

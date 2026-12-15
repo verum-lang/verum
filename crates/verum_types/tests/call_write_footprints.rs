@@ -1064,7 +1064,85 @@ fn match_payload_writes_reach_later_arms_only_through_the_guard() {
 }
 
 #[test]
-#[ignore = "Codex RepeatedPayloads WIP deferred: regresses loops reading before opaque callbacks"]
+fn repeated_slot_reads_distinguish_hidden_callbacks_from_writes_to_the_slot() {
+    let list = declaration(include_str!("../../../core/collections/list.vr"), "List");
+    for (body, accepts) in [
+        ("fn run(actions:&List<Hook>, input:&Int) {let mut i=0; while i<3 {let f=actions[i]; f(input); i+=1;}}", true),
+        ("fn read<T>(flag:Bool,items:&mut List<T>,write:fn(&mut List<T>)->Bool)->T {
+            loop {if flag {write(items);continue;} return items[0];}}", false),
+        ("fn read(flag:Bool,items:&List<&Int>,opaque:fn()->Bool)->&Int {
+            loop {if flag {opaque();continue;} return items[0];}}", false),
+    ] {
+        let diagnostics = registered_errors([
+            ("core.collections.list", list.into()),
+            ("consumer", format!("mount core.collections.list.List; type Hook is fn(&Int)->Int; {body}").into()),
+        ]);
+        if accepts {
+            assert!(diagnostics.is_empty(), "{body}: {diagnostics:?}");
+        } else {
+            assert!(diagnostics.iter().any(|message| message.contains("after a possible write")),
+                "{body}: {diagnostics:?}");
+        }
+    }
+}
+
+#[test]
+fn repeated_reference_fields_follow_writes_but_scalar_fields_do_not() {
+    for (read, accepts) in [("cell.value",true), ("*cell.pointer",false)] {
+        let diagnostics = errors("", &format!("fn consume(flag:Bool,input:&Int,opaque:fn(&mut Cell)->Bool)->Int {{
+            let mut cell=Cell {{pointer:input,value:1}};
+            loop {{if flag {{opaque(&mut cell);continue;}} return {read};}}
+        }}"));
+        if accepts {
+            assert!(diagnostics.is_empty(), "{read}: {diagnostics:?}");
+        } else {
+            assert!(diagnostics.iter().any(|message| message.contains("after a possible write")),
+                "{read}: {diagnostics:?}");
+        }
+    }
+}
+
+#[test]
+fn loop_jump_targets_do_not_cross_callable_boundaries() {
+    for (inner, accepts) in [
+        ("let f=|| {loop {break 1;}};", true),
+        ("fn local()->Int {loop {break 1;}}", true),
+        ("let f=|| {break 1;};", false),
+        ("fn local()->Int {break 1;}", false),
+        ("let f=|| {continue;};", false),
+        ("fn local() {continue;}", false),
+    ] {
+        let source = format!("fn choose()->Bool {{loop {{{inner} break true;}}}}");
+        let diagnostics = module_errors("consumer", &source);
+        if accepts {
+            assert!(diagnostics.is_empty(), "{source}: {diagnostics:?}");
+        } else {
+            assert!(diagnostics.iter().any(|message| message.contains("no matching loop")),
+                "{source}: {diagnostics:?}");
+        }
+    }
+}
+
+#[test]
+fn only_loops_without_breaks_diverge_at_the_enclosing_join() {
+    for (source, accepts) in [
+        ("fn choose(flag:Bool)->Int {loop {if flag {break 1;} break 2;}}", true),
+        ("fn choose(flag:Bool)->Int {loop {if flag {break 1;} break true;}}", false),
+        ("fn choose()->Int {loop {break;}}", false),
+        ("fn choose()->Int {loop {continue;}}", true),
+        ("fn choose()->Bool {loop {loop {break 1;} break true;}}", true),
+    ] {
+        let diagnostics = module_errors("consumer", source);
+        if accepts {
+            assert!(diagnostics.is_empty(), "{source}: {diagnostics:?}");
+        } else {
+            assert!(diagnostics.iter().any(|message| message.contains("mismatch")),
+                "{source}: {diagnostics:?}");
+        }
+    }
+}
+
+#[test]
 fn repeated_payload_reads_include_writes_from_previous_iterations() {
     let list = declaration(include_str!("../../../core/collections/list.vr"), "List");
     let signature = "mount core.collections.list.List;
@@ -1072,6 +1150,20 @@ fn repeated_payload_reads_include_writes_from_previous_iterations() {
         let mut xs:List<&Int> = [input];";
     for (body, accepts) in [
         ("loop {match flag {true=>{flag=false;continue;},false=>return xs[0]}}", true),
+        ("loop {let first=xs[0]; opaque(&mut xs); break;} input", true),
+        ("loop {match flag {true=>{opaque(&mut xs);break;},false=>return xs[0]}} input", true),
+        ("while flag {if flag {opaque(&mut xs);return input;} return xs[0];} input", true),
+        ("while flag {if !flag {return xs[0];} opaque(&mut xs);} input", false),
+        ("loop {if flag {opaque(&mut xs);flag=false;continue;} loop {return xs[0];}}", false),
+        ("while flag {opaque(&mut xs);continue;} xs[0]", false),
+        ("while flag {opaque(&mut xs);flag=false;} input", true),
+        ("while flag {let mut xs:List<&Int> = [input]; opaque(&mut xs); continue;} xs[0]", true),
+        ("for item in [1,2] {let first=xs[0]; opaque(&mut xs); break;} input", true),
+        ("for item in [1,2] {if flag {return xs[0];} opaque(&mut xs);} input", false),
+        ("loop {if flag {return xs[0];} loop {opaque(&mut xs);break;}}", false),
+        ("loop {match flag {true=>{loop {opaque(&mut xs);break;}}, false=>return xs[0]}}", false),
+        ("loop {if flag {return xs[0];} let index=loop {opaque(&mut xs);break 1;};}", false),
+        ("loop {let first=xs[0]; loop {opaque(&mut xs);break;} break;} input", true),
         ("loop {let mut fresh:List<&Int> = [input]; match flag {
             true=>{opaque(&mut fresh);flag=false;continue;},false=>return fresh[0]}}", true),
         ("loop {match flag {true=>{opaque(&mut xs);flag=false;continue;},false=>return xs[0]}}", false),

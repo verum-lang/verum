@@ -2841,6 +2841,9 @@ impl TypeChecker {
                     if !self.check_payload_origin_observation(&place, projection.span) {
                         return ProjectionOrigins::Invalidated;
                     }
+                    if !self.payload_loops.is_empty() && self.reference_mode(&ty, projection.span).ok().flatten().is_some() {
+                        self.observe_loop_payload(&place, projection.span, true);
+                    }
                     // An exclusive input with just one potentially lending field has
                     // no sibling field through which the same external loan can be read.
                     // Keep the address of that slot distinct from unrelated inline data.
@@ -3495,6 +3498,8 @@ impl TypeChecker {
             self.record_owned_value_origins(span, None, false);
             return;
         };
+        // The pre-key snapshot and the post-key check are one source read.
+        self.observe_loop_slot(&backing, span, element, &origins);
         // Include loans a checked write installed in the same storage while
         // evaluating the key.
         let after = self.stored_slot_origins(&backing, element, span);
@@ -3519,7 +3524,11 @@ impl TypeChecker {
             if take {
                 self.refinement_evidence.invalidate_write(std::slice::from_ref(&backing));
             }
-            return self.stored_slot_origins(&backing, element, owner.span);
+            let stored = self.stored_slot_origins(&backing, element, owner.span)?;
+            if !self.payload_loops.is_empty() && self.carries_stored_loan(element) {
+                self.observe_loop_slot(&backing, owner.span, element, &stored);
+            }
+            return Some(stored);
         }
 
         let (backing, collection) = self.exclusive_interior_field(owner).ok()??;
@@ -3535,7 +3544,9 @@ impl TypeChecker {
         }
         // An element moved out of a nested owning collection can carry any
         // loan in its backing allocation, including a previous insertion.
-        self.ctx.env.collection_element_origins(&backing)
+        let origins = self.ctx.env.collection_element_origins(&backing)?;
+        self.observe_loop_slot(&backing, owner.span, element, &origins);
+        Some(origins)
     }
 
     pub(super) fn stored_slot_origins(&mut self, backing: &RecordReceiver, element: &Type, span: verum_ast::Span) -> Option<List<RecordReceiver>> {

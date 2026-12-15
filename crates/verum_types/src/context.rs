@@ -1629,25 +1629,39 @@ enum StoredRead {
 pub(crate) struct BranchPayloadWrites(Map<usize, Map<Text, UnverifiedWrites>>);
 
 #[derive(Clone, Debug, Default)]
-struct UnverifiedWrites(List<(List<Text>, Span)>);
+struct UnverifiedWrites {
+    direct: List<(List<Text>, Span)>,
+    // A write reachable only through an unknown callback environment.
+    // Never let it subsume the evidence of a concrete overlapping write.
+    indirect: Option<Span>,
+}
 
 impl UnverifiedWrites {
+    fn is_empty(&self) -> bool {
+        self.direct.is_empty() && self.indirect.is_none()
+    }
+
     fn insert(&mut self, fields: &[Text], span: Span) {
-        if self.0.iter().any(|(written, _)| fields.starts_with(written)) {
+        if self.direct.iter().any(|(written, _)| fields.starts_with(written)) {
             return;
         }
-        self.0.retain(|(written, _)| !written.starts_with(fields));
-        self.0.push((List::from(fields), span));
+        self.direct.retain(|(written, _)| !written.starts_with(fields));
+        self.direct.push((List::from(fields), span));
     }
 
     fn merge(&mut self, other: &Self) {
-        for (fields, span) in &other.0 {
+        self.indirect = self.indirect.or(other.indirect);
+        for (fields, span) in &other.direct {
             self.insert(fields, *span);
         }
     }
 
     fn overlapping(&self, fields: &[Text]) -> Option<Span> {
-        self.0.iter().find_map(|(written, span)|
+        self.direct_overlap(fields).or(self.indirect)
+    }
+
+    fn direct_overlap(&self, fields: &[Text]) -> Option<Span> {
+        self.direct.iter().find_map(|(written, span)|
             (written.starts_with(fields) || fields.starts_with(written)).then_some(*span))
     }
 }
@@ -2241,7 +2255,7 @@ impl TypeEnv {
         }
         if let Some(place) = self.local_record_place(name) {
             let keep_complete = complete
-                && place.unverified_writes.0.is_empty()
+                && place.unverified_writes.is_empty()
                 && matches!(place.reference, Some(ReferenceOrigin::OwnedPayload(_)));
             place.reference = Some(if keep_complete {
                 ReferenceOrigin::OwnedPayload(candidates.into_boxed_slice())
@@ -2379,7 +2393,7 @@ impl TypeEnv {
                 place.reference = Some(if complete { ReferenceOrigin::OwnedPayload(sources.into()) }
                     else { ReferenceOrigin::Candidates(sources.into()) });
                 place.inserted_origins.clear();
-                place.unverified_writes.0.clear();
+                place.unverified_writes = UnverifiedWrites::default();
                 return true;
             }
             if !scope.origins_dominate_parent { return false; }
@@ -2448,7 +2462,7 @@ impl TypeEnv {
 
     pub(crate) fn binding_has_payload_origins(&mut self, name: &str) -> bool {
         self.local_record_place(name).is_some_and(|place| {
-            place.unverified_writes.0.is_empty()
+            place.unverified_writes.is_empty()
                 && matches!(place.reference, Some(ReferenceOrigin::BorrowBounds(_) | ReferenceOrigin::OwnedPayload(_) | ReferenceOrigin::OwnedRecord { .. }))
         })
     }
@@ -2456,7 +2470,7 @@ impl TypeEnv {
     pub(crate) fn interior_borrow_storage(&mut self, name: &str) -> Option<crate::ty::RecordReceiver> {
         let place = self.local_record_place(name)?;
         let Some(ReferenceOrigin::Interior(storage)) = &place.reference else { return None; };
-        place.unverified_writes.0.is_empty().then(|| storage.clone())
+        place.unverified_writes.is_empty().then(|| storage.clone())
     }
 
     pub(crate) fn exact_stored_field(
@@ -2487,7 +2501,7 @@ impl TypeEnv {
                             | ReferenceOrigin::InputPayload(_)
                             | ReferenceOrigin::Exact(_)
                     )
-                ) && place.unverified_writes.0.is_empty();
+                ) && place.unverified_writes.is_empty();
             }
             scope = env.parent.as_deref();
         }
@@ -2500,7 +2514,7 @@ impl TypeEnv {
         let scopes = std::iter::successors(Some(self), |env| env.parent.as_deref());
         for (depth, env) in scopes.skip(skip).take_while(|env| env.parent.is_some()).enumerate() {
             for (name, place) in &env.record_places {
-                if !place.unverified_writes.0.is_empty() {
+                if !place.unverified_writes.is_empty() {
                     into.0.entry(depth).or_default().entry(name.clone()).or_default()
                         .merge(&place.unverified_writes);
                 }
@@ -2577,7 +2591,7 @@ impl TypeEnv {
                             }
                         }
                     } else {
-                        place.unverified_writes.insert(&[], span);
+                        place.unverified_writes.indirect.get_or_insert(span);
                     }
                 }
             }
@@ -2601,11 +2615,20 @@ impl TypeEnv {
         }
     }
 
+    pub(crate) fn only_indirect_write(&self, source: &crate::ty::RecordReceiver) -> bool {
+        self.payload_writes(source.binding).is_some_and(|writes|
+            writes.indirect.is_some() && writes.direct_overlap(&source.fields).is_none())
+    }
+
     pub(crate) fn unverified_payload_write(&self, source: &crate::ty::RecordReceiver) -> Option<Span> {
+        self.payload_writes(source.binding)?.overlapping(&source.fields)
+    }
+
+    fn payload_writes(&self, binding: u64) -> Option<&UnverifiedWrites> {
         let mut scope = Some(self);
         while let Some(env) = scope {
-            if let Some(place) = env.record_places.values().find(|place| place.id == Some(source.binding)) {
-                return place.unverified_writes.overlapping(&source.fields);
+            if let Some(place) = env.record_places.values().find(|place| place.id == Some(binding)) {
+                return Some(&place.unverified_writes);
             }
             scope = env.parent.as_deref();
         }

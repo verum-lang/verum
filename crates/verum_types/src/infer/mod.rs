@@ -62,6 +62,7 @@ mod index;
 mod resource_protocols;
 mod structural_clone;
 mod loan_ends;
+mod loop_payloads;
 mod record_kernel;
 mod record_parameters;
 mod field_visibility;
@@ -659,6 +660,7 @@ pub struct TypeChecker {
     analysis_control: Option<crate::AnalysisControl>,
     /// Origins of evaluated values are local to the current function's binding identities.
     evaluated_value_origins: Map<Span, reference_origin::EvaluatedValueOrigins>,
+    payload_loops: List<loop_payloads::PayloadLoop>,
     closure_return_scope: Maybe<reference_origin::ClosureReturnScope>,
     place_operands: List<Map<usize, write_places::PlaceOperand>>,
     /// Type context

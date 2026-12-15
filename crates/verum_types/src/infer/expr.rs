@@ -39,6 +39,7 @@ use crate::ty::{Substitution, Type, TypeVar};
 use crate::unify::Unifier;
 #[allow(unused_imports)]
 use crate::{Result, TypeCheckMetrics, TypeError};
+use super::loop_payloads::LoopEdge;
 // Items from parent module (crate::infer) — accessible because expr is a descendant module.
 #[allow(unused_imports)]
 use super::{
@@ -158,9 +159,13 @@ impl MatchPayloadWrites {
     ) -> Result<InferResult> {
         checker.ctx.env.restore_branch_payload_writes(self.pending.clone());
         let result = check(checker, &mut self.pending);
-        // A break, continue, or unwind can carry a write beyond this match.
-        // Include those edges even when the arm has no result value.
-        checker.ctx.env.collect_branch_payload_writes(0, &mut self.completed);
+        // In loops, break and continue have their own destinations. A
+        // diverging arm must not create a spurious fallthrough back edge.
+        if checker.payload_loops.is_empty()
+            || !result.as_ref().is_ok_and(|arm| checker.is_never_type(&arm.ty))
+        {
+            checker.ctx.env.collect_branch_payload_writes(0, &mut self.completed);
+        }
         if result.is_err() {
             checker.ctx.env.restore_branch_payload_writes(std::mem::take(&mut self.completed));
         }
@@ -4733,12 +4738,17 @@ impl TypeChecker {
                 For { .. } => self.with_repeated_body(|tc| tc.infer_for_loop(current_expr)),
 
                 Break { value, label } => {
-                    if let Some(value) = value { self.synth_expr(value)?; }
+                    let ty = match value {
+                        Some(value) => self.synth_expr(value)?.ty,
+                        None => Type::Unit,
+                    };
                     self.affine_tracker.check_loop_jump(label.is_some(), current_expr.span)?;
+                    self.record_loop_edge(label, LoopEdge::Break(ty, current_expr.span))?;
                     Ok(InferResult::new(Type::never()))
                 }
                 Continue { label } => {
                     self.affine_tracker.check_loop_jump(label.is_some(), current_expr.span)?;
+                    self.record_loop_edge(label, LoopEdge::Continue(current_expr.span))?;
                     Ok(InferResult::new(Type::never()))
                 }
 
@@ -5026,7 +5036,7 @@ impl TypeChecker {
 
     fn infer_expr_loop(&mut self, expr: &Expr, _span: Span) -> Result<InferResult> {
         let ExprKind::Loop {
-            label: _,
+            label,
             body,
             invariants: _,
         } = &expr.kind
@@ -5036,17 +5046,9 @@ impl TypeChecker {
         // Enter loop context for affine tracking
         self.affine_tracker.enter_loop();
 
-        self.infer_block(body)?;
-
-        // Exit loop context
+        let result = self.with_payload_loop(label, Some(Type::Never), |checker| checker.infer_block(body));
         self.affine_tracker.exit_loop();
-
-        // Loop without break has type Never (the bottom type).
-        // A loop that doesn't break naturally diverges, so its type is Never.
-        // This allows code like: fn f() -> T { loop { return x; } }
-        // where the loop body only exits via return/break/panic.
-        // Never unifies with any type, which is correct.
-        Ok(InferResult::new(Type::Never))
+        result.map(InferResult::new)
     }
 
     fn infer_expr_tensor_literal(&mut self, expr: &Expr, _span: Span) -> Result<InferResult> {
@@ -5141,7 +5143,7 @@ impl TypeChecker {
 
     fn infer_expr_for_await(&mut self, expr: &Expr, _span: Span) -> Result<InferResult> {
         let ExprKind::ForAwait {
-            label: _,
+            label,
             pattern,
             async_iterable,
             body,
@@ -5172,10 +5174,13 @@ impl TypeChecker {
         };
 
         // Enter scope for loop body
-        self.ctx.enter_scope();
-        self.bind_pattern(pattern, &elem_ty)?;
-        self.infer_block(body)?;
-        self.ctx.exit_scope();
+        self.with_payload_loop(label, None, |checker| {
+            checker.record_loop_edge(&None, LoopEdge::Exhausted)?;
+            checker.with_lexical_scope(|checker| {
+                checker.bind_pattern(pattern, &elem_ty)?;
+                checker.infer_block(body)
+            })
+        })?;
 
         // For-await loops return Unit (unless break with value, handled elsewhere)
         Ok(InferResult::new(Type::unit()))
@@ -5423,30 +5428,32 @@ impl TypeChecker {
 
     /// Type-check a repeated condition and the bindings visible in its body.
     fn infer_while_loop(&mut self, expr: &Expr) -> Result<InferResult> {
-        let ExprKind::While { condition, body, .. } = &expr.kind else { unreachable!() };
+        let ExprKind::While { label, condition, body, .. } = &expr.kind else { unreachable!() };
         self.affine_tracker.enter_loop();
-        let result = (|| -> Result<()> {
+        let result = self.with_payload_loop(label, None, |checker| {
             if let ExprKind::Is { expr: subject, pattern, negated: false } = &condition.kind {
-                let inferred = self.synth_borrowed_operand(subject)?;
-                let applied = self.unifier.try_apply(&inferred.ty, subject.span)?;
-                let ty = self.resolve_assoc_projections_deep(&applied);
-                let origins = self.aggregate_origins(subject, &ty);
-                let name = self.extract_simple_var_name(subject);
-                let scope = self.open_branch_pattern(pattern, subject, &ty, name.as_ref(), &origins)?;
-                let body_result = self.infer_block(body);
-                let errors = self.close_branch_pattern(scope, body.span, false);
-                body_result?;
+                let inferred = checker.synth_borrowed_operand(subject)?;
+                let applied = checker.unifier.try_apply(&inferred.ty, subject.span)?;
+                let ty = checker.resolve_assoc_projections_deep(&applied);
+                let origins = checker.aggregate_origins(subject, &ty);
+                let name = checker.extract_simple_var_name(subject);
+                checker.record_loop_edge(&None, LoopEdge::Exhausted)?;
+                let scope = checker.open_branch_pattern(pattern, subject, &ty, name.as_ref(), &origins)?;
+                let body_result = checker.infer_block(body);
+                let errors = checker.close_branch_pattern(scope, body.span, false);
+                let body_result = body_result?;
                 if let Some(error) = errors.into_iter().next() { return Err(error); }
+                Ok(body_result)
             } else {
-                self.check_expr(condition, &Type::bool())?;
-                self.refinement_evidence.push_scope();
-                self.observe_condition(condition, false);
-                let body_result = self.infer_block(body);
-                self.refinement_evidence.pop_scope();
-                body_result?;
+                checker.check_expr(condition, &Type::bool())?;
+                checker.record_loop_edge(&None, LoopEdge::Exhausted)?;
+                checker.refinement_evidence.push_scope();
+                checker.observe_condition(condition, false);
+                let body_result = checker.infer_block(body);
+                checker.refinement_evidence.pop_scope();
+                body_result
             }
-            Ok(())
-        })();
+        });
         self.affine_tracker.exit_loop();
         result?;
         Ok(InferResult::new(Type::unit()))
@@ -6353,6 +6360,7 @@ impl TypeChecker {
         };
         let (closure_id, captures) = self.enter_closure_capture_tracking(expression, body, params, *move_)?;
         let saved = (
+            std::mem::take(&mut self.payload_loops),
             self.residual_loan_target.take(),
             self.closure_return_scope.replace(super::reference_origin::ClosureReturnScope {
                 depth: self.ctx.env.scope_depth() + 1,
@@ -6395,6 +6403,7 @@ impl TypeChecker {
             self.borrow_tracker.cancel_closure(closure_id);
         }
         (
+            self.payload_loops,
             self.residual_loan_target,
             self.closure_return_scope,
             self.in_call_arg_context,
@@ -6616,7 +6625,7 @@ impl TypeChecker {
 
     /// Infer a for-loop body under the element type selected for its iterand.
     fn infer_for_loop(&mut self, expr: &Expr) -> Result<InferResult> {
-        let ExprKind::For { label: _, pattern, iter, body, invariants: _, decreases: _ } = &expr.kind
+        let ExprKind::For { label, pattern, iter, body, invariants: _, decreases: _ } = &expr.kind
             else { unreachable!() };
         if crate::ctor_trace_enabled() {
             eprintln!("[ctor-trace] infer_for_loop ENTER span={:?}", expr.span);
@@ -6628,17 +6637,18 @@ impl TypeChecker {
             let elem_ty = checker.unifier.apply(&elem_ty);
             checker.affine_tracker.enter_loop();
             checker.refinement_evidence.push_scope();
-            let result = (|| {
+            let result = checker.with_payload_loop(label, None, |checker| {
+                checker.record_loop_edge(&None, LoopEdge::Exhausted)?;
                 checker.bind_iteration_element(pattern, iter, &iter_result.ty, &elem_ty)?;
                 if let Some(name) = checker.extract_simple_var_name(iter) {
                     checker.add_pattern_evidence(pattern, name, pattern.span);
                 }
-                checker.infer_block(body)?;
-                Ok(InferResult::new(Type::unit()))
-            })();
+                checker.infer_block(body)
+            });
             checker.refinement_evidence.pop_scope();
             checker.affine_tracker.exit_loop();
-            result
+            result?;
+            Ok(InferResult::new(Type::unit()))
         })
     }
 
