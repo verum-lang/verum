@@ -1,0 +1,87 @@
+// The driver must distinguish a paused source from an exhausted source,
+// and give each newly admitted child an opportunity to register its wake.
+mount core.async.future.Future;
+mount core.async.poll.Poll;
+mount core.async.stream.{Stream, StreamExt};
+mount core.async.waker.{Context, noop_context};
+mount core.base.Maybe;
+
+type ConcurrentSource is {
+    pause: Bool,
+    remaining: Int,
+    delay: Int,
+};
+
+implement Stream for ConcurrentSource {
+    type Item = Int;
+
+    fn poll_next(&mut self, cx: &mut Context) -> Poll<Maybe<Int>> {
+        assert(self.remaining >= 0, "source polled after EOF");
+        if self.pause {
+            self.pause = false;
+            cx.waker().wake_by_ref();
+            return Poll.Pending;
+        }
+        self.remaining = self.remaining - 1;
+        if self.remaining < 0 {
+            Poll.Ready(Maybe.None)
+        } else {
+            Poll.Ready(Maybe.Some(self.delay))
+        }
+    }
+}
+
+type ConcurrentChild is { delay: Int };
+
+implement Future for ConcurrentChild {
+    type Output = ();
+
+    fn poll(&mut self, cx: &mut Context) -> Poll<()> {
+        assert(self.delay >= 0, "completed child polled again");
+        self.delay = self.delay - 1;
+        if self.delay < 0 {
+            Poll.Ready(())
+        } else {
+            cx.waker().wake_by_ref();
+            Poll.Pending
+        }
+    }
+}
+
+pure fn start_child(delay: Int) -> ConcurrentChild {
+    ConcurrentChild { delay }
+}
+
+@test
+fn concurrent_paused_source_keeps_the_driver_pending() {
+    let mut cx = noop_context();
+    let source = ConcurrentSource { pause: true, remaining: 0, delay: 0 };
+    let mut driver = source.for_each_concurrent(Maybe.Some(1), start_child);
+    assert(driver.poll(&mut cx) is Poll.Pending);
+}
+
+@test
+fn concurrent_empty_source_completes() {
+    let mut cx = noop_context();
+    let source = ConcurrentSource { pause: false, remaining: 0, delay: 0 };
+    let mut driver = source.for_each_concurrent(Maybe.Some(1), start_child);
+    assert(driver.poll(&mut cx) is Poll.Ready(_));
+}
+
+@test
+fn concurrent_immediate_children_release_capacity_on_first_poll() {
+    let mut cx = noop_context();
+    let source = ConcurrentSource { pause: false, remaining: 3, delay: 0 };
+    let mut driver = source.for_each_concurrent(Maybe.Some(1), start_child);
+    assert(driver.poll(&mut cx) is Poll.Ready(_));
+}
+
+@test
+fn concurrent_unlimited_waits_for_children_after_eof() {
+    let mut cx = noop_context();
+    let source = ConcurrentSource { pause: false, remaining: 3, delay: 2 };
+    let mut driver = source.for_each_concurrent(Maybe.None, start_child);
+    assert(driver.poll(&mut cx) is Poll.Pending);
+}
+
+fn main() {}

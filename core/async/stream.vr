@@ -378,14 +378,20 @@ public type StreamExt is protocol extends Stream {
         }
     }
 
-    /// Execute an async closure on each item.
+    /// Run a future for each item. A positive limit bounds unfinished work.
+    /// With no limit, each poll still yields periodically to the executor.
+    /// Completion requires both end-of-stream and completion of every child.
     fn for_each_concurrent<Fut: Future<Output = ()>, F: fn(Self.Item) -> Fut>(
         self,
         limit: Maybe<Int>,
         f: F
     ) -> StreamForEachConcurrent<Self, F, Fut> {
+        if let Maybe.Some(capacity) = limit {
+            assert(capacity > 0, "Concurrency limit must be positive");
+        }
         StreamForEachConcurrent {
             stream: self,
+            source_done: false,
             f,
             limit,
             pending: List.new(),
@@ -1794,6 +1800,7 @@ implement<A, S: Stream<Item = A>, F: fn(A, A) -> A> Future for StreamReduce<S, F
 /// Future for concurrent for_each.
 public type StreamForEachConcurrent<S, F, Fut> is {
     stream: S,
+    source_done: Bool,
     f: F,
     limit: Maybe<Int>,
     pending: List<Fut>,
@@ -1801,13 +1808,14 @@ public type StreamForEachConcurrent<S, F, Fut> is {
 
 type FuturePollFrame<Fut> is { future: &mut Fut, cx: Context };
 
-type FuturePollDriver is protocol {
-    fn poll_first(&mut self) -> Poll<()>;
-    fn finish(mut self) -> Poll<()> { self.poll_first() }
-};
-
-implement<Fut: Future<Output = ()>> FuturePollDriver for FuturePollFrame<Fut> {
-    fn poll_first(&mut self) -> Poll<()> { (*self.future).poll(&mut self.cx) }
+// The frame owns the polling context. Only a completion bit escapes.
+implement<Fut: Future<Output = ()>> FuturePollFrame<Fut> {
+    fn finish(mut self) -> Bool {
+        match (*self.future).poll(&mut self.cx) {
+            Poll.Ready(()) => true,
+            Poll.Pending => false,
+        }
+    }
 }
 
 fn poll_pending_at<Fut: Future<Output = ()>>(
@@ -1818,12 +1826,25 @@ fn poll_pending_at<Fut: Future<Output = ()>>(
     match pending.get_mut(index) {
         Maybe.Some(future) => {
             let frame = FuturePollFrame { future, cx: Context.from_waker(wake) };
-            match frame.finish() {
-                Poll.Ready(()) => true,
-                Poll.Pending => false,
-            }
+            frame.finish()
         }
         Maybe.None => false,
+    }
+}
+
+// A completed child relinquishes its slot exactly once. The last waiting
+// child moves into that slot, so a draining pass must revisit the index.
+fn retire_ready_child<Fut: Future<Output = ()>>(
+    pending: &mut List<Fut>,
+    index: Int,
+    wake: &Waker,
+) -> Bool {
+    if poll_pending_at<Fut>(pending, index, wake) {
+        let done: Fut = pending.swap_remove(index);
+        core.base.memory.drop(done);
+        true
+    } else {
+        false
     }
 }
 
@@ -1833,48 +1854,51 @@ fn poll_pending_futures<Fut: Future<Output = ()>>(
 ) {
     let mut i = 0;
     while i < pending.len() {
-        if poll_pending_at<Fut>(pending, i, wake) {
-            let done: Fut = pending.swap_remove(i);
-            core.base.memory.drop(done);
-        } else {
+        if !retire_ready_child<Fut>(pending, i, wake) {
             i = i + 1;
         }
     }
 }
 
+// A pending source can have no children, and an exhausted source can
+// still have waiting children. Remember EOF while draining the last children.
 fn spawn_concurrent_futures<A, S: Stream<Item = A>, Fut: Future<Output = ()>, F: fn(A) -> Fut>(
     source: &mut S,
+    source_done: &mut Bool,
     make_fut: &F,
     limit: Maybe<Int>,
     pending: &mut List<Fut>,
     cx: &mut Context,
 ) -> Poll<()> {
-    // Spawn new futures if under limit
-    loop {
-        let at_limit = match limit {
-            Maybe.Some(max_pending) => pending.len() >= max_pending,
-            Maybe.None => false,
-        };
-
-        if at_limit {
-            break;
+    let wake = cx.waker();
+    let mut remaining = 64;
+    while !*source_done {
+        if let Maybe.Some(capacity) = limit {
+            if pending.len() >= capacity {
+                return Poll.Pending;
+            }
         }
-
+        if remaining == 0 {
+            // A continuously ready source may never arrange an external wake.
+            wake.wake_by_ref();
+            return Poll.Pending;
+        }
         match source.poll_next(cx) {
             Poll.Ready(Maybe.Some(item)) => {
                 let fut: Fut = (*make_fut)(item);
+                let index = pending.len();
                 pending.push(fut);
+                // Register the wake before yielding, even at the limit.
+                let _completed = retire_ready_child<Fut>(pending, index, wake);
+                remaining = remaining - 1;
             }
             Poll.Ready(Maybe.None) => {
-                if pending.is_empty() {
-                    return Poll.Ready(());
-                }
+                *source_done = true;
                 break;
             }
-            Poll.Pending => break,
+            Poll.Pending => return Poll.Pending,
         }
     }
-
     if pending.is_empty() {
         Poll.Ready(())
     } else {
@@ -1889,6 +1913,7 @@ implement<A, S: Stream<Item = A>, Fut: Future<Output = ()>, F: fn(A) -> Fut> Fut
         poll_pending_futures<Fut>(&mut self.pending, cx.waker());
         spawn_concurrent_futures<A, S, Fut, F>(
             &mut self.stream,
+            &mut self.source_done,
             &self.f,
             self.limit,
             &mut self.pending,
