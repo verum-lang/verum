@@ -224,3 +224,15 @@ fn duplicate_declarations_of_the_project_entry_are_ambiguous() {
         EntryMain::Ambiguous { .. }
     ));
 }
+
+#[test]
+fn explicit_runner_name_never_changes_implicit_discovery() {
+    let module = module_with_fns(&["suite.main", "suite.runner", "other.runner"]);
+    assert_eq!(module.entry_main(), EntryMain::Unique { index: 0 });
+    assert_eq!(module.entry_main_for(Some("suite.runner")), EntryMain::Unique { index: 1 });
+    assert_eq!(module.entry_main_for(Some("runner")), EntryMain::None);
+    let duplicate = module_with_fns(&["suite.runner", "suite.runner"]);
+    assert!(matches!(duplicate.entry_main_for(Some("suite.runner")), EntryMain::Ambiguous { .. }));
+    let invalid = module_with_arities(&[("suite.runner", 1), ("main", 0)]);
+    assert_eq!(invalid.entry_main_for(Some("suite.runner")), EntryMain::None);
+}

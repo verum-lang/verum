@@ -737,7 +737,26 @@ impl<'s> CompilationPipeline<'s> {
         let _bc_parse = verum_error::breadcrumb::enter("compiler.phase.parse", "");
         let module = self.phase_parse(file_id)?;
         drop(_bc_parse);
+        self.compile_native_unit(module, None, start)
+    }
 
+    /// Compile an assembled test unit through the normal native gates. File
+    /// coordinates identify the entry even when a helper is also called `main`.
+    pub fn run_native_test_compilation(
+        &mut self,
+        module: Module,
+        entry: verum_ast::Span,
+    ) -> Result<PathBuf> {
+        anyhow::ensure!(self.session.options().test_mode, "test entry outside test mode");
+        self.compile_native_unit(module, Some(entry), Instant::now())
+    }
+
+    fn compile_native_unit(
+        &mut self,
+        module: Module,
+        test_entry: Option<verum_ast::Span>,
+        start: Instant,
+    ) -> Result<PathBuf> {
         // Phase 0: Load stdlib modules (populates self.modules for type
         // checking), scoped to the parsed file's mount closure — the same
         // order and the same scope as `run_interpreter` and `run_for_test`
@@ -1019,7 +1038,7 @@ impl<'s> CompilationPipeline<'s> {
             self.session.options().input.display().to_string(),
         );
         let t0 = Instant::now();
-        let output_path = self.phase_generate_native(&module)?;
+        let output_path = self.phase_generate_native(&module, test_entry)?;
         self.session
             .record_phase_metrics("Code Generation", t0.elapsed(), 0);
         drop(_bc_codegen);

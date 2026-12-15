@@ -60,7 +60,11 @@ mod native_mono_diagnostics;
 
 impl<'s> CompilationPipeline<'s> {
     /// Phase 6: Generate native executable.
-    pub(super) fn phase_generate_native(&mut self, module: &Module) -> Result<PathBuf> {
+    pub(super) fn phase_generate_native(
+        &mut self,
+        module: &Module,
+        test_entry: Option<verum_ast::Span>,
+    ) -> Result<PathBuf> {
         info!("Generating native executable");
         let start = Instant::now();
 
@@ -115,8 +119,10 @@ impl<'s> CompilationPipeline<'s> {
             self.session.options().output.clone()
         };
 
-        // Create module name
-        let module_name = input_path
+        // Test cases from one input have independent binaries and must
+        // never write their object files or IR to the same path.
+        let artifact = if test_entry.is_some() { &output_path } else { input_path };
+        let module_name = artifact
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("main");
@@ -125,7 +131,11 @@ impl<'s> CompilationPipeline<'s> {
 
         // compile_ast_to_vbc collects sibling declarations and bodies under
         // their respective owners. Keep the application entry AST distinct.
-        let entry_name = self.project_main_name(module)?;
+        let project_entry = if test_entry.is_none() {
+            self.project_main_name(module)?
+        } else {
+            None
+        };
 
         // Phase 1: Convert AST to VBC bytecode with full multi-module resolution
         // This uses the same path as the interpreter, collecting stdlib imports
@@ -133,6 +143,22 @@ impl<'s> CompilationPipeline<'s> {
         let vbc_module = self
             .compile_ast_to_vbc(module)
             .map_err(|e| anyhow::anyhow!("Failed to compile AST to VBC: {e:#}"))?;
+
+        // Resolve the original declaration after module qualification.
+        // Never fall back to another main if this source body disappeared.
+        let entry_name = if let Some(span) = test_entry {
+            let mut matches = vbc_module.functions.iter().filter(|function| {
+                !function.is_method()
+                    && function.has_source_body
+                    && function.has_definition()
+                    && function.source_signature.as_ref().is_some_and(|s| s.name.span == span)
+            });
+            let entry = matches.next().context("missing native test entry body")?;
+            anyhow::ensure!(matches.next().is_none(), "ambiguous native test entry body");
+            Some(vbc_module.get_string(entry.name).context("missing native test entry name")?.to_owned())
+        } else {
+            project_entry
+        };
 
         info!(
             "  VBC bytecode: {} functions ({} with instructions)",

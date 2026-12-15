@@ -979,8 +979,9 @@ impl VbcModule {
         self.entry_main_for(None)
     }
 
-    /// Select the exact entry declared by the application source. With no
-    /// application declaration, standalone modules retain ordinary discovery.
+    /// An explicit source entry can also be a named test runner. Only
+    /// implicit discovery requires the conventional main spelling. Both
+    /// paths require the application ABI and reject duplicate candidates.
     pub fn entry_main_for(&self, expected: Option<&str>) -> EntryMain {
         let mut bare: Option<usize> = None;
         let mut bare_all: Vec<usize> = Vec::new();
@@ -1022,7 +1023,7 @@ impl VbcModule {
                 // this makes the unqualified case as honest.
                 bare_all.push(idx);
                 bare = Some(idx);
-            } else if name.ends_with(".main") {
+            } else if expected.is_some() || name.ends_with(".main") {
                 qualified.push((idx, name.to_string()));
             }
         }

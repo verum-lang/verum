@@ -16,11 +16,15 @@ fn suite() -> TempDir {
 }
 
 fn run(dir: &TempDir, extra: &[&str], success: bool) -> List<Value> {
+    run_tier(dir, "--interp", extra, success)
+}
+
+fn run_tier(dir: &TempDir, tier: &str, extra: &[&str], success: bool) -> List<Value> {
     let out = Command::new(env!("CARGO_BIN_EXE_verum"))
         .current_dir(dir.path())
         .args([
             "test",
-            "--interp",
+            tier,
             "--test-threads",
             "1",
             "--format",
@@ -365,5 +369,61 @@ fn mixed() {
         assert_eq!(message.matches("warning<W0506>").count(), 1);
         assert!(message.contains("4 │     print(\"🐱й\"); let before: Bool = 41;"));
         assert!(message.contains("8 │     print(\"ёж\"); let after: Bool = 42;"));
+    }
+}
+
+#[test]
+fn native_selection_preserves_helpers_and_enters_only_the_requested_body() {
+    let dir = suite();
+    let path = dir.path().join("tests/entry.vr");
+    std::fs::write(
+        &path,
+        r#"module selection;
+type Holder is { value: Int };
+implement Holder { fn main(&self) -> Int { self.value } }
+fn verum_test_entry_0() -> Int { 1 }
+fn main() -> Int { 41 }
+@cfg(feature = "disabled") fn main() { invalid_disabled_call(); }
+@test @ignore fn inactive() { let brace = "{"; invalid_ignored_call(); }
+@test fn active() {
+    let item = Holder { value: 1 };
+    assert_eq(main() + item.main(), 42);
+    assert_eq(verum_test_entry_0(), 1);
+}
+@test @ignore @test_case(5)
+fn selected(value: Int) { assert_eq(main() + value, 46); }
+"#,
+    )
+    .unwrap();
+    for tier in ["--interp", "--aot"] {
+        for (mode, case) in [("--exact", "entry::active"), ("--ignored", "entry::selected[0]")] {
+            let rows = run_tier(&dir, tier, &[mode, "--filter", case], true);
+            summary(&rows, 1, 0);
+            assert_eq!(rows[1]["name"], case);
+            assert_eq!(rows[1]["outcome"], "ok");
+        }
+    }
+}
+
+#[test]
+fn native_test_does_not_run_the_application_entry_or_mask_real_collisions() {
+    let dir = suite();
+    std::fs::create_dir(dir.path().join("src")).unwrap();
+    std::fs::write(
+        dir.path().join("src/main.vr"),
+        "fn answer() -> Int { 42 } fn main() { panic(\"wrong entry\"); }",
+    )
+    .unwrap();
+    let path = dir.path().join("tests/entry.vr");
+    std::fs::write(&path, "@test fn selected() { assert_eq(answer(), 42); }").unwrap();
+    summary(&run_tier(&dir, "--aot", &[], true), 1, 0);
+    std::fs::write(&path, "fn main() { assert(true); }").unwrap();
+    summary(&run_tier(&dir, "--aot", &[], true), 1, 0);
+    std::fs::write(&path, "fn main() {} fn main() {} @test fn selected() {}").unwrap();
+    for tier in ["--interp", "--aot"] {
+        let rows = run_tier(&dir, tier, &[], false);
+        summary(&rows, 0, 1);
+        assert_eq!(rows[1]["outcome"], "compile-error");
+        assert!(rows[1]["error"].as_str().unwrap().contains("main"), "{rows:?}");
     }
 }

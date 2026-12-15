@@ -86,12 +86,12 @@ fn the_four_rows_pass_with_no_tier_flag() {
 }
 
 /// Each row must compile to its OWN binary. All four share a file and a
-/// function name, so the merge/binary key has to include the arguments
+/// function name, so the binary key has to include the arguments
 /// or the four parallel workers write over one another — the exact
 /// collision `unique_merged_stem` was introduced to prevent, reached
 /// through a door that did not exist when it was written.
 #[test]
-fn each_row_gets_its_own_merged_source() {
+fn each_row_gets_its_own_executable() {
     let dir = fixture("own_merged");
     let _ = Command::new(env!("CARGO_BIN_EXE_verum"))
         .args(["test", "--filter", "add_table"])
@@ -99,21 +99,18 @@ fn each_row_gets_its_own_merged_source() {
         .output()
         .expect("`verum test` must run");
 
-    let merged: Vec<_> = fs::read_dir(dir.join("target/test"))
-        .map(|rd| {
-            rd.filter_map(|e| e.ok())
-                .map(|e| e.file_name().to_string_lossy().to_string())
-                .filter(|n| n.ends_with(".merged.vr"))
-                .collect::<Vec<_>>()
+    let binaries: verum_common::List<_> = fs::read_dir(dir.join("target/test"))
+        .unwrap()
+        .map(|file| file.unwrap().path())
+        .filter(|path| path.is_file())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.strip_prefix("test_probe_"))
+                .is_some_and(|hash| hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
         })
-        .unwrap_or_default();
-
-    assert!(
-        merged.len() >= 4,
-        "expected one merged source per @test_case row, found {}: {:?}",
-        merged.len(),
-        merged
-    );
+        .collect();
+    assert_eq!(binaries.len(), 4, "one executable per row: {binaries:?}");
 
     let _ = fs::remove_dir_all(&dir);
 }

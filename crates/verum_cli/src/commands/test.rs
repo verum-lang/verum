@@ -34,7 +34,6 @@
 
 use colored::Colorize;
 use rayon::prelude::*;
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -1982,7 +1981,7 @@ fn run_test_aot(test: &Test, target_dir: &Path, cfg: &TestRunCfg) -> TestResult 
         .and_then(|s| s.to_str())
         .unwrap_or("test");
     // Unique per (test file, test fn, @test_case row) — the output
-    // binary, like the merged source and its `.o`/`.ll`, must not
+    // binary and its object and IR files must not
     // collide across the many test files that share a stem
     // ("unit_test"), or parallel `par_iter` workers overwrite each
     // other's binaries (running the wrong / a half-written executable).
@@ -2006,73 +2005,8 @@ fn run_test_aot(test: &Test, target_dir: &Path, cfg: &TestRunCfg) -> TestResult 
         lint_config.deny_warnings = true;
     }
 
-    // T6.0.4 — AOT path companion to the interpret-mode auto-mount.
-    // If the test file lives inside a cog with a src/lib.vr or
-    // src/main.vr, synthesise a `mount cog.lib.*` (or `mount cog.main.*`)
-    // line and prepend it via a temp file so the production pipeline
-    // resolves crate-root references without per-test boilerplate.
-    //
-
-    // T0.5.2 — additionally synthesise a `fn main()` that invokes the
-    // @test function and exits 0 on success, so the AOT-compiled
-    // binary's exit code matches the test convention (mirrors what
-    // run_test_interpret does in-process via Interpreter::call).
-    //
-    // **Architectural rule** (task #16 close): the synthetic
-    // `fn main` MUST be emitted unconditionally for every AOT test,
-    // not gated on the presence of `src/lib.vr` / `src/main.vr` in the
-    // surrounding cog.  Pre-fix
-    // `synthesise_test_input_with_crate_root` returned `None` when
-    // either condition was missing (no `verum.toml` parent, or no
-    // crate-root file), leaving the test compiled WITHOUT a
-    // `verum_main` body.  The C-runtime entry (`emit_main_entry` in
-    // `platform_ir.rs:1927`) then fell through to its `no_main`
-    // branch and silently `return 1` for every test — yielding the
-    // depth-of-bug "AOT exit code 1, no diagnostic" failure mode
-    // that masked the test result entirely.
-    //
-    // Fall back to the new `synthesise_test_main_only` helper when
-    // the crate-root merge can't run: it produces a minimal test
-    // file containing only the original source plus the synthetic
-    // `fn main`, preserving the test convention regardless of cog
-    // layout.
-    // T0365: an `@ignore`'d test reaches run_test_aot only when an
-    // ignore-inclusive mode (--ignored / --include-ignored) SELECTED
-    // it — its own fn must then survive the merge strip
-    // (IGNORED-FN-IN-MERGE-1 removes every pinned fn otherwise, so the
-    // synthetic main called a function that no longer existed).
-    // Sibling pins still strip: they may pin compile-time gaps.
-    let keep_ignored_fn = if test.ignored {
-        test.fn_name.as_deref()
-    } else {
-        None
-    };
-    let test_input = match synthesise_test_input_with_crate_root(
-        &test.file,
-        target_dir,
-        test.fn_name.as_deref(),
-        keep_ignored_fn,
-        case_args,
-    )
-    .or_else(|| {
-        synthesise_test_main_only(
-            &test.file,
-            target_dir,
-            test.fn_name.as_deref(),
-            keep_ignored_fn,
-            case_args,
-        )
-    }) {
-        Some(path) => path,
-        None if test.fn_name.is_none() => test.file.clone(),
-        None => {
-            return TestResult::CompileError {
-                process: ProcessDiagnostics::default(),
-                duration: start.elapsed(),
-                error: format!("cannot synthesize a runner for `{}`", test.name),
-            };
-        }
-    };
+    let root_path = test_crate_root_path(&test.file);
+    let input = root_path.as_deref().unwrap_or(&test.file).to_path_buf();
 
     // Wire CLI `--verify` and `--release` into the compilation:
     //  * `verify_mode_override` overrides the default Runtime mode
@@ -2081,7 +2015,7 @@ fn run_test_aot(test: &Test, target_dir: &Path, cfg: &TestRunCfg) -> TestResult 
     //  matching `verum build --release` semantics.
     let verify_mode = cfg.verify_mode_override.unwrap_or(VerifyMode::Runtime);
     let options = CompilerOptions {
-        input: test_input,
+        input,
         output: output_path.clone(),
         verify_mode,
         output_format: OutputFormat::Human,
@@ -2092,7 +2026,7 @@ fn run_test_aot(test: &Test, target_dir: &Path, cfg: &TestRunCfg) -> TestResult 
     let mut session = Session::new(options);
     let mut pipeline = CompilationPipeline::new(&mut session);
 
-    let executable = match pipeline.run_native_compilation() {
+    let executable = match compile_native_test(&mut pipeline, test, root_path.as_deref()) {
         Ok(exe) => exe,
         Err(e) => {
             let mut error = format!("{e:#}");
@@ -2212,176 +2146,8 @@ fn run_test_aot(test: &Test, target_dir: &Path, cfg: &TestRunCfg) -> TestResult 
     }
 }
 
-/// T6.0.4 (AOT companion) — synthesise a temp test source file that
-/// prepends crate-root contents to the user's test file. The AOT
-/// pipeline operates on a single input file, so to give tests/
-/// implicit access to src/lib.vr we read both, concatenate body
-/// contents (stripping any duplicate `module` header from the
-/// crate root since the test file owns its own module identity),
-/// and write to `<target_dir>/test_<stem>.merged.vr`.
-///
-/// T0.5.2 — when `test_fn_name` is provided, *also* append a
-/// synthesised `fn main() -> Int { <fn>(); 0 }` so the AOT
-/// binary's exit-code semantics match the test convention. The
-/// runner reads the binary's exit code, so success must be 0.
-/// Returns the merged file path on success, `None` (= use the
-/// original test file) if no manifest / no crate root / IO failure.
-/// IGNORED-FN-IN-MERGE-1 — drop `@ignore`-pinned test fns from a test
-/// source before it enters the AOT merged compile.
-///
-/// The interp runner honours `@ignore` per test, but the AOT path
-/// compiles the WHOLE merged file — an ignored test whose body pins a
-/// known COMPILE-TIME gap (that is often exactly why it is pinned)
-/// fails the file's typecheck and takes every live sibling test down
-/// with it (RUNTIME-AOT-LEG-1 groups 1: mod/unit 7 + thread 2, where
-/// pinned `RuntimeInfo.*` / `Thread.spawn<Int>` bodies E400'd the
-/// merge).
-///
-/// Line-level scanner: an `@ignore` attribute starts a skip region
-/// that swallows the following comment/attribute lines, the `fn`
-/// declaration, and its brace-balanced body.  Brace counting is
-/// naive about braces inside STRING literals — balanced f-string
-/// interpolations (`f"x={y}"`) cancel out, but a lone unmatched `{`
-/// in a plain string inside a pinned body would desync the scan; the
-/// conformance suites do not contain that shape.
-/// `keep_fn` (T0365): when the runner is DELIBERATELY executing one
-/// `@ignore`'d test (`--ignored` / `--include-ignored` selected it),
-/// that fn's region is emitted instead of stripped — minus the
-/// `@ignore` attribute line itself — so the merged file still defines
-/// the function the synthetic main invokes. Every OTHER pinned fn is
-/// stripped exactly as before.
-fn strip_ignored_tests(source: &str, keep_fn: Option<&str>) -> String {
-    let mut out = String::with_capacity(source.len());
-    let mut lines = source.lines().peekable();
-    while let Some(line) = lines.next() {
-        if line.trim_start().starts_with("@ignore") {
-            // Swallow up to the fn decl…, buffering the region so it
-            // can be re-emitted when it is the fn under execution.
-            let mut region: Vec<&str> = Vec::new();
-            let mut region_fn: Option<Text> = None;
-            let mut depth: i64 = 0;
-            let mut seen_body = false;
-            for l in lines.by_ref() {
-                region.push(l);
-                if region_fn.is_none() {
-                    region_fn = extract_fn_name(l);
-                }
-                let opens = l.matches('{').count() as i64;
-                let closes = l.matches('}').count() as i64;
-                if opens > 0 {
-                    seen_body = true;
-                }
-                depth += opens - closes;
-                if seen_body && depth <= 0 {
-                    break;
-                }
-            }
-            let keep = matches!(
-                (keep_fn, region_fn.as_ref()),
-                (Some(k), Some(n)) if n.as_str() == k
-            );
-            if keep {
-                for l in region {
-                    out.push_str(l);
-                    out.push('\n');
-                }
-            }
-            continue;
-        }
-        out.push_str(line);
-        out.push('\n');
-    }
-    out
-}
-
-fn synthesise_test_input_with_crate_root(
-    test_file: &Path,
-    target_dir: &Path,
-    test_fn_name: Option<&str>,
-    keep_ignored_fn: Option<&str>,
-    case_args: Option<&[crate::commands::property::TreeValue]>,
-) -> Option<PathBuf> {
-    let root_path = test_crate_root_path(test_file)?;
-
-    let test_source =
-        strip_ignored_tests(&std::fs::read_to_string(test_file).ok()?, keep_ignored_fn);
-    let root_source = std::fs::read_to_string(&root_path).ok()?;
-
-    // Strip any leading `module …;` declaration from the crate root —
-    // the test file's module identity wins.
-    let stripped_root = root_source
-        .lines()
-        .skip_while(|l| {
-            let t = l.trim_start();
-            t.is_empty() || t.starts_with("//") || t.starts_with("/*")
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    let stripped_root = if stripped_root.trim_start().starts_with("module ") {
-        // Drop the module header line (and its trailing semicolon).
-        stripped_root
-            .split_once(';')
-            .map(|(_, rest)| rest)
-            .unwrap_or(&stripped_root)
-            .to_string()
-    } else {
-        stripped_root
-    };
-
-    // T0.5.2 — synthetic main wraps the @test function. Returns 0
-    // on natural completion (any panic / assert-fail aborts the
-    // process before reaching the final 0). This mirrors how
-    // run_test_interpret extracts the test fn and calls it directly.
-    // T1340 — a `@test_case` row's arguments belong in this call. They
-    // were dropped here, so every parametrised test compiled as
-    // `add_table();` against a three-parameter fn and died with
-    // `error<E102>: Function requires at least 3 arguments, got 0` in a
-    // generated file the author never wrote. Discovery already carried
-    // them (the `[0]`..`[3]` suffixes come from the same rows), and the
-    // interpreter path already used them — only the AOT wrapper, the
-    // DEFAULT tier, did not.
-    let args_src = case_args_to_verum_literals(case_args)?;
-    let synth_main = match test_fn_name {
-        Some(name) => format!(
-            "\n\n// === T0.5.2 synthetic main — invokes the @test fn ===\n\
-             public fn main() -> Int {{\n    {}({});\n    0\n}}\n",
-            name, args_src
-        ),
-        None => String::new(),
-    };
-
-    let stem = test_file.file_stem()?.to_str()?;
-    let merged_path = target_dir.join(format!(
-        "test_{}.merged.vr",
-        unique_merged_stem(test_file, test_fn_name, &args_src, stem)
-    ));
-    if std::fs::create_dir_all(target_dir).is_err() {
-        return None;
-    }
-    let merged = format!(
-        "// Auto-merged by T6.0.4 — test file body appended after stripped crate root.\n\
-         // Source test: {}\n// Source crate root: {}\n\n{}\n\n// === test body ===\n{}{}",
-        test_file.display(),
-        root_path.display(),
-        stripped_root,
-        test_source,
-        synth_main,
-    );
-    std::fs::write(&merged_path, merged).ok()?;
-    Some(merged_path)
-}
-
-/// Per-test-unique stem for the merged source file and every artifact
-/// derived from it (the `test_<stem>` binary, `<stem>.o`, `<stem>.ll`).
-///
-/// Many test files share a `file_stem` — every module's
-/// `unit_test.vr` / `property_test.vr` / … collapses to the same
-/// `"unit_test"` — and the synthetic `main` wraps a *specific* `@test`,
-/// so the merged content differs per test. Keying the merged path on
-/// the bare stem makes parallel `par_iter` workers write the SAME
-/// `target/test/test_unit_test.merged.vr` concurrently; the interleaved
 /// Render one `@test_case` argument as the Verum literal the synthetic
-/// main will pass (T1340).
+/// runner will pass (T1340).
 ///
 /// Total over exactly the variants `expr_to_tree_value` can produce —
 /// `Int`, `Bool`, `Float`, `Text` — and `None` for anything else, so a
@@ -2437,12 +2203,7 @@ pub fn case_args_to_verum_literals(
     Some(out.join(", "))
 }
 
-/// writes corrupt it, and the malformed source lowers to malformed IR
-/// that SIGSEGVs LLVM during `generate_native` — aborting the entire
-/// `verum test --aot` run (0 results from N tests). Folding the full
-/// source path + test-fn into the stem makes every concurrent
-/// compilation target its own files. Deterministic (fixed-key
-/// `DefaultHasher`) so re-runs reuse the same scratch names.
+/// Stable per-file, declaration and argument-row identity for all native artifacts.
 fn unique_merged_stem(
     test_file: &Path,
     test_fn_name: Option<&str>,
@@ -2460,59 +2221,6 @@ fn unique_merged_stem(
     // different tests.
     args_src.hash(&mut hasher);
     format!("{}_{:016x}", stem, hasher.finish())
-}
-
-/// Task #16 close — synthetic-main-only fallback when the cog has
-/// no `src/lib.vr` / `src/main.vr` to merge.  Produces a temp file
-/// containing the test source verbatim plus a `public fn main() -> Int
-/// { <fn>(); 0 }` trailer so the AOT entry-point flow finds a
-/// `verum_main` to call instead of silently `return 1`'ing.
-///
-/// Mirrors the synthetic-main half of
-/// `synthesise_test_input_with_crate_root` without the crate-root
-/// merge — used as the universal fallback so EVERY AOT test, even
-/// in cogs without a `src/` directory (e.g. integration test
-/// packages whose tests live in `tests/` only), gets a wired-up
-/// main entry.  Pre-fix the synthesis was gated on cog layout and
-/// silently dropped for everything else, leading to the depth-of-
-/// bug "AOT exit code 1, no diagnostic" failure mode.
-///
-/// Returns `None` only when `test_fn_name` is `None` (no @test to
-/// invoke) or when filesystem write fails. A named test requires a runner.
-fn synthesise_test_main_only(
-    test_file: &Path,
-    target_dir: &Path,
-    test_fn_name: Option<&str>,
-    keep_ignored_fn: Option<&str>,
-    case_args: Option<&[crate::commands::property::TreeValue]>,
-) -> Option<PathBuf> {
-    let test_fn = test_fn_name?;
-    // T1340 — see the sibling in `synthesise_test_input_with_crate_root`.
-    let args_src = case_args_to_verum_literals(case_args)?;
-    let test_source =
-        strip_ignored_tests(&std::fs::read_to_string(test_file).ok()?, keep_ignored_fn);
-    let stem = test_file.file_stem()?.to_str()?;
-    let merged_path = target_dir.join(format!(
-        "test_{}.merged.vr",
-        unique_merged_stem(test_file, test_fn_name, &args_src, stem)
-    ));
-    if std::fs::create_dir_all(target_dir).is_err() {
-        return None;
-    }
-    let synth_main = format!(
-        "\n\n// === task #16 close — synthetic main wraps the @test fn ===\n\
-         public fn main() -> Int {{\n    {}({});\n    0\n}}\n",
-        test_fn, args_src
-    );
-    let merged = format!(
-        "// Auto-synthesised by task #16 — no crate-root merge needed.\n\
-         // Source test: {}\n\n{}{}",
-        test_file.display(),
-        test_source,
-        synth_main,
-    );
-    std::fs::write(&merged_path, merged).ok()?;
-    Some(merged_path)
 }
 
 fn test_crate_root_path(test_file: &Path) -> Option<PathBuf> {
@@ -2578,48 +2286,133 @@ fn retain_selected_tests(module: &mut verum_ast::Module, keep: Option<&str>) {
     });
 }
 
+/// Use the parser's active declarations in both tiers. A whole-file main
+/// and a helper main retain their original names, bodies and coordinates.
+fn parse_test_unit(
+    pipeline: &mut CompilationPipeline<'_>,
+    test_file: &Path,
+    root: Option<&Path>,
+    keep: Option<&str>,
+) -> anyhow::Result<(verum_ast::Module, FileId)> {
+    use anyhow::Context;
+
+    let test_id = pipeline.session().load_file(test_file)?;
+    let mut module = pipeline
+        .phase_parse(test_id)
+        .with_context(|| format!("parsing {}", test_file.display()))?;
+    retain_selected_tests(&mut module, keep);
+    let has_main = |unit: &verum_ast::Module| {
+        unit.items.iter().any(|item| matches!(
+            &item.kind, ItemKind::Function(f) if f.name.as_str() == "main"
+        ))
+    };
+    if let Some(path) = root {
+        let root_id = pipeline.session().load_file(path)?;
+        if root_id != test_id {
+            let mut app = pipeline
+                .phase_parse(root_id)
+                .with_context(|| format!("parsing {}", path.display()))?;
+            // Two independent executables own separate namespaces. Library
+            // declarations, and an application providing helpers to a test
+            // without its own main, participate in the same checked unit.
+            if !path.ends_with("src/main.vr") || !has_main(&module) || !has_main(&app) {
+                app.items.append(&mut module.items);
+                module = app;
+            }
+        }
+    }
+    // A named runner must never make two active user entries legitimate.
+    let mut mains = module.items.iter().filter(|item| matches!(
+        &item.kind, ItemKind::Function(f) if f.name.as_str() == "main"
+    ));
+    anyhow::ensure!(mains.nth(1).is_none(), "ambiguous test unit: multiple main declarations");
+    Ok((module, test_id))
+}
+
+fn compile_native_test(
+    pipeline: &mut CompilationPipeline<'_>,
+    test: &Test,
+    root: Option<&Path>,
+) -> anyhow::Result<PathBuf> {
+    use anyhow::Context;
+
+    let keep = test.fn_name.as_deref().filter(|_| test.ignored);
+    let (mut unit, id) = parse_test_unit(pipeline, &test.file, root, keep)?;
+    let mut entry = *test.declaration.as_ref().map_err(|error| anyhow::anyhow!("{error}"))?;
+    entry.file_id = id;
+    let name = test.fn_name.as_deref().unwrap_or("main");
+    let mut declarations = unit.items.iter().filter_map(|item| match &item.kind {
+        ItemKind::Function(f) if f.name.as_str() == name => Some(f),
+        _ => None,
+    });
+    let selected = declarations.next().context("missing selected test declaration")?;
+    anyhow::ensure!(
+        selected.name.span == entry && declarations.next().is_none() && selected.body.is_some(),
+        "ambiguous or changed test declaration {name}"
+    );
+    if test.fn_name.is_some() {
+        let args = case_args_to_verum_literals(test.case_args.as_deref())
+            .context("unsupported test case arguments")?;
+        entry = append_test_runner(pipeline.session(), &mut unit, entry, name, &args)?;
+    }
+    pipeline.run_native_test_compilation(unit, entry)
+}
+
+/// The test entry is a real, separately parsed call. Only its span is
+/// designated for execution. A user function named main remains callable.
+fn append_test_runner(
+    session: &Session,
+    unit: &mut verum_ast::Module,
+    declaration: Span,
+    name: &str,
+    args: &str,
+) -> anyhow::Result<Span> {
+    use anyhow::Context;
+    use verum_common::span::SyntheticKind;
+
+    let names: verum_common::Set<_> = unit.items.iter().filter_map(|item| match &item.kind {
+        ItemKind::Function(f) => Some(f.name.as_str()),
+        ItemKind::Const(c) => Some(c.name.as_str()),
+        ItemKind::Static(s) => Some(s.name.as_str()),
+        ItemKind::Type(t) => Some(t.name.as_str()),
+        _ => None,
+    }).collect();
+    let runner = (0..=names.len())
+        .map(|n| format!("verum_test_entry_{n}"))
+        .find(|candidate| !names.contains(&candidate.as_str()))
+        .context("no fresh test runner name")?;
+    let source = format!("public fn {runner}() -> Int {{ {name}({args}); 0 }}");
+    let file = session.load_synthetic_source(
+        "<test runner>", &source, declaration.file_id, declaration, SyntheticKind::Other,
+    )?;
+    let mut wrapper = VerumParser::new()
+        .parse_module_str(&source, file)
+        .map_err(|errors| anyhow::anyhow!("invalid test runner for {name}: {errors:?}"))?;
+    let [item] = wrapper.items.as_slice() else {
+        anyhow::bail!("invalid test runner for {name}");
+    };
+    let ItemKind::Function(function) = &item.kind else {
+        anyhow::bail!("missing runner function for {name}");
+    };
+    let entry = function.name.span;
+    unit.items.append(&mut wrapper.items);
+    Ok(entry)
+}
+
 fn build_test_module(
     test_file: &Path,
     keep: Option<&str>,
     base: &CompilerOptions,
 ) -> anyhow::Result<(Arc<VbcModule>, FileId)> {
-    use anyhow::Context;
-
     let root_path = test_crate_root_path(test_file);
     let options = CompilerOptions {
         input: root_path.as_deref().unwrap_or(test_file).to_path_buf(),
         ..base.clone()
     };
     let mut session = Session::new(options);
-    let test_id = session.load_file(test_file)?;
-    let root_id = root_path
-        .as_ref()
-        .map(|path| session.load_file(path))
-        .transpose()?;
     let result = (|| {
         let mut pipeline = CompilationPipeline::new(&mut session);
-        let mut module = pipeline
-            .phase_parse(test_id)
-            .with_context(|| format!("parsing {}", test_file.display()))?;
-        retain_selected_tests(&mut module, keep);
-        if let Some((path, id)) = root_path.zip(root_id) {
-            let mut root = pipeline
-                .phase_parse(id)
-                .with_context(|| format!("parsing {}", path.display()))?;
-            // A standalone test and an application may both define main.
-            // Keep each executable in its own namespace. A shared library
-            // root still participates in the test as an ordinary source.
-            let has_main = |unit: &verum_ast::Module| {
-                unit.items.iter().any(|item| matches!(
-                    &item.kind, ItemKind::Function(function) if function.name.as_str() == "main"
-                ))
-            };
-            if !path.ends_with("src/main.vr") || !has_main(&module) || !has_main(&root) {
-                root.items.append(&mut module.items);
-                // Every item retains its own physical coordinates.
-                module = root;
-            }
-        }
+        let (module, test_id) = parse_test_unit(&mut pipeline, test_file, root_path.as_deref(), keep)?;
         pipeline
             .compile_test_unit_to_vbc(module)
             .map(|module| (module, test_id))
@@ -3111,21 +2904,6 @@ fn file_level_ignore_reason(source: &str) -> Option<Text> {
     None
 }
 
-fn extract_fn_name(line: &str) -> Option<Text> {
-    let t = line.trim();
-    for pref in ["public fn ", "pub fn ", "private fn ", "fn "] {
-        if let Some(rest) = t.strip_prefix(pref) {
-            let end = rest
-                .find(|c: char| !c.is_alphanumeric() && c != '_')
-                .unwrap_or(rest.len());
-            if end > 0 {
-                return Some(Text::from(&rest[..end]));
-            }
-        }
-    }
-    None
-}
-
 /// Discover the list of test-source directories under `project_dir`.
 ///
 /// Three well-known locations are recognised:
@@ -3474,72 +3252,6 @@ fn emit_sarif(results: &[(Text, TestResult)], _active: &[&Test]) {
 #[cfg(test)]
 mod tests {
 
-    #[test]
-    fn strip_ignored_tests_removes_pinned_fn_keeps_siblings() {
-        let src = "mount x.{Y};
-
-@ignore  // CLASS-1 — pinned
-         // continuation comment
-@test
-fn pinned_one() {
-    let s = f\"cap={1 + 1}\";
-    assert(true);
-}
-
-@test
-fn live_one() {
-    assert(true);
-}
-";
-        let out = super::strip_ignored_tests(src, None);
-        assert!(!out.contains("pinned_one"), "pinned fn must be stripped: {}", out);
-        assert!(out.contains("live_one"), "live sibling must survive: {}", out);
-        assert!(out.contains("mount x.{Y};"), "header must survive");
-    }
-
-    #[test]
-    fn strip_ignored_tests_noop_without_pins() {
-        let src = "@test
-fn a() { assert(true); }
-";
-        assert_eq!(super::strip_ignored_tests(src, None), src);
-    }
-
-    /// T0365 pin: when an ignore-inclusive mode deliberately executes
-    /// one pinned test, `keep_fn` preserves exactly that fn in the
-    /// merged AOT source (minus the `@ignore` line) while sibling pins
-    /// still strip.
-    #[test]
-    fn strip_ignored_tests_keep_fn_preserves_the_test_under_execution() {
-        let src = "@test
-@ignore(\"CLASS-A\")
-fn pinned_keep_me() {
-    assert(false);
-}
-
-@test
-@ignore(\"CLASS-B\")
-fn pinned_drop_me() {
-    assert(false);
-}
-";
-        let out = super::strip_ignored_tests(src, Some("pinned_keep_me"));
-        assert!(
-            out.contains("fn pinned_keep_me"),
-            "kept fn must survive: {}",
-            out
-        );
-        assert!(
-            !out.contains("@ignore"),
-            "the @ignore attribute lines themselves must not survive: {}",
-            out
-        );
-        assert!(
-            !out.contains("fn pinned_drop_me"),
-            "sibling pin must still strip: {}",
-            out
-        );
-    }
     use super::*;
 
     #[test]
