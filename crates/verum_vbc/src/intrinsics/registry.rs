@@ -1589,12 +1589,13 @@ pub enum IntrinsicCallBound {
     Unknown,
 }
 
-/// Operations on the backing allocation that neither observe nor replace
-/// references held by initialized elements.
+/// Operations that cannot introduce a new element loan. Moving a range
+/// may change the element in a particular slot within the same owner.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StorageLayoutOp {
     Stride,
     Resize,
+    MoveWithin,
 }
 
 /// Exact argument and result types of system operations callable through VBC declarations.
@@ -1834,6 +1835,7 @@ impl Intrinsic {
         match self.strategy {
             CodegenStrategy::InlineSequence(InlineSequenceId::ListStorageStride) => Some((WellKnownType::List, StorageLayoutOp::Stride)),
             CodegenStrategy::InlineSequence(InlineSequenceId::ListStorageResize) => Some((WellKnownType::List, StorageLayoutOp::Resize)),
+            CodegenStrategy::InlineSequence(InlineSequenceId::ListStorageMove) => Some((WellKnownType::List, StorageLayoutOp::MoveWithin)),
             CodegenStrategy::InlineSequence(InlineSequenceId::DequeStorageResize) => Some((WellKnownType::Deque, StorageLayoutOp::Resize)),
             _ => None,
         }

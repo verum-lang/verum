@@ -3382,7 +3382,7 @@ impl TypeChecker {
     pub(super) fn declared_storage_layout_operand(
         &self, span: verum_ast::Span, args: &[Expr], params: &[Type], result: &Type,
     ) -> Option<(usize, StorageLayoutOp)> {
-        if !(1..=2).contains(&args.len()) || args.iter().any(|arg| self.deref_adjustments.contains_key(&arg.span)) {
+        if !matches!(args.len(), 1 | 2 | 4) || args.iter().any(|arg| self.deref_adjustments.contains_key(&arg.span)) {
             return None;
         }
         let (operation, positions) = self.direct_slot_operation(span, args.len())?;
@@ -3391,16 +3391,22 @@ impl TypeChecker {
             (StorageLayoutOp::Stride, [owner]) if self.types_equivalent(result, &Type::Int) => *owner,
             (StorageLayoutOp::Resize, [owner, capacity]) if self.types_equivalent(result, &Type::Bool)
                 && self.types_equivalent(params.get(*capacity)?, &Type::Int) => *owner,
+            (StorageLayoutOp::MoveWithin, [owner, from, to, count])
+                if self.types_equivalent(result, &Type::Unit)
+                    && [from, to, count].into_iter().all(|i| {
+                        params.get(*i).is_some_and(|ty| self.types_equivalent(ty, &Type::Int))
+                    }) => *owner,
             _ => return None,
         };
-        self.owned_slot_element(params.get(owner)?, carrier, layout == StorageLayoutOp::Resize, span)?;
+        self.owned_slot_element(params.get(owner)?, carrier, layout != StorageLayoutOp::Stride, span)?;
         Some((owner, layout))
     }
 
     pub(super) fn observe_storage_layout(&mut self, owner: &Expr, layout: StorageLayoutOp) {
-        // A successful realloc invalidates addresses and facts about the
-        // allocation. Both outcomes preserve every initialized element loan.
-        if layout == StorageLayoutOp::Resize {
+        // A resize can relocate the allocation. A move can change which
+        // element occupies a slot. Neither supplies a loan from outside this
+        // owner, and neither makes an earlier unverified write safe.
+        if layout != StorageLayoutOp::Stride {
             self.invalidate_input_referent_refinements(std::iter::once(owner));
         }
     }
@@ -3416,7 +3422,7 @@ impl TypeChecker {
             return Err(crate::TypeError::wrong_arg_count(operation.name.into(),
                 usize::from(operation.param_count), operands.len(), span));
         }
-        let exclusive = layout == StorageLayoutOp::Resize;
+        let exclusive = layout != StorageLayoutOp::Stride;
         if exclusive {
             self.require_slot_access(operation.name, span)?;
         }
@@ -3431,13 +3437,19 @@ impl TypeChecker {
                     span: owner.span,
                 });
             }
-            let params = [owner_type, Type::Int];
-            if let [_, capacity] = operands {
-                checker.check_expr(capacity, &Type::Int)?;
+            let mut params = List::with_capacity(operands.len());
+            params.push(owner_type);
+            for index in &operands[1..] {
+                checker.check_expr(index, &Type::Int)?;
+                params.push(Type::Int);
             }
-            checker.check_call_loans(operands, Some(&params[..operands.len()]), None)?;
+            checker.check_call_loans(operands, Some(&params), None)?;
             checker.observe_storage_layout(owner, layout);
-            Ok(if exclusive { Type::Bool } else { Type::Int })
+            Ok(match layout {
+                StorageLayoutOp::Stride => Type::Int,
+                StorageLayoutOp::Resize => Type::Bool,
+                StorageLayoutOp::MoveWithin => Type::Unit,
+            })
         })
     }
 

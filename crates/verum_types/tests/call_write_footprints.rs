@@ -789,6 +789,40 @@ fn storage_layout_operations_preserve_only_existing_element_origins() {
 }
 
 #[test]
+fn range_moves_preserve_the_owners_loan_union_without_repairing_opaque_writes() {
+    let list = declaration(include_str!("../../../core/collections/list.vr"), "List");
+    let memory = include_str!("../../../core/intrinsics/memory.vr");
+    let relocate = declaration(memory, "list_storage_move");
+    let write = declaration(memory, "list_storage_write");
+    let imports = "mount core.collections.list.List; mount core.intrinsics.memory.{list_storage_move as slide,list_storage_write as put};";
+    for (caller, error) in [
+        ("fn shift<T>(mut xs:List<T>,flag:Bool)->List<T> {while flag {let item=xs[0]; unsafe {slide(&mut xs,1,0,1);} } xs}", None),
+        ("fn same(mut xs:List<&Int>)->List<&Int> {unsafe {slide(&mut xs,1,0,1);} xs}", None),
+        ("fn leak(mut xs:List<&Int>)->List<&Int> {let local=0;unsafe {put(&mut xs,1,&local);slide(&mut xs,1,0,1);} xs}", Some("local")),
+        ("fn opaque<T>(mut xs:List<T>,change:fn(&mut List<T>))->List<T> {change(&mut xs);unsafe {slide(&mut xs,1,0,1);} xs}", Some("cannot establish the lifetime")),
+        ("fn live(mut xs:List<Int>)->Int {let saved=&xs;unsafe {slide(&mut xs,1,0,1);} saved[0]}", Some("borrow")),
+        (r#"fn bad(xs:&List<Int>) {unsafe {@intrinsic("list_storage_move",xs,0,1,2)}}"#, Some("exclusive")),
+        (r#"fn bad(xs:&mut List<Int>) {@intrinsic("list_storage_move",xs,0,1,2)}"#, Some("unsafe")),
+        (r#"fn bad(xs:&mut List<Int>) {unsafe {@intrinsic("list_storage_move",xs,0,1)}}"#, Some("arguments")),
+        (r#"fn bad(xs:&mut List<Int>) {unsafe {@intrinsic("list_storage_move",xs,true,1,2)}}"#, Some("Bool")),
+        (r#"fn bad(xs:&mut List<Int>) {unsafe {@intrinsic("list_storage_move",xs,0,true,2)}}"#, Some("Bool")),
+        (r#"fn bad(xs:&mut List<Int>) {unsafe {@intrinsic("list_storage_move",xs,0,1,true)}}"#, Some("Bool")),
+        (r#"type Other<T> is {item:T}; fn bad(xs:&mut Other<Int>) {unsafe {@intrinsic("list_storage_move",xs,0,1,2)}}"#, Some("declared List")),
+        (r#"fn bad(xs:&mut List<Int>)->Bool {unsafe {@intrinsic("list_storage_move",xs,0,1,2)}}"#, Some("Bool")),
+    ] {
+        let found = registered_errors([
+            ("core.collections.list", list.into()),
+            ("core.intrinsics.memory", format!("mount core.collections.list.List; {relocate} {write}").into()),
+            ("consumer", format!("{imports} {caller}").into()),
+        ]);
+        match error {
+            None => assert!(found.is_empty(), "{caller}: {found:?}"),
+            Some(message) => assert!(found.iter().any(|e| e.contains(message)), "{caller}: {found:?}"),
+        }
+    }
+}
+
+#[test]
 fn collection_methods_inherit_layout_evidence_from_their_actual_body() {
     let list = declaration(include_str!("../../../core/collections/list.vr"), "List");
     let memory = include_str!("../../../core/intrinsics/memory.vr");
