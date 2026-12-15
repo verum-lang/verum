@@ -1156,33 +1156,30 @@ impl<'s> CompilationPipeline<'s> {
 
     // ==================== COMPILATION PHASES ====================
 
-    /// Phase 1: Load source file
-    ///
-    /// If input is a directory, finds main.vr inside it.
-    /// If input is a file, loads it directly.
-    pub fn phase_load_source(&mut self) -> Result<FileId> {
-        let input = self.session.options().input.clone();
-        debug!("Loading source: {}", input.display());
+    /// Build may pass a source directory while run passes the entry file.
+    /// Parsing and sibling discovery must use the very same entry, including
+    /// for a library directory with no main.vr.
+    pub(super) fn source_entry_path(&self) -> Result<PathBuf> {
+        let input = &self.session.options().input;
+        if !input.is_dir() {
+            return Ok(input.clone());
+        }
+        let main = input.join("main.vr");
+        if main.try_exists()? {
+            return Ok(main);
+        }
+        self.session.discover_project_files()?.into_iter().min().ok_or_else(|| {
+            anyhow::anyhow!(
+                "No .vr files found in directory: {}. For single-file compilation, specify the .vr file directly.",
+                input.display()
+            )
+        })
+    }
 
-        // If input is a directory, look for main.vr inside
-        let actual_file = if input.is_dir() {
-            let main_file = input.join("main.vr");
-            if main_file.exists() {
-                main_file
-            } else {
-                // Try to find any .vr file
-                let files = self.session.discover_project_files()?;
-                files.into_iter().next().ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "No .vr files found in directory: {}. \
-                         For single-file compilation, specify the .vr file directly.",
-                        input.display()
-                    )
-                })?
-            }
-        } else {
-            input
-        };
+    /// Phase 1: Load the selected source file.
+    pub fn phase_load_source(&mut self) -> Result<FileId> {
+        let actual_file = self.source_entry_path()?;
+        debug!("Loading source: {}", actual_file.display());
 
         let file_id = self
             .session

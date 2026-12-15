@@ -1716,8 +1716,9 @@ VERUM_SUPPRESS_RUNTIME_WARNINGS=1 to keep the value with telemetry only."
             }
 
             if path.is_dir() {
-                // Recursively search subdirectories with incremented depth
-                self.discover_files_recursive_impl(&path, files, current_depth + 1, max_depth)?;
+                if !crate::module_utils::has_package_manifest(&path)? {
+                    self.discover_files_recursive_impl(&path, files, current_depth + 1, max_depth)?;
+                }
             } else if let Some(ext) = path.extension() {
                 if ext == "vr" {
                     files.push(path);

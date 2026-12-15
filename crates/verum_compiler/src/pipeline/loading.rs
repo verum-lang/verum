@@ -498,7 +498,7 @@ impl<'s> CompilationPipeline<'s> {
     }
 
     pub(super) fn load_project_modules(&mut self) -> Result<()> {
-        let input_path = self.session.options().input.clone();
+        let input_path = self.source_entry_path()?;
         let immediate_dir = match input_path.parent() {
             Some(dir) if dir.as_os_str().is_empty() => std::env::current_dir()?,
             Some(dir) => dir.to_path_buf(),
@@ -852,7 +852,7 @@ impl<'s> CompilationPipeline<'s> {
     }
 
     pub(super) fn project_manifest_path(dir: &Path) -> Option<PathBuf> {
-        ["Verum.toml", "verum.toml"]
+        crate::module_utils::PACKAGE_MANIFESTS
             .into_iter()
             .map(|name| dir.join(name))
             .find(|path| path.is_file())
@@ -947,7 +947,11 @@ impl<'s> CompilationPipeline<'s> {
                 if kind.is_dir() {
                     let name = entry.file_name();
                     let name = name.to_str().unwrap_or("");
-                    if !name.starts_with('.') && name != "target" && name != "node_modules" {
+                    if !name.starts_with('.')
+                        && name != "target"
+                        && name != "node_modules"
+                        && !crate::module_utils::has_package_manifest(&path)?
+                    {
                         pending.push(path);
                     }
                 } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "vr") {

@@ -24,6 +24,22 @@ use verum_ast::cfg::{CfgEvaluator, TargetConfig};
 
 pub(crate) use verum_ast::cfg::SourceModuleSelection;
 
+pub(crate) const PACKAGE_MANIFESTS: [&str; 2] = ["Verum.toml", "verum.toml"];
+
+/// A nested package supplies its own compilation unit. Its files enter a
+/// consumer only through an explicit dependency, never a recursive walk.
+pub(crate) fn has_package_manifest(dir: &Path) -> std::io::Result<bool> {
+    for name in PACKAGE_MANIFESTS {
+        match std::fs::metadata(dir.join(name)) {
+            Ok(meta) if meta.is_file() => return Ok(true),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(false)
+}
+
 /// Each file below a package test root is a separate test entry point.
 /// The test runner and implicit project loading must agree on these roots.
 pub const TEST_SOURCE_DIRS: [&str; 2] = ["tests", "core-tests"];

@@ -339,3 +339,50 @@ fn a_sibling_cannot_supply_a_missing_qualified_type_by_leaf_name() {
     let message = format!("{error:#}\n{}", session.format_diagnostics());
     assert!(message.contains("Payload"), "{message}");
 }
+
+#[test]
+fn native_directory_and_interpreted_file_own_the_same_sources() {
+    use verum_compiler::{CompilationPipeline, CompilerOptions, Session};
+
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    let manifest = "[cog]\nname = \"demo\"\nversion = \"0.1.0\"\n";
+    write(&root.join("verum.toml"), manifest);
+    let src = root.join("src");
+    write(&src.join("main.vr"), "fn main() {}");
+    write(&src.join("helper.vr"), "public fn answer() -> Int { 42 }");
+    // A directory named tests under src is an ordinary module namespace.
+    write(&src.join("tests/local.vr"), "fn retained() {}");
+    write(&root.join("outside.vr"), "fn outside() {}");
+    write(&root.join("testproject/verum.toml"), manifest);
+    write(&root.join("testproject/src/main.vr"), "fn main() {}");
+    write(
+        &root.join("testproject/tests/unit_test.vr"),
+        "fn unrelated<T>(f: fn() -> T) -> T { f() }",
+    );
+    for (dir, spelling) in [("child", "verum.toml"), ("other", "Verum.toml")] {
+        let nested = src.join(dir);
+        write(&nested.join(spelling), manifest);
+        write(&nested.join("src/main.vr"), "fn main() {}");
+    }
+
+    for input in [src.clone(), src.join("main.vr")] {
+        let mut session = Session::new(CompilerOptions {
+            input: input.clone(),
+            ..Default::default()
+        });
+        let mut checked = session.discover_project_files().unwrap();
+        checked.sort();
+        let mut pipeline = CompilationPipeline::new(&mut session);
+        pipeline.phase_load_source().unwrap();
+        pipeline.load_project_modules_for_testing().unwrap();
+        let mut siblings = pipeline.loaded_project_module_paths_for_testing();
+        siblings.sort();
+        assert_eq!(siblings, ["demo.helper", "demo.tests.local"], "{input:?}");
+        assert_eq!(
+            checked.as_slice(),
+            [src.join("helper.vr"), src.join("main.vr"), src.join("tests/local.vr")],
+            "{input:?}",
+        );
+    }
+}
