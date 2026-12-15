@@ -65,6 +65,30 @@ fn descriptor_site(function: &FunctionDescriptor) -> Option<Site> {
 }
 
 impl CoreMetadata {
+    /// A scalar method has a global receiver key in the type table. Its
+    /// executable keeps the declaring module. Accept this one projection only
+    /// when the descriptor independently identifies that exact definition.
+    fn synchronous_definition(&self, name: &Text) -> Option<&FunctionDescriptor> {
+        if let Some(direct) = self.functions.get(name) {
+            return (direct.name == *name).then_some(direct);
+        }
+        let (prefix, member) = name.rsplit_once('.')?;
+        let (owner, receiver) = prefix.rsplit_once('.')?;
+        verum_vbc::types::TypeId::from_well_known_scalar_name(receiver)?;
+        let key: Text = format!("{receiver}.{member}").into();
+        let selected = self.functions.get(&key)?;
+        (selected.name == *name
+            && selected.parent_type.as_deref() == Some(receiver)
+            && selected
+                .origin_module_path
+                .as_ref()
+                .unwrap_or(&selected.module_path)
+                .as_str()
+                == owner
+            && selected.source_signature.as_ref()?.name.name == member)
+            .then_some(selected)
+    }
+
     pub(crate) fn checked_synchronous(&self, owner: &Text, source: &FunctionDecl) -> bool {
         if !eligible(source) {
             return false;
@@ -74,7 +98,7 @@ impl CoreMetadata {
             return false;
         };
         body.signature.as_ref() == Some(source)
-            && self.functions.get(&body.name).is_some_and(|f| {
+            && self.synchronous_definition(&body.name).is_some_and(|f| {
                 f.name == body.name
                     && f.source_signature == body.signature
                     && descriptor_site(f).as_ref() == Some(&key)
@@ -83,7 +107,7 @@ impl CoreMetadata {
 
     pub(super) fn validate_synchronous_bodies(&self) -> Result<(), Text> {
         for (key, body) in &self.synchronous_bodies {
-            if !self.functions.get(&body.name).is_some_and(|f| {
+            if !self.synchronous_definition(&body.name).is_some_and(|f| {
                 f.name == body.name
                     && f.source_signature == body.signature
                     && descriptor_site(f).as_ref() == Some(key)
@@ -191,7 +215,11 @@ impl ArchiveSynchrony {
         let mut sites = Map::new();
         let mut conflicts = Set::new();
         for (name, descriptor) in &metadata.functions {
-            if *name == descriptor.name
+            if (*name == descriptor.name
+                || self.definitions.contains_key(&descriptor.name)
+                    && metadata
+                        .synchronous_definition(&descriptor.name)
+                        .is_some_and(|selected| std::ptr::eq(selected, descriptor)))
                 && let Some(key) = descriptor_site(descriptor)
                 && sites.insert(key.clone(), name).is_some()
             {
@@ -202,7 +230,7 @@ impl ArchiveSynchrony {
             let Some((source, calls)) = entry else {
                 continue;
             };
-            let Some(declaration) = metadata.functions.get(name) else {
+            let Some(declaration) = metadata.synchronous_definition(name) else {
                 continue;
             };
             if *name != declaration.name
@@ -210,8 +238,7 @@ impl ArchiveSynchrony {
                 || descriptor_site(declaration).is_none_or(|key| conflicts.contains(&key))
                 || calls.iter().any(|(target, arity)| {
                     metadata
-                        .functions
-                        .get(target)
+                        .synchronous_definition(target)
                         .is_none_or(|f| f.params.len() != *arity)
                 })
             {
@@ -230,7 +257,7 @@ impl ArchiveSynchrony {
         }
         metadata.synchronous_bodies = Default::default();
         while let Some(name) = ready.pop() {
-            let Some(descriptor) = metadata.functions.get(&name) else {
+            let Some(descriptor) = metadata.synchronous_definition(&name) else {
                 continue;
             };
             let Some(key) = descriptor_site(descriptor) else {
@@ -264,6 +291,8 @@ fn local_instruction(module: &VbcModule, instruction: &Instruction) -> bool {
         | LoadFalse { .. }
         | LoadI { .. }
         | LoadUnit { .. }
+        | ChkRef { .. }
+        | Deref { .. }
         | GetF { .. }
         | IsVar { .. }
         | Mov { .. }
@@ -279,6 +308,30 @@ fn local_instruction(module: &VbcModule, instruction: &Instruction) -> bool {
         | TryBegin { .. }
         | TryEnd
         | RethrowException => true,
+        MakeVariantTyped {
+            type_id,
+            tag,
+            field_count: 0,
+            ..
+        } => {
+            use verum_vbc::types::{TypeId, TypeKind, VariantKind};
+            let Some(owner) = module.get_type(TypeId(*type_id)) else {
+                return false;
+            };
+            if owner.kind != TypeKind::Sum
+                || owner.drop_fn.is_some()
+                || owner.resource_discipline != verum_common::ResourceDiscipline::Unrestricted
+            {
+                return false;
+            }
+            let mut cases = owner.variants.iter().filter(|case| case.tag == *tag);
+            cases.next().is_some_and(|case| {
+                case.kind == VariantKind::Unit
+                    && case.payload.is_none()
+                    && case.arity == 0
+                    && case.fields.is_empty()
+            }) && cases.next().is_none()
+        }
         CbgrExtended { sub_op, operands } => matches!(
             (CbgrSubOpcode::from_byte(*sub_op), operands.len()),
             (Some(CbgrSubOpcode::RefField), 3)

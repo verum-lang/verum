@@ -98,7 +98,7 @@ fn primitive_impls_survive_the_bake() {
 }
 
 #[test]
-fn scalar_text_callbacks_keep_their_synchronous_conversion_only() {
+fn scalar_callbacks_require_their_selected_synchronous_operations() {
     use std::sync::Arc;
     use verum_fast_parser::Parser;
     use verum_types::{
@@ -106,21 +106,23 @@ fn scalar_text_callbacks_keep_their_synchronous_conversion_only() {
     };
 
     let sidecar = archive_path().with_file_name("runtime.core_metadata");
-    let metadata = Arc::new(decode_metadata(&std::fs::read(sidecar).unwrap()).unwrap());
+    let mut metadata = Arc::new(decode_metadata(&std::fs::read(sidecar).unwrap()).unwrap());
     let mut registry = verum_modules::ModuleRegistry::new();
     for module in project_modules(&metadata, None, |_| registry.allocate_id()).unwrap() {
         registry.register(module);
     }
-    let errors = |extra: &str, callback: &str| {
-        let source = format!(
+    let text_client = |extra: &str, callback: &str| {
+        format!(
             r#"mount core.base.maybe.Maybe;
             {extra}
             fn render() -> Text {{
                 let text = Maybe.Some(25).map({callback});
                 text.unwrap()
             }}"#
-        );
-        let mut program = Parser::new(&source).parse_module().unwrap();
+        )
+    };
+    let errors = |metadata: &Arc<verum_types::core_metadata::CoreMetadata>, source: &str| {
+        let mut program = Parser::new(source).parse_module().unwrap();
         let mut checker = TypeChecker::new_with_core(metadata.clone());
         checker.set_module_registry_direct(registry.clone());
         checker.set_current_module_path("main");
@@ -145,7 +147,7 @@ fn scalar_text_callbacks_keep_their_synchronous_conversion_only() {
             .collect::<List<_>>()
     };
     for callback in ["|x| x.to_string()", "|x| x.to_text()"] {
-        let found = errors("", callback);
+        let found = errors(&metadata, &text_client("", callback));
         assert!(found.is_empty(), "{callback}: {found:?}");
     }
     for (extra, callback) in [
@@ -162,10 +164,45 @@ fn scalar_text_callbacks_keep_their_synchronous_conversion_only() {
             "|x| x.to_string()",
         ),
     ] {
-        let found = errors(extra, callback);
+        let found = errors(&metadata, &text_client(extra, callback));
         assert!(
             found.iter().any(|error| error.contains("excludes {Async}")),
             "{extra}: {found:?}"
         );
     }
+
+    let comparator = r#"mount core.prelude.*;
+        fn order() {
+            let mut xs: List<Int> = [3, 1, 2];
+            xs.sort_by(|a, b| (*b).cmp(a));
+        }"#;
+    let accepted = errors(&metadata, comparator);
+    assert!(accepted.is_empty(), "{accepted:?}");
+    let delayed = comparator
+        .replace(
+            "fn order()",
+            "async fn delayed(n: Int) -> Int { n } fn order()",
+        )
+        .replace("(*b).cmp(a)", "delayed(*b).cmp(a)");
+    let refused = errors(&metadata, &delayed);
+    assert!(
+        refused.iter().any(|e| e.contains("excludes {Async}")),
+        "{refused:?}"
+    );
+
+    // Keep the declaration and remove only the receipt for the selected body.
+    let inner = Arc::get_mut(&mut metadata).unwrap();
+    let descriptor = inner.functions.get(&Text::from("Int.cmp")).unwrap();
+    let owner = descriptor
+        .origin_module_path
+        .as_ref()
+        .unwrap_or(&descriptor.module_path);
+    let span = descriptor.source_signature.as_ref().unwrap().span;
+    let key = (owner.clone(), span.file_id.raw(), span.start, span.end);
+    assert!(inner.synchronous_bodies.remove(&key).is_some());
+    let refused = errors(&metadata, comparator);
+    assert!(
+        refused.iter().any(|e| e.contains("excludes {Async}")),
+        "{refused:?}"
+    );
 }
