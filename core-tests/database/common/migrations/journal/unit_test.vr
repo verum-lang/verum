@@ -87,12 +87,6 @@ fn test_journal_entry_construct_name() {
     assert_eq(e.name, "add_users".to_text());
 }
 
-// §A — cross-module ADT field tag drift: JournalEntry { status: MigrationStatus }
-// reads back the wrong variant tag through the record. Same sister class as
-// btree_pattern_match_ref_generic_class / enactment_field_access_oob — field-index
-// resolver loses MigrationStatus type through cross-module record store. Workaround:
-// pattern match doesn't help (defect is in storage, not match dispatch).
-@ignore("[[btree_pattern_match_ref_generic_class]] — JournalEntry stored MigrationStatus reads back wrong tag through cross-module record field-access. Multi-day codegen fix.")  // T5259
 @test
 fn test_journal_entry_construct_status_pending() {
     let e: JournalEntry = JournalEntry {
@@ -107,7 +101,6 @@ fn test_journal_entry_construct_status_pending() {
     }
 }
 
-@ignore("[[btree_pattern_match_ref_generic_class]] — JournalEntry stored MigrationStatus reads back wrong tag through cross-module record field-access. Multi-day codegen fix.")  // T5259
 @test
 fn test_journal_entry_construct_status_applied() {
     let e: JournalEntry = JournalEntry {
@@ -161,7 +154,6 @@ fn test_clone_entry_preserves_name() {
     assert_eq(c.name, "named".to_text());
 }
 
-@ignore("[[btree_pattern_match_ref_generic_class]] — same cross-module MigrationStatus tag drift through JournalEntry.status.")  // T5259
 @test
 fn test_clone_entry_preserves_status_applied_payload() {
     let e: JournalEntry = JournalEntry {
@@ -367,9 +359,6 @@ fn test_drift_detected_false_for_same_sql() {
     assert_eq(j.drift_detected(&m), false);
 }
 
-// §A — drift_detected reads e.checksum from looked-up JournalEntry — same
-// cross-module record field-access defect class as status field above.
-@ignore("[[btree_pattern_match_ref_generic_class]] — drift_detected reads stored .checksum through cross-module JournalEntry field-access. Multi-day codegen fix.")  // T5259
 @test
 fn test_drift_detected_true_for_modified_sql() {
     let m_orig = migration_new(1, "x".to_text(), "CREATE TABLE t (id INT);".to_text());
