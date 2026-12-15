@@ -444,24 +444,39 @@ impl EventBasedParser {
         let session = Self::with_tokens(&rich_tokens);
         session.parse_with_events(source, &rich_tokens, &mut event_builder);
 
-        // Phase 4: Process events through GreenTreeSink
-        let events = event_builder.reorder();
+        session.finish_events(event_builder, &token_sources)
+    }
+
+    fn finish_events(&self, builder: EventBuilder, sources: &[TokenSource]) -> EventBasedParse {
+        let events = builder.reorder();
         let event_count = events.len();
-
-        let mut sink = GreenTreeSink::new();
-        process(events, &token_sources, &mut sink);
-
-        let (green, sink_errors) = sink.finish();
-        let errors: Vec<verum_syntax::ParseError> = sink_errors
-            .into_iter()
-            .map(|e| verum_syntax::ParseError::at(0, e.message))
-            .collect();
-
-        EventBasedParse {
-            green,
-            event_count,
-            errors,
+        // The green sink sees trivia as independent tokens. Capture the
+        // offending source token before expansion, also for fragment parses.
+        let mut position = 0;
+        let mut ranges = List::new();
+        for event in &events {
+            match event {
+                Event::Token { n_raw_tokens, .. } => position += usize::from(*n_raw_tokens),
+                Event::Error { .. } => {
+                    let range = self.tokens.get(position).map_or_else(
+                        || {
+                            let end = self.tokens.last().map_or(0, |token| token.span.end);
+                            TextRange::new(end, end)
+                        },
+                        |token| TextRange::new(token.span.start, token.span.end),
+                    );
+                    ranges.push(range);
+                }
+                _ => {}
+            }
         }
+        let mut sink = GreenTreeSink::new();
+        process(events, sources, &mut sink);
+        let (green, errors) = sink.finish();
+        let errors = errors.into_iter().zip(ranges)
+            .map(|(err, range)| verum_syntax::ParseError::new(range, err.message))
+            .collect();
+        EventBasedParse { green, event_count, errors }
     }
 
     /// Parse source using events, emitting to the EventBuilder.
@@ -545,11 +560,6 @@ impl EventBasedParser {
                 let (new_pos, parsed) =
                     self.parse_fn_def_events(source, tokens, start_pos, builder);
                 (new_pos, parsed)
-            }
-            // Generator function (fn*)
-            TokenKind::Star if start_pos > 0 => {
-                // This should be handled by fn parsing
-                (start_pos, false)
             }
             // Type definition
             TokenKind::Type => {
@@ -951,11 +961,39 @@ impl EventBasedParser {
         if look_ahead >= tokens.len() || !matches!(tokens[look_ahead].token.kind, TokenKind::Fn) {
             return (start_pos, false);
         }
-        let mut name_pos = look_ahead + 1;
-        if name_pos < tokens.len() && matches!(tokens[name_pos].token.kind, TokenKind::Star) {
-            name_pos += 1;
+        let marker = tokens.get(look_ahead + 1).map(|token| &token.token.kind);
+        let generator = matches!(marker, Some(TokenKind::Star));
+        let name_pos = look_ahead + 1 + usize::from(generator);
+        // A contextual keyword (including gen) is an identifier in this
+        // position. Keep the normal identifier path allocation-free.
+        let valid_name = self.tokens.get(name_pos).is_some_and(|token| {
+            matches!(token.kind, TokenKind::Ident(_))
+                || RecursiveParser::new(std::slice::from_ref(token), token.span.file_id)
+                    .consume_ident_or_keyword()
+                    .is_ok()
+        });
+        let after_name = tokens.get(name_pos + 1).map(|token| &token.token.kind);
+        let misplaced = matches!(after_name, Some(TokenKind::Star | TokenKind::StarStar));
+        if matches!(marker, Some(TokenKind::StarStar))
+            || (generator && (!valid_name || !matches!(after_name, Some(TokenKind::Lt | TokenKind::LParen))))
+            || (valid_name && misplaced)
+        {
+            // Leave the next declaration (including a possible async modifier)
+            // untouched. No malformed header can become a semantic function.
+            let end = name_pos + usize::from(valid_name && misplaced);
+            for token in &tokens[start_pos..end] {
+                builder.token(token_kind_to_syntax_kind(&token.token.kind));
+            }
+            builder.error(if misplaced || matches!(marker, Some(TokenKind::StarStar)) {
+                "a generator marker is a single '*' immediately after 'fn'"
+            } else if valid_name {
+                "expected a parameter list after the generator name"
+            } else {
+                "expected a function name after 'fn*'"
+            });
+            return (end, true);
         }
-        if name_pos >= tokens.len() || !matches!(tokens[name_pos].token.kind, TokenKind::Ident(_)) {
+        if !valid_name {
             return (start_pos, false);
         }
 
@@ -1000,7 +1038,7 @@ impl EventBasedParser {
         pos += 1;
 
         // Optional generator marker: *
-        if pos < tokens.len() && matches!(tokens[pos].token.kind, TokenKind::Star) {
+        if generator {
             builder.token(SyntaxKind::STAR);
             pos += 1;
         }
@@ -1027,6 +1065,22 @@ impl EventBasedParser {
             // Parse return type
             let (new_pos, _) = self.parse_type_events(source, tokens, pos, builder);
             pos = new_pos;
+        }
+
+        // The context clause belongs to this signature. Leaving it to
+        // module-level recovery would detach the entire function body.
+        let mut has_contexts = false;
+        while pos < tokens.len() && matches!(tokens[pos].token.kind, TokenKind::Using) {
+            if has_contexts {
+                builder.error("duplicate 'using' clause");
+            }
+            let (end, _) = self.canonical_events(tokens, pos, builder, SyntaxKind::USING_CLAUSE,
+                |parser| {
+                    parser.stream.expect(TokenKind::Using)?;
+                    parser.parse_using_contexts()
+                });
+            pos = end;
+            has_contexts = true;
         }
 
         // Optional where clause
@@ -2087,19 +2141,31 @@ impl EventBasedParser {
         start_pos: usize,
         builder: &mut EventBuilder,
     ) -> (usize, bool) {
+        self.canonical_events(tokens, start_pos, builder, SyntaxKind::FUNCTION_TYPE,
+            |parser| parser.parse_type_with_lookahead())
+    }
+
+    /// Use the compiler's grammar for the extent of a lossless subtree.
+    /// A yield operand includes the entire expression, not just its first token.
+    fn canonical_events<T>(
+        &self,
+        tokens: &[&RichToken],
+        start_pos: usize,
+        builder: &mut EventBuilder,
+        kind: SyntaxKind,
+        parse: impl FnOnce(&mut RecursiveParser<'_>) -> Result<T, ParseError>,
+    ) -> (usize, bool) {
         let input = &self.tokens.as_slice()[start_pos..];
         debug_assert_eq!(input[0].span, tokens[start_pos].token.span);
         let mut parser = RecursiveParser::new(input, input[0].span.file_id);
-        // A callable bound can be the final type before a function body.
-        // Keep the canonical parser's refinement/body boundary judgment.
-        let result = parser.parse_type_with_lookahead();
+        let result = parse(&mut parser);
         let consumed = parser.stream.position().max(1).min(input.len());
         let marker = builder.start();
         for token in &input[..consumed] {
             builder.token(token_kind_to_syntax_kind(&token.kind));
         }
         match result {
-            Ok(_) => marker.complete(builder, SyntaxKind::FUNCTION_TYPE),
+            Ok(_) => marker.complete(builder, kind),
             Err(error) => {
                 builder.error(error.to_string());
                 marker.complete(builder, SyntaxKind::ERROR)
@@ -2371,16 +2437,20 @@ impl EventBasedParser {
                 stmt_marker.complete(builder, SyntaxKind::RETURN_STMT);
                 (pos, true)
             }
-            // Other tokens are treated as expression statements
+            // Keep the semicolon inside the statement, outside the
+            // expression. A trailing expression without one remains a value.
             _ => {
+                let stmt = builder.start();
                 let (new_pos, parsed) = self.parse_expr_events(source, tokens, start_pos, builder);
                 if parsed
                     && new_pos < tokens.len()
                     && matches!(tokens[new_pos].token.kind, TokenKind::Semicolon)
                 {
                     builder.token(SyntaxKind::SEMICOLON);
+                    stmt.complete(builder, SyntaxKind::EXPR_STMT);
                     (new_pos + 1, true)
                 } else {
+                    stmt.abandon(builder);
                     (new_pos, parsed)
                 }
             }
@@ -2395,6 +2465,10 @@ impl EventBasedParser {
         start_pos: usize,
         builder: &mut EventBuilder,
     ) -> (usize, bool) {
+        if tokens.get(start_pos).is_some_and(|token| matches!(token.token.kind, TokenKind::Yield)) {
+            return self.canonical_events(tokens, start_pos, builder, SyntaxKind::YIELD_EXPR,
+                |parser| parser.parse_expr());
+        }
         // Parse primary expression first
         let (mut pos, lhs_marker) =
             self.parse_primary_expr_events(source, tokens, start_pos, builder);
@@ -2716,15 +2790,7 @@ impl EventBasedParser {
             let _ = rule(&session, source, &token_slice, 0, &mut event_builder);
         }
         root.complete(&mut event_builder, SyntaxKind::SOURCE_FILE);
-        let events = event_builder.reorder();
-        let event_count = events.len();
-        let mut sink = GreenTreeSink::new();
-        process(events, &token_sources, &mut sink);
-        let (green, sink_errors) = sink.finish();
-        let errors = sink_errors.into_iter()
-            .map(|error| verum_syntax::ParseError::at(0, error.message))
-            .collect();
-        EventBasedParse { green, event_count, errors }
+        session.finish_events(event_builder, &token_sources)
     }
 
 }

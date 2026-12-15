@@ -2203,7 +2203,7 @@ impl<'a> RecursiveParser<'a> {
     /// Parse using contexts: using Database or using [Database, Logger]
     /// Supports all advanced patterns: negative (!), alias (as), named (:),
     /// conditional (if), transforms (.), type arguments (<>)
-    pub(crate) fn parse_using_contexts(&mut self) -> ParseResult<Vec<ContextRequirement>> {
+    pub fn parse_using_contexts(&mut self) -> ParseResult<Vec<ContextRequirement>> {
         if self.stream.check(&TokenKind::LBracket) {
             self.stream.advance(); // consume '['
 

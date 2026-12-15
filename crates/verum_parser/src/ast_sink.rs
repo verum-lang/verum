@@ -440,6 +440,9 @@ impl AstSink {
                 let path = self.convert_path(node)?;
                 ExprKind::Path(path)
             }
+            SyntaxKind::YIELD_EXPR => {
+                return self.canonical_node(node, |parser| parser.parse_expr());
+            }
             SyntaxKind::BINARY_EXPR => return self.convert_binary_expr(node),
             SyntaxKind::PREFIX_EXPR => return self.convert_prefix_expr(node),
             SyntaxKind::CALL_EXPR => return self.convert_call_expr(node),
@@ -1006,7 +1009,8 @@ impl AstSink {
                         stmts.push(stmt);
                     }
                 }
-                kind if kind.can_start_expr() => {
+                kind if kind.can_start_expr()
+                    || matches!(kind, SyntaxKind::YIELD_EXPR | SyntaxKind::BINARY_EXPR) => {
                     if let Some(e) = self.convert_expr(&child) {
                         if is_last && !self.has_trailing_semi(&child) {
                             expr = Maybe::Some(Heap::new(e));
@@ -2832,68 +2836,12 @@ impl AstSink {
 
     /// Convert a USING_CLAUSE node to a list of ContextRequirement.
     fn convert_using_clause(&mut self, node: &SyntaxNode) -> List<ContextRequirement> {
-        let mut contexts = List::new();
-        for child in node.child_nodes() {
-            if let Some(req) = self.convert_single_context_requirement(&child) {
-                contexts.push(req);
-            }
-        }
-        contexts
-    }
-
-    fn convert_single_context_requirement(
-        &mut self,
-        node: &SyntaxNode,
-    ) -> Option<ContextRequirement> {
-        let span = self.range_to_span(node.text_range());
-        let mut path = None;
-        let mut type_args = List::new();
-        let mut is_negative = false;
-        let mut alias = Maybe::None;
-        for elem in node.children() {
-            match elem {
-                SyntaxElement::Token(token) => match token.kind() {
-                    SyntaxKind::BANG => {
-                        is_negative = true;
-                    }
-                    SyntaxKind::IDENT => {
-                        if path.is_none() {
-                            let ident = self.token_to_ident(&token);
-                            path =
-                                Some(Path::new(List::from_iter([PathSegment::Name(ident)]), span));
-                        } else if alias.is_none() {
-                            alias = Maybe::Some(self.token_to_ident(&token));
-                        }
-                    }
-                    _ => {}
-                },
-                SyntaxElement::Node(child_node) => match child_node.kind() {
-                    SyntaxKind::PATH | SyntaxKind::PATH_TYPE | SyntaxKind::PATH_EXPR => {
-                        if path.is_none() {
-                            path = self.convert_path(&child_node);
-                        }
-                    }
-                    SyntaxKind::GENERIC_ARGS => {
-                        for arg_child in child_node.child_nodes() {
-                            if let Some(ty) = self.convert_type(&arg_child) {
-                                type_args.push(ty);
-                            }
-                        }
-                    }
-                    _ => {}
-                },
-            }
-        }
-        Some(ContextRequirement {
-            path: path?,
-            args: type_args,
-            is_negative,
-            alias,
-            name: Maybe::None,
-            condition: Maybe::None,
-            transforms: List::new(),
-            span,
+        self.canonical_node(node, |parser| {
+            parser.stream.expect(verum_lexer::TokenKind::Using)?;
+            parser.parse_using_contexts()
         })
+        .map(List::from_iter)
+        .unwrap_or_default()
     }
 
     /// Convert a FIELD_LIST node to a TypeDeclBody::Record.
@@ -3271,19 +3219,29 @@ impl AstSink {
     /// type_list = [ type_expr , { ',' , type_expr } ] ;
     /// ```
     fn convert_function_type(&mut self, node: &SyntaxNode) -> Option<Type> {
+        self.canonical_node(node, |parser| parser.parse_type())
+    }
+
+    /// Reconstruct the compiler AST for nodes whose boundaries are also
+    /// parsed by the compiler. Keep byte offsets in the original file.
+    fn canonical_node<T>(
+        &mut self,
+        node: &SyntaxNode,
+        parse: impl FnOnce(&mut crate::RecursiveParser<'_>) -> Result<T, ParseError>,
+    ) -> Option<T> {
         let span = self.range_to_span(node.text_range());
         let source = &self.source[span.start as usize..span.end as usize];
         let tokens = match verum_lexer::Lexer::new_at(source, self.file_id, span.start)
-            .collect::<Result<Vec<_>, _>>() {
+            .collect::<Result<List<_>, _>>() {
             Ok(tokens) => tokens,
             Err(error) => {
                 self.error_at(node.text_range(), &error.to_string());
                 return None;
             }
         };
-        let mut parser = crate::RecursiveParser::new(&tokens, self.file_id);
-        match parser.parse_type() {
-            Ok(ty) => Some(ty),
+        let mut parser = crate::RecursiveParser::new(tokens.as_slice(), self.file_id);
+        match parse(&mut parser) {
+            Ok(value) => Some(value),
             Err(error) => { self.errors.push(error); None }
         }
     }
@@ -5391,9 +5349,9 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "generator fn* syntax not yet supported by event-based parser"]
     fn test_syntax_to_ast_generator_function() {
         let result = parse_to_ast("fn* gen() { }");
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
 
         assert!(
             !result.module.items.is_empty(),
