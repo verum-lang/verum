@@ -51,20 +51,7 @@ fn regression_slice_cmp_slice_dispatch_panic() {
 // dispatch correctly but produce a wrong value
 // =============================================================================
 
-// REGRESSION (§B.1): `slice.is_sorted()` returns false on an in-order slice.
-//
-// Body: `for i in range(1, self.len()) { if self[i-1] > self[i] { return false; } }`.
-// At runtime, `self[i]` on a slice receiver yields the raw bit-pattern of
-// the indexed slot (not a value through auto-deref), so `>` compares
-// reference handles rather than Int values. Sister methods (`min`/`max`)
-// that explicitly bind `&self[i]` then compare `*elem` work correctly —
-// the working pattern is to bind, deref, and compare.
-//
-// Cross-reference: same shape as the closed `List.is_sorted` defect in
-// `core-tests/collections/list/regression_test.vr` §D.
-// is_sorted public-resolved 2026-05-26 (batch slice public commit) but
-// underlying `*prev > *cur` deref-compare defect remains — kept @ignore.
-@ignore
+// REGRESSION (§B.1): Sorted input must stay sorted when the receiver is a list-backed slice.
 @test
 fn regression_slice_is_sorted_false_on_sorted_input() {
     let xs: List<Int> = [1, 2, 3, 4, 5];
@@ -86,11 +73,8 @@ fn regression_slice_starts_with_returns_false_on_true_prefix() {
     assert(s.starts_with(p));
 }
 
-// REGRESSION (§B.3): `slice.partition_point(predicate)` returns wrong index.
-// The body uses `predicate(&self[mid])`, dispatch through the closure
-// likely receives the wrong-shape argument so the predicate's branch
-// computes against unexpected bits.
-@ignore
+// REGRESSION (§B.3): the native predicate must receive a valid element reference.
+@ignore("T5261: native partition_point fails when the predicate reads the element")
 @test
 fn regression_slice_partition_point_returns_wrong_index() {
     let xs: List<Int> = [1, 2, 3, 4, 5];
@@ -132,17 +116,7 @@ fn regression_slice_rposition_misdispatches() {
 // §D — Slice-specific iterator types (Chunks / Windows) fail dispatch
 // =============================================================================
 
-// REGRESSION (§D.1): `slice.chunks(n).next()` panics —
-//   "method 'List.next' not found on receiver of runtime kind `List`"
-//
-// `chunks(n)` constructs a `Chunks<T>` struct literal which the runtime
-// boxes into a generic Object whose runtime kind is reported as `List`
-// (likely because Chunks contains a `slice: &[T]` field at offset 0).
-// CallM("next", recv) then dispatches against List and fails.  Same
-// fundamental architectural class as §A — slice-derived wrapper types
-// need their own runtime kind, OR codegen needs to emit `Call` rather
-// than `CallM` for these closed-universe types.
-@ignore
+// REGRESSION (§D.1): The final chunk may be shorter than the requested width.
 @test
 fn regression_slice_chunks_next_dispatch_panic() {
     let xs: List<Int> = [1, 2, 3, 4, 5];
@@ -158,8 +132,7 @@ fn regression_slice_chunks_next_dispatch_panic() {
     assert_eq(count, 3);
 }
 
-// REGRESSION (§D.2): same shape for `windows(n).next()`.
-@ignore
+// REGRESSION (§D.2): Overlapping windows advance one item at a time.
 @test
 fn regression_slice_windows_next_dispatch_panic() {
     let xs: List<Int> = [1, 2, 3, 4];
