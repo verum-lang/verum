@@ -35,6 +35,12 @@ import re
 import sys
 import pathlib
 import collections
+from functools import lru_cache
+
+if __package__:
+    from .intrinsic_declarations import tokens
+else:
+    from intrinsic_declarations import tokens
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
 CORE, TESTS = REPO / "core", REPO / "core-tests"
@@ -42,15 +48,20 @@ KNOWN = pathlib.Path(__file__).with_name("test_mounts_known_unresolved.txt")
 
 MOUNT_BRACE = re.compile(r"^\s*mount\s+([a-z_][\w.]*)\s*\.\s*\{([^}]*)\}\s*;", re.M | re.S)
 MOUNT_ONE = re.compile(r"^\s*mount\s+([a-z_][\w.]*)\.([A-Za-z_]\w*)\s*;", re.M)
+# This is a source inventory. Whether the requesting test can reach a
+# scoped declaration is checked by the compiler with the actual module id.
+VIS = r"(?:(?:pub|public)(?:\s*\([^()]*\))?\s+)?"
 DECL = re.compile(
-    r"^\s*(?:pub\s+|public\s+)?(?:type|fn|const|module|async\s+fn|unsafe\s+fn)\s+"
-    r"(?:affine\s+|linear\s+)?([A-Za-z_]\w*)",
+    r"^\s*" + VIS
+    + r"(?:(?:pure|async|cofix|unsafe|meta(?:\s*\([^()]*\))?)\s+)*"
+    + r"(?:context\s+type|context|type|fn\s*\*?|let|const|module)\s+"
+    + r"(?:affine\s+|linear\s+)?([A-Za-z_]\w*)",
     re.M,
 )
 # A sum type's VARIANTS are declared by the type, not by a `type`/`fn` line.
 # Without this, `Some` / `None` / `Ok` / `Err` read as unresolved and the
 # census reported 455 files instead of 164.
-TYPEBODY = re.compile(r"^\s*(?:pub\s+|public\s+)?type\s+\w+(?:<[^>]*>)?\s+is\b(.*?);", re.M | re.S)
+TYPEBODY = re.compile(r"^\s*" + VIS + r"type\s+(?:(?:affine|linear)\s+)?\w+(?:<[^>]*>)?\s+is\b(.*?);", re.M | re.S)
 CAPWORD = re.compile(r"\b([A-Z]\w*)\b")
 # A RE-EXPORT'S BRACE LIST IS ITS NAMES, and this pattern used to capture
 # only the FIRST word after `mount` — the SUBMODULE. Measured 2026-09-13 on
@@ -61,7 +72,15 @@ CAPWORD = re.compile(r"\b([A-Z]\w*)\b")
 # as UNRESOLVED, which is a false positive that costs a whole test file
 # ("one unresolved name fails the WHOLE file", as this gate's own message
 # says) and which the known-unresolved baseline then froze in place.
-REEXPORT_PATH = re.compile(r"\bmount\b\s+([\w.]+)\s*;", re.M)
+# A single re-export contributes its leaf (or its explicit alias).
+REEXPORT_PATH = re.compile(
+    r"^\s*(?:pub|public)\s+(?:mount|link)\s+[\w.]*\.([A-Za-z_]\w*)(?:\s+as\s+(\w+))?\s*;", re.M
+)
+# Traverse explicit public wildcard edges. An ordinary private glob brings
+# names into scope but cannot supply a public umbrella export.
+REEXPORT_GLOB = re.compile(
+    r"^\s*(?:public|pub)\s+(?:mount|link)\s+([.\w]+)\.\*\s*;", re.M
+)
 REEXPORT_BRACE = re.compile(r"\bmount\b[^;{]*\{([^}]*)\}\s*;", re.S)
 # A `mount { … }` list may carry line comments between its entries.  The
 # first version split the brace body on commas and treated the prose as
@@ -72,13 +91,49 @@ REEXPORT_BRACE = re.compile(r"\bmount\b[^;{]*\{([^}]*)\}\s*;", re.S)
 IDENT = re.compile(r"^[A-Za-z_]\w*$")
 LINE_COMMENT = re.compile(r"//[^\n]*")
 
+
+def source_text(text: str) -> str:
+    # A comment can contain both a semicolon in the middle of a sum
+    # declaration and text which looks like a re-export. Retain layout.
+    code = []
+    end = 0
+    for offset, word in tokens(text):
+        gap = text[end:offset]
+        if gap:
+            code.append(gap if gap.isspace() else re.sub(r"[^\n]", " ", gap))
+        # Quoted braces and the opening delimiter of a DSL literal are
+        # a single token. Neither starts a declaration scope.
+        code.append(word if len(word) == 1 or word.isidentifier() else " " * len(word))
+        end = offset + len(word)
+    return "".join(code)
+
+
 _cache: dict[str, set[str]] = {}
 
 
 def module_names(path: str) -> set[str] | None:
-    """Names `core.a.b` provides, or None when no such file exists."""
+    """Collect the source names along public glob edges, including cycles."""
+    path = path.removeprefix("core.")
     if path in _cache:
         return _cache[path] or None
+    pending = [path]
+    visited: set[str] = set()
+    names: set[str] = set()
+    while pending:
+        owner = pending.pop()
+        if owner in visited:
+            continue
+        visited.add(owner)
+        local, edges = local_names(owner, owner != path)
+        names.update(local)
+        pending.extend(edges)
+    _cache[path] = names
+    return names or None
+
+
+@lru_cache(maxsize=None)
+def local_names(path: str, via_glob: bool) -> tuple[set[str], set[str]]:
+    edges: set[str] = set()
     parts = [p for p in path.split(".") if p]
     if parts and parts[0] == "core":
         parts = parts[1:]
@@ -86,9 +141,33 @@ def module_names(path: str) -> set[str] | None:
     files = [f for f in (base.with_suffix(".vr"), base / "mod.vr") if f.exists()]
     names: set[str] = set()
     for f in files:
-        t = f.read_text(errors="replace")
-        names |= set(DECL.findall(t))
-        names |= set(REEXPORT_PATH.findall(t))
+        t = source_text(f.read_text(encoding="utf-8"))
+        # Never borrow a leaf or a wildcard from a nested submodule.
+        # Keep the opening line of each block, e.g. a function declaration.
+        level = 0
+        top = []
+        extern_block = False
+        for line in t.splitlines(keepends=True):
+            if level == 0:
+                extern_block = bool(re.match(r"\s*(?:public\s+)?extern\s*\{", line))
+            if level == 0 or (extern_block and level == 1):
+                top.append(line)
+            level += line.count("{") - line.count("}")
+        header = "".join(top)
+        for m in DECL.finditer(header):
+            if not via_glob or m[0].lstrip().startswith(("public ", "pub ")):
+                names.add(m[1])
+        names.update(alias or item for item, alias in REEXPORT_PATH.findall(header))
+        for prefix in REEXPORT_GLOB.findall(header):
+            if prefix.startswith("."):
+                parent = parts if f.name == "mod.vr" else parts[:-1]
+                edges.add(".".join([*parent, prefix[1:]]))
+            elif prefix.startswith("core."):
+                edges.add(prefix[5:])
+        if via_glob:
+            # Only follow the visible declarations and re-exports above.
+            # Mentioning a private type in a public body does not export it.
+            continue
         for body in REEXPORT_BRACE.findall(t):
             for raw in LINE_COMMENT.sub("", body).split(","):
                 item = raw.strip()
@@ -103,14 +182,13 @@ def module_names(path: str) -> set[str] | None:
                     names.add(item)
         for body in TYPEBODY.findall(t):
             names |= set(CAPWORD.findall(body))
-    _cache[path] = names
-    return names or None
+    return names, edges
 
 
 def unresolved() -> dict[str, list[str]]:
     out: dict[str, list[str]] = collections.defaultdict(list)
     for tf in sorted(TESTS.rglob("*_test.vr")):
-        t = tf.read_text(errors="replace")
+        t = source_text(tf.read_text(encoding="utf-8"))
         items = [
             (m.group(1), LINE_COMMENT.sub("", m.group(2)).split(","))
             for m in MOUNT_BRACE.finditer(t)
@@ -143,6 +221,21 @@ def controls() -> bool:
     if "Mean" not in tensor:  # a VARIANT, not a declaration — the 455-vs-164 case
         print("control FAILED: variant `Mean` not seen in core.math.tensor", file=sys.stderr)
         ok = False
+    required = {
+        "core.database.sqlite.native.l5_sql.planner": {"PnLimit", "PnUnion", "PnGroupBy"},
+        "core.intrinsics.arithmetic": {"checked_add_u64", "checked_mul_u64", "checked_sub_u64"},
+        "core.intrinsics": {"min_align"},
+        "core.io": {"IoErrorKind"},
+        "core.sys": {"IdtEntry"},
+        "core.sys.windows.kernel32": {"WAIT_TIMEOUT"},
+        "core.base.log": {"Logger"},
+        "core.mem.segment": {"unlink_heap_segment"},
+    }
+    for owner, wanted in required.items():
+        symbols = module_names(owner) or set()
+        if not wanted <= symbols or "ZzNoSuchNameEver" in symbols:
+            print(f"control FAILED: {owner} missing {wanted - symbols}", file=sys.stderr)
+            ok = False
     return ok
 
 
