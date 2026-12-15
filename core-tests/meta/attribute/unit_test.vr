@@ -13,12 +13,13 @@
 //   * CfgPredicate 5-variant (Simple / KeyValue / All / Any / Not)
 //   * ReprKind 4-variant (Verum / C / Transparent / Int)
 //
-// Live attribute parsing + evaluate() requires @compiler_intrinsic and is
-// covered at the compiler-level test layer.
+// Attribute parsing uses the public constructors. Evaluation requires
+// compiler support and is covered at the compiler level.
 // =============================================================================
 
+mount core.prelude.*;
 mount core.meta.attribute.{
-    AttributeStyle, MetaAttributeValue, AttributeArg,
+    AttributeStyle, MetaAttributeValue, AttributeArg, Attribute,
     CfgPredicate, ReprKind,
 };
 
@@ -267,30 +268,151 @@ fn test_cfg_predicate_simple() {
     assert(p is CfgPredicate.Simple);
 }
 
+fn cfg_pair(key: Text, value: Text) -> CfgPredicate {
+    let a = Attribute.with_args(Text.from("cfg"), [
+        AttributeArg.named(key, MetaAttributeValue.string(value)),
+    ]);
+    match CfgPredicate.from_attribute(&a) {
+        Maybe.Some(p) => p,
+        Maybe.None => panic("cfg named string argument did not produce a predicate"),
+    }
+}
+
 @test
 fn test_cfg_predicate_key_value() {
-    let p: CfgPredicate = CfgPredicate.KeyValue {
-        key:   Text.from("target_os"),
-        value: Text.from("linux"),
-    };
-    assert(p is CfgPredicate.KeyValue);
+    let p: CfgPredicate = cfg_pair(Text.from("target_os"), Text.from("linux"));
+    match p {
+        CfgPredicate.KeyValue { key, value } => {
+            assert_eq(key, Text.from("target_os"));
+            assert_eq(value, Text.from("linux"));
+        },
+        _ => assert(false),
+    }
+}
+
+@test
+fn test_cfg_rejects_named_non_string() {
+    let a = Attribute.with_args(Text.from("cfg"), [
+        AttributeArg.named(Text.from("target_os"), MetaAttributeValue.ident(Text.from("linux"))),
+    ]);
+    assert(CfgPredicate.from_attribute(&a) is Maybe.None);
+}
+
+@test
+fn test_cfg_nested_preserves_named_argument() {
+    let inner: List<AttributeArg> = [
+        AttributeArg.positional(MetaAttributeValue.ident(Text.from("all"))),
+        AttributeArg.positional(MetaAttributeValue.ident(Text.from("unix"))),
+        AttributeArg.named(Text.from("feature"), MetaAttributeValue.string(Text.from("simd"))),
+    ];
+    let a = Attribute.with_value(Text.from("cfg"), MetaAttributeValue.Nested(inner));
+    let p: CfgPredicate = CfgPredicate.from_attribute(&a).unwrap();
+    match p {
+        CfgPredicate.All(children) => {
+            let terms: List<CfgPredicate> = children;
+            assert_eq(terms.len(), 2);
+            assert(terms[0] is CfgPredicate.Simple);
+            match terms[1] {
+                CfgPredicate.KeyValue { key, value } => {
+                    assert_eq(key, Text.from("feature"));
+                    assert_eq(value, Text.from("simd"));
+                },
+                _ => assert(false),
+            }
+        },
+        _ => assert(false),
+    }
+}
+
+@test
+fn test_cfg_malformed_child_invalidates_parent() {
+    let inner: List<AttributeArg> = [
+        AttributeArg.positional(MetaAttributeValue.ident(Text.from("any"))),
+        AttributeArg.positional(MetaAttributeValue.ident(Text.from("unix"))),
+        AttributeArg.positional(MetaAttributeValue.int(1)),
+    ];
+    let a = Attribute.with_value(Text.from("cfg"), MetaAttributeValue.Nested(inner));
+    assert(CfgPredicate.from_attribute(&a) is Maybe.None);
+}
+
+@test
+fn test_cfg_rejects_named_operator() {
+    let inner: List<AttributeArg> = [
+        AttributeArg.named(Text.from("feature"), MetaAttributeValue.ident(Text.from("not"))),
+        AttributeArg.positional(MetaAttributeValue.ident(Text.from("unix"))),
+    ];
+    let a = Attribute.with_value(Text.from("cfg"), MetaAttributeValue.Nested(inner));
+    assert(CfgPredicate.from_attribute(&a) is Maybe.None);
+}
+
+@test
+fn test_cfg_positional_flag_retains_name() {
+    let a = Attribute.with_value(Text.from("cfg"), MetaAttributeValue.ident(Text.from("unix")));
+    let flag: CfgPredicate = CfgPredicate.from_attribute(&a).unwrap();
+    match flag {
+        CfgPredicate.Simple(name) => assert_eq(name, Text.from("unix")),
+        _ => assert(false),
+    }
+}
+
+@test
+fn test_cfg_requires_one_argument_and_cfg_owner() {
+    let none = Attribute.simple(Text.from("cfg"));
+    let pair = Attribute.with_args(Text.from("cfg"), [
+        AttributeArg.positional(MetaAttributeValue.ident(Text.from("unix"))),
+        AttributeArg.positional(MetaAttributeValue.ident(Text.from("debug"))),
+    ]);
+    let wrong = Attribute.with_value(Text.from("derive"), MetaAttributeValue.ident(Text.from("unix")));
+    assert(CfgPredicate.from_attribute(&none) is Maybe.None);
+    assert(CfgPredicate.from_attribute(&pair) is Maybe.None);
+    assert(CfgPredicate.from_attribute(&wrong) is Maybe.None);
+}
+
+@test
+fn test_cfg_unnamed_string_cannot_be_a_flag() {
+    let a = Attribute.with_value(Text.from("cfg"), MetaAttributeValue.string(Text.from("unix")));
+    assert(CfgPredicate.from_attribute(&a) is Maybe.None);
+}
+
+fn nested_cfg_term(levels: Int) -> MetaAttributeValue {
+    if levels <= 0 { return MetaAttributeValue.ident(Text.from("unix")); }
+    assert(levels <= 128);
+    let args: List<AttributeArg> = [
+        AttributeArg.positional(MetaAttributeValue.ident(Text.from("all"))),
+        AttributeArg.positional(nested_cfg_term(levels - 1)),
+    ];
+    MetaAttributeValue.Nested(args)
+}
+
+fn nested_cfg(levels: Int) -> Attribute {
+    Attribute.with_value(Text.from("cfg"), nested_cfg_term(levels))
+}
+
+@test
+fn test_cfg_bounded_nesting_checks_every_child() {
+    let valid = nested_cfg(127);
+    assert(CfgPredicate.from_attribute(&valid) is Maybe.Some);
+    let invalid = nested_cfg(128);
+    assert(CfgPredicate.from_attribute(&invalid) is Maybe.None);
 }
 
 @test
 fn test_cfg_predicate_all() {
-    let p: CfgPredicate = CfgPredicate.All([
+    let terms: List<CfgPredicate> = [
         CfgPredicate.Simple(Text.from("unix")),
         CfgPredicate.Simple(Text.from("debug")),
-    ]);
+    ];
+    let p: CfgPredicate = CfgPredicate.All(terms);
     assert(p is CfgPredicate.All);
 }
 
 @test
 fn test_cfg_predicate_any() {
-    let p: CfgPredicate = CfgPredicate.Any([
+    let terms: List<CfgPredicate> = [
         CfgPredicate.Simple(Text.from("a")),
         CfgPredicate.Simple(Text.from("b")),
-    ]);
+    ];
+    let p: CfgPredicate = CfgPredicate.Any(terms);
     assert(p is CfgPredicate.Any);
 }
 
@@ -303,9 +425,7 @@ fn test_cfg_predicate_not() {
 @test
 fn test_cfg_predicate_variants_pairwise_disjoint() {
     let s: CfgPredicate = CfgPredicate.Simple(Text.from("unix"));
-    let kv: CfgPredicate = CfgPredicate.KeyValue {
-        key: Text.from("k"), value: Text.from("v"),
-    };
+    let kv: CfgPredicate = cfg_pair(Text.from("k"), Text.from("v"));
     let n: CfgPredicate = CfgPredicate.Not(Heap.new(CfgPredicate.Simple(Text.from("x"))));
     assert(s is CfgPredicate.Simple && !(s is CfgPredicate.KeyValue));
     assert(kv is CfgPredicate.KeyValue && !(kv is CfgPredicate.Not));

@@ -481,7 +481,7 @@ public type CfgPredicate is
     /// Simple predicate: `@cfg(unix)`
     | Simple(Text)
     /// Key-value: `@cfg(target_os = "linux")`
-    | KeyValue { key: Text, value: Text }
+    | KeyValue { public key: Text, public value: Text }
     /// All predicates: `@cfg(all(unix, feature = "foo"))`
     | All(List<CfgPredicate>)
     /// Any predicate: `@cfg(any(windows, target_os = "macos"))`
@@ -503,17 +503,27 @@ implement CfgPredicate {
         Self.parse_args(&attr.args)
     }
 
-    /// Parse from arguments
     fn parse_args(args: &List<AttributeArg>) -> Maybe<Self> {
-        if args.len() == 1 {
-            Self.parse_value(&args[0].value)
-        } else {
-            Maybe.None
-        }
+        if args.len() != 1 { return Maybe.None; }
+        // Programmatically built attributes bypass the parser's nesting
+        // check. Keep the same 128-node limit on each path.
+        Self.parse_arg(&args[0], 128)
     }
 
-    fn parse_value(value: &MetaAttributeValue) -> Maybe<Self> {
-        match value {
+    fn parse_arg(arg: &AttributeArg, remaining: Int) -> Maybe<Self> {
+        if remaining == 0 { return Maybe.None; }
+        // A named argument carries its key outside the value. Treating
+        // it as positional would turn an invalid key=ident into a flag.
+        if let Maybe.Some(key) = &arg.name {
+            return match arg.as_string() {
+                Maybe.Some(value) => Maybe.Some(CfgPredicate.KeyValue {
+                    key: key.clone(),
+                    value,
+                }),
+                Maybe.None => Maybe.None,
+            };
+        }
+        match &arg.value {
             MetaAttributeValue.Ident(name) => Maybe.Some(CfgPredicate.Simple(name.clone())),
             MetaAttributeValue.Eq { left, right } => {
                 match right.as_ref() {
@@ -525,21 +535,23 @@ implement CfgPredicate {
                 }
             }
             MetaAttributeValue.Nested(args) if args.len() > 0 => {
+                if args[0].is_named() { return Maybe.None; }
                 if let Maybe.Some(name) = args[0].as_ident() {
                     match name.as_str() {
                         "all" | "any" => {
                             let mut preds: List<CfgPredicate> = List.new();
                             let mut i = 1;
                             while i < args.len() {
-                                if let Maybe.Some(child) = Self.parse_value(&args[i].value) {
-                                    preds.push(child);
+                                match Self.parse_arg(&args[i], remaining - 1) {
+                                    Maybe.Some(child) => preds.push(child),
+                                    Maybe.None => return Maybe.None,
                                 }
                                 i += 1;
                             }
                             if name == "all" { Maybe.Some(CfgPredicate.All(preds)) }
                             else { Maybe.Some(CfgPredicate.Any(preds)) }
                         }
-                        "not" if args.len() == 2 => match Self.parse_value(&args[1].value) {
+                        "not" if args.len() == 2 => match Self.parse_arg(&args[1], remaining - 1) {
                             Maybe.Some(child) => Maybe.Some(CfgPredicate.Not(Heap.new(child))),
                             Maybe.None => Maybe.None,
                         },
