@@ -223,6 +223,22 @@ jobs:
           cd core
           ../target/release/verum audit --differential-lean-checker
 
+      - name: Check type system replays against the pinned Lean toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/type-replays.log"
+          cargo test --locked -p verum_types --lib -- \
+            --ignored --test-threads=1 --color never \
+            substitution_replay:: integer_order_replays_against_lean | tee "$log"
+          test "$(grep -Ec '^test .* \.\.\. ok$' "$log")" -eq 4
+          cargo test --locked -p verum_types \
+            --test capability_attenuation_tests --test dependent_record_source_replay \
+            --test integer_bound_replay --test nominal_universe_metadata \
+            --test type_algebra_replay --test universe_instantiation_replay \
+            --test universe_level_replay -- --ignored --test-threads=1 --color never | tee "$log"
+          test "$(grep -Ec '^test .* \.\.\. ok$' "$log")" -eq 8
+
       - name: Reference term laws and native certificate replay
         run: |
           cargo test --locked -p verum_kernel --test k_refinement_export -- --include-ignored

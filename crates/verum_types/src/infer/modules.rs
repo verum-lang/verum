@@ -14260,7 +14260,21 @@ impl TypeChecker {
         let fields = self.lookup_type_mount_scoped(name.as_str(), "__struct_fields_")
             .or_else(|| self.ctx.lookup_type(&struct_key).cloned());
         if let Some(Type::Record(fields)) = fields {
-            return match self.substitute_with_params(name.as_str(), &Type::Record(fields), args) {
+            if args.is_empty() {
+                return Some(fields);
+            }
+            let template = Type::Record(fields);
+            // The selected record owns its value binders. Parameter spelling
+            // alone cannot specialize a field that carries a rigid ValueId.
+            // Legacy type-only layouts may provide only a variable order.
+            let instance = if self.ctx.lookup_type(&format!("__type_params_{name}")).is_some()
+                || args.iter().any(|argument| matches!(argument, Type::Meta { .. }))
+            {
+                self.instantiate_declared_type(name.as_str(), &template, args).ok()?
+            } else {
+                self.substitute_with_params(name.as_str(), &template, args)
+            };
+            return match instance {
                 Type::Record(fields) => Some(fields),
                 _ => None,
             };

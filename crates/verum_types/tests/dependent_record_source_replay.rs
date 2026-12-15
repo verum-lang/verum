@@ -82,9 +82,7 @@ fn family_argument(ty: &Type) -> (&Type, String) {
     (&args[0], key)
 }
 
-#[test]
-#[ignore = "requires pinned Lean; run explicitly with --ignored"]
-fn lean_checks_the_real_hott_ntype_declaration_and_specialized_truncation_indices() {
+fn hott_checker() -> TypeChecker {
     let parser = FastParser::new();
     // Preserve the actual parsed field, protocol signatures, generic kinds,
     // attributes, source spans, and visibility of the standard declarations.
@@ -100,6 +98,60 @@ fn lean_checks_the_real_hott_ntype_declaration_and_specialized_truncation_indice
     for item in &module.items {
         checker.check_item(item).unwrap();
     }
+    checker
+}
+
+#[test]
+fn ntype_projection_specializes_signed_indices_and_rejects_a_boolean_index() {
+    use verum_types::ty::ValueTerm;
+
+    let mut checker = hott_checker();
+    let projected = project_source(
+        &mut checker,
+        "|x: &NType<-1>, y: &NType<1>| (x.truncation, y.truncation)",
+    );
+    assert_eq!(projected.len(), 2);
+    for ((_, ty), expected) in projected.iter().zip([-1i128, 1]) {
+        let (head, args) = nominal(ty);
+        assert!(matches!(
+            head.as_str(),
+            "core.math.hott.IsTrunc" | "IsTrunc"
+        ));
+        let [
+            Type::RecordField {
+                slot,
+                receiver: Some(_),
+                ..
+            },
+            Type::Meta {
+                ty: carrier,
+                value: ValueTerm::Constant(verum_common::ConstValue::Int(actual)),
+                ..
+            },
+        ] = args
+        else {
+            panic!("unspecialized truncation: {ty:?}");
+        };
+        assert_eq!(slot.owner.as_str(), "core.math.hott.NType");
+        assert!(matches!(&**carrier, Type::Int));
+        assert_eq!(*actual, expected);
+    }
+    assert!(checker.take_deferred_errors().is_empty());
+    assert!(!checker.diagnostics().iter().any(|d| d.is_error()));
+
+    let wrong = FastParser::new()
+        .parse_type_str("NType<true>", FileId::new(19))
+        .unwrap();
+    let error = checker
+        .ast_to_type(&wrong)
+        .expect_err("N requires a signed Int");
+    assert_eq!(error.to_diagnostic().code(), Some("E407"), "{error:?}");
+}
+
+#[test]
+#[ignore = "requires pinned Lean; run explicitly with --ignored"]
+fn lean_checks_the_real_hott_ntype_declaration_and_specialized_truncation_indices() {
+    let mut checker = hott_checker();
     let projected = project_source(
         &mut checker,
         "|x: &NType<0>, y: &NType<0>, z: &NType<1>| (x.truncation, y.truncation, z.truncation)",
