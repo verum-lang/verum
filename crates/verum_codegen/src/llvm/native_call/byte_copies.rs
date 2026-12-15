@@ -10,12 +10,13 @@ impl<'ctx> NativeCallAuthority<'ctx> {
         function: FunctionValue<'ctx>,
         reads: Set<Read>,
         mut receivers: Set<(usize, verum_vbc::Reg)>,
+        packed: Map<usize, (verum_vbc::Reg, verum_vbc::FunctionId)>,
     ) {
-        if !reads.is_empty() || !receivers.is_empty() {
+        if !reads.is_empty() || !receivers.is_empty() || !packed.is_empty() {
             receivers.extend(reads.iter().filter_map(|read| read.receiver));
             let name: Text = function.get_name().to_string_lossy().as_ref().into();
             self.byte_copies
-                .push((name, self.next_instance, reads, receivers));
+                .push((name, self.next_instance, reads, receivers, packed));
         }
     }
 
@@ -23,6 +24,7 @@ impl<'ctx> NativeCallAuthority<'ctx> {
         &self,
         calls: &Map<u32, List<(u32, NativeCallReceipt<'ctx>)>>,
         sites: &Map<u32, List<ReferenceSite<'ctx>>>,
+        returns: &crate::llvm::array_storage::ArrayReturns<'ctx>,
     ) -> crate::llvm::Result<()> {
         if self.byte_copies.is_empty() {
             return Ok(());
@@ -33,7 +35,49 @@ impl<'ctx> NativeCallAuthority<'ctx> {
             .map(|body| (body.instance, body))
             .collect();
         let mut remaining = 262_144usize;
-        for (name, instance, uses, receivers) in &self.byte_copies {
+        for (name, instance, uses, receivers, packed) in &self.byte_copies {
+            // A projection can name a wrapper. Every direct edge must
+            // still return the exact call word after runtime selection and
+            // reference adaptation. A missing or ambiguous edge is opaque.
+            for (&root, &(dst, expected)) in packed {
+                if self.bodies.get(name).is_none_or(|caller| caller.instance != *instance) {
+                    return Err(LlvmLoweringError::UnprovenArrayStorage(
+                        format!("{name} at VBC instruction {root}: stale returned slice caller").into(),
+                    ));
+                }
+                let mut owner = *instance;
+                let mut required = (root, dst, expected);
+                loop {
+                    let (pc, dst, declared) = required;
+                    let fail = || LlvmLoweringError::UnprovenArrayStorage(
+                        format!("{name} at VBC instruction {root}: returned slice lost its selected packed producer at {pc}").into(),
+                    );
+                    let outgoing = calls.get(&owner).ok_or_else(fail)?;
+                    remaining = remaining.checked_sub(outgoing.len() + 1).ok_or_else(fail)?;
+                    let mut matches = outgoing.iter().filter(|(_, edge)| edge.instruction == pc);
+                    let (id, edge) = matches.next().ok_or_else(fail)?;
+                    let target = by_id.get(id).ok_or_else(fail)?;
+                    let proof = returns.packed.get(&target.function).ok_or_else(fail)?;
+                    if matches.next().is_some()
+                        || target.declaration != declared
+                        || proof.target != declared
+                        || edge.destination != dst.0
+                        || edge.result_view != ResultView::Word
+                        || edge.call.get_called_fn_value() != Some(target.function)
+                        || edge.result.map(|word| word.as_value_ref()) != Some(edge.call.as_value_ref())
+                    {
+                        return Err(fail());
+                    }
+                    if let Some((site, reg)) = proof.receiver {
+                        let live = sites.get(id).ok_or_else(fail)?;
+                        Self::private_receiver_slot(target.function, live, site, reg, &mut remaining)
+                            .map_err(|_| fail())?;
+                    }
+                    let Some(next) = proof.edge else { break };
+                    owner = *id;
+                    required = next;
+                }
+            }
             for &(pc, register) in receivers {
                 let fail = |why: &str| {
                     LlvmLoweringError::UnprovenArrayStorage(

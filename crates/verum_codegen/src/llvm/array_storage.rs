@@ -4,6 +4,7 @@
 mod byte_borrows;
 pub(in crate::llvm) mod byte_copies;
 mod fresh_results;
+mod packed_returns;
 pub(in crate::llvm) mod scalar_lists;
 #[path = "array_storage/operands.rs"]
 pub(in crate::llvm) mod operands;
@@ -32,6 +33,8 @@ pub(super) enum SelectedContainer {
 
 #[derive(Default)]
 pub(super) struct ArrayReturns<'ctx> {
+    /// These results prove the storage of a selected slice source only.
+    pub packed: Map<FunctionValue<'ctx>, packed_returns::PackedReturn>,
     pub arrays: Map<FunctionValue<'ctx>, ArrayResultFact>,
     pub scalar_lists: Map<FunctionValue<'ctx>, scalar_lists::ScalarList>,
     pub list_reads: Map<FunctionValue<'ctx>, Set<Reg>>,
@@ -95,6 +98,7 @@ pub(super) fn selected_source_returns<'ctx>(
             .or_insert(Some(index));
     }
     let mut returns = ArrayReturns::default();
+    let mut packed = packed_returns::Plan::default();
     let mut forwarders = fresh_results::Forwarders::default();
     let mut callers = verum_common::List::new();
     for (target, owner) in owners {
@@ -132,6 +136,7 @@ pub(super) fn selected_source_returns<'ctx>(
                 {
                     returns.scalar_lists.insert(target, proof);
                 }
+                packed.observe(module, descriptor, target, &selected, body, &mut returns);
                 forwarders.observe(module, descriptor, target, &selected, body, &mut returns);
             }
             TypeRef::Concrete(verum_vbc::types::TypeId::TEXT)
@@ -143,6 +148,7 @@ pub(super) fn selected_source_returns<'ctx>(
             _ => {}
         }
     }
+    packed.finish(&mut returns);
     forwarders.finish(&mut returns);
     scalar_lists::plan_list_reads(module, &selected, &callers, &mut returns);
     returns
@@ -311,6 +317,7 @@ pub(super) struct ArrayStorage {
     // A private allocation may coexist with unrelated generic operands.
     // No call result or fixed-array parameter inherits this permission.
     private_typed: Set<Reg>,
+    pub(super) packed_calls: Map<usize, (Reg, verum_vbc::module::FunctionId)>,
     scalar_calls: Map<usize, scalar_lists::ScalarList>,
     straight_line: bool,
 }

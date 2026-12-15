@@ -42,6 +42,35 @@ impl Operands {
             && !self.packed_base.is_some_and(|reg| inputs.contains(&reg))
     }
 
+    // The return tracer can distinguish references into unrelated fields
+    // from publication of a result alias. Other operand consumers retain
+    // their own, more restrictive admission.
+    pub(in crate::llvm) fn for_packed_result(op: &I) -> Maybe<Self> {
+        let I::CbgrExtended { sub_op, operands } = op else { return Self::decode(op) };
+        let mut result = Self::default();
+        let mut cursor = 0;
+        result.assignment = match CbgrSubOpcode::from_byte(*sub_op)? {
+            CbgrSubOpcode::RefField => {
+                let ([dst, base], _) = verum_vbc::encoding::decode_record_field_projection(
+                    operands, &mut cursor,
+                ).ok()?;
+                if cursor != operands.len() { return None; }
+                // A field projection exposes its object, not the
+                // address of the register holding the object.
+                result.escapes.push(base);
+                Assignment::Overwrite(dst)
+            }
+            CbgrSubOpcode::CapAttenuate => {
+                let dst = decode_reg(operands, &mut cursor).ok()?;
+                result.escapes.push(decode_reg(operands, &mut cursor).ok()?);
+                if cursor + 2 != operands.len() { return None; }
+                Assignment::Overwrite(dst)
+            }
+            _ => return Self::decode(op),
+        };
+        Some(result)
+    }
+
     pub(in crate::llvm) fn decode(op: &I) -> Maybe<Self> {
         use Assignment::*;
         let mut result = Self::default();

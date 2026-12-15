@@ -3200,6 +3200,24 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
     ) -> Result<()> {
         let mut storage = super::array_storage::ArrayStorage::for_body(body, parameters);
         storage.has_copy_returns = !returns.copies.is_empty();
+        if !returns.packed.is_empty() {
+            let own = returns.packed.get(&self.function()).copied();
+            if let Some(proof) = own
+                && (self.vbc_function_id != Some(proof.target)
+                    || self.vbc_module().and_then(|m| m.get_function(proof.target))
+                        .and_then(|f| f.instructions.as_deref()) != Some(body))
+            {
+                return Err(LlvmLoweringError::UnprovenArrayStorage(
+                    "packed result body differs from its selected source".into()));
+            }
+            storage.has_projection_slots = own.is_some_and(|proof| proof.receiver.is_some());
+            storage.returned_projections(flow, body, inputs, |id, arity| {
+                let callee = self.resolve_call_declaration(id).ok()?;
+                let target = self.resolve_func_id(callee.id.0)?;
+                let proof = returns.packed.get(&target)?;
+                (proof.target == callee.id && callee.params.len() == usize::from(arity)).then_some(*proof)
+            })?;
+        }
         storage.classify_inputs(flow, body, parameters, inputs, |id, arity| {
             use super::array_storage::SelectedContainer;
             let callee = self.resolve_call_declaration(id).ok()?;

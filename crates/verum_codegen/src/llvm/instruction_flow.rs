@@ -380,3 +380,7 @@ impl InstructionFlow {
 #[cfg(test)]
 #[path = "../../tests/llvm/instruction_flow.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../tests/llvm/returned_projections.rs"]
+mod returned_projections;

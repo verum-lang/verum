@@ -1,0 +1,158 @@
+//! The projection must follow the live result of one direct call.
+use super::InstructionFlow;
+use verum_vbc::{
+    VbcModule,
+    array_storage::ArrayResultFact,
+    instruction::{CbgrSubOpcode as C, Instruction as I, MemSubOpcode as M, Reg, RegRange},
+};
+
+fn graph(body: &[I]) -> InstructionFlow {
+    InstructionFlow::build(&VbcModule::new("results".into()), body).unwrap()
+}
+fn direct(dst: u16, arg: u16) -> I {
+    I::Call {
+        dst: Reg(dst),
+        func_id: 41,
+        args: RegRange::new(Reg(arg), 1),
+    }
+}
+fn slice() -> I {
+    I::CbgrExtended {
+        sub_op: C::RefSlice.to_byte(),
+        operands: vec![5, 4, 1, 2, 0, 1],
+    }
+}
+
+#[test]
+fn loop_result_requires_the_same_unpublished_allocation_at_every_exit() {
+    let body = [
+        I::LoadI {
+            dst: Reg(2),
+            value: 4,
+        },
+        I::LoadSmallI {
+            dst: Reg(1),
+            value: 0,
+        },
+        I::MemExtended {
+            sub_op: M::NewByteArray.to_byte(),
+            operands: vec![3, 2, 1],
+        },
+        I::Mov {
+            dst: Reg(4),
+            src: Reg(3),
+        },
+        I::JmpNot {
+            cond: Reg(0),
+            offset: 4,
+        },
+        direct(6, 0),
+        I::MemExtended {
+            sub_op: M::ByteArrayStore.to_byte(),
+            operands: vec![4, 1, 6],
+        },
+        I::Jmp { offset: -3 },
+        I::Mov {
+            dst: Reg(7),
+            src: Reg(4),
+        },
+        I::Ret { value: Reg(7) },
+    ];
+    let returned = |b: &[I]| graph(b).returned_word(b).unwrap();
+    assert_eq!(
+        returned(&body),
+        Some((
+            2,
+            Some(ArrayResultFact::Packed {
+                width: 1,
+                float: false,
+                count: 4
+            }),
+            None
+        ))
+    );
+    for op in [
+        direct(6, 3), // publication of an alias on one loop iteration
+        I::LoadUnit { dst: Reg(4) },
+        I::RefLocal {
+            dst: Reg(5),
+            src: Reg(3),
+        },
+        I::RetV,
+        I::TailCall {
+            func_id: 42,
+            args: RegRange::new(Reg(0), 1),
+        },
+        slice(),
+    ] {
+        let mut bad = body.clone();
+        bad[5] = op;
+        assert_eq!(returned(&bad), None);
+    }
+}
+
+#[test]
+fn multiple_slices_keep_a_call_dependency_across_cleanup_and_unrelated_calls() {
+    let body = [
+        I::CbgrExtended {
+            sub_op: C::RefField.to_byte(),
+            operands: vec![3, 0, 1],
+        },
+        I::CbgrExtended {
+            sub_op: C::CapAttenuate.to_byte(),
+            operands: vec![3, 3, 65, 0],
+        },
+        direct(3, 0),
+        I::Mov {
+            dst: Reg(4),
+            src: Reg(3),
+        },
+        I::Jmp { offset: 5 },
+        slice(),
+        direct(6, 5),
+        slice(),
+        I::Jmp { offset: 5 },
+        I::TryBegin { handler_offset: 2 },
+        I::Jmp { offset: -5 },
+        I::DropTyped {
+            src: Reg(4),
+            type_ref: verum_vbc::TypeRef::Concrete(verum_vbc::TypeId::INT),
+        },
+        I::RethrowException,
+        I::TryEnd,
+        I::RetV,
+    ];
+    let projections = |b: &[I]| graph(b).returned_slice_sources(b).unwrap();
+    let uses = projections(&body);
+    assert_eq!(uses.len(), 2);
+    assert_eq!(uses.get(&5), Some(&(Reg(4), 2)));
+    assert_eq!(uses.get(&7), Some(&(Reg(4), 2)));
+    assert!(graph(&body).packed_projections(&body).unwrap().0.is_empty());
+    for op in [
+        direct(6, 3),
+        I::LoadUnit { dst: Reg(4) },
+        I::DropRef { src: Reg(4) },
+    ] {
+        let mut bad = body.clone();
+        bad[6] = op;
+        assert_eq!(projections(&bad).get(&7), None);
+    }
+    for op in [
+        I::JmpIf {
+            cond: Reg(0),
+            offset: 8,
+        },
+        I::CbgrExtended {
+            sub_op: C::CapAttenuate.to_byte(),
+            operands: vec![3, 3, 0],
+        },
+        I::CbgrExtended {
+            sub_op: C::RefField.to_byte(),
+            operands: vec![3, 0, 1, 1],
+        },
+    ] {
+        let mut bad = body.clone();
+        bad[1] = op;
+        assert!(projections(&bad).is_empty());
+    }
+}

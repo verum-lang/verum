@@ -57,6 +57,16 @@ fn merge(previous: &mut Slots, incoming: &Slots) -> bool {
     changed
 }
 
+/// Symbolic call sites carry no layout. Only a separately checked native
+/// producer can discharge a call dependency, at the exact use or return.
+#[derive(Default)]
+struct PackedTrace {
+    pub inputs: ContainerInputs,
+    pub slots: Set<(usize, Reg)>,
+    pub projections: Map<usize, (Reg, usize)>,
+    pub returned: Maybe<(usize, Maybe<ArrayResultFact>, Maybe<(usize, Reg)>)>,
+}
+
 impl InstructionFlow {
     /// An entry with unknown geometry records a possible packed input and
     /// prevents a List or raw-stride fallback at that instruction.
@@ -64,13 +74,58 @@ impl InstructionFlow {
         &self,
         body: &[I],
     ) -> Result<(ContainerInputs, Set<(usize, Reg)>)> {
-        let mut inputs = Map::new();
-        if body.len() > 4096 || !body.iter().any(|op| matches!(op, I::CbgrExtended { sub_op, .. }
+        let trace = self.trace_packed(body, false, false)?;
+        Ok((trace.inputs, trace.slots))
+    }
+
+    pub(in crate::llvm) fn returned_word(
+        &self,
+        body: &[I],
+    ) -> Result<Maybe<(usize, Maybe<ArrayResultFact>, Maybe<(usize, Reg)>)>> {
+        Ok(self.trace_packed(body, true, true)?.returned)
+    }
+
+    pub(in crate::llvm) fn returned_slice_sources(
+        &self,
+        body: &[I],
+    ) -> Result<Map<usize, (Reg, usize)>> {
+        Ok(self.trace_packed(body, true, false)?.projections)
+    }
+
+    fn trace_packed(
+        &self,
+        body: &[I],
+        include_calls: bool,
+        track_return: bool,
+    ) -> Result<PackedTrace> {
+        let mut trace = PackedTrace::default();
+        if body.len() > 4096 || body.is_empty() {
+            return Ok(trace);
+        }
+        if !include_calls && (!body.iter().any(|op| matches!(op, I::CbgrExtended { sub_op, .. }
             if CbgrSubOpcode::from_byte(*sub_op) == Some(CbgrSubOpcode::RefSlice)))
             || !body.iter().any(|op| matches!(op, I::MemExtended { sub_op, .. }
-                if matches!(MemSubOpcode::from_byte(*sub_op), Some(MemSubOpcode::NewByteArray | MemSubOpcode::NewTypedArray)))) {
-            return Ok((inputs, Set::new()));
+                if matches!(MemSubOpcode::from_byte(*sub_op), Some(MemSubOpcode::NewByteArray | MemSubOpcode::NewTypedArray))))) {
+            return Ok(trace);
         }
+        // Refuse fallthrough, mixed exits, and any recovery return. This
+        // proof covers one value-returning instruction, including joins.
+        let mut exit = None;
+        if track_return {
+            if self.reachable[body.len()] {
+                return Ok(trace);
+            }
+            for (pc, op) in body.iter().enumerate() {
+                if !self.reachable[pc] { continue; }
+                match op {
+                    I::Ret { value } if exit.is_none() => exit = Some((pc, *value)),
+                    I::Ret { .. } | I::RetV | I::TailCall { .. } => return Ok(trace),
+                    _ => {}
+                }
+            }
+            if exit.is_none() { return Ok(trace); }
+        }
+        let inputs = &mut trace.inputs;
         let mut operations = List::with_capacity(body.len());
         let mut allocations = Map::new();
         let mut shapes = List::new();
@@ -93,7 +148,13 @@ impl InstructionFlow {
                 I::TryEnd | I::RethrowException => !cleanups.is_empty(),
                 _ => false,
             };
-            let Some(operands) = (if cleanup_control { Some(Operands::default()) } else { Operands::decode(op) }) else {
+            let Some(mut operands) = (if cleanup_control {
+                Some(Operands::default())
+            } else if include_calls {
+                Operands::for_packed_result(op)
+            } else {
+                Operands::decode(op)
+            }) else {
                 // An opaque instruction may expose any place. Its successors
                 // cannot acquire new authority, even from a fresh allocation.
                 // Earlier projections are unaffected unless a path leads back.
@@ -105,13 +166,17 @@ impl InstructionFlow {
                 local.clear();
             }
             local.observe(op);
+            if include_calls && let I::Call { dst, .. } = op {
+                operands.assignment = Assignment::Allocate(*dst);
+            }
             if let Assignment::Allocate(dst) = operands.assignment {
                 if shapes.len() >= u16::BITS as usize {
-                    return Ok((inputs, Set::new()));
+                    return Ok(PackedTrace::default());
                 }
                 allocations.insert(pc, 1u16 << shapes.len());
                 let prior = receivers.get(&dst).copied().map(|site| (site, dst));
-                shapes.push((local.get(dst), prior));
+                let shape = if matches!(op, I::Call { .. }) { None } else { local.get(dst) };
+                shapes.push((shape, prior, pc));
             }
             if let I::CallM { receiver, args, .. } = op {
                 // A previous method receiver is the only address exposure
@@ -130,6 +195,11 @@ impl InstructionFlow {
             &None,
             |block, state| {
                 for pc in block {
+                    // A new predecessor can invalidate a tentative use.
+                    if include_calls { trace.projections.remove(&pc); }
+                    if exit.is_some_and(|(end, _)| end == pc) {
+                        trace.returned = None;
+                    }
                     let Some(op) = &operations[pc] else {
                         *state = None;
                         continue;
@@ -141,11 +211,24 @@ impl InstructionFlow {
                         obligations.remove(&pc);
                         continue;
                     };
+                    if let Some((end, reg)) = exit && end == pc
+                        && let Some(origin) = slots.get(&reg)
+                        && let Some(site) = origin.exact.checked_ilog2()
+                    {
+                        let (shape, prior, producer) = shapes[site as usize];
+                        let receiver = receivers.get(&reg).copied().map(|at| (at, reg));
+                        if prior.is_none() || receiver.is_none() || prior == receiver {
+                            trace.returned = Some((producer, shape, prior.or(receiver)));
+                        }
+                    }
                     if let Some(source) = op.projection {
                         obligations.remove(&pc);
                         if let Some(origin) = slots.get(&source) {
-                            let (shape, prior) = origin.exact.checked_ilog2()
-                                .map(|site| shapes[site as usize]).unwrap_or_default();
+                            let selected = origin.exact.checked_ilog2().map(|site| shapes[site as usize]);
+                            if let Some((_, _, producer)) = selected && matches!(body[producer], I::Call { .. }) {
+                                trace.projections.insert(pc, (source, producer));
+                            }
+                            let (shape, prior, _) = selected.unwrap_or_default();
                             if shape.is_some() && let Some(slot) = prior {
                                 obligations.insert(pc, slot);
                             }
@@ -160,6 +243,13 @@ impl InstructionFlow {
                         .filter_map(|r| slots.get(r))
                         .fold(0, |mask, origin| mask | origin.possible);
                     invalidate(slots, released);
+                    // A slice does not replace the storage, but it may
+                    // escape. Do not certify such a result as private.
+                    if track_return && let Some(base) = op.projection
+                        && let Some(origin) = slots.get(&base).copied()
+                    {
+                        invalidate(slots, origin.possible);
+                    }
                     let (dst, value) = match op.assignment {
                         Assignment::None => continue,
                         Assignment::OverwriteRange(range) => {
@@ -198,7 +288,12 @@ impl InstructionFlow {
                             && matches!(body[pc], I::MemExtended { sub_op, .. }
                                 if sub_op == MemSubOpcode::NewByteArray.to_byte())
                             && receivers.get(&dst).is_some_and(|site| *site < pc);
-                        if exposed.contains(&dst) || (reused && !fresh) {
+                        // A moved return value may reuse an earlier method
+                        // receiver only with a final private-slot obligation.
+                        let checked_exit = exit.is_some_and(|(_, reg)| reg == dst)
+                            && matches!(op.assignment, Assignment::Move(..))
+                            && receivers.get(&dst).is_some_and(|site| *site < pc);
+                        if exposed.contains(&dst) || (reused && !fresh && !checked_exit) {
                             invalidate(slots, value.possible);
                         }
                     }
@@ -213,7 +308,8 @@ impl InstructionFlow {
                 (None, _) => false,
             },
         )?;
-        Ok((inputs, obligations.values().copied().collect()))
+        trace.slots = obligations.values().copied().collect();
+        Ok(trace)
     }
 }
 

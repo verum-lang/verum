@@ -1,0 +1,173 @@
+//! Physical storage for slices of returned fixed byte arrays. Trace the
+//! returned word to a private allocation or a single direct forwarding edge.
+//! Source signatures only constrain candidates. They never grant a layout.
+use super::{
+    ArrayResultFact, ArrayReturns, ArrayStorage, ContainerInputs, LlvmLoweringError, Result,
+};
+use crate::llvm::{context::FunctionContext, vbc_lowering::instruction_flow::InstructionFlow};
+use verum_common::{List, Map, Maybe};
+use verum_llvm::values::FunctionValue;
+use verum_vbc::{
+    instruction::{CbgrSubOpcode, Instruction as I, MemSubOpcode, Reg},
+    module::{CallingConvention, FunctionDescriptor, FunctionId, VbcModule},
+    types::{TypeId, TypeRef},
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::llvm) struct PackedReturn {
+    pub target: FunctionId,
+    pub fact: ArrayResultFact,
+    pub edge: Maybe<(usize, Reg, FunctionId)>,
+    pub receiver: Maybe<(usize, Reg)>,
+}
+
+#[derive(Default)]
+pub(super) struct Plan<'ctx> {
+    // A failed lookup, cycle or mismatched declaration leaves the chain unproved.
+    pending: Map<FunctionValue<'ctx>, List<(FunctionValue<'ctx>, PackedReturn)>>,
+}
+
+impl<'ctx> Plan<'ctx> {
+    pub(super) fn observe(
+        &mut self,
+        module: &VbcModule,
+        f: &FunctionDescriptor,
+        target: FunctionValue<'ctx>,
+        selected: &impl Fn(u32) -> Maybe<FunctionValue<'ctx>>,
+        body: &[I],
+        returns: &mut ArrayReturns<'ctx>,
+    ) {
+        let TypeRef::Array { element, length } = &f.return_type else {
+            return;
+        };
+        if **element != TypeRef::Concrete(TypeId::U8)
+            || *length == 0
+            || body.len() > 4096
+            || !f.contexts.is_empty()
+            || f.closure_capture_count.is_some()
+            || f.is_generic
+            || !f.type_params.is_empty()
+            || f.invocation_type_params != 0
+            || f.is_generator
+            || f.is_gpu_only
+            || f.suspend_point_count != 0
+            || f.intrinsic_name.is_some()
+            || !f.has_definition()
+            || f.calling_convention != CallingConvention::C
+            || f.semantic_return
+                .as_ref()
+                .is_some_and(|ty| ty != &f.return_type)
+            || !module
+                .get_function(f.id)
+                .is_some_and(|d| std::ptr::eq(d, f))
+            || target.get_type().is_var_arg()
+            || !target
+                .get_type()
+                .get_return_type()
+                .is_some_and(|ty| ty.is_int_type() && ty.into_int_type().get_bit_width() == 64)
+        {
+            return;
+        }
+        let Ok(flow) = InstructionFlow::build(module, body) else {
+            return;
+        };
+        let Ok(Some((pc, shape, receiver))) = flow.returned_word(body) else {
+            return;
+        };
+        let fact = ArrayResultFact::Packed {
+            width: 1,
+            float: false,
+            count: *length,
+        };
+        let mut proof = PackedReturn {
+            target: f.id,
+            fact,
+            edge: None,
+            receiver,
+        };
+        match &body[pc] {
+            I::MemExtended { sub_op, .. }
+                if *sub_op == MemSubOpcode::NewByteArray.to_byte() && shape == Some(fact) =>
+            {
+                returns.packed.insert(target, proof);
+            }
+            I::Call { func_id, args, dst } => {
+                let Ok(callee) = FunctionContext::resolve_call_in(module, f.func_id_base, *func_id)
+                else {
+                    return;
+                };
+                if callee.params.len() != usize::from(args.count)
+                    || f.return_type != callee.return_type
+                {
+                    return;
+                }
+                let Some(native) = selected(callee.id.0) else {
+                    return;
+                };
+                proof.edge = Some((pc, *dst, callee.id));
+                self.pending
+                    .entry(native)
+                    .or_default()
+                    .push((target, proof));
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn finish(mut self, returns: &mut ArrayReturns<'ctx>) {
+        // Each certified leaf enters once. A cycle cannot supply its own seed.
+        let mut work: List<_> = returns.packed.keys().copied().collect();
+        while let Some(callee) = work.pop() {
+            let Some(users) = self.pending.remove(&callee) else {
+                continue;
+            };
+            let source = returns.packed[&callee];
+            for (caller, proof) in users {
+                if proof.fact == source.fact
+                    && proof.edge.is_some_and(|(_, _, id)| id == source.target)
+                {
+                    returns.packed.insert(caller, proof);
+                    work.push(caller);
+                }
+            }
+        }
+    }
+}
+
+impl ArrayStorage {
+    pub(in crate::llvm) fn returned_projections(
+        &mut self,
+        flow: &InstructionFlow,
+        body: &[I],
+        inputs: &mut ContainerInputs,
+        selected: impl Fn(u32, u8) -> Maybe<PackedReturn>,
+    ) -> Result<()> {
+        if body.len() > 4096
+            || !body.iter().any(|op| {
+                matches!(op, I::CbgrExtended { sub_op, .. }
+            if CbgrSubOpcode::from_byte(*sub_op) == Some(CbgrSubOpcode::RefSlice))
+            })
+            || !body.iter().any(|op| matches!(op, I::Call { .. }))
+        {
+            return Ok(());
+        }
+        for (pc, (reg, site)) in flow.returned_slice_sources(body)? {
+            let I::Call { func_id, args, dst } = &body[site] else {
+                continue;
+            };
+            let Some(producer) = selected(*func_id, args.count) else {
+                continue;
+            };
+            if let Some(prior) = inputs.get(&pc)
+                && *prior != (reg, Some(producer.fact))
+            {
+                return Err(LlvmLoweringError::UnprovenArrayStorage(
+                    "conflicting returned slice origins".into(),
+                ));
+            }
+            self.packed_calls.insert(site, (*dst, producer.target));
+            inputs.insert(pc, (reg, Some(producer.fact)));
+        }
+        Ok(())
+    }
+}

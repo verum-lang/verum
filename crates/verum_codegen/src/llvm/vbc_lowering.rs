@@ -1881,7 +1881,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             self.context, &self.module, vbc_module, &self.native_calls, &native_calls, &sites,
         )?;
         self.native_calls.verify_byte_views(&native_calls)?;
-        self.native_calls.verify_byte_copies(&native_calls, &sites)?;
+        self.native_calls.verify_byte_copies(&native_calls, &sites, &self.array_returns)?;
         self.native_calls.verify_list_uses(vbc_module, &native_calls, list_drops, &sites)?;
 
         // Phase 4: Verify the module
@@ -3050,7 +3050,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             &vbc_func.instructions,
             &vbc_func.descriptor.params,
         )?;
-        ctx.array_storage.has_projection_slots = !projection_slots.is_empty();
+        ctx.array_storage.has_projection_slots |= !projection_slots.is_empty();
         ctx.foreign_record_inputs = flow.foreign_record_inputs(vbc_module, &vbc_func.instructions, &vbc_func.descriptor)?;
         let callable_inputs = flow.callable_inputs(vbc_module, &vbc_func.instructions, inputs, places)?;
         let entry_is_jump_target = flow.entry_is_target;
@@ -4942,6 +4942,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             &ctx.array_storage.read_storage);
         self.native_calls.require_byte_copies(
             llvm_fn, std::mem::take(&mut ctx.array_storage.copy_reads), projection_slots,
+            std::mem::take(&mut ctx.array_storage.packed_calls),
         );
         self.native_calls.require_list_uses(llvm_fn, std::mem::take(&mut ctx.array_storage.list_uses));
         self.native_calls.capture(func_id, llvm_fn, std::mem::take(&mut ctx.native_calls),

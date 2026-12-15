@@ -1062,3 +1062,58 @@ fn prior_receiver_requires_a_unique_private_live_register_cell() {
     module.verify().unwrap();
     assert!(prove(f, sites, 4, Reg(3), &mut 64).is_err());
 }
+
+#[test]
+fn returned_slice_requires_the_live_word_through_the_entire_chain() {
+    let module = compile(
+        r#"
+        fn assemble(seed: Int) -> [Byte; 4] {
+            let mut data: [Byte; 4] = [0_u8; 4];
+            let mut i: Int = 0;
+            while i < 4 {
+                data[i] = (seed + i) as Byte;
+                i = i + 1;
+            }
+            data
+        }
+        fn relay(seed: Int) -> [Byte; 4] { assemble(seed) }
+        fn sample(bytes: &[Byte]) -> Int { bytes[0] as Int }
+        fn consume(seed: Int) -> Int {
+            let data: [Byte; 4] = relay(seed);
+            let first = sample(&data[..]);
+            first + sample(&data[..])
+        }
+        "#,
+    );
+    let context = Context::create();
+    let mut lower = VbcToLlvmLowering::new(
+        &context,
+        LoweringConfig::debug("returned_slices").with_debug_info(false),
+    );
+    lower.lower_module(&module).unwrap();
+    lower.module().verify().unwrap();
+    let calls = lower.native_calls.resolve(lower.module());
+    let sites = lower.native_calls.resolve_reference_sites(&calls);
+    let check = |edges: &_| {
+        lower.native_calls.verify_byte_copies(edges, &sites, &lower.array_returns)
+    };
+    check(&calls).unwrap();
+    // Mutate only the inner edge. The call and both projections in the
+    // consumer remain intact, as do the declarations and all source bodies.
+    let wrapper = lower.native_calls.declarations().iter()
+        .find_map(|(&instance, declaration)| (declaration.0 == id(&module, "relay")).then_some(instance))
+        .unwrap();
+    for mutation in 0..5 {
+        let mut changed = calls.clone();
+        let edges = changed.get_mut(&wrapper).unwrap();
+        assert_eq!(edges.len(), 1);
+        match mutation {
+            0 => edges.clear(),
+            1 => edges[0].1.result = None,
+            2 => edges[0].1.result_view = ResultView::Opaque,
+            3 => edges[0].1.destination += 1,
+            _ => edges.push(edges[0].clone()),
+        }
+        assert!(check(&changed).is_err());
+    }
+}
