@@ -5861,13 +5861,22 @@ impl VbcCodegen {
             && let ExprKind::Path(path) = &inner.kind
             && path.segments.len() == 1
             && let PathSegment::Name(ident) = &path.segments[0]
-            && let Some(elem_sz) = self.ctx.get_typed_array_elem_size(&ident.name)
+            && let Some((elem_sz, constant)) = self.ctx.get_typed_array_elem_size(&ident.name)
+                .map(|width| (width, None))
+                .or_else(|| (op == UnOp::Ref).then(|| self.byte_constant_source(&ident.name))
+                    .flatten().map(|source| (1, Some(source))))
             && (elem_sz == 1 || unsize_stride_floor == usize::MAX)
         {
-            let static_n = self.ctx.fixed_array_count(&ident.name);
-            let arr_reg = self
-                .compile_expr(inner)?
-                .or_internal("&arr: array operand has no value")?;
+            let (arr_reg, static_n) = if let Some((id, length)) = constant {
+                let dst = self.ctx.alloc_temp();
+                self.ctx.emit(Instruction::Call {
+                    dst, func_id: id.0, args: crate::instruction::RegRange::new(Reg(0), 0),
+                });
+                (dst, Some(length))
+            } else {
+                let count = self.ctx.fixed_array_count(&ident.name);
+                (self.compile_expr(inner)?.or_internal("&arr: array operand has no value")?, count)
+            };
             let start_reg = self.ctx.alloc_temp();
             self.ctx.emit(Instruction::LoadSmallI {
                 dst: start_reg,

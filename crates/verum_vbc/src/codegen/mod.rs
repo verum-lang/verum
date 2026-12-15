@@ -16940,7 +16940,7 @@ impl VbcCodegen {
                     let load = self.load_scalar_constant(result_reg, verum_ast::checked_const::Scalar::Int(value));
                     self.ctx.emit(load);
                     self.ctx.emit(Instruction::Ret { value: result_reg });
-                } else if let Some(result_reg) = self.compile_expr(&expr)? {
+                } else if let Some(result_reg) = self.compile_constant_value(&result_type, &expr)? {
                     self.ctx.emit(Instruction::Ret { value: result_reg });
                 } else {
                     // A valid unit-valued initializer has no result register.

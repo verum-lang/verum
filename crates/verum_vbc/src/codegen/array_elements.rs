@@ -6,6 +6,60 @@ use crate::types::{TypeId, TypeKind, TypeRef};
 use verum_common::{List, Maybe, Set};
 
 impl VbcCodegen {
+    /// A fixed byte literal has a packed backing. A call or a path with the
+    /// same declared result can instead return a List-backed value.
+    fn byte_literal_extent(ty: &TypeRef, expr: &verum_ast::Expr) -> Maybe<u64> {
+        match (ty, &expr.kind) {
+            (TypeRef::Array { element, length }, verum_ast::ExprKind::Array(_))
+                if **element == TypeRef::Concrete(TypeId::U8) => Some(*length),
+            _ => None,
+        }
+    }
+
+    pub(super) fn compile_constant_value(
+        &mut self,
+        ty: &TypeRef,
+        expr: &verum_ast::Expr,
+    ) -> super::CodegenResult<Maybe<Reg>> {
+        use verum_ast::{ArrayExpr, ExprKind};
+        let Some(length) = Self::byte_literal_extent(ty, expr) else {
+            return self.compile_expr(expr);
+        };
+        let count = Self::checked_packed_count(length, 1, expr.span)?;
+        let (actual, repeat, items) = match &expr.kind {
+            ExprKind::Array(ArrayExpr::List(items)) => (Some(items.len()), None, Some(items)),
+            ExprKind::Array(ArrayExpr::Repeat { value, count }) => {
+                (self.checked_array_count(count, 1)?, Some(value.as_ref()), None)
+            }
+            _ => unreachable!(),
+        };
+        if actual != Some(count) {
+            return Err(super::CodegenError::with_span(
+                super::error::CodegenErrorKind::InvalidLiteral(
+                    "byte array constant must match its declared extent".into(),
+                ),
+                expr.span,
+            ));
+        }
+        let size = self.ctx.alloc_temp();
+        self.ctx.emit(Instruction::LoadI { dst: size, value: count as i64 });
+        let result = self.emit_packed_array_alloc(1, false, size, repeat, items)?;
+        self.ctx.free_temp(size);
+        Ok(Some(result))
+    }
+
+    /// Bind the projection to the same source initializer that established
+    /// its storage. An unrelated declaration or an erased result is insufficient.
+    pub(super) fn byte_constant_source(
+        &self,
+        name: &str,
+    ) -> Maybe<(crate::module::FunctionId, usize)> {
+        let binding = self.scoped_constant_binding(name, self.current_count_module_scope(), None, true)?;
+        let (expr, _, _) = self.constant_initializers.get(&binding.id)?;
+        let length = Self::byte_literal_extent(binding.return_type.as_ref()?, expr)?;
+        Some((binding.id, usize::try_from(length).ok()?))
+    }
+
     /// Packed allocations put a typed element format before the initial value.
     pub(super) fn emit_packed_allocation(&mut self, dst: Reg, count: Reg, init: Reg, format: Maybe<u8>) {
         let mut operands = List::with_capacity(7).into();
