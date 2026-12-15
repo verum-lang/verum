@@ -29,22 +29,11 @@
 //       T0408 in the 2026-07-31 consolidation).
 // =============================================================================
 
-mount core.meta.quote.{QuoteBuilder, GroupBuilder, parens, braces, brackets};
-mount core.meta.token.{TokenStream, TokenTree, Token, TokenKind, Delimiter, TokenGroup};
-mount core.meta.span.{MetaSpan, SpanFlags};
+mount core.meta.quote.{QuoteBuilder, parens};
+mount core.meta.token.{TokenStream, TokenTree, Token, Delimiter, TokenGroup};
+mount core.meta.span.{MetaSpan};
 mount core.base.maybe.{Maybe};
-
-fn synthetic_span() -> MetaSpan {
-    MetaSpan {
-        id: 0,
-        hygiene: 0,
-        flags: SpanFlags { is_expansion: false, is_synthetic: true, is_hidden: false },
-    }
-}
-
-fn empty_ts() -> TokenStream {
-    TokenStream { tokens: List.new(), span: synthetic_span() }
-}
+mount core.collections.list.{ListIter};
 
 // =============================================================================
 // Family A: interp passes, AOT mis-lowers (META-AOT-PARITY-1)
@@ -60,9 +49,9 @@ fn empty_ts() -> TokenStream {
 @ignore
 @test
 fn regression_aot_flaky_builder_group() {
-    let b = QuoteBuilder { tokens: List.new(), span: synthetic_span() }
-        .group(Delimiter.Parenthesis, empty_ts());
-    assert_eq(b.tokens.len(), 1);
+    let b = QuoteBuilder.new_spanned(MetaSpan.synthetic())
+        .group(Delimiter.Parenthesis, TokenStream.empty());
+    assert_eq(b.build().len(), 1);
 }
 
 // REGRESSION (META-AOT-PARITY-1): `.paren()/.brace()/.bracket()`
@@ -73,9 +62,9 @@ fn regression_aot_flaky_builder_group() {
 @ignore
 @test
 fn regression_aot_flaky_builder_paren_wrapper() {
-    let b = QuoteBuilder { tokens: List.new(), span: synthetic_span() }
-        .paren(empty_ts());
-    assert_eq(b.tokens.len(), 1);
+    let b = QuoteBuilder.new_spanned(MetaSpan.synthetic())
+        .paren(TokenStream.empty());
+    assert_eq(b.build().len(), 1);
 }
 
 // REGRESSION (META-AOT-PARITY-1): `paren_open()` returns a
@@ -86,8 +75,10 @@ fn regression_aot_flaky_builder_paren_wrapper() {
 @ignore
 @test
 fn regression_aot_flaky_group_builder_open() {
-    let gb = QuoteBuilder { tokens: List.new(), span: synthetic_span() }.paren_open();
-    assert(gb.delimiter is Delimiter.Parenthesis);
+    let gb = QuoteBuilder.new_spanned(MetaSpan.synthetic()).paren_open();
+    let ts = gb.close().build();
+    let group = ts.first().unwrap().as_group().unwrap();
+    assert(group.delimiter() is Delimiter.Parenthesis);
 }
 
 // REGRESSION: after `build()`, reading the internal `.trees()` list
@@ -96,8 +87,8 @@ fn regression_aot_flaky_group_builder_open() {
 @ignore
 @test
 fn regression_aot_post_build_trees_access() {
-    let ts = QuoteBuilder { tokens: List.new(), span: synthetic_span() }
-        .group(Delimiter.Brace, empty_ts())
+    let ts = QuoteBuilder.new_spanned(MetaSpan.synthetic())
+        .group(Delimiter.Brace, TokenStream.empty())
         .build();
     match ts.trees().get(0) {
         Maybe.Some(tt) => assert(tt.is_group()),
@@ -111,8 +102,8 @@ fn regression_aot_post_build_trees_access() {
 @ignore
 @test
 fn regression_aot_flatten_descends_group() {
-    let ts = QuoteBuilder { tokens: List.new(), span: synthetic_span() }
-        .group(Delimiter.Brace, empty_ts())
+    let ts = QuoteBuilder.new_spanned(MetaSpan.synthetic())
+        .group(Delimiter.Brace, TokenStream.empty())
         .build();
     assert_eq(ts.flatten().len(), 0);
 }
@@ -123,7 +114,7 @@ fn regression_aot_flatten_descends_group() {
 @ignore
 @test
 fn regression_aot_token_as_ident_maybe() {
-    let t = Token { kind: TokenKind.Ident(Text.from("foo")), span: synthetic_span() };
+    let t = Token.ident_spanned(Text.from("foo"), MetaSpan.synthetic());
     assert(t.as_ident() is Some);
 }
 
@@ -134,7 +125,7 @@ fn regression_aot_token_as_ident_maybe() {
 @test
 fn regression_aot_tokentree_as_token_maybe() {
     let tt: TokenTree = TokenTree.Leaf(
-        Token { kind: TokenKind.Ident(Text.from("y")), span: synthetic_span() });
+        Token.ident_spanned(Text.from("y"), MetaSpan.synthetic()));
     assert(tt.as_token() is Some);
 }
 
@@ -144,7 +135,7 @@ fn regression_aot_tokentree_as_token_maybe() {
 @ignore
 @test
 fn regression_aot_module_parens_wrap() {
-    let ts = parens(empty_ts());
+    let ts = parens(TokenStream.empty());
     assert_eq(ts.len(), 1);
 }
 
@@ -160,10 +151,10 @@ fn regression_aot_module_parens_wrap() {
 @ignore
 @test
 fn regression_group_builder_close_intrinsic_nil() {
-    let b = QuoteBuilder { tokens: List.new(), span: synthetic_span() }
+    let b = QuoteBuilder.new_spanned(MetaSpan.synthetic())
         .paren_open()
         .close();
-    assert_eq(b.tokens.len(), 1);
+    assert_eq(b.build().len(), 1);
 }
 
 // REGRESSION: `QuoteBuilder.ident()` calls `Token.ident_spanned` — a
@@ -173,9 +164,9 @@ fn regression_group_builder_close_intrinsic_nil() {
 @ignore
 @test
 fn regression_builder_ident_static_ctor_layout() {
-    let b = QuoteBuilder { tokens: List.new(), span: synthetic_span() }
+    let b = QuoteBuilder.new_spanned(MetaSpan.synthetic())
         .ident(Text.from("foo"));
-    assert_eq(b.tokens.len(), 1);
+    assert_eq(b.build().len(), 1);
 }
 
 // REGRESSION (META-GROUP-XMODULE-1, historical): a direct record literal
@@ -189,7 +180,7 @@ fn regression_builder_ident_static_ctor_layout() {
 @ignore
 @test
 fn regression_direct_group_literal_collision() {
-    let g = TokenGroup { delimiter: Delimiter.Parenthesis, tokens: empty_ts(), span: synthetic_span() };
+    let g = TokenGroup.new(Delimiter.Parenthesis, TokenStream.empty());
     let tt: TokenTree = TokenTree.Grouped(g);
     assert(tt.is_group());
 }

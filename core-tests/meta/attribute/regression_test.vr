@@ -26,24 +26,10 @@
 // =============================================================================
 
 mount core.meta.attribute.{
-    Attribute, AttributeStyle, MetaAttributeValue, AttributeArg,
+    Attribute, MetaAttributeValue, AttributeArg,
     CfgPredicate, DeriveInfo, ReprInfo,
 };
-mount core.meta.span.{MetaSpan, SpanFlags};
-mount core.meta.token.{TokenStream};
 mount core.base.maybe.{Maybe};
-
-fn synthetic_span() -> MetaSpan {
-    MetaSpan {
-        id: 0,
-        hygiene: 0,
-        flags: SpanFlags { is_expansion: false, is_synthetic: true, is_hidden: false },
-    }
-}
-
-fn empty_ts() -> TokenStream {
-    TokenStream { tokens: List.new(), span: synthetic_span() }
-}
 
 // =============================================================================
 // Section 1: AttributeArg.positional / .named static-ctor collision
@@ -90,13 +76,7 @@ fn regression_attribute_arg_named_is_named() {
 @ignore
 @test
 fn regression_attribute_is_builtin_const_slice_crash() {
-    let a = Attribute {
-        name: Text.from("inline"),
-        style: AttributeStyle.Word,
-        args: List.new(),
-        tokens: empty_ts(),
-        span: synthetic_span(),
-    };
+    let a = Attribute.simple(Text.from("inline"));
     assert(a.is_builtin());
 }
 
@@ -108,17 +88,9 @@ fn regression_attribute_is_builtin_const_slice_crash() {
 @ignore
 @test
 fn regression_attribute_has_arg_maybe_eq_oob() {
-    let a = Attribute {
-        name: Text.from("cfg"),
-        style: AttributeStyle.Call,
-        args: [AttributeArg {
-            name: Maybe.Some(Text.from("target_os")),
-            value: MetaAttributeValue.string(Text.from("linux")),
-            span: synthetic_span(),
-        }],
-        tokens: empty_ts(),
-        span: synthetic_span(),
-    };
+    let a = Attribute.with_args(Text.from("cfg"), [
+        AttributeArg.named(Text.from("target_os"), MetaAttributeValue.string(Text.from("linux"))),
+    ]);
     assert(a.has_arg(Text.from("target_os")));
 }
 
@@ -129,17 +101,9 @@ fn regression_attribute_has_arg_maybe_eq_oob() {
 @ignore
 @test
 fn regression_attribute_get_named_arg_hangs() {
-    let a = Attribute {
-        name: Text.from("cfg"),
-        style: AttributeStyle.Call,
-        args: [AttributeArg {
-            name: Maybe.Some(Text.from("k")),
-            value: MetaAttributeValue.string(Text.from("v")),
-            span: synthetic_span(),
-        }],
-        tokens: empty_ts(),
-        span: synthetic_span(),
-    };
+    let a = Attribute.with_args(Text.from("cfg"), [
+        AttributeArg.named(Text.from("k"), MetaAttributeValue.string(Text.from("v"))),
+    ]);
     assert(a.get_named_arg(Text.from("k")) is Some);
 }
 
@@ -156,16 +120,10 @@ fn regression_attribute_get_named_arg_hangs() {
 @ignore
 @test
 fn regression_attribute_as_ident_list_collect_from_iter() {
-    let a = Attribute {
-        name: Text.from("derive"),
-        style: AttributeStyle.Call,
-        args: [
-            AttributeArg { name: Maybe.None, value: MetaAttributeValue.ident(Text.from("Clone")), span: synthetic_span() },
-            AttributeArg { name: Maybe.None, value: MetaAttributeValue.ident(Text.from("Eq")), span: synthetic_span() },
-        ],
-        tokens: empty_ts(),
-        span: synthetic_span(),
-    };
+    let a = Attribute.with_args(Text.from("derive"), [
+        AttributeArg.positional(MetaAttributeValue.ident(Text.from("Clone"))),
+        AttributeArg.positional(MetaAttributeValue.ident(Text.from("Eq"))),
+    ]);
     assert_eq(a.as_ident_list().len(), 2);
 }
 
@@ -194,7 +152,7 @@ fn regression_aot_meta_value_as_ident_some() {
 @ignore
 @test
 fn regression_aot_arg_as_string_some() {
-    let a = AttributeArg { name: Maybe.None, value: MetaAttributeValue.string(Text.from("linux")), span: synthetic_span() };
+    let a = AttributeArg.positional(MetaAttributeValue.string(Text.from("linux")));
     assert(a.as_string() is Some);
 }
 
@@ -204,16 +162,10 @@ fn regression_aot_arg_as_string_some() {
 @ignore
 @test
 fn regression_aot_attr_nonempty_arg_count() {
-    let a = Attribute {
-        name: Text.from("derive"),
-        style: AttributeStyle.Call,
-        args: [
-            AttributeArg { name: Maybe.None, value: MetaAttributeValue.ident(Text.from("Clone")), span: synthetic_span() },
-            AttributeArg { name: Maybe.None, value: MetaAttributeValue.ident(Text.from("Eq")), span: synthetic_span() },
-        ],
-        tokens: empty_ts(),
-        span: synthetic_span(),
-    };
+    let a = Attribute.with_args(Text.from("derive"), [
+        AttributeArg.positional(MetaAttributeValue.ident(Text.from("Clone"))),
+        AttributeArg.positional(MetaAttributeValue.ident(Text.from("Eq"))),
+    ]);
     assert(a.has_args());
     assert_eq(a.arg_count(), 2);
 }
@@ -224,13 +176,9 @@ fn regression_aot_attr_nonempty_arg_count() {
 @ignore
 @test
 fn regression_aot_cfg_from_attribute_recognizes() {
-    let a = Attribute {
-        name: Text.from("cfg"),
-        style: AttributeStyle.Call,
-        args: [AttributeArg { name: Maybe.None, value: MetaAttributeValue.ident(Text.from("unix")), span: synthetic_span() }],
-        tokens: empty_ts(),
-        span: synthetic_span(),
-    };
+    let a = Attribute.with_args(Text.from("cfg"), [
+        AttributeArg.positional(MetaAttributeValue.ident(Text.from("unix"))),
+    ]);
     assert(CfgPredicate.from_attribute(&a) is Some);
 }
 
@@ -240,13 +188,9 @@ fn regression_aot_cfg_from_attribute_recognizes() {
 @ignore
 @test
 fn regression_aot_repr_from_attribute_recognizes() {
-    let a = Attribute {
-        name: Text.from("repr"),
-        style: AttributeStyle.Call,
-        args: [AttributeArg { name: Maybe.None, value: MetaAttributeValue.ident(Text.from("C")), span: synthetic_span() }],
-        tokens: empty_ts(),
-        span: synthetic_span(),
-    };
+    let a = Attribute.with_args(Text.from("repr"), [
+        AttributeArg.positional(MetaAttributeValue.ident(Text.from("C"))),
+    ]);
     assert(ReprInfo.from_attribute(&a) is Some);
 }
 
@@ -256,10 +200,11 @@ fn regression_aot_repr_from_attribute_recognizes() {
 @ignore
 @test
 fn regression_aot_derive_info_derives_membership() {
-    let di = DeriveInfo {
-        derives: [Text.from("Clone"), Text.from("Debug")],
-        span: synthetic_span(),
-    };
+    let attr = Attribute.with_args(Text.from("derive"), [
+        AttributeArg.positional(MetaAttributeValue.ident(Text.from("Clone"))),
+        AttributeArg.positional(MetaAttributeValue.ident(Text.from("Debug"))),
+    ]);
+    let di = DeriveInfo.from_attribute(&attr).unwrap();
     assert(di.derives(Text.from("Clone")));
     assert(!di.derives(Text.from("Hash")));
 }
