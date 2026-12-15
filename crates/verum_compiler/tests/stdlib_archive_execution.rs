@@ -272,7 +272,62 @@ fn supervisor_constructors_use_declared_ownership() {
 }
 
 #[test]
-#[ignore = "T5310: YieldNow.poll is unresolved when awaiting the imported constructor"]
+fn imported_future_constructor_retains_its_hidden_poll_signature() {
+    use verum_vbc::{bytecode::decode_instructions, instruction::Instruction};
+
+    // No source reference to the type, poll method, driver or protocol.
+    let source = r#"
+        module app;
+        mount core.async.task.yield_now;
+        async fn main() -> Int { yield_now().await; 23 }
+    "#;
+    let module = compile_from_archive(source);
+    let main = module
+        .get_function(module.find_function_by_name("app.main").unwrap())
+        .unwrap();
+    let poll = module
+        .find_function_by_name("core.async.task.YieldNow.poll")
+        .unwrap();
+    let start = main.bytecode_offset as usize;
+    let code = decode_instructions(&module.bytecode[start..start + main.bytecode_length as usize])
+        .unwrap();
+    assert!(code.iter().any(|op| match op {
+        Instruction::Call { func_id, args, .. } => {
+            module.resolved_function_id(*func_id) == poll && args.count == 2
+        }
+        _ => false,
+    }));
+    assert_eq!(execute_main(module), 23);
+
+    // Model a hidden method and remove its remapped context witness.
+    // Slot, body and ABI parameters alone must not authorize dispatch.
+    let archive = selected_archive();
+    let app = Parser::new(source).parse_module().unwrap();
+    let mut codegen = VbcCodegen::with_config(CodegenConfig::new("app"));
+    ArchiveCtxCache::new(&archive)
+        .apply_lazy_with_types(&mut codegen, &app, &[])
+        .unwrap();
+    codegen.collect_unit_declarations(&[&app]).unwrap();
+    codegen.resolve_pending_imports();
+    let id = codegen
+        .lookup_archive_function_name("core.async.task.YieldNow.poll")
+        .unwrap();
+    let ctx = codegen.ctx_mut();
+    ctx.functions.retain(|_, info| info.id != id);
+    let parameters = ctx.semantic_fn_params.get_mut(&id).unwrap();
+    assert!(parameters[1].take().is_some());
+    let error = codegen
+        .compile_unit_items(&[&app], ItemFailurePolicy::Strict)
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("has no callable poll declaration"),
+        "{error}"
+    );
+}
+
+#[test]
 fn supervisor_acknowledges_each_child_generation_before_shutdown() {
     let source = r#"
         module app;
@@ -299,20 +354,53 @@ fn supervisor_acknowledges_each_child_generation_before_shutdown() {
         }
         fn make_worker() -> Worker { Worker { pending: true } }
 
+        // A yield lets another task run. It does not join that task or
+        // guarantee that child_exited has already published the final state.
+        async fn acknowledged(handle: &SupervisorHandle, expected: Int, budget: Int) -> Bool {
+            let mut attempts = 0;
+            while attempts < budget {
+                yield_now().await;
+                let status = handle.status();
+                if status.child_count != 1 { return false; }
+                if status.running_count == 0 {
+                    return POLLS.load(MemoryOrdering.SeqCst) == expected;
+                }
+                attempts = attempts + 1;
+            }
+            false
+        }
+
+        type Blocked is { token: Int };
+        implement Future for Blocked {
+            type Output = Int;
+            fn poll(&mut self, _cx: &mut Context) -> Poll<Int> { Poll.Pending }
+        }
+        fn make_blocked() -> Blocked { Blocked { token: 0 } }
+
         async fn main() -> Int {
             let supervisor = SupervisorHandle.new(SupervisorConfig.one_for_one("workers"));
             let child = supervisor.supervise<Worker, Int>(make_worker, ChildSpec.temporary("test")).await.unwrap();
-            yield_now().await;
+            assert(acknowledged(&supervisor, 2, 64).await, "first generation did not finish");
             assert_eq(POLLS.load(MemoryOrdering.SeqCst), 2);
             let status = supervisor.status();
             assert_eq(status.child_count, 1);
             assert_eq(status.running_count, 0);
+            assert(!acknowledged(&supervisor, 4, 2).await, "stale completion satisfied the restart");
             supervisor.restart(child).await.unwrap();
-            yield_now().await;
+            assert(acknowledged(&supervisor, 4, 64).await, "second generation did not finish");
+            assert_eq(supervisor.status().running_count, 0);
             assert_eq(POLLS.load(MemoryOrdering.SeqCst), 4);
             supervisor.terminate(child).await.unwrap();
             supervisor.terminate(child).await.unwrap();
             assert_eq(supervisor.status().running_count, 0);
+
+            let other = SupervisorHandle.new(SupervisorConfig.one_for_one("blocked"));
+            let pending = other.supervise<Blocked, Int>(make_blocked, ChildSpec.temporary("pending")).await.unwrap();
+            assert(!acknowledged(&other, 4, 4).await, "a pending generation appeared complete");
+            assert_eq(other.status().running_count, 1);
+            other.terminate(pending).await.unwrap();
+            assert_eq(other.status().running_count, 0);
+            other.shutdown().await.unwrap();
 
             supervisor.shutdown().await.unwrap();
             supervisor.shutdown().await.unwrap();

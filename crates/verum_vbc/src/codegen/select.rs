@@ -105,7 +105,7 @@ impl VbcCodegen {
             .as_ref()
             .and_then(|owner| self.ctx.lookup_function_in_scope(&format!("{owner}.poll")));
         let local = self.ctx.lookup_function_in_scope(&format!("{leaf}.poll"));
-        let (method, nominal, mut bindings) = [canonical, local]
+        let published = [canonical, local]
             .into_iter()
             .flatten()
             .filter_map(|method| {
@@ -135,12 +135,14 @@ impl VbcCodegen {
                     .then(|| (method, nominal, bindings))
             })
             .min_by_key(|(method, _, _)| crate::stub_ranges::is_stub_id(method.id.0))
-            .map(|(method, nominal, bindings)| (method.clone(), nominal, bindings))
-            .ok_or_else(|| {
-                CodegenError::internal(format!(
+            .map(|(method, nominal, bindings)| (method.clone(), nominal, bindings));
+        let Some((method, nominal, mut bindings)) = published else {
+            let (output, nominal, target) = self.retained_future_poll(&future_type)
+                .ok_or_else(|| CodegenError::internal(format!(
                     "Future `{name}` has no callable poll declaration for its instantiated receiver"
-                ))
-            })?;
+                )))?;
+            return self.declared_poll_call(future_type, output, expected, nominal, target).map(Some);
+        };
         // With open arguments the implementation declares which protocol owns
         // each nested member. Discharge its bounds in the caller's scope.
         let output_type = if crate::mono::is_concrete_type(&future_type) {
@@ -176,6 +178,71 @@ impl VbcCodegen {
             })?;
         let target = PollTarget::Function { id: method.id.0, arguments: type_args };
         self.declared_poll_call(future_type, output_type, expected, nominal, target).map(Some)
+    }
+
+    /// An implicit operation is not a source import. Lazy archive linking can
+    /// retain an implementation slot and its complete callable declaration
+    /// without publishing the method in the caller's lexical name table.
+    fn retained_future_poll(
+        &mut self,
+        future: &TypeRef,
+    ) -> Maybe<(TypeRef, TypeId, PollTarget)> {
+        let protocol = self.nominal_protocol_role(future, WellKnownProtocol::Future)?;
+        let members = self.implementation_member_names(self.type_by_id(protocol), std::iter::empty()).ok()?;
+        let slot = members.iter().position(|member| member.as_str() == "poll")?;
+        let mut budget = crate::types::MAX_TYPE_REF_NODES;
+        let (Some(id), output) = self.proven_member_and_method(
+            future, protocol, &[], "Output", Some(slot), 0, &mut budget,
+        )? else { return None; };
+        let declaration = self.declared_callable_descriptors.get(&id)?;
+        let source = declaration.source_signature.as_ref()?;
+        // The slot was relocated from this particular implementation, not
+        // any method with a compatible receiver and an identical spelling.
+        let owner = self.type_by_id(future.base_type_id()?)?;
+        let scope = declaration.source_definition?.implementation_scope?;
+        let mut rows = owner.protocols.iter().filter(|row| {
+            row.protocol.0 == protocol.0 && row.methods.get(slot) == Some(&id.0)
+        });
+        let application = rows.next()?.application.as_ref()?;
+        if application.scope != scope || !application.arguments.is_empty() || rows.next().is_some() {
+            return None;
+        }
+        if source.name.as_str() != "poll" || !source.is_method() || source.is_async
+            || !declaration.has_source_body || declaration.is_generator
+            || declaration.closure_capture_count.is_some() || !declaration.contexts.is_empty()
+            || declaration.parent_type != Some(owner.id)
+            || !self.functions.iter().any(|body| body.descriptor.id == id
+                && body.descriptor.source_definition == declaration.source_definition
+                && !body.instructions.is_empty())
+        {
+            return None;
+        }
+        let parameters = declaration.semantic_parameter_types()?;
+        if self.ctx.semantic_fn_params.get(&id)?.as_slice() != parameters { return None; }
+        let [Some(TypeRef::Reference { inner, mutability: Mutability::Mutable, tier: CbgrTier::Tier0 }), Some(context)] =
+            parameters else { return None; };
+        let mut bindings = crate::mono::TypeSubstitution::empty();
+        if !self.bind_source_declaration(inner, future, &mut bindings)
+            || &bindings.apply(declaration.source_receiver.as_ref()?).ok()? != future
+        {
+            return None;
+        }
+        let driver = self.ctx.lookup_function_in_scope("core.async.waker.Context.from_waker")?
+            .return_type.as_ref()?.clone();
+        let required = TypeRef::reference(driver, Mutability::Mutable, CbgrTier::Tier0);
+        if bindings.apply(context).ok()? != required { return None; }
+        let arguments = declaration.type_params.iter()
+            .map(|parameter| bindings.get(parameter.id).cloned())
+            .collect::<Option<List<_>>>()?;
+        let TypeRef::Instantiated { base, args } =
+            bindings.apply(declaration.semantic_return.as_ref()?).ok()? else { return None; };
+        if self.type_declaration_identity(self.type_by_id(base)?)?.as_str() != "core.async.poll.Poll"
+            || args.len() != 1
+            || self.runtime_member_witness(args[0].clone()) != self.runtime_member_witness(output.clone())
+        {
+            return None;
+        }
+        Some((output, base, PollTarget::Function { id: id.0, arguments }))
     }
 
     fn bound_future_poll(
