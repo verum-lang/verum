@@ -34,8 +34,11 @@ fn execute(source: &str) -> verum_vbc::interpreter::InterpreterResult<verum_vbc:
     let loaded = verum_vbc::deserialize::deserialize_module_validated(&wire).expect("inline array roundtrip");
     let run = |module: verum_vbc::VbcModule| {
         let entry = module.find_function_by_name("array_dispatch_test.probe").unwrap();
-        verum_vbc::interpreter::Interpreter::try_new_validated(verum_common::Shared::new(module).into_arc())?
-            .execute_function(entry)
+        let mut vm = verum_vbc::interpreter::Interpreter::try_new_validated(
+            verum_common::Shared::new(module).into_arc(),
+        )?;
+        vm.run_global_ctors()?;
+        vm.execute_function(entry)
     };
     let direct = run(module);
     let restored = run(loaded);
@@ -44,6 +47,27 @@ fn execute(source: &str) -> verum_vbc::interpreter::InterpreterResult<verum_vbc:
         restored.as_ref().map(|v| v.as_i64()).map_err(ToString::to_string),
     );
     restored
+}
+
+#[test]
+fn static_reads_require_declared_initialization_before_an_array_probe() {
+    use verum_vbc::interpreter::{Interpreter, InterpreterError};
+
+    let source = "static mut CALLS: Int = 41; fn probe() -> Int { unsafe { CALLS + 1 } }";
+    let module = compile(source).unwrap();
+    assert!(!module.global_ctors.is_empty());
+    let entry = module
+        .find_function_by_name("array_dispatch_test.probe")
+        .unwrap();
+    let mut uninitialized =
+        Interpreter::try_new_validated(verum_common::Shared::new(module).into_arc()).unwrap();
+    let error = uninitialized.execute_function(entry).unwrap_err();
+    assert!(
+        matches!(&error, InterpreterError::InvalidOperand { message }
+        if message.contains("program static slot") && message.contains("uninitialized")),
+        "{error}"
+    );
+    assert_eq!(execute(source).unwrap().as_i64(), 42);
 }
 
 #[test]
