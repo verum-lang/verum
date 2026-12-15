@@ -8,11 +8,8 @@
 //     that `decode_frame` / `encode_frame` / `decode_stream_type` read
 //     directly. Drift here silently breaks HTTP/3 interoperability.
 //
-//   * `@ignore`'d pins document the functional surface (encode/decode
-//     round-trips, QPACK static-table,
-//     WebTransport datagrams) — gated on a frame-codec mock harness or
-//     end-to-end QUIC fixture not yet present in `core-tests/`.
-//     See `audit.md §3.1` (H3-1) and `§3.2` (H3-2).
+//   * DATA, GOAWAY and control-stream tests exercise the public codecs
+//     on complete and incomplete input. Static QPACK lookup is separate.
 //
 // =============================================================================
 
@@ -124,10 +121,9 @@ fn regression_h3_error_code_qpack_decompression_failed_pinned_0x0200() {
 }
 
 // =============================================================================
-// Section 5: @ignore'd functional pins — H3-1 frame codec round-trip
+// Section 5: frame and control-stream codecs
 // =============================================================================
 
-@ignore("T5266: check DATA payload, exact wire bytes and truncation in both tiers")
 @test
 fn regression_h3_encode_decode_data_frame_round_trip() {
     let body: List<Byte> = [0x61_u8];
@@ -163,7 +159,6 @@ fn regression_h3_encode_decode_data_frame_round_trip() {
     }
 }
 
-@ignore("T5266: check GOAWAY payload width and rejection of trailing bytes")
 @test
 fn regression_h3_encode_decode_goaway_round_trip() {
     let f = H3Frame.GoawayFrame(42_u64);
@@ -183,7 +178,6 @@ fn regression_h3_encode_decode_goaway_round_trip() {
     assert(decode_frame(extra.as_slice(), 0) is Result.Err(H3FrameError.InvalidValue(_)));
 }
 
-@ignore("T5266: check stream prefix consumption and incomplete push ID")
 @test
 fn regression_h3_encode_decode_stream_type_control_round_trip() {
     let st = UniStreamType.ControlStream;
