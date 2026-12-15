@@ -40,12 +40,31 @@ struct CodegenSources {
 }
 
 impl<'s> CompilationPipeline<'s> {
-    /// Use the same entry owner for staged code, VBC signatures and entry selection.
-    pub(super) fn project_entry_owner(&self, entry: &Module) -> Maybe<Text> {
-        self.checked_project_entry.as_ref()
-            .filter(|(file, _)| *file == entry.file_id)
-            .map(|(_, owner)| owner.clone())
-            .or_else(|| VbcCodegen::resolve_full_module_path(entry, "").map(Into::into))
+    /// Keep the checked declaration owner. Runtime-only compilation and cache
+    /// replay skip type checking, so derive it from the requested source
+    /// snapshot under exactly the same project boundary and header rules.
+    pub(super) fn project_source_owner(&self, entry: &Module) -> Result<Maybe<Text>> {
+        if let Some((file, owner)) = &self.checked_project_entry
+            && *file == entry.file_id
+        {
+            return Ok(Some(owner.clone()));
+        }
+        if entry.is_script() {
+            return Ok(None);
+        }
+        let Some(source) = self.session.get_source(entry.file_id) else {
+            return Ok(None);
+        };
+        let Some(path) = &source.path else { return Ok(None); };
+        let absolute = path.canonicalize().or_else(|_| std::path::absolute(path))?;
+        Ok(Self::source_owner_for_path(entry, &absolute))
+    }
+
+    pub(super) fn source_owner_for_path(entry: &Module, path: &std::path::Path) -> Maybe<Text> {
+        let dir = path.parent()?;
+        let root = Self::nearest_manifest_root(dir).filter(|root| Self::owns_source_dir(root, dir))?;
+        let fallback = Self::project_module_path_for(root, &Self::project_prefix_for(root), path);
+        Some(crate::owned_source_semantics::declared_owner(entry, &fallback))
     }
 
     fn materialize_codegen_sources(
@@ -56,7 +75,10 @@ impl<'s> CompilationPipeline<'s> {
         use crate::meta::const_lowering::ConstLowering;
         let target = self.session.cfg_evaluator().config().clone();
         let mut units = vec![(
-            self.project_entry_owner(entry).map_or_else(|| "main".into(), |owner| owner.to_string()),
+            self.project_source_owner(entry)?
+                .map(|owner| owner.to_string())
+                .or_else(|| VbcCodegen::resolve_full_module_path(entry, ""))
+                .unwrap_or_else(|| "main".into()),
             self.session.get_source(entry.file_id).map(|source| source.name.to_string()).unwrap_or_else(|| "entry source".into()),
             entry.clone(),
         )];

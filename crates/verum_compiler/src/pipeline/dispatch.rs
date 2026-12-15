@@ -539,21 +539,14 @@ impl<'s> CompilationPipeline<'s> {
     /// Run interpreter mode
     /// Execute a pre-compiled VBC module against the given args.
     ///
-    /// Used by the script-mode persistent cache: on a cache hit the
-    /// runner deserialises the stored VBC bytes into a `VbcModule` and
-    /// calls this method, skipping every front-end phase (parse,
-    /// typecheck, verify, codegen) for a sub-millisecond cold start
-    /// of unchanged scripts.
-    ///
-    /// Behaviour matches `phase_interpret_with_args` post-compile —
-    /// builds a `VbcInterpreter`, resolves the entry function (`main`
-    /// with `__verum_script_main` fallback), executes with or without
-    /// the args list, and routes the terminal value through
-    /// `propagate_main_exit_code` for tier-parity with AOT.
+    /// A project cache hit parses only the requested source snapshot for
+    /// its declaration identity. Neither cache metadata nor sibling bytecode
+    /// selects that identity. Standalone bytecode keeps ordinary discovery.
     pub fn run_compiled_vbc(
         &mut self,
         vbc_module: std::sync::Arc<verum_vbc::module::VbcModule>,
         args: List<Text>,
+        project_file: Option<verum_ast::FileId>,
     ) -> Result<()> {
         self.session.clear_runtime_report();
         // Re-record the captured VBC so a subsequent
@@ -565,7 +558,22 @@ impl<'s> CompilationPipeline<'s> {
         // be compared against the one printed at compile time (T0737).
         super::vbc_codegen::trace_module_fingerprint(&vbc_module, "from-cache");
 
-        self.interpret_vbc(vbc_module, args, None)
+        let entry_name = if let Some(file) = project_file {
+            anyhow::ensure!(
+                self.phase_load_source()? == file,
+                "cached program does not belong to the requested source"
+            );
+            let entry = self.phase_parse(file)?;
+            let name = self.project_main_name(&entry)?;
+            anyhow::ensure!(
+                name.is_some() || entry.is_script(),
+                "no application entry selected for the requested project source"
+            );
+            name
+        } else {
+            None
+        };
+        self.interpret_vbc(vbc_module, args, entry_name.as_deref())
     }
 
     pub fn run_interpreter(&mut self, args: List<Text>) -> Result<()> {

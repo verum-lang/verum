@@ -687,12 +687,22 @@ fn run_script_interpreted(
     // future codegen-emitted permission asserts will encode the
     // resolved set into the bytecode.)
     let mut extra_flags = cache_flag_inputs(&options);
+    // Byte-identical files can select different project declarations and
+    // different sibling bodies. Bind the key to the requested source and
+    // its manifest, including renames that leave every source byte intact.
     let in_memory = stdin_source.is_some();
-    if in_memory {
-        // Identical editor buffers can mount different siblings in different projects.
+    let canonical = input.canonicalize().or_else(|_| std::path::absolute(input))?;
+    let manifest = CompilationPipeline::source_project_manifest(&canonical);
+    let kind = if in_memory { "stdin" } else { "file" };
+    extra_flags.push(format!(
+        "{kind}-entry={}",
+        hex::encode(canonical.as_os_str().as_encoded_bytes())
+    ));
+    if let Some(path) = &manifest {
         extra_flags.push(format!(
-            "stdin-entry={}",
-            hex::encode(input.as_os_str().as_encoded_bytes())
+            "project-manifest={}:{}",
+            hex::encode(path.as_os_str().as_encoded_bytes()),
+            crate::script::cache::dep_hash(&std::fs::read(path)?),
         ));
     }
     // T0523: the stdlib the script will execute against is a cache-key
@@ -791,12 +801,15 @@ fn run_script_interpreted(
     let mut session = Session::new(options);
     // Both compilation and CBGR source locations use the snapshot that determined
     // the permissions and cache identity, including when running cached bytecode.
-    if cached.is_none() || runtime_report.is_some() {
+    let project_file = if cached.is_none() || runtime_report.is_some() || manifest.is_some() {
         let source = std::str::from_utf8(&ctx.source)
             .map_err(|error| CliError::Custom(format!("Script source is not UTF-8: {error}")))?;
-        session.load_source_string(source, input.to_path_buf())
+        let file = session.load_source_string(source, input.to_path_buf())
             .map_err(|error| CliError::Custom(format!("Load script snapshot: {error}")))?;
-    }
+        manifest.is_some().then_some(file)
+    } else {
+        None
+    };
     if let Some(policy) = permission_policy {
         session.set_script_permission_policy(policy);
     }
@@ -805,7 +818,9 @@ fn run_script_interpreted(
     }
     if let Some(entry) = cached {
         ui::status("Running", &format!("{} (cached VBC)", input.display()));
-        let exit_code = execute_cached_vbc(session, args, &entry.vbc, timings, runtime_report)?;
+        let exit_code = execute_cached_vbc(
+            session, args, &entry.vbc, project_file, timings, runtime_report,
+        )?;
         drop(_source_snapshots);
         if let Some(code) = exit_code {
             std::process::exit(code);
@@ -902,14 +917,15 @@ fn run_script_interpreted(
 }
 
 /// Cache-hit fast-path: deserialise the stored VBC and run via the
-/// pipeline's `run_compiled_vbc` entry, which skips every front-end
-/// phase. The interpreter still applies all runtime semantics —
+/// pipeline's `run_compiled_vbc` entry, which skips type checking
+/// and code generation while retaining the requested project declaration. The interpreter still applies all runtime semantics —
 /// CBGR, refinement asserts, intrinsic dispatch — so a cached run is
 /// observationally identical to a fresh compile.
 fn execute_cached_vbc(
     mut session: Session,
     args: List<Text>,
     vbc_bytes: &[u8],
+    project_file: Option<verum_ast::FileId>,
     timings: bool,
     mut runtime_report: Option<crate::runtime_diagnostics::ReportFile>,
 ) -> Result<Option<i32>, CliError> {
@@ -935,7 +951,7 @@ fn execute_cached_vbc(
     let _ = vbc_module.resolve_protocol_dispatch();
     let result = {
         let mut pipeline = CompilationPipeline::new(&mut session);
-        pipeline.run_compiled_vbc(std::sync::Arc::new(vbc_module), args)
+        pipeline.run_compiled_vbc(std::sync::Arc::new(vbc_module), args, project_file)
     };
     let reported = runtime_report
         .as_mut()

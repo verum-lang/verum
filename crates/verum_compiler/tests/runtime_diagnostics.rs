@@ -71,7 +71,7 @@ fn runtime_capture_preserves_constructor_failures_with_and_without_arguments() {
             runtime_diagnostics: true,
             ..Default::default()
         });
-        let result = CompilationPipeline::new(&mut session).run_compiled_vbc(module(true), args);
+        let result = CompilationPipeline::new(&mut session).run_compiled_vbc(module(true), args, None);
         assert!(result.unwrap_err().to_string().contains("global_ctors"));
         let report = session.take_runtime_report().unwrap();
         assert!(!report.truncated);
@@ -96,7 +96,7 @@ fn new_requests_cannot_reuse_prior_observations() {
     for count in [0, 2] {
         let args = (0..count).map(|_| Text::from("arg")).collect();
         CompilationPipeline::new(&mut session)
-            .run_compiled_vbc(module(false), args)
+            .run_compiled_vbc(module(false), args, None)
             .unwrap();
         assert_eq!(session.take_exit_code(), Some(42));
         let report = session.take_runtime_report().unwrap();
@@ -106,7 +106,7 @@ fn new_requests_cannot_reuse_prior_observations() {
     // The shared application-entry contract requires zero parameters.
     // Rejection before dispatch must not retain a previous successful report.
     CompilationPipeline::new(&mut session)
-        .run_compiled_vbc(module(false), List::new())
+        .run_compiled_vbc(module(false), List::new(), None)
         .unwrap();
     let mut invalid_entry = Arc::unwrap_or_clone(module(false));
     invalid_entry.functions[0].params.push(ParamDescriptor {
@@ -114,12 +114,12 @@ fn new_requests_cannot_reuse_prior_observations() {
         ..Default::default()
     });
     let error = CompilationPipeline::new(&mut session)
-        .run_compiled_vbc(Arc::new(invalid_entry), List::new())
+        .run_compiled_vbc(Arc::new(invalid_entry), List::new(), None)
         .unwrap_err();
     assert!(error.to_string().contains("No main function"));
     assert!(session.take_runtime_report().is_none());
     CompilationPipeline::new(&mut session)
-        .run_compiled_vbc(module(false), List::new())
+        .run_compiled_vbc(module(false), List::new(), None)
         .unwrap();
     assert!(
         CompilationPipeline::new(&mut session)
@@ -128,7 +128,7 @@ fn new_requests_cannot_reuse_prior_observations() {
     );
     assert!(session.take_runtime_report().is_none());
     CompilationPipeline::new(&mut session)
-        .run_compiled_vbc(module(false), List::new())
+        .run_compiled_vbc(module(false), List::new(), None)
         .unwrap();
     assert!(
         CompilationPipeline::new(&mut session)
@@ -156,7 +156,7 @@ fn actual_entry_retains_a_detached_task_failure_in_the_same_measurement_capture(
         Instruction::Ret { value: Reg(0) },
     ]);
     let mut session = Session::new(CompilerOptions { runtime_diagnostics: true, ..Default::default() });
-    CompilationPipeline::new(&mut session).run_compiled_vbc(Arc::new(module), List::new()).unwrap();
+    CompilationPipeline::new(&mut session).run_compiled_vbc(Arc::new(module), List::new(), None).unwrap();
     assert_eq!(session.take_exit_code(), Some(0));
     let report = session.take_runtime_measurements().unwrap();
     assert!(report.async_tasks.validate());
@@ -188,6 +188,69 @@ fn cached_program_reads_the_invocation_from_its_zero_argument_entry() {
         ..Default::default()
     });
     let args = ["", "--", "file.vr"].map(Text::from).into_iter().collect();
-    CompilationPipeline::new(&mut session).run_compiled_vbc(Arc::new(wire), args).unwrap();
+    CompilationPipeline::new(&mut session).run_compiled_vbc(Arc::new(wire), args, None).unwrap();
     assert_eq!(session.take_exit_code(), Some(73));
+}
+
+#[test]
+fn compiled_replay_uses_the_requested_snapshot_and_preserves_anonymous_ambiguity() {
+    let mut module = VbcModule::new("project".into());
+    for (name, value) in [("app.first.main", 17), ("app.second.main", 42)] {
+        add_function(
+            &mut module,
+            name,
+            &[
+                Instruction::LoadSmallI { dst: Reg(0), value },
+                Instruction::Ret { value: Reg(0) },
+            ],
+        );
+    }
+    let module = Arc::new(module);
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("verum.toml"),
+        "[cog]\nname=\"app\"\nversion=\"0.1.0\"\nedition=\"2026\"\n",
+    )
+    .unwrap();
+    let input = root.path().join("first.vr");
+    let mut session = Session::new(CompilerOptions {
+        input: input.clone(),
+        ..Default::default()
+    });
+    let error = CompilationPipeline::new(&mut session)
+        .run_compiled_vbc(module.clone(), List::new(), None)
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("ambiguous entry point"),
+        "{error}"
+    );
+    for (header, code) in [("", 17), ("module app.second;", 42)] {
+        let source = format!("{header}\nfn main() -> Int {{ {code} }}");
+        let file = session.load_source_string(&source, input.clone()).unwrap();
+        CompilationPipeline::new(&mut session)
+            .run_compiled_vbc(module.clone(), List::new(), Some(file))
+            .unwrap();
+        assert_eq!(session.take_exit_code(), Some(code));
+    }
+    for (source, diagnostic) in [
+        ("module app.missing; fn main() {}", "No main function"),
+        (
+            "fn helper() {}",
+            "No main function in the project entry source",
+        ),
+    ] {
+        let file = session.load_source_string(source, input.clone()).unwrap();
+        let error = CompilationPipeline::new(&mut session)
+            .run_compiled_vbc(module.clone(), List::new(), Some(file))
+            .unwrap_err();
+        assert!(error.to_string().contains(diagnostic), "{error}");
+        assert_eq!(session.take_exit_code(), None);
+    }
+    let other = session
+        .load_source_string("fn main() {}", root.path().join("second.vr"))
+        .unwrap();
+    let error = CompilationPipeline::new(&mut session)
+        .run_compiled_vbc(module, List::new(), Some(other))
+        .unwrap_err();
+    assert!(error.to_string().contains("requested source"), "{error}");
 }

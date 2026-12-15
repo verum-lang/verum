@@ -459,17 +459,13 @@ impl<'s> CompilationPipeline<'s> {
             && let Some(file_path) = &source.path
         {
             let entry = file_path.canonicalize().or_else(|_| std::path::absolute(file_path))?;
-            current_module_path_str = if let Some(dir) = entry.parent()
-                && let Some(root) = Self::nearest_manifest_root(dir).filter(|root| Self::owns_source_dir(root, dir))
-            {
+            current_module_path_str = if let Some(owner) = Self::source_owner_for_path(module, &entry) {
                 project_entry = true;
-                Self::project_module_path_for(root, &Self::project_prefix_for(root), &entry)
+                owner.to_string()
             } else {
-                verum_modules::ModulePath::for_source_file(&src_root, "", &entry).to_string()
+                let fallback = verum_modules::ModulePath::for_source_file(&src_root, "", &entry);
+                crate::owned_source_semantics::declared_owner(module, &fallback.to_string()).to_string()
             };
-            current_module_path_str = crate::owned_source_semantics::declared_owner(
-                module, &current_module_path_str,
-            ).to_string();
             let path = verum_modules::ModulePath::from_str(&current_module_path_str);
             // Declaration authority cannot let a differently named file replace
             // an already loaded source unit under the same explicit owner.

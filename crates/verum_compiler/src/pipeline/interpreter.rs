@@ -300,12 +300,22 @@ impl<'s> CompilationPipeline<'s> {
     /// can also contain a callable main. Competing declarations of the very
     /// same symbol are refused before their names could lose source identity.
     pub(super) fn project_main_name(&self, entry: &Module) -> Result<Option<String>> {
-        if self.session.cog_resolver().is_none()
-            || !self.input_belongs_to_a_cog()
-            || entry.is_script()
-        {
+        if entry.is_script() {
             return Ok(None);
         }
+        // Directory discovery may pick a library file just to load the graph.
+        // That fallback is not a request to run the first main in that file.
+        let input = &self.session.options().input;
+        if input.is_dir() && !input.join("main.vr").try_exists()? {
+            return Ok(None);
+        }
+        let owner = match self.project_source_owner(entry)? {
+            Some(owner) => Some(owner),
+            None if self.session.cog_resolver().is_some() && self.input_belongs_to_a_cog() => {
+                verum_vbc::codegen::VbcCodegen::resolve_full_module_path(entry, "").map(Into::into)
+            }
+            None => return Ok(None),
+        };
         use verum_ast::ItemKind;
         fn mains(module: &Module) -> impl Iterator<Item = &verum_ast::FunctionDecl> {
             module.items.iter().filter_map(|item| match &item.kind {
@@ -329,7 +339,6 @@ impl<'s> CompilationPipeline<'s> {
             main.body.is_some(),
             "No main function body in the project entry source"
         );
-        let owner = self.project_entry_owner(entry);
         let name = owner
             .as_ref()
             .map_or_else(|| "main".into(), |path| format!("{path}.main"));
@@ -346,7 +355,7 @@ impl<'s> CompilationPipeline<'s> {
         Ok(Some(name))
     }
 
-    /// A project with installed dependencies supplies its source declaration.
+    /// A checked project supplies its source declaration.
     /// Scripts use their generated wrapper. Other standalone modules use
     /// ordinary VBC application entry discovery.
     pub(super) fn find_main_function_id(
@@ -367,11 +376,7 @@ impl<'s> CompilationPipeline<'s> {
             }
             verum_vbc::module::EntryMain::Ambiguous { candidates } => {
                 Err(anyhow::anyhow!(
-                    "ambiguous entry point: {} candidates: {}.\n\
-                     A file without a `module` header contributes an \
-                     unqualified `main`, so several such files in one \
-                     project are indistinguishable. Give each file a \
-                     `module` header, or keep one entry point per project.",
+                    "ambiguous entry point: {} candidates: {}. Select a single application entry.",
                     candidates.len(),
                     candidates.join(", ")
                 ))
