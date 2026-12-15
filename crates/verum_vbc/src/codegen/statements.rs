@@ -1169,29 +1169,22 @@ impl VbcCodegen {
             }
         }
 
-        // Check if this is a byte array type - if so, use specialized byte array allocation
-        // This ensures memory intrinsics like memset/memcpy work correctly.
-        // Size comes from the `: [Byte; N]` annotation when present, else from
-        // a byte-suffixed repeat literal (`[0_u8; N]`) — the suffix alone is
-        // enough to pack, so an unannotated byte scratch buffer no longer
-        // falls through to a List backing (T0308 / T0608).
-        let layout = self.declared_packed_array(ty)?;
-        let byte_array_size = match (layout, ty, value) {
-            (Some((count, 1, _)), _, _) => Some(count),
-            (None, None, Some(expr)) => self.detect_byte_array_from_repeat_value(expr)?,
-            _ => None,
+        // Materialize array literals here. Calls, paths and field accesses
+        // keep the storage selected by their producer. A byte suffix can
+        // establish a packed repeat even without an explicit annotation.
+        let layout = match (self.declared_packed_array(ty)?, ty, value) {
+            (None, None, Some(expr)) => self.detect_byte_array_from_repeat_value(expr)?
+                .map(|count| (count, 1, false)),
+            (layout, _, _) => layout,
         };
-        if let (Some(count), Some(expr)) = (byte_array_size, value) {
-            use verum_ast::{ArrayExpr, ExprKind};
-            let fill = match &expr.kind {
-                ExprKind::Array(ArrayExpr::Repeat { value, .. }) => Some((Some(value.as_ref()), None)),
-                ExprKind::Array(ArrayExpr::List(elements)) => Some((None, Some(elements))),
-                _ if self.get_typed_array_init_value(expr) == Some(0) => Some((None, None)),
+        if let (Some((count, width, float)), Some(expr)) = (layout, value) {
+            let literal = match &expr.kind {
+                verum_ast::ExprKind::Array(array) => Some(array),
                 _ => None,
             };
-            if let Some((repeat, elements)) = fill {
-                // Resolve the initializer before introducing a possibly shadowing name.
-                // The packed layout alone cannot distinguish Byte from Int8.
+            if literal.is_some() || (width == 1 && Self::is_zeroed_byte_initializer(expr)) {
+                // Resolve the seed before introducing a shadowing binding.
+                // Layout alone cannot distinguish Byte from Int8.
                 let inferred = if ty.is_none() {
                     self.declared_expression_result(expr, None, 0, 0)
                 } else {
@@ -1199,177 +1192,23 @@ impl VbcCodegen {
                 };
                 let count_reg = self.ctx.alloc_temp();
                 self.ctx.emit(Instruction::LoadI { dst: count_reg, value: count as i64 });
-                let result = self.emit_packed_array_alloc(1, false, count_reg, repeat, elements)?;
+                let packed = crate::array_storage::PackedElement { width, float };
+                let result = self.emit_packed_array_alloc(packed, count_reg, literal)?;
                 self.ctx.free_temp(count_reg);
                 self.compile_pattern_bind(pattern, result)?;
                 if let verum_ast::PatternKind::Ident { name, .. } = &pattern.kind {
                     if let Some(declared) = inferred {
                         self.publish_resolved_binding_type(name.as_str(), &declared);
                     }
-                    self.ctx.mark_byte_array_var(&name.name);
+                    if width == 1 {
+                        self.ctx.mark_byte_array_var(&name.name);
+                    } else {
+                        self.ctx.mark_typed_array_var(&name.name, width, float);
+                    }
                     self.ctx.set_fixed_array_count(&name.name, count);
                 }
                 return Ok(None);
             }
-        }
-
-        // Check if this is a typed array type (non-byte) - if so, use specialized typed array allocation
-        // This enables memory intrinsics like memcpy to work correctly with [UInt64; N] arrays
-        if let Some((count, elem_size, is_float)) = layout
-            && elem_size > 1
-            && let Some(expr) = value
-            // ONLY a literal array. See the block comment below.
-            && matches!(&expr.kind, verum_ast::ExprKind::Array(_))
-        {
-            // THIS PATH MATERIALISES THE ARRAY ITSELF, so it may only
-            // run for an initialiser it can actually read: a repeat
-            // literal `[v; N]` or a list literal `[a, b, c]`. Anything
-            // else — a call, a path, a field — must compile normally,
-            // because the array it produces is the one the program
-            // means.
-            //
-            // Without this guard the branch allocated a fresh array of
-            // the annotated length filled with `init_value.unwrap_or(0)`
-            // and bound the pattern to THAT, discarding the initialiser
-            // (T1122). Measured:
-            //
-            //     let a: [Int;3] = three();   a[0] was 0
-            //     let a          = three();   a[0] is  1
-            //
-            // The length was right, indexing was right, and writing then
-            // reading worked — only the initial VALUES were gone, which
-            // is why it read as a numeric-decode bug. It is not: Bool,
-            // Text and Byte arrays were unaffected simply because
-            // `detect_typed_array_type` does not claim them.
-            // Check for repeat syntax [value; N] or list syntax [a, b, c, ...]
-            let init_value = self.get_typed_array_init_value(expr);
-
-            // Allocate typed array
-            let result = self.ctx.alloc_temp();
-            let count_reg = self.ctx.alloc_temp();
-            let init_reg = self.ctx.alloc_temp();
-
-            // Load count
-            self.ctx.emit(Instruction::LoadI {
-                dst: count_reg,
-                value: count as i64,
-            });
-
-            // Load init value (default to 0 if not provided)
-            let init_val = init_value.unwrap_or(0);
-            self.ctx.emit(Instruction::LoadI {
-                dst: init_reg,
-                value: init_val,
-            });
-
-            // Emit NewTypedArray instruction via FfiExtended
-            // Format: dst:reg, count:reg, elem_size:u8, init:reg
-            //
-            // TYPED-ARRAY-FLOAT-1 (#28): a `[Float; N]` array carries the
-            // same byte width as `[Int; N]` (8) but must be stamped with the
-            // float-typed heap `TypeId` so the read path decodes via
-            // `from_f64`. Bit 0x80 of the elem_size byte marks float; the
-            // interpreter's `NewTypedArray` masks it back off for the stride.
-            // Only THIS operand is flagged — `mark_typed_array_var` and every
-            // `TypedArrayStore` keep the clean width (offset math stays correct
-            // and the store already unboxes floats via `to_bits`).
-            let elem_size_byte = if is_float {
-                (elem_size as u8) | 0x80
-            } else {
-                elem_size as u8
-            };
-            self.emit_packed_allocation(result, count_reg, init_reg, Some(elem_size_byte));
-
-            self.ctx.free_temp(count_reg);
-            self.ctx.free_temp(init_reg);
-
-            // Check if we need to fill with list values
-            if let Some(elements) = self.get_typed_array_literal_elements(expr) {
-                // Fill in the values using DerefMutRaw (fast path for all-literal arrays)
-                for (idx, elem_val) in elements.into_iter().enumerate() {
-                    let idx_reg = self.ctx.alloc_temp();
-                    let val_reg = self.ctx.alloc_temp();
-
-                    self.ctx.emit(Instruction::LoadI {
-                        dst: idx_reg,
-                        value: idx as i64,
-                    });
-                    self.ctx.emit(Instruction::LoadI {
-                        dst: val_reg,
-                        value: elem_val,
-                    });
-
-                    // TypedArrayStore: arr[idx] = val, UNBOXED to raw elem_size
-                    // bytes (TYPED-ARRAY-REPR-1 #27). Replaces the old
-                    // TypedArrayElementAddr + DerefMutRaw, which stored the FULL
-                    // NaN-boxed Value bits so the raw load read back garbage.
-                    self.emit_packed_store(result, idx_reg, val_reg, Some(elem_size as u8));
-
-                    self.ctx.free_temp(idx_reg);
-                    self.ctx.free_temp(val_reg);
-                }
-            } else if let verum_ast::ExprKind::Array(verum_ast::ArrayExpr::List(elements)) =
-                &expr.kind
-            {
-                // Slow path: compile each element expression and store at runtime
-                for (idx, elem_expr) in elements.iter().enumerate() {
-                    if let Some(val_reg) = self.compile_expr(elem_expr)? {
-                        let idx_reg = self.ctx.alloc_temp();
-
-                        self.ctx.emit(Instruction::LoadI {
-                            dst: idx_reg,
-                            value: idx as i64,
-                        });
-
-                        // TypedArrayStore: arr[idx] = val, UNBOXED (TYPED-ARRAY-
-                        // REPR-1 #27) — see the literal fast path above.
-                        self.emit_packed_store(result, idx_reg, val_reg, Some(elem_size as u8));
-
-                        self.ctx.free_temp(idx_reg);
-                        self.ctx.free_temp(val_reg);
-                    }
-                }
-            } else if is_float
-                && let verum_ast::ExprKind::Array(verum_ast::ArrayExpr::Repeat { value, .. }) =
-                    &expr.kind
-            {
-                // A `[floatv; N]` repeat: `get_typed_array_init_value` only
-                // recognizes integer literals, so `NewTypedArray` filled the
-                // slots with zero (a silent-wrong `[0.0; N]`). Compile the
-                // repeat value once and store it into every slot via
-                // `TypedArrayStore`, which unboxes the float to its IEEE-754
-                // bytes. Integer repeats keep the fast `NewTypedArray` fill
-                // (TYPED-ARRAY-FLOAT-1, #28).
-                if let Some(val_reg) = self.compile_expr(value)? {
-                    for idx in 0..count {
-                        let idx_reg = self.ctx.alloc_temp();
-                        self.ctx.emit(Instruction::LoadI {
-                            dst: idx_reg,
-                            value: idx as i64,
-                        });
-                        self.emit_packed_store(result, idx_reg, val_reg, Some(elem_size as u8));
-                        self.ctx.free_temp(idx_reg);
-                    }
-                    self.ctx.free_temp(val_reg);
-                }
-            }
-
-            // Bind to pattern
-            self.compile_pattern_bind(pattern, result)?;
-
-            // Mark the variable as a typed array (carry float-ness so the
-            // index read can emit TypedArrayLoad with the 0x80 flag — T0356).
-            if let verum_ast::PatternKind::Ident { name, .. } = &pattern.kind {
-                self.ctx.mark_typed_array_var(&name.name, elem_size, is_float);
-                // T1269: the COUNT as well, on the same footing as the
-                // byte-array path above. `NewTypedArray` allocates
-                // through the same headerless allocator, so `[Int; 5]`
-                // could not answer its own `.len()` at Tier 1 either —
-                // measured 0, with rc=0 and no diagnostic.
-                self.ctx.set_fixed_array_count(&name.name, count);
-            }
-
-            return Ok(None);
         }
 
         // Compile initializer if present.
@@ -1940,72 +1779,15 @@ impl VbcCodegen {
         Ok(Some((Self::checked_packed_count(count, width, ty.span)?, width, float)))
     }
 
-    /// Returns Some(value) for literal integers, None otherwise.
-    fn get_typed_array_init_value(&self, expr: &verum_ast::Expr) -> Option<i64> {
-        use verum_ast::ExprKind;
-        use verum_ast::literal::LiteralKind;
-        use verum_ast::ty::PathSegment;
-
-        // Check for uninit() or zeroed()
+    fn is_zeroed_byte_initializer(expr: &verum_ast::Expr) -> bool {
+        use verum_ast::{ExprKind, ty::PathSegment};
         if let ExprKind::Call { func, .. } = &expr.kind
             && let ExprKind::Path(path) = &func.kind
             && let Some(PathSegment::Name(ident)) = path.segments.last()
         {
-            let name = ident.as_str();
-            if name == "uninit" || name == "zeroed" {
-                return Some(0);
-            }
+            return matches!(ident.as_str(), "uninit" | "zeroed");
         }
-
-        // Check for [value; N] repeat syntax
-        if let ExprKind::Array(verum_ast::ArrayExpr::Repeat { value, .. }) = &expr.kind
-            && let ExprKind::Literal(lit) = &value.kind
-            && let LiteralKind::Int(int_lit) = &lit.kind
-        {
-            return Some(int_lit.value as i64);
-        }
-
-        None
-    }
-
-    /// Gets the literal values from a typed array list expression like [0x01020304, 0x05060708, ...].
-    /// Returns Some(Vec<i64>) if all elements are integer literals, None otherwise.
-    fn get_typed_array_literal_elements(&self, expr: &verum_ast::Expr) -> Option<Vec<i64>> {
-        use verum_ast::ExprKind;
-        use verum_ast::literal::LiteralKind;
-
-        if let ExprKind::Array(verum_ast::ArrayExpr::List(elements)) = &expr.kind {
-            let mut values = Vec::new();
-            for elem in elements.iter() {
-                match &elem.kind {
-                    ExprKind::Literal(lit) => {
-                        if let LiteralKind::Int(int_lit) = &lit.kind {
-                            values.push(int_lit.value as i64);
-                        } else {
-                            return None; // Non-integer literal
-                        }
-                    }
-                    ExprKind::Unary {
-                        op: verum_ast::UnOp::Neg,
-                        expr: inner,
-                    } => {
-                        // Handle negative literals: -N
-                        if let ExprKind::Literal(lit) = &inner.kind {
-                            if let LiteralKind::Int(int_lit) = &lit.kind {
-                                values.push(-(int_lit.value as i64));
-                            } else {
-                                return None;
-                            }
-                        } else {
-                            return None;
-                        }
-                    }
-                    _ => return None, // Non-literal element
-                }
-            }
-            return Some(values);
-        }
-        None
+        false
     }
 
     /// Compiles a let-else binding.

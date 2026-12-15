@@ -73,6 +73,118 @@ fn annotated_wide_array_repeats_keep_the_selected_array() {
     execute("fn main()->Int {let data:[Int;4]=[73;4]; let part=&data[..]; part[3]}");
 }
 #[test]
+fn packed_repeat_preserves_negative_seeds_and_independent_slots() {
+    execute(
+        r#"
+        fn main() -> Int {
+            let mut data: [Int; 2] = [-1; 2];
+            assert(data[0] == -1);
+            assert(data[1] == -1);
+            data[0] = 74;
+            data[0] + data[1]
+        }
+    "#,
+    );
+}
+
+#[test]
+fn packed_repeat_resolves_a_computed_seed_before_shadowing() {
+    execute(
+        r#"
+        fn main() -> Int {
+            let seed: Int = 77;
+            let seed: [Int; 3] = [seed - 4; 3];
+            assert(seed[0] == 73);
+            assert(seed[1] == 73);
+            seed[2]
+        }
+    "#,
+    );
+}
+
+#[test]
+fn packed_repeat_evaluates_a_call_once_even_at_zero_extent() {
+    execute(
+        r#"
+        fn next(calls: &mut Int) -> Int {
+            *calls = *calls + 1;
+            72 + *calls
+        }
+        fn main() -> Int {
+            let mut calls = 0;
+            let values: [Int; 4] = [next(&mut calls); 4];
+            assert(calls == 1);
+            assert(values[0] == 73);
+            assert(values[3] == 73);
+            let empty: [Int; 0] = [next(&mut calls); 0];
+            assert(calls == 2);
+            values[2] + empty.len()
+        }
+    "#,
+    );
+}
+
+#[test]
+fn packed_repeat_preserves_width_and_signedness() {
+    execute(
+        r#"
+        type Delta is Int16;
+        fn main() -> Int {
+            let seed: Delta = -3;
+            let narrow: [Delta; 2] = [seed; 2];
+            assert(narrow[0] as Int == -3);
+            let word: UInt32 = 76_u32;
+            let wide: [UInt32; 2] = [word; 2];
+            narrow[1] as Int + wide[1] as Int
+        }
+    "#,
+    );
+}
+
+#[test]
+fn packed_repeat_float_calls_do_not_expand_the_bytecode_per_slot() {
+    use verum_vbc::bytecode::decode_instructions;
+    use verum_vbc::instruction::{Instruction, MemSubOpcode};
+
+    let module = compile(
+        r#"
+        fn sample(calls: &mut Int) -> Float {
+            *calls = *calls + 1;
+            -1.25
+        }
+        fn main() -> Int {
+            let mut calls = 0;
+            let samples: [Float; 4096] = [sample(&mut calls); 4096];
+            assert(samples[0] == -1.25);
+            assert(samples[4095] == -1.25);
+            72 + calls
+        }
+    "#,
+    )
+    .unwrap();
+    let id = module.find_function_by_name("app.main").unwrap();
+    let main = module.functions.iter().find(|f| f.id == id).unwrap();
+    let start = main.bytecode_offset as usize;
+    let end = start + main.bytecode_length as usize;
+    let code = decode_instructions(&module.bytecode[start..end]).unwrap();
+    assert_eq!(
+        code.iter()
+            .filter(|op| matches!(op, Instruction::MemExtended { sub_op, .. }
+                if *sub_op == MemSubOpcode::TypedArrayStore.to_byte()))
+            .count(),
+        1
+    );
+    execute_image(module);
+}
+
+#[test]
+fn packed_repeat_rejects_an_unresolved_seed_even_at_zero_extent() {
+    let error = compile("fn main() -> Int { let empty: [Int; 0] = [missing_seed; 0]; 73 }")
+        .expect_err("a missing initializer must fail compilation");
+    assert!(error.to_string().contains("missing_seed"), "{error}");
+}
+
+#[test]
 fn annotated_wide_array_literals_keep_the_selected_array() {
     execute("fn main()->Int {let data:[Int;4]=[1,2,3,73]; let part=&data[..]; part[3]}");
 }

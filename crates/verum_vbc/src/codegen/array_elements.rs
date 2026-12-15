@@ -26,12 +26,10 @@ impl VbcCodegen {
             return self.compile_expr(expr);
         };
         let count = Self::checked_packed_count(length, 1, expr.span)?;
-        let (actual, repeat, items) = match &expr.kind {
-            ExprKind::Array(ArrayExpr::List(items)) => (Some(items.len()), None, Some(items)),
-            ExprKind::Array(ArrayExpr::Repeat { value, count }) => {
-                (self.checked_array_count(count, 1)?, Some(value.as_ref()), None)
-            }
-            _ => unreachable!(),
+        let ExprKind::Array(array) = &expr.kind else { unreachable!() };
+        let actual = match array {
+            ArrayExpr::List(items) => Some(items.len()),
+            ArrayExpr::Repeat { count, .. } => self.checked_array_count(count, 1)?,
         };
         if actual != Some(count) {
             return Err(super::CodegenError::with_span(
@@ -43,7 +41,8 @@ impl VbcCodegen {
         }
         let size = self.ctx.alloc_temp();
         self.ctx.emit(Instruction::LoadI { dst: size, value: count as i64 });
-        let result = self.emit_packed_array_alloc(1, false, size, repeat, items)?;
+        let packed = crate::array_storage::PackedElement { width: 1, float: false };
+        let result = self.emit_packed_array_alloc(packed, size, Some(array))?;
         self.ctx.free_temp(size);
         Ok(Some(result))
     }
@@ -58,6 +57,44 @@ impl VbcCodegen {
         let (expr, _, _) = self.constant_initializers.get(&binding.id)?;
         let length = Self::byte_literal_extent(binding.return_type.as_ref()?, expr)?;
         Some((binding.id, usize::try_from(length).ok()?))
+    }
+
+    /// Packed locals, constants and field literals share one initializer.
+    /// Evaluate the repeat seed exactly once, including for zero-length arrays.
+    /// Only an explicit zero allocation or positional stores start with zero.
+    pub(super) fn emit_packed_array_alloc(
+        &mut self,
+        packed: crate::array_storage::PackedElement,
+        count: Reg,
+        literal: Maybe<&verum_ast::ArrayExpr>,
+    ) -> super::CodegenResult<Reg> {
+        use super::error::CodegenOptionExt;
+        use verum_ast::ArrayExpr;
+
+        let result = self.ctx.alloc_temp();
+        if let Some(ArrayExpr::Repeat { value, .. }) = literal {
+            let seed = self.compile_expr(value)?.or_internal("packed array seed has no value")?;
+            self.emit_packed_broadcast(result, count, seed, packed.format())?;
+            self.ctx.free_temp(seed);
+            return Ok(result);
+        }
+
+        let typed = packed.width != 1;
+        let zero = self.ctx.alloc_temp();
+        self.ctx.emit(Instruction::LoadI { dst: zero, value: 0 });
+        self.emit_packed_allocation(result, count, zero, typed.then_some(packed.format()));
+        self.ctx.free_temp(zero);
+        if let Some(ArrayExpr::List(elements)) = literal {
+            for (position, element) in elements.iter().enumerate() {
+                let value = self.compile_expr(element)?.or_internal("packed array element has no value")?;
+                let index = self.ctx.alloc_temp();
+                self.ctx.emit(Instruction::LoadI { dst: index, value: position as i64 });
+                self.emit_packed_store(result, index, value, typed.then_some(packed.width as u8));
+                self.ctx.free_temp(index);
+                self.ctx.free_temp(value);
+            }
+        }
+        Ok(result)
     }
 
     /// Packed allocations put a typed element format before the initial value.

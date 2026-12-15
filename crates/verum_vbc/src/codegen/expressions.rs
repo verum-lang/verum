@@ -26833,131 +26833,23 @@ impl VbcCodegen {
             ExprKind::Array(a) => a,
             _ => return Ok(None),
         };
-        match array {
-            ArrayExpr::Repeat { value: init_expr, count } => {
-                let count_reg = self
-                    .compile_expr(count)?
-                    .or_internal("packed array field: repeat count has no value")?;
-                let reg = self.emit_packed_array_alloc(
-                    elem_size,
-                    is_float,
-                    count_reg,
-                    Some(&**init_expr),
-                    None,
-                )?;
-                self.ctx.free_temp(count_reg);
-                Ok(Some(reg))
-            }
+        let count_reg = match array {
+            ArrayExpr::Repeat { count, .. } => self
+                .compile_expr(count)?
+                .or_internal("packed array field: repeat count has no value")?,
             ArrayExpr::List(elems) => {
                 let count_reg = self.ctx.alloc_temp();
                 self.ctx.emit(Instruction::LoadI {
                     dst: count_reg,
                     value: elems.len() as i64,
                 });
-                let reg =
-                    self.emit_packed_array_alloc(elem_size, is_float, count_reg, None, Some(elems))?;
-                self.ctx.free_temp(count_reg);
-                Ok(Some(reg))
+                count_reg
             }
-        }
-    }
-
-    /// Emit a PACKED fixed-size primitive array allocation with a dynamic
-    /// element COUNT read from `count_reg` (`NewByteArray` for 1-byte
-    /// elements, `NewTypedArray` otherwise).  Backs
-    /// [`try_compile_packed_array_field_value`]: because the count is a
-    /// register, the SAME emit serves `[0; 256]` and `[0; SIZE]` (the
-    /// const-generic witness materialises the concrete size at the call
-    /// frame).
-    ///
-    /// `repeat_init` is the `[v; N]` fill value broadcast to every slot;
-    /// `list_elems` is a `[a, b, c]` literal stored positionally after a
-    /// zero alloc. With neither input the allocation is zero-filled.
-    pub(super) fn emit_packed_array_alloc(
-        &mut self,
-        elem_size: usize,
-        is_float: bool,
-        count_reg: Reg,
-        repeat_init: Option<&Expr>,
-        list_elems: Option<&verum_common::List<Expr>>,
-    ) -> CodegenResult<Reg> {
-        let result = self.ctx.alloc_temp();
-
-        if elem_size == 1 {
-            // Byte array: NewByteArray fills every byte with `init_reg`.
-            let init_reg = match repeat_init {
-                Some(init) => self
-                    .compile_expr(init)?
-                    .or_internal("packed byte-array init has no value")?,
-                None => {
-                    let r = self.ctx.alloc_temp();
-                    self.ctx.emit(Instruction::LoadI { dst: r, value: 0 });
-                    r
-                }
-            };
-            self.emit_packed_allocation(result, count_reg, init_reg, None);
-            self.ctx.free_temp(init_reg);
-
-            if let Some(elems) = list_elems {
-                for (idx, elem) in elems.iter().enumerate() {
-                    let val_reg = self
-                        .compile_expr(elem)?
-                        .or_internal("packed byte-array element has no value")?;
-                    let idx_reg = self.ctx.alloc_temp();
-                    self.ctx.emit(Instruction::LoadI {
-                        dst: idx_reg,
-                        value: idx as i64,
-                    });
-                    self.emit_packed_store(result, idx_reg, val_reg, None);
-                    self.ctx.free_temp(idx_reg);
-                    self.ctx.free_temp(val_reg);
-                }
-            }
-        } else {
-            // Typed array (>1-byte element). NewTypedArray fills with an
-            // integer init; the 0x80 flag on the elem_size byte stamps the
-            // float-typed heap TypeId (TYPED-ARRAY-FLOAT-1, #28) so reads
-            // decode via `from_f64`.
-            let init_val: i64 = match repeat_init {
-                Some(init) => match &init.kind {
-                    ExprKind::Literal(lit) => match &lit.kind {
-                        verum_ast::literal::LiteralKind::Int(il) => il.value as i64,
-                        _ => 0,
-                    },
-                    _ => 0,
-                },
-                None => 0,
-            };
-            let init_reg = self.ctx.alloc_temp();
-            self.ctx.emit(Instruction::LoadI {
-                dst: init_reg,
-                value: init_val,
-            });
-            let elem_size_byte = if is_float {
-                (elem_size as u8) | 0x80
-            } else {
-                elem_size as u8
-            };
-            self.emit_packed_allocation(result, count_reg, init_reg, Some(elem_size_byte));
-            self.ctx.free_temp(init_reg);
-
-            if let Some(elems) = list_elems {
-                for (idx, elem) in elems.iter().enumerate() {
-                    let val_reg = self
-                        .compile_expr(elem)?
-                        .or_internal("packed typed-array element has no value")?;
-                    let idx_reg = self.ctx.alloc_temp();
-                    self.ctx.emit(Instruction::LoadI {
-                        dst: idx_reg,
-                        value: idx as i64,
-                    });
-                    self.emit_packed_store(result, idx_reg, val_reg, Some(elem_size as u8));
-                    self.ctx.free_temp(idx_reg);
-                    self.ctx.free_temp(val_reg);
-                }
-            }
-        }
-        Ok(result)
+        };
+        let packed = crate::array_storage::PackedElement { width: elem_size, float: is_float };
+        let result = self.emit_packed_array_alloc(packed, count_reg, Some(array))?;
+        self.ctx.free_temp(count_reg);
+        Ok(Some(result))
     }
 
     /// The declared type name of the receiver in a `<recv>.<field>` field
