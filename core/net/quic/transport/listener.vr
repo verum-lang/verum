@@ -210,9 +210,10 @@ implement ServerListener {
 
     pub(in core.net) fn read_streams(&mut self, accepted: AcceptedConnection) -> Maybe<List<StreamInput>> {
         let i = find_connection(&self.connections, &accepted.peer_addr, &accepted.local_cid, false)?;
-        if self.connections[i].pump.expired(Instant.now()) { return Maybe.None; }
+        let pump = &mut self.connections[i].pump;
+        if pump.expired(Instant.now()) { return Maybe.None; }
         let mut reads: List<StreamInput> = [];
-        while let Maybe.Some(input) = self.connections[i].pump.take_stream_input() { reads.push(input); }
+        while let Maybe.Some(input) = pump.take_stream_input() { reads.push(input); }
         Maybe.Some(reads)
     }
 

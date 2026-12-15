@@ -468,7 +468,7 @@ implement<T> List<T> {
     }
 
     // Remove at index without preserving order (swap with last).
-    public fn swap_remove(&mut self, idx: Int) -> T {
+    public fn swap_remove(@noescape &mut self, idx: Int) -> T {
         assert(idx >= 0 && idx < self.len, "swap_remove index out of bounds");
 
         unsafe {
@@ -513,7 +513,7 @@ implement<T> List<T> {
     }
 
     // Swap two elements.
-    public fn swap(&mut self, a: Int, b: Int) {
+    public fn swap(@noescape &mut self, a: Int, b: Int) {
         assert(a >= 0 && a < self.len && b >= 0 && b < self.len,
                "swap indices out of bounds");
         if a != b {

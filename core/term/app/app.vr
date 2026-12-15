@@ -275,6 +275,12 @@ implement<Msg> AppPlan<Msg> {
         }
     }
 
+    // Move work out before polling. The slot contains Idle until a pending
+    // operation is requeued, so no reference into nodes spans an app callback.
+    fn take_work(@noescape &mut self, id: Int) -> AppWork<Msg> {
+        replace(&mut self.nodes[id].work, AppWork.Idle)
+    }
+
     fn set_work(@noescape &mut self, id: Int, work: AppWork<Msg>) {
         drop(replace(&mut self.nodes[id].work, work));
     }
@@ -326,7 +332,7 @@ implement<Msg> AppPlan<Msg> {
                 Maybe.None => break,
             };
             count = count + 1;
-            match replace(&mut self.nodes[id].work, AppWork.Idle) {
+            match self.take_work(id) {
                 AppWork.Cmd(Command.Noop) => self.finish(id),
                 AppWork.Cmd(Command.Quit) => { requeue_ready(&mut self.ready, parked); return AppStepOutcome.Quit; },
                 AppWork.Cmd(Command.Perform(f)) => {

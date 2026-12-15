@@ -2226,12 +2226,11 @@ implement<K: Hash + Eq, V> Iterator for MapIterMut<K, V> {
         while self.idx < self.cap {
             let pos = self.idx;
             self.idx = self.idx + 1;
-            match self.map.occupied_pair_at_mut(pos) {
-                Maybe.Some(pair) => {
-                    self.remaining = self.remaining - 1;
-                    return Maybe.Some(pair);
-                },
-                Maybe.None => {},
+            // Scan with a shared borrow. Only the returning edge acquires
+            // exclusive access to the entry, once its index has advanced.
+            if self.map.is_occupied_at(pos) {
+                self.remaining = self.remaining - 1;
+                return self.map.occupied_pair_at_mut(pos);
             }
         }
         Maybe.None

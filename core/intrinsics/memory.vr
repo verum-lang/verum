@@ -142,7 +142,7 @@ public unsafe fn list_storage_write<T>(list: &mut List<T>, index: Int, value: T)
 
 /// Move an overlapping range within capacity without invoking element glue.
 /// The caller maintains which source/destination slots remain initialized.
-public unsafe fn list_storage_move<T>(list: &mut List<T>, source: Int, target: Int, count: Int) {
+public unsafe fn list_storage_move<T>(list: &mut List<T>, source: Int, target: Int, count: Int) -> () {
     @intrinsic("list_storage_move", list, source, target, count)
 }
 

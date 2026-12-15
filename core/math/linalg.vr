@@ -175,7 +175,7 @@ implement<T> Vector<T> {
 
     // Get element at index
     @inline(always)
-    public fn get(&self, i: Int) -> T {
+    public fn get(@noescape &self, i: Int) -> T {
         assert(i >= 0 && i < self.len, "index out of bounds");
         self.data[i]
     }
@@ -407,7 +407,7 @@ implement<T> Matrix<T> {
 
     // Get element at (i, j)
     @inline(always)
-    public fn get(&self, i: Int, j: Int) -> T {
+    public fn get(@noescape &self, i: Int, j: Int) -> T {
         self.data[self.offset(i, j)]
     }
 
@@ -715,8 +715,8 @@ public fn rotg<T: RealField>(a: T, b: T) -> (T, T, T, T) {
 public fn rot<T: RealField + Copy>(x: &mut Vector<T>, y: &mut Vector<T>, c: T, s: T) {
     assert(x.len() == y.len(), "dimension mismatch");
     for i in 0..x.len() {
-        let xi = x.data[i];
-        let yi = y.data[i];
+        let xi = x.get(i);
+        let yi = y.get(i);
         let next_x = c * xi + s * yi;
         let next_y = -s * xi + c * yi;
         drop(x.replace_at(i, next_x));
@@ -750,8 +750,8 @@ implement<T: StarRing> Vector<T> {
 
         for i in 0..m {
             let sum = a.row_dot(trans, i, n, x);
-            let prior = self.data[i];
-            self.data[i] = alpha * sum + beta * prior;
+            let prior = self.get(i);
+            drop(self.replace_at(i, alpha * sum + beta * prior));
         }
     }
 }
@@ -793,14 +793,14 @@ public fn trsv<T: Field + StarRing>(
         let i = if forward { step } else { n - 1 - step };
         let first = if forward { 0 } else { i + 1 };
         let end = if forward { i } else { n };
-        let mut sum = x.data[i];
+        let mut sum = x.get(i);
         for j in first..end {
             let coefficient = match trans {
                 Transpose.NoTrans => a.data[a.offset(i, j)],
                 Transpose.Trans => a.data[a.offset(j, i)],
                 Transpose.ConjTrans => a.data[a.offset(j, i)].conj(),
             };
-            sum = sum - coefficient * x.data[j];
+            sum = sum - coefficient * x.get(j);
         }
         let solution = match diag {
             DiagonalType.Unit => sum,
@@ -912,9 +912,9 @@ implement<T: StarRing> Matrix<T> {
                 let offset = self.offset(i, j);
                 let updated = if multiply {
                     let product = alpha * a.product_element(trans_a, trans_b, b, i, j, k);
-                    if scale { product + beta * self.data[offset] } else { product }
+                    if scale { product + beta * self.get(i, j) } else { product }
                 } else if scale {
-                    beta * self.data[offset]
+                    beta * self.get(i, j)
                 } else { T.zero() };
                 drop(core.base.memory.replace(&mut self.data[offset], updated));
             }
@@ -956,15 +956,16 @@ implement<T: Field + StarRing> Matrix<T> {
         for system in 0..systems {
             for step in 0..n {
                 let i = if forward { step } else { n - 1 - step };
-                let offset = if left { self.offset(i, system) } else { self.offset(system, i) };
-                let mut sum = alpha * self.data[offset];
+                let (row, col) = if left { (i, system) } else { (system, i) };
+                let offset = self.offset(row, col);
+                let mut sum = alpha * self.get(row, col);
                 let first = if forward { 0 } else { i + 1 };
                 let end = if forward { i } else { n };
                 for j in first..end {
                     let term = if left {
-                        a.op_element(trans, i, j) * self.data[self.offset(j, system)]
+                        a.op_element(trans, i, j) * self.get(j, system)
                     } else {
-                        self.data[self.offset(system, j)] * a.op_element(trans, j, i)
+                        self.get(system, j) * a.op_element(trans, j, i)
                     };
                     sum = sum - term;
                 }
