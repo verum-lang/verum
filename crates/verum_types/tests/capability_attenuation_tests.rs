@@ -61,9 +61,20 @@ fn a_restricted_record_is_still_a_record() {
 fn a_restricted_record_keeps_every_field() {
     // A fix that special-cased one field type would pass the test above.
     let cs = complaints(&format!(
-        "{STORE}public fn tag_of(s: Store with [Read]) -> Text {{ s.tag.clone() }}"
+        "{STORE}public fn tag_of(s: Store with [Read]) -> Text {{ s.tag }}"
     ));
     assert!(cs.is_empty(), "both fields, both types: {cs:?}");
+
+    // This checker has no stdlib methods. Project the owned field directly
+    // and require the declared type to survive the restriction.
+    let wrong = complaints(&format!(
+        "{STORE}public fn tag_of(s: Store with [Read]) -> Int {{ s.tag }}"
+    ));
+    assert!(
+        wrong.iter().any(|diagnostic| diagnostic.contains("E400")
+            && diagnostic.contains("expected 'Int', found 'Text'")),
+        "{wrong:?}"
+    );
 }
 
 #[test]
