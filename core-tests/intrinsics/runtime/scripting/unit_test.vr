@@ -45,7 +45,7 @@ fn test_interp_compiler_hook_present() {
     script_engine_free(e);
 }
 
-@ignore("SCRIPT-AOT-SURFACE-1 (task #24, 2026-07-15) — the DOCUMENTED Tier-1 contract (failed outcome, last_error_kind==4 compiler-unavailable) is not implemented: script_* intrinsics are unlowered at AOT (nil outcome handles; free dies by signal). Acceptance pin for the AOT lowering.")  // T5259
+@ignore("T5318: native lowering lacks ScriptEngineNew for the compiler-unavailable outcome")
 @test
 fn test_aot_reports_compiler_unavailable() {
     if is_interpreted() { return; }
