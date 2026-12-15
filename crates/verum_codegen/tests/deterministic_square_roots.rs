@@ -204,13 +204,28 @@ fn natural_exponentials_agree_across_serialization_and_native_lowering() {
     );
 }
 
+#[test]
+fn exponential_minus_one_agrees_across_serialization_and_native_lowering() {
+    check_exponential_client(
+        r#"
+        fn main() -> Int {
+            test_expm1_special_values();
+            test_expm1_cancellation();
+            test_expm1_range_boundaries();
+            test_expm1_reduction_and_rounding();
+            73
+        }
+        "#,
+    );
+}
+
 fn check_exponential_client(entry: &str) {
     let client = format!(
         "{}\n{entry}",
         include_str!("../../../core-tests/math/ieee754_deterministic/unit_test.vr")
     );
     let module = stdlib_client::module(
-        "math/ieee754_deterministic.vr round_root exp2_digits exp2_fraction exp2_argument exp2_series exp2_round exp_remainder exp_interval exp_magnitude exp expf exp2 exp2f",
+        "math/ieee754_deterministic.vr round_root exp2_digits exp2_fraction exp2_argument exp2_series exp2_round expm1_round exp_remainder exp_interval exp_magnitude exp expf exp2 exp2f expm1 expm1f",
         &client,
     );
     let wire = deserialize_module_validated(&serialize_module(&module).unwrap()).unwrap();

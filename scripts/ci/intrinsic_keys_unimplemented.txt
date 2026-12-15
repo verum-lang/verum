@@ -132,10 +132,6 @@ verum.libm_deterministic.cos
 verum.libm_deterministic.cosf
 verum.libm_deterministic.cosh
 verum.libm_deterministic.coshf
-verum.libm_deterministic.exp
-verum.libm_deterministic.expf
-verum.libm_deterministic.expm1
-verum.libm_deterministic.expm1f
 verum.libm_deterministic.ln
 verum.libm_deterministic.ln1p
 verum.libm_deterministic.ln1pf
