@@ -7521,6 +7521,7 @@ impl TypeChecker {
                         });
                     }
 
+                    self.check_explicit_callback_result(&ty, expr.span)?;
                     InferResult::new(ty)
                 } else {
                     self.synth_expr(func)?

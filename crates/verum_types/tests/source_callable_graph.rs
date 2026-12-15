@@ -1719,3 +1719,42 @@ fn generic_cleanup_uses_the_declaring_scope_of_each_value_argument() {
         assert_callback_check(graph, accepted, &format!("{visibility} / {action} / {cleanup} / {sink}"));
     }
 }
+
+#[test]
+fn a_result_variable_cannot_supply_a_capture_cleanup_contract() {
+    let provider = "@sync_cleanup type Handler is fn(Int); public fn install(f: Handler) { f(1); }";
+    for (definition, statement, accepts) in [
+        ("", "install(transmute(given));", false),
+        ("", r#"install(@intrinsic("transmute", given));"#, false),
+        ("", "let action = transmute(given); install(action);", false),
+        ("", "install(transmute<fn(Int), Handler>(given));", false),
+        ("fn make(v: fn(Int)) -> Handler { unsafe { transmute(v) } }", "install(make(given));", false),
+        (r#"fn make<T>(v: fn(Int)) -> T { unsafe { @intrinsic("transmute", v) } }"#,
+            "install(make<Handler>(given));", false),
+        ("fn pass(v: Handler) -> Handler { v }", "install(pass(plain));", true),
+        ("fn pass<T>(v: T) -> T { v }", "install(pass(owner));", true),
+        ("fn pass<T>(v: T) -> T { v }", "install(pass<Handler>(plain));", true),
+        ("fn pass<T>(v: T) -> T { v }", "install(pass(pass(owner)));", true),
+    ] {
+        let client = format!(r#"
+            mount provider.install;
+            @sync_cleanup type Handler is fn(Int);
+            fn plain(x: Int) {{}}
+            {definition}
+            fn sample(given: fn(Int), owner: Handler) {{ unsafe {{ {statement} }} }}
+        "#);
+        let (checker, errors) = check_callback_client(registry(&[
+            ("provider", provider),
+            ("client", &client),
+        ]));
+        let all: verum_common::List<_> = errors.iter().chain(checker.diagnostic_sources()).collect();
+        if accepts {
+            assert!(all.is_empty(), "{client}: {all:?}");
+        } else {
+            assert!(all.iter().any(|error| matches!(error,
+                verum_types::TypeError::OtherWithCodeSpanned { code, msg, .. }
+                    if code.as_str() == "E400" && msg.contains("result type alone")
+            )), "{client}: {all:?}");
+        }
+    }
+}

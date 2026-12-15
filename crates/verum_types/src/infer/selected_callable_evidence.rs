@@ -467,10 +467,45 @@ impl TypeChecker {
         Ok(())
     }
 
+    fn requires_cleanup_proof(&self, ty: &Type) -> bool {
+        let owned = |ty: &Type| matches!(ty, Type::Function { property_requirement: PropertyRequirement::OwnedSynchronous, .. });
+        owned(ty) || self.expand_type_alias(ty).as_ref().is_some_and(owned)
+    }
+
+    fn unproven_callback_result(span: Span) -> crate::TypeError {
+        crate::TypeError::OtherWithCodeSpanned {
+            code: "E400".into(),
+            msg: "a result type alone cannot prove synchronous cleanup of callback captures".into(),
+            span,
+        }
+    }
+
+    /// Instantiating an independent result variable is a request, not evidence.
+    /// A parameter using that variable has its own checked conversion at the call.
+    pub(in crate::infer) fn check_explicit_callback_result(&self, signature: &Type, span: Span) -> crate::Result<()> {
+        if let Type::Function { params, return_type, .. } = signature
+            && let Type::Var(output) = return_type.as_ref()
+            && self.requires_cleanup_proof(&self.unifier.try_apply(return_type, span)?)
+            && !params.iter().any(|ty| ty.free_vars().contains(output))
+        {
+            return Err(Self::unproven_callback_result(span));
+        }
+        Ok(())
+    }
+
     pub(in crate::infer) fn check_cleanup_conversion(&mut self, expr: &Expr, actual: &mut Type, expected: &Type) -> crate::Result<()> {
-        if !matches!(actual, Type::Function { .. }) { return Ok(()); }
-        let asks = |ty: &Type| matches!(ty, Type::Function { property_requirement: PropertyRequirement::OwnedSynchronous, .. });
-        if !asks(expected) && !self.expand_type_alias(expected).as_ref().is_some_and(asks) {
+        if !matches!(actual, Type::Function { .. } | Type::Var(_) | Type::Unknown)
+            || !self.requires_cleanup_proof(expected)
+        {
+            return Ok(());
+        }
+        // Check before contextual unification can give an unconstrained
+        // producer the same contract as a value from a checked input.
+        if matches!(actual, Type::Var(_) | Type::Unknown) {
+            let resolved = self.unifier.try_apply(actual, expr.span)?;
+            if matches!(resolved, Type::Var(_) | Type::Unknown) {
+                return Err(Self::unproven_callback_result(expr.span));
+            }
             return Ok(());
         }
         let Type::Function { property_requirement, properties, .. } = actual else { unreachable!() };
