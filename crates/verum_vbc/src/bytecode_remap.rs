@@ -197,6 +197,23 @@ pub fn rewrite_instruction_ids(instr: &mut Instruction, remap: &dyn IdRemap) {
         // conscious decision, not catch-all drift.
         Instruction::GetFieldNamed { .. } | Instruction::SetFieldNamed { .. } => {}
         // --- Type table index ---
+        Instruction::MemExtended { sub_op, operands }
+            if *sub_op == crate::instruction::MemSubOpcode::PtrRead as u8 =>
+        {
+            // A flat record read reconstructs an owner. Its little-endian
+            // TypeId follows two variable-width registers and the byte width.
+            // Scalar reads carry no owner. Never rewrite a partial envelope.
+            let mut cursor = 0;
+            if crate::encoding::decode_reg(operands, &mut cursor).is_ok()
+                && crate::encoding::decode_reg(operands, &mut cursor).is_ok()
+                && let [width, id @ ..] = &mut operands[cursor..]
+                && !matches!(*width, 1 | 2 | 4 | 8)
+                && let Ok(bytes) = <&mut [u8; 4]>::try_from(id)
+            {
+                let owner = TypeId(u32::from_le_bytes(*bytes));
+                *bytes = remap.map_type_id(owner).0.to_le_bytes();
+            }
+        }
         Instruction::New { type_id, .. }
         | Instruction::NewG { type_id, .. }
         | Instruction::IsType { type_id, .. }

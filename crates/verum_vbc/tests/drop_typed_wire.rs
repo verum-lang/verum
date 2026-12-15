@@ -399,3 +399,58 @@ fn typed_destruction_uses_the_linked_declaration_for_external_drop_references() 
     let plan = drop_plan::build(&module, &ty).unwrap();
     assert!(matches!(plan, DropPlan::Glue { function: FunctionId(1), .. }));
 }
+
+#[test]
+fn flat_record_read_relocates_the_same_owner_as_typed_destruction() {
+    use verum_vbc::{encoding::encode_reg, instruction::MemSubOpcode};
+    struct Shift;
+    impl IdRemap for Shift {
+        fn map_type_id(&self, id: TypeId) -> TypeId {
+            TypeId(id.0 + 0x1_0203)
+        }
+    }
+    let owner = TypeId(75);
+    let read = |width: u8, id: Option<TypeId>, dst: Reg, ptr: Reg| {
+        let mut operands = vec![];
+        encode_reg(dst, &mut operands);
+        encode_reg(ptr, &mut operands);
+        operands.push(width);
+        if let Some(id) = id {
+            operands.extend_from_slice(&id.0.to_le_bytes());
+        }
+        Instruction::MemExtended {
+            sub_op: MemSubOpcode::PtrRead as u8,
+            operands,
+        }
+    };
+    for (dst, ptr) in [(Reg(3), Reg(8)), (Reg(301), Reg(511))] {
+        let mut bytes = vec![];
+        encode_instruction(&read(32, Some(owner), dst, ptr), &mut bytes);
+        encode_instruction(
+            &Instruction::DropTyped {
+                src: dst,
+                type_ref: TypeRef::Concrete(owner),
+            },
+            &mut bytes,
+        );
+        let mut body = decode_instructions(&bytes).unwrap();
+        for instruction in &mut body {
+            rewrite_instruction_ids(instruction, &Shift);
+        }
+        let relocated = Shift.map_type_id(owner);
+        assert_eq!(body[0], read(32, Some(relocated), dst, ptr));
+        assert_eq!(
+            body[1],
+            Instruction::DropTyped {
+                src: dst,
+                type_ref: TypeRef::Concrete(relocated),
+            }
+        );
+        for width in [1, 2, 4, 8] {
+            let scalar = read(width, None, dst, ptr);
+            let mut copy = scalar.clone();
+            rewrite_instruction_ids(&mut copy, &Shift);
+            assert_eq!(copy, scalar);
+        }
+    }
+}
