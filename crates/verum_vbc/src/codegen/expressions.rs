@@ -6066,6 +6066,11 @@ impl VbcCodegen {
                 expr: receiver,
                 field,
             } = &inner.kind
+            // A mounted constant need not have an accessor registered under
+            // the alias spelling. Borrow the same value selected by ordinary
+            // expression typing, including for an implicit `&self`. The
+            // scoped lookup rejects shadowing runtime bindings.
+            && !(op == UnOp::Ref && self.constant_expression_result(inner).is_some())
         {
             let (base_reg, _, field_idx) = self.compile_field_storage(
                 receiver, &field.name, op == UnOp::RefMut,

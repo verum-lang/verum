@@ -140,6 +140,52 @@ fn mounted_associated_constants_keep_their_value_and_declared_type() {
 }
 
 #[test]
+fn a_shadowed_type_alias_cannot_supply_a_missing_borrowed_field() {
+    use verum_ast::FileId;
+    use verum_fast_parser::FastParser;
+    use verum_vbc::codegen::CodegenErrorKind;
+
+    let parser = FastParser::new();
+    let provider = parser
+        .parse_module_str(
+            r#"
+            module provider;
+            public type Descriptor is (Int);
+            implement Descriptor { public const DEFAULT: Int = 37; }
+            "#,
+            FileId::new(1),
+        )
+        .unwrap();
+    let user = parser
+        .parse_module_str(
+            r#"
+            module consumer;
+            mount provider.Descriptor as Device;
+            type Reading is { actual: Int };
+            type Other is { DEFAULT: Int };
+            fn probe(Device: Reading) -> Int {
+                let borrowed = &Device.DEFAULT;
+                *borrowed
+            }
+            "#,
+            FileId::new(2),
+        )
+        .unwrap();
+    let modules = [&provider, &user];
+    let mut codegen = VbcCodegen::new();
+    codegen.collect_unit_declarations(&modules).unwrap();
+    codegen.resolve_pending_imports();
+    let error = codegen
+        .compile_unit_items(&modules, ItemFailurePolicy::Strict)
+        .expect_err("the parameter shadows the mounted owner");
+    assert!(
+        matches!(error.kind, CodegenErrorKind::TypeInference(ref detail)
+            if detail.contains("DEFAULT") && detail.contains("no declared read projection")),
+        "{error:?}"
+    );
+}
+
+#[test]
 fn archived_socket_classifier_uses_its_target_errno_table() {
     use verum_ast::{ItemKind, cfg::TargetConfig};
     let source = include_str!("../../../core/io/protocols.vr");

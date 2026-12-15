@@ -18,7 +18,7 @@ pub(super) fn join_result_types(left: Maybe<TypeRef>, right: Maybe<TypeRef>) -> 
 
 impl VbcCodegen {
     /// Reading a constant produces its declared value, including when its initializer was folded.
-    fn constant_expression_result(&self, expression: &Expr) -> Maybe<TypeRef> {
+    pub(super) fn constant_expression_result(&self, expression: &Expr) -> Maybe<TypeRef> {
         let scope = self.current_count_module_scope();
         if let Some(name) = Self::named_place_binding(expression) {
             if self.lexical_constant(name).is_none()
