@@ -733,6 +733,20 @@ jobs:
       - name: Build verum CLI
         run: cargo build -p verum_cli --release --locked
 
+      - name: Run admitted finite proofs through the release interpreter (T5317)
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          set -euo pipefail
+          target="$(cargo metadata --locked --no-deps --format-version 1 | jq -er .target_directory)"
+          export VERUM_EXECUTABLE="$target/release/verum"
+          test -x "$VERUM_EXECUTABLE"
+          case_name=proved_source_executes_all_admitted_cases_in_the_actual_interpreter
+          log="$RUNNER_TEMP/finite-source-runtime.log"
+          cargo test --locked --release -p verum_source_proof --test finite -- \
+            --exact "$case_name" --ignored --test-threads=1 --color never | tee "$log"
+          grep -Fx "test $case_name ... ok" "$log"
+
       - name: Exercise Studio with the release CLI and its embedded library
         timeout-minutes: 20
         shell: bash
