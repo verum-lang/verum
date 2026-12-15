@@ -237,7 +237,14 @@ pub fn execute(opts: TestOptions) -> Result<()> {
     }
 
     // Discovery
-    let test_files = find_test_files(&manifest_dir)?;
+    let mut test_files = find_test_files(&manifest_dir)?;
+    // A file worker must apply the original filter, not every test whose
+    // name happens to share a prefix. Narrow the existing roster only.
+    if std::env::var_os("VERUM_TEST_INTERP_CHILD").is_some()
+        && let Some(file) = std::env::var_os("VERUM_TEST_INTERP_FILE")
+    {
+        test_files.retain(|path| path.as_os_str() == file);
+    }
     if test_files.is_empty() && !matches!(opts.format, TestFormat::Json) {
         if !quiet {
             ui::warn("No test files found in tests/");
@@ -262,7 +269,7 @@ pub fn execute(opts: TestOptions) -> Result<()> {
     let discovery = Session::new(compiler_options.clone());
     let mut all: Vec<Test> = Vec::new();
     for f in &test_files {
-        for t in discover_tests(f, discovery.cfg_evaluator())? {
+        for t in discover_tests(f, discovery.cfg_evaluator(), &opts)? {
             all.push(t);
         }
     }
@@ -270,13 +277,7 @@ pub fn execute(opts: TestOptions) -> Result<()> {
     // Filter: include / exact / skip
     let filtered: Vec<Test> = all
         .into_iter()
-        .filter(|t| matches_filter(&t.name, &opts.filter, opts.exact))
-        .filter(|t| {
-            !opts
-                .skip
-                .iter()
-                .any(|p| t.name.as_str().contains(p.as_str()))
-        })
+        .filter(|t| selected_by_name(&t.name, &opts))
         .collect();
 
     // Ignore resolution:
@@ -341,6 +342,7 @@ pub fn execute(opts: TestOptions) -> Result<()> {
         nocapture: opts.nocapture,
         compiler_options,
         modules: Default::default(),
+        case_plan: Arc::new(selected_case_plan(&active)),
         tier: opts.tier,
         verify_mode_override: opts.verify.as_ref().and_then(|v| {
             // Map the string-form CLI flag onto the typed enum. We
@@ -554,14 +556,7 @@ pub fn execute(opts: TestOptions) -> Result<()> {
         }
         let run_batch = |file: &&Path| -> Vec<(Text, TestResult)> {
             let tests = &by_file[*file];
-            // The canonical `<prefix>::` namespace is the test name up
-            // to the last `::` — identical for every test in the file.
-            let prefix = tests[0]
-                .name
-                .rsplit_once("::")
-                .map(|(p, _)| p.to_string())
-                .unwrap_or_else(|| tests[0].name.to_string());
-            run_interp_file_subprocess(&prefix, tests, ignore_mode, &opts.skip, opts.release)
+            run_interp_file_subprocess(tests, ignore_mode, &opts)
         };
         let batches: Vec<Vec<(Text, TestResult)>> = match &pool {
             Some(p) => p.install(|| file_order.par_iter().map(run_batch).collect()),
@@ -846,6 +841,11 @@ pub fn execute(opts: TestOptions) -> Result<()> {
 // Filter helpers
 // --------------------------------------------------------------------
 
+fn selected_by_name(name: &Text, opts: &TestOptions) -> bool {
+    matches_filter(name, &opts.filter, opts.exact)
+        && !opts.skip.iter().any(|pattern| name.as_str().contains(pattern.as_str()))
+}
+
 fn matches_filter(name: &Text, filter: &Option<Text>, exact: bool) -> bool {
     match filter {
         None => true,
@@ -1079,6 +1079,7 @@ struct TestRunCfg {
     compiler_options: CompilerOptions,
     // Limit compiled modules to this invocation and its feature selection.
     modules: TestModuleCache,
+    case_plan: Arc<CasePlan>,
     tier: Tier,
     /// Mirror of `TestOptions.verify` — when set, overrides the
     /// default per-test `verify_mode`. Recognised values: `runtime`
@@ -1210,8 +1211,8 @@ fn run_aot_subprocess(test: &Test, release: bool) -> TestResult {
 /// child, one module compile) so the overhead is one process spawn per
 /// file, not per test.
 ///
-/// The child re-invokes `verum test --interp --format json --filter
-/// ^<file-prefix>::` with `VERUM_TEST_INTERP_CHILD=1` (recursion
+/// The child retains the user's selection and narrows discovery to one
+/// source path. VERUM_TEST_INTERP_CHILD=1 remains the recursion
 /// terminator, mirroring `VERUM_TEST_AOT_CHILD`).  Per-test outcomes
 /// are read from the child's `{"event":"test",...}` stream; tests the
 /// child never reported (it died mid-batch) are marked failed with the
@@ -1220,47 +1221,23 @@ fn run_aot_subprocess(test: &Test, release: bool) -> TestResult {
 /// Escape hatch: `VERUM_TEST_NO_ISOLATE=1` restores the historical
 /// single-process topology (useful for in-process debuggers).
 fn run_interp_file_subprocess(
-    prefix: &str,
     expected: &[&Test],
     ignore_mode: IgnoreMode,
-    skip: &[Text],
-    release: bool,
+    opts: &TestOptions,
 ) -> Vec<(Text, TestResult)> {
     let start = Instant::now();
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("verum"));
-    // Anchor the child's filter to this file's canonical `<prefix>::`
-    // name space. Escape regex metacharacters in the path-derived
-    // prefix so a literal '.' in a folder name can't cross-match.
-    let escaped: String = prefix
-        .chars()
-        .flat_map(|c| {
-            let needs = matches!(
-                c,
-                '.' | '+' | '*' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '^' | '$' | '|' | '\\'
-            );
-            if needs { vec!['\\', c] } else { vec![c] }
-        })
-        .collect();
-    // A file whose test names carry no `::` suffix is a FILE-LEVEL test —
-    // the whole `.vr` file is one test and its name IS the prefix (the
-    // `rsplit_once("::")` in the caller falls through to the full name).
-    // `^<prefix>::` then matches nothing: `matches_filter`'s `^` is a plain
-    // `starts_with`, so the child runs zero tests and exits 0, and the parent
-    // reports every test in the file as "exited 0 before reporting". That is
-    // what made all 76 tests/language_features/* report red while each one
-    // PASSES when run on its own. Select those by exact name instead, exactly
-    // as `run_aot_subprocess` already does.
-    let file_level = expected.len() == 1 && expected[0].name.as_str() == prefix;
     let mut cmd = Command::new(&exe);
-    cmd.arg("test")
-        .arg("--interp")
-        .arg("--format")
-        .arg("json");
-    if file_level {
-        cmd.arg("--exact").arg("--filter").arg(prefix);
-    } else {
-        cmd.arg("--filter").arg(format!("^{}::", escaped));
+    cmd.args(["test", "--interp", "--format", "json"])
+        .env("VERUM_TEST_INTERP_FILE", &expected[0].file);
+    if let Some(filter) = &opts.filter {
+        cmd.arg("--filter").arg(filter.as_str());
     }
+    if opts.exact {
+        cmd.arg("--exact");
+    }
+    let skip = opts.skip.as_slice();
+    let release = opts.release;
     // T0365: the child re-applies SELECTION over this file's tests, so
     // the parent's selection flags must ride along. Without them the
     // child's default mode silently re-skipped every `@ignore`'d test
@@ -1992,8 +1969,10 @@ fn run_test_aot(test: &Test, target_dir: &Path, cfg: &TestRunCfg) -> TestResult 
     // and differ only in their arguments, so without them all four
     // compiled to ONE binary path — the collision this comment was
     // written about, arriving through a door nobody had opened yet.
-    let case_args = test.case_args.as_deref();
-    let args_src = case_args_to_verum_literals(case_args).unwrap_or_default();
+    // Equal payloads in two separate attributes are still distinct entries.
+    let args_src = test.case_args.as_ref().map_or_else(String::new, |row| {
+        format!("{}:{}:{}", row.span.start, row.span.end, row.arguments)
+    });
     let binary_name = format!(
         "test_{}",
         unique_merged_stem(&test.file, test.fn_name.as_deref(), &args_src, stem)
@@ -2149,13 +2128,8 @@ fn run_test_aot(test: &Test, target_dir: &Path, cfg: &TestRunCfg) -> TestResult 
 /// Render one `@test_case` argument as the Verum literal the synthetic
 /// runner will pass (T1340).
 ///
-/// Total over exactly the variants `expr_to_tree_value` can produce —
-/// `Int`, `Bool`, `Float`, `Text` — and `None` for anything else, so a
-/// new literal kind accepted by the parser cannot be silently rendered
-/// wrong here. `case_args_to_verum_literals` turns a `None` into "do not
-/// synthesise", which surfaces as a compile error naming the missing
-/// entry point rather than as a call with the wrong arguments.
-/// `tree_value_kinds_all_render` pins the pair together.
+/// Float rendering is shared with checked test calls. Integers wider
+/// than the property generator's signed carrier stay in the source AST.
 pub fn tree_value_to_verum_literal(v: &crate::commands::property::TreeValue) -> Option<String> {
     use crate::commands::property::TreeValue;
     match v {
@@ -2232,23 +2206,75 @@ fn test_crate_root_path(test_file: &Path) -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
-type CachedModule = std::result::Result<(Arc<VbcModule>, FileId), String>;
-type ModuleSlot = Arc<Mutex<Option<CachedModule>>>;
-type TestModuleCache = Arc<Mutex<Map<(PathBuf, Option<Text>), ModuleSlot>>>;
+/// A row is identified by the declaration *and* the attribute, never by the
+/// rendered values or the position of a test in a filtered list.
+#[derive(Clone)]
+struct CaseRow {
+    span: Span,
+    arguments: Text,
+}
 
-/// Active tests share one checked module. An explicitly selected ignored test
-/// includes its own declaration and therefore has a distinct compilation unit.
+/// Discovery and compilation have independent file-ID namespaces. The
+/// containing module slot supplies file identity for these byte ranges.
+#[derive(Debug, Clone, Copy, Eq, Hash, PartialEq)]
+struct CaseKey {
+    declaration: Span,
+    attribute: Span,
+}
+
+impl CaseKey {
+    fn new(declaration: Span, attribute: Span) -> Self {
+        let file_id = FileId::new(0);
+        Self {
+            declaration: Span { file_id, ..declaration },
+            attribute: Span { file_id, ..attribute },
+        }
+    }
+}
+
+#[derive(Debug)]
+struct CaseEntry {
+    entry: Span,
+    arguments: Text,
+}
+
+#[derive(Debug, Default)]
+struct CaseEntries {
+    compiled: Map<CaseKey, CaseEntry>,
+    rejected: Map<CaseKey, Text>,
+}
+
+type ModuleKey = (PathBuf, Option<Text>);
+type CaseSelection = verum_common::Set<CaseKey>;
+type CasePlan = Map<ModuleKey, CaseSelection>;
+type CachedModule = std::result::Result<(Arc<VbcModule>, FileId, Arc<CaseEntries>), String>;
+type ModuleSlot = Arc<Mutex<Option<CachedModule>>>;
+type TestModuleCache = Arc<Mutex<Map<ModuleKey, ModuleSlot>>>;
+
+fn test_module_key(test: &Test) -> ModuleKey {
+    let canon = test.file.canonicalize().unwrap_or_else(|_| test.file.clone());
+    let keep = test.fn_name.as_deref().filter(|_| test.ignored).map(Text::from);
+    (canon, keep)
+}
+
+/// Finalise the row selection before any worker enters the cache. Its first
+/// caller must not decide which of its siblings get a checked invocation.
+fn selected_case_plan(active: &[&Test]) -> CasePlan {
+    let mut plan = CasePlan::new();
+    for test in active {
+        if let (Ok(span), Some(row)) = (&test.declaration, &test.case_args) {
+            plan.entry(test_module_key(test)).or_default().insert(CaseKey::new(*span, row.span));
+        }
+    }
+    plan
+}
+
+/// Active tests share one checked module. An explicitly selected ignored
+/// declaration belongs to a separate compilation unit.
 fn compiled_test_module(test: &Test, cfg: &TestRunCfg) -> CachedModule {
-    let canon = test
-        .file
-        .canonicalize()
-        .unwrap_or_else(|_| test.file.clone());
-    let keep = if test.ignored {
-        test.fn_name.as_deref()
-    } else {
-        None
-    };
-    let key = (canon, keep.map(Text::from));
+    let key = test_module_key(test);
+    let selection = cfg.case_plan.get(&key);
+    let keep = test.fn_name.as_deref().filter(|_| test.ignored);
 
     // Brief outer-lock window: fetch or create this file's slot.
     let slot: ModuleSlot = {
@@ -2265,8 +2291,8 @@ fn compiled_test_module(test: &Test, cfg: &TestRunCfg) -> CachedModule {
     if let Some(cached) = slot_guard.as_ref() {
         return cached.clone();
     }
-    let built =
-        build_test_module(&test.file, keep, &cfg.compiler_options).map_err(|err| err.to_string());
+    let built = build_test_module(&test.file, keep, &cfg.compiler_options, selection)
+        .map_err(|err| err.to_string());
     *slot_guard = Some(built.clone());
     built
 }
@@ -2350,26 +2376,76 @@ fn compile_native_test(
         selected.name.span == entry && declarations.next().is_none() && selected.body.is_some(),
         "ambiguous or changed test declaration {name}"
     );
-    if test.fn_name.is_some() {
-        let args = case_args_to_verum_literals(test.case_args.as_deref())
-            .context("unsupported test case arguments")?;
-        entry = append_test_runner(pipeline.session(), &mut unit, entry, name, &args)?;
+    if let Some(row) = &test.case_args {
+        let mut selected = CaseSelection::new();
+        selected.insert(CaseKey::new(entry, row.span));
+        let entries = append_case_runners(pipeline.session(), &mut unit, id, &selected)?;
+        entry = row.checked_entry(&entries, entry)?;
+    } else if test.fn_name.is_some() {
+        let runner = test_runner_names(&unit).next().context("no fresh test runner name")?;
+        let (span, item) = parse_test_runner(pipeline.session(), &runner, entry, name, &[], "")?;
+        unit.items.push(item);
+        entry = span;
     }
     pipeline.run_native_test_compilation(unit, entry)
 }
 
-/// The test entry is a real, separately parsed call. Only its span is
-/// designated for execution. A user function named main remains callable.
-fn append_test_runner(
+impl CaseRow {
+    fn checked_entry(&self, entries: &CaseEntries, declaration: Span) -> anyhow::Result<Span> {
+        use anyhow::Context;
+        let key = CaseKey::new(declaration, self.span);
+        if let Some(error) = entries.rejected.get(&key) {
+            anyhow::bail!("{error}");
+        }
+        let row = entries.compiled.get(&key).context("missing selected @test_case")?;
+        anyhow::ensure!(row.arguments == self.arguments, "changed @test_case arguments");
+        Ok(row.entry)
+    }
+}
+
+/// Compile only selected rows in either tier. The user declaration stays in
+/// the checked unit, including its body, whether a row is selected or not.
+fn append_case_runners(
     session: &Session,
     unit: &mut verum_ast::Module,
-    declaration: Span,
-    name: &str,
-    args: &str,
-) -> anyhow::Result<Span> {
+    file_id: FileId,
+    selected: &CaseSelection,
+) -> anyhow::Result<CaseEntries> {
     use anyhow::Context;
-    use verum_common::span::SyntheticKind;
+    let mut entries = CaseEntries::default();
+    if selected.is_empty() {
+        return Ok(entries);
+    }
+    let mut wrappers = List::new();
+    let mut names = test_runner_names(unit);
+    for item in &unit.items {
+        let ItemKind::Function(f) = &item.kind else { continue };
+        if f.name.span.file_id != file_id {
+            continue;
+        }
+        let name = f.name.as_str();
+        for attr in f.attributes.iter().filter(|a| a.is_named("test_case")) {
+            let key = CaseKey::new(f.name.span, attr.span);
+            if !selected.contains(&key) {
+                continue;
+            }
+            let row = parse_test_case(attr, &f.params, &|span| format!("{name} at byte {}", span.start))?;
+            let args = attr.args.as_ref().map(List::as_slice).unwrap_or_default();
+            let runner = names.next().context("no fresh test runner name")?;
+            let (entry, item) = parse_test_runner(session, &runner, row.span, name, args, &row.arguments)?;
+            wrappers.push(item);
+            let record = CaseEntry { entry, arguments: row.arguments };
+            anyhow::ensure!(entries.compiled.insert(key, record).is_none(), "ambiguous @test_case");
+        }
+    }
+    drop(names);
+    anyhow::ensure!(entries.compiled.len() == selected.len(), "missing selected @test_case");
+    unit.items.append(&mut wrappers);
+    Ok(entries)
+}
 
+/// Reserve all names once, even for a large parameter table.
+fn test_runner_names(unit: &verum_ast::Module) -> impl Iterator<Item = Text> + '_ {
     let names: verum_common::Set<_> = unit.items.iter().filter_map(|item| match &item.kind {
         ItemKind::Function(f) => Some(f.name.as_str()),
         ItemKind::Const(c) => Some(c.name.as_str()),
@@ -2377,48 +2453,120 @@ fn append_test_runner(
         ItemKind::Type(t) => Some(t.name.as_str()),
         _ => None,
     }).collect();
-    let runner = (0..=names.len())
-        .map(|n| format!("verum_test_entry_{n}"))
-        .find(|candidate| !names.contains(&candidate.as_str()))
-        .context("no fresh test runner name")?;
+    (0..usize::MAX)
+        .map(|n| Text::from(format!("verum_test_entry_{n}")))
+        .filter(move |candidate| !names.contains(&candidate.as_str()))
+}
+
+/// The test entry is a real, separately parsed call. Only its span is
+/// designated for execution. A user function named main remains callable.
+fn parse_test_runner(
+    session: &Session,
+    runner: &str,
+    declaration: Span,
+    name: &str,
+    original_args: &[verum_ast::Expr],
+    args: &str,
+) -> anyhow::Result<(Span, verum_ast::Item)> {
+    use anyhow::Context;
+    use verum_common::span::SyntheticKind;
+
     let source = format!("public fn {runner}() -> Int {{ {name}({args}); 0 }}");
     let file = session.load_synthetic_source(
-        "<test runner>", &source, declaration.file_id, declaration, SyntheticKind::Other,
+        format!("<test runner {runner}>"), &source, declaration.file_id, declaration, SyntheticKind::Other,
     )?;
     let mut wrapper = VerumParser::new()
         .parse_module_str(&source, file)
         .map_err(|errors| anyhow::anyhow!("invalid test runner for {name}: {errors:?}"))?;
-    let [item] = wrapper.items.as_slice() else {
+    let [item] = wrapper.items.as_mut_slice() else {
         anyhow::bail!("invalid test runner for {name}");
     };
-    let ItemKind::Function(function) = &item.kind else {
+    let ItemKind::Function(function) = &mut item.kind else {
         anyhow::bail!("missing runner function for {name}");
     };
+    // A rendered literal is only the diagnostic preview. Preserve the
+    // original suffixes, signed bounds, decoded text and source locations.
+    let Some(verum_ast::FunctionBody::Block(body)) = &mut function.body else {
+        anyhow::bail!("missing runner body for {name}");
+    };
+    let Some(verum_ast::StmtKind::Expr { expr, .. }) =
+        body.stmts.first_mut().map(|stmt| &mut stmt.kind)
+    else {
+        anyhow::bail!("missing runner call for {name}");
+    };
+    let verum_ast::ExprKind::Call { args, .. } = &mut expr.kind else {
+        anyhow::bail!("invalid runner call for {name}");
+    };
+    anyhow::ensure!(args.len() == original_args.len(), "changed argument count for {name}");
+    args.clone_from_slice(original_args);
     let entry = function.name.span;
-    unit.items.append(&mut wrapper.items);
-    Ok(entry)
+    Ok((entry, wrapper.items.pop().context("missing runner item")?))
 }
 
 fn build_test_module(
     test_file: &Path,
     keep: Option<&str>,
     base: &CompilerOptions,
-) -> anyhow::Result<(Arc<VbcModule>, FileId)> {
+    selected: Option<&CaseSelection>,
+) -> anyhow::Result<(Arc<VbcModule>, FileId, Arc<CaseEntries>)> {
     let root_path = test_crate_root_path(test_file);
     let options = CompilerOptions {
         input: root_path.as_deref().unwrap_or(test_file).to_path_buf(),
         ..base.clone()
     };
-    let mut session = Session::new(options);
-    let result = (|| {
-        let mut pipeline = CompilationPipeline::new(&mut session);
-        let (module, test_id) = parse_test_unit(&mut pipeline, test_file, root_path.as_deref(), keep)?;
-        pipeline
-            .compile_test_unit_to_vbc(module)
-            .map(|module| (module, test_id))
-    })();
-    result
-        .map_err(|err: anyhow::Error| anyhow::anyhow!("{err:#}\n{}", session.format_diagnostics()))
+    let mut pending = selected.cloned().unwrap_or_default();
+    let mut rejected = Map::new();
+    loop {
+        let mut session = Session::new(options.clone());
+        let mut entries = CaseEntries::default();
+        let mut source_id = None;
+        let result = (|| {
+            let mut pipeline = CompilationPipeline::new(&mut session);
+            let (mut module, id) = parse_test_unit(&mut pipeline, test_file, root_path.as_deref(), keep)?;
+            entries = append_case_runners(pipeline.session(), &mut module, id, &pending)?;
+            source_id = Some(id);
+            pipeline.compile_test_unit_to_vbc(module).map(|compiled| (compiled, id))
+        })();
+        let failure = match result {
+            Ok((module, id)) => {
+                entries.rejected = rejected;
+                return Ok((module, id, Arc::new(entries)));
+            }
+            Err(err) => anyhow::anyhow!("{err:#}\n{}", session.format_diagnostics()),
+        };
+
+        // A contextual call error belongs to that row. Preserve every such
+        // failure while compiling the remaining selected rows together. Any
+        // error in a user body, missing span or other compiler failure still
+        // fails the whole module. Every iteration removes at least one row.
+        let Some(id) = source_id else { return Err(failure) };
+        let Some(source) = session.get_source(id) else { return Err(failure) };
+        let mut bad = CaseSelection::new();
+        for diagnostic in session.diagnostics().iter().filter(|d| d.is_error()) {
+            let Some(span) = diagnostic.primary_span() else { return Err(failure) };
+            let Some((key, _)) = entries.compiled.iter().find(|(key, row)| {
+                let region = Span { file_id: id, ..key.attribute };
+                let in_row = source.path.as_deref() == Some(Path::new(span.file.as_str()))
+                    && source.span_to_line_col(region).is_some_and(|attr| {
+                        (attr.line, attr.column) <= (span.line, span.column)
+                            && (span.end_line(), span.end_column)
+                                <= (attr.end_line(), attr.end_column)
+                    });
+                in_row || session.get_source(row.entry.file_id)
+                    .is_some_and(|wrapper| wrapper.name == span.file)
+            }) else {
+                return Err(failure);
+            };
+            bad.insert(*key);
+        }
+        if bad.is_empty() {
+            return Err(failure);
+        }
+        for key in bad {
+            anyhow::ensure!(pending.remove(&key), "unselected failing @test_case");
+            rejected.insert(key, Text::from(failure.to_string()));
+        }
+    }
 }
 
 /// Only the source declaration selected by discovery may run. A merged root,
@@ -2427,7 +2575,7 @@ fn compiled_test_entry(
     test: &Test,
     cfg: &TestRunCfg,
 ) -> std::result::Result<(Arc<VbcModule>, verum_vbc::FunctionId), String> {
-    let (module, file_id) = compiled_test_module(test, cfg)?;
+    let (module, file_id, entries) = compiled_test_module(test, cfg)?;
     let mut span = *test.declaration.as_ref().map_err(ToString::to_string)?;
     span.file_id = file_id;
     let name = test.fn_name.as_deref().unwrap_or("main");
@@ -2458,7 +2606,26 @@ fn compiled_test_entry(
     if candidates.next().is_some() {
         return Err(format!("ambiguous compiled body for test `{}`", test.name));
     }
-    let id = entry.id;
+    let id = if let Some(row) = &test.case_args {
+        let runner = row.checked_entry(&entries, span).map_err(|err| err.to_string())?;
+        let mut runners = module.functions.iter().filter(|function| {
+            function.has_definition()
+                && function.has_source_body
+                && !function.is_method()
+                && function.source_signature.as_ref().is_some_and(|signature| {
+                    signature.name.span == runner && signature.params.is_empty()
+                })
+        });
+        let Some(target) = runners.next() else {
+            return Err(format!("missing compiled row for test `{}`", test.name));
+        };
+        if runners.next().is_some() {
+            return Err(format!("ambiguous compiled row for test `{}`", test.name));
+        }
+        target.id
+    } else {
+        entry.id
+    };
     Ok((module, id))
 }
 
@@ -2515,23 +2682,7 @@ fn run_test_interpret(test: &Test, cfg: &TestRunCfg) -> TestResult {
         };
     }
 
-    let outcome = if let Some(args) = &test.case_args {
-        // @test_case path: convert literal args → VBC Values, call directly.
-        let vbc_args: std::result::Result<Vec<_>, _> =
-            args.iter().map(|tv| tv.to_vbc_value(&mut interp)).collect();
-        match vbc_args {
-            Ok(vs) => crate::commands::property::call_parametrised(&mut interp, fid, &vs),
-            Err(e) => {
-                return TestResult::CompileError {
-                    process: ProcessDiagnostics::default(),
-                    duration: start.elapsed(),
-                    error: format!("encode @test_case args: {}", e),
-                };
-            }
-        }
-    } else {
-        interp.execute_function(fid)
-    };
+    let outcome = interp.execute_function(fid);
     let duration = start.elapsed();
     let stdout = interp.state.get_stdout().to_string();
     match outcome {
@@ -2583,11 +2734,8 @@ struct Test {
     /// When Some, this is a property-based test — the runner generates
     /// random inputs for each parameter and calls the function N times.
     property: Option<crate::commands::property::PropertyFunc>,
-    /// When Some, this test was expanded from a @test_case(args...)
-    /// attribute — the runner should call the function with these
-    /// literal args instead of no-args. The original fn name (without
-    /// the `[N]` suffix) is used to resolve the VBC FunctionId.
-    case_args: Option<Vec<crate::commands::property::TreeValue>>,
+    /// The original attribute and payload of this selected row.
+    case_args: Option<CaseRow>,
     /// Underlying fn name (without `[N]` suffix) — needed for @test_case
     /// expansions to still find their target in the compiled VBC module.
     fn_name: Option<String>,
@@ -2648,7 +2796,7 @@ fn module_qualified_prefix(file: &Path) -> String {
     }
 }
 
-fn discover_tests(file: &Path, cfg: &CfgEvaluator) -> Result<List<Test>> {
+fn discover_tests(file: &Path, cfg: &CfgEvaluator, opts: &TestOptions) -> Result<List<Test>> {
     let source = std::fs::read_to_string(file)?;
     let file_id = FileId::new(0);
     let parser = VerumParser::new();
@@ -2801,21 +2949,30 @@ fn discover_tests(file: &Path, cfg: &CfgEvaluator) -> Result<List<Test>> {
             should_panic,
         };
         if annotated {
-            let cases = parse_test_cases(&func.attributes, func.params.len(), &location)?;
-            if is_property && !cases.is_empty() {
-                return Err(CliError::CompilationFailed(format!(
-                    "{}: @test_case cannot be combined with @property",
-                    location(func.name.span)
-                )));
+            let mut has_cases = false;
+            let cases = func.attributes.iter().filter(|a| a.is_named("test_case"));
+            for (idx, attr) in cases.enumerate() {
+                has_cases = true;
+                let name: Text = format!("{}[{idx}]", test.name).into();
+                // Preserve ignored identities for reporting. Listing, an
+                // explicit exact match or selecting the pin validates it.
+                let validate = !ignored || opts.list || (selected_by_name(&name, opts)
+                    && (IgnoreMode::from_opts(opts).selects(true)
+                        || (opts.exact && opts.filter.is_some())));
+                let case_args = if validate {
+                    if is_property {
+                        return Err(CliError::CompilationFailed(format!(
+                            "{}: @test_case cannot be combined with @property",
+                            location(func.name.span)
+                        )));
+                    }
+                    Some(parse_test_case(attr, &func.params, &location)?)
+                } else {
+                    None
+                };
+                tests.push(Test { name, case_args, ..test.clone() });
             }
-            if !cases.is_empty() {
-                for (idx, args) in cases.into_iter().enumerate() {
-                    tests.push(Test {
-                        name: format!("{}[{idx}]", test.name).into(),
-                        case_args: Some(args.into()),
-                        ..test.clone()
-                    });
-                }
+            if has_cases {
                 continue;
             }
         }
@@ -3019,83 +3176,113 @@ fn format_duration(d: Duration) -> String {
     }
 }
 
-/// Parse `@test_case(arg, arg, ...)` attributes on a function into a
-/// list of argument vectors ready for call_with_args. Returns empty
-/// vec if no @test_case attributes are present.
-///
-/// A malformed argument invalidates its row. Dropping it would shift the
-/// remaining arguments or turn the file into a passing script test.
-fn parse_test_cases(
-    attrs: &[verum_ast::Attribute],
-    arity: usize,
+/// Validate one row before publishing it or building its invocation.
+/// A malformed argument must never shift the remaining arguments.
+fn parse_test_case(
+    attr: &verum_ast::Attribute,
+    params: &[verum_ast::FunctionParam],
     location: &impl Fn(Span) -> String,
-) -> Result<List<List<crate::commands::property::TreeValue>>> {
-    let mut cases = List::new();
-    for attr in attrs.iter().filter(|attr| attr.is_named("test_case")) {
-        let args = attr
-            .args
-            .as_ref()
-            .map(|args| args.as_slice())
-            .unwrap_or_default();
-        if args.len() != arity {
-            return Err(CliError::CompilationFailed(format!(
-                "{}: @test_case expected {arity} arguments, received {}",
-                location(attr.span),
-                args.len()
-            )));
-        }
-        let mut case = List::new();
-        for arg in args {
-            let literal = expr_to_tree_value(arg).ok_or_else(|| {
-                CliError::CompilationFailed(format!(
-                    "{}: @test_case requires an Int in the signed 64-bit range or a Bool, Text or Float literal",
-                    location(arg.span)
-                ))
-            })?;
-            case.push(literal);
-        }
-        cases.push(case);
+) -> Result<CaseRow> {
+    let args = attr.args.as_ref().map(List::as_slice).unwrap_or_default();
+    if args.len() != params.len() {
+        return Err(CliError::CompilationFailed(format!(
+            "{}: @test_case expected {} arguments, received {}",
+            location(attr.span), params.len(), args.len()
+        )));
     }
-    Ok(cases)
+    let mut literals = List::new();
+    for (arg, param) in args.iter().zip(params) {
+        let literal = checked_case_literal(param, arg).map_err(|reason| {
+            CliError::CompilationFailed(format!("{}: @test_case {reason}", location(arg.span)))
+        })?;
+        literals.push(literal);
+    }
+    Ok(CaseRow { span: attr.span, arguments: literals.join(", ").into() })
 }
 
-fn expr_to_tree_value(e: &verum_ast::Expr) -> Option<crate::commands::property::TreeValue> {
+/// Keep the source width until both the suffix and the destination have
+/// been checked. Aliases and generics still pass through the normal checker.
+fn checked_case_literal(
+    param: &verum_ast::FunctionParam,
+    arg: &verum_ast::Expr,
+) -> std::result::Result<Text, Text> {
     use crate::commands::property::TreeValue;
-    use verum_ast::{ExprKind, LiteralKind, UnOp};
-    match &e.kind {
-        ExprKind::Literal(lit) => match &lit.kind {
-            LiteralKind::Int(il) => Some(TreeValue::Int {
-                value: i64::try_from(il.value).ok()?,
-                lo: i64::MIN,
-                hi: i64::MAX,
-            }),
-            LiteralKind::Bool(b) => Some(TreeValue::Bool(*b)),
-            LiteralKind::Float(fl) => Some(TreeValue::Float(fl.value)),
-            LiteralKind::Text(s) => Some(TreeValue::Text {
-                value: s.to_string(),
-                max_len: u32::MAX,
-            }),
-            _ => None,
-        },
-        ExprKind::Unary {
-            op: UnOp::Neg,
-            expr: inner,
-        } => {
-            if let ExprKind::Literal(lit) = &inner.kind {
-                match &lit.kind {
-                    LiteralKind::Int(il) => Some(TreeValue::Int {
-                        value: i64::try_from(il.value.checked_neg()?).ok()?,
-                        lo: i64::MIN,
-                        hi: i64::MAX,
-                    }),
-                    LiteralKind::Float(fl) => Some(TreeValue::Float(-fl.value)),
-                    _ => None,
-                }
-            } else {
-                None
-            }
+    use verum_ast::{ExprKind, FunctionParamKind, LiteralKind, TypeKind, UnOp};
+    use verum_ast::literal::FloatSuffix;
+    use verum_types::integer_hierarchy::IntegerKind;
+
+    let FunctionParamKind::Regular { ty, .. } = &param.kind else {
+        return Err("requires a positional parameter".into());
+    };
+    let name = match &ty.kind {
+        TypeKind::Reference { .. }
+        | TypeKind::CheckedReference { .. }
+        | TypeKind::UnsafeReference { .. } => {
+            return Err("requires a value parameter. Borrow inside the test".into());
         }
-        _ => None,
+        TypeKind::Path(path) => path.as_ident().map(|ident| ident.as_str()),
+        kind => kind.primitive_name(),
+    };
+    let (expr, negate) = match &arg.kind {
+        ExprKind::Unary { op: UnOp::Neg, expr } => (&expr.kind, true),
+        kind => (kind, false),
+    };
+    let unsupported = || Text::from("requires an integer, Bool, Text or Float literal");
+    let ExprKind::Literal(literal) = expr else { return Err(unsupported()) };
+    let integer = name.and_then(IntegerKind::from_name);
+    let compatible = match name {
+        Some("Text") => matches!(literal.kind, LiteralKind::Text(_)),
+        Some("Bool") => matches!(literal.kind, LiteralKind::Bool(_)),
+        Some("Float" | "Float32" | "Float64" | "f32" | "f64") => {
+            matches!(literal.kind, LiteralKind::Float(_))
+        }
+        _ if integer.is_some() => matches!(literal.kind, LiteralKind::Int(_)),
+        _ => true,
+    };
+    if !compatible {
+        return Err(format!("expected a {} literal", name.unwrap_or("scalar")).into());
+    }
+    match &literal.kind {
+        LiteralKind::Int(i) => {
+            let value = if negate { i.value.checked_neg().ok_or_else(unsupported)? } else { i.value };
+            let suffix = i.suffix.as_ref().map(|s| s.as_str());
+            let explicit = suffix.as_ref().map(|s| {
+                IntegerKind::from_name(s.as_str()).ok_or_else(unsupported)
+            }).transpose()?;
+            let fallback = (integer.is_none() && explicit.is_none()).then_some(IntegerKind::Int);
+            for kind in [integer, explicit, fallback].into_iter().flatten() {
+                if !(kind.min_value()..=kind.max_value()).contains(&value) {
+                    let label = if kind == IntegerKind::Int {
+                        "signed 64-bit Int".into()
+                    } else if Some(kind) == integer {
+                        Text::from(name.unwrap_or(kind.semantic_name()))
+                    } else {
+                        kind.semantic_name().into()
+                    };
+                    return Err(format!("integer literal outside the range of {label}").into());
+                }
+            }
+            Ok(format!("{value}{}", suffix.unwrap_or_default()).into())
+        }
+        LiteralKind::Float(f) => {
+            let value = if negate { -f.value } else { f.value };
+            let narrow = matches!(name, Some("Float32" | "f32"))
+                || matches!(f.suffix, Some(FloatSuffix::F32));
+            if narrow && !(value as f32).is_finite() {
+                return Err("floating-point literal outside the finite range of Float32".into());
+            }
+            if f.suffix.as_ref().is_some_and(FloatSuffix::is_custom) {
+                return Err(unsupported());
+            }
+            let source = tree_value_to_verum_literal(&TreeValue::Float(value))
+                .ok_or_else(|| Text::from("requires a finite floating-point literal"))?;
+            let suffix = f.suffix.as_ref().map(FloatSuffix::as_str).unwrap_or_default();
+            Ok(format!("{source}{suffix}").into())
+        }
+        LiteralKind::Bool(b) if !negate => Ok(b.to_string().into()),
+        // Display adds source delimiters to the decoded payload.
+        LiteralKind::Text(text) if !negate => Ok(format!("{:?}", text.as_str()).into()),
+        _ => Err(unsupported()),
     }
 }
 
@@ -3529,6 +3716,7 @@ mod tests {
             nocapture: false,
             compiler_options: CompilerOptions::default(),
             modules: Default::default(),
+            case_plan: Default::default(),
             tier: Tier::Interpret,
             verify_mode_override: None,
             property_testing,
@@ -3547,6 +3735,7 @@ mod tests {
             nocapture: false,
             compiler_options: CompilerOptions::default(),
             modules: Default::default(),
+            case_plan: Default::default(),
             tier: Tier::Interpret,
             verify_mode_override: None,
             property_testing: true,

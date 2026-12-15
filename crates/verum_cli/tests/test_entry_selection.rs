@@ -278,6 +278,80 @@ fn main() { panic("unexpected main"); }
 }
 
 #[test]
+fn text_rows_pass_the_decoded_literal_payload() {
+    let dir = suite();
+    std::fs::write(
+        dir.path().join("tests/text_rows.vr"),
+        r#"
+@test_case("", 0)
+@test_case("Null", 1)
+@test_case("\"inner\"", 2)
+@test_case("line\nbreak", 3)
+@test_case("""raw\nliteral""", 4)
+@test_case("Привет", 5)
+fn decoded(input: Text, index: Int) {
+    let expected: Text = match index {
+        0 => "",
+        1 => "Null",
+        2 => "\"inner\"",
+        3 => "line\nbreak",
+        4 => "raw\\nliteral",
+        5 => "Привет",
+        _ => panic("unknown row"),
+    };
+    assert_eq(input, expected);
+}
+
+@test_case("Null")
+fn delimiters_are_not_data(input: Text) {
+    assert_eq(input, "\"Null\"");
+}
+"#,
+    )
+    .unwrap();
+    let rows = run(&dir, &[], false);
+    summary(&rows, 6, 1);
+    for (index, event) in rows.as_slice()[1..7].iter().enumerate() {
+        assert_eq!(event["name"], format!("text_rows::decoded[{index}]"));
+        assert_eq!(event["outcome"], "ok", "{event:?}");
+    }
+    assert_eq!(rows[7]["name"], "text_rows::delimiters_are_not_data[0]");
+    assert_eq!(rows[7]["outcome"], "failed");
+    assert!(rows[7]["error"].as_str().unwrap().contains("AssertionFailed"));
+}
+
+#[test]
+fn scalar_rows_reach_the_checked_call_without_overwriting_an_existing_entry() {
+    let dir = suite();
+    std::fs::write(
+        dir.path().join("tests/widths.vr"),
+        r#"
+fn verum_test_entry_0() -> Int { 17 }
+
+@test_case(255, -128, 3, true, 1.5)
+fn limits(b: Byte, s: Int8, u: UInt64, flag: Bool, value: Float64) {
+    assert_eq(verum_test_entry_0(), 17);
+    assert_eq(b, 255);
+    assert_eq(s, -128);
+    assert_eq(u, 3);
+    assert(flag);
+    assert_eq(value, 1.5);
+}
+
+@test_case(1)
+@test_case(1)
+fn repeated(n: Int) { assert_eq(n, 1); }
+"#,
+    )
+    .unwrap();
+    let rows = run(&dir, &[], true);
+    summary(&rows, 3, 0);
+    assert_eq!(rows[1]["name"], "widths::limits[0]");
+    assert_eq!(rows[2]["name"], "widths::repeated[0]");
+    assert_eq!(rows[3]["name"], "widths::repeated[1]");
+}
+
+#[test]
 fn malformed_rows_and_syntax_point_into_the_checked_source() {
     for (source, location, message) in [
         (
@@ -299,6 +373,46 @@ fn malformed_rows_and_syntax_point_into_the_checked_source() {
             "// строки\n@test_case(1)\nfn row(n: Int, k: Int) {}\n",
             "bad.vr:2:",
             "expected 2",
+        ),
+        (
+            "@test_case(\"ok\")\nfn row(s: &Text) {}\n",
+            "bad.vr:1:",
+            "value parameter",
+        ),
+        (
+            "@test_case(true)\nfn row(s: Text) {}\n",
+            "bad.vr:1:",
+            "Text literal",
+        ),
+        (
+            "@test_case(256)\nfn row(n: Byte) {}\n",
+            "bad.vr:1:",
+            "range of Byte",
+        ),
+        (
+            "@test_case(-1)\nfn row(n: UInt64) {}\n",
+            "bad.vr:1:",
+            "range of UInt64",
+        ),
+        (
+            "@test_case(18446744073709551616u64)\nfn row(n: UInt64) {}\n",
+            "bad.vr:1:",
+            "does not fit in type",
+        ),
+        (
+            "@test_case(256u8)\nfn row(n: UInt64) {}\n",
+            "bad.vr:1:",
+            "does not fit in type",
+        ),
+        (
+            "@test_case(1.0e100)\nfn row(x: Float32) {}\n",
+            "bad.vr:1:",
+            "finite range of Float32",
+        ),
+        (
+            "@test_case(-1.0e100f32)\nfn row(x: Float64) {}\n",
+            "bad.vr:1:",
+            "finite range of Float32",
         ),
         (
             "// первая строка\n@cfg(1) @test fn row() {}\n",
@@ -425,5 +539,92 @@ fn native_test_does_not_run_the_application_entry_or_mask_real_collisions() {
         summary(&rows, 0, 1);
         assert_eq!(rows[1]["outcome"], "compile-error");
         assert!(rows[1]["error"].as_str().unwrap().contains("main"), "{rows:?}");
+    }
+}
+
+#[test]
+fn selected_rows_preserve_unsigned_width_and_checked_narrow_floats() {
+    let dir = suite();
+    std::fs::write(
+        dir.path().join("tests/unsigned.vr"),
+        r#"
+@test_case(9223372036854775808_u64, 1.5f32)
+fn upper(value: UInt64, small: Float32) {
+    assert_eq(value, 9223372036854775808u64);
+    assert_eq(small, 1.5f32);
+}
+@test_case(18446744073709551615u64)
+fn maximum(value: UInt64) { assert_eq(value, 18446744073709551615u64); }
+"#,
+    )
+    .unwrap();
+    for tier in ["--interp", "--aot"] {
+        summary(&run_tier(&dir, tier, &[], true), 2, 0);
+    }
+}
+
+#[test]
+fn only_selected_rows_create_calls_in_both_tiers() {
+    let dir = suite();
+    std::fs::write(
+        dir.path().join("tests/scope.vr"),
+        r#"type Cell is { n: Int };
+
+@test
+fn good() {}
+
+@test_case(1)
+fn bad(x: Cell) {}
+
+@test_case(5)
+fn good_row(x: Int) { assert_eq(x, 5); }
+"#,
+    )
+    .unwrap();
+    for tier in ["--interp", "--aot"] {
+        let rows = run_tier(&dir, tier, &["--filter", "good"], true);
+        summary(&rows, 2, 0);
+        assert_eq!(rows[1]["name"], "scope::good");
+        assert_eq!(rows[2]["name"], "scope::good_row[0]");
+        let bad = run_tier(&dir, tier, &["--filter", "bad"], false);
+        summary(&bad, 0, 1);
+        assert_eq!(bad[1]["name"], "scope::bad[0]");
+        assert_eq!(bad[1]["outcome"], "compile-error");
+        assert!(bad[1]["error"].as_str().unwrap().contains("Cell"), "{bad:?}");
+    }
+    let all = run(&dir, &[], false);
+    summary(&all, 2, 1);
+    assert_eq!(all[2]["name"], "scope::bad[0]");
+    assert_eq!(all[2]["outcome"], "compile-error");
+
+    std::fs::write(dir.path().join("tests/second.vr"), "@test fn good() {}").unwrap();
+    let rows = run(&dir, &["--filter", "good"], true);
+    summary(&rows, 3, 0);
+}
+
+#[test]
+fn malformed_ignored_rows_fail_listing_and_selection_only() {
+    let dir = suite();
+    std::fs::write(
+        dir.path().join("tests/pins.vr"),
+        "@test fn live() {}\n@ignore @test_case(1 + 1) fn held(n: Int) {}",
+    )
+    .unwrap();
+    let rows = run(&dir, &["--filter", "live"], true);
+    summary(&rows, 1, 0);
+    for args in [
+        &["--list"][..],
+        &["--ignored", "--filter", "held"],
+        &["--exact", "--filter", "pins::held[0]"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_verum"))
+            .current_dir(dir.path())
+            .args(["test", "--interp", "--format", "json"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!output.status.success() && output.stdout.is_empty(), "{output:?}");
+        let error = std::str::from_utf8(&output.stderr).unwrap();
+        assert!(error.contains("pins.vr:2:") && error.contains("literal"), "{error}");
     }
 }
