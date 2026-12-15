@@ -518,7 +518,7 @@ impl TypeChecker {
 
     /// Names whose declaration scope must be checked after registration.
     ///
-    /// Collects every distinct name. Walks single-segment
+    /// Collects each identifier occurrence in source order. Walks single-segment
     /// paths only: a qualified path names something the resolver owns,
     /// and guessing about it here would trade one silent wrong answer
     /// for another.
@@ -529,10 +529,11 @@ impl TypeChecker {
         &self,
         expr: &verum_ast::expr::Expr,
         binder: Option<verum_common::Text>,
-    ) -> List<Text> {
+    ) -> List<(Text, Span)> {
         use verum_ast::expr::ExprKind;
-        let mut found = Set::new();
-        let mut stack: Vec<&verum_ast::expr::Expr> = vec![expr];
+        let mut found = List::new();
+        let mut stack = List::new();
+        stack.push(expr);
         // Locally bound names introduced inside the predicate itself
         // (a closure parameter, a `let`) are not resolved here; a
         // predicate subexpression that binds its own names is left alone.
@@ -561,22 +562,20 @@ impl TypeChecker {
                             && !is_binder
                             && self.lookup_decl_param(n.as_str()).is_none()
                         {
-                            found.insert(n.clone());
+                            found.push((n.clone(), ident.span));
                         }
                     }
                 }
                 ExprKind::Binary { left, right, .. } => {
-                    stack.push(left);
-                    stack.push(right);
+                    stack.push(right.as_ref());
+                    stack.push(left.as_ref());
                 }
                 ExprKind::Unary { expr: inner, .. } => stack.push(inner),
                 ExprKind::Paren(inner) => stack.push(inner),
                 _ => {}
             }
         }
-        let mut names: List<_> = found.into_iter().collect();
-        names.sort();
-        names
+        found
     }
 
     /// Field-slot substitution acts on semantic types. Expression-valued

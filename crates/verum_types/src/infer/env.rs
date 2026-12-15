@@ -3056,6 +3056,9 @@ impl TypeChecker {
             }
             _ => true,
         });
+        // Preparation and body checking can visit the same syntax. Only
+        // merge visits with the same declaration scope and identifier span.
+        let mut reported = Set::new();
         let mut scopes = Map::new();
         for (owner, name, span) in std::mem::take(&mut self.deferred_refinement_names) {
             let names = scopes.entry(owner.clone())
@@ -3070,7 +3073,7 @@ impl TypeChecker {
                 }
                 None => self.archived_refinement_constant(&owner, &name),
             };
-            if !bound {
+            if !bound && reported.insert((owner, name.clone(), span)) {
                 out.push(TypeError::OtherWithCodeSpanned {
                     code: verum_common::Text::from("E100"),
                     msg: verum_common::Text::from(format!(

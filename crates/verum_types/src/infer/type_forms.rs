@@ -191,14 +191,14 @@ impl TypeChecker {
         // produced. `take_deferred_errors` re-asks in the DECLARING
         // module once registration is complete.
         if self.in_type_declaration {
-            for name in self.refinement_names_to_resolve(
+            for (name, span) in self.refinement_names_to_resolve(
                 &predicate.expr,
                 predicate.binding.as_ref().map(|i| i.name.clone()),
             ) {
                 self.deferred_refinement_names.push((
                     self.current_module_path.clone(),
                     name,
-                    predicate.span,
+                    span,
                 ));
             }
         }

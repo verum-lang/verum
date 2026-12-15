@@ -9,6 +9,14 @@ use verum_modules::{
 use verum_types::TypeChecker;
 
 fn errors(dependencies: &[(&str, &str)], source: &str) -> List<Text> {
+    diagnostics(dependencies, source, |error| Text::from(format!("{error:?}")))
+}
+
+fn diagnostics<T>(
+    dependencies: &[(&str, &str)],
+    source: &str,
+    project: impl Fn(&verum_types::TypeError) -> T,
+) -> List<T> {
     let mut registry = ModuleRegistry::new();
     for (owner, source) in dependencies.iter().copied().chain([("consumer", source)]) {
         let id = registry.allocate_id();
@@ -40,7 +48,7 @@ fn errors(dependencies: &[(&str, &str)], source: &str) -> List<Text> {
     errors
         .iter()
         .chain(checker.diagnostic_sources())
-        .map(|error| Text::from(format!("{error:?}")))
+        .map(project)
         .collect()
 }
 
@@ -279,4 +287,36 @@ mod archived {
             );
         }
     }
+}
+
+#[test]
+fn repeated_registration_reports_each_missing_identifier_at_its_source_location_once() {
+    let source = "type Low is Int{it > ABSENT && it < ABSENT}; type High is Int{it < ABSENT};";
+    let spans = diagnostics(&[], source, |error| match error {
+        verum_types::TypeError::OtherWithCodeSpanned { code, span, .. }
+            if code.as_str() == "E100" => *span,
+        other => panic!("unexpected diagnostic {other:?}"),
+    });
+    let sites: List<_> = spans.iter().map(|s| (s.start, s.end)).collect();
+    let expected: List<_> = source.match_indices("ABSENT")
+        .map(|(offset, name)| (offset as u32, (offset + name.len()) as u32))
+        .collect();
+    assert_eq!(sites, expected);
+}
+
+#[test]
+fn same_spelling_and_offset_in_distinct_declarations_keep_both_file_ids() {
+    let providers = [
+        ("left", "public type Alpha is Int{it > ABSENT};"),
+        ("right", "public type Bravo is Int{it > ABSENT};"),
+    ];
+    let clients = "mount left.Alpha; mount right.Bravo; fn inspect(a: Alpha, b: Bravo) {}";
+    let spans = diagnostics(&providers, clients, |error| match error {
+        verum_types::TypeError::OtherWithCodeSpanned { code, span, .. }
+            if code.as_str() == "E100" => *span,
+        other => panic!("unexpected diagnostic {other:?}"),
+    });
+    assert_eq!(spans.len(), 2);
+    assert_ne!(spans[0].file_id, spans[1].file_id);
+    assert_eq!(spans[0].start, spans[1].start);
 }
