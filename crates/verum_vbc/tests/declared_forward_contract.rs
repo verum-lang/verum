@@ -84,24 +84,135 @@ fn through_wire(module: &VbcModule) -> VbcModule {
 const DECLARATION: &str = "module fixture.provider; @intrinsic(\"declared_forward_fixture\") public fn transfer<T>(slot: &mut T, bytes: &[Byte]) -> T;";
 const CALLER: &str = "module fixture.consumer; mount fixture.provider.transfer; public fn probe() -> Int { let mut slot = 42; transfer(&mut slot, \"bytes\".as_bytes()) }";
 
+fn assert_transfer_contract(module: &VbcModule) {
+    use verum_vbc::types::{CbgrTier, TypeParamId};
+
+    let descriptor = function(module, "fixture.provider.transfer");
+    let t = TypeRef::Generic(TypeParamId(0));
+    let slot = TypeRef::reference(t.clone(), Mutability::Mutable, CbgrTier::Tier0);
+    let bytes = TypeRef::reference(
+        TypeRef::Slice(Box::new(TypeRef::Concrete(TypeId::U8))),
+        Mutability::Immutable,
+        CbgrTier::Tier0,
+    );
+    assert_eq!(descriptor.params.len(), 2);
+    assert_eq!(descriptor.params[0].type_ref, slot);
+    assert_eq!(descriptor.params[1].type_ref, bytes);
+    assert_eq!(
+        descriptor.semantic_parameter_types().unwrap(),
+        &[Some(slot), Some(bytes)]
+    );
+    assert_eq!(descriptor.return_type, t);
+    assert_eq!(descriptor.semantic_return, Some(t));
+    assert_eq!(
+        descriptor.bytecode_length, 0,
+        "an intrinsic forward has no RetV body"
+    );
+    assert_eq!(
+        module.strings.get(descriptor.intrinsic_name.unwrap()),
+        Some("declared_forward_fixture")
+    );
+}
+
 #[test]
 fn referenced_forward_retains_source_generic_reference_and_slice_carriers() {
     let provider = parse(DECLARATION);
     let (declaration, registered) = interface(&provider);
+    let emitted = VbcCodegen::new().compile_module(&provider).unwrap();
     let dependencies = actual_text_bytes_sources();
-    for supplied in [&declaration, &through_wire(&declaration)] {
-        let result = consumer_with_sources(&parse(CALLER), supplied, &registered, true, &dependencies).unwrap();
-        for module in [&result, &through_wire(&result)] {
-            let descriptor = function(module, "fixture.provider.transfer");
-            assert_eq!(descriptor.params.len(), 2);
-            assert_eq!(descriptor.return_type, TypeRef::Generic(verum_vbc::types::TypeParamId(0)));
-            assert!(matches!(&descriptor.params[0].type_ref, TypeRef::Reference { inner, mutability: Mutability::Mutable, .. } if matches!(**inner, TypeRef::Generic(_))));
-            assert!(matches!(&descriptor.params[1].type_ref, TypeRef::Reference { inner, .. } if matches!(**inner, TypeRef::Slice(_))));
-            assert!(descriptor.semantic_params.as_ref().unwrap().iter().all(Option::is_some));
-            assert!(descriptor.semantic_return.is_some());
-            assert_eq!(descriptor.bytecode_length, 0, "declaration is not an executable RetV body");
-            assert_eq!(module.strings.get(descriptor.intrinsic_name.unwrap()), Some("declared_forward_fixture"));
-        }
+    for supplied in [
+        &declaration,
+        &through_wire(&declaration),
+        &emitted,
+        &through_wire(&emitted),
+    ] {
+        assert_transfer_contract(supplied);
+        let result =
+            consumer_with_sources(&parse(CALLER), supplied, &registered, true, &dependencies)
+                .unwrap();
+        assert_transfer_contract(&result);
+        assert_transfer_contract(&through_wire(&result));
+    }
+}
+
+#[test]
+fn runtime_forward_preserves_checked_borrows_without_changing_raw_or_body_abi() {
+    use verum_vbc::types::{CbgrTier, TypeParamId};
+
+    let provider = parse(
+        r#"
+        module fixture.provider;
+        @intrinsic("declared_forward_fixture")
+        public fn inspect<T>(slot: &checked mut T, ptr: &unsafe Byte) -> Int;
+        public fn lowered(bytes: &[Byte], ptr: &unsafe Byte) -> Int { 7 }
+    "#,
+    );
+    let (declaration, _) = interface(&provider);
+    let emitted = VbcCodegen::new().compile_module(&provider).unwrap();
+    let byte = TypeRef::Concrete(TypeId::U8);
+    let raw = TypeRef::reference(byte.clone(), Mutability::Immutable, CbgrTier::Tier2);
+    let slot = TypeRef::reference(
+        TypeRef::Generic(TypeParamId(0)),
+        Mutability::Mutable,
+        CbgrTier::Tier1,
+    );
+    let slice = TypeRef::Slice(Box::new(byte));
+    let borrow = TypeRef::reference(slice.clone(), Mutability::Immutable, CbgrTier::Tier0);
+    for image in [
+        &declaration,
+        &through_wire(&declaration),
+        &emitted,
+        &through_wire(&emitted),
+    ] {
+        let forward = function(image, "fixture.provider.inspect");
+        assert_eq!(forward.params[0].type_ref, slot);
+        assert_eq!(forward.params[1].type_ref, TypeRef::Concrete(TypeId::PTR));
+        assert_eq!(
+            forward.semantic_parameter_types().unwrap(),
+            &[Some(slot.clone()), Some(raw.clone())]
+        );
+
+        let body = function(image, "fixture.provider.lowered");
+        assert!(body.has_source_body);
+        assert_eq!(body.params[0].type_ref, slice);
+        assert_eq!(body.params[1].type_ref, TypeRef::Concrete(TypeId::PTR));
+        assert_eq!(
+            body.semantic_parameter_types().unwrap(),
+            &[Some(borrow.clone()), Some(raw.clone())]
+        );
+    }
+}
+
+#[test]
+fn runtime_forward_rejects_a_lost_borrow_or_another_in_scope_binder() {
+    use verum_vbc::types::{CbgrTier, TypeParamId};
+
+    let (declaration, _) = interface(&parse(
+        r#"
+        module fixture.provider;
+        @intrinsic("declared_forward_fixture")
+        public fn exchange<T, U>(slot: &mut T, other: &U) -> Int;
+    "#,
+    ));
+    let original = through_wire(&declaration);
+    let id = function(&original, "fixture.provider.exchange").id;
+    let t = TypeRef::Generic(TypeParamId(0));
+    let u = TypeRef::Generic(TypeParamId(1));
+    // Both binders are in scope. Checking generic IDs alone cannot detect a swap.
+    for invalid in [
+        TypeRef::reference(t.clone(), Mutability::Immutable, CbgrTier::Tier0),
+        TypeRef::reference(t.clone(), Mutability::Mutable, CbgrTier::Tier1),
+        TypeRef::reference(u, Mutability::Mutable, CbgrTier::Tier0),
+        t,
+    ] {
+        let mut image = original.clone();
+        let target = image.functions.iter_mut().find(|f| f.id == id).unwrap();
+        target.params[0].type_ref = invalid;
+        let error = verum_vbc::validate::validate_module(&image).unwrap_err();
+        assert!(
+            format!("{error:?}").contains("runtime forward parameter 1"),
+            "{error:?}"
+        );
     }
 }
 

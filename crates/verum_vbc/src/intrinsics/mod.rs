@@ -60,6 +60,25 @@ pub use registry::{
 
 use crate::instruction::Opcode;
 
+/// A bodyless runtime call has no lowered Verum frame. Keep explicit managed
+/// borrows in its parameter contract. Raw addresses retain their word ABI.
+pub(crate) fn runtime_forward_borrow(
+    param: &verum_ast::FunctionParam,
+) -> Option<(crate::types::CbgrTier, crate::types::Mutability)> {
+    use crate::types::{CbgrTier, Mutability};
+    use verum_ast::{FunctionParamKind, TypeKind};
+
+    let FunctionParamKind::Regular { ty, .. } = &param.kind else {
+        return None;
+    };
+    let (tier, mutable) = match &ty.kind {
+        TypeKind::Reference { mutable, .. } => (CbgrTier::Tier0, *mutable),
+        TypeKind::CheckedReference { mutable, .. } => (CbgrTier::Tier1, *mutable),
+        _ => return None,
+    };
+    Some((tier, if mutable { Mutability::Mutable } else { Mutability::Immutable }))
+}
+
 /// Result of intrinsic lookup.
 #[derive(Debug, Clone)]
 pub struct IntrinsicInfo {

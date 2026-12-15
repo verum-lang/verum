@@ -19792,13 +19792,9 @@ impl VbcCodegen {
         // Typed-opcode intrinsics (math/SIMD/etc.) inline at the call
         // site via `compile_imported_intrinsic_call` so the body content
         // is unused — RetV is fine for them.
-        let is_runtime_intrinsic_forward_decl = func.body.is_none() && {
-            let iname = self.extract_intrinsic_name(func);
-            match iname {
-                Some(name) => crate::intrinsics::lookup_intrinsic(&name).is_none(),
-                None => false,
-            }
-        };
+        let parameter_abi = self.parameter_abi(func, &func_info);
+        let is_runtime_intrinsic_forward_decl =
+            parameter_abi == declaration_interface::ParameterAbi::RuntimeForward;
 
         // Task #18 — escape-analysis pass.
         //
@@ -20171,15 +20167,13 @@ impl VbcCodegen {
             func, &render_generic_param_map,
             &descriptor.type_params.iter().map(|p| p.id).collect::<verum_common::List<_>>(),
         ).or_else(|| self.can_infer_source_result(func).then_some(inferred_result).flatten());
-        let fixed_opcode = func_info.intrinsic_name.as_deref().and_then(crate::intrinsics::lookup_intrinsic)
-            .is_some_and(|info| info.intrinsic.opcode_signature().is_some());
         for ((param_name, is_mut), param) in params_with_mutability.iter().zip(func.params.iter()) {
             let type_ref = self.resolve_descriptor_param_type_ref(
                 param,
                 func,
                 &render_generic_param_map,
                 &self_type_ref,
-                fixed_opcode,
+                parameter_abi,
             )?;
             let param_name_id = StringId(self.intern_string(param_name));
             // BAKED-DEFAULT-ARG-1: carry literal defaults through the

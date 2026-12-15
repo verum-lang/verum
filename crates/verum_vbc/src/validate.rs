@@ -540,9 +540,9 @@ impl<'a> Validator<'a> {
 
     /// Validates a single function descriptor.
     fn validate_function_descriptor(&mut self, desc: &FunctionDescriptor, _index: usize) {
-        if let Some(info) = desc.intrinsic_name
-            .and_then(|id| self.module.get_string(id))
-            .and_then(crate::intrinsics::lookup_intrinsic)
+        let intrinsic = desc.intrinsic_name.and_then(|id| self.module.get_string(id));
+        let operation = intrinsic.and_then(crate::intrinsics::lookup_intrinsic);
+        if let Some(info) = &operation
             && let Some(message) = info.intrinsic.opcode_declaration_error(self.module, desc)
         {
             let owner = self.module.get_string(desc.name).unwrap_or("<unnamed>");
@@ -592,8 +592,35 @@ impl<'a> Validator<'a> {
         // All declaration-owned types share the same function scope, including
         // semantic signatures, yielded values, generic defaults and bounds.
         let scope = WitnessScope::declared(&desc.type_params);
+        let errors_before_types = self.errors.len();
         for ty in desc.type_references() {
             self.validate_scoped_type_ref(ty, 0, false, Some(scope));
+        }
+
+        // Compare only after bounding both type trees. Runtime forwards with
+        // explicit borrows require matching source, semantic and ABI evidence.
+        if self.errors.len() == errors_before_types
+            && !desc.has_source_body && intrinsic.is_some() && operation.is_none()
+            && let Some(source) = &desc.source_signature
+        {
+            for (index, param) in source.params.iter().enumerate() {
+                let Some((tier, mutability)) = crate::intrinsics::runtime_forward_borrow(param) else {
+                    continue;
+                };
+                let abi = desc.params.get(index).map(|p| &p.type_ref);
+                let semantic = desc.semantic_parameter_types()
+                    .and_then(|params| params.get(index)).and_then(Option::as_ref);
+                if abi != semantic || !matches!(abi, Some(TypeRef::Reference {
+                    tier: actual_tier, mutability: actual_mutability, ..
+                }) if *actual_tier == tier && *actual_mutability == mutability)
+                {
+                    let owner = self.module.get_string(desc.name).unwrap_or("<unnamed>");
+                    self.errors.push(VbcError::Deserialization(format!(
+                        "{owner}: runtime forward parameter {} disagrees with its declared borrow",
+                        index + 1
+                    )));
+                }
+            }
         }
 
         // Validate register count is reasonable (max ~16K for good performance)

@@ -7,7 +7,32 @@ use crate::types::{StringId, TypeId, TypeParamDescriptor, TypeRef};
 use verum_ast::{FunctionDecl, FunctionParamKind, Module};
 use verum_common::List;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ParameterAbi {
+    Lowered,
+    FixedOpcode,
+    RuntimeForward,
+}
+
 impl VbcCodegen {
+    // Classify once per callable. Both declaration capture and body emission
+    // must agree on the boundary used for each parameter.
+    pub(super) fn parameter_abi(&self, source: &FunctionDecl, info: &FunctionInfo) -> ParameterAbi {
+        if source.body.is_none()
+            && self.extract_intrinsic_name(source)
+                .is_some_and(|name| crate::intrinsics::lookup_intrinsic(&name).is_none())
+        {
+            ParameterAbi::RuntimeForward
+        } else if info.intrinsic_name.as_deref()
+            .and_then(crate::intrinsics::lookup_intrinsic)
+            .is_some_and(|entry| entry.intrinsic.opcode_signature().is_some())
+        {
+            ParameterAbi::FixedOpcode
+        } else {
+            ParameterAbi::Lowered
+        }
+    }
+
     /// Collect source signatures and nominal layouts without lowering bodies or
     /// global initializers. Import this metadata through the same scoped-ID path
     /// as already compiled dependencies; never merge it as executable bytecode.
@@ -103,11 +128,15 @@ impl VbcCodegen {
         func: &FunctionDecl,
         render_generic_param_map: &std::collections::HashMap<String, u16>,
         self_type_ref: &TypeRef,
-        fixed_opcode: bool,
+        abi: ParameterAbi,
     ) -> CodegenResult<TypeRef> {
         use crate::types::{CbgrTier, Mutability};
         match &param.kind {
-            FunctionParamKind::Regular { ty, .. } if fixed_opcode => {
+            FunctionParamKind::Regular { ty, .. }
+                if abi == ParameterAbi::FixedOpcode
+                    || (abi == ParameterAbi::RuntimeForward
+                        && crate::intrinsics::runtime_forward_borrow(param).is_some()) =>
+            {
                 self.resolve_signature_type_ref(ty, render_generic_param_map)
             }
             FunctionParamKind::Regular { ty, .. } => {
@@ -283,18 +312,14 @@ impl VbcCodegen {
             let self_type_ref = self
                 .impl_self_type_ref(dense)
                 .unwrap_or(TypeRef::Concrete(parent_tid));
-            let fixed_opcode = info
-                .intrinsic_name
-                .as_deref()
-                .and_then(crate::intrinsics::lookup_intrinsic)
-                .is_some_and(|entry| entry.intrinsic.opcode_signature().is_some());
+            let parameter_abi = self.parameter_abi(source, info);
             for (index, parameter) in source.params.iter().enumerate() {
                 let type_ref = self.resolve_descriptor_param_type_ref(
                     parameter,
                     source,
                     &scope,
                     &self_type_ref,
-                    fixed_opcode,
+                    parameter_abi,
                 )?;
                 let default = self.param_default_const_id(parameter, &type_ref)?;
                 let type_name = self.resolve_descriptor_param_type_name(parameter);
