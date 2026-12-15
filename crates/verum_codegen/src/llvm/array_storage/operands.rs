@@ -42,6 +42,26 @@ impl Operands {
             && !self.packed_base.is_some_and(|reg| inputs.contains(&reg))
     }
 
+    // Text.as_bytes borrows the contents of its input, never its register.
+    // Reject an array masquerading as that input, and malformed encodings.
+    pub(in crate::llvm) fn for_returned_projection(op: &I) -> Maybe<Self> {
+        use verum_vbc::instruction::TextSubOpcode;
+        let I::TextExtended { sub_op, operands } = op else {
+            return Self::for_packed_result(op);
+        };
+        if TextSubOpcode::from_byte(*sub_op)? != TextSubOpcode::AsBytes {
+            return None;
+        }
+        let mut cursor = 0;
+        let dst = decode_reg(operands, &mut cursor).ok()?;
+        let source = decode_reg(operands, &mut cursor).ok()?;
+        (cursor == operands.len()).then(|| Self {
+            assignment: Assignment::Overwrite(dst),
+            escapes: smallvec![source],
+            ..Self::default()
+        })
+    }
+
     // The return tracer can distinguish references into unrelated fields
     // from publication of a result alias. Other operand consumers retain
     // their own, more restrictive admission.

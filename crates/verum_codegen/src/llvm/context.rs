@@ -3198,24 +3198,6 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
     ) -> Result<()> {
         let mut storage = super::array_storage::ArrayStorage::for_body(body, parameters);
         storage.has_copy_returns = !returns.copies.is_empty();
-        if !returns.packed.is_empty() {
-            let own = returns.packed.get(&self.function()).copied();
-            if let Some(proof) = own
-                && (self.vbc_function_id != Some(proof.target)
-                    || self.vbc_module().and_then(|m| m.get_function(proof.target))
-                        .and_then(|f| f.instructions.as_deref()) != Some(body))
-            {
-                return Err(LlvmLoweringError::UnprovenArrayStorage(
-                    "packed result body differs from its selected source".into()));
-            }
-            storage.has_projection_slots = own.is_some_and(|proof| proof.receiver.is_some());
-            storage.returned_projections(flow, body, inputs, |id, arity| {
-                let callee = self.resolve_call_declaration(id).ok()?;
-                let target = self.resolve_func_id(callee.id.0)?;
-                let proof = returns.packed.get(&target)?;
-                (proof.target == callee.id && callee.params.len() == usize::from(arity)).then_some(*proof)
-            })?;
-        }
         storage.classify_inputs(flow, body, parameters, inputs, |id, arity| {
             use super::array_storage::SelectedContainer;
             let callee = self.resolve_call_declaration(id).ok()?;
@@ -3250,6 +3232,24 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
                 let callee = self.resolve_call_declaration(id).ok()?;
                 let target = self.resolve_func_id(callee.id.0)?;
                 let proof = returns.scalar_lists.get(&target)?;
+                (proof.target == callee.id && callee.params.len() == usize::from(arity)).then_some(*proof)
+            })?;
+        }
+        if !returns.packed.is_empty() {
+            let own = returns.packed.get(&self.function()).copied();
+            if let Some(proof) = own
+                && (self.vbc_function_id != Some(proof.target)
+                    || self.vbc_module().and_then(|m| m.get_function(proof.target))
+                        .and_then(|f| f.instructions.as_deref()) != Some(body))
+            {
+                return Err(LlvmLoweringError::UnprovenArrayStorage(
+                    "packed result body differs from its selected source".into()));
+            }
+            storage.has_projection_slots = own.is_some_and(|proof| proof.receiver.is_some());
+            storage.returned_projections(flow, body, inputs, |id, arity| {
+                let callee = self.resolve_call_declaration(id).ok()?;
+                let target = self.resolve_func_id(callee.id.0)?;
+                let proof = returns.packed.get(&target)?;
                 (proof.target == callee.id && callee.params.len() == usize::from(arity)).then_some(*proof)
             })?;
         }
@@ -3312,8 +3312,10 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
     ) -> Result<()> {
         let fact = self.array_returns.arrays.get(&target).copied();
         if fact.is_some() || declared_array {
-            self.array_storage.call_result(destination, fact)
-                .map_err(|error| self.array_storage_error(error, Some(self.current_vbc_instr_idx())))?;
+            let pc = self.current_vbc_instr_idx();
+            self.array_storage.selected_call_result(
+                pc, destination, fact, self.array_returns.packed.get(&target),
+            ).map_err(|error| self.array_storage_error(error, Some(pc)))?;
             // An operand borrowed directly from a no-argument initializer
             // must still be the actual result word of the selected callee.
             use verum_llvm::values::AsValueRef;

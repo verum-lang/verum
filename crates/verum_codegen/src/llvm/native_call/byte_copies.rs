@@ -50,7 +50,7 @@ impl<'ctx> NativeCallAuthority<'ctx> {
                 loop {
                     let (pc, dst, declared) = required;
                     let fail = || LlvmLoweringError::UnprovenArrayStorage(
-                        format!("{name} at VBC instruction {root}: returned slice lost its selected packed producer at {pc}").into(),
+                        format!("{name} at VBC instruction {root}: returned array lost its selected packed producer at {pc}").into(),
                     );
                     let outgoing = calls.get(&owner).ok_or_else(fail)?;
                     remaining = remaining.checked_sub(outgoing.len() + 1).ok_or_else(fail)?;

@@ -85,7 +85,7 @@ impl InstructionFlow {
         Ok(self.trace_packed(body, true, true)?.returned)
     }
 
-    pub(in crate::llvm) fn returned_slice_sources(
+    pub(in crate::llvm) fn returned_projection_sources(
         &self,
         body: &[I],
     ) -> Result<Map<usize, (Reg, usize)>> {
@@ -125,6 +125,12 @@ impl InstructionFlow {
             }
             if exit.is_none() { return Ok(trace); }
         }
+        // RefSlice carries its own obligation. For a generic GetE, admission
+        // also depends on *all* uses of the call result. No alias may reach
+        // an unclassified read, escape or store anywhere on the CFG.
+        let check_reads = include_calls && !track_return
+            && body.iter().any(|op| matches!(op, I::GetE { .. }));
+        let mut rejected = 0u16;
         let inputs = &mut trace.inputs;
         let mut operations = List::with_capacity(body.len());
         let mut allocations = Map::new();
@@ -150,6 +156,8 @@ impl InstructionFlow {
             };
             let Some(mut operands) = (if cleanup_control {
                 Some(Operands::default())
+            } else if check_reads {
+                Operands::for_returned_projection(op)
             } else if include_calls {
                 Operands::for_packed_result(op)
             } else {
@@ -158,6 +166,7 @@ impl InstructionFlow {
                 // An opaque instruction may expose any place. Its successors
                 // cannot acquire new authority, even from a fresh allocation.
                 // Earlier projections are unaffected unless a path leads back.
+                rejected = u16::MAX;
                 local.clear();
                 operations.push(None);
                 continue;
@@ -242,6 +251,45 @@ impl InstructionFlow {
                         .iter()
                         .filter_map(|r| slots.get(r))
                         .fold(0, |mask, origin| mask | origin.possible);
+                    if check_reads {
+                        // A typed drop ends liveness. Keep its possible bit:
+                        // a subsequent read of any stale alias must reject
+                        // the site, including earlier, individually safe reads.
+                        if !matches!(body[pc], I::DropTyped { .. }) {
+                            rejected |= released;
+                        }
+                        let possible = |r: Reg| slots.get(&r).map_or(0, |o| o.possible);
+                        for &base in op.projection.iter().chain(op.packed_base.iter()) {
+                            rejected |= possible(base);
+                        }
+                        match body[pc] {
+                            I::GetE { arr, .. } => {
+                                if let Some(origin) = slots.get(&arr) {
+                                    if let Some(bit) = origin.exact.checked_ilog2() {
+                                        let producer = shapes[bit as usize].2;
+                                        if matches!(body[producer], I::Call { .. }) {
+                                            trace.projections.insert(pc, (arr, producer));
+                                        }
+                                    } else {
+                                        rejected |= origin.possible;
+                                    }
+                                }
+                            }
+                            I::Len { arr, .. } | I::SetE { arr, .. }
+                            | I::Ret { value: arr }
+                            | I::JmpIf { cond: arr, .. } | I::JmpNot { cond: arr, .. } => {
+                                rejected |= possible(arr);
+                            }
+                            I::JmpCmp { a, b, .. } => rejected |= possible(a) | possible(b),
+                            // These forms have inputs outside the operand
+                            // roles tracked for a returned array.
+                            I::MemExtended { sub_op, .. }
+                                if sub_op == MemSubOpcode::X25519ScalarMult.to_byte() => rejected = u16::MAX,
+                            I::CbgrExtended { sub_op, .. }
+                                if sub_op == CbgrSubOpcode::SliceLen.to_byte() => rejected = u16::MAX,
+                            _ => {}
+                        }
+                    }
                     invalidate(slots, released);
                     // A slice does not replace the storage, but it may
                     // escape. Do not certify such a result as private.
@@ -294,6 +342,7 @@ impl InstructionFlow {
                             && matches!(op.assignment, Assignment::Move(..))
                             && receivers.get(&dst).is_some_and(|site| *site < pc);
                         if exposed.contains(&dst) || (reused && !fresh && !checked_exit) {
+                            rejected |= value.possible;
                             invalidate(slots, value.possible);
                         }
                     }
@@ -308,6 +357,11 @@ impl InstructionFlow {
                 (None, _) => false,
             },
         )?;
+        if check_reads && rejected != 0 {
+            trace.projections.retain(|pc, (_, site)| {
+                !matches!(body[*pc], I::GetE { .. }) || allocations[site] & rejected == 0
+            });
+        }
         trace.slots = obligations.values().copied().collect();
         Ok(trace)
     }

@@ -2013,3 +2013,87 @@ fn scalar_list_borrows_require_one_unpublished_owner_on_every_path() {
         }
     }
 }
+
+#[test]
+fn closed_read_authority_binds_call_destination_and_evidence_at_one_site() {
+    use crate::llvm::vbc_lowering::instruction_flow::InstructionFlow;
+    use verum_vbc::{FunctionId, instruction::RegRange};
+    let body = [
+        Instruction::Call {
+            dst: Reg(3),
+            func_id: 41,
+            args: RegRange::new(Reg(0), 1),
+        },
+        Instruction::Mov {
+            dst: Reg(4),
+            src: Reg(3),
+        },
+        Instruction::GetE {
+            dst: Reg(5),
+            arr: Reg(4),
+            idx: Reg(1),
+        },
+        Instruction::JmpIf {
+            cond: Reg(5),
+            offset: -1,
+        },
+        Instruction::Ret { value: Reg(5) },
+    ];
+    let proof = packed_returns::PackedReturn {
+        target: FunctionId(53),
+        fact: ArrayResultFact::Packed {
+            width: 1,
+            float: false,
+            count: 32,
+        },
+        edge: None,
+        receiver: None,
+    };
+    let flow = InstructionFlow::build(&VbcModule::new("closed".into()), &body).unwrap();
+    let mut inputs = ContainerInputs::new();
+    let mut storage = ArrayStorage::for_body(&body, &[]);
+    storage
+        .returned_projections(&flow, &body, &mut inputs, |id, arity| {
+            (id == 41 && arity == 1).then_some(proof)
+        })
+        .unwrap();
+    assert_eq!(inputs.len(), 1);
+    assert_eq!(inputs.get(&2), Some(&(Reg(4), Some(proof.fact))));
+    assert_eq!(storage.packed_calls.get(&0), Some(&(Reg(3), proof.target)));
+    let wrong = packed_returns::PackedReturn {
+        target: FunctionId(54),
+        ..proof
+    };
+    let changed = packed_returns::PackedReturn {
+        edge: Some((2, Reg(7), FunctionId(77))),
+        ..proof
+    };
+    for (pc, dst, selected) in [
+        (0, Reg(3), None),
+        (0, Reg(3), Some(&wrong)),
+        (0, Reg(3), Some(&changed)),
+        (0, Reg(4), Some(&proof)),
+        (1, Reg(3), Some(&proof)),
+    ] {
+        assert!(storage.selected_call_result(pc, dst, None, selected).is_err());
+    }
+    assert!(
+        storage
+            .selected_call_result(0, Reg(3), Some(ArrayResultFact::List), Some(&proof))
+            .is_err()
+    );
+    storage
+        .selected_call_result(0, Reg(3), None, Some(&proof))
+        .unwrap();
+    assert!(storage.call_result(Reg(3), Some(proof.fact)).is_err());
+    assert_eq!(storage.get(Reg(3)), None);
+    storage.set_projection(inputs.get(&2).copied());
+    assert_eq!(storage.get(Reg(4)), Some(proof.fact));
+    storage.set_projection(None);
+    assert_eq!(storage.get(Reg(4)), None);
+    let mut missing = ArrayStorage::for_body(&body, &[]);
+    let mut none = ContainerInputs::new();
+    missing.returned_projections(&flow, &body, &mut none, |_, _| None).unwrap();
+    assert!(none.is_empty());
+    assert!(missing.selected_call_result(0, Reg(3), None, Some(&proof)).is_err());
+}

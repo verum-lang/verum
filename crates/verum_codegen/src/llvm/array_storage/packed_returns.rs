@@ -1,4 +1,4 @@
-//! Physical storage for slices of returned fixed byte arrays. Trace the
+//! Physical storage for projections of returned fixed byte arrays. Trace the
 //! returned word to a private allocation or a single direct forwarding edge.
 //! Source signatures only constrain candidates. They never grant a layout.
 use super::{
@@ -142,16 +142,25 @@ impl ArrayStorage {
         inputs: &mut ContainerInputs,
         selected: impl Fn(u32, u8) -> Maybe<PackedReturn>,
     ) -> Result<()> {
+        let reads = self.has_generic_access && !self.straight_line;
         if body.len() > 4096
-            || !body.iter().any(|op| {
-                matches!(op, I::CbgrExtended { sub_op, .. }
-            if CbgrSubOpcode::from_byte(*sub_op) == Some(CbgrSubOpcode::RefSlice))
+            || !body.iter().any(|op| match op {
+                I::GetE { .. } => reads,
+                I::CbgrExtended { sub_op, .. } => {
+                    CbgrSubOpcode::from_byte(*sub_op) == Some(CbgrSubOpcode::RefSlice)
+                }
+                _ => false,
             })
-            || !body.iter().any(|op| matches!(op, I::Call { .. }))
+            || !body.iter().any(|op| matches!(op, I::Call { func_id, args, .. }
+                if selected(*func_id, args.count).is_some()))
         {
             return Ok(());
         }
-        for (pc, (reg, site)) in flow.returned_slice_sources(body)? {
+        for (pc, (reg, site)) in flow.returned_projection_sources(body)? {
+            let read = matches!(body[pc], I::GetE { .. });
+            if read && !reads {
+                continue;
+            }
             let I::Call { func_id, args, dst } = &body[site] else {
                 continue;
             };
@@ -162,12 +171,39 @@ impl ArrayStorage {
                 && *prior != (reg, Some(producer.fact))
             {
                 return Err(LlvmLoweringError::UnprovenArrayStorage(
-                    "conflicting returned slice origins".into(),
+                    "conflicting returned array origins".into(),
                 ));
+            }
+            if read {
+                self.closed_reads.insert(site, producer);
             }
             self.packed_calls.insert(site, (*dst, producer.target));
             inputs.insert(pc, (reg, Some(producer.fact)));
         }
+        Ok(())
+    }
+
+    pub(in crate::llvm) fn selected_call_result(
+        &mut self,
+        site: usize,
+        dst: Reg,
+        fact: Maybe<ArrayResultFact>,
+        selected: Maybe<&PackedReturn>,
+    ) -> Result<()> {
+        let Some(required) = self.closed_reads.get(&site) else {
+            return self.call_result(dst, fact);
+        };
+        if selected != Some(required)
+            || self.packed_calls.get(&site) != Some(&(dst, required.target))
+            || fact.is_some_and(|other| other != required.fact)
+        {
+            return Err(LlvmLoweringError::UnprovenArrayStorage(
+                "packed read lost its selected call result".into(),
+            ));
+        }
+        // Only the proven GetE inputs receive geometry. Keep the generic
+        // access barrier intact for other calls, allocations and parameters.
+        self.mark_array(dst);
         Ok(())
     }
 }

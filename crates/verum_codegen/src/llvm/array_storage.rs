@@ -33,7 +33,7 @@ pub(super) enum SelectedContainer {
 
 #[derive(Default)]
 pub(super) struct ArrayReturns<'ctx> {
-    /// These results prove the storage of a selected slice source only.
+    /// These results prove storage only at a selected projection or read.
     pub packed: Map<FunctionValue<'ctx>, packed_returns::PackedReturn>,
     pub arrays: Map<FunctionValue<'ctx>, ArrayResultFact>,
     pub scalar_lists: Map<FunctionValue<'ctx>, scalar_lists::ScalarList>,
@@ -318,6 +318,9 @@ pub(super) struct ArrayStorage {
     // No call result or fixed-array parameter inherits this permission.
     private_typed: Set<Reg>,
     pub(super) packed_calls: Map<usize, (Reg, verum_vbc::module::FunctionId)>,
+    // A read-only call can coexist with unrelated generic operations. The
+    // corresponding native edge in packed_calls must still be discharged.
+    closed_reads: Map<usize, packed_returns::PackedReturn>,
     scalar_calls: Map<usize, scalar_lists::ScalarList>,
     straight_line: bool,
 }

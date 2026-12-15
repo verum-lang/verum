@@ -122,7 +122,7 @@ fn multiple_slices_keep_a_call_dependency_across_cleanup_and_unrelated_calls() {
         I::TryEnd,
         I::RetV,
     ];
-    let projections = |b: &[I]| graph(b).returned_slice_sources(b).unwrap();
+    let projections = |b: &[I]| graph(b).returned_projection_sources(b).unwrap();
     let uses = projections(&body);
     assert_eq!(uses.len(), 2);
     assert_eq!(uses.get(&5), Some(&(Reg(4), 2)));
@@ -155,4 +155,111 @@ fn multiple_slices_keep_a_call_dependency_across_cleanup_and_unrelated_calls() {
         bad[1] = op;
         assert!(projections(&bad).is_empty());
     }
+}
+
+fn read() -> I {
+    I::GetE {
+        dst: Reg(6),
+        arr: Reg(4),
+        idx: Reg(1),
+    }
+}
+
+#[test]
+fn loop_reads_are_bound_to_one_private_result_despite_other_containers() {
+    let body = [
+        I::TextExtended {
+            sub_op: verum_vbc::instruction::TextSubOpcode::AsBytes.to_byte(),
+            operands: vec![2, 0],
+        },
+        I::GetE {
+            dst: Reg(1),
+            arr: Reg(2),
+            idx: Reg(1),
+        },
+        direct(3, 2),
+        I::Mov {
+            dst: Reg(4),
+            src: Reg(3),
+        },
+        I::TryBegin { handler_offset: 7 },
+        I::Len {
+            dst: Reg(7),
+            arr: Reg(8),
+            type_hint: 1,
+        },
+        read(),
+        direct(7, 6),
+        I::JmpIf {
+            cond: Reg(7),
+            offset: -3,
+        },
+        I::TryEnd,
+        I::Jmp { offset: 3 },
+        I::DropTyped {
+            src: Reg(4),
+            type_ref: verum_vbc::TypeRef::Concrete(verum_vbc::TypeId::INT),
+        },
+        I::RethrowException,
+        read(),
+        I::Ret { value: Reg(6) },
+    ];
+    let projections = |b: &[I]| graph(b).returned_projection_sources(b).unwrap();
+    let uses = projections(&body);
+    assert_eq!(uses.len(), 2);
+    assert_eq!(uses.get(&6), Some(&(Reg(4), 2)));
+    assert_eq!(uses.get(&13), Some(&(Reg(4), 2)));
+    for op in [
+        direct(7, 3),
+        direct(4, 6),
+        I::LoadUnit { dst: Reg(4) },
+        I::RefLocal {
+            dst: Reg(5),
+            src: Reg(3),
+        },
+        I::SetE {
+            arr: Reg(3),
+            idx: Reg(1),
+            value: Reg(6),
+        },
+        I::DropTyped {
+            src: Reg(3),
+            type_ref: verum_vbc::TypeRef::Concrete(verum_vbc::TypeId::INT),
+        },
+        I::GetE {
+            dst: Reg(6),
+            arr: Reg(2),
+            idx: Reg(3),
+        },
+        I::Mov {
+            dst: Reg(8),
+            src: Reg(3),
+        },
+    ] {
+        let mut bad = body.clone();
+        bad[7] = op;
+        assert!(projections(&bad).is_empty());
+    }
+    for op in [
+        I::RefLocal {
+            dst: Reg(8),
+            src: Reg(4),
+        },
+        I::TextExtended {
+            sub_op: verum_vbc::instruction::TextSubOpcode::AsBytes.to_byte(),
+            operands: vec![2, 0, 0],
+        },
+        I::JmpIf {
+            cond: Reg(0),
+            offset: 4,
+        },
+    ] {
+        let mut bad = body.clone();
+        bad[0] = op;
+        assert!(projections(&bad).is_empty());
+    }
+    // A later publication also withdraws earlier GetE authorizations.
+    let mut bad = body.clone();
+    bad[14] = I::Ret { value: Reg(3) };
+    assert!(projections(&bad).is_empty());
 }
