@@ -818,6 +818,15 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                         parameter_uses[usize::from(origin)] |= demand;
                     }
                 }
+                // A borrowed pattern binding is a field address on this
+                // path. Equality reads its payload, never its identity.
+                // Do not infer an address from a parameter or raw word.
+                if demand == 8
+                    && matches!(instruction, I::CmpI { .. } | I::CmpG { .. })
+                    && matches!(state.registers.get(&reg.0), Some(R::ObjectFieldSlot | R::ReadOnlyFieldSlot))
+                {
+                    value_inputs.entry(pc).or_default().insert(reg.0, false);
+                }
                 if demand == 1 && state.registers.get(&reg.0).is_some_and(|value| {
                     value.permits_object_view()
                         || (matches!(value, R::ReadOnlyFieldSlot | R::SharedLocalSlot)

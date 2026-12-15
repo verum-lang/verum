@@ -637,6 +637,8 @@ pub struct FunctionContext<'a, 'ctx> {
     // Shared elements keep their ordinary preloaded ABI. Only checked scalar
     // callback arguments can ask for the original, width-bearing address.
     pub(super) indexed_callback_slots: Map<u16, PointerValue<'ctx>>,
+    // Candidate registers only. Per-use native evidence proves a load.
+    pub(super) borrowed_payloads: Set<u16>,
     pub(super) local_borrow_grants: super::local_borrow_grants::LocalBorrowGrants<'ctx>,
     pub(super) forward_tangents: Option<super::forward_tangents::Frame<'ctx>>,
     pub(super) foreign_record_inputs: super::vbc_lowering::instruction_flow::foreign::RecordInputs,
@@ -1001,6 +1003,7 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
             gete_element_ptrs: std::collections::HashMap::new(),
             field_reference_slots: verum_common::Map::new(),
             indexed_callback_slots: Map::new(),
+            borrowed_payloads: Set::new(),
             local_borrow_grants: Default::default(),
             forward_tangents: None,
             foreign_record_inputs: Default::default(),
@@ -1142,6 +1145,7 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
             gete_element_ptrs: std::collections::HashMap::new(),
             field_reference_slots: verum_common::Map::new(),
             indexed_callback_slots: Map::new(),
+            borrowed_payloads: Set::new(),
             local_borrow_grants: Default::default(),
             forward_tangents: None,
             foreign_record_inputs: Default::default(),

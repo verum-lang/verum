@@ -165,30 +165,64 @@ pub(super) fn resolve(
             }
         }
     }
-    let mut proved: Map<u32, Map<usize, bool>> = Map::new();
-    // This is a must-proof. Recursive forwarding without a bounded proof and
-    // incomplete caller sets grant no change to the emitted body.
-    for _ in 0..32 {
-        let mut newly_proved = List::new();
-        for (&(body, parameter), sources) in &requirements {
-            let indexed = sources.iter().try_fold(false, |prior, (caller, source)| {
-                let current = match source {
-                    Incoming::Cell { indexed } => *indexed,
-                    Incoming::Parameter(index) => *proved.get(caller)?.get(index)?,
-                };
-                Some(prior || current)
-            });
-            if let Some(indexed) = indexed {
-                newly_proved.push((body, parameter, indexed));
+    prove_inputs(&requirements)
+}
+
+type Input = (u32, usize);
+type Requirements = Map<Input, List<(u32, Incoming)>>;
+
+/// A recursive call can forward a cell without being its source. Mark inputs
+/// reachable from a concrete cell, then reject every path fed by an unproved
+/// parameter. Thus a cycle needs an actual entry and all its outside sources
+/// must agree on the cell ABI. An indexed input propagates around the cycle.
+///
+/// The requirements contain only sealed calls with complete caller sets.
+/// Each input is reached at most twice (plain, then indexed) and removed at
+/// most once. Work is linear in the supplied argument edges, without recursion.
+fn prove_inputs(requirements: &Requirements) -> Map<u32, Map<usize, bool>> {
+    let mut forwarded = Map::<Input, List<Input>>::new();
+    let mut pending = List::new();
+    for (&target, sources) in requirements {
+        for &(caller, source) in sources {
+            match source {
+                Incoming::Cell { indexed } => pending.push((target, indexed)),
+                Incoming::Parameter(index) => {
+                    forwarded.entry((caller, index)).or_default().push(target);
+                }
             }
         }
-        if newly_proved.is_empty() {
-            break;
+    }
+    let mut reachable = Map::<Input, bool>::new();
+    while let Some((input, indexed)) = pending.pop() {
+        if reachable.get(&input).is_some_and(|&prior| prior || !indexed) {
+            continue;
         }
-        for (body, parameter, indexed) in newly_proved {
-            requirements.remove(&(body, parameter));
-            proved.entry(body).or_default().insert(parameter, indexed);
+        reachable.insert(input, indexed);
+        if let Some(targets) = forwarded.get(&input) {
+            pending.extend(targets.iter().map(|&target| (target, indexed)));
         }
+    }
+
+    // A missing requirement can mean an opaque argument, an unrecorded caller
+    // or an unseeded cycle. Even one such dependency defeats a concrete seed.
+    let mut rejected: List<_> = forwarded.keys().copied()
+        .filter(|input| !reachable.contains_key(input)).collect();
+    while let Some(input) = rejected.pop() {
+        if let Some(targets) = forwarded.get(&input) {
+            for &target in targets {
+                if reachable.remove(&target).is_some() {
+                    rejected.push(target);
+                }
+            }
+        }
+    }
+    let mut proved: Map<u32, Map<usize, bool>> = Map::new();
+    for ((body, parameter), indexed) in reachable {
+        proved.entry(body).or_default().insert(parameter, indexed);
     }
     proved
 }
+
+#[cfg(test)]
+#[path = "../../../tests/llvm/recursive_inputs.rs"]
+mod recursive_inputs;

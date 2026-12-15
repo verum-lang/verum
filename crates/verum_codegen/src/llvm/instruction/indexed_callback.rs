@@ -1,4 +1,4 @@
-//! RefListElement preloads shared values. A typed scalar predicate borrows
+//! RefListElement preloads shared values. A declared scalar parameter borrows
 //! the actual element, including its storage width, instead of those bits.
 //! Keep this address separate from fields and writable indexed places.
 
@@ -18,8 +18,12 @@ fn borrows_scalar(instruction: &Instruction, index: usize) -> bool {
     else {
         return false;
     };
-    matches!(params.get(index),
-        Some(TypeRef::Reference { inner, mutability: Mutability::Immutable, tier: CbgrTier::Tier0 | CbgrTier::Tier1 })
+    params.get(index).is_some_and(shared_scalar)
+}
+
+fn shared_scalar(ty: &TypeRef) -> bool {
+    matches!(ty,
+        TypeRef::Reference { inner, mutability: Mutability::Immutable, tier: CbgrTier::Tier0 | CbgrTier::Tier1 }
             if matches!(inner.as_ref(), TypeRef::Concrete(id) if CType::native_scalar(*id).is_some()))
 }
 
@@ -44,34 +48,49 @@ pub(super) fn prepare(
     body: &[Instruction],
     moves: &Map<u16, List<u16>>,
 ) -> Result<()> {
-    let mut wanted = Set::new();
     let mut indexed = Set::new();
     for op in body {
+        if let Instruction::CbgrExtended {
+            sub_op: super::CBGR_SUB_REF_LIST_ELEMENT,
+            operands,
+        } = op
+            && let Ok(([dst, _, _], access)) = decode_element_projection(operands, &mut 0)
+            && access != ElementProjectionAccess::Mutable
+        {
+            indexed.insert(dst.0);
+        }
+    }
+    if indexed.is_empty() {
+        return Ok(());
+    }
+    expand(&mut indexed, moves);
+    let mut wanted = Set::new();
+    for op in body {
         match op {
+            // Reserve only reachable candidates. The selected declaration
+            // at emission decides which arguments consume an address.
+            Instruction::Call { args, .. } | Instruction::CallG { args, .. } => {
+                wanted.extend(args.iter().map(|reg| reg.0).filter(|reg| indexed.contains(reg)));
+            }
+            Instruction::CallM { receiver, args, .. } => {
+                if indexed.contains(&receiver.0) {
+                    wanted.insert(receiver.0);
+                }
+                wanted.extend(args.iter().map(|reg| reg.0).filter(|reg| indexed.contains(reg)));
+            }
             Instruction::CallClosureTyped { args, .. } => {
                 for (index, reg) in args.iter().enumerate() {
-                    if borrows_scalar(op, index) {
+                    if indexed.contains(&reg.0) && borrows_scalar(op, index) {
                         wanted.insert(reg.0);
                     }
-                }
-            }
-            Instruction::CbgrExtended {
-                sub_op: super::CBGR_SUB_REF_LIST_ELEMENT,
-                operands,
-            } => {
-                if let Ok(([dst, _, _], access)) = decode_element_projection(operands, &mut 0)
-                    && access != ElementProjectionAccess::Mutable
-                {
-                    indexed.insert(dst.0);
                 }
             }
             _ => {}
         }
     }
-    if indexed.is_empty() || wanted.is_empty() {
+    if wanted.is_empty() {
         return Ok(());
     }
-    expand(&mut indexed, moves);
     let mut sources: Map<u16, List<u16>> = Map::new();
     for (&src, destinations) in moves {
         for &dst in destinations {
@@ -124,6 +143,32 @@ pub(super) fn argument<'ctx>(
     // address. Only the executed producer has a nonzero address slot.
     let word = super::field_address_or_value(ctx, register.0, word.into(), "callback_field")?
         .into_int_value();
+    indexed_or_word(ctx, register, word)
+}
+
+/// A selected direct or method call has a concrete parameter descriptor.
+/// The value ABI stays unchanged for by-value, opaque and mutable arguments.
+pub(super) fn declared<'ctx>(
+    ctx: &FunctionContext<'_, 'ctx>,
+    declaration: &verum_vbc::module::FunctionDescriptor,
+    index: usize,
+    register: Reg,
+    value: super::BasicValueEnum<'ctx>,
+) -> Result<verum_common::Maybe<super::BasicValueEnum<'ctx>>> {
+    if !ctx.indexed_callback_slots.contains_key(&register.0)
+        || !declaration.params.get(index).is_some_and(|param| shared_scalar(&param.type_ref))
+    {
+        return Ok(None);
+    }
+    let word = super::as_i64(ctx, value, "indexed_borrow_word")?;
+    Ok(Some(indexed_or_word(ctx, register, word)?.into()))
+}
+
+fn indexed_or_word<'ctx>(
+    ctx: &FunctionContext<'_, 'ctx>,
+    register: Reg,
+    word: IntValue<'ctx>,
+) -> Result<IntValue<'ctx>> {
     let Some(slot) = ctx.indexed_callback_slots.get(&register.0) else {
         return Ok(word);
     };

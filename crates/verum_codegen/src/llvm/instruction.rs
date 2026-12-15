@@ -11165,6 +11165,10 @@ fn declared_call_arguments<'ctx>(
         if parameter_uses_cell_address(declaration, index) {
             view = ArgumentView::FieldCellOrRegister(register.0);
             value = field_address_or_value(ctx, register.0, value, "refield_arg_addr")?;
+            if let Some(place) = indexed_callback::declared(ctx, declaration, index, register, value)? {
+                value = place;
+                view = ArgumentView::Adjusted(register.0);
+            }
         }
         // Register words can contain IEEE-754 bits. This is the same ABI
         // conversion for both call forms, not an implicit numeric conversion.
@@ -11247,9 +11251,13 @@ pub(super) fn prepare_field_reference_slots(
 ) -> Result<()> {
     use verum_common::{List, Map, Set};
     let mut aliases = Set::new();
+    let mut payloads = Set::new();
     let mut moves: Map<u16, List<u16>> = Map::new();
     for ins in instructions {
         match ins {
+            Instruction::GetVariantDataRef { dst, .. } => {
+                payloads.insert(dst.0);
+            }
             Instruction::CbgrExtended {
                 sub_op: CBGR_SUB_REF_FIELD,
                 operands,
@@ -11271,6 +11279,8 @@ pub(super) fn prepare_field_reference_slots(
     }
     indexed_callback::prepare(ctx, instructions, &moves)?;
     indexed_callback::expand(&mut aliases, &moves);
+    indexed_callback::expand(&mut payloads, &moves);
+    ctx.borrowed_payloads = payloads;
     let mut registers: List<_> = aliases.into_iter().collect();
     registers.sort_unstable();
     ctx.prepare_field_reference_slots(registers)
@@ -21032,16 +21042,20 @@ fn lower_selected_method<'ctx>(
         })
         .unwrap_or_default();
 
+    let cell_declaration = ctx.vbc_module().and_then(|vbc| {
+        ctx.func_name_index().and_then(|ix| ix.find_by_name(&func_name))
+            .and_then(|entry| vbc.functions.get(entry.index))
+    });
     if param_count > args.count as usize {
-        let wants_cell = ctx.vbc_module().and_then(|vbc| {
-            ctx.func_name_index().and_then(|ix| ix.find_by_name(&func_name))
-                .and_then(|entry| vbc.functions.get(entry.index))
-        }).is_some_and(|fd| parameter_uses_cell_address(fd, 0));
-        if wants_cell {
+        if let Some(fd) = cell_declaration.filter(|fd| parameter_uses_cell_address(fd, 0)) {
             receiver_view = if matches!(receiver_view, super::native_call::ArgumentView::Register(_)) {
                 super::native_call::ArgumentView::FieldCellOrRegister(receiver.0)
             } else { super::native_call::ArgumentView::Adjusted(receiver.0) };
             receiver_val = field_address_or_value(ctx, receiver.0, receiver_val, "refield_self_addr")?;
+            if let Some(place) = indexed_callback::declared(ctx, fd, 0, receiver, receiver_val)? {
+                receiver_val = place;
+                receiver_view = super::native_call::ArgumentView::Adjusted(receiver.0);
+            }
         }
     }
 
@@ -21077,15 +21091,15 @@ fn lower_selected_method<'ctx>(
             v = addr.into();
             view = super::native_call::ArgumentView::TemporaryCell(r.0);
         }
-        let wants_cell = ctx.vbc_module().and_then(|vbc| {
-            ctx.func_name_index().and_then(|ix| ix.find_by_name(&func_name))
-                .and_then(|entry| vbc.functions.get(entry.index))
-        }).is_some_and(|fd| parameter_uses_cell_address(fd, pidx));
-        if wants_cell {
+        if let Some(fd) = cell_declaration.filter(|fd| parameter_uses_cell_address(fd, pidx)) {
             view = if matches!(view, super::native_call::ArgumentView::Register(_)) {
                 super::native_call::ArgumentView::FieldCellOrRegister(r.0)
             } else { super::native_call::ArgumentView::Adjusted(r.0) };
             v = field_address_or_value(ctx, r.0, v, "refield_arg_addr")?;
+            if let Some(place) = indexed_callback::declared(ctx, fd, pidx, r, v)? {
+                v = place;
+                view = super::native_call::ArgumentView::Adjusted(r.0);
+            }
         }
         all_vals.push(v);
         all_views.push(view);
@@ -41886,8 +41900,8 @@ fn lower_load_const<'ctx>(
 /// task #41: deref a scalar `&T` reference operand when it is the LONE reference
 /// in a comparison (the other operand is a value), so CmpI / lower_cmp_generic
 /// compare pointee VALUES, not value-vs-pointer. Matches the interpreter, which
-/// auto-derefs a CBGR-ref operand at CmpI/CmpG runtime. No-op otherwise (both
-/// refs, or neither — so pointer==pointer and value==value are unaffected).
+/// auto-derefs a CBGR-ref operand at CmpI/CmpG runtime. Variant payloads
+/// are handled independently, including comparisons of two borrowed fields.
 fn deref_if_lone_ref<'ctx>(
     ctx: &mut FunctionContext<'_, 'ctx>,
     reg: u16,
@@ -41908,6 +41922,11 @@ fn deref_if_lone_ref<'ctx>(
         } else {
             ctx.get_register(reg)
         }
+    } else if ctx.borrowed_payloads.contains(&reg) && !ctx.current_indexed_places.contains(&Reg(reg)) {
+        // A borrowed pattern binding can hold a payload address on both
+        // sides. Leave it intact and mark only this comparison for review.
+        let value = ctx.get_register(reg)?;
+        ctx.reference_value_view(reg, value)
     } else {
         ctx.get_register(reg)
     }
