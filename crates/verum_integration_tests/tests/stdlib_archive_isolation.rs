@@ -403,3 +403,75 @@ fn every_embedded_member_can_relocate_its_declared_bodies() {
         archive.index.len()
     );
 }
+
+#[test]
+fn published_archive_keeps_constant_owners_and_visibility() {
+    let metadata = get_runtime_metadata().expect("embedded stdlib metadata");
+    // Public and private declarations of the same leaf share one archive
+    // entry. A lookup by leaf or by entry alone cannot disambiguate them.
+    let check = |owner: &str, name: &str, public: bool| {
+        let key = verum_common::Text::from(format!("{owner}.{name}"));
+        let descriptor = metadata
+            .functions
+            .get(&key)
+            .unwrap_or_else(|| panic!("missing constant {key}"));
+        assert!(descriptor.is_const, "{key}");
+        assert_eq!(descriptor.name, key);
+        assert_eq!(
+            descriptor.origin_module_path.as_ref().map(|p| p.as_str()),
+            Some(owner),
+            "{key}"
+        );
+        assert_eq!(descriptor.is_public, public, "{key}");
+    };
+    for name in ["K", "H_INIT"] {
+        check("core.hash.crypto.sha256", name, true);
+        check("core.hash.crypto.sha512", name, false);
+    }
+    check("core.hash.crypto.sha384", "H_INIT", false);
+    check("core.net.dns", "RCODE_REFUSED", false);
+    check("core.net.http_parser", "LF", false);
+    #[cfg(target_os = "linux")]
+    check("core.sys.linux.time", "CLOCK_TAI", true);
+}
+
+#[test]
+fn published_archive_preserves_protocol_owners_through_reexports() {
+    let archive = get_runtime_archive().expect("embedded stdlib archive");
+    let metadata = get_runtime_metadata().expect("embedded stdlib metadata");
+    for (group, owner, name) in [
+        ("core.math.rich_s", "core.math.rich_s.conditions", "RichS"),
+        (
+            "core.math.s_definable",
+            "core.math.s_definable.class_s_s",
+            "FormallySDefinable",
+        ),
+    ] {
+        let index = archive
+            .index
+            .iter()
+            .position(|entry| entry.name == group)
+            .unwrap_or_else(|| panic!("missing archive entry {group}"));
+        let module = archive.load_module_by_index(index).expect("decode entry");
+        assert!(
+            module.types.iter().any(|ty| {
+                module.strings.get(ty.name) == Some(name)
+                    && ty.origin_module.and_then(|id| module.strings.get(id)) == Some(owner)
+            }),
+            "missing {owner}.{name} in {group}"
+        );
+        for key in [format!("{group}.{name}"), format!("{owner}.{name}")] {
+            let descriptor = metadata
+                .types
+                .get(&verum_common::Text::from(key.as_str()))
+                .unwrap_or_else(|| panic!("missing metadata for {key}"));
+            assert_eq!(descriptor.name.as_str(), name);
+            assert!(descriptor.is_public, "{key}");
+            assert_eq!(
+                descriptor.origin_module_path.as_ref().map(|p| p.as_str()),
+                Some(owner),
+                "{key}"
+            );
+        }
+    }
+}
