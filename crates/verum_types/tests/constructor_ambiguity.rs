@@ -7,6 +7,9 @@ use verum_types::infer::TypeChecker;
 
 fn errors(source: &str) -> List<Text> {
     let ast = Parser::new(source).parse_module().expect("source grammar");
+    if std::env::var("T1593_CASE").as_deref() == Ok("ambiguous") {
+        verum_common::register_source_file(ast.file_id, "caller.vr", source);
+    }
     let mut checker = TypeChecker::new();
     let early_modules = std::env::var("T1593_CASE").as_deref() == Ok("foreign_early");
     if early_modules {
@@ -103,7 +106,7 @@ fn constructor_law_child() {
             "lexical" => "fn probe() -> Int { let Pending = 37; Pending }",
             _ => panic!("unknown fixture"),
         };
-        let found = errors(&format!("{declarations} {body}"));
+        let found = errors(&format!("{declarations}\n{body}"));
         eprintln!("case={case} reverse={reversed} errors={found:?}");
         if matches!(
             case.as_str(),
@@ -132,6 +135,9 @@ fn assert_ambiguity_mode(mode: &str) {
         stderr.contains("A") && stderr.contains("B"),
         "owners: {stderr}"
     );
+    if mode == "warn" {
+        assert_eq!(stderr.matches("--> caller.vr:2:26").count(), 2, "{stderr}");
+    }
 }
 
 #[test]

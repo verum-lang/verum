@@ -11725,7 +11725,24 @@ with .to_float() or .to_int() (at {:?})",
         match crate::language_laws_mode() {
             crate::LanguageLawsMode::Legacy => Ok(()),
             crate::LanguageLawsMode::Warn => {
-                eprintln!("warning<{}>: {}\n  help: {}", code, message, help);
+                // The warning path bypasses TypeError::to_diagnostic. Resolve
+                // its original span before a different source is checked.
+                // A missing registration cannot supply a line or column.
+                let location = if span.is_dummy() {
+                    self.current_module_path.clone()
+                } else {
+                    let at = span_to_line_col(span);
+                    match verum_common::global_get_filename(span.file_id) {
+                        Some(file) if at.file.as_str() == file => {
+                            Text::from(format!("{file}:{}:{}", at.line, at.column))
+                        }
+                        _ => Text::from(format!(
+                            "{} (bytes {}..{})",
+                            self.current_module_path, span.start, span.end
+                        )),
+                    }
+                };
+                eprintln!("warning<{code}>: {message}\n  --> {location}\n  help: {help}");
                 Ok(())
             }
             crate::LanguageLawsMode::Strict => Err(crate::TypeError::LanguageLaw {

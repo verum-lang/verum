@@ -21,7 +21,7 @@ module core.shell.resources;
 
 mount core.{Maybe, Result, List, Text};
 mount core.base.protocols.{Display, Debug, Clone, Drop};
-mount core.base.memory.{Shared};
+mount core.base.memory.{Shared as SharedOwner};
 mount core.io.path.{Path, PathBuf};
 mount core.io.file.{File, OpenOptions};
 mount core.io.fs.{remove_file as fs_remove_file, temp_dir};
@@ -228,12 +228,12 @@ implement Drop for FileLock {
 // The underlying close happens only when the last clone is dropped.
 
 public type SharedFd is {
-    inner: Shared<ShellFd>,
+    inner: SharedOwner<ShellFd>,
 }
 
 implement SharedFd {
     public fn new(fd: ShellFd) -> SharedFd {
-        SharedFd { inner: Shared.new(fd) }
+        SharedFd { inner: SharedOwner.new(fd) }
     }
 
     public fn clone(&self) -> SharedFd {
