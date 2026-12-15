@@ -1056,6 +1056,7 @@ impl<'s> CompilationPipeline<'s> {
         // Sub-pass 2: Declare every local name before resolving any body,
         // including later sibling types used as variant payloads (T1677).
         // Keep the existing strict body registration and diagnostics below.
+        let mut declaration_errors = List::new();
         checker.register_all_type_names(&module.items);
         // ALIAS-VS-MARKER scope (#41).
         checker.set_alias_scope_from_items(&module.items);
@@ -1064,6 +1065,7 @@ impl<'s> CompilationPipeline<'s> {
                 if let Err(type_error) = checker.register_type_declaration(type_decl) {
                     let diag = type_error_to_diagnostic(&type_error, Some(self.session));
                     self.session.emit_diagnostic(diag);
+                    declaration_errors.push(type_error);
                 }
             }
         }
@@ -1075,6 +1077,7 @@ impl<'s> CompilationPipeline<'s> {
                 if let Err(type_error) = checker.register_impl_block(impl_decl) {
                     let diag = type_error_to_diagnostic(&type_error, Some(self.session));
                     self.session.emit_diagnostic(diag);
+                    declaration_errors.push(type_error);
                 }
             }
         }
@@ -1094,6 +1097,8 @@ impl<'s> CompilationPipeline<'s> {
             self.session.emit_diagnostic(diag);
         }
 
+        declaration_errors.extend(signature_errors);
+
         // Sub-pass 4.5: Register extern function signatures (FFI)
         // This allows calling FFI functions declared in extern blocks:
         //  @ffi("libSystem.B.dylib")
@@ -1105,6 +1110,7 @@ impl<'s> CompilationPipeline<'s> {
                     if let Err(type_error) = checker.register_function_signature(func) {
                         let diag = type_error_to_diagnostic(&type_error, Some(self.session));
                         self.session.emit_diagnostic(diag);
+                        declaration_errors.push(type_error);
                     }
                 }
             }
@@ -1140,7 +1146,7 @@ impl<'s> CompilationPipeline<'s> {
 
         // Sub-pass 5: Check all items (functions, impls, etc.)
         for item in &module.items {
-            if let Some(type_error) = checker.body_diagnostic(item, &signature_errors) {
+            if let Some(type_error) = checker.body_diagnostic(item, &declaration_errors) {
                 let diag = type_error_to_diagnostic(&type_error, Some(self.session));
                 self.session.emit_diagnostic(diag);
             }

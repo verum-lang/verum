@@ -1287,6 +1287,7 @@ impl<'s> CompilationPipeline<'s> {
                 // A variant may carry a sibling record declared later in this
                 // source module, just as on the standalone checker path.
                 // Body registration stays strict for genuinely absent names.
+                let mut declaration_errors = List::new();
                 checker.register_all_type_names(&module.items);
                 // ALIAS-VS-MARKER scope (#41).
                 checker.set_alias_scope_from_items(&module.items);
@@ -1295,6 +1296,7 @@ impl<'s> CompilationPipeline<'s> {
                         if let Err(e) = checker.register_type_declaration(type_decl) {
                             let diag = type_error_to_diagnostic(&e, Some(self.session));
                             self.session.emit_diagnostic(diag);
+                            declaration_errors.push(e);
                         }
                     }
                 }
@@ -1305,6 +1307,7 @@ impl<'s> CompilationPipeline<'s> {
                         if let Err(e) = checker.register_protocol(protocol_decl) {
                             let diag = type_error_to_diagnostic(&e, Some(self.session));
                             self.session.emit_diagnostic(diag);
+                            declaration_errors.push(e);
                         }
                     }
                 }
@@ -1315,6 +1318,7 @@ impl<'s> CompilationPipeline<'s> {
                         if let Err(e) = checker.register_impl_block(impl_decl) {
                             let diag = type_error_to_diagnostic(&e, Some(self.session));
                             self.session.emit_diagnostic(diag);
+                            declaration_errors.push(e);
                         }
                     }
                 }
@@ -1326,6 +1330,8 @@ impl<'s> CompilationPipeline<'s> {
                     self.session.emit_diagnostic(diag);
                 }
 
+                declaration_errors.extend(signature_errors);
+
                 // Pass 4.5: Register extern function signatures (FFI)
                 for item in &module.items {
                     if let verum_ast::ItemKind::ExternBlock(extern_block) = &item.kind {
@@ -1333,6 +1339,7 @@ impl<'s> CompilationPipeline<'s> {
                             if let Err(e) = checker.register_function_signature(func) {
                                 let diag = type_error_to_diagnostic(&e, Some(self.session));
                                 self.session.emit_diagnostic(diag);
+                                declaration_errors.push(e);
                             }
                         }
                     }
@@ -1364,7 +1371,7 @@ impl<'s> CompilationPipeline<'s> {
 
                 // Pass 5: Type check all items
                 for item in &module.items {
-                    if let Some(type_error) = checker.body_diagnostic(item, &signature_errors) {
+                    if let Some(type_error) = checker.body_diagnostic(item, &declaration_errors) {
                         let diag = type_error_to_diagnostic(&type_error, Some(self.session));
                         self.session.emit_diagnostic(diag);
                     }

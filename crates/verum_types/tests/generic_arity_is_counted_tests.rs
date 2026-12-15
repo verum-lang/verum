@@ -97,3 +97,115 @@ fn only_a_declared_default_fills_the_missing_slot() {
         Some(("E400", "expected 'Bool', found 'Text'")),
     );
 }
+
+#[test]
+fn repeated_arity_requires_the_same_application_in_this_analysis() {
+    use verum_types::{TypeApplicationArity, TypeError};
+
+    let source = format!("{PAIR}fn take(p: Pair<Int>) {{}}");
+    let module = verum_fast_parser::Parser::new(&source)
+        .parse_module()
+        .unwrap();
+    let mut checker = TypeChecker::new();
+    let declarations = checker.prepare_module_declarations(&module);
+    let [TypeError::TypeArgumentCount(first)] = declarations.as_slice() else {
+        panic!("{declarations:?}");
+    };
+    let item = &module.items[1];
+    assert_eq!(
+        &source[first.span.start as usize..first.span.end as usize],
+        "Pair<Int>"
+    );
+    assert!(checker.body_diagnostic(item, &declarations).is_none());
+    let mut other_file = first.span;
+    other_file.file_id = verum_ast::FileId::new(91);
+    for (constructor, expected, supplied, span) in [
+        ("other.Pair", first.expected, first.supplied, first.span),
+        (first.constructor.as_str(), 3, first.supplied, first.span),
+        (first.constructor.as_str(), first.expected, 4, first.span),
+        (
+            first.constructor.as_str(),
+            first.expected,
+            first.supplied,
+            other_file,
+        ),
+    ] {
+        let different = TypeError::TypeArgumentCount(TypeApplicationArity {
+            constructor: constructor.into(),
+            expected,
+            supplied,
+            span,
+        });
+        assert!(matches!(
+            checker.body_diagnostic(item, &[different]),
+            Some(TypeError::TypeArgumentCount(error)) if &error == first
+        ));
+    }
+    // A code and source position alone do not identify a failed application.
+    let unrelated = TypeError::OtherWithCodeSpanned {
+        code: "E407".into(),
+        msg: first.to_string().into(),
+        span: first.span,
+    };
+    assert!(checker.body_diagnostic(item, &[unrelated]).is_some());
+    assert!(checker.body_diagnostic(item, &[]).is_some());
+}
+
+#[test]
+fn staged_checks_keep_each_application_and_the_independent_body_error() {
+    let source = format!(
+        "{PAIR}type Broken is {{ p: Pair<Int> }};\n\
+         fn first(p: Pair<Int>) {{}} fn second(p: Pair<Int>) {{}}\n\
+         fn extra(p: Pair<Int, Text, Bool>) {{}}\n\
+         fn local() {{ let p: Pair<Int> = Pair {{ a: 1, b: 2 }}; }}\n\
+         fn independent() -> Int {{ false }}"
+    );
+    let compiler = verum_fast_parser::Parser::new(&source)
+        .parse_module()
+        .unwrap();
+    let editor = verum_parser::Parser::new(&source).parse_module().unwrap();
+    for module in [compiler, editor] {
+        for assembled in [false, true] {
+            let mut checker = TypeChecker::new();
+            let mut errors = checker.prepare_module_types(&module);
+            errors.extend(if assembled {
+                checker.prepare_module_values(&module)
+            } else {
+                checker.register_module_functions(&module)
+            });
+            let declarations = errors.len();
+            for item in &module.items {
+                if let Some(error) =
+                    checker.body_diagnostic(item, &errors.as_slice()[..declarations])
+                {
+                    errors.push(error);
+                }
+            }
+            errors.extend(checker.take_deferred_errors());
+            let all: List<_> = errors.iter().chain(checker.diagnostic_sources()).collect();
+            assert_eq!(all.len(), 6, "{all:?}");
+            for (at, _) in source.match_indices("Pair<").skip(1) {
+                let end = at + source[at..].find('>').unwrap() + 1;
+                assert_eq!(
+                    all.iter()
+                        .filter(|error| {
+                            let span = error.span();
+                            span.start as usize == at
+                                && span.end as usize == end
+                                && error.to_diagnostic().code() == Some("E407")
+                        })
+                        .count(),
+                    1,
+                    "{at}..{end} in {all:?}"
+                );
+            }
+            assert!(
+                all.iter().any(|error| {
+                    error.to_diagnostic().code() == Some("E400")
+                        && error.span().start as usize == source.find("false").unwrap()
+                }),
+                "{all:?}"
+            );
+        }
+    }
+}

@@ -224,9 +224,9 @@ impl TypeChecker {
         self.register_source_signatures(module, false)
     }
 
-    /// Check every body, even when its signature was rejected. An unresolved
-    /// context can be diagnosed by both passes. Only fold that same source
-    /// error into its earlier report for this analysis, never into checker state.
+    /// Check every body, even after a declaration error. Fold a repeated
+    /// failure only against declarations already reported in this analysis.
+    /// Standalone body checks and other source locations remain independent.
     #[must_use]
     pub fn body_diagnostic(
         &mut self,
@@ -234,6 +234,15 @@ impl TypeChecker {
         declarations: &[TypeError],
     ) -> Option<TypeError> {
         let error = self.check_item(item).err()?;
+        if let TypeError::TypeArgumentCount(application) = &error
+            && !application.span.is_dummy()
+            && application.span.start < application.span.end
+            && declarations.iter().any(|prior| {
+                matches!(prior, TypeError::TypeArgumentCount(first) if first == application)
+            })
+        {
+            return None;
+        }
         if let (ItemKind::Function(function), TypeError::UndefinedContext { name, span }) =
             (&item.kind, &error)
             && !function.contexts.is_empty()

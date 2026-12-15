@@ -772,3 +772,47 @@ fn providers_authorize_imported_calls_in_their_lexical_scope() {
         }
     }
 }
+
+#[test]
+fn check_reports_each_generic_arity_error_once_and_keeps_independent_bodies() {
+    let source = "type Pair<A, B> is { a: A, b: B };\n\
+                  type Broken is { p: Pair<Int> };\n\
+                  fn first(p: Pair<Int>) {}\n\
+                  fn second(p: Pair<Int>) {}\n\
+                  fn extra(p: Pair<Int, Text, Bool>) {}\n\
+                  fn local() { let p: Pair<Int> = Pair { a: 1, b: 2 }; }\n\
+                  fn independent() -> Int { false }\n\
+                  fn main() {}\n";
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path();
+    std::fs::create_dir(path.join("src")).unwrap();
+    std::fs::write(path.join("src/main.vr"), source).unwrap();
+    std::fs::write(
+        path.join("verum.toml"),
+        "[cog]\nname = \"arity\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+    )
+    .unwrap();
+    let loose = tempfile::tempdir().unwrap();
+    std::fs::write(loose.path().join("main.vr"), source).unwrap();
+    for (directory, args) in [
+        (loose.path(), &["check", "main.vr"][..]),
+        (path, &["check", "src/main.vr"][..]),
+        (path, &["check"][..]),
+    ] {
+        let output = Command::new(binary())
+            .args(args)
+            .current_dir(directory)
+            .env("NO_COLOR", "1")
+            .env_remove("VERUM_STDLIB_PATH")
+            .output()
+            .unwrap();
+        let log = verum_common::Text::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{args:?}: {log}");
+        assert_eq!(log.matches("error<E407>").count(), 5, "{args:?}: {log}");
+        assert_eq!(log.matches("error<E400>").count(), 1, "{args:?}: {log}");
+        for (line, column) in [(2, 21), (3, 13), (4, 14), (5, 13), (6, 21), (7, 27)] {
+            let location = format!("main.vr:{line}:{column}");
+            assert_eq!(log.matches(location.as_str()).count(), 1, "{args:?}: {log}");
+        }
+    }
+}

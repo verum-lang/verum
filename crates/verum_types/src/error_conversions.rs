@@ -24,6 +24,9 @@ impl From<TypeError> for VerumError {
                 actual: actual.clone(),
             },
             TypeError::CannotInferLambda { .. } => VerumError::CannotInferLambda,
+            TypeError::TypeArgumentCount(application) => VerumError::Other {
+                message: application.to_string().into(),
+            },
             TypeError::DependentValueArgArityMismatch {
                 family,
                 declared,

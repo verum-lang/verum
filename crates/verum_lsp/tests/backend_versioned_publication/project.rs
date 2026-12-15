@@ -1074,3 +1074,27 @@ async fn source_library_owner_conflict_refuses_the_generation_and_recovers_on_cl
     assert_eq!(recovered["library_metadata"], before["library_metadata"]);
     assert_eq!(recovered["project_revision"], before["project_revision"]);
 }
+
+#[tokio::test]
+async fn arity_diagnostics_keep_distinct_source_ranges_and_independent_bodies() {
+    let project = Project::new();
+    let uri = project.open(
+        "main.vr",
+        "type Pair<A, B> is { a: A, b: B };\n\
+         type Broken is { p: Pair<Int> };\n\
+         fn first(p: Pair<Int>) {}\n\
+         fn second(p: Pair<Int>) {}\n\
+         fn independent() -> Int { false }",
+    );
+    let snapshot = project.snapshot(&uri).await;
+    let diagnostics = errors(&snapshot);
+    assert_eq!(diagnostics.len(), 4, "{snapshot:#}");
+    for (line, code) in [(1, "E407"), (2, "E407"), (3, "E407"), (4, "E400")] {
+        assert!(
+            diagnostics
+                .iter()
+                .any(|error| { error["code"] == code && error["range"]["start"]["line"] == line }),
+            "{snapshot:#}"
+        );
+    }
+}

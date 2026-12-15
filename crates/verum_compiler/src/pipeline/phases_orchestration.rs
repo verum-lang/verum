@@ -651,8 +651,9 @@ impl<'s> CompilationPipeline<'s> {
         // so user-defined types can shadow stdlib unit variants (e.g., Status.Pending).
         checker.set_user_code_phase();
 
-        for error in checker.prepare_module_types(module) {
-            let diag = type_error_to_diagnostic(&error, Some(self.session));
+        let mut declaration_errors = checker.prepare_module_types(module);
+        for error in &declaration_errors {
+            let diag = type_error_to_diagnostic(error, Some(self.session));
             self.session.emit_diagnostic(diag);
         }
 
@@ -670,6 +671,8 @@ impl<'s> CompilationPipeline<'s> {
             let diag = type_error_to_diagnostic(error, Some(self.session));
             self.session.emit_diagnostic(diag);
         }
+
+        declaration_errors.extend(signature_errors);
 
         // Enable lenient context validation for files with @test annotations.
         // VCS test files use `using [Database]`, `using [Logger]`, etc. but don't
@@ -734,7 +737,7 @@ impl<'s> CompilationPipeline<'s> {
         let t_bodies = std::time::Instant::now();
         // Pass 5: Type check all items (function bodies, impl blocks, etc.)
         for item in &module.items {
-            if let Some(type_error) = checker.body_diagnostic(item, &signature_errors) {
+            if let Some(type_error) = checker.body_diagnostic(item, &declaration_errors) {
                 let diag = type_error_to_diagnostic(&type_error, Some(self.session));
                 self.session.emit_diagnostic(diag);
             }

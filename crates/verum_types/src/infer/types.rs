@@ -1355,19 +1355,12 @@ fn substitute_refinement_binder(
                     // parameters have already received their defaults;
                     // every remaining declaration slot needs an argument.
                     if expected_count > 0 && provided != expected_count {
-                        return Err(TypeError::OtherWithCodeSpanned {
-                            code: verum_common::Text::from("E407"),
-                            msg: verum_common::Text::from(format!(
-                                "type `{}` takes {} type argument(s), but {} {} supplied\n  \
-                                 help: write `{}` on its own to name the unapplied type constructor",
-                                type_name,
-                                expected_count,
-                                provided,
-                                if provided == 1 { "was" } else { "were" },
-                                type_name,
-                            )),
+                        return Err(TypeError::TypeArgumentCount(crate::TypeApplicationArity {
+                            constructor: type_name.clone(),
+                            expected: expected_count,
+                            supplied: provided,
                             span: ast_ty.span,
-                        });
+                        }));
                     }
                 }
                 // Instantiate the declaration-owned telescope in prefix

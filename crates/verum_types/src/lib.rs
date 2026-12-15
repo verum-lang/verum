@@ -581,6 +581,32 @@ use thiserror::Error;
 use verum_common::{Heap, List, Shared, Text};
 use verum_diagnostics::{Diagnostic, DiagnosticBuilder};
 
+/// The selected constructor and the argument count after filling defaults.
+/// Keep these facts until rendering so two checks of the same application
+/// can be recognized independently of the diagnostic's wording.
+#[derive(Debug, PartialEq, Eq)]
+pub struct TypeApplicationArity {
+    pub constructor: Text,
+    pub expected: usize,
+    pub supplied: usize,
+    pub span: verum_ast::Span,
+}
+
+impl std::fmt::Display for TypeApplicationArity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "type `{}` takes {} type argument(s), but {} {} supplied\n  \
+             help: write `{}` on its own to name the unapplied type constructor",
+            self.constructor,
+            self.expected,
+            self.supplied,
+            if self.supplied == 1 { "was" } else { "were" },
+            self.constructor,
+        )
+    }
+}
+
 /// Type checking errors.
 /// Error codes follow Verum specification:
 /// - E310-E319: Type system errors (mismatch, inference, etc.)
@@ -610,6 +636,9 @@ pub enum TypeError {
         actual: Text,
         span: verum_ast::span::Span,
     },
+
+    #[error("{0}")]
+    TypeArgumentCount(TypeApplicationArity),
 
     #[error("cannot infer type for lambda without annotation")]
     CannotInferLambda { span: verum_ast::span::Span },
@@ -2128,6 +2157,7 @@ impl TypeError {
         use TypeError::*;
         match self {
             Mismatch { span, .. } => *span,
+            TypeArgumentCount(application) => application.span,
             DependentValueArgArityMismatch { span, .. } => *span,
             CannotInferLambda { span } => *span,
             InfiniteType { span, .. } => *span,
@@ -2368,6 +2398,16 @@ impl TypeError {
                     .code("E403")
                     .message(format!("Infinite type: {} = {}", var, ty));
                 if let Some(diag_span) = convert_span(*span) {
+                    builder = builder.span(diag_span);
+                }
+                builder.build()
+            }
+
+            TypeArgumentCount(application) => {
+                let mut builder = DiagnosticBuilder::error()
+                    .code("E407")
+                    .message(application.to_string());
+                if let Some(diag_span) = convert_span(application.span) {
                     builder = builder.span(diag_span);
                 }
                 builder.build()
