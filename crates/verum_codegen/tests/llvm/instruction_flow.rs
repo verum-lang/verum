@@ -41,6 +41,8 @@ fn field_borrow_survives_only_along_paths_that_keep_its_register_or_a_copy() {
         I::CvtBI { dst: Reg(4), src: Reg(1) },
         I::CvtToI { dst: Reg(4), src: Reg(1) },
         I::CvtToF { dst: Reg(4), src: Reg(1) },
+        I::New { dst: Reg(4), type_id: 515, field_count: 2 },
+        I::NewG { dst: Reg(4), type_id: 515, type_args: vec![Reg(2)] },
         I::MakeVariant { dst: Reg(4), tag: 0, field_count: 0 },
         I::MakeVariantTyped { dst: Reg(4), type_id: 515, tag: 0, field_count: 0 },
         field.clone(),

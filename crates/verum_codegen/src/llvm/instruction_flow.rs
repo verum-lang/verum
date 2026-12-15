@@ -134,6 +134,9 @@ pub(in crate::llvm) fn field_borrow_needs_address(
             | I::GetF { dst, .. } | I::Call { dst, .. } | I::CallM { dst, .. }
             | I::CallG { dst, .. } | I::CallClosure { dst, .. } | I::CallClosureTyped { dst, .. }
             | I::CallV { dst, .. } | I::CallC { dst, .. } | I::CallR { dst, .. }
+            // An allocation may reuse a field-borrow temporary for the
+            // returned record. Only copies of the old borrow survive.
+            | I::New { dst, .. } | I::NewG { dst, .. }
             | I::MakeVariant { dst, .. } | I::MakeVariantTyped { dst, .. }
                 if *dst == live => continue,
             I::CbgrExtended { sub_op, operands }
