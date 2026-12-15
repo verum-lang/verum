@@ -740,7 +740,9 @@ impl LanguageServer for Backend {
 
         tracing::debug!("Find references requested at {}:{}", uri, position.line);
 
-        // Use cross-file references via workspace index
+        // Resolve names and collect uses in one project revision.
+        let _guard = self.project_gate.lock().await;
+        self.refresh_project();
         let locations = crate::workspace_index::find_references_cross_file(
             &self.documents,
             &self.workspace_index,
@@ -783,13 +785,16 @@ impl LanguageServer for Backend {
             new_name
         );
 
-        // Use cross-file rename via workspace index
-        Ok(crate::workspace_index::rename_cross_file(
+        // Resolve names and collect uses in one project revision.
+        let _guard = self.project_gate.lock().await;
+        self.refresh_project();
+        Ok(crate::workspace_index::rename_in_project(
             &self.documents,
             &self.workspace_index,
             &uri,
             position,
             new_name,
+            Some(&mut self.project.lock()),
         ))
     }
 

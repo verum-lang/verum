@@ -1220,7 +1220,13 @@ impl DocumentState {
 
     /// Resolve the type of a local variable, parameter, or top-level symbol at `offset`.
     pub fn resolve_binding_type_at(&self, name: &str, offset: usize) -> Option<Type> {
-        let offset_u32 = u32::try_from(offset).ok()?;
+        if let Some(binding) = self.local_binding_at(name, u32::try_from(offset).ok()?) {
+            return Some(binding.ty.clone());
+        }
+        self.symbols.get(name)?.ty.clone()
+    }
+
+    pub(crate) fn local_binding_at(&self, name: &str, offset_u32: u32) -> Option<&LocalBinding> {
         // Choose the innermost lexical scope containing `offset` where `name` is in scope.
         let mut best: Option<&LocalBinding> = None;
         for binding in &self.local_bindings {
@@ -1246,15 +1252,7 @@ impl DocumentState {
                 best = Some(binding);
             }
         }
-        if let Some(binding) = best {
-            return Some(binding.ty.clone());
-        }
-        if let Some(symbol) = self.symbols.get(name)
-            && let Some(ty) = &symbol.ty
-        {
-            return Some(ty.clone());
-        }
-        None
+        best
     }
 
     /// If `offset` is inside an `implement` block, return its target type name.

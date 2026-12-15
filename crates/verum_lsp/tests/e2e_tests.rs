@@ -1113,64 +1113,339 @@ async fn test_error_recovery() {
 // ============================================================================
 
 #[tokio::test]
-#[ignore = "Cross-file goto definition not yet implemented"]
-async fn test_multi_file_workspace() {
-    let client = TestLspClient::new().await;
-    client.initialize().await;
+async fn test_multi_file_rename_updates_only_proved_imports() {
+    use verum_common::span_utils::lsp::lsp_position_to_offset;
 
-    // Open multiple files
-    let files = vec![
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path().canonicalize().unwrap();
+    let arithmetic =
+        "public fn add(x: Int, y: Int) -> Int { x + y }\npublic fn three() -> Int { 3 }";
+    let util = "mount arithmetic.{add};\nfn twice(x: Int) -> Int { add(x, x) }";
+    let unrelated = "mount other.{add};\nfn diff() -> Int { add(3, 2) }";
+    let other = "public fn add(x: Int, y: Int) -> Int { x - y }";
+    let uri = |name: &str| Url::from_file_path(root.join(name)).unwrap();
+    let files = [
+        (uri("arithmetic.vr"), arithmetic),
+        (uri("util.vr"), util),
+        (uri("other.vr"), other),
+        (uri("unrelated.vr"), unrelated),
         (
-            "file:///lib.vr",
-            "pub fn add(x: Int, y: Int) -> Int { x + y }",
+            uri("separate.vr"),
+            "mount arithmetic.{three};\nfn value() -> Int { three() }",
         ),
         (
-            "file:///util.vr",
-            "import lib; pub fn double(x: Int) -> Int { lib.add(x, x) }",
-        ),
-        (
-            "file:///main.vr",
-            "import util; fn main() { let x = util.double(21); }",
+            uri("aliased.vr"),
+            "mount arithmetic.{add as plus};\nfn value() -> Int { plus(1, 2) }",
         ),
     ];
+    for (file, text) in &files {
+        std::fs::write(file.to_file_path().unwrap(), text).unwrap();
+    }
+    let client = TestLspClient::new().await;
+    client
+        .backend()
+        .await
+        .initialize(InitializeParams {
+            root_uri: Some(Url::from_directory_path(&root).unwrap()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    for (file, text) in &files[..3] {
+        client.did_open(file.as_str(), text).await;
+    }
+    let source = &files[0].0;
+    let importer = &files[1].0;
+    let rename = |file: &Url, position| RenameParams {
+        text_document_position: TextDocumentPositionParams {
+            text_document: TextDocumentIdentifier { uri: file.clone() },
+            position,
+        },
+        new_name: "combine".into(),
+        work_done_progress_params: Default::default(),
+    };
+    let call = Position::new(1, 26);
+    // A closed client uses an alias. Its local spelling is not the
+    // exported name whose rename would invalidate the import.
+    let (aliased, _) = &files[5];
+    assert!(
+        client
+            .backend()
+            .await
+            .rename(rename(importer, call))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    client.did_open(aliased.as_str(), files[5].1).await;
+    client
+        .did_change(
+            aliased.as_str(),
+            vec![TextDocumentContentChangeEvent {
+                range: None,
+                range_length: None,
+                text: "fn value() -> Int { 3 }".into(),
+            }],
+        )
+        .await;
 
-    for (uri, content) in &files {
-        client.did_open(uri, content).await;
+    // Closing an unchanged importer keeps its semantic revision, but must
+    // invalidate the permission to edit the declaration in isolation.
+    let declaration = Position::new(0, 10);
+    assert!(
+        client
+            .backend()
+            .await
+            .rename(rename(source, declaration))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    client.did_close(importer.as_str()).await;
+    assert!(
+        client
+            .backend()
+            .await
+            .rename(rename(source, declaration))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    client.did_open(importer.as_str(), util).await;
+
+    let replace = |text: &str| {
+        vec![TextDocumentContentChangeEvent {
+            range: None,
+            range_length: None,
+            text: text.into(),
+        }]
+    };
+    client.did_close(source.as_str()).await;
+    assert!(
+        client
+            .backend()
+            .await
+            .rename(rename(importer, call))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    client.did_open(source.as_str(), arithmetic).await;
+
+    // The local fallback must not rewrite a same-named import.
+    let shadowed =
+        "mount arithmetic.{add};\nfn echo(add: Int) -> Int { add }\nfn sum() -> Int { add(1, 2) }";
+    client
+        .did_change(importer.as_str(), replace(shadowed))
+        .await;
+    assert!(
+        client
+            .backend()
+            .await
+            .rename(rename(importer, Position::new(1, 27)))
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Reject a second alias in the initiating document, an ambiguous
+    // binding, and capture by an existing parameter from either end.
+    for conflicting in [
+        "mount arithmetic.{add, add as total};\nfn twice(x: Int) -> Int { add(x, total(x, x)) }",
+        "mount arithmetic.{add}; mount other.{add};\nfn twice(x: Int) -> Int { add(x, x) }",
+        "mount arithmetic.{add};\nfn twice(combine: Int) -> Int { add(combine, combine) }",
+    ] {
+        client
+            .did_change(importer.as_str(), replace(conflicting))
+            .await;
+        let usage = Position::new(
+            1,
+            conflicting.lines().nth(1).unwrap().find("add").unwrap() as u32,
+        );
+        for (file, cursor) in [(importer, usage), (source, Position::new(0, 10))] {
+            let edit = client
+                .backend()
+                .await
+                .rename(rename(file, cursor))
+                .await
+                .unwrap();
+            assert!(
+                edit.is_none(),
+                "unsafe rename in {conflicting} from {file}: {edit:?}"
+            );
+        }
+    }
+    client.did_change(importer.as_str(), replace(util)).await;
+    let edit = client
+        .backend()
+        .await
+        .rename(rename(importer, call))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut changes = edit.changes.unwrap();
+    for (file, text, expected) in [
+        (
+            source,
+            arithmetic,
+            "public fn combine(x: Int, y: Int) -> Int { x + y }\npublic fn three() -> Int { 3 }",
+        ),
+        (
+            importer,
+            util,
+            "mount arithmetic.{combine};\nfn twice(x: Int) -> Int { combine(x, x) }",
+        ),
+    ] {
+        let mut edits = changes.remove(file).unwrap();
+        edits.sort_by_key(|e| std::cmp::Reverse(e.range.start));
+        let mut result = text.to_owned();
+        for edit in edits {
+            let start = lsp_position_to_offset(edit.range.start, text).unwrap();
+            let end = lsp_position_to_offset(edit.range.end, text).unwrap();
+            assert_eq!(&text[start..end], "add");
+            result.replace_range(start..end, &edit.new_text);
+        }
+        assert_eq!(result, expected);
+        client.did_change(file.as_str(), replace(&result)).await;
+    }
+    assert!(changes.is_empty(), "unrelated imports changed: {changes:?}");
+    assert_eq!(
+        client.goto_definition(importer.as_str(), call).await,
+        Some(GotoDefinitionResponse::Scalar(Location::new(
+            source.clone(),
+            Range::new(Position::new(0, 10), Position::new(0, 17))
+        )))
+    );
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_multi_file_workspace() {
+    // Match LSP coordinates, including the UTF-16 length of the prefix.
+    fn site(uri: &Url, source: &str, name: &str) -> Location {
+        let offset = source.rfind(name).unwrap();
+        let before = &source[..offset];
+        let line = before.bytes().filter(|b| *b == b'\n').count() as u32;
+        let column = before.rsplit('\n').next().unwrap().encode_utf16().count() as u32;
+        Location::new(
+            uri.clone(),
+            Range::new(
+                Position::new(line, column),
+                Position::new(line, column + name.encode_utf16().count() as u32),
+            ),
+        )
     }
 
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path().canonicalize().unwrap();
+    let file = |name: &str, text: &str| {
+        let path = root.join(name);
+        std::fs::write(&path, text).unwrap();
+        Url::from_file_path(path).unwrap()
+    };
+    let arithmetic = "public fn add(x: Int, y: Int) -> Int { x + y }";
+    let util = "mount arithmetic.{add};\npublic fn double(x: Int) -> Int { add(x, x) }";
+    let main = "mount util.{double};\nfn main() { let x = double(21); }";
+    let other = "public fn add(x: Int, y: Int) -> Int { x - y }";
+    let unrelated = "mount other.{add};\nfn difference() -> Int { add(5, 3) }";
+    let source_uri = file("arithmetic.vr", arithmetic);
+    let util_uri = file("util.vr", util);
+    let main_uri = file("main.vr", main);
+    let other_uri = file("other.vr", other);
+    let unrelated_uri = file("unrelated.vr", unrelated);
 
-    // Goto definition across files
-    let definition = client
-        .goto_definition(
-            "file:///util.vr",
-            Position {
-                line: 0,
-                character: 48,
-            }, // 'add' reference
+    let client = TestLspClient::new().await;
+    client
+        .backend()
+        .await
+        .initialize(InitializeParams {
+            root_uri: Some(Url::from_directory_path(&root).unwrap()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    for (uri, text) in [
+        (&source_uri, arithmetic),
+        (&util_uri, util),
+        (&main_uri, main),
+        (&other_uri, other),
+        (&unrelated_uri, unrelated),
+    ] {
+        client.did_open(uri.as_str(), text).await;
+    }
+
+    let declaration = site(&source_uri, arithmetic, "add");
+    let call = site(&util_uri, util, "add");
+    let other_call = site(&unrelated_uri, unrelated, "add");
+    for (use_site, target) in [
+        (&call, declaration.clone()),
+        (&other_call, site(&other_uri, other, "add")),
+        (
+            &site(&main_uri, main, "double"),
+            site(&util_uri, util, "double"),
+        ),
+    ] {
+        assert_eq!(
+            client
+                .goto_definition(use_site.uri.as_str(), use_site.range.start)
+                .await,
+            Some(GotoDefinitionResponse::Scalar(target)),
+            "definition at {use_site:?}",
+        );
+    }
+
+    for include in [true, false] {
+        let references = client
+            .references(source_uri.as_str(), declaration.range.start, include)
+            .await
+            .unwrap();
+        assert!(references.contains(&call), "{references:?}");
+        assert!(!references.contains(&other_call), "{references:?}");
+        assert_eq!(references.contains(&declaration), include, "{references:?}");
+        assert_eq!(references.len(), 1 + usize::from(include), "{references:?}");
+    }
+    // The open buffer, not the older disk text, now mounts the same
+    // declaration under a local alias. A parameter hides it in one function.
+    let alias = "mount arithmetic.{add as total};\nfn identity(total: Int) -> Int { total }\nfn sum() -> Int { total(1, 2) }";
+    client
+        .did_change(
+            unrelated_uri.as_str(),
+            vec![TextDocumentContentChangeEvent {
+                range: None,
+                range_length: None,
+                text: alias.into(),
+            }],
         )
         .await;
-
-    assert!(definition.is_some());
-
-    // Find references across files
-    let references = client
-        .references(
-            "file:///lib.vr",
-            Position {
-                line: 0,
-                character: 10,
-            }, // 'add' definition
-            true,
-        )
-        .await;
-
-    assert!(references.is_some());
-    let refs = references.unwrap();
-
-    // Should find reference in util.vr
-    assert!(refs.iter().any(|loc| loc.uri.path().contains("util")));
-
+    let alias_call = site(&unrelated_uri, alias, "total");
+    for origin in [&declaration, &call, &alias_call] {
+        let uses = client
+            .references(origin.uri.as_str(), origin.range.start, true)
+            .await
+            .unwrap();
+        assert_eq!(uses.len(), 3, "{uses:?}");
+        for expected in [&declaration, &call, &alias_call] {
+            assert!(uses.contains(expected), "{uses:?}");
+        }
+    }
+    // Workspace rename shares the collector. It must never rewrite a
+    // differently spelled alias using a plain textual edit.
+    let rename = client
+        .backend()
+        .await
+        .rename(RenameParams {
+            text_document_position: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier {
+                    uri: source_uri.clone(),
+                },
+                position: declaration.range.start,
+            },
+            new_name: "combine".into(),
+            work_done_progress_params: Default::default(),
+        })
+        .await
+        .unwrap();
+    assert!(rename.is_none());
     client.shutdown().await;
 }
 

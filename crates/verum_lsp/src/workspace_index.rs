@@ -8,8 +8,9 @@ use dashmap::DashMap;
 use std::path::{Path, PathBuf};
 use tower_lsp::lsp_types::*;
 use verum_ast::{ItemKind, Module};
+use verum_common::Set;
 
-use crate::document::DocumentStore;
+use crate::document::{DocumentState, DocumentStore};
 use crate::position_utils::ast_span_to_range;
 use crate::references;
 
@@ -550,6 +551,22 @@ pub fn goto_definition_cross_file(
     }
 }
 
+/// A project symbol is identified by its declaration, including its source
+/// range. Neither a matching spelling nor a mount prefix proves identity.
+fn project_definition(doc: &DocumentState, uri: &Url, name: &str) -> Option<Location> {
+    let module = doc.module.as_ref()?;
+    let local = module.items.iter()
+        .filter_map(crate::project_context::declaration_name)
+        .filter(|ident| ident.as_str() == name)
+        .map(|ident| Some(Location::new(uri.clone(), ast_span_to_range(&ident.span, &doc.text))));
+    let imported = doc.project_bindings.iter()
+        .filter(|binding| binding.name.as_str() == name)
+        .map(|binding| binding.definition.clone());
+    let mut candidates = local.chain(imported);
+    let target = candidates.next()??;
+    candidates.all(|other| other.as_ref() == Some(&target)).then_some(target)
+}
+
 /// Find references across all workspace files
 pub fn find_references_cross_file(
     document_store: &DocumentStore,
@@ -569,6 +586,57 @@ pub fn find_references_cross_file(
         None => return all_locations,
     };
 
+    let project = document_store
+        .with_document(uri, |doc| {
+            let revision = doc.analysis_revision.clone()?;
+            let target = if doc.local_binding_at(&word, doc.position_to_offset(position)).is_none() {
+                project_definition(doc, uri, &word)
+            } else {
+                None
+            };
+            Some((revision, target))
+        })
+        .flatten();
+    if let Some((revision, Some(target))) = project.as_ref() {
+        // An importer can have a different local spelling. Restrict AST
+        // walks to names whose current binding selects this declaration.
+        let mut uses = document_store.flat_collect_from_documents(|file, doc| {
+            if doc.analysis_revision.as_ref() != Some(revision) {
+                return Default::default();
+            }
+            let mut names = Set::new();
+            if file == &target.uri && let Some(module) = &doc.module {
+                for ident in module.items.iter().filter_map(crate::project_context::declaration_name) {
+                    if ast_span_to_range(&ident.span, &doc.text) == target.range {
+                        names.insert(ident.as_str());
+                    }
+                }
+            }
+            for binding in &doc.project_bindings {
+                if binding.definition.as_ref() == Some(target) {
+                    names.insert(binding.name.as_str());
+                }
+            }
+            names.into_iter()
+                .filter(|name| project_definition(doc, file, name).as_ref() == Some(target))
+                .flat_map(|name| {
+                    references::find_references_by_name(doc, name, file)
+                        .into_iter()
+                        .filter(|r| r.kind != references::ReferenceKind::Definition)
+                        .filter(move |r| {
+                            let offset = doc.position_to_offset(r.location.range.start);
+                            doc.local_binding_at(name, offset).is_none()
+                        })
+                        .map(|r| r.location)
+                })
+                .collect()
+        });
+        if include_declaration {
+            uses.push(target.clone());
+        }
+        return uses;
+    }
+
     // Find references in the current file
     let local_refs = document_store
         .with_document(uri, |doc| {
@@ -576,6 +644,10 @@ pub fn find_references_cross_file(
         })
         .unwrap_or_default();
     all_locations.extend(local_refs);
+    if project.is_some() || workspace_index.is_initialized() {
+        // Unresolved or ambiguous bindings have no proved external uses.
+        return all_locations;
+    }
 
     // Find references in other files that import this symbol
     let module_name = workspace_index.get_module_name(uri);
@@ -651,6 +723,93 @@ pub fn find_references_cross_file(
     all_locations
 }
 
+/// Attach the import *name*, not the enclosing path, to a project rename.
+/// A reference query can omit ambiguous or shadowed names. A workspace edit
+/// must instead fail as a whole if a participating importer cannot be edited.
+fn rename_imports(
+    documents: &DocumentStore,
+    target: &Location,
+    revision: &str,
+    old: &str,
+    new: &str,
+    sites: &mut impl Extend<Location>,
+    mut project: Option<&mut crate::project_context::ProjectContext>,
+) -> Option<()> {
+    use crate::project_context::MountResolution;
+    use verum_ast::mount_paths::{MountPathKind, mount_paths};
+    for file in documents.document_uris() {
+        documents.with_document(&file, |doc| {
+            let mut matches = doc
+                .project_bindings
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| b.definition.as_ref() == Some(target));
+            let first = matches.next();
+            if first.is_none() && file != target.uri {
+                return Some(());
+            }
+            let module = doc.module.as_ref()?;
+            if doc.analysis_revision.as_ref()?.as_str() != revision
+                || matches.next().is_some()
+                || project_definition(doc, &file, old).as_ref() != Some(target)
+                || module
+                    .items
+                    .iter()
+                    .filter_map(crate::project_context::declaration_name)
+                    .any(|n| n.as_str() == new)
+                || doc.project_bindings.iter().any(|b| b.name.as_str() == new)
+            {
+                return None;
+            }
+            // Check the declaration and each participating re-export.
+            // A closed importer has no checked body from which to build edits.
+            if let Some(context) = project.as_deref_mut()
+                && context.has_closed_import(&file, old).ok()?
+            {
+                return None;
+            }
+            let Some((index, binding)) = first else {
+                return Some(());
+            };
+            if binding.name.as_str() != old {
+                return None;
+            }
+            let (&start, _) = doc.mount_resolutions.iter().find(|(_, state)| {
+                matches!(state, MountResolution::Resolved { bindings } if bindings.contains(&index))
+            })?;
+            let item = module.items.iter().find(|item| item.span.start == start)?;
+            let ItemKind::Mount(decl) = &item.kind else {
+                return None;
+            };
+            // Only the unique local binding inside this resolved mount is
+            // relevant. A glob has no written identifier to replace.
+            let mut glob = false;
+            for leaf in mount_paths(&decl.tree) {
+                if leaf.kind == MountPathKind::Glob {
+                    glob = true;
+                    continue;
+                }
+                let verum_ast::PathSegment::Name(ident) = leaf.path.segments.last()? else {
+                    return None;
+                };
+                if leaf.alias.unwrap_or(ident).as_str() != old {
+                    continue;
+                }
+                if leaf.alias.is_some() {
+                    return None;
+                }
+                sites.extend([Location::new(
+                    file.clone(),
+                    ast_span_to_range(&ident.span, &doc.text),
+                )]);
+                return Some(());
+            }
+            glob.then_some(())
+        })??;
+    }
+    Some(())
+}
+
 /// Perform cross-file rename across the workspace
 pub fn rename_cross_file(
     document_store: &DocumentStore,
@@ -659,10 +818,21 @@ pub fn rename_cross_file(
     position: Position,
     new_name: String,
 ) -> Option<WorkspaceEdit> {
+    rename_in_project(document_store, workspace_index, uri, position, new_name, None)
+}
+
+pub(crate) fn rename_in_project(
+    document_store: &DocumentStore,
+    workspace_index: &WorkspaceIndex,
+    uri: &Url,
+    position: Position,
+    new_name: String,
+    context: Option<&mut crate::project_context::ProjectContext>,
+) -> Option<WorkspaceEdit> {
     use std::collections::HashMap;
 
     // Verify there's a symbol at position
-    let _word = document_store
+    let word = document_store
         .with_document(uri, |doc| doc.word_at_position(position))
         .flatten()?;
 
@@ -671,11 +841,58 @@ pub fn rename_cross_file(
         return None;
     }
 
-    // Find all references across the workspace
-    let all_refs = find_references_cross_file(document_store, workspace_index, uri, position, true);
+    let mut all_refs =
+        find_references_cross_file(document_store, workspace_index, uri, position, true);
+    let project = document_store.with_document(uri, |doc| {
+        let revision = doc.analysis_revision.clone()?;
+        let local = doc
+            .local_binding_at(&word, doc.position_to_offset(position))
+            .is_some();
+        if local && !doc.project_bindings.iter().any(|b| b.name.as_str() == word) {
+            return None;
+        }
+        // A local that shadows a mount cannot use the name-only fallback.
+        let target = if local {
+            None
+        } else {
+            project_definition(doc, uri, &word)
+        };
+        Some((revision, target))
+    })?;
+    if let Some((revision, target)) = project {
+        rename_imports(
+            document_store,
+            &target?,
+            revision.as_str(),
+            &word,
+            &new_name,
+            &mut all_refs,
+            context,
+        )?;
+        if !all_refs
+            .iter()
+            .any(|l| &l.uri == uri && l.range.start <= position && position <= l.range.end)
+        {
+            return None;
+        }
+    }
 
+    // Validate every range, including those in the initiating document.
+    // Never replace a wider expression, a local alias or an unavailable source.
     if all_refs.is_empty() {
         return None;
+    }
+    for location in &all_refs {
+        document_store.with_document(&location.uri, |doc| {
+            use verum_common::span_utils::lsp::lsp_position_to_offset;
+            let start = lsp_position_to_offset(location.range.start, &doc.text)?;
+            let end = lsp_position_to_offset(location.range.end, &doc.text)?;
+            (doc.text.get(start..end)? == word
+                && doc
+                    .local_binding_at(&new_name, u32::try_from(start).ok()?)
+                    .is_none())
+            .then_some(())
+        })??;
     }
 
     // Group edits by URI

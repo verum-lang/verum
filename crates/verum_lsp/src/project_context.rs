@@ -116,6 +116,10 @@ pub struct ImportTopology {
     unresolved_mounts: usize,
     failures: Vec<ImportFailure>,
     edges: Vec<ImportEdge>,
+    // The public graph shows local spellings. Renaming an export must also
+    // account for clients that mount it under another name.
+    #[serde(skip)]
+    closed_imports: Set<(ModuleId, Text)>,
 }
 
 #[derive(Clone, Serialize)]
@@ -284,6 +288,9 @@ impl ProjectContext {
                     for binding in import.items {
                         let provider = self.module_paths.get(&binding.source_module)
                             .context("Resolved binding has no registered module")?;
+                        if origin.version.is_none() {
+                            graph.closed_imports.insert((binding.source_module, binding.original_name));
+                        }
                         providers.entry(provider.to_string().into()).or_default().push(binding.name);
                     }
                     for (provider, mut names) in providers {
@@ -301,6 +308,14 @@ impl ProjectContext {
             self.topology = Some(graph);
         }
         Ok(self.topology.as_ref().expect("topology set after complete traversal"))
+    }
+    /// Query the same resolved, cfg-filtered graph as navigation. Importer
+    /// open/close changes invalidate this cache even at an unchanged revision.
+    pub(crate) fn has_closed_import(&mut self, provider: &Url, name: &str) -> Result<bool> {
+        let path = provider.to_file_path().map_err(|_| anyhow::anyhow!("Source URI"))?;
+        let id = self.sources.get(&path).and_then(|s| s.module_id)
+            .context("Rename provider is unavailable")?;
+        Ok(self.import_topology()?.closed_imports.contains(&(id, name.into())))
     }
     pub fn revision(&self) -> &str {
         &self.revision
@@ -956,6 +971,18 @@ fn capture(
     Ok(())
 }
 
+pub(crate) fn declaration_name(item: &verum_ast::Item) -> Option<&verum_ast::Ident> {
+    match &item.kind {
+        ItemKind::Function(decl) => Some(&decl.name),
+        ItemKind::Type(decl) => Some(&decl.name),
+        ItemKind::Const(decl) => Some(&decl.name),
+        ItemKind::Context(decl) => Some(&decl.name),
+        ItemKind::Protocol(decl) => Some(&decl.name),
+        ItemKind::Module(decl) => Some(&decl.name),
+        _ => None,
+    }
+}
+
 /// Follow the compiler-resolved public mount graph, preserving aliases at each hop.
 /// A cycle or unavailable source has no invented navigation target.
 fn definition_location(
@@ -972,15 +999,7 @@ fn definition_location(
         let info = registry.read().get(module)?;
         let source = sources.get(&module)?;
         for item in &info.ast.items {
-            let declared = match &item.kind {
-                ItemKind::Function(decl) => Some(&decl.name),
-                ItemKind::Type(decl) => Some(&decl.name),
-                ItemKind::Const(decl) => Some(&decl.name),
-                ItemKind::Context(decl) => Some(&decl.name),
-                ItemKind::Protocol(decl) => Some(&decl.name),
-                ItemKind::Module(decl) => Some(&decl.name),
-                _ => None,
-            };
+            let declared = declaration_name(item);
             if let Some(ident) = declared.filter(|ident| ident.as_str() == name.as_str()) {
                 return Some(Location {
                     uri: Url::from_file_path(&source.path).ok()?,
