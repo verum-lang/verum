@@ -342,7 +342,6 @@ fn actual_stdlib_datetime_signature_retains_the_imported_declaration() {
 }
 
 #[test]
-#[ignore = "requires the matching freshly baked stdlib embedded in this test binary"]
 fn actual_stdlib_nominal_universes_reach_the_compiler_pipeline() {
     use verum_compiler::{CompilationPipeline, CompilerOptions, OutputFormat, Session, VerifyMode};
     let archive = verum_compiler::embedded_stdlib_vbc::get_runtime_archive().expect("fresh stdlib");
@@ -371,7 +370,6 @@ fn actual_stdlib_nominal_universes_reach_the_compiler_pipeline() {
 }
 
 #[test]
-#[ignore = "requires the matching freshly baked stdlib embedded in this test binary"]
 fn actual_stdlib_ntype_refuses_index_substitution_and_private_field_access() {
     use verum_compiler::{CompilationPipeline, CompilerOptions, OutputFormat, Session, VerifyMode};
     let directory = tempfile::tempdir().unwrap();

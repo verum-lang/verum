@@ -781,6 +781,41 @@ jobs:
             grep -Fx "test $case_name ... ok" "$log"
           done
 
+      - name: Check the published declarations in the compiler, VBC and language server
+        timeout-minutes: 30
+        shell: bash
+        run: |
+          set -euo pipefail
+          target="$(cargo metadata --locked --no-deps --format-version 1 | jq -er .target_directory)"
+          export VERUM_TEST_ARCHIVE="$target/precompiled-stdlib/runtime.vbca"
+          export VERUM_TEST_FROZEN_STDLIB="$VERUM_TEST_ARCHIVE"
+          export VERUM_TEST_LIBRARY_METADATA="$target/precompiled-stdlib/runtime.core_metadata"
+          test -s "$VERUM_TEST_ARCHIVE"
+          test -s "$VERUM_TEST_ARCHIVE.receipt"
+          test -s "$VERUM_TEST_LIBRARY_METADATA"
+
+          # libtest accepts an empty filter result. Require the named verdict.
+          check_release_case() {
+            local case_name="$1" log
+            shift
+            log="$(mktemp "$RUNNER_TEMP/archive-case.XXXXXXXX")"
+            cargo test --locked --release "$@" -- \
+              --include-ignored --exact "$case_name" --test-threads=1 --color never | tee "$log"
+            grep -Fx "test $case_name ... ok" "$log"
+          }
+          check_release_case actual_stdlib_nominal_universes_reach_the_compiler_pipeline \
+            -p verum_compiler --test archive_semantic_signatures
+          check_release_case actual_stdlib_ntype_refuses_index_substitution_and_private_field_access \
+            -p verum_compiler --test archive_semantic_signatures
+          check_release_case published_syscall_constants_execute_from_distinct_declared_accessors \
+            -p verum_vbc --test source_constant_owner
+          check_release_case precompiled_catch_declarations_keep_exact_call_result_identity \
+            -p verum_vbc --test qualified_call_result_identity
+          check_release_case release_metadata_projects_without_conflicting_declarations \
+            -p verum_lsp --test library_metadata
+          check_release_case backend::versioned_publication_tests::project::actual_stdlib_nominal_universes_reach_project_analysis \
+            -p verum_lsp --lib
+
       - name: Execute the published stdlib archive (T5306)
         timeout-minutes: 30
         shell: bash
