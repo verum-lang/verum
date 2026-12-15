@@ -1,5 +1,6 @@
 //! Included by the production cache module to exercise its actual key producer.
 use super::{AotObjectCache, object_key};
+use crate::pipeline::StdlibMetadataState;
 use std::{
     fs,
     path::Path,
@@ -36,7 +37,7 @@ fn native_object_keys_distinguish_same_stamped_compilers_by_bytes() {
     );
     let source = b"fn answer() -> Int { 73 }";
     let source_hash = blake3::hash(source);
-    let stdlib = blake3::hash(b"stdlib source snapshot");
+    let stdlib = blake3::hash(b"embedded stdlib archive");
     let key = |path: &Path| {
         object_key(
             &crate::cache_identity::file(path).unwrap(),
@@ -82,8 +83,10 @@ fn missing_executable_cannot_prepare_native_cache() {
         let root = tempfile::tempdir().unwrap();
         let source = root.path().join("main.vr");
         fs::write(&source, "fn main() -> Int { 73 }").unwrap();
+        let metadata = StdlibMetadataState::LazyEmbedded(Default::default());
         for _ in 0..2 {
-            assert!(AotObjectCache::prepare(root.path(), &source, "same-config").is_none());
+            assert!(crate::cache_identity::executable().is_err());
+            assert!(AotObjectCache::prepare(root.path(), &source, "same-config", &metadata).is_none());
         }
         assert!(!root.path().join("aot-object-cache").exists());
         return;
@@ -101,4 +104,70 @@ fn missing_executable_cannot_prepare_native_cache() {
         std::str::from_utf8(&output.stderr).unwrap_or("<invalid UTF-8>")
     );
     assert!(!copy.exists(), "the child must remove its own executable");
+}
+
+#[test]
+fn native_object_cache_follows_embedded_declarations() {
+    const CHILD: &str = "VERUM_NATIVE_STDLIB_CACHE_CHILD";
+    if let Ok(case) = std::env::var(CHILD) {
+        tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
+            .with_max_level(tracing::Level::WARN)
+            .init();
+        let root = std::env::current_dir().unwrap();
+        let source = root.join("main.vr");
+        let prepare = |metadata| AotObjectCache::prepare(&root, &source, "target=A", metadata);
+        let embedded = StdlibMetadataState::LazyEmbedded(Default::default());
+        let empty = StdlibMetadataState::Eager(None);
+        let injected = StdlibMetadataState::Eager(Some(Default::default()));
+        assert!(prepare(&empty).is_none());
+        assert!(prepare(&injected).is_none());
+        if case == "explicit" || !crate::embedded_stdlib_vbc::has_runtime_archive() {
+            assert!(prepare(&embedded).is_none());
+            return;
+        }
+
+        // A flat SDK may have an adjacent core tree for tooling. Neither
+        // installing it nor editing a shadow tree may change the object.
+        let before = prepare(&embedded).unwrap().key;
+        fs::create_dir("core").unwrap();
+        for contents in ["// sdk source\n", "// edited shadow\n"] {
+            fs::write("core/mod.vr", contents).unwrap();
+            assert_eq!(prepare(&embedded).unwrap().key, before);
+        }
+        let digest = crate::embedded_stdlib_vbc::embedded_archive_digest().unwrap();
+        assert_eq!(
+            crate::embedded_stdlib_vbc::resolved_stdlib_identity(),
+            format!("emb:{}", digest.to_hex())
+        );
+        return;
+    }
+
+    // Isolate cwd and environment from other tests in the same process.
+    for case in ["embedded", "explicit"] {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("main.vr"), "fn main() -> Int { 73 }").unwrap();
+        let core = root.path().join("core");
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "pipeline::aot_object_cache::identity_tests::native_object_cache_follows_embedded_declarations",
+                "--nocapture",
+            ])
+            .current_dir(root.path())
+            .env(CHILD, case)
+            .env("VERUM_CORE_PATH", &core)
+            .env_remove("VERUM_STDLIB_PATH");
+        if case == "explicit" {
+            fs::create_dir(&core).unwrap();
+            fs::write(core.join("mod.vr"), "// explicit stdlib\n").unwrap();
+            command.env("VERUM_STDLIB_PATH", &core);
+        }
+        let output = command.output().unwrap();
+        let stdout = std::str::from_utf8(&output.stdout).unwrap();
+        let stderr = std::str::from_utf8(&output.stderr).unwrap();
+        assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}\n{stderr}");
+        assert!(!stderr.contains("No stdlib source found"), "{stderr}");
+    }
 }

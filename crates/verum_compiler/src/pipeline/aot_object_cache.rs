@@ -30,13 +30,9 @@
 //!  * the input source file bytes (for `verum test --aot` this is
 //!  the synthesised merged test file — crate-root + test source +
 //!  synthetic `fn main`, all deterministic);
-//!  * the on-disk stdlib source tree (`CoreSource::auto_detect()`,
-//!  path+content of every `.vr`, sorted) — disk `core/` edits
-//!  feed mount resolution / typecheck without a compiler rebuild;
-//!  * the content digest of the compiler executable — this also
-//!  covers the EMBEDDED precompiled-stdlib archive + metadata
-//!  (`include_bytes!` in `embedded_stdlib_vbc` / metadata), which
-//!  change only with the binary;
+//!  * the embedded archive and the content digest of the compiler
+//!  executable, including its matching declaration metadata. Explicit
+//!  source overrides and injected declarations bypass this cache.
 //!  * a fingerprint of every lowering/target knob that can change
 //!  the object (opt level, debug-info/coverage, panic strategy,
 //!  codegen manifest flags, permission policy, target
@@ -88,8 +84,9 @@ use verum_common::Text;
 /// v3 (T1157): the sidecar also carries `unresolved=` /
 /// `unresolved_reachable=`, so a cache HIT can replay the
 /// degraded-call warning instead of serving a wrong binary in silence.
-// v4: native and script caches share content-based compiler identity.
-const CACHE_FORMAT_VERSION: u32 = 4;
+/// v4: native and script caches share content-based compiler identity.
+/// v5 (T5296): key only the embedded stdlib, with no SDK source walk.
+const CACHE_FORMAT_VERSION: u32 = 5;
 
 /// LRU caps — enforced on insert, oldest-mtime first.
 const MAX_ENTRIES: usize = 50;
@@ -144,18 +141,9 @@ pub(super) struct CacheHit {
 // it.
 
 impl AotObjectCache {
-    /// Derive the cache key from the compile's deterministic
-    /// inputs.  Returns `None` (cache disabled for this compile)
-    /// when the input file can't be read — never fatal.
-    ///
-    /// The key hashes, in order: the cache format version, the
-    /// caller-built config fingerprint (compiler stamp + every
-    /// out-of-module lowering knob), the input source bytes, and
-    /// the resolved on-disk stdlib source tree (path + content of
-    /// every file, sorted by path).  The embedded stdlib archive /
-    /// metadata are covered by the compiler stamp inside the
-    /// fingerprint (`include_bytes!` — they change only with the
-    /// binary).
+    /// Key the compiler, configuration, input bytes and embedded archive.
+    /// Disk sources served to tooling are not compiler inputs. A source
+    /// override or caller-supplied declarations cannot reuse this key.
     ///
     /// Deliberately NOT keyed on the VBC module: its serialization
     /// is per-process-HashMap-order nondeterministic (measured:
@@ -167,8 +155,20 @@ impl AotObjectCache {
         target_dir: &Path,
         input_path: &Path,
         fingerprint: &str,
+        metadata: &super::StdlibMetadataState,
     ) -> Option<Self> {
         let t0 = Instant::now();
+        // Bootstrap and injected metadata use the eager slot. Respect an
+        // explicit source request even if the path vanished after loading.
+        if std::env::var_os("VERUM_STDLIB_PATH").is_some()
+            || !metadata.is_embedded()
+            || metadata.is_none()
+            || crate::embedded_stdlib_vbc::get_runtime_archive().is_none()
+        {
+            debug!("aot-object-cache: bypass — stdlib inputs are not exclusively embedded");
+            return None;
+        }
+        let stdlib_hash = crate::embedded_stdlib_vbc::embedded_archive_digest()?;
         let identity = match crate::cache_identity::executable() {
             Ok(identity) => identity,
             Err(error) => {
@@ -188,34 +188,14 @@ impl AotObjectCache {
             }
         };
 
-        // On-disk stdlib source stamp.  `auto_detect` resolves the
-        // same root chain the pipeline's stdlib loading uses
-        // (VERUM_CORE_PATH → ./core → <exe>/../core → ~/.verum/core
-        // → ./stdlib); hashing path+content makes local stdlib
-        // edits (which feed mount resolution and typecheck without
-        // a compiler rebuild) miss the cache instead of reusing a
-        // stale object.
-        let mut stdlib_files = crate::core_source::CoreSource::auto_detect().load_all_source_files();
-        stdlib_files.sort_by(|a, b| a.path.as_str().cmp(b.path.as_str()));
-        let mut stdlib_hasher = blake3::Hasher::new();
-        stdlib_hasher.update(&(stdlib_files.len() as u64).to_le_bytes());
-        for f in &stdlib_files {
-            stdlib_hasher.update(&(f.path.as_str().len() as u64).to_le_bytes());
-            stdlib_hasher.update(f.path.as_str().as_bytes());
-            stdlib_hasher.update(&(f.content.as_str().len() as u64).to_le_bytes());
-            stdlib_hasher.update(f.content.as_str().as_bytes());
-        }
-        let stdlib_hash = stdlib_hasher.finalize();
-
         let input_hash = blake3::hash(&input_bytes);
-        let key = object_key(identity, fingerprint, input_bytes.len(), &input_hash, &stdlib_hash);
+        let key = object_key(identity, fingerprint, input_bytes.len(), &input_hash, stdlib_hash);
         if trace_enabled() {
             eprintln!(
-                "[aot-object-cache] key={} input_bytes={} input_hash={} stdlib_files={} stdlib_hash={} fp_bytes={} prepare={:?}",
+                "[aot-object-cache] key={} input_bytes={} input_hash={} stdlib=embedded stdlib_hash={} fp_bytes={} prepare={:?}",
                 key,
                 input_bytes.len(),
                 input_hash.to_hex(),
-                stdlib_files.len(),
                 stdlib_hash.to_hex(),
                 fingerprint.len(),
                 t0.elapsed(),

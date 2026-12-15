@@ -260,8 +260,8 @@ impl<'s> CompilationPipeline<'s> {
         // compile, dominated by the ~9K precompiled-stdlib functions
         // that are byte-identical across runs.  Key the final object
         // by the compile's deterministic INPUTS — input source bytes
-        // + on-disk stdlib tree + compiler-binary stamp (covers the
-        // embedded archive/metadata) + a fingerprint of every
+        // + embedded archive + compiler digest (including declaration
+        // metadata) + a fingerprint of every
         // out-of-module knob the lowering reads — and skip the whole
         // leg on a hit.  (NOT keyed on the VBC module: its
         // serialization is per-process-HashMap-order nondeterministic
@@ -279,7 +279,7 @@ impl<'s> CompilationPipeline<'s> {
         // diagnostic paths bypass the cache (they need the live LLVM
         // module), as do compiles with merged project modules /
         // external cogs (their file set isn't part of the key) and
-        // archive-less builds (stdlib compiled from source).
+        // builds with non-embedded stdlib inputs.
         // ════════════════════════════════════════════════════════════
         let opt_level = self.session.options().optimization_level;
         let obj_path = build_dir.join(format!("{}.o", module_name));
@@ -449,17 +449,12 @@ impl<'s> CompilationPipeline<'s> {
                     self.project_modules.len()
                 );
                 None
-            } else if crate::embedded_stdlib_vbc::get_runtime_archive().is_none() {
-                // Archive-less build: stdlib function bodies come from
-                // the legacy source-compile path, whose input set is
-                // broader than the stdlib tree stamp — bypass.
-                debug!("aot-object-cache: bypass — no embedded stdlib archive");
-                None
             } else {
                 super::aot_object_cache::AotObjectCache::prepare(
                     &target_dir,
                     &self.session.options().input,
                     &fingerprint,
+                    &self.stdlib_metadata,
                 )
             }
         };

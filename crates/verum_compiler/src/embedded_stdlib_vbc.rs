@@ -25,8 +25,12 @@ static EMBEDDED_RUNTIME_VBC: &[u8] = include_bytes!(env!("STDLIB_RUNTIME_VBC_PAT
 /// gets a `&'static VbcArchive`.
 static RUNTIME_ARCHIVE: OnceLock<Option<VbcArchive>> = OnceLock::new();
 
-/// blake3 hex digest of the embedded archive BYTES, computed once.
-static EMBEDDED_DIGEST: OnceLock<String> = OnceLock::new();
+/// The archive bytes are immutable for the lifetime of this executable.
+/// Both script and native caches use this digest on the embedded path.
+pub(crate) fn embedded_archive_digest() -> Option<&'static blake3::Hash> {
+    static DIGEST: OnceLock<blake3::Hash> = OnceLock::new();
+    has_runtime_archive().then(|| DIGEST.get_or_init(|| blake3::hash(EMBEDDED_RUNTIME_VBC)))
+}
 
 /// Identity of the stdlib THIS process will actually execute against
 /// (T0523) — a stable string suitable as a cache-key contributor:
@@ -36,7 +40,7 @@ static EMBEDDED_DIGEST: OnceLock<String> = OnceLock::new();
 ///   different bake.
 /// * `src:<blake3>` — when `VERUM_STDLIB_PATH` overrides the stdlib with
 ///   a source tree: a content hash over every `*.vr` file (sorted
-///   relative path + content, the aot_object_cache framing), so editing
+///   relative path + content), so editing
 ///   ANY stdlib source changes the identity.
 /// * `none` — no embedded archive and no override (legacy source path).
 ///
@@ -63,14 +67,10 @@ pub fn resolved_stdlib_identity() -> String {
             return format!("src:{}", hasher.finalize().to_hex());
         }
     }
-    if EMBEDDED_RUNTIME_VBC.is_empty() {
-        return "none".to_string();
+    match embedded_archive_digest() {
+        Some(digest) => format!("emb:{}", digest.to_hex()),
+        None => "none".to_string(),
     }
-    format!(
-        "emb:{}",
-        EMBEDDED_DIGEST
-            .get_or_init(|| blake3::hash(EMBEDDED_RUNTIME_VBC).to_hex().to_string())
-    )
 }
 
 /// Minimal recursive `*.vr` walk (no external walkdir dependency).
