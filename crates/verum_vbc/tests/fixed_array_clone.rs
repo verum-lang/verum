@@ -78,32 +78,80 @@ fn clone_calls_the_element_witness_and_preserves_packed_storage() {
     }
 }
 
+// VBC 2.78 (9aece0412f) and 2.79 (807eb0928a) share this descriptor.
+// Keep the historical schema independent of today's type and function tables.
+fn historical_main(minor: u16, code: &[u8]) -> verum_common::List<u8> {
+    const HEADER: usize = 96;
+    let mut bytes = verum_common::List::from_elem(0u8, HEADER);
+    for name in ["", "old", "old.main"] {
+        bytes.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(name.as_bytes());
+    }
+    let function = bytes.len() as u32;
+    bytes.extend_from_slice(&0u32.to_le_bytes()); // function 0
+    bytes.extend_from_slice(&11u32.to_le_bytes()); // old.main
+    bytes.extend_from_slice(&[0, 1, 8]); // no parent, public, source body
+    bytes.extend_from_slice(&0u16.to_le_bytes()); // properties
+    bytes.extend_from_slice(&0u32.to_le_bytes()); // bytecode offset
+    bytes.extend_from_slice(&(code.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&[0, 0, 1, 0, 0, 0]); // zero locals, one register, no stack
+    bytes.extend_from_slice(&[0, 0, 1, 2, 0, 0, 0]); // no type or value parameters, concrete Int
+    // Empty contexts, intrinsic, const flag, register hints, return and parameter
+    // names, origin, explicit type slots, value uses, semantic parameters and
+    // return, source signature, declaration identity, receiver and definition.
+    bytes.extend_from_slice(&[0; 15]);
+    let bytecode = bytes.len() as u32;
+    bytes.push(0); // uncompressed
+    bytes.extend_from_slice(code);
+    let end = bytes.len() as u32;
+
+    let wire = bytes.as_mut_slice();
+    wire[..4].copy_from_slice(b"VBC1");
+    wire[4..6].copy_from_slice(&2u16.to_le_bytes());
+    wire[6..8].copy_from_slice(&minor.to_le_bytes());
+    for (offset, value) in [
+        (12, 4),        // old
+        (16, function), // empty type table
+        (24, function),
+        (28, 1),
+        (32, bytecode), // empty constant pool
+        (40, HEADER as u32),
+        (44, function - HEADER as u32),
+        (48, bytecode),
+        (52, end - bytecode),
+        (56, end), // empty specialization table
+    ] {
+        wire[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    let hash = blake3::hash(&wire[HEADER..]);
+    wire[72..80].copy_from_slice(&hash.as_bytes()[..8]);
+    wire[80..88].copy_from_slice(&blake3::hash(&[]).as_bytes()[..8]);
+    bytes
+}
+
 #[test]
 fn a_packed_format_query_requires_its_wire_revision() {
-    let mut bytes = serialize_module(&source()).unwrap();
-    bytes[6..8].copy_from_slice(&(PACKED_ARRAY_FORMAT_VERSION - 1).to_le_bytes());
-    let error = deserialize_module_validated(&bytes).unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("packed array format requires VBC 2.79"),
-        "{error}"
-    );
+    // Historical opcodes for LoadSmallI or TypeLayout into r0 followed by Ret r0.
+    // Only the property byte differs between the two Byte layout queries.
+    const ORDINARY: &[u8] = &[0x08, 0, 73, 0x59, 0];
+    const BITS: &[u8] = &[0x1f, 5, 0, 4, 0, 6, 0x59, 0];
+    const PACKED: &[u8] = &[0x1f, 5, 0, 5, 0, 6, 0x59, 0];
+    assert_eq!(PACKED_ARRAY_FORMAT_VERSION, 79);
+    for (minor, code, expected) in [(78, ORDINARY, 73), (78, BITS, 8), (79, PACKED, 1)] {
+        let image = deserialize_module_validated(&historical_main(minor, code)).unwrap();
+        assert_eq!(image.header.version_minor, minor);
+        let entry = image.find_function_by_name("old.main").unwrap();
+        let mut vm = Interpreter::try_new_validated(Arc::new(image)).unwrap();
+        assert_eq!(
+            vm.execute_function(entry).unwrap().try_as_i64(),
+            Some(expected)
+        );
+    }
 
-    let ordinary = verum_fast_parser::Parser::new("module old; fn main()->Int { 73 }")
-        .parse_module()
-        .unwrap();
-    let mut bytes =
-        serialize_module(&VbcCodegen::new().compile_module(&ordinary).unwrap()).unwrap();
-    bytes[6..8].copy_from_slice(&(PACKED_ARRAY_FORMAT_VERSION - 1).to_le_bytes());
-    let image = deserialize_module_validated(&bytes).unwrap();
-    let entry = image.find_function_by_name("old.main").unwrap();
-    assert_eq!(
-        Interpreter::try_new_validated(Arc::new(image))
-            .unwrap()
-            .execute_function(entry)
-            .unwrap()
-            .try_as_i64(),
-        Some(73)
+    let error = deserialize_module_validated(&historical_main(78, PACKED)).unwrap_err();
+    assert!(
+        matches!(&error, verum_vbc::VbcError::InvalidInstructionEncoding { offset: 0, reason }
+            if reason == "packed array format requires VBC 2.79"),
+        "{error}"
     );
 }
