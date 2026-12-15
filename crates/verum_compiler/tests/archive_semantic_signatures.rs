@@ -348,13 +348,17 @@ fn actual_stdlib_nominal_universes_reach_the_compiler_pipeline() {
     let archive = verum_compiler::embedded_stdlib_vbc::get_runtime_archive().expect("fresh stdlib");
     let metadata = archive_to_core_metadata(archive).unwrap();
     let descriptor = metadata.types.get(&Text::from("core.math.hott.NType")).expect("declared NType");
-    assert!(descriptor.source_declaration.is_some(), "fresh nominal declaration carrier");
-    let source = Parser::new(include_str!("../../../core/math/hott.vr")).parse_module().unwrap();
+    let declaration = descriptor.source_declaration.as_ref().expect("fresh nominal declaration carrier");
+    // The standalone Parser assigns file zero. Replay the source in its
+    // recorded file scope so every span and dependent field must agree.
+    let source = verum_fast_parser::FastParser::new()
+        .parse_module_str(include_str!("../../../core/math/hott.vr"), declaration.span.file_id)
+        .unwrap();
     let original = source.items.iter().find_map(|item| match &item.kind {
         verum_ast::ItemKind::Type(decl) if decl.name.name.as_str() == "NType" => Some(decl),
         _ => None,
     }).unwrap();
-    assert_eq!(descriptor.source_declaration.as_ref(), Some(original), "retain the entire source declaration, including dependent fields");
+    assert_eq!(declaration, original, "retain the entire source declaration, including dependent fields");
     let directory = tempfile::tempdir().unwrap();
     let input = directory.path().join("nominal.vr");
     std::fs::write(&input, "mount core.math.hott.{NType}; fn keep(x: &NType<0>) -> &NType<0> { x } fn main() {} ").unwrap();

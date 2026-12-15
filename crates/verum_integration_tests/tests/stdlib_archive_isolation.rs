@@ -515,6 +515,23 @@ fn published_reexport_is_needed_to_replay_h3_client() {
 }
 
 #[test]
+fn detached_archive_cannot_reuse_embedded_reexports() {
+    use verum_compiler::archive_metadata::archive_to_core_metadata;
+
+    // Even a byte-identical copy has no authenticated companion. A stdlib
+    // flag, module name or digest cannot grant access to the host graph.
+    let archive = get_runtime_archive().expect("published SDK archive");
+    let detached = archive.clone();
+    let error = archive_to_core_metadata(&detached)
+        .err()
+        .expect("a detached archive has no proof of a public mount");
+    assert!(
+        error.contains("TypeNotFound") && error.contains("core.net.tls13.handshake.ClientSession"),
+        "{error}"
+    );
+}
+
+#[test]
 fn published_implementation_replays_only_with_its_public_reexport_evidence() {
     use verum_common::Text;
     use verum_compiler::archive_metadata::archive_to_core_metadata;

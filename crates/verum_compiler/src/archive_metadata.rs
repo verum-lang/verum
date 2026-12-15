@@ -579,8 +579,20 @@ fn render_param_default(
 ///
 /// Publication requires every module and semantic signature to validate.
 /// A failed decode cannot silently publish an incomplete declaration set.
+/// Only the embedded archive has authenticated source evidence.
+/// Independent archives must supply their own owner evidence.
 pub fn archive_to_core_metadata(archive: &VbcArchive) -> Result<CoreMetadata, Text> {
-    let meta = archive_to_core_metadata_raw(archive)?;
+    let mut meta = archive_to_core_metadata_raw(archive)?;
+    if crate::embedded_stdlib_vbc::is_embedded_runtime_archive(archive) {
+        // Public mounts and checked array counts are source facts absent
+        // from VBCA 1.2. The build verifies both artifacts against one
+        // receipt. Replay just those tables, then validate the declarations
+        // decoded from this archive.
+        let published = crate::embedded_stdlib_metadata::get_runtime_metadata()
+            .ok_or_else(|| Text::from("embedded archive lacks verified stdlib metadata"))?;
+        meta.module_reexports = published.module_reexports.clone();
+        meta.count_constants = published.count_constants.clone();
+    }
     validate_core_metadata_implementations(meta)
 }
 
@@ -597,10 +609,8 @@ pub(crate) fn archive_to_core_metadata_raw(archive: &VbcArchive) -> Result<CoreM
         context_declarations: List::new(),
         context_decl_nodes: OrderedMap::new(),
         context_declaring_modules: OrderedMap::new(),
-        // Re-export chains are captured at archive precompile time;
-        // archive→metadata convert path leaves the map empty (the
-        // typechecker's re-export resolver degrades to a no-op when
-        // the entry is absent, falling back to AST walks).
+        // Supply public routes from source during publication or from the
+        // matched embedded graph during replay, before validating owners.
         module_reexports: OrderedMap::new(),
         declaration_type_bindings: OrderedMap::new(),
         inherent_implementations: OrderedMap::new(),
