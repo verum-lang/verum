@@ -744,6 +744,16 @@ impl ProjectContext {
                     checker.register_stdlib_context_full(name.clone(), declaration.clone());
                 }
             }
+            // The compiler checks user declarations under the selected prelude.
+            // Keep its synthetic mount out of source navigation (its span starts
+            // at zero and could otherwise shadow the first written import).
+            let mut checked_module = std::borrow::Cow::Borrowed(&info.ast);
+            if self.library.is_some()
+                && verum_ast::prelude::implicit_prelude_path(&info.ast)
+                    .is_some_and(|path| registry.read().get_by_path(path).is_some())
+            {
+                verum_ast::prelude::inject_implicit_prelude_mount(checked_module.to_mut());
+            }
             checker.set_user_code_phase();
             checker.set_current_cog(cog.clone());
             checker.set_current_module(info.id);
@@ -751,7 +761,7 @@ impl ProjectContext {
             control.check()?;
             documents.with_document_mut(&uri, |doc| -> verum_types::Result<()> {
                 doc.diagnostic_sources = diagnostic_sources.clone();
-                doc.check_project(&mut checker, &info.ast, revision.clone())?;
+                doc.check_project(&mut checker, &checked_module, revision.clone())?;
                 doc.library_metadata = self.library_identity().cloned();
                 let mut imports = ImportResolver::new();
                 {

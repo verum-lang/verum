@@ -76,6 +76,7 @@ async fn release_library_imports_keep_their_declared_owners() {
     for (source, valid) in [
         ("fn bytes(t: &Text) -> &[Byte] { t.as_bytes() }", true),
         ("fn owned(t: Text) -> List<Byte> { t.into_bytes() }", true),
+        ("@no_implicit_prelude module parity;\nmount core.collections.list.List;\nfn owned(t: Text) -> List<Byte> { t.into_bytes() }", true),
         ("fn wrong(t: &Text) -> Bool { t.as_bytes() }", false),
         ("type Packet is { n: Int }; fn wrong(p: Packet) -> Int { p.as_bytes().len() }", false),
     ] {
@@ -85,6 +86,33 @@ async fn release_library_imports_keep_their_declared_owners() {
         let diagnostics = analysis["result"]["diagnostics"].as_array().unwrap();
         assert_eq!(diagnostics.iter().all(|d| d["severity"] != 1), valid,
             "{source}: {diagnostics:?}");
+    }
+    for (source, code, message) in [
+        (
+            "@no_implicit_prelude module parity;\nfn owned(t: Text) -> List<Byte> { t.into_bytes() }",
+            "E101",
+            "type not found: List",
+        ),
+        (
+            "fn owned(t: Text) -> List<Text> { t.into_bytes() }",
+            "E400",
+            "expected 'Text', found 'Byte'",
+        ),
+    ] {
+        let analysis = studio
+            .call("language.request", json!({"path":"main.vr", "source":source}))
+            .await
+            .unwrap();
+        assert_eq!(analysis["result"]["parsed"], true, "{source}");
+        let errors: List<_> = analysis["result"]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| d["severity"] == 1)
+            .collect();
+        assert_eq!(errors.len(), 1, "{source}: {errors:?}");
+        assert_eq!(errors[0]["code"], code, "{source}: {errors:?}");
+        assert!(errors[0]["message"].as_str().unwrap().contains(message), "{source}: {errors:?}");
     }
 }
 
