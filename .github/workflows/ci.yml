@@ -747,6 +747,17 @@ jobs:
             --exact "$case_name" --ignored --test-threads=1 --color never | tee "$log"
           grep -Fx "test $case_name ... ok" "$log"
 
+      - name: Verify the complete finite product and its final tuple mutation
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          set -euo pipefail
+          case_name=one_finite_contract_includes_the_last_of_512_inputs
+          log="$RUNNER_TEMP/finite-cube.log"
+          cargo test --locked --release -p verum_source_proof --test finite_cube -- \
+            --exact "$case_name" --test-threads=1 --color never | tee "$log"
+          grep -Fx "test $case_name ... ok" "$log"
+
       - name: Exercise Studio with the release CLI and its embedded library
         timeout-minutes: 20
         shell: bash
