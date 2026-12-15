@@ -257,3 +257,32 @@ fn imported_sum_ownership_follows_its_payloads() {
     assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
     assert!(diagnostics[0].contains("E310") && diagnostics[0].contains("item"), "{diagnostics:?}");
 }
+
+#[test]
+fn applying_a_function_path_requires_a_repeatable_argument() {
+    let pointwise = r#"
+        type Path<A>(a: A, b: A) is @builtin_path;
+        fn pointwise<A: Copy, B>(
+            f: fn(A) -> B, g: fn(A) -> B, p: Path<fn(A) -> B>(f, g), value: A,
+        ) -> Path<B>(f(value), g(value)) {
+            @builtin_ap(move |h: fn(A) -> B| h(value), p)
+        }
+    "#;
+    accepts(&format!("{MOUNTS} {pointwise}"));
+    for source in [
+        pointwise.replace("A: Copy", "A"),
+        format!("type Copy is protocol {{}}; {pointwise}"),
+        "fn bad(value: &mut Int) -> &mut Int {
+            @builtin_ap(move |h: fn(&mut Int) -> &mut Int| h(value), @builtin_refl(move |x: &mut Int| x))
+        }".into(),
+        format!("{MOUNTS} fn bad<A: Copy>(value: A) -> &A {{
+            @builtin_ap(move |h: fn(&A) -> &A| h(&value), @builtin_refl(move |x: &A| x))
+        }}"),
+    ] {
+        let found = errors(&source);
+        assert!(
+            found.iter().any(|e| e.contains("E312") && e.contains("value")),
+            "{source}: {found:?}"
+        );
+    }
+}

@@ -11994,6 +11994,11 @@ impl TypeChecker {
         }
 
         let result_type = self.meta_function_result_type(name, args, expr)?;
+        if verum_ast::meta_fn::is_builtin_namespace(name.name.as_str()) {
+            // A contextual result can still carry a loan from any operand.
+            // Retain the same evaluated origins as an opaque call.
+            self.observe_call_result_origins(expr.span, &result_type, args, None, None, None, None)?;
+        }
         Ok(InferResult::new(result_type))
     }
 
@@ -12691,11 +12696,11 @@ impl TypeChecker {
                 }
             }
 
-            // The other open-namespace operations retain their existing
-            // contextual result and best-effort operand inference (T5233).
-            n if n.starts_with("builtin_") => {
+            // The context supplies the result of an open builtin. Its
+            // operands must still type-check, including closure bodies.
+            n if verum_ast::meta_fn::is_builtin_namespace(n) => {
                 for arg in args.iter() {
-                    let _ = self.synth_expr(arg);
+                    self.synth_expr(arg)?;
                 }
                 Type::Var(TypeVar::fresh())
             }

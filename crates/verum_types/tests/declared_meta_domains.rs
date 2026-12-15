@@ -182,3 +182,38 @@ type Join<A>(phi: I, family: fn(I) -> Type, equiv: fn(i: I) -> Equiv<family(i), 
     let found = errors(&exchange);
     assert!(found.iter().any(|err| err.contains("Mismatch")), "{found:?}");
 }
+
+#[test]
+fn contextual_builtins_report_operand_errors_at_any_position() {
+    for body in [
+        "@builtin_refl(missing)",
+        "@builtin_ap(move |x: Int| x, missing)",
+        "@builtin_ap(move |x: Int| missing, @builtin_refl(1))",
+    ] {
+        let found = errors(&format!("fn bad() -> Int {{ {body} }}"));
+        assert!(
+            found.iter().any(|error| error.contains("UnboundVariable") && error.contains("missing")),
+            "{body}: {found:?}"
+        );
+    }
+    let found = errors("fn bad(h: fn(Int) -> Int) -> Int { @builtin_refl(h(false)) }");
+    assert!(found.iter().any(|error| error.contains("Mismatch")), "{found:?}");
+}
+
+#[test]
+fn contextual_builtins_retain_only_borrows_that_can_escape_the_caller() {
+    let valid = "fn retain(x: &Int) -> &Int { @builtin_path_app(@builtin_refl(x), @builtin_i0) }";
+    let found = errors(valid);
+    assert!(found.is_empty(), "{found:?}");
+    for body in [
+        "@builtin_path_app(@builtin_refl(&local), @builtin_i0)",
+        "let p = @builtin_refl(&local); @builtin_path_app(p, @builtin_i1)",
+        "let held = &local; @builtin_path_app(@builtin_ap(move |x: Int| held, @builtin_refl(1)), @builtin_i0)",
+    ] {
+        let found = errors(&format!("fn bad() -> &Int {{ let local = 7; {body} }}"));
+        assert!(
+            found.iter().any(|error| error.contains("DanglingReference") && error.contains("local")),
+            "{body}: {found:?}"
+        );
+    }
+}

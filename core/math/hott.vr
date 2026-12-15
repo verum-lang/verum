@@ -658,7 +658,9 @@ public axiom funext<A, B>(
 /// Inverse of funext: extract pointwise paths from a function path.
 ///  happly(p, x) : HottPath<B>(f(x), g(x))
 ///  given p : HottPath<fn(A) → B>(f, g)
-public fn happly<A, B>(
+/// Evaluating the path can apply several functions to the same captured
+/// argument. Copy excludes duplicating an exclusive loan through their results.
+public fn happly<A: Copy, B>(
     f: fn(A) -> B,
     g: fn(A) -> B,
     p: HottPath<fn(A) -> B>(f, g),
