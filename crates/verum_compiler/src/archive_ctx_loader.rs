@@ -2857,6 +2857,24 @@ impl<'a> ArchiveCtxCache<'a> {
         Ok(imported)
     }
 
+    /// A blanket selected for a new receiver can refer to archive symbols
+    /// absent from the client AST. Reuse the ordinary function harvest and
+    /// expand only the scheduled external bodies, after explicit overrides.
+    pub(crate) fn apply_imported_default_dependencies(
+        &self,
+        codegen: &mut verum_vbc::codegen::VbcCodegen,
+    ) -> Result<usize, CtxLoadError> {
+        let mut harvest = Harvest::default();
+        codegen.visit_imported_default_bodies(|function| {
+            harvest_names_in_function(function, &mut harvest);
+        }).map_err(|source| CtxLoadError::ModuleImport {
+            module: codegen.config().module_name.clone(),
+            source: std::sync::Arc::new(source),
+        })?;
+        let (wanted, bare_methods) = harvest.into_wanted();
+        self.apply_supplemental_names(codegen, wanted, &bare_methods)
+    }
+
     /// T0706 — WANTED-HARVEST-POST-TYPECHECK second pass.  The primary
     /// pass harvests names from the RAW AST, so a method reachable only
     /// through a resolved receiver type never enters the keep set — the
@@ -2871,6 +2889,16 @@ impl<'a> ArchiveCtxCache<'a> {
         &self,
         codegen: &mut verum_vbc::codegen::VbcCodegen,
         extra_wanted: std::collections::HashSet<String>,
+    ) -> Result<usize, CtxLoadError> {
+        // Post-codegen names have no AST receiver provenance.
+        self.apply_supplemental_names(codegen, extra_wanted, &HashSet::new())
+    }
+
+    fn apply_supplemental_names(
+        &self,
+        codegen: &mut verum_vbc::codegen::VbcCodegen,
+        extra_wanted: HashSet<String>,
+        bare_methods: &HashSet<String>,
     ) -> Result<usize, CtxLoadError> {
         let archive = self.archive();
         if extra_wanted.is_empty() {
@@ -2887,12 +2915,10 @@ impl<'a> ArchiveCtxCache<'a> {
         }
         let graph = self.graph()?;
         let selectors = graph.promoted_method_selectors(&mut unresolved, archive);
-        // No AST here — `extra_wanted` arrives as bare names that could
-        // NOT be resolved in ctx, so their provenance is unknown and the
-        // seed cap must not apply: this path exists precisely to find
-        // something the earlier, narrower pass missed.
+        // A bare dynamic selector in a default body must obey the same
+        // fan-out cap as a selector in an ordinary user method.
         let (reached_qualified, reached_module_idxs) =
-            graph.reachable(&unresolved, &HashSet::new());
+            graph.reachable(&unresolved, bare_methods);
         let mut wanted = unresolved;
         for n in &reached_qualified {
             wanted.insert(n.clone());

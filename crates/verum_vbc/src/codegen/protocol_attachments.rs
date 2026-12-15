@@ -88,6 +88,39 @@ pub(super) fn prune_superseded_provisional_protocol_rows(
     target.protocols.retain(|_| keep.next().expect("one decision per protocol row"));
 }
 
+/// A second lazy import can register a type-only row beside its completed
+/// definition. Filling slots in place can then make the two rows identical.
+/// Restore the registration invariant before counting lifecycle owners.
+/// Preserve declaration order and compare all evidence, including the
+/// relocated application, associated types, bounds and every method slot.
+fn coalesce_completed_imports(target: &mut TypeDescriptor) {
+    fn compact(rows: &mut [ProtocolImpl]) -> usize {
+        let mut kept = 0;
+        for current in 0..rows.len() {
+            let row = &rows[current];
+            if row.source_implementation.is_some()
+                && row.application.is_some()
+                && !row.methods.is_empty()
+                && !row.methods.contains(&u32::MAX)
+                && rows[..kept]
+                    .iter()
+                    .any(|prior| prior.protocol == row.protocol && prior == row)
+            {
+                continue;
+            }
+            if kept != current {
+                rows.swap(kept, current);
+            }
+            kept += 1;
+        }
+        kept
+    }
+    let kept = compact(target.protocols.as_mut_slice());
+    target.protocols.truncate(kept);
+    let kept = compact(target.blanket_implementations.as_mut_slice());
+    target.blanket_implementations.truncate(kept);
+}
+
 pub(super) fn finish_protocol_slots(
     target: &mut TypeDescriptor,
     functions: &std::collections::HashMap<u32, u32>,
@@ -278,6 +311,7 @@ impl VbcCodegen {
         relocate: impl Fn(u32) -> Maybe<(crate::module::FunctionId, &'a crate::module::FunctionDescriptor)>,
         remap_type: impl Fn(&crate::types::TypeRef) -> crate::types::TypeRef,
     ) -> CodegenResult<()> {
+        let mut replayed = false;
         for (blanket, row) in source.protocols.iter().map(|row| (false, row))
             .chain(source.blanket_implementations.iter().map(|row| (true, row)))
         {
@@ -311,11 +345,14 @@ impl VbcCodegen {
                 } else {
                     target.protocols.as_mut_slice()
                 };
+                let mut matched = false;
                 for imported in rows.iter_mut().filter(|candidate|
                     candidate.protocol.0 == protocol.0
                         && candidate.application.as_ref() == Some(&relocated)
                         && candidate.source_implementation == row.source_implementation
                 ) {
+                    replayed |= matched;
+                    matched = true;
                     if imported.methods.is_empty() {
                         imported.methods.resize(row.methods.len(), u32::MAX);
                     }
@@ -330,6 +367,9 @@ impl VbcCodegen {
                 }
             }
         }
+        if replayed {
+            coalesce_completed_imports(&mut self.types[index]);
+        }
         Ok(())
     }
 
@@ -341,6 +381,7 @@ impl VbcCodegen {
         &mut self, module: &crate::module::VbcModule, source: &TypeDescriptor,
         target: usize, drop_fn: Maybe<u32>, clone_fn: Maybe<u32>,
     ) -> CodegenResult<()> {
+        let mut replayed = false;
         for row in &source.protocols {
             let Some(declaration) = module.get_type(TypeId(row.protocol.0)) else { continue; };
             let Some(key) = super::bootstrap_types::identity(module, declaration) else { continue; };
@@ -383,17 +424,25 @@ impl VbcCodegen {
                     continue;
                 }
             }
+            let mut matched = false;
             for imported in &mut self.types[target].protocols {
-                if imported.protocol.0 == protocol.0
-                    && imported.source_implementation == row.source_implementation
-                    && (imported.methods.get(slot) == Some(&source_id) || imported.methods.is_empty())
+                if imported.protocol.0 != protocol.0
+                    || imported.source_implementation != row.source_implementation
                 {
+                    continue;
+                }
+                replayed |= matched;
+                matched = true;
+                if imported.methods.get(slot) == Some(&source_id) || imported.methods.is_empty() {
                     if imported.methods.is_empty() {
                         imported.methods.resize(row.methods.len(), u32::MAX);
                     }
                     imported.methods[slot] = target_id;
                 }
             }
+        }
+        if replayed {
+            coalesce_completed_imports(&mut self.types[target]);
         }
         Ok(())
     }

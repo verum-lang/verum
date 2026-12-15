@@ -1150,6 +1150,9 @@ pub struct VbcCodegen {
     /// through body compilation, which revisits each source after collection.
     // Blocked imports remain refusals; target sets preserve independent namespaces.
     source_type_mounts: Map<Text, Map<Text, source_mounts::SourceMountBinding>>,
+    /// Value lookup for checked companion bodies. Do not merge these imports
+    /// into the client's namespace or the archive's frozen type bindings.
+    companion_value_scopes: Map<Text, source_mounts::CompanionValueScope>,
     /// Glob and implicit-prelude type resolutions precomputed during bootstrap
     /// dependency import when no full `SourceExports` graph is loaded. Kept
     /// separate from `source_type_mounts` so explicit named mounts remain the
@@ -2511,6 +2514,7 @@ impl VbcCodegen {
             current_source_substitution: Default::default(),
             current_deferred_impl: None,
             source_type_mounts: Map::new(),
+            companion_value_scopes: Map::new(),
             bootstrap_glob_type_mounts: Map::new(),
             default_method_type_bindings: Map::new(),
             archive_variants: Default::default(),
@@ -2979,6 +2983,36 @@ impl VbcCodegen {
         self.protocol_registry.clone()
     }
 
+    /// Reassemble the executable methods once for local and imported
+    /// protocols. Required methods contribute no body.
+    fn source_protocol_info(
+        declaration: &verum_ast::TypeDecl,
+        signatures: &verum_ast::decl::ProtocolBody,
+        definitions: &verum_ast::decl::ProtocolBody,
+        source_module: &str,
+    ) -> ProtocolInfo {
+        use verum_ast::decl::ProtocolItemKind;
+        // Imported signatures already passed whole-declaration equality,
+        // including method order. Retain their checked evidence on the body.
+        let default_methods = signatures.items.iter().zip(&definitions.items)
+            .filter_map(|(signature, definition)| {
+                let ProtocolItemKind::Function { decl, .. } = &signature.kind else { return None };
+                let ProtocolItemKind::Function { default_impl: Some(body), .. } = &definition.kind else {
+                    return None;
+                };
+                let mut method = decl.clone();
+                method.body = Some(body.clone());
+                Some((method.name.name.to_string(), method))
+            }).collect();
+        ProtocolInfo {
+            name: declaration.name.name.to_string(),
+            source_module: source_module.to_owned(),
+            generics: std::sync::Arc::new(declaration.generics.clone()),
+            default_methods: std::sync::Arc::new(default_methods),
+            super_protocols: std::sync::Arc::new(signatures.extends.clone()),
+        }
+    }
+
     /// Collects protocol definitions from a module.
     ///
     /// This should be called on all modules BEFORE collect_non_protocol_declarations
@@ -2989,55 +3023,19 @@ impl VbcCodegen {
             Ok(false) => return,
             Err(error) => { self.record_source_declaration_error(error); return; },
         }
-        use verum_ast::decl::ProtocolItemKind;
-
+        let owner = self.source_file_owner(module, &self.config.module_name);
         for item in module.items.iter() {
             if !self.should_compile_item(item) {
                 continue;
             }
-            if let ItemKind::Type(type_decl) = &item.kind
-                && let TypeDeclBody::Protocol(protocol_body) = &type_decl.body
+            if let ItemKind::Type(declaration) = &item.kind
+                && let TypeDeclBody::Protocol(body) = &declaration.body
             {
-                let protocol_name = type_decl.name.name.to_string();
-                let mut default_methods = std::collections::HashMap::new();
-
-                let super_protocols = protocol_body.extends.clone();
-
-                // Extract default method implementations
-                for protocol_item in &protocol_body.items {
-                    if let ProtocolItemKind::Function {
-                        decl,
-                        default_impl: verum_common::Maybe::Some(body),
-                    } = &protocol_item.kind
-                    {
-                        {
-                            let method_name = decl.name.name.to_string();
-                            // Create a FunctionDecl with the body from default_impl.
-                            // The `decl` might have body: None, so we need to merge them.
-                            let mut func_with_body = decl.clone();
-                            func_with_body.body = Some(body.clone());
-                            default_methods.insert(method_name, func_with_body);
-                        }
-                    }
-                }
-
-                // Binder kind and application validation belong to every protocol,
-                // including marker protocols and declarations with no defaults.
-                // Default generation remains empty when there are no bodies.
-                {
-                    let info = ProtocolInfo {
-                        name: protocol_name.clone(),
-                        source_module: self.source_file_owner(module, &self.config.module_name),
-                        generics: std::sync::Arc::new(type_decl.generics.clone()),
-                        default_methods: std::sync::Arc::new(default_methods),
-                        super_protocols: std::sync::Arc::new(super_protocols),
-                    };
-                    let owner = crate::module::qualify_module_name(&info.source_module, &protocol_name);
-                    // The bare key remains a compatibility view; inherited
-                    // applications select the exact declaration-owned entry.
-                    self.protocol_registry.insert(owner, info.clone());
-                    self.protocol_registry.insert(protocol_name, info);
-                }
+                // Marker protocols also contribute their declaration binders.
+                let info = Self::source_protocol_info(declaration, body, body, &owner);
+                let key = crate::module::qualify_module_name(&owner, &info.name);
+                self.protocol_registry.insert(key, info.clone());
+                self.protocol_registry.insert(info.name.clone(), info);
             }
 
             // Context declarations also need TypeDescriptors for dyn: dispatch.
@@ -3974,6 +3972,27 @@ impl VbcCodegen {
     /// stdlib-bootstrap "draining N pending" warn-level log).
     pub fn pending_default_methods_count(&self) -> usize {
         self.pending_default_methods.len()
+    }
+
+    /// Resolve implementation overrides and expose only the inherited bodies
+    /// scheduled from outside the source unit. The archive loader needs their
+    /// references before lowering starts. Dynamic dispatch can reach slots that
+    /// never appear as direct calls in the client's source.
+    pub fn visit_imported_default_bodies(
+        &mut self,
+        mut visit: impl FnMut(&FunctionDecl),
+    ) -> CodegenResult<()> {
+        self.resolve_pending_imports();
+        self.check_source_declaration_error()?;
+        self.register_pending_default_methods(true)?;
+        for (_, method) in &self.pending_default_methods {
+            if let Some(owner) = method.lexical_owner.as_deref()
+                && !owner.is_empty() && !self.unit_module_paths.contains(owner)
+            {
+                visit(&method.function);
+            }
+        }
+        Ok(())
     }
 
     /// Drain `pending_default_methods` and compile each queued body.
@@ -5433,12 +5452,68 @@ impl VbcCodegen {
         Ok(())
     }
 
+    fn selected_protocol_source(&self, key: &str) -> Maybe<&verum_ast::TypeDecl> {
+        self.declaration_slots(key).find_map(|slot| {
+            let declaration = self.types[slot].source_declaration.as_ref()?;
+            matches!(declaration.body, TypeDeclBody::Protocol(_)).then_some(declaration)
+        })
+    }
+
+    /// Return the archived coordinates of an exact protocol declaration.
+    /// A type alias, a reserved nominal ID or a same-named peer is insufficient.
+    pub fn selected_protocol_source_file(&self, key: &str) -> Maybe<verum_ast::FileId> {
+        self.selected_protocol_source(key).map(|declaration| declaration.span.file_id)
+    }
+
+    /// The compiler publishes evidence inferred while checking protocol
+    /// defaults. A new parse contains only the source-written predicates.
+    /// Replay the former before comparing the complete header, exactly as
+    /// for a published function signature. Never copy source-written bounds.
+    fn seeded_protocol_header(
+        parsed: &verum_ast::TypeDecl,
+        archived: &verum_ast::TypeDecl,
+    ) -> CodegenResult<verum_ast::TypeDecl> {
+        use verum_ast::decl::ProtocolItemKind;
+        use verum_ast::source_signature::{
+            copy_checked_signature_evidence, source_type_declaration,
+            validate_published_source_type_declaration,
+        };
+        let invalid = |message: Text| CodegenError::new(
+            CodegenErrorKind::InvalidSourceSignature(message.into_string()),
+        );
+        validate_published_source_type_declaration(archived).map_err(invalid)?;
+        let mut header = source_type_declaration(parsed).map_err(invalid)?
+            .ok_or_else(|| invalid("missing source protocol header".into()))?;
+        if let (TypeDeclBody::Protocol(body), TypeDeclBody::Protocol(checked)) =
+            (&mut header.body, &archived.body)
+        {
+            for (item, evidence) in body.items.iter_mut().zip(&checked.items) {
+                if let (
+                    ProtocolItemKind::Function { decl, .. },
+                    ProtocolItemKind::Function { decl: verified, .. },
+                ) = (&mut item.kind, &evidence.kind)
+                    && decl.name == verified.name && decl.span == verified.span
+                {
+                    copy_checked_signature_evidence(decl, verified);
+                }
+            }
+        }
+        Ok(header)
+    }
+
     /// Seed blanket declarations from an external stdlib AST without injecting
     /// unimported module implementations into local obligation headers.
     /// Obligation proofs promote a seeded blanket only once both its derived
     /// and prerequisite protocols exist in this unit's nominal type pool.
     pub fn collect_seeded_blanket_impls(&mut self, module: &Module) -> CodegenResult<()> {
-        let owner = self.source_file_owner(module, &self.config.module_name);
+        // The companion and client were parsed in different sessions. Their
+        // numeric file IDs may overlap, so use the companion's declared owner.
+        let owner = Self::resolve_full_module_path(module, &self.config.module_name)
+            .unwrap_or_else(|| self.source_file_owner(module, &self.config.module_name));
+        if !self.selected_source_owner(module, &owner)? {
+            return Ok(());
+        }
+        let root = owner.clone();
         let mut pending = verum_common::List::from_iter([(module.items.as_slice(), owner)]);
         while let Some((items, owner)) = pending.pop() {
             for item in items {
@@ -5456,6 +5531,39 @@ impl VbcCodegen {
                     }
                     _ => {},
                 }
+            }
+
+            let mut selected = false;
+            // An empty blanket delegates to the derived protocol's defaults.
+            // The archive carries signatures only. Recover bodies for selected
+            // heads after scanning the whole scope, regardless of source order.
+            for item in items {
+                let ItemKind::Type(declaration) = &item.kind else { continue };
+                let TypeDeclBody::Protocol(body) = &declaration.body else { continue };
+                let name = declaration.name.name.as_str();
+                if !self.should_compile_item(item) || !self.blanket_impls.iter().any(|blanket| {
+                    blanket.source_module.as_deref() == Some(owner.as_str())
+                        && (blanket.base_protocol == name || blanket.derived_protocol == name)
+                }) {
+                    continue;
+                }
+                let key = crate::module::qualify_module_name(&owner, name);
+                let Some(archived) = self.selected_protocol_source(&key) else { continue };
+                let header = Self::seeded_protocol_header(declaration, archived)?;
+                self.ensure_source_declaration(&key, Some(&header))?;
+                let TypeDeclBody::Protocol(signatures) = &header.body else {
+                    return Err(CodegenError::internal("expected a validated protocol declaration"));
+                };
+                selected = true;
+                // Do not reserve new nominal IDs, publish a bare alias or
+                // overwrite an already registered source declaration.
+                self.protocol_registry.entry(key).or_insert_with(|| {
+                    Self::source_protocol_info(&header, signatures, body, &owner)
+                });
+            }
+            if selected {
+                let prelude = if owner == root { verum_ast::prelude::implicit_prelude_path(module) } else { None };
+                self.retain_companion_value_scope(&owner, items, prelude);
             }
         }
         Ok(())

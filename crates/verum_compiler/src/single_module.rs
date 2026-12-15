@@ -45,16 +45,6 @@ pub(crate) fn compile_unit_with_stdlib(
     // Initial state — registers, function table, type table all empty.
     codegen.initialize();
 
-    // Built-in core variants (`Maybe.Some` / `Result.Ok` / `Ordering.Lt`)
-    // are compiler intrinsics with hardcoded tags, not part of the
-    // archive. Run before archive population so any archive-side variant
-    // ctor with the same simple name yields to the built-in via
-    // first-wins.
-    codegen.register_builtin_variants();
-    codegen.register_stdlib_constants();
-    codegen.register_stdlib_intrinsics();
-    codegen.register_runtime_io_functions();
-
     // Lazy archive load. The embedded archive is the single source of
     // stdlib types and functions for non-bootstrap builds. When absent
     // (only happens during compiler bootstrap before the
@@ -133,6 +123,11 @@ pub(crate) fn emit_source_bodies(
     propagate_test_attr: bool,
     mark: impl Fn(&'static str),
 ) -> Result<()> {
+    // Both project and standalone compilation have now initialized the
+    // generator and loaded the selected nominal declarations from the archive.
+    // Seed templates here so reset cannot discard them before collection.
+    crate::pipeline::vbc_codegen::seed_stdlib_blanket_impls(codegen)
+        .map_err(|error| anyhow!("invalid embedded blanket declaration: {error}"))?;
     let fallback = codegen.config().module_name.clone();
     let files: List<_> = std::iter::once(entry)
         .chain(siblings.iter().map(Arc::as_ref))
@@ -151,6 +146,10 @@ pub(crate) fn emit_source_bodies(
         codegen.mark_user_defined_types(module);
     }
     codegen.set_propagate_test_attr(propagate_test_attr);
+    if let Some(cache) = crate::archive_ctx_loader::embedded_runtime_cache() {
+        mark("apply_imported_default_dependencies");
+        cache.apply_imported_default_dependencies(codegen)?;
+    }
     mark("compile_owned_unit_items");
     codegen.compile_owned_unit_items(&files, ItemFailurePolicy::Strict)
         .map_err(|err| anyhow!("VBC codegen error (source bodies): {err}"))?;

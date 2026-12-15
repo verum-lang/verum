@@ -231,6 +231,78 @@ fn type_only_reimports_keep_the_completed_scalar_method() {
     }
 }
 
+fn replay_archive(client: &mut VbcCodegen, module: &VbcModule) -> usize {
+    let remap = module
+        .functions
+        .iter()
+        .map(|function| {
+            let owner = function
+                .origin_module
+                .and_then(|id| module.get_string(id))
+                .unwrap_or(&module.name);
+            let name = verum_vbc::module::qualify_module_name(
+                owner,
+                module.get_string(function.name).unwrap(),
+            );
+            (
+                function.id.0,
+                client.lookup_archive_function_name(&name).unwrap(),
+            )
+        })
+        .collect();
+    client.import_archive_module_types(module);
+    client.merge_archive_function_bodies(module, &remap)
+}
+
+#[test]
+fn completed_supplemental_reimports_preserve_one_scalar_clone_owner() {
+    for (spelling, alias) in [("Int", "Int64"), ("Float", "Float64"), ("Byte", "UInt8")] {
+        let producer = clone_declaration(spelling);
+        let sibling = carrier("sibling", alias);
+        let id = TypeId::from_well_known_scalar_name(spelling).unwrap();
+        for sources in [[&producer, &sibling], [&sibling, &producer]] {
+            for visible in [false, true] {
+                let mut client = import_clone_bodies(sources, visible);
+                for _ in 0..2 {
+                    assert_eq!(replay_archive(&mut client, &producer), 0);
+                    client.check_source_declaration_error().unwrap();
+                }
+                let runtime = wire(&client.finalize_module().unwrap());
+                assert_eq!(runtime.types.iter().filter(|ty| ty.id == id).count(), 1);
+                let ty = runtime.get_type(id).unwrap();
+                assert_eq!(ty.protocols.len(), 1);
+                let selected = ty.clone_fn.unwrap();
+                assert_eq!(ty.protocols[0].methods.as_slice(), &[selected]);
+                assert_eq!(
+                    ty.protocols[0].source_implementation,
+                    producer.get_type(id).unwrap().protocols[0].source_implementation
+                );
+                let body = runtime
+                    .get_function(verum_vbc::FunctionId(selected))
+                    .unwrap();
+                assert_eq!(body.parent_type, Some(id));
+                assert!(body.has_source_body && body.bytecode_length > 0);
+            }
+        }
+    }
+}
+
+#[test]
+fn replaying_a_different_application_with_the_same_clone_id_still_fails() {
+    let producer = clone_declaration("Int");
+    let sibling = carrier("sibling", "Int64");
+    let mut client = import_clone_bodies([&producer, &sibling], false);
+    let mut altered = wire(&producer);
+    let ty = altered
+        .types
+        .iter_mut()
+        .find(|ty| ty.id == TypeId::INT)
+        .unwrap();
+    ty.protocols[0].application.as_mut().unwrap().scope[0] ^= 1;
+    replay_archive(&mut client, &altered);
+    assert!(client.finalize_module().is_err());
+}
+
 #[test]
 fn a_foreign_application_cannot_replay_a_completed_scalar_method() {
     let producer = clone_declaration("Int");

@@ -785,3 +785,58 @@ fn print_keeps_private_calls_of_supplemental_list_cleanup() {
         }
     }
 }
+
+
+#[test]
+fn inherited_default_dependencies_are_loaded_without_explicit_extension_mounts() {
+    use verum_compiler::single_module::compile_module_with_stdlib;
+    use verum_vbc::codegen::CodegenConfig;
+
+    let compile = |text: &str| {
+        let ast = Parser::new(text).parse_module().unwrap();
+        compile_module_with_stdlib(&ast, CodegenConfig::new("client.lazy"), false)
+    };
+    // Neither entry mentions the extension, its method or the callee. Both
+    // inherited methods must nevertheless have bodies for protocol dispatch.
+    let stream = r#"
+        mount core.base.Maybe;
+        mount core.async.stream.Stream;
+        mount core.async.poll.Poll;
+        mount core.async.waker.Context;
+        type Probe is { eof: Bool };
+        implement Stream for Probe {
+            type Item = Int;
+            fn poll_next(&mut self, _cx: &mut Context) -> Poll<Maybe<Int>> {
+                Poll.Ready(Maybe.None)
+            }
+        }
+        fn main() {
+            let source = Probe { eof: true };
+            let bounds = source.size_hint();
+        }
+    "#;
+    let future = r#"
+        mount core.async.future.Future;
+        mount core.async.poll.Poll;
+        mount core.async.waker.Context;
+        type Job is { item: Int };
+        implement Future for Job {
+            type Output = ();
+            fn poll(&mut self, _cx: &mut Context) -> Poll<()> {
+                Poll.Ready(())
+            }
+        }
+        fn main() { let child = Job { item: 7 }; }
+    "#;
+    for (input, dependency) in [(stream, "Deque.with_capacity"), (future, "noop_waker")] {
+        let module = compile(input).unwrap();
+        assert!(module.functions.iter().any(|function| {
+            function.bytecode_length > 0 && module.strings.get(function.name)
+                .is_some_and(|name| name == dependency || name.ends_with(&format!(".{dependency}")))
+        }), "missing executable dependency {dependency}");
+    }
+
+    let broken = stream.replace("source.size_hint()", "source.missing_dependency()");
+    let error = compile(&broken).expect_err("an absent method must remain an error");
+    assert!(error.to_string().contains("missing_dependency"), "{error}");
+}

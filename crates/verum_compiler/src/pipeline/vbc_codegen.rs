@@ -357,8 +357,9 @@ impl<'s> CompilationPipeline<'s> {
         };
 
         let mut codegen = VbcCodegen::with_config(config);
-        seed_stdlib_blanket_impls(&mut codegen)
-            .map_err(|error| anyhow::anyhow!("invalid embedded blanket declaration: {error}"))?;
+        // initialize() starts a fresh declaration pool. It must precede all
+        // imported functions, protocols, aliases and mount bindings.
+        codegen.initialize();
 
         // #122 — bridge stdlib-prep registry into the user-side codegen.
         //
@@ -491,25 +492,6 @@ impl<'s> CompilationPipeline<'s> {
                 crate::embedded_stdlib_vbc::embedded_size_bytes() / 1024,
             );
         }
-
-        // No source-driven imported_modules collection — stdlib
-        // types/functions come from the archive via T1 below.  The
-        // user module is the ONLY AST that goes through codegen.
-
-        // Archive-driven single-path: pre-populate codegen ctx from
-        // embedded archive (T1+T2), then compile ONLY the user
-        // module.  Stdlib types/functions come from the archive —
-        // no source-driven walk of stdlib `.vr` files anywhere.
-        codegen.initialize();
-        // Built-in core variants (Maybe.Some / Result.Ok /
-        // Ordering.Lt etc.) — compiler intrinsics with hardcoded
-        // tags, not part of the archive.  Run before archive
-        // population so any archive-side variant ctor with the same
-        // simple name yields to the built-in via first-wins.
-        codegen.register_builtin_variants();
-        codegen.register_stdlib_constants();
-        codegen.register_stdlib_intrinsics();
-        codegen.register_runtime_io_functions();
 
         // T1 archive → ctx, lazy mount-driven registration.  Walks the
         // user `Module`'s `mount` declarations + transitively-required
@@ -1152,32 +1134,11 @@ pub(crate) fn trace_module_fingerprint(vbc_module: &VbcModule, site: &str) {
 }
 
 
-/// T1071 — give a USER compile the stdlib's blanket impls.
-///
-/// `implement<T: Base> Derived for T` is replayed onto every concrete
-/// implementor of `Base` by `generate_default_protocol_methods`, which
-/// reads `VbcCodegen::blanket_impls`.  That vector was seeded only by
-/// `import_blanket_impls`, whose single caller in the whole workspace
-/// is `pipeline/stdlib_bootstrap.rs` — so the bake got the blankets and
-/// a user compile got none.  Measured: a user type with
-/// `implement Ord for MyKey` panicked at run time on `.partial_cmp`
-/// and `implement Display for Shown` on `.to_string()`, while
-/// `Int.partial_cmp` worked.  All EIGHT blankets `core/` declares were
-/// affected — the same shape as the `#122` bridge directly below,
-/// which exists because "the user-side codegen started with an empty
-/// registry".
-///
-/// The metadata pair alone will not do: a blanket's BODY is what gets
-/// monomorphised (`partial_cmp` exists solely inside
-/// `implement<T: Ord> PartialOrd for T`) and an AST cannot travel in
-/// the sidecar.  So the sidecar carries `(base, derived, file)` and the
-/// body is recovered here by reparsing that file out of the EMBEDDED
-/// stdlib source, through `collect_blanket_impls` — the one definition
-/// of what a blanket is, so the two sides cannot drift.
-///
-/// Missing embedded inputs remain optional; invalid selected blanket
-/// declarations propagate to the ordinary compilation error boundary.
-fn seed_stdlib_blanket_impls(codegen: &mut VbcCodegen) -> verum_vbc::codegen::CodegenResult<()> {
+/// Recover blanket bodies for imported protocol declarations. The sidecar
+/// selects the declaring file, the archive supplies typed nominal identities,
+/// and the matching SDK source supplies executable methods. Source-only
+/// compilations and units without participating declarations need no seed.
+pub(crate) fn seed_stdlib_blanket_impls(codegen: &mut VbcCodegen) -> verum_vbc::codegen::CodegenResult<()> {
     // UNCONDITIONAL entry line.  Instrument silence has at least five
     // causes — never called, wrong site of several, behind an early
     // exit, not rebuilt, or skipped by a cache — and only a line
@@ -1187,6 +1148,10 @@ fn seed_stdlib_blanket_impls(codegen: &mut VbcCodegen) -> verum_vbc::codegen::Co
     let trace = std::env::var("VERUM_TRACE_BLANKETS").is_ok();
     if trace {
         eprintln!("[blankets] seed: entered");
+    }
+    // A standalone source-only compilation has no archived identities.
+    if !crate::embedded_stdlib_vbc::has_runtime_archive() {
+        return Ok(());
     }
     let Some(meta) = crate::embedded_stdlib_metadata::get_runtime_metadata() else {
         if trace {
@@ -1200,30 +1165,51 @@ fn seed_stdlib_blanket_impls(codegen: &mut VbcCodegen) -> verum_vbc::codegen::Co
             meta.blanket_impls.len()
         );
     }
-    let Some(stdlib) = crate::embedded_stdlib::get_embedded_stdlib() else {
-        if trace {
-            eprintln!("[blankets] seed: NO embedded stdlib source");
-        }
-        return Ok(());
-    };
 
     // One parse per DECLARING FILE, not per blanket: several live in one
     // file and reparsing it once per entry costs the same result N times.
-    let mut files: std::collections::BTreeSet<String> = Default::default();
-    for (_, _, file) in meta.blanket_impls.iter() {
-        files.insert(file.as_str().to_string());
+    // A parser-local FileId cannot establish identity. Parse at the source
+    // coordinates of a selected declaration so the VBC importer can compare
+    // the complete body-free header (including spans) before accepting bodies.
+    let mut files = verum_common::OrderedMap::new();
+    for (base, derived, file) in meta.blanket_impls.iter() {
+        let owner = crate::stdlib_index::file_path_to_module_path(file.as_str());
+        for name in [base, derived] {
+            let Some(id) = codegen.selected_protocol_source_file(&format!("{owner}.{name}")) else {
+                continue;
+            };
+            if files.insert(file.clone(), id).is_some_and(|prior| prior != id) {
+                return Err(verum_vbc::codegen::CodegenError::internal(format!(
+                    "inconsistent archived protocol source files for {file}"
+                )));
+            }
+        }
     }
+
+    if files.is_empty() {
+        return Ok(());
+    }
+    let stdlib = crate::embedded_stdlib::get_embedded_stdlib().ok_or_else(|| {
+        verum_vbc::codegen::CodegenError::internal("missing source companion for selected blankets")
+    })?;
 
     let before = codegen.blanket_impls().len();
     let mut parsed = 0usize;
-    for file in files.iter() {
-        let Some(src) = stdlib.get_file(file) else {
-            continue;
-        };
-        let mut parser = verum_fast_parser::Parser::new(src);
-        let Ok(module) = parser.parse_module() else {
-            continue;
-        };
+    let parser = verum_fast_parser::FastParser::new();
+    for (file, selected) in files.iter() {
+        let src = stdlib.get_file(file.as_str()).ok_or_else(|| {
+            verum_vbc::codegen::CodegenError::internal(format!("missing blanket source {file}"))
+        })?;
+        let module = parser.parse_module_str(src, *selected)
+            .map_err(|error| verum_vbc::codegen::CodegenError::internal(format!(
+                "cannot parse blanket source {file}: {error:?}"
+            )))?;
+        let owner = crate::stdlib_index::file_path_to_module_path(file.as_str());
+        if VbcCodegen::resolve_full_module_path(&module, &owner).as_deref() != Some(owner.as_str()) {
+            return Err(verum_vbc::codegen::CodegenError::internal(format!(
+                "blanket source {file} does not declare {owner}"
+            )));
+        }
         parsed += 1;
         codegen.collect_seeded_blanket_impls(&module)?;
     }

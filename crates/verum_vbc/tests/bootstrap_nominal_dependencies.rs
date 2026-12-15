@@ -5737,6 +5737,210 @@ public fn touch(x: ReadyFuture<Int>) -> ReadyFuture<Int> {
     );
 }
 
+// The runtime archive carries protocol headers. The source companion is
+// the only place to recover executable defaults for a new client receiver.
+const BLANKET_COMPANION: &str = r#"
+module core.flow;
+public type Flow is protocol {
+    fn value(&self) -> Int;
+    fn hint(&self) -> Int { 3 }
+};
+public type FlowExt is protocol extends Flow {
+    fn score(&self) -> Int { 73 }
+};
+public type Unrelated is protocol {
+    fn other(&self) -> Int { 99 }
+};
+implement<S: Flow> FlowExt for S {}
+"#;
+
+fn flow_companion(text: &str) -> verum_ast::Module {
+    verum_fast_parser::FastParser::new()
+        .parse_module_str(text, verum_ast::FileId::new(41))
+        .unwrap()
+}
+
+fn flow_archive_consumer(provider: &verum_ast::Module) -> VbcCodegen {
+    let mut producer = VbcCodegen::with_config(CodegenConfig::new("core.flow"));
+    let module = producer.compile_module(provider).unwrap();
+    let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+    let archive = verum_vbc::deserialize::deserialize_module(&bytes).unwrap();
+    let mut client = VbcCodegen::with_config(CodegenConfig::new("client.flow"));
+    client.initialize();
+    client.import_archive_module_types(&archive);
+    client.check_source_declaration_error().unwrap();
+    client
+}
+
+#[test]
+fn archived_blanket_defaults_bind_only_to_a_proven_client_receiver() {
+    use verum_vbc::codegen::ItemFailurePolicy;
+    use verum_vbc::interpreter::Interpreter;
+
+    let compile = |implementation: &str| -> CodegenResult<VbcModule> {
+        let mut client = flow_archive_consumer(&flow_companion(BLANKET_COMPANION));
+        let peer = source(
+            "module core.peer; public type FlowExt is protocol { fn label(&self) -> Int { 23 } };",
+        );
+        client.collect_protocol_definitions(&peer);
+        let file = client.selected_protocol_source_file("core.flow.FlowExt").unwrap();
+        assert_eq!(file, verum_ast::FileId::new(41));
+        let companion = verum_fast_parser::FastParser::new()
+            .parse_module_str(BLANKET_COMPANION, file)
+            .unwrap();
+        client.collect_seeded_blanket_impls(&companion)?;
+        assert_eq!(client.blanket_impls().len(), 1);
+        assert_eq!(client.blanket_impls()[0].source_module.as_deref(), Some("core.flow"));
+        assert_eq!(client.blanket_impls()[0].declaration.span.file_id, file);
+        let protocols = client.export_protocols();
+        assert!(protocols["core.flow.FlowExt"].default_methods["score"].body.is_some());
+        assert!(protocols["core.flow.Flow"].default_methods["hint"].body.is_some());
+        assert_eq!(protocols["FlowExt"].source_module, "core.peer");
+        assert!(protocols["core.peer.FlowExt"].default_methods.contains_key("label"));
+        assert_eq!(protocols["core.flow.FlowExt"].source_module, "core.flow");
+        assert!(!protocols.contains_key("core.flow.Unrelated"));
+
+        let ast = source(&format!(r#"
+module client.flow;
+mount core.flow.{{Flow, FlowExt}};
+type Probe is {{ sample: Int }};
+{implementation}
+fn run() -> Int {{
+    let stream = Probe {{ sample: 11 }};
+    stream.score()
+}}
+"#));
+        let files = [("client.flow", &ast)];
+        client.collect_owned_unit_declarations(&files)?;
+        client.compile_owned_unit_items(&files, ItemFailurePolicy::Strict)?;
+        client.finalize_module_from_state()
+    };
+
+    let base = "implement Flow for Probe { fn value(&self) -> Int { self.sample } }";
+    let explicit = "implement Probe { fn score(&self) -> Int { 29 } }";
+    for (implementation, expected) in [(base.to_owned(), 73), (format!("{base} {explicit}"), 29)] {
+        let module = compile(&implementation).unwrap();
+        let entry = module.find_function_by_name("client.flow.run").unwrap();
+        let mut vm = Interpreter::try_new_validated(std::sync::Arc::new(module)).unwrap();
+        assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(expected));
+    }
+    let error = compile("").expect_err("without Flow there is no FlowExt witness");
+    assert!(
+        matches!(&error.kind, CodegenErrorKind::UndefinedFunction(name) if name.ends_with("Probe.score")),
+        "{error}"
+    );
+}
+
+#[test]
+fn archived_blanket_replays_checked_predicates_without_replacing_the_written_signature() {
+    use verum_ast::{ItemKind, TypeDeclBody, decl::ProtocolItemKind, source_signature};
+
+    let text = BLANKET_COMPANION.replace("fn score(&self) -> Int { 73 }", "fn forward(self) -> Self { self }");
+    let mut checked = flow_companion(&text);
+    // The same annotations produced by semantic admission for a consuming
+    // protocol default, before VBC publication strips its executable body.
+    for item in &mut checked.items {
+        let ItemKind::Type(ty) = &mut item.kind else { continue };
+        let TypeDeclBody::Protocol(body) = &mut ty.body else { continue };
+        for item in &mut body.items {
+            let ProtocolItemKind::Function { decl, .. } = &mut item.kind else { continue };
+            if source_signature::needs_checked_consumed_default(decl) {
+                source_signature::set_checked_consumed_results(decl, &[]);
+                source_signature::set_checked_consumed_applications(decl, &[]);
+            }
+        }
+    }
+    let mut client = flow_archive_consumer(&checked);
+    client.collect_seeded_blanket_impls(&flow_companion(&text)).unwrap();
+    let protocols = client.export_protocols();
+    let method = &protocols["core.flow.FlowExt"].default_methods["forward"];
+    assert!(method.body.is_some());
+    assert!(source_signature::checked_consumed_results(method).is_some());
+    assert!(source_signature::checked_consumed_applications(method).is_some());
+    assert!(source_signature::has_checked_consumed_receiver_borrows(method));
+
+    let mut client = flow_archive_consumer(&checked);
+    let changed = text.replace(" -> Self { self }", " -> Mask { self }");
+    let error = client.collect_seeded_blanket_impls(&flow_companion(&changed))
+        .expect_err("checked predicates cannot authorize a different source return type");
+    assert!(matches!(&error.kind, CodegenErrorKind::InvalidSourceSignature(_)), "{error}");
+    assert!(!client.export_protocols().contains_key("core.flow.FlowExt"));
+}
+
+#[test]
+fn archived_blanket_calls_resolve_in_the_companions_lexical_scope() {
+    use verum_vbc::codegen::ItemFailurePolicy;
+    use verum_vbc::interpreter::Interpreter;
+
+    let helper = source("module core.helpers; public fn pick_score() -> Int { 73 }");
+    let client = source(r#"
+module client.flow;
+mount core.flow.{Flow, FlowExt};
+fn pick_score() -> Int { 91 }
+fn selected_score() -> Int { 92 }
+type Probe is { sample: Int };
+implement Flow for Probe { fn value(&self) -> Int { self.sample } }
+fn run() -> Int { let stream = Probe { sample: 11 }; stream.score() }
+"#);
+    for (mount, call) in [
+        ("mount super.helpers.*;", "pick_score()"),
+        ("mount super.helpers.pick_score as selected_score;", "selected_score()"),
+    ] {
+        let text = BLANKET_COMPANION
+            .replace("module core.flow;", &format!("module core.flow; {mount}"))
+            .replace("fn score(&self) -> Int { 73 }", &format!("fn score(&self) -> Int {{ {call} }}"));
+        let companion = flow_companion(&text);
+        let provider_files = [("core.helpers", &helper), ("core.flow", &companion)];
+        let mut producer = VbcCodegen::with_config(CodegenConfig::new("core"));
+        producer.collect_owned_unit_declarations(&provider_files).unwrap();
+        producer.compile_owned_unit_items(&provider_files, ItemFailurePolicy::Strict).unwrap();
+        let provider = producer.finalize_module_from_state().unwrap();
+        let compile = |helpers: &verum_ast::Module| -> CodegenResult<VbcModule> {
+            let mut codegen = VbcCodegen::with_config(CodegenConfig::new("client.flow"));
+            codegen.initialize();
+            codegen.import_archive_module_types(&provider);
+            codegen.collect_seeded_blanket_impls(&companion)?;
+            let files = [("core.helpers", helpers), ("client.flow", &client)];
+            codegen.collect_owned_unit_declarations(&files)?;
+            codegen.compile_owned_unit_items(&files, ItemFailurePolicy::Strict)?;
+            codegen.finalize_module_from_state()
+        };
+        let module = compile(&helper).expect("resolve companion mount");
+        let entry = module.find_function_by_name("client.flow.run").unwrap();
+        let mut vm = Interpreter::try_new_validated(std::sync::Arc::new(module)).unwrap();
+        assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(73));
+        for bad in ["module core.helpers;", "module core.helpers; fn pick_score() -> Int { 74 }"] {
+            let error = compile(&source(bad)).expect_err("a client homonym cannot supply the import");
+            assert!(matches!(&error.kind, CodegenErrorKind::UndefinedFunction(_)
+                | CodegenErrorKind::InvalidSourceMount(_)), "{error}");
+        }
+    }
+}
+
+#[test]
+fn archived_blanket_companion_rejects_foreign_or_conflicting_headers() {
+    let mut client = flow_archive_consumer(&flow_companion(BLANKET_COMPANION));
+    let parse = |text: &str| verum_fast_parser::FastParser::new()
+        .parse_module_str(text, verum_ast::FileId::new(41))
+        .unwrap();
+    // A companion alone imports no nominal identity or executable method.
+    let mut unmounted = VbcCodegen::with_config(CodegenConfig::new("client.local"));
+    unmounted.collect_seeded_blanket_impls(&parse(BLANKET_COMPANION)).unwrap();
+    assert!(unmounted.export_protocols().is_empty());
+    assert!(unmounted.selected_protocol_source_file("core.flow.FlowExt").is_none());
+
+    let foreign = parse(&BLANKET_COMPANION.replace("core.flow", "core.peer"));
+    client.collect_seeded_blanket_impls(&foreign).unwrap();
+    assert!(client.export_protocols().is_empty());
+
+    // Keep the owner, name and source coordinates, change only the result.
+    let changed = parse(&BLANKET_COMPANION.replace("score(&self) -> Int", "score(&self) -> U32"));
+    let error = client.collect_seeded_blanket_impls(&changed)
+        .expect_err("an executable companion cannot change the archived signature");
+    assert!(matches!(&error.kind, CodegenErrorKind::InvalidSourceSignature(_)), "{error}");
+    assert!(!client.export_protocols().contains_key("core.flow.FlowExt"));
+}
+
 #[test]
 fn unimported_blanket_derived_protocol_skips_conditional_default_materialization() {
     use verum_vbc::codegen::ItemFailurePolicy;

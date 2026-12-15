@@ -129,6 +129,13 @@ struct ModuleExports {
     public_children: BTreeSet<String>,
 }
 
+/// Lexical imports on an archived default body. Neither a public export
+/// of the client nor a second source of nominal declaration bindings.
+pub(super) struct CompanionValueScope {
+    named: Map<Text, SourceMountBinding>,
+    exports: ModuleExports,
+}
+
 /// Category and visibility belong to the same declaration. A public value
 /// cannot change the visibility of a same-named private type.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -666,6 +673,47 @@ impl VbcCodegen {
     }
 
     pub(super) fn collect_callable_exports(&mut self, owner: &str, items: &[Item]) {
+        let exports = self.callable_scope(owner, items, true);
+        self.source_callable_names.extend(exports.declarations.iter()
+            .filter(|(_, declarations)| declarations.iter().any(|d| d.category == DeclarationCategory::Callable))
+            .map(|(name, _)| name.clone()));
+        self.source_exports.merge_module(owner.to_owned(), exports);
+    }
+
+    /// Use the same import syntax, declaration shadowing and cfg selection as
+    /// a normal module. Inline owners are processed by the blanket work queue.
+    pub(super) fn retain_companion_value_scope(
+        &mut self, owner: &str, items: &[Item], prelude: Option<&str>,
+    ) {
+        let mut exports = self.callable_scope(owner, items, false);
+        if let Some(path) = prelude {
+            exports.mount_glob(WrittenMountPath(path.into()), GlobOrigin::ImplicitPrelude);
+        }
+        let mut named = Map::new();
+        for item in items {
+            let ItemKind::Mount(mount) = &item.kind else { continue };
+            if !self.should_compile_item(item) { continue; }
+            visit_named_mounts(&mount.tree, mount.alias.as_ref(), &mut |alias, written| {
+                let binding = named.entry(Text::from(alias))
+                    .or_insert_with(|| SourceMountBinding::Targets(BTreeSet::new()));
+                if let SourceMountBinding::Targets(targets) = binding {
+                    targets.insert(self.select_source_mount_path(&written, owner));
+                }
+            });
+        }
+        self.companion_value_scopes.insert(owner.into(), CompanionValueScope { named, exports });
+    }
+
+    fn companion_value_scope(&self, owner: &str) -> Option<&CompanionValueScope> {
+        if self.ctx.lexical_source_module.as_deref() != Some(owner)
+            || self.unit_module_paths.contains(owner)
+        {
+            return None;
+        }
+        self.companion_value_scopes.get_borrowed(owner)
+    }
+
+    fn callable_scope(&mut self, owner: &str, items: &[Item], publish_children: bool) -> ModuleExports {
         let mut exports = ModuleExports::default();
         for item in items {
             if !self.should_compile_item(item) {
@@ -745,7 +793,9 @@ impl VbcCodegen {
                         exports.declare(name, child.clone(), Namespace, &module.visibility);
                     }
                     if let Some(items) = &module.items {
-                        self.collect_callable_exports(&child, items);
+                        if publish_children {
+                            self.collect_callable_exports(&child, items);
+                        }
                         if module.visibility.is_public() {
                             exports.public_children.insert(child);
                         }
@@ -754,10 +804,7 @@ impl VbcCodegen {
                 _ => {}
             }
         }
-        self.source_callable_names.extend(exports.declarations.iter()
-            .filter(|(_, declarations)| declarations.iter().any(|d| d.category == DeclarationCategory::Callable))
-            .map(|(name, _)| name.clone()));
-        self.source_exports.merge_module(owner.to_owned(), exports);
+        exports
     }
 
     /// Constructors and foreign calls acquire a canonical callable identity
@@ -1252,8 +1299,11 @@ impl VbcCodegen {
         &self, name: &str,
     ) -> Option<super::CodegenResult<SourceValueSelection<'_>>> {
         let owner = self.lexical_type_scope();
-        let binding = self.source_type_mounts.get(&Text::from(owner))
-            .and_then(|bindings| bindings.get(&Text::from(name)));
+        let binding = match self.companion_value_scope(owner) {
+            Some(scope) => scope.named.get_borrowed(name),
+            None => self.source_type_mounts.get_borrowed(owner)
+                .and_then(|bindings| bindings.get_borrowed(name)),
+        };
         let Some(binding) = binding else { return self.source_glob_value(name, owner); };
         let invalid = |message: String| super::CodegenError::new(
             super::CodegenErrorKind::InvalidSourceMount([message].into_iter().collect()));
@@ -1369,7 +1419,8 @@ impl VbcCodegen {
     fn source_glob_value(
         &self, name: &str, owner: &str,
     ) -> Option<super::CodegenResult<SourceValueSelection<'_>>> {
-        let scope = self.source_export_scope(owner)?;
+        let scope = self.companion_value_scope(owner).map(|scope| &scope.exports)
+            .or_else(|| self.source_export_scope(owner))?;
         if name.contains('.') || scope.lexical_globs.is_empty()
             || scope.declarations.get(name).is_some_and(|declarations| declarations.iter()
                 .any(|d| d.category.namespace() == DeclarationNamespace::Value))
