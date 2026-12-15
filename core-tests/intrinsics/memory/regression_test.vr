@@ -68,14 +68,14 @@ fn main() {
 // @intrinsic arm (VBC-GENERIC-INSTANTIATION-1, task #14).  Portable form
 // today: `f64_to_bits` / `bits_to_f64` (core.intrinsics.conversion).
 
-@ignore("MEM-TRANSMUTE-FLOAT-1 (task #13) — interp float↔int transmute is identity, no bit reinterpret; blocked on VBC-GENERIC-INSTANTIATION-1 (task #14).")
+@ignore("MEM-TRANSMUTE-FLOAT-1 (task #13) — interp float↔int transmute is identity, no bit reinterpret; blocked on VBC-GENERIC-INSTANTIATION-1 (task #14).")  // T5280
 @test
 fn regression_transmute_float_to_bits_reinterprets() {
     let bits: UInt64 = transmute(1.0);
     assert_eq(bits, 4607182418800017408 as UInt64);
 }
 
-@ignore("MEM-TRANSMUTE-FLOAT-1 (task #13) — reverse direction of the same defect.")
+@ignore("MEM-TRANSMUTE-FLOAT-1 (task #13) — reverse direction of the same defect.")  // T5280
 @test
 fn regression_transmute_bits_to_float_reinterprets() {
     let f: Float = transmute(4607182418800017408 as UInt64);

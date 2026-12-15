@@ -83,7 +83,7 @@ fn regression_empty_reader_read_dispatches_to_empty_reader_read_not_sys_read() {
 // which exercises a deeper codegen path (iter_mut + deref-assign) that
 // surfaces a separate defect — `buf` is not actually mutated.  Pinned
 // `@ignore` until the iter_mut/deref-assign chain is investigated.
-@ignore
+@ignore("T5276: Recover Result and cursor contracts for Buffer and Read dispatch regressions")
 @test
 fn regression_repeat_byte_read_dispatches_correctly() {
     let mut r: ByteRepeat = repeat_byte(7 as Byte);
@@ -101,7 +101,7 @@ fn regression_repeat_byte_read_dispatches_correctly() {
 // `BTreeSetDrain.next`, indicating the generic-instantiation path
 // for slice-borrowed BufferCursor receivers misroutes through the
 // shared LIST runtime kind.  Pinned `@ignore` — separate task.
-@ignore
+@ignore("T0467")
 @test
 fn regression_cursor_slice_read_dispatches_correctly() {
     let data: [Byte; 5] = [10, 20, 30, 40, 50];
@@ -146,7 +146,7 @@ fn regression_sink_flush_dispatches_correctly() {
 // (FFI byte-buffer contract family), NOT method resolution — the
 // kill-switch makes no difference to it. Un-ignore when the
 // copy_from_slice null-slice leg closes.
-@ignore
+@ignore("T5276: Recover Result and cursor contracts for Buffer and Read dispatch regressions")
 @test
 fn regression_read_exact_default_method_dispatch() {
     let data: [Byte; 5] = [1, 2, 3, 4, 5];
@@ -156,7 +156,7 @@ fn regression_read_exact_default_method_dispatch() {
     assert_eq(buf[0], 1 as Byte);
 }
 
-@ignore
+@ignore("T5276: Recover Result and cursor contracts for Buffer and Read dispatch regressions")
 @test
 fn regression_read_to_end_default_method_dispatch() {
     let data: [Byte; 4] = [10, 20, 30, 40];
@@ -183,7 +183,7 @@ fn regression_write_all_default_method_dispatch() {
 
 // STILL PINNED after T0146 LEG-R — same `Slice.copy_from_slice`
 // null-slice residual as §B above, identical in both dispatch modes.
-@ignore
+@ignore("T5276: Recover Result and cursor contracts for Buffer and Read dispatch regressions")
 @test
 fn regression_take_read_limits_correctly() {
     let data: [Byte; 10] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
@@ -194,7 +194,7 @@ fn regression_take_read_limits_correctly() {
     assert_eq(n, 3);
 }
 
-@ignore
+@ignore("T5276: Recover Result and cursor contracts for Buffer and Read dispatch regressions")
 @test
 fn regression_chain_reads_across_boundary() {
     let a: [Byte; 2] = [1, 2];

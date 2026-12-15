@@ -106,7 +106,7 @@ fn rgr_xorshift() -> UInt64 {
     x
 }
 
-@ignore  // DROP-GLUE-TYPEID-1 — baked AtomicU64.load/.store bodies carry a
+@ignore  // DROP-GLUE-TYPEID-1 — baked AtomicU64.load/.store bodies carry a  // T5271
          // scope-exit DropRef on a raw-pointer local (see the pin in
          // property_test.vr §D).  The FN-LOCAL-STATIC-ONCE-1 hoist itself
          // is pinned live by §A/§B above and by the verum_vbc unit tests;
@@ -121,7 +121,7 @@ fn rgr_fn_local_static_atomic_counter_advances() {
     assert_eq(rgr_atomic_counter(), 3_u64);
 }
 
-@ignore  // DROP-GLUE-TYPEID-1 — same gate as above.
+@ignore  // DROP-GLUE-TYPEID-1 — same gate as above.  // T5271
 @test
 fn rgr_fn_local_static_xorshift_state_persists() {
     // With a persistent SEED cell, consecutive draws differ; with the

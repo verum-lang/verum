@@ -158,7 +158,7 @@ fn test_two_rwlocks_independent_poison_state() {
 // =============================================================================
 
 @test
-@ignore("Reading through an RwLock guard answers the whole RwLock record, not the value: `let v: Int = *guard` after try_read() on RwLock.new(7) gives {{{1}, {0}, 7, {0}}}. The identical shape on a Mutex in the SAME programme answers 7, so Deref works and this one does not. Making RwLockReadGuard.deref call a `data()` helper, exactly as MutexGuard.deref does, was tried and changed NOTHING — measured on a rebuilt binary, so the extra hop is not the difference. Cause unknown; recorded as A131.")
+@ignore("Reading through an RwLock guard answers the whole RwLock record, not the value: `let v: Int = *guard` after try_read() on RwLock.new(7) gives {{{1}, {0}, 7, {0}}}. The identical shape on a Mutex in the SAME programme answers 7, so Deref works and this one does not. Making RwLockReadGuard.deref call a `data()` helper, exactly as MutexGuard.deref does, was tried and changed NOTHING — measured on a rebuilt binary, so the extra hop is not the difference. Cause unknown; recorded as A131.")  // T5281
 fn test_try_write_succeeds_on_an_uncontended_lock() {
     let l: RwLock<Int> = RwLock.new(7);
     match l.try_write() {
@@ -173,7 +173,7 @@ fn test_try_write_succeeds_on_an_uncontended_lock() {
 }
 
 @test
-@ignore("Reading through an RwLock guard answers the whole RwLock record, not the value: `let v: Int = *guard` after try_read() on RwLock.new(7) gives {{{1}, {0}, 7, {0}}}. The identical shape on a Mutex in the SAME programme answers 7, so Deref works and this one does not. Making RwLockReadGuard.deref call a `data()` helper, exactly as MutexGuard.deref does, was tried and changed NOTHING — measured on a rebuilt binary, so the extra hop is not the difference. Cause unknown; recorded as A131.")
+@ignore("Reading through an RwLock guard answers the whole RwLock record, not the value: `let v: Int = *guard` after try_read() on RwLock.new(7) gives {{{1}, {0}, 7, {0}}}. The identical shape on a Mutex in the SAME programme answers 7, so Deref works and this one does not. Making RwLockReadGuard.deref call a `data()` helper, exactly as MutexGuard.deref does, was tried and changed NOTHING — measured on a rebuilt binary, so the extra hop is not the difference. Cause unknown; recorded as A131.")  // T5281
 fn test_try_write_is_repeatable() {
     // Two successive writers: a guard that never released would make
     // the second attempt fail, which the single-shot test cannot see.

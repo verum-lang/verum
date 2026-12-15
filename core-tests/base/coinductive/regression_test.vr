@@ -170,7 +170,7 @@ fn regression_prefix_owns_labels_and_payloads_after_the_source_exits() {
 // subscript on stdlib records.
 // =============================================================================
 
-@ignore("[[btree_pattern_match_ref_generic_class]] — field-index resolver loses Observation type through List<Observation>[i] subscript; \"payload\" field name collides with wider stdlib records (~5 sites). Workaround: typed-local binding.")
+@ignore("[[btree_pattern_match_ref_generic_class]] — field-index resolver loses Observation type through List<Observation>[i] subscript; \"payload\" field name collides with wider stdlib records (~5 sites). Workaround: typed-local binding.")  // T5281
 @test
 fn regression_pin_payload_field_access_through_list_subscript() {
     let t = trace([

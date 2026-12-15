@@ -18,7 +18,7 @@ mount core.collections.list.List;
 // Multi-day fix in Range iterator + Iterator default-method dispatch.
 // =============================================================================
 
-@ignore("Range.1..=N.sum() drops upper bound; (1..=10).sum() returns 45 instead of 55.")
+@ignore("Range.1..=N.sum() drops upper bound; (1..=10).sum() returns 45 instead of 55.")  // T0148
 @test
 fn regression_pin_range_inclusive_sum_includes_upper_bound() {
     let total: Int = (1..=10).sum();

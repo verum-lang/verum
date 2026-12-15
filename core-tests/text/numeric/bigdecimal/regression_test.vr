@@ -45,7 +45,7 @@ fn guard_from_int_negative_is_negative() {
 // arithmetic delegates to the BigInt coefficient; pinned via task #24.
 // =============================================================================
 
-@ignore
+@ignore("T5259: Give selected AOT tests one entry point without colliding with standalone main")
 @test
 fn regression_a_add_basic() {
     let a = BigDecimal.from_int(3);
@@ -56,7 +56,7 @@ fn regression_a_add_basic() {
     };
 }
 
-@ignore
+@ignore("T5259: Give selected AOT tests one entry point without colliding with standalone main")
 @test
 fn regression_a_mul_basic() {
     let a = BigDecimal.from_int(3);

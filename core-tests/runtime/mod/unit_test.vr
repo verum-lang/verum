@@ -50,7 +50,7 @@ fn test_scope_restores_the_parent() {
 // state once initialized).
 //
 
-@ignore  // STUB-STAGE-INSUITE-1 + rename-mount typecheck gap — `Runtime as
+@ignore  // STUB-STAGE-INSUITE-1 + rename-mount typecheck gap — `Runtime as  // T5281
          // RuntimeInfo` is E100-unbound in receiver position, and the
          // fully-qualified `core.runtime.Runtime.current_epoch()` binds a
          // stage-stub id (Function 0x2000_00xx not found) even standalone.
@@ -60,7 +60,7 @@ fn test_runtime_current_epoch_uninitialized_is_zero() {
     assert_eq(RuntimeInfo.current_epoch(), 0 as UInt32);
 }
 
-@ignore  // STUB-STAGE-INSUITE-1 + rename-mount typecheck gap — `Runtime as
+@ignore  // STUB-STAGE-INSUITE-1 + rename-mount typecheck gap — `Runtime as  // T5281
          // RuntimeInfo` is E100-unbound in receiver position, and the
          // fully-qualified `core.runtime.Runtime.current_epoch()` binds a
          // stage-stub id (Function 0x2000_00xx not found) even standalone.
@@ -70,7 +70,7 @@ fn test_runtime_memory_usage_uninitialized_is_zero() {
     assert_eq(RuntimeInfo.memory_usage(), 0);
 }
 
-@ignore  // STUB-STAGE-INSUITE-1 + rename-mount typecheck gap — `Runtime as
+@ignore  // STUB-STAGE-INSUITE-1 + rename-mount typecheck gap — `Runtime as  // T5281
          // RuntimeInfo` is E100-unbound in receiver position, and the
          // fully-qualified `core.runtime.Runtime.current_epoch()` binds a
          // stage-stub id (Function 0x2000_00xx not found) even standalone.
@@ -80,7 +80,7 @@ fn test_runtime_allocation_count_uninitialized_is_zero() {
     assert_eq(RuntimeInfo.allocation_count(), 0);
 }
 
-@ignore  // STUB-STAGE-INSUITE-1 + rename-mount typecheck gap — `Runtime as
+@ignore  // STUB-STAGE-INSUITE-1 + rename-mount typecheck gap — `Runtime as  // T5281
          // RuntimeInfo` is E100-unbound in receiver position, and the
          // fully-qualified `core.runtime.Runtime.current_epoch()` binds a
          // stage-stub id (Function 0x2000_00xx not found) even standalone.

@@ -76,7 +76,7 @@ fn law_mul_identity_one() {
     }
 }
 
-@ignore("INTRINSIC-NESTED-CALL-DISPATCH-1 — nested intrinsic free-fn call mis-dispatch: mul(*a, add(*b,*c)) with iterator-derefed args returns a+b+c (outer `mul` computed as `add`). Single-literal mul(1000,add(1000,1000)) folds correctly; only the runtime-dispatched deref path fails. See audit.md §2.6, task #5.")
+@ignore("INTRINSIC-NESTED-CALL-DISPATCH-1 — nested intrinsic free-fn call mis-dispatch: mul(*a, add(*b,*c)) with iterator-derefed args returns a+b+c (outer `mul` computed as `add`). Single-literal mul(1000,add(1000,1000)) folds correctly; only the runtime-dispatched deref path fails. See audit.md §2.6, task #5.")  // T5268
 @test
 fn law_mul_distributes_over_add() {
     for a in small().iter() {

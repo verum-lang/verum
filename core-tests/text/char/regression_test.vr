@@ -180,7 +180,7 @@ fn regression_d_general_category_space_separator_pinned() {
 // `chars.iter().any(...)` internally.
 // =============================================================================
 
-@ignore
+@ignore("T5278: Check lifetime of borrowed character and NanoId temporary values in complete conformance clients")
 @test
 fn regression_e_any_of_matches_pinned() {
     let p = char_any_of(&['a', 'e', 'i']);

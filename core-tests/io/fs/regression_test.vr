@@ -18,28 +18,28 @@ mount core.io.protocols.{IoErrorKind};
 // §A — exists / is_file / is_dir / is_symlink — gated by #io-1 + need temp dir
 // =============================================================================
 
-@ignore
+@ignore("T0467")
 @test
 fn regression_exists_nonexistent_returns_false() {
     let p = Path.new(&Text.from("/nonexistent-path-12345/foo.txt"));
     assert(!p.exists());
 }
 
-@ignore
+@ignore("T0467")
 @test
 fn regression_exists_root_returns_true() {
     let p = Path.new(&Text.from("/"));
     assert(p.exists());
 }
 
-@ignore
+@ignore("T0467")
 @test
 fn regression_is_dir_root_returns_true() {
     let p = Path.new(&Text.from("/"));
     assert(is_dir(&p));
 }
 
-@ignore
+@ignore("T0467")
 @test
 fn regression_is_file_root_returns_false() {
     let p = Path.new(&Text.from("/"));
@@ -50,7 +50,7 @@ fn regression_is_file_root_returns_false() {
 // §B — metadata / read_dir — gated by #io-1
 // =============================================================================
 
-@ignore
+@ignore("T0467")
 @test
 fn regression_metadata_nonexistent_returns_err() {
     let p = Path.new(&Text.from("/nonexistent-path-12345/foo.txt"));
@@ -64,7 +64,7 @@ fn regression_metadata_nonexistent_returns_err() {
 // §C — current_dir / temp_dir — gated by #io-1 (return values readable)
 // =============================================================================
 
-@ignore
+@ignore("T0467")
 @test
 fn regression_current_dir_returns_ok() {
     match current_dir() {
@@ -73,7 +73,7 @@ fn regression_current_dir_returns_ok() {
     }
 }
 
-@ignore
+@ignore("T0467")
 @test
 fn regression_temp_dir_is_absolute_path() {
     let t = temp_dir();

@@ -952,7 +952,7 @@ fn test_to_json_empty_array() {
     assert_eq(Data.empty_array().to_json(), "[]");
 }
 
-@ignore("SIGSEGV at Tier 0, measured 2026-09-12: `Data.Array([...]).to_json()` crashes the interpreter with signal 11 inside the CBGR helpers, reached from pattern matching. `to_json` on Null, Bool, Int, Float and Text is fine; the Array arm is not, and `to_string` on an Array crashes the same way because it delegates to `to_json`. A crash takes the worker with it, so these two took all 166 tests in this file down. Recorded as A158.")
+@ignore("SIGSEGV at Tier 0, measured 2026-09-12: `Data.Array([...]).to_json()` crashes the interpreter with signal 11 inside the CBGR helpers, reached from pattern matching. `to_json` on Null, Bool, Int, Float and Text is fine; the Array arm is not, and `to_string` on an Array crashes the same way because it delegates to `to_json`. A crash takes the worker with it, so these two took all 166 tests in this file down. Recorded as A158.")  // T0148
 @test
 fn test_to_json_array() {
     let d = Data.Array([Data.Int(1), Data.Int(2), Data.Int(3)]);
@@ -1062,7 +1062,7 @@ fn test_to_string_text() {
     assert_eq(d.to_string(), "original");
 }
 
-@ignore("SIGSEGV at Tier 0, measured 2026-09-12: `Data.Array([...]).to_json()` crashes the interpreter with signal 11 inside the CBGR helpers, reached from pattern matching. `to_json` on Null, Bool, Int, Float and Text is fine; the Array arm is not, and `to_string` on an Array crashes the same way because it delegates to `to_json`. A crash takes the worker with it, so these two took all 166 tests in this file down. Recorded as A158.")
+@ignore("SIGSEGV at Tier 0, measured 2026-09-12: `Data.Array([...]).to_json()` crashes the interpreter with signal 11 inside the CBGR helpers, reached from pattern matching. `to_json` on Null, Bool, Int, Float and Text is fine; the Array arm is not, and `to_string` on an Array crashes the same way because it delegates to `to_json`. A crash takes the worker with it, so these two took all 166 tests in this file down. Recorded as A158.")  // T0148
 @test
 fn test_to_string_complex() {
     // Array and Object use to_json
@@ -1377,7 +1377,7 @@ fn test_builder_push() {
 }
 
 @test
-@ignore("Chained-builder return-value defect — same root family as base/log §A applied to DataBuilder.build() return.")
+@ignore("Chained-builder return-value defect — same root family as base/log §A applied to DataBuilder.build() return.")  // T0148
 fn test_builder_chaining() {
     let data = DataBuilder.new()
         .set("a", Data.Int(1))
@@ -1758,7 +1758,7 @@ fn test_to_json_pretty_on_a_scalar_has_no_indentation_to_add() {
 }
 
 @test
-@ignore("Data.deep_merge dies with `Null pointer dereference: op=opcode 0x62 at Map.clone`. Measured 2026-09-12 at Tier 0 merging {\"a\":1,\"b\":[2,3]} with {\"b\":9,\"c\":4}. The body's first act on two Objects is `a.clone()`, and Map.clone is the same null-deref family as Map.entry / Map.values_mut / MapIter.next (A125).")
+@ignore("Data.deep_merge dies with `Null pointer dereference: op=opcode 0x62 at Map.clone`. Measured 2026-09-12 at Tier 0 merging {\"a\":1,\"b\":[2,3]} with {\"b\":9,\"c\":4}. The body's first act on two Objects is `a.clone()`, and Map.clone is the same null-deref family as Map.entry / Map.values_mut / MapIter.next (A125).")  // T0148
 fn test_deep_merge_combines_two_objects() {
     match parse_json("{\"a\":1,\"b\":2}".to_text()) {
         Result.Ok(left) => {

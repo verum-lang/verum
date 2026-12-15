@@ -59,7 +59,7 @@ fn regression_url_scheme_as_str_byte_access_corrupted() {
 // supplementary plane (emoji), CJK, and Latin-1 supplement; this pin
 // reserves a slot for the full code-point sweep.
 
-@ignore("URL-2: full UTF-32 range needs a deterministic corpus generator.")
+@ignore("URL-2: full UTF-32 range needs a deterministic corpus generator.")  // T5273
 @test
 fn regression_url_percent_encode_full_utf32() {
     // Placeholder for the full-Unicode sweep. Cover U+0000..U+10FFFF

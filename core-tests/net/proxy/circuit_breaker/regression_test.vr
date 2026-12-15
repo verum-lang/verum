@@ -54,7 +54,7 @@ fn regression_new_with_zero_thresholds_constructs_closed() {
 // Deferred — gated on clock fixture + Handler mock
 // =============================================================================
 
-@ignore("CB-2: Closed->Open transition at failure_threshold requires inner Handler mock + AtomicInt state inspection mid-dispatch. Gated on vcs/specs/L2-standard/net/proxy/ harness.")
+@ignore("CB-2: Closed->Open transition at failure_threshold requires inner Handler mock + AtomicInt state inspection mid-dispatch. Gated on vcs/specs/L2-standard/net/proxy/ harness.")  // T5275
 @test
 fn regression_transition_closed_to_open_at_threshold() {
     // Drive `failure_threshold` consecutive failures through `dispatch`
@@ -63,7 +63,7 @@ fn regression_transition_closed_to_open_at_threshold() {
     assert_eq(cb.current_state(), 1);
 }
 
-@ignore("CB-2: Open->HalfOpen after reset_timeout_ms requires a controllable clock. Currently `Instant.now()` is wall-clock; mock-clock fixture lives in vcs/specs/.")
+@ignore("CB-2: Open->HalfOpen after reset_timeout_ms requires a controllable clock. Currently `Instant.now()` is wall-clock; mock-clock fixture lives in vcs/specs/.")  // T5275
 @test
 fn regression_transition_open_to_half_open_after_cooldown() {
     let cb = CircuitBreakerLayer.new(1, 1, 1);

@@ -32,7 +32,7 @@ mount core.base.result.{Result, Ok, Err};
 // Section 1: @ignore'd live-network paths (DNS-1 — see audit.md §3.1)
 // =============================================================================
 
-@ignore("DNS-1: lookup_host requires mock-resolver harness or @network marker. See audit.md §3.1.")
+@ignore("DNS-1: lookup_host requires mock-resolver harness or @network marker. See audit.md §3.1.")  // T5273
 @test
 fn regression_lookup_host_real_hostname() {
     let host = "example.com".clone();
@@ -42,7 +42,7 @@ fn regression_lookup_host_real_hostname() {
     }
 }
 
-@ignore("DNS-2: lookup_host_v4 requires mock-resolver harness. See audit.md §3.1.")
+@ignore("DNS-2: lookup_host_v4 requires mock-resolver harness. See audit.md §3.1.")  // T5273
 @test
 fn regression_lookup_host_v4_real_hostname() {
     let host = "example.com".clone();
@@ -52,7 +52,7 @@ fn regression_lookup_host_v4_real_hostname() {
     }
 }
 
-@ignore("DNS-3: lookup_host_v6 requires mock-resolver harness. See audit.md §3.1.")
+@ignore("DNS-3: lookup_host_v6 requires mock-resolver harness. See audit.md §3.1.")  // T5273
 @test
 fn regression_lookup_host_v6_real_hostname() {
     let host = "example.com".clone();
@@ -62,7 +62,7 @@ fn regression_lookup_host_v6_real_hostname() {
     }
 }
 
-@ignore("DNS-4: lookup_addr reverse PTR requires mock-resolver harness. See audit.md §3.1.")
+@ignore("DNS-4: lookup_addr reverse PTR requires mock-resolver harness. See audit.md §3.1.")  // T5273
 @test
 fn regression_lookup_addr_reverse_ptr() {
     // 8.8.8.8 PTR → dns.google. (a stable Google-DNS reverse).
@@ -73,7 +73,7 @@ fn regression_lookup_addr_reverse_ptr() {
     }
 }
 
-@ignore("DNS-5: Resolver.new + Resolver.query require mock-resolver harness or live UDP. See audit.md §3.1.")
+@ignore("DNS-5: Resolver.new + Resolver.query require mock-resolver harness or live UDP. See audit.md §3.1.")  // T5273
 @test
 fn regression_resolver_new_and_query() {
     let _r = Resolver.new();
@@ -82,7 +82,7 @@ fn regression_resolver_new_and_query() {
     assert(true);
 }
 
-@ignore("DNS-6: resolve(&Text) SocketAddr resolution requires mock-resolver harness. See audit.md §3.1.")
+@ignore("DNS-6: resolve(&Text) SocketAddr resolution requires mock-resolver harness. See audit.md §3.1.")  // T5273
 @test
 fn regression_resolve_socket_addrs() {
     let host = "example.com".clone();

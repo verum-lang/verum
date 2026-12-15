@@ -74,7 +74,7 @@ fn test_atomic_f64_round_trips_zero() {
 }
 
 @test
-@ignore("AtomicU64 loses any value at or above 2^47: load reads the raw eight bytes of the field, so a NaN-boxed value comes back as its box. Every normal double bit pattern is above that, so AtomicF64 cannot hold one. Boundary and four controls recorded 2026-09-12 (A118).")
+@ignore("AtomicU64 loses any value at or above 2^47: load reads the raw eight bytes of the field, so a NaN-boxed value comes back as its box. Every normal double bit pattern is above that, so AtomicF64 cannot hold one. Boundary and four controls recorded 2026-09-12 (A118).")  // T5259
 fn test_atomic_f64_round_trips_two() {
     // 2.0 is 0x4000000000000000 as an IEEE 754 double — the pattern the
     // previous version of this test spelled out by hand.
@@ -83,7 +83,7 @@ fn test_atomic_f64_round_trips_two() {
 }
 
 @test
-@ignore("AtomicU64 loses any value at or above 2^47: load reads the raw eight bytes of the field, so a NaN-boxed value comes back as its box. Every normal double bit pattern is above that, so AtomicF64 cannot hold one. Boundary and four controls recorded 2026-09-12 (A118).")
+@ignore("AtomicU64 loses any value at or above 2^47: load reads the raw eight bytes of the field, so a NaN-boxed value comes back as its box. Every normal double bit pattern is above that, so AtomicF64 cannot hold one. Boundary and four controls recorded 2026-09-12 (A118).")  // T5259
 fn test_atomic_f64_round_trips_negative_zero() {
     // -0.0 is 0x8000000000000000: the sign bit and nothing else. It
     // compares EQUAL to 0.0 under IEEE 754, so equality cannot tell them
@@ -96,7 +96,7 @@ fn test_atomic_f64_round_trips_negative_zero() {
 }
 
 @test
-@ignore("AtomicU64 loses any value at or above 2^47: load reads the raw eight bytes of the field, so a NaN-boxed value comes back as its box. Every normal double bit pattern is above that, so AtomicF64 cannot hold one. Boundary and four controls recorded 2026-09-12 (A118).")
+@ignore("AtomicU64 loses any value at or above 2^47: load reads the raw eight bytes of the field, so a NaN-boxed value comes back as its box. Every normal double bit pattern is above that, so AtomicF64 cannot hold one. Boundary and four controls recorded 2026-09-12 (A118).")  // T5259
 fn test_atomic_f64_round_trips_a_large_magnitude() {
     let a = AtomicF64.new(1.0e300);
     assert(a.load(MemoryOrdering.Relaxed) == 1.0e300);
@@ -107,7 +107,7 @@ fn test_atomic_f64_round_trips_a_large_magnitude() {
 // =============================================================================
 
 @test
-@ignore("AtomicU64 loses any value at or above 2^47: load reads the raw eight bytes of the field, so a NaN-boxed value comes back as its box. Every normal double bit pattern is above that, so AtomicF64 cannot hold one. Boundary and four controls recorded 2026-09-12 (A118).")
+@ignore("AtomicU64 loses any value at or above 2^47: load reads the raw eight bytes of the field, so a NaN-boxed value comes back as its box. Every normal double bit pattern is above that, so AtomicF64 cannot hold one. Boundary and four controls recorded 2026-09-12 (A118).")  // T5259
 fn test_atomic_f64_store_replaces_the_value() {
     let a = AtomicF64.new(1.0);
     a.store(7.5, MemoryOrdering.Relaxed);
@@ -115,7 +115,7 @@ fn test_atomic_f64_store_replaces_the_value() {
 }
 
 @test
-@ignore("AtomicU64 loses any value at or above 2^47: load reads the raw eight bytes of the field, so a NaN-boxed value comes back as its box. Every normal double bit pattern is above that, so AtomicF64 cannot hold one. Boundary and four controls recorded 2026-09-12 (A118).")
+@ignore("AtomicU64 loses any value at or above 2^47: load reads the raw eight bytes of the field, so a NaN-boxed value comes back as its box. Every normal double bit pattern is above that, so AtomicF64 cannot hold one. Boundary and four controls recorded 2026-09-12 (A118).")  // T5259
 fn test_atomic_f64_two_cells_are_independent() {
     // What the old `field_independence` test was after, through the
     // public surface: writing one must not move the other.
@@ -131,7 +131,7 @@ fn test_atomic_f64_two_cells_are_independent() {
 // =============================================================================
 
 @test
-@ignore("AtomicU64 loses any value at or above 2^47: load reads the raw eight bytes of the field, so a NaN-boxed value comes back as its box. Every normal double bit pattern is above that, so AtomicF64 cannot hold one. Boundary and four controls recorded 2026-09-12 (A118).")
+@ignore("AtomicU64 loses any value at or above 2^47: load reads the raw eight bytes of the field, so a NaN-boxed value comes back as its box. Every normal double bit pattern is above that, so AtomicF64 cannot hold one. Boundary and four controls recorded 2026-09-12 (A118).")  // T5259
 fn test_atomic_f64_fetch_add_returns_the_previous_value() {
     // The PREVIOUS value is the contract, not the new one.
     let a = AtomicF64.new(1.0);
@@ -141,7 +141,7 @@ fn test_atomic_f64_fetch_add_returns_the_previous_value() {
 }
 
 @test
-@ignore("AtomicU64 loses any value at or above 2^47: load reads the raw eight bytes of the field, so a NaN-boxed value comes back as its box. Every normal double bit pattern is above that, so AtomicF64 cannot hold one. Boundary and four controls recorded 2026-09-12 (A118).")
+@ignore("AtomicU64 loses any value at or above 2^47: load reads the raw eight bytes of the field, so a NaN-boxed value comes back as its box. Every normal double bit pattern is above that, so AtomicF64 cannot hold one. Boundary and four controls recorded 2026-09-12 (A118).")  // T5259
 fn test_atomic_f64_fetch_add_is_repeatable() {
     // Two adds in a row. A loop that swallowed its second iteration would
     // pass the single-add test and fail here.
@@ -152,7 +152,7 @@ fn test_atomic_f64_fetch_add_is_repeatable() {
 }
 
 @test
-@ignore("AtomicU64 loses any value at or above 2^47: load reads the raw eight bytes of the field, so a NaN-boxed value comes back as its box. Every normal double bit pattern is above that, so AtomicF64 cannot hold one. Boundary and four controls recorded 2026-09-12 (A118).")
+@ignore("AtomicU64 loses any value at or above 2^47: load reads the raw eight bytes of the field, so a NaN-boxed value comes back as its box. Every normal double bit pattern is above that, so AtomicF64 cannot hold one. Boundary and four controls recorded 2026-09-12 (A118).")  // T5259
 fn test_atomic_f64_fetch_sub_is_fetch_add_negated() {
     let a = AtomicF64.new(10.0);
     let prev = a.fetch_sub(4.0, MemoryOrdering.Relaxed);

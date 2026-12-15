@@ -140,7 +140,7 @@ fn test_column_field_independence() {
 // known cross-record-nested layout OOB class (sister of
 // [[btree_pattern_match_ref_generic_class]] / [[enactment_field_access_oob_2026-05-24]]).
 @test
-@ignore
+@ignore("T5281: Migrate clients blocked by E202 to observable public module contracts")
 fn test_selector_wraps_selector_column() {
     let col: Column = Column {
         index: 0,

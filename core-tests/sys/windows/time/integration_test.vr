@@ -124,7 +124,7 @@ fn wx_time_int_durations_in_map() {
 // non-arithmetic Map tests (storage + single-field read) pass; only the
 // summing path trips the defect. Pinned with @ignore until the VBC codegen
 // newtype boxing/unboxing parity fix lands. See audit.md + catalogue §12.
-@ignore("NEWTYPE-UNBOX-1: summing WindowsDuration values retrieved from a Map corrupts control flow. See audit.md.")
+@ignore("NEWTYPE-UNBOX-1: summing WindowsDuration values retrieved from a Map corrupts control flow. See audit.md.")  // T5282
 @test
 fn wx_time_int_map_values_sum() {
     let mut budget: Map<Text, WindowsDuration> = Map.new();

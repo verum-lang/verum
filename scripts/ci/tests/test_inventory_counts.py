@@ -19,8 +19,9 @@ class SuiteCounts(unittest.TestCase):
             child = root / "outer" / "nested"
             child.mkdir(parents=True)
             test = '@ignore("unsupported")\n@test\nfn deferred() {}\n'
-            (child / "unit_test.vr").write_text(test)
+            (child / "unit_test.vr").write_text('@test @ignored("unsupported") fn second() {}\n')
             (child.parent / "unit_test.vr").write_text(
+                '/*\n@ignore\n@test fn prose() {}\n*/\nconst S = """\n@ignore\n""";\n'
                 "// @ignore in a comment\n@ignored_example\n@test\nfn active() {}\n" + test
             )
             index = root / "INVENTORY.md"

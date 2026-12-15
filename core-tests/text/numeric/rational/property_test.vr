@@ -22,7 +22,7 @@ fn rt(n: Int) -> Rational {
     Rational.from_int(n)
 }
 
-@ignore
+@ignore("T0165: base/rational 3F (18/21)")
 @test
 fn law_add_commutativity() {
     let a = rt(3);
@@ -30,7 +30,7 @@ fn law_add_commutativity() {
     assert(a.add(&b).eq(&b.add(&a)));
 }
 
-@ignore
+@ignore("T0165: base/rational 3F (18/21)")
 @test
 fn law_add_zero_identity() {
     let a = rt(42);
@@ -59,7 +59,7 @@ fn law_neg_involution() {
     assert(r.eq(&a));
 }
 
-@ignore
+@ignore("T0165: base/rational 3F (18/21)")
 @test
 fn law_reciprocal_round_trip() {
     let a = rt(3);

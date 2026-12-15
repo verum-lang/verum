@@ -140,7 +140,7 @@ fn regression_list_fill_value_clone_dispatch() {
     assert_eq(xs.get(3), Maybe.Some(0));
 }
 
-@ignore
+@ignore("T5269: Restore comparator and dependency-list contracts in public collection regressions")
 @test
 fn regression_list_is_sorted_ref_deref_compare() {
     // Expected: is_sorted on a sorted List<Int> returns true.

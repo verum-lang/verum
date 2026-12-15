@@ -151,7 +151,7 @@ fn test_start_sequences_all_distinct() {
 //   under --interp. Same root as List iterator regression suite.
 // =============================================================================
 
-@ignore("[[iterator_dispatch_class]] — build_csi's `for i in 0..n` Range iterator mis-dispatches; output text doesn't match expected CSI sequence. Multi-day codegen fix.")
+@ignore("[[iterator_dispatch_class]] — build_csi's `for i in 0..n` Range iterator mis-dispatches; output text doesn't match expected CSI sequence. Multi-day codegen fix.")  // T5259
 @test
 fn test_build_csi_empty_params() {
     let params: List<Int> = [];
@@ -160,7 +160,7 @@ fn test_build_csi_empty_params() {
     assert_eq(s, "\x1b[H".to_text());
 }
 
-@ignore("[[iterator_dispatch_class]] — same `for i in 0..n` Range iterator defect in build_csi body.")
+@ignore("[[iterator_dispatch_class]] — same `for i in 0..n` Range iterator defect in build_csi body.")  // T5259
 @test
 fn test_build_csi_single_param() {
     let params: List<Int> = [5];
@@ -168,7 +168,7 @@ fn test_build_csi_single_param() {
     assert_eq(s, "\x1b[5A".to_text());
 }
 
-@ignore("[[iterator_dispatch_class]] — same `for i in 0..n` Range iterator defect in build_csi body.")
+@ignore("[[iterator_dispatch_class]] — same `for i in 0..n` Range iterator defect in build_csi body.")  // T5259
 @test
 fn test_build_csi_multiple_params_semicolon_separated() {
     let params: List<Int> = [1, 2];
@@ -176,7 +176,7 @@ fn test_build_csi_multiple_params_semicolon_separated() {
     assert_eq(s, "\x1b[1;2H".to_text());
 }
 
-@ignore("[[iterator_dispatch_class]] — same `for i in 0..n` Range iterator defect in build_csi body.")
+@ignore("[[iterator_dispatch_class]] — same `for i in 0..n` Range iterator defect in build_csi body.")  // T5259
 @test
 fn test_build_csi_three_params() {
     let params: List<Int> = [10, 20, 30];
@@ -191,7 +191,7 @@ fn test_build_csi_three_params() {
 // the same Text-builder cascade; @ignore for the same fundamental class.
 // =============================================================================
 
-@ignore("[[iterator_dispatch_class]] — f-string interpolation in build_osc body interacts with same text-builder cascade as build_csi.")
+@ignore("[[iterator_dispatch_class]] — f-string interpolation in build_osc body interacts with same text-builder cascade as build_csi.")  // T5259
 @test
 fn test_build_osc_set_title() {
     // OSC 0 sets window title.
@@ -199,14 +199,14 @@ fn test_build_osc_set_title() {
     assert_eq(s, "\x1b]0;hello\x1b\\".to_text());
 }
 
-@ignore("[[iterator_dispatch_class]] — same f-string interpolation defect class.")
+@ignore("[[iterator_dispatch_class]] — same f-string interpolation defect class.")  // T5259
 @test
 fn test_build_osc_empty_data() {
     let s = build_osc(0, &"".to_text());
     assert_eq(s, "\x1b]0;\x1b\\".to_text());
 }
 
-@ignore("[[iterator_dispatch_class]] — same f-string interpolation defect class.")
+@ignore("[[iterator_dispatch_class]] — same f-string interpolation defect class.")  // T5259
 @test
 fn test_build_osc_high_code() {
     let s = build_osc(52, &"x".to_text());   // OSC 52 = clipboard
@@ -221,31 +221,31 @@ fn test_build_osc_high_code() {
 // fundamental class as build_csi / build_osc. @ignore pinned.
 // =============================================================================
 
-@ignore("[[iterator_dispatch_class]] — cursor_up f-string interpolation defect.")
+@ignore("[[iterator_dispatch_class]] — cursor_up f-string interpolation defect.")  // T5259
 @test
 fn test_cursor_up_emits_csi_a() {
     assert_eq(cursor_up(3), "\x1b[3A".to_text());
 }
 
-@ignore("[[iterator_dispatch_class]] — cursor_down f-string interpolation defect.")
+@ignore("[[iterator_dispatch_class]] — cursor_down f-string interpolation defect.")  // T5259
 @test
 fn test_cursor_down_emits_csi_b() {
     assert_eq(cursor_down(5), "\x1b[5B".to_text());
 }
 
-@ignore("[[iterator_dispatch_class]] — cursor_forward f-string interpolation defect.")
+@ignore("[[iterator_dispatch_class]] — cursor_forward f-string interpolation defect.")  // T5259
 @test
 fn test_cursor_forward_emits_csi_c() {
     assert_eq(cursor_forward(2), "\x1b[2C".to_text());
 }
 
-@ignore("[[iterator_dispatch_class]] — cursor_back f-string interpolation defect.")
+@ignore("[[iterator_dispatch_class]] — cursor_back f-string interpolation defect.")  // T5259
 @test
 fn test_cursor_back_emits_csi_d() {
     assert_eq(cursor_back(7), "\x1b[7D".to_text());
 }
 
-@ignore("[[iterator_dispatch_class]] — cursor_position f-string interpolation defect.")
+@ignore("[[iterator_dispatch_class]] — cursor_position f-string interpolation defect.")  // T5259
 @test
 fn test_cursor_position_one_indexed() {
     // 0-indexed input → 1-indexed escape.
@@ -270,19 +270,19 @@ fn test_restore_cursor_is_csi_u() {
 // interpolation. Only reset_scroll_region (static text) works under --interp.
 // =============================================================================
 
-@ignore("[[iterator_dispatch_class]] — scroll_up f-string interpolation defect.")
+@ignore("[[iterator_dispatch_class]] — scroll_up f-string interpolation defect.")  // T5259
 @test
 fn test_scroll_up_emits_csi_s_uppercase() {
     assert_eq(scroll_up(2), "\x1b[2S".to_text());
 }
 
-@ignore("[[iterator_dispatch_class]] — scroll_down f-string interpolation defect.")
+@ignore("[[iterator_dispatch_class]] — scroll_down f-string interpolation defect.")  // T5259
 @test
 fn test_scroll_down_emits_csi_t_uppercase() {
     assert_eq(scroll_down(3), "\x1b[3T".to_text());
 }
 
-@ignore("[[iterator_dispatch_class]] — set_scroll_region f-string interpolation defect.")
+@ignore("[[iterator_dispatch_class]] — set_scroll_region f-string interpolation defect.")  // T5259
 @test
 fn test_set_scroll_region_one_indexed() {
     // 0-indexed top/bottom → 1-indexed escape.

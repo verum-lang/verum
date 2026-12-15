@@ -280,7 +280,7 @@ fn property_general_category_nd_distinct_from_letter() {
 
 // Pinned: AnyChar uses iter().any(|c| ...) which trips Iterator.next dispatch
 // (see audit.md §C, shared with core/text/text iterator gap).
-@ignore
+@ignore("T5278: Check lifetime of borrowed character and NanoId temporary values in complete conformance clients")
 @test
 fn property_any_of_matches_iff_contained_pinned() {
     let pat = char_any_of(&['a', 'e', 'i', 'o', 'u']);

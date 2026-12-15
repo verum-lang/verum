@@ -119,7 +119,7 @@ fn test_iterator_take() {
     assert_eq(n, 3);
 }
 
-@ignore("`(0..).take(3)` over an UNBOUNDED range iterates ZERO times — measured 2026-09-12 by counting, which is the one shape the projection defect lets through. The identical `take(3)` over `(0..100)` iterates 3. So the adapter is not merely untypeable over an open range, it yields nothing. Recorded as A156.")
+@ignore("`(0..).take(3)` over an UNBOUNDED range iterates ZERO times — measured 2026-09-12 by counting, which is the one shape the projection defect lets through. The identical `take(3)` over `(0..100)` iterates 3. So the adapter is not merely untypeable over an open range, it yields nothing. Recorded as A156.")  // T0148
 @test
 fn test_iterator_take_over_an_unbounded_range() {
     let mut n = 0;

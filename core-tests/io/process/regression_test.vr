@@ -22,7 +22,7 @@ fn regression_command_spawn_true_no_panic() {
     }
 }
 
-@ignore
+@ignore("T0467")
 @test
 fn regression_command_output_echo_captures_stdout() {
     let mut cmd = Command.new(Text.from("/bin/echo"));

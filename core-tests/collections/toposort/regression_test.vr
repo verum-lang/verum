@@ -129,7 +129,7 @@ fn regression_toposort_add_edge_does_not_duplicate_nodes() {
 //     from a list literal `[Text.from("...")]` inline.
 // =============================================================================
 
-@ignore
+@ignore("T5269: Restore comparator and dependency-list contracts in public collection regressions")
 @test
 fn regression_toposort_error_equality_via_text_from() {
     let e1 = TopoError.Cycle([Text.from("<node>")]);

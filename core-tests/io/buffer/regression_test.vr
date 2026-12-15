@@ -97,7 +97,7 @@ fn regression_buf_writer_over_cursor_writes_data() {
 // `NullPointerAt { op: 0x65, site: "Slice.copy_from_slice" }` at the
 // internal scratch-buffer handoff. Byte-buffer marshalling, not
 // method resolution — the dispatch kill-switch does not move it.
-@ignore
+@ignore("T5276: Recover Result and cursor contracts for Buffer and Read dispatch regressions")
 @test
 fn regression_copy_reader_to_writer() {
     let src_data: List<Byte> = [1, 2, 3, 4, 5];
@@ -107,7 +107,7 @@ fn regression_copy_reader_to_writer() {
     assert_eq(n, 5);
 }
 
-@ignore
+@ignore("T5276: Recover Result and cursor contracts for Buffer and Read dispatch regressions")
 @test
 fn regression_read_all_collects_full_stream() {
     let src_data: List<Byte> = [7, 8, 9];

@@ -53,7 +53,7 @@ fn regression_umbrella_surfaces_standard_row_query_result() {
 // holds. A COMPILE error, whole file down. See A120.
 
 @test
-@ignore("A139: has_context answers `true` for every slot, including one nothing provided, so `assert(!has_context(220))` cannot hold. Measured 2026-09-12 on slot 7, slot -1 and slot 9999. The umbrella REACHABILITY this test is named for is fine — the free functions resolve; it is the predicate that is constant.")
+@ignore("A139: has_context answers `true` for every slot, including one nothing provided, so `assert(!has_context(220))` cannot hold. Measured 2026-09-12 on slot 7, slot -1 and slot 9999. The umbrella REACHABILITY this test is named for is fine — the free functions resolve; it is the predicate that is constant.")  // T5281
 fn regression_umbrella_surfaces_provider_free_fns() {
     assert(!has_context(220));
     let v: Maybe<Int> = get_context(221);

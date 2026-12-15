@@ -57,7 +57,7 @@ fn regression_upstream_eq_ignores_name_and_weight() {
 // Deferred — gated on socket harness + clock fixture
 // =============================================================================
 
-@ignore("UP-1: UpstreamPool.acquire requires TcpStream.connect against a loopback fixture. Currently every acquire would attempt real DNS+TCP. Gated on vcs/specs/L2-standard/net/proxy/.")
+@ignore("UP-1: UpstreamPool.acquire requires TcpStream.connect against a loopback fixture. Currently every acquire would attempt real DNS+TCP. Gated on vcs/specs/L2-standard/net/proxy/.")  // T5275
 @test
 fn regression_acquire_returns_lease() {
     let _pool = UpstreamPool.default();
@@ -66,7 +66,7 @@ fn regression_acquire_returns_lease() {
     assert(false);
 }
 
-@ignore("UP-2: ConnectionLease drop returns the connection to its bucket. After acquire + drop + re-acquire, idle_count should reflect the reuse.")
+@ignore("UP-2: ConnectionLease drop returns the connection to its bucket. After acquire + drop + re-acquire, idle_count should reflect the reuse.")  // T5275
 @test
 fn regression_lease_drop_returns_to_pool() {
     let pool = UpstreamPool.default();
@@ -75,7 +75,7 @@ fn regression_lease_drop_returns_to_pool() {
     assert_eq(pool.idle_count(&u), 1);
 }
 
-@ignore("UP-2: ConnectionLease.close() drops without re-pooling. After acquire + close, idle_count(&u) stays at 0.")
+@ignore("UP-2: ConnectionLease.close() drops without re-pooling. After acquire + close, idle_count(&u) stays at 0.")  // T5275
 @test
 fn regression_lease_close_does_not_return_to_pool() {
     let pool = UpstreamPool.default();
@@ -83,7 +83,7 @@ fn regression_lease_close_does_not_return_to_pool() {
     assert_eq(pool.idle_count(&u), 0);
 }
 
-@ignore("UP-1: Idle-timeout expiry — after acquire + drop + clock advance past idle_timeout_ms, next acquire opens a fresh socket. Requires clock fixture + socket harness.")
+@ignore("UP-1: Idle-timeout expiry — after acquire + drop + clock advance past idle_timeout_ms, next acquire opens a fresh socket. Requires clock fixture + socket harness.")  // T5275
 @test
 fn regression_idle_timeout_drops_stale_conns() {
     let pool = UpstreamPool.default();

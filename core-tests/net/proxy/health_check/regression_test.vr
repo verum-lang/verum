@@ -62,7 +62,7 @@ fn regression_health_check_error_eq_reflexive() {
 // Deferred — gated on HealthProbe mock + async harness
 // =============================================================================
 
-@ignore("HC-1: ActiveHealthChecker.tick requires a HealthProbe mock impl. The protocol is async; in-tree HTTP probe lives in callers (line 289).")
+@ignore("HC-1: ActiveHealthChecker.tick requires a HealthProbe mock impl. The protocol is async; in-tree HTTP probe lives in callers (line 289).")  // T5275
 @test
 fn regression_active_checker_tick_marks_unhealthy_after_threshold() {
     // After `unhealthy_threshold` consecutive failed ticks, the bound
@@ -79,7 +79,7 @@ fn regression_active_checker_run_exits_on_stop() {
     assert(s.is_healthy());
 }
 
-@ignore("HC-2: passive policy requires controllable clock for recovery_interval_ms expiry. After N failures + interval elapsed, status must re-probe.")
+@ignore("HC-2: passive policy requires controllable clock for recovery_interval_ms expiry. After N failures + interval elapsed, status must re-probe.")  // T5275
 @test
 fn regression_passive_recovery_after_interval() {
     let h = HealthCheck.passive_default();

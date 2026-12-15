@@ -56,7 +56,7 @@ fn integration_size_equal_transmute_round_trip() {
     assert_eq(back, -1);
 }
 
-@ignore("MEM-TRANSMUTE-FLOAT-1 (task #13) — interp transmute<Float, UInt64> is identity over the NaN-boxed value, no bit reinterpret; blocked on VBC-GENERIC-INSTANTIATION-1 (task #14: generic dst type invisible at the @intrinsic arm). Use f64_to_bits for the portable form.")
+@ignore("MEM-TRANSMUTE-FLOAT-1 (task #13) — interp transmute<Float, UInt64> is identity over the NaN-boxed value, no bit reinterpret; blocked on VBC-GENERIC-INSTANTIATION-1 (task #14: generic dst type invisible at the @intrinsic arm). Use f64_to_bits for the portable form.")  // T5280
 @test
 fn integration_size_equal_float_bits_transmute() {
     assert_eq(Float64.size, UInt64.size);

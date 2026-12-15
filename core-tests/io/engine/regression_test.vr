@@ -13,7 +13,7 @@ mount core.io.engine.{IoEngine, IO_ENGINE_DEFAULT_CAPACITY};
 // §A — IoEngine.new / .destroy lifecycle — gated by harness availability
 // =============================================================================
 
-@ignore
+@ignore("T0467")
 @test
 fn regression_io_engine_new_then_destroy() {
     let e = IoEngine.new();
@@ -21,7 +21,7 @@ fn regression_io_engine_new_then_destroy() {
     e.destroy();
 }
 
-@ignore
+@ignore("T0467")
 @test
 fn regression_io_engine_with_capacity_clamps_at_max() {
     let e = IoEngine.with_capacity(IO_ENGINE_DEFAULT_CAPACITY);

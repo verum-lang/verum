@@ -26,7 +26,7 @@ mount core.collections.map.Map;
 // Track in [[range_iterator_chained_self_field_2026-05-27]] sister
 // defect — VBC stage-3 stub resolution must be name-stable, not
 // dependent on string-interning order.
-@ignore
+@ignore("T0148: 16 red families in base/ (panic 27F, protocols 39F, data 13F, iterator 11F, env 4F)")
 @test
 fn integration_parse_object_with_primitives() {
     let json = "{\"name\": \"Alice\", \"age\": 30, \"active\": true}";

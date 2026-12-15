@@ -97,7 +97,7 @@ fn regression_map_contains_key_ref_text_literal() {
 //   Tracking task: "Audit: lenient-skip swallows Map.get_optional/get_key_value".
 // =============================================================================
 
-@ignore
+@ignore("T5274: Resolve typed destruction ownership mismatches in Set and UnionFind regressions")
 @test
 fn regression_map_get_key_value_int_keyed() {
     let mut m: Map<Int, Int> = Map.new();

@@ -12,7 +12,7 @@ fn healthy_sibling_passes() {
 }
 
 // @ignore: TEST-PREFLIGHT-IGNORE-1 probe — deliberately type-broken
-@ignore
+@ignore("T5272: E400 is expected only when explicitly selected")
 @test
 fn deliberately_broken_pinned() {
     let x: Int = Text.from("not an int");

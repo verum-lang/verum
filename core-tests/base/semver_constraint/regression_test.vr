@@ -41,14 +41,14 @@ fn mk_semver(major: UInt64, minor: UInt64, patch: UInt64) -> SemVer {
 // `tilde`. Pinned here.
 // =============================================================================
 
-@ignore("task #17/#39 — parse bare-name dispatch collision returns MatchAst. Multi-day VBC codegen fix.")
+@ignore("task #17/#39 — parse bare-name dispatch collision returns MatchAst. Multi-day VBC codegen fix.")  // T5281
 @test
 fn regression_pin_parse_bare_dispatch_returns_wrong_type() {
     let r = parse(&"^1.2.3".to_text());
     assert(r.is_ok());
 }
 
-@ignore("Same parse dispatch defect — format_constraint round-trip gated until §A closes.")
+@ignore("Same parse dispatch defect — format_constraint round-trip gated until §A closes.")  // T5281
 @test
 fn regression_pin_format_round_trip_via_parse() {
     let r = parse(&"^1.2.3".to_text());

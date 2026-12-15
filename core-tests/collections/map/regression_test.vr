@@ -16,7 +16,7 @@ mount core.prelude.*;
 //   user-side bytecode.
 // =============================================================================
 
-@ignore
+@ignore("T5260: Preserve selected generic variant evidence through a shared-borrow argument")
 @test
 fn regression_map_from_undefined_function() {
     let m: Map<Int, Int> = Map.from([(1, 10), (2, 20)]);

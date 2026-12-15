@@ -169,7 +169,7 @@ fn regression_set_from_array_literal_undefined_function() {
 //   Pinned exemplars below; closed once option (1) or (2) lands.
 // =============================================================================
 
-@ignore
+@ignore("T5274: Resolve typed destruction ownership mismatches in Set and UnionFind regressions")
 @test
 fn regression_set_into_list_consumes_to_list() {
     // Expected: into_list takes ownership and returns elements as List.
@@ -181,7 +181,7 @@ fn regression_set_into_list_consumes_to_list() {
     assert_eq(xs.len(), 3);
 }
 
-@ignore
+@ignore("T5274: Resolve typed destruction ownership mismatches in Set and UnionFind regressions")
 @test
 fn regression_set_extract_if_returns_removed() {
     // Expected: extract_if returns the removed elements as a List.

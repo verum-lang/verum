@@ -12,7 +12,7 @@ mount core.net.udp.{UdpSocket};
 // UDP-1 — bind_to localhost:0 returns a socket
 // =============================================================================
 
-@ignore("UDP-1: UdpSocket.bind needs a socket-bind harness. See audit.md §3.1.")
+@ignore("UDP-1: UdpSocket.bind needs a socket-bind harness. See audit.md §3.1.")  // T5273
 @test
 fn regression_udp_bind_localhost_ephemeral() {
     // Live bind on "127.0.0.1:0" requesting an ephemeral port —
@@ -25,7 +25,7 @@ fn regression_udp_bind_localhost_ephemeral() {
 // UDP-2 — send_to round-trip via socketpair
 // =============================================================================
 
-@ignore("UDP-2: send_to round-trip needs a socketpair-style harness. See audit.md §3.1.")
+@ignore("UDP-2: send_to round-trip needs a socketpair-style harness. See audit.md §3.1.")  // T5273
 @test
 fn regression_udp_send_to_round_trip() {
     assert(true);
@@ -35,7 +35,7 @@ fn regression_udp_send_to_round_trip() {
 // UDP-3 — recv_from blocking + nonblocking variants
 // =============================================================================
 
-@ignore("UDP-3: recv_from needs a bound UdpSocket from harness. See audit.md §3.1.")
+@ignore("UDP-3: recv_from needs a bound UdpSocket from harness. See audit.md §3.1.")  // T5273
 @test
 fn regression_udp_recv_from_blocking_and_nonblocking() {
     assert(true);
@@ -88,7 +88,7 @@ fn regression_udp_socket_type_resolves_through_mount() {
 // UDP-6 — UdpSocket.bind on bogus addr surface (no live bind)
 // =============================================================================
 
-@ignore("UDP-6: bind on bogus addr still invokes syscall — needs harness gate. See audit.md §3.1.")
+@ignore("UDP-6: bind on bogus addr still invokes syscall — needs harness gate. See audit.md §3.1.")  // T5273
 @test
 fn regression_udp_bind_bogus_addr_returns_err() {
     // Even a syntactically-invalid host would still hit the syscall

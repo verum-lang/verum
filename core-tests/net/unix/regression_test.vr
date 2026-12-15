@@ -49,7 +49,7 @@ fn test_unix_transport_error_keeps_its_kind_and_optional_message() {
 // UNIX-1 — UnixListener.bind(&Text path)
 // =============================================================================
 
-@ignore("UNIX-1: UnixListener.bind needs a path-based socket harness. See audit.md §3.1.")
+@ignore("UNIX-1: UnixListener.bind needs a path-based socket harness. See audit.md §3.1.")  // T5273
 @test
 fn regression_unix_listener_bind_path() {
     assert(true);
@@ -59,7 +59,7 @@ fn regression_unix_listener_bind_path() {
 // UNIX-2 — UnixStream.connect(&Text path)
 // =============================================================================
 
-@ignore("UNIX-2: UnixStream.connect needs a listening peer from harness. See audit.md §3.1.")
+@ignore("UNIX-2: UnixStream.connect needs a listening peer from harness. See audit.md §3.1.")  // T5273
 @test
 fn regression_unix_stream_connect_path() {
     assert(true);
@@ -69,7 +69,7 @@ fn regression_unix_stream_connect_path() {
 // UNIX-3 — AsyncRead / AsyncWrite over UnixStream
 // =============================================================================
 
-@ignore("UNIX-3: AsyncRead+Write over UnixStream needs a paired socket from harness. See audit.md §3.1.")
+@ignore("UNIX-3: AsyncRead+Write over UnixStream needs a paired socket from harness. See audit.md §3.1.")  // T5273
 @test
 fn regression_unix_stream_async_read_write_round_trip() {
     assert(true);
@@ -79,7 +79,7 @@ fn regression_unix_stream_async_read_write_round_trip() {
 // UNIX-4 — PeerCred query via SO_PEERCRED
 // =============================================================================
 
-@ignore("UNIX-4: peer_cred() needs a live connected UnixStream. See audit.md §3.1.")
+@ignore("UNIX-4: peer_cred() needs a live connected UnixStream. See audit.md §3.1.")  // T5273
 @test
 fn regression_unix_stream_peer_cred_query() {
     assert(true);

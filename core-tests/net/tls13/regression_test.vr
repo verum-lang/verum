@@ -215,7 +215,7 @@ fn regression_tls13_max_ciphertext_size_pinned_16640() {
 // Section 7: @ignore'd functional pins — TLS13-1 handshake state machine
 // =============================================================================
 
-@ignore("TLS13-1: AeadState seal/open requires fixture key + harness. See audit.md §3.1.")
+@ignore("TLS13-1: AeadState seal/open requires fixture key + harness. See audit.md §3.1.")  // T5273
 @test
 fn regression_tls13_aead_seal_open_round_trip() {
     // RFC 8446 §5.2: AeadState.seal + AeadState.open round-trip with
@@ -224,7 +224,7 @@ fn regression_tls13_aead_seal_open_round_trip() {
     assert(true);
 }
 
-@ignore("TLS13-1: HKDF-Expand-Label vectors per RFC 8446 §7.1 deferred. See audit.md §3.1.")
+@ignore("TLS13-1: HKDF-Expand-Label vectors per RFC 8446 §7.1 deferred. See audit.md §3.1.")  // T5273
 @test
 fn regression_tls13_hkdf_expand_label_test_vector() {
     // RFC 8446 §7.1: HKDF-Expand-Label("c hs traffic", ...) vectors
@@ -233,7 +233,7 @@ fn regression_tls13_hkdf_expand_label_test_vector() {
     assert(true);
 }
 
-@ignore("TLS13-1: ClientHello → Finished handshake driver requires harness. See audit.md §3.1.")
+@ignore("TLS13-1: ClientHello → Finished handshake driver requires harness. See audit.md §3.1.")  // T5273
 @test
 fn regression_tls13_client_hello_to_finished_happy_path() {
     // RFC 8446 §2: full ClientHello / ServerHello / EncryptedExtensions /
@@ -242,7 +242,7 @@ fn regression_tls13_client_hello_to_finished_happy_path() {
     assert(true);
 }
 
-@ignore("TLS13-1: 0-RTT session-ticket round-trip + antireplay deferred. See audit.md §3.1.")
+@ignore("TLS13-1: 0-RTT session-ticket round-trip + antireplay deferred. See audit.md §3.1.")  // T5273
 @test
 fn regression_tls13_0rtt_session_ticket_round_trip() {
     // RFC 8446 §4.6.1 + §8: NewSessionTicket → resumption with early_data.
@@ -250,7 +250,7 @@ fn regression_tls13_0rtt_session_ticket_round_trip() {
     assert(true);
 }
 
-@ignore("TLS13-2: RFC 8879 cert-compression Brotli + Zstd round-trip deferred. See audit.md §3.2.")
+@ignore("TLS13-2: RFC 8879 cert-compression Brotli + Zstd round-trip deferred. See audit.md §3.2.")  // T5273
 @test
 fn regression_tls13_cert_compression_brotli_round_trip() {
     // RFC 8879: cert_compress.vr ships Brotli + Zstd codec round-trip

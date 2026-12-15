@@ -596,7 +596,7 @@ fn test_control_flow_function_types() {
 
 /// Test simulating a chain of ? operations
 @test
-@ignore("Nested-if-else chained Result simulation returns Err where it should return Result.Ok(25). Likely chained-function-return type-tracking defect — pinned in regression_test.vr §A.")
+@ignore("Nested-if-else chained Result simulation returns Err where it should return Result.Ok(25). Likely chained-function-return type-tracking defect — pinned in regression_test.vr §A.")  // T0148
 fn test_try_chain_simulation() {
     fn step1() -> Result<Int, Text> {
         Result.Ok(10)

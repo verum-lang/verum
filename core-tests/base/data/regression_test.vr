@@ -21,7 +21,7 @@ mount core.collections.map.Map;
 // Multi-day VBC codegen fix for chained-builder type tracking.
 // =============================================================================
 
-@ignore("Chained-builder return-value defect — same root family as base/log §A applied to DataBuilder.build() return.")
+@ignore("Chained-builder return-value defect — same root family as base/log §A applied to DataBuilder.build() return.")  // T0148
 @test
 fn regression_pin_databuilder_chain_assert_len() {
     let data = DataBuilder.new()

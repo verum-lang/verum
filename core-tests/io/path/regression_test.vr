@@ -74,13 +74,13 @@ fn regression_pathbuf_push_text_equality_drift() {
 // proven workaround.
 // =============================================================================
 
-@ignore
+@ignore("T5259: Give selected AOT tests one entry point without colliding with standalone main")
 @test
 fn regression_main_separator_equals_slash() {
     assert_eq(MAIN_SEPARATOR, '/');
 }
 
-@ignore
+@ignore("T5259: Give selected AOT tests one entry point without colliding with standalone main")
 @test
 fn regression_main_separator_load_diagnostic() {
     let m_byte: Byte = MAIN_SEPARATOR as Byte;
@@ -91,14 +91,14 @@ fn regression_main_separator_load_diagnostic() {
 // the `__const_val_47` LoadI fast-path.  Tracked for separate
 // investigation in archive_ctx_loader.rs / compile_simple_path
 // scope-lookup interaction.
-@ignore
+@ignore("T5259: Give selected AOT tests one entry point without colliding with standalone main")
 @test
 fn regression_main_separator_local_bind_probe() {
     let m: Char = MAIN_SEPARATOR;
     assert_eq(m, '/');
 }
 
-@ignore
+@ignore("T5259: Give selected AOT tests one entry point without colliding with standalone main")
 @test
 fn regression_main_separator_vs_test_local_const() {
     let m: Char = MAIN_SEPARATOR;

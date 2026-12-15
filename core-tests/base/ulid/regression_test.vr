@@ -28,7 +28,7 @@ mount core.collections.list.List;
 // flips green at that point.
 // =============================================================================
 
-@ignore("Text.from_utf8_unchecked is private in the precompiled stdlib; visibility fix staged in this branch awaits a runtime.vbca regeneration.")
+@ignore("Text.from_utf8_unchecked is private in the precompiled stdlib; visibility fix staged in this branch awaits a runtime.vbca regeneration.")  // T0148
 @test
 fn regression_pin_ulid_to_text_panics_on_stub() {
     let u = from_parts(1_000_000, 42);
@@ -36,7 +36,7 @@ fn regression_pin_ulid_to_text_panics_on_stub() {
     assert_eq(s.len(), 26);
 }
 
-@ignore("Text.from_utf8_unchecked is private in the precompiled stdlib; round-trip via to_text gated on visibility fix landing.")
+@ignore("Text.from_utf8_unchecked is private in the precompiled stdlib; round-trip via to_text gated on visibility fix landing.")  // T0148
 @test
 fn regression_pin_parse_round_trip_via_to_text() {
     let original = from_parts(1_000_000, 42);
@@ -60,7 +60,7 @@ fn regression_pin_parse_round_trip_via_to_text() {
 // (multi-day VBC codegen work).
 // =============================================================================
 
-@ignore("task #17/#39 — Ulid.new internally calls SystemTime.now(), which mis-dispatches to SysTimeOpsInstant.now().")
+@ignore("task #17/#39 — Ulid.new internally calls SystemTime.now(), which mis-dispatches to SysTimeOpsInstant.now().")  // T0148
 @test
 fn regression_pin_ulid_new_static_dispatch() {
     let u = Ulid.new();

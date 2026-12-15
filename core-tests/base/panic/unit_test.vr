@@ -92,7 +92,7 @@ fn test_location_fields_accessible() {
 // Section 2: Location Debug Implementation
 // =============================================================================
 
-@ignore("write_int/from_utf8_unchecked defect RESOLVED (from_utf8_unchecked now public, text.vr:497; write_int + Location.fmt_debug GREEN at --interp, verified 2026-07-24). Still @ignore'd for --aot ONLY: Location format via Formatter fails the AOT tier (empty buffer; AOT codegen gap — NewClosure by-name unresolved + Extended sub_op 0x42 unimplemented). Both-tier CI blocks un-ignore until AOT format lands.")
+@ignore("write_int/from_utf8_unchecked defect RESOLVED (from_utf8_unchecked now public, text.vr:497; write_int + Location.fmt_debug GREEN at --interp, verified 2026-07-24). Still @ignore'd for --aot ONLY: Location format via Formatter fails the AOT tier (empty buffer; AOT codegen gap — NewClosure by-name unresolved + Extended sub_op 0x42 unimplemented). Both-tier CI blocks un-ignore until AOT format lands.")  // T0148
 @test
 fn test_location_debug_format() {
     let loc = Location.new("test.vr", 42, 10);
@@ -110,7 +110,7 @@ fn test_location_debug_format() {
     assert(buffer.contains("10"));
 }
 
-@ignore("Same as the debug pin above: interp GREEN, blocked at --aot only by the Location-format codegen gap (the write_int/from_utf8_unchecked defect it originally cited is RESOLVED).")
+@ignore("Same as the debug pin above: interp GREEN, blocked at --aot only by the Location-format codegen gap (the write_int/from_utf8_unchecked defect it originally cited is RESOLVED).")  // T0148
 @test
 fn test_location_display_format() {
     let loc = Location.new("main.vr", 1, 1);

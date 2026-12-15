@@ -44,7 +44,7 @@ fn regression_pin_parse_bare_dispatch_returns_wrong_type() {
 // green on next stdlib refresh.
 // =============================================================================
 
-@ignore("Text.from_utf8_unchecked private — fix staged, awaits stdlib refresh.")
+@ignore("Text.from_utf8_unchecked private — fix staged, awaits stdlib refresh.")  // T0148
 @test
 fn regression_pin_format_panics_on_stub() {
     let v = SemVer {

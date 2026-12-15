@@ -85,7 +85,7 @@ fn test_env_ctx_get_huge_positive_slot_returns_zero() {
 // Pinned `@ignore` until the user-callable bridge fns route through
 // the same dispatch handler.
 
-@ignore  // §A — env_ctx_set/get round-trip not bound under --interp
+@ignore  // §A — env_ctx_set/get round-trip not bound under --interp  // T5271
 @test
 fn test_env_ctx_set_get_round_trip() {
     let slot = 8;
@@ -96,7 +96,7 @@ fn test_env_ctx_set_get_round_trip() {
     assert(v == 0xBEEF, "ctx round-trip dropped the value");
 }
 
-@ignore  // STUB-STAGE-INSUITE-1 — FunctionNotFound(0x2000_00xx) under merged-suite compile only; standalone probe passes (task filed)
+@ignore  // STUB-STAGE-INSUITE-1 — FunctionNotFound(0x2000_00xx) under merged-suite compile only; standalone probe passes (task filed)  // T0280
 @test
 fn test_env_ctx_end_clears_slot() {
     // Under §A this test passes "by accident" — env_ctx_set is a no-op
@@ -110,7 +110,7 @@ fn test_env_ctx_end_clears_slot() {
     assert(v == 0, "env_ctx_end should clear the slot to 0");
 }
 
-@ignore  // §A
+@ignore  // §A  // T5271
 @test
 fn test_env_ctx_set_overwrite_keeps_latest() {
     let slot = 10;
@@ -122,7 +122,7 @@ fn test_env_ctx_set_overwrite_keeps_latest() {
     assert(v == 200, "second set should overwrite first");
 }
 
-@ignore  // §A
+@ignore  // §A  // T5271
 @test
 fn test_env_ctx_set_isolation_two_slots() {
     let s1 = 11;
@@ -158,21 +158,21 @@ fn test_env_ctx_set_isolation_two_slots() {
 // runner grows an @expected-runtime-panic fixture (deferred in
 // core-tests/README.md) — a panicking body cannot be asserted today.
 
-@ignore  // needs @expected-runtime-panic fixture — set now PANICS on out-of-range slot
+@ignore  // needs @expected-runtime-panic fixture — set now PANICS on out-of-range slot  // T5271
 @test
 fn test_env_ctx_set_negative_slot_panics() {
     env_ctx_set(-5, 0xDEAD);  // expected panic: "env_ctx_set: context slot -5 out of range"
     assert(false, "env_ctx_set(-5, _) must panic, not silently drop");
 }
 
-@ignore  // needs @expected-runtime-panic fixture — set now PANICS on out-of-range slot
+@ignore  // needs @expected-runtime-panic fixture — set now PANICS on out-of-range slot  // T5271
 @test
 fn test_env_ctx_set_huge_positive_slot_panics() {
     env_ctx_set(100_000, 0xBEEF);  // expected panic
     assert(false, "env_ctx_set(100_000, _) must panic, not silently drop");
 }
 
-@ignore  // needs @expected-runtime-panic fixture — end now PANICS on out-of-range slot
+@ignore  // needs @expected-runtime-panic fixture — end now PANICS on out-of-range slot  // T5271
 @test
 fn test_env_ctx_end_out_of_range_panics() {
     env_ctx_end(-1);  // expected panic
@@ -188,7 +188,7 @@ fn test_env_ctx_end_out_of_range_panics() {
 // bounded by CONTEXT_SLOT_COUNT.
 //
 
-@ignore  // §A / CTX-STORE-AUTHORITY-1 — ctx_get yields raw nil under
+@ignore  // §A / CTX-STORE-AUTHORITY-1 — ctx_get yields raw nil under  // T5271
          // --interp (get_current_tcb() uninitialised), so .is_some()
          // dispatches on `<nil>` and panics.  Flips when the store
          // authority unification lands (task tracker).
@@ -198,7 +198,7 @@ fn test_env_active_slot_count_returns_non_negative() {
     assert(n >= 0, "active slot count went negative");
 }
 
-@ignore  // §A — env_ctx_set is no-op so the slot doesn't become active
+@ignore  // §A — env_ctx_set is no-op so the slot doesn't become active  // T5271
 @test
 fn test_env_active_slot_count_after_set_at_least_one() {
     let slot = 13;
@@ -209,7 +209,7 @@ fn test_env_active_slot_count_after_set_at_least_one() {
     assert(n_after >= 1, "active count should reflect the set slot");
 }
 
-@ignore  // §A / CTX-STORE-AUTHORITY-1 — same nil-Maybe receiver panic
+@ignore  // §A / CTX-STORE-AUTHORITY-1 — same nil-Maybe receiver panic  // T5271
 @test
 fn test_env_active_slot_count_self_consistent() {
     // Two back-to-back reads with no intervening op return the same.

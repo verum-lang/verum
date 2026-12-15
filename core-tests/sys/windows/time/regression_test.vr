@@ -35,7 +35,7 @@ mount core.sys.windows.kernel32.{INFINITE};
 // core Duration single-field-record unboxing defect (2026-05-27). Deep fix is
 // VBC codegen newtype boxing/unboxing parity (task #3). Pinned until then;
 // integration_test.vr also @ignore's the Map-sum form.
-@ignore("NEWTYPE-UNBOX-1: Map-retrieved WindowsDuration used in a match arm corrupts control flow. See audit.md + catalogue §12.")
+@ignore("NEWTYPE-UNBOX-1: Map-retrieved WindowsDuration used in a match arm corrupts control flow. See audit.md + catalogue §12.")  // T5282
 @test
 fn wx_time_reg_map_retrieved_newtype_use() {
     let mut budget: Map<Text, WindowsDuration> = Map.new();

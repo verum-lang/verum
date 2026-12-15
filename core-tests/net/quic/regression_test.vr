@@ -157,7 +157,7 @@ fn regression_quic_ack_frame_with_ecn_round_trip() {
     assert(decode_frame(short.as_slice(), 0) is Err(_));
 }
 
-@ignore("QUIC-1: Connection state machine + 1-RTT data dispatch gated on harness. See audit.md §3.1.")
+@ignore("QUIC-1: Connection state machine + 1-RTT data dispatch gated on harness. See audit.md §3.1.")  // T5273
 @test
 fn regression_quic_connection_state_machine_dispatch() {
     // RFC 9000 §17.2 + connection_sm.vr: Initial → Handshake →
@@ -165,7 +165,7 @@ fn regression_quic_connection_state_machine_dispatch() {
     assert(true);
 }
 
-@ignore("QUIC-1: Transport-parameter codec round-trip (RFC 9000 §18) deferred. See audit.md §3.1.")
+@ignore("QUIC-1: Transport-parameter codec round-trip (RFC 9000 §18) deferred. See audit.md §3.1.")  // T5273
 @test
 fn regression_quic_transport_parameter_codec_round_trip() {
     // RFC 9000 §18 — TransportParams encode + decode via varint codec.
@@ -176,7 +176,7 @@ fn regression_quic_transport_parameter_codec_round_trip() {
     assert(true);
 }
 
-@ignore("QUIC-2: RFC 9369 v2 dual-stack handshake support gated on stdlib. See audit.md §3.2.")
+@ignore("QUIC-2: RFC 9369 v2 dual-stack handshake support gated on stdlib. See audit.md §3.2.")  // T5273
 @test
 fn regression_quic_v2_handshake_negotiation() {
     // VERSION_2 constant pinned (0x6B3343CF) but functional v2
@@ -185,7 +185,7 @@ fn regression_quic_v2_handshake_negotiation() {
     assert(true);
 }
 
-@ignore("QUIC-1: Multipath QUIC scheduler + path validation gated on harness. See audit.md §3.3.")
+@ignore("QUIC-1: Multipath QUIC scheduler + path validation gated on harness. See audit.md §3.3.")  // T5273
 @test
 fn regression_quic_multipath_scheduler_round_trip() {
     // IETF Multipath QUIC extension partial impl in multipath.vr.

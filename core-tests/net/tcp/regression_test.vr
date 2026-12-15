@@ -26,7 +26,7 @@ mount core.io.IoErrorKind;
 // TCP-1 — TcpStream.connect against loopback fixture
 // =============================================================================
 
-@ignore("TCP-1: TcpStream.connect needs loopback fixture harness. See audit.md §3.1.")
+@ignore("TCP-1: TcpStream.connect needs loopback fixture harness. See audit.md §3.1.")  // T5273
 @test
 fn regression_tcp_stream_connect_loopback() {
     // Live connect target on 127.0.0.1:<port> — gated on harness.
@@ -39,7 +39,7 @@ fn regression_tcp_stream_connect_loopback() {
 // TCP-2 — TcpListener.bind + accept
 // =============================================================================
 
-@ignore("TCP-2: TcpListener.bind + accept needs harness. See audit.md §3.1.")
+@ignore("TCP-2: TcpListener.bind + accept needs harness. See audit.md §3.1.")  // T5273
 @test
 fn regression_tcp_listener_bind_accept() {
     assert(true);
@@ -49,7 +49,7 @@ fn regression_tcp_listener_bind_accept() {
 // TCP-3 — AsyncRead / AsyncWrite round-trip
 // =============================================================================
 
-@ignore("TCP-3: AsyncRead/AsyncWrite round-trip needs harness. See audit.md §3.1.")
+@ignore("TCP-3: AsyncRead/AsyncWrite round-trip needs harness. See audit.md §3.1.")  // T5273
 @test
 fn regression_tcp_stream_async_read_write_round_trip() {
     assert(true);
@@ -59,7 +59,7 @@ fn regression_tcp_stream_async_read_write_round_trip() {
 // TCP-4 — socket options: set_nodelay / set_keepalive / set_linger
 // =============================================================================
 
-@ignore("TCP-4: socket-option setters need bound TcpStream from harness. See audit.md §3.1.")
+@ignore("TCP-4: socket-option setters need bound TcpStream from harness. See audit.md §3.1.")  // T5273
 @test
 fn regression_tcp_stream_socket_options() {
     assert(true);

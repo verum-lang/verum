@@ -61,6 +61,8 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 
+from ignored_tests import ignored_tests
+
 REPO = Path(__file__).resolve().parents[2]
 INVENTORY = REPO / "core-tests" / "INVENTORY.md"
 CORE_TESTS = REPO / "core-tests"
@@ -79,7 +81,6 @@ GREEN_CLAIMS = {"stable", "complete", "regression-only"}
 # S5 — a row's own statement of how many `@ignore` pins it has.
 # Exclude issue identifiers and ranges such as H3-2 or TLS13-1..3.
 PIN_CLAIM = re.compile(r"(?<![\w.-])(\d+)\s+@ignore(?:d)?\b")
-IGNORE_ATTRIBUTE = re.compile(r"^\s*@ignore\b", re.M)
 PIN_HISTORICAL = re.compile(r"prior prose kept|ORIGINAL DETAIL|was:|formerly", re.I)
 # Explicit numeric green claims, most-specific first.
 #
@@ -273,7 +274,7 @@ def main() -> int:
         if not d.is_dir():
             continue
         actual = sum(
-            len(IGNORE_ATTRIBUTE.findall(f.read_text()))
+            sum(1 for _ in ignored_tests(f.read_text(encoding="utf-8")))
             for f in d.glob("*.vr")
         )
         claimed = int(m.group(1))

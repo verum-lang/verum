@@ -22,7 +22,7 @@ mount core.async.future.{ready};
 //   monomorphisation lands, this surface stays pinned.
 // =============================================================================
 
-@ignore
+@ignore("T5281: Migrate clients blocked by E202 to observable public module contracts")
 @test
 fn regression_task_id_new_increments() {
     let a = TaskId.new();

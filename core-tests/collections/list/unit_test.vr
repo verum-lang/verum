@@ -979,7 +979,7 @@ fn test_list_dedup_by_no_collapse_keeps_all() {
 // until reserve / shrink delegate to a runtime-intercepted operation.
 // =============================================================================
 
-@ignore
+@ignore("T5260: Preserve selected generic variant evidence through a shared-borrow argument")
 @test
 fn test_list_reserve_grows_capacity() {
     let mut xs: List<Int> = List.new();
@@ -996,7 +996,7 @@ fn test_list_reserve_zero_is_noop_when_fits() {
     assert_eq(xs.capacity(), cap_before);
 }
 
-@ignore
+@ignore("T5260: Preserve selected generic variant evidence through a shared-borrow argument")
 @test
 fn test_list_reserve_exact_grows_capacity() {
     let mut xs: List<Int> = List.new();
@@ -1004,7 +1004,7 @@ fn test_list_reserve_exact_grows_capacity() {
     assert(xs.capacity() >= 32);
 }
 
-@ignore
+@ignore("T5260: Preserve selected generic variant evidence through a shared-borrow argument")
 @test
 fn test_list_shrink_to_fit_reduces_capacity_to_len() {
     let mut xs: List<Int> = List.with_capacity(64);
@@ -1029,7 +1029,7 @@ fn test_list_shrink_to_fit_reduces_capacity_to_len() {
 // argument (cap=64), `shrink_to(16)` reaches the broken `resize_buffer`
 // realloc path. Un-ignore once the List `reserve`/`shrink_to`/`shrink_to_fit`
 // realloc path is fixed (tracked: resize_buffer self.ptr SIGABRT).
-@ignore
+@ignore("T5260: Preserve selected generic variant evidence through a shared-borrow argument")
 @test
 fn test_list_shrink_to_min_capacity() {
     let mut xs: List<Int> = List.with_capacity(64);
@@ -1104,7 +1104,7 @@ fn test_list_iter_sum_in_loop() {
 // post-migration to push-delegate body (commit pending).
 // =============================================================================
 
-@ignore
+@ignore("T5260: Preserve selected generic variant evidence through a shared-borrow argument")
 @test
 fn test_list_try_with_capacity_small_succeeds() {
     let r: Result<List<Int>, AllocError> = List.try_with_capacity(16);
@@ -1186,7 +1186,7 @@ fn test_list_last_mut_of_empty_is_none() {
 // module closure-id remap closes (task #28 / #47).
 // =============================================================================
 
-@ignore
+@ignore("T5260: Preserve selected generic variant evidence through a shared-borrow argument")
 @test
 fn test_list_sort_unstable_ascending() {
     let mut xs: List<Int> = [3, 1, 4, 1, 5, 9, 2, 6];
@@ -1215,7 +1215,7 @@ fn test_list_sort_unstable_singleton_is_noop() {
 // `sorted()` calls `self.clone().sort()` — pinned @ignore because the
 // resulting sort dispatch trips the same closure-id remap defect as
 // sort_unstable's introsort body when invoked from user-side bytecode.
-@ignore
+@ignore("T5260: Preserve selected generic variant evidence through a shared-borrow argument")
 @test
 fn test_list_sorted_returns_new_sorted_list() {
     let xs: List<Int> = [3, 1, 2];
@@ -1322,7 +1322,7 @@ fn test_list_partition_by_all_false_right_full() {
 // =============================================================================
 
 @test
-@ignore("List.intersperse returns HEAP ADDRESSES, not elements: [1,2,3].intersperse(0) answers [39989593984, 0, 39989593992, 0, 39989594000] — right length, right separators, pointers where the elements belong. Measured 2026-09-12 at Tier 0. The cause is not this method: the stdlib body reads self.ptr, and the interpreter comment on the Map-style get_or intercept states that the .vr record does not match the runtime layout, where len sits at slot 0. Methods that look correct are correct because the interpreter INTERCEPTS them — take, skip, filter and find all have intercepts; tail, intersperse, chunks_exact, rchunks, reduce, take_while, unique and split_first have none and all eight are wrong. Recorded as A126.")
+@ignore("List.intersperse returns HEAP ADDRESSES, not elements: [1,2,3].intersperse(0) answers [39989593984, 0, 39989593992, 0, 39989594000] — right length, right separators, pointers where the elements belong. Measured 2026-09-12 at Tier 0. The cause is not this method: the stdlib body reads self.ptr, and the interpreter comment on the Map-style get_or intercept states that the .vr record does not match the runtime layout, where len sits at slot 0. Methods that look correct are correct because the interpreter INTERCEPTS them — take, skip, filter and find all have intercepts; tail, intersperse, chunks_exact, rchunks, reduce, take_while, unique and split_first have none and all eight are wrong. Recorded as A126.")  // T5260
 fn test_intersperse_puts_the_separator_between_pairs() {
     let xs: List<Int> = [1, 2, 3];
     let ys = xs.intersperse(0);
@@ -1336,7 +1336,7 @@ fn test_intersperse_puts_the_separator_between_pairs() {
 }
 
 @test
-@ignore("List.intersperse returns HEAP ADDRESSES, not elements: [1,2,3].intersperse(0) answers [39989593984, 0, 39989593992, 0, 39989594000] — right length, right separators, pointers where the elements belong. Measured 2026-09-12 at Tier 0. The cause is not this method: the stdlib body reads self.ptr, and the interpreter comment on the Map-style get_or intercept states that the .vr record does not match the runtime layout, where len sits at slot 0. Methods that look correct are correct because the interpreter INTERCEPTS them — take, skip, filter and find all have intercepts; tail, intersperse, chunks_exact, rchunks, reduce, take_while, unique and split_first have none and all eight are wrong. Recorded as A126.")
+@ignore("List.intersperse returns HEAP ADDRESSES, not elements: [1,2,3].intersperse(0) answers [39989593984, 0, 39989593992, 0, 39989594000] — right length, right separators, pointers where the elements belong. Measured 2026-09-12 at Tier 0. The cause is not this method: the stdlib body reads self.ptr, and the interpreter comment on the Map-style get_or intercept states that the .vr record does not match the runtime layout, where len sits at slot 0. Methods that look correct are correct because the interpreter INTERCEPTS them — take, skip, filter and find all have intercepts; tail, intersperse, chunks_exact, rchunks, reduce, take_while, unique and split_first have none and all eight are wrong. Recorded as A126.")  // T5260
 fn test_intersperse_of_one_element_adds_nothing() {
     // n*2-1 is 1 here, so an off-by-one in the length computation shows
     // up as a trailing separator. The three-element case above cannot

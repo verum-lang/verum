@@ -91,7 +91,7 @@ fn regression_parse_pack_unpack_round_trip() {
 // shared with other static-method dispatch defects across stdlib).
 // =============================================================================
 
-@ignore("task #17/#39 — SystemTime.now() static-method dispatch mis-routes to SysTimeOpsInstant.now(). Multi-day VBC codegen fix in static-method dispatcher.")
+@ignore("task #17/#39 — SystemTime.now() static-method dispatch mis-routes to SysTimeOpsInstant.now(). Multi-day VBC codegen fix in static-method dispatcher.")  // T5281
 @test
 fn regression_pin_systemtime_now_static_dispatch() {
     let mut sf = Snowflake.using_default_epoch(1_u64).unwrap();
@@ -101,7 +101,7 @@ fn regression_pin_systemtime_now_static_dispatch() {
     assert(r.is_ok());
 }
 
-@ignore("task #17/#39 — same SystemTime.now() dispatch defect as §D. next_id panics.")
+@ignore("task #17/#39 — same SystemTime.now() dispatch defect as §D. next_id panics.")  // T5281
 @test
 fn regression_pin_next_id_monotonic_within_same_ms() {
     let mut sf = Snowflake.using_default_epoch(1_u64).unwrap();
@@ -112,7 +112,7 @@ fn regression_pin_next_id_monotonic_within_same_ms() {
     assert(id2 < id3);
 }
 
-@ignore("task #17/#39 — same SystemTime.now() dispatch defect as §D. parse round-trip from live ID gated until next_id works.")
+@ignore("task #17/#39 — same SystemTime.now() dispatch defect as §D. parse round-trip from live ID gated until next_id works.")  // T5281
 @test
 fn regression_pin_live_id_round_trip_through_parts() {
     let mut sf = Snowflake.using_default_epoch(7_u64).unwrap();

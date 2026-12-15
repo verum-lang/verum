@@ -171,7 +171,7 @@ fn regression_waker_wake_by_ref_via_vtable_does_not_null_deref() {
 //   function reference compare equal across construction sites".
 // =============================================================================
 
-@ignore
+@ignore("T4315: Preserve capture-free function identity across independently built Waker tables")
 @test
 fn regression_waker_will_wake_two_independent_noops_compare_equal() {
     let a = noop_waker();

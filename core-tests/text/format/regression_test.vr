@@ -159,7 +159,7 @@ fn guard_format_hex_zero_is_zero_digit() {
 // references.  When the fix lands, removing `@ignore` flips this green.
 // =============================================================================
 
-@ignore
+@ignore("T5281: Migrate clients blocked by E202 to observable public module contracts")
 @test
 fn regression_h_ref_int_to_hex_auto_deref_pinned() {
     let v: Int = 255;

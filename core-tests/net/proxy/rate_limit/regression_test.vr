@@ -61,7 +61,7 @@ fn regression_sliding_window_initial_counters_zero() {
 // Deferred — gated on Instant fixture / async harness
 // =============================================================================
 
-@ignore("RL-2: TokenBucket.try_admit semantics require a controllable Instant for refill. With capacity=10, rate=10/s, after 10 admits + 1s wait, the 11th should Admit.")
+@ignore("RL-2: TokenBucket.try_admit semantics require a controllable Instant for refill. With capacity=10, rate=10/s, after 10 admits + 1s wait, the 11th should Admit.")  // T5275
 @test
 fn regression_token_bucket_refills_at_rate() {
     let _tb = TokenBucket.new(10_u64, 10_u64);
@@ -69,14 +69,14 @@ fn regression_token_bucket_refills_at_rate() {
     assert(false);
 }
 
-@ignore("RL-2: LeakyBucket.try_admit drain semantics. After filling to capacity, sleeping `capacity/rate` seconds, then trying again should Admit.")
+@ignore("RL-2: LeakyBucket.try_admit drain semantics. After filling to capacity, sleeping `capacity/rate` seconds, then trying again should Admit.")  // T5275
 @test
 fn regression_leaky_bucket_drains_at_rate() {
     let _lb = LeakyBucket.new(10_u64, 5_u64);
     assert(false);
 }
 
-@ignore("RL-2: SlidingWindow rollover at window_ms. After `limit` admits in window N, the (limit+1)th in window N+1 should Admit (no carry-over above weighted prev).")
+@ignore("RL-2: SlidingWindow rollover at window_ms. After `limit` admits in window N, the (limit+1)th in window N+1 should Admit (no carry-over above weighted prev).")  // T5275
 @test
 fn regression_sliding_window_rolls_over_at_window_ms() {
     let _sw = SlidingWindow.new(5_u64, 1_000_u64);

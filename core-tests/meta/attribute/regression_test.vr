@@ -73,7 +73,7 @@ fn regression_attribute_arg_named_is_named() {
 // `BUILTIN_ATTRIBUTES.contains(&self.name.as_str())` over a
 // `const &[&str]`; the const-slice `.contains` path SIGSEGVs at
 // runtime (RC=139). Un-ignore when the `&[&str]` const lowering lands.
-@ignore
+@ignore("T5262: Exercise ignored meta fixtures through public span and metadata declarations")
 @test
 fn regression_attribute_is_builtin_const_slice_crash() {
     let a = Attribute.simple(Text.from("inline"));
@@ -85,7 +85,7 @@ fn regression_attribute_is_builtin_const_slice_crash() {
 // `Maybe<Text> ==` comparison reads field index 0 out of bounds
 // ("field access out of bounds: field index 0"). Un-ignore when
 // Maybe equality over Text is fixed.
-@ignore
+@ignore("T5262: Exercise ignored meta fixtures through public span and metadata declarations")
 @test
 fn regression_attribute_has_arg_maybe_eq_oob() {
     let a = Attribute.with_args(Text.from("cfg"), [
@@ -98,7 +98,7 @@ fn regression_attribute_has_arg_maybe_eq_oob() {
 // with the same `Maybe ==` comparison and HANGS (RC=124 timeout)
 // rather than returning. Un-ignore when the find/Maybe-eq path
 // terminates.
-@ignore
+@ignore("T5262: Exercise ignored meta fixtures through public span and metadata declarations")
 @test
 fn regression_attribute_get_named_arg_hangs() {
     let a = Attribute.with_args(Text.from("cfg"), [
@@ -117,7 +117,7 @@ fn regression_attribute_get_named_arg_hangs() {
 // Int/Text elements green — collx.vr), but this body ALSO hits the
 // REFL-CLOSURE-XREC-1 SIGSEGV class (filter/map closures over
 // RECORD-typed elements). Un-ignore when task #13 lands.
-@ignore
+@ignore("T5262: Exercise ignored meta fixtures through public span and metadata declarations")
 @test
 fn regression_attribute_as_ident_list_collect_from_iter() {
     let a = Attribute.with_args(Text.from("derive"), [
@@ -140,7 +140,7 @@ fn regression_attribute_as_ident_list_collect_from_iter() {
 // under `--aot`. `MetaAttributeValue.ident(x).as_ident()` should be
 // Some. (This is the same defect the existing unit_test case
 // `test_meta_attribute_value_as_ident_match` hits under AOT.)
-@ignore
+@ignore("T5262: Exercise ignored meta fixtures through public span and metadata declarations")
 @test
 fn regression_aot_meta_value_as_ident_some() {
     let v = MetaAttributeValue.ident(Text.from("Y"));
@@ -149,7 +149,7 @@ fn regression_aot_meta_value_as_ident_some() {
 
 // REGRESSION: `AttributeArg.as_string()` over a String value should be
 // Some; the Maybe-Some degenerates to None under `--aot`.
-@ignore
+@ignore("T5262: Exercise ignored meta fixtures through public span and metadata declarations")
 @test
 fn regression_aot_arg_as_string_some() {
     let a = AttributeArg.positional(MetaAttributeValue.string(Text.from("linux")));
@@ -159,7 +159,7 @@ fn regression_aot_arg_as_string_some() {
 // REGRESSION: a NON-EMPTY `List<AttributeArg>` (records carrying a
 // `MetaSpan`) degenerates under `--aot` — `arg_count()` / `has_args()`
 // read the wrong length. `--interp` is correct.
-@ignore
+@ignore("T5262: Exercise ignored meta fixtures through public span and metadata declarations")
 @test
 fn regression_aot_attr_nonempty_arg_count() {
     let a = Attribute.with_args(Text.from("derive"), [
@@ -173,7 +173,7 @@ fn regression_aot_attr_nonempty_arg_count() {
 // REGRESSION: `CfgPredicate.from_attribute` over a cfg attribute
 // returns `Some` under `--interp` but the cross-module enum return
 // degenerates under `--aot` (the rejection/None direction is stable).
-@ignore
+@ignore("T5262: Exercise ignored meta fixtures through public span and metadata declarations")
 @test
 fn regression_aot_cfg_from_attribute_recognizes() {
     let a = Attribute.with_args(Text.from("cfg"), [
@@ -185,7 +185,7 @@ fn regression_aot_cfg_from_attribute_recognizes() {
 // REGRESSION: `ReprInfo.from_attribute` over a repr attribute returns
 // `Some` under `--interp`; the cross-module enum return degenerates
 // under `--aot`.
-@ignore
+@ignore("T5262: Exercise ignored meta fixtures through public span and metadata declarations")
 @test
 fn regression_aot_repr_from_attribute_recognizes() {
     let a = Attribute.with_args(Text.from("repr"), [
@@ -197,7 +197,7 @@ fn regression_aot_repr_from_attribute_recognizes() {
 // REGRESSION (REFL-LIST-CONTAINS-TEXT-1 family): `DeriveInfo.derives`
 // uses `List<Text>.contains`, which mis-lowers under `--aot` (returns
 // the wrong membership). Interp is correct.
-@ignore
+@ignore("T5262: Exercise ignored meta fixtures through public span and metadata declarations")
 @test
 fn regression_aot_derive_info_derives_membership() {
     let attr = Attribute.with_args(Text.from("derive"), [
@@ -216,7 +216,7 @@ fn regression_aot_derive_info_derives_membership() {
 // `Maybe`-accessor `is None` cases over `MetaAttributeValue` /
 // `AttributeArg`) pass some AOT compiles and fail others. `--interp`
 // is deterministic. Un-ignore when TypeIds are stable per module.
-@ignore
+@ignore("T5262: Exercise ignored meta fixtures through public span and metadata declarations")
 @test
 fn regression_aot_meta_value_multivariant_cycle_flaky() {
     let ident: MetaAttributeValue = MetaAttributeValue.Ident(Text.from("Clone"));

@@ -46,7 +46,7 @@ mount core.collections.list.{ListIter};
 // resolved: the record is now the uniquely-named `TokenGroup` (deeper
 // first-wins layout-registry root tracked as T0458, ex-T0408). Remains @ignore'd
 // pending an `--aot` re-check of builder-path parity.
-@ignore
+@ignore("T5262: Exercise ignored meta fixtures through public span and metadata declarations")
 @test
 fn regression_aot_flaky_builder_group() {
     let b = QuoteBuilder.new_spanned(MetaSpan.synthetic())
@@ -59,7 +59,7 @@ fn regression_aot_flaky_builder_group() {
 // flakiness. The Group/Probability simple-name collision it was blamed
 // on is resolved via the `TokenGroup` rename (root T0458, ex-T0408); interp is
 // fine. Remains @ignore'd pending an `--aot` re-check.
-@ignore
+@ignore("T5262: Exercise ignored meta fixtures through public span and metadata declarations")
 @test
 fn regression_aot_flaky_builder_paren_wrapper() {
     let b = QuoteBuilder.new_spanned(MetaSpan.synthetic())
@@ -72,7 +72,7 @@ fn regression_aot_flaky_builder_paren_wrapper() {
 // it was blamed on is resolved via the `TokenGroup` rename (root T0458,
 // ex-T0408);
 // interp is fine. Remains @ignore'd pending an `--aot` re-check.
-@ignore
+@ignore("T5262: Exercise ignored meta fixtures through public span and metadata declarations")
 @test
 fn regression_aot_flaky_group_builder_open() {
     let gb = QuoteBuilder.new_spanned(MetaSpan.synthetic()).paren_open();
@@ -84,7 +84,7 @@ fn regression_aot_flaky_group_builder_open() {
 // REGRESSION: after `build()`, reading the internal `.trees()` list
 // and inspecting a tree yields the wrong result under `--aot` (the
 // `from_trees`-computed span reference is bad). `--interp` is fine.
-@ignore
+@ignore("T5262: Exercise ignored meta fixtures through public span and metadata declarations")
 @test
 fn regression_aot_post_build_trees_access() {
     let ts = QuoteBuilder.new_spanned(MetaSpan.synthetic())
@@ -99,7 +99,7 @@ fn regression_aot_post_build_trees_access() {
 // REGRESSION: `flatten()` that DESCENDS into a Group (`g.tokens
 // .flatten()`) mis-lowers under `--aot` (empty group should yield 0
 // tokens); leaf-only flatten is fine. `--interp` is fine.
-@ignore
+@ignore("T5262: Exercise ignored meta fixtures through public span and metadata declarations")
 @test
 fn regression_aot_flatten_descends_group() {
     let ts = QuoteBuilder.new_spanned(MetaSpan.synthetic())
@@ -111,7 +111,7 @@ fn regression_aot_flatten_descends_group() {
 // REGRESSION: `Token.as_ident()` returns `Maybe.Some(name.clone())`;
 // the Text clone + Maybe-wrap returns the wrong tag under `--aot`
 // (the Bool `is_ident()` is fine). `--interp` is fine.
-@ignore
+@ignore("T5262: Exercise ignored meta fixtures through public span and metadata declarations")
 @test
 fn regression_aot_token_as_ident_maybe() {
     let t = Token.ident_spanned(Text.from("foo"), MetaSpan.synthetic());
@@ -121,7 +121,7 @@ fn regression_aot_token_as_ident_maybe() {
 // REGRESSION: `TokenTree.as_token()` returns `Maybe.Some(&Token)`;
 // the borrow-in-Maybe returns the wrong tag under `--aot`. `--interp`
 // is fine.
-@ignore
+@ignore("T5262: Exercise ignored meta fixtures through public span and metadata declarations")
 @test
 fn regression_aot_tokentree_as_token_maybe() {
     let tt: TokenTree = TokenTree.Leaf(
@@ -132,7 +132,7 @@ fn regression_aot_tokentree_as_token_maybe() {
 // REGRESSION: module helpers `parens/braces/brackets` wrap via
 // `TokenStream.wrap` (Group construction); the wrap/Group path
 // mis-lowers under `--aot` so `.len()` is wrong. `--interp` is fine.
-@ignore
+@ignore("T5262: Exercise ignored meta fixtures through public span and metadata declarations")
 @test
 fn regression_aot_module_parens_wrap() {
     let ts = parens(TokenStream.empty());
@@ -148,7 +148,7 @@ fn regression_aot_module_parens_wrap() {
 // or `MetaSpan.join` (non-empty) — bodiless `@compiler_intrinsic`s that
 // return nil — degenerating the returned QuoteBuilder to `()`
 // (META-INTRINSIC-NILSTUB-1).
-@ignore
+@ignore("T5262: Exercise ignored meta fixtures through public span and metadata declarations")
 @test
 fn regression_group_builder_close_intrinsic_nil() {
     let b = QuoteBuilder.new_spanned(MetaSpan.synthetic())
@@ -161,7 +161,7 @@ fn regression_group_builder_close_intrinsic_nil() {
 // cross-module static ctor whose returned `Token` layout mismatches
 // (TypeId collision), a `LayoutMismatch` at runtime. The inline
 // `Token { ... }` record literal is unaffected.
-@ignore
+@ignore("T5262: Exercise ignored meta fixtures through public span and metadata declarations")
 @test
 fn regression_builder_ident_static_ctor_layout() {
     let b = QuoteBuilder.new_spanned(MetaSpan.synthetic())
@@ -177,7 +177,7 @@ fn regression_builder_ident_static_ctor_layout() {
 // simple-name collision; the deeper first-wins layout-registry root is tracked
 // as T0458 (ex-T0408). Remains @ignore'd only for the shared builder AOT-parity issue
 // (META-AOT-PARITY-1) — the collision itself is resolved.
-@ignore
+@ignore("T5262: Exercise ignored meta fixtures through public span and metadata declarations")
 @test
 fn regression_direct_group_literal_collision() {
     let g = TokenGroup.new(Delimiter.Parenthesis, TokenStream.empty());
@@ -191,7 +191,7 @@ fn regression_direct_group_literal_collision() {
 // the compiled type set grows (e.g. running the whole meta/quote
 // folder together) — the List-iteration mis-lowers non-
 // deterministically. Direct per-delimiter assertions are stable.
-@ignore
+@ignore("T5262: Exercise ignored meta fixtures through public span and metadata declarations")
 @test
 fn regression_list_delimiter_iter_flaky() {
     let visible: List<Delimiter> = [Delimiter.Parenthesis, Delimiter.Brace, Delimiter.Bracket];

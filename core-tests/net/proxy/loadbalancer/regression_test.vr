@@ -60,7 +60,7 @@ fn regression_loadbalancer_three_variant_disjoint() {
 // Deferred — gated on UpstreamEntry mock harness
 // =============================================================================
 
-@ignore("LB-2: RoundRobin cycle invariant requires UpstreamEntry mock for healthy()=true. Construct N=3 entries, pick repeatedly, assert indices cycle 0,1,2,0,1,2 modulo cursor.")
+@ignore("LB-2: RoundRobin cycle invariant requires UpstreamEntry mock for healthy()=true. Construct N=3 entries, pick repeatedly, assert indices cycle 0,1,2,0,1,2 modulo cursor.")  // T5275
 @test
 fn regression_round_robin_cycles_through_indices() {
     let upstreams: List<Upstream> = List.new();
@@ -70,7 +70,7 @@ fn regression_round_robin_cycles_through_indices() {
     assert(p.pick(0).is_some());
 }
 
-@ignore("LB-3: WeightedLeastConn picks the entry with the lowest score=(in_flight*1000)/weight. Requires in_flight atomic manipulation on UpstreamEntry.")
+@ignore("LB-3: WeightedLeastConn picks the entry with the lowest score=(in_flight*1000)/weight. Requires in_flight atomic manipulation on UpstreamEntry.")  // T5275
 @test
 fn regression_weighted_least_conn_picks_lowest_score() {
     let upstreams: List<Upstream> = List.new();
@@ -80,7 +80,7 @@ fn regression_weighted_least_conn_picks_lowest_score() {
     assert(p.pick(0).is_some());
 }
 
-@ignore("LB-2: scan_healthy skips unhealthy entries. With entries [healthy, unhealthy, healthy], RoundRobin picks index 0 then 2.")
+@ignore("LB-2: scan_healthy skips unhealthy entries. With entries [healthy, unhealthy, healthy], RoundRobin picks index 0 then 2.")  // T5275
 @test
 fn regression_lb_pool_skips_unhealthy_upstreams() {
     let upstreams: List<Upstream> = List.new();

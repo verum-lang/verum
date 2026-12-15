@@ -166,7 +166,7 @@ fn regression_ws_accept_key_empty_hashes_the_guid() {
 // WS-4 — Permessage-deflate negotiation (RFC 7692)
 // =============================================================================
 
-@ignore("WS-4: permessage-deflate (RFC 7692) not implemented — RSV1 currently fails ReservedBitsSet. See audit.md §3.2.")
+@ignore("WS-4: permessage-deflate (RFC 7692) not implemented — RSV1 currently fails ReservedBitsSet. See audit.md §3.2.")  // T5273
 @test
 fn regression_ws_permessage_deflate_extension_negotiation() {
     // Placeholder. Once RFC 7692 lands:

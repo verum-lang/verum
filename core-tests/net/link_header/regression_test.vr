@@ -113,7 +113,7 @@ fn regression_parse_missing_close_angle() {
 // the RECORD-FIELD form (`&rec.field[i]`, which find_rel's round-trip test
 // exercises) all pass — so this is a direct-list-var dual-read shape bug,
 // tracked separately. Un-ignore once that is fixed.
-@ignore
+@ignore("T5281: Migrate clients blocked by E202 to observable public module contracts")
 @test
 fn regression_tuple_destructure_indexed_reads_garbage() {
     let mut pairs: List<(Text, Text)> = [];

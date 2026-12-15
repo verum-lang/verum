@@ -109,7 +109,7 @@ fn test_ct_compare_equal_returns_zero() {
 // Pinned defect class — same arch surface as Float-`<` small-gap Ord
 // dispatch defect (see math/constants audit.md).
 @test
-@ignore
+@ignore("T5259: Give selected AOT tests one entry point without colliding with standalone main")
 fn test_ct_compare_a_less_than_b_returns_neg_one() {
     let mut a: List<Byte> = []; a.push(0x01_u8); a.push(0x02_u8);
     let mut b: List<Byte> = []; b.push(0x01_u8); b.push(0x99_u8);

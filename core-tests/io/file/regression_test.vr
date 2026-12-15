@@ -16,7 +16,7 @@ mount core.io.protocols.{IoErrorKind};
 // §A — File.open / File.create / File.create_new — gated by #io-1 + needs FS
 // =============================================================================
 
-@ignore
+@ignore("T0467")
 @test
 fn regression_file_open_nonexistent_returns_not_found() {
     match File.open(&Text.from("/nonexistent-path-12345/foo.txt")) {
@@ -25,7 +25,7 @@ fn regression_file_open_nonexistent_returns_not_found() {
     }
 }
 
-@ignore
+@ignore("T0467")
 @test
 fn regression_file_create_in_unwritable_dir_returns_permission_denied() {
     match File.create(&Text.from("/etc/protected-file-12345")) {

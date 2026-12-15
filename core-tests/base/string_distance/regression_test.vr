@@ -122,7 +122,7 @@ fn regression_jaro_winkler_ge_jaro_on_common_prefix() {
 // (`let entry: (Text, Int) = list[i].clone(); let (a, b) = entry;`).
 // =============================================================================
 
-@ignore("[[btree_pattern_match_ref_generic_class]] — tuple-field access on List<(Text, Int)> subscript loses element type; .0 / .1 mis-resolve. Workaround: clone+destructure via typed local.")
+@ignore("[[btree_pattern_match_ref_generic_class]] — tuple-field access on List<(Text, Int)> subscript loses element type; .0 / .1 mis-resolve. Workaround: clone+destructure via typed local.")  // T5259
 @test
 fn regression_pin_closest_n_tuple_field_access() {
     let dict: List<Text> = [

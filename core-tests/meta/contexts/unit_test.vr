@@ -491,7 +491,7 @@ fn test_diagnostic_builder_warning_sets_severity_and_message() {
 // works fine — archive-dispatch-specific.  `.error()`/`.warning()` etc.
 // (non-colliding names) work.
 // @ignore: META-CTX-BUILDER-CODE-METHODFIELD-1
-@ignore
+@ignore("T5262: Exercise ignored meta fixtures through public span and metadata declarations")
 @test
 fn test_diagnostic_builder_code_sets_code_only() {
     let b = fresh_builder().code(Text.from("E0308"));
@@ -1161,7 +1161,7 @@ fn test_meta_parse_error_format_message_only() {
 // `\n` sequences and these exact-equality pins fail.  The composition
 // tests below cover the pure logic escape-agnostically.
 // @ignore: META-CTX-FSTRING-NEWLINE-1
-@ignore
+@ignore("T5262: Exercise ignored meta fixtures through public span and metadata declarations")
 @test
 fn test_meta_parse_error_format_with_expected() {
     let e = MetaParseError {
@@ -1175,7 +1175,7 @@ fn test_meta_parse_error_format_with_expected() {
 }
 
 // @ignore: META-CTX-FSTRING-NEWLINE-1
-@ignore
+@ignore("T5262: Exercise ignored meta fixtures through public span and metadata declarations")
 @test
 fn test_meta_parse_error_format_with_found() {
     let e = MetaParseError {
@@ -1189,7 +1189,7 @@ fn test_meta_parse_error_format_with_found() {
 }
 
 // @ignore: META-CTX-FSTRING-NEWLINE-1
-@ignore
+@ignore("T5262: Exercise ignored meta fixtures through public span and metadata declarations")
 @test
 fn test_meta_parse_error_format_with_expected_and_found() {
     let e = MetaParseError {

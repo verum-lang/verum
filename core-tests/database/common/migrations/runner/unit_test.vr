@@ -191,21 +191,21 @@ fn test_runner_new_default_auto_rollback_true() {
 
 // §A — RunMode stored in MigrationRunner.mode reads back wrong variant tag
 // through cross-module record. Same sister class as JournalEntry.status defect.
-@ignore("[[btree_pattern_match_ref_generic_class]] — cross-module RunMode tag drift through MigrationRunner.mode field. Multi-day codegen fix.")
+@ignore("[[btree_pattern_match_ref_generic_class]] — cross-module RunMode tag drift through MigrationRunner.mode field. Multi-day codegen fix.")  // T5281
 @test
 fn test_runner_new_preserves_dry_run_mode() {
     let r = runner_new(RmDryRun);
     assert(r.mode is RmDryRun);
 }
 
-@ignore("[[btree_pattern_match_ref_generic_class]] — same cross-module RunMode tag drift through MigrationRunner.mode.")
+@ignore("[[btree_pattern_match_ref_generic_class]] — same cross-module RunMode tag drift through MigrationRunner.mode.")  // T5281
 @test
 fn test_runner_new_preserves_strict_mode() {
     let r = runner_new(RmStrict);
     assert(r.mode is RmStrict);
 }
 
-@ignore("[[btree_pattern_match_ref_generic_class]] — same cross-module RunMode tag drift through MigrationRunner.mode.")
+@ignore("[[btree_pattern_match_ref_generic_class]] — same cross-module RunMode tag drift through MigrationRunner.mode.")  // T5281
 @test
 fn test_runner_new_preserves_continue_on_drift_mode() {
     let r = runner_new(RmContinueOnDrift);

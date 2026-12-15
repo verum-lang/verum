@@ -372,7 +372,7 @@ fn law_alignment_ladder_downward_closed() {
     cbgr_deallocate(a);
 }
 
-@ignore("T0108 — generic ptr_is_aligned<T> derives the alignment from T, which the archive erases (type_params=0 on the baked intrinsic wrapper, one shared body per intrinsic); same blocker as law_ptr_add_byte_stride_is_one. ptr_is_aligned_to (explicit alignment) is live above.")
+@ignore("T0108 — generic ptr_is_aligned<T> derives the alignment from T, which the archive erases (type_params=0 on the baked intrinsic wrapper, one shared body per intrinsic); same blocker as law_ptr_add_byte_stride_is_one. ptr_is_aligned_to (explicit alignment) is live above.")  // T5280
 @test
 fn law_ptr_is_aligned_generic_matches_explicit() {
     let a = cbgr_allocate(16, 8);

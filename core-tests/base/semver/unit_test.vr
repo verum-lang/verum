@@ -204,7 +204,7 @@ fn test_error_variants_eq_same_variant_different_payload_unequal() {
 // Section 4: Display rendering (the ONE public rendering surface)
 // =============================================================================
 
-@ignore("Same Text.from_utf8_unchecked visibility defect — gated on stdlib refresh.")
+@ignore("Same Text.from_utf8_unchecked visibility defect — gated on stdlib refresh.")  // T5281
 @test
 fn test_format_zero_version() {
     let v = mk_semver(0_u64, 0_u64, 0_u64);

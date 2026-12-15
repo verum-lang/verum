@@ -148,7 +148,7 @@ fn regression_http_method_get_has_body_false() {
 // HTTP-5 — HttpClient.get(&url) live request (gated on harness)
 // =============================================================================
 
-@ignore("HTTP-5: HttpClient.get(&url) needs a TCP/TLS transport harness. See audit.md §5.")
+@ignore("HTTP-5: HttpClient.get(&url) needs a TCP/TLS transport harness. See audit.md §5.")  // T5266
 @test
 fn regression_http_client_get_dispatches() {
     // Placeholder. Once the transport harness lands:
@@ -163,7 +163,7 @@ fn regression_http_client_get_dispatches() {
 // HTTP-6 — HttpServer.bind (gated on TcpListener harness)
 // =============================================================================
 
-@ignore("HTTP-6: HttpServer.bind needs a TcpListener harness. See audit.md §5.")
+@ignore("HTTP-6: HttpServer.bind needs a TcpListener harness. See audit.md §5.")  // T5266
 @test
 fn regression_http_server_bind_localhost_ephemeral() {
     // Placeholder. Once the listener harness lands:

@@ -157,7 +157,7 @@ fn test_scoped_provider_new_holds_slot_id_and_value() {
 // must return false.
 
 @test
-@ignore("has_context answers `true` for EVERY slot — measured 2026-09-12 at Tier 0 on slot 7, slot -1 and slot 9999, none of which was ever provided. A negative slot cannot exist, so the predicate is not merely optimistic, it is constant. Recorded as A139.")
+@ignore("has_context answers `true` for EVERY slot — measured 2026-09-12 at Tier 0 on slot 7, slot -1 and slot 9999, none of which was ever provided. A negative slot cannot exist, so the predicate is not merely optimistic, it is constant. Recorded as A139.")  // T5283
 fn test_has_context_returns_false_when_slot_not_provided() {
     // Use a high slot id outside the compiler-allocated standard-context
     // range so we can be sure nothing was injected at process start.
@@ -165,14 +165,14 @@ fn test_has_context_returns_false_when_slot_not_provided() {
 }
 
 @test
-@ignore("has_context answers `true` for EVERY slot — measured 2026-09-12 at Tier 0 on slot 7, slot -1 and slot 9999, none of which was ever provided. A negative slot cannot exist, so the predicate is not merely optimistic, it is constant. Recorded as A139.")
+@ignore("has_context answers `true` for EVERY slot — measured 2026-09-12 at Tier 0 on slot 7, slot -1 and slot 9999, none of which was ever provided. A negative slot cannot exist, so the predicate is not merely optimistic, it is constant. Recorded as A139.")  // T5283
 fn test_has_context_returns_false_for_negative_slot() {
     // Out-of-range slot id must be defended against by the ctx_bridge.
     assert(!has_context(-1));
 }
 
 @test
-@ignore("has_context answers `true` for EVERY slot — measured 2026-09-12 at Tier 0 on slot 7, slot -1 and slot 9999, none of which was ever provided. A negative slot cannot exist, so the predicate is not merely optimistic, it is constant. Recorded as A139.")
+@ignore("has_context answers `true` for EVERY slot — measured 2026-09-12 at Tier 0 on slot 7, slot -1 and slot 9999, none of which was ever provided. A negative slot cannot exist, so the predicate is not merely optimistic, it is constant. Recorded as A139.")  // T5283
 fn test_has_context_returns_false_for_very_high_slot() {
     // Way beyond CONTEXT_SLOT_COUNT.
     assert(!has_context(1000000));
@@ -247,7 +247,7 @@ fn test_scoped_provider_try_run_err_propagates() {
 }
 
 @test
-@ignore("ScopedProvider.try_run does not pop its slot — the assertion that the slot is gone afterwards fails. Measured 2026-09-12; may be the same root as the has_context defect above (A139), since both read slot presence, but that was not established.")
+@ignore("ScopedProvider.try_run does not pop its slot — the assertion that the slot is gone afterwards fails. Measured 2026-09-12; may be the same root as the has_context defect above (A139), since both read slot presence, but that was not established.")  // T5283
 fn test_scoped_provider_try_run_pops_slot_on_ok() {
     let slot = 83;
     assert(!has_context(slot));
@@ -257,7 +257,7 @@ fn test_scoped_provider_try_run_pops_slot_on_ok() {
 }
 
 @test
-@ignore("ScopedProvider.try_run does not pop its slot — the assertion that the slot is gone afterwards fails. Measured 2026-09-12; may be the same root as the has_context defect above (A139), since both read slot presence, but that was not established.")
+@ignore("ScopedProvider.try_run does not pop its slot — the assertion that the slot is gone afterwards fails. Measured 2026-09-12; may be the same root as the has_context defect above (A139), since both read slot presence, but that was not established.")  // T5283
 fn test_scoped_provider_try_run_pops_slot_on_err() {
     // The slot must be released even when the body returns Err.
     let slot = 84;

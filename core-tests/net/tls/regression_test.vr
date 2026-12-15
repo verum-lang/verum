@@ -28,7 +28,7 @@ mount core.net.tls.{TlsVersion, CertVerifyMode};
 // TLS-1 — TlsConnector.connect over TcpStream
 // =============================================================================
 
-@ignore("TLS-1: TlsConnector.connect needs a live TLS backend — currently not wired up per audit.md §3.1.")
+@ignore("TLS-1: TlsConnector.connect needs a live TLS backend — currently not wired up per audit.md §3.1.")  // T5273
 @test
 fn regression_tls_connector_connect_over_tcp() {
     assert(true);
@@ -38,7 +38,7 @@ fn regression_tls_connector_connect_over_tcp() {
 // TLS-2 — TlsAcceptor.accept on TcpListener
 // =============================================================================
 
-@ignore("TLS-2: TlsAcceptor.accept needs a live TLS backend — see audit.md §3.1.")
+@ignore("TLS-2: TlsAcceptor.accept needs a live TLS backend — see audit.md §3.1.")  // T5273
 @test
 fn regression_tls_acceptor_accept_on_tcp_listener() {
     assert(true);
@@ -51,7 +51,7 @@ fn regression_tls_acceptor_accept_on_tcp_listener() {
 // TLS-5 — ALPN negotiation h2 / http/1.1
 // =============================================================================
 
-@ignore("TLS-5: ALPN negotiation needs a live TLS backend with ALPN extension wiring. See audit.md §3.1.")
+@ignore("TLS-5: ALPN negotiation needs a live TLS backend with ALPN extension wiring. See audit.md §3.1.")  // T5273
 @test
 fn regression_tls_alpn_negotiation_h2_http11() {
     assert(true);

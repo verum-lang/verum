@@ -18,7 +18,7 @@ fn bd(n: Int) -> BigDecimal {
     BigDecimal.from_int(n)
 }
 
-@ignore
+@ignore("T5259: Give selected AOT tests one entry point without colliding with standalone main")
 @test
 fn law_add_commutativity() {
     let a = bd(3);
@@ -29,7 +29,7 @@ fn law_add_commutativity() {
     };
 }
 
-@ignore
+@ignore("T5259: Give selected AOT tests one entry point without colliding with standalone main")
 @test
 fn law_add_zero_identity() {
     let a = bd(42);
@@ -40,7 +40,7 @@ fn law_add_zero_identity() {
     };
 }
 
-@ignore
+@ignore("T5259: Give selected AOT tests one entry point without colliding with standalone main")
 @test
 fn law_mul_commutativity() {
     let a = bd(3);
@@ -51,7 +51,7 @@ fn law_mul_commutativity() {
     };
 }
 
-@ignore
+@ignore("T5259: Give selected AOT tests one entry point without colliding with standalone main")
 @test
 fn law_mul_one_identity() {
     let a = bd(42);

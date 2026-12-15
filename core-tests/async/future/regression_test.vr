@@ -76,21 +76,21 @@ fn regression_future_lazy_invokes_closure_on_block() {
 }
 
 @test
-@ignore("T0707: a combinator DEEPENS the projection past what `==` can unify. `ready(42).block() == 42` type-checks, and `ready(3).map(|x| x*2).block() == 6` does not — `expected 'Int', found 'Output<ReadyFuture<Int>>'`. Measured 2026-09-12 on map, on a two-map chain and on and_then; the plain form in this same file runs.")
+@ignore("T0707: a combinator DEEPENS the projection past what `==` can unify. `ready(42).block() == 42` type-checks, and `ready(3).map(|x| x*2).block() == 6` does not — `expected 'Int', found 'Output<ReadyFuture<Int>>'`. Measured 2026-09-12 on map, on a two-map chain and on and_then; the plain form in this same file runs.")  // T3996
 fn regression_future_map_transforms_output() {
     let m = ready(3).map(|x| x * 2);
     assert(m.block() == 6);
 }
 
 @test
-@ignore("T0707: a combinator DEEPENS the projection past what `==` can unify. `ready(42).block() == 42` type-checks, and `ready(3).map(|x| x*2).block() == 6` does not — `expected 'Int', found 'Output<ReadyFuture<Int>>'`. Measured 2026-09-12 on map, on a two-map chain and on and_then; the plain form in this same file runs.")
+@ignore("T0707: a combinator DEEPENS the projection past what `==` can unify. `ready(42).block() == 42` type-checks, and `ready(3).map(|x| x*2).block() == 6` does not — `expected 'Int', found 'Output<ReadyFuture<Int>>'`. Measured 2026-09-12 on map, on a two-map chain and on and_then; the plain form in this same file runs.")  // T3996
 fn regression_future_map_composes_with_ready() {
     let m = ready(10).map(|x| x + 1).map(|x| x * 2);
     assert(m.block() == 22);
 }
 
 @test
-@ignore("T0707: a combinator DEEPENS the projection past what `==` can unify. `ready(42).block() == 42` type-checks, and `ready(3).map(|x| x*2).block() == 6` does not — `expected 'Int', found 'Output<ReadyFuture<Int>>'`. Measured 2026-09-12 on map, on a two-map chain and on and_then; the plain form in this same file runs.")
+@ignore("T0707: a combinator DEEPENS the projection past what `==` can unify. `ready(42).block() == 42` type-checks, and `ready(3).map(|x| x*2).block() == 6` does not — `expected 'Int', found 'Output<ReadyFuture<Int>>'`. Measured 2026-09-12 on map, on a two-map chain and on and_then; the plain form in this same file runs.")  // T3996
 fn regression_future_and_then_chains() {
     let a = ready(3).and_then(|x| ready(x * 2));
     assert(a.block() == 6);
@@ -114,7 +114,7 @@ fn regression_future_and_then_chains() {
 //   round-trip cleanly through .block() above.
 // =============================================================================
 
-@ignore
+@ignore("T3996: Preserve pending future state and checked borrows in futures and stream combinators")
 @test
 fn regression_future_join_yields_pair_when_both_ready() {
     let f1 = ready(10);
@@ -125,7 +125,7 @@ fn regression_future_join_yields_pair_when_both_ready() {
     assert_eq(b, 20);
 }
 
-@ignore
+@ignore("T3996: Preserve pending future state and checked borrows in futures and stream combinators")
 @test
 fn regression_future_join3_yields_triple_when_all_ready() {
     let f1 = ready(1);
@@ -138,7 +138,7 @@ fn regression_future_join3_yields_triple_when_all_ready() {
     assert_eq(c, 3);
 }
 
-@ignore
+@ignore("T3996: Preserve pending future state and checked borrows in futures and stream combinators")
 @test
 fn regression_future_select_yields_left_when_first_ready() {
     let f1 = ready(7);
@@ -151,7 +151,7 @@ fn regression_future_select_yields_left_when_first_ready() {
     }
 }
 
-@ignore
+@ignore("T3996: Preserve pending future state and checked borrows in futures and stream combinators")
 @test
 fn regression_future_select_yields_right_when_second_ready() {
     let f1: PendingFuture<Int> = pending();

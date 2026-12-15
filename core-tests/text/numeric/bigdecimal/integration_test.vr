@@ -13,7 +13,7 @@ mount core.text.numeric.decimal.{Decimal, RoundingMode};
 mount core.base.maybe.{Maybe, Some, None};
 mount core.base.result.{Result, Ok, Err};
 
-@ignore
+@ignore("T5259: Give selected AOT tests one entry point without colliding with standalone main")
 @test
 fn integration_parse_to_text_round_trip() {
     let r = parse_bigdecimal(&"3.14");

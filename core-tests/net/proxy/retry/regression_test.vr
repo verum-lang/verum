@@ -60,7 +60,7 @@ fn regression_retry_budget_admits_exactly_ceiling() {
 // Deferred — gated on module-public backoff helper + Handler mocks
 // =============================================================================
 
-@ignore("RT-1: backoff_ms_for(attempt) is module-private (line 162). The formula 2^attempt × base capped at max cannot be directly pinned from a user test. Promote to public to land.")
+@ignore("RT-1: backoff_ms_for(attempt) is module-private (line 162). The formula 2^attempt × base capped at max cannot be directly pinned from a user test. Promote to public to land.")  // T5275
 @test
 fn regression_backoff_formula_capped_at_max() {
     // For backoff_base_ms=50, backoff_max_ms=5_000:
@@ -71,21 +71,21 @@ fn regression_backoff_formula_capped_at_max() {
     assert(false);
 }
 
-@ignore("RT-4: RetryHandler.handle with a mock Handler returning 503 should retry up to max_attempts then surface UpstreamIo error.")
+@ignore("RT-4: RetryHandler.handle with a mock Handler returning 503 should retry up to max_attempts then surface UpstreamIo error.")  // T5275
 @test
 fn regression_retry_handler_retries_on_503() {
     let _l = RetryLayer.new(3);
     assert(false);
 }
 
-@ignore("RT-4: RetryLayer respects ErrorCategory.is_retryable — Permanent / Client / Security errors must NOT retry even within budget.")
+@ignore("RT-4: RetryLayer respects ErrorCategory.is_retryable — Permanent / Client / Security errors must NOT retry even within budget.")  // T5275
 @test
 fn regression_retry_handler_skips_non_retryable_category() {
     let _l = RetryLayer.new(3);
     assert(false);
 }
 
-@ignore("RT-4: with_idempotency_key_retry — POST request carrying `idempotency-key` header retries; same request without header does not.")
+@ignore("RT-4: with_idempotency_key_retry — POST request carrying `idempotency-key` header retries; same request without header does not.")  // T5275
 @test
 fn regression_retry_idempotency_key_gates_post_retry() {
     let _l = RetryLayer.new(3).with_idempotency_key_retry();

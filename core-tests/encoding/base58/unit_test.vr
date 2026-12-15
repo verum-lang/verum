@@ -137,7 +137,7 @@ fn test_base58_error_invalid_character_payload_round_trip() {
     }
 }
 
-@ignore("Record-payload field destructure (len/limit) through match-binding mis-extracts — sister of [[btree_pattern_match_ref_generic_class]] field-index resolver class.")
+@ignore("Record-payload field destructure (len/limit) through match-binding mis-extracts — sister of [[btree_pattern_match_ref_generic_class]] field-index resolver class.")  // T5281
 @test
 fn test_base58_error_input_too_long_payload_round_trip() {
     let e: Base58Error = Base58Error.InputTooLong { len: 4096, limit: 1024 };
