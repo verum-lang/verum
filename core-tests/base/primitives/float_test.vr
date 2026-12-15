@@ -365,7 +365,6 @@ fn test_float_log2() {
 }
 
 @test
-@ignore("log_base answers NaN under the test harness and 3.0 in a standalone `verum run` of the same expression — measured 2026-09-12, repeatedly, both ways. The variable was NOT isolated: fresh directories, repeat runs, inline vs let-bound and neighbouring calls were all tried and none of them predicts which answer comes back. `ln` and `log10` are stable in every shape tried, so it is specific to log_base. Recorded as A133.")  // T5260
 fn test_float_log_base() {
     // `log_base(x, b)` is `ln(x) / ln(b)`, so exact equality holds only
     // where both logs land on representable values. Measured
@@ -663,7 +662,6 @@ fn test_float_atan2() {
 }
 
 @test
-@ignore("asin().sin() round-trip fails under the harness at one or more of the five domain points. The library is correct in a standalone run: asin(0.5).sin() answers 0.49999999999999994, within 1.1e-16 of 0.5. Same harness-vs-standalone split as test_float_log_base above; recorded as A133.")  // T5260
 fn test_float_trig_inverses() {
     // sin(asin(x)) = x for |x| <= 1
     // ABSOLUTE, not relative: the domain includes 0.0, and a relative
@@ -680,12 +678,20 @@ fn test_float_trig_inverses() {
 
     // cos(acos(x)) = x for |x| <= 1
     fn check_cos_acos(x: Float) {
-        assert(approx_eq(x.acos().cos(), x, 1e-14));
+        let observed = x.acos().cos();
+        if x == 0.0 {
+            // acos(0) rounds to a representable half-pi. Its cosine
+            // can differ from zero by less than one binary64 epsilon.
+            assert(approx_eq_abs(observed, x, Float.epsilon()));
+        } else {
+            assert(approx_eq(observed, x, 1e-14));
+        }
     }
     check_cos_acos(0.0);
     check_cos_acos(0.5);
     check_cos_acos(-0.5);
     check_cos_acos(1.0);
+    check_cos_acos(-1.0);
 
     // tan(atan(x)) = x
     fn check_tan_atan(x: Float) {

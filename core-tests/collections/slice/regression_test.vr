@@ -74,7 +74,6 @@ fn regression_slice_starts_with_returns_false_on_true_prefix() {
 }
 
 // REGRESSION (§B.3): the native predicate must receive a valid element reference.
-@ignore("T5261: native partition_point fails when the predicate reads the element")
 @test
 fn regression_slice_partition_point_returns_wrong_index() {
     let xs: List<Int> = [1, 2, 3, 4, 5];

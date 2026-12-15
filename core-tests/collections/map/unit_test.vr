@@ -288,7 +288,7 @@ fn test_map_with_capacity_zero_is_valid() {
 // @ignore until the resize policy is co-validated with the runtime
 // intercept's bucket-array layout. Smaller fills (≤ cap/2) work — pinned
 // via the empty / zero-cap tests above.
-@ignore("T5260: Preserve selected generic variant evidence through a shared-borrow argument")
+@ignore("T5297: check linked Map storage owners and typed drops in both tiers")
 @test
 fn test_map_with_capacity_then_fill() {
     let mut m: Map<Int, Int> = Map.with_capacity(8);
@@ -543,7 +543,7 @@ fn test_map_capacity_grows_with_inserts() {
 // =============================================================================
 
 @test
-@ignore("Map.values_mut() dies with `Null pointer dereference: op=opcode 0x62 at MapValuesMut.next`. Measured 2026-09-12 at Tier 0 with a two-entry map; the empty-map case passes, so the iterator is constructed and fails on its first step. Same shape as Map.entry / get_key_value / remove_entry, the three methods this repo already pins as null-deref. Recorded as A125.")  // T5260
+@ignore("T5297: check linked Map storage owners and typed drops in both tiers")
 fn test_values_mut_visits_every_value() {
     let mut m: Map<Int, Int> = Map.new();
     m.insert(1, 10);
@@ -561,7 +561,7 @@ fn test_values_mut_visits_every_value() {
 }
 
 @test
-@ignore("Map.values_mut() dies with `Null pointer dereference: op=opcode 0x62 at MapValuesMut.next`. Measured 2026-09-12 at Tier 0 with a two-entry map; the empty-map case passes, so the iterator is constructed and fails on its first step. Same shape as Map.entry / get_key_value / remove_entry, the three methods this repo already pins as null-deref. Recorded as A125.")  // T5260
+@ignore("T5297: check linked Map storage owners and typed drops in both tiers")
 fn test_values_mut_writes_through_to_the_map() {
     // MUT is the whole point. An iterator that handed out copies would
     // pass the visit-count test above and change nothing here.
