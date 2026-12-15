@@ -50,8 +50,7 @@ mount core.collections.list.List;
 //    avoids the nested GetF/SetF chain mis-read.
 //
 // 2. Inlines literal `'/'` / `'\\'` `@cfg`-gated instead of using the
-//    `MAIN_SEPARATOR` const (Char-typed const eval is still partially
-//    broken at the load-site — see §B-ignored).
+//    imported constant. Section B checks the constant independently.
 //
 // 3. VBC codegen `extract_const_literal_value` (crates/verum_vbc/src/codegen/mod.rs)
 //    now handles `Char` and `ByteChar` literals — partial codegen-side
@@ -65,40 +64,26 @@ fn regression_pathbuf_push_text_equality_drift() {
 }
 
 // =============================================================================
-// §B-ignored — Char-typed `public const` value-load
-//
-// `extract_const_literal_value` now handles `LiteralKind.Char`, but the
-// downstream load-site for mount-imported stdlib consts still doesn't
-// reach the `__const_val_N` LoadI fast-path.  `MAIN_SEPARATOR` reads
-// back to a value that's NOT 47.  Path.vr inlines literal '/' as the
-// proven workaround.
+// §B — Imported Char constants through casts, bindings and comparisons
 // =============================================================================
 
-@ignore("T5259: Give selected AOT tests one entry point without colliding with standalone main")
 @test
 fn regression_main_separator_equals_slash() {
     assert_eq(MAIN_SEPARATOR, '/');
 }
 
-@ignore("T5259: Give selected AOT tests one entry point without colliding with standalone main")
 @test
 fn regression_main_separator_load_diagnostic() {
     let m_byte: Byte = MAIN_SEPARATOR as Byte;
     assert_eq(m_byte, '/' as Byte);
 }
 
-// MAIN_SEPARATOR's mount-imported archive load path doesn't pick up
-// the `__const_val_47` LoadI fast-path.  Tracked for separate
-// investigation in archive_ctx_loader.rs / compile_simple_path
-// scope-lookup interaction.
-@ignore("T5259: Give selected AOT tests one entry point without colliding with standalone main")
 @test
 fn regression_main_separator_local_bind_probe() {
     let m: Char = MAIN_SEPARATOR;
     assert_eq(m, '/');
 }
 
-@ignore("T5259: Give selected AOT tests one entry point without colliding with standalone main")
 @test
 fn regression_main_separator_vs_test_local_const() {
     let m: Char = MAIN_SEPARATOR;

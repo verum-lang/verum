@@ -56,28 +56,24 @@ fn test_rsa_hash_sha512_disjoint() {
 // Section 2: RsaError variant construction (selected scalar arms)
 // =============================================================================
 
-@ignore("RsaError variant dispatch trips field-OOB via stub-cascade to autovacuum_pages_api — sister of cross-module record-return field-access defect. Multi-day codegen fix.")  // T5259
 @test
 fn test_rsa_error_malformed_variant() {
     let e: RsaError = RsaError.Malformed("bad OID".to_text());
     assert(e is RsaError.Malformed);
 }
 
-@ignore("RsaError variant dispatch trips field-OOB via stub-cascade to autovacuum_pages_api — sister of cross-module record-return field-access defect. Multi-day codegen fix.")  // T5259
 @test
 fn test_rsa_error_invalid_public_key_variant() {
     let e: RsaError = RsaError.InvalidPublicKey("modulus too small".to_text());
     assert(e is RsaError.InvalidPublicKey);
 }
 
-@ignore("RsaError variant dispatch trips field-OOB via stub-cascade to autovacuum_pages_api — sister of cross-module record-return field-access defect. Multi-day codegen fix.")  // T5259
 @test
 fn test_rsa_error_malformed_disjoint() {
     let e: RsaError = RsaError.Malformed("x".to_text());
     assert(!(e is RsaError.InvalidPublicKey));
 }
 
-@ignore("RsaError variant dispatch trips field-OOB via stub-cascade to autovacuum_pages_api — sister of cross-module record-return field-access defect. Multi-day codegen fix.")  // T5259
 @test
 fn test_rsa_error_malformed_payload_round_trip() {
     let e: RsaError = RsaError.Malformed("wrong padding".to_text());
