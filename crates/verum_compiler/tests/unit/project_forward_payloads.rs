@@ -199,11 +199,42 @@ fn source_module_missing_tuple_payload_still_reports_e101() {
     assert_missing(source_phase(SUM, true), "Payload");
 }
 
-// The strict oracle is retained: both the original and fixed checker accept
-// this absent owner. Run separately with --ignored; T1677 is not full type-path
-// validation, and T0811 remains open for the qualified-path defect.
 #[test]
-#[ignore = "T0811: unresolved qualified type paths are not validated"]
+fn project_declared_type_components_report_the_missing_name() {
+    for (declaration, missing) in [
+        ("public type Envelope is { item: Absent };", "Absent"),
+        ("public type Envelope is &Absent;", "Absent"),
+        (
+            "public type Boxed<T> is { value: T }; public type Envelope is { item: Boxed<Absent> };",
+            "Absent",
+        ),
+        (
+            "public type Envelope is Empty | Data { item: Absent };",
+            "Absent",
+        ),
+        (
+            "public type Envelope is { item: fixture.typo.Payload };",
+            "fixture.typo.Payload",
+        ),
+    ] {
+        let model = format!("{PAYLOAD}\n{declaration}");
+        assert_missing(project(&model, "Envelope", ""), missing);
+    }
+}
+
+#[test]
+fn project_record_fields_keep_generic_forward_references_and_marker_variants() {
+    assert_clean(project(
+        "public type Envelope is { item: Boxed<Payload> };
+         public type Boxed<T> is { value: T };
+         public type Payload is Closed;
+         fn marker() -> Payload { Payload.Closed }",
+        "Envelope",
+        "",
+    ));
+}
+
+#[test]
 fn project_absent_qualified_owner_does_not_borrow_local_payload() {
     assert_missing(
         project(
@@ -211,7 +242,7 @@ fn project_absent_qualified_owner_does_not_borrow_local_payload() {
             "Envelope",
             "",
         ),
-        "Payload",
+        "absent.Payload",
     );
 }
 

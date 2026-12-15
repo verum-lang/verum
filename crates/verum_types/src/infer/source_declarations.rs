@@ -406,6 +406,13 @@ impl TypeChecker {
                 .map(|(ty, key)| (ty, Some(key)))
                 .ok_or(TypeError::TypeNotFound { name: qualified, span });
         }
+        if let Some(path) = self.source_namespace_type_path(name, span)? {
+            // A namespace selected by this file owns the whole suffix. A
+            // missing member must not bind a homonym in the caller.
+            return self.resolve_qualified_source_type_with_parameter_key(&path, span)?
+                .map(|(ty, key)| (ty, Some(key)))
+                .ok_or(TypeError::TypeNotFound { name: path, span });
+        }
         if let Some((ty, key)) = self.source_mounted_archive_type(head, tail, span)? {
             return Ok((ty, Some(key)));
         }
@@ -509,6 +516,36 @@ impl TypeChecker {
         let (declared, owner) = self.reexport_source_module_for(module, leaf)
             .unwrap_or_else(|| (leaf.into(), module.into()));
         Some(format!("{owner}.{declared}").into())
+    }
+
+    /// Resolve a module mount in the declaring file. The graph builder and
+    /// the type loader must agree about the same source owner, even when no
+    /// archive exists or the importer uses a different namespace alias.
+    pub(super) fn source_namespace_type_path(
+        &self,
+        name: &str,
+        span: Span,
+    ) -> Result<Option<Text>> {
+        let Some((head, tail)) = name.split_once('.') else { return Ok(None); };
+        let mut targets = Set::new();
+        self.visit_declaring_type_mounts(head, |path, kind, _| {
+            if matches!(kind, MountTargetKind::Named) {
+                targets.insert(path);
+            }
+        });
+        let mut targets = targets.into_iter();
+        let Some(path) = targets.next() else { return Ok(None); };
+        if targets.next().is_some() {
+            return Err(TypeError::TypeNotFound { name: name.into(), span });
+        }
+        let registry = self.module_registry.read();
+        let Some(module) = self.get_module_with_path_aliases(&path.to_string(), &registry) else {
+            return Ok(None);
+        };
+        if module.ast.items.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(format!("{}.{tail}", module.path).into()))
     }
 
     fn source_mounted_archive_type(

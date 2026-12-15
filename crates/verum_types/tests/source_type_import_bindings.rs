@@ -504,3 +504,82 @@ fn indexed_receiver_replacement_uses_the_selected_output_independently_of_the_ke
     let linear = check(&format!("{declarations} fn lose(t: &mut Table<Int, Ticket>, next: Ticket) {{ t.replace_at(1, next); }}"), &providers);
     assert!(linear.iter().any(|e| e.contains("overwrite") && e.contains("linear")), "{linear:?}");
 }
+
+#[test]
+fn namespace_payloads_use_the_declaring_files_mount() {
+    let library = [
+        (
+            "fixture.other",
+            "public type Payload is { n: Int }; public type Wrapper<T> is { value: T };",
+        ),
+        ("fixture.foreign", "public type Payload is { n: Bool };"),
+    ];
+    for definition in [
+        "public type Envelope is Empty | Data(api.Payload);",
+        "public type Envelope is { item: api.Wrapper<api.Payload> };",
+        "public type Envelope is api.Payload;",
+    ] {
+        let source = format!("mount fixture.other as api; {definition}");
+        let errors = check(&source, &library);
+        assert!(errors.is_empty(), "{source}: {errors:?}");
+    }
+    let model = "mount fixture.other as api; public type Envelope is Empty | Data(api.Payload);";
+    let deps = [library[0], library[1], ("fixture.model", model)];
+    let valid = "mount fixture.foreign as api; mount fixture.model.Envelope;
+        fn wrap(value: fixture.other.Payload) -> Envelope { Envelope.Data(value) }";
+    let errors = check(valid, &deps);
+    assert!(errors.is_empty(), "{errors:?}");
+    let wrong = check(
+        &valid.replace("fixture.other.Payload", "api.Payload"),
+        &deps,
+    );
+    assert!(wrong.iter().any(|e| e.contains("Mismatch")), "{wrong:?}");
+}
+
+#[test]
+fn missing_namespace_members_cannot_substitute_a_visible_leaf() {
+    let library = [(
+        "fixture.other",
+        "public type Known is (); type Hidden is { n: Int };",
+    )];
+    for path in ["api.Absent", "api.nope.Known", "absent.Known"] {
+        let source = format!(
+            "mount fixture.other as api;
+            public type Absent is {{ n: Int }}; public type Known is {{ n: Int }};
+            public type Envelope is Empty | Data({path});"
+        );
+        let errors = check(&source, &library);
+        assert!(
+            errors.iter().any(|e| e.contains("TypeNotFound")),
+            "{source}: {errors:?}"
+        );
+    }
+    let private = check(
+        "mount fixture.other as api; public type Envelope is { field: api.Hidden };",
+        &library,
+    );
+    assert!(
+        private.iter().any(|e| e.contains("Visibility")),
+        "{private:?}"
+    );
+}
+
+#[test]
+fn a_namespace_mount_uses_the_selected_generic_storage_for_cycles() {
+    for (field, finite) in [("T", false), ("&T", true)] {
+        let provider = format!("public type Slot<T> is {{ item: {field} }};");
+        let model = "mount fixture.other as api; public type Envelope is { item: api.Slot<Envelope> };";
+        let errors = check(
+            "mount fixture.model.Envelope; fn inspect(value: &Envelope) {}",
+            &[("fixture.other", provider.as_str()), ("fixture.model", model)],
+        );
+        if finite {
+            assert!(errors.is_empty(), "{field}: {errors:?}");
+        } else {
+            assert!(
+                errors.iter().any(|error| error.contains("TypeCycle")),
+                "{field}: {errors:?}"
+            );
+        }
+    }
+}

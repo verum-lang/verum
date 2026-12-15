@@ -218,7 +218,9 @@ impl TypeChecker {
         let selected = if let Some(ident) = path.as_ident() {
             self.declaring_source_type_declaration(&ident.name)
         } else {
-            self.qualified_source_declaration(&self.path_to_string(path), span)?
+            let name = self.path_to_string(path);
+            let key = self.source_namespace_type_path(&name, span)?.unwrap_or(name);
+            self.qualified_source_declaration(&key, span)?
                 .and_then(|(_, source)| source)
         };
         if let Some((source, owner)) = selected {
