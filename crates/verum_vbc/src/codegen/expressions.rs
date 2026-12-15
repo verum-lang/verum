@@ -4686,7 +4686,11 @@ impl VbcCodegen {
                         || base == "Byte"
                         || base == "Text"
                         || base.starts_with('&');
-                    if !skip {
+                    if !skip && let Some(method) = self.explicit_deref_reborrow(ref_expr, true)? {
+                        // Keep the owner substitution and mutable borrow together,
+                        // just as for an explicit reborrow of the same place.
+                        Some(self.emit_projection_method(ref_reg, method, None))
+                    } else if !skip {
                         let qualified = format!("{}.deref_mut", base);
                         if self
                             .ctx
@@ -6708,7 +6712,15 @@ impl VbcCodegen {
                     // returns the pointed-to Value), so the resulting
                     // semantics match user expectation: `*m` yields T
                     // for any type that opts into `Deref<Target = T>`.
-                    self.emit_user_deref_value(dest, inner_reg, &deref_qualified);
+                    if let Some(method) = self.explicit_deref_reborrow(inner, false)? {
+                        // A qualified selector alone cannot choose a generic body.
+                        // Preserve the declared application before loading its referent.
+                        let reference = self.emit_projection_method(inner_reg, method, None);
+                        self.ctx.emit(Instruction::Deref { dst: dest, ref_reg: reference });
+                        self.ctx.free_temp(reference);
+                    } else {
+                        self.emit_user_deref_value(dest, inner_reg, &deref_qualified);
+                    }
                     // The gate's binding is now the qualified name and
                     // is USED, above. It used to be the function id, held
                     // only to prove the gate had hit — while the emission

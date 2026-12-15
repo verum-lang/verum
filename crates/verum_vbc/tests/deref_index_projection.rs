@@ -59,6 +59,63 @@ fn execute(module: verum_vbc::VbcModule, expected: i64) {
 }
 
 #[test]
+fn explicit_generic_dereferences_keep_the_selected_projection_after_mono() {
+    use verum_vbc::mono::{MonoPhaseConfig, MonomorphizationPhase, program_instantiations};
+    use verum_vbc::reachability::analyze_with_roots;
+
+    let image = compile(
+        r#"
+type Other<T> is { value: T };
+implement<T> Deref for Other<T> {
+    type Target = T;
+    fn deref(&self) -> &T { &self.value }
+}
+implement<T> DerefMut for Other<T> {
+    fn deref_mut(&mut self) -> &mut T { &mut self.value }
+}
+type Outcome<T> is Hit(T) | Miss;
+fn probe() -> Int {
+    let outcome: Outcome<Guard<Int>> = Hit(Guard { marker: 99, value: 3 });
+    match outcome {
+        Hit(mut guard) => { *guard = 7; *guard },
+        Miss => 0,
+    }
+}
+fn main() -> Int { probe() }
+"#,
+    )
+    .unwrap();
+    let bytes = verum_vbc::serialize::serialize_module(&image).unwrap();
+    let decoded = verum_vbc::deserialize::deserialize_module(&bytes).unwrap();
+    let graph = program_instantiations(&decoded, Some("index_projection.main")).unwrap();
+    let mut phase = MonomorphizationPhase::new(MonoPhaseConfig {
+        use_cache: false,
+        use_stdlib: false,
+        ..MonoPhaseConfig::default()
+    });
+    let linked = phase.execute(decoded, &graph).unwrap().module;
+    let entry = linked.find_function_by_name("index_projection.main").unwrap();
+    let reached = analyze_with_roots(&linked, &[entry.0]).unwrap();
+    for method in ["deref", "deref_mut"] {
+        let guard = format!("index_projection.Guard.{method}");
+        let other = format!("index_projection.Other.{method}");
+        let target = linked.find_function_by_name(&guard).unwrap();
+        let other = linked.find_function_by_name(&other).unwrap();
+        let selected = linked
+            .specialized_function_id(target, &[verum_vbc::types::TypeRef::Concrete(
+                verum_vbc::types::TypeId::INT,
+            )])
+            .expect("operator must retain the generic receiver application");
+        assert!(reached.reachable_ids.contains(&selected.0));
+        assert!(!reached.called_method_names.contains(method));
+        assert!(!reached.reachable_ids.contains(&other.0));
+        let both = analyze_with_roots(&linked, &[entry.0, other.0]).unwrap();
+        assert!(both.reachable_ids.contains(&other.0));
+    }
+    execute(linked, 7);
+}
+
+#[test]
 fn read_follows_the_declared_target_before_projecting_the_element_field() {
     value(
         r#"
