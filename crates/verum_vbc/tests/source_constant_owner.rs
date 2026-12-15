@@ -228,28 +228,124 @@ fn syscall_constants_remain_distinct_when_compiled_from_their_declarations() {
     });
     let module = VbcCodegen::new().compile_module(&ast).unwrap();
     let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
-    check_syscall_constants(verum_vbc::deserialize::deserialize_module(&bytes).unwrap());
+    check_syscall_constants(
+        verum_vbc::deserialize::deserialize_module(&bytes).unwrap(),
+        "core.sys.linux.syscall",
+        SYSCALL_CONSTANTS,
+    );
 }
 
 #[test]
 #[ignore = "requires the freshly built VERUM_TEST_FROZEN_STDLIB archive"]
 fn published_syscall_constants_execute_from_distinct_declared_accessors() {
-    let path = std::env::var_os("VERUM_TEST_FROZEN_STDLIB").expect("fresh stdlib archive path");
-    let archive = verum_vbc::archive::read_archive_from_file(path).unwrap();
-    check_syscall_constants(archive.load_module("core.sys.linux").unwrap());
+    let path = std::path::PathBuf::from(
+        std::env::var_os("VERUM_TEST_FROZEN_STDLIB").expect("fresh stdlib archive path"),
+    );
+    let receipt = std::fs::read_to_string(path.with_added_extension("receipt")).unwrap();
+    let bytes = std::fs::read(path).unwrap();
+    let archive = verum_vbc::archive::read_archive(std::io::Cursor::new(&bytes)).unwrap();
+    let owner = published_owner(&receipt, blake3::hash(&bytes), &archive.module_names_ordered())
+        .expect("archive, receipt and declared platform must agree");
+    let module = archive.load_module(owner.section).unwrap();
+    check_syscall_constants(module, owner.path, owner.constants);
 }
 
-fn check_syscall_constants(module: verum_vbc::module::VbcModule) {
+struct ConstantOwner {
+    section: &'static str,
+    path: &'static str,
+    constants: &'static [(&'static str, i64)],
+}
+
+const LINUX: ConstantOwner = ConstantOwner {
+    section: "core.sys.linux",
+    path: "core.sys.linux.syscall",
+    constants: SYSCALL_CONSTANTS,
+};
+
+const DARWIN: ConstantOwner = ConstantOwner {
+    section: "core.sys.darwin",
+    path: "core.sys.darwin.libsystem",
+    constants: &[
+        ("O_RDONLY", 0),
+        ("O_WRONLY", 1),
+        ("O_RDWR", 2),
+        ("O_NONBLOCK", 4),
+        ("O_APPEND", 8),
+        ("O_CREAT", 0x0200),
+        ("O_TRUNC", 0x0400),
+        ("O_EXCL", 0x0800),
+        ("O_CLOEXEC", 0x1000000),
+    ],
+};
+
+// A missing target section must fail even when another platform's
+// constants happen to be available. Cross-compiled archives are valid.
+fn published_owner(
+    receipt: &str,
+    digest: blake3::Hash,
+    sections: &[&str],
+) -> Result<ConstantOwner, &'static str> {
+    use verum_ast::cfg::TargetConfig;
+
+    let mut targets = receipt.lines().filter_map(|line| line.strip_prefix("target="));
+    let target = targets.next().ok_or("missing target")?;
+    let mut archives = receipt.lines().filter_map(|line| line.strip_prefix("archive="));
+    if receipt.lines().next() != Some("verum-stdlib-bake-v2")
+        || targets.next().is_some()
+        || archives.next() != Some(digest.to_hex().as_str())
+        || archives.next().is_some()
+    {
+        return Err("ambiguous or mismatched archive receipt");
+    }
+    TargetConfig::check_source_target(target)?;
+    let (owner, other) = match TargetConfig::for_target(target).target_os.as_str() {
+        "linux" => (LINUX, DARWIN),
+        "macos" => (DARWIN, LINUX),
+        _ => return Err("no syscall constant fixture for this target"),
+    };
+    if sections.iter().filter(|&&name| name == owner.section).count() != 1
+        || sections.contains(&other.section)
+    {
+        return Err("unexpected platform section");
+    }
+    Ok(owner)
+}
+
+#[test]
+fn published_constants_require_the_unique_section_of_the_attested_target() {
+    let digest = blake3::hash(b"test archive");
+    for (target, selected, other) in [
+        ("x86_64-unknown-linux-gnu", LINUX, DARWIN),
+        ("aarch64-apple-darwin", DARWIN, LINUX),
+    ] {
+        let receipt = format!("verum-stdlib-bake-v2\ntarget={target}\narchive={digest}\n");
+        let sections = [selected.section];
+        assert_eq!(published_owner(&receipt, digest, &sections).unwrap().path, selected.path);
+        for invalid in [&[][..], &[other.section], &[selected.section, other.section], &[selected.section; 2]] {
+            assert!(published_owner(&receipt, digest, invalid).is_err());
+        }
+        let duplicate = format!("{receipt}target={target}\n");
+        assert!(published_owner(&duplicate, digest, &sections).is_err());
+        assert!(published_owner(&receipt, blake3::hash(b"other"), &sections).is_err());
+    }
+}
+
+fn check_syscall_constants(
+    module: verum_vbc::module::VbcModule,
+    owner: &str,
+    constants: &[(&str, i64)],
+) {
     let module = Arc::new(module);
     let mut interpreter = Interpreter::new(module.clone());
-    let mut ids = std::collections::HashSet::new();
-    for &(name, expected) in SYSCALL_CONSTANTS {
-        let qualified = format!("core.sys.linux.syscall.{name}");
+    let mut ids = verum_common::Set::new();
+    for &(name, expected) in constants {
+        let qualified = format!("{owner}.{name}");
         let mut matches = module.functions.iter().filter(|f| module.get_string(f.name) == Some(&qualified));
         let accessor = matches.next().unwrap_or_else(|| panic!("missing {qualified}"));
         assert!(matches.next().is_none(), "multiple {qualified} accessors");
         assert!(accessor.is_const && ids.insert(accessor.id), "invalid {qualified} slot");
         let entry = module.find_function_by_name(&qualified).unwrap();
+        assert_eq!(entry, accessor.id, "{qualified}");
         let value = interpreter.execute_function(entry).unwrap();
         assert!(value.is_int(), "{qualified}: {value:?} at {entry:?} (descriptor {:?})", accessor.id);
         assert_eq!(value.as_i64(), expected, "{qualified}");
