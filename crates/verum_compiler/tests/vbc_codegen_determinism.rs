@@ -1,33 +1,11 @@
-//! Determinism contract for the VBC bytecode emission pipeline.
-//!
-//! Compiles the same fixed Verum source twice in a row inside a single
-//! process and asserts the resulting bytecode is byte-identical. Without
-//! this guardrail, any new HashMap iteration inserted into the codegen
-//! pipeline would silently leak Rust's per-process random hasher seed
-//! into FunctionId / TypeId assignment, producing the symptom matrix
-//! that motivated commits 0723ad43 + 82303f94 (task #143):
-//!
-//!  * `method 'X.Y' not found on value`
-//!  * `Null pointer dereference`
-//!  * `Division by zero`
-//!  * `field index N (offset M) exceeds object data size K`
-//!
-//! Each of those happens when the runtime resolves a function-id /
-//! variant-tag / field-offset that was assigned to a *different* symbol
-//! in the run that produced the bytecode — which is exactly what
-//! non-deterministic iteration causes.
-//!
-//! Mechanism: spawn the same vtest invocation twice, compare the
-//! exit-code-and-stderr signature. If the underlying bytecode differs
-//! between runs, the panic surface (or the absence of panic) differs
-//! too.
-//!
-//! Why two child-processes rather than two in-process compiles: each
-//! process gets a fresh random hasher seed. In-process repeats reuse
-//! the same seed and would fail to detect HashMap-iteration leaks.
+//! Compare all emitted VBC instruction bytes after two independent,
+//! successful compilations and executions against the same archive.
+#[path = "support/archive_client.rs"]
+mod archive_client;
 
-use std::path::PathBuf;
-use std::process::Command;
+use std::{fs, io::Write, path::Path, process::Command, sync::Arc};
+use verum_common::{List, Text};
+use verum_vbc::interpreter::Interpreter;
 
 /// Fixture A — record type, while loop, assert_eq.
 ///
@@ -36,13 +14,8 @@ use std::process::Command;
 /// function lookups, generic monomorphisation around a small
 /// composite record.
 const FIXTURE_RECORD_LOOP: &str = r#"
-// @test: typecheck-pass
-// @tier: 0
-// @level: L0
-// @timeout: 10000
-// @expected-exit: 0
-
-mount base.{Bool, Int64, Text};
+module app;
+mount core.prelude.*;
 mount core.collections.list.{List};
 
 public type Pair is { fst: Int64, snd: Text };
@@ -62,11 +35,12 @@ public fn sum_first_n(n: Int64) -> Int64 {
     acc
 }
 
-fn main() {
+fn main() -> Int {
     let p = make(7 as Int64);
     assert_eq(p.fst, 7 as Int64);
     assert(p.snd == "v".clone());
     assert_eq(sum_first_n(5 as Int64), 10 as Int64);
+    23
 }
 "#;
 
@@ -79,13 +53,8 @@ fn main() {
 /// pattern matching → "field index N OOB" or "Unknown variant
 /// constructor 'V4'" — both stochastic across runs.
 const FIXTURE_VARIANT_DISAMBIG: &str = r#"
-// @test: typecheck-pass
-// @tier: 0
-// @level: L0
-// @timeout: 10000
-// @expected-exit: 0
-
-mount base.{Bool, Int64};
+module app;
+mount core.prelude.*;
 
 public type Inner is { p: Int64 };
 
@@ -106,11 +75,12 @@ public fn mac_port(m: Mac) -> Int64 {
     }
 }
 
-fn main() {
+fn main() -> Int {
     let n: Net = V4(Inner { p: 80 as Int64 });
     let m: Mac = V4(Inner { p: 22 as Int64 });
     assert_eq(net_port(n), 80 as Int64);
     assert_eq(mac_port(m), 22 as Int64);
+    23
 }
 "#;
 
@@ -123,13 +93,8 @@ fn main() {
 /// sometimes resolve the wrong `unwrap` and either silently corrupt
 /// the value or panic with the wrong message.
 const FIXTURE_METHOD_DISPATCH: &str = r#"
-// @test: typecheck-pass
-// @tier: 0
-// @level: L0
-// @timeout: 10000
-// @expected-exit: 0
-
-mount base.{Bool, Int64};
+module app;
+mount core.prelude.*;
 mount core.base.maybe.{Maybe};
 mount core.base.result.{Result};
 
@@ -143,9 +108,10 @@ public fn triple_ok(x: Int64) -> Int64 {
     r.unwrap() + r.unwrap() + r.unwrap()
 }
 
-fn main() {
+fn main() -> Int {
     assert_eq(double_some(5 as Int64), 10 as Int64);
     assert_eq(triple_ok(7 as Int64), 21 as Int64);
+    23
 }
 "#;
 
@@ -158,13 +124,8 @@ fn main() {
 /// later misresolving when the list iterator dispatched on the
 /// inner pair's `.fst` field.
 const FIXTURE_GENERIC_MONO: &str = r#"
-// @test: typecheck-pass
-// @tier: 0
-// @level: L0
-// @timeout: 10000
-// @expected-exit: 0
-
-mount base.{Bool, Int64};
+module app;
+mount core.prelude.*;
 mount core.base.maybe.{Maybe};
 mount core.collections.list.{List};
 
@@ -196,155 +157,118 @@ public fn sum_first(xs_opt: Maybe<List<Cell>>) -> Int64 {
     }
 }
 
-fn main() {
+fn main() -> Int {
     let m = build(4 as Int64);
     // Sum of fst over Cells {0,1,2,3} = 0+1+2+3 = 6.
     assert_eq(sum_first(m), 6 as Int64);
+    23
 }
 "#;
 
 /// All fixtures the determinism contract pins. Each is run in two
 /// separate vtest subprocesses with a wiped disk-cache; the
 /// (exit_code, stderr) tuple must match across runs.
-const FIXTURES: &[(&str, &str)] = &[
-    ("record_loop", FIXTURE_RECORD_LOOP),
-    ("variant_disambig", FIXTURE_VARIANT_DISAMBIG),
-    ("method_dispatch", FIXTURE_METHOD_DISPATCH),
-    ("generic_mono", FIXTURE_GENERIC_MONO),
-];
 
-/// Locate the workspace root containing core/ and target/release/vtest.
-fn workspace_root() -> PathBuf {
-    let crate_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    for ancestor in crate_dir.ancestors() {
-        if ancestor.join("target/release/vtest").is_file() {
-            return ancestor.to_path_buf();
-        }
-    }
-    panic!(
-        "workspace root with target/release/vtest not found from {}",
-        crate_dir.display()
-    );
+// Each process allocates fresh symbol tables. A failing compiler, empty
+// result or invalid program cannot serve as a reference for the next run.
+const CHILD: &str = "VERUM_TEST_EMIT_TO";
+
+fn emit_and_execute(source: &str, path: &Path) {
+    let module = archive_client::compile_from_archive(source);
+    let main = module
+        .find_function_by_name("app.main")
+        .expect("client entry");
+    assert!(module.get_function(main).unwrap().bytecode_length > 0);
+    let module = Arc::new(module);
+    let mut vm = Interpreter::try_new_validated(Arc::clone(&module)).unwrap();
+    vm.run_global_ctors().unwrap();
+    let answer = vm.execute_function(main).expect("client assertions");
+    assert_eq!(answer.try_as_i64(), Some(23));
+    fs::File::create_new(path)
+        .unwrap()
+        .write_all(&module.bytecode)
+        .unwrap();
 }
 
-/// Run vtest on the fixture and capture (exit_code, stderr). We use
-/// stderr alone — stdout from successful runs is the same VCS report
-/// boilerplate, while stderr carries the panic message that varied
-/// run-to-run before the determinism fix.
-fn run_once(fixture_path: &std::path::Path) -> (Option<i32>, String) {
-    let root = workspace_root();
-    let vtest = root.join("target/release/vtest");
-    let output = Command::new(&vtest)
-        .args(["run", fixture_path.to_str().unwrap()])
-        .current_dir(&root)
+fn run_once(case: &str) -> List<u8> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("client.bytecode");
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", case, "--test-threads=1", "--nocapture"])
+        .env(CHILD, &path)
         .output()
-        .expect("failed to run vtest");
-    (
-        output.status.code(),
-        String::from_utf8_lossy(&output.stderr).into_owned(),
-    )
-}
-
-/// Wipe the on-disk stdlib cache so each subprocess starts from
-/// the same state (no short-circuit through a previously-saved
-/// registry).
-fn wipe_disk_cache(root: &std::path::Path) {
-    let _ = std::fs::remove_dir_all(root.join("target/.verum-cache"));
-}
-
-/// Drive one fixture through the contract: compile twice in
-/// separate processes with the disk-cache wiped between runs,
-/// assert (exit_code, normalised_stderr) matches.
-///
-/// `name` is used as the fixture file's basename and for failure
-/// reporting.
-fn run_determinism_contract(name: &str, source: &str) {
-    let root = workspace_root();
-
-    // Drop the fixture into the VCS specs tree as a typecheck-pass smoke
-    // so vtest's normal driver picks it up without any custom plumbing.
-    let dir = root.join("vcs/specs/L0-critical/_determinism");
-    std::fs::create_dir_all(&dir).expect("create fixture dir");
-    let fixture = dir.join(format!("codegen_determinism_{name}.vr"));
-    std::fs::write(&fixture, source).expect("write fixture");
-
-    wipe_disk_cache(&root);
-    let (code_a, err_a) = run_once(&fixture);
-
-    wipe_disk_cache(&root);
-    let (code_b, err_b) = run_once(&fixture);
-
-    let _ = std::fs::remove_file(&fixture);
-    // dir cleanup deferred — sibling fixtures may still occupy it
-    // when tests run in parallel (`cargo test` default).
-
-    assert_eq!(
-        code_a, code_b,
-        "[{name}] VBC compilation is non-deterministic — exit codes differ between runs:\n\
-         run A: {:?}\n\
-         run B: {:?}\n\
-         If a HashMap iteration was recently added to the codegen path, sort \
-         it by a stable key (function-id / module path / name).  See commit \
-         0723ad43 + 82303f94 for prior fixes.",
-        code_a, code_b,
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{case} failed ({})\n{}\n{}",
+        output.status,
+        Text::from_utf8_lossy(&output.stdout),
+        Text::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(
-        normalise_stderr(&err_a),
-        normalise_stderr(&err_b),
-        "[{name}] VBC compilation is non-deterministic — stderr differs between runs:\n\
-         --- run A ---\n{}\n--- run B ---\n{}",
-        err_a,
-        err_b,
-    );
+    fs::read(path)
+        .expect("the selected child must emit its own bytecode")
+        .into()
 }
 
-#[test]
-#[ignore = "requires built target/release/vtest; run with --ignored"]
-fn vbc_bytecode_emission_is_deterministic_across_runs() {
-    // Run every fixture in the contract. Each probes a distinct
-    // historical non-determinism vector — see the const docs above.
-    for (name, source) in FIXTURES {
-        run_determinism_contract(name, source);
+fn difference(a: &[u8], b: &[u8]) -> Option<usize> {
+    if a.is_empty() || b.is_empty() {
+        return Some(0);
     }
+    a.iter()
+        .zip(b)
+        .position(|(x, y)| x != y)
+        .or_else(|| (a.len() != b.len()).then_some(a.len().min(b.len())))
+}
 
-    // Final cleanup: remove the fixture directory if empty.
-    let root = workspace_root();
-    let dir = root.join("vcs/specs/L0-critical/_determinism");
-    let _ = std::fs::remove_dir(&dir);
+fn run_determinism_contract(case: &str, source: &str) {
+    if let Some(path) = std::env::var_os(CHILD) {
+        emit_and_execute(source, Path::new(&path));
+        return;
+    }
+    let first = run_once(case);
+    let second = run_once(case);
+    if let Some(offset) = difference(&first, &second) {
+        panic!(
+            "{case} has differing or missing bytecode at {offset} (lengths {} and {}): {:?} vs {:?}",
+            first.len(),
+            second.len(),
+            first.get(offset),
+            second.get(offset)
+        );
+    }
 }
 
 #[test]
-#[ignore = "requires built target/release/vtest; run with --ignored"]
+fn comparison_rejects_empty_truncated_and_mutated_emissions() {
+    assert_eq!(difference(&[], &[]), Some(0));
+    assert_eq!(difference(&[1, 2], &[1]), Some(1));
+    assert_eq!(difference(&[1], &[1, 2]), Some(1));
+    assert_eq!(difference(&[1, 2, 3], &[1, 9, 3]), Some(1));
+    assert_eq!(difference(&[1, 2, 3], &[1, 2, 3]), None);
+}
+
+#[test]
 fn vbc_record_loop_is_deterministic() {
-    run_determinism_contract("record_loop", FIXTURE_RECORD_LOOP);
+    run_determinism_contract("vbc_record_loop_is_deterministic", FIXTURE_RECORD_LOOP);
 }
 
 #[test]
-#[ignore = "requires built target/release/vtest; run with --ignored"]
 fn vbc_variant_disambig_is_deterministic() {
-    run_determinism_contract("variant_disambig", FIXTURE_VARIANT_DISAMBIG);
+    run_determinism_contract(
+        "vbc_variant_disambig_is_deterministic",
+        FIXTURE_VARIANT_DISAMBIG,
+    );
 }
 
 #[test]
-#[ignore = "requires built target/release/vtest; run with --ignored"]
 fn vbc_method_dispatch_is_deterministic() {
-    run_determinism_contract("method_dispatch", FIXTURE_METHOD_DISPATCH);
+    run_determinism_contract(
+        "vbc_method_dispatch_is_deterministic",
+        FIXTURE_METHOD_DISPATCH,
+    );
 }
 
 #[test]
-#[ignore = "requires built target/release/vtest; run with --ignored"]
 fn vbc_generic_mono_is_deterministic() {
-    run_determinism_contract("generic_mono", FIXTURE_GENERIC_MONO);
-}
-
-/// Strip non-deterministic-by-design lines (timestamps, durations, etc.)
-/// from the stderr capture so the comparison only flags real bytecode
-/// drift.
-fn normalise_stderr(s: &str) -> String {
-    s.lines()
-        .filter(|line| {
-            !(line.contains("Date:") || line.contains("Duration:") || line.contains("[")) // strips ANSI INFO/WARN lines
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+    run_determinism_contract("vbc_generic_mono_is_deterministic", FIXTURE_GENERIC_MONO);
 }

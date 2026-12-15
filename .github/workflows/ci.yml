@@ -822,12 +822,22 @@ jobs:
         run: |
           set -euo pipefail
           log="$RUNNER_TEMP/stdlib-archive-execution.log"
-          cargo test --locked --release -p verum_compiler --test stdlib_archive_execution -- \
+          cargo test --locked --release -p verum_compiler --test stdlib_archive_execution --test vbc_codegen_determinism -- \
             --test-threads=1 --color never | tee "$log"
           for case_name in archived_function_ids_are_unique_within_each_module \
             composed_simplex_actions_execute_from_the_published_archive \
             shell_child_polls_both_pipes_and_consumes_its_exit_status \
-            pool_methods_pass_the_session_declaration_to_the_error_mapping_call
+            pool_methods_pass_the_session_declaration_to_the_error_mapping_call \
+            vbc_record_loop_is_deterministic \
+            vbc_variant_disambig_is_deterministic \
+            vbc_method_dispatch_is_deterministic \
+            vbc_generic_mono_is_deterministic \
+            comparison_rejects_empty_truncated_and_mutated_emissions \
+            theory_rpc_preserves_claims_mappings_and_rejected_state \
+            weft_overload_sends_the_complete_http_response \
+            websocket_bind_shares_one_non_clone_handler_across_sessions \
+            supervisor_acknowledges_each_child_generation_before_shutdown \
+            imported_future_constructor_retains_its_hidden_poll_signature
           do
             grep -Fx "test $case_name ... ok" "$log"
           done

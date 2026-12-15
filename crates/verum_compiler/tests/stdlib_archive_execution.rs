@@ -1,15 +1,16 @@
 //! Release-gate checks against the chosen serialized stdlib and its bytecode.
-use std::{borrow::Cow, sync::Arc};
+#[path = "support/archive_client.rs"]
+mod archive_client;
+use archive_client::{compile_from_archive, selected_archive};
+use std::sync::Arc;
 use verum_compiler::archive_ctx_loader::ArchiveCtxCache;
 use verum_fast_parser::Parser;
 use verum_vbc::{
-    archive::{VbcArchive, read_archive_from_file},
     codegen::{CodegenConfig, ItemFailurePolicy, VbcCodegen},
     interpreter::Interpreter,
 };
 
 #[test]
-#[ignore = "T5312: unresolved callable references fail validation before execution"]
 fn theory_rpc_preserves_claims_mappings_and_rejected_state() {
     let program = concat!(
         "module app;\n",
@@ -146,7 +147,6 @@ fn explicit_and_propagated_returns_release_inferred_lock_guards() {
 }
 
 #[test]
-#[ignore = "T5314: execution assembly must resolve archive references and scalar Clone"]
 fn weft_overload_sends_the_complete_http_response() {
     use verum_common::runtime_diagnostics::AsyncTaskStatus;
 
@@ -170,7 +170,6 @@ fn weft_overload_sends_the_complete_http_response() {
 }
 
 #[test]
-#[ignore = "T5297: linked pointer read disagrees with typed destruction"]
 fn websocket_bind_shares_one_non_clone_handler_across_sessions() {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{TcpListener, TcpStream};
@@ -595,38 +594,13 @@ fn shell_child_polls_both_pipes_and_consumes_its_exit_status() {
     assert_eq!(execute_from_archive(source), 7 * 65536 + 65 * 256 + 66);
 }
 
-/// Honor an explicit artifact even when it is invalid. Only an absent
-/// override selects the same verified pair used by the distributed CLI.
-fn selected_archive() -> Cow<'static, VbcArchive> {
-    match std::env::var_os("VERUM_TEST_FROZEN_STDLIB") {
-        Some(path) => Cow::Owned(read_archive_from_file(path).expect("read selected .vbca")),
-        None => Cow::Borrowed(
-            verum_compiler::embedded_stdlib_vbc::get_runtime_archive()
-                .expect("missing embedded stdlib archive"),
-        ),
-    }
-}
-
-fn compile_from_archive(source: &str) -> verum_vbc::module::VbcModule {
-    let archive = selected_archive();
-    let app = Parser::new(source).parse_module().unwrap();
-    let mut codegen = VbcCodegen::with_config(CodegenConfig::new("app"));
-    ArchiveCtxCache::new(&archive).apply_lazy_with_types(&mut codegen, &app, &[]).expect("valid archive");
-    codegen.collect_unit_declarations(&[&app]).unwrap();
-    codegen.resolve_pending_imports();
-    codegen
-        .compile_unit_items(&[&app], ItemFailurePolicy::Strict)
-        .unwrap();
-    codegen.finalize_module_from_state().unwrap()
-}
-
 fn execute_from_archive(source: &str) -> i64 {
     execute_main(compile_from_archive(source))
 }
 
 fn execute_main(module: verum_vbc::module::VbcModule) -> i64 {
     let main = module.find_function_by_name("app.main").unwrap();
-    let mut vm = Interpreter::new(Arc::new(module));
+    let mut vm = Interpreter::try_new_validated(Arc::new(module)).unwrap();
     vm.run_global_ctors().unwrap();
     vm.execute_function(main).unwrap().try_as_i64().expect("integer result")
 }
