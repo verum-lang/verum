@@ -802,3 +802,187 @@ fn a_loaded_field_can_supply_its_retained_address_only_with_write_permission() {
         assert_eq!(result.substitute(&[], 0), R::Unknown);
     }
 }
+
+#[test]
+fn shared_object_reads_must_precede_effects_on_every_edge() {
+    use verum_vbc::instruction::RegRange;
+    let ast = verum_fast_parser::Parser::new(
+        "fn access(items: &List<Int>, index: Int) -> Int { items[index] }",
+    )
+    .parse_module()
+    .unwrap();
+    let mut module = verum_vbc::codegen::VbcCodegen::new()
+        .compile_module(&ast)
+        .unwrap();
+    let id = module.find_function_by_name("access").unwrap();
+    let calls = Map::from_iter([(id.0, List::new())]);
+    let sites = Map::from_iter([(
+        id.0,
+        List::from_iter([ReferenceSite {
+            instruction: 4,
+            kind: ReferenceSiteKind::ValueInput(2),
+            anchor: None,
+        }]),
+    )]);
+    let effect = I::Call {
+        dst: Reg(5),
+        func_id: 99,
+        args: RegRange::new(Reg(0), 0),
+    };
+    for (before, latch, early) in [
+        (I::Nop, I::Nop, true),
+        (effect.clone(), I::Nop, false),
+        (
+            I::Nop,
+            I::JmpIf {
+                cond: Reg(1),
+                offset: -3,
+            },
+            false,
+        ),
+    ] {
+        module.get_function_mut(id).unwrap().instructions = Some(vec![
+            I::Mov {
+                dst: Reg(2),
+                src: Reg(0),
+            },
+            I::JmpIf {
+                cond: Reg(1),
+                offset: 2,
+            },
+            before,
+            I::GetF {
+                dst: Reg(3),
+                obj: Reg(2),
+                field_idx: 0,
+            },
+            I::GetE {
+                dst: Reg(4),
+                arr: Reg(2),
+                idx: Reg(1),
+            },
+            effect.clone(),
+            latch,
+            I::Ret { value: Reg(4) },
+        ]);
+        let facts = Analysis::new(&module, &calls, &sites).body(id);
+        assert_eq!(facts.parameter_uses[0], 1);
+        assert!(facts.may_write);
+        assert_eq!(facts.entry_reads[0], early);
+        let unmarked = Analysis::new(&module, &calls, &Map::new()).body(id);
+        assert_ne!(unmarked.parameter_uses[0], 1);
+        assert!(!unmarked.entry_reads[0]);
+    }
+}
+
+#[test]
+fn a_terminal_arm_needs_a_chain_of_selected_nonreturning_bodies() {
+    use verum_llvm::context::Context;
+    use verum_vbc::instruction::RegRange;
+    let ast = verum_fast_parser::Parser::new(
+        "fn stop() -> Never { panic(\"stop\") } fn relay() -> Never { stop() }
+         fn choose(flag: Bool, x: Int) -> Int { if flag { stop() } else { x } }
+         fn read(items: &List<Int>) -> Int { items[0] }",
+    )
+    .parse_module()
+    .unwrap();
+    let mut module = verum_vbc::codegen::VbcCodegen::new()
+        .compile_module(&ast)
+        .unwrap();
+    let stop = module.find_function_by_name("stop").unwrap();
+    let relay = module.find_function_by_name("relay").unwrap();
+    let choose = module.find_function_by_name("choose").unwrap();
+    let call = |id: FunctionId, dst| I::Call {
+        dst: Reg(dst),
+        func_id: id.0,
+        args: RegRange::new(Reg(0), 0),
+    };
+    module.get_function_mut(relay).unwrap().instructions =
+        Some(vec![call(stop, 0), I::Ret { value: Reg(0) }]);
+    module.get_function_mut(choose).unwrap().instructions = Some(vec![
+        I::JmpIf {
+            cond: Reg(0),
+            offset: 2,
+        },
+        I::Ret { value: Reg(1) },
+        call(relay, 2),
+        I::Ret { value: Reg(2) },
+    ]);
+    let context = Context::create();
+    let native = context.create_module("terminal_arm");
+    let signature = context.i8_type().fn_type(&[], false);
+    let caller = native.add_function("caller", signature, None);
+    let bridge = native.add_function("bridge", signature, None);
+    let leaf = native.add_function("leaf", signature, None);
+    let builder = context.create_builder();
+    let receipt = |f, target, instruction, destination| {
+        builder.position_at_end(context.append_basic_block(f, "entry"));
+        let call = builder.build_call(target, &[], "result").unwrap();
+        builder.build_unreachable().unwrap();
+        NativeCallReceipt {
+            instruction,
+            destination,
+            call,
+            arguments: List::new(),
+            result: None,
+            result_view: ResultView::Opaque,
+        }
+    };
+    let first = receipt(caller, bridge, 2, 2);
+    let second = receipt(bridge, leaf, 0, 0);
+    for (terminal, selected, duplicate, preserved) in [
+        (I::Panic { message_id: 0 }, true, false, true),
+        (I::Panic { message_id: 0 }, false, false, false),
+        (I::Panic { message_id: 0 }, true, true, false),
+        (I::RetV, true, false, false),
+        (I::Nop, true, false, false),
+    ] {
+        module.get_function_mut(stop).unwrap().instructions = Some(vec![terminal]);
+        let mut edge = List::new();
+        if selected {
+            edge.push((stop.0, second.clone()));
+        }
+        if duplicate {
+            edge.push((stop.0, second.clone()));
+        }
+        let calls = Map::from_iter([
+            (choose.0, List::from_iter([(relay.0, first.clone())])),
+            (relay.0, edge),
+            (stop.0, List::new()),
+        ]);
+        let facts = Analysis::new(&module, &calls, &Map::new()).body(choose);
+        assert_eq!(matches!(facts.result, R::Parameter(1, _)), preserved);
+    }
+
+    // The panic still reaches a protected handler. A read-only callee
+    // cannot undo an earlier possible mutation on the exceptional edge.
+    module.get_function_mut(stop).unwrap().instructions = Some(vec![I::Panic { message_id: 0 }]);
+    let read = module.find_function_by_name("read").unwrap();
+    let reader = native.add_function("reader", signature, None);
+    let calls = Map::from_iter([
+        (
+            read.0,
+            List::from_iter([(relay.0, receipt(reader, bridge, 2, 2))]),
+        ),
+        (relay.0, List::from_iter([(stop.0, second)])),
+        (stop.0, List::new()),
+    ]);
+    for (before, early) in [(I::Nop, true), (call(FunctionId(99), 3), false)] {
+        module.get_function_mut(read).unwrap().instructions = Some(vec![
+            before,
+            I::TryBegin { handler_offset: 4 },
+            call(relay, 2),
+            I::TryEnd,
+            I::Ret { value: Reg(2) },
+            I::GetF {
+                dst: Reg(3),
+                obj: Reg(0),
+                field_idx: 0,
+            },
+            I::Ret { value: Reg(3) },
+        ]);
+        let facts = Analysis::new(&module, &calls, &Map::new()).body(read);
+        assert_eq!(facts.parameter_uses[0], 1);
+        assert_eq!(facts.entry_reads[0], early);
+    }
+}

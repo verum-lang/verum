@@ -264,6 +264,11 @@ pub(super) struct BodyFacts {
     /// A loaded word is only a candidate until its exact address operand is checked.
     projected_inputs: SelectedArguments<u16>,
     pub may_write: bool,
+    /// True only for direct object reads preceding any possible mutation
+    /// of the shared cell on every incoming path.
+    entry_reads: List<bool>,
+    /// A selected Never body with no reachable normal return.
+    no_normal_return: bool,
 }
 impl BodyFacts {
     fn unknown(_count: usize) -> Self {
@@ -278,11 +283,14 @@ impl BodyFacts {
             receiving_cells: Map::new(),
             projected_inputs: Map::new(),
             may_write: true,
+            entry_reads: List::new(),
+            no_normal_return: false,
         }
     }
 }
 #[derive(Clone, Default, PartialEq, Eq)]
 struct State {
+    after_write: bool,
     registers: Map<u16, R>,
     objects: Map<usize, R>,
     guards: List<(R, u32)>,
@@ -401,7 +409,10 @@ impl State {
         self.guards.clear();
     }
     fn join(&self, other: &Self) -> Self {
-        let mut result = Self::default();
+        let mut result = Self {
+            after_write: self.after_write || other.after_write,
+            ..Self::default()
+        };
         for (&reg, value) in &self.registers {
             let joined = self.materialize(value, 0).join(&other.value(Reg(reg)));
             if joined != R::Unknown {
@@ -738,7 +749,10 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
         let mut private_foreign_spills = Map::new();
         let mut receiving_cells: SelectedArguments<mixed_inputs::Incoming> = Map::new();
         let mut projected_inputs: SelectedArguments<u16> = Map::new();
-        let mut may_write = false;
+        let mut any_write = false;
+        let mut entry_reads = List::from_elem(true, fd.params.len());
+        let mut fallthrough = false;
+        let mut multiple_calls = Set::new();
         let sites: Map<usize, List<ReferenceSiteKind>> = self
             .sites
             .get(&instance)
@@ -760,8 +774,8 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
             if sites.get(&call.instruction).is_some_and(|markers|
                 markers.iter().any(|marker| matches!(marker, ReferenceSiteKind::ObjectMethodArms { .. }))) {
                 object_calls.entry(call.instruction).or_default().push((*id, call.clone()));
-            } else {
-                calls.insert(call.instruction, (*id, call.clone()));
+            } else if calls.insert(call.instruction, (*id, call.clone())).is_some() {
+                multiple_calls.insert(call.instruction);
             }
         }
         while let Some((pc, mut state)) = pending.pop_first() {
@@ -798,6 +812,7 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                 // possible input identities and completed element reads. Heap
                 // and variant facts do not cross this exceptional edge.
                 edges.push((handler, State {
+                    after_write: state.after_write,
                     parameter_origins: state.parameter_origins.clone(),
                     registers: state.registers.iter().filter_map(|(&reg, fact)|
                         (*fact == R::LoadedElement).then_some((reg, R::LoadedElement))
@@ -806,6 +821,7 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                 }));
             }
             let mut next = true;
+            let mut may_write = false;
             let mut write: Option<(Reg, R)> = None;
             let mut written_cell = Some(false);
             let mut written_origin = None;
@@ -816,6 +832,12 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                 if let Some(origins) = state.parameter_origins.get(&reg.0) {
                     for &origin in origins {
                         parameter_uses[usize::from(origin)] |= demand;
+                        // A later element copy or destructor can run user code.
+                        // It cannot change a read which has already finished.
+                        // Do not extend this to forwarding or indirect uses.
+                        entry_reads[usize::from(origin)] &= !state.after_write
+                            && demand == 1 && matches!(instruction,
+                                I::GetF { .. } | I::GetE { .. } | I::Len { .. });
                     }
                 }
                 // A borrowed pattern binding is a field address on this
@@ -1361,6 +1383,16 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                 I::Call { dst, args, .. } | I::CallG { dst, args, .. } | I::CallM { dst, args, .. } => {
                     let result = if let Some((id, receipt)) = calls.get(&pc) {
                         let callee = self.emitted_body(*id);
+                        // The missing value arm of a projection may end in a
+                        // chain of calls. Only a single selected direct edge
+                        // with a proved terminal body can stop propagation.
+                        // TryBegin already contributed its recovery edge.
+                        if callee.no_normal_return && matches!(instruction, I::Call { .. })
+                            && !multiple_calls.contains(&pc)
+                            && receipt.arguments.len() == usize::from(args.count)
+                        {
+                            next = false;
+                        }
                         if callee.parameter_uses.contains(&foreign_records::C_RECORD_INPUT)
                             && receipt.arguments.len() == usize::from(args.count)
                             && let Some(index) = private_spill_argument(
@@ -1416,7 +1448,8 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                                 // private spill reaches only this object-consuming argument,
                                 // so writes through other inputs cannot replace its word.
                                 let reads_shared = matches!(value, R::SharedLocalSlot | R::ReadOnlyFieldSlot)
-                                    && (!callee.may_write || private_spill == Some(index))
+                                    && (!callee.may_write || private_spill == Some(index)
+                                        || callee.entry_reads.get(index) == Some(&true))
                                     && self.immutable_reference_parameter(*id, index);
                                 if demand == 1 && (value.permits_object_view() || reads_shared) {
                                     call_inputs.entry(pc).or_default().entry(*id).or_default().insert(index, matches!(value, R::IndexedSlot));
@@ -1813,6 +1846,8 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                     state = State::default();
                 }
             }
+            any_write |= may_write;
+            state.after_write |= may_write;
             if let Some((dst, mut value)) = write {
                 if !value.bounded() {
                     value = R::Unknown;
@@ -1832,8 +1867,12 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                     state.cells.remove(&dst.0);
                 }
             }
-            if next && pc + 1 < instructions.len() {
-                edges.push((pc + 1, state));
+            if next {
+                if pc + 1 < instructions.len() {
+                    edges.push((pc + 1, state));
+                } else {
+                    fallthrough = true;
+                }
             }
             for (target, mut incoming) in edges {
                 if target <= pc {
@@ -1865,6 +1904,8 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                 pending.insert(target, incoming);
             }
         }
+        let no_normal_return = fd.return_type == TypeRef::Concrete(TypeId::NEVER)
+            && returns.is_none() && !fallthrough;
         let result = returns.unwrap_or(R::Unknown);
         let result = if result.bounded() { result } else { R::Unknown };
         BodyFacts {
@@ -1877,7 +1918,9 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
             private_foreign_spills,
             receiving_cells,
             projected_inputs,
-            may_write,
+            may_write: any_write,
+            entry_reads,
+            no_normal_return,
         }
     }
 }
