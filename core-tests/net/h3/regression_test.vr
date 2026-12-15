@@ -32,6 +32,7 @@ mount core.net.h3.connection.{H3Connection, H3Phase};
 mount core.net.h3.settings.H3Settings;
 mount core.net.h3.request.{H3Method, H3Request, H3Response};
 mount core.net.h3.qpack.decoder.QpackHeaderField;
+mount core.net.h3.qpack.static_table.{QpackStaticEntry, get, find, find_name};
 
 // =============================================================================
 // Section 1: Active LOCK-IN pins — frame-type IANA wire IDs
@@ -126,55 +127,89 @@ fn regression_h3_error_code_qpack_decompression_failed_pinned_0x0200() {
 // Section 5: @ignore'd functional pins — H3-1 frame codec round-trip
 // =============================================================================
 
-@ignore("H3-1: frame encode/decode round-trip requires harness. See audit.md §3.1.")
+@ignore("T5266: check DATA payload, exact wire bytes and truncation in both tiers")
 @test
 fn regression_h3_encode_decode_data_frame_round_trip() {
-    let body: List<Byte> = [];
-    let f = H3Frame.DataFrame(body.clone());
+    let body: List<Byte> = [0x61_u8];
     let mut buf: List<Byte> = [];
-    encode_frame(&f, &mut buf);
-    match decode_frame(buf.as_slice(), 0) {
-        Ok((decoded, _)) => assert(decoded is H3Frame.DataFrame),
-        Err(_) => panic("DATA frame round-trip failed"),
+    encode_frame(&H3Frame.DataFrame(body), &mut buf);
+    assert_eq(buf.len(), 3);
+    assert_eq(buf[0], 0_u8);
+    assert_eq(buf[1], 1_u8);
+    assert_eq(buf[2], 0x61_u8);
+    let (frame, next) = decode_frame(buf.as_slice(), 0).unwrap();
+    assert_eq(next, 3);
+    match frame {
+        H3Frame.DataFrame(bytes) => {
+            let data: List<Byte> = bytes;
+            assert_eq(data.len(), 1);
+            assert_eq(data[0], 0x61_u8);
+        },
+        _ => panic("expected DATA"),
+    }
+    assert(decode_frame(&buf.as_slice()[0..2], 0) is Result.Err(H3FrameError.Truncated));
+
+    let empty: List<Byte> = [];
+    let mut wire: List<Byte> = [];
+    encode_frame(&H3Frame.DataFrame(empty), &mut wire);
+    let (decoded, end) = decode_frame(wire.as_slice(), 0).unwrap();
+    assert_eq(end, 2);
+    match decoded {
+        H3Frame.DataFrame(payload) => {
+            let data: List<Byte> = payload;
+            assert_eq(data.len(), 0);
+        },
+        _ => panic("expected empty DATA"),
     }
 }
 
-@ignore("H3-1: frame encode/decode round-trip requires harness. See audit.md §3.1.")
+@ignore("T5266: check GOAWAY payload width and rejection of trailing bytes")
 @test
 fn regression_h3_encode_decode_goaway_round_trip() {
     let f = H3Frame.GoawayFrame(42_u64);
     let mut buf: List<Byte> = [];
     encode_frame(&f, &mut buf);
-    match decode_frame(buf.as_slice(), 0) {
-        Ok((decoded, _)) => {
-            match decoded {
-                H3Frame.GoawayFrame(id) => assert_eq(id, 42_u64),
-                _ => panic("expected GoawayFrame after round-trip"),
-            }
-        },
-        Err(_) => panic("GOAWAY frame round-trip failed"),
+    assert_eq(buf.len(), 3);
+    assert_eq(buf[0], 7_u8);
+    assert_eq(buf[1], 1_u8);
+    assert_eq(buf[2], 42_u8);
+    let (decoded, next) = decode_frame(buf.as_slice(), 0).unwrap();
+    assert_eq(next, 3);
+    match decoded {
+        H3Frame.GoawayFrame(id) => assert_eq(id, 42_u64),
+        _ => panic("expected GOAWAY"),
     }
+    let extra: List<Byte> = [7_u8, 2_u8, 42_u8, 0_u8];
+    assert(decode_frame(extra.as_slice(), 0) is Result.Err(H3FrameError.InvalidValue(_)));
 }
 
-@ignore("H3-1: stream-type encode/decode round-trip requires harness. See audit.md §3.1.")
+@ignore("T5266: check stream prefix consumption and incomplete push ID")
 @test
 fn regression_h3_encode_decode_stream_type_control_round_trip() {
     let st = UniStreamType.ControlStream;
     let mut buf: List<Byte> = [];
     encode_stream_type(&st, &mut buf);
-    match decode_stream_type(buf.as_slice()) {
-        Ok((decoded, _)) => assert(decoded is UniStreamType.ControlStream),
-        Err(_) => panic("Control stream-type round-trip failed"),
-    }
+    assert_eq(buf.len(), 1);
+    assert_eq(buf[0], 0_u8);
+    buf.push(4_u8);
+    let (decoded, next) = decode_stream_type(buf.as_slice()).unwrap();
+    assert(decoded is UniStreamType.ControlStream);
+    assert_eq(next, 1);
+    let incomplete: List<Byte> = [1_u8];
+    assert(decode_stream_type(incomplete.as_slice()) is Result.Err(H3FrameError.VarintFailure));
 }
 
-@ignore("H3-2: QPACK static-table coverage (RFC 9204 §3.1) deferred. See audit.md §3.3.")
+@ignore("T5266: check QPACK lookup and reverse lookup at the lower boundary")
 @test
 fn regression_h3_qpack_static_table_entry_0_authority() {
-    // RFC 9204 §3.1: QPACK static-table index 0 is ":authority".
-    // Coverage requires landing the static-table umbrella export +
-    // tabular pinning that doesn't exist in this folder yet.
-    assert(true);
+    // The empty value is part of the static entry in RFC 9204 Appendix A.
+    let entry = get(0).unwrap();
+    assert_eq(entry.name, ":authority");
+    assert_eq(entry.value, "");
+    assert_eq(find(&entry.name, &entry.value).unwrap(), 0);
+    assert_eq(find_name(&entry.name).unwrap(), 0);
+    assert(get(-1).is_none());
+    assert(find(&entry.name, &Text.from("example.org")).is_none());
 }
 
 @test

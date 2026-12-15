@@ -19,11 +19,12 @@
 //
 //   * HTTP-5 HttpClient.get(&url) — needs TCP/TLS harness.
 //   * HTTP-6 HttpServer.bind — needs TcpListener harness.
-//   * HTTP-7 Request/Response wire-format round-trip serialize.
+//   * HTTP-7 Request and response start lines parsed from public display output.
 // =============================================================================
 
 mount core.net.http.{Method, StatusCode, Version, Headers, Request, Response};
 mount core.base.maybe.{Maybe, Some, None};
+mount core.net.http_parser.{HttpParser, HttpParseError, ParseProgress};
 
 // =============================================================================
 // HTTP-1 — Method 9-variant exhaustiveness (RFC 7231 + RFC 5789)
@@ -175,13 +176,36 @@ fn regression_http_server_bind_localhost_ephemeral() {
 // HTTP-7 — Request / Response wire-format round-trip
 // =============================================================================
 
-@ignore("HTTP-7: Request / Response wire-format round-trip deferred. See audit.md §5.")
+@ignore("T5266: check HTTP/1.1 start lines and parser errors without a transport")
 @test
 fn regression_http_request_response_wire_round_trip() {
-    // Placeholder for the eventual:
-    //   let req = Request.new(Method.Get, "/index".clone());
-    //   let wire = serialize_request(&req);
-    //   let parsed = parse_request(&wire).unwrap();
-    //   assert(parsed.method == req.method && parsed.url == req.url);
-    assert(true);
+    // Request and Response display their start lines. Complete the headers
+    // locally and check the independent wire parser in each direction.
+    let req = Request.new(Method.Get, Text.from("/index"));
+    let request_line = f"{req}";
+    assert_eq(request_line, "GET /index HTTP/1.1");
+    let request_wire = f"{request_line}\r\nHost: example.org\r\n\r\n";
+    let mut request_parser = HttpParser.request();
+    assert(request_parser.feed(request_line.as_bytes()) is ParseProgress.NeedMore);
+    assert(request_parser.feed(request_wire.as_bytes()) is ParseProgress.Done);
+    assert(request_parser.method() is Maybe.Some(Method.Get));
+    assert(request_parser.version() is Version.Http11);
+    assert_eq(Text.from_utf8_lossy(request_parser.path(request_wire.as_bytes())), "/index");
+
+    let res = Response.new(StatusCode.new(200));
+    let status_line = f"{res}";
+    assert_eq(status_line, "HTTP/1.1 200 OK");
+    let response_wire = f"{status_line}\r\nContent-Length: 0\r\n\r\n";
+    let mut response_parser = HttpParser.response();
+    assert(response_parser.feed(response_wire.as_bytes()) is ParseProgress.Done);
+    assert_eq(response_parser.status().unwrap().code(), 200);
+    assert_eq(response_parser.content_length().unwrap(), 0);
+    assert_eq(Text.from_utf8_lossy(response_parser.reason(response_wire.as_bytes())), "OK");
+
+    let mut invalid_request = HttpParser.request();
+    let bad_method = "NOTAMETHOD / HTTP/1.1\r\n\r\n";
+    assert(invalid_request.feed(bad_method.as_bytes()) is ParseProgress.Error(HttpParseError.InvalidMethod(_)));
+    let mut invalid_response = HttpParser.response();
+    let bad_status = "HTTP/1.1 999 Bad\r\n\r\n";
+    assert(invalid_response.feed(bad_status.as_bytes()) is ParseProgress.Error(HttpParseError.InvalidStatusCode(_)));
 }

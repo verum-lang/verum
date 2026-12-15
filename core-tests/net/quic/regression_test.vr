@@ -19,7 +19,7 @@
 mount core.net.quic.version.{VERSION_NEGOTIATION, VERSION_1, VERSION_2,
                               is_supported, is_greased};
 mount core.net.quic.error.{TransportErrorCode, ApplicationErrorCode, QuicError};
-mount core.net.quic.frame.{QuicFrame, AckRange, EcnCounts, StreamFlags, FrameError};
+mount core.net.quic.frame.{QuicFrame, StreamFlags, FrameError, encode_frame, decode_frame};
 
 // =============================================================================
 // Section 1: Active LOCK-IN pins — QUIC version constants
@@ -106,29 +106,55 @@ fn regression_quic_v1_is_supported_pinned() {
 // Section 4: @ignore'd functional pins — QUIC-1 codec + state machine
 // =============================================================================
 
-@ignore("QUIC-1: QuicFrame encode/decode round-trip requires harness. See audit.md §3.1.")
+@ignore("T5273: check padding wire bytes, offsets and truncation on both tiers")
 @test
 fn regression_quic_frame_padding_round_trip() {
     // PADDING=0x00. Encode a PaddingRun(N) -> N x 0x00 bytes,
     // decode aggregates back to PaddingRun(N).
     let f = QuicFrame.PaddingRun(8);
     assert(f is QuicFrame.PaddingRun);
+    let mut bytes: List<Byte> = [1_u8];
+    assert_eq(encode_frame(&f, &mut bytes), 8);
+    assert_eq(bytes.len(), 9);
+    assert_eq(bytes[0], 1_u8);
+    let mut i = 1;
+    while i < 9 {
+        assert_eq(bytes[i], 0_u8);
+        i = i + 1;
+    }
+    bytes.push(1_u8);
+    match decode_frame(bytes.as_slice(), 1) {
+        Ok((QuicFrame.PaddingRun(n), end)) => {
+            assert_eq(n, 8);
+            assert_eq(end, 9);
+        },
+        _ => panic("expected a single padding run"),
+    }
+    assert(decode_frame(bytes.as_slice(), 10) is Err(FrameError.Truncated));
 }
 
-@ignore("QUIC-1: AckFrame range-set encode/decode requires harness. See audit.md §3.1.")
+@ignore("T5273: check ACK ranges and ECN counters on both tiers")
 @test
 fn regression_quic_ack_frame_with_ecn_round_trip() {
-    // RFC 9000 §19.3: ACK with ECN counts (type 0x03 variant). Codec
-    // round-trip gated on harness.
-    let ranges: List<AckRange> = [];
-    let ecn = Maybe.Some(EcnCounts { ect0: 0_u64, ect1: 0_u64, ce: 0_u64 });
-    let f = QuicFrame.AckFrame {
-        largest_acked: 100_u64,
-        ack_delay: 0_u64,
-        ranges: ranges,
-        ecn: ecn,
-    };
-    assert(f is QuicFrame.AckFrame);
+    // ACK_ECN for packets 8..10 and 4..5, with three distinct counters.
+    let packet: List<Byte> = [3_u8, 10_u8, 2_u8, 1_u8, 2_u8, 1_u8, 1_u8, 3_u8, 4_u8, 5_u8];
+    match decode_frame(packet.as_slice(), 0) {
+        Ok((f, end)) => {
+            assert(f is QuicFrame.AckFrame);
+            assert_eq(end, 10);
+            let mut encoded: List<Byte> = [];
+            assert_eq(encode_frame(&f, &mut encoded), 10);
+            assert_eq(encoded.len(), packet.len());
+            let mut i = 0;
+            while i < packet.len() {
+                assert_eq(encoded[i], packet[i]);
+                i = i + 1;
+            }
+        },
+        _ => panic("expected ACK with ECN counters"),
+    }
+    let short: List<Byte> = [3_u8, 10_u8, 2_u8, 1_u8, 2_u8, 1_u8, 1_u8, 3_u8, 4_u8];
+    assert(decode_frame(short.as_slice(), 0) is Err(_));
 }
 
 @ignore("QUIC-1: Connection state machine + 1-RTT data dispatch gated on harness. See audit.md §3.1.")
