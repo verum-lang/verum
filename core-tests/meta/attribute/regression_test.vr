@@ -1,49 +1,12 @@
-// =============================================================================
-// core-tests/meta/attribute/regression_test.vr
-// =============================================================================
-//
-// One @test per past/present defect. Never deleted — a pin becomes a
-// re-regression guardrail once its underlying bug is fixed.
-//
-// DEFECT CLASS (this file): cross-module static-method NAME COLLISION.
-// A static method `Type.method(...)` whose bare name also names a
-// method (or a record ctor) on an unrelated type in another compiled
-// module can resolve to the WIDER sibling. When that sibling is a
-// record constructor with more fields, codegen writes past the real
-// object's data size — a field-write out-of-bounds that panics or
-// corrupts memory (audit §meta/attribute #17/#39; kin to the
-// META-GROUP-XMODULE-1 `Group`-vs-`Probability` TypeId collision).
-//
-// Historically the collision *fired* universe-dependently: the wanted-key
-// fanout let the FIRST bare-named archive descriptor sharing the leaf
-// squat the canonical `<Type>.<method>` key, so the winner depended on
-// archive walk order. CLOSED by the parent-type guard on that fanout
-// (DELIM-FANOUT-SQUAT-1, commit 8bf486ddc): a key binds only when the
-// descriptor's own parent_type_name matches the key's type segment.
-// Verified deterministic at T0150 close (2026-07-19): the calls compile
-// to direct function-id Calls (no dyn: CallM, no runtime name scan).
-// Section 1 stays as the re-regression guardrail for the class.
-// =============================================================================
+// Exercise public attribute construction, lookup and metadata projections.
+// Positional values, named arguments and empty lists take different paths.
+// Keep the constructor tests together with consumers of the resulting tags.
 
 mount core.meta.attribute.{
     Attribute, MetaAttributeValue, AttributeArg,
     CfgPredicate, DeriveInfo, ReprInfo,
 };
 mount core.base.maybe.{Maybe};
-
-// =============================================================================
-// Section 1: AttributeArg.positional / .named static-ctor collision
-// =============================================================================
-//
-// REGRESSION (audit #17/#39, closed under T0150): `AttributeArg.positional
-// (value)` is a 3-field record ctor whose canonical key could be squatted
-// by a bare-named sibling from an unrelated module; the wrong (wider) body
-// then wrote past AttributeArg's 3-field size and panicked. Fixed by the
-// DELIM-FANOUT-SQUAT-1 parent-type guard (8bf486ddc); the 8 unit-test
-// cases exercising the surface are un-ignored since 2026-07-19 (T0150).
-// These two pins assert the CORRECT builder behaviour (is_named reflects
-// the ctor used) and guard against any re-regression of the squat.
-//
 
 @test
 fn regression_attribute_arg_positional_not_named() {
@@ -57,35 +20,12 @@ fn regression_attribute_arg_named_is_named() {
     assert(a.is_named());
 }
 
-// =============================================================================
-// Section 2: intrinsic-nil / iterator / const-slice defects (@ignore'd)
-// =============================================================================
-//
-// These pin defects confirmed while building this suite (audit §meta/
-// attribute). They are `@ignore`'d because each currently HANGS or
-// hard-CRASHES the runner (a SIGSEGV in one parallel worker takes the
-// whole process down); the pin keeps the exact reproducer so removal
-// of `@ignore` becomes the fix's acceptance test. `@ignore`'d bodies
-// are still type-checked, so they also guard against API drift.
-//
-
-// REGRESSION: `Attribute.is_builtin()` calls
-// `BUILTIN_ATTRIBUTES.contains(&self.name.as_str())` over a
-// `const &[&str]`; the const-slice `.contains` path SIGSEGVs at
-// runtime (RC=139). Un-ignore when the `&[&str]` const lowering lands.
-@ignore("T5262: Exercise ignored meta fixtures through public span and metadata declarations")
 @test
 fn regression_attribute_is_builtin_const_slice_crash() {
     let a = Attribute.simple(Text.from("inline"));
     assert(a.is_builtin());
 }
 
-// REGRESSION: `Attribute.has_arg(name)` does
-// `self.args.iter().any(|a| a.name == Maybe.Some(name))`; the
-// `Maybe<Text> ==` comparison reads field index 0 out of bounds
-// ("field access out of bounds: field index 0"). Un-ignore when
-// Maybe equality over Text is fixed.
-@ignore("T5262: Exercise ignored meta fixtures through public span and metadata declarations")
 @test
 fn regression_attribute_has_arg_maybe_eq_oob() {
     let a = Attribute.with_args(Text.from("cfg"), [
@@ -94,11 +34,6 @@ fn regression_attribute_has_arg_maybe_eq_oob() {
     assert(a.has_arg(Text.from("target_os")));
 }
 
-// REGRESSION: `Attribute.get_named_arg(name)` uses `.iter().find(...)`
-// with the same `Maybe ==` comparison and HANGS (RC=124 timeout)
-// rather than returning. Un-ignore when the find/Maybe-eq path
-// terminates.
-@ignore("T5262: Exercise ignored meta fixtures through public span and metadata declarations")
 @test
 fn regression_attribute_get_named_arg_hangs() {
     let a = Attribute.with_args(Text.from("cfg"), [
@@ -107,17 +42,6 @@ fn regression_attribute_get_named_arg_hangs() {
     assert(a.get_named_arg(Text.from("k")) is Some);
 }
 
-// REGRESSION (COLLECT-FROMITER-RESOLVE-1): every `Attribute` accessor
-// ending in `.iter()...collect()` — positional_args / named_args /
-// as_ident_list / as_key_values (and DeriveInfo.from_attribute, which
-// calls as_ident_list) — mis-resolves `.collect()` to
-// `FFIAbi.from_iter` and panics ("method 'FFIAbi.from_iter' not
-// found"). RE-PINNED 2026-07-06: the COLLECT-FROMITER-2 runtime drain
-// fixed the from_iter dispatch itself (map/chain collect over
-// Int/Text elements green — collx.vr), but this body ALSO hits the
-// REFL-CLOSURE-XREC-1 SIGSEGV class (filter/map closures over
-// RECORD-typed elements). Un-ignore when task #13 lands.
-@ignore("T5262: Exercise ignored meta fixtures through public span and metadata declarations")
 @test
 fn regression_attribute_as_ident_list_collect_from_iter() {
     let a = Attribute.with_args(Text.from("derive"), [
@@ -127,39 +51,18 @@ fn regression_attribute_as_ident_list_collect_from_iter() {
     assert_eq(a.as_ident_list().len(), 2);
 }
 
-// =============================================================================
-// Section 3: interp/AOT codegen divergences (@ignore'd, META-AOT-PARITY-1)
-// =============================================================================
-//
-// These pass `--interp` but mis-lower under `--aot`. The same source
-// must pass both tiers, so each is `@ignore`'d until the AOT codegen
-// gap closes; removing the `@ignore` is the fix's acceptance test.
-//
-
-// REGRESSION: `Maybe`-returning value accessors read `Some` as `None`
-// under `--aot`. `MetaAttributeValue.ident(x).as_ident()` should be
-// Some. (This is the same defect the existing unit_test case
-// `test_meta_attribute_value_as_ident_match` hits under AOT.)
-@ignore("T5262: Exercise ignored meta fixtures through public span and metadata declarations")
 @test
 fn regression_aot_meta_value_as_ident_some() {
     let v = MetaAttributeValue.ident(Text.from("Y"));
     assert(v.as_ident() is Some);
 }
 
-// REGRESSION: `AttributeArg.as_string()` over a String value should be
-// Some; the Maybe-Some degenerates to None under `--aot`.
-@ignore("T5262: Exercise ignored meta fixtures through public span and metadata declarations")
 @test
 fn regression_aot_arg_as_string_some() {
     let a = AttributeArg.positional(MetaAttributeValue.string(Text.from("linux")));
     assert(a.as_string() is Some);
 }
 
-// REGRESSION: a NON-EMPTY `List<AttributeArg>` (records carrying a
-// `MetaSpan`) degenerates under `--aot` — `arg_count()` / `has_args()`
-// read the wrong length. `--interp` is correct.
-@ignore("T5262: Exercise ignored meta fixtures through public span and metadata declarations")
 @test
 fn regression_aot_attr_nonempty_arg_count() {
     let a = Attribute.with_args(Text.from("derive"), [
@@ -170,10 +73,6 @@ fn regression_aot_attr_nonempty_arg_count() {
     assert_eq(a.arg_count(), 2);
 }
 
-// REGRESSION: `CfgPredicate.from_attribute` over a cfg attribute
-// returns `Some` under `--interp` but the cross-module enum return
-// degenerates under `--aot` (the rejection/None direction is stable).
-@ignore("T5262: Exercise ignored meta fixtures through public span and metadata declarations")
 @test
 fn regression_aot_cfg_from_attribute_recognizes() {
     let a = Attribute.with_args(Text.from("cfg"), [
@@ -182,9 +81,6 @@ fn regression_aot_cfg_from_attribute_recognizes() {
     assert(CfgPredicate.from_attribute(&a) is Some);
 }
 
-// REGRESSION: `ReprInfo.from_attribute` over a repr attribute returns
-// `Some` under `--interp`; the cross-module enum return degenerates
-// under `--aot`.
 @ignore("T5262: Exercise ignored meta fixtures through public span and metadata declarations")
 @test
 fn regression_aot_repr_from_attribute_recognizes() {
@@ -194,10 +90,6 @@ fn regression_aot_repr_from_attribute_recognizes() {
     assert(ReprInfo.from_attribute(&a) is Some);
 }
 
-// REGRESSION (REFL-LIST-CONTAINS-TEXT-1 family): `DeriveInfo.derives`
-// uses `List<Text>.contains`, which mis-lowers under `--aot` (returns
-// the wrong membership). Interp is correct.
-@ignore("T5262: Exercise ignored meta fixtures through public span and metadata declarations")
 @test
 fn regression_aot_derive_info_derives_membership() {
     let attr = Attribute.with_args(Text.from("derive"), [
@@ -209,14 +101,6 @@ fn regression_aot_derive_info_derives_membership() {
     assert(!di.derives(Text.from("Hash")));
 }
 
-// REGRESSION (META-GROUP-XMODULE-1 / #27): even a purely tag-checking
-// multi-variant `is` chain over `MetaAttributeValue` flakes under
-// `--aot` — the type's TypeId assignment is non-deterministic per
-// compile, so a 5-variant disjointness cycle (and the negative
-// `Maybe`-accessor `is None` cases over `MetaAttributeValue` /
-// `AttributeArg`) pass some AOT compiles and fail others. `--interp`
-// is deterministic. Un-ignore when TypeIds are stable per module.
-@ignore("T5262: Exercise ignored meta fixtures through public span and metadata declarations")
 @test
 fn regression_aot_meta_value_multivariant_cycle_flaky() {
     let ident: MetaAttributeValue = MetaAttributeValue.Ident(Text.from("Clone"));

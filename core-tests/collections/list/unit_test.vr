@@ -994,7 +994,6 @@ fn test_list_reserve_exact_grows_capacity() {
     assert(xs.capacity() >= 32);
 }
 
-@ignore("T5301: native shrink checks fail when comparing preserved elements")
 @test
 fn test_list_shrink_to_fit_reduces_capacity_to_len() {
     let mut xs: List<Int> = List.with_capacity(64);
@@ -1011,7 +1010,6 @@ fn test_list_shrink_to_fit_reduces_capacity_to_len() {
     assert_eq(xs.get(2), Maybe.Some(3));
 }
 
-@ignore("T5301: native shrink checks fail when comparing preserved elements")
 @test
 fn test_list_shrink_to_min_capacity() {
     let mut xs: List<Int> = List.with_capacity(64);
@@ -1149,7 +1147,6 @@ fn test_list_last_mut_of_empty_is_none() {
 // Section 26: sort variants — sort_unstable / sorted (functional)
 // =============================================================================
 
-@ignore("T5302: native sorting fails for nontrivial lists")
 @test
 fn test_list_sort_unstable_ascending() {
     let mut xs: List<Int> = [3, 1, 4, 1, 5, 9, 2, 6];
@@ -1175,7 +1172,6 @@ fn test_list_sort_unstable_singleton_is_noop() {
     assert_eq(xs.get(0), Maybe.Some(42));
 }
 
-@ignore("T5302: native sorting fails for nontrivial lists")
 @test
 fn test_list_sorted_returns_new_sorted_list() {
     let xs: List<Int> = [3, 1, 2];

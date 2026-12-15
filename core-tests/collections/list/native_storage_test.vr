@@ -1,0 +1,74 @@
+mount core.prelude.*;
+
+// T5301. Check storage independently of Maybe.eq, including growth past
+// the reduced capacity and the initialized prefix on both resize paths.
+@test
+fn shrink_preserves_values_and_regrowth() {
+    let mut xs: List<Int> = List.with_capacity(64);
+    xs.push(17);
+    xs.push(3);
+    xs.push(17);
+    xs.shrink_to(16);
+    assert(xs.capacity() >= 16 && xs.capacity() < 64);
+    assert_eq(xs.len(), 3);
+    assert_eq(xs[0], 17);
+    assert_eq(xs[1], 3);
+    assert_eq(xs[2], 17);
+    xs.shrink_to_fit();
+    let cap = xs.capacity();
+    assert(cap >= 3 && cap <= 16);
+    assert_eq(xs.len(), 3);
+    assert_eq(xs[0], 17);
+    assert_eq(xs[1], 3);
+    assert_eq(xs[2], 17);
+    let mut i = 3;
+    while i <= cap {
+        xs.push(10 + i);
+        i = i + 1;
+    }
+    assert_eq(xs.len(), cap + 1);
+    assert(xs.capacity() > cap);
+    assert_eq(xs[0], 17);
+    assert_eq(xs[1], 3);
+    assert_eq(xs[2], 17);
+    assert_eq(xs[cap], 10 + cap);
+}
+
+@test
+fn shared_variant_equality_compares_payloads_without_a_list() {
+    let a: Maybe<Int> = Maybe.Some(17);
+    let b: Maybe<Int> = Maybe.Some(17);
+    let c: Maybe<Int> = Maybe.Some(18);
+    assert_eq(a, b);
+    assert(a != c);
+    assert(!(a != b));
+    assert(!(a == c));
+}
+
+// T5302. Both paths call a declared comparator on indexed borrows.
+@test
+fn sorted_retains_source_order_and_duplicates() {
+    let xs: List<Int> = [3, 1, 2, 1];
+    let ys = xs.sorted();
+    assert_eq(xs.len(), 4);
+    assert_eq(xs[0], 3);
+    assert_eq(xs[1], 1);
+    assert_eq(xs[2], 2);
+    assert_eq(xs[3], 1);
+    assert_eq(ys.len(), 4);
+    assert_eq(ys[0], 1);
+    assert_eq(ys[1], 1);
+    assert_eq(ys[2], 2);
+    assert_eq(ys[3], 3);
+}
+
+@test
+fn unstable_sort_preserves_all_duplicates() {
+    let mut xs: List<Int> = [3, 1, 2, 1];
+    xs.sort_unstable();
+    assert_eq(xs.len(), 4);
+    assert_eq(xs[0], 1);
+    assert_eq(xs[1], 1);
+    assert_eq(xs[2], 2);
+    assert_eq(xs[3], 3);
+}

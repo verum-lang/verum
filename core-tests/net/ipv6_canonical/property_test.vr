@@ -199,7 +199,6 @@ fn law_canonical_output_is_lowercase() {
 // Section 6: §5 v4-mapped tail preservation
 // =============================================================================
 
-@ignore("T5316: native lowering cannot prove separate storage for the UInt16 groups in format_ipv6")
 @test
 fn law_v4_mapped_dotted_tail_preserved() {
     match canonicalize(&"::ffff:192.168.1.1".to_text()) {
@@ -208,7 +207,6 @@ fn law_v4_mapped_dotted_tail_preserved() {
     }
 }
 
-@ignore("T5316: native lowering cannot prove separate storage for the UInt16 groups in format_ipv6")
 @test
 fn law_v4_mapped_hex_spelling_collapses_to_dotted() {
     // 0xC0A8 = 192.168, 0x0101 = 1.1 — the pure-hex spelling of the
