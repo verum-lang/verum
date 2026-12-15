@@ -576,13 +576,23 @@ fn consumer_errors(metadata: &CoreMetadata, source: &str, eager: bool) -> List<T
 }
 
 fn consumer_errors_in(owner: &str, metadata: &CoreMetadata, source: &str, eager: bool) -> List<Text> {
+    consumer_errors_with(owner, metadata, source, eager, TypeChecker::register_primitives)
+}
+
+fn consumer_errors_with(
+    owner: &str,
+    metadata: &CoreMetadata,
+    source: &str,
+    eager: bool,
+    register: fn(&mut TypeChecker),
+) -> List<Text> {
     let metadata = Shared::new(metadata.clone()).into_arc();
     let mut checker = if eager {
         TypeChecker::with_minimal_context()
     } else {
         TypeChecker::new_with_core(metadata.clone())
     };
-    checker.register_primitives();
+    register(&mut checker);
     let mut registry = verum_modules::ModuleRegistry::new();
     registry.register(verum_modules::ModuleInfo::new(
         verum_modules::ModuleId::new(0),

@@ -216,15 +216,45 @@ fn calls_stored_callback(
     Some(())
 }
 
+// A discarded observation contributes no storage writes when its only
+// operand is a literal or an ordinary scalar read. Keep that operand in the
+// graph for the selected receiver's structural field checks. References,
+// callbacks, conversions and nested calls still need their own derivations.
+fn observes_value(checker: &TypeChecker, body: &ReturnedValue, index: usize) -> bool {
+    let Node::SelectedCall { span, receiver: None, arguments } = &body.nodes[index] else {
+        return false;
+    };
+    let [input] = arguments.as_slice() else { return false };
+    let Some(formal) = checker.type_registry.builtin_value_observer_input(*span) else {
+        return false;
+    };
+    let ty = checker.unifier.apply(formal);
+    match body.nodes.get(*input) {
+        Some(Node::Literal(actual)) => {
+            actual == &ty && (checker.forwarding_scalar(&ty) || ty == Type::Text)
+        }
+        Some(Node::Field { source, .. }) => {
+            matches!(body.nodes.get(*source), Some(Node::Receiver)) && checker.forwarding_scalar(&ty)
+        }
+        _ => false,
+    }
+}
+
 pub(super) fn observe(checker: &mut TypeChecker, body: &mut ReturnedValue) {
     let mut remaining = MAX_RETURNED_VALUE_STEPS;
     if charge(&mut remaining, body.locals.len()).is_none() {
         return;
     }
     let discarded: Set<_> = body.locals.iter().copied().collect();
+    let mut observations = Set::new();
     for index in 0..body.nodes.len() {
         if charge(&mut remaining, 1).is_none() {
             return;
+        }
+        if index != body.result && discarded.contains(&index) && observes_value(checker, body, index) {
+            body.nodes[index] = Node::Literal(Type::Unit);
+            observations.insert(index);
+            continue;
         }
         let Node::SelectedCall {
             span,
@@ -271,6 +301,9 @@ pub(super) fn observe(checker: &mut TypeChecker, body: &mut ReturnedValue) {
             body.nodes[index] = Node::Tuple(List::new());
         }
     }
+    // The unit result owns no cleanup. In particular this does not erase
+    // writes or any other discarded values from the borrowed-result proof.
+    body.locals.retain(|index| !observations.contains(index));
 }
 
 impl TypeChecker {

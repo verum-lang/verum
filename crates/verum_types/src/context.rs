@@ -374,6 +374,9 @@ pub struct TypeScheme {
     pub(crate) builtin_assertion: bool,
     /// The two-operand assertion still needs a proof for the selected equality.
     pub(crate) builtin_comparison_assertion: bool,
+    /// A language operation which observes a value and returns unit. This
+    /// records its identity, not a proof about evaluation of the operand.
+    pub(crate) builtin_value_observer: bool,
     /// Only the registered drop operation consumes its input without storing it.
     /// A source function with the same name or signature has no such proof.
     pub(crate) builtin_drop: bool,
@@ -777,6 +780,7 @@ impl TypeScheme {
             builtin_trap_arity: None,
             builtin_assertion: false,
             builtin_comparison_assertion: false,
+            builtin_value_observer: false,
             builtin_drop: false,
             explicit_method_vars: None,
             value_parameters: List::new(),

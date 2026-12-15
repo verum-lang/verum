@@ -7047,7 +7047,8 @@ impl TypeChecker {
         let print_params = List::from_iter([Type::Var(print_t)]);
         let print_ty = Type::function_with_properties(print_params, Type::unit(),
             crate::computational_properties::PropertySet::single(crate::computational_properties::ComputationalProperty::IO));
-        let print_scheme = TypeScheme::poly(List::from_iter([print_t]), print_ty);
+        let mut print_scheme = TypeScheme::poly(List::from_iter([print_t]), print_ty);
+        print_scheme.builtin_value_observer = true;
         self.define_builtin_value(verum_common::Text::from("print"), print_scheme);
 
         // Register println function: fn<T>(T) -> Unit
@@ -7056,7 +7057,8 @@ impl TypeChecker {
         let println_params = List::from_iter([Type::Var(println_t)]);
         let println_ty = Type::function_with_properties(println_params, Type::unit(),
             crate::computational_properties::PropertySet::single(crate::computational_properties::ComputationalProperty::IO));
-        let println_scheme = TypeScheme::poly(List::from_iter([println_t]), println_ty);
+        let mut println_scheme = TypeScheme::poly(List::from_iter([println_t]), println_ty);
+        println_scheme.builtin_value_observer = true;
         self.define_builtin_value(verum_common::Text::from("println"), println_scheme);
 
         // eprint / eprintln: fn<T>(T) -> Unit — the stderr twins of

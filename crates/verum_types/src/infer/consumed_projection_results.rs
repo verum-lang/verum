@@ -136,7 +136,7 @@ impl TypeChecker {
             .flatten()
             .filter(|bound| self.path_to_string(&bound.protocol) == *owner)
             .ok_or_else(invalid)?;
-        self.load_source_bound_implementations(receiver, &bound, &[], &Default::default(), site)?;
+        self.load_protocol_bound_sources(receiver, std::slice::from_ref(&bound), &[], &Default::default(), site)?;
         let actual = self
             .protocol_checker
             .read()

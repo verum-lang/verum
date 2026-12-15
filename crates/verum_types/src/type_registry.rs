@@ -94,6 +94,7 @@ struct CallTarget {
     /// True only when the call resolved to a logical `ItemKind::Axiom` declaration.
     logical_axiom: bool,
     comparison_assertion: bool,
+    builtin_value_observer: bool,
 }
 
 /// Registry mapping AST nodes to inferred types
@@ -727,6 +728,9 @@ impl TypeRegistry {
         let comparison_assertion = scheme.is_some_and(|s| s.builtin_comparison_assertion)
             && !span.is_empty()
             && previous.is_none_or(|target| target.ty == ty && target.comparison_assertion);
+        let builtin_value_observer = !span.is_empty()
+            && scheme.is_some_and(|s| s.builtin_value_observer && s.callable_source.is_none())
+            && previous.is_none_or(|target| target.ty == ty && target.builtin_value_observer);
         self.call_targets.insert(span, CallTarget {
             unsafe_name: previous.and_then(|selected| selected.unsafe_name.clone()),
             ty,
@@ -741,6 +745,7 @@ impl TypeRegistry {
             bound_member,
             logical_axiom,
             comparison_assertion,
+            builtin_value_observer,
         });
     }
 
@@ -766,6 +771,18 @@ impl TypeRegistry {
 
     pub(crate) fn bound_member(&self, span: Span) -> Option<&BoundMember> {
         self.call_targets.get(&span)?.bound_member.as_ref()
+    }
+
+    pub(crate) fn builtin_value_observer_input(&self, span: Span) -> Option<&Type> {
+        let selected = self.call_targets.get(&span)?;
+        let Type::Function { params, return_type, contexts, .. } = &selected.ty else {
+            return None;
+        };
+        let [input] = params.as_slice() else { return None };
+        (selected.builtin_value_observer
+            && **return_type == Type::Unit
+            && contexts.as_ref().is_none_or(|items| items.is_empty()))
+            .then_some(input)
     }
 
     pub(crate) fn is_comparison_assertion(&self, span: Span) -> bool {

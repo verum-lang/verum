@@ -221,6 +221,70 @@ fn a_forwarded_owned_number_checks_writes_to_the_external_receiver() {
             next(&mut first) + next(&mut second)
         }
     "#;
+    let observing =
+        |call: &str| owned.replace("Step.Ready(self.n)", &format!("{call}; Step.Ready(self.n)"));
+    let printed = observing(r#"print("entered")"#);
+    let callback = r#"
+    type Subscriber is { sink: fn(Text) -> () };
+    implement Work for Subscriber {
+        fn read(&mut self, scratch: &mut Scratch) -> Step<Int> {
+            (self.sink)("entered");
+            Step.Ready(1)
+        }
+    }
+    fn forward(input: &mut Subscriber) -> Int {
+        let frame = Frame { external: input, scratch: Scratch { n: 1 } };
+        match frame.finish() { Step.Ready(n) => n, Step.Pending => 0 }
+    }
+    "#;
+    let cases = [
+        (printed.clone(), true),
+        (
+            callback.replace(r#"(self.sink)("entered")"#, r#"println("entered")"#),
+            true,
+        ),
+        (callback.to_owned(), false),
+        (observing("println(self.n)"), true),
+        (format!("fn print<T>(input: T) {{}} {printed}"), false),
+        (
+            format!(
+                "fn opaque<T>(input: T) {{}} {}",
+                observing(r#"opaque("entered")"#)
+            ),
+            false,
+        ),
+        (observing("print(scratch)"), false),
+        (
+            RETAIN_SCRATCH.replace("Step<&Int>", "Step<Int>").replace(
+                "self.n = scratch;",
+                r#"print("entered"); self.n = scratch;"#,
+            ),
+            false,
+        ),
+    ];
+    let check = |client: &str, allowed: bool, failures: &List<Text>| {
+        if allowed {
+            assert!(failures.is_empty(), "{client}\n{failures:?}");
+        } else {
+            assert!(
+                !failures.is_empty()
+                    && failures
+                        .iter()
+                        .all(|issue| issue.starts_with("E312 ") && issue.contains(".finish")),
+                "{client}\n{failures:?}"
+            );
+        }
+    };
+    for (client, allowed) in &cases {
+        let mut local = TypeChecker::with_minimal_context();
+        local.set_current_module_path(OWNER);
+        local.register_builtins();
+        check(
+            client,
+            *allowed,
+            &errors(&mut local, &format!("{source} {client}")),
+        );
+    }
     for interface in [true, false] {
         let mut generator = VbcCodegen::with_config(CodegenConfig::new(OWNER));
         let image = if interface {
@@ -239,6 +303,16 @@ fn a_forwarded_owned_number_checks_writes_to_the_external_receiver() {
         let decoded = verum_vbc::deserialize::deserialize_module_validated(&wire).unwrap();
         let metadata = publish(&decoded).unwrap();
         for eager in [false, true] {
+            for (client, allowed) in &cases {
+                let issues = consumer_errors_with(
+                    OWNER,
+                    &metadata,
+                    &format!("{IMPORTS} {client}"),
+                    eager,
+                    TypeChecker::register_builtins,
+                );
+                check(client, *allowed, &issues);
+            }
             let success = consumer_errors(&metadata, &format!("{IMPORTS} {owned}"), eager);
             assert!(success.is_empty(), "{success:?}");
             let writes = RETAIN_SCRATCH.replace("Step<&Int>", "Step<Int>");

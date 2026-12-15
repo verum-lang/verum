@@ -192,9 +192,9 @@ impl TypeChecker {
             }
             let bound =
                 crate::protocol::ProtocolBound::simple(Self::text_to_path(&condition.protocol));
-            self.load_source_bound_implementations(
+            self.load_protocol_bound_sources(
                 receiver,
-                &bound,
+                std::slice::from_ref(&bound),
                 &[],
                 &Default::default(),
                 site,
