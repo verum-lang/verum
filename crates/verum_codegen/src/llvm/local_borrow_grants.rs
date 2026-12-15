@@ -41,6 +41,10 @@ fn transfer(instruction: &Instruction) -> Option<(Reg, Grant)> {
                     | Cbgr::RefField
                     | Cbgr::RefFieldNamed
                     | Cbgr::CapAttenuate
+                    | Cbgr::CapTransfer
+                    | Cbgr::MakeShared
+                    | Cbgr::MakeExclusive
+                    | Cbgr::PinToEpoch
                     | Cbgr::Reborrow
             ) {
                 return None;
@@ -48,7 +52,7 @@ fn transfer(instruction: &Instruction) -> Option<(Reg, Grant)> {
             let mut pos = 0;
             let dst = decode_reg(operands, &mut pos).ok()?;
             let source = decode_reg(operands, &mut pos).ok()?;
-            let grant = if op == Cbgr::CapAttenuate
+            let grant = if op == Cbgr::MakeShared || op == Cbgr::CapAttenuate
                 && u16::from_le_bytes(operands.get(pos..)?.try_into().ok()?) & Capabilities::WRITE
                     == 0
             {

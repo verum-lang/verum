@@ -10,6 +10,7 @@ mod structural_context;
 mod control_hint;
 mod io_readiness;
 mod ranked_closure;
+mod indexed_callback;
 use verum_llvm::types::{BasicMetadataTypeEnum, BasicType, BasicTypeEnum};
 use verum_llvm::values::{BasicMetadataValueEnum, BasicValue, BasicValueEnum, FunctionValue, IntValue, PointerValue};
 use verum_llvm::{AtomicOrdering, AtomicRMWBinOp, FloatPredicate, IntPredicate};
@@ -3879,12 +3880,9 @@ fn lower_instruction_impl<'ctx>(
                 callable_lifecycle::guard(ctx, present, "native closure call received a null carrier")?;
             }
             let mut call_args = verum_common::List::with_capacity(args.count as usize);
-            for register in args.iter() {
-                call_args.push(native_slot_value(
-                    ctx,
-                    ctx.get_register(register.0)?,
-                    "closure_arg",
-                )?);
+            for (index, register) in args.iter().enumerate() {
+                let word = native_slot_value(ctx, ctx.get_register(register.0)?, "closure_arg")?;
+                call_args.push(indexed_callback::argument(ctx, instr, index, register, word)?);
             }
             let ranked = match instr {
                 Instruction::CallClosureTyped { type_ref, .. } =>
@@ -11222,6 +11220,24 @@ fn reference_slot_operand<'ctx>(
     field_address_or_value(ctx, reg, value, "reference_slot")
 }
 
+/// Place-preserving CBGR operations use the same register edges at
+/// allocation and emission. Raw pointers and width-changing conversions
+/// cannot transfer this evidence. Validate the envelope before using it.
+fn place_alias(sub_op: u8, operands: &[u8]) -> Result<Option<[Reg; 2]>> {
+    use verum_vbc::instruction::CbgrSubOpcode as Cbgr;
+    let registers = match Cbgr::from_byte(sub_op) {
+        Some(Cbgr::CapAttenuate) => {
+            let end = operands.len().checked_sub(2)
+                .ok_or_else(|| LlvmLoweringError::unsupported("invalid CapAttenuate mask"))?;
+            &operands[..end]
+        }
+        Some(Cbgr::CapTransfer | Cbgr::Reborrow | Cbgr::MakeShared
+            | Cbgr::MakeExclusive | Cbgr::PinToEpoch) => operands,
+        _ => return Ok(None),
+    };
+    exact_operand_registers(registers).map(Some)
+}
+
 /// Precompute the finite set of registers that can carry field provenance.
 /// Runtime sidecars, rather than linear SSA facts, preserve branch selections.
 pub(super) fn prepare_field_reference_slots(
@@ -11244,25 +11260,16 @@ pub(super) fn prepare_field_reference_slots(
                 // reachability: an allocating copy leaves its sidecar empty.
                 moves.entry(src.0).or_default().push(dst.0);
             }
-            Instruction::CbgrExtended { sub_op, operands }
-                if *sub_op == verum_vbc::instruction::CbgrSubOpcode::CapAttenuate as u8
-                    && operands.len() >= 3 =>
-            {
-                moves.entry(op_reg(operands, 1)).or_default().push(op_reg(operands, 0));
+            Instruction::CbgrExtended { sub_op, operands } => {
+                if let Some([dst, src]) = place_alias(*sub_op, operands)? {
+                    moves.entry(src.0).or_default().push(dst.0);
+                }
             }
             _ => {}
         }
     }
-    let mut pending: List<_> = aliases.iter().copied().collect();
-    while let Some(source) = pending.pop() {
-        if let Some(destinations) = moves.get(&source) {
-            for &destination in destinations {
-                if aliases.insert(destination) {
-                    pending.push(destination);
-                }
-            }
-        }
-    }
+    indexed_callback::prepare(ctx, instructions, &moves)?;
+    indexed_callback::expand(&mut aliases, &moves);
     let mut registers: List<_> = aliases.into_iter().collect();
     registers.sort_unstable();
     ctx.prepare_field_reference_slots(registers)
@@ -24579,6 +24586,18 @@ fn lower_cbgr_extended<'ctx>(
     sub_op: u8,
     operands: &[u8],
 ) -> Result<()> {
+    if let Some([dst, src]) = place_alias(sub_op, operands)? {
+        lower_value_identity(ctx, dst, src)?;
+        ctx.record_reference_site(super::native_call::ReferenceSiteKind::PassthroughOutput {
+            register: dst.0, source: src.0,
+        });
+        if sub_op == verum_vbc::instruction::CbgrSubOpcode::CapTransfer.to_byte() {
+            // CapTransfer consumes the source even for an in-place transfer,
+            // as in the interpreter. Clear the word and its address together.
+            ctx.set_register(src.0, ctx.types().i64_type().const_zero().into());
+        }
+        return Ok(());
+    }
     let mut ffi = FfiLowering::new(ctx.llvm_context());
     match sub_op {
         CBGR_SUB_REF_LIST_ELEMENT => {
@@ -24626,7 +24645,9 @@ fn lower_cbgr_extended<'ctx>(
                 .builder()
                 .build_int_add(rle_data, rle_off, "rle_addr")
                 .or_llvm_err()?;
-            if access == verum_vbc::encoding::ElementProjectionAccess::Mutable {
+            let mutable = access == verum_vbc::encoding::ElementProjectionAccess::Mutable;
+            let callback_slot = ctx.indexed_callback_slots.get(&dst).copied();
+            let cell = if mutable || callback_slot.is_some() {
                 let in_bounds = ctx.builder().build_int_compare(IntPredicate::ULT, index, rle_len, "element_in_bounds").or_llvm_err()?;
                 let representable = super::element_reference::address_fits(ctx, rle_addr, rle_elem)?;
                 let valid = ctx.builder().build_and(in_bounds, representable, "valid_element_place").or_llvm_err()?;
@@ -24634,14 +24655,18 @@ fn lower_cbgr_extended<'ctx>(
                 let no = ctx.llvm_context().append_basic_block(ctx.function(), "invalid_element_place");
                 ctx.builder().build_conditional_branch(valid, yes, no).or_llvm_err()?;
                 ctx.builder().position_at_end(no);
-                emit_runtime_abort(ctx, "invalid indexed mutable reference", "element_projection")?;
+                let message = if mutable { "invalid indexed mutable reference" } else { "invalid indexed shared reference" };
+                emit_runtime_abort(ctx, message, "element_projection")?;
                 ctx.builder().build_unreachable().or_llvm_err()?;
                 ctx.builder().position_at_end(yes);
                 let reference = super::element_reference::encode(ctx, rle_addr, rle_elem)?;
-                ctx.set_register(dst, reference.into());
-                ctx.record_reference_site(super::native_call::ReferenceSiteKind::SlotOutput(dst));
-                return Ok(());
-            }
+                if mutable {
+                    ctx.set_register(dst, reference.into());
+                    ctx.record_reference_site(super::native_call::ReferenceSiteKind::SlotOutput(dst));
+                    return Ok(());
+                }
+                callback_slot.map(|slot| (slot, reference))
+            } else { None };
             let elem_ptr = ctx
                 .builder()
                 .build_int_to_ptr(rle_addr, ptr_type, "rle_elem_ptr")
@@ -24715,6 +24740,9 @@ fn lower_cbgr_extended<'ctx>(
                 rle_phi.add_incoming(&[(&(*val), *bb)]);
             }
             ctx.set_register(dst, rle_phi.as_basic_value());
+            if let Some((slot, address)) = cell {
+                ctx.builder().build_store(slot, address).or_llvm_err()?;
+            }
             ctx.record_reference_site(super::native_call::ReferenceSiteKind::LoadedElement(dst));
             ctx.set_interior_reference(dst, InteriorReference::LoadedElement);
             Ok(())
@@ -25949,39 +25977,6 @@ fn lower_cbgr_extended<'ctx>(
             ctx.set_interior_reference(dst.0, InteriorReference::SlotAddress);
             Ok(())
         }
-        0x10 => {
-            // CapAttenuate preserves the referenced place. Native carrier facts
-            // must follow that place even when the result reuses its register.
-            let mut cursor = 0;
-            let dst = read_reg_varlen(operands, &mut cursor)?;
-            let src = read_reg_varlen(operands, &mut cursor)?;
-            if operands.len() != cursor + 2 {
-                return Err(LlvmLoweringError::unsupported("invalid CapAttenuate mask"));
-            }
-            let value = ctx.get_register(src)?;
-            if dst != src {
-                let address = ctx.field_reference_address(src)?;
-                ctx.set_register(dst, value);
-                propagate_value_type_facts(ctx, Reg(src), Reg(dst));
-                if let Some(address) = address {
-                    ctx.set_field_reference_address(dst, address)?;
-                }
-            }
-            ctx.record_reference_site(super::native_call::ReferenceSiteKind::PassthroughOutput {
-                register: dst, source: src,
-            });
-            Ok(())
-        }
-        0x11 | 0x34 => {
-            // CapTransfer | Reborrow — transfer/reborrow reference
-            if operands.len() < 2 {
-                return Ok(());
-            }
-            let dst = op_reg(operands, 0);
-            let src = ctx.get_register(op_reg(operands, 1))?;
-            ctx.set_register(dst, src);
-            Ok(())
-        }
         0x12 => {
             // CapCheck — check if ref has capability
             if operands.len() < 2 {
@@ -26002,19 +25997,9 @@ fn lower_cbgr_extended<'ctx>(
             ctx.set_register(dst, ctx.types().i64_type().const_int(0xFF, false).into());
             Ok(())
         }
-        0x14 | 0x15 => {
-            // MakeShared | MakeExclusive — just pass through in AOT
-            if operands.len() < 2 {
-                return Ok(());
-            }
-            let dst = op_reg(operands, 0);
-            let src = ctx.get_register(op_reg(operands, 1))?;
-            ctx.set_register(dst, src);
-            Ok(())
-        }
 
         // ====================================================================
-        // Generation and Epoch (0x22, 0x25) — 0x20/0x21/0x23/0x24 handled above
+        // Generation and Epoch (0x22) — 0x20/0x21/0x23/0x24 handled above
         // ====================================================================
         0x22 => {
             // ValidateEpoch — always valid in AOT
@@ -26023,16 +26008,6 @@ fn lower_cbgr_extended<'ctx>(
             }
             let dst = op_reg(operands, 0);
             ctx.set_register(dst, ctx.types().i64_type().const_int(1, false).into());
-            Ok(())
-        }
-        0x25 => {
-            // PinToEpoch — pass through in AOT
-            if operands.len() < 2 {
-                return Ok(());
-            }
-            let dst = op_reg(operands, 0);
-            let src = ctx.get_register(op_reg(operands, 1))?;
-            ctx.set_register(dst, src);
             Ok(())
         }
 
@@ -41469,6 +41444,7 @@ fn lower_value_identity<'ctx>(ctx: &mut FunctionContext<'_, 'ctx>, dst: Reg, src
     let field_address = ctx.field_reference_address(src.0)?;
     let readonly = ctx.local_borrow_grants.flag(ctx, src)?;
     ctx.set_register(dst.0, value);
+    indexed_callback::copy(ctx, dst.0, src.0)?;
     if let Some(denied) = readonly {
         ctx.local_borrow_grants.set(ctx.builder(), dst, denied)?;
     }

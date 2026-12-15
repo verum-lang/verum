@@ -634,6 +634,9 @@ pub struct FunctionContext<'a, 'ctx> {
     // Separate storage keeps the existing value ABI while reference consumers
     // receive the original cell. Entry allocas make joins/backedges sound.
     field_reference_slots: verum_common::Map<u16, PointerValue<'ctx>>,
+    // Shared elements keep their ordinary preloaded ABI. Only checked scalar
+    // callback arguments can ask for the original, width-bearing address.
+    pub(super) indexed_callback_slots: Map<u16, PointerValue<'ctx>>,
     pub(super) local_borrow_grants: super::local_borrow_grants::LocalBorrowGrants<'ctx>,
     pub(super) forward_tangents: Option<super::forward_tangents::Frame<'ctx>>,
     pub(super) foreign_record_inputs: super::vbc_lowering::instruction_flow::foreign::RecordInputs,
@@ -997,6 +1000,7 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
             generic_type_args: HashMap::new(),
             gete_element_ptrs: std::collections::HashMap::new(),
             field_reference_slots: verum_common::Map::new(),
+            indexed_callback_slots: Map::new(),
             local_borrow_grants: Default::default(),
             forward_tangents: None,
             foreign_record_inputs: Default::default(),
@@ -1137,6 +1141,7 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
             generic_type_args: HashMap::new(),
             gete_element_ptrs: std::collections::HashMap::new(),
             field_reference_slots: verum_common::Map::new(),
+            indexed_callback_slots: Map::new(),
             local_borrow_grants: Default::default(),
             forward_tangents: None,
             foreign_record_inputs: Default::default(),
@@ -3297,10 +3302,28 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
         }
     }
 
+    fn clear_projection_addresses(&mut self, reg: u16) {
+        for slot in self.field_reference_slots.get(&reg).into_iter()
+            .chain(self.indexed_callback_slots.get(&reg))
+        {
+            if let Err(error) = self.builder
+                .build_store(*slot, self.types.i64_type().const_zero())
+                .or_llvm_err()
+            {
+                self.register_write_error = Some(error);
+                return;
+            }
+        }
+    }
+
     /// Zero a register's runtime slot before running its destructor without
     /// wiping compile-time type marks (which remain live on sibling fall-through
     /// basic blocks when `DropTyped` runs on an early-return or unwind edge).
     pub fn consume_register_slot(&mut self, reg: u16) {
+        if self.register_write_error.is_some() {
+            return;
+        }
+        self.clear_projection_addresses(reg);
         if self.register_write_error.is_some() {
             return;
         }
@@ -3355,12 +3378,8 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
             self.register_write_error = Some(error);
             return;
         }
-        if let Some(slot) = self.field_reference_slots.get(&reg)
-            && let Err(error) = self.builder
-                .build_store(*slot, self.types.i64_type().const_zero())
-                .or_llvm_err()
-        {
-            self.register_write_error = Some(error);
+        self.clear_projection_addresses(reg);
+        if self.register_write_error.is_some() {
             return;
         }
         // Clear stale type marks — callers that need string/bool/float marks
