@@ -10,9 +10,8 @@
 // present under the interpreter (the CLI links verum_compiler), ABSENT in a
 // stripped AOT test binary.  The documented AOT behaviour is a FAILED
 // outcome with `last_error_kind == 4` (compiler-unavailable), which
-// `test_aot_reports_compiler_unavailable` pins.  Every interp-only test
-// gates on `is_interpreted()` and asserts that same contract on the AOT
-// side, so the suite is honest — and green — on BOTH tiers.
+// `test_aot_reports_compiler_unavailable` checks directly. Tests of live
+// source execution require the interpreter and return early on native builds.
 // =============================================================================
 
 mount core.prelude.*;
@@ -45,7 +44,6 @@ fn test_interp_compiler_hook_present() {
     script_engine_free(e);
 }
 
-@ignore("T5318: native lowering lacks ScriptEngineNew for the compiler-unavailable outcome")
 @test
 fn test_aot_reports_compiler_unavailable() {
     if is_interpreted() { return; }

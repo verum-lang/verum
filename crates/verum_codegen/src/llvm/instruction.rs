@@ -41,6 +41,7 @@ mod heap_slot;
 mod retain_copy;
 mod copy_typed;
 mod scalar_bitcast;
+mod script;
 mod float_math;
 mod rdtscp;
 mod callable_lifecycle;
@@ -30586,36 +30587,54 @@ fn lower_extended<'ctx>(
             ctx.mark_variant_register(dst_reg);
             Ok(())
         }
-        // Embedded scripting (`core.script`) is interpreter-tier only: the
-        // engine compiles + runs scripts via the in-process VBC interpreter,
-        // which a native binary reaches through the runtime rather than LLVM
-        // IR (the intrinsics carry `mlir_op: None`). Emit the standard
-        // unimplemented marker so any accidental AOT emission degrades
-        // gracefully instead of miscompiling. Listed explicitly so adding a
-        // new Extended sub-op still trips the exhaustiveness check.
-        Some(ExtendedSubOpcode::ScriptEngineNew)
-        | Some(ExtendedSubOpcode::ScriptEngineFree)
-        | Some(ExtendedSubOpcode::ScriptEngineEval)
-        | Some(ExtendedSubOpcode::ScriptEngineCall)
-        | Some(ExtendedSubOpcode::ScriptEngineCallArgs)
-        | Some(ExtendedSubOpcode::ScriptEngineLink2)
+        // Script evaluation in a native image fails before VM execution.
+        // Engines and outcomes retain their distinct lifetime contracts.
+        Some(op @ (
+            ExtendedSubOpcode::ScriptEngineNew
+            | ExtendedSubOpcode::ScriptEngineFree
+            | ExtendedSubOpcode::ScriptEngineEval
+            | ExtendedSubOpcode::ScriptEngineCall
+            | ExtendedSubOpcode::ScriptEngineCallArgs
+            | ExtendedSubOpcode::ScriptEngineStdout
+            | ExtendedSubOpcode::ScriptEngineLastError
+            | ExtendedSubOpcode::ScriptEngineLastErrorKind
+            | ExtendedSubOpcode::ScriptOutcomeIsOk
+            | ExtendedSubOpcode::ScriptOutcomeKind
+            | ExtendedSubOpcode::ScriptOutcomeAsInt
+            | ExtendedSubOpcode::ScriptOutcomeAsFloat
+            | ExtendedSubOpcode::ScriptOutcomeAsBool
+            | ExtendedSubOpcode::ScriptOutcomeFree
+            | ExtendedSubOpcode::ScriptOutcomeAsText
+            | ExtendedSubOpcode::ScriptOutcomeError
+            | ExtendedSubOpcode::ScriptOutcomeStdout
+            | ExtendedSubOpcode::ScriptEngineNewSandboxed
+            | ExtendedSubOpcode::ScriptOutcomeListLen
+            | ExtendedSubOpcode::ScriptOutcomeListElemKind
+            | ExtendedSubOpcode::ScriptOutcomeListElemInt
+            | ExtendedSubOpcode::ScriptOutcomeListElemFloat
+            | ExtendedSubOpcode::ScriptOutcomeListElemBool
+            | ExtendedSubOpcode::ScriptOutcomeListElemText
+            | ExtendedSubOpcode::ScriptOutcomeMapLen
+            | ExtendedSubOpcode::ScriptOutcomeMapKeyKind
+            | ExtendedSubOpcode::ScriptOutcomeMapKeyInt
+            | ExtendedSubOpcode::ScriptOutcomeMapKeyFloat
+            | ExtendedSubOpcode::ScriptOutcomeMapKeyBool
+            | ExtendedSubOpcode::ScriptOutcomeMapKeyText
+            | ExtendedSubOpcode::ScriptOutcomeMapValueKind
+            | ExtendedSubOpcode::ScriptOutcomeMapValueInt
+            | ExtendedSubOpcode::ScriptOutcomeMapValueFloat
+            | ExtendedSubOpcode::ScriptOutcomeMapValueBool
+            | ExtendedSubOpcode::ScriptOutcomeMapValueText
+            | ExtendedSubOpcode::ScriptOutcomeListElemSub
+            | ExtendedSubOpcode::ScriptOutcomeMapKeySub
+            | ExtendedSubOpcode::ScriptOutcomeMapValueSub
+        )) => script::lower(ctx, op, operands),
+        // Host registration, sessions, worlds and script-side operations need the VM.
+        Some(ExtendedSubOpcode::ScriptEngineLink2)
         | Some(ExtendedSubOpcode::ScriptEngineLink)
-        | Some(ExtendedSubOpcode::ScriptEngineStdout)
-        | Some(ExtendedSubOpcode::ScriptEngineLastError)
-        | Some(ExtendedSubOpcode::ScriptEngineLastErrorKind)
         | Some(ExtendedSubOpcode::ScriptEngineSetGlobalValue)
         | Some(ExtendedSubOpcode::ScriptSessionCall)
         | Some(ExtendedSubOpcode::ScriptSessionFree)
-        | Some(ExtendedSubOpcode::ScriptOutcomeIsOk)
-        | Some(ExtendedSubOpcode::ScriptOutcomeKind)
-        | Some(ExtendedSubOpcode::ScriptOutcomeAsInt)
-        | Some(ExtendedSubOpcode::ScriptOutcomeAsFloat)
-        | Some(ExtendedSubOpcode::ScriptOutcomeAsBool)
-        | Some(ExtendedSubOpcode::ScriptOutcomeFree)
-        | Some(ExtendedSubOpcode::ScriptOutcomeAsText)
-        | Some(ExtendedSubOpcode::ScriptOutcomeError)
-        | Some(ExtendedSubOpcode::ScriptOutcomeStdout)
-        | Some(ExtendedSubOpcode::ScriptEngineNewSandboxed)
         | Some(ExtendedSubOpcode::ScriptEngineSetGlobalInt)
         | Some(ExtendedSubOpcode::ScriptEngineSetGlobalText)
         | Some(ExtendedSubOpcode::ScriptGlobalKind)
@@ -30637,27 +30656,7 @@ fn lower_extended<'ctx>(
         | Some(ExtendedSubOpcode::ScriptGlobalList)
         | Some(ExtendedSubOpcode::ScriptGlobalMap)
         | Some(ExtendedSubOpcode::ScriptSetList)
-        | Some(ExtendedSubOpcode::ScriptSetMap)
-        | Some(ExtendedSubOpcode::ScriptOutcomeListLen)
-        | Some(ExtendedSubOpcode::ScriptOutcomeListElemKind)
-        | Some(ExtendedSubOpcode::ScriptOutcomeListElemInt)
-        | Some(ExtendedSubOpcode::ScriptOutcomeListElemFloat)
-        | Some(ExtendedSubOpcode::ScriptOutcomeListElemBool)
-        | Some(ExtendedSubOpcode::ScriptOutcomeListElemText)
-        | Some(ExtendedSubOpcode::ScriptOutcomeMapLen)
-        | Some(ExtendedSubOpcode::ScriptOutcomeMapKeyKind)
-        | Some(ExtendedSubOpcode::ScriptOutcomeMapKeyInt)
-        | Some(ExtendedSubOpcode::ScriptOutcomeMapKeyFloat)
-        | Some(ExtendedSubOpcode::ScriptOutcomeMapKeyBool)
-        | Some(ExtendedSubOpcode::ScriptOutcomeMapKeyText)
-        | Some(ExtendedSubOpcode::ScriptOutcomeMapValueKind)
-        | Some(ExtendedSubOpcode::ScriptOutcomeMapValueInt)
-        | Some(ExtendedSubOpcode::ScriptOutcomeMapValueFloat)
-        | Some(ExtendedSubOpcode::ScriptOutcomeMapValueBool)
-        | Some(ExtendedSubOpcode::ScriptOutcomeMapValueText)
-        | Some(ExtendedSubOpcode::ScriptOutcomeListElemSub)
-        | Some(ExtendedSubOpcode::ScriptOutcomeMapKeySub)
-        | Some(ExtendedSubOpcode::ScriptOutcomeMapValueSub) => {
+        | Some(ExtendedSubOpcode::ScriptSetMap) => {
             ctx.emit_unimplemented_sub_op("Extended", sub_op);
             Ok(())
         }
