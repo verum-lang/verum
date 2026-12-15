@@ -112,17 +112,9 @@ fn regression_jaro_winkler_ge_jaro_on_common_prefix() {
 }
 
 // =============================================================================
-// REGRESSION §G (@ignore'd): direct tuple-field access on a
-// List<(Text, Int)> subscript loses the element type and routes the
-// `.0` / `.1` field-index resolver to a wider stdlib type's offset.
-// Same defect class as
-// `[[btree_pattern_match_ref_generic_class]]` /
-// `[[enactment_field_access_oob_2026-05-24]]`. Workaround: clone the
-// element into an explicitly-typed local first
-// (`let entry: (Text, Int) = list[i].clone(); let (a, b) = entry;`).
+// §G — Resolve tuple fields directly on List<(Text, Int)> elements.
 // =============================================================================
 
-@ignore("[[btree_pattern_match_ref_generic_class]] — tuple-field access on List<(Text, Int)> subscript loses element type; .0 / .1 mis-resolve. Workaround: clone+destructure via typed local.")  // T5259
 @test
 fn regression_pin_closest_n_tuple_field_access() {
     let dict: List<Text> = [
