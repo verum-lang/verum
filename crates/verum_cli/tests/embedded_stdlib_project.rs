@@ -132,3 +132,47 @@ fn single_file_check_reports_only_the_requested_phase_and_each_failure_site() {
     assert!(err.contains("entry.vr:2:19") && err.contains("entry.vr:3:19"), "{err}");
     assert_eq!(err.matches("compilation failed with 2 errors").count(), 1, "{err}");
 }
+
+#[test]
+fn weft_overload_delivers_the_exact_response_and_eof() {
+    let source = include_str!("../../verum_compiler/tests/fixtures/weft_overload.vr");
+    let manifest = r#"[cog]
+name = "weftcase"
+version = "0.1.0"
+[language]
+profile = "application"
+[dependencies]
+stdlib = "0.1"
+[build]
+incremental = false
+"#;
+
+    // An incorrect status, a shorter reference and a missing final byte
+    // must all be observed by the client, even when the prefix matches.
+    for mutation in [
+        None,
+        Some(("HTTP/1.1 503", "HTTP/1.1 502")),
+        Some((r"overloaded\n", "overloaded")),
+        Some((r"overloaded\n", r"overloaded\n!")),
+    ] {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        fs::create_dir(root.join("src")).unwrap();
+        fs::write(root.join("verum.toml"), manifest).unwrap();
+        let entry = root.join("src/main.vr");
+        if let Some((from, to)) = mutation {
+            assert_eq!(source.matches(from).count(), 1);
+            fs::write(entry, source.replace(from, to)).unwrap();
+        } else {
+            fs::write(entry, source).unwrap();
+        }
+        invoke(root, &["check"], true);
+        let (out, err) = invoke(root, &["run", "--tier", "interpret"], mutation.is_none());
+        if mutation.is_none() {
+            assert_eq!(out.trim(), "response + EOF", "{err}");
+        } else {
+            assert!(err.contains("Assertion failed"), "{out}\n{err}");
+            assert!(!out.contains("response + EOF"), "{out}");
+        }
+    }
+}

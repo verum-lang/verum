@@ -1,0 +1,52 @@
+mount core.net.weft.listener.{PlainHttp1Runner, ConnectionRunner};
+mount core.net.weft.handler.{Handler, WeftRequest};
+mount core.net.weft.error.WeftError;
+mount core.net.http.{Response, StatusCode};
+mount core.base.protocols.{Send, Sync};
+mount core.net.weft.connection.ConnectionConfig;
+mount core.net.tcp.{TcpStream, TcpListener};
+mount core.net.addr.{Ipv4Addr, SocketAddrV4, SocketAddr};
+mount core.async.cancellation.CancellationToken;
+mount core.sync.atomic.AtomicBool;
+
+type App is {};
+implement Send for App {}
+implement Sync for App {}
+implement Handler for App {
+    async fn handle(&self, _req: WeftRequest) -> Result<Response, WeftError> {
+        Result.Ok(Response.new(StatusCode.new(200)))
+    }
+}
+
+async fn overloaded() -> Int {
+    let listener = TcpListener.bind(SocketAddr.V4(SocketAddrV4.new(Ipv4Addr.localhost(), 0))).unwrap();
+    let mut client = TcpStream.connect(listener.local_addr().unwrap()).unwrap();
+    let (server, _) = listener.accept_async().await.unwrap();
+    let runner = PlainHttp1Runner.new(
+        Shared.new(App {}), CancellationToken.new(),
+        Shared.new(AtomicBool.new(false)), ConnectionConfig.default(),
+    );
+    runner.refuse_overloaded(server).await;
+    let expected = "HTTP/1.1 503 Service Unavailable\r\nconnection: close\r\ncontent-length: 11\r\n\r\noverloaded\n".into_bytes();
+    let mut size = 0;
+    loop {
+        let mut bytes: List<Byte> = List.with_capacity(256);
+        let count = client.read_async(&mut bytes).await.unwrap();
+        if count == 0 {
+            if !bytes.is_empty() || size != expected.len() { return -3; }
+            break;
+        }
+        if count < 0 || bytes.len() != count { return -1; }
+        for byte in bytes {
+            if size >= expected.len() || byte != expected[size] { return -2; }
+            size = size + 1;
+        }
+    }
+    size
+}
+
+async fn main() {
+    let bytes = overloaded().await;
+    assert_eq(bytes, 86);
+    print("response + EOF");
+}

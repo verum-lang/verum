@@ -146,41 +146,27 @@ fn explicit_and_propagated_returns_release_inferred_lock_guards() {
 }
 
 #[test]
-#[ignore = "T5314: detached overload response exceeds the interpreter instruction limit"]
+#[ignore = "T5314: execution assembly must resolve archive references and scalar Clone"]
 fn weft_overload_sends_the_complete_http_response() {
-    let source = r#"
-        module app;
-        mount core.net.weft.listener.{PlainHttp1Runner, ConnectionRunner};
-        mount core.net.weft.router.Router;
-        mount core.net.weft.connection.ConnectionConfig;
-        mount core.net.tcp.{TcpStream, TcpListener};
-        mount core.net.addr.{Ipv4Addr, SocketAddrV4, SocketAddr};
-        mount core.async.cancellation.CancellationToken;
-        mount core.sync.atomic.AtomicBool;
-        async fn main() -> Int {
-            let listener = TcpListener.bind(SocketAddr.V4(SocketAddrV4.new(Ipv4Addr.localhost(), 0))).unwrap();
-            let mut client = TcpStream.connect(listener.local_addr().unwrap()).unwrap();
-            let (server, _) = listener.accept_async().await.unwrap();
-            let runner = PlainHttp1Runner.new(
-                Shared.new(Router.new()), CancellationToken.new(),
-                Shared.new(AtomicBool.new(false)), ConnectionConfig.default(),
-            );
-            runner.refuse_overloaded(server).await;
-            let expected = "HTTP/1.1 503 Service Unavailable\r\nconnection: close\r\ncontent-length: 11\r\n\r\noverloaded\n".as_bytes();
-            let mut size = 0;
-            while size < expected.len() {
-                let mut bytes: List<Byte> = List.with_capacity(256);
-                let count = client.read_async(&mut bytes).await.unwrap();
-                if count <= 0 { return -1; }
-                for byte in bytes {
-                    if size >= expected.len() || byte != expected[size] { return -2; }
-                    size = size + 1;
-                }
-            }
-            size
-        }
-    "#;
-    assert_eq!(execute_from_archive(source), 86);
+    use verum_common::runtime_diagnostics::AsyncTaskStatus;
+
+    let source = concat!("module app;\n", include_str!("fixtures/weft_overload.vr"));
+    let module = compile_from_archive(source);
+    let main = module.find_function_by_name("app.main").unwrap();
+    let mut vm = Interpreter::try_new_validated(Arc::new(module)).unwrap();
+    vm.run_global_ctors().unwrap();
+    vm.state.tasks.enable_diagnostics(8).unwrap();
+    let result = vm.execute_function(main);
+    // A detached fault may leave the client waiting. Report the writer's
+    // actual failure before the enclosing read's budget exhaustion.
+    let tasks = vm.state.tasks.diagnostics_report().unwrap();
+    assert_eq!(tasks.omitted_tasks, 0, "{tasks:?}");
+    assert!(!tasks.rows.is_empty(), "expected a detached response");
+    for task in &tasks.rows {
+        assert!(task.entered, "{task:?}");
+        assert_eq!(task.status, AsyncTaskStatus::Completed, "{task:?}");
+    }
+    assert!(result.unwrap().is_unit());
 }
 
 #[test]
