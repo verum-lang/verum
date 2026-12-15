@@ -1336,9 +1336,17 @@ impl VbcCodegen {
                 if matches!(formal, TypeRef::Reference { .. }) {
                     self.source_expression_declaration(arg, None, 0)
                         .or_else(|| {
-                            expected
-                                .as_ref()
-                                .and_then(|_| self.source_expression_declaration(arg, expected.as_ref(), 0))
+                            let expected = expected.as_ref()?;
+                            self.source_expression_declaration(arg, Some(expected), 0)
+                                .or_else(|| {
+                                    // An implicit shared borrow applies *after* the
+                                    // constructor is instantiated. Use the bound
+                                    // pointee for missing owner arguments only.
+                                    // The constructor still proves its own nominal
+                                    // identity, payload and explicit type arguments.
+                                    let (inner, _) = Self::implicit_borrow_target(expected)?;
+                                    self.constructor_declaration(arg, Some(inner), None, 0)
+                                })
                         })
                 } else {
                     self.source_expression_declaration(arg, expected.as_ref(), 0)
