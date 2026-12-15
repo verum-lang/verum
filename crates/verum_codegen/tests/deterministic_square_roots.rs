@@ -175,8 +175,7 @@ fn integer_root_rounding_survives_serialization_and_native_lowering() {
 
 #[test]
 fn base_two_exponentials_agree_across_serialization_and_native_lowering() {
-    let client = concat!(
-        include_str!("../../../core-tests/math/ieee754_deterministic/unit_test.vr"),
+    check_exponential_client(
         r#"
         fn main() -> Int {
             test_exp2_special_values();
@@ -187,9 +186,32 @@ fn base_two_exponentials_agree_across_serialization_and_native_lowering() {
         }
         "#,
     );
+}
+
+#[test]
+fn natural_exponentials_agree_across_serialization_and_native_lowering() {
+    check_exponential_client(
+        r#"
+        fn main() -> Int {
+            test_exp_special_values();
+            test_exp_rounding_near_one();
+            test_exp_range_boundaries();
+            test_exp_reduction_and_scale();
+            test_exp_midpoints_and_samples();
+            73
+        }
+        "#,
+    );
+}
+
+fn check_exponential_client(entry: &str) {
+    let client = format!(
+        "{}\n{entry}",
+        include_str!("../../../core-tests/math/ieee754_deterministic/unit_test.vr")
+    );
     let module = stdlib_client::module(
-        "math/ieee754_deterministic.vr round_root exp2_digits exp2_fraction exp2_argument exp2_series exp2_round exp2_interval exp2_magnitude exp2 exp2f",
-        client,
+        "math/ieee754_deterministic.vr round_root exp2_digits exp2_fraction exp2_argument exp2_series exp2_round exp_remainder exp_interval exp_magnitude exp expf exp2 exp2f",
+        &client,
     );
     let wire = deserialize_module_validated(&serialize_module(&module).unwrap()).unwrap();
     for image in [module, wire.clone()] {

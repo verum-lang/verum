@@ -1,7 +1,7 @@
 // Square roots use width-specific VBC instructions. Hypotenuses and cube
-// roots use exact integer arithmetic on IEEE encodings. Base-two exponentials
-// use adaptive fixed-point enclosures. Calls to remaining unavailable
-// deterministic operations trap at the call site.
+// roots use exact integer arithmetic on IEEE encodings. Natural and base-two
+// exponentials use adaptive fixed-point enclosures. Calls to remaining
+// unavailable deterministic operations trap at the call site.
 // Host transcendental functions cannot establish a bit-exact contract.
 
 @arch_module(
@@ -85,12 +85,6 @@ public fn tanh(x: Float) -> Float {
     @intrinsic("verum.libm_deterministic.tanh", x)
 }
 
-/// Correctly-rounded `e^x`.
-@deterministic_fp(strict)
-public fn exp(x: Float) -> Float {
-    @intrinsic("verum.libm_deterministic.exp", x)
-}
-
 // Little-endian digits in radix 2^22. A multiply with both carries is
 // at most (B-1)^2 + 2(B-1) = B^2-1. Buffer sizes stay fixed in a pass.
 @deterministic_fp(strict)
@@ -155,8 +149,8 @@ fn exp2_argument(fraction: &[Int], z: &mut [Int], size: Int) {
 // Horner evaluation of exp(z/S), scaled by S. Both stages of the
 // division round down, so each step loses < 1 unit. These errors add
 // to < e < 3 units. For degree N = 14 + ceil(P/4), factors 16..N+1
-// give (N+1)! >= S. The omitted Taylor tail costs < 2 units. Since
-// exp' is at most 2 here, the argument error adds < 8 units.
+// give (N+1)! >= S. The omitted Taylor tail costs < 2 units. The
+// caller accounts separately for the argument error.
 @deterministic_fp(strict)
 fn exp2_series(z: &[Int], value: &mut [Int], product: &mut [Int], size: Int) {
     let mut i = 0;
@@ -210,16 +204,74 @@ fn exp2_round(value: &[Int], size: Int, places: Int) -> Int {
     round_root(head, 1, sticky)
 }
 
+// L <= S*ln(2) <= L+4. The signed input is represented by an integer
+// part and a lower endpoint for the fraction, with error at most 1/S.
+// On success, z <= S*(x - k*ln(2)) <= z + 4*abs(k) + 1 < L.
+// A failed enclosure can mean either a wrong binade or too few digits.
 @deterministic_fp(strict)
-fn exp2_interval(residue: Int, shift: Int, negative: Bool, places: Int, size: Int) -> Int {
+fn exp_remainder(fraction: &[Int], logarithm: &[Int], z: &mut [Int],
+                 size: Int, whole: Int, negative: Bool, k: Int) -> Bool {
+    let mut carry = if k > 0 { 0 - 4 * k } else { 0 };
+    let mut compare = 1 + 4 * (if k < 0 { 0 - k } else { k });
+    let mut i = 0;
+    while i < size {
+        let part = if negative { 0x3fffff - fraction[i] } else { fraction[i] };
+        let digit = part - k * logarithm[i] + carry;
+        let limb = digit & 0x3fffff;
+        z[i] = limb;
+        carry = (digit - limb) / 0x400000;
+        // Compare the upper endpoint to L, including its low-digit error.
+        compare = ((0x400000 + limb - logarithm[i] + compare) >> 22) - 1;
+        i = i + 1;
+    }
+    let integer = if negative { 0 - whole - 1 } else { whole };
+    integer + carry == 0 && compare < 0
+}
+
+// The absolute quotient uses only the leading digit. Rounding its
+// numerator down and adding two to the leading digit of L covers
+// both the discarded digits and the 4/S error (S >= B^2). With
+// |x| < 2048, B = 2^22 and ln(2) > 1/2 the deficit is less than
+// (2 + 8*2048)/B < 1. Check both possible integers against every limb.
+@deterministic_fp(strict)
+fn exp_interval(whole: Int, residue: Int, shift: Int, negative: Bool,
+                width: Int, bias: Int, binary: Bool, size: Int) -> Int {
     let mut value = exp2_digits(size + 1);
     let mut z = exp2_digits(size);
+    let mut scale = if negative { 0 - whole - 1 } else { whole };
+    let mut error_bound = 4;
+    if binary {
+        exp2_fraction(&mut value[..], size, residue, shift, negative);
+        exp2_argument(&value[..], &mut z[..], size);
+    } else {
+        let mut logarithm = exp2_digits(size);
+        // All digits set gives S-1 as the lower endpoint for S*1.
+        exp2_fraction(&mut z[..], size, 0, 0, true);
+        exp2_argument(&z[..], &mut logarithm[..], size);
+        exp2_fraction(&mut value[..], size, residue, shift, false);
+        let quotient = ((whole << 22) + value[size - 1]) / (logarithm[size - 1] + 2);
+        scale = if negative { 0 - quotient - 1 } else { quotient };
+        if !exp_remainder(&value[..], &logarithm[..], &mut z[..], size, whole, negative, scale) {
+            scale = if negative { scale - 1 } else { scale + 1 };
+            if !exp_remainder(&value[..], &logarithm[..], &mut z[..], size, whole, negative, scale) {
+                return -1;
+            }
+        }
+        error_bound = 1 + 4 * (if scale < 0 { 0 - scale } else { scale });
+    }
+    // Integral powers of two were handled before reduction. Here a
+    // nonzero remainder puts the half-unit binade above its only tie.
+    if scale > bias { return (2 * bias + 1) << width; }
+    if scale < 0 - bias - width { return 0; }
+    if scale == 0 - bias - width { return 1; }
+    let normal = scale + bias >= 1;
+    let places = if normal { width } else { width + scale + bias - 1 };
+    let prefix = if normal { (scale + bias - 1) << width } else { 0 };
     let mut product = exp2_digits(2 * size + 1);
-    exp2_fraction(&mut value[..], size, residue, shift, negative);
-    exp2_argument(&value[..], &mut z[..], size);
     exp2_series(&z[..], &mut value[..], &mut product[..], size);
     let lower = exp2_round(&value[..], size, places);
-    let mut carry = 16;
+    // The series loses < 5 units. The derivative on [0, ln(2)] is <= 2.
+    let mut carry = 6 + 2 * error_bound;
     let mut i = 0;
     while i <= size {
         let digit = value[i] + carry;
@@ -228,44 +280,52 @@ fn exp2_interval(residue: Int, shift: Int, negative: Bool, places: Int, size: In
         i = i + 1;
     }
     let upper = exp2_round(&value[..], size, places);
-    if lower == upper { lower } else { -1 }
+    if lower == upper { prefix + lower } else { -1 }
 }
 
 @deterministic_fp(strict)
-fn exp2_magnitude(bits: Int, negative: Bool, width: Int, bias: Int) -> Int {
+fn exp_magnitude(bits: Int, negative: Bool, width: Int, bias: Int, binary: Bool) -> Int {
     let infinity = (2 * bias + 1) << width;
     let unit = 1 << width;
     if bits > infinity { return infinity | (unit >> 1); }
     let exponent = (bits >> width) - bias;
-    // Below this threshold |2^x-1| < 2*|x| < half the smaller gap at 1.
+    // For either base, |b^x-1| < 2*|x| < half the smaller gap at 1.
     if exponent < 0 - width - 3 { return bias << width; }
     if exponent >= 11 { return if negative { 0 } else { infinity }; }
     let significand = unit + (bits & (unit - 1));
     let shift = width - exponent;
     let whole = if shift > width { 0 } else { significand >> shift };
     let residue = if shift > width { significand } else { significand & ((1 << shift) - 1) };
-    let scale = if !negative { whole } else if residue == 0 { 0 - whole } else { 0 - whole - 1 };
-    if scale > bias { return infinity; }
-    if scale < 0 - bias - width { return 0; }
-    // In the half-unit binade only the exact power of two is a tie.
-    if scale == 0 - bias - width { return if residue == 0 { 0 } else { 1 }; }
-    let normal = scale + bias >= 1;
-    let places = if normal { width } else { width + scale + bias - 1 };
-    let prefix = if normal { (scale + bias - 1) << width } else { 0 };
-    if residue == 0 { return prefix + (1 << places); }
-
-    // A nonintegral dyadic exponent gives an irrational result. Raising
-    // a rational candidate to the reduced denominator would require the
-    // exponent of the prime 2 to be both odd and even. More precision
-    // therefore separates the endpoints from any rounding boundary.
-    // The workspace limit also keeps both long divisions below 2^44.
+    // Since e > 2, the power-of-two cutoffs work for both bases.
+    // For a negative integral exponent the half-unit tie rounds to zero.
+    if !negative && whole > bias { return infinity; }
+    if negative && whole >= bias + width { return 0; }
+    if binary && residue == 0 {
+        let scale = if negative { 0 - whole } else { whole };
+        return if scale + bias >= 1 { (scale + bias) << width }
+               else { 1 << (width + scale + bias - 1) };
+    }
+    // For nonzero dyadic x, exp(x) is transcendental. A nonintegral
+    // dyadic exponent of two gives an irrational result (the reduced
+    // denominator cannot divide the numerator). Neither lies on a
+    // rounding boundary. The limit keeps both long divisions below 2^44.
     let mut size = if width > 23 { 3 } else { 2 };
     while size <= 4096 {
-        let rounded = exp2_interval(residue, shift, negative, places, size);
-        if rounded >= 0 { return prefix + rounded; }
+        let rounded = exp_interval(whole, residue, shift, negative, width, bias, binary, size);
+        if rounded >= 0 { return rounded; }
         size = 2 * size;
     }
-    panic("exp2 exhausted the precision budget before proving rounding")
+    panic("exponential exhausted the precision budget before proving rounding")
+}
+
+/// Correctly-rounded natural exponential. Signal a precision failure
+/// if the workspace limit is reached before rounding is determined.
+@deterministic_fp(strict)
+public fn exp(x: Float) -> Float {
+    let bits = @intrinsic("f64_to_bits", x);
+    let magnitude = exp_magnitude((bits & 0x7fffffffffffffff_u64) as Int,
+        (bits & 0x8000000000000000_u64) != 0_u64, 52, 1023, false);
+    @intrinsic("f64_from_bits", magnitude as UInt64)
 }
 
 /// Correctly-rounded base-two exponential. If the endpoints still round
@@ -273,8 +333,8 @@ fn exp2_magnitude(bits: Int, negative: Bool, width: Int, bias: Int) -> Int {
 @deterministic_fp(strict)
 public fn exp2(x: Float) -> Float {
     let bits = @intrinsic("f64_to_bits", x);
-    let magnitude = exp2_magnitude((bits & 0x7fffffffffffffff_u64) as Int,
-        (bits & 0x8000000000000000_u64) != 0_u64, 52, 1023);
+    let magnitude = exp_magnitude((bits & 0x7fffffffffffffff_u64) as Int,
+        (bits & 0x8000000000000000_u64) != 0_u64, 52, 1023, true);
     @intrinsic("f64_from_bits", magnitude as UInt64)
 }
 
@@ -491,14 +551,22 @@ public fn cbrt(x: Float) -> Float {
 @deterministic_fp(strict) public fn sinhf(x: Float32) -> Float32 { @intrinsic("verum.libm_deterministic.sinhf", x) }
 @deterministic_fp(strict) public fn coshf(x: Float32) -> Float32 { @intrinsic("verum.libm_deterministic.coshf", x) }
 @deterministic_fp(strict) public fn tanhf(x: Float32) -> Float32 { @intrinsic("verum.libm_deterministic.tanhf", x) }
-@deterministic_fp(strict) public fn expf(x: Float32)  -> Float32 { @intrinsic("verum.libm_deterministic.expf", x) }
+/// Binary32 natural exponential, with the same rounding contract as exp.
+@deterministic_fp(strict)
+public fn expf(x: Float32) -> Float32 {
+    let bits = @intrinsic("f32_to_bits", x);
+    let magnitude = exp_magnitude((bits & 0x7fffffff_u32) as Int,
+        (bits & 0x80000000_u32) != 0_u32, 23, 127, false);
+    @intrinsic("f32_from_bits", magnitude as UInt32)
+}
+
 /// Correctly-rounded binary32 base-two exponential. As with exp2, a
 /// precision limit failure traps instead of returning an unproved value.
 @deterministic_fp(strict)
 public fn exp2f(x: Float32) -> Float32 {
     let bits = @intrinsic("f32_to_bits", x);
-    let magnitude = exp2_magnitude((bits & 0x7fffffff_u32) as Int,
-        (bits & 0x80000000_u32) != 0_u32, 23, 127);
+    let magnitude = exp_magnitude((bits & 0x7fffffff_u32) as Int,
+        (bits & 0x80000000_u32) != 0_u32, 23, 127, true);
     @intrinsic("f32_from_bits", magnitude as UInt32)
 }
 @deterministic_fp(strict) public fn expm1f(x: Float32) -> Float32 { @intrinsic("verum.libm_deterministic.expm1f", x) }

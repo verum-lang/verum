@@ -1,7 +1,7 @@
-// Expected IEEE encodings use an independent 256-bit interval oracle.
+// Expected base-two IEEE encodings use an independent 256-bit interval oracle.
 // Repeated integer square roots enclose 2^(1/2^j). Multiplying the
 // factors selected by the exact fractional bits gives the target values.
-mount core.math.ieee754_deterministic.{exp2, exp2f};
+mount core.math.ieee754_deterministic.{exp, expf, exp2, exp2f};
 
 fn result64(x: UInt64) -> UInt64 {
    @intrinsic("f64_to_bits", exp2(@intrinsic("f64_from_bits", x)))
@@ -94,4 +94,101 @@ fn test_exp2_adjacent_inputs_near_one() {
     assert_eq(result32(0x33b8aa3b_u32), 0x3f800001_u32);
     assert_eq(result32(0xb338aa3b_u32), 0x3f800000_u32);
     assert_eq(result32(0xb338aa3c_u32), 0x3f7fffff_u32);
+}
+
+// The oracle encloses exp by decimal neighbors and, independently, by
+// rational Taylor bounds. Both endpoints round to the same bit pattern.
+fn exp_bits64(x: UInt64) -> UInt64 {
+    @intrinsic("f64_to_bits", exp(@intrinsic("f64_from_bits", x)))
+}
+fn exp_bits32(x: UInt32) -> UInt32 {
+    @intrinsic("f32_to_bits", expf(@intrinsic("f32_from_bits", x)))
+}
+
+@test
+fn test_exp_special_values() {
+    assert_eq(exp_bits64(0x0000000000000000_u64), 0x3ff0000000000000_u64);
+    assert_eq(exp_bits64(0x8000000000000000_u64), 0x3ff0000000000000_u64);
+    assert_eq(exp_bits64(0x0000000000000001_u64), 0x3ff0000000000000_u64);
+    assert_eq(exp_bits64(0x8000000000000001_u64), 0x3ff0000000000000_u64);
+    assert_eq(exp_bits64(0x7fefffffffffffff_u64), 0x7ff0000000000000_u64);
+    assert_eq(exp_bits64(0xffefffffffffffff_u64), 0x0000000000000000_u64);
+    assert_eq(exp_bits64(0x7ff0000000000000_u64), 0x7ff0000000000000_u64);
+    assert_eq(exp_bits64(0xfff0000000000000_u64), 0x0000000000000000_u64);
+    assert_eq(exp_bits64(0x7ff0000000000001_u64), 0x7ff8000000000000_u64);
+    assert_eq(exp_bits64(0xfff800000000000d_u64), 0x7ff8000000000000_u64);
+    assert_eq(exp_bits32(0x00000000_u32), 0x3f800000_u32);
+    assert_eq(exp_bits32(0x80000000_u32), 0x3f800000_u32);
+    assert_eq(exp_bits32(0x00000001_u32), 0x3f800000_u32);
+    assert_eq(exp_bits32(0x80000001_u32), 0x3f800000_u32);
+    assert_eq(exp_bits32(0x7f7fffff_u32), 0x7f800000_u32);
+    assert_eq(exp_bits32(0xff7fffff_u32), 0x00000000_u32);
+    assert_eq(exp_bits32(0x7f800000_u32), 0x7f800000_u32);
+    assert_eq(exp_bits32(0xff800000_u32), 0x00000000_u32);
+    assert_eq(exp_bits32(0x7f800001_u32), 0x7fc00000_u32);
+    assert_eq(exp_bits32(0xffc0000d_u32), 0x7fc00000_u32);
+}
+
+@test
+fn test_exp_rounding_near_one() {
+    assert_eq(exp_bits64(0x3ff0000000000000_u64), 0x4005bf0a8b145769_u64);
+    assert_eq(exp_bits64(0xbff0000000000000_u64), 0x3fd78b56362cef38_u64);
+    assert_eq(exp_bits64(0x3c9fffffffffffff_u64), 0x3ff0000000000000_u64);
+    assert_eq(exp_bits64(0x3ca0000000000000_u64), 0x3ff0000000000001_u64);
+    assert_eq(exp_bits64(0xbc90000000000000_u64), 0x3ff0000000000000_u64);
+    assert_eq(exp_bits64(0xbc90000000000001_u64), 0x3fefffffffffffff_u64);
+    assert_eq(exp_bits32(0x3f800000_u32), 0x402df854_u32);
+    assert_eq(exp_bits32(0xbf800000_u32), 0x3ebc5ab2_u32);
+    assert_eq(exp_bits32(0x337fffff_u32), 0x3f800000_u32);
+    assert_eq(exp_bits32(0x33800000_u32), 0x3f800001_u32);
+    assert_eq(exp_bits32(0xb3000000_u32), 0x3f800000_u32);
+    assert_eq(exp_bits32(0xb3000001_u32), 0x3f7fffff_u32);
+}
+
+@test
+fn test_exp_range_boundaries() {
+    assert_eq(exp_bits64(0xc0874910d52d3052_u64), 0x0000000000000000_u64);
+    assert_eq(exp_bits64(0xc0874910d52d3051_u64), 0x0000000000000001_u64);
+    assert_eq(exp_bits64(0xc086232bdd7abcd3_u64), 0x000ffffffffffe7c_u64);
+    assert_eq(exp_bits64(0xc086232bdd7abcd2_u64), 0x001000000000007c_u64);
+    assert_eq(exp_bits64(0x40862e42fefa39ef_u64), 0x7fefffffffffff2a_u64);
+    assert_eq(exp_bits64(0x40862e42fefa39f0_u64), 0x7ff0000000000000_u64);
+    assert_eq(exp_bits32(0xc2cff1b5_u32), 0x00000000_u32);
+    assert_eq(exp_bits32(0xc2cff1b4_u32), 0x00000001_u32);
+    assert_eq(exp_bits32(0xc2aeac50_u32), 0x007fffe6_u32);
+    assert_eq(exp_bits32(0xc2aeac4f_u32), 0x00800026_u32);
+    assert_eq(exp_bits32(0x42b17217_u32), 0x7f7fff84_u32);
+    assert_eq(exp_bits32(0x42b17218_u32), 0x7f800000_u32);
+}
+
+@test
+fn test_exp_reduction_and_scale() {
+    assert_eq(exp_bits64(0x3fe62e42fefa39ef_u64), 0x4000000000000000_u64);
+    assert_eq(exp_bits64(0x3fe62e42fefa39f0_u64), 0x4000000000000000_u64);
+    assert_eq(exp_bits64(0xc02791272ee9dd8f_u64), 0x3edffffffffffff3_u64);
+    assert_eq(exp_bits64(0xc02791272ee9dd8e_u64), 0x3ee0000000000001_u64);
+    assert_eq(exp_bits64(0x4085e00000000000_u64), 0x7f0d945df4f8ec8e_u64);
+    assert_eq(exp_bits64(0xc086d00000000000_u64), 0x00000000001c7ea3_u64);
+    assert_eq(exp_bits32(0x3f317217_u32), 0x3fffffff_u32);
+    assert_eq(exp_bits32(0x3f317218_u32), 0x40000000_u32);
+    assert_eq(exp_bits32(0xc13c893a_u32), 0x36fffff7_u32);
+    assert_eq(exp_bits32(0xc13c8939_u32), 0x37000004_u32);
+    assert_eq(exp_bits32(0x42a00000_u32), 0x792abbce_u32);
+    assert_eq(exp_bits32(0xc2c00000_u32), 0x000005a9_u32);
+}
+
+@test
+fn test_exp_midpoints_and_samples() {
+    assert_eq(exp_bits64(0x406073c05f77fa07_u64), 0x4bcd84a41b5ca0ec_u64);
+    assert_eq(exp_bits64(0xc0824e0086a92e16_u64), 0x0b1eb7ca7a1c3f53_u64);
+    assert_eq(exp_bits64(0x40782f0a1f000537_u64), 0x62d2d936ced4f9ec_u64);
+    assert_eq(exp_bits64(0xc001fbdd42d7966f_u64), 0x3fbb09680d8be750_u64);
+    assert_eq(exp_bits64(0x401f1c48c0000000_u64), 0x40a2a52e9849b781_u64);
+    assert_eq(exp_bits64(0xc016074500000000_u64), 0x3f709ef9eb97fcea_u64);
+    assert_eq(exp_bits32(0xbe3fbb68_u32), 0x3f544979_u32);
+    assert_eq(exp_bits32(0xc16c63b6_u32), 0x34cdcdda_u32);
+    assert_eq(exp_bits32(0xbe564ae8_u32), 0x3f4fa93c_u32);
+    assert_eq(exp_bits32(0xbe0ae7d6_u32), 0x3f5f86a3_u32);
+    assert_eq(exp_bits32(0x410a7c90_u32), 0x45b36904_u32);
+    assert_eq(exp_bits32(0xc0a405ac_u32), 0x3bc2b5f6_u32);
 }
