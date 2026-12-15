@@ -14,12 +14,9 @@
 )]
 //! # Core Standard Library Validation Tests
 //!
-//! These tests ensure that ALL core/ .vr files parse and type-check correctly.
-//! The stdlib is loaded during every compilation — these tests explicitly verify
-//! that no parsing errors, type errors, or import resolution failures exist in
-//! the standard library.
-//!
-//! Run with: `cargo test -p verum_compiler --test core_stdlib_validation_test`
+//! Smoke tests for client compilation and registration.
+//! The opt-in source check lives in tests/bootstrap/full_typecheck.rs.
+//! Run cargo test -p verum_compiler --lib test_stdlib_full_typecheck -- --ignored --nocapture
 
 use std::path::PathBuf;
 use verum_compiler::{CompilationPipeline, CompilerOptions, Session};
@@ -156,55 +153,6 @@ fn test_count_stdlib_internal_type_errors() {
                  changes.  See test_count_stdlib_internal_type_errors history \
                  in this file.",
             );
-        })
-        .expect("Failed to spawn thread");
-
-    handle.join().expect("Thread panicked");
-}
-
-/// Count all stdlib body type-checking errors.
-///
-/// This runs the FULL type checker (including function bodies) on all core/ modules
-/// to identify all type errors. This is the comprehensive test that exposes the
-/// ~950 errors that were previously hidden by skipping stdlib body checking.
-#[test]
-#[ignore = "takes 60-120min (2540 stdlib files incl. 1548 database); run with: RUST_MIN_STACK=134217728 cargo test -p verum_compiler --test core_stdlib_validation_test test_count_stdlib_body_errors -- --ignored --nocapture"]
-fn test_count_stdlib_body_errors() {
-    let handle = std::thread::Builder::new()
-        .stack_size(128 * 1024 * 1024) // 128 MB stack
-        .spawn(|| {
-            let options = CompilerOptions {
-                input: PathBuf::from("stdlib_body_check.vr"),
-                output: PathBuf::from("stdlib_body_check"),
-                ..Default::default()
-            };
-
-            let mut session = Session::new(options);
-            let mut pipeline = CompilationPipeline::new(&mut session);
-
-            let (total, categories, details) = pipeline.count_stdlib_body_errors();
-
-            eprintln!("=== Stdlib Body Type Error Report ===");
-            eprintln!("  TOTAL errors: {}", total);
-            eprintln!("  --- By Category ---");
-            let mut sorted_cats: Vec<_> = categories.iter().collect();
-            sorted_cats.sort_by(|a, b| b.1.cmp(a.1));
-            for (cat, count) in &sorted_cats {
-                eprintln!("    {}: {}", cat, count);
-            }
-            if !details.is_empty() {
-                eprintln!("  --- Error Details (all) ---");
-                for detail in details.iter() {
-                    eprintln!("  {}", detail);
-                }
-                // Print summary line (always last)
-                if let Some(summary) = details.last()
-                    && summary.starts_with("[SUMMARY]")
-                {
-                    eprintln!("  {}", summary);
-                }
-            }
-            eprintln!("=====================================");
         })
         .expect("Failed to spawn thread");
 

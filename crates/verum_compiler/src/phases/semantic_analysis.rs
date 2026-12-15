@@ -74,9 +74,33 @@ pub struct SemanticAnalysisPhase {
 
 #[derive(Default)]
 struct SourceCheckOutcome {
+    checked: verum_common::Maybe<verum_ast::FileId>,
     diagnostics: List<Diagnostic>,
     metrics: verum_types::TypeCheckMetrics,
 }
+
+/// Parallel workers write into source-order slots after scheduling by cost.
+/// An untouched slot has no diagnostics and no evidence of a completed check.
+fn require_complete_roster(
+    selected: &[(Text, Text, verum_ast::Module)],
+    outcomes: &[SourceCheckOutcome],
+) -> Result<()> {
+    anyhow::ensure!(
+        selected.len() == outcomes.len(),
+        "expected {} source checks, got {} outcomes", selected.len(), outcomes.len()
+    );
+    for ((owner, path, module), outcome) in selected.iter().zip(outcomes) {
+        anyhow::ensure!(
+            outcome.checked == Some(module.file_id),
+            "missing or misplaced source check for {owner} ({path})"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/source_check_outcomes.rs"]
+mod source_check_outcomes;
 
 fn diagnostic_details(errors: &[Diagnostic]) -> Text {
     errors.iter().map(|diagnostic| {
@@ -313,7 +337,7 @@ impl SemanticAnalysisPhase {
                         "completed source admission"
                     );
                 }
-                SourceCheckOutcome { diagnostics, metrics: checker.metrics }
+                SourceCheckOutcome { checked: Some(module.file_id), diagnostics, metrics: checker.metrics }
             })
         };
         let workers = threads.max(1).min(selected.len());
@@ -336,6 +360,7 @@ impl SemanticAnalysisPhase {
         } else {
             selected.iter_mut().map(check).collect()
         };
+        require_complete_roster(selected, &outcomes)?;
         Ok(outcomes)
     }
 

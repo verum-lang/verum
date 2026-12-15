@@ -82,7 +82,7 @@ jobs:
             | tee integration-crate-tests.log | tail -40
 
       - name: Semantic-debt ratchet (T0857)
-        # NOT continue-on-error: the ratchet is the one nightly gate
+        # NOT continue-on-error: the ratchet is a nightly gate
         # that must BITE — growth means a PR added semantic debt
         # (an unresolved dispatch the runtime-type-switch or a trap
         # now covers), and shrinkage demands the budget be clicked
@@ -90,6 +90,17 @@ jobs:
         run: |
           cargo build --locked -p verum_cli 2>&1 | tail -5
           scripts/ci/degrade_ratchet.sh target/debug/verum
+
+      - name: Check every target-selected stdlib source (T2117)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p verum_compiler --lib \
+            pipeline::stdlib_bootstrap::full_typecheck::test_stdlib_full_typecheck \
+            -- --ignored --exact --nocapture --test-threads=1 --color never 2>&1 \
+            | tee stdlib-source-tests.log | tail -40
+          grep -Eq '^Checked all [1-9][0-9]* selected stdlib files$' stdlib-source-tests.log
+          grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored' stdlib-source-tests.log
 
       - name: Upload suite logs
         if: always()

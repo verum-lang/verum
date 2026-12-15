@@ -2462,3 +2462,7 @@ mod forward_result_tests;
 #[cfg(test)]
 #[path = "../../tests/bootstrap/meta_validation_owners.rs"]
 mod meta_validation_owner_tests;
+
+#[cfg(test)]
+#[path = "../../tests/bootstrap/full_typecheck.rs"]
+mod full_typecheck;
