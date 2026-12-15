@@ -241,6 +241,7 @@ impl InstructionFlow {
                     let op = &body[pc];
                     match op {
                         I::Len { arr, .. } | I::GetE { arr, .. } | I::SetE { arr, .. } => {
+                            let mut packed = false;
                             match state.get(arr) {
                                 Some(SelectedContainer::Text)
                                     if matches!(op, I::Len { type_hint: TEXT_HINT, .. }) => {}
@@ -250,15 +251,20 @@ impl InstructionFlow {
                                     inputs.insert(pc, (*arr, Some(ArrayResultFact::List)));
                                 }
                                 Some(SelectedContainer::Array(fact) | SelectedContainer::FreshPacked(fact)) => {
+                                    packed = matches!(fact, ArrayResultFact::Packed { .. });
                                     inputs.insert(pc, (*arr, Some(*fact)));
                                 }
                                 _ => proven = false,
                             }
-                            if let I::Len { dst, .. } = op {
-                                state.remove(dst);
-                            } else {
-                                // Element access may invoke ownership operations.
-                                state.clear();
+                            match op {
+                                I::Len { dst, .. } => { state.remove(dst); }
+                                // The selected packed load checks its index and
+                                // reads a scalar. Only its destination changes.
+                                // List reads and stores may run ownership code.
+                                I::GetE { dst, idx, .. } if packed && !state.contains_key(idx) => {
+                                    state.remove(dst);
+                                }
+                                _ => state.clear(),
                             }
                         }
                         // The allocation itself establishes the representation.
@@ -302,7 +308,7 @@ impl InstructionFlow {
                         // successful path non-linear in emission order. Integer
                         // arithmetic on unrelated registers cannot alter the
                         // selected result, but always kills its destination.
-                        I::BinaryI { dst, a, b, .. }
+                        I::BinaryI { dst, a, b, .. } | I::Bitwise { dst, a, b, .. }
                             if !state.contains_key(a) && !state.contains_key(b) =>
                         {
                             state.remove(dst);

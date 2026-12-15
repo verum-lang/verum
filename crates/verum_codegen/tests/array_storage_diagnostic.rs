@@ -118,6 +118,55 @@ fn a_selected_packed_result_lowers_without_a_diagnostic() {
     lower(&input).unwrap();
 }
 
+const PACKED_FOLD: &str = r#"
+fn produce(a: Byte, b: Byte) -> [Byte; 4] {
+    let bytes: [Byte; 4] = [a, b, a, b];
+    bytes
+}
+
+fn fold(a: Byte, b: Byte) -> UInt64 {
+    let digest = produce(a, b);
+    let mut r: UInt64 = 0_u64;
+    let mut i: Int = 0;
+    while i < 4 {
+        r = (r << 8_u64) | (digest[i] as UInt64);
+        i = i + 1;
+    }
+    r
+}
+
+fn main() -> Int {
+    if fold(7_u8, 9_u8) == 0x07090709_u64 { 73 } else { 1 }
+}
+"#;
+
+#[test]
+fn selected_packed_return_survives_a_scalar_fold() {
+    let wire = source_image::module(PACKED_FOLD);
+    let entry = wire.find_function_by_name("main").unwrap();
+    let mut vm =
+        verum_vbc::interpreter::Interpreter::try_new_validated(wire.clone().into()).unwrap();
+    assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(73));
+
+    let input = source_image::specialize(wire.clone());
+    let id = input.find_function_by_name("fold").unwrap();
+    let body = input
+        .get_function(id)
+        .unwrap()
+        .instructions
+        .as_ref()
+        .unwrap();
+    assert!(body.iter().any(|op| matches!(op, Instruction::GetE { .. })));
+    assert!(
+        body.iter()
+            .any(|op| matches!(op, Instruction::Jmp { offset } if *offset < 0))
+    );
+    lower(&input).unwrap();
+
+    #[cfg(target_os = "macos")]
+    source_image::run_module(wire, |_| {});
+}
+
 #[test]
 fn text_length_across_a_branch_requires_a_selected_text_producer() {
     use verum_vbc::types::TypeId;

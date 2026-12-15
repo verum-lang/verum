@@ -1435,3 +1435,143 @@ fn selected_byte_initializer_survives_only_local_bounds_setup() {
         );
     }
 }
+
+#[test]
+fn packed_scalar_reads_preserve_the_selected_layout_across_backedges() {
+    use crate::llvm::vbc_lowering::instruction_flow::InstructionFlow;
+    use verum_vbc::instruction::{BitwiseOp, Instruction as I, RegRange};
+
+    let module = VbcModule::new("packed_fold".into());
+    let bytes = ArrayResultFact::Packed {
+        width: 1,
+        float: false,
+        count: 32,
+    };
+    let selected = Some(SelectedContainer::Array(bytes));
+    let inspect = |body: &[I], target| {
+        let flow = InstructionFlow::build(&module, body).unwrap();
+        flow.selected_container_inputs(
+            body,
+            |id, count| {
+                if id == 7 && count == 2 { target } else { None }
+            },
+        )
+        .unwrap()
+    };
+    // One call, a local owner, and a shift/read/or fold. The tail edge
+    // can execute any number of times without reselecting the producer.
+    let call = I::Call {
+        dst: Reg(4),
+        func_id: 7,
+        args: RegRange::new(Reg(2), 2),
+    };
+    let read = I::GetE {
+        dst: Reg(11),
+        arr: Reg(5),
+        idx: Reg(9),
+    };
+    let body = [
+        call.clone(),
+        I::Mov {
+            dst: Reg(5),
+            src: Reg(4),
+        },
+        I::Bitwise {
+            op: BitwiseOp::Shl,
+            dst: Reg(10),
+            a: Reg(7),
+            b: Reg(8),
+        },
+        read.clone(),
+        I::Bitwise {
+            op: BitwiseOp::Or,
+            dst: Reg(7),
+            a: Reg(10),
+            b: Reg(11),
+        },
+        I::JmpIf {
+            cond: Reg(0),
+            offset: -3,
+        },
+        I::Ret { value: Reg(7) },
+    ];
+    assert_eq!(
+        inspect(&body, selected).unwrap().get(&3),
+        Some(&(Reg(5), Some(bytes)))
+    );
+    assert!(inspect(&body, None).is_none());
+    assert!(inspect(&body, Some(SelectedContainer::Array(ArrayResultFact::List))).is_none());
+    for (pc, op) in [
+        (
+            2,
+            I::Bitwise {
+                op: BitwiseOp::Or,
+                dst: Reg(5),
+                a: Reg(7),
+                b: Reg(8),
+            },
+        ),
+        (
+            3,
+            I::GetE {
+                dst: Reg(5),
+                arr: Reg(5),
+                idx: Reg(9),
+            },
+        ),
+        (
+            4,
+            I::Mov {
+                dst: Reg(5),
+                src: Reg(10),
+            },
+        ),
+        (
+            4,
+            I::RefMut {
+                dst: Reg(11),
+                src: Reg(4),
+            },
+        ),
+        (
+            4,
+            I::SetE {
+                arr: Reg(5),
+                idx: Reg(9),
+                value: Reg(10),
+            },
+        ),
+        (
+            4,
+            I::Call {
+                dst: Reg(4),
+                func_id: 8,
+                args: RegRange::new(Reg(5), 1),
+            },
+        ),
+    ] {
+        let mut broken = body.clone();
+        broken[pc] = op;
+        assert!(inspect(&broken, selected).is_none(), "{broken:?}");
+    }
+    // The branch that skips the call supplies no storage evidence.
+    assert!(
+        inspect(
+            &[
+                I::JmpNot {
+                    cond: Reg(0),
+                    offset: 3
+                },
+                call,
+                I::Mov {
+                    dst: Reg(5),
+                    src: Reg(4)
+                },
+                read,
+                I::Ret { value: Reg(11) },
+            ],
+            selected
+        )
+        .is_none()
+    );
+}
