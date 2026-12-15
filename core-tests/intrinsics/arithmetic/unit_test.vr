@@ -9,13 +9,9 @@
 // module's own section banners.  Defects discovered while building this file
 // are pinned in `regression_test.vr` and ranked in `audit.md`.
 //
-// NOTE on widths: the *generic* `wrapping_*` / `saturating_*` / `checked_*`
-// forms are 64-bit-natural by design (VBC integer values are untyped i64 at
-// runtime — width is a static-only concept).  Narrow-width semantics are
-// covered by the dedicated `*_u8` / `*_i8` / `*_u32` … type-specific
-// intrinsics, which carry their width in the bytecode.  This file tests the
-// generic forms at `Int` (i64) width and the type-specific forms at their
-// native width.
+// Generic checked and saturating add, sub and mul carry the integer
+// declaration in VBC. Exercise the generic entry points on narrow inputs
+// separately from the explicitly width-specific intrinsics.
 // =============================================================================
 
 mount core.prelude.*;
@@ -102,6 +98,22 @@ fn test_signum_positive() { assert_eq(signum(42), 1); }
 // =============================================================================
 // Section 2: Checked arithmetic (returns Maybe<T>)
 // =============================================================================
+
+@test
+fn test_generic_checked_and_saturating_range() {
+    let a: UInt8 = 250_u8;
+    let b: UInt8 = 10_u8;
+    let zero: UInt8 = 0_u8;
+    assert_eq(saturating_add(a, b), 255_u8);
+    assert_eq(saturating_sub(zero, b), 0_u8);
+    assert_eq(saturating_mul(a, 2_u8), 255_u8);
+    assert(checked_add(a, b) is None);
+    assert(checked_sub(zero, b) is None);
+    assert(checked_mul(a, 2_u8) is None);
+    assert(checked_add(a, 5_u8) is Some(255));
+    assert_eq(saturating_add(250_u8, 10_u8), 255_u8);
+    assert(checked_add(250_i64, 10_i64) is Some(260));
+}
 
 @test
 fn test_checked_add_ok() { assert(checked_add(2, 3) is Some(5)); }

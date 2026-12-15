@@ -1290,6 +1290,11 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
             .and_then(|m| m.get(&func_id).copied())
     }
 
+    /// Declaration owning the current VBC register file.
+    pub(super) fn vbc_body(&self) -> Option<&'a FunctionDescriptor> {
+        self.vbc_module()?.get_function(self.vbc_function_id?)
+    }
+
     /// Bind the actual body identity before lowering any of its calls.
     pub fn set_vbc_function_id(&mut self, id: verum_vbc::module::FunctionId) {
         self.vbc_function_id = Some(id);

@@ -1452,6 +1452,28 @@ impl<'a> Validator<'a> {
                     self.check_reg(*dst, max_reg, &func_name);
                 }
             }
+            Instruction::BoundedInteger { dst, a, b, type_ref, .. } => {
+                if self.module.header.version_minor < crate::format::BOUNDED_INTEGER_VERSION {
+                    self.errors.push(VbcError::InvalidInstructionEncoding {
+                        offset: instr_start, reason: "bounded integer arithmetic requires VBC 2.147".into(),
+                    });
+                }
+                self.check_reg(*dst, max_reg, &func_name);
+                for input in [*a, *b] {
+                    self.check_reg(input, max_reg, &func_name);
+                    if let Err(reason) = crate::type_layout::check_integer_parameter(self.module, func, input, type_ref) {
+                        self.errors.push(VbcError::InvalidInstructionEncoding {
+                            offset: instr_start, reason: reason.into(),
+                        });
+                    }
+                }
+                self.validate_function_operand(type_ref, func);
+                if let Err(reason) = crate::type_layout::bounded_integer_with(type_ref, |id| self.module.get_type(id)) {
+                    self.errors.push(VbcError::InvalidInstructionEncoding {
+                        offset: instr_start, reason: reason.into(),
+                    });
+                }
+            }
             Instruction::Exp10 { dst, src, type_ref }
             | Instruction::RemQuo { dst, a: src, type_ref, .. } => {
                 if self.module.header.version_minor < crate::format::FLOAT_MATH_VERSION {

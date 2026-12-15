@@ -428,6 +428,8 @@ pub enum IntrinsicHint {
 #[derive(Debug, Clone)]
 #[allow(missing_docs)]
 pub enum CodegenStrategy {
+    /// Operand declarations own the signedness and width of both inputs.
+    BoundedInteger(crate::instruction::BoundedIntegerOp),
     /// RFC 7748 over the little-endian UInt32 words of the scalar and u-coordinate.
     X25519ScalarMult,
     /// Permission-checked Linux signal operation with a fixed (Int) -> Int ABI.
@@ -1890,6 +1892,7 @@ impl Intrinsic {
             // may need a fresh scalar box in the interpreter.
             | CodegenStrategy::X25519ScalarMult
             | CodegenStrategy::ScalarBitcast
+            | CodegenStrategy::BoundedInteger(_)
             | CodegenStrategy::RemQuo
             | CodegenStrategy::DirectOpcode(Opcode::Shl | Opcode::Shr | Opcode::Ushr)
             | CodegenStrategy::InlineSequence(InlineSequenceId::RotateLeft)
@@ -4975,7 +4978,7 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
         ],
         param_count: 2,
         return_count: 1,
-        strategy: CodegenStrategy::ArithExtendedOpcode(ArithSubOpcode::SaturatingAdd),
+        strategy: CodegenStrategy::BoundedInteger(crate::instruction::BoundedIntegerOp::SaturatingAdd),
         mlir_op: Some("llvm.intr.sadd.sat"),
         doc: "Saturating add",
     },
@@ -4989,7 +4992,7 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
         ],
         param_count: 2,
         return_count: 1,
-        strategy: CodegenStrategy::ArithExtendedOpcode(ArithSubOpcode::SaturatingSub),
+        strategy: CodegenStrategy::BoundedInteger(crate::instruction::BoundedIntegerOp::SaturatingSub),
         mlir_op: Some("llvm.intr.ssub.sat"),
         doc: "Saturating subtract",
     },
@@ -5003,7 +5006,7 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
         ],
         param_count: 2,
         return_count: 1,
-        strategy: CodegenStrategy::ArithExtendedOpcode(ArithSubOpcode::SaturatingMul),
+        strategy: CodegenStrategy::BoundedInteger(crate::instruction::BoundedIntegerOp::SaturatingMul),
         mlir_op: None, // No direct LLVM intrinsic for saturating mul
         doc: "Saturating multiply",
     },
@@ -8722,7 +8725,7 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
         ],
         param_count: 2,
         return_count: 2, // (result, overflowed)
-        strategy: CodegenStrategy::InlineSequence(InlineSequenceId::CheckedAdd),
+        strategy: CodegenStrategy::BoundedInteger(crate::instruction::BoundedIntegerOp::CheckedAdd),
         mlir_op: Some("arith.addui_extended"),
         doc: "Generic checked addition with overflow detection",
     },
@@ -8738,7 +8741,7 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
         ],
         param_count: 2,
         return_count: 2, // (result, overflowed)
-        strategy: CodegenStrategy::InlineSequence(InlineSequenceId::CheckedSub),
+        strategy: CodegenStrategy::BoundedInteger(crate::instruction::BoundedIntegerOp::CheckedSub),
         mlir_op: Some("arith.subui_extended"),
         doc: "Generic checked subtraction with overflow detection",
     },
@@ -8754,7 +8757,7 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
         ],
         param_count: 2,
         return_count: 2, // (result, overflowed)
-        strategy: CodegenStrategy::InlineSequence(InlineSequenceId::CheckedMul),
+        strategy: CodegenStrategy::BoundedInteger(crate::instruction::BoundedIntegerOp::CheckedMul),
         mlir_op: Some("arith.mului_extended"),
         doc: "Generic checked multiplication with overflow detection",
     },

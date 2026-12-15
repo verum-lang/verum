@@ -37762,6 +37762,7 @@ impl VbcCodegen {
         let shape = if matches!(intrinsic.intrinsic.strategy,
             crate::intrinsics::registry::CodegenStrategy::FixedArraySplat
                 | crate::intrinsics::registry::CodegenStrategy::ScalarBitcast
+                | crate::intrinsics::registry::CodegenStrategy::BoundedInteger(_)
                 | crate::intrinsics::registry::CodegenStrategy::Exp10
                 | crate::intrinsics::registry::CodegenStrategy::RemQuo)
         {
@@ -37929,6 +37930,7 @@ impl VbcCodegen {
     ) -> Option<crate::types::TypeRef> {
         if matches!(info.intrinsic.strategy, crate::intrinsics::registry::CodegenStrategy::ScalarBitcast
             | crate::intrinsics::registry::CodegenStrategy::Rdtscp
+            | crate::intrinsics::registry::CodegenStrategy::BoundedInteger(_)
             | crate::intrinsics::registry::CodegenStrategy::Exp10
             | crate::intrinsics::registry::CodegenStrategy::RemQuo) {
             // A generic function's ordinary return_type is an erased carrier.
@@ -37955,6 +37957,48 @@ impl VbcCodegen {
         use crate::instruction::HeapSlotAction;
         use crate::intrinsics::registry::{CodegenStrategy, InlineSequenceId};
         use crate::types::{Mutability, TypeRef};
+        if let CodegenStrategy::BoundedInteger(op) = strategy {
+            let invalid = |message: &'static str| CodegenError::new(
+                CodegenErrorKind::InvalidSourceSignature(message.into()),
+            );
+            let ([lhs, rhs], [a, b]) = (operands, args) else {
+                return Err(invalid("bounded arithmetic requires two operands"));
+            };
+            let demand = match declared_return {
+                Some(TypeRef::Instantiated { base, args }) if *base == crate::types::TypeId::MAYBE
+                    && op.checked() && args.len() == 1 => args.first(),
+                Some(ty) if !op.checked() => Some(ty),
+                Some(_) => return Err(invalid("checked arithmetic requires Maybe<T> as its result")),
+                None => None,
+            };
+            let left = self.source_expression_declaration(lhs, demand, 0);
+            let right = self.source_expression_declaration(rhs, demand, 0);
+            // Only unsuffixed literals may take their width from the other
+            // operand. A conflicting annotation or binder must be rejected.
+            let input = |expr: &Expr, own: Option<TypeRef>, other: &Option<TypeRef>| {
+                other.as_ref().and_then(|ty| self.contextual_numeric_literal(expr, ty))
+                    .unwrap_or(own)
+                    .ok_or_else(|| invalid("bounded arithmetic requires a declared integer operand"))
+            };
+            let left = input(lhs, left, &right)?;
+            let right = input(rhs, right, &Some(left.clone()))?;
+            let layout = |ty: &TypeRef| crate::type_layout::bounded_integer_with(
+                ty, |id| self.type_by_id(id),
+            ).map_err(invalid);
+            let declared = layout(&left)?;
+            if left != right && (declared.is_none() || layout(&right)? != declared) {
+                return Err(invalid("bounded arithmetic requires the same integer declaration for both operands"));
+            }
+            if let Some(expected) = demand
+                && expected != &left && (declared.is_none() || layout(expected)? != declared)
+            {
+                return Err(invalid("bounded arithmetic result conflicts with its declaration"));
+            }
+            self.ctx.emit(Instruction::BoundedInteger {
+                op: *op, dst: dest, a: *a, b: *b, type_ref: left,
+            });
+            return Ok(true);
+        }
         if matches!(strategy, CodegenStrategy::Exp10 | CodegenStrategy::RemQuo) {
             let invalid = |message: &'static str| CodegenError::new(
                 CodegenErrorKind::InvalidSourceSignature(message.into()),
@@ -38855,6 +38899,9 @@ impl VbcCodegen {
                 self.emit_intrinsic_compile_time_constant(intrinsic.name, dest)?;
             }
             CodegenStrategy::FixedArraySplat => return Err(CodegenError::internal("SIMD lane broadcast requires its declared array shape")),
+            CodegenStrategy::BoundedInteger(_) => return Err(CodegenError::internal(
+                "bounded arithmetic requires declared operands",
+            )),
             CodegenStrategy::Exp10 | CodegenStrategy::RemQuo | CodegenStrategy::ScalarBitcast
             | CodegenStrategy::RetainCopy | CodegenStrategy::TypeLayout(_) | CodegenStrategy::TypeIdentity | CodegenStrategy::TypeInspect(_) | CodegenStrategy::TargetHasAtomic => return Err(CodegenError::internal("type query requires its declaration-owned type operand")),
             CodegenStrategy::TargetHasFeature => {

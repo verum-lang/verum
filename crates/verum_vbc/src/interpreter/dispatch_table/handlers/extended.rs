@@ -136,6 +136,85 @@ pub(in super::super) fn validate_make_variant_typed(
 
 mod float_math;
 
+fn bounded_integer(state: &mut InterpreterState) -> InterpreterResult<DispatchResult> {
+    use crate::Value;
+    use crate::instruction::BoundedIntegerOp;
+    let invalid = |reason: &str| InterpreterError::InvalidOperand {
+        message: reason.into(),
+    };
+    if state.module.header.version_minor < crate::format::BOUNDED_INTEGER_VERSION {
+        return Err(invalid("bounded integer arithmetic requires VBC 2.147"));
+    }
+    let op = BoundedIntegerOp::from_byte(read_u8(state)?)
+        .ok_or_else(|| invalid("invalid bounded integer operation"))?;
+    let dst = read_reg(state)?;
+    let a = read_reg(state)?;
+    let b = read_reg(state)?;
+    let ty = read_type_ref(state)?;
+    let frame = state
+        .call_stack
+        .current()
+        .ok_or_else(|| invalid("bounded integer operation outside a frame"))?;
+    let function = state
+        .module
+        .get_function(frame.function)
+        .ok_or_else(|| invalid("bounded integer operation without a function"))?;
+    if [dst, a, b].iter().any(|reg| reg.0 >= frame.reg_count) {
+        return Err(invalid("invalid bounded integer register"));
+    }
+    for input in [a, b] {
+        crate::type_layout::check_integer_parameter(&state.module, function, input, &ty)
+            .map_err(invalid)?;
+    }
+    let resolved = state.resolve_generic_witness(&ty)?;
+    let (bits, signed) =
+        crate::type_layout::bounded_integer_with(&resolved, |id| state.module.get_type(id))
+            .map_err(invalid)?
+            .ok_or_else(|| invalid("unresolved bounded integer witness"))?;
+    let read = |reg| {
+        state
+            .get_reg(reg)
+            .try_as_i64()
+            .ok_or_else(|| invalid("bounded arithmetic received a non-integer value"))
+    };
+    let (a, b) = (read(a)?, read(b)?);
+    // Use the exact Rust scalar operation at the VBC-declared width. In
+    // particular UInt64 operands are unsigned even with the high bit set.
+    macro_rules! evaluate {
+        ($ty:ty) => {{
+            let (x, y) = (a as $ty, b as $ty);
+            match op {
+                BoundedIntegerOp::CheckedAdd => x.checked_add(y),
+                BoundedIntegerOp::CheckedSub => x.checked_sub(y),
+                BoundedIntegerOp::CheckedMul => x.checked_mul(y),
+                BoundedIntegerOp::SaturatingAdd => Some(x.saturating_add(y)),
+                BoundedIntegerOp::SaturatingSub => Some(x.saturating_sub(y)),
+                BoundedIntegerOp::SaturatingMul => Some(x.saturating_mul(y)),
+            }
+            .map(|value| Value::from_i64(value as i64))
+        }};
+    }
+    let result = match (bits, signed) {
+        (8, false) => evaluate!(u8),
+        (8, true) => evaluate!(i8),
+        (16, false) => evaluate!(u16),
+        (16, true) => evaluate!(i16),
+        (32, false) => evaluate!(u32),
+        (32, true) => evaluate!(i32),
+        (64, false) => evaluate!(u64),
+        (64, true) => evaluate!(i64),
+        _ => return Err(invalid("unsupported bounded integer width")),
+    };
+    if op.checked() {
+        super::arith_extended::emit_maybe(state, dst, result)?;
+    } else {
+        state.set_reg(
+            dst,
+            result.ok_or_else(|| invalid("missing saturated result"))?,
+        );
+    }
+    Ok(DispatchResult::Continue)
+}
 fn floating_operation(
     state: &mut InterpreterState,
     quotient: bool,
@@ -395,6 +474,7 @@ pub(in super::super) fn handle_extended(
         }
         Some(ExtendedSubOpcode::ProvideContextMethods) => super::context::provide_methods(state),
         Some(ExtendedSubOpcode::CallContextMethod) => super::context::call_method(state),
+        Some(ExtendedSubOpcode::BoundedInteger) => bounded_integer(state),
         Some(ExtendedSubOpcode::Exp10) => floating_operation(state, false),
         Some(ExtendedSubOpcode::RemQuo) => floating_operation(state, true),
         Some(ExtendedSubOpcode::ScalarBitcast) => scalar_bitcast(state),

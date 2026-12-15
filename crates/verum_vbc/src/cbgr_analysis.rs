@@ -281,6 +281,11 @@ impl VbcEscapeAnalyzer {
                     provenance.insert(dst.0, src_prov);
                 }
 
+                Instruction::BoundedInteger { op, dst, .. } => {
+                    let result = if op.checked() { RegisterProvenance::Heap } else { RegisterProvenance::Local };
+                    provenance.insert(dst.0, result);
+                }
+
                 // Heap allocations: New / NewG produce heap pointers.
                 Instruction::RemQuo { dst, .. } |
                 Instruction::New { dst, .. } | Instruction::NewG { dst, .. } => {

@@ -10264,6 +10264,8 @@ pub enum ExtendedSubOpcode {    /// Reserved no-op — forward-compat anchor. Al
     Exp10 = 0x67,
     /// IEEE remainder and signed low quotient bits for a common floating type.
     RemQuo = 0x68,
+    /// Declared checked or saturating arithmetic: op, dst, lhs, rhs, TypeRef.
+    BoundedInteger = 0x69,
 
     /// Discard the pending exception according to its issuer and write Unit to dst.
     DiscardException = 0x13,
@@ -10329,6 +10331,7 @@ impl ExtendedSubOpcode {
             0x66 => Some(Self::ScalarBitcast),
             0x67 => Some(Self::Exp10),
             0x68 => Some(Self::RemQuo),
+            0x69 => Some(Self::BoundedInteger),
             0x10 => Some(Self::ProcessExit),
             0x11 => Some(Self::PanicValue),
             0x16 => Some(Self::PanicAt),
@@ -10447,6 +10450,7 @@ impl ExtendedSubOpcode {
             Self::ScalarBitcast => "EXT_SCALAR_BITCAST",
             Self::Exp10 => "EXT_EXP10",
             Self::RemQuo => "EXT_REMQUO",
+            Self::BoundedInteger => "EXT_BOUNDED_INTEGER",
             Self::GetFieldNamed => "EXT_GET_FIELD_NAMED",
             Self::SetFieldNamed => "EXT_SET_FIELD_NAMED",
             Self::ProcessExit => "EXT_PROCESS_EXIT",
@@ -10969,6 +10973,44 @@ impl HeapSlotAction {
     }
 }
 
+/// A checked result is Maybe<T>. Saturating operations return T directly.
+/// The operation and the declared T travel together through specialization.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum BoundedIntegerOp {
+    /// Checked addition.
+    CheckedAdd = 0,
+    /// Checked subtraction.
+    CheckedSub = 1,
+    /// Checked multiplication.
+    CheckedMul = 2,
+    /// Saturating addition.
+    SaturatingAdd = 3,
+    /// Saturating subtraction.
+    SaturatingSub = 4,
+    /// Saturating multiplication.
+    SaturatingMul = 5,
+}
+
+impl BoundedIntegerOp {
+    /// Decode only published operations.
+    pub fn from_byte(byte: u8) -> Option<Self> {
+        match byte {
+            0 => Some(Self::CheckedAdd),
+            1 => Some(Self::CheckedSub),
+            2 => Some(Self::CheckedMul),
+            3 => Some(Self::SaturatingAdd),
+            4 => Some(Self::SaturatingSub),
+            5 => Some(Self::SaturatingMul),
+            _ => None,
+        }
+    }
+
+    /// True when the result wraps a payload in Maybe.
+    pub fn checked(self) -> bool {
+        matches!(self, Self::CheckedAdd | Self::CheckedSub | Self::CheckedMul)
+    }
+}
 /// Full instruction with opcode and operands.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Instruction {    // ========================================================================
@@ -14341,6 +14383,19 @@ pub enum Instruction {    // ===================================================
     },
     /// Forward the existing pending exception without publishing its value.
     RethrowException,
+    /// VBC 2.147 integer operation with a common declared input type.
+    BoundedInteger {
+        /// Operation and result convention.
+        op: BoundedIntegerOp,
+        /// Receives Maybe<T> or T.
+        dst: Reg,
+        /// Left operand.
+        a: Reg,
+        /// Right operand.
+        b: Reg,
+        /// Width and signedness, after optional generic substitution.
+        type_ref: TypeRef,
+    },
 }
 
 // ============================================================================
@@ -14432,6 +14487,17 @@ impl Instruction {
             {
                 let dst = crate::encoding::decode_rdtscp(operands, &mut 0).ok()?;
                 return Some((dst, crate::target::rdtscp_result()));
+            }
+            Self::BoundedInteger { op, dst, type_ref, .. } => {
+                let result = if op.checked() {
+                    TypeRef::Instantiated {
+                        base: crate::types::TypeId::MAYBE,
+                        args: vec![type_ref.clone()],
+                    }
+                } else {
+                    type_ref.clone()
+                };
+                return Some((*dst, result));
             }
             Self::Exp10 { dst, type_ref, .. } => return Some((*dst, type_ref.clone())),
             Self::RemQuo { dst, type_ref, .. } => return Some((*dst, TypeRef::Tuple(vec![

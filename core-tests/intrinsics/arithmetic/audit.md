@@ -14,12 +14,12 @@ carries no sub-width information.  Therefore **bit-width is a static-only
 concept**: it must be baked into the bytecode at codegen time, it cannot be
 recovered by the interpreter from the operand value.
 
-Consequence: the **generic** `wrapping_*` / `saturating_*` / `checked_*`
-intrinsics are **64-bit-natural by design**.  Narrow-width semantics live in
-the dedicated type-specific intrinsics (`wrapping_add_u8`, `saturating_add_u16`,
-…) whose registry entry encodes `(width, signed)` via the `WrappingOpcode` /
-`SaturatingOpcode` codegen strategies.  Tests respect this split: generic
-forms tested at `Int` (i64), narrow forms via the type-specific intrinsics.
+The generic checked and saturating forms of `add`, `sub` and `mul` carry
+the declared integer type as a VBC operand. Specialization or the current
+call frame supplies a generic type argument. The VM and LLVM use its signed
+or unsigned 8, 16, 32 or 64 bit range. Dedicated width-specific intrinsics
+keep their own registry entries. Other operation families need their own
+width checks.
 
 ## 1. What is verified GREEN (interp, 106 live tests)
 

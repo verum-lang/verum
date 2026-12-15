@@ -934,21 +934,16 @@ mod tests {
         );
     }
 
-    /// `saturating_add` (ArithExtendedOpcode): one ArithExtended with
-    /// [dst, a, b] operands.
+    /// A name-only wrapper has no integer layout. Emitting the previous
+    /// three-register body lost the declaration before either tier ran.
     #[test]
-    fn saturating_add_wrapper_shape() {
-        let body = expand_by_name("saturating_add");
-        assert_eq!(
-            body.instructions,
-            vec![
-                Instruction::ArithExtended {
-                    sub_op: ArithSubOpcode::SaturatingAdd as u8,
-                    operands: vec![2, 0, 1],
-                },
-                Instruction::Ret { value: Reg(2) },
-            ]
-        );
+    fn bounded_arithmetic_requires_source_declarations() {
+        for name in ["saturating_add", "saturating_sub", "saturating_mul",
+                     "checked_add", "checked_sub", "checked_mul"] {
+            let info = lookup_intrinsic(name).unwrap();
+            assert!(matches!(info.intrinsic.strategy, CodegenStrategy::BoundedInteger(_)));
+            assert!(expand_intrinsic_wrapper(info.intrinsic).is_none(), "{name}");
+        }
     }
 
     /// Endian wrappers use the same packed carrier as inline expansion.

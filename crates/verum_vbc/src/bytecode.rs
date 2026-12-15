@@ -152,6 +152,15 @@ pub fn encode_instruction(instr: &Instruction, output: &mut Vec<u8>) -> usize {
             encode_reg(*src, output);
             encode_type_ref(type_ref, output);
         }
+        Instruction::BoundedInteger { op, dst, a, b, type_ref } => {
+            output.push(Opcode::Extended.to_byte());
+            output.push(ExtendedSubOpcode::BoundedInteger.to_byte());
+            output.push(*op as u8);
+            encode_reg(*dst, output);
+            encode_reg(*a, output);
+            encode_reg(*b, output);
+            encode_type_ref(type_ref, output);
+        }
         Instruction::RemQuo { dst, a, b, type_ref } => {
             output.push(Opcode::Extended.to_byte());
             output.push(ExtendedSubOpcode::RemQuo.to_byte());
@@ -5634,6 +5643,14 @@ pub fn decode_instruction(data: &[u8], offset: &mut usize) -> VbcResult<Instruct
                 Some(ExtendedSubOpcode::Exp10) => Ok(Instruction::Exp10 {
                     dst: decode_reg(data, offset)?,
                     src: decode_reg(data, offset)?,
+                    type_ref: decode_type_ref(data, offset)?,
+                }),
+                Some(ExtendedSubOpcode::BoundedInteger) => Ok(Instruction::BoundedInteger {
+                    op: crate::instruction::BoundedIntegerOp::from_byte(decode_u8(data, offset)?)
+                        .ok_or_else(|| VbcError::Deserialization("invalid bounded integer operation".into()))?,
+                    dst: decode_reg(data, offset)?,
+                    a: decode_reg(data, offset)?,
+                    b: decode_reg(data, offset)?,
                     type_ref: decode_type_ref(data, offset)?,
                 }),
                 Some(ExtendedSubOpcode::RemQuo) => Ok(Instruction::RemQuo {

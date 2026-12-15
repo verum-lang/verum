@@ -42,6 +42,7 @@ mod retain_copy;
 mod copy_typed;
 mod scalar_bitcast;
 mod script;
+mod bounded_integer;
 mod float_math;
 mod rdtscp;
 mod callable_lifecycle;
@@ -2783,6 +2784,8 @@ fn lower_instruction_impl<'ctx>(
         }
 
         Instruction::RetainCopy { dst, src, counter, type_ref } => retain_copy::lower(ctx, *dst, *src, *counter, type_ref),
+        Instruction::BoundedInteger { op, dst, a, b, type_ref } =>
+            bounded_integer::lower(ctx, *op, *dst, *a, *b, type_ref),
         Instruction::Exp10 { dst, src, type_ref } =>
             float_math::lower(ctx, *dst, *src, None, type_ref),
         Instruction::RemQuo { dst, a, b, type_ref } =>
@@ -30341,6 +30344,9 @@ fn lower_extended<'ctx>(
         Some(ExtendedSubOpcode::BindMethodReceiver | ExtendedSubOpcode::BindProtocolReceiver) => Err(LlvmLoweringError::unsupported(
             "BindMethodReceiver requires the canonical decoded instruction",
         )),
+        Some(ExtendedSubOpcode::BoundedInteger) => Err(LlvmLoweringError::unsupported(
+            "bounded arithmetic requires a canonical decoded declaration",
+        )),
         Some(ExtendedSubOpcode::Exp10 | ExtendedSubOpcode::RemQuo) => Err(LlvmLoweringError::unsupported(
             "floating operations require a canonical decoded declaration",
         )),
@@ -31077,13 +31083,13 @@ fn build_overflow_intrinsic_pair<'ctx>(
     BasicValueEnum<'ctx>,
     verum_llvm::values::IntValue<'ctx>,
 )> {
-    let i64_ty = ctx.types().i64_type();
+    let operand_ty = a.get_type();
+    if b.get_type() != operand_ty {
+        return Err(LlvmLoweringError::type_lowering("overflow operand widths disagree"));
+    }
     let i1_ty = ctx.llvm_context().bool_type();
-    // Overflow intrinsic returns { i64, i1 }.
-    let struct_ty = ctx
-        .llvm_context()
-        .struct_type(&[i64_ty.into(), i1_ty.into()], false);
-    let fn_type = struct_ty.fn_type(&[i64_ty.into(), i64_ty.into()], false);
+    let struct_ty = ctx.llvm_context().struct_type(&[operand_ty.into(), i1_ty.into()], false);
+    let fn_type = struct_ty.fn_type(&[operand_ty.into(), operand_ty.into()], false);
     let module = ctx.get_module();
     let func = module
         .get_function(intrinsic_name)

@@ -296,7 +296,7 @@ impl IntrinsicLowering {
             // Runtime calls require the selected source declaration and its
             // executable ABI. This inline MLIR interface has neither, so it
             // cannot fabricate an operation or a result for the caller.
-            CodegenStrategy::X25519ScalarMult | CodegenStrategy::FixedArraySplat | CodegenStrategy::ScalarBitcast | CodegenStrategy::Exp10 | CodegenStrategy::RemQuo | CodegenStrategy::RetainCopy | CodegenStrategy::RuntimeCall
+            CodegenStrategy::X25519ScalarMult | CodegenStrategy::FixedArraySplat | CodegenStrategy::ScalarBitcast | CodegenStrategy::BoundedInteger(_) | CodegenStrategy::Exp10 | CodegenStrategy::RemQuo | CodegenStrategy::RetainCopy | CodegenStrategy::RuntimeCall
             | CodegenStrategy::BlockingPool(_) | CodegenStrategy::CallableEnvironmentQuery | CodegenStrategy::LinuxSignal(_) | CodegenStrategy::SystemRegisters(_)
             | CodegenStrategy::Rdtscp
             | CodegenStrategy::TargetHasAtomic | CodegenStrategy::TargetHasFeature

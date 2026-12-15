@@ -122,6 +122,49 @@ pub(crate) fn check_float_parameter(
     Err("floating type witness conflicts with the declared parameter")
 }
 
+/// Only a direct generic binder can defer integer selection. The VM and LLVM
+/// operate on one machine word, so a wide integer needs its own operation.
+pub fn bounded_integer_with<'a>(
+    ty: &TypeRef,
+    lookup: impl Fn(TypeId) -> Option<&'a TypeDescriptor>,
+) -> Result<Option<(u32, bool)>, &'static str> {
+    if matches!(ty, TypeRef::Generic(_)) {
+        return Ok(None);
+    }
+    match numeric_representation_with(ty, lookup) {
+        Some(NumericRepresentation::Integer {
+            bits: bits @ (8 | 16 | 32 | 64),
+            signed,
+        }) => Ok(Some((bits, signed))),
+        _ => Err("bounded arithmetic requires an 8, 16, 32 or 64 bit integer"),
+    }
+}
+
+/// Width, signedness and binder identity are all part of this operand.
+pub fn check_integer_parameter(
+    module: &VbcModule,
+    function: &crate::module::FunctionDescriptor,
+    source: crate::instruction::Reg,
+    operand: &TypeRef,
+) -> Result<(), &'static str> {
+    let Some(parameter) = function
+        .semantic_parameter_types()
+        .and_then(|params| params.get(usize::from(source.0)))
+        .and_then(Option::as_ref)
+    else {
+        return Ok(());
+    };
+    if parameter == operand {
+        return Ok(());
+    }
+    let layout = |ty| bounded_integer_with(ty, |id| module.get_type(id));
+    if let Some(actual) = layout(parameter)?
+        && Some(actual) == layout(operand)?
+    {
+        return Ok(());
+    }
+    Err("bounded arithmetic witness conflicts with the declared parameter")
+}
 /// Resolve an exp10 or remquo operand. Only an actual binder, never an
 /// arbitrary generic container, can defer choosing the precision.
 pub fn float_math_width_with<'a>(

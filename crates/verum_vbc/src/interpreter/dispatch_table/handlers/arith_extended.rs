@@ -1113,7 +1113,7 @@ fn emit_maybe_int(
 /// Generalised counterpart of [`emit_maybe_int`] that accepts any
 /// payload `Value`. Single canonical Maybe constructor for the
 /// arith-extended dispatch handlers; same drift contract applies.
-fn emit_maybe(
+pub(super) fn emit_maybe(
     state: &mut InterpreterState,
     dst: crate::instruction::Reg,
     payload: Option<Value>,

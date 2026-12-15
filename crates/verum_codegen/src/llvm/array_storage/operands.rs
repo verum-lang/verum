@@ -146,7 +146,7 @@ impl Operands {
                 escapes.push(*src);
                 Overwrite(*dst)
             }
-            I::RemQuo { dst, a, b, .. } | I::BinaryI { dst, a, b, .. }
+            I::BoundedInteger { dst, a, b, .. } | I::RemQuo { dst, a, b, .. } | I::BinaryI { dst, a, b, .. }
             | I::CmpI { dst, a, b, .. }
             | I::CmpU { dst, a, b, .. }
             | I::Bitwise { dst, a, b, .. } => {
