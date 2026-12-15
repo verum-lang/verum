@@ -182,6 +182,7 @@ fn whole_signature_roundtrips_without_erasing_binder_kinds_or_constraints() {
 #[test]
 fn bodies_do_not_create_or_consume_signature_evidence() {
     let mut declaration = function();
+    declaration.is_pure = false;
     let mut body = Expr::new(
         ExprKind::TypeExpr(universe(variable("not_in_scope"))),
         Span::dummy(),
@@ -196,6 +197,35 @@ fn bodies_do_not_create_or_consume_signature_evidence() {
     let carrier = source_signature(&declaration, false).unwrap().unwrap();
     assert!(carrier.body.is_none());
     assert!(validate_source_signature(&declaration, false).is_err());
+}
+
+#[test]
+fn pure_headers_retain_the_obligation_without_certifying_the_body() {
+    use verum_ast::source_signature::{
+        PureWriteEvidence, pure_write_evidence, set_pure_write_evidence,
+        validate_published_source_signature,
+    };
+    let mut declaration = function();
+    declaration.is_pure = true;
+    declaration.params.push(parameter(Type::new(TypeKind::Int, Span::dummy())));
+    let header = declaration.clone();
+    declaration.body = Some(FunctionBody::Expr(Expr::literal(Literal::bool(true, Span::dummy()))));
+    for is_method in [false, true] {
+        let mut carrier = source_signature(&declaration, is_method)
+            .unwrap()
+            .expect("purity requires a source header");
+        assert_eq!(carrier, header);
+        validate_source_signature(&carrier, is_method).unwrap();
+        assert_eq!(pure_write_evidence(&carrier), None);
+        assert!(validate_published_source_signature(&carrier, is_method)
+            .unwrap_err()
+            .contains("lacks checked pure write evidence"));
+
+        set_pure_write_evidence(&mut carrier, PureWriteEvidence::Body);
+        validate_published_source_signature(&carrier, is_method).unwrap();
+        carrier.is_pure = false;
+        assert!(validate_source_signature(&carrier, is_method).is_err());
+    }
 }
 
 #[test]
@@ -341,6 +371,7 @@ fn method_universes_retain_their_scope_and_rank_two_universes_refuse() {
     )));
     assert!(source_signature(&declaration, false).is_err());
     let mut ordinary_method = function();
+    ordinary_method.is_pure = false;
     ordinary_method
         .params
         .push(parameter(Type::new(TypeKind::Int, Span::dummy())));
@@ -839,6 +870,7 @@ fn nested_callable_contexts_retain_exact_declaration_carriers() {
 #[test]
 fn explicit_signature_capture_excludes_large_executable_body() {
     let mut declaration = function();
+    declaration.is_pure = false;
     declaration.params.push(parameter(Type::new(TypeKind::Int, Span::dummy())));
     let expected = declaration.clone();
     declaration.body = Some(FunctionBody::Expr(Expr::new(
