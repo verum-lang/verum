@@ -1,0 +1,123 @@
+// @test: typecheck-pass
+// @tier: 0
+// @level: L0
+// @tags: memory-safety, ownership, borrow-checker
+// @description: Release the same owners only after the references and their users leave scope.
+
+mount core.prelude.*;
+mount core.runtime.thread.{Thread};
+
+async fn process_data(ref_data: &Heap<[Int; 3]>) -> Int {
+    sleep(Duration.millis(10)).await;
+    ref_data[0]
+}
+
+async fn release_async() {
+    let data = Heap.new([1, 2, 3]);
+    let _ = {
+        let ref_data = &data;
+        let handle = spawn(process_data(ref_data));
+        let _ = handle.await;
+    };
+    drop(data);
+}
+
+fn release_closure() {
+    let data = Heap.new(42);
+    let _ = {
+        let ref_data = &data;
+        let get_value = || { **ref_data };
+        let _ = get_value();
+    };
+    drop(data);
+}
+
+fn process(should_free: Bool) {
+    let data = Heap.new([1, 2, 3, 4, 5]);
+    let _ = {
+        let data_ref = &data;
+        let _ = data_ref.len();
+    };
+    if should_free {
+        drop(data);
+    }
+}
+
+fn release_conditional() {
+    process(true);
+}
+
+type Container is {
+    data: Heap<List<Int>>,
+};
+
+fn release_field() {
+    let container = Container {
+        data: Heap.new([1, 2, 3]),
+    };
+    let _ = {
+        let data_ref = &container.data;
+        let _ = data_ref.len();
+    };
+    drop(container);
+}
+
+type Node is {
+    value: Int,
+    next: Maybe<Heap<Node>>,
+};
+
+fn release_reference() {
+    let node = Heap.new(Node {
+        value: 42,
+        next: Maybe.None,
+    });
+    let _ = {
+        let node_ref = &node;
+        let _ = node_ref.value;
+    };
+    drop(node);
+}
+
+fn release_simple() {
+    let data = Heap.new(42);
+    let _ = {
+        let ref_data = &data;
+        let _ = **ref_data;
+    };
+    drop(data);
+}
+
+fn release_thread() {
+    let data = Heap.new([1, 2, 3]);
+    let _ = {
+        let ref_data = &data;
+        let handle = Thread.spawn(|| { ref_data[0] });
+        let _ = handle.join();
+    };
+    drop(data);
+}
+
+fn release_vector_element() {
+    let mut items: List<Heap<Int>> = [
+        Heap.new(10),
+        Heap.new(20),
+        Heap.new(30),
+    ];
+    let _ = {
+        let first_ref = &items[0];
+        let _ = **first_ref;
+    };
+    items.clear();
+}
+
+fn main() {
+    release_async().await;
+    release_closure();
+    release_conditional();
+    release_field();
+    release_reference();
+    release_simple();
+    release_thread();
+    release_vector_element();
+}
