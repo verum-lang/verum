@@ -70,6 +70,55 @@ class ArchiveInspectionTests(unittest.TestCase):
             stderr=subprocess.STDOUT, text=True, timeout=30,
         )
 
+    def test_release_summary_reports_operation_counts_separately_from_stubs(self):
+        tool = CI / "summarize_stdlib_build.py"
+        build = self.cwd / "cargo.log"
+        summary = self.cwd / "summary.md"
+        archive = "ab" * 32
+        counts = (f"warning: verum_compiler@0.1.0: Stdlib availability archive={archive} "
+                  "unavailable_operations=210 affected_modules=28\n")
+        end = "    Finished `release` profile [optimized + debuginfo] target(s) in 2.18s\n"
+        build.write_text("0 panic-stub(s)\n" + counts + end)
+        output = self.command(sys.executable, tool, build, "--summary", summary)
+        self.assertEqual(output.returncode, 0, output.stdout)
+        self.assertIn("::warning::Incomplete", output.stdout)
+        self.assertIn("210 unavailable operations in 28 modules", summary.read_text())
+        self.assertIn(archive, summary.read_text())
+        self.assertEqual(self.command(sys.executable, tool, build, "--check").returncode, 1)
+        clean = counts.replace("=210 ", "=0 ").replace("=28\n", "=0\n")
+        for prefix in ("", "       Fresh verum_compiler v0.1.0\n"):
+            build.write_text(prefix + clean + end)
+            result = self.command(sys.executable, tool, build, "--check")
+            self.assertEqual(result.returncode, 0, result.stdout)
+            self.assertIn("zero unavailable operations", result.stdout)
+            self.assertIn("separate client tests", result.stdout)
+
+    def test_release_summary_never_turns_missing_or_contradictory_evidence_into_zero(self):
+        tool = CI / "summarize_stdlib_build.py"
+        build = self.cwd / "cargo.log"
+        end = "    Finished `release` profile [optimized] target(s) in 2s\n"
+        line = ("warning: verum_compiler@1.0.0: Stdlib availability archive=" + "0" * 64
+                + " unavailable_operations=0 affected_modules=0\n")
+        missing = self.command(sys.executable, tool, build, "--check")
+        self.assertEqual(missing.returncode, 2)
+        for report in (
+            "", end, line, end + line, line + end + end, line * 2 + end,
+            line.replace("=0", "=unknown") + end, line.replace("0" * 64, "short") + end,
+            line.replace("verum_compiler@", "other@") + end,
+            line.replace("modules=0", "modules=1") + end,
+            line.replace("operations=0", "operations=1") + end,
+            line.replace("=0", "=2").replace("modules=2", "modules=3") + end,
+            line.replace("=0", "=18446744073709551616") + end,
+            line.replace("=0", "=-1") + end,
+        ):
+            with self.subTest(report=report):
+                build.write_text(report)
+                output = self.command(sys.executable, tool, build, "--check")
+                self.assertEqual(output.returncode, 2, output.stdout)
+                self.assertIn("Unknown", output.stdout)
+                self.assertNotIn("zero unavailable operations", output.stdout)
+
+
     def test_private_target_and_explicit_overrides(self):
         self.env.update(VERUM_BIN="missing-decoder")
         for gate in (SIZE, PANIC):

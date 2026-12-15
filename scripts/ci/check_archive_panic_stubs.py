@@ -92,6 +92,8 @@ def main() -> int:
         return 2
     print(f"check-archive-panic-stubs: {len(found)} panic-stub(s) in "
           f"{path.name} ({size / MIB:.1f} MiB), roster holds {len(KNOWN)}")
+    print("This scan covers lenient compiler stubs only. Check the producer's unavailable "
+          "operations separately with make check-bake-diagnostics BAKE_LOG=<precompiler-log>.")
     for n in sorted(found):
         mark = "    " if n in KNOWN else "NEW "
         print(f"    {mark} {n}: {found[n]}")

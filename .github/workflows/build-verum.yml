@@ -108,7 +108,10 @@ jobs:
           LIBGIT2_NO_VENDOR: "0"
         run: |
           unset LIBSSH2_SYS_USE_PKG_CONFIG
-          cargo build --release --locked -p verum_cli --target ${{ matrix.triple }}
+          set -euo pipefail
+          log="$RUNNER_TEMP/verum-release.log"
+          CARGO_TERM_COLOR=never cargo build --release --locked -p verum_cli --target ${{ matrix.triple }} 2>&1 | tee "$log"
+          python3 -B scripts/ci/summarize_stdlib_build.py "$log" --summary "$GITHUB_STEP_SUMMARY"
 
       - name: Smoke test
         shell: bash
