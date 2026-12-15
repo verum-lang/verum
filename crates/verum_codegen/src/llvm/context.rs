@@ -3245,6 +3245,9 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
                 return Err(LlvmLoweringError::UnprovenArrayStorage(
                     "packed result body differs from its selected source".into()));
             }
+            if let Some(proof) = own {
+                storage.admit_byte_output(flow, body, parameters.len(), proof)?;
+            }
             storage.has_projection_slots = own.is_some_and(|proof| proof.receiver.is_some());
             storage.returned_projections(flow, body, inputs, |id, arity| {
                 let callee = self.resolve_call_declaration(id).ok()?;

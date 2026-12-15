@@ -319,6 +319,9 @@ pub(super) struct ArrayStorage {
     // A private allocation may coexist with unrelated generic operands.
     // No call result or fixed-array parameter inherits this permission.
     private_typed: Set<Reg>,
+    // A single selected local output. Its proof never licenses a generic
+    // container operation, field copy or separate array-valued call.
+    private_byte_output: Maybe<Reg>,
     pub(super) packed_calls: Map<usize, (Reg, verum_vbc::module::FunctionId)>,
     // A read-only call can coexist with unrelated generic operations. The
     // corresponding native edge in packed_calls must still be discharged.
@@ -593,6 +596,7 @@ impl ArrayStorage {
         })?;
         if self.has_generic_access && !self.straight_line
             && !(kind == MemSubOpcode::NewTypedArray && self.private_typed.contains(&destination))
+            && !(kind == MemSubOpcode::NewByteArray && self.private_byte_output == Some(destination))
         {
             return Err(LlvmLoweringError::UnprovenArrayStorage(
                 format!("{kind:?} produces r{} with no proof of separate storage for packed arrays and generic container accesses across control flow", destination.0).into(),

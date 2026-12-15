@@ -1534,3 +1534,147 @@ fn table_extent_survives_private_seed_evaluation_but_never_an_exposed_count() {
         assert_eq!(bound(&bad), None, "accepted {pc}: {:?}", bad[pc]);
     }
 }
+
+#[test]
+fn a_private_byte_output_crosses_loops_but_cannot_become_a_generic_input() {
+    use verum_vbc::{
+        TypeId, TypeRef,
+        instruction::{MemSubOpcode as M, RegRange},
+    };
+    let memory = |kind: M, operands| I::MemExtended {
+        sub_op: kind.to_byte(),
+        operands,
+    };
+    let drop_owner = |length| I::DropTyped {
+        src: Reg(6),
+        type_ref: TypeRef::Array {
+            element: Box::new(TypeRef::Concrete(TypeId::U8)),
+            length,
+        },
+    };
+    let body = [
+        I::LoadUnit { dst: Reg(6) },
+        I::TryBegin { handler_offset: 13 },
+        I::Nop,
+        I::LoadI {
+            dst: Reg(4),
+            value: 7,
+        },
+        I::LoadI {
+            dst: Reg(5),
+            value: 0,
+        },
+        memory(M::NewByteArray, vec![3, 4, 5]),
+        I::Mov {
+            dst: Reg(6),
+            src: Reg(3),
+        },
+        I::GetE {
+            dst: Reg(8),
+            arr: Reg(0),
+            idx: Reg(1),
+        },
+        I::JmpIf {
+            cond: Reg(2),
+            offset: 3,
+        },
+        memory(M::ByteArrayStore, vec![6, 1, 8]),
+        I::Jmp { offset: -3 },
+        I::Mov {
+            dst: Reg(9),
+            src: Reg(6),
+        },
+        I::TryEnd,
+        I::Jmp { offset: 3 },
+        drop_owner(7),
+        I::RethrowException,
+        I::Ret { value: Reg(9) },
+    ];
+    let prove = |ops: &[I], n| flow(ops).unwrap().private_byte_output(ops, 3, n).unwrap();
+    let (temp, bounds) = prove(&body, 7).expect("bounded output");
+    assert_eq!(temp, Reg(3));
+    assert_eq!(bounds.len(), 1);
+    assert_eq!(bounds.get(&9), Some(&(Reg(1), 7)));
+    assert!(prove(&body, 8).is_none());
+
+    for (pc, changed) in [
+        (0, I::Nop),
+        (
+            2,
+            I::RefMut {
+                dst: Reg(10),
+                src: Reg(3),
+            },
+        ),
+        (
+            2,
+            I::RefMut {
+                dst: Reg(10),
+                src: Reg(9),
+            },
+        ),
+        (
+            2,
+            I::JmpIf {
+                cond: Reg(2),
+                offset: 4,
+            },
+        ),
+        (
+            2,
+            I::JmpIf {
+                cond: Reg(2),
+                offset: 5,
+            },
+        ),
+        (
+            7,
+            I::GetE {
+                dst: Reg(8),
+                arr: Reg(6),
+                idx: Reg(1),
+            },
+        ),
+        (
+            7,
+            I::Mov {
+                dst: Reg(8),
+                src: Reg(3),
+            },
+        ),
+        (
+            7,
+            I::Call {
+                dst: Reg(8),
+                func_id: 0,
+                args: RegRange {
+                    start: Reg(6),
+                    count: 1,
+                },
+            },
+        ),
+        (7, I::LoadUnit { dst: Reg(6) }),
+        (9, memory(M::ByteArrayStore, vec![6, 6, 8])),
+        (9, memory(M::ByteArrayStore, vec![6, 1, 3])),
+        (9, memory(M::TypedArrayStore, vec![6, 1, 8, 4])),
+        (9, memory(M::NewByteArray, vec![3, 4, 5])),
+        (10, I::Jmp { offset: -5 }),
+        (
+            11,
+            I::Mov {
+                dst: Reg(9),
+                src: Reg(0),
+            },
+        ),
+        (14, drop_owner(8)),
+        (16, I::Ret { value: Reg(0) }),
+    ] {
+        let mut disputed = body.clone();
+        disputed[pc] = changed;
+        assert!(
+            prove(&disputed, 7).is_none(),
+            "site {pc}: {:?}",
+            disputed[pc]
+        );
+    }
+}

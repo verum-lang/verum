@@ -135,6 +135,24 @@ impl<'ctx> Plan<'ctx> {
 }
 
 impl ArrayStorage {
+    pub(in crate::llvm) fn admit_byte_output(
+        &mut self,
+        flow: &InstructionFlow,
+        body: &[I],
+        params: usize,
+        proof: PackedReturn,
+    ) -> Result<()> {
+        if self.has_generic_access && !self.straight_line
+            && proof.edge.is_none() && proof.receiver.is_none()
+            && let ArrayResultFact::Packed { width: 1, float: false, count } = proof.fact
+            && let Some((temp, bounds)) = flow.private_byte_output(body, params, count)?
+        {
+            self.private_byte_output = Some(temp);
+            self.table_bounds.extend(bounds);
+        }
+        Ok(())
+    }
+
     pub(in crate::llvm) fn returned_projections(
         &mut self,
         flow: &InstructionFlow,

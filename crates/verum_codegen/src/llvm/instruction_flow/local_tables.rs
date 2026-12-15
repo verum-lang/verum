@@ -56,10 +56,17 @@ impl Table {
 
     // The allocation, literal stores and handoff must be in a single basic
     // block. Disallow branches into the middle of an initializer.
-    fn initializer(body: &[I], flow: &InstructionFlow, site: usize, params: usize) -> Maybe<Self> {
-        let alloc = memory(&body[site], M::NewTypedArray)?;
+    fn initializer(
+        body: &[I],
+        flow: &InstructionFlow,
+        site: usize,
+        params: usize,
+        kind: M,
+    ) -> Maybe<Self> {
+        let alloc = memory(&body[site], kind)?;
         let [temp, size, fill] = alloc.regs;
-        if !matches!(alloc.format, 2 | 4 | 8) || temp == size || temp == fill || size == fill {
+        if (kind == M::NewTypedArray && !matches!(alloc.format, 2 | 4 | 8))
+            || temp == size || temp == fill || size == fill {
             return None;
         }
         // Only the extent controls allocation geometry. The scalar seed may be
@@ -234,7 +241,7 @@ impl InstructionFlow {
             if !self.reachable[pc] {
                 continue;
             }
-            let Some(t) = Table::initializer(body, self, pc, params) else {
+            let Some(t) = Table::initializer(body, self, pc, params, M::NewTypedArray) else {
                 continue;
             };
             let reserved = Set::from_iter([t.owner]);
@@ -356,5 +363,167 @@ impl InstructionFlow {
             }
         }
         Ok(allowed)
+    }
+}
+
+// A selected packed result can coexist with reads from unrelated containers.
+// The return proof identifies its layout but does not justify those reads.
+// Follow the allocation through its private owner to the outgoing word. No
+// input, call or sibling table inherits a layout from this proof.
+impl InstructionFlow {
+    pub(in crate::llvm) fn private_byte_output(
+        &self,
+        body: &[I],
+        params: usize,
+        length: u64,
+    ) -> Result<Maybe<(Reg, Map<usize, (Reg, u64)>)>> {
+        const BEFORE: u8 = 1;
+        const UNIT: u8 = 2;
+        const WRITING: u8 = 4;
+        const OUTGOING: u8 = 8;
+        const CLEANUP: u8 = 16;
+        const RELEASED: u8 = 32;
+
+        if body.is_empty() || body.len() > 4096 || self.reachable[body.len()] {
+            return Ok(None);
+        }
+        let mut allocation = None;
+        let mut result = None;
+        for (pc, op) in body.iter().enumerate() {
+            match op {
+                I::MemExtended { sub_op, .. } if *sub_op == M::NewByteArray.to_byte() => {
+                    if allocation.replace(pc).is_some() {
+                        return Ok(None);
+                    }
+                }
+                I::Ret { value } if self.reachable[pc] => {
+                    if result.replace(*value).is_some() {
+                        return Ok(None);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let (Some(site), Some(output)) = (allocation, result) else {
+            return Ok(None);
+        };
+        let Some(t) = Table::initializer(body, self, site, params, M::NewByteArray) else {
+            return Ok(None);
+        };
+        if t.length != length
+            || t.moved != site + 1
+            || usize::from(output.0) < params
+            || [t.temp, t.owner].contains(&output)
+        {
+            return Ok(None);
+        }
+        let owner = Set::from_iter([t.owner]);
+        let writing = Set::from_iter([t.temp, t.owner]);
+        let leaving = Set::from_iter([t.temp, t.owner, output]);
+        let setup = Set::from_iter([t.temp, t.owner, output, t.inputs[0], t.inputs[1]]);
+        let cleanup = super::unwind_cleanup_ranges(body);
+        let releases_owner: Set<_> = cleanup
+            .iter()
+            .filter_map(|(&start, &end)| {
+                body[start..end]
+                    .iter()
+                    .any(|op| matches!(op, I::DropTyped { src, .. } if *src == t.owner))
+                    .then_some(start)
+            })
+            .collect();
+        let mut valid = true;
+        let mut bounds = Map::new();
+        self.propagate(
+            body,
+            BEFORE,
+            &CLEANUP,
+            |block, state| {
+                for pc in block {
+                    if !valid || state.count_ones() != 1 {
+                        valid = false;
+                        return;
+                    }
+                    let op = &body[pc];
+                    if pc == site {
+                        valid = matches!(*state, BEFORE | UNIT);
+                        *state = WRITING;
+                        continue;
+                    }
+                    if pc == t.moved {
+                        // initializer proved one basic block and the exact move.
+                        continue;
+                    }
+                    valid = match op {
+                        I::LoadUnit { dst } if *dst == t.owner && *state == BEFORE => {
+                            *state = UNIT;
+                            true
+                        }
+                        I::TryBegin { handler_offset } => {
+                            let entry = pc.checked_add_signed(*handler_offset as isize);
+                            entry.is_some_and(|start| {
+                                start != pc + 1
+                                    && cleanup.contains_key(&start)
+                                    && (*state != BEFORE || !releases_owner.contains(&start))
+                            })
+                        }
+                        I::DropTyped {
+                            src,
+                            type_ref:
+                                TypeRef::Array {
+                                    element,
+                                    length: count,
+                                },
+                        } if *src == t.owner && *state == CLEANUP => {
+                            *state = RELEASED;
+                            *count == length
+                                && **element == TypeRef::Concrete(verum_vbc::TypeId::U8)
+                        }
+                        I::RethrowException => matches!(*state, CLEANUP | RELEASED),
+                        I::Mov { dst, src }
+                            if *dst == output && *src == t.owner && *state == WRITING =>
+                        {
+                            *state = OUTGOING;
+                            true
+                        }
+                        I::Ret { value } => *value == output && *state == OUTGOING,
+                        I::RetV => false,
+                        _ if let Some(store) = memory(op, M::ByteArrayStore)
+                            && store.regs[0] == t.owner =>
+                        {
+                            let [_, index, value] = store.regs;
+                            bounds.insert(pc, (index, length));
+                            *state == WRITING
+                                && !writing.contains(&index)
+                                && !writing.contains(&value)
+                        }
+                        _ => {
+                            // The compiler may reuse the temporary and outgoing
+                            // registers before their moves. An address of either
+                            // slot would outlive that reuse.
+                            let (protected, private) = match *state {
+                                BEFORE | UNIT => (&owner, &setup),
+                                WRITING => (&writing, &leaving),
+                                _ => (&leaving, &leaving),
+                            };
+                            if matches!(op, I::CbgrExtended { sub_op, .. }
+                                if *sub_op == verum_vbc::instruction::CbgrSubOpcode::RefSlice as u8)
+                            {
+                                Operands::decode(op).is_some_and(|roles| {
+                                    roles.preserves_slice_parameters(protected)
+                                })
+                            } else {
+                                independent(op, protected, private)
+                            }
+                        }
+                    };
+                }
+            },
+            |prior, next| {
+                let old = *prior;
+                *prior |= *next;
+                old != *prior
+            },
+        )?;
+        Ok((valid && !bounds.is_empty()).then_some((t.temp, bounds)))
     }
 }

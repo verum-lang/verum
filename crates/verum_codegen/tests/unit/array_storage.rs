@@ -2189,3 +2189,110 @@ fn closed_read_authority_binds_call_destination_and_evidence_at_one_site() {
     assert!(none.is_empty());
     assert!(missing.selected_call_result(0, Reg(3), None, Some(&proof)).is_err());
 }
+
+#[test]
+fn a_selected_byte_output_keeps_the_generic_barrier_and_guards_its_store() {
+    use crate::llvm::{
+        context::FunctionContext, instruction::lower_instruction,
+        vbc_lowering::instruction_flow::InstructionFlow,
+    };
+    use verum_vbc::{FunctionId, Instruction as I};
+    let body = [
+        I::LoadI {
+            dst: Reg(4),
+            value: 7,
+        },
+        I::LoadI {
+            dst: Reg(5),
+            value: 0,
+        },
+        I::MemExtended {
+            sub_op: MemSubOpcode::NewByteArray.to_byte(),
+            operands: vec![3, 4, 5],
+        },
+        I::Mov {
+            dst: Reg(6),
+            src: Reg(3),
+        },
+        I::GetE {
+            dst: Reg(8),
+            arr: Reg(0),
+            idx: Reg(1),
+        },
+        I::JmpIf {
+            cond: Reg(2),
+            offset: 2,
+        },
+        I::MemExtended {
+            sub_op: MemSubOpcode::ByteArrayStore.to_byte(),
+            operands: vec![6, 1, 8],
+        },
+        I::Mov {
+            dst: Reg(9),
+            src: Reg(6),
+        },
+        I::Ret { value: Reg(9) },
+    ];
+    let flow = InstructionFlow::build(&VbcModule::new("output".into()), &body).unwrap();
+    let (site, shape, receiver) = flow.returned_word(&body).unwrap().unwrap();
+    assert_eq!(site, 2);
+    let proof = packed_returns::PackedReturn {
+        target: FunctionId(1),
+        fact: shape.unwrap(),
+        receiver,
+        edge: None,
+    };
+    let mut storage = ArrayStorage::for_body(&body, &[]);
+    let mut inputs = ContainerInputs::new();
+    storage
+        .classify_inputs(&flow, &body, &[], &mut inputs, |_, _| None)
+        .unwrap();
+    assert!(storage.preflight_allocations(&flow, &body).is_err());
+    for disputed in [
+        packed_returns::PackedReturn {
+            receiver: Some((0, Reg(3))),
+            ..proof
+        },
+        packed_returns::PackedReturn {
+            edge: Some((0, Reg(3), FunctionId(2))),
+            ..proof
+        },
+    ] {
+        storage
+            .admit_byte_output(&flow, &body, 3, disputed)
+            .unwrap();
+        assert!(storage.preflight_allocations(&flow, &body).is_err());
+    }
+    storage.admit_byte_output(&flow, &body, 3, proof).unwrap();
+    storage.preflight_allocations(&flow, &body).unwrap();
+    assert!(inputs.is_empty());
+    assert!(storage.call_result(Reg(7), None).is_err());
+    assert_eq!(storage.table_bounds.get(&6), Some(&(Reg(1), 7)));
+
+    let context = Context::create();
+    let module = context.create_module("byte_output");
+    let ptr = context.ptr_type(Default::default());
+    let word = context.i64_type();
+    let signature = context
+        .void_type()
+        .fn_type(&[ptr.into(), word.into(), word.into()], false);
+    let function = module.add_function("write", signature, None);
+    let mut ctx = FunctionContext::new(&context, &module, function, "write");
+    ctx.builder()
+        .position_at_end(context.append_basic_block(function, "entry"));
+    ctx.set_register(6, function.get_nth_param(0).unwrap());
+    ctx.set_register(1, function.get_nth_param(1).unwrap());
+    ctx.set_register(8, function.get_nth_param(2).unwrap());
+    ctx.array_storage = storage;
+    ctx.set_current_vbc_instr_idx(6);
+    lower_instruction(&mut ctx, &body[6]).unwrap();
+    ctx.builder().build_return(None).unwrap();
+    module.verify().unwrap();
+    let ir = module.print_to_string().to_string();
+    let compare = ir.find("icmp ult i64 %1, 7").expect("unsigned bound");
+    let address = ir
+        .find("getelementptr i8, ptr %0, i64 %1")
+        .expect("checked byte index");
+    assert!(compare < address, "{ir}");
+    assert_eq!(ir.matches("call void @verum_panic").count(), 1, "{ir}");
+}
