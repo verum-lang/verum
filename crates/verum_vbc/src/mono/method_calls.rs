@@ -370,7 +370,7 @@ fn static_call(
     id: FunctionId,
     args: RegRange,
     values: &HashMap<u16, TypeRef>,
-    witness: Option<&[TypeRef]>,
+    witness: Option<&TypeSubstitution>,
 ) -> Option<(u32, Vec<TypeRef>, TypeRef)> {
     let target = module.get_function(id)?;
     if target.params.len() != args.count as usize {
@@ -382,8 +382,7 @@ fn static_call(
     {
         return None;
     }
-    if let Some(witness) = witness {
-        let carried = TypeSubstitution::from_function(target, witness);
+    if let Some(carried) = witness {
         for parameter in &target.type_params {
             if let Some(actual) = carried.get(parameter.id) {
                 if !unify(&TypeRef::Generic(parameter.id), actual, &mut bindings) {
@@ -481,6 +480,7 @@ pub(super) fn resolve_type_methods(
                 }
             }
             I::SetCallWitness { type_args } => {
+                super::checked_witness_count(type_args.len() as u64)?;
                 pending = Some(type_args.clone());
                 pending_index = Some(index);
             }
@@ -501,7 +501,12 @@ pub(super) fn resolve_type_methods(
                         .map_err(super::SpecializationError::InvalidWitness)?
                         .or_else(|| (!name.contains('.')).then(||
                             module.resolve_protocol_method_by_name(base.0, name)).flatten());
-                    target = selected.and_then(|id| static_call(module, receiver, id, *args, &values, witness.as_deref()));
+                    if let Some(id) = selected {
+                        let carried = witness.as_deref().zip(module.get_function(id))
+                            .map(|(args, decl)| TypeSubstitution::from_function(decl, args))
+                            .transpose()?;
+                        target = static_call(module, receiver, id, *args, &values, carried.as_ref());
+                    }
                 }
                 // Instance calls keep their existing receiver ABI. Qualify
                 // only a receiver with a carried concrete type and an exact
@@ -560,7 +565,7 @@ pub(super) fn resolve_type_methods(
                 values.remove(&dst.0);
                 tokens.remove(&dst.0);
                 if let Some(target) = module.get_function(module.resolved_function_id(*func_id)) {
-                    let result = TypeSubstitution::from_function(target, type_args)
+                    let result = TypeSubstitution::from_function(target, type_args)?
                         .apply(&target.return_type)?;
                     if usable(&result) {
                         values.insert(dst.0, result);
@@ -574,7 +579,7 @@ pub(super) fn resolve_type_methods(
                 tokens.remove(&dst.0);
                 if let Some(target) = module.get_function(module.resolved_function_id(*func_id)) {
                     let result =
-                        TypeSubstitution::from_function(target, witness.as_deref().unwrap_or(&[]))
+                        TypeSubstitution::from_function(target, witness.as_deref().unwrap_or(&[]))?
                             .apply(&target.return_type)?;
                     if usable(&result) {
                         values.insert(dst.0, result);

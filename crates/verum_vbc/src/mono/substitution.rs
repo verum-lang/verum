@@ -7,6 +7,17 @@ use crate::types::{
     MAX_TYPE_REF_DEPTH, MAX_TYPE_REF_NODES, TypeParamDescriptor, TypeParamId, TypeRef,
 };
 
+// TypeParamId uses all u16 values. Check the full wire count before any
+// narrowing, allocation, hashing or choice of a declaration's parameter order.
+const WITNESS_SLOTS: u64 = u16::MAX as u64 + 1;
+
+pub(crate) fn checked_witness_count(count: u64) -> Result<usize, SubstitutionError> {
+    if count > WITNESS_SLOTS {
+        return Err(SubstitutionError::TooManyWitnesses { count });
+    }
+    usize::try_from(count).map_err(|_| SubstitutionError::TooManyWitnesses { count })
+}
+
 /// Type substitution environment for monomorphization.
 ///
 /// Maps type parameters to concrete types.
@@ -31,26 +42,23 @@ impl TypeSubstitution {
     /// The descriptor maps compact argument positions to declaration-owned
     /// IDs, including shadowed method parameters. Descriptors without generic
     /// metadata retain the legacy positional argument convention.
-    pub fn from_function(func: &FunctionDescriptor, args: &[TypeRef]) -> Self {
-        // T1526/T1528: compact witnesses follow the declaration's exact ID
-        // roster, including shadow parameters. The descriptor owns legacy
-        // indexed compatibility as well; consumers never infer slot identity.
-        if !func.type_params.is_empty() && args.len() <= func.type_params.len() {
-            let mut result = Self::empty();
-            for param in &func.type_params {
-                if let Some(arg) = func.generic_argument(args, param.id) {
-                    result.bind(param.id, arg.clone());
-                }
-            }
-            return result;
+    pub fn from_function(
+        func: &FunctionDescriptor,
+        args: &[TypeRef],
+    ) -> Result<Self, SubstitutionError> {
+        checked_witness_count(args.len() as u64)?;
+        if args.len() <= func.type_params.len() {
+            // Compact witnesses occupy declaration order, including partial
+            // lists and sparse IDs. Bind in one pass, without a search per ID.
+            return Ok(Self::new(&func.type_params, args));
         }
-        // Metadata-free and legacy surplus vectors are indexed by ID. The
-        // surplus can contain real const arguments omitted from old rosters.
+        // Legacy indexed vectors may include const slots absent from the
+        // descriptor. Every available position must map to a distinct ID.
         let mut bindings = Map::new();
-        for (i, arg) in args.iter().enumerate() {
-            bindings.insert(crate::types::TypeParamId(i as u16), arg.clone());
+        for (index, arg) in (0..=u16::MAX).zip(args) {
+            bindings.insert(TypeParamId(index), arg.clone());
         }
-        Self { bindings }
+        Ok(Self { bindings })
     }
 
     /// Creates an empty substitution.
@@ -103,6 +111,8 @@ impl TypeSubstitution {
 /// Substitution must not silently wrap a representable type parameter index.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SubstitutionError {
+    /// A legacy positional vector cannot have two entries for one binder.
+    TooManyWitnesses { count: u64 },
     GenericIndexOverflow {
         index: u16,
         shift: u32,
@@ -121,6 +131,10 @@ pub enum SubstitutionError {
 impl std::fmt::Display for SubstitutionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::TooManyWitnesses { count } => write!(
+                f,
+                "VBC generic witness count {count} exceeds the {WITNESS_SLOTS} available parameter slots"
+            ),
             Self::GenericIndexOverflow { index, shift } => write!(
                 f,
                 "type parameter index {index} cannot be lifted by {shift} in the VBC binder representation"

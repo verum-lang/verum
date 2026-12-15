@@ -155,7 +155,7 @@ fn print_retains_the_static_implementation_for_chars_collect() {
         _ => None,
     }).expect("actual static call in the archived generic default");
     assert!(matches!(receiver, TypeRef::Generic(_)));
-    let bindings = TypeSubstitution::from_function(collect, std::slice::from_ref(&expected));
+    let bindings = TypeSubstitution::from_function(collect, std::slice::from_ref(&expected)).unwrap();
     let receiver = bindings.apply(receiver).unwrap();
     assert_eq!(receiver, expected);
     let application = bindings.apply(application).unwrap();
@@ -167,7 +167,7 @@ fn print_retains_the_static_implementation_for_chars_collect() {
     let target = module.get_function(selected).unwrap();
     assert!(target.has_source_body && target.has_definition());
     assert_eq!(target.parent_type, Some(list));
-    let substitution = TypeSubstitution::from_function(target, &arguments);
+    let substitution = TypeSubstitution::from_function(target, &arguments).unwrap();
     assert_eq!(substitution.apply(target.source_receiver.as_ref().unwrap()).unwrap(), receiver);
 
     let wrong = TypeRef::instantiated(application.base_type_id().unwrap(), [TypeRef::Concrete(TypeId::INT)]);

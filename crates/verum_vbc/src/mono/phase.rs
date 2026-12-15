@@ -270,6 +270,13 @@ impl MonomorphizationPhase {
         let start_time = Instant::now();
         let mut warnings = Vec::new();
 
+        // Graphs can also be supplied by callers outside discovery. Reject
+        // malformed requests even if a cache would skip specialization.
+        for request in graph.all_instantiations() {
+            super::checked_witness_count(request.type_args.len() as u64)
+                .map_err(SpecializationError::from)?;
+        }
+
         // Step 1: Create resolver
         let mut resolver = MonomorphizationResolver::new();
         // Honour `config.use_stdlib`: when false, skip the stdlib
@@ -430,11 +437,8 @@ impl MonomorphizationPhase {
                 .ok_or(MonoPhaseError::FunctionNotFound(request.function_id))?;
 
             // Create substitution
-            let substitution = if func.type_params.len() == request.type_args.len() {
-                TypeSubstitution::new(&func.type_params, &request.type_args)
-            } else {
-                TypeSubstitution::from_function(func, &request.type_args)
-            };
+            let substitution = TypeSubstitution::from_function(func, &request.type_args)
+                .map_err(SpecializationError::from)?;
 
             // Create specializer
             let mut specializer = BytecodeSpecializer::new(module, &substitution, graph);
@@ -482,7 +486,8 @@ impl MonomorphizationPhase {
             let func = module
                 .get_function(request.function_id)
                 .ok_or(MonoPhaseError::FunctionNotFound(request.function_id))?;
-            let substitution = TypeSubstitution::from_function(func, &request.type_args);
+            let substitution = TypeSubstitution::from_function(func, &request.type_args)
+                .map_err(SpecializationError::from)?;
             let mut specializer = BytecodeSpecializer::new(module, &substitution, graph);
             let mut specialized = specializer.specialize(func, &request.type_args)?;
             // Post-specialization optimization on the DECODED instruction

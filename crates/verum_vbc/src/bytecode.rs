@@ -4278,7 +4278,8 @@ pub fn decode_instruction(data: &[u8], offset: &mut usize) -> VbcResult<Instruct
             let dst = decode_reg(data, offset)?;
             let func_id = decode_varint(data, offset)? as u32;
             // Type args are static TypeRefs (see `Instruction::CallG` doc).
-            let type_arg_count = decode_varint(data, offset)? as usize;
+            let type_arg_count = crate::mono::checked_witness_count(decode_varint(data, offset)?)
+                .map_err(|error| VbcError::Deserialization(error.to_string()))?;
             let mut type_args = decode_vec_with_capacity(type_arg_count, data, *offset);
             for _ in 0..type_arg_count {
                 type_args.push(decode_type_ref(data, offset)?);
@@ -5745,7 +5746,8 @@ pub fn decode_instruction(data: &[u8], offset: &mut usize) -> VbcResult<Instruct
                     // `[varint:count][TypeRef * count]` — structural decode
                     // so the validator / disassembler / AOT lowering see the
                     // typed variant.
-                    let count = decode_varint(data, offset)? as usize;
+                    let count = crate::mono::checked_witness_count(decode_varint(data, offset)?)
+                        .map_err(|error| VbcError::Deserialization(error.to_string()))?;
                     let mut type_args = Vec::with_capacity(count.min(16));
                     for _ in 0..count {
                         type_args.push(decode_type_ref(data, offset)?);

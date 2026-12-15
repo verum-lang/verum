@@ -131,6 +131,9 @@ mod record_projection_tests {
 /// Compact only the declared IDs: sparse shadow-witness padding is not an
 /// unresolved parameter and must not become a 32769-entry mono key.
 pub fn canonical_type_args(func: &FunctionDescriptor, args: &[TypeRef]) -> Option<Vec<TypeRef>> {
+    // Classification returns no concrete edge for malformed inputs. The
+    // discovery entry points diagnose the original count before filtering.
+    super::checked_witness_count(args.len() as u64).ok()?;
     if args.is_empty() {
         return None;
     }
@@ -155,7 +158,7 @@ pub fn canonical_type_args(func: &FunctionDescriptor, args: &[TypeRef]) -> Optio
         }
     }
     let actual = {
-        let subst = TypeSubstitution::from_function(func, args);
+        let subst = TypeSubstitution::from_function(func, args).ok()?;
         func.type_params
             .iter()
             .map(|p| subst.get(p.id).cloned())
@@ -249,6 +252,7 @@ fn discover_bodies(
     limit: usize,
 ) -> Result<(), MonoPhaseError> {
     for entry in module.specializations.iter().filter(|entry| live(entry.generic_fn)) {
+        super::checked_witness_count(entry.type_args.len() as u64).map_err(super::SpecializationError::from)?;
         if let Some(declaration) = module.get_function(entry.generic_fn)
             && let Some(args) = canonical_type_args(declaration, &entry.type_args)
         {
@@ -345,6 +349,7 @@ fn validate_instruction_witness(instr: &Instruction) -> Result<(), MonoPhaseErro
         Instruction::ProvideContextMethods { receiver, .. } => std::slice::from_ref(receiver),
         _ => return Ok(()),
     };
+    super::checked_witness_count(operands.len() as u64).map_err(super::SpecializationError::from)?;
     for ty in operands {
         super::substitution::validate_witness_shape(ty).map_err(super::SpecializationError::from)?;
     }
@@ -507,6 +512,7 @@ pub fn record_concrete_instantiation(
     args: Vec<TypeRef>,
     limit: usize,
 ) -> Result<(), MonoPhaseError> {
+    super::checked_witness_count(args.len() as u64).map_err(super::SpecializationError::from)?;
     args.iter().try_for_each(super::substitution::validate_witness_shape)
         .map_err(super::SpecializationError::from)?;
     if !graph.contains(callee, &args) && graph.len() >= limit {

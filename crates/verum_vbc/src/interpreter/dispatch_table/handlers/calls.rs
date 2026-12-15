@@ -676,7 +676,7 @@ pub(in super::super) fn handle_call_generic(
     // still-generic entry (caller itself generic, invoked without its
     // own CallG chain) is resolved against the CALLER frame's table
     // here, so witnesses propagate through nested generic calls.
-    let type_args_count = read_varint(state)? as usize;
+    let type_args_count = read_witness_count(state)?;
     let mut type_args: Vec<crate::types::TypeRef> =
         Vec::with_capacity(type_args_count);
     for _ in 0..type_args_count {

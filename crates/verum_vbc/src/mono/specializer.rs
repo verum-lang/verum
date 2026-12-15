@@ -346,8 +346,9 @@ impl<'a> BytecodeSpecializer<'a> {
     pub fn specialize(
         &mut self,
         func: &FunctionDescriptor,
-        _type_args: &[TypeRef],
+        type_args: &[TypeRef],
     ) -> Result<SpecializedFunction, SpecializationError> {
+        super::checked_witness_count(type_args.len() as u64)?;
         let start = func.bytecode_offset as usize;
         let end = start + func.bytecode_length as usize;
 

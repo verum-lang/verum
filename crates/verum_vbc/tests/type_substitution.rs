@@ -90,7 +90,7 @@ fn compact_shadow_parameters_bind_the_declared_ids() {
             TypeRef::Concrete(TypeId::INT),
             TypeRef::Concrete(TypeId::TEXT),
         ],
-    );
+    ).unwrap();
     assert_eq!(
         subst.apply(&TypeRef::Generic(TypeParamId(0))).unwrap(),
         TypeRef::Concrete(TypeId::INT)
@@ -108,7 +108,7 @@ fn compact_shadow_parameters_bind_the_declared_ids() {
 #[test]
 fn compact_reordered_and_partial_parameters_keep_identity() {
     let subst =
-        TypeSubstitution::from_function(&descriptor(&[5, 2]), &[TypeRef::Concrete(TypeId::BOOL)]);
+        TypeSubstitution::from_function(&descriptor(&[5, 2]), &[TypeRef::Concrete(TypeId::BOOL)]).unwrap();
     assert_eq!(
         subst.get(TypeParamId(5)),
         Some(&TypeRef::Concrete(TypeId::BOOL))

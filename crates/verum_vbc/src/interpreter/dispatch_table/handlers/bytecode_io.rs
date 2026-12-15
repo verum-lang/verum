@@ -139,6 +139,16 @@ pub(super) fn read_varint(state: &mut InterpreterState) -> InterpreterResult<u64
     read_operand(state, encoding::decode_varint)
 }
 
+/// Read the full unsigned count before reserving space for CallG or its sidecar.
+#[inline]
+pub(super) fn read_witness_count(state: &mut InterpreterState) -> InterpreterResult<usize> {
+    let count = read_varint(state)?;
+    crate::mono::checked_witness_count(count).map_err(|error| InterpreterError::InvalidBytecode {
+        pc: state.pc() as usize,
+        message: error.to_string(),
+    })
+}
+
 /// Reads a variable-length signed integer (signed varint) from bytecode.
 #[inline(always)]
 pub(super) fn read_signed_varint(state: &mut InterpreterState) -> InterpreterResult<i64> {

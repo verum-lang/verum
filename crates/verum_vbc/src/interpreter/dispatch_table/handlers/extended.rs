@@ -460,7 +460,7 @@ pub(in super::super) fn handle_extended(
             // type args for the immediately-following CallM. `Generic`
             // entries resolve against the CURRENT frame's witness table
             // (nested generic chains), mirroring handle_call_generic.
-            let count = super::bytecode_io::read_varint(state)? as usize;
+            let count = super::bytecode_io::read_witness_count(state)?;
             let mut type_args: Vec<crate::types::TypeRef> =
                 Vec::with_capacity(count.min(16));
             for _ in 0..count {

@@ -74,6 +74,7 @@ pub use resolver::{
 pub use specializer::{
     BytecodeSpecializer, SpecializationError, SpecializedFunction, SpecializerStats, TypeLayout,
 };
+pub(crate) use substitution::checked_witness_count;
 pub use substitution::{SubstitutionError, TypeSubstitution, lift_free_parameters};
 
 /// Metrics for monomorphization.
