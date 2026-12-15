@@ -1,15 +1,15 @@
 //! Release-gate checks against the chosen serialized stdlib and its bytecode.
-use std::{path::PathBuf, sync::Arc};
+use std::{borrow::Cow, sync::Arc};
 use verum_compiler::archive_ctx_loader::ArchiveCtxCache;
 use verum_fast_parser::Parser;
 use verum_vbc::{
-    archive::read_archive_from_file,
+    archive::{VbcArchive, read_archive_from_file},
     codegen::{CodegenConfig, ItemFailurePolicy, VbcCodegen},
     interpreter::Interpreter,
 };
 
 #[test]
-#[ignore = "requires the candidate VERUM_TEST_FROZEN_STDLIB archive"]
+#[ignore = "T5312: unresolved callable references fail validation before execution"]
 fn theory_rpc_preserves_claims_mappings_and_rejected_state() {
     let program = concat!(
         "module app;\n",
@@ -23,7 +23,6 @@ fn theory_rpc_preserves_claims_mappings_and_rejected_state() {
 }
 
 #[test]
-#[ignore = "requires the candidate VERUM_TEST_FROZEN_STDLIB archive"]
 fn a_list_owns_its_transferred_cancellation_registration() {
     let source = r#"
         module app;
@@ -48,7 +47,6 @@ fn a_list_owns_its_transferred_cancellation_registration() {
 }
 
 #[test]
-#[ignore = "requires the candidate VERUM_TEST_FROZEN_STDLIB archive"]
 fn bounded_channel_preserves_payloads_and_destroys_generic_endpoints() {
     let source = r#"
         module app;
@@ -77,7 +75,6 @@ fn bounded_channel_preserves_payloads_and_destroys_generic_endpoints() {
 }
 
 #[test]
-#[ignore = "requires the candidate VERUM_TEST_FROZEN_STDLIB archive"]
 fn returning_a_lock_guard_holds_and_releases_one_acquisition() {
     let source = r#"
         module app;
@@ -111,7 +108,6 @@ fn returning_a_lock_guard_holds_and_releases_one_acquisition() {
 }
 
 #[test]
-#[ignore = "requires the candidate VERUM_TEST_FROZEN_STDLIB archive"]
 fn explicit_and_propagated_returns_release_inferred_lock_guards() {
     let source = r#"
         module app;
@@ -150,7 +146,7 @@ fn explicit_and_propagated_returns_release_inferred_lock_guards() {
 }
 
 #[test]
-#[ignore = "requires the candidate VERUM_TEST_FROZEN_STDLIB archive and loopback TCP"]
+#[ignore = "T5314: detached overload response exceeds the interpreter instruction limit"]
 fn weft_overload_sends_the_complete_http_response() {
     let source = r#"
         module app;
@@ -166,7 +162,7 @@ fn weft_overload_sends_the_complete_http_response() {
             let mut client = TcpStream.connect(listener.local_addr().unwrap()).unwrap();
             let (server, _) = listener.accept_async().await.unwrap();
             let runner = PlainHttp1Runner.new(
-                Heap.new(Router.new()), CancellationToken.new(),
+                Shared.new(Router.new()), CancellationToken.new(),
                 Shared.new(AtomicBool.new(false)), ConnectionConfig.default(),
             );
             runner.refuse_overloaded(server).await;
@@ -188,7 +184,7 @@ fn weft_overload_sends_the_complete_http_response() {
 }
 
 #[test]
-#[ignore = "requires the candidate VERUM_TEST_FROZEN_STDLIB archive and loopback TCP"]
+#[ignore = "T5297: linked pointer read disagrees with typed destruction"]
 fn websocket_bind_shares_one_non_clone_handler_across_sessions() {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{TcpListener, TcpStream};
@@ -238,7 +234,6 @@ fn websocket_bind_shares_one_non_clone_handler_across_sessions() {
 }
 
 #[test]
-#[ignore = "requires the candidate VERUM_TEST_FROZEN_STDLIB archive"]
 fn rwlock_methods_preserve_the_declared_lock_result() {
     let source = r#"
         module app;
@@ -261,7 +256,6 @@ fn rwlock_methods_preserve_the_declared_lock_result() {
 }
 
 #[test]
-#[ignore = "requires the candidate VERUM_TEST_FROZEN_STDLIB archive"]
 fn supervisor_constructors_use_declared_ownership() {
     let source = r#"
         module app;
@@ -278,7 +272,7 @@ fn supervisor_constructors_use_declared_ownership() {
 }
 
 #[test]
-#[ignore = "requires the candidate VERUM_TEST_FROZEN_STDLIB archive"]
+#[ignore = "T5310: YieldNow.poll is unresolved when awaiting the imported constructor"]
 fn supervisor_acknowledges_each_child_generation_before_shutdown() {
     let source = r#"
         module app;
@@ -333,7 +327,6 @@ fn supervisor_acknowledges_each_child_generation_before_shutdown() {
 }
 
 #[test]
-#[ignore = "requires the candidate VERUM_TEST_FROZEN_STDLIB archive"]
 fn owned_and_borrowed_smart_pointers_reach_their_payload() {
     let source = r#"
         module app;
@@ -357,7 +350,6 @@ fn owned_and_borrowed_smart_pointers_reach_their_payload() {
 
 #[cfg(unix)]
 #[test]
-#[ignore = "requires the candidate VERUM_TEST_FROZEN_STDLIB archive and a Unix socket"]
 fn cancelled_accept_preserves_the_pending_unix_connection() {
     let directory = tempfile::tempdir_in("/tmp").unwrap();
     let socket = directory.path().join("server.sock");
@@ -381,7 +373,6 @@ fn cancelled_accept_preserves_the_pending_unix_connection() {
 }
 
 #[test]
-#[ignore = "requires the candidate VERUM_TEST_FROZEN_STDLIB archive"]
 fn cancellation_observers_see_publication_and_linked_children() {
     let source = r#"
         module app;
@@ -409,7 +400,6 @@ fn cancellation_observers_see_publication_and_linked_children() {
 }
 
 #[test]
-#[ignore = "requires the candidate VERUM_TEST_FROZEN_STDLIB archive and loopback TCP"]
 fn cancelled_accept_preserves_the_pending_tcp_connection() {
     let source = r#"
         module app;
@@ -434,7 +424,6 @@ fn cancelled_accept_preserves_the_pending_tcp_connection() {
 }
 
 #[test]
-#[ignore = "requires the candidate VERUM_TEST_FROZEN_STDLIB archive and loopback TCP"]
 fn an_empty_tcp_accept_can_be_polled_and_then_selected() {
     let source = r#"
         module app;
@@ -469,7 +458,6 @@ fn an_empty_tcp_accept_can_be_polled_and_then_selected() {
 }
 
 #[test]
-#[ignore = "requires the candidate VERUM_TEST_FROZEN_STDLIB archive"]
 fn sqlite_snapshot_checks_execute_from_the_published_archive() {
     let source = r#"
         module app;
@@ -495,15 +483,14 @@ fn sqlite_snapshot_checks_execute_from_the_published_archive() {
 
 #[cfg(unix)]
 #[test]
-#[ignore = "requires the candidate VERUM_TEST_FROZEN_STDLIB archive"]
 fn shell_child_polls_both_pipes_and_consumes_its_exit_status() {
     let source = r#"
         module app;
         mount core.io.process.{Command, Child, ExitStatus, Stdio};
         fn main() -> Int {
-            let mut command = Command.new("/bin/sh".into());
-            command.arg("-c".into());
-            command.arg("printf A; printf B >&2; exit 7".into());
+            let mut command = Command.new(Text.from("/bin/sh"));
+            command.arg(Text.from("-c"));
+            command.arg(Text.from("printf A; printf B >&2; exit 7"));
             command.stdout(Stdio.Piped);
             command.stderr(Stdio.Piped);
             let mut child = command.spawn().unwrap();
@@ -534,10 +521,20 @@ fn shell_child_polls_both_pipes_and_consumes_its_exit_status() {
     assert_eq!(execute_from_archive(source), 7 * 65536 + 65 * 256 + 66);
 }
 
+/// Honor an explicit artifact even when it is invalid. Only an absent
+/// override selects the same verified pair used by the distributed CLI.
+fn selected_archive() -> Cow<'static, VbcArchive> {
+    match std::env::var_os("VERUM_TEST_FROZEN_STDLIB") {
+        Some(path) => Cow::Owned(read_archive_from_file(path).expect("read selected .vbca")),
+        None => Cow::Borrowed(
+            verum_compiler::embedded_stdlib_vbc::get_runtime_archive()
+                .expect("missing embedded stdlib archive"),
+        ),
+    }
+}
+
 fn compile_from_archive(source: &str) -> verum_vbc::module::VbcModule {
-    let archive =
-        PathBuf::from(std::env::var_os("VERUM_TEST_FROZEN_STDLIB").expect("candidate .vbca"));
-    let archive = read_archive_from_file(archive).unwrap();
+    let archive = selected_archive();
     let app = Parser::new(source).parse_module().unwrap();
     let mut codegen = VbcCodegen::with_config(CodegenConfig::new("app"));
     ArchiveCtxCache::new(&archive).apply_lazy_with_types(&mut codegen, &app, &[]).expect("valid archive");
@@ -561,25 +558,30 @@ fn execute_main(module: verum_vbc::module::VbcModule) -> i64 {
 }
 
 #[test]
-#[ignore = "requires the candidate VERUM_TEST_FROZEN_STDLIB archive"]
 fn composed_simplex_actions_execute_from_the_published_archive() {
     let source = r#"
         module app;
-        mount core.math.simplicial.{Simplex, simplex_standard};
+        mount core.math.simplicial.Simplex;
         mount core.math.infinity_category.{FunctorAction, compose_functors, identity_functor, functor_action};
         mount core.math.examples.{PointSimplicialSet, IdentityInfinityFunctor};
 
         fn main() -> Int {
-            let s = simplex_standard(2);
+            // A simplex in the point has only vertex zero at every dimension.
+            let s = Simplex.at_vertex(2, 0);
+            assert(s.is_at_vertex(0));
             let add: FunctorAction<PointSimplicialSet, PointSimplicialSet> =
-                FunctorAction.from_map(|x: &Simplex| simplex_standard(x.dimension() + 1));
+                FunctorAction.from_map(|x: &Simplex| Simplex.at_vertex(x.dimension() + 1, 0));
             let twice: FunctorAction<PointSimplicialSet, PointSimplicialSet> =
-                FunctorAction.from_map(|x: &Simplex| simplex_standard(x.dimension() * 2));
+                FunctorAction.from_map(|x: &Simplex| Simplex.at_vertex(x.dimension() * 2, 0));
             let lifted = functor_action<PointSimplicialSet, PointSimplicialSet, IdentityInfinityFunctor>();
             assert(lifted.preserves_faces(&s, 0));
             assert(lifted.preserves_degeneracies(&s, 0));
-            assert(!add.preserves_faces(&s, 0));
-            assert(!add.preserves_degeneracies(&s, 0));
+            // At a point, adding one commutes with both dimension shifts.
+            // Doubling does not. Both maps stay inside the chosen point.
+            assert(add.preserves_faces(&s, 0));
+            assert(add.preserves_degeneracies(&s, 0));
+            assert(!twice.preserves_faces(&s, 0));
+            assert(!twice.preserves_degeneracies(&s, 0));
             let identity = identity_functor<PointSimplicialSet>();
             assert_eq(identity.apply(&s).dimension(), 2);
             compose_functors(twice, add).apply(&s).dimension()
@@ -589,10 +591,8 @@ fn composed_simplex_actions_execute_from_the_published_archive() {
 }
 
 #[test]
-#[ignore = "requires the candidate VERUM_TEST_FROZEN_STDLIB archive"]
 fn archived_function_ids_are_unique_within_each_module() {
-    let path = std::env::var_os("VERUM_TEST_FROZEN_STDLIB").expect("candidate .vbca");
-    let archive = read_archive_from_file(path).unwrap();
+    let archive = selected_archive();
     assert!(!archive.index.is_empty());
     for (index, entry) in archive.index.iter().enumerate() {
         let module = archive.load_module_by_index(index).unwrap();
@@ -610,7 +610,6 @@ fn archived_function_ids_are_unique_within_each_module() {
 
 #[cfg(target_os = "macos")]
 #[test]
-#[ignore = "requires the candidate VERUM_TEST_FROZEN_STDLIB archive"]
 fn darwin_path_slices_refuse_truncation_before_opening_a_file() {
     let source = r#"
         module app;
@@ -630,7 +629,6 @@ fn darwin_path_slices_refuse_truncation_before_opening_a_file() {
 
 #[cfg(target_os = "macos")]
 #[test]
-#[ignore = "requires the candidate VERUM_TEST_FROZEN_STDLIB archive"]
 fn watcher_reports_the_registered_file_and_removes_it() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("observed file");
@@ -661,7 +659,6 @@ fn watcher_reports_the_registered_file_and_removes_it() {
 }
 
 #[test]
-#[ignore = "requires the candidate VERUM_TEST_FROZEN_STDLIB archive"]
 fn archived_select_preserves_both_channel_receiver_witnesses() {
     let source = r#"
         module app;
@@ -695,9 +692,12 @@ fn archived_select_preserves_both_channel_receiver_witnesses() {
 }
 
 #[test]
-#[ignore = "requires the candidate VERUM_TEST_FROZEN_STDLIB archive"]
 fn pool_methods_pass_the_session_declaration_to_the_error_mapping_call() {
-    use verum_vbc::{bytecode::decode_instructions, instruction::Instruction, types::{TypeId, TypeRef}};
+    use verum_vbc::{
+        bytecode::decode_instructions,
+        instruction::Instruction,
+        types::{TypeId, TypeRef},
+    };
 
     let source = r#"
         module app;
@@ -718,36 +718,81 @@ fn pool_methods_pass_the_session_declaration_to_the_error_mapping_call() {
         }
     "#;
     let module = compile_from_archive(source);
-    for (caller, container) in [("Reader.checkout", "PooledConnection"), ("Reader.open", "ConnectionPool")] {
-        let function = module.functions.iter().find(|function|
-            module.get_string(function.name).is_some_and(|name| name.ends_with(caller))
-        ).unwrap();
+
+    const MAPPER: &str = "core.base.result.Result.map_err";
+    let declared_name = |id| {
+        let ty = module.get_type(id).expect("declared witness");
+        let owner = verum_vbc::module::declaration_origin(&module.name, ty.origin_module, |name| {
+            module.get_string(name)
+        })
+        .unwrap();
+        verum_vbc::module::qualify_module_name(owner, module.get_string(ty.name).unwrap())
+    };
+    for (caller, container) in [
+        (
+            "app.Reader.checkout",
+            "core.database.common.pool_impl.PooledConnection",
+        ),
+        (
+            "app.Reader.open",
+            "core.database.common.pool_impl.ConnectionPool",
+        ),
+    ] {
+        let function = module
+            .get_function(module.find_function_by_name(caller).expect(caller))
+            .unwrap();
         let start = function.bytecode_offset as usize;
-        let code = decode_instructions(&module.bytecode[start..start + function.bytecode_length as usize]).unwrap();
-        let witnesses = code.windows(2).find_map(|pair| match pair {
-            [Instruction::SetCallWitness { type_args }, Instruction::CallM { method_id, .. }]
-                if module.get_string(verum_vbc::types::StringId(*method_id)) == Some("Result.map_err") => Some(type_args),
-            _ => None,
-        }).expect("witnesses of the actual Result.map_err call");
-        let TypeRef::Instantiated { base, args } = &witnesses[0] else {
-            panic!("{container}<Int> expected, got {:?}", witnesses[0]);
-        };
-        let declared_name = |id| module.get_string(module.get_type(id).unwrap().name).unwrap()
-            .rsplit('.').next().unwrap();
-        assert_eq!(declared_name(*base), container);
-        assert_eq!(args.as_slice(), &[TypeRef::Concrete(TypeId::INT)]);
-        let [_, TypeRef::Concrete(error), TypeRef::Concrete(failure), TypeRef::Function { is_async: false,  params, return_type, contexts }] =
-            witnesses.as_slice() else { panic!("{caller}: incomplete mapping witnesses: {witnesses:?}") };
-        assert_eq!(declared_name(*error), "DbError");
-        assert_eq!(declared_name(*failure), "Failure");
-        assert_eq!(params.as_slice(), &[TypeRef::Concrete(*error)]);
-        assert_eq!(**return_type, TypeRef::Concrete(*failure));
-        assert!(contexts.is_empty());
+        let code =
+            decode_instructions(&module.bytecode[start..start + function.bytecode_length as usize])
+                .unwrap();
+        let mut calls = 0;
+        for (pc, op) in code.iter().enumerate() {
+            let Instruction::CallM {
+                method_id, args, ..
+            } = op
+            else {
+                continue;
+            };
+            let selector = verum_vbc::types::StringId(*method_id);
+            let name = module.get_string(selector).expect("method selector");
+            if name.rsplit('.').next() != Some("map_err") {
+                continue;
+            }
+            assert_eq!(name, MAPPER, "{caller}");
+            calls += 1;
+            let Some(Instruction::SetCallWitness { type_args }) =
+                pc.checked_sub(1).map(|prev| &code[prev])
+            else {
+                panic!("{caller}: missing witnesses immediately before {name}")
+            };
+            assert_eq!(args.count, 1, "{caller}: Result.map_err takes one closure");
+            let [
+                TypeRef::Instantiated { base, args },
+                TypeRef::Concrete(error),
+                TypeRef::Concrete(failure),
+                TypeRef::Function {
+                    is_async: false,
+                    params,
+                    return_type,
+                    contexts,
+                },
+            ] = type_args.as_slice()
+            else {
+                panic!("{caller}: incomplete mapping witnesses: {type_args:?}");
+            };
+            assert_eq!(declared_name(*base), container);
+            assert_eq!(args.as_slice(), &[TypeRef::Concrete(TypeId::INT)]);
+            assert_eq!(declared_name(*error), "core.database.common.error.DbError");
+            assert_eq!(declared_name(*failure), "app.Failure");
+            assert_eq!(params.as_slice(), &[TypeRef::Concrete(*error)]);
+            assert_eq!(**return_type, TypeRef::Concrete(*failure));
+            assert!(contexts.is_empty());
+        }
+        assert_eq!(calls, 1, "{caller} must map its one database result");
     }
 }
 
 #[test]
-#[ignore = "requires the candidate VERUM_TEST_FROZEN_STDLIB archive"]
 fn a_generic_guard_extracted_by_match_is_destroyed_on_early_return() {
     let source = r#"
         module app;

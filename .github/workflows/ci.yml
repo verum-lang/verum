@@ -756,6 +756,22 @@ jobs:
             grep -Fx "test $case_name ... ok" "$log"
           done
 
+      - name: Execute the published stdlib archive (T5306)
+        timeout-minutes: 30
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/stdlib-archive-execution.log"
+          cargo test --locked --release -p verum_compiler --test stdlib_archive_execution -- \
+            --test-threads=1 --color never | tee "$log"
+          for case_name in archived_function_ids_are_unique_within_each_module \
+            composed_simplex_actions_execute_from_the_published_archive \
+            shell_child_polls_both_pipes_and_consumes_its_exit_status \
+            pool_methods_pass_the_session_declaration_to_the_error_mapping_call
+          do
+            grep -Fx "test $case_name ... ok" "$log"
+          done
+
       # Use the same target directory and the actual embedded bytecode.
       # An absent archive, a stale source or a mismatched graph fails the job.
       - name: Verify the embedded standard library and isolate user-provided archives
