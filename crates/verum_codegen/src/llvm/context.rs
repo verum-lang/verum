@@ -1216,13 +1216,22 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
         &self,
         func_id: u32,
     ) -> std::result::Result<&'a FunctionDescriptor, Option<&'a str>> {
+        Self::resolve_call_in(self.vbc_module.ok_or(None)?, self.func_id_base, func_id)
+    }
+
+    /// Share ordinary direct-call selection between the physical layout
+    /// proposal and the actual call. Only the sealed native edge is final.
+    pub(super) fn resolve_call_in(
+        module: &'a VbcModule,
+        func_id_base: u32,
+        func_id: u32,
+    ) -> std::result::Result<&'a FunctionDescriptor, Option<&'a str>> {
         if func_id == UNRESOLVED_CALL_ID {
             return Err(None);
         }
-        let module = self.vbc_module.ok_or(None)?;
         let selected = module.resolve_band_id(func_id)
             .and_then(|id| module.get_function(id))
-            .or_else(|| func_id.checked_add(self.func_id_base)
+            .or_else(|| func_id.checked_add(func_id_base)
                 .and_then(|id| module.get_function(verum_vbc::module::FunctionId(id))))
             .or_else(|| module.get_function(verum_vbc::module::FunctionId(func_id)));
         if let Some(declaration) = selected {
@@ -3213,6 +3222,21 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
                 SelectedContainer::Array(fact)
             })
         })?;
+        if !returns.scalar_lists.is_empty() && let Some(module) = self.vbc_module() {
+            if let Some(formals) = returns.list_reads.get(&self.function()) {
+                for reg in formals {
+                    if let Some(mode @ super::array_storage::ReadStorage::Cell(1)) = storage.read_storage.get_mut(reg) {
+                        *mode = super::array_storage::ReadStorage::ListWords;
+                    }
+                }
+            }
+            storage.classify_scalar_lists(module, flow, body, inputs, |id, arity| {
+                let callee = self.resolve_call_declaration(id).ok()?;
+                let target = self.resolve_func_id(callee.id.0)?;
+                let proof = returns.scalar_lists.get(&target)?;
+                (proof.target == callee.id && callee.params.len() == usize::from(arity)).then_some(*proof)
+            })?;
+        }
         if let Some(&copy) = returns.copies.get(&self.function())
             && let (Some(module), Some(id)) = (self.vbc_module(), self.vbc_function_id)
         {
@@ -3233,6 +3257,11 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
 
     /// Apply exactly one transfer after the native instruction was emitted.
     pub(super) fn finish_array_storage_instruction(&mut self, instruction: &Instruction) -> Result<()> {
+        if matches!(instruction, Instruction::Call { .. }) {
+            let pc = self.current_vbc_instr_idx();
+            self.array_storage.verify_scalar_call(pc, instruction, &self.array_returns, self.native_calls.last())
+                .map_err(|error| self.array_storage_error(error, Some(pc)))?;
+        }
         self.array_storage.finish_instruction(instruction)
             .map_err(|error| self.array_storage_error(error, Some(self.current_vbc_instr_idx())))
     }

@@ -4,6 +4,7 @@
 mod byte_borrows;
 pub(in crate::llvm) mod byte_copies;
 mod fresh_results;
+pub(in crate::llvm) mod scalar_lists;
 #[path = "array_storage/operands.rs"]
 pub(in crate::llvm) mod operands;
 
@@ -32,6 +33,8 @@ pub(super) enum SelectedContainer {
 #[derive(Default)]
 pub(super) struct ArrayReturns<'ctx> {
     pub arrays: Map<FunctionValue<'ctx>, ArrayResultFact>,
+    pub scalar_lists: Map<FunctionValue<'ctx>, scalar_lists::ScalarList>,
+    pub list_reads: Map<FunctionValue<'ctx>, Set<Reg>>,
     /// Pure, direct constructors that cannot consume a preceding borrow.
     pub literal_bytes: Map<FunctionValue<'ctx>, verum_vbc::module::FunctionId>,
     pub copies: Map<FunctionValue<'ctx>, byte_copies::ByteCopy>,
@@ -93,6 +96,7 @@ pub(super) fn selected_source_returns<'ctx>(
     }
     let mut returns = ArrayReturns::default();
     let mut forwarders = fresh_results::Forwarders::default();
+    let mut callers = verum_common::List::new();
     for (target, owner) in owners {
         let Some(index) = owner else { continue };
         let descriptor = &module.functions[index];
@@ -104,6 +108,13 @@ pub(super) fn selected_source_returns<'ctx>(
         let Some(body) = descriptor.instructions.as_deref().filter(|body| !body.is_empty()) else {
             continue;
         };
+        if body.len() <= 4096
+            && body.iter().any(|op| matches!(op, Instruction::MemExtended { sub_op, .. }
+                if *sub_op == MemSubOpcode::TypedArrayStore.to_byte()))
+            && body.iter().any(|op| matches!(op, Instruction::Ref { .. }))
+        {
+            callers.push(index);
+        }
         if let Some(copy) = byte_copies::selected(module, descriptor, body)
             && !target.get_type().is_var_arg()
         {
@@ -113,6 +124,13 @@ pub(super) fn selected_source_returns<'ctx>(
             TypeRef::Array { .. } => {
                 if let Some(fact) = straight_line_array_return(body) {
                     returns.arrays.insert(target, fact);
+                }
+                if !target.get_type().is_var_arg()
+                    && target.get_type().get_return_type()
+                        .is_some_and(|ty| ty.is_int_type() && ty.into_int_type().get_bit_width() == 64)
+                    && let Some(proof) = scalar_lists::selected(module, descriptor, body)
+                {
+                    returns.scalar_lists.insert(target, proof);
                 }
                 forwarders.observe(module, descriptor, target, &selected, body, &mut returns);
             }
@@ -126,6 +144,7 @@ pub(super) fn selected_source_returns<'ctx>(
         }
     }
     forwarders.finish(&mut returns);
+    scalar_lists::plan_list_reads(module, &selected, &callers, &mut returns);
     returns
 }
 
@@ -244,7 +263,23 @@ pub(crate) struct ByteInitializer {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReadStorage {
+    /// A sealed packed slice with a statically known stride.
+    Cell(u8),
+    /// A selected, fresh List of byte values stored in native word slots.
+    ListWords,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ViewStorage {
+    Cell(u8),
+    /// A direct object word, never a pointer to a local spill.
+    List { arguments: u8 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ByteView {
+    pub(super) storage: ViewStorage,
     pub(super) count: u64,
     pub(super) initializer: Maybe<ByteInitializer>,
 }
@@ -255,6 +290,8 @@ pub(super) struct ArrayStorage {
     // do not advance them; finish_instruction performs one atomic transfer.
     facts: ArrayResultFacts,
     pub(super) byte_reads: Map<Reg, u64>,
+    pub(super) read_storage: Map<Reg, ReadStorage>,
+    pub(super) list_borrows: Map<usize, (Reg, ByteView)>,
     pub(super) byte_copy: Maybe<byte_copies::ByteCopy>,
     pub(super) has_copy_returns: bool,
     pub(super) copy_reads: Set<super::vbc_lowering::instruction_flow::copied_arrays::Read>,
@@ -274,6 +311,7 @@ pub(super) struct ArrayStorage {
     // A private allocation may coexist with unrelated generic operands.
     // No call result or fixed-array parameter inherits this permission.
     private_typed: Set<Reg>,
+    scalar_calls: Map<usize, scalar_lists::ScalarList>,
     straight_line: bool,
 }
 
@@ -350,7 +388,7 @@ impl ArrayStorage {
     pub(super) fn for_body(body: &[Instruction], parameters: &[verum_vbc::module::ParamDescriptor]) -> Self {
         let straight_line = linear_array_path(body, parameters.len());
         let first_packed = body.iter().position(|op| Self::packed_producer(op).is_some());
-        let byte_reads = byte_borrows::required(body, parameters).unwrap_or_default();
+        let (byte_reads, read_storage) = byte_borrows::reads(body, parameters).unwrap_or_default();
         Self {
             first_packed,
             has_byte_lists: body.iter().any(|op| matches!(op, Instruction::MemExtended { sub_op, .. }
@@ -361,6 +399,7 @@ impl ArrayStorage {
             has_generic_access: body.iter().any(|i| generic_container(i).is_some())
                 && byte_reads.is_empty() && !only_stable_slice_operands(body, parameters),
             byte_reads,
+            read_storage,
             straight_line,
             ..Self::default()
         }

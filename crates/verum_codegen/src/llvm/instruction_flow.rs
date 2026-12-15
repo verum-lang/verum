@@ -7,6 +7,8 @@ pub(super) mod callable;
 mod tables;
 #[path = "instruction_flow/local_tables.rs"]
 mod local_tables;
+#[path = "instruction_flow/scalar_lists.rs"]
+mod scalar_lists;
 #[path = "instruction_flow/copied_arrays.rs"]
 pub(in crate::llvm) mod copied_arrays;
 #[path = "instruction_flow/packed.rs"]

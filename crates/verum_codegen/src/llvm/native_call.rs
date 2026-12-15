@@ -210,7 +210,7 @@ struct SourceBody<'ctx> {
 pub(crate) struct NativeCallAuthority<'ctx> {
     bodies: Map<Text, SourceBody<'ctx>>,
     next_instance: u32,
-    byte_reads: List<(Text, u32, Map<verum_vbc::Reg, u64>)>,
+    byte_reads: List<(Text, u32, Map<verum_vbc::Reg, (u64, super::array_storage::ReadStorage)>)>,
     byte_copies: List<(Text, u32,
         verum_common::Set<super::vbc_lowering::instruction_flow::copied_arrays::Read>,
         verum_common::Set<(usize, verum_vbc::Reg)>)>,

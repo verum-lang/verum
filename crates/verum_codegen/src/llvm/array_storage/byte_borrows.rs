@@ -1,6 +1,6 @@
 //! Read-only fixed byte views. The formal type constrains the required
 //! length. Only sealed call operands can establish a full slice cell.
-use super::{ArrayResultFact as Fact, ArrayStorage, ByteView, operands::Operands};
+use super::{ArrayResultFact as Fact, ArrayStorage, ByteView, ReadStorage, ViewStorage, operands::Operands};
 use verum_common::{Map, Maybe, Set};
 use verum_vbc::{
     instruction::{Instruction as I, Reg},
@@ -11,16 +11,28 @@ use verum_vbc::{
 /// No slot alias, capture, write, drop or return of a candidate is allowed.
 /// Include the entire body so loops cannot change the entry contract.
 pub(super) fn required(body: &[I], parameters: &[ParamDescriptor]) -> Maybe<Map<Reg, u64>> {
+    // Copy validation remains byte-only. A word List never certifies
+    // a raw byte copy, even when its elements fit in one byte.
+    let (counts, _) = inspect(body, parameters, false)?;
+    Some(counts)
+}
+
+pub(super) fn reads(body: &[I], parameters: &[ParamDescriptor]) -> Maybe<(Map<Reg, u64>, Map<Reg, ReadStorage>)> {
+    inspect(body, parameters, true)
+}
+
+fn inspect(body: &[I], parameters: &[ParamDescriptor], general: bool) -> Maybe<(Map<Reg, u64>, Map<Reg, ReadStorage>)> {
     if body.len() > 4096
         || !parameters.iter().any(|p| {
             matches!(&p.type_ref,
-        TypeRef::Array { element, .. } if matches!(element.as_ref(), TypeRef::Concrete(TypeId::U8)))
+        TypeRef::Array { element, .. } if matches!(element.as_ref(), TypeRef::Concrete(TypeId::U8 | TypeId::U16)))
         })
     {
         return None;
     }
     let mut inputs = Set::new();
     let mut counts = Map::new();
+    let mut storage = Map::new();
     for op in body {
         let I::GetE { arr, .. } = op else { continue };
         let formal = parameters.get(usize::from(arr.0))?;
@@ -29,9 +41,13 @@ pub(super) fn required(body: &[I], parameters: &[ParamDescriptor]) -> Maybe<Map<
         let TypeRef::Array { element, length } = &formal.type_ref else {
             return None;
         };
-        if formal.is_mut || !matches!(element.as_ref(), TypeRef::Concrete(TypeId::U8)) {
-            return None;
-        }
+        if formal.is_mut { return None; }
+        let need = match element.as_ref() {
+            TypeRef::Concrete(TypeId::U8) => ReadStorage::Cell(1),
+            TypeRef::Concrete(TypeId::U16) if general => ReadStorage::Cell(2),
+            _ => return None,
+        };
+        storage.insert(*arr, need);
         inputs.insert(*arr);
         if inputs.len() > 64 {
             return None;
@@ -49,6 +65,12 @@ pub(super) fn required(body: &[I], parameters: &[ParamDescriptor]) -> Maybe<Map<
             | I::TryBegin { .. } | I::TryEnd | I::RethrowException => {}
             I::JmpIf { cond, .. } | I::JmpNot { cond, .. } if !inputs.contains(cond) => {}
             I::Ret { value } if !inputs.contains(value) => {}
+            I::Pack { .. } | I::UnaryI { .. } | I::LoadK { .. }
+            | I::RefLocal { .. } | I::SetCallWitness { .. }
+                if general && preserves_inputs(op, &inputs)? => {}
+            I::MemExtended { sub_op, .. }
+                if general && *sub_op == verum_vbc::instruction::MemSubOpcode::NewByteList.to_byte()
+                    && Operands::decode(op)?.preserves_slice_parameters(&inputs) => {}
             I::LoadI { .. }
             | I::LoadSmallI { .. }
             | I::LoadUnit { .. }
@@ -85,7 +107,7 @@ pub(super) fn required(body: &[I], parameters: &[ParamDescriptor]) -> Maybe<Map<
             _ => return None,
         }
     }
-    Some(counts)
+    Some((counts, storage))
 }
 
 fn preserves_inputs(op: &I, inputs: &Set<Reg>) -> Maybe<bool> {
@@ -109,7 +131,7 @@ impl ArrayStorage {
     /// Called only by native RefSlice emission after materializing a shared
     /// unit-stride cell. A CFG allocation or a selected producer must
     /// establish the full extent independently of the declared length.
-    pub(in crate::llvm) fn observe_byte_view(&mut self, dst: Reg, src: Reg, start: Reg, len: Reg) {
+    pub(in crate::llvm) fn observe_byte_view(&mut self, dst: Reg, src: Reg, start: Reg, len: Reg, stride: u16) {
         let initializer = self
             .returned_bytes
             .filter(|producer| self.projection.is_none() && producer.destination == src);
@@ -119,18 +141,19 @@ impl ArrayStorage {
         if let Some((
             base,
             Some(Fact::Packed {
-                width: 1,
+                width,
                 float: false,
                 count,
             }),
         )) = selected
             && src == base
+            && matches!(width, 1 | 2) && u16::try_from(width).ok() == Some(stride)
             && self.facts.get(start) == Some(Fact::Integer(0))
             && let Ok(extent) = i64::try_from(count)
             && self.facts.get(len) == Some(Fact::Integer(extent))
         {
             if self.byte_views.len() < 64 {
-                self.byte_views.insert(dst, ByteView { count, initializer });
+                self.byte_views.insert(dst, ByteView { count, initializer, storage: ViewStorage::Cell(width as u8) });
             }
         }
     }

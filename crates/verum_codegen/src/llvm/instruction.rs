@@ -25197,8 +25197,8 @@ fn lower_cbgr_extended<'ctx>(
                     .or_llvm_err()?;
                 let fat_ref =
                     emit_slice_fatref_alloc(ctx, new_base, len_i, elem_c, "fat_ref_static")?;
-                if layout.stride == 1 && layout.access == verum_vbc::encoding::ProjectionAccess::Shared {
-                    ctx.array_storage.observe_byte_view(Reg(dst), source, bounds.0, bounds.1);
+                if layout.stride == static_elem && layout.access == verum_vbc::encoding::ProjectionAccess::Shared {
+                    ctx.array_storage.observe_byte_view(Reg(dst), source, bounds.0, bounds.1, static_elem);
                 }
                 ctx.set_register(dst, fat_ref.into());
                 ctx.mark_slice_register(dst);
@@ -37146,8 +37146,8 @@ fn lower_const_sequence<'ctx>(
     Ok(list)
 }
 
-/// Only for sealed whole-byte views. The first word of the selected
-/// emit_slice_fatref_alloc cell is the address of the packed bytes.
+/// Only for sealed whole packed views. The first word of the selected
+/// emit_slice_fatref_alloc cell is the address of the packed allocation.
 fn byte_view_data<'ctx>(ctx: &FunctionContext<'_, 'ctx>, arr: Reg) -> Result<IntValue<'ctx>> {
     let cell = as_ptr(ctx, ctx.get_register(arr.0)?, "byte_view")?;
     Ok(ctx.builder().build_load(ctx.types().i64_type(), cell, "byte_view_data")
@@ -37161,15 +37161,43 @@ fn lower_get_element<'ctx>(
     idx: Reg,
 ) -> Result<()> {
     if let Some(&count) = ctx.array_storage.byte_reads.get(&arr) {
+        use super::array_storage::ReadStorage;
         check_packed_array_index(ctx, idx, count)?;
         let word = ctx.types().i64_type();
-        let data = byte_view_data(ctx, arr)?;
-        let index = as_i64(ctx, ctx.get_register(idx.0)?, "byte_index")?;
-        let address = ctx.builder().build_int_add(data, index, "byte_address").or_llvm_err()?;
-        let ptr = ctx.builder().build_int_to_ptr(address, ctx.types().ptr_type(), "byte_ptr").or_llvm_err()?;
-        let byte = ctx.builder().build_load(ctx.llvm_context().i8_type(), ptr, "byte_value")
-            .or_llvm_err()?.into_int_value();
-        let result = ctx.builder().build_int_z_extend(byte, word, "byte_unsigned").or_llvm_err()?;
+        let index = as_i64(ctx, ctx.get_register(idx.0)?, "fixed_index")?;
+        let mode = ctx.array_storage.read_storage.get(&arr).copied().unwrap_or(ReadStorage::Cell(1));
+        let result = match mode {
+            ReadStorage::ListWords => {
+                // NewList owns an array of native word slots. The exact
+                // producer and all pushes are sealed. No header probe, spill
+                // adaptation or element-width dispatch is required.
+                let object = as_ptr(ctx, ctx.get_register(arr.0)?, "fixed_list")?;
+                let field = RuntimeLowering::new(ctx.llvm_context()).list_field_address(
+                    ctx.builder(), object, super::runtime::LIST_PTR_OFFSET, "fixed_list_data_slot",
+                )?;
+                let data = ctx.builder().build_load(word, field, "fixed_list_data").or_llvm_err()?.into_int_value();
+                let slots = ctx.builder().build_int_to_ptr(data, ctx.types().ptr_type(), "fixed_slots").or_llvm_err()?;
+                // SAFETY: the dominating unsigned check is against the exact
+                // live List length established at every sealed incoming edge.
+                let address = unsafe {
+                    ctx.builder().build_in_bounds_gep(word, slots, &[index], "fixed_slot").or_llvm_err()?
+                };
+                ctx.builder().build_load(word, address, "fixed_list_value").or_llvm_err()?.into_int_value()
+            }
+            ReadStorage::Cell(width) => {
+                let data = byte_view_data(ctx, arr)?;
+                let (ty, offset) = match width {
+                    1 => (ctx.llvm_context().i8_type(), index),
+                    2 => (ctx.llvm_context().i16_type(), ctx.builder().build_int_mul(
+                        index, word.const_int(2, false), "fixed_offset").or_llvm_err()?),
+                    _ => return Err(LlvmLoweringError::UnprovenArrayStorage("unsupported fixed view width".into())),
+                };
+                let address = ctx.builder().build_int_add(data, offset, "fixed_address").or_llvm_err()?;
+                let ptr = ctx.builder().build_int_to_ptr(address, ctx.types().ptr_type(), "fixed_ptr").or_llvm_err()?;
+                let item = ctx.builder().build_load(ty, ptr, "fixed_value").or_llvm_err()?.into_int_value();
+                ctx.builder().build_int_z_extend(item, word, "fixed_unsigned").or_llvm_err()?
+            }
+        };
         ctx.set_register(dst.0, result.into());
         return Ok(());
     }
@@ -44002,6 +44030,19 @@ fn lower_ref<'ctx>(ctx: &mut FunctionContext<'_, 'ctx>, dst: Reg, src: Reg) -> R
     }
 
     let tier = ctx.get_effective_ref_tier(dst.0);
+
+    // The selected List result is an object word. Take its shared
+    // reference directly instead of guessing between a spill and an object
+    // from register hints left by unrelated paths through the function.
+    if let Some(&(base, view)) = ctx.array_storage.list_borrows.get(&instr_offset)
+        && base == src && ctx.addressed_scalar(src).is_none()
+    {
+        let object = as_ptr(ctx, ctx.get_register(src.0)?, "fixed_list")?;
+        ctx.set_register(dst.0, object.into());
+        ctx.set_register_tier(dst.0, tier);
+        ctx.array_storage.byte_views.insert(dst, view);
+        return Ok(());
+    }
 
     if let Some(cell) = ctx.addressed_scalar(src) {
         let reference = cell.reference(ctx)?;

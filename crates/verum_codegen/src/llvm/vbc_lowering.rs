@@ -4938,7 +4938,8 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
 
         // A speculative byte load is admissible only after every actual use
         // of this exact sealed body has supplied a full shared cell.
-        self.native_calls.require_byte_views(llvm_fn, std::mem::take(&mut ctx.array_storage.byte_reads));
+        self.native_calls.require_byte_views(llvm_fn, std::mem::take(&mut ctx.array_storage.byte_reads),
+            &ctx.array_storage.read_storage);
         self.native_calls.require_byte_copies(
             llvm_fn, std::mem::take(&mut ctx.array_storage.copy_reads), projection_slots,
         );

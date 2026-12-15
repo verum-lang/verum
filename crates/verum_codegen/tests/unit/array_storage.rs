@@ -1376,7 +1376,7 @@ fn selected_byte_initializer_survives_only_local_bounds_setup() {
         let literal = ByteInitializer {
             instruction: 0, target: verum_vbc::FunctionId(7), destination: Reg(1),
         };
-        let original = ByteView { count: 4, initializer: None };
+        let original = ByteView { count: 4, initializer: None, storage: ViewStorage::Cell(1) };
         proof.byte_views.insert(Reg(5), original);
         let producer = I::Call {
             dst: Reg(1),
@@ -1420,11 +1420,11 @@ fn selected_byte_initializer_survives_only_local_bounds_setup() {
             dst: Reg(3),
             value: if scenario == "short" { 3 } else { 4 },
         });
-        proof.observe_byte_view(Reg(4), Reg(1), Reg(2), Reg(3));
+        proof.observe_byte_view(Reg(4), Reg(1), Reg(2), Reg(3), 1);
         assert_eq!(
             proof.byte_views.get(&Reg(4)).copied(),
             matches!(scenario, "whole" | "overwrite").then_some(ByteView {
-                count: 4, initializer: Some(literal)
+                count: 4, initializer: Some(literal), storage: ViewStorage::Cell(1)
             }),
             "{scenario}"
         );
@@ -1574,4 +1574,442 @@ fn packed_scalar_reads_preserve_the_selected_layout_across_backedges() {
         )
         .is_none()
     );
+}
+
+#[test]
+fn list_words_and_typed_table_keep_separate_storage_on_both_incoming_edges() {
+    use crate::llvm::vbc_lowering::instruction_flow::InstructionFlow;
+    use verum_vbc::{
+        instruction::{BinaryIntOp, BitwiseOp, CompareOp, Instruction as I, RegRange},
+        module::FunctionId,
+        types::TypeId,
+    };
+    let module = VbcModule::new("table_transition".into());
+    let source = scalar_lists::ScalarList {
+        target: FunctionId(7),
+        length: 4,
+        maximum: 255,
+    };
+    let inspect = |body: &[I]| {
+        InstructionFlow::build(&module, body)
+            .unwrap()
+            .scalar_list_reads(&module, body, |id, arity| {
+                (id == 7 && arity == 1).then_some(source)
+            })
+            .unwrap()
+    };
+    let packed = |op: MemSubOpcode, operands| I::MemExtended {
+        sub_op: op.to_byte(),
+        operands,
+    };
+    let mov = |dst, src| I::Mov {
+        dst: Reg(dst),
+        src: Reg(src),
+    };
+    let number = |dst, value| I::LoadSmallI {
+        dst: Reg(dst),
+        value,
+    };
+    let mut body = [
+        I::Call {
+            dst: Reg(2),
+            func_id: 7,
+            args: RegRange::new(Reg(1), 1),
+        },
+        mov(3, 2),
+        number(16, 2),
+        number(6, 0),
+        mov(5, 16),
+        packed(MemSubOpcode::NewTypedArray, vec![4, 5, 2, 6]),
+        mov(7, 4),
+        mov(8, 6),
+        I::JmpIf {
+            cond: Reg(0),
+            offset: 3,
+        },
+        mov(15, 3),
+        I::Jmp { offset: 2 },
+        mov(15, 2),
+        // The comparison may outlive the register that held its bound.
+        I::CmpI {
+            dst: Reg(9),
+            a: Reg(8),
+            b: Reg(16),
+            op: CompareOp::Lt,
+        },
+        I::Nop,
+        I::JmpNot {
+            cond: Reg(9),
+            offset: 13,
+        },
+        number(9, 2),
+        I::BinaryI {
+            dst: Reg(5),
+            a: Reg(8),
+            b: Reg(9),
+            op: BinaryIntOp::Mul,
+        },
+        I::GetE {
+            dst: Reg(10),
+            arr: Reg(15),
+            idx: Reg(5),
+        },
+        number(11, 1),
+        I::BinaryI {
+            dst: Reg(12),
+            a: Reg(5),
+            b: Reg(11),
+            op: BinaryIntOp::Add,
+        },
+        I::GetE {
+            dst: Reg(13),
+            arr: Reg(15),
+            idx: Reg(12),
+        },
+        I::Bitwise {
+            dst: Reg(14),
+            op: BitwiseOp::Or,
+            a: Reg(10),
+            b: Reg(13),
+        },
+        packed(MemSubOpcode::TypedArrayStore, vec![7, 8, 14, 2]),
+        packed(MemSubOpcode::TypedArrayLoad, vec![17, 7, 8, 2]),
+        I::BinaryI {
+            dst: Reg(12),
+            a: Reg(8),
+            b: Reg(11),
+            op: BinaryIntOp::Add,
+        },
+        mov(8, 12),
+        I::Jmp { offset: -14 },
+        I::RetV,
+    ];
+    for width in [2, 4, 8] {
+        body[5] = packed(MemSubOpcode::NewTypedArray, vec![4, 5, width, 6]);
+        body[22] = packed(MemSubOpcode::TypedArrayStore, vec![7, 8, 14, width]);
+        body[23] = packed(MemSubOpcode::TypedArrayLoad, vec![17, 7, 8, width]);
+        let reads = inspect(&body).expect("both edges select the same List");
+        for pc in [17, 20] {
+            assert_eq!(reads[&pc], (Reg(15), 0, source));
+        }
+    }
+    for (pc, op) in [
+        (
+            0,
+            I::Call {
+                dst: Reg(2),
+                func_id: 8,
+                args: RegRange::new(Reg(1), 1),
+            },
+        ),
+        (2, number(16, 3)), // insufficient List length
+        (4, number(5, 1)),  // insufficient table length
+        (
+            7,
+            I::LoadI {
+                dst: Reg(8),
+                value: -1,
+            },
+        ),
+        (9, mov(15, 4)),
+        (11, mov(15, 7)),
+        (12, I::Nop),
+        (13, number(8, 2)), // invalidates the comparison
+        (13, number(9, 1)),
+        (
+            13,
+            I::RefLocal {
+                dst: Reg(18),
+                src: Reg(7),
+            },
+        ),
+        (
+            14,
+            I::JmpNot {
+                cond: Reg(9),
+                offset: 1,
+            },
+        ),
+        (
+            17,
+            I::GetE {
+                dst: Reg(10),
+                arr: Reg(15),
+                idx: Reg(7),
+            },
+        ),
+        (22, packed(MemSubOpcode::TypedArrayStore, vec![7, 8, 14, 4])),
+        (22, packed(MemSubOpcode::TypedArrayStore, vec![2, 8, 14, 8])),
+        (22, packed(MemSubOpcode::TypedArrayStore, vec![7, 8, 15, 8])),
+        (23, packed(MemSubOpcode::TypedArrayLoad, vec![17, 7, 8, 2])),
+        (23, mov(15, 7)), // clobber on the backedge
+        (23, mov(7, 15)),
+        (25, mov(8, 18)),             // unknown index on the backedge
+        (26, I::Jmp { offset: -11 }), // bypass the comparison
+    ] {
+        let mut damaged = body.clone();
+        damaged[pc] = op;
+        assert!(inspect(&damaged).is_none(), "pc {pc}: {:?}", damaged[pc]);
+    }
+    // An unrelated kill does not discard the table or the List.
+    body[13] = I::DropTyped {
+        src: Reg(5),
+        type_ref: TypeRef::Concrete(TypeId::INT),
+    };
+    // r5 is scratch on the latch but always holds an integer here.
+    assert!(inspect(&body).is_some());
+}
+
+#[test]
+fn selected_list_constructor_requires_every_scalar_push_and_the_emitted_call() {
+    use crate::llvm::{LoweringConfig, VbcToLlvmLowering};
+    use verum_vbc::instruction::Instruction as I;
+    let source = r#"
+        type Words is { lanes: (Int, Int) };
+        implement Words {
+            fn parts(&self) -> [Byte; 4] {
+                let (a, b) = self.lanes;
+                [((a >> 8) & 255) as Byte, (a & 255) as Byte,
+                 ((b >> 8) & 255) as Byte, (b & 255) as Byte]
+            }
+        }
+        fn convert(input: &Words) -> Int {
+            let data: [Byte; 4] = input.parts();
+            let mut words: [UInt16; 2] = [0_u16; 2];
+            let mut i: Int = 0;
+            while i < 2 {
+                words[i] = ((data[i * 2] as UInt16) << 8_u16) | (data[i * 2 + 1] as UInt16);
+                i = i + 1;
+            }
+            words[0] as Int
+        }
+        fn main() -> Int {
+            let input = Words { lanes: (258, 772) };
+            convert(&input)
+        }
+    "#;
+    let module = VbcCodegen::new()
+        .compile_module(&Parser::new(source).parse_module().unwrap())
+        .unwrap();
+    let f = module
+        .functions
+        .iter()
+        .find(|f| {
+            module
+                .get_string(f.name)
+                .is_some_and(|n| n.ends_with(".parts"))
+        })
+        .unwrap();
+    let body = f.instructions.as_ref().unwrap();
+    let proof = scalar_lists::selected(&module, f, body).expect("closed scalar producer");
+    assert_eq!(proof.length, 4);
+    assert_eq!(proof.maximum, 255);
+    let push = body
+        .iter()
+        .position(|op| matches!(op, I::ListPush { .. }))
+        .unwrap();
+    for replacement in [
+        I::Nop,
+        I::RetV,
+        I::ListPush {
+            list: Reg(0),
+            val: Reg(0),
+        },
+    ] {
+        let mut broken = body.clone();
+        broken[push] = replacement;
+        assert!(scalar_lists::selected(&module, f, &broken).is_none());
+    }
+    let mut broken = body.clone();
+    broken.push(I::Nop);
+    assert!(scalar_lists::selected(&module, f, &broken).is_none());
+    let consumer = module
+        .get_function(module.find_function_by_name("convert").unwrap())
+        .unwrap();
+    let ops = consumer.instructions.as_ref().unwrap();
+    assert_eq!(
+        ops.iter().filter(|i| matches!(i, I::GetE { .. })).count(),
+        2
+    );
+    assert!(ops.iter().any(|i|matches!(i,I::MemExtended{sub_op,..} if *sub_op==MemSubOpcode::TypedArrayStore.to_byte())));
+    let context = Context::create();
+    let mut lowering = VbcToLlvmLowering::new(&context, LoweringConfig::debug("fixed_array_fold"));
+    lowering.lower_module(&module).unwrap();
+    lowering.module().verify().unwrap();
+}
+
+#[test]
+fn fixed_readers_require_sealed_list_and_packed_arguments() {
+    use crate::llvm::{LoweringConfig, VbcToLlvmLowering};
+    use verum_vbc::instruction::Instruction as I;
+    let source = r#"
+        type Words is { lanes: (Int, Int) };
+        implement Words {
+            fn parts(&self) -> [Byte; 4] {
+                let (a, b) = self.lanes;
+                [((a >> 8) & 255) as Byte, (a & 255) as Byte,
+                 ((b >> 8) & 255) as Byte, (b & 255) as Byte]
+            }
+        }
+        fn first(words: &[UInt16; 2]) -> Bool { words[0] == 258_u16 }
+        fn last(_: &[UInt16; 2], data: &[Byte; 4]) -> Byte { data[3] }
+        fn convert(input: &Words) -> Byte {
+            let data: [Byte; 4] = input.parts();
+            let mut words: [UInt16; 2] = [0_u16; 2];
+            let mut i: Int = 0;
+            while i < 2 {
+                words[i] = ((data[i * 2] as UInt16) << 8_u16) | (data[i * 2 + 1] as UInt16);
+                i = i + 1;
+            }
+            if first(&words) { return last(&words, &data); }
+            0_u8
+        }
+        fn main() -> Int {
+            let input = Words { lanes: (258, 772) };
+            convert(&input) as Int
+        }
+    "#;
+    let module = VbcCodegen::new()
+        .compile_module(&Parser::new(source).parse_module().unwrap())
+        .unwrap();
+    let lower = |module: &VbcModule| -> Result<()> {
+        let context = Context::create();
+        let mut lowering = VbcToLlvmLowering::new(&context, LoweringConfig::debug("fixed_readers"));
+        lowering.lower_module(module)?;
+        lowering.module().verify().unwrap();
+        Ok(())
+    };
+    lower(&module).unwrap();
+
+    // Only the declared width or extent changes. Every actual caller and
+    // every in-bounds index remains identical.
+    for (name, param, width, length) in [
+        ("first", 0, verum_vbc::TypeId::U8, 2),
+        ("first", 0, verum_vbc::TypeId::U16, 3),
+        ("last", 1, verum_vbc::TypeId::U16, 4),
+        ("last", 1, verum_vbc::TypeId::U8, 5),
+    ] {
+        let mut changed = module.clone();
+        let id = changed.find_function_by_name(name).unwrap();
+        changed.functions[id.0 as usize].params[param].type_ref = TypeRef::Array {
+            element: Box::new(TypeRef::Concrete(width)),
+            length,
+        };
+        let error = lower(&changed).unwrap_err();
+        assert!(
+            matches!(error, LlvmLoweringError::UnprovenArrayStorage(_)),
+            "{name}: {error:?}"
+        );
+    }
+    let mut changed = module.clone();
+    let id = changed.find_function_by_name("convert").unwrap();
+    let body = changed.functions[id.0 as usize]
+        .instructions
+        .as_mut()
+        .unwrap();
+    let borrow = body
+        .iter_mut()
+        .rev()
+        .find(|op| matches!(op, I::Ref { .. }))
+        .unwrap();
+    let I::Ref { dst, src } = *borrow else {
+        unreachable!()
+    };
+    *borrow = I::RefLocal { dst, src };
+    assert!(matches!(
+        lower(&changed),
+        Err(LlvmLoweringError::UnprovenArrayStorage(_))
+    ));
+}
+
+#[test]
+fn scalar_list_borrows_require_one_unpublished_owner_on_every_path() {
+    use crate::llvm::vbc_lowering::instruction_flow::InstructionFlow;
+    use verum_vbc::{
+        FunctionId,
+        instruction::{Instruction as I, RegRange},
+    };
+    let module = VbcModule::new("shared_list".into());
+    let mut calls = Map::new();
+    calls.insert(
+        0,
+        scalar_lists::ScalarList {
+            target: FunctionId(9),
+            length: 4,
+            maximum: 255,
+        },
+    );
+    let call = |dst, arg| I::Call {
+        dst: Reg(dst),
+        func_id: 9,
+        args: RegRange::new(Reg(arg), 1),
+    };
+    let mov = |dst, src| I::Mov {
+        dst: Reg(dst),
+        src: Reg(src),
+    };
+    let inspect = |op, second, start| {
+        let body = [
+            call(2, 0),
+            mov(3, 2),
+            I::JmpIf {
+                cond: Reg(1),
+                offset: 3,
+            },
+            mov(4, 2),
+            I::Jmp { offset: 2 },
+            mov(4, 3),
+            op,
+            I::Ref {
+                dst: Reg(5),
+                src: Reg(4),
+            },
+            mov(6, 5),
+            mov(7, second),
+            I::Call {
+                dst: Reg(8),
+                func_id: 10,
+                args: RegRange::new(Reg(start), 2),
+            },
+            I::RetV,
+        ];
+        InstructionFlow::build(&module, &body)
+            .unwrap()
+            .scalar_list_borrows(&body, &calls)
+            .unwrap()
+    };
+    let (reg, view) = inspect(call(5, 1), 1, 6)[&7];
+    assert!(inspect(I::Nop, 1, u16::MAX).is_empty());
+    for alias in [2, 3, 4, 5, 6] {
+        assert!(
+            inspect(I::Nop, alias, 6).is_empty(),
+            "duplicate owner via r{alias}"
+        );
+    }
+    assert_eq!(reg, Reg(4));
+    assert_eq!(view.storage, ViewStorage::List { arguments: 1 });
+    assert_eq!(view.initializer.unwrap().target, FunctionId(9));
+    for invalid in [
+        mov(4, 1),
+        call(4, 1),
+        call(5, 2),
+        I::RefLocal {
+            dst: Reg(5),
+            src: Reg(3),
+        },
+        I::DropRef { src: Reg(2) },
+        I::JmpIf {
+            cond: Reg(1),
+            offset: -6,
+        },
+    ] {
+        let result = inspect(invalid.clone(), 1, 6);
+        if matches!(invalid, I::JmpIf { .. }) {
+            // A loop header containing a fresh allocation has a live
+            // current incarnation, never an older one.
+            assert!(result.contains_key(&7));
+        } else {
+            assert!(result.is_empty(), "{invalid:?}");
+        }
+    }
 }

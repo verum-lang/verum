@@ -340,3 +340,204 @@ impl InstructionFlow {
         Ok(proven.then_some(inputs))
     }
 }
+
+/// Track the immediate argument preparation, not merely the register that
+/// happened to carry a borrow. No second operand of this call may reach
+/// the owner, even through a possible alias on one incoming branch.
+fn sole_list_argument(
+    tail: &[I],
+    slots: &Slots,
+    bit: u16,
+    reference: Reg,
+    exposed: &Set<Reg>,
+) -> bool {
+    let owner = |reg: Reg| {
+        slots
+            .get(&reg)
+            .is_some_and(|origin| origin.possible & bit != 0)
+    };
+    if owner(reference) || exposed.contains(&reference) {
+        return false;
+    }
+    let mut views = Set::from_iter([reference]);
+    for op in tail.iter().take(64) {
+        match op {
+            I::Mov { dst, src } if !owner(*src) && !owner(*dst) => {
+                if views.contains(src) {
+                    if exposed.contains(dst) {
+                        return false;
+                    }
+                    views.insert(*dst);
+                } else {
+                    views.remove(dst);
+                }
+            }
+            I::Call { args, .. } => {
+                if args
+                    .start
+                    .0
+                    .checked_add(u16::from(args.count.saturating_sub(1)))
+                    .is_none()
+                    || args.iter().any(owner)
+                {
+                    return false;
+                }
+                return args.iter().filter(|arg| views.contains(arg)).count() == 1;
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+impl InstructionFlow {
+    /// A scalar List may leave the conversion loop through a whole shared
+    /// borrow. Reuse the packed projection origin lattice, including may-alias
+    /// kills at joins. A first exposure consumes the proof for every alias.
+    pub(in crate::llvm) fn scalar_list_borrows(
+        &self,
+        body: &[I],
+        calls: &Map<usize, crate::llvm::array_storage::scalar_lists::ScalarList>,
+    ) -> Result<Map<usize, (Reg, crate::llvm::array_storage::ByteView)>> {
+        use crate::llvm::array_storage::{ByteInitializer, ByteView, ViewStorage};
+        let mut inputs = Map::new();
+        if calls.is_empty()
+            || calls.len() > u16::BITS as usize
+            || body.len() > 4096
+            || !body.iter().any(|op| matches!(op, I::Ref { .. }))
+        {
+            return Ok(inputs);
+        }
+        let mut sites = Map::new();
+        let mut shapes = List::new();
+        let mut exposed = Set::new();
+        let mut roles = List::with_capacity(body.len());
+        for (pc, op) in body.iter().enumerate() {
+            if let I::Call { dst, args, .. } = op
+                && let Some(source) = calls.get(&pc)
+                && source.maximum == u64::from(u8::MAX)
+            {
+                sites.insert(pc, 1u16 << shapes.len());
+                shapes.push(ByteView {
+                    count: source.length,
+                    storage: ViewStorage::List {
+                        arguments: args.count,
+                    },
+                    initializer: Some(ByteInitializer {
+                        instruction: pc,
+                        target: source.target,
+                        destination: *dst,
+                    }),
+                });
+            }
+            let operands = match op {
+                I::TryBegin { .. } | I::TryEnd => Some(Operands::default()),
+                _ => Operands::decode(op),
+            };
+            if let Some(operands) = &operands
+                && operands.takes_places
+                && !matches!(op, I::Ref { .. } | I::Call { .. })
+            {
+                exposed.extend(operands.escapes.iter().copied());
+            }
+            roles.push(operands);
+        }
+        if shapes.is_empty() {
+            return Ok(inputs);
+        }
+        self.propagate(
+            body,
+            Some(Slots::new()),
+            &None,
+            |block, state| {
+                let end = block.end;
+                for pc in block {
+                    inputs.remove(&pc);
+                    let Some(op) = &roles[pc] else {
+                        *state = None;
+                        continue;
+                    };
+                    let Some(slots) = state.as_mut() else {
+                        continue;
+                    };
+                    if let I::Ref { dst, src } = body[pc]
+                        && src != dst
+                        && let Some(site) = slots
+                            .get(&src)
+                            .and_then(|origin| origin.exact.checked_ilog2())
+                        && sole_list_argument(
+                            &body[pc + 1..end],
+                            slots,
+                            1u16 << site,
+                            dst,
+                            &exposed,
+                        )
+                    {
+                        inputs.insert(pc, (src, shapes[site as usize]));
+                    }
+                    let mut released = op
+                        .escapes
+                        .iter()
+                        .chain(op.projection.iter())
+                        .chain(op.packed_base.iter())
+                        .filter_map(|reg| slots.get(reg))
+                        .fold(0, |mask, origin| mask | origin.possible);
+                    // GetE is checked separately. Unlike a read, Len and SetE
+                    // are not part of the proven conversion.
+                    if let I::SetE { arr, .. } | I::Len { arr, .. } = body[pc] {
+                        released |= slots.get(&arr).map_or(0, |origin| origin.possible);
+                    }
+                    invalidate(slots, released);
+                    let (dst, value) = match op.assignment {
+                        Assignment::None => continue,
+                        Assignment::OverwriteRange(range) => {
+                            for dst in range.iter() {
+                                slots.remove(&dst);
+                            }
+                            continue;
+                        }
+                        Assignment::OverwritePair(a, b) => {
+                            slots.remove(&a);
+                            slots.remove(&b);
+                            continue;
+                        }
+                        Assignment::Overwrite(dst) | Assignment::Allocate(dst) => {
+                            let bit = sites.get(&pc).copied().unwrap_or(0);
+                            invalidate(slots, bit);
+                            (
+                                dst,
+                                Origins {
+                                    possible: bit,
+                                    exact: bit,
+                                },
+                            )
+                        }
+                        Assignment::Move(dst, src) => {
+                            (dst, slots.get(&src).copied().unwrap_or_default())
+                        }
+                    };
+                    if value.possible == 0 {
+                        slots.remove(&dst);
+                    } else {
+                        slots.insert(dst, value);
+                        if exposed.contains(&dst) {
+                            invalidate(slots, value.possible);
+                        }
+                    }
+                    if slots.len() > 128 {
+                        *state = None;
+                    }
+                }
+            },
+            |previous, incoming| match (previous.as_mut(), incoming) {
+                (Some(prior), Some(next)) => merge(prior, next),
+                (Some(_), None) => {
+                    *previous = None;
+                    true
+                }
+                _ => false,
+            },
+        )?;
+        Ok(inputs)
+    }
+}
