@@ -14160,6 +14160,83 @@ impl VbcCodegen {
         false
     }
 
+    /// Data-carrying variants have a fixed slot boundary in both backends.
+    /// A narrower tag may use that boundary only if every ordinal fits and
+    /// the first payload is aligned at the actual VBC payload offset.
+    fn declared_sum_layout(
+        declaration: &verum_ast::decl::TypeDecl,
+        variants: &[crate::types::VariantDescriptor],
+    ) -> CodegenResult<Maybe<crate::types::DeclaredTypeLayout>> {
+        use verum_common::layout::{VALUE_SLOT_SIZE, VARIANT_PAYLOAD_OFFSET, VARIANT_TAG_OFFSET};
+
+        let verum_ast::decl::TypeDeclBody::Variant(source) = &declaration.body else {
+            return Ok(None);
+        };
+        if source.len() != variants.len() || source.iter().any(|v| v.path_endpoints.is_some()) {
+            return Ok(None);
+        }
+        // For ordinary sums this is the tag/count slot. The allocation
+        // header is never part of the language-level layout.
+        let prefix = VARIANT_PAYLOAD_OFFSET - VARIANT_TAG_OFFSET;
+        let mut directives = declaration
+            .attributes
+            .iter()
+            .filter(|attr| matches!(attr.name.as_str(), "repr" | "align" | "bitfield"));
+        if let Some(repr) = directives.next() {
+            if !repr.is_named("repr") || directives.next().is_some() {
+                return Ok(None);
+            }
+            let Some([argument]) = repr.args.as_ref().map(|args| args.as_slice()) else {
+                return Ok(None);
+            };
+            let verum_ast::ExprKind::Path(path) = &argument.kind else {
+                return Ok(None);
+            };
+            // Representation names are single tokens. A qualified leaf,
+            // nested repr or string literal cannot select the storage ABI.
+            let bytes: u64 = match path.as_ident().map(|id| id.as_str()) {
+                Some("UInt8" | "u8") => 1,
+                Some("UInt16" | "u16") => 2,
+                Some("UInt32" | "u32") => 4,
+                _ => return Ok(None),
+            };
+            // Unit cases may declare explicit discriminants that are not
+            // retained on the AST. A mixed sum therefore lacks ordinal proof.
+            // The runtime tag is widened to u32 alongside the field count.
+            if variants.iter().any(|v| v.fields.is_empty())
+                || source.iter().any(|v| {
+                    v.attributes
+                        .iter()
+                        .any(|a| matches!(a.name.as_str(), "repr" | "align" | "bitfield"))
+                })
+                || bytes.div_ceil(VALUE_SLOT_SIZE) * VALUE_SLOT_SIZE != prefix
+            {
+                return Ok(None);
+            }
+            let limit = 1u64 << (bytes * 8);
+            if let Some(index) = variants.iter().position(|v| u64::from(v.tag) >= limit) {
+                return Err(
+                    CodegenError::new(CodegenErrorKind::InvalidSourceSignature(format!(
+                        "variant tag {index} exceeds the declared {}-bit discriminant of {}",
+                        bytes * 8,
+                        declaration.name.name
+                    )))
+                    .at_source(source[index].span),
+                );
+            }
+        }
+        let Some(max_fields) = variants.iter().map(|v| v.fields.len()).max() else {
+            return Ok(None);
+        };
+        Ok((max_fields as u64)
+            .checked_mul(VALUE_SLOT_SIZE)
+            .and_then(|payload| payload.checked_add(prefix))
+            .map(|size| crate::types::DeclaredTypeLayout {
+                size,
+                alignment: VALUE_SLOT_SIZE,
+            }))
+    }
+
     /// Checks if a type definition has @repr(C) attribute.
     fn has_repr_c(attributes: &verum_common::List<verum_ast::attr::Attribute>) -> bool {
         attributes.iter().filter(|attr| attr.name.as_str() == "repr").any(|attr| {
@@ -15896,26 +15973,8 @@ impl VbcCodegen {
                         fields: fields_desc,
                     });
                 }
-                // Ordinary sums have one tag/count slot and one Value slot for
-                // each field of the active variant. The type must fit the largest
-                // alternative. ObjectHeader belongs to the allocation, as for records.
-                let explicit_layout = type_decl.attributes.iter().any(|attr| {
-                    matches!(attr.name.as_str(), "repr" | "align" | "bitfield")
-                });
-                if !explicit_layout
-                    && variants.iter().all(|variant| variant.path_endpoints.is_none())
-                    && let Some(max_fields) =
-                        sum_desc.variants.iter().map(|variant| variant.fields.len()).max()
-                {
-                    use verum_common::layout::{
-                        VALUE_SLOT_SIZE, VARIANT_PAYLOAD_OFFSET, VARIANT_TAG_OFFSET,
-                    };
-                    sum_desc.declared_layout = Some(crate::types::DeclaredTypeLayout {
-                        size: VARIANT_PAYLOAD_OFFSET - VARIANT_TAG_OFFSET
-                            + max_fields as u64 * VALUE_SLOT_SIZE,
-                        alignment: VALUE_SLOT_SIZE,
-                    });
-                }
+                sum_desc.declared_layout =
+                    Self::declared_sum_layout(type_decl, &sum_desc.variants)?;
                 tracing::debug!(
                     "[variant] pushing Sum TypeDescriptor for {} (id={}, variants={})",
                     type_name,

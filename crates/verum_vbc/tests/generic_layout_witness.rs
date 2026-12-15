@@ -175,6 +175,153 @@ fn nominal_unit_layout_is_known_for_every_marker_argument() {
 }
 
 #[test]
+fn layout_intrinsics_respect_the_real_cfg_predicate_declaration() {
+    use verum_vbc::{instruction::LayoutProperty, type_layout::query, types::TypeRef};
+
+    let mut ast = Parser::new(include_str!("../../../core/meta/attribute.vr"))
+        .parse_module()
+        .unwrap();
+    ast.items.retain(|item| matches!(&item.kind, verum_ast::ItemKind::Module(m) if m.items.is_none())
+        || matches!(&item.kind, verum_ast::ItemKind::Type(decl) if decl.name.as_str() == "CfgPredicate"));
+    // Standalone VBC codegen has no implicit prelude. Select the real
+    // allocation type, including its qualified identity and parameters.
+    let mut memory = Parser::new(include_str!("../../../core/base/memory.vr"))
+        .parse_module()
+        .unwrap();
+    memory.items.retain(|item| match &item.kind {
+        verum_ast::ItemKind::Module(m) => m.items.is_none(),
+        verum_ast::ItemKind::Type(decl) => decl.name.as_str() == "Heap",
+        _ => false,
+    });
+    let import = Parser::new("mount core.base.memory.{Heap};")
+        .parse_module()
+        .unwrap();
+    ast.items.splice(1..1, import.items);
+    let mut codegen = VbcCodegen::new();
+    codegen.initialize();
+    codegen.collect_unit_declarations(&[&memory, &ast]).unwrap();
+    codegen.resolve_pending_imports();
+    codegen.compile_module_items(&ast).unwrap();
+    let module = codegen.finalize_module().unwrap();
+    for image in [roundtrip(&module), module] {
+        let descriptor = image
+            .types
+            .iter()
+            .find(|ty| image.get_string(ty.name) == Some("CfgPredicate"))
+            .unwrap();
+        assert_eq!(descriptor.variants.len(), 5);
+        let ty = TypeRef::Concrete(descriptor.id);
+        assert_eq!(query(&image, &ty, LayoutProperty::Size), Some(24));
+        assert_eq!(query(&image, &ty, LayoutProperty::Alignment), Some(8));
+    }
+}
+
+#[test]
+fn layout_intrinsics_keep_tagged_payloads_in_declared_slots() {
+    let source = "
+        type Nested is { a: Int, b: Int, c: Int, d: Int };
+        @repr(UInt8) type Choice is Atom(Text) | Pair { left: Nested, right: Int };
+        fn layout<T>() -> Int { T.size + T.alignment + T.stride }
+        fn probe() -> Int { layout<Choice>() }
+        fn direct() -> Int { Choice.size }";
+    let module = compile(source);
+    for image in [roundtrip(&module), module] {
+        assert_eq!(run(image.clone(), "direct"), 24);
+        assert_eq!(run(image, "probe"), 24 + 8 + 24);
+    }
+}
+
+#[test]
+fn layout_intrinsics_bound_the_unsigned_tag_before_publication() {
+    let declaration = |repr: &str, count: usize| {
+        let variants = (0..count)
+            .map(|i| format!("Case{i}(Int)"))
+            .collect::<verum_common::List<_>>()
+            .join(" | ");
+        format!("@repr({repr}) type Choice is {variants};")
+    };
+    for (repr, count) in [("UInt8", 256), ("u16", 257), ("UInt32", 2)] {
+        let image = roundtrip(&compile(&declaration(repr, count)));
+        let ty = image
+            .types
+            .iter()
+            .find(|t| image.get_string(t.name) == Some("Choice"))
+            .unwrap();
+        assert_eq!(ty.variants.last().unwrap().tag as usize, count - 1);
+        assert_eq!(ty.declared_layout.unwrap().size, 16);
+    }
+    let source = declaration("UInt8", 257);
+    let ast = Parser::new(&source).parse_module().unwrap();
+    let error = VbcCodegen::new()
+        .compile_module(&ast)
+        .expect_err("257 distinct byte tags");
+    assert!(
+        error
+            .to_string()
+            .contains("variant tag 256 exceeds the declared 8-bit discriminant"),
+        "{error}"
+    );
+    assert!(error.span.is_some());
+}
+
+#[test]
+fn layout_intrinsics_require_one_supported_repr_and_an_exact_owner() {
+    use verum_vbc::{instruction::LayoutProperty, type_layout::query, types::TypeRef};
+
+    for repr in [
+        "@repr(C)",
+        "@repr(UInt64)",
+        "@repr(Int8)",
+        "@repr(UInt8) @align(32)",
+        "@repr(UInt8) @repr(UInt8)",
+        "@repr(UInt8, packed)",
+        "@repr(other.UInt8)",
+    ] {
+        let module = roundtrip(&compile(&format!(
+            "{repr} type Choice is Left(Int) | Right(Int);"
+        )));
+        let ty = module
+            .types
+            .iter()
+            .find(|t| module.get_string(t.name) == Some("Choice"))
+            .unwrap();
+        assert!(ty.declared_layout.is_none(), "{repr}");
+    }
+
+    let mut module = roundtrip(&compile(
+        "
+        @repr(UInt8) type Choice is Left(Int) | Right(Int);
+        @repr(C) type Other is EmptySlot(Int) | DataSlot(Int);",
+    ));
+    let first = module
+        .types
+        .iter()
+        .find(|t| module.get_string(t.name) == Some("Choice"))
+        .unwrap();
+    let (name, id) = (first.name, first.id);
+    let other_slot = module
+        .types
+        .iter()
+        .position(|t| module.get_string(t.name) == Some("Other"))
+        .unwrap();
+    let other_owner = module.strings.intern("foreign");
+    let other = &mut module.types[other_slot];
+    assert!(other.declared_layout.is_none());
+    other.name = name;
+    other.origin_module = Some(other_owner);
+    let absent = other.id;
+    assert_ne!(absent, id);
+    assert_eq!(
+        query(&module, &TypeRef::Concrete(id), LayoutProperty::Size),
+        Some(16)
+    );
+    assert_eq!(
+        query(&module, &TypeRef::Concrete(absent), LayoutProperty::Size),
+        None
+    );
+}
+
+#[test]
 fn explicitly_aligned_unit_requires_its_own_layout_proof() {
     let module = compile("@align(32) type Aligned is (); fn probe() -> Int { Aligned.alignment }");
     for image in [roundtrip(&module), module] {
