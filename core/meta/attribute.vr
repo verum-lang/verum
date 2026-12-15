@@ -630,7 +630,7 @@ implement ReprInfo {
         }
 
         let mut kind = ReprKind.Verum;
-        let mut align = Maybe.None;
+        let mut align: Maybe<Int> = Maybe.None;
         let mut packed = false;
 
         for arg in attr.args.iter() {
