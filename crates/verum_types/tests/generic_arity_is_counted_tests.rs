@@ -1,135 +1,99 @@
-//! Writing brackets is applying a type constructor, so the number of
-//! arguments has to match the declaration — in BOTH directions.
-//!
-//! The arity check existed and asked only `provided > expected`, so
-//! `Pair<Int>` for a two-parameter `Pair` went through. An under-applied
-//! constructor is the worse half: the free parameter is then unified with
-//! whatever arrives first, so the program does not fail, it quietly means
-//! something else.
-//!
-//! Under-application is not itself the error. A BARE `List` is the
-//! unapplied constructor and higher-kinded positions want exactly that —
-//! which is why the rule keys on the brackets, not on saturation.
-//!
-//! Task: T0922.
+//! Brackets apply a type constructor. Count its arguments after filling
+//! declared trailing defaults. A bare constructor may occupy a higher kind.
 
-use verum_parser::Parser;
+use verum_common::List;
 use verum_types::infer::TypeChecker;
-
-fn complaints(code: &str) -> Vec<String> {
-    let mut parser = Parser::new(code);
-    let module = parser.parse_module().expect("parse");
-    let mut checker = TypeChecker::new();
-
-    for item in &module.items {
-        if let verum_ast::ItemKind::Type(type_decl) = &item.kind {
-            let _ = checker.register_type_declaration(type_decl);
-        }
-    }
-    for item in &module.items {
-        if let verum_ast::ItemKind::Function(func) = &item.kind {
-            let _ = checker.register_function_signature(func);
-        }
-    }
-
-    // Read the error the way a user sees it: through its Diagnostic, which
-    // is where the code lives. `Display` on a TypeError prints the message
-    // only, so a test reading that channel cannot tell a coded refusal from
-    // an uncoded one.
-    let mut out: Vec<String> = Vec::new();
-    for item in &module.items {
-        if let Err(e) = checker.check_item(item) {
-            let d = e.to_diagnostic();
-            out.push(format!("{:?} {}", d.code(), d.message()));
-        }
-    }
-    for d in checker.diagnostics().iter() {
-        out.push(format!("{:?}", d));
-    }
-    out
-}
 
 const PAIR: &str = "type Pair<A, B> is { a: A, b: B };\n";
 
-fn arity_complaint(cs: &[String]) -> bool {
-    cs.iter().any(|c| c.contains("type argument"))
+fn check(code: &str, expected: Option<(&str, &str)>) {
+    let compiler = verum_fast_parser::Parser::new(code).parse_module().unwrap();
+    let editor = verum_parser::Parser::new(code).parse_module().unwrap();
+    for (parser, module) in [("compiler", compiler), ("editor", editor)] {
+        let mut checker = TypeChecker::new();
+        let mut bodies = List::new();
+        let mut errors = checker.with_prepared_module(&module, |checker| {
+            bodies = checker.check_prepared_module_bodies(&module);
+        });
+        errors.extend(bodies);
+        errors.extend(checker.take_deferred_errors());
+        let errors: List<_> = errors.iter().chain(checker.diagnostic_sources()).collect();
+        let Some((error_code, message)) = expected else {
+            assert!(errors.is_empty(), "{parser}: {code}\n{errors:?}");
+            continue;
+        };
+        assert_eq!(errors.len(), 1, "{parser}: {code}\n{errors:?}");
+        let diagnostic = errors[0].to_diagnostic();
+        assert_eq!(diagnostic.code(), Some(error_code), "{parser}: {code}");
+        assert!(
+            diagnostic.message().contains(message),
+            "{parser}: {code}\n{diagnostic:?}"
+        );
+    }
 }
 
+const TOO_FEW: (&str, &str) = ("E407", "takes 2 type argument(s), but 1 was supplied");
+
 #[test]
-#[ignore = "T0922: `provided < expected` is blocked on default type parameters. \
-Turning it on refuses 194 uses of `Result<T>` in 31 core/ files, where `Result<T, E>` \
-takes two and the stdlib is written as if `E` defaulted. The grammar has no \
-`= Type` on a type parameter yet. Un-ignore with `type Result<T, E = Error>`."]
 fn too_few_type_arguments_in_a_let_annotation_is_refused() {
-    let cs = complaints(&format!(
-        "{PAIR}fn main() {{ let p: Pair<Int> = Pair {{ a: 1, b: 2 }}; }}"
-    ));
-    assert!(
-        arity_complaint(&cs),
-        "`Pair<Int>` applies a two-parameter constructor to one argument: {cs:?}"
+    check(
+        &format!("{PAIR}fn main() {{ let p: Pair<Int> = Pair {{ a: 1, b: 2 }}; }}"),
+        Some(TOO_FEW),
     );
 }
 
 #[test]
-#[ignore = "T0922: `provided < expected` is blocked on default type parameters. \
-Turning it on refuses 194 uses of `Result<T>` in 31 core/ files, where `Result<T, E>` \
-takes two and the stdlib is written as if `E` defaulted. The grammar has no \
-`= Type` on a type parameter yet. Un-ignore with `type Result<T, E = Error>`."]
 fn too_few_type_arguments_in_a_signature_is_refused() {
-    let cs = complaints(&format!("{PAIR}fn take(p: Pair<Int>) -> Int {{ 0 }}"));
-    assert!(
-        arity_complaint(&cs),
-        "a parameter type is an annotation like any other: {cs:?}"
+    check(
+        &format!("{PAIR}fn take(p: Pair<Int>) -> Int {{ 0 }}"),
+        Some(TOO_FEW),
     );
 }
 
 #[test]
 fn too_many_type_arguments_is_still_refused() {
-    // The half that already worked. It is pinned here so the two-sided
-    // rewrite cannot lose it.
-    let cs = complaints(&format!(
-        "{PAIR}fn take(p: Pair<Int, Text, Bool>) -> Int {{ 0 }}"
-    ));
-    assert!(arity_complaint(&cs), "3 arguments for 2 parameters: {cs:?}");
+    check(
+        &format!("{PAIR}fn take(p: Pair<Int, Text, Bool>) -> Int {{ 0 }}"),
+        Some(("E407", "takes 2 type argument(s), but 3 were supplied")),
+    );
 }
 
 #[test]
 fn the_right_number_of_type_arguments_is_accepted() {
-    // The control. Without it, a check that refuses everything would pass
-    // the three tests above.
-    let cs = complaints(&format!(
-        "{PAIR}fn take(p: Pair<Int, Text>) -> Int {{ p.a }}"
-    ));
-    assert!(
-        !arity_complaint(&cs),
-        "two arguments for two parameters: {cs:?}"
+    check(
+        &format!("{PAIR}fn take(p: Pair<Int, Text>) -> Int {{ p.a }}"),
+        None,
     );
 }
 
 #[test]
 fn a_bare_constructor_name_is_not_an_application() {
-    // No brackets, so nothing was applied and there is nothing to count.
-    // This is how a higher-kinded position names a constructor, and it must
-    // stay legal for the rule above to be about brackets rather than about
-    // saturation.
-    let cs = complaints(&format!(
-        "{PAIR}type Holder<F> is {{ f: F }};\nfn main() {{}}"
-    ));
-    assert!(
-        !arity_complaint(&cs),
-        "an unapplied constructor supplies no arguments: {cs:?}"
+    check(
+        &format!(
+            "{PAIR}type Holder<F<_, _>> is {{ f: F<Int, Text> }};\n\
+             fn take(p: Holder<Pair>) {{}}"
+        ),
+        None,
     );
 }
 
 #[test]
 fn the_arity_diagnostic_carries_a_code() {
-    // A refusal with no code scores zero on any gate that filters on
-    // `error<E...>`, which is how this one stayed invisible.
-    let cs = complaints(&format!(
-        "{PAIR}fn take(p: Pair<Int, Text, Bool>) -> Int {{ 0 }}"
-    ));
-    assert!(
-        cs.iter().any(|c| c.contains("E407")),
-        "the diagnostic must be coded: {cs:?}"
+    check(
+        &format!("{PAIR}type Bad is {{ p: Pair<Int> }};"),
+        Some(TOO_FEW),
+    );
+}
+
+#[test]
+fn only_a_declared_default_fills_the_missing_slot() {
+    const DEFAULTED: &str = "type Pair<A, B = Text> is { a: A, b: B };\n";
+    check(
+        &format!("{DEFAULTED}fn take(p: Pair<Int>) -> Text {{ p.b }}"),
+        None,
+    );
+    check(
+        &format!("{DEFAULTED}fn take(p: Pair<Int>) -> Bool {{ p.b }}"),
+        Some(("E400", "expected 'Bool', found 'Text'")),
     );
 }

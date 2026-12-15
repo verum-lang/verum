@@ -11,12 +11,8 @@
 //! parameter name and a mismatch reported `found 'B'` — a type the
 //! program never wrote.
 //!
-//! WHY IT MATTERS BEYOND CONVENIENCE: the stdlib already assumes it. 194
-//! uses of `Result<X>` across 31 core/ files apply a two-parameter
-//! `Result<T, E>` to one argument, which is why generic arity cannot be
-//! checked in both directions until this exists (T0922).
-//!
-//! Task: T0922.
+//! Argument counting and the higher-kinded case are exercised in
+//! generic_arity_is_counted_tests.rs.
 
 use verum_parser::Parser;
 use verum_types::infer::TypeChecker;
@@ -104,8 +100,7 @@ fn a_slot_with_no_default_is_not_filled() {
         "type Plain<A, B> is { a: A, b: B };\n\
          fn take(p: Plain<Int>) -> Int { p.a }",
     );
-    // The arity refusal itself is T0922's blocked half; what this pins is
-    // that the DEFAULT machinery does not silently paper over the hole.
+    assert!(cs.iter().any(|c| c.contains("E407")), "{cs:?}");
     assert!(
         !cs.iter().any(|c| c.contains("Text")),
         "no default exists to fill `B` with: {cs:?}"
