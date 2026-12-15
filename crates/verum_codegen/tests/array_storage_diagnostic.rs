@@ -821,6 +821,75 @@ const WHOLE_SNAPSHOT: &str = r#"
     }
 "#;
 
+fn local_snapshot(repeat: bool) -> VbcModule {
+    let init = if repeat { "[1; 4]" } else { "[1, 2, 4, 8]" };
+    let mut source = SHARED_SNAPSHOT
+        .replace("snapshot(raw: &[Byte; 4])", "snapshot()")
+        .replace("snapshot(&original)", "snapshot()")
+        .replace("Result.Ok(*raw)", &format!("let bytes: [Byte; 4] = {init}; Result.Ok(bytes)"));
+    if repeat {
+        for (index, value) in [(1, 2), (2, 4), (3, 8)] {
+            source = source.replace(&format!("copy[{index}], {value}"), &format!("copy[{index}], 1"));
+        }
+    }
+    let module = stdlib_client::module("base/result.vr Result", &source);
+    let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+    verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap()
+}
+
+#[test]
+fn local_copy_survives_both_the_owner_drop_and_an_independent_write() {
+    for repeat in [false, true] {
+        source_image::run_module(local_snapshot(repeat), |_| {});
+    }
+}
+
+#[test]
+fn local_copy_needs_private_storage_and_matching_cleanup_on_both_edges() {
+    use verum_vbc::{Instruction as I, Reg};
+    let image = source_image::specialize(local_snapshot(false));
+    lower(&image).expect("local literal");
+    for change in ["extent", "index", "alias", "handler", "normal", "exception", "resume", "payload"] {
+        let mut mutated = image.clone();
+        let producer = mutated.functions.iter()
+            .position(|f| mutated.get_string(f.name) == Some("snapshot")).unwrap();
+        let body = mutated.functions[producer].instructions.as_mut().unwrap();
+        let begin = body.iter().position(|op| matches!(op, I::TryBegin { .. })).unwrap();
+        let release = body.iter().position(|op| matches!(op, I::DropTyped { .. })).unwrap();
+        match change {
+            "extent" => {
+                let I::LoadI { value, .. } = &mut body[0] else { panic!("count") };
+                *value += 1;
+            }
+            "index" => {
+                let store = body.iter().position(|op| matches!(op,
+                    I::MemExtended { sub_op, .. } if *sub_op == MemSubOpcode::ByteArrayStore.to_byte()
+                )).unwrap();
+                let I::LoadI { value, .. } = &mut body[store - 1] else { panic!("index") };
+                *value = 4;
+            }
+            "alias" => {
+                let I::Mov { src, .. } = &mut body[begin - 1] else { panic!("owner") };
+                *src = Reg(0);
+            }
+            "handler" => {
+                let I::TryBegin { handler_offset } = &mut body[begin] else { unreachable!() };
+                *handler_offset += 1;
+            }
+            "normal" => body[release] = I::Nop,
+            "exception" => body[release + 3] = I::Nop,
+            "resume" => body[release + 4] = I::Nop,
+            "payload" => {
+                let I::SetVariantData { value, .. } = &mut body[begin + 3] else { panic!("field") };
+                *value = Reg(0);
+            }
+            _ => unreachable!(),
+        }
+        let error = lower(&mutated).expect_err(change);
+        assert!(matches!(error, LlvmLoweringError::UnprovenArrayStorage(_)), "{change}: {error}");
+    }
+}
+
 fn snapshot_module() -> VbcModule {
     let module = stdlib_client::module("base/result.vr Result", SHARED_SNAPSHOT);
     let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
@@ -992,4 +1061,242 @@ fn native_guard_preserves_the_copy_and_the_alternate_result() {
         }
     "#;
     source_image::run_module(stdlib_client::module("base/result.vr Result",rejected), |_| {});
+}
+
+const CHECKED_SNAPSHOT: &str = r#"
+mount core.base.result.Result;
+type InputError is BadBytes(Text) | Missing;
+type Frame is [Byte; 4];
+type Reader is ();
+const EXPECTED: [Byte; 4] = [1,2,4,8];
+
+fn inspect(scratch: &[Byte; 4], reference: &[Byte; 4]) -> Bool {
+    let mut delta = 0;
+    for i in 0..4 {
+        delta = delta | ((scratch[i] as Int) ^ (reference[i] as Int));
+    }
+    delta == 0
+}
+
+implement Reader {
+    fn snapshot(raw: &[Byte; 4]) -> Result<Frame, InputError> {
+        let mut scratch: [Byte; 4] = [0; 4];
+        for i in 0..4 { scratch[i] = raw[i]; }
+        if inspect(&scratch, &EXPECTED) {
+            Result.Ok(*raw)
+        } else {
+            Result.Err(InputError.BadBytes("unexpected byte"))
+        }
+    }
+}
+
+fn main() -> Int {
+    let mut input: [Byte; 4] = [1,2,4,8];
+    let reply = Reader.snapshot(&input);
+    input[2] = 7;
+    match reply {
+        Result.Ok(copy) => {
+            for i in 0..2 { assert_eq(copy[i], input[i]); }
+            assert_eq(copy[2], 4);
+        },
+        _ => assert(false),
+    }
+    match Reader.snapshot(&input) {
+        Result.Err(InputError.BadBytes(_)) => {},
+        _ => assert(false),
+    }
+    73
+}
+"#;
+
+fn checked_snapshot() -> VbcModule {
+    let module = stdlib_client::module("base/result.vr Result", CHECKED_SNAPSHOT);
+    let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+    verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap()
+}
+
+#[test]
+fn checked_copy_requires_a_whole_argument_and_the_exact_constructor_on_each_edge() {
+    use verum_vbc::{Instruction as I, Reg, encoding::SliceProjectionLayout};
+
+    let image = source_image::specialize(checked_snapshot());
+    lower(&image).expect("conditional copy using a selected constant and private scratch");
+    let method = image
+        .functions
+        .iter()
+        .position(|f| image.get_string(f.name) == Some("Reader.snapshot"))
+        .unwrap();
+    for fault in [
+        "receiver",
+        "missing_signature",
+        "parameter",
+        "escape",
+        "interior",
+        "skip",
+        "tag",
+        "shell",
+        "short",
+        "slot",
+        "first",
+        "clobber",
+        "release",
+        "result",
+    ] {
+        let mut changed = image.clone();
+        let f = &mut changed.functions[method];
+        let body = f.instructions.as_mut().unwrap();
+        let pc = body
+            .iter()
+            .position(|op| matches!(op, I::ChkRef { .. }))
+            .unwrap();
+        let I::JmpNot { cond, offset } = body[pc - 2] else {
+            panic!("missing guard")
+        };
+        let rejected = (pc - 2).checked_add_signed(offset as isize).unwrap();
+        let I::MakeVariantTyped { tag, .. } = body[pc - 1] else {
+            panic!("missing constructor")
+        };
+        let parts = body
+            .iter()
+            .enumerate()
+            .filter_map(|(index, op)| {
+                if let I::CbgrExtended { operands, .. } = op {
+                    let (regs, _) = SliceProjectionLayout::decode(operands, &mut 0).unwrap();
+                    Some((index, regs))
+                } else {
+                    None
+                }
+            })
+            .collect::<verum_common::List<_>>();
+        let [(_, [first, ..]), (second, [_, base, ..])] = parts.as_slice() else {
+            panic!("expected a fresh allocation and a selected constant")
+        };
+        match fault {
+            "receiver" => f.source_receiver = None,
+            "missing_signature" => f.source_signature = None,
+            "parameter" => {
+                body[0] = I::LoadI {
+                    dst: Reg(0),
+                    value: 0,
+                }
+            }
+            "escape" => {
+                let op = body
+                    .iter_mut()
+                    .find(|op| matches!(op, I::SetF { .. }))
+                    .unwrap();
+                let I::SetF { value, .. } = op else {
+                    unreachable!()
+                };
+                *value = Reg(0);
+            }
+            "interior" => body[pc - 2] = I::JmpNot { cond, offset: 3 },
+            "skip" => {
+                let loop_back = body
+                    .iter()
+                    .position(|op| matches!(op, I::Jmp { offset } if *offset < 0))
+                    .unwrap();
+                body[loop_back] = I::Jmp {
+                    offset: (pc - loop_back) as i32,
+                };
+            }
+            "tag" => {
+                let I::MakeVariantTyped { tag: other, .. } = &mut body[rejected] else {
+                    unreachable!()
+                };
+                assert_ne!(*other, tag);
+                *other = tag;
+            }
+            "shell" => {
+                let I::SetVariantData { value, .. } = &mut body[rejected + 4] else {
+                    unreachable!()
+                };
+                *value = Reg(0);
+            }
+            "short" => {
+                let I::LoadI { value, .. } = &mut body[*second - 1] else {
+                    unreachable!()
+                };
+                *value -= 1;
+            }
+            "slot" | "first" => {
+                let I::Mov { src, .. } = &mut body[*second + if fault == "first" { 1 } else { 2 }]
+                else {
+                    unreachable!()
+                };
+                *src = *base;
+            }
+            "clobber" => {
+                body[*second - 2] = I::LoadSmallI {
+                    dst: *first,
+                    value: 0,
+                }
+            }
+            "release" => {
+                let I::CloneTyped { dst, .. } = body[pc + 2] else {
+                    unreachable!()
+                };
+                let op = body[rejected..]
+                    .iter_mut()
+                    .find(|op| matches!(op, I::DropTyped { .. }))
+                    .unwrap();
+                let I::DropTyped { src, .. } = op else {
+                    unreachable!()
+                };
+                *src = dst;
+            }
+            "result" => *body.last_mut().unwrap() = I::Ret { value: Reg(0) },
+            _ => unreachable!(),
+        }
+        assert!(
+            matches!(
+                lower(&changed),
+                Err(LlvmLoweringError::UnprovenArrayStorage(_))
+            ),
+            "{fault}"
+        );
+    }
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn native_conditional_copy_matches_original_bytes_and_rejects_changed_input() {
+    source_image::run_module(checked_snapshot(), |_| {});
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn p256_private_import_runs_the_stdlib_boundaries_in_the_native_image() {
+    let tests = include_str!("../../../core-tests/security/ecc/p256/unit_test.vr");
+    let start = tests
+        .find("fn test_p256_private_key_import_bounds()")
+        .unwrap();
+    let (cases, _) = tests[start..].split_once("fn main()").unwrap();
+    let cases = cases.replace("@test\n", "");
+    let source = format!(
+        r#"
+        mount core.security.ecc.p256.{{P256, P256Error}};
+        mount core.base.result.Result;
+        {cases}
+        fn main() -> Int {{
+            test_p256_private_key_import_bounds();
+            test_p256_private_key_import_byte_order();
+            73
+        }}
+    "#
+    );
+    // The compact image uses IterNext. The ordinary SDK selects the Range
+    // implementation and reuses a former receiver slot for a fresh array.
+    for iterator in [
+        "",
+        "base/iterator.vr range Iterator Iterator#next IntoIterator IntoIterator#into_iter Range IntoIterator@Range<Int>.into_iter Iterator@Range<Int>.next\n",
+    ] {
+        let symbols = format!(
+            "base/result.vr Result\nbase/maybe.vr Maybe\n{iterator}security/ecc/mod.vr scalar_below_order_le\nsecurity/ecc/p256.vr P256 P256Error P256PrivateKey P256.private_key_from_bytes *const"
+        );
+        let module = stdlib_client::module(&symbols, &source);
+        let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+        let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+        source_image::run_module(wire, |_| {});
+    }
 }

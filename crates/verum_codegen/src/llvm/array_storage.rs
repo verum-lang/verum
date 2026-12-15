@@ -32,6 +32,8 @@ pub(super) enum SelectedContainer {
 #[derive(Default)]
 pub(super) struct ArrayReturns<'ctx> {
     pub arrays: Map<FunctionValue<'ctx>, ArrayResultFact>,
+    /// Pure, direct constructors that cannot consume a preceding borrow.
+    pub literal_bytes: Map<FunctionValue<'ctx>, verum_vbc::module::FunctionId>,
     pub copies: Map<FunctionValue<'ctx>, byte_copies::ByteCopy>,
     /// Result comes from an unescaped allocation on every normal return.
     pub fresh_packed: Set<FunctionValue<'ctx>>,
@@ -232,6 +234,21 @@ impl PrivatePackedArrays {
     }
 }
 
+/// Identity of the literal producer, revalidated against the final native
+/// edge whenever its returned allocation supplies a borrowed argument.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ByteInitializer {
+    pub(super) instruction: usize,
+    pub(super) target: verum_vbc::module::FunctionId,
+    pub(super) destination: Reg,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ByteView {
+    pub(super) count: u64,
+    pub(super) initializer: Maybe<ByteInitializer>,
+}
+
 #[derive(Default)]
 pub(super) struct ArrayStorage {
     // Facts describe VBC instruction inputs. Native helper set_register calls
@@ -241,8 +258,11 @@ pub(super) struct ArrayStorage {
     pub(super) byte_copy: Maybe<byte_copies::ByteCopy>,
     pub(super) has_copy_returns: bool,
     pub(super) copy_reads: Set<super::vbc_lowering::instruction_flow::copied_arrays::Read>,
-    pub(super) byte_views: Map<Reg, u64>,
+    pub(super) byte_views: Map<Reg, ByteView>,
+    /// A sealed no-argument array result during the setup of its bounds.
+    pub(super) returned_bytes: Maybe<ByteInitializer>,
     pub(super) has_byte_lists: bool,
+    pub(super) has_projection_slots: bool,
     pub(super) list_uses: Set<super::vbc_lowering::instruction_flow::byte_lists::Obligation>,
     private_packed: Maybe<PrivatePackedArrays>,
     array_values: Set<Reg>,
@@ -480,7 +500,7 @@ impl ArrayStorage {
     }
 
     pub(super) fn finish_instruction(&mut self, instruction: &Instruction) -> Result<()> {
-        if matches!(instruction, Instruction::Call { .. }) { self.byte_views.clear(); }
+        self.finish_views(instruction);
         self.facts.observe(instruction);
         self.finish_copy(instruction);
         if self.private_packed.as_mut().is_some_and(|private| !private.observe(instruction, &self.facts)) {
@@ -550,6 +570,7 @@ impl ArrayStorage {
 
     pub(super) fn enter_block(&mut self, previous: &Instruction) {
         self.byte_views.clear();
+        self.returned_bytes = None;
         // Only the normal successor of a validated TryBegin has exactly
         // this predecessor. No facts are carried into its cleanup handler.
         if !self.straight_line || !matches!(previous, Instruction::TryBegin { .. }) {

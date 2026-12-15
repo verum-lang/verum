@@ -3003,9 +3003,9 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
         if !self.array_storage.byte_views.is_empty() {
             for arg in &arguments {
                 if let Some(register) = arg.carrier_register()
-                    && let Some(&count) = self.array_storage.byte_views.get(&register)
+                    && let Some(&view) = self.array_storage.byte_views.get(&register)
                 {
-                    self.record_reference_site(super::native_call::ReferenceSiteKind::WholeByteView { register, count });
+                    self.record_reference_site(super::native_call::ReferenceSiteKind::WholeByteView { register, view });
                 }
             }
         }
@@ -3260,6 +3260,23 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
         if fact.is_some() || declared_array {
             self.array_storage.call_result(destination, fact)
                 .map_err(|error| self.array_storage_error(error, Some(self.current_vbc_instr_idx())))?;
+            // An operand borrowed directly from a no-argument initializer
+            // must still be the actual result word of the selected callee.
+            use verum_llvm::values::AsValueRef;
+            if matches!(fact, Some(ArrayResultFact::Packed { width: 1, float: false, .. }))
+                && let Some(&id) = self.array_returns.literal_bytes.get(&target)
+                && target.count_params() == 0 && !target.get_type().is_var_arg()
+                && let Some(receipt) = self.native_calls.last()
+                && receipt.instruction == self.current_vbc_instr_idx()
+                && receipt.destination == destination.0 && receipt.arguments.is_empty()
+                && receipt.result_view == super::native_call::ResultView::Word
+                && receipt.call.get_called_fn_value() == Some(target)
+                && receipt.result.map(|r| r.as_value_ref()) == Some(receipt.call.as_value_ref())
+            {
+                self.array_storage.returned_bytes = Some(super::array_storage::ByteInitializer {
+                    instruction: receipt.instruction, target: id, destination,
+                });
+            }
         }
         Ok(())
     }

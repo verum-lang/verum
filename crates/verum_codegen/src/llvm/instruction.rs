@@ -5945,7 +5945,7 @@ fn lower_instruction_impl<'ctx>(
 
         Instruction::Deref { dst, ref_reg } => {
             if let Some(copy) = ctx.array_storage.byte_copy
-                && copy.deref == ctx.current_vbc_instr_idx()
+                && copy.borrowed() && copy.source_pc == ctx.current_vbc_instr_idx()
                 && copy.raw == *dst && *ref_reg == Reg(0)
             {
                 let data = byte_view_data(ctx, *ref_reg)?;
@@ -15277,7 +15277,8 @@ fn lower_call_method<'ctx>(
     // A later local List loan can be discovered only after native calls
     // have been selected. Capture the cell now, before dispatch can write
     // the result back to the same register. This emits no IR.
-    if ctx.array_storage.has_byte_lists
+    if (ctx.array_storage.has_byte_lists || ctx.array_storage.has_projection_slots
+        || !ctx.array_storage.copy_reads.is_empty())
         && let Some(slot) = ctx.get_alloca_ptr(receiver.0)
     {
         use verum_llvm::values::BasicValue as _;

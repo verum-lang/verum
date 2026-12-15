@@ -261,7 +261,7 @@ impl Region<'_> {
             {
                 None
             }
-            Assignment::OverwriteRange(_) => return None,
+            Assignment::OverwriteRange(_) | Assignment::OverwritePair(_, _) => return None,
         };
 
         if let Source::Local {

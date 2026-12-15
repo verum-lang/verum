@@ -2016,7 +2016,7 @@ pub(super) fn lower<'ctx>(
                             &[copy.into(), input.into(), size.into()], "").or_llvm_err()?;
                     }
                     if let Some(proof) = ctx.array_storage.byte_copy
-                        && proof.deref + 1 == ctx.current_vbc_instr_idx()
+                        && proof.source_pc + 1 == ctx.current_vbc_instr_idx()
                         && proof.output == dst && proof.raw == src
                         && proof.count == count && width == 1 && !float
                     {

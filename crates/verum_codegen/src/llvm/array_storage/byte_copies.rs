@@ -1,4 +1,4 @@
-//! Whole shared byte inputs may supply the source of a typed copy.
+//! A whole shared byte input or an unescaped allocation can supply a typed copy.
 //! A returned object belongs to the copy, never to the borrowed cell.
 //! The independent native argument audit must still accept every caller.
 use super::{ArrayResultFact, ArrayStorage};
@@ -9,11 +9,24 @@ use verum_vbc::{
     types::{TypeId, TypeKind, TypeRef},
 };
 
+mod branch;
+mod local;
+pub(super) use local::private_bytes;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum CopySource {
+    Shared,
+    Local,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct ByteCopy {
     pub target: FunctionId,
     pub count: u64,
-    pub deref: usize,
+    /// The last preparation before CloneTyped, either a checked dereference
+    /// or construction of the shell protecting a local copy.
+    pub source_pc: usize,
+    pub source: CopySource,
     pub guarded: bool,
     pub raw: Reg,
     pub output: Reg,
@@ -21,6 +34,10 @@ pub(crate) struct ByteCopy {
 }
 
 impl ByteCopy {
+    pub(in crate::llvm) fn borrowed(self) -> bool {
+        self.source == CopySource::Shared
+    }
+
     pub(in crate::llvm) fn fact(self) -> ArrayResultFact {
         ArrayResultFact::Packed {
             width: 1,
@@ -79,7 +96,21 @@ fn payload_matches(
         }
         concrete => concrete,
     };
-    (ty == input).then_some(())
+    if ty == input {
+        return Some(());
+    }
+    // An alias used inside the instantiated payload can survive linking
+    // while CloneTyped carries the expanded type. Require the actual
+    // declaration and a closed target, never a matching display name.
+    let TypeRef::Concrete(id) = ty else {
+        return None;
+    };
+    let alias = module.get_type(*id)?;
+    (alias.id == *id
+        && alias.kind == TypeKind::Alias
+        && alias.type_params.is_empty()
+        && alias.alias_target.as_ref() == Some(input))
+    .then_some(())
 }
 
 /// A conditional producer may first inspect its shared input and reject it
@@ -165,22 +196,27 @@ fn guard(
 
 /// The temporary address has exactly one consumer. From that point only
 /// the independent copy can be moved, installed into a fresh single-field
-/// constructor, or returned. No jump, second call, cleanup or extra use is
-/// admitted, including on paths that would skip the copy.
+/// constructor, or returned. An alternate branch must carry a different
+/// constructor all the way to the same return.
 pub(super) fn selected(module: &VbcModule, f: &FunctionDescriptor, body: &[I]) -> Maybe<ByteCopy> {
-    let [parameter] = f.params.as_slice() else {
-        return None;
-    };
-    let TypeRef::Array { element, length } = &parameter.type_ref else {
-        return None;
-    };
-    if body.len() > 128
-        || parameter.is_mut
-        || !matches!(element.as_ref(), TypeRef::Concrete(TypeId::U8))
-        || *length == 0
-        || !f.contexts.is_empty()
-        || f.parent_type.is_some()
-        || f.source_receiver.is_some()
+    // Discard unrelated functions before loading declaration metadata.
+    match f.params.as_slice() {
+        [] if body.len() <= 1024 && matches!(body, [.., I::RethrowException, I::Ret { .. }]) => {}
+        [input]
+            if body.len() <= 128
+                && !input.is_mut
+                && matches!(input.type_ref, TypeRef::Array { .. }) => {}
+        _ => return None,
+    }
+    if !matches!(
+        f.return_type,
+        TypeRef::Array { .. } | TypeRef::Instantiated { .. } | TypeRef::Concrete(_)
+    ) || !f.contexts.is_empty()
+        || !matches!((f.parent_type, f.source_receiver.as_ref()), (None, None))
+            && !matches!((f.parent_type, f.source_receiver.as_ref()),
+                (Some(owner), Some(TypeRef::Concrete(receiver)))
+                if owner == *receiver && module.get_type(owner).is_some()
+                    && f.source_signature.as_ref().is_some_and(|s| !s.is_method()))
         || f.closure_capture_count.is_some()
         || f.is_generic
         || !f.type_params.is_empty()
@@ -201,6 +237,16 @@ pub(super) fn selected(module: &VbcModule, f: &FunctionDescriptor, body: &[I]) -
     {
         return None;
     }
+    if f.params.is_empty() {
+        return local::selected(module, f, body);
+    }
+    let parameter = &f.params[0];
+    let TypeRef::Array { element, length } = &parameter.type_ref else {
+        return None;
+    };
+    if !matches!(element.as_ref(), TypeRef::Concrete(TypeId::U8)) || *length == 0 {
+        return None;
+    }
     let local = |reg: Reg| reg.0 > 0 && reg.0 < f.register_count;
     let checked = body.iter().position(|op| matches!(op, I::ChkRef { .. }))?;
     let (prefix, suffix) = body.split_at(checked.saturating_sub(1));
@@ -216,9 +262,6 @@ pub(super) fn selected(module: &VbcModule, f: &FunctionDescriptor, body: &[I]) -
         ] if local(*dst) => {
             let owner = TypeId(*type_id);
             payload_matches(module, &f.return_type, owner, *tag, &parameter.type_ref)?;
-            if !prefix.is_empty() {
-                guard(module, f, prefix, owner, *tag)?;
-            }
             (Some((*dst, owner, *tag)), tail)
         }
         _ if checked == 0 && f.return_type == parameter.type_ref => (None, body),
@@ -252,7 +295,13 @@ pub(super) fn selected(module: &VbcModule, f: &FunctionDescriptor, body: &[I]) -
     }
     let mut owner = *output;
     let mut shell = variant.map(|(dst, _, _)| dst);
-    for op in transfers {
+    let (straight, alternate) = transfers.split_at(
+        transfers
+            .iter()
+            .position(|op| matches!(op, I::Jmp { .. }))
+            .unwrap_or(transfers.len()),
+    );
+    for op in straight {
         match *op {
             I::Mov { dst, src } if local(dst) && src == owner && Some(dst) != shell => owner = dst,
             I::SetVariantData {
@@ -266,11 +315,27 @@ pub(super) fn selected(module: &VbcModule, f: &FunctionDescriptor, body: &[I]) -
             _ => return None,
         }
     }
-    (owner == *value && shell.is_none()).then_some(ByteCopy {
+    if shell.is_some() {
+        return None;
+    }
+    if !alternate.is_empty() {
+        let (_, ty, tag) = variant?;
+        branch::joined(module, f, body, prefix.len(), alternate, (ty, tag), owner)?;
+    } else {
+        if !prefix.is_empty() {
+            let (_, ty, tag) = variant?;
+            guard(module, f, prefix, ty, tag)?;
+        }
+        if owner != *value {
+            return None;
+        }
+    }
+    Some(ByteCopy {
         target: f.id,
         guarded: !prefix.is_empty(),
         count: *length,
-        deref: body.len() - remaining.len() + 1,
+        source: CopySource::Shared,
+        source_pc: body.len() - remaining.len() + 1,
         raw: *raw,
         output: *output,
         variant: variant.map(|(_, ty, tag)| (ty, tag)),
@@ -290,7 +355,9 @@ impl ArrayStorage {
                 .get_function(function)
                 .is_some_and(|f| f.instructions.as_deref() == Some(body))
         {
-            self.byte_reads.insert(Reg(0), copy.count);
+            if copy.borrowed() {
+                self.byte_reads.insert(Reg(0), copy.count);
+            }
             if copy.guarded {
                 // The prefix was checked by byte_borrows::required. It
                 // contains the only generic accesses in this exact body.
@@ -307,8 +374,14 @@ impl ArrayStorage {
     }
 
     pub(super) fn finish_copy(&mut self, instruction: &I) {
-        if let Some(copy) = self.byte_copy
-            && matches!(instruction, I::CloneTyped { .. })
+        let Some(copy) = self.byte_copy else { return };
+        // The local proof has a unique constructor immediately before
+        // CloneTyped. Only that edge may recover the input across TryBegin.
+        if !copy.borrowed() && matches!(instruction, I::MakeVariantTyped { .. }) {
+            self.stage_copy_source(copy);
+        }
+        if matches!(instruction, I::CloneTyped { dst, src, type_ref: TypeRef::Array { .. } }
+                if copy.raw == *src && copy.output == *dst)
         {
             self.facts.forget(copy.raw);
             self.mark_array(copy.output);

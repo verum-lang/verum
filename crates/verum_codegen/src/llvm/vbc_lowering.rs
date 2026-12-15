@@ -1881,7 +1881,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             self.context, &self.module, vbc_module, &self.native_calls, &native_calls, &sites,
         )?;
         self.native_calls.verify_byte_views(&native_calls)?;
-        self.native_calls.verify_byte_copies(&native_calls)?;
+        self.native_calls.verify_byte_copies(&native_calls, &sites)?;
         self.native_calls.verify_list_uses(vbc_module, &native_calls, list_drops, &sites)?;
 
         // Phase 4: Verify the module
@@ -3042,7 +3042,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
         // decoded instruction offsets, including recovery and comparison branches.
         let flow = InstructionFlow::build(vbc_module, &vbc_func.instructions)?;
         flow.check_context_scopes(&vbc_func.instructions)?;
-        let mut packed_projections = flow.packed_projections(&vbc_func.instructions)?;
+        let (mut packed_projections, projection_slots) = flow.packed_projections(&vbc_func.instructions)?;
         ctx.initialize_array_storage(
             self.array_returns.clone(),
             &mut packed_projections,
@@ -3050,6 +3050,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             &vbc_func.instructions,
             &vbc_func.descriptor.params,
         )?;
+        ctx.array_storage.has_projection_slots = !projection_slots.is_empty();
         ctx.foreign_record_inputs = flow.foreign_record_inputs(vbc_module, &vbc_func.instructions, &vbc_func.descriptor)?;
         let callable_inputs = flow.callable_inputs(vbc_module, &vbc_func.instructions, inputs, places)?;
         let entry_is_jump_target = flow.entry_is_target;
@@ -4938,7 +4939,9 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
         // A speculative byte load is admissible only after every actual use
         // of this exact sealed body has supplied a full shared cell.
         self.native_calls.require_byte_views(llvm_fn, std::mem::take(&mut ctx.array_storage.byte_reads));
-        self.native_calls.require_byte_copies(llvm_fn, std::mem::take(&mut ctx.array_storage.copy_reads));
+        self.native_calls.require_byte_copies(
+            llvm_fn, std::mem::take(&mut ctx.array_storage.copy_reads), projection_slots,
+        );
         self.native_calls.require_list_uses(llvm_fn, std::mem::take(&mut ctx.array_storage.list_uses));
         self.native_calls.capture(func_id, llvm_fn, std::mem::take(&mut ctx.native_calls),
             std::mem::take(&mut ctx.reference_sites));

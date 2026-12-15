@@ -115,7 +115,7 @@ pub(crate) struct NativeCallReceipt<'ctx> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReferenceSiteKind {
     /// A selected direct argument still carries the emitted shared byte cell.
-    WholeByteView { register: verum_vbc::Reg, count: u64 },
+    WholeByteView { register: verum_vbc::Reg, view: super::array_storage::ByteView },
     /// Emitted only after allocating and copying the actual packed bytes.
     OwnedByteCopy(super::array_storage::byte_copies::ByteCopy),
     ListSlotAppend(u16, bool),
@@ -212,7 +212,8 @@ pub(crate) struct NativeCallAuthority<'ctx> {
     next_instance: u32,
     byte_reads: List<(Text, u32, Map<verum_vbc::Reg, u64>)>,
     byte_copies: List<(Text, u32,
-        verum_common::Set<super::vbc_lowering::instruction_flow::copied_arrays::Read>)>,
+        verum_common::Set<super::vbc_lowering::instruction_flow::copied_arrays::Read>,
+        verum_common::Set<(usize, verum_vbc::Reg)>)>,
     list_uses: List<(Text, u32,
         verum_common::Set<super::vbc_lowering::instruction_flow::byte_lists::Obligation>)>,
     receipt_count: usize,

@@ -78,6 +78,16 @@ impl<'ctx> Forwarders<'ctx> {
             {
                 self.0.entry(native).or_default().push(target);
             }
+        } else if let TypeRef::Array { element, length } = &f.return_type
+            && **element == TypeRef::Concrete(TypeId::U8)
+            && *length > 0
+            && let [init @ .., I::Ret { value }] = body
+            && super::byte_copies::private_bytes(init, f.register_count, *value, *length).is_some()
+        {
+            // A layout summary alone permits calls and other observable
+            // operations. Only the closed initializer can run between two
+            // borrows without invalidating the first one.
+            returns.literal_bytes.insert(target, f.id);
         } else if let Some(fact) = counted_builder(module, f, body) {
             returns.arrays.insert(target, fact);
             returns.fresh_packed.insert(target);

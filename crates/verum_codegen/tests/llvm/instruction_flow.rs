@@ -237,7 +237,7 @@ fn array_projections_require_one_live_allocation_on_every_path() {
         let pc = body.len();
         body.push(read(register));
         body.push(I::RetV);
-        flow(&body).unwrap().packed_projections(&body).unwrap().get(&pc).copied()
+        flow(&body).unwrap().packed_projections(&body).unwrap().0.get(&pc).copied()
     };
     let geometry = ArrayResultFact::Packed { width: 4, float: false, count: 7 };
     let addressed = |local| I::LocalStorage {
@@ -303,6 +303,42 @@ fn array_projections_require_one_live_allocation_on_every_path() {
 }
 
 #[test]
+fn a_reused_byte_allocation_requires_the_actual_private_receiver_slot() {
+    use verum_vbc::instruction::{CbgrSubOpcode, MemSubOpcode, RegRange};
+    let call = |count| I::CallM {
+        dst: Reg(0), receiver: Reg(7), method_id: 31, args: RegRange::new(Reg(7), count),
+    };
+    let mut body = [
+        call(0),
+        I::DropRef { src: Reg(7) },
+        I::LoadI { dst: Reg(1), value: 4 },
+        I::LoadI { dst: Reg(2), value: 0 },
+        I::MemExtended { sub_op: MemSubOpcode::NewByteArray.to_byte(), operands: vec![7, 1, 2] },
+        I::Mov { dst: Reg(9), src: Reg(7) },
+        I::IterNext { dst: Reg(6), has_next: Reg(12), iter: Reg(3) },
+        I::CbgrExtended { sub_op: CbgrSubOpcode::RefSlice.to_byte(), operands: vec![15, 9, 2, 1, 1, 1] },
+        I::RetV,
+    ];
+    let (inputs, slots) = flow(&body).unwrap().packed_projections(&body).unwrap();
+    assert!(inputs[&7].1.is_some());
+    assert_eq!(slots.len(), 1);
+    assert!(slots.contains(&(0, Reg(7))));
+    for (pc, changed) in [
+        (0, call(1)), // independently passed as an argument
+        (1, I::Ref { dst: Reg(5), src: Reg(7) }),
+        (6, call(0)), // reached the new allocation
+        (6, I::IterNext { dst: Reg(9), has_next: Reg(12), iter: Reg(3) }),
+        (6, I::IterNext { dst: Reg(6), has_next: Reg(9), iter: Reg(3) }),
+    ] {
+        let old = std::mem::replace(&mut body[pc], changed);
+        let (inputs, slots) = flow(&body).unwrap().packed_projections(&body).unwrap();
+        assert!(inputs.get(&7).is_none_or(|(_, shape)| shape.is_none()), "{body:?}");
+        assert!(slots.is_empty());
+        body[pc] = old;
+    }
+}
+
+#[test]
 fn a_rethrow_only_owner_cleanup_preserves_the_normal_packed_projection() {
     use verum_vbc::{TypeId, TypeRef, array_storage::ArrayResultFact, instruction::{CbgrSubOpcode, MemSubOpcode}};
     let mut body = [
@@ -316,10 +352,10 @@ fn a_rethrow_only_owner_cleanup_preserves_the_normal_packed_projection() {
         I::DropTyped { src: Reg(5), type_ref: TypeRef::Concrete(TypeId::TEXT) },
         I::RethrowException,
     ];
-    let known = flow(&body).unwrap().packed_projections(&body).unwrap();
+    let known = flow(&body).unwrap().packed_projections(&body).unwrap().0;
     assert_eq!(known.get(&4), Some(&(Reg(3), Some(ArrayResultFact::Packed { width: 1, float: false, count: 7 }))));
     body[8] = I::RetV;
-    assert!(flow(&body).unwrap().packed_projections(&body).unwrap().is_empty());
+    assert!(flow(&body).unwrap().packed_projections(&body).unwrap().0.is_empty());
 }
 
 #[test]
@@ -364,7 +400,7 @@ fn an_opaque_operation_only_blocks_projections_it_can_reach() {
         ]);
         body.extend_from_slice(tail);
         body.push(I::RetV);
-        flow(&body).unwrap().packed_projections(&body).unwrap()
+        flow(&body).unwrap().packed_projections(&body).unwrap().0
     };
     let known = inputs(&[project.clone(), opaque.clone(), project.clone()]);
     let bytes = ArrayResultFact::Packed { width: 1, float: false, count: 4 };

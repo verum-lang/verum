@@ -1,5 +1,5 @@
 //! Recheck every selected copy use after reference adaptation.
-use super::{NativeCallAuthority, NativeCallReceipt, ReferenceSiteKind, ResultView};
+use super::{NativeCallAuthority, NativeCallReceipt, ReferenceSite, ReferenceSiteKind, ResultView};
 use crate::llvm::{error::LlvmLoweringError, vbc_lowering::instruction_flow::copied_arrays::Read};
 use verum_common::{List, Map, Set, Text};
 use verum_llvm::values::{AsValueRef, FunctionValue};
@@ -9,16 +9,20 @@ impl<'ctx> NativeCallAuthority<'ctx> {
         &mut self,
         function: FunctionValue<'ctx>,
         reads: Set<Read>,
+        mut receivers: Set<(usize, verum_vbc::Reg)>,
     ) {
-        if !reads.is_empty() {
+        if !reads.is_empty() || !receivers.is_empty() {
+            receivers.extend(reads.iter().filter_map(|read| read.receiver));
             let name: Text = function.get_name().to_string_lossy().as_ref().into();
-            self.byte_copies.push((name, self.next_instance, reads));
+            self.byte_copies
+                .push((name, self.next_instance, reads, receivers));
         }
     }
 
     pub(in crate::llvm) fn verify_byte_copies(
         &self,
         calls: &Map<u32, List<(u32, NativeCallReceipt<'ctx>)>>,
+        sites: &Map<u32, List<ReferenceSite<'ctx>>>,
     ) -> crate::llvm::Result<()> {
         if self.byte_copies.is_empty() {
             return Ok(());
@@ -29,7 +33,24 @@ impl<'ctx> NativeCallAuthority<'ctx> {
             .map(|body| (body.instance, body))
             .collect();
         let mut remaining = 262_144usize;
-        for (name, instance, uses) in &self.byte_copies {
+        for (name, instance, uses, receivers) in &self.byte_copies {
+            for &(pc, register) in receivers {
+                let fail = |why: &str| {
+                    LlvmLoweringError::UnprovenArrayStorage(
+                    format!("{name} at VBC instruction {pc}: reused byte-array slot r{} is not private ({why})", register.0).into()
+                )
+                };
+                let caller = self
+                    .bodies
+                    .get(name)
+                    .filter(|f| f.instance == *instance)
+                    .ok_or_else(|| fail("stale body"))?;
+                let live = sites
+                    .get(instance)
+                    .ok_or_else(|| fail("missing observations"))?;
+                Self::private_receiver_slot(caller.function, live, pc, register, &mut remaining)
+                    .map_err(fail)?;
+            }
             for read in uses {
                 let fail = || {
                     LlvmLoweringError::UnprovenArrayStorage(
@@ -58,7 +79,7 @@ impl<'ctx> NativeCallAuthority<'ctx> {
                     || edge.call.get_called_fn_value() != Some(target.function)
                     || edge.result.map(|word| word.as_value_ref()) != Some(edge.call.as_value_ref())
                     || !target.reference_sites.iter().any(|site| {
-                        site.instruction == read.copy.deref + 1
+                        site.instruction == read.copy.source_pc + 1
                             && site.kind == ReferenceSiteKind::OwnedByteCopy(read.copy)
                     })
                 {

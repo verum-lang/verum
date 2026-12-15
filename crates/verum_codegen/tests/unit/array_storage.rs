@@ -882,7 +882,7 @@ fn mixed_list_fallback_cannot_revive_a_rejected_final_access() {
             I::RetV,
         ];
         let flow = InstructionFlow::build(&module, &body).unwrap();
-        let mut inputs = flow.packed_projections(&body).unwrap();
+        let mut inputs = flow.packed_projections(&body).unwrap().0;
         let mut storage = ArrayStorage::for_body(&body, &[]);
         storage
             .classify_inputs(&flow, &body, &[], &mut inputs, |_, _| None)
@@ -976,7 +976,7 @@ fn fresh_table_results_and_byte_list_loans_do_not_share_authority() {
     };
     let classify = |body: &[I]| {
         let flow = InstructionFlow::build(&module, body).unwrap();
-        let mut inputs = flow.packed_projections(body).unwrap();
+        let mut inputs = flow.packed_projections(body).unwrap().0;
         let mut storage = ArrayStorage::for_body(body, &[]);
         storage
             .classify_inputs(&flow, body, &[], &mut inputs, |id, arity| {
@@ -1144,7 +1144,7 @@ fn private_typed_tables_do_not_change_the_carriers_of_loop_inputs() {
         ];
         if let Some((pc, op)) = edit { body[pc] = op; }
         let flow = InstructionFlow::build(&module, &body)?;
-        let mut inputs = flow.packed_projections(&body)?;
+        let mut inputs = flow.packed_projections(&body)?.0;
         let mut storage = ArrayStorage::for_body(&body, &params);
         storage.classify_inputs(&flow, &body, &params, &mut inputs, |_, _| None)?;
         storage.check_parameters(&params)?;
@@ -1214,15 +1214,15 @@ fn shared_byte_copy_has_one_borrowed_input_and_one_owned_result() {
     assert_eq!(proof.byte_reads.get(&Reg(0)), Some(&4));
     for (pc, instruction) in code.iter().enumerate() {
         proof.begin_instruction(instruction);
-        if pc == copy.deref {
+        if pc == copy.source_pc {
             proof.stage_copy_source(copy);
         }
         proof.finish_instruction(instruction).unwrap();
-        if pc == copy.deref {
+        if pc == copy.source_pc {
             assert_eq!(proof.get(copy.raw), Some(copy.fact()));
             assert!(!proof.is_array(copy.raw));
         }
-        if pc == copy.deref + 1 {
+        if pc == copy.source_pc + 1 {
             assert_eq!(proof.get(copy.raw), None);
             assert_eq!(proof.get(copy.output), Some(copy.fact()));
             assert!(proof.is_array(copy.output));
@@ -1237,17 +1237,17 @@ fn shared_byte_copy_has_one_borrowed_input_and_one_owned_result() {
         },
     };
     for (index, changed) in [
-        (copy.deref - 1, I::Nop),
+        (copy.source_pc - 1, I::Nop),
         (
-            copy.deref,
+            copy.source_pc,
             I::Deref {
                 dst: copy.raw,
                 ref_reg: copy.output,
             },
         ),
-        (copy.deref + 1, clone(Reg(0), TypeId::U8, 4)),
-        (copy.deref + 1, clone(copy.raw, TypeId::U8, 5)),
-        (copy.deref + 1, clone(copy.raw, TypeId::U16, 4)),
+        (copy.source_pc + 1, clone(Reg(0), TypeId::U8, 4)),
+        (copy.source_pc + 1, clone(copy.raw, TypeId::U8, 5)),
+        (copy.source_pc + 1, clone(copy.raw, TypeId::U16, 4)),
         (code.len() - 1, I::Ret { value: copy.raw }),
         (code.len() - 1, I::Ret { value: Reg(0) }),
     ] {
@@ -1279,7 +1279,8 @@ fn copied_byte_inputs_do_not_merge_equal_layouts_from_distinct_owners() {
             (id < 2 && argc == 1).then_some(SelectedContainer::ByteCopy(byte_copies::ByteCopy {
                 target: FunctionId(id),
                 count: 4,
-                deref: 1,
+                source: byte_copies::CopySource::Shared,
+                source_pc: 1,
                 guarded: false,
                 raw: Reg(1),
                 output: Reg(2),
@@ -1351,4 +1352,86 @@ fn copied_byte_inputs_do_not_merge_equal_layouts_from_distinct_owners() {
         value: 0,
     };
     assert!(inspect(&looping).is_none());
+}
+
+#[test]
+fn selected_byte_initializer_survives_only_local_bounds_setup() {
+    use verum_vbc::instruction::{Instruction as I, RegRange};
+    let fact = ArrayResultFact::Packed {
+        width: 1,
+        float: false,
+        count: 4,
+    };
+    for scenario in [
+        "whole",
+        "short",
+        "skipped",
+        "unrecorded",
+        "changed",
+        "move",
+        "call",
+        "overwrite",
+    ] {
+        let mut proof = ArrayStorage::default();
+        let literal = ByteInitializer {
+            instruction: 0, target: verum_vbc::FunctionId(7), destination: Reg(1),
+        };
+        let original = ByteView { count: 4, initializer: None };
+        proof.byte_views.insert(Reg(5), original);
+        let producer = I::Call {
+            dst: Reg(1),
+            func_id: 7,
+            args: RegRange::new(Reg(0), 0),
+        };
+        proof.begin_instruction(&producer);
+        proof.call_result(Reg(1), Some(fact)).unwrap();
+        if scenario != "unrecorded" {
+            proof.returned_bytes = Some(literal);
+        }
+        proof.finish_instruction(&producer).unwrap();
+        if scenario == "skipped" {
+            proof.enter_block(&I::Jmp { offset: 1 });
+        }
+        let mut emit = |instruction| {
+            proof.begin_instruction(&instruction);
+            proof.finish_instruction(&instruction).unwrap();
+        };
+        match scenario {
+            "changed" => emit(I::LoadI {
+                dst: Reg(1),
+                value: 9,
+            }),
+            "move" => emit(I::Mov {
+                dst: Reg(1),
+                src: Reg(0),
+            }),
+            "call" => emit(producer.clone()),
+            "overwrite" => emit(I::LoadI {
+                dst: Reg(5),
+                value: 0,
+            }),
+            _ => {}
+        }
+        emit(I::LoadSmallI {
+            dst: Reg(2),
+            value: 0,
+        });
+        emit(I::LoadI {
+            dst: Reg(3),
+            value: if scenario == "short" { 3 } else { 4 },
+        });
+        proof.observe_byte_view(Reg(4), Reg(1), Reg(2), Reg(3));
+        assert_eq!(
+            proof.byte_views.get(&Reg(4)).copied(),
+            matches!(scenario, "whole" | "overwrite").then_some(ByteView {
+                count: 4, initializer: Some(literal)
+            }),
+            "{scenario}"
+        );
+        assert_eq!(
+            proof.byte_views.get(&Reg(5)).copied(),
+            matches!(scenario, "whole" | "short" | "changed" | "move").then_some(original),
+            "{scenario}"
+        );
+    }
 }

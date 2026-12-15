@@ -6,7 +6,9 @@ use super::{Edges, InstructionFlow};
 use crate::llvm::{
     Result,
     array_storage::{
-        ContainerInputs, SelectedContainer, byte_copies::ByteCopy, operands::Operands,
+        ContainerInputs, SelectedContainer,
+        byte_copies::ByteCopy,
+        operands::{Assignment, Operands},
     },
 };
 use verum_common::{List, Map, Maybe, Set};
@@ -18,6 +20,9 @@ pub(in crate::llvm) struct Read {
     pub dst: Reg,
     pub copy: ByteCopy,
     pub projection: Maybe<(usize, Reg)>,
+    /// A slot reused from a method receiver must remain a private alloca
+    /// after all call adaptations. The actual allocation is checked once.
+    pub receiver: Maybe<(usize, Reg)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -61,12 +66,13 @@ impl State {
                 dst,
                 copy,
                 projection: None,
+                receiver: None,
             },
             aliases,
         }
     }
 
-    fn step(&mut self, pc: usize, body: &[I], incoming: &[u8]) -> Maybe<()> {
+    fn step(&mut self, pc: usize, body: &[I], incoming: &[u8], slots: &Slots) -> Maybe<()> {
         let op = &body[pc];
         let tracked = |reg: &Reg| self.aliases.contains_key(reg);
         let mut issued = None;
@@ -119,15 +125,57 @@ impl State {
             {
                 return Some(());
             }
-            I::Jmp { .. } | I::Nop => return Some(()),
-            I::MemExtended { sub_op, .. } if *sub_op == MemSubOpcode::ByteArrayStore.to_byte() => {
-                // A store through the original allocation is precisely
-                // why the result must have a separate owning allocation.
+            // propagate drops the state on the exceptional edge. A normal
+            // loop over a local iterator can still read the same fresh copy.
+            I::Jmp { .. } | I::Nop | I::TryBegin { .. } | I::TryEnd => return Some(()),
+            I::MemExtended { sub_op, .. }
+                if *sub_op != MemSubOpcode::ByteArrayStore.to_byte()
+                    && *sub_op != MemSubOpcode::ByteArrayLoad.to_byte() =>
+            {
+                return None;
+            }
+            I::MemExtended { .. }
+            | I::BinaryI { .. }
+            | I::New { .. }
+            | I::SetF { .. }
+            | I::IterNew { .. }
+            | I::IterNext { .. }
+            | I::BindMethodReceiver { .. }
+            | I::Call { .. }
+            | I::CallM { .. }
+            | I::GetVariantData { .. }
+            | I::IsVar { .. }
+            | I::DropRef { .. } => {
+                // A local comparison or loop may touch the original array,
+                // but must never expose the copy, its shell or an alias. In
+                // particular, a slot addressed earlier is not private.
                 let roles = Operands::decode(op)?;
-                if tracked(&roles.packed_base?) || roles.escapes.iter().any(tracked) {
+                if roles.packed_base.as_ref().is_some_and(tracked)
+                    || roles.escapes.iter().any(tracked)
+                    || self.aliases.keys().any(|r| slots.exposed.contains(r))
+                {
                     return None;
                 }
-                return Some(());
+                for reg in self.aliases.keys() {
+                    if let Some(&site) = slots.receivers.get(reg) {
+                        let cell = (site, *reg);
+                        if self.read.receiver.is_some_and(|old| old != cell) {
+                            return None;
+                        }
+                        self.read.receiver = Some(cell);
+                    }
+                }
+                match roles.assignment {
+                    Assignment::None => return Some(()),
+                    Assignment::Overwrite(dst) if !tracked(&dst) => dst,
+                    Assignment::OverwritePair(a, b) if !tracked(&a) && !tracked(&b) => {
+                        return Some(());
+                    }
+                    Assignment::OverwriteRange(range) if !range.iter().any(|dst| tracked(&dst)) => {
+                        return Some(());
+                    }
+                    _ => return None,
+                }
             }
             _ => return None,
         };
@@ -136,6 +184,33 @@ impl State {
             self.aliases.insert(dst, role);
         }
         (!self.aliases.is_empty() && self.aliases.len() <= 32).then_some(())
+    }
+}
+
+#[derive(Default)]
+struct Slots {
+    receivers: Map<Reg, usize>,
+    exposed: Set<Reg>,
+}
+
+impl Slots {
+    fn of(body: &[I]) -> Maybe<Self> {
+        let mut slots = Self::default();
+        for (pc, op) in body.iter().enumerate() {
+            if let I::CallM { receiver, args, .. } = op {
+                slots.receivers.entry(*receiver).or_insert(pc);
+                // A receiver also appearing in the argument range is exposed.
+                args.start
+                    .0
+                    .checked_add(u16::from(args.count.saturating_sub(1)))?;
+                slots.exposed.extend(args.iter());
+            } else if let Some(roles) = Operands::decode(op)
+                && roles.takes_places
+            {
+                slots.exposed.extend(roles.escapes);
+            }
+        }
+        Some(slots)
     }
 }
 
@@ -153,7 +228,7 @@ impl InstructionFlow {
             if let I::Call { dst, func_id, args } = op
                 && let Some(SelectedContainer::ByteCopy(copy)) = selected(*func_id, args.count)
             {
-                if args.count != 1 || copies.len() >= 32 {
+                if args.count != u8::from(copy.borrowed()) || copies.len() >= 32 {
                     return Ok(None);
                 }
                 copies.insert(pc, (*dst, copy));
@@ -162,6 +237,9 @@ impl InstructionFlow {
         if copies.is_empty() {
             return Ok(None);
         }
+        let Some(slots) = Slots::of(body) else {
+            return Ok(None);
+        };
         let mut incoming = List::new();
         if copies.values().any(|(_, copy)| copy.guarded) {
             incoming = List::from_elem(0u8, body.len() + 1);
@@ -187,7 +265,7 @@ impl InstructionFlow {
                     }
                     let access = matches!(op, I::GetE { .. } | I::SetE { .. } | I::Len { .. });
                     if let Some(active) = state.as_mut()
-                        && active.step(pc, body, &incoming).is_some()
+                        && active.step(pc, body, &incoming, &slots).is_some()
                     {
                         if let I::GetE { arr, .. } = op {
                             inputs.insert(pc, (*arr, Some(active.read.copy.fact())));

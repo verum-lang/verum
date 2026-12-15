@@ -12,6 +12,7 @@ pub(in crate::llvm) enum Assignment {
     None,
     Overwrite(Reg),
     OverwriteRange(RegRange),
+    OverwritePair(Reg, Reg),
     Move(Reg, Reg),
     Allocate(Reg),
 }
@@ -32,6 +33,7 @@ impl Operands {
             Assignment::None => false,
             Assignment::Overwrite(dst) | Assignment::Allocate(dst) => inputs.contains(&dst),
             Assignment::OverwriteRange(range) => range.iter().any(|dst| inputs.contains(&dst)),
+            Assignment::OverwritePair(a, b) => inputs.contains(&a) || inputs.contains(&b),
             Assignment::Move(dst, src) => inputs.contains(&dst) || inputs.contains(&src),
         };
         !writes_input
@@ -86,9 +88,17 @@ impl Operands {
             I::CloneTyped { dst, src, .. }
             | I::UnaryI { dst, src, .. }
             | I::Not { dst, src }
+            | I::CvtBI { dst, src }
+            | I::IterNew { dst, iterable: src }
             | I::CvtToI { dst, src } => {
                 escapes.push(*src);
                 Overwrite(*dst)
+            }
+            // The iterator element and availability flag are separately
+            // allocated registers. No interval between them is written.
+            I::IterNext { dst, has_next, iter } if dst != has_next => {
+                escapes.push(*iter);
+                OverwritePair(*dst, *has_next)
             }
             I::LocalStorage { local, .. } => {
                 // A stable address-taken cell exposes its own aliases. Other

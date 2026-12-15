@@ -1,6 +1,6 @@
 //! Final admission of deferred private byte-view reads. A stale callee,
 //! an unrecorded caller or a changed argument invalidates the whole proof.
-use super::{NativeCallAuthority, NativeCallReceipt, ReferenceSiteKind};
+use super::{NativeCallAuthority, NativeCallReceipt, ReferenceSiteKind, ResultView};
 use crate::llvm::{error::LlvmLoweringError, return_representation::all_uses_are_calls};
 use verum_common::{List, Map, Set, Text};
 use verum_llvm::values::{AsValueRef, FunctionValue, InstructionValue};
@@ -47,8 +47,25 @@ impl<'ctx> NativeCallAuthority<'ctx> {
             .filter(|b| suppliers.contains(&b.instance))
         {
             for site in &body.reference_sites {
-                if let ReferenceSiteKind::WholeByteView { register, count } = site.kind {
-                    proven.insert((body.instance, site.instruction, register), count);
+                if let ReferenceSiteKind::WholeByteView { register, view } = site.kind {
+                    proven.insert((body.instance, site.instruction, register), view);
+                }
+            }
+        }
+        // A literal result is an additional native edge, not a register
+        // annotation. Index the sealed edges once. Missing or duplicated
+        // calls cannot explain an initializer even when their widths agree.
+        let mut producers = Map::new();
+        if proven.values().any(|view| view.initializer.is_some()) {
+            let by_id: Map<_, _> = self.bodies.values().map(|b| (b.instance, b)).collect();
+            for supplier in suppliers {
+                if let Some(edges) = calls.get(&supplier) {
+                    for (callee, edge) in edges {
+                        producers
+                            .entry((supplier, edge.instruction))
+                            .and_modify(|unique| *unique = None)
+                            .or_insert_with(|| by_id.get(callee).map(|target| (*target, edge)));
+                    }
                 }
             }
         }
@@ -88,8 +105,28 @@ impl<'ctx> NativeCallAuthority<'ctx> {
                         return Err(fail());
                     }
                     let source = arg.carrier_register().ok_or_else(fail)?;
-                    if proven.get(&(caller, receipt.instruction, source)) != Some(count) {
+                    let view = proven
+                        .get(&(caller, receipt.instruction, source))
+                        .ok_or_else(fail)?;
+                    if view.count != *count {
                         return Err(fail());
+                    }
+                    if let Some(producer) = view.initializer {
+                        let &(target, edge) = producers
+                            .get(&(caller, producer.instruction))
+                            .and_then(|edge| edge.as_ref())
+                            .ok_or_else(fail)?;
+                        if producer.instruction >= receipt.instruction
+                            || target.declaration != producer.target
+                            || edge.destination != producer.destination.0
+                            || !edge.arguments.is_empty()
+                            || edge.result_view != ResultView::Word
+                            || edge.call.get_called_fn_value() != Some(target.function)
+                            || edge.result.map(|r| r.as_value_ref())
+                                != Some(edge.call.as_value_ref())
+                        {
+                            return Err(fail());
+                        }
                     }
                 }
             }

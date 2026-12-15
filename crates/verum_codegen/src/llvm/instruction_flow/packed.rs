@@ -63,18 +63,20 @@ impl InstructionFlow {
     pub(in crate::llvm) fn packed_projections(
         &self,
         body: &[I],
-    ) -> Result<Map<usize, (Reg, Maybe<ArrayResultFact>)>> {
+    ) -> Result<(ContainerInputs, Set<(usize, Reg)>)> {
         let mut inputs = Map::new();
         if body.len() > 4096 || !body.iter().any(|op| matches!(op, I::CbgrExtended { sub_op, .. }
             if CbgrSubOpcode::from_byte(*sub_op) == Some(CbgrSubOpcode::RefSlice)))
             || !body.iter().any(|op| matches!(op, I::MemExtended { sub_op, .. }
                 if matches!(MemSubOpcode::from_byte(*sub_op), Some(MemSubOpcode::NewByteArray | MemSubOpcode::NewTypedArray)))) {
-            return Ok(inputs);
+            return Ok((inputs, Set::new()));
         }
         let mut operations = List::with_capacity(body.len());
         let mut allocations = Map::new();
         let mut shapes = List::new();
         let mut exposed = Set::new();
+        let mut receivers = Map::new();
+        let mut obligations = Map::new();
         let mut local = ArrayResultFacts::default();
         let cleanups = super::unwind_cleanup_ranges(body);
         for (pc, op) in body.iter().enumerate() {
@@ -105,12 +107,19 @@ impl InstructionFlow {
             local.observe(op);
             if let Assignment::Allocate(dst) = operands.assignment {
                 if shapes.len() >= u16::BITS as usize {
-                    return Ok(inputs);
+                    return Ok((inputs, Set::new()));
                 }
                 allocations.insert(pc, 1u16 << shapes.len());
-                shapes.push(local.get(dst));
+                let prior = receivers.get(&dst).copied().map(|site| (site, dst));
+                shapes.push((local.get(dst), prior));
             }
-            if operands.takes_places {
+            if let I::CallM { receiver, args, .. } = op {
+                // A previous method receiver is the only address exposure
+                // that can be disproved from the final LLVM alloca. Passing
+                // the same register among the arguments remains an escape.
+                receivers.entry(*receiver).or_insert(pc);
+                exposed.extend(args.iter());
+            } else if operands.takes_places {
                 exposed.extend(operands.escapes.iter().copied());
             }
             operations.push(Some(operands));
@@ -129,12 +138,17 @@ impl InstructionFlow {
                         // Retract a tentative result if a later predecessor
                         // reaches this block through an opaque instruction.
                         inputs.remove(&pc);
+                        obligations.remove(&pc);
                         continue;
                     };
                     if let Some(source) = op.projection {
+                        obligations.remove(&pc);
                         if let Some(origin) = slots.get(&source) {
-                            let shape = origin.exact.checked_ilog2()
-                                .and_then(|site| shapes[site as usize]);
+                            let (shape, prior) = origin.exact.checked_ilog2()
+                                .map(|site| shapes[site as usize]).unwrap_or_default();
+                            if shape.is_some() && let Some(slot) = prior {
+                                obligations.insert(pc, slot);
+                            }
                             inputs.insert(pc, (source, shape));
                         } else {
                             inputs.remove(&pc);
@@ -150,6 +164,11 @@ impl InstructionFlow {
                         Assignment::None => continue,
                         Assignment::OverwriteRange(range) => {
                             for dst in range.iter() { slots.remove(&dst); }
+                            continue;
+                        }
+                        Assignment::OverwritePair(a, b) => {
+                            slots.remove(&a);
+                            slots.remove(&b);
                             continue;
                         }
                         Assignment::Overwrite(dst) => (dst, Origins::default()),
@@ -174,7 +193,12 @@ impl InstructionFlow {
                         slots.remove(&dst);
                     } else {
                         slots.insert(dst, value);
-                        if exposed.contains(&dst) {
+                        let reused = receivers.contains_key(&dst);
+                        let fresh = matches!(op.assignment, Assignment::Allocate(_))
+                            && matches!(body[pc], I::MemExtended { sub_op, .. }
+                                if sub_op == MemSubOpcode::NewByteArray.to_byte())
+                            && receivers.get(&dst).is_some_and(|site| *site < pc);
+                        if exposed.contains(&dst) || (reused && !fresh) {
                             invalidate(slots, value.possible);
                         }
                     }
@@ -189,7 +213,7 @@ impl InstructionFlow {
                 (None, _) => false,
             },
         )?;
-        Ok(inputs)
+        Ok((inputs, obligations.values().copied().collect()))
     }
 }
 
