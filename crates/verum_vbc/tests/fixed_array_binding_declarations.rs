@@ -69,6 +69,86 @@ fn nonconstant_byte_array_repeats_keep_the_selected_array() {
     );
 }
 #[test]
+fn user_byte_array_factory_runs_even_when_named_zeroed() {
+    execute(
+        r#"
+        fn zeroed(calls: &mut Int) -> [Byte; 2] {
+            *calls = *calls + 1;
+            [7_u8, 9_u8]
+        }
+        fn main() -> Int {
+            let mut calls = 0;
+            let bytes: [Byte; 2] = zeroed(&mut calls);
+            assert(calls == 1);
+            assert(bytes[0] == 7_u8);
+            bytes[1] as Int + 64
+        }
+    "#,
+    );
+}
+
+#[test]
+fn nullary_and_qualified_byte_array_factories_keep_their_bodies() {
+    execute(
+        r#"
+        fn uninit() -> [Byte; 2] {
+            let bytes: [Byte; 2] = [33_u8; 2];
+            bytes
+        }
+        type Factory is {};
+        implement Factory {
+            fn zeroed() -> [Byte; 2] { [40_u8; 2] }
+        }
+        fn main() -> Int {
+            let first: [Byte; 2] = uninit();
+            let second: [Byte; 2] = Factory.zeroed();
+            first[1] as Int + second[0] as Int
+        }
+    "#,
+    );
+}
+
+#[test]
+fn byte_array_storage_follows_the_selected_registry_operation() {
+    execute(
+        r#"
+        @intrinsic("zeroed") unsafe fn cleared() -> [Byte; 2];
+        @intrinsic("uninit") unsafe fn reserve() -> [Byte; 2];
+        fn main() -> Int {
+            let initial: [Byte; 2] = unsafe { cleared() };
+            let mut scratch: [Byte; 2] = unsafe { reserve() };
+            scratch[0] = 37_u8;
+            scratch[1] = 36_u8;
+            assert(initial[0] == 0_u8);
+            assert(initial[1] == 0_u8);
+            scratch[0] as Int + scratch[1] as Int
+        }
+    "#,
+    );
+}
+
+#[test]
+fn byte_array_intrinsic_cannot_discard_an_extra_argument() {
+    use verum_vbc::codegen::CodegenErrorKind;
+    let error = compile(
+        r#"fn invalid() -> [Byte; 2] { @intrinsic("zeroed", 1) }
+           fn main() -> Int { 73 }"#,
+    )
+    .expect_err("a zero-operand initializer cannot discard an argument");
+    assert!(
+        matches!(
+            error.kind,
+            CodegenErrorKind::WrongArgumentCount {
+                expected: 0,
+                found: 1,
+                ..
+            }
+        ),
+        "{error}"
+    );
+}
+
+#[test]
 fn annotated_wide_array_repeats_keep_the_selected_array() {
     execute("fn main()->Int {let data:[Int;4]=[73;4]; let part=&data[..]; part[3]}");
 }

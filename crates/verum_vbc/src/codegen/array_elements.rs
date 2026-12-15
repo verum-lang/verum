@@ -42,7 +42,7 @@ impl VbcCodegen {
         let size = self.ctx.alloc_temp();
         self.ctx.emit(Instruction::LoadI { dst: size, value: count as i64 });
         let packed = crate::array_storage::PackedElement { width: 1, float: false };
-        let result = self.emit_packed_array_alloc(packed, size, Some(array))?;
+        let result = self.emit_packed_array_alloc(packed, size, array)?;
         self.ctx.free_temp(size);
         Ok(Some(result))
     }
@@ -61,40 +61,49 @@ impl VbcCodegen {
 
     /// Packed locals, constants and field literals share one initializer.
     /// Evaluate the repeat seed exactly once, including for zero-length arrays.
-    /// Only an explicit zero allocation or positional stores start with zero.
     pub(super) fn emit_packed_array_alloc(
         &mut self,
         packed: crate::array_storage::PackedElement,
         count: Reg,
-        literal: Maybe<&verum_ast::ArrayExpr>,
+        literal: &verum_ast::ArrayExpr,
     ) -> super::CodegenResult<Reg> {
         use super::error::CodegenOptionExt;
         use verum_ast::ArrayExpr;
 
         let result = self.ctx.alloc_temp();
-        if let Some(ArrayExpr::Repeat { value, .. }) = literal {
-            let seed = self.compile_expr(value)?.or_internal("packed array seed has no value")?;
-            self.emit_packed_broadcast(result, count, seed, packed.format())?;
-            self.ctx.free_temp(seed);
-            return Ok(result);
-        }
-
-        let typed = packed.width != 1;
-        let zero = self.ctx.alloc_temp();
-        self.ctx.emit(Instruction::LoadI { dst: zero, value: 0 });
-        self.emit_packed_allocation(result, count, zero, typed.then_some(packed.format()));
-        self.ctx.free_temp(zero);
-        if let Some(ArrayExpr::List(elements)) = literal {
-            for (position, element) in elements.iter().enumerate() {
-                let value = self.compile_expr(element)?.or_internal("packed array element has no value")?;
-                let index = self.ctx.alloc_temp();
-                self.ctx.emit(Instruction::LoadI { dst: index, value: position as i64 });
-                self.emit_packed_store(result, index, value, typed.then_some(packed.width as u8));
-                self.ctx.free_temp(index);
-                self.ctx.free_temp(value);
+        match literal {
+            ArrayExpr::Repeat { value, .. } => {
+                let seed = self.compile_expr(value)?.or_internal("packed array seed has no value")?;
+                self.emit_packed_broadcast(result, count, seed, packed.format())?;
+                self.ctx.free_temp(seed);
+            }
+            ArrayExpr::List(elements) => {
+                self.emit_zeroed_packed_allocation(result, count, packed);
+                let width = (packed.width != 1).then_some(packed.width as u8);
+                for (position, element) in elements.iter().enumerate() {
+                    let value = self.compile_expr(element)?.or_internal("packed array element has no value")?;
+                    let index = self.ctx.alloc_temp();
+                    self.ctx.emit(Instruction::LoadI { dst: index, value: position as i64 });
+                    self.emit_packed_store(result, index, value, width);
+                    self.ctx.free_temp(index);
+                    self.ctx.free_temp(value);
+                }
             }
         }
         Ok(result)
+    }
+
+    pub(super) fn emit_zeroed_packed_allocation(
+        &mut self,
+        dst: Reg,
+        count: Reg,
+        packed: crate::array_storage::PackedElement,
+    ) {
+        let zero = self.ctx.alloc_temp();
+        self.ctx.emit(Instruction::LoadI { dst: zero, value: 0 });
+        let format = (packed.width != 1).then_some(packed.format());
+        self.emit_packed_allocation(dst, count, zero, format);
+        self.ctx.free_temp(zero);
     }
 
     /// Packed allocations put a typed element format before the initial value.

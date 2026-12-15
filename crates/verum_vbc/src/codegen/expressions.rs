@@ -26847,7 +26847,7 @@ impl VbcCodegen {
             }
         };
         let packed = crate::array_storage::PackedElement { width: elem_size, float: is_float };
-        let result = self.emit_packed_array_alloc(packed, count_reg, Some(array))?;
+        let result = self.emit_packed_array_alloc(packed, count_reg, array)?;
         self.ctx.free_temp(count_reg);
         Ok(Some(result))
     }
@@ -37651,12 +37651,14 @@ impl VbcCodegen {
         type_args: &[verum_ast::ty::GenericArg],
         receiver: Option<&crate::types::TypeRef>,
     ) -> CodegenResult<Option<Reg>> {
+        use crate::intrinsics::registry::{CodegenStrategy, InlineSequenceId};
         let shape = if matches!(intrinsic.intrinsic.strategy,
-            crate::intrinsics::registry::CodegenStrategy::FixedArraySplat
-                | crate::intrinsics::registry::CodegenStrategy::ScalarBitcast
-                | crate::intrinsics::registry::CodegenStrategy::BoundedInteger(_)
-                | crate::intrinsics::registry::CodegenStrategy::Exp10
-                | crate::intrinsics::registry::CodegenStrategy::RemQuo)
+            CodegenStrategy::FixedArraySplat
+                | CodegenStrategy::InlineSequence(InlineSequenceId::Uninit | InlineSequenceId::Zeroed)
+                | CodegenStrategy::ScalarBitcast
+                | CodegenStrategy::BoundedInteger(_)
+                | CodegenStrategy::Exp10
+                | CodegenStrategy::RemQuo)
         {
             self.source_call_result(function, receiver, type_args, args, self.ctx.expected_value_type.as_ref(), 0)
         } else { None };
@@ -37754,7 +37756,9 @@ impl VbcCodegen {
         &mut self, info: &crate::intrinsics::IntrinsicInfo, args: &[Expr],
     ) -> CodegenResult<verum_common::List<Reg>> {
         let mut registers = verum_common::List::with_capacity(args.len());
-        if matches!(info.intrinsic.strategy, crate::intrinsics::registry::CodegenStrategy::Rdtscp)
+        use crate::intrinsics::registry::{CodegenStrategy, InlineSequenceId};
+        if matches!(info.intrinsic.strategy, CodegenStrategy::Rdtscp
+            | CodegenStrategy::InlineSequence(InlineSequenceId::Uninit | InlineSequenceId::Zeroed))
             && !args.is_empty()
         {
             return Err(CodegenError::new(CodegenErrorKind::WrongArgumentCount {
@@ -37849,6 +37853,23 @@ impl VbcCodegen {
         use crate::instruction::HeapSlotAction;
         use crate::intrinsics::registry::{CodegenStrategy, InlineSequenceId};
         use crate::types::{Mutability, TypeRef};
+        // A byte buffer may be allocated only after ordinary call resolution
+        // selected the registry operation and established the array result.
+        if matches!(strategy, CodegenStrategy::InlineSequence(
+            InlineSequenceId::Uninit | InlineSequenceId::Zeroed
+        )) && let Some(array) = declared_return.cloned().and_then(|ty| self.expand_declared_alias(ty))
+            && let Some((element, extent)) = array.fixed_array_parts()
+            && let Some(packed) = crate::array_storage::PackedElement::for_declaration(
+                element, |id| self.type_by_id(id),
+            )
+            && packed.width == 1
+        {
+            let span = self.ctx.selected_call_result_span.or(self.ctx.expected_value_span).unwrap_or_default();
+            let (count, _) = self.emit_fixed_array_extent(extent, span)?;
+            self.emit_zeroed_packed_allocation(dest, count, packed);
+            self.ctx.free_temp(count);
+            return Ok(true);
+        }
         if let CodegenStrategy::BoundedInteger(op) = strategy {
             let invalid = |message: &'static str| CodegenError::new(
                 CodegenErrorKind::InvalidSourceSignature(message.into()),

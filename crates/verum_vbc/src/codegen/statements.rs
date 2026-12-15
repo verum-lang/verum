@@ -1177,38 +1177,34 @@ impl VbcCodegen {
                 .map(|count| (count, 1, false)),
             (layout, _, _) => layout,
         };
-        if let (Some((count, width, float)), Some(expr)) = (layout, value) {
-            let literal = match &expr.kind {
-                verum_ast::ExprKind::Array(array) => Some(array),
-                _ => None,
+        if let (Some((count, width, float)), Some(expr)) = (layout, value)
+            && let verum_ast::ExprKind::Array(literal) = &expr.kind
+        {
+            // Resolve the seed before introducing a shadowing binding.
+            // Layout alone cannot distinguish Byte from Int8.
+            let inferred = if ty.is_none() {
+                self.declared_expression_result(expr, None, 0, 0)
+            } else {
+                None
             };
-            if literal.is_some() || (width == 1 && Self::is_zeroed_byte_initializer(expr)) {
-                // Resolve the seed before introducing a shadowing binding.
-                // Layout alone cannot distinguish Byte from Int8.
-                let inferred = if ty.is_none() {
-                    self.declared_expression_result(expr, None, 0, 0)
-                } else {
-                    None
-                };
-                let count_reg = self.ctx.alloc_temp();
-                self.ctx.emit(Instruction::LoadI { dst: count_reg, value: count as i64 });
-                let packed = crate::array_storage::PackedElement { width, float };
-                let result = self.emit_packed_array_alloc(packed, count_reg, literal)?;
-                self.ctx.free_temp(count_reg);
-                self.compile_pattern_bind(pattern, result)?;
-                if let verum_ast::PatternKind::Ident { name, .. } = &pattern.kind {
-                    if let Some(declared) = inferred {
-                        self.publish_resolved_binding_type(name.as_str(), &declared);
-                    }
-                    if width == 1 {
-                        self.ctx.mark_byte_array_var(&name.name);
-                    } else {
-                        self.ctx.mark_typed_array_var(&name.name, width, float);
-                    }
-                    self.ctx.set_fixed_array_count(&name.name, count);
+            let count_reg = self.ctx.alloc_temp();
+            self.ctx.emit(Instruction::LoadI { dst: count_reg, value: count as i64 });
+            let packed = crate::array_storage::PackedElement { width, float };
+            let result = self.emit_packed_array_alloc(packed, count_reg, literal)?;
+            self.ctx.free_temp(count_reg);
+            self.compile_pattern_bind(pattern, result)?;
+            if let verum_ast::PatternKind::Ident { name, .. } = &pattern.kind {
+                if let Some(declared) = inferred {
+                    self.publish_resolved_binding_type(name.as_str(), &declared);
                 }
-                return Ok(None);
+                if width == 1 {
+                    self.ctx.mark_byte_array_var(&name.name);
+                } else {
+                    self.ctx.mark_typed_array_var(&name.name, width, float);
+                }
+                self.ctx.set_fixed_array_count(&name.name, count);
             }
+            return Ok(None);
         }
 
         // Compile initializer if present.
@@ -1777,17 +1773,6 @@ impl VbcCodegen {
         let Some((element, crate::types::ArrayExtent::Known(count))) = expanded.fixed_array_parts() else { return Ok(None) };
         let Some((width, float)) = self.primitive_array_element_spec(element) else { return Ok(None) };
         Ok(Some((Self::checked_packed_count(count, width, ty.span)?, width, float)))
-    }
-
-    fn is_zeroed_byte_initializer(expr: &verum_ast::Expr) -> bool {
-        use verum_ast::{ExprKind, ty::PathSegment};
-        if let ExprKind::Call { func, .. } = &expr.kind
-            && let ExprKind::Path(path) = &func.kind
-            && let Some(PathSegment::Name(ident)) = path.segments.last()
-        {
-            return matches!(ident.as_str(), "uninit" | "zeroed");
-        }
-        false
     }
 
     /// Compiles a let-else binding.
