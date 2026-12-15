@@ -432,6 +432,35 @@ fn callable_universe() -> Type {
 }
 
 #[test]
+fn private_callback_cleanup_contract_survives_the_declaration_carrier() {
+    let callback = Type::new(
+        TypeKind::Function {
+            is_async: false,
+            params: List::from_iter([Type::new(TypeKind::Int, Span::dummy())]),
+            return_type: Heap::new(Type::new(TypeKind::Unit, Span::dummy())),
+            calling_convention: None,
+            contexts: Default::default(),
+        },
+        Span::dummy(),
+    );
+    let mut declaration = type_declaration(TypeDeclBody::Alias(callback));
+    declaration.visibility = Visibility::Private;
+    let marker = verum_ast::attr::Attribute::simple("sync_cleanup".into(), Span::dummy());
+    declaration.attributes.push(marker.clone());
+    let carrier = source_type_declaration(&declaration).unwrap().expect("cleanup contract");
+    let mut decoded: TypeDecl = serde_json::from_slice(&serde_json::to_vec(&carrier).unwrap()).unwrap();
+    validate_source_type_declaration(&decoded).unwrap();
+    assert_eq!(decoded, declaration);
+    decoded.visibility = Visibility::Public;
+    assert!(validate_source_type_declaration(&decoded).is_err());
+    decoded.visibility = Visibility::Private;
+    decoded.attributes.push(marker);
+    assert!(validate_source_type_declaration(&decoded).is_err());
+    declaration.body = TypeDeclBody::Alias(Type::new(TypeKind::Int, Span::dummy()));
+    assert!(source_type_declaration(&declaration).is_err());
+}
+
+#[test]
 fn data_carrier_roundtrips_complete_record_constraints_and_defaults() {
     let mut field = carrier_field();
     field.default_value = Some(Expr::new(

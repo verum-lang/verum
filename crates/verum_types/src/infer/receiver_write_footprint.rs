@@ -1029,6 +1029,8 @@ impl TypeChecker {
                 continue;
             }
             match &ty {
+                Type::Function { property_requirement: crate::computational_properties::PropertyRequirement::OwnedSynchronous, .. }
+                    if calls.is_some() && self.write_value_has_no_selected_drop(&ty, span) => continue,
                 // A refinement narrows which values of the base type occur.
                 // Its predicate does not introduce another runtime owner.
                 Type::Refined { base, .. } => pending.push(Step::Inspect(base.as_ref().clone())),

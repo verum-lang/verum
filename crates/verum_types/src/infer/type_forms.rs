@@ -496,6 +496,16 @@ impl TypeChecker {
         {
             return Ok(Type::Named { path: Self::text_to_path(&owner), args: List::new() });
         }
+        // A callback's cleanup contract must travel through generic ownership
+        // even if the consumer has no access to the private alias declaration.
+        if let Type::Named { path, args } = &resolved
+            && args.is_empty()
+            && let Some(alias @ Type::Function {
+                property_requirement: crate::computational_properties::PropertyRequirement::OwnedSynchronous, ..
+            }) = self.ctx.resolve_alias(self.path_to_string(path).as_str())
+        {
+            return Ok(alias.clone());
+        }
         Ok(resolved)
     }
 

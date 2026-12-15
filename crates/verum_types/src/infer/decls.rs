@@ -245,6 +245,8 @@ impl TypeChecker {
     /// Preserve the value sort of meta/const parameters in the declaration
     /// frame. A runtime type PID exists only for ordinary type parameters.
     fn prepare_type_declaration_parameters(&mut self, declaration: &TypeDecl) -> Result<()> {
+        verum_ast::source_signature::synchronous_cleanup_alias(declaration).map_err(|msg|
+            TypeError::OtherWithCodeSpanned { code: "E405".into(), msg, span: declaration.span })?;
         use verum_ast::ty::GenericParamKind;
         if let Some((carrier, endpoints)) = verum_ast::source_signature::cubical_path_parameters(declaration)
             .map_err(|message| TypeError::InvalidCubicalPathDeclaration { message, span: declaration.span })?
@@ -295,6 +297,23 @@ impl TypeChecker {
     /// record called Glue has no authority to introduce this primitive.
     fn declared_alias_target(&mut self, declaration: &TypeDecl, target: &verum_ast::Type) -> Result<Type> {
         use verum_ast::ty::{CubicalTypePrimitive, GenericParamKind, TypeKind};
+        if verum_ast::source_signature::synchronous_cleanup_alias(declaration).map_err(|msg|
+            TypeError::OtherWithCodeSpanned { code: "E405".into(), msg, span: declaration.span })?
+        {
+            let invalid = || TypeError::OtherWithCodeSpanned {
+                code: "E405".into(),
+                msg: "@sync_cleanup requires a synchronous callable".into(),
+                span: declaration.span,
+            };
+            let mut ty = self.declared_type_reference(target)?;
+            let Type::Function { property_requirement, .. } = &mut ty else { return Err(invalid()); };
+            use crate::computational_properties::PropertyRequirement;
+            if *property_requirement != PropertyRequirement::source_callable(false) {
+                return Err(invalid());
+            }
+            *property_requirement = PropertyRequirement::OwnedSynchronous;
+            return Ok(ty);
+        }
         if CubicalTypePrimitive::of_target(target) != Some(CubicalTypePrimitive::Glue) {
             return self.declared_type_reference(target);
         }

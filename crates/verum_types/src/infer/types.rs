@@ -6501,6 +6501,13 @@ fn substitute_refinement_binder(
         // evidence as an assignment, while both nominal carriers are intact.
         let normalized_from = self.normalize_type(from_ty);
         let normalized_to = self.normalize_type(to_ty);
+        if normalized_from != normalized_to && normalized_to.contains_type(|part| matches!(
+            part, Type::Function { property_requirement: crate::computational_properties::PropertyRequirement::OwnedSynchronous, .. }
+        )) {
+            return Err(TypeError::OtherWithCodeSpanned {
+                code: "E400".into(), msg: "a cast cannot establish synchronous cleanup of callback captures".into(), span,
+            });
+        }
         let protocol_cast = {
             let registry = self.protocol_checker.read();
             let contains_object = |ty: &Type| ty.contains_type(|part| {

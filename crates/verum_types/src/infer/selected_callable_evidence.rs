@@ -467,6 +467,46 @@ impl TypeChecker {
         Ok(())
     }
 
+    pub(in crate::infer) fn check_cleanup_conversion(&mut self, expr: &Expr, actual: &mut Type, expected: &Type) -> crate::Result<()> {
+        if !matches!(actual, Type::Function { .. }) { return Ok(()); }
+        let asks = |ty: &Type| matches!(ty, Type::Function { property_requirement: PropertyRequirement::OwnedSynchronous, .. });
+        if !asks(expected) && !self.expand_type_alias(expected).as_ref().is_some_and(asks) {
+            return Ok(());
+        }
+        let Type::Function { property_requirement, properties, .. } = actual else { unreachable!() };
+        if matches!(property_requirement, PropertyRequirement::OwnedSynchronous) { return Ok(()); }
+        let synchronous = PropertyRequirement::source_callable(false).satisfied_by(property_requirement, properties.as_ref());
+        if !synchronous || !matches!(expr.kind, ExprKind::Closure { .. } | ExprKind::Path(_))
+            || !self.synchronous_environment(expr.span)
+        {
+            return Err(crate::TypeError::OtherWithCodeSpanned {
+                code: "E400".into(),
+                msg: "callback requires synchronous invocation and proven cleanup of every capture".into(),
+                span: expr.span,
+            });
+        }
+        *property_requirement = PropertyRequirement::OwnedSynchronous;
+        Ok(())
+    }
+
+    fn synchronous_environment(&mut self, site: Span) -> bool {
+        let Some(Some(inputs)) = self.source_type_registration.callable_inputs.get(&site).cloned() else {
+            return false;
+        };
+        if inputs.len() > MAX_SOURCE_CALL_STEPS { return false; }
+        let mut pending = List::new();
+        for capture in inputs {
+            if !self.return_value_has_trivial_cleanup(&capture) && !self.storage_cleanup(&capture, site, Some(&mut pending)) {
+                return false;
+            }
+        }
+        pending.is_empty() || if self.source_type_registration.checking_callable_evidence {
+            self.defer_nested_callable_calls(pending)
+        } else {
+            self.prove_synchronous_calls(pending)
+        }
+    }
+
     fn prove_synchronous_calls(&self, mut pending: List<CallObligation>) -> bool {
         let graph = Shared::new(parking_lot::RwLock::new(
             self.module_registry.read().clone(),

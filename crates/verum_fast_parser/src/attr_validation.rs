@@ -623,6 +623,7 @@ impl AttributeValidator {
                 target.contains(AttributeTarget::MatchArm) || target.contains(AttributeTarget::Expr)
             }
             "noescape" => target.contains(AttributeTarget::Param),
+            "sync_cleanup" => target.contains(AttributeTarget::Type),
             "no_alias" => {
                 target.contains(AttributeTarget::Loop)
                     || target.contains(AttributeTarget::Function)

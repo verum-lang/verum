@@ -50,7 +50,9 @@ mod source_signature_wire;
 // Schema 45 distinguishes defined nullary record factories from declaration-only slots.
 // Schema 46 carries closed synchronous VBC call graphs through signature replay.
 // Schema 47 retains declaration-owned receiver exchanges proved from VBC.
-pub const CORE_METADATA_VERSION: u32 = 47;
+// Schema 48 retains private callback aliases that require synchronous capture cleanup.
+// Older descriptors can erase that obligation at an imported installation site.
+pub const CORE_METADATA_VERSION: u32 = 48;
 #[path = "core_metadata_synchronous.rs"]
 mod synchronous;
 #[path = "core_metadata_exchange.rs"]

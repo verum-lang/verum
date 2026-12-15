@@ -428,6 +428,7 @@ pub fn type_declaration_needs_semantic_carrier(declaration: &crate::TypeDecl) ->
     scan.visit_type_decl(declaration);
     scan.finish()?;
     Ok(universes
+        || synchronous_cleanup_alias(declaration)?
         || !matches!(declaration.visibility, crate::Visibility::Public | crate::Visibility::Private)
         || scan.uses_applied_projection
         || scan.uses_applied_dynamic
@@ -446,6 +447,26 @@ pub fn type_declaration_needs_semantic_carrier(declaration: &crate::TypeDecl) ->
         || declaration.generics.iter().any(|param| matches!(&param.kind,
             GenericParamKind::Type { default: Some(_), .. }
             | GenericParamKind::Meta { .. } | GenericParamKind::Const { .. })))
+}
+
+/// Only a private alias can require this ownership proof. The attribute
+/// specifies a requirement on values, never evidence that they meet it.
+/// Check the same shape on source admission and decoded declarations.
+pub fn synchronous_cleanup_alias(declaration: &crate::TypeDecl) -> Result<bool> {
+    let mut markers = declaration.attributes.iter().filter(|attr| attr.is_named("sync_cleanup"));
+    let Some(marker) = markers.next() else { return Ok(false); };
+    if marker.args.is_some() || markers.next().is_some()
+        || declaration.visibility != crate::Visibility::Private
+        || !declaration.generics.is_empty() || !declaration.value_params.is_empty()
+        || declaration.resource_modifier.is_some()
+        || !matches!(&declaration.body, crate::TypeDeclBody::Alias(target)
+            if matches!(target.kind, crate::ty::TypeKind::Function {
+                is_async: false, calling_convention: None, ..
+            }))
+    {
+        return Err("@sync_cleanup takes no arguments and requires a private, non-generic synchronous function alias".into());
+    }
+    Ok(true)
 }
 
 /// Preserve declaration semantics that the runtime descriptor erases. Protocol
@@ -591,6 +612,7 @@ fn validate_type_declaration(
     use crate::decl::{ProtocolItemKind, TypeDeclBody};
     check_type_declaration_size(declaration)?;
     cubical_path_parameters(declaration)?;
+    synchronous_cleanup_alias(declaration)?;
     let name = declaration.name.name.as_str();
     if name.is_empty() || name.contains('.') || name.contains("::") {
         return Err("nominal carrier name must be a nonempty unqualified source identifier".into());

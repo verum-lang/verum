@@ -3056,6 +3056,7 @@ fn write_callable_evidence(
     write!(f, " [bound: ")?;
     match bound {
         PropertyRequirement::Unrestricted => write!(f, "unrestricted")?,
+        PropertyRequirement::OwnedSynchronous => write!(f, "synchronous invocation and cleanup")?,
         PropertyRequirement::Excludes(forbidden) => {
             write!(f, "excludes ")?;
             properties(f, forbidden)?;

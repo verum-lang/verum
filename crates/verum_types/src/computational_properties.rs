@@ -186,6 +186,9 @@ pub enum PropertyRequirement {
     Unrestricted,
     Excludes(PropertySet),
     AtMost(PropertySet),
+    /// A synchronous callable whose owned environment can also retire synchronously.
+    /// Joining invocation footprints never manufactures this guarantee.
+    OwnedSynchronous,
 }
 
 impl PropertyRequirement {
@@ -193,6 +196,8 @@ impl PropertyRequirement {
     pub fn join(&self, other: &Self) -> Self {
         match (self, other) {
             (Self::Unrestricted, _) | (_, Self::Unrestricted) => Self::Unrestricted,
+            (Self::OwnedSynchronous, right) => Self::source_callable(false).join(right),
+            (left, Self::OwnedSynchronous) => left.join(&Self::source_callable(false)),
             (Self::AtMost(left), Self::AtMost(right)) => Self::AtMost(left.union(right)),
             (Self::Excludes(left), Self::Excludes(right)) => Self::Excludes(
                 PropertySet::from_properties(left.iter().filter(|p| right.contains(p)).cloned())),
@@ -233,6 +238,7 @@ impl PropertyRequirement {
     pub fn may_be_async(&self) -> bool {
         match self {
             Self::Unrestricted => true,
+            Self::OwnedSynchronous => false,
             Self::Excludes(forbidden) => !forbidden.contains(&ComputationalProperty::Async),
             Self::AtMost(allowed) => allowed.is_async(),
         }
@@ -244,7 +250,7 @@ impl PropertyRequirement {
         use ComputationalProperty::*;
         const WRITE_PROPERTIES: [ComputationalProperty; 4] = [Mutates, IO, WritesExternal, FFI];
         match self {
-            Self::Unrestricted => false,
+            Self::OwnedSynchronous | Self::Unrestricted => false,
             Self::Excludes(forbidden) => WRITE_PROPERTIES.iter().all(|p| forbidden.contains(p)),
             Self::AtMost(allowed) => WRITE_PROPERTIES.iter().all(|p| !allowed.contains(p)),
         }
@@ -254,6 +260,7 @@ impl PropertyRequirement {
     pub fn accepts(&self, actual: &PropertySet) -> bool {
         match self {
             Self::Unrestricted => true,
+            Self::OwnedSynchronous => false,
             Self::Excludes(forbidden) => actual.iter().all(|property|
                 matches!(property, ComputationalProperty::Pure) || !forbidden.contains(property)),
             Self::AtMost(allowed) => actual.iter().all(|property|
@@ -265,6 +272,8 @@ impl PropertyRequirement {
     pub fn implies(&self, target: &Self) -> bool {
         match (self, target) {
             (_, Self::Unrestricted) => true,
+            (source, Self::OwnedSynchronous) => matches!(source, Self::OwnedSynchronous),
+            (Self::OwnedSynchronous, target) => Self::source_callable(false).implies(target),
             (Self::AtMost(known), target) => target.accepts(known),
             (Self::Excludes(source), Self::Excludes(target)) => target.iter().all(|property|
                 matches!(property, ComputationalProperty::Pure) || source.contains(property)),
@@ -277,6 +286,7 @@ impl PropertyRequirement {
     /// An observed finite footprint is evidence; otherwise require entailment
     /// from the source declaration. Missing inference never establishes purity.
     pub fn satisfied_by(&self, source: &Self, observed: Option<&PropertySet>) -> bool {
+        if matches!(self, Self::OwnedSynchronous) { return matches!(source, Self::OwnedSynchronous); }
         match observed { Some(known) => self.accepts(known), None => source.implies(self) }
     }
 }

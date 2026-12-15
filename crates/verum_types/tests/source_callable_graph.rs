@@ -468,6 +468,80 @@ fn consuming_calls_share_verified_lexical_preparation_and_preserve_rejection() {
     }
 }
 
+#[test]
+fn private_callback_alias_checks_capture_cleanup_at_installation() {
+    let provider = r#"
+        @sync_cleanup
+        type Handler is fn(Int);
+        public fn install(action: Handler) { action(7); }
+    "#;
+    for (cleanup, accepts) in [
+        ("self.value = self.value + 1;", true),
+        ("later();", false),
+        (r#"@intrinsic("syscall0", 1);"#, false),
+    ] {
+        for statement in [
+            "install(move |v: Int| { let x = token.value + v; });",
+            "let callback: fn(Int) = move |v: Int| { let x = token.value + v; }; install(callback);",
+        ] {
+            let client = format!(r#"
+                mount provider.install;
+                mount core.base.protocols.Drop;
+                type Token is {{ value: Int }};
+                async fn later() {{}}
+                implement Drop for Token {{ fn drop(&mut self) {{ {cleanup} }} }}
+                fn sample() {{ let token = Token {{ value: 3 }}; {statement} }}
+            "#);
+            let graph = registry(&[
+                ("core.base.protocols", "public type Drop is protocol { fn drop(&mut self); };"),
+                ("provider", provider),
+                ("client", &client),
+            ]);
+            let (checker, errors) = check_callback_client(graph);
+            let all: verum_common::List<_> = errors.iter().chain(checker.diagnostic_sources()).collect();
+            if accepts {
+                assert!(all.is_empty(), "{client}: {all:?}");
+            } else {
+                assert!(all.iter().any(|error| matches!(error,
+                    verum_types::TypeError::OtherWithCodeSpanned { code, msg, .. }
+                        if code.as_str() == "E400" && msg.contains("cleanup")
+                )), "{client}: {all:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn erased_callbacks_cannot_recover_a_cleanup_contract_by_cast_or_forwarding() {
+    for (statement, accepts) in [
+        ("install(plain);", true),
+        ("install(owner);", true),
+        ("install(given);", false),
+        ("let mut f: fn(Int) = plain; f = given; install(f);", false),
+        ("let forward: fn(fn(Int)) = install; forward(given);", false),
+        ("let forward: fn(Handler) = install; forward(given);", false),
+        ("install(given as Handler);", false),
+        ("unsafe { let raw = 7 as &unsafe mut Handler; install(*raw); }", false),
+        ("install(if true { owner } else { given });", false),
+        ("install(|x: Int| { later(); });", false),
+    ] {
+        let client = format!(r#"
+            mount provider.install;
+            @sync_cleanup
+            type Handler is fn(Int);
+            fn plain(x: Int) {{}}
+            async fn later() {{}}
+            fn sample(given: fn(Int), owner: Handler) {{ {statement} }}
+        "#);
+        let (checker, errors) = check_callback_client(registry(&[
+            ("provider", "@sync_cleanup type Handler is fn(Int); public fn install(f: Handler) { f(1); }"),
+            ("client", &client),
+        ]));
+        let all: verum_common::List<_> = errors.iter().chain(checker.diagnostic_sources()).collect();
+        assert_eq!(all.is_empty(), accepts, "{client}: {all:?}");
+    }
+}
+
 fn assert_callback_check(graph: ModuleRegistry, accepts: bool, case: &str) {
     let (checker, errors) = check_callback_client(graph);
     let errors: verum_common::List<_> = errors.iter().chain(checker.diagnostic_sources()).collect();

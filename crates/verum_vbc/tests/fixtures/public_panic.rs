@@ -8,10 +8,10 @@ pub fn program(probe: &str) -> verum_vbc::VbcModule {
 
     let sources = [
         ("base/maybe.vr", "Maybe Maybe<T>.as_ref"),
-        ("base/protocols.vr", "Drop Drop.drop"),
+        ("base/protocols.vr", "Drop Drop.drop Clone Clone.clone"),
         ("base/result.vr", "Result"),
         ("base/panic.vr", "panic panic_at resume_unwind catch_unwind catch_unwind_async PanicInfo PanicInfo.message PanicInfo.location Location"),
-        ("sys/init.vr", "PANIC_HANDLER_PTR ACTIVE_PANIC_NOTIFICATIONS INIT_PANIC_HANDLER_INITIALIZED SysInitPanicInfo set_panic_handler shutdown_panic_handler notify_panic_handler default_panic_handler panic_impl"),
+        ("sys/init.vr", "PanicHandler PANIC_HANDLER PANIC_HANDLER_LOCK lock_panic_handler unlock_panic_handler replace_panic_handler INIT_PANIC_HANDLER_INITIALIZED SysInitPanicInfo set_panic_handler shutdown_panic_handler notify_panic_handler default_panic_handler panic_impl"),
         ("intrinsics/control.vr", "panic_impl"),
         ("intrinsics/runtime/os.vr", "exit_process"),
         ("io/stdio.vr", "eprint"),
@@ -22,10 +22,10 @@ pub fn program(probe: &str) -> verum_vbc::VbcModule {
         ("collections/slice.vr", "[T].len [T].as_ptr"),
         ("intrinsics/mod.vr", ""),
         ("intrinsics/memory.vr", "slice_len slice_as_ptr forget"),
-        ("base/memory.vr", "Heap Heap<T>.new Heap<T>.into_raw Heap<T>.from_raw Drop@Heap<T>.drop drop"),
+        ("base/memory.vr", "drop replace swap Shared SharedInner Shared<T>.new Shared<T>.borrow Clone@Shared<T>.clone Drop@Shared<T>.drop release_shared_allocation"),
         ("mem/allocator.vr", "AllocError AllocError.message cbgr_alloc cbgr_dealloc"),
         ("mem/header.vr", "HEADER_SIZE GEN_OFFSET EPOCH_CAPS_OFFSET"),
-        ("intrinsics/atomic.vr", "atomic_load_u32 ORDERING_ACQUIRE"),
+        ("intrinsics/atomic.vr", "atomic_load_u32 atomic_store_u32 atomic_fetch_add_u32 atomic_fetch_sub_u32 fence_order ORDERING_ACQ_REL ORDERING_SEQ_CST atomic_fence MemoryOrder ORDERING_RELAXED ORDERING_ACQUIRE ORDERING_RELEASE"),
         ("intrinsics/runtime/cbgr.vr", "cbgr_deallocate"),
         ("intrinsics/runtime/text.vr", "text_byte_len text_as_bytes"),
     ];

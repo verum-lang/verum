@@ -1785,6 +1785,7 @@ impl TypeChecker {
             };
             let mut actual = checker.unifier.try_apply(&actual, expr.span)?;
             let expected = checker.unifier.try_apply(&opened, expr.span)?;
+            checker.check_cleanup_conversion(expr, &mut actual, &expected)?;
             checker.check_callable_header(&actual, &expected, expr.span)?;
             if let Type::Function {params, return_type, ..} = &mut actual {
                 Self::close_callable_parameters(params, return_type, &owner)?;
@@ -2349,6 +2350,7 @@ impl TypeChecker {
         let expected = self.type_under_caller_equalities(expected, expr.span)?;
         let expected = &expected;
         result.ty = self.type_under_caller_equalities(&result.ty, expr.span)?;
+        self.check_cleanup_conversion(expr, &mut result.ty, expected)?;
         // Initialization and subsequent writes share the same value boundary.
         // Check literal range before equality can accept an integer coercion.
         self.check_integer_literal_fits(expr, expected)?;
