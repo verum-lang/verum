@@ -23703,98 +23703,34 @@ impl VbcCodegen {
             .iter()
             .map(|f| f.descriptor.id.0)
             .collect();
-        // 3. Build name → FunctionInfo map, indexed by id.
-        // ctx.functions is HashMap<String, FunctionInfo>; we need
-        // to find by id.  Build a side index.
-        //
-        // **Cold-start optimisation**: only collect entries whose id
-        // is actually `referenced` from emitted bytecode.  ctx.functions
-        // grows to ~28K entries on a fully-mounted script (every
-        // archive function loaded in apply_lazy_with_types lives there);
-        // walking the full table to clone names + match-and-modify
-        // the dots-tiebreak HashMap entry was burning ~30ms of
-        // cold-start on hello-world.  Filtering on `referenced` first
-        // collapses the work to O(N_referenced) typical few-tens —
-        // most `ctx.functions` entries never get called by user code
-        // and don't need a stub at all.
-        let canonically_better = Self::canonical_name_better;
-        let mut id_to_name: HashMap<u32, String> = HashMap::new();
-        for (name, info) in self.ctx.functions.iter() {
-            // Skip sentinel-id entries (FFI extern, newtype ctor —
-            // those are dispatched out-of-band; emitting a stub
-            // would collide with the real sentinel handler at the
-            // call site).  Use the same threshold as
-            // `import_functions`.
-            const SENTINEL_THRESHOLD: u32 = u32::MAX / 4;
-            if info.id.0 >= SENTINEL_THRESHOLD {
-                continue;
-            }
-            // Skip ids never referenced by the emitted bytecode.
-            // The `referenced` set was built in step 1 from every
-            // Call/CallG/TailCall/NewClosure/Spawn/GenCreate site,
-            // so this gate's only false-positive risk is a
-            // late-emitted stub that references id X without X
-            // being in `referenced` — which can't happen because
-            // we walk the bytecode AFTER all emission has finished.
-            if !referenced.contains(&info.id.0) {
-                continue;
-            }
-            // PREFER QUALIFIED NAMES so the stub's simple-name
-            // extraction (`rsplit('.').next()`) recovers the
-            // canonical bare function name rather than a
-            // user-supplied alias.  Without this, mounting
-            // `core.shell.script.{args as script_args}` could leave
-            // the stub registered under `script_args` — interpreter
-            // intercepts (`try_intercept_env_runtime` etc.) match
-            // on the canonical `args` and miss the alias.  Picking
-            // the longest dotted name ensures we always have the
-            // canonical bare name available as the trailing segment.
-            id_to_name
-                .entry(info.id.0)
-                .and_modify(|existing| {
-                    if canonically_better(name, existing) {
-                        *existing = name.clone();
-                    }
-                })
-                .or_insert_with(|| name.clone());
-        }
-        // 4. For each referenced id missing from `emitted`, create
-        // a stub.  Skip ids beyond SENTINEL_THRESHOLD (handled by
-        // the FFI / variant-ctor / newtype-ctor dispatch paths).
+        // Constant declarations are emitted even without an incoming call.
+        // Keep a visible spelling only for the diagnostic when a referenced
+        // ID has no declaration contract. The spelling never supplies an ABI.
         const SENTINEL_THRESHOLD: u32 = u32::MAX / 4;
-        // Track which (name, arity) stubs we synthesise so the CallM
-        // pass below doesn't add duplicates for the same qualified
-        // function id.
-        let mut stub_synthesised: std::collections::HashSet<u32> =
-            std::collections::HashSet::new();
-        // #97 — Const-declaration unconditional emission.  `public const`
-        // declarations are registered as zero-arg FunctionInfo entries
-        // (`is_const = true`); when no internal stdlib bytecode
-        // references them, the `referenced` set above never contains
-        // their ids and `emit_missing_stub_descriptors` skips them.
-        // The result is a precompiled archive where stdlib consts are
-        // missing from `module.functions` entirely — every user-side
-        // `mount core.text.{SSO_CAPACITY}` then surfaces as `unbound
-        // variable: SSO_CAPACITY` because the archive-driven
-        // typechecker has nothing to register.  Force-emit every const
-        // by injecting its id into the `referenced` set up-front; the
-        // existing stub loop then handles them uniformly.  The is_const
-        // marker is propagated below in the descriptor build.
-        let mut referenced = referenced;
+        let canonically_better = Self::canonical_name_better;
+        let mut diagnostic_names = verum_common::Map::<u32, &str>::new();
         for (name, info) in self.ctx.functions.iter() {
-            if !info.is_const || info.id.0 >= SENTINEL_THRESHOLD {
+            let id = info.id.0;
+            if id >= SENTINEL_THRESHOLD {
                 continue;
             }
-            referenced.insert(info.id.0);
-            id_to_name
-                .entry(info.id.0)
-                .and_modify(|existing| {
-                    if canonically_better(name, existing) {
-                        *existing = name.clone();
-                    }
-                })
-                .or_insert_with(|| name.clone());
+            if info.is_const {
+                referenced.insert(id);
+            }
+            if referenced.contains(&id)
+                && !emitted.contains(&id)
+                && !self.declared_callable_descriptors.contains_key(&info.id)
+            {
+                diagnostic_names.entry(id)
+                    .and_modify(|current| {
+                        if canonically_better(name, current) {
+                            *current = name.as_str();
+                        }
+                    })
+                    .or_insert(name.as_str());
+            }
         }
+        let mut stub_synthesised = verum_common::Set::<u32>::new();
         // ARCHIVE-SERIALIZE-DETERMINISM-1: `referenced` is a HashSet;
         // walking it directly leaked hasher-seed order into stub
         // emission (function-table order + string-intern sequence).
@@ -23807,13 +23743,18 @@ impl VbcCodegen {
             if emitted.contains(&id) {
                 continue;
             }
-            let name = match id_to_name.get(&id) {
-                Some(n) => n.clone(),
-                None => continue, // ID not in ctx.functions — drop
-            };
-            let info = match self.ctx.functions.get(&name) {
-                Some(i) => i.clone(),
-                None => continue,
+            // A retained archive body can call an intrinsic that the
+            // application's lexical scope never mounted. The relocated ID
+            // already identifies its exact declaration. A visible spelling
+            // may supply a diagnostic, but cannot select an implementation.
+            let target = FunctionId(id);
+            let declaration = self.declared_callable_name(target);
+            let Some(name) = declaration.as_ref().map(|name| name.as_str())
+                .or_else(|| diagnostic_names.get(&id).copied())
+            else {
+                // Symbolic imports without a selected declaration stay
+                // external and must still pass executable validation.
+                continue;
             };
             if let Ok(m) = std::env::var("VERUM_TRACE_STRDICE")
                 && !m.is_empty() && name.contains(&m)
@@ -23830,19 +23771,7 @@ impl VbcCodegen {
                     id, name, keys, self.config.module_name
                 );
             }
-            // Use the QUALIFIED name as descriptor.name when ctx
-            // tracks one — `find_function_by_name`/`_by_unique_bare_suffix`
-            // both honour `.suffix` matching against fully-qualified
-            // registrations, while name-based intercepts
-            // (`try_intercept_*` etc.) consistently strip via
-            // `rsplit('.').next()` so they work on either form.
-            // Carrying the qualified form lets bare-name CallM
-            // dispatch (`receiver.as_path()` codegen-emitted as
-            // `CallM { method_id: "as_path" }`) hit the suffix-match
-            // path and resolve to the unique `<TypeName>.as_path`
-            // stub instead of bottoming out as
-            // "method 'as_path' not found".
-            let descriptor = self.referenced_forward_descriptor(info.id, &name)?;
+            let descriptor = self.referenced_forward_descriptor(target, name)?;
             stub_synthesised.insert(id);
             self.functions.push(VbcFunction::new(descriptor, Vec::new()));
         }

@@ -226,3 +226,70 @@ fn same_leaf_defaults_remain_with_the_selected_source_owner() {
         }
     }
 }
+
+fn retained_runtime_edge() -> VbcModule {
+    let source = parse(include_str!("../../../core/intrinsics/runtime/time.vr"));
+    let (declaration, registered) = interface(&source);
+    let caller = parse(
+        "module fixture.consumer; mount core.intrinsics.runtime.time.num_cpus; \
+         public fn probe() -> Int { num_cpus() }",
+    );
+    through_wire(&consumer(&caller, &declaration, &registered, true).unwrap())
+}
+
+fn link_hidden(source: &VbcModule) -> Result<VbcModule, CodegenError> {
+    use verum_common::Map;
+    use verum_vbc::module::FunctionId;
+
+    let mut codegen = VbcCodegen::with_config(CodegenConfig::new("app"));
+    codegen.initialize();
+    // A transitive callee retains its relocated declaration without becoming
+    // a name that the application can use without an explicit mount.
+    let remap: Map<_, _> = source
+        .functions
+        .iter()
+        .enumerate()
+        .map(|(slot, f)| (f.id.0, FunctionId(7000 + slot as u32)))
+        .collect();
+    codegen.import_archive_module_types(source);
+    codegen.merge_archive_function_bodies(source, &remap.into());
+    assert!(
+        codegen
+            .ctx_mut()
+            .lookup_function("core.intrinsics.runtime.time.num_cpus")
+            .is_none()
+    );
+    codegen.finalize_module()
+}
+
+#[test]
+fn transitive_intrinsic_retains_a_local_contract_without_a_lexical_mount() {
+    let source = retained_runtime_edge();
+    let linked = link_hidden(&source).expect("link retained dependencies");
+    for module in [through_wire(&linked), linked] {
+        let entry = function(&module, "fixture.consumer.probe");
+        let operation = function(&module, "core.intrinsics.runtime.time.num_cpus");
+        assert!(operation.requires_intrinsic_implementation());
+        assert_eq!(operation.bytecode_length, 0);
+        assert_eq!(operation.return_type, TypeRef::Concrete(TypeId::INT));
+        assert_eq!(module.get_string(operation.intrinsic_name.unwrap()), Some("num_cpus"));
+        let start = entry.bytecode_offset as usize;
+        let body = verum_vbc::bytecode::decode_instructions(
+            &module.bytecode[start..start + entry.bytecode_length as usize],
+        )
+        .unwrap();
+        assert!(body.iter().any(|op| op.direct_callable_operands().any(|id| *id == operation.id.0)));
+        let id = entry.id;
+        let mut vm = Interpreter::try_new_validated(Arc::new(module)).unwrap();
+        assert!(vm.execute_function(id).unwrap().try_as_i64().unwrap() > 0);
+    }
+}
+
+#[test]
+fn unmarked_transitive_declaration_cannot_supply_an_intrinsic_by_name() {
+    let mut source = retained_runtime_edge();
+    let id = function(&source, "core.intrinsics.runtime.time.num_cpus").id;
+    source.get_function_mut(id).unwrap().intrinsic_name = None;
+    let error = link_hidden(&source).expect_err("a name must not fabricate an intrinsic");
+    assert!(error.to_string().contains("no loaded implementation"), "{error}");
+}
