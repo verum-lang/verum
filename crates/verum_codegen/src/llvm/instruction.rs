@@ -28116,7 +28116,7 @@ fn lower_mem_extended<'ctx>(
             let packed = packed_operands()?;
             let dst_reg = packed.regs[0].0;
             let base_ptr = as_ptr(ctx, ctx.get_register(packed.regs[1].0)?, "tal_base")?;
-            let index = as_i64(ctx, ctx.get_register(packed.regs[2].0)?, "tal_idx")?;
+            let index = typed_array_index(ctx, packed.regs[2], "tal_idx")?;
             let is_float = packed.format & 0x80 != 0;
             let elem = u64::from(packed.format & 0x7f);
             let i64_ty = ctx.types().i64_type();
@@ -28192,7 +28192,7 @@ fn lower_mem_extended<'ctx>(
             // stride byte sits after three (possibly wide) regs.
             let packed = packed_operands()?;
             let arr_ptr = as_ptr(ctx, ctx.get_register(packed.regs[0].0)?, "tas_base")?;
-            let index = as_i64(ctx, ctx.get_register(packed.regs[1].0)?, "tas_idx")?;
+            let index = typed_array_index(ctx, packed.regs[1], "tas_idx")?;
             let elem = u64::from(packed.format & 0x7f);
             let i64_ty = ctx.types().i64_type();
             // Unbox the value to the raw `elem`-byte integer to store. Ints /
@@ -37099,12 +37099,41 @@ fn lower_register_fence<'ctx>(
 // Array/Collection Operations
 // ============================================================================
 
+/// Guard the same index word that enters the byte offset. The count comes
+/// from the allocation, so a negative index fails the unsigned comparison
+/// and a large index cannot wrap during the stride multiplication.
+fn typed_array_index<'ctx>(
+    ctx: &mut FunctionContext<'_, 'ctx>,
+    idx: Reg,
+    name: &str,
+) -> Result<IntValue<'ctx>> {
+    let index = as_i64(ctx, ctx.get_register(idx.0)?, name)?;
+    if let Some(&(expected, count)) = ctx.array_storage.table_bounds.get(&ctx.current_vbc_instr_idx())
+    {
+        if idx != expected {
+            return Err(LlvmLoweringError::UnprovenArrayStorage(
+                "private typed table index changed after admission".into(),
+            ));
+        }
+        check_packed_array_bounds(ctx, index, count)?;
+    }
+    Ok(index)
+}
+
 fn check_packed_array_index<'ctx>(
     ctx: &mut FunctionContext<'_, 'ctx>,
     idx: Reg,
     count: u64,
 ) -> Result<()> {
     let index = as_i64(ctx, ctx.get_register(idx.0)?, "array_storage_index")?;
+    check_packed_array_bounds(ctx, index, count)
+}
+
+fn check_packed_array_bounds<'ctx>(
+    ctx: &mut FunctionContext<'_, 'ctx>,
+    index: IntValue<'ctx>,
+    count: u64,
+) -> Result<()> {
     let in_bounds = ctx
         .builder()
         .build_int_compare(

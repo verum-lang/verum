@@ -256,6 +256,98 @@ fn native_array_admission_uses_the_receiver_of_each_source_index() {
 }
 
 #[test]
+fn private_table_lowering_checks_each_dynamic_index_before_the_byte_offset() {
+    use crate::llvm::{
+        context::FunctionContext, instruction::lower_instruction,
+        vbc_lowering::instruction_flow::InstructionFlow,
+    };
+    use verum_vbc::{Instruction as I, TypeId};
+
+    let packed = |opcode: MemSubOpcode, operands| I::MemExtended {
+        sub_op: opcode.to_byte(),
+        operands,
+    };
+    let body = [
+        I::LoadI {
+            dst: Reg(4),
+            value: 2,
+        },
+        I::LoadI {
+            dst: Reg(5),
+            value: 0,
+        },
+        packed(MemSubOpcode::NewTypedArray, vec![3, 4, 8, 5]),
+        I::Mov {
+            dst: Reg(6),
+            src: Reg(3),
+        },
+        I::GetE {
+            dst: Reg(7),
+            arr: Reg(0),
+            idx: Reg(1),
+        },
+        I::JmpIf {
+            cond: Reg(7),
+            offset: 2,
+        },
+        packed(MemSubOpcode::TypedArrayStore, vec![6, 1, 2, 8]),
+        packed(MemSubOpcode::TypedArrayLoad, vec![8, 6, 2, 8]),
+        I::DropTyped {
+            src: Reg(6),
+            type_ref: TypeRef::Array {
+                element: Box::new(TypeRef::Concrete(TypeId::INT)),
+                length: 2,
+            },
+        },
+        I::Ret { value: Reg(8) },
+    ];
+    let flow = InstructionFlow::build(&VbcModule::new("typed".into()), &body).unwrap();
+    let mut storage = ArrayStorage::for_body(&body, &[]);
+    let mut inputs = ContainerInputs::new();
+    storage
+        .classify_inputs(&flow, &body, &[], &mut inputs, |_, _| None)
+        .unwrap();
+    assert!(inputs.is_empty());
+    assert_eq!(storage.table_bounds.get(&6), Some(&(Reg(1), 2)));
+    assert_eq!(storage.table_bounds.get(&7), Some(&(Reg(2), 2)));
+
+    // Give both instructions distinct SSA indices. The address calculation
+    // must use the very word compared against the allocation extent.
+    let context = Context::create();
+    let module = context.create_module("typed_access");
+    let ptr = context.ptr_type(Default::default());
+    let word = context.i64_type();
+    let signature = context
+        .void_type()
+        .fn_type(&[ptr.into(), word.into(), word.into()], false);
+    let function = module.add_function("access", signature, None);
+    let mut ctx = FunctionContext::new(&context, &module, function, "access");
+    ctx.builder()
+        .position_at_end(context.append_basic_block(function, "entry"));
+    ctx.set_register(6, function.get_nth_param(0).unwrap());
+    ctx.set_register(1, function.get_nth_param(1).unwrap());
+    ctx.set_register(2, function.get_nth_param(2).unwrap());
+    ctx.array_storage = storage;
+    for pc in [6, 7] {
+        ctx.set_current_vbc_instr_idx(pc);
+        lower_instruction(&mut ctx, &body[pc]).unwrap();
+    }
+    ctx.builder().build_return(None).unwrap();
+    module.verify().unwrap();
+    let ir = module.print_to_string().to_string();
+    assert_eq!(ir.matches("call void @verum_panic").count(), 2, "{ir}");
+    for index in ["%1", "%2"] {
+        let compare = ir
+            .find(&format!("icmp ult i64 {index}, 2"))
+            .expect("unsigned bound");
+        let offset = ir
+            .find(&format!("mul i64 {index}, 8"))
+            .expect("byte offset");
+        assert!(compare < offset, "{ir}");
+    }
+}
+
+#[test]
 fn indexed_store_preserves_the_straight_line_selected_result() {
     let call = Instruction::Call {
         dst: Reg(270),

@@ -300,6 +300,8 @@ pub(super) struct ArrayStorage {
     pub(super) list_borrows: Map<usize, (Reg, ByteView)>,
     pub(super) byte_copy: Maybe<byte_copies::ByteCopy>,
     pub(super) has_copy_returns: bool,
+    /// Index register and allocation extent at each private table access.
+    pub(super) table_bounds: Map<usize, (Reg, u64)>,
     pub(super) copy_reads: Set<super::vbc_lowering::instruction_flow::copied_arrays::Read>,
     pub(super) byte_views: Map<Reg, ByteView>,
     /// A sealed no-argument array result during the setup of its bounds.
@@ -424,7 +426,9 @@ impl ArrayStorage {
         selected: impl Fn(u32, u8) -> Maybe<SelectedContainer>,
     ) -> Result<()> {
         if self.has_generic_access && !self.straight_line {
-            self.private_typed = flow.private_typed_tables(body, parameters.len())?;
+            let tables = flow.private_typed_tables(body, parameters.len())?;
+            self.private_typed = tables.allocations;
+            self.table_bounds = tables.bounds;
         }
         if self.has_generic_access && !self.straight_line
             && let Some(proven) = flow.private_table_reads(body, parameters, &selected)?

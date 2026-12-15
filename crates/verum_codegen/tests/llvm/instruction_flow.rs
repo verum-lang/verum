@@ -837,6 +837,7 @@ fn a_live_table_at_try_entry_needs_a_non_throwing_release_tail() {
             .unwrap()
             .private_typed_tables(ops, 2)
             .unwrap()
+            .allocations
             .contains(&Reg(4))
     };
     assert!(admits(&body));
@@ -1298,4 +1299,238 @@ fn shared_local_list_arguments_keep_their_physical_carrier() {
     assert!(inspect(&bad).is_empty());
     bad[5] = I::Ref { dst: Reg(4), src: Reg(4) };
     assert!(inspect(&bad).is_empty());
+}
+
+#[test]
+fn private_table_indices_commit_only_after_every_owner_path_is_checked() {
+    use verum_vbc::{
+        instruction::MemSubOpcode as Mem,
+        types::{TypeId, TypeRef},
+    };
+    let store = |operands| I::MemExtended {
+        sub_op: Mem::TypedArrayStore.to_byte(),
+        operands,
+    };
+    let drop_table = || I::DropTyped {
+        src: Reg(6),
+        type_ref: TypeRef::Array {
+            element: Box::new(TypeRef::Concrete(TypeId::INT)),
+            length: 2,
+        },
+    };
+    let body = [
+        I::LoadI {
+            dst: Reg(4),
+            value: 2,
+        },
+        I::LoadI {
+            dst: Reg(5),
+            value: -1,
+        },
+        I::MemExtended {
+            sub_op: Mem::NewTypedArray.to_byte(),
+            operands: vec![3, 4, 8, 5],
+        },
+        I::Mov {
+            dst: Reg(6),
+            src: Reg(3),
+        },
+        I::TryBegin { handler_offset: 10 },
+        I::GetE {
+            dst: Reg(7),
+            arr: Reg(0),
+            idx: Reg(2),
+        },
+        I::JmpNot {
+            cond: Reg(7),
+            offset: 3,
+        },
+        store(vec![6, 1, 2, 8]),
+        I::Jmp { offset: -3 },
+        I::MemExtended {
+            sub_op: Mem::TypedArrayLoad.to_byte(),
+            operands: vec![8, 6, 2, 8],
+        },
+        I::Nop,
+        drop_table(),
+        I::TryEnd,
+        I::Ret { value: Reg(8) },
+        drop_table(),
+        I::RethrowException,
+    ];
+    let proof = |ops: &[I]| flow(ops).unwrap().private_typed_tables(ops, 3).unwrap();
+    let good = proof(&body);
+    assert!(good.allocations.contains(&Reg(3)));
+    assert_eq!(good.bounds.len(), 2);
+    assert_eq!(good.bounds.get(&7), Some(&(Reg(1), 2)));
+    assert_eq!(good.bounds.get(&9), Some(&(Reg(2), 2)));
+    for (pc, op) in [
+        (7, store(vec![3, 1, 2, 8])),
+        (7, store(vec![6, 6, 2, 8])),
+        (7, store(vec![6, 1, 3, 8])),
+        (7, store(vec![6, 1, 2, 4])),
+        (7, store(vec![6, 1, 2, 8, 0])),
+        (
+            7,
+            I::SetE {
+                arr: Reg(6),
+                idx: Reg(1),
+                value: Reg(2),
+            },
+        ),
+        (
+            8,
+            I::Mov {
+                dst: Reg(0),
+                src: Reg(6),
+            },
+        ),
+        (
+            10,
+            I::RefLocal {
+                dst: Reg(9),
+                src: Reg(6),
+            },
+        ),
+        (10, drop_table()),
+        (11, I::Nop),
+        (12, store(vec![6, 1, 2, 8])),
+        (14, I::Nop),
+    ] {
+        let mut bad = body.clone();
+        bad[pc] = op;
+        let rejected = proof(&bad);
+        assert!(
+            rejected.allocations.is_empty(),
+            "accepted {pc}: {:?}",
+            bad[pc]
+        );
+        assert!(rejected.bounds.is_empty());
+    }
+}
+
+#[test]
+fn table_extent_survives_private_seed_evaluation_but_never_an_exposed_count() {
+    use verum_vbc::{
+        instruction::{MemSubOpcode as Mem, RegRange, UnaryIntOp},
+        types::{TypeId, TypeRef},
+    };
+    let call = |dst, first| I::Call {
+        dst: Reg(dst),
+        func_id: 27,
+        args: RegRange::new(Reg(first), 1),
+    };
+    let body = [
+        I::Nop,
+        I::LoadSmallI {
+            dst: Reg(3),
+            value: 2,
+        },
+        I::LoadI {
+            dst: Reg(5),
+            value: 1,
+        },
+        I::UnaryI {
+            dst: Reg(6),
+            src: Reg(5),
+            op: UnaryIntOp::Neg,
+        },
+        I::MemExtended {
+            sub_op: Mem::NewTypedArray.to_byte(),
+            operands: vec![4, 3, 8, 6],
+        },
+        I::Mov {
+            dst: Reg(7),
+            src: Reg(4),
+        },
+        I::GetE {
+            dst: Reg(8),
+            arr: Reg(0),
+            idx: Reg(1),
+        },
+        I::MemExtended {
+            sub_op: Mem::TypedArrayStore.to_byte(),
+            operands: vec![7, 1, 8, 8],
+        },
+        I::DropTyped {
+            src: Reg(7),
+            type_ref: TypeRef::Array {
+                element: Box::new(TypeRef::Concrete(TypeId::INT)),
+                length: 2,
+            },
+        },
+        I::RetV,
+    ];
+    let bound = |ops: &[I]| {
+        flow(ops)
+            .unwrap()
+            .private_typed_tables(ops, 3)
+            .unwrap()
+            .bounds
+            .get(&7)
+            .copied()
+    };
+    for producer in [
+        body[3].clone(),
+        call(6, 5),
+        I::LoadK {
+            dst: Reg(6),
+            const_id: 0,
+        },
+        I::Mov {
+            dst: Reg(6),
+            src: Reg(2),
+        },
+    ] {
+        let mut good = body.clone();
+        good[3] = producer;
+        assert_eq!(bound(&good), Some((Reg(1), 2)));
+    }
+    let mut from_call = body.clone();
+    from_call[3] = call(6, 5);
+    for (pc, op) in [
+        (
+            0,
+            I::RefLocal {
+                dst: Reg(9),
+                src: Reg(3),
+            },
+        ),
+        (
+            0,
+            I::RefLocal {
+                dst: Reg(9),
+                src: Reg(6),
+            },
+        ),
+        (
+            0,
+            I::JmpIf {
+                cond: Reg(0),
+                offset: 2,
+            },
+        ),
+        (
+            1,
+            I::LoadI {
+                dst: Reg(3),
+                value: i64::MAX,
+            },
+        ),
+        (
+            2,
+            I::Mov {
+                dst: Reg(3),
+                src: Reg(2),
+            },
+        ),
+        (3, call(6, 3)),
+        (3, call(3, 5)),
+        (3, I::Nop),
+        (3, I::LoadUnit { dst: Reg(6) }),
+    ] {
+        let mut bad = from_call.clone();
+        bad[pc] = op;
+        assert_eq!(bound(&bad), None, "accepted {pc}: {:?}", bad[pc]);
+    }
 }

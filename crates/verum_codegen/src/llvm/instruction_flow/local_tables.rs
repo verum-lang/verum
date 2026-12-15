@@ -2,10 +2,10 @@
 //! This proof never assigns a type to another operand, or authorizes a
 //! generic read through the table itself.
 use super::InstructionFlow;
-use crate::llvm::{Result, array_storage::operands::Operands};
-use verum_common::{Maybe, Set};
+use crate::llvm::{Result, array_storage::operands::{Assignment, Operands}};
+use verum_common::{Map, Maybe, Set};
 use verum_vbc::{
-    array_storage::PackedElement,
+    array_storage::{ArrayResultFact, ArrayResultFacts, PackedElement},
     encoding::{PackedArrayLayout, PackedArrayOperands},
     instruction::{Instruction as I, MemSubOpcode as M, Reg},
     types::TypeRef,
@@ -23,16 +23,37 @@ fn memory(op: &I, kind: M) -> Maybe<PackedArrayOperands> {
         .ok()
 }
 
+/// A private table may be read or updated only at these typed accesses.
+/// Guards are committed together with ownership after the CFG converges.
+#[derive(Default)]
+pub(in crate::llvm) struct PrivateTables {
+    pub(in crate::llvm) allocations: Set<Reg>,
+    pub(in crate::llvm) bounds: Map<usize, (Reg, u64)>,
+}
+
 struct Table {
     site: usize,
     moved: usize,
     temp: Reg,
     owner: Reg,
+    inputs: [Reg; 2],
     width: u8,
     length: u64,
 }
 
 impl Table {
+    // Return the index, the other operand (load destination or stored
+    // value), and the physical format. Neither operand may alias the table.
+    fn access(&self, op: &I) -> Maybe<(Reg, Reg, u8)> {
+        if let Some(load) = memory(op, M::TypedArrayLoad) {
+            let [dst, base, index] = load.regs;
+            return (base == self.owner).then_some((index, dst, load.format));
+        }
+        let store = memory(op, M::TypedArrayStore)?;
+        let [base, index, value] = store.regs;
+        (base == self.owner).then_some((index, value, store.format))
+    }
+
     // The allocation, literal stores and handoff must be in a single basic
     // block. Disallow branches into the middle of an initializer.
     fn initializer(body: &[I], flow: &InstructionFlow, site: usize, params: usize) -> Maybe<Self> {
@@ -41,27 +62,51 @@ impl Table {
         if !matches!(alloc.format, 2 | 4 | 8) || temp == size || temp == fill || size == fill {
             return None;
         }
-        let [
-            I::LoadI { dst, value },
-            I::LoadI {
-                dst: init,
-                value: fill_value,
-            },
-        ] = &body[site.checked_sub(2)?..site]
-        else {
+        // Only the extent controls allocation geometry. The scalar seed may be
+        // a parameter or a computed value. Its producer need not be adjacent
+        // to the allocation, and its value cannot certify a literal index.
+        let block = flow.starts.partition_point(|&pc| pc <= site).checked_sub(1)?;
+        let mut facts = ArrayResultFacts::default();
+        let size_input = Set::from_iter([size]);
+        let mut defined = usize::from(fill.0) < params;
+        for op in &body[flow.starts[block]..site] {
+            let prior = facts.get(size);
+            let known = facts.observe(op);
+            let Some(roles) = Operands::decode(op) else {
+                defined = false;
+                continue;
+            };
+            // A call can produce the seed without touching the count.
+            // Restore only this register's integer fact. The whole-CFG
+            // check below separately excludes address-taken input slots.
+            if !known && let Some(value @ ArrayResultFact::Integer(_)) = prior
+                && roles.preserves_slice_parameters(&size_input)
+            {
+                facts.record_selected_result(size, value);
+            }
+            match roles.assignment {
+                Assignment::Overwrite(dst) | Assignment::Move(dst, _) if dst == fill => {
+                    defined = !matches!(op, I::LoadUnit { .. } | I::LoadNil { .. });
+                }
+                Assignment::OverwriteRange(range) if range.iter().any(|reg| reg == fill) => defined = false,
+                Assignment::OverwritePair(a, b) if a == fill || b == fill => defined = false,
+                Assignment::Allocate(dst) if dst == fill => defined = false,
+                _ if matches!(op, I::DropTyped { src, .. } | I::DropRef { src } if *src == fill) => defined = false,
+                _ => {}
+            }
+        }
+        let ArrayResultFact::Integer(value) = facts.get(size)? else {
             return None;
         };
-        if *dst != size
-            || *init != fill
-            || *value <= 0
-            || flow.starts.binary_search(&(site - 1)).is_ok()
-            || flow.starts.binary_search(&site).is_ok()
-        {
+        if !defined || value <= 0 {
             return None;
         }
-        let length = *value as u64;
+        let length = value as u64;
         value.checked_mul(i64::from(alloc.format))?;
-        let mut literals = verum_common::Map::from_iter([(size, *value), (fill, *fill_value)]);
+        let mut literals = Map::from_iter([(size, value)]);
+        if let Some(ArrayResultFact::Integer(seed)) = facts.get(fill) {
+            literals.insert(fill, seed);
+        }
         let mut pc = site + 1;
         loop {
             if flow.starts.binary_search(&pc).is_ok() {
@@ -90,6 +135,7 @@ impl Table {
                         moved: pc,
                         temp,
                         owner,
+                        inputs: [size, fill],
                         width: alloc.format,
                         length,
                     });
@@ -114,7 +160,7 @@ impl Table {
 
 // The shared operand decoder records aliases and escapes, but some read-only
 // uses are irrelevant to that decoder. They matter to a disjointness proof.
-fn independent(op: &I, protected: &Set<Reg>, temp: Reg) -> bool {
+fn independent(op: &I, protected: &Set<Reg>, private: &Set<Reg>) -> bool {
     let absent = |r: &Reg| !protected.contains(r);
     match op {
         I::AsVar { dst, value, .. } => return absent(dst) && absent(value),
@@ -138,7 +184,7 @@ fn independent(op: &I, protected: &Set<Reg>, temp: Reg) -> bool {
     }
     Operands::decode(op).is_some_and(|roles| {
         roles.preserves_slice_parameters(protected)
-            && !(roles.takes_places && roles.escapes.contains(&temp))
+            && !(roles.takes_places && roles.escapes.iter().any(|r| private.contains(r)))
     })
 }
 
@@ -147,7 +193,7 @@ impl InstructionFlow {
         &self,
         body: &[I],
         params: usize,
-    ) -> Result<Set<Reg>> {
+    ) -> Result<PrivateTables> {
         const BEFORE: u8 = 1;
         const UNIT: u8 = 2;
         const OWNED: u8 = 4;
@@ -159,7 +205,7 @@ impl InstructionFlow {
         const RETIRING: u8 = 64;
         const LIVE: u8 = OWNED | GUARDED | CLEANUP | RETIRING;
 
-        let mut allowed = Set::new();
+        let mut allowed = PrivateTables::default();
         if body.len() > 4096 || body.is_empty() {
             return Ok(allowed);
         }
@@ -193,8 +239,9 @@ impl InstructionFlow {
             };
             let reserved = Set::from_iter([t.owner]);
             let both = Set::from_iter([t.owner, t.temp]);
+            let setup = Set::from_iter([t.temp, t.inputs[0], t.inputs[1]]);
             let mut valid = true;
-            let mut read = false;
+            let mut indices = Map::new();
             self.propagate(
                 body,
                 BEFORE,
@@ -277,18 +324,20 @@ impl InstructionFlow {
                                             float: false,
                                         })
                             }
-                            _ if let Some(load) = memory(op, M::TypedArrayLoad)
-                                && load.regs[1] == t.owner =>
-                            {
-                                read = true;
+                            _ if let Some((index, other, format)) = t.access(op) => {
+                                indices.insert(i, index);
                                 matches!(*state, OWNED | GUARDED)
-                                    && load.format == t.width
-                                    && !both.contains(&load.regs[0])
-                                    && !both.contains(&load.regs[2])
+                                    && format == t.width
+                                    && !both.contains(&index)
+                                    && !both.contains(&other)
                             }
                             _ => {
                                 let before = *state & !(BEFORE | UNIT) == 0;
-                                independent(op, if before { &reserved } else { &both }, t.temp)
+                                if before {
+                                    independent(op, &reserved, &setup)
+                                } else {
+                                    independent(op, &both, &both)
+                                }
                             }
                         };
                     }
@@ -299,8 +348,11 @@ impl InstructionFlow {
                     old != *prior
                 },
             )?;
-            if valid && read {
-                allowed.insert(t.temp);
+            if valid && !indices.is_empty() {
+                allowed.allocations.insert(t.temp);
+                for (pc, index) in indices {
+                    allowed.bounds.insert(pc, (index, t.length));
+                }
             }
         }
         Ok(allowed)
