@@ -475,3 +475,139 @@ fn published_archive_preserves_protocol_owners_through_reexports() {
         }
     }
 }
+
+#[test]
+fn published_reexport_is_needed_to_replay_h3_client() {
+    use verum_common::Text;
+    use verum_modules::ModuleRegistry;
+    use verum_types::{TypeChecker, module_projection::project_modules};
+
+    let archive = get_runtime_archive().expect("published SDK archive");
+    assert!(archive.is_stdlib());
+    let metadata = Arc::new(decode_metadata(runtime_metadata_bytes()).unwrap());
+    let owner = Text::from("core.net.tls13.handshake");
+    let route = |(local, original, target): &(Text, Text, Text)| {
+        local == "ClientSession"
+            && original == "ClientSession"
+            && target == "core.net.tls13.handshake.resumption"
+    };
+    let leaves = metadata.module_reexports.get(&owner).expect("TLS exports");
+    assert_eq!(leaves.iter().filter(|entry| route(entry)).count(), 1);
+    let registry = ModuleRegistry::new();
+    project_modules(&metadata, None, |_| registry.allocate_id()).unwrap();
+    TypeChecker::validate_source_implementation_metadata(metadata.clone()).unwrap();
+
+    // Change only this one edge. Keep the declarations and their visibility intact.
+    let mut damaged = Arc::try_unwrap(metadata)
+        .ok()
+        .expect("validation retained the snapshot");
+    let leaves = damaged.module_reexports.get_mut(&owner).unwrap();
+    let slot = leaves.iter().position(route).unwrap();
+    leaves.remove(slot);
+    let error =
+        TypeChecker::validate_source_implementation_metadata(Arc::new(damaged)).unwrap_err();
+    let message = format!("{error:?}");
+    assert!(
+        message.contains("TypeNotFound")
+            && message.contains("core.net.tls13.handshake.ClientSession"),
+        "{message}"
+    );
+}
+
+#[test]
+fn published_implementation_replays_only_with_its_public_reexport_evidence() {
+    use verum_common::Text;
+    use verum_compiler::archive_metadata::archive_to_core_metadata;
+    use verum_modules::ModuleRegistry;
+    use verum_types::{TypeChecker, module_projection::project_modules};
+    use verum_vbc::archive::read_archive_from_file;
+
+    let root = tempfile::tempdir().unwrap();
+    let core = root.path().join("core");
+    for (name, source) in [
+        (
+            "mod.vr",
+            "module core; public module facade; public module other; public module consumer;",
+        ),
+        (
+            "facade/mod.vr",
+            "module core.facade; public module leaf; public mount .leaf.{PacketStamp}; mount .leaf.{LocalStamp};",
+        ),
+        (
+            "facade/leaf.vr",
+            "module core.facade.leaf; public type PacketStamp is { public value: Int }; public type LocalStamp is { public value: Bool };",
+        ),
+        (
+            "other/mod.vr",
+            "module core.other; public type PacketStamp is { public value: Bool };",
+        ),
+        (
+            "consumer/mod.vr",
+            r#"
+            module core.consumer;
+            public type ReceiverBox is { public value: Int };
+            implement ReceiverBox {
+                public fn accept(&self, stamp: core.facade.PacketStamp) -> Int { stamp.value }
+            }
+        "#,
+        ),
+    ] {
+        let path = core.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, source).unwrap();
+    }
+    let config = PrecompileConfig::for_source(core, root.path());
+    precompile_stdlib(&config).expect("publish a source-bound archive and sidecars");
+    let archive = read_archive_from_file(&config.output_path).unwrap();
+    let bytes = std::fs::read(config.output_path.with_extension("core_metadata")).unwrap();
+    drop(root); // Replay the published objects after the source tree is gone.
+
+    let metadata = decode_metadata(&bytes).unwrap();
+    let facade = Text::from("core.facade");
+    let leaves = metadata.module_reexports.get(&facade).expect("facade");
+    assert!(
+        leaves
+            .iter()
+            .any(|(local, declared, owner)| local == "PacketStamp"
+                && declared == "PacketStamp"
+                && owner == "core.facade.leaf")
+    );
+    assert!(!leaves.iter().any(|(local, _, _)| local == "LocalStamp"));
+    let registry = ModuleRegistry::new();
+    project_modules(&metadata, None, |_| registry.allocate_id()).unwrap();
+    TypeChecker::validate_source_implementation_metadata(Arc::new(metadata.clone())).unwrap();
+
+    // A foreign declaration with the same leaf cannot replace a missing route.
+    let mut missing = metadata.clone();
+    missing.module_reexports.remove(&facade);
+    let error =
+        TypeChecker::validate_source_implementation_metadata(Arc::new(missing)).unwrap_err();
+    assert!(
+        format!("{error:?}").contains("core.facade.PacketStamp"),
+        "{error:?}"
+    );
+
+    // Validate publication at the same boundary that rejects conflicting exports.
+    let mut duplicate = metadata;
+    duplicate.module_reexports.get_mut(&facade).unwrap().push((
+        "PacketStamp".into(),
+        "PacketStamp".into(),
+        "core.other".into(),
+    ));
+    let error = project_modules(&duplicate, None, |_| registry.allocate_id())
+        .err()
+        .expect("conflicting public owners cannot publish");
+    assert!(
+        format!("{error:?}").contains("conflicting metadata export core.facade.PacketStamp"),
+        "{error:?}"
+    );
+
+    // Independent archives must not borrow the host SDK's re-export graph.
+    let error = archive_to_core_metadata(&archive)
+        .err()
+        .expect("VBCA 1.0–1.2 lack public mount evidence");
+    assert!(
+        error.contains("TypeNotFound") && error.contains("core.facade.PacketStamp"),
+        "{error}"
+    );
+}
