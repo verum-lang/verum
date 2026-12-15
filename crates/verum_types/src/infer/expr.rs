@@ -4743,7 +4743,7 @@ impl TypeChecker {
                         None => Type::Unit,
                     };
                     self.affine_tracker.check_loop_jump(label.is_some(), current_expr.span)?;
-                    self.record_loop_edge(label, LoopEdge::Break(ty, current_expr.span))?;
+                    self.record_loop_edge(label, LoopEdge::Break(ty, current_expr.span, value.as_deref()))?;
                     Ok(InferResult::new(Type::never()))
                 }
                 Continue { label } => {
@@ -5046,7 +5046,9 @@ impl TypeChecker {
         // Enter loop context for affine tracking
         self.affine_tracker.enter_loop();
 
-        let result = self.with_payload_loop(label, Some(Type::Never), |checker| checker.infer_block(body));
+        let result = self.with_payload_loop(label, Some((expr.span, Type::Never)), |checker| {
+            checker.infer_block(body)
+        });
         self.affine_tracker.exit_loop();
         result.map(InferResult::new)
     }

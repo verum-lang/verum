@@ -1124,6 +1124,61 @@ fn loop_jump_targets_do_not_cross_callable_boundaries() {
 }
 
 #[test]
+fn loop_results_retain_only_loans_that_survive_the_selected_break() {
+    let cases = [
+        ("fn choose(input:&Int)->&Int {loop {break input;}}", true),
+        ("fn choose(input:&Int)->&Int {loop {let local=1; break input;}}", true),
+        ("fn choose()->Int {let local=1; let held=loop {break &local;}; *held}", true),
+        ("fn choose(input:&Int)->&Int {let local=1; loop {let local=input; break local;}}", true),
+        ("fn choose<T>(input:T)->T {loop {break input;}}", true),
+        ("fn choose()->&Int {let local=1; &local}", false),
+        ("fn choose()->&Int {let local=1; let record=loop {
+            break Cell {pointer:&local,value:1};};record.pointer}", false),
+        ("fn choose()->&Int {loop {let local=1; break &local;}}", false),
+        ("fn choose()->&Int {let local=1; loop {break &local;}}", false),
+        ("fn choose()->&Int {let local=1; return loop {break &local;};}", false),
+        ("fn choose()->&Int {let local=1; let held=loop {break &local;}; held}", false),
+        ("fn choose(flag:Bool,input:&Int)->&Int {let local=1; loop {
+            if flag {break input;} break &local; }}", false),
+        ("fn choose(flag:Bool,input:&Int)->&Int {let local=1; loop {
+            if flag {break &local;} break input; }}", false),
+        ("fn choose()->Int {loop {let local=1; let held=loop {break &local;}; return *held;}}", true),
+        ("fn choose()->&Int {loop {let local=1; break loop {break &local;};}}", false),
+        ("fn choose(input:&Int)->&Int {'outer: loop {loop {break 'outer input;}}}", true),
+        ("fn choose()->&Int {'outer: loop {let local=1; loop {break 'outer &local;}}}", false),
+        ("fn choose(input:&Int)->Cell {loop {break Cell {pointer:input,value:1};}}", true),
+        ("fn choose()->Cell {let local=1; loop {break Cell {pointer:&local,value:1};}}", false),
+        ("fn choose()->Cell {loop {let local=1; break Cell {pointer:&local,value:1};}}", false),
+    ];
+    let mut failures = List::new();
+    for (source, accepts) in cases {
+        let diagnostics = errors("", source);
+        let matched = if accepts {
+            diagnostics.is_empty()
+        } else {
+            diagnostics.iter().any(|message| message.contains("local")
+                && message.contains("does not live long enough"))
+        };
+        if !matched { failures.push((source, diagnostics)); }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+
+#[test]
+fn a_break_loan_prevents_writes_until_its_holder_leaves_scope() {
+    let live = errors("", "fn choose()->Int {
+        let mut local=1; let held=loop {break &local;}; local=2; *held
+    }");
+    assert!(live.iter().any(|message| message.contains("local")
+        && message.contains("conflicting borrows")), "{live:?}");
+    let ended = errors("", "fn choose()->Int {
+        let mut local=1; let a={let held=loop {break &local;}; *held}; local=2; a
+    }");
+    assert!(ended.is_empty(), "{ended:?}");
+}
+
+#[test]
 fn only_loops_without_breaks_diverge_at_the_enclosing_join() {
     for (source, accepts) in [
         ("fn choose(flag:Bool)->Int {loop {if flag {break 1;} break 2;}}", true),

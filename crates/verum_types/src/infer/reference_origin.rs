@@ -695,6 +695,33 @@ impl TypeChecker {
         self.closure_return_scope.as_ref().map(|scope| scope.depth)
     }
 
+    /// A break operand leaves every lexical scope up to its target loop.
+    /// Resolve bindings now, before a nested block or pattern loses its names.
+    /// Loans that survive the jump remain attached to the loop expression.
+    pub(super) fn record_break_origins(
+        &mut self,
+        owner: verum_ast::Span,
+        value: &Expr,
+        ty: &Type,
+        loop_depth: usize,
+        region: usize,
+    ) -> crate::Result<()> {
+        let origins = self.aggregate_origins(value, ty);
+        for source in &origins {
+            if let Some(var) = self.ctx.env.dropping_loan_storage(
+                source.binding, true, Some(loop_depth + 1),
+            ) {
+                return Err(crate::TypeError::DanglingReference {
+                    var, ref_span: self.escaping_operand_span(value, source), drop_span: None,
+                });
+            }
+        }
+        self.retain_origins_in_region(&origins, region, value.span)?;
+        let complete = self.complete_slot_value_origins(value);
+        self.record_owned_value_origins(owner, Some(origins), complete);
+        Ok(())
+    }
+
     pub(super) fn check_aggregate_escape(
         &mut self,
         expr: &Expr,
@@ -2564,7 +2591,7 @@ impl TypeChecker {
             ExprKind::Await(_) | ExprKind::Call { .. } | ExprKind::MethodCall { .. } | ExprKind::MetaFunction { .. } | ExprKind::Closure { .. }
             | ExprKind::Binary { .. } | ExprKind::Index { .. } | ExprKind::Tuple(_) | ExprKind::Array(_) | ExprKind::Record { .. }
             | ExprKind::Comprehension { .. } | ExprKind::MapComprehension { .. } | ExprKind::SetComprehension { .. }
-            | ExprKind::Try(_) | ExprKind::TryBlock(_)
+            | ExprKind::Loop { .. } | ExprKind::Try(_) | ExprKind::TryBlock(_)
             | ExprKind::TryRecover { .. } | ExprKind::TryRecoverFinally { .. } =>
                 self.evaluated_value_origins.get(&value.span)?.origins.as_ref(),
             ExprKind::Match { .. } => self.evaluated_value_origins.get(&value.span)

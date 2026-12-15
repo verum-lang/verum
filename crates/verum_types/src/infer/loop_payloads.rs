@@ -6,12 +6,12 @@ use super::{InferResult, TypeChecker};
 use crate::context::BranchPayloadWrites;
 use crate::ty::{RecordReceiver, Type};
 use crate::{Result, TypeError};
-use verum_ast::Span;
+use verum_ast::{Expr, Span};
 use verum_common::{List, Map, Maybe, Text};
 
-pub(super) enum LoopEdge {
+pub(super) enum LoopEdge<'a> {
     Continue(Span),
-    Break(Type, Span),
+    Break(Type, Span, Maybe<&'a Expr>),
     Exhausted,
 }
 
@@ -20,7 +20,8 @@ pub(super) struct PayloadLoop {
     label: Maybe<Text>,
     depth: usize,
     // Only unconditional loops produce the join of their break values.
-    result: Maybe<Type>,
+    result: Maybe<(Span, Type)>,
+    result_region: usize,
     reads: Map<Span, List<SlotRead>>,
     back_edges: BranchPayloadWrites,
     exits: BranchPayloadWrites,
@@ -67,14 +68,18 @@ impl TypeChecker {
         }
     }
 
-    pub(super) fn record_loop_edge(&mut self, label: &Maybe<Text>, edge: LoopEdge) -> Result<()> {
+    pub(super) fn record_loop_edge(
+        &mut self,
+        label: &Maybe<Text>,
+        edge: LoopEdge<'_>,
+    ) -> Result<()> {
         let Some(index) = self
             .payload_loops
             .iter()
             .rposition(|frame| label.is_none() || &frame.label == label)
         else {
             let (jump, span) = match edge {
-                LoopEdge::Break(_, span) => ("break", span),
+                LoopEdge::Break(_, span, _) => ("break", span),
                 LoopEdge::Continue(span) => ("continue", span),
                 LoopEdge::Exhausted => {
                     return Err(TypeError::Other("missing loop condition scope".into()));
@@ -86,15 +91,27 @@ impl TypeChecker {
                 span,
             });
         };
-        if let LoopEdge::Break(ty, span) = &edge {
+        if let LoopEdge::Break(ty, span, operand) = &edge {
             if self.is_never_type(ty) {
                 return Ok(());
             }
-            if let Some(previous) = self.payload_loops[index].result.clone() {
+            if let Some((owner, previous)) = self.payload_loops[index].result.clone() {
                 // Marking every loop Never loses the outer back edge when a
                 // nested loop breaks. A bare break carries Unit.
                 let joined = self.join_reaching_types(&previous, ty, *span)?;
-                self.payload_loops[index].result = Some(joined);
+                if let Some(value) = operand
+                    && self.carries_stored_loan(&joined)
+                {
+                    let frame = &self.payload_loops[index];
+                    self.record_break_origins(
+                        owner,
+                        value,
+                        &joined,
+                        frame.depth,
+                        frame.result_region,
+                    )?;
+                }
+                self.payload_loops[index].result = Some((owner, joined));
             }
         }
         let frame = &mut self.payload_loops[index];
@@ -116,12 +133,13 @@ impl TypeChecker {
     pub(super) fn with_payload_loop(
         &mut self,
         label: &Maybe<Text>,
-        result: Maybe<Type>,
+        result: Maybe<(Span, Type)>,
         body: impl FnOnce(&mut Self) -> Result<InferResult>,
     ) -> Result<Type> {
         self.payload_loops.push(PayloadLoop {
             label: label.clone(),
             result,
+            result_region: self.borrow_tracker.scope_depth(),
             depth: self.ctx.env.scope_depth(),
             ..PayloadLoop::default()
         });
@@ -166,6 +184,6 @@ impl TypeChecker {
             .env
             .collect_branch_payload_writes(0, &mut frame.exits);
         self.ctx.env.restore_branch_payload_writes(frame.exits);
-        Ok(frame.result.unwrap_or(Type::Unit))
+        Ok(frame.result.map_or(Type::Unit, |(_, ty)| ty))
     }
 }
