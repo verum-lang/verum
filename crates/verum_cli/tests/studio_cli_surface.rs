@@ -3,19 +3,47 @@
 use std::io::Write;
 use std::process::{Command, Stdio};
 
+// Local command discovery needs only Cargo's CLI. The release gate supplies
+// both Studio inputs and must prove they belong to that same build.
+fn studio_cli() -> std::path::PathBuf {
+    use std::io::Read;
+    let cli = std::path::PathBuf::from(env!("CARGO_BIN_EXE_verum"));
+    let formatter = std::env::var_os("VERUM_TEST_FORMATTER");
+    let metadata = std::env::var_os("VERUM_TEST_LIBRARY_METADATA");
+    if formatter.is_none() && metadata.is_none() {
+        return cli;
+    }
+    let formatter = std::path::PathBuf::from(formatter.expect("release formatter path"));
+    assert_eq!(
+        formatter.canonicalize().unwrap(),
+        cli.canonicalize().unwrap()
+    );
+    let mut file = std::fs::File::open(metadata.expect("release metadata path")).unwrap();
+    let embedded = verum_compiler::embedded_stdlib_metadata::runtime_metadata_bytes();
+    assert!(!embedded.is_empty(), "missing embedded release metadata");
+    let size = file.metadata().unwrap().len();
+    assert_eq!(size, embedded.len() as u64, "Studio sidecar size");
+    let mut buffer = [0; 8192];
+    for expected in embedded.chunks(buffer.len()) {
+        let block = &mut buffer[..expected.len()];
+        file.read_exact(block).unwrap();
+        assert!(block == expected, "Studio sidecar contents");
+    }
+    println!("Verified Studio release inputs");
+    formatter
+}
+
 #[test]
 fn supported_interactive_commands_remain_discoverable() {
+    let cli = studio_cli();
     for command in ["studio", "repl", "proof-repl"] {
-        let output = Command::new(env!("CARGO_BIN_EXE_verum"))
+        let output = Command::new(&cli)
             .args([command, "--help"])
             .output()
             .unwrap();
         assert!(output.status.success(), "{command}: {output:?}");
     }
-    let output = Command::new(env!("CARGO_BIN_EXE_verum"))
-        .arg("--help")
-        .output()
-        .unwrap();
+    let output = Command::new(&cli).arg("--help").output().unwrap();
     assert!(output.status.success(), "{output:?}");
     let help = String::from_utf8(output.stdout).unwrap();
     assert!(help.contains("verum studio ."), "{help}");

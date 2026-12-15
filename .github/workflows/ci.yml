@@ -733,6 +733,29 @@ jobs:
       - name: Build verum CLI
         run: cargo build -p verum_cli --release --locked
 
+      - name: Exercise Studio with the release CLI and its embedded library
+        timeout-minutes: 20
+        shell: bash
+        run: |
+          set -euo pipefail
+          target="$(cargo metadata --locked --no-deps --format-version 1 | jq -er .target_directory)"
+          export VERUM_TEST_FORMATTER="$target/release/verum"
+          export VERUM_TEST_LIBRARY_METADATA="$target/precompiled-stdlib/runtime.core_metadata"
+          test -x "$VERUM_TEST_FORMATTER"
+          test -s "$VERUM_TEST_LIBRARY_METADATA"
+          log="$RUNNER_TEMP/studio-release.log"
+          cargo test --locked --release -p verum_cli --test studio_cli_surface -- \
+            --exact supported_interactive_commands_remain_discoverable --nocapture 2>&1 | tee "$log"
+          grep -F 'Verified Studio release inputs' "$log"
+          cargo test --locked --release -p verum_workbench --test formatting --test release_metadata -- \
+            --ignored --test-threads=1 --color never | tee "$log"
+          # A missing or renamed test must not turn a zero-test run green.
+          for case_name in actual_cli_formats_through_the_studio_worker_without_losing_source \
+            compiled_scalar_methods_keep_their_array_extents release_library_imports_keep_their_declared_owners
+          do
+            grep -Fx "test $case_name ... ok" "$log"
+          done
+
       # Use the same target directory and the actual embedded bytecode.
       # An absent archive, a stale source or a mismatched graph fails the job.
       - name: Verify the embedded standard library and isolate user-provided archives
