@@ -428,3 +428,96 @@ fn protocol_defaults_instantiate_callback_bounds_before_method_bodies_exist() {
         .is_some_and(|name| name.contains("active$closure$"))).expect("default's predicate");
     assert_eq!(closure.params[1].type_ref, nominal(&module, "State"));
 }
+
+// A blanket's for-type is a binder for the nominal receiver. Its default
+// method uses Item from the protocol hierarchy, even when another protocol
+// on the destination type declares a different member named Item.
+fn imported_blanket_consumer(arg: &str, extra: &str, bootstrap: bool) -> CodegenResult<()> {
+    use verum_vbc::{FunctionId, codegen::ItemFailurePolicy};
+    let source = parse(&format!(
+        r#"
+module alpha;
+public type Source is protocol {{ type Item; }};
+public type Derived is protocol extends Source {{
+    fn combine<R, F: fn(Self.Item) -> R>(self, f: F) -> Int {{ 73 }}
+}};
+implement<S: Source> Derived for S {{}}
+public type Cell<T> is {{ v: T }};
+implement<T> Source for Cell<T> {{ type Item = T; }}
+{extra}
+"#
+    ));
+    let caller = parse(&format!(
+        r#"
+module client;
+mount alpha.{{Cell, Source, Derived}};
+fn accept(n: {arg}) -> Int {{ 1 }}
+fn run() -> Int {{
+    let c: Cell<Int> = Cell {{ v: 3 }};
+    c.combine(accept)
+}}
+"#
+    ));
+    let mut producer = VbcCodegen::with_config(CodegenConfig::new("alpha"));
+    let built = producer.compile_module(&source)?;
+    let bytes = verum_vbc::serialize::serialize_module(&built).unwrap();
+    let module = verum_vbc::deserialize::deserialize_module(&bytes).unwrap();
+    let imports = producer.export_functions();
+    let mut client = VbcCodegen::with_config(CodegenConfig::new("client"));
+    client.initialize();
+    if bootstrap {
+        client.import_functions(&imports);
+        import_declarations(&mut client, &producer);
+        client.import_bootstrap_nominal_dependencies(&[&caller], &[&module])?;
+    } else {
+        let mut remap = verum_common::Map::new();
+        for f in &module.functions {
+            let owner = f
+                .origin_module
+                .and_then(|id| module.get_string(id))
+                .unwrap_or(&module.name);
+            let name =
+                verum_vbc::module::qualify_module_name(owner, module.get_string(f.name).unwrap());
+            let id = FunctionId(f.id.0 + 5000);
+            let mut info = imports[&name].clone();
+            info.id = id;
+            client.ctx_mut().register_function(name, info);
+            client.record_archive_function_descriptor(&module, f, id);
+            remap.insert(f.id.0, id);
+        }
+        client.import_archive_module_types(&module);
+        client.check_source_declaration_error()?;
+        let count = client.merge_archive_function_bodies(&module, &remap.into_iter().collect());
+        client.check_source_declaration_error()?;
+        assert_eq!(count, module.functions.len());
+    }
+    client.collect_unit_declarations(&[&caller])?;
+    client.compile_unit_items(&[&caller], ItemFailurePolicy::Strict)?;
+    client.check_source_declaration_error()?;
+    // Bootstrap compiles against a declaration-only dependency. Executable
+    // assembly also needs the selected body supplied by the runtime archive.
+    if !bootstrap {
+        let module = client.finalize_module()?;
+        let id = module.find_function_by_name("client.run").unwrap();
+        let mut vm = verum_vbc::interpreter::Interpreter::try_new_validated(module.into()).unwrap();
+        assert_eq!(vm.execute_function(id).unwrap().try_as_i64(), Some(73));
+    }
+    Ok(())
+}
+
+#[test]
+fn imported_blanket_callback_uses_the_declaring_superprotocol() {
+    let sibling = "public type Other is protocol { type Item; }; implement<T> Other for Cell<T> { type Item = Bool; }";
+    for extra in ["", sibling] {
+        for bootstrap in [false, true] {
+            imported_blanket_consumer("Int", extra, bootstrap).expect("source member");
+            let err = imported_blanket_consumer("Bool", extra, bootstrap)
+                .expect_err("a sibling associated type cannot certify the callback");
+            assert!(
+                matches!(&err.kind,CodegenErrorKind::TypeInference(text)
+                if text.contains("conflicting source argument evidence for `f`")),
+                "{err:?}"
+            );
+        }
+    }
+}

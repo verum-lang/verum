@@ -302,15 +302,19 @@ impl VbcCodegen {
         // A materialized default retains the protocol application in which its
         // signature was written. Resolve Self's members through that hierarchy
         // before considering homonymous assignments on the concrete receiver.
-        if let Some(application) = self.default_method_protocols.get(&function.id) {
+        let qualify = |application: TypeRef| {
             let mut bounds = verum_common::Map::new();
-            bounds.insert(receiver.clone(), List::from_single(self.declared_protocol_application(application)?.into()));
-            let qualified = self.qualify_bound_projections(ty, &bounds)?;
-            if qualified != *ty {
-                let normalized = DeclarationEqualities::default().normalize(self, &qualified).ok()?;
-                return super::formal_parameters::resolved(&normalized, &function.type_param_ids, 0)
-                    .then_some(normalized);
-            }
+            bounds.insert(receiver.clone(), List::from_single(application.into()));
+            self.qualify_bound_projections(ty, &bounds)
+        };
+        let normalize = |qualified: &TypeRef| {
+            let normalized = DeclarationEqualities::default().normalize(self, qualified).ok()?;
+            super::formal_parameters::resolved(&normalized, &function.type_param_ids, 0)
+                .then_some(normalized)
+        };
+        if let Some(application) = self.default_method_protocols.get(&function.id) {
+            let qualified = qualify(self.declared_protocol_application(application)?)?;
+            if qualified != *ty { return normalize(&qualified); }
         }
         let Some(parent) = descriptor.parent_type.and_then(|id| self.type_by_id(id))
             else { return unrefined(); };
@@ -327,8 +331,22 @@ impl VbcCodegen {
         if sources.is_empty() { return unrefined(); }
         if sources.len() != 1 { return None; }
         let source = sources.iter().next()?;
-        if source.origin_module() != owner { return None; }
         let implementation = source.declaration().ok()?;
+        if Self::is_blanket_impl_declaration(&implementation) {
+            let mut selected = None;
+            for row in parent.protocols.iter().filter(|row| row.methods.contains(&function.id.0)) {
+                let application = self.imported_blanket_default_application(
+                    parent, owner, descriptor, row, &implementation,
+                )?;
+                if selected.as_ref().is_some_and(|previous| previous != &application) {
+                    return None;
+                }
+                selected = Some(application);
+            }
+            let qualified = qualify(selected?)?;
+            return normalize(&qualified);
+        }
+        if source.origin_module() != owner { return None; }
         let ImplKind::Protocol { for_type, .. } = &implementation.kind else { return None; };
         let scope = self.callable_owner_generic_scope(function, descriptor)?;
         let ids: List<_> = scope.values().copied().map(crate::types::TypeParamId).collect();

@@ -548,7 +548,65 @@ impl VbcCodegen {
         Ok(())
     }
 
-    fn is_blanket_impl_declaration(declaration: &verum_ast::decl::ImplDecl) -> bool {
+    /// A materialized blanket records the protocol application in the
+    /// receiver's generic scope. The blanket header itself names its abstract
+    /// receiver. Require the same trigger and method slot as the imported
+    /// callable roster before using that application for Self projections.
+    pub(super) fn imported_blanket_default_application(
+        &self,
+        parent: &crate::types::TypeDescriptor,
+        owner: &str,
+        descriptor: &FunctionDescriptor,
+        row: &crate::types::ProtocolImpl,
+        declaration: &ImplDecl,
+    ) -> Option<TypeRef> {
+        use crate::types::TypeId;
+        let method = descriptor.source_signature.as_ref()?;
+        if declaration.items.iter().any(|item| matches!(
+            &item.kind,
+            verum_ast::decl::ImplItemKind::Function(implementation)
+                if implementation.name.name == method.name.name
+        )) {
+            return None;
+        }
+        let protocol = TypeId(row.protocol.0);
+        let application = row.application.as_ref()?;
+        let source = self.type_by_id(protocol)?;
+        if source.type_params.len() != application.arguments.len()
+            || !source.variants.iter().any(|member| {
+                row.methods.get(member.tag as usize) == Some(&descriptor.id.0)
+                    && self.ctx.strings.get(member.name.0 as usize).map(String::as_str)
+                        == Some(method.name.as_str())
+            })
+        {
+            return None;
+        }
+        let mut triggers = List::new();
+        self.collect_blanket_trigger_implementations(
+            parent,
+            owner,
+            descriptor,
+            row,
+            row.source_implementation.as_ref()?,
+            declaration,
+            &mut Default::default(),
+            &mut triggers,
+            &mut ImportedImplementations::default(),
+            &|message| CodegenError::internal(message.to_owned()),
+        ).ok()?;
+        if triggers.len() != 1
+            || self.implementation_nominal_id(&triggers[0].kind) != Some(parent.id)
+        {
+            return None;
+        }
+        Some(if application.arguments.is_empty() {
+            TypeRef::Concrete(protocol)
+        } else {
+            TypeRef::instantiated(protocol, application.arguments.iter().cloned())
+        })
+    }
+
+    pub(super) fn is_blanket_impl_declaration(declaration: &verum_ast::decl::ImplDecl) -> bool {
         let verum_ast::decl::ImplKind::Protocol { for_type, .. } = &declaration.kind else {
             return false;
         };
