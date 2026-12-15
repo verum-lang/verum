@@ -628,3 +628,59 @@ fn malformed_ignored_rows_fail_listing_and_selection_only() {
         assert!(error.contains("pins.vr:2:") && error.contains("literal"), "{error}");
     }
 }
+
+#[test]
+fn discovery_separates_nested_package_outputs_from_test_sources() {
+    let dir = suite();
+    let tests = dir.path().join("tests");
+    for (package, manifest) in [("upper", "Verum.toml"), ("lower", "verum.toml")] {
+        let nested = tests.join(package);
+        let output = nested.join("target/debug");
+        std::fs::create_dir_all(&output).unwrap();
+        std::fs::copy(dir.path().join("verum.toml"), nested.join(manifest)).unwrap();
+        std::fs::write(
+            output.join("bundle.vr"),
+            "# Verum Interpreted Module Bundle\n",
+        )
+        .unwrap();
+        std::fs::write(output.join("old.vr"), "@test fn obsolete() {}").unwrap();
+        std::fs::write(nested.join("current.vr"), "@test fn active() {}").unwrap();
+    }
+    let module = tests.join("target");
+    std::fs::create_dir(&module).unwrap();
+    std::fs::write(
+        module.join("ordinary.vr"),
+        "@ignore(\"waiting for a test service\") @test fn deferred() {}",
+    )
+    .unwrap();
+
+    let rows = run(&dir, &["--list"], true);
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    for package in ["upper", "lower"] {
+        assert!(
+            rows.iter()
+                .any(|row| row["name"] == format!("{package}/current::active")
+                    && row["ignored"] == false),
+            "{rows:?}"
+        );
+    }
+    assert!(
+        rows.iter()
+            .any(|row| row["name"] == "target/ordinary::deferred" && row["ignored"] == true),
+        "{rows:?}"
+    );
+
+    // A malformed file in the source directory must still fail discovery.
+    std::fs::write(tests.join("upper/broken.vr"), "fn broken(").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_verum"))
+        .current_dir(dir.path())
+        .args(["test", "--list", "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    assert!(
+        std::str::from_utf8(&output.stderr)
+            .unwrap()
+            .contains("broken.vr")
+    );
+}

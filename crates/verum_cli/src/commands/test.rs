@@ -3131,9 +3131,20 @@ fn find_test_files(project_dir: &Path) -> Result<List<PathBuf>> {
         // The same authority that filters the bake filters the run.
         let excluded = core_root_beside(dir)
             .map(|core| verum_compiler::module_utils::runtime_gated_modules(&core));
-        for entry in walkdir::WalkDir::new(dir).follow_links(false) {
+        let mut entries = walkdir::WalkDir::new(dir).follow_links(false).into_iter();
+        while let Some(entry) = entries.next() {
             let entry = entry?;
             let path = entry.path();
+            // A nested package can emit .vr bundles under its build root.
+            // A test module named target without a package still owns sources.
+            if entry.file_type().is_dir()
+                && entry.file_name() == "target"
+                && let Some(parent) = path.parent()
+                && Manifest::manifest_path(parent).try_exists()?
+            {
+                entries.skip_current_dir();
+                continue;
+            }
             if path.extension().and_then(|s| s.to_str()) != Some("vr") {
                 continue;
             }
