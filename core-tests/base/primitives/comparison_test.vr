@@ -825,7 +825,7 @@ fn test_comparison_as_function_return() {
 // -----------------------------------------------------------------------------
 
 @test
-fn test_float_comparison_returns_bool() {
+fn test_float_exact_fraction_comparison_returns_bool() {
     let a: Float = 1.5;
     let b: Float = 2.5;
     let lt: Bool = a < b;

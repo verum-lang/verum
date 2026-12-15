@@ -335,7 +335,7 @@ fn test_format_with_offset_zero_is_the_utc_rendering() {
 }
 
 @test
-fn test_format_with_negative_offset() {
+fn test_format_with_negative_offset_crosses_year_boundary() {
     // -05:00. The sign has to reach both the arithmetic and the suffix.
     let s = format_with_offset(0, 0, -300);
     assert_eq(s, "1969-12-31T19:00:00-05:00");

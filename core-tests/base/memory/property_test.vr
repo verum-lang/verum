@@ -155,7 +155,7 @@ fn law_shared_clone_shares_value_observation() {
 @test_case(0,    99)
 @test_case(42,   100)
 @test_case(-1,   1)
-@test_case(Int.MAX, 0)
+@test_case(9_223_372_036_854_775_807, 0)
 fn parametrised_replace_returns_old(start: Int, new_val: Int) {
     let mut x = start;
     let old = replace(&mut x, new_val);

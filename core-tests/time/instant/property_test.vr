@@ -93,10 +93,16 @@ fn law_elapsed_always_non_negative() {
 // §F  @test_case — checked_sub by own addition restores original
 // =============================================================================
 
-@test_case(Duration.nanos(1))
-@test_case(Duration.millis(100))
-@test_case(Duration.secs(3600))
-fn parametrised_add_sub_inverse(d: Duration) {
+@test_case("nanos", 1)
+@test_case("millis", 100)
+@test_case("secs", 3600)
+fn parametrised_add_sub_inverse(unit_name: Text, amount: Int) {
+    let d = match unit_name {
+        "nanos" => Duration.nanos(amount),
+        "millis" => Duration.millis(amount),
+        "secs" => Duration.secs(amount),
+        _ => panic("unknown duration unit in test case"),
+    };
     let t = Instant.now();
     let t2 = t + d;
     let restored = t2 - d;

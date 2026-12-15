@@ -86,8 +86,8 @@ fn law_every_hour_at_0_fires_spaced_3600s() {
 @test_case("0 8 * * MON-FRI",    true)
 @test_case("* * *",              false)
 @test_case("* * * * * *",        false)
-fn parametrised_parse_validity(spec: &Text, should_succeed: Bool) {
-    let r = CronExpr.parse(spec);
+fn parametrised_parse_validity(spec: Text, should_succeed: Bool) {
+    let r = CronExpr.parse(&spec);
     assert_eq(r.is_ok(), should_succeed);
 }
 

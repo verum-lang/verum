@@ -114,8 +114,8 @@ fn law_error_variants_distinct() {
 @test_case("1h",    3_600_000_000_000)
 @test_case("1d",    86_400_000_000_000)
 @test_case("1w",    604_800_000_000_000)
-fn parametrised_single_unit_nanos(input: &Text, expected_ns: Int) {
-    assert_eq(parse(input).unwrap().as_nanos(), expected_ns);
+fn parametrised_single_unit_nanos(input: Text, expected_ns: Int) {
+    assert_eq(parse(&input).unwrap().as_nanos(), expected_ns);
 }
 
 fn main() {}

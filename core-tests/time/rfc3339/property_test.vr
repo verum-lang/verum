@@ -88,8 +88,8 @@ fn law_error_variants_distinct() {
 @test_case("1970-01-01T01:00:00Z",  3600)
 @test_case("1970-01-02T00:00:00Z",  86400)
 @test_case("2001-09-09T01:46:40Z",  1_000_000_000)
-fn parametrised_known_unix_seconds(ts: &Text, expected: Int) {
-    let parsed = parse(ts).unwrap();
+fn parametrised_known_unix_seconds(ts: Text, expected: Int) {
+    let parsed = parse(&ts).unwrap();
     assert_eq(parsed.unix_seconds, expected);
 }
 

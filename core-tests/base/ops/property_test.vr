@@ -242,28 +242,32 @@ fn prop_map_continue_composition_int(n: Int) {
 // =============================================================================
 
 /// Maybe<Int>'s branch result by variant.
-@test_case(Maybe.Some(1),  true,  false)
-@test_case(Maybe.Some(0),  true,  false)
-@test_case(Maybe.None,     false, true)
+@test_case(true,  1, true,  false)
+@test_case(true,  0, true,  false)
+@test_case(false, 0, false, true)
 fn parametrised_maybe_branch_classification(
-    m: Maybe<Int>,
+    has_value: Bool,
+    payload: Int,
     expected_continue: Bool,
     expected_break: Bool,
 ) {
+    let m: Maybe<Int> = if has_value { Maybe.Some(payload) } else { Maybe.None };
     let cf = m.branch();
     assert_eq(cf.is_continue(), expected_continue);
     assert_eq(cf.is_break(), expected_break);
 }
 
 /// Result<Int, Text>'s branch result by variant.
-@test_case(Result.Ok(1),         true,  false)
-@test_case(Result.Ok(0),         true,  false)
-@test_case(Result.Err("x"),      false, true)
+@test_case(true,  1, true,  false)
+@test_case(true,  0, true,  false)
+@test_case(false, 0, false, true)
 fn parametrised_result_branch_classification(
-    r: Result<Int, Text>,
+    has_value: Bool,
+    payload: Int,
     expected_continue: Bool,
     expected_break: Bool,
 ) {
+    let r: Result<Int, Text> = if has_value { Result.Ok(payload) } else { Result.Err("x") };
     let cf = r.branch();
     assert_eq(cf.is_continue(), expected_continue);
     assert_eq(cf.is_break(), expected_break);

@@ -186,19 +186,27 @@ fn prop_bool_round_trip(b: Bool) {
 // §G  @test_case — variant truth table.
 // =============================================================================
 
-@test_case(Null,                        true,  false, false, false, false)
-@test_case(Bool(true),                  false, true,  false, false, false)
-@test_case(Int(0),                      false, false, true,  false, false)
-@test_case(Float(1.5),                  false, false, false, true,  false)
-@test_case(Text("x".to_text()),         false, false, false, false, true)
+@test_case("Null", true,  false, false, false, false)
+@test_case("Bool", false, true,  false, false, false)
+@test_case("Int", false, false, true,  false, false)
+@test_case("Float", false, false, false, true,  false)
+@test_case("Text", false, false, false, false, true)
 fn parametrised_variant_predicate_truth_table(
-    d: Data,
+    variant_name: Text,
     is_null: Bool,
     is_bool: Bool,
     is_int: Bool,
     is_float: Bool,
     is_text: Bool,
 ) {
+    let d: Data = match variant_name {
+        "Null" => Data.Null,
+        "Bool" => Data.Bool(true),
+        "Int" => Data.Int(0),
+        "Float" => Data.Float(1.5),
+        "Text" => Data.Text("x"),
+        _ => panic("unknown Data test variant"),
+    };
     assert_eq(d.is_null(),  is_null);
     assert_eq(d.is_bool(),  is_bool);
     assert_eq(d.is_int(),   is_int);

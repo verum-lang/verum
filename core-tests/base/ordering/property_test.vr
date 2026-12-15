@@ -367,33 +367,49 @@ fn prop_reverse_via_int_negation(n: Int) {
 // (input → expected) pairs that capture the law.
 // =============================================================================
 
-/// Truth table for `then`: (a, b) → a.then(b). All 9 cells.
-@test_case(Less, Less, Less)
-@test_case(Less, Equal, Less)
-@test_case(Less, Greater, Less)
-@test_case(Equal, Less, Less)
-@test_case(Equal, Equal, Equal)
-@test_case(Equal, Greater, Greater)
-@test_case(Greater, Less, Greater)
-@test_case(Greater, Equal, Greater)
-@test_case(Greater, Greater, Greater)
-fn parametrised_then_truth_table(a: Ordering, b: Ordering, expected: Ordering) {
+// Use the literal signs independently of the methods under test.
+fn ordering_for_case(sign: Int) -> Ordering {
+    match sign {
+        -1 => Less,
+        0 => Equal,
+        1 => Greater,
+        _ => panic("invalid ordering in test case"),
+    }
+}
+
+/// All nine pairs of orderings under then.
+@test_case(-1, -1, -1)
+@test_case(-1, 0, -1)
+@test_case(-1, 1, -1)
+@test_case(0, -1, -1)
+@test_case(0, 0, 0)
+@test_case(0, 1, 1)
+@test_case(1, -1, 1)
+@test_case(1, 0, 1)
+@test_case(1, 1, 1)
+fn parametrised_then_truth_table(left: Int, right: Int, result_sign: Int) {
+    let a = ordering_for_case(left);
+    let b = ordering_for_case(right);
+    let expected = ordering_for_case(result_sign);
     assert_eq(a.then(b), expected);
 }
 
 /// Truth table for `reverse`: x → reverse(x). All 3 cells.
-@test_case(Less, Greater)
-@test_case(Equal, Equal)
-@test_case(Greater, Less)
-fn parametrised_reverse_truth_table(x: Ordering, expected: Ordering) {
+@test_case(-1, 1)
+@test_case(0, 0)
+@test_case(1, -1)
+fn parametrised_reverse_truth_table(sign: Int, result_sign: Int) {
+    let x = ordering_for_case(sign);
+    let expected = ordering_for_case(result_sign);
     assert_eq(x.reverse(), expected);
 }
 
 /// Truth table for `to_int`: x → to_int(x).
-@test_case(Less, -1)
-@test_case(Equal, 0)
-@test_case(Greater, 1)
-fn parametrised_to_int_truth_table(x: Ordering, expected: Int) {
+@test_case(-1, -1)
+@test_case(0, 0)
+@test_case(1, 1)
+fn parametrised_to_int_truth_table(sign: Int, expected: Int) {
+    let x = ordering_for_case(sign);
     assert_eq(x.to_int(), expected);
 }
 

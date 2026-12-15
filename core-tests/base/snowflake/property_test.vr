@@ -150,7 +150,7 @@ fn parametrised_invalid_worker_id_returns_err(worker: UInt64) {
 @test_case(0_u64)
 @test_case(1_u64)
 @test_case(7_u64)
-@test_case(MAX_WORKER)
+@test_case(1023_u64) // MAX_WORKER
 fn parametrised_valid_worker_id_returns_ok(worker: UInt64) {
     let r = Snowflake.using_default_epoch(worker);
     assert(r.is_ok());

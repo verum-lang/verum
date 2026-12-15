@@ -238,8 +238,8 @@ fn prop_array_coercible_length_matches_literal(n: Int) {
 @test_case(8080)
 @test_case(65535)
 @test_case(-1)        // negative is allowed at the type level
-@test_case(Int.MAX)
-@test_case(Int.MIN)
+@test_case(9_223_372_036_854_775_807)
+@test_case(-9_223_372_036_854_775_808)
 fn parametrised_port_round_trip(n: Int) {
     let p: Port = Port.from(n);
     assert_eq(p.number, n);

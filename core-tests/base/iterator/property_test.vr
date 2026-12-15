@@ -274,11 +274,11 @@ fn prop_filter_subsetting_does_not_introduce_new_elements(n: Int) {
 // §O  @test_case — truth tables.
 // =============================================================================
 
-@test_case(0, 0)        // empty range → 0 elements
+@test_case(0, 0, 0)     // empty range → 0 elements
 @test_case(0, 1, 1)     // [0..1) → 1 element
 @test_case(0, 5, 5)     // [0..5) → 5 elements
 @test_case(-3, 3, 6)    // [-3..3) → 6 elements
-fn parametrised_range_count(lo: Int, hi: Int, expected: Int = 0) {
+fn parametrised_range_count(lo: Int, hi: Int, expected: Int) {
     let n = (lo..hi).count();
     assert_eq(n, expected);
 }

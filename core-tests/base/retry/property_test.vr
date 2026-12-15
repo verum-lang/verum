@@ -16,7 +16,7 @@
 mount core.prelude.*;
 mount core.base.retry.{
     RetryBackoff, RetryOptions,
-    retry, retry_immediate, retry_jittered, retry_linear,
+    retry, retry_immediate, retry_jittered, retry_linear, retry_with_strategy,
 };
 mount core.collections.list.List;
 
@@ -63,7 +63,13 @@ fn law_retry_backoff_variants_are_distinct_shapes() {
 @test_case(100)
 fn law_retry_options_simple_round_trip(n: Int) {
     let opts: RetryOptions<Text> = RetryOptions.simple(n);
-    assert_eq(opts.max_attempts, n);
+    let mut attempts: Int = 0;
+    let outcome: Result<Int, Text> = retry_with_strategy(|| {
+        attempts = attempts + 1;
+        Result.Err("retry")
+    }, opts);
+    assert(outcome.is_err());
+    assert_eq(attempts, n);
 }
 
 // =============================================================================

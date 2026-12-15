@@ -197,13 +197,22 @@ fn prop_millis_round_trip(n: Int) {
 // §G  @test_case — constructor ↔ as_nanos truth table
 // =============================================================================
 
-@test_case(Duration.nanos(0),      0)
-@test_case(Duration.micros(1),     1_000)
-@test_case(Duration.millis(1),     1_000_000)
-@test_case(Duration.secs(1),       1_000_000_000)
-@test_case(Duration.mins(1),       60_000_000_000)
-@test_case(Duration.hours(1),      3_600_000_000_000)
-fn parametrised_constructor_nanos(d: Duration, expected_ns: Int) {
+@test_case("nanos", 0,      0)
+@test_case("micros", 1,     1_000)
+@test_case("millis", 1,     1_000_000)
+@test_case("secs", 1,       1_000_000_000)
+@test_case("mins", 1,       60_000_000_000)
+@test_case("hours", 1,      3_600_000_000_000)
+fn parametrised_constructor_nanos(unit_name: Text, amount: Int, expected_ns: Int) {
+    let d = match unit_name {
+        "nanos" => Duration.nanos(amount),
+        "micros" => Duration.micros(amount),
+        "millis" => Duration.millis(amount),
+        "secs" => Duration.secs(amount),
+        "mins" => Duration.mins(amount),
+        "hours" => Duration.hours(amount),
+        _ => panic("unknown duration unit in test case"),
+    };
     assert_eq(d.as_nanos(), expected_ns);
 }
 

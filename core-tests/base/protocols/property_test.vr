@@ -673,13 +673,19 @@ fn parametrised_bool_or_truth_table(a: Bool, b: Bool, expected: Bool) {
 }
 
 /// Int.cmp truth-table samples covering signs and equality.
-@test_case(-5, -5, Equal)
-@test_case(-5, 5,  Less)
-@test_case(5,  -5, Greater)
-@test_case(0,  0,  Equal)
-@test_case(0,  1,  Less)
-@test_case(1,  0,  Greater)
-fn parametrised_int_cmp_truth_table(a: Int, b: Int, expected: Ordering) {
+@test_case(-5, -5, 0)
+@test_case(-5, 5,  -1)
+@test_case(5,  -5, 1)
+@test_case(0,  0,  0)
+@test_case(0,  1,  -1)
+@test_case(1,  0,  1)
+fn parametrised_int_cmp_truth_table(a: Int, b: Int, result_sign: Int) {
+    let expected: Ordering = match result_sign {
+        -1 => Less,
+        0 => Equal,
+        1 => Greater,
+        _ => panic("invalid ordering in test case"),
+    };
     assert_eq(a.cmp(&b), expected);
 }
 

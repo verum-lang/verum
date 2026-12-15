@@ -300,25 +300,29 @@ fn prop_q_on_ok_succeeds(n: Int) {
 // §L  @test_case — variant truth table.
 // =============================================================================
 
-@test_case(Result.Ok(1),  true,  false)
-@test_case(Result.Ok(0),  true,  false)
-@test_case(Result.Err("e"), false, true)
+@test_case(true,  1, true,  false)
+@test_case(true,  0, true,  false)
+@test_case(false, 0, false, true)
 fn parametrised_is_ok_is_err_truth_table(
-    r: Result<Int, Text>,
+    has_value: Bool,
+    payload: Int,
     expected_ok: Bool,
     expected_err: Bool,
 ) {
+    let r: Result<Int, Text> = if has_value { Result.Ok(payload) } else { Result.Err("e") };
     assert_eq(r.is_ok(), expected_ok);
     assert_eq(r.is_err(), expected_err);
 }
 
-@test_case(Result.Ok(1),     1,    99)    // unwrap_or returns Ok payload
-@test_case(Result.Err("x"),  99,   99)    // unwrap_or returns the default
+@test_case(true,  1, 1,  99) // unwrap_or returns the Ok payload
+@test_case(false, 0, 99, 99) // unwrap_or returns the default
 fn parametrised_unwrap_or_truth_table(
-    r: Result<Int, Text>,
+    has_value: Bool,
+    payload: Int,
     expected: Int,
     default: Int,
 ) {
+    let r: Result<Int, Text> = if has_value { Result.Ok(payload) } else { Result.Err("x") };
     assert_eq(r.unwrap_or(default), expected);
 }
 

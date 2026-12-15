@@ -47,21 +47,34 @@ fn law_name_non_empty_for_all_levels() {
 // §C  @test_case truth table for severity values.
 // =============================================================================
 
-@test_case(LogLevel.Trace, 0)
-@test_case(LogLevel.Debug, 1)
-@test_case(LogLevel.Info,  2)
-@test_case(LogLevel.Warn,  3)
-@test_case(LogLevel.Error, 4)
-fn parametrised_severity_values(lvl: LogLevel, expected: Int) {
+fn level_for_case(label: Text) -> LogLevel {
+    match label {
+        "Trace" => LogLevel.Trace,
+        "Debug" => LogLevel.Debug,
+        "Info" => LogLevel.Info,
+        "Warn" => LogLevel.Warn,
+        "Error" => LogLevel.Error,
+        _ => panic("unknown log level in test case"),
+    }
+}
+
+@test_case("Trace", 0)
+@test_case("Debug", 1)
+@test_case("Info",  2)
+@test_case("Warn",  3)
+@test_case("Error", 4)
+fn parametrised_severity_values(label: Text, expected: Int) {
+    let lvl = level_for_case(label);
     assert_eq(lvl.severity(), expected);
 }
 
-@test_case(LogLevel.Trace, "TRACE")
-@test_case(LogLevel.Debug, "DEBUG")
-@test_case(LogLevel.Info,  "INFO")
-@test_case(LogLevel.Warn,  "WARN")
-@test_case(LogLevel.Error, "ERROR")
-fn parametrised_name_values(lvl: LogLevel, expected: Text) {
+@test_case("Trace", "TRACE")
+@test_case("Debug", "DEBUG")
+@test_case("Info",  "INFO")
+@test_case("Warn",  "WARN")
+@test_case("Error", "ERROR")
+fn parametrised_name_values(label: Text, expected: Text) {
+    let lvl = level_for_case(label);
     assert_eq(lvl.name(), expected);
 }
 

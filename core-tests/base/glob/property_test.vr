@@ -78,13 +78,13 @@ fn law_char_class_reorder_invariant() {
 // §E  @test_case — common-pattern truth table.
 // =============================================================================
 
-@test_case("*.txt".to_text(),     "foo.txt".to_text(),    true)
-@test_case("*.txt".to_text(),     "foo.md".to_text(),     false)
-@test_case("*.txt".to_text(),     "dir/foo.txt".to_text(), false)
-@test_case("**/*.txt".to_text(),  "foo.txt".to_text(),    true)
-@test_case("**/*.txt".to_text(),  "dir/foo.txt".to_text(), true)
-@test_case("file?.txt".to_text(), "file1.txt".to_text(),  true)
-@test_case("file?.txt".to_text(), "file12.txt".to_text(), false)
+@test_case("*.txt",     "foo.txt",    true)
+@test_case("*.txt",     "foo.md",     false)
+@test_case("*.txt",     "dir/foo.txt", false)
+@test_case("**/*.txt",  "foo.txt",    true)
+@test_case("**/*.txt",  "dir/foo.txt", true)
+@test_case("file?.txt", "file1.txt",  true)
+@test_case("file?.txt", "file12.txt", false)
 fn parametrised_glob_match_truth_table(pattern: Text, path: Text, expected: Bool) {
     assert_eq(matches(&pattern, &path), expected);
 }

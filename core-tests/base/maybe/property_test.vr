@@ -316,15 +316,17 @@ fn prop_filter_predicate_consistency(n: Int) {
 // §I  @test_case — variant truth table.
 // =============================================================================
 
-@test_case(Maybe.Some(1), false)
-@test_case(Maybe.None,    true)
-fn parametrised_is_none_truth_table(m: Maybe<Int>, expected_none: Bool) {
+@test_case(true, false)
+@test_case(false, true)
+fn parametrised_is_none_truth_table(present: Bool, expected_none: Bool) {
+    let m: Maybe<Int> = if present { Maybe.Some(1) } else { Maybe.None };
     assert_eq(m.is_none(), expected_none);
 }
 
-@test_case(Maybe.Some(1), true)
-@test_case(Maybe.None,    false)
-fn parametrised_is_some_truth_table(m: Maybe<Int>, expected_some: Bool) {
+@test_case(true, true)
+@test_case(false, false)
+fn parametrised_is_some_truth_table(present: Bool, expected_some: Bool) {
+    let m: Maybe<Int> = if present { Maybe.Some(1) } else { Maybe.None };
     assert_eq(m.is_some(), expected_some);
 }
 
