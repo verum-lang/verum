@@ -2,7 +2,7 @@
 //!
 //! This module provides shared infrastructure for all derive implementations:
 //! - TypeInfo: Extracted information about the type being derived
-//! - FieldInfo: Information about struct/record fields
+//! - DeriveField: Information about struct/record fields
 //! - VariantInfo: Information about enum/variant cases
 //! - DeriveContext: Complete context for derive expansion
 //! - DeriveError: Error types for derive failures
@@ -23,10 +23,10 @@ use verum_common::{Heap, List, Text};
 
 pub(super) fn construct_fields(
     path: Path,
-    fields: &[FieldInfo],
+    fields: &[DeriveField],
     positional: bool,
     span: Span,
-    mut value: impl FnMut(&FieldInfo) -> Expr,
+    mut value: impl FnMut(&DeriveField) -> Expr,
 ) -> Expr {
     let kind = if positional {
         ExprKind::Call {
@@ -110,7 +110,7 @@ pub fn path_from_str(s: &str, span: Span) -> Path {
 /// from an implementation for the type argument inside it.
 pub(super) fn component_conditions(
     ctx: &DeriveContext,
-    condition: impl Fn(&FieldInfo) -> WherePredicate,
+    condition: impl Fn(&DeriveField) -> WherePredicate,
 ) -> Option<WhereClause> {
     let info = &ctx.type_info;
     let mut predicates = ctx
@@ -176,65 +176,62 @@ pub(super) fn borrow(value: Expr) -> Expr {
     )
 }
 
-/// Information about a field in a struct/record
-///
-/// # Builder Pattern Support
-///
-/// Fields with `has_default = true` are optional in @builder:
-/// - Required fields (no default): `Maybe<T>` in builder type
-/// - Optional fields (has default): `T` in builder type, uses default if not set
-///
-/// Builder pattern derive: generates .with_field() methods for record types.
-#[derive(Debug, Clone)]
-pub struct FieldInfo {
-    /// Field name
-    pub name: Text,
-    /// Field type
+/// Keep the source access policy, including protected and internal, intact
+/// until a derive has finished inspecting the declaration.
+pub type FieldInfo = crate::meta::reflection::FieldInfo<Visibility>;
+
+/// The shared reflection data and the syntax needed to emit new code have
+/// different lifetimes. Keep the AST payload out of the reflected record.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeriveField {
+    pub info: FieldInfo,
     pub ty: Type,
-    /// Ordinal in the declaration, including for named fields.
-    pub index: usize,
-    /// Whether the source field is selected by its tuple index.
     pub is_positional: bool,
-    /// Whether the field is public
-    pub is_public: bool,
-    /// Whether the field has a default value (optional in @builder)
-    pub has_default: bool,
-    /// The default value expression (if any)
     pub default_value: verum_common::Maybe<Expr>,
-    /// Field-level attributes — surfaced for derives that key off them
-    /// (e.g. @flag / @positional in @derive(ShellRender)).
-    pub attributes: List<verum_ast::Attribute>,
-    /// Source span
-    pub span: Span,
 }
 
-impl FieldInfo {
-    /// Create from a record field definition
+impl std::ops::Deref for DeriveField {
+    type Target = FieldInfo;
+
+    fn deref(&self) -> &Self::Target {
+        &self.info
+    }
+}
+
+fn documentation(attributes: &[verum_ast::Attribute]) -> Option<Text> {
+    let lines: List<_> = attributes.iter().filter(|attr| attr.is_named("doc"))
+        .filter_map(|attr| {
+            let ExprKind::Literal(lit) = &attr.args.as_ref()?.first()?.kind else { return None; };
+            let verum_ast::LiteralKind::Text(line) = &lit.kind else { return None; };
+            Some(line.as_str())
+        }).collect();
+    (!lines.is_empty()).then(|| lines.join("\n").into())
+}
+
+impl DeriveField {
     pub fn from_record_field(field: &RecordField, index: usize) -> Self {
+        let mut info = FieldInfo::from_type(
+            field.name.name.clone(), &field.ty, index as i64, field.visibility.clone(),
+        );
+        info.attributes = field.attributes.clone();
+        info.doc = documentation(&field.attributes);
+        info.span = field.span;
         Self {
-            name: Text::from(field.name.as_str()),
+            info,
             ty: field.ty.clone(),
-            index,
             is_positional: false,
-            is_public: field.visibility == Visibility::Public,
-            has_default: field.has_default(),
             default_value: field.default_value.clone(),
-            attributes: field.attributes.clone(),
-            span: field.span,
         }
     }
 
     fn positional(ty: &Type, index: usize, span: Span) -> Self {
+        let mut info = FieldInfo::from_type(index.to_string().into(), ty, index as i64, Visibility::Private);
+        info.span = span;
         Self {
-            name: index.to_string().into(),
+            info,
             ty: ty.clone(),
-            index,
             is_positional: true,
-            is_public: false,
-            has_default: false,
             default_value: None,
-            attributes: List::new(),
-            span,
         }
     }
 
@@ -264,7 +261,7 @@ impl FieldInfo {
 
     /// Check if this field is required (no default value for @builder)
     pub fn is_required(&self) -> bool {
-        !self.has_default
+        self.default_value.is_none()
     }
 
     /// Get the field as an identifier
@@ -298,54 +295,30 @@ impl FieldInfo {
     }
 }
 
-/// Information about a variant in an enum
-#[derive(Debug, Clone)]
-pub struct VariantInfo {
-    /// Variant name
-    pub name: Text,
-    /// Variant fields (empty for unit variants)
-    pub fields: List<FieldInfo>,
-    /// Whether this is a unit variant
-    pub is_unit: bool,
-    /// Whether this is a tuple variant
-    pub is_tuple: bool,
-    /// Variant index
-    pub index: usize,
-    /// Source span
-    pub span: Span,
-}
+/// The variant record is shared. Only its field payload carries codegen syntax.
+pub type VariantInfo = crate::meta::reflection::VariantInfo<DeriveField>;
 
 impl VariantInfo {
-    /// Create from a variant definition
     pub fn from_variant(variant: &Variant, index: usize) -> Self {
-        let (fields, is_tuple) = match &variant.data {
-            None => (List::new(), false),
-            Some(VariantData::Tuple(types)) => {
-                let field_infos: Vec<FieldInfo> = types
-                    .iter()
-                    .enumerate()
-                    .map(|(i, ty)| FieldInfo::positional(ty, i, variant.span))
-                    .collect();
-                (List::from(field_infos), true)
-            }
-            Some(VariantData::Record(fields)) => {
-                let field_infos: Vec<FieldInfo> = fields
-                    .iter()
-                    .enumerate()
-                    .map(|(i, f)| FieldInfo::from_record_field(f, i))
-                    .collect();
-                (List::from(field_infos), false)
-            }
+        use crate::meta::reflection::VariantKind;
+        let (kind, fields) = match &variant.data {
+            None => (VariantKind::Unit, List::new()),
+            Some(VariantData::Tuple(types)) => (
+                VariantKind::Tuple,
+                types.iter().enumerate().map(|(i, ty)| DeriveField::positional(ty, i, ty.span)).collect(),
+            ),
+            Some(VariantData::Record(fields)) => (
+                VariantKind::Struct,
+                fields.iter().enumerate().map(|(i, f)| DeriveField::from_record_field(f, i)).collect(),
+            ),
         };
-
-        let is_unit = fields.is_empty();
-
         Self {
-            name: Text::from(variant.name.as_str()),
+            name: variant.name.name.clone(),
+            index: index as i64,
+            kind,
             fields,
-            is_unit,
-            is_tuple,
-            index,
+            attributes: variant.attributes.clone(),
+            doc: documentation(&variant.attributes),
             span: variant.span,
         }
     }
@@ -367,9 +340,9 @@ impl VariantInfo {
             .map(|(i, field)| Ident::new(format!("{prefix}{i}"), field.ty.span))
             .collect();
         let binder = |name: &Ident| Pattern::ident(name.clone(), false, name.span);
-        let data = if self.is_unit {
+        let data = if self.is_unit() {
             None
-        } else if self.is_tuple {
+        } else if self.is_tuple() {
             Some(VariantPatternData::Tuple(
                 names.iter().map(binder).collect(),
             ))
@@ -408,7 +381,7 @@ pub struct TypeInfo {
     /// Generic parameters
     pub generics: List<GenericParam>,
     /// Fields (for struct/record types)
-    pub fields: List<FieldInfo>,
+    pub fields: List<DeriveField>,
     /// Variants (for enum types)
     pub variants: List<VariantInfo>,
     /// Whether this is an enum
@@ -430,16 +403,16 @@ impl TypeInfo {
 
         match &decl.body {
             TypeDeclBody::Record(fields) => {
-                let field_infos: Vec<FieldInfo> = fields
+                let field_infos: List<DeriveField> = fields
                     .iter()
                     .enumerate()
-                    .map(|(i, f)| FieldInfo::from_record_field(f, i))
+                    .map(|(i, f)| DeriveField::from_record_field(f, i))
                     .collect();
 
                 Ok(Self {
                     name,
                     generics,
-                    fields: List::from(field_infos),
+                    fields: field_infos,
                     variants: List::new(),
                     is_enum: false,
                     is_newtype: false,
@@ -448,7 +421,7 @@ impl TypeInfo {
                 })
             }
             TypeDeclBody::Variant(variants) => {
-                let variant_infos: Vec<VariantInfo> = variants
+                let variant_infos: List<VariantInfo> = variants
                     .iter()
                     .enumerate()
                     .map(|(i, v)| VariantInfo::from_variant(v, i))
@@ -458,7 +431,7 @@ impl TypeInfo {
                     name,
                     generics,
                     fields: List::new(),
-                    variants: List::from(variant_infos),
+                    variants: variant_infos,
                     is_enum: true,
                     is_newtype: false,
                     is_refinement: false,
@@ -468,7 +441,7 @@ impl TypeInfo {
             TypeDeclBody::Newtype(inner_type) => Ok(Self {
                 name,
                 generics,
-                fields: List::from(vec![FieldInfo::positional(inner_type, 0, span)]),
+                fields: List::from_iter([DeriveField::positional(inner_type, 0, span)]),
                 variants: List::new(),
                 is_enum: false,
                 is_newtype: true,
@@ -490,16 +463,16 @@ impl TypeInfo {
                 span,
             }),
             TypeDeclBody::Tuple(types) | TypeDeclBody::SigmaTuple(types) => {
-                let field_infos: Vec<FieldInfo> = types
+                let field_infos: List<DeriveField> = types
                     .iter()
                     .enumerate()
-                    .map(|(i, ty)| FieldInfo::positional(ty, i, span))
+                    .map(|(i, ty)| DeriveField::positional(ty, i, span))
                     .collect();
 
                 Ok(Self {
                     name,
                     generics,
-                    fields: List::from(field_infos),
+                    fields: field_infos,
                     variants: List::new(),
                     is_enum: false,
                     is_newtype: false,
@@ -519,7 +492,7 @@ impl TypeInfo {
             }),
             // Inductive/Coinductive types treated like sum types for derive purposes
             TypeDeclBody::Inductive(variants) => {
-                let variant_infos: Vec<VariantInfo> = variants
+                let variant_infos: List<VariantInfo> = variants
                     .iter()
                     .enumerate()
                     .map(|(i, v)| VariantInfo::from_variant(v, i))
@@ -529,7 +502,7 @@ impl TypeInfo {
                     name,
                     generics,
                     fields: List::new(),
-                    variants: List::from(variant_infos),
+                    variants: variant_infos,
                     is_enum: true,
                     is_newtype: false,
                     is_refinement: false,
@@ -938,22 +911,13 @@ mod tests {
     #[test]
     fn test_field_info() {
         let span = Span::default();
-        let field = FieldInfo {
-            name: Text::from("x"),
-            ty: Type::int(span),
-            index: 0,
-            is_positional: false,
-            is_public: true,
-            has_default: false,
-            default_value: verum_common::Maybe::None,
-            attributes: List::new(),
-            span,
-        };
+        let record = RecordField::new(Visibility::Public, Ident::new("x", span), Type::int(span), span);
+        let field = DeriveField::from_record_field(&record, 0);
 
         assert_eq!(field.name.as_str(), "x");
         assert_eq!(field.index, 0);
-        assert!(field.is_public);
-        assert!(!field.has_default);
+        assert!(field.visibility.is_public());
+        assert!(field.default_value.is_none());
         assert!(field.is_required());
     }
 
@@ -962,16 +926,17 @@ mod tests {
         let span = Span::default();
         let variant = VariantInfo {
             name: Text::from("Some"),
-            fields: List::from(vec![FieldInfo::positional(&Type::int(span), 0, span)]),
-            is_unit: false,
-            is_tuple: true,
+            fields: List::from(vec![DeriveField::positional(&Type::int(span), 0, span)]),
+            kind: crate::meta::reflection::VariantKind::Tuple,
+            attributes: List::new(),
+            doc: None,
             index: 0,
             span,
         };
 
         assert_eq!(variant.name.as_str(), "Some");
-        assert!(!variant.is_unit);
-        assert!(variant.is_tuple);
+        assert!(!variant.is_unit());
+        assert!(variant.is_tuple());
     }
 
     #[test]

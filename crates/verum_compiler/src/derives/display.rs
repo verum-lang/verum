@@ -28,7 +28,7 @@
 //! attribute for custom formatting. Generated code is fully inspectable via
 //! --show-expansions compiler flag.
 
-use super::common::{DeriveContext, FieldInfo, path_from_str};
+use super::common::{DeriveContext, DeriveField, path_from_str};
 use super::{DeriveMacro, DeriveResult, ident_expr, method_call, self_ref, string_lit};
 use verum_ast::Span;
 use verum_ast::attr::{Attribute, AttributeListExt};
@@ -296,7 +296,7 @@ impl DeriveDisplay {
             // Check for custom @display format
             let custom_format = Self::get_variant_display_format(&variant_attrs);
 
-            let (pattern, body) = if variant.is_unit {
+            let (pattern, body) = if variant.is_unit() {
                 // Unit variant
                 let pattern = Pattern::new(
                     PatternKind::Variant {
@@ -320,7 +320,7 @@ impl DeriveDisplay {
                 );
 
                 (pattern, write_call)
-            } else if variant.is_tuple {
+            } else if variant.is_tuple() {
                 // Tuple variant
                 let field_patterns: List<Pattern> = variant
                     .fields
@@ -462,7 +462,7 @@ impl DeriveDisplay {
     fn generate_format_string_body(
         &self,
         template: &Text,
-        fields: &List<FieldInfo>,
+        fields: &List<DeriveField>,
         span: Span,
     ) -> Expr {
         // Parse template to extract parts

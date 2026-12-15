@@ -20,6 +20,8 @@ pub struct AssociatedTypeInfo {
     pub default: Maybe<Text>,
     /// Documentation
     pub doc: Maybe<Text>,
+    /// Source location. Synthetic constructors have no source until attached.
+    pub span: verum_ast::Span,
 }
 
 impl AssociatedTypeInfo {
@@ -30,6 +32,7 @@ impl AssociatedTypeInfo {
             bounds: List::new(),
             default: Maybe::None,
             doc: Maybe::None,
+            span: verum_ast::Span::default(),
         }
     }
 
@@ -68,9 +71,11 @@ pub struct ProtocolInfo {
     /// Provided methods (with default impl)
     pub provided_methods: List<FunctionInfo>,
     /// Protocol attributes
-    pub attributes: List<Text>,
+    pub attributes: List<verum_ast::Attribute>,
     /// Protocol documentation
     pub doc: Maybe<Text>,
+    /// Source location. Synthetic constructors have no source until attached.
+    pub span: verum_ast::Span,
 }
 
 impl ProtocolInfo {
@@ -86,6 +91,7 @@ impl ProtocolInfo {
             provided_methods: List::new(),
             attributes: List::new(),
             doc: Maybe::None,
+            span: verum_ast::Span::default(),
         }
     }
 

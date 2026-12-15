@@ -1,53 +1,10 @@
-//! META-REFLECTION-DRIFT-1 — drift-pin tests for the THREE unsynchronized
-//! mirrors of the reflection data model.
-//!
-//! The reflection data model exists in three places that are NOT generated
-//! from each other:
-//!
-//!   1. `core/meta/reflection.vr`                      — stdlib SOURCE OF TRUTH
-//!   2. `crates/verum_compiler/src/meta/reflection/`   — meta-runtime Rust mirror
-//!   3. `crates/verum_compiler/src/derives/common.rs`  — derive-side Rust mirror
-//!      (consumed by the 13 @derive codegens: Clone, Debug, Default, Display,
-//!      Hash, PartialEq, Serialize, Deserialize, Error, Builder, CliCommand,
-//!      ShellRender, TypedRow/MysqlTypedRow)
-//!
-//! @derive codegen consumes the RUST mirrors, not the stdlib — so silent
-//! drift between the three produces wrong derives without any test failing.
-//! This file pins all three surfaces:
-//!
-//!   * Test group 1 parses `core/meta/reflection.vr` TEXTUALLY and asserts
-//!     the stdlib surface equals the const inventory below (authored
-//!     2026-07-06). Any edit to reflection.vr shows up here first.
-//!   * Test group 2 pins the meta-runtime mirror. Every mirrored enum is
-//!     pinned by an exhaustive `match` with NO wildcard arm (adding or
-//!     removing a variant breaks the build), plus a full-variant array
-//!     (removing a variant breaks the build) and runtime name/discriminant
-//!     asserts. Every mirrored struct is pinned by a struct literal that
-//!     names EVERY field (a new field -> "missing field" compile error;
-//!     a removed/renamed field -> "no field named" compile error) plus a
-//!     `..`-less destructuring pattern (an added field also breaks it).
-//!   * Test group 3 pins the derive-side mirror the same way.
-//!
-//! KNOWN DRIFT as of authoring (2026-07-06) — documented, NOT fixed here
-//! (stdlib must not be modified by this test task). Strict-equality tests
-//! for these are `#[ignore = "KNOWN-DRIFT: ..."]`; active tests pin the
-//! drift EXACTLY so any further movement still fails:
-//!
-//!   * meta TypeKind has an 18th variant `Alias = 17` absent from stdlib.
-//!   * meta record mirrors systematically DROP the stdlib `span` field
-//!     (FieldInfo, VariantInfo, GenericParam, LifetimeParam, ParamInfo,
-//!     FunctionInfo, ProtocolInfo, AssociatedTypeInfo, TraitBound).
-//!   * meta FieldInfo has an extra internal `field_type: verum_ast::ty::Type`.
-//!   * meta Visibility::keyword(In(path)) returns None; stdlib returns
-//!     Some("public(in {path})") — behavioral drift.
-//!   * derive-side FieldInfo/VariantInfo are a differently-shaped AST-level
-//!     view (see DERIVE_* consts below).
-//!   * stdlib `TypeInfo` is a CONTEXT (core/meta/contexts.vr), not a record
-//!     in reflection.vr; both Rust `TypeInfo` structs are Rust-only shapes
-//!     and are pinned here without a stdlib comparison.
+//! Check the source reflection inventory, exhaustive enum discriminants and
+//! the records used by both metaprogramming and derive expansion. A struct
+//! literal plus exhaustive destructure checks each Rust shape. The declared
+//! order is read from source too, since Rust permits reordered initializers.
 
-use verum_ast::ty::Type;
 use verum_ast::Span;
+use verum_ast::ty::Type;
 use verum_common::{List, Maybe, Text};
 use verum_compiler::derives as derive_side;
 use verum_compiler::meta::reflection as meta_refl;
@@ -105,8 +62,15 @@ const STDLIB_FIELD_INFO_FIELDS: &[&str] = &[
     "span",
 ];
 
-const STDLIB_VARIANT_INFO_FIELDS: &[&str] =
-    &["name", "index", "kind", "fields", "attributes", "doc", "span"];
+const STDLIB_VARIANT_INFO_FIELDS: &[&str] = &[
+    "name",
+    "index",
+    "kind",
+    "fields",
+    "attributes",
+    "doc",
+    "span",
+];
 
 const STDLIB_GENERIC_PARAM_FIELDS: &[&str] =
     &["name", "index", "kind", "bounds", "default", "span"];
@@ -168,8 +132,14 @@ const STDLIB_TRAIT_BOUND_FIELDS: &[&str] = &[
     "span",
 ];
 
-const STDLIB_LIFETIME_PARAM_FIELDS: &[&str] =
-    &["name", "index", "bounds", "is_static", "is_anonymous", "span"];
+const STDLIB_LIFETIME_PARAM_FIELDS: &[&str] = &[
+    "name",
+    "index",
+    "bounds",
+    "is_static",
+    "is_anonymous",
+    "span",
+];
 
 const STDLIB_OWNERSHIP_INFO_FIELDS: &[&str] = &[
     "is_copy",
@@ -185,265 +155,30 @@ const STDLIB_OWNERSHIP_INFO_FIELDS: &[&str] = &[
 
 const STDLIB_FIELD_OFFSET_FIELDS: &[&str] = &["name", "offset", "size", "align", "padding_before"];
 
-const STDLIB_METHOD_RESOLUTION_FIELDS: &[&str] =
-    &["function", "source", "providing_protocol", "is_default_impl"];
-
-// =========================================================================
-// Current surface of the meta-runtime mirror
-// (crates/verum_compiler/src/meta/reflection/). These consts MUST be kept
-// literally in sync with the struct-literal compile pins in Section 2 —
-// the literal is what the compiler enforces; the const is what the runtime
-// asserts compare. If a compile pin below breaks, update BOTH.
-// =========================================================================
-
-const META_FIELD_INFO_FIELDS: &[&str] = &[
-    "name",
-    "index",
-    "type_name",
-    "type_kind",
-    "field_type", // Rust-mirror-only internal field (KNOWN-DRIFT)
-    "visibility",
-    "is_mutable",
-    "attributes",
-    "doc",
-    // NO span (KNOWN-DRIFT)
-];
-
-const META_VARIANT_INFO_FIELDS: &[&str] = &["name", "index", "kind", "fields", "attributes", "doc"];
-
-const META_GENERIC_PARAM_FIELDS: &[&str] = &["name", "index", "kind", "bounds", "default"];
-
-const META_PROTOCOL_INFO_FIELDS: &[&str] = &[
-    "name",
-    "path",
-    "generics",
-    "super_protocols",
-    "associated_types",
-    "required_methods",
-    "provided_methods",
-    "attributes",
-    "doc",
-];
-
-const META_ASSOCIATED_TYPE_INFO_FIELDS: &[&str] = &["name", "bounds", "default", "doc"];
-
-const META_FUNCTION_INFO_FIELDS: &[&str] = &[
-    "name",
-    "path",
-    "generics",
-    "params",
-    "return_type",
-    "return_kind",
-    "is_async",
-    "is_const",
-    "is_unsafe",
-    "is_pure",
-    "is_meta",
-    "contexts",
-    "attributes",
-    "doc",
-    "visibility",
-];
-
-const META_PARAM_INFO_FIELDS: &[&str] = &[
-    "name",
-    "index",
-    "type_name",
-    "type_kind",
-    "is_mut",
-    "is_self_param",
-    "self_kind",
-    "default",
-    "attributes",
-];
-
-const META_TRAIT_BOUND_FIELDS: &[&str] = &[
-    "protocol_name",
-    "protocol_path",
-    "type_args",
-    "associated_types",
-    "is_negative",
-    "is_maybe",
-];
-
-const META_LIFETIME_PARAM_FIELDS: &[&str] =
-    &["name", "index", "bounds", "is_static", "is_anonymous"];
-
-const META_OWNERSHIP_INFO_FIELDS: &[&str] = STDLIB_OWNERSHIP_INFO_FIELDS; // exact match today
-
-const META_FIELD_OFFSET_FIELDS: &[&str] = STDLIB_FIELD_OFFSET_FIELDS; // exact match today
-
-const META_METHOD_RESOLUTION_FIELDS: &[&str] = STDLIB_METHOD_RESOLUTION_FIELDS; // exact match today
-
-// =========================================================================
-// Current surface of the derive-side mirror
-// (crates/verum_compiler/src/derives/common.rs — re-exported from
-//  verum_compiler::derives). Same rule: keep in sync with the compile pins
-// in Section 3.
-// =========================================================================
-
-const DERIVE_FIELD_INFO_FIELDS: &[&str] = &[
-    "name",
-    "ty",
-    "index",
-    "is_public",
-    "has_default",
-    "default_value",
-    "attributes",
-    "span",
-];
-
-const DERIVE_VARIANT_INFO_FIELDS: &[&str] =
-    &["name", "fields", "is_unit", "is_tuple", "index", "span"];
-
-const DERIVE_TYPE_INFO_FIELDS: &[&str] = &[
-    "name",
-    "generics",
-    "fields",
-    "variants",
-    "is_enum",
-    "is_newtype",
-    "is_refinement",
-    "span",
-];
-
-// Rust-only shape (no stdlib record counterpart; stdlib TypeInfo is a
-// context in core/meta/contexts.vr).
-const META_TYPE_INFO_FIELDS: &[&str] = &[
-    "name",
-    "kind",
-    "generics",
-    "doc",
-    "attributes",
-    "implements",
-    "fields",
-    "variants",
-    "methods",
+const STDLIB_METHOD_RESOLUTION_FIELDS: &[&str] = &[
+    "function",
+    "source",
+    "providing_protocol",
+    "is_default_impl",
 ];
 
 // =========================================================================
-// Shared helpers
-// =========================================================================
-
-const SYNC_NOTE: &str = "The three reflection mirrors MUST be updated IN SYNC: \
-core/meta/reflection.vr (stdlib source of truth), \
-crates/verum_compiler/src/meta/reflection/ (meta-runtime Rust mirror), and \
-crates/verum_compiler/src/derives/common.rs (derive-side Rust mirror, \
-re-exported as verum_compiler::derives::{FieldInfo, VariantInfo, TypeInfo}). \
-@derive codegen (the 13 derives) consumes the RUST mirrors, not the stdlib, \
-so silent drift produces wrong derives without any other test failing. \
-Also update the pinned consts + compile pins in \
-crates/verum_compiler/tests/reflection_mirror_drift.rs and the exhaustive-match \
-pin in core-tests/meta/reflection/drift_pin_test.vr.";
+const SYNC_NOTE: &str = "Keep core/meta/reflection.vr, meta/reflection, the derive projections and the source conformance suite in sync.";
 
 fn drift_msg(mirror: &str, item: &str, detail: &str) -> String {
-    format!(
-        "DRIFT DETECTED: {mirror} `{item}` drifted — {detail}. {SYNC_NOTE}"
-    )
+    format!("DRIFT DETECTED: {mirror} `{item}` drifted — {detail}. {SYNC_NOTE}")
 }
 
 fn to_owned_vec(v: &[&str]) -> Vec<String> {
     v.iter().map(|s| s.to_string()).collect()
 }
 
-/// (missing-from-mirror, extra-in-mirror) relative to `reference`.
-fn diff(reference: &[&str], mirror: &[&str]) -> (Vec<String>, Vec<String>) {
-    let missing = reference
-        .iter()
-        .filter(|r| !mirror.contains(r))
-        .map(|s| s.to_string())
-        .collect();
-    let extra = mirror
-        .iter()
-        .filter(|m| !reference.contains(m))
-        .map(|s| s.to_string())
-        .collect();
-    (missing, extra)
-}
-
-fn strip<'a>(list: &[&'a str], remove: &[&str]) -> Vec<&'a str> {
-    list.iter().copied().filter(|x| !remove.contains(x)).collect()
-}
-
-/// Assert `mirror` differs from `stdlib` by EXACTLY the given known drift
-/// (no more, no less), and that the shared fields keep stdlib order.
-fn assert_known_drift_exactly(
-    mirror_label: &str,
-    item: &str,
-    stdlib: &[&str],
-    mirror: &[&str],
-    expected_missing: &[&str],
-    expected_extra: &[&str],
-) {
-    assert_known_drift_exactly_impl(
-        mirror_label,
-        item,
-        stdlib,
-        mirror,
-        expected_missing,
-        expected_extra,
-        true,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn assert_known_drift_exactly_impl(
-    mirror_label: &str,
-    item: &str,
-    stdlib: &[&str],
-    mirror: &[&str],
-    expected_missing: &[&str],
-    expected_extra: &[&str],
-    check_shared_order: bool,
-) {
-    let (missing, extra) = diff(stdlib, mirror);
-    assert_eq!(
-        missing,
-        to_owned_vec(expected_missing),
-        "{}",
-        drift_msg(
-            mirror_label,
-            item,
-            &format!(
-                "fields/variants missing relative to core/meta/reflection.vr changed; \
-                 pinned known-missing set is {expected_missing:?} but the mirror is now missing {missing:?}"
-            ),
-        )
-    );
-    assert_eq!(
-        extra,
-        to_owned_vec(expected_extra),
-        "{}",
-        drift_msg(
-            mirror_label,
-            item,
-            &format!(
-                "extra fields/variants relative to core/meta/reflection.vr changed; \
-                 pinned known-extra set is {expected_extra:?} but the mirror now adds {extra:?}"
-            ),
-        )
-    );
-    if check_shared_order {
-        assert_eq!(
-            strip(mirror, expected_extra),
-            strip(stdlib, expected_missing),
-            "{}",
-            drift_msg(
-                mirror_label,
-                item,
-                "shared fields/variants no longer appear in core/meta/reflection.vr declaration order",
-            )
-        );
-    }
-}
-
-// =========================================================================
 // Section 1 — pin the stdlib surface by parsing core/meta/reflection.vr
 // =========================================================================
 
 fn read_reflection_vr() -> String {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../core/meta/reflection.vr");
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../core/meta/reflection.vr");
     std::fs::read_to_string(&path).unwrap_or_else(|e| {
         panic!(
             "cannot read stdlib reflection source {}: {e}. {SYNC_NOTE}",
@@ -463,15 +198,12 @@ fn strip_line_comment(line: &str) -> &str {
 /// `public type <name> is | A | B(T) | C;` (newlines/doc-comments allowed).
 fn extract_vr_variants(src: &str, type_name: &str) -> Vec<String> {
     let marker = format!("public type {type_name} is");
-    let start = src
-        .find(&marker)
-        .unwrap_or_else(|| {
-            panic!(
-                "core/meta/reflection.vr no longer declares `{marker}` — \
+    let start = src.find(&marker).unwrap_or_else(|| {
+        panic!(
+            "core/meta/reflection.vr no longer declares `{marker}` — \
                  the stdlib reflection surface was renamed or removed. {SYNC_NOTE}"
-            )
-        })
-        + marker.len();
+        )
+    }) + marker.len();
     let mut body = String::new();
     for line in src[start..].lines() {
         let code = strip_line_comment(line);
@@ -499,31 +231,27 @@ fn extract_vr_variants(src: &str, type_name: &str) -> Vec<String> {
 /// `public type <name> is { a: T, b: U, ... };`
 fn extract_vr_fields(src: &str, type_name: &str) -> Vec<String> {
     let marker = format!("public type {type_name} is {{");
-    let start = src
-        .find(&marker)
-        .unwrap_or_else(|| {
-            panic!(
-                "core/meta/reflection.vr no longer declares record `{type_name}` \
+    let start = src.find(&marker).unwrap_or_else(|| {
+        panic!(
+            "core/meta/reflection.vr no longer declares record `{type_name}` \
                  (marker `{marker}` not found). {SYNC_NOTE}"
-            )
-        })
-        + marker.len();
+        )
+    }) + marker.len();
     let mut depth: i32 = 1;
     let mut fields = Vec::new();
     for line in src[start..].lines() {
         let code = strip_line_comment(line).trim();
         if depth == 1
-            && let Some(colon) = code.find(':') {
-                let name = code[..colon].trim();
-                if !name.is_empty()
-                    && name
-                        .chars()
-                        .all(|c| c.is_alphanumeric() || c == '_')
-                    && !name.starts_with(|c: char| c.is_ascii_digit())
-                {
-                    fields.push(name.to_string());
-                }
+            && let Some(colon) = code.find(':')
+        {
+            let name = code[..colon].trim();
+            if !name.is_empty()
+                && name.chars().all(|c| c.is_alphanumeric() || c == '_')
+                && !name.starts_with(|c: char| c.is_ascii_digit())
+            {
+                fields.push(name.to_string());
             }
+        }
         for ch in code.chars() {
             match ch {
                 '{' => depth += 1,
@@ -710,11 +438,10 @@ fn meta_type_kind_name(k: meta_refl::TypeKind) -> &'static str {
         K::Never => "Never",
         K::Infer => "Infer",
         K::Unknown => "Unknown",
-        K::Alias => "Alias", // KNOWN-DRIFT: not in core/meta/reflection.vr
     }
 }
 
-const META_TYPE_KIND_ALL: [meta_refl::TypeKind; 18] = [
+const META_TYPE_KIND_ALL: [meta_refl::TypeKind; 17] = [
     meta_refl::TypeKind::Struct,
     meta_refl::TypeKind::Enum,
     meta_refl::TypeKind::Newtype,
@@ -732,7 +459,6 @@ const META_TYPE_KIND_ALL: [meta_refl::TypeKind; 18] = [
     meta_refl::TypeKind::Never,
     meta_refl::TypeKind::Infer,
     meta_refl::TypeKind::Unknown,
-    meta_refl::TypeKind::Alias,
 ];
 
 fn meta_primitive_type_name(p: meta_refl::PrimitiveType) -> &'static str {
@@ -871,7 +597,8 @@ fn meta_mirror_enums_match_stdlib() {
     );
     for (i, p) in META_PRIMITIVE_TYPE_ALL.iter().enumerate() {
         assert_eq!(
-            *p as u8, i as u8,
+            *p as u8,
+            i as u8,
             "{}",
             drift_msg(
                 "meta-runtime mirror (meta/reflection/primitive_type.rs)",
@@ -961,33 +688,12 @@ fn meta_mirror_enums_match_stdlib() {
     );
 }
 
-/// ACTIVE pin of the KNOWN TypeKind drift: the meta-runtime mirror is
-/// exactly stdlib's 17 variants PLUS a trailing `Alias`. Any further
-/// movement (new variant, reorder, removal — including fixing the drift)
-/// fails here, forcing this inventory and the ignored strict test below
-/// to be revisited together.
 #[test]
-fn meta_mirror_type_kind_known_drift_pinned() {
-    let names: Vec<&str> = META_TYPE_KIND_ALL
-        .iter()
-        .map(|k| meta_type_kind_name(*k))
-        .collect();
-    let mut expected: Vec<&str> = STDLIB_TYPE_KIND_VARIANTS.to_vec();
-    expected.push("Alias"); // KNOWN-DRIFT(2026-07-06)
-    assert_eq!(
-        names,
-        expected,
-        "{}",
-        drift_msg(
-            "meta-runtime mirror (meta/reflection/type_kind.rs)",
-            "TypeKind",
-            "variant list moved beyond the pinned known drift \
-             (= stdlib 17 variants + trailing `Alias`)",
-        )
-    );
+fn meta_mirror_type_kind_discriminants() {
     for (i, k) in META_TYPE_KIND_ALL.iter().enumerate() {
         assert_eq!(
-            *k as u8, i as u8,
+            *k as u8,
+            i as u8,
             "{}",
             drift_msg(
                 "meta-runtime mirror (meta/reflection/type_kind.rs)",
@@ -999,7 +705,6 @@ fn meta_mirror_type_kind_known_drift_pinned() {
 }
 
 #[test]
-#[ignore = "KNOWN-DRIFT(2026-07-06): meta-runtime TypeKind (crates/verum_compiler/src/meta/reflection/type_kind.rs) has an 18th variant `Alias = 17` that does NOT exist in core/meta/reflection.vr TypeKind (17 variants). Resolve by adding Alias to reflection.vr or removing it from the Rust mirror — and update derives/common.rs consumers IN SYNC."]
 fn meta_mirror_type_kind_matches_stdlib_strict() {
     let names: Vec<&str> = META_TYPE_KIND_ALL
         .iter()
@@ -1023,17 +728,16 @@ fn meta_mirror_type_kind_matches_stdlib_strict() {
 // ---- `..`-less destructuring in the test doubles the pin.
 
 fn build_meta_field_info() -> meta_refl::FieldInfo {
-    let span = Span::default();
     meta_refl::FieldInfo {
         name: Text::from("x"),
         index: 0,
         type_name: Text::from("Int"),
         type_kind: meta_refl::TypeKind::Primitive,
-        field_type: Type::int(span),
         visibility: meta_refl::Visibility::Public,
         is_mutable: false,
-        attributes: List::new(),
+        attributes: List::<verum_ast::Attribute>::new(),
         doc: Maybe::None,
+        span: Span::default(),
     }
 }
 
@@ -1043,8 +747,9 @@ fn build_meta_variant_info() -> meta_refl::VariantInfo {
         index: 0,
         kind: meta_refl::VariantKind::Tuple,
         fields: List::new(),
-        attributes: List::new(),
+        attributes: List::<verum_ast::Attribute>::new(),
         doc: Maybe::None,
+        span: Span::default(),
     }
 }
 
@@ -1055,6 +760,7 @@ fn build_meta_generic_param() -> meta_refl::GenericParam {
         kind: meta_refl::GenericParamKind::Type,
         bounds: List::new(),
         default: Maybe::None,
+        span: Span::default(),
     }
 }
 
@@ -1065,6 +771,7 @@ fn build_meta_lifetime_param() -> meta_refl::LifetimeParam {
         bounds: List::new(),
         is_static: false,
         is_anonymous: false,
+        span: Span::default(),
     }
 }
 
@@ -1078,7 +785,8 @@ fn build_meta_param_info() -> meta_refl::ParamInfo {
         is_self_param: false,
         self_kind: Maybe::None,
         default: Maybe::None,
-        attributes: List::new(),
+        attributes: List::<verum_ast::Attribute>::new(),
+        span: Span::default(),
     }
 }
 
@@ -1096,9 +804,10 @@ fn build_meta_function_info() -> meta_refl::FunctionInfo {
         is_pure: false,
         is_meta: false,
         contexts: List::new(),
-        attributes: List::new(),
+        attributes: List::<verum_ast::Attribute>::new(),
         doc: Maybe::None,
         visibility: meta_refl::Visibility::Public,
+        span: Span::default(),
     }
 }
 
@@ -1111,8 +820,9 @@ fn build_meta_protocol_info() -> meta_refl::ProtocolInfo {
         associated_types: List::new(),
         required_methods: List::new(),
         provided_methods: List::new(),
-        attributes: List::new(),
+        attributes: List::<verum_ast::Attribute>::new(),
         doc: Maybe::None,
+        span: Span::default(),
     }
 }
 
@@ -1122,6 +832,7 @@ fn build_meta_associated_type_info() -> meta_refl::AssociatedTypeInfo {
         bounds: List::new(),
         default: Maybe::None,
         doc: Maybe::None,
+        span: Span::default(),
     }
 }
 
@@ -1133,6 +844,7 @@ fn build_meta_trait_bound() -> meta_refl::TraitBound {
         associated_types: List::new(),
         is_negative: false,
         is_maybe: false,
+        span: Span::default(),
     }
 }
 
@@ -1183,93 +895,84 @@ fn build_meta_type_info() -> meta_refl::TypeInfo {
     }
 }
 
-/// ACTIVE pin of the meta-runtime record shapes, including the exact
-/// KNOWN drift vs stdlib (span systematically dropped; FieldInfo carries
-/// the extra internal `field_type`). The struct literals + `..`-less
-/// destructurings are the compile-time half of the pin.
+// Bind the tested field inventory to the very same identifiers that Rust
+// checks for exhaustiveness. No independently maintained "mirror" lists.
+macro_rules! fields {
+    ($module:ident, $name:ident, $value:expr, $($field:ident),+ $(,)?) => {{
+        let $module::$name { $($field),+ } = $value;
+        let _ = ($($field),+);
+        &[$(stringify!($field)),+] as &[&str]
+    }};
+}
+
 #[test]
-fn meta_mirror_records_known_drift_pinned() {
-    // FieldInfo — compile pin (destructure with no `..`)
-    let meta_refl::FieldInfo {
+fn meta_mirror_records_match_stdlib_strict() {
+    let source = read_reflection_vr();
+    macro_rules! check {
+        ($file:literal, $record:ident, $builder:ident, $($field:ident),+ $(,)?) => {{
+            let names = fields!(meta_refl, $record, $builder(), $($field),+);
+            let name = stringify!($record);
+            assert_eq!(extract_vr_fields(&source, name), names, "{name}");
+            let implementation = include_str!(concat!("../src/meta/reflection/", $file, ".rs"));
+            let (_, declaration) = implementation.split_once(concat!("pub struct ", stringify!($record))).unwrap();
+            let fields: List<_> = declaration.split_once('}').unwrap().0.lines()
+                .filter_map(|line| line.trim().strip_prefix("pub ")?.split_once(':').map(|(name, _)| name))
+                .collect();
+            assert_eq!(fields.as_slice(), names, "Rust field order for {name}");
+        }};
+    }
+    check!(
+        "field_info",
+        FieldInfo,
+        build_meta_field_info,
         name,
         index,
         type_name,
         type_kind,
-        field_type,
         visibility,
         is_mutable,
         attributes,
         doc,
-    } = build_meta_field_info();
-    let _ = (
-        name, index, type_name, type_kind, field_type, visibility, is_mutable, attributes, doc,
+        span
     );
-    assert_known_drift_exactly(
-        "meta-runtime mirror (meta/reflection/field_info.rs)",
-        "FieldInfo",
-        STDLIB_FIELD_INFO_FIELDS,
-        META_FIELD_INFO_FIELDS,
-        &["span"],
-        &["field_type"],
-    );
-
-    // VariantInfo
-    let meta_refl::VariantInfo {
+    check!(
+        "variant_info",
+        VariantInfo,
+        build_meta_variant_info,
         name,
         index,
         kind,
         fields,
         attributes,
         doc,
-    } = build_meta_variant_info();
-    let _ = (name, index, kind, fields, attributes, doc);
-    assert_known_drift_exactly(
-        "meta-runtime mirror (meta/reflection/variant_info.rs)",
-        "VariantInfo",
-        STDLIB_VARIANT_INFO_FIELDS,
-        META_VARIANT_INFO_FIELDS,
-        &["span"],
-        &[],
+        span
     );
-
-    // GenericParam
-    let meta_refl::GenericParam {
+    check!(
+        "generic_param",
+        GenericParam,
+        build_meta_generic_param,
         name,
         index,
         kind,
         bounds,
         default,
-    } = build_meta_generic_param();
-    let _ = (name, index, kind, bounds, default);
-    assert_known_drift_exactly(
-        "meta-runtime mirror (meta/reflection/generic_param.rs)",
-        "GenericParam",
-        STDLIB_GENERIC_PARAM_FIELDS,
-        META_GENERIC_PARAM_FIELDS,
-        &["span"],
-        &[],
+        span
     );
-
-    // LifetimeParam
-    let meta_refl::LifetimeParam {
+    check!(
+        "generic_param",
+        LifetimeParam,
+        build_meta_lifetime_param,
         name,
         index,
         bounds,
         is_static,
         is_anonymous,
-    } = build_meta_lifetime_param();
-    let _ = (name, index, bounds, is_static, is_anonymous);
-    assert_known_drift_exactly(
-        "meta-runtime mirror (meta/reflection/generic_param.rs)",
-        "LifetimeParam",
-        STDLIB_LIFETIME_PARAM_FIELDS,
-        META_LIFETIME_PARAM_FIELDS,
-        &["span"],
-        &[],
+        span
     );
-
-    // ParamInfo
-    let meta_refl::ParamInfo {
+    check!(
+        "param_info",
+        ParamInfo,
+        build_meta_param_info,
         name,
         index,
         type_name,
@@ -1279,21 +982,12 @@ fn meta_mirror_records_known_drift_pinned() {
         self_kind,
         default,
         attributes,
-    } = build_meta_param_info();
-    let _ = (
-        name, index, type_name, type_kind, is_mut, is_self_param, self_kind, default, attributes,
+        span
     );
-    assert_known_drift_exactly(
-        "meta-runtime mirror (meta/reflection/param_info.rs)",
-        "ParamInfo",
-        STDLIB_PARAM_INFO_FIELDS,
-        META_PARAM_INFO_FIELDS,
-        &["span"],
-        &[],
-    );
-
-    // FunctionInfo
-    let meta_refl::FunctionInfo {
+    check!(
+        "function_info",
+        FunctionInfo,
+        build_meta_function_info,
         name,
         path,
         generics,
@@ -1309,35 +1003,12 @@ fn meta_mirror_records_known_drift_pinned() {
         attributes,
         doc,
         visibility,
-    } = build_meta_function_info();
-    let _ = (
-        name,
-        path,
-        generics,
-        params,
-        return_type,
-        return_kind,
-        is_async,
-        is_const,
-        is_unsafe,
-        is_pure,
-        is_meta,
-        contexts,
-        attributes,
-        doc,
-        visibility,
+        span
     );
-    assert_known_drift_exactly(
-        "meta-runtime mirror (meta/reflection/function_info.rs)",
-        "FunctionInfo",
-        STDLIB_FUNCTION_INFO_FIELDS,
-        META_FUNCTION_INFO_FIELDS,
-        &["span"],
-        &[],
-    );
-
-    // ProtocolInfo
-    let meta_refl::ProtocolInfo {
+    check!(
+        "protocol_info",
+        ProtocolInfo,
+        build_meta_protocol_info,
         name,
         path,
         generics,
@@ -1347,72 +1018,34 @@ fn meta_mirror_records_known_drift_pinned() {
         provided_methods,
         attributes,
         doc,
-    } = build_meta_protocol_info();
-    let _ = (
-        name,
-        path,
-        generics,
-        super_protocols,
-        associated_types,
-        required_methods,
-        provided_methods,
-        attributes,
-        doc,
+        span
     );
-    assert_known_drift_exactly(
-        "meta-runtime mirror (meta/reflection/protocol_info.rs)",
-        "ProtocolInfo",
-        STDLIB_PROTOCOL_INFO_FIELDS,
-        META_PROTOCOL_INFO_FIELDS,
-        &["span"],
-        &[],
-    );
-
-    // AssociatedTypeInfo
-    let meta_refl::AssociatedTypeInfo {
+    check!(
+        "protocol_info",
+        AssociatedTypeInfo,
+        build_meta_associated_type_info,
         name,
         bounds,
         default,
         doc,
-    } = build_meta_associated_type_info();
-    let _ = (name, bounds, default, doc);
-    assert_known_drift_exactly(
-        "meta-runtime mirror (meta/reflection/protocol_info.rs)",
-        "AssociatedTypeInfo",
-        STDLIB_ASSOCIATED_TYPE_INFO_FIELDS,
-        META_ASSOCIATED_TYPE_INFO_FIELDS,
-        &["span"],
-        &[],
+        span
     );
-
-    // TraitBound
-    let meta_refl::TraitBound {
+    check!(
+        "trait_bound",
+        TraitBound,
+        build_meta_trait_bound,
         protocol_name,
         protocol_path,
         type_args,
         associated_types,
         is_negative,
         is_maybe,
-    } = build_meta_trait_bound();
-    let _ = (
-        protocol_name,
-        protocol_path,
-        type_args,
-        associated_types,
-        is_negative,
-        is_maybe,
+        span
     );
-    assert_known_drift_exactly(
-        "meta-runtime mirror (meta/reflection/trait_bound.rs)",
-        "TraitBound",
-        STDLIB_TRAIT_BOUND_FIELDS,
-        META_TRAIT_BOUND_FIELDS,
-        &["span"],
-        &[],
-    );
-
-    // OwnershipInfo — exact match with stdlib today
-    let meta_refl::OwnershipInfo {
+    check!(
+        "ownership_info",
+        OwnershipInfo,
+        build_meta_ownership_info,
         is_copy,
         is_clone,
         is_send,
@@ -1421,66 +1054,44 @@ fn meta_mirror_records_known_drift_pinned() {
         needs_drop,
         is_unpin,
         has_interior_mutability,
-        blocking_fields,
-    } = build_meta_ownership_info();
-    let _ = (
-        is_copy,
-        is_clone,
-        is_send,
-        is_sync,
-        has_drop,
-        needs_drop,
-        is_unpin,
-        has_interior_mutability,
-        blocking_fields,
+        blocking_fields
     );
-    assert_known_drift_exactly(
-        "meta-runtime mirror (meta/reflection/ownership_info.rs)",
-        "OwnershipInfo",
-        STDLIB_OWNERSHIP_INFO_FIELDS,
-        META_OWNERSHIP_INFO_FIELDS,
-        &[],
-        &[],
-    );
-
-    // FieldOffset — exact match with stdlib today
-    let meta_refl::FieldOffset {
+    check!(
+        "field_info",
+        FieldOffset,
+        build_meta_field_offset,
         name,
         offset,
         size,
         align,
-        padding_before,
-    } = build_meta_field_offset();
-    let _ = (name, offset, size, align, padding_before);
-    assert_known_drift_exactly(
-        "meta-runtime mirror (meta/reflection/field_info.rs)",
-        "FieldOffset",
-        STDLIB_FIELD_OFFSET_FIELDS,
-        META_FIELD_OFFSET_FIELDS,
-        &[],
-        &[],
+        padding_before
     );
-
-    // MethodResolution — exact match with stdlib today
-    let meta_refl::MethodResolution {
+    check!(
+        "method_resolution",
+        MethodResolution,
+        build_meta_method_resolution,
         function,
         source,
         providing_protocol,
-        is_default_impl,
-    } = build_meta_method_resolution();
-    let _ = (function, source, providing_protocol, is_default_impl);
-    assert_known_drift_exactly(
-        "meta-runtime mirror (meta/reflection/method_resolution.rs)",
-        "MethodResolution",
-        STDLIB_METHOD_RESOLUTION_FIELDS,
-        META_METHOD_RESOLUTION_FIELDS,
-        &[],
-        &[],
+        is_default_impl
     );
+}
 
-    // TypeInfo — Rust-only shape (stdlib TypeInfo is a context, not a
-    // record in reflection.vr); pin the shape itself.
-    let meta_refl::TypeInfo {
+#[test]
+fn meta_mirror_record_construction() {
+    let span = Span::new(4, 7, verum_ast::FileId::new(3));
+    let field = meta_refl::FieldInfo::new("n".into(), Type::int(span), 0)
+        .with_attribute("serialize".into());
+    assert_eq!(field.type_name.as_str(), "Int");
+    assert_eq!(field.type_kind, meta_refl::TypeKind::Primitive);
+    assert_eq!(field.span, span);
+    assert_eq!(field.attributes[0].span, span);
+    assert!(field.has_attribute("serialize"));
+    assert!(!field.has_attribute("other"));
+    let names = fields!(
+        meta_refl,
+        TypeInfo,
+        build_meta_type_info(),
         name,
         kind,
         generics,
@@ -1489,104 +1100,30 @@ fn meta_mirror_records_known_drift_pinned() {
         implements,
         fields,
         variants,
-        methods,
-    } = build_meta_type_info();
-    let _ = (
-        name, kind, generics, doc, attributes, implements, fields, variants, methods,
+        methods
     );
-    assert_eq!(
-        META_TYPE_INFO_FIELDS.len(),
-        9,
-        "{}",
-        drift_msg(
-            "meta-runtime mirror (meta/reflection/type_info.rs)",
-            "TypeInfo",
-            "pinned field inventory changed — update the destructuring pin and this const together",
-        )
-    );
+    assert_eq!(names.len(), 9);
 }
 
 #[test]
-#[ignore = "KNOWN-DRIFT(2026-07-06): meta-runtime record mirrors (crates/verum_compiler/src/meta/reflection/) systematically DROP the stdlib `span` field of FieldInfo, VariantInfo, GenericParam, LifetimeParam, ParamInfo, FunctionInfo, ProtocolInfo, AssociatedTypeInfo, TraitBound; meta FieldInfo additionally carries a Rust-internal `field_type: verum_ast::ty::Type`; meta attributes are List<Text> vs stdlib List<Attribute>. Align the mirrors with core/meta/reflection.vr (or amend the stdlib) and update derives/common.rs consumers IN SYNC."]
-fn meta_mirror_records_match_stdlib_strict() {
-    let cases: &[(&str, &[&str], &[&str])] = &[
-        ("FieldInfo", STDLIB_FIELD_INFO_FIELDS, META_FIELD_INFO_FIELDS),
-        (
-            "VariantInfo",
-            STDLIB_VARIANT_INFO_FIELDS,
-            META_VARIANT_INFO_FIELDS,
-        ),
-        (
-            "GenericParam",
-            STDLIB_GENERIC_PARAM_FIELDS,
-            META_GENERIC_PARAM_FIELDS,
-        ),
-        (
-            "LifetimeParam",
-            STDLIB_LIFETIME_PARAM_FIELDS,
-            META_LIFETIME_PARAM_FIELDS,
-        ),
-        ("ParamInfo", STDLIB_PARAM_INFO_FIELDS, META_PARAM_INFO_FIELDS),
-        (
-            "FunctionInfo",
-            STDLIB_FUNCTION_INFO_FIELDS,
-            META_FUNCTION_INFO_FIELDS,
-        ),
-        (
-            "ProtocolInfo",
-            STDLIB_PROTOCOL_INFO_FIELDS,
-            META_PROTOCOL_INFO_FIELDS,
-        ),
-        (
-            "AssociatedTypeInfo",
-            STDLIB_ASSOCIATED_TYPE_INFO_FIELDS,
-            META_ASSOCIATED_TYPE_INFO_FIELDS,
-        ),
-        (
-            "TraitBound",
-            STDLIB_TRAIT_BOUND_FIELDS,
-            META_TRAIT_BOUND_FIELDS,
-        ),
-    ];
-    for (name, stdlib, mirror) in cases {
-        assert_eq!(
-            mirror,
-            stdlib,
-            "{}",
-            drift_msg(
-                "meta-runtime mirror (crates/verum_compiler/src/meta/reflection/)",
-                name,
-                "field list does not equal core/meta/reflection.vr",
-            )
-        );
+fn meta_mirror_visibility_keyword() {
+    use meta_refl::Visibility::*;
+    for (visibility, expected) in [
+        (Public, Some("public")),
+        (Private, None),
+        (Crate, Some("public(crate)")),
+        (Super, Some("public(super)")),
+        (In("other".into()), Some("public(in other)")),
+    ] {
+        assert_eq!(visibility.keyword().as_deref(), expected);
     }
 }
 
-/// Behavioral pin: stdlib Visibility.keyword(In(path)) returns
-/// Some("public(in {path})"); the meta-runtime mirror returns None.
-/// Active test pins the CURRENT (drifted) behavior.
 #[test]
-fn meta_mirror_visibility_keyword_in_behavior_pinned() {
-    let v = meta_refl::Visibility::In(Text::from("crate.mod"));
-    assert_eq!(
-        v.keyword(),
-        None,
-        "{}",
-        drift_msg(
-            "meta-runtime mirror (meta/reflection/type_kind.rs)",
-            "Visibility::keyword(In)",
-            "behavior moved beyond the pinned known drift (mirror returns None; \
-             core/meta/reflection.vr returns Some(\"public(in {path})\"))",
-        )
-    );
-}
-
-#[test]
-#[ignore = "KNOWN-DRIFT(2026-07-06): meta-runtime Visibility::keyword(In(path)) returns None; core/meta/reflection.vr Visibility.keyword returns Some(\"public(in {path})\") for the In variant. Align the mirror with reflection.vr and update derives/common.rs consumers IN SYNC."]
 fn meta_mirror_visibility_keyword_in_matches_stdlib_strict() {
     let v = meta_refl::Visibility::In(Text::from("crate.mod"));
     assert_eq!(
-        v.keyword(),
+        v.keyword().as_deref(),
         Some("public(in crate.mod)"),
         "{}",
         drift_msg(
@@ -1595,38 +1132,6 @@ fn meta_mirror_visibility_keyword_in_matches_stdlib_strict() {
             "does not implement the stdlib Some(\"public(in {path})\") behavior",
         )
     );
-}
-
-// =========================================================================
-// Section 3 — derive-side mirror pins
-// (crates/verum_compiler/src/derives/common.rs, re-exported from
-//  verum_compiler::derives — the shapes the 13 @derive codegens consume)
-// =========================================================================
-
-fn build_derive_field_info() -> derive_side::FieldInfo {
-    let span = Span::default();
-    derive_side::FieldInfo {
-        name: Text::from("x"),
-        ty: Type::int(span),
-        index: 0,
-        is_public: true,
-        has_default: false,
-        default_value: Maybe::None,
-        attributes: List::new(),
-        span,
-    }
-}
-
-fn build_derive_variant_info() -> derive_side::VariantInfo {
-    let span = Span::default();
-    derive_side::VariantInfo {
-        name: Text::from("Some"),
-        fields: List::new(),
-        is_unit: true,
-        is_tuple: false,
-        index: 0,
-        span,
-    }
 }
 
 fn build_derive_type_info() -> derive_side::TypeInfo {
@@ -1643,74 +1148,12 @@ fn build_derive_type_info() -> derive_side::TypeInfo {
     }
 }
 
-/// ACTIVE pin of the derive-side shapes (compile pins + exact known drift
-/// vs the stdlib reflection records). The derive mirror is an AST-level
-/// view: FieldInfo keeps the full `ty: verum_ast::ty::Type` instead of
-/// (type_name, type_kind), collapses visibility to `is_public`, adds
-/// @builder default tracking, and drops doc/is_mutable; VariantInfo
-/// collapses `kind: VariantKind` into is_unit/is_tuple bools and drops
-/// attributes/doc.
 #[test]
-fn derive_mirror_shapes_known_drift_pinned() {
-    // FieldInfo — compile pin
-    let derive_side::FieldInfo {
-        name,
-        ty,
-        index,
-        is_public,
-        has_default,
-        default_value,
-        attributes,
-        span,
-    } = build_derive_field_info();
-    let _ = (
-        name,
-        ty,
-        index,
-        is_public,
-        has_default,
-        default_value,
-        attributes,
-        span,
-    );
-    assert_known_drift_exactly(
-        "derive-side mirror (derives/common.rs)",
-        "FieldInfo",
-        STDLIB_FIELD_INFO_FIELDS,
-        DERIVE_FIELD_INFO_FIELDS,
-        // missing vs stdlib:
-        &["type_name", "type_kind", "visibility", "is_mutable", "doc"],
-        // extra vs stdlib:
-        &["ty", "is_public", "has_default", "default_value"],
-    );
-
-    // VariantInfo — compile pin
-    let derive_side::VariantInfo {
-        name,
-        fields,
-        is_unit,
-        is_tuple,
-        index,
-        span,
-    } = build_derive_variant_info();
-    let _ = (name, fields, is_unit, is_tuple, index, span);
-    // Shared-order check disabled: the derive mirror declares `fields`
-    // before `index` (stdlib declares index first) — part of the pinned
-    // KNOWN-DRIFT for this AST-level shape.
-    assert_known_drift_exactly_impl(
-        "derive-side mirror (derives/common.rs)",
-        "VariantInfo",
-        STDLIB_VARIANT_INFO_FIELDS,
-        DERIVE_VARIANT_INFO_FIELDS,
-        // missing vs stdlib:
-        &["kind", "attributes", "doc"],
-        // extra vs stdlib:
-        &["is_unit", "is_tuple"],
-        false,
-    );
-
-    // TypeInfo — Rust-only shape; pin the shape itself.
-    let derive_side::TypeInfo {
+fn derive_mirror_codegen_payload() {
+    let names = fields!(
+        derive_side,
+        TypeInfo,
+        build_derive_type_info(),
         name,
         generics,
         fields,
@@ -1718,56 +1161,123 @@ fn derive_mirror_shapes_known_drift_pinned() {
         is_enum,
         is_newtype,
         is_refinement,
-        span,
-    } = build_derive_type_info();
-    let _ = (
-        name,
-        generics,
-        fields,
-        variants,
-        is_enum,
-        is_newtype,
-        is_refinement,
+        span
+    );
+    assert_eq!(names.len(), 8);
+    let span = Span::new(3, 9, verum_ast::FileId::new(8));
+    let field = derive_side::DeriveField::from_record_field(&source_field(span), 2);
+    assert!(!field.is_required());
+    let derive_side::DeriveField {
+        info,
+        ty,
+        is_positional,
+        default_value,
+    } = field;
+    assert_eq!(ty, Type::int(span));
+    assert!(!is_positional);
+    assert_eq!(default_value, source_field(span).default_value);
+    assert_eq!(info.index, 2);
+}
+
+fn source_field(span: Span) -> verum_ast::decl::RecordField {
+    let mut field = verum_ast::decl::RecordField::new(
+        verum_ast::Visibility::PublicSuper,
+        verum_ast::ty::Ident::new("item", span),
+        Type::int(span),
         span,
     );
-    assert_eq!(
-        DERIVE_TYPE_INFO_FIELDS.len(),
-        8,
-        "{}",
-        drift_msg(
-            "derive-side mirror (derives/common.rs)",
-            "TypeInfo",
-            "pinned field inventory changed — update the destructuring pin and this const together",
-        )
-    );
+    field.default_value = Some(derive_side::int_lit(7, span));
+    field.attributes.push(verum_ast::Attribute::new(
+        "doc".into(),
+        Some(List::from_iter([derive_side::string_lit("payload", span)])),
+        span,
+    ));
+    field
 }
 
 #[test]
-#[ignore = "KNOWN-DRIFT(2026-07-06): derive-side FieldInfo (crates/verum_compiler/src/derives/common.rs) is an AST-level shape {name, ty, index, is_public, has_default, default_value, attributes, span} — it lacks stdlib reflection.vr FieldInfo's {type_name, type_kind, visibility, is_mutable, doc} and adds {ty, is_public, has_default, default_value}. If reflection.vr FieldInfo changes, this mirror (consumed by all 13 @derive codegens) must be re-reviewed IN SYNC with meta/reflection/."]
 fn derive_mirror_field_info_matches_stdlib_strict() {
-    assert_eq!(
-        DERIVE_FIELD_INFO_FIELDS,
-        STDLIB_FIELD_INFO_FIELDS,
-        "{}",
-        drift_msg(
-            "derive-side mirror (derives/common.rs)",
-            "FieldInfo",
-            "field list does not equal core/meta/reflection.vr FieldInfo",
-        )
+    let span = Span::new(11, 32, verum_ast::FileId::new(1));
+    let record = source_field(span);
+    let field = derive_side::DeriveField::from_record_field(&record, 2);
+    let expected = derive_side::FieldInfo {
+        name: "item".into(),
+        index: 2,
+        type_name: "Int".into(),
+        type_kind: meta_refl::TypeKind::Primitive,
+        visibility: verum_ast::Visibility::PublicSuper,
+        is_mutable: false,
+        attributes: record.attributes.clone(),
+        doc: Some("payload".into()),
+        span,
+    };
+    assert_eq!(field.info, expected);
+    let names = fields!(
+        derive_side,
+        FieldInfo,
+        field.info,
+        name,
+        index,
+        type_name,
+        type_kind,
+        visibility,
+        is_mutable,
+        attributes,
+        doc,
+        span
     );
+    assert_eq!(names, STDLIB_FIELD_INFO_FIELDS);
 }
 
 #[test]
-#[ignore = "KNOWN-DRIFT(2026-07-06): derive-side VariantInfo (crates/verum_compiler/src/derives/common.rs) is an AST-level shape {name, fields, is_unit, is_tuple, index, span} — it collapses stdlib reflection.vr VariantInfo's `kind: VariantKind` into is_unit/is_tuple bools and lacks {attributes, doc}; field order also differs. If reflection.vr VariantInfo changes, this mirror (consumed by all 13 @derive codegens) must be re-reviewed IN SYNC with meta/reflection/."]
 fn derive_mirror_variant_info_matches_stdlib_strict() {
-    assert_eq!(
-        DERIVE_VARIANT_INFO_FIELDS,
-        STDLIB_VARIANT_INFO_FIELDS,
-        "{}",
-        drift_msg(
-            "derive-side mirror (derives/common.rs)",
-            "VariantInfo",
-            "field list does not equal core/meta/reflection.vr VariantInfo",
-        )
-    );
+    use meta_refl::VariantKind;
+    use verum_ast::decl::{Variant, VariantData};
+    let span = Span::new(41, 55, verum_ast::FileId::new(1));
+    let record = source_field(span);
+    for (data, expected) in [
+        (None, VariantKind::Unit),
+        (Some(VariantData::Tuple(List::new())), VariantKind::Tuple),
+        (Some(VariantData::Record(List::new())), VariantKind::Struct),
+        (
+            Some(VariantData::Tuple(List::from_iter([Type::int(span)]))),
+            VariantKind::Tuple,
+        ),
+        (
+            Some(VariantData::Record(List::from_iter([record.clone()]))),
+            VariantKind::Struct,
+        ),
+    ] {
+        let variant = Variant::with_attributes(
+            verum_ast::ty::Ident::new("V", span),
+            data,
+            record.attributes.clone(),
+            span,
+        );
+        let info = derive_side::VariantInfo::from_variant(&variant, 4);
+        assert_eq!(info.kind, expected);
+        assert_eq!(info.is_unit(), expected == VariantKind::Unit);
+        assert_eq!(info.is_tuple(), expected == VariantKind::Tuple);
+        assert_eq!(info.attributes, variant.attributes);
+        assert_eq!(info.doc.as_deref(), Some("payload"));
+        assert_eq!(info.span, span);
+        assert_eq!(info.index, 4);
+        if let Some(field) = info.fields.first() {
+            assert_eq!(field.is_positional, expected == VariantKind::Tuple);
+            assert_eq!(field.ty, record.ty);
+        }
+        let names = fields!(
+            derive_side,
+            VariantInfo,
+            info,
+            name,
+            index,
+            kind,
+            fields,
+            attributes,
+            doc,
+            span
+        );
+        assert_eq!(names, STDLIB_VARIANT_INFO_FIELDS);
+    }
 }

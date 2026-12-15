@@ -22,6 +22,8 @@ pub struct TraitBound {
     pub is_negative: bool,
     /// Whether this is a maybe bound (`?Sized`)
     pub is_maybe: bool,
+    /// Source location. Synthetic constructors have no source until attached.
+    pub span: verum_ast::Span,
 }
 
 impl TraitBound {
@@ -34,6 +36,7 @@ impl TraitBound {
             associated_types: List::new(),
             is_negative: false,
             is_maybe: false,
+            span: verum_ast::Span::default(),
         }
     }
 

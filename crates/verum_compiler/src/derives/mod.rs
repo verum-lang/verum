@@ -34,7 +34,7 @@ pub use cli_command::DeriveCommand;
 pub use clone::DeriveClone;
 #[cfg(test)]
 pub(crate) use clone::tests as clone_registry_tests;
-pub use common::{DeriveContext, DeriveError, FieldInfo, TypeInfo, VariantInfo, path_from_str};
+pub use common::{DeriveContext, DeriveError, DeriveField, FieldInfo, TypeInfo, VariantInfo, path_from_str};
 pub use debug::DeriveDebug;
 pub use default::DeriveDefault;
 pub use deserialize::DeriveDeserialize;

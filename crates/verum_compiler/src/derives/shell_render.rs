@@ -22,7 +22,7 @@
 //! semantics map to "flag value" emission. The hand-written
 //! `core/shell/dsl/{git,docker,kubectl}.vr` impls cover the richer shapes.
 
-use super::common::{DeriveContext, FieldInfo};
+use super::common::{DeriveContext, DeriveField};
 use super::{DeriveMacro, DeriveResult, ident_expr, method_call, string_lit};
 use smallvec::smallvec;
 use verum_ast::Span;
@@ -108,7 +108,7 @@ fn build_render_body(ctx: &DeriveContext, span: Span) -> Block {
     )
 }
 
-fn render_field(out: &Ident, field: &FieldInfo, is_first: bool, span: Span) -> Vec<Stmt> {
+fn render_field(out: &Ident, field: &DeriveField, is_first: bool, span: Span) -> Vec<Stmt> {
     let mut flag_text: Option<Text> = None;
     let mut positional: bool = false;
     for attr in field.attributes.iter() {

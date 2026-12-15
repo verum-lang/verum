@@ -13,7 +13,7 @@ use super::type_kind::VariantKind;
 /// Used by `variants_of` to provide detailed enum variant metadata.
 /// Matches: core/meta/reflection.vr VariantInfo
 #[derive(Debug, Clone, PartialEq)]
-pub struct VariantInfo {
+pub struct VariantInfo<F = FieldInfo> {
     /// Variant name
     pub name: Text,
     /// Variant index (discriminant)
@@ -21,11 +21,13 @@ pub struct VariantInfo {
     /// Variant kind
     pub kind: VariantKind,
     /// Fields (for struct/tuple variants)
-    pub fields: List<FieldInfo>,
+    pub fields: List<F>,
     /// Variant attributes
-    pub attributes: List<Text>,
+    pub attributes: List<verum_ast::Attribute>,
     /// Variant documentation
     pub doc: Maybe<Text>,
+    /// Source location. Synthetic constructors have no source until attached.
+    pub span: verum_ast::Span,
 }
 
 impl VariantInfo {
@@ -38,6 +40,7 @@ impl VariantInfo {
             fields: List::new(),
             attributes: List::new(),
             doc: Maybe::None,
+            span: verum_ast::Span::default(),
         }
     }
 
@@ -50,6 +53,7 @@ impl VariantInfo {
             fields,
             attributes: List::new(),
             doc: Maybe::None,
+            span: verum_ast::Span::default(),
         }
     }
 
@@ -62,9 +66,12 @@ impl VariantInfo {
             fields,
             attributes: List::new(),
             doc: Maybe::None,
+            span: verum_ast::Span::default(),
         }
     }
+}
 
+impl<F> VariantInfo<F> {
     /// Add documentation
     #[inline]
     pub fn with_doc(mut self, doc: Text) -> Self {
@@ -74,7 +81,7 @@ impl VariantInfo {
 
     /// Check if variant has specific attribute
     pub fn has_attribute(&self, name: &str) -> bool {
-        self.attributes.iter().any(|a| a.as_str() == name)
+        self.attributes.iter().any(|a| a.is_named(name))
     }
 
     /// Check if this is a unit variant (no data)

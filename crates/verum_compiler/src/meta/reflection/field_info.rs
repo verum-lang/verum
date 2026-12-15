@@ -12,7 +12,7 @@ use super::type_kind::{TypeKind, Visibility};
 /// Used by `fields_of` to provide detailed field metadata.
 /// Matches: core/meta/reflection.vr FieldInfo
 #[derive(Debug, Clone, PartialEq)]
-pub struct FieldInfo {
+pub struct FieldInfo<V = Visibility> {
     /// Field name (empty for tuple struct fields)
     pub name: Text,
     /// Field index (position in struct)
@@ -21,33 +21,40 @@ pub struct FieldInfo {
     pub type_name: Text,
     /// Field type kind
     pub type_kind: TypeKind,
-    /// Field type as AST Type (for internal use)
-    pub field_type: Type,
     /// Field visibility
-    pub visibility: Visibility,
+    pub visibility: V,
     /// Whether field is mutable
     pub is_mutable: bool,
     /// Field attributes
-    pub attributes: List<Text>,
+    pub attributes: List<verum_ast::Attribute>,
     /// Optional documentation comment
     pub doc: Maybe<Text>,
+    /// Source location. Synthetic constructors have no source until attached.
+    pub span: verum_ast::Span,
 }
 
-impl FieldInfo {
-    /// Create a new field info with minimal data
-    pub fn new(name: Text, field_type: Type, index: i64) -> Self {
-        let type_name = Text::from(format!("{:?}", field_type));
+impl<V> FieldInfo<V> {
+    /// Derivation preserves the complete source visibility, including policies
+    /// with no equivalent in the smaller public reflection enum.
+    pub(crate) fn from_type(name: Text, ty: &Type, index: i64, visibility: V) -> Self {
         Self {
             name,
             index,
-            type_name,
-            type_kind: TypeKind::Unknown,
-            field_type,
-            visibility: Visibility::Public,
+            type_name: verum_ast::pretty::format_type(ty),
+            type_kind: TypeKind::syntactic(&ty.kind),
+            visibility,
             is_mutable: false,
             attributes: List::new(),
             doc: Maybe::None,
+            span: ty.span,
         }
+    }
+}
+
+impl FieldInfo {
+    /// Create a field from its type. Source records supply their own span.
+    pub fn new(name: Text, field_type: Type, index: i64) -> Self {
+        Self::from_type(name, &field_type, index, Visibility::Public)
     }
 
     /// Add documentation to field
@@ -74,13 +81,14 @@ impl FieldInfo {
     /// Add an attribute
     #[inline]
     pub fn with_attribute(mut self, attr: Text) -> Self {
-        self.attributes.push(attr);
+        self.attributes
+            .push(verum_ast::Attribute::simple(attr, self.span));
         self
     }
 
     /// Check if field has specific attribute
     pub fn has_attribute(&self, name: &str) -> bool {
-        self.attributes.iter().any(|a| a.as_str() == name)
+        self.attributes.iter().any(|a| a.is_named(name))
     }
 
     /// Check if field is public

@@ -39,11 +39,13 @@ pub struct FunctionInfo {
     /// Required contexts
     pub contexts: List<Text>,
     /// Function attributes
-    pub attributes: List<Text>,
+    pub attributes: List<verum_ast::Attribute>,
     /// Function documentation
     pub doc: Maybe<Text>,
     /// Visibility
     pub visibility: Visibility,
+    /// Source location. Synthetic constructors have no source until attached.
+    pub span: verum_ast::Span,
 }
 
 impl FunctionInfo {
@@ -65,6 +67,7 @@ impl FunctionInfo {
             attributes: List::new(),
             doc: Maybe::None,
             visibility: Visibility::Public,
+            span: verum_ast::Span::default(),
         }
     }
 

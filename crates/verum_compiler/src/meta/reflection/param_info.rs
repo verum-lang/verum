@@ -41,7 +41,9 @@ pub struct ParamInfo {
     /// Default value (if any)
     pub default: Maybe<Text>,
     /// Parameter attributes
-    pub attributes: List<Text>,
+    pub attributes: List<verum_ast::Attribute>,
+    /// Source location. Synthetic constructors have no source until attached.
+    pub span: verum_ast::Span,
 }
 
 impl ParamInfo {
@@ -57,6 +59,7 @@ impl ParamInfo {
             self_kind: Maybe::None,
             default: Maybe::None,
             attributes: List::new(),
+            span: verum_ast::Span::default(),
         }
     }
 
@@ -72,6 +75,7 @@ impl ParamInfo {
             self_kind: Maybe::Some(kind),
             default: Maybe::None,
             attributes: List::new(),
+            span: verum_ast::Span::default(),
         }
     }
 

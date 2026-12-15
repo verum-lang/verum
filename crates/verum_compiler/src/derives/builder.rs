@@ -37,7 +37,7 @@
 //! @derive infrastructure: macro expansion framework for automatic code
 //! generation from type definitions (Clone, Debug, Serialize, etc.).
 
-use super::common::{DeriveContext, DeriveError, FieldInfo, TypeInfo};
+use super::common::{DeriveContext, DeriveError, DeriveField, TypeInfo};
 use super::{DeriveMacro, DeriveResult, ident_expr, method_call, string_lit};
 use verum_ast::Span;
 use verum_ast::decl::{
@@ -259,7 +259,7 @@ impl DeriveBuilder {
     ///  self
     /// }
     /// ```
-    fn generate_setter(&self, field: &FieldInfo, span: Span) -> FunctionDecl {
+    fn generate_setter(&self, field: &DeriveField, span: Span) -> FunctionDecl {
         let field_name = field.name.as_str();
 
         // Parameter: value: FieldType (original type, not Maybe-wrapped)
@@ -928,38 +928,12 @@ mod tests {
     fn test_field_info_required_vs_optional() {
         let span = Span::default();
 
-        let required_field = FieldInfo {
-            name: Text::from("method"),
-            ty: Type::int(span),
-            index: 0,
-            is_positional: false,
-            is_public: true,
-            has_default: false,
-            default_value: Maybe::None,
-            attributes: List::new(),
-            span,
-        };
-
-        let optional_field = FieldInfo {
-            name: Text::from("timeout"),
-            ty: Type::int(span),
-            index: 1,
-            is_positional: false,
-            is_public: true,
-            has_default: true,
-            default_value: Maybe::Some(Expr::new(
-                ExprKind::Literal(verum_ast::Literal {
-                    kind: verum_ast::LiteralKind::Int(verum_ast::literal::IntLit {
-                        value: 30,
-                        suffix: None,
-                    }),
-                    span,
-                }),
-                span,
-            )),
-            attributes: List::new(),
-            span,
-        };
+        let mut record = verum_ast::decl::RecordField::new(
+            verum_ast::Visibility::Public, Ident::new("method", span), Type::int(span), span,
+        );
+        let required_field = DeriveField::from_record_field(&record, 0);
+        record.default_value = Maybe::Some(super::super::int_lit(30, span));
+        let optional_field = DeriveField::from_record_field(&record, 1);
 
         assert!(required_field.is_required());
         assert!(!optional_field.is_required());

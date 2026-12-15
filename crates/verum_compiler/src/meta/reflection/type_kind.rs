@@ -46,11 +46,120 @@ pub enum TypeKind {
     Infer = 15,
     /// Unknown (error recovery)
     Unknown = 16,
-    /// Type alias: `type Foo is Bar`
-    Alias = 17,
 }
 
 impl TypeKind {
+    /// Structural facts available before any declaration lookup. Derives
+    /// cannot guess a nominal type's owner or the target of an alias.
+    pub(crate) fn syntactic(kind: &verum_ast::ty::TypeKind) -> Self {
+        use verum_ast::ty::TypeKind as Ast;
+        match kind.callable_form() {
+            Ast::Tuple(_) => Self::Tuple,
+            Ast::Array { .. } => Self::Array,
+            Ast::Slice(_) => Self::Slice,
+            Ast::Reference { .. } | Ast::CheckedReference { .. } | Ast::UnsafeReference { .. } => {
+                Self::Reference
+            }
+            Ast::Pointer { .. } | Ast::VolatilePointer { .. } => Self::Pointer,
+            Ast::Function { .. } | Ast::Rank2Function { .. } => Self::Function,
+            Ast::AssociatedType { .. } | Ast::Qualified { .. } => Self::Associated,
+            Ast::Never => Self::Never,
+            Ast::Unit => Self::Unit,
+            Ast::Inferred => Self::Infer,
+            Ast::Bool | Ast::Char | Ast::Int | Ast::Float | Ast::Text => Self::Primitive,
+            _ => Self::Unknown,
+        }
+    }
+
+    /// Follow transparent aliases only. A nominal wrapper is a newtype
+    /// regardless of the representation of the wrapped type. The bound
+    /// agrees with the type checker's alias resolution limit.
+    pub(crate) fn resolve<'a>(
+        mut ty: &'a verum_ast::ty::Type,
+        lookup: impl Fn(&Text) -> Option<&'a crate::meta::TypeDefinition>,
+    ) -> Result<Self, Text> {
+        use crate::meta::TypeDefinition;
+        use verum_ast::ty::{GenericArg, TypeKind as Ast};
+        use verum_common::List;
+
+        const MAX_ALIAS_DEPTH: usize = 100;
+        struct Frame<'a> {
+            name: &'a Text,
+            params: &'a [Text],
+            args: &'a [GenericArg],
+        }
+        let mut frames: List<Frame<'a>> = List::new();
+        let mut steps = 0;
+        loop {
+            let (owner, args) = match &ty.kind {
+                Ast::Generic { base, args } => (base.as_ref(), args.as_slice()),
+                Ast::Path(_) => (ty, &[][..]),
+                _ => return Ok(Self::syntactic(&ty.kind)),
+            };
+            let Ast::Path(path) = &owner.kind else {
+                return Err("type constructor has no named owner".into());
+            };
+            // Use the full declaration path, including module qualification.
+            let name = verum_ast::pretty::format_type(owner);
+            if let Some(frame) = frames.last()
+                && let Some(index) = frame.params.iter().position(|param| param == &name)
+            {
+                let Some(GenericArg::Type(bound)) = frame.args.get(index) else {
+                    return Err(format!("expected a type argument for {name}").into());
+                };
+                if !args.is_empty() {
+                    return Err(format!("unresolved type constructor {name}").into());
+                }
+                ty = bound;
+                // A substituted argument belongs to the caller. Id<Id<T>>
+                // is finite even though the same declaration is visited twice.
+                frames.pop();
+                continue;
+            }
+            match lookup(&name) {
+                Some(TypeDefinition::Alias {
+                    name,
+                    target,
+                    generic_params,
+                    ..
+                }) => {
+                    if frames.iter().any(|frame| frame.name == name) {
+                        return Err(format!("cyclic type alias {name}").into());
+                    }
+                    if steps == MAX_ALIAS_DEPTH {
+                        return Err(format!("type alias depth exceeds {MAX_ALIAS_DEPTH}").into());
+                    }
+                    if generic_params.len() != args.len() {
+                        return Err(format!("wrong type argument count for alias {name}").into());
+                    }
+                    steps += 1;
+                    frames.push(Frame {
+                        name,
+                        params: generic_params.as_slice(),
+                        args,
+                    });
+                    ty = target;
+                }
+                Some(TypeDefinition::Struct { .. }) => return Ok(Self::Struct),
+                Some(TypeDefinition::Enum { .. }) => return Ok(Self::Enum),
+                Some(TypeDefinition::Protocol { .. }) => return Ok(Self::Protocol),
+                Some(TypeDefinition::Newtype { .. }) => return Ok(Self::Newtype),
+                None if path.is_single() && args.is_empty() => {
+                    return match name.as_str() {
+                        "Unit" => Ok(Self::Unit),
+                        "Never" => Ok(Self::Never),
+                        "Text" => Ok(Self::Primitive),
+                        n if verum_common::well_known_types::type_names::is_primitive_value_type(n) => {
+                            Ok(Self::Primitive)
+                        }
+                        _ => Err(format!("unresolved type {name}").into()),
+                    };
+                }
+                None => return Err(format!("unresolved type {name}").into()),
+            }
+        }
+    }
+
     /// Check if this is a compound type (has fields or variants)
     #[inline]
     pub fn is_compound(&self) -> bool {
@@ -89,7 +198,6 @@ impl TypeKind {
             TypeKind::Never => "never",
             TypeKind::Infer => "inferred",
             TypeKind::Unknown => "unknown",
-            TypeKind::Alias => "alias",
         }
     }
 
@@ -135,13 +243,13 @@ impl Visibility {
     }
 
     /// Get keyword for this visibility
-    pub fn keyword(&self) -> Option<&str> {
+    pub fn keyword(&self) -> verum_common::Maybe<Text> {
         match self {
-            Visibility::Public => Some("public"),
+            Visibility::Public => Some("public".into()),
             Visibility::Private => None,
-            Visibility::Crate => Some("public(crate)"),
-            Visibility::Super => Some("public(super)"),
-            Visibility::In(_) => None,
+            Visibility::Crate => Some("public(crate)".into()),
+            Visibility::Super => Some("public(super)".into()),
+            Visibility::In(path) => Some(format!("public(in {path})").into()),
         }
     }
 }

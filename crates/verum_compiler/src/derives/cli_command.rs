@@ -56,7 +56,7 @@
 //! `FlagBuilder.refinement(expr)` calls — runtime validation lives in
 //! `core.cli.refinement`).
 
-use super::common::{DeriveContext, DeriveError, FieldInfo};
+use super::common::{DeriveContext, DeriveError, DeriveField};
 use super::{DeriveMacro, DeriveResult, ident_expr, method_call, string_lit};
 use verum_ast::Attribute;
 use verum_ast::Span;
@@ -207,7 +207,7 @@ enum FieldClass {
     Skip,
 }
 
-fn classify_field(field: &FieldInfo) -> FieldClass {
+fn classify_field(field: &DeriveField) -> FieldClass {
     for attr in field.attributes.iter() {
         match attr.name.as_str() {
             "flag" => return FieldClass::Flag,
@@ -228,7 +228,7 @@ fn classify_field(field: &FieldInfo) -> FieldClass {
 // FlagBuilder chain
 // =============================================================================
 
-fn attach_flag(chain: Expr, field: &FieldInfo, span: Span) -> Expr {
+fn attach_flag(chain: Expr, field: &DeriveField, span: Span) -> Expr {
     let flag_attr = find_attr(&field.attributes, "flag");
     let args = flag_attr
         .map(|a| extract_named_args_from(a))
@@ -336,7 +336,7 @@ fn attach_flag(chain: Expr, field: &FieldInfo, span: Span) -> Expr {
 // ArgBuilder chain
 // =============================================================================
 
-fn attach_arg(chain: Expr, field: &FieldInfo, span: Span) -> Expr {
+fn attach_arg(chain: Expr, field: &DeriveField, span: Span) -> Expr {
     let arg_attr = find_attr(&field.attributes, "arg");
     let args = arg_attr
         .map(|a| extract_named_args_from(a))

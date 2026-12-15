@@ -1,7 +1,7 @@
 //! Generate the canonical Clone implementation from the nominal constructors.
 
 use super::common::{
-    DeriveContext, FieldInfo, VariantInfo, borrow, component_conditions, construct_fields, field_obligation,
+    DeriveContext, DeriveField, VariantInfo, borrow, component_conditions, construct_fields, field_obligation,
     protocol_bound, reference, refinement_carrier,
 };
 use super::{DeriveError, DeriveMacro, DeriveResult, ident_expr, method_call, self_ref};
@@ -106,14 +106,14 @@ impl DeriveMacro for DeriveClone {
     }
 }
 
-fn copy_field(field: &FieldInfo) -> bool {
+fn copy_field(field: &DeriveField) -> bool {
     field
         .attributes
         .iter()
         .any(|attribute| attribute.is_named("clone"))
 }
 
-fn validate_clone_option(field: &FieldInfo) -> DeriveResult<()> {
+fn validate_clone_option(field: &DeriveField) -> DeriveResult<()> {
     let mut options = field
         .attributes
         .iter()
@@ -137,7 +137,7 @@ fn validate_clone_option(field: &FieldInfo) -> DeriveResult<()> {
 
 /// The generic call requires a canonical witness even when the field also has
 /// an inherent method named clone. Each call retains its own source span.
-fn clone_field(helper: &str, field: &FieldInfo, borrowed: Expr) -> Expr {
+fn clone_field(helper: &str, field: &DeriveField, borrowed: Expr) -> Expr {
     let span = field.ty.span;
     if copy_field(field) {
         // A Copy witness permits an exact value read. The dereference keeps
@@ -208,11 +208,11 @@ fn clone_variant(owner: &str, variant: &VariantInfo, helper: &str) -> MatchArm {
         ]),
         span,
     );
-    let body = if variant.is_unit {
+    let body = if variant.is_unit() {
         Expr::new(ExprKind::Path(path), span)
     } else {
-        construct_fields(path, &variant.fields, variant.is_tuple, span, |field| {
-            let binding = &names[field.index];
+        construct_fields(path, &variant.fields, variant.is_tuple(), span, |field| {
+            let binding = &names[usize::try_from(field.index).expect("derive field index comes from enumeration")];
             clone_field(helper, field, ident_expr(binding.as_str(), binding.span))
         })
     };

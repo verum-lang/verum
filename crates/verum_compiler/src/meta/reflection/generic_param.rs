@@ -32,6 +32,8 @@ pub struct GenericParam {
     pub bounds: List<Text>,
     /// Default value (if any)
     pub default: Maybe<Text>,
+    /// Source location. Synthetic constructors have no source until attached.
+    pub span: verum_ast::Span,
 }
 
 impl GenericParam {
@@ -43,6 +45,7 @@ impl GenericParam {
             kind: GenericParamKind::Type,
             bounds: List::new(),
             default: Maybe::None,
+            span: verum_ast::Span::default(),
         }
     }
 
@@ -54,6 +57,7 @@ impl GenericParam {
             kind: GenericParamKind::Lifetime,
             bounds: List::new(),
             default: Maybe::None,
+            span: verum_ast::Span::default(),
         }
     }
 
@@ -65,6 +69,7 @@ impl GenericParam {
             kind: GenericParamKind::Const,
             bounds: List::new(),
             default: Maybe::None,
+            span: verum_ast::Span::default(),
         }
     }
 
@@ -150,6 +155,8 @@ pub struct LifetimeParam {
     pub is_static: bool,
     /// Whether this is an anonymous lifetime ('_)
     pub is_anonymous: bool,
+    /// Source location. Synthetic constructors have no source until attached.
+    pub span: verum_ast::Span,
 }
 
 impl LifetimeParam {
@@ -163,6 +170,7 @@ impl LifetimeParam {
             bounds: List::new(),
             is_static,
             is_anonymous,
+            span: verum_ast::Span::default(),
         }
     }
 

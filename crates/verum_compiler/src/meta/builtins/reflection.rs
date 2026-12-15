@@ -663,7 +663,7 @@ fn meta_is_tuple(_ctx: &mut MetaContext, args: List<ConstValue>) -> Result<Const
 }
 
 /// Get type kind classification
-fn meta_kind_of(ctx: &mut MetaContext, args: List<ConstValue>) -> Result<ConstValue, MetaError> {
+pub(super) fn meta_kind_of(ctx: &mut MetaContext, args: List<ConstValue>) -> Result<ConstValue, MetaError> {
     if args.len() != 1 {
         return Err(MetaError::ArityMismatch {
             expected: 1,
@@ -673,49 +673,11 @@ fn meta_kind_of(ctx: &mut MetaContext, args: List<ConstValue>) -> Result<ConstVa
 
     match &args[0] {
         ConstValue::Type(ty) => {
-            let kind = match ty.kind.callable_form() {
-                TypeKind::Tuple(_) => MetaTypeKind::Tuple,
-                TypeKind::Array { .. } => MetaTypeKind::Array,
-                TypeKind::Slice { .. } => MetaTypeKind::Slice,
-                TypeKind::Reference { .. }
-                | TypeKind::CheckedReference { .. }
-                | TypeKind::UnsafeReference { .. } => MetaTypeKind::Reference,
-                TypeKind::Pointer { .. } => MetaTypeKind::Pointer,
-                TypeKind::Function { .. } | TypeKind::Rank2Function { .. } => MetaTypeKind::Function,
-                TypeKind::Never => MetaTypeKind::Never,
-                TypeKind::Unit => MetaTypeKind::Unit,
-                TypeKind::Unknown => MetaTypeKind::Infer,
-                TypeKind::Bool
-                | TypeKind::Char
-                | TypeKind::Int
-                | TypeKind::Float
-                | TypeKind::Text => MetaTypeKind::Primitive,
-                TypeKind::Path(path) => {
-                    // Look up in type definitions
-                    if let Some(first) = path.segments.first() {
-                        let type_name =
-                            segment_name(first).unwrap_or_else(|| Text::from("unknown"));
-                        if let Some(def) = ctx.get_type_definition(&type_name) {
-                            match def {
-                                crate::meta::TypeDefinition::Struct { .. } => MetaTypeKind::Struct,
-                                crate::meta::TypeDefinition::Enum { .. } => MetaTypeKind::Enum,
-                                crate::meta::TypeDefinition::Protocol { .. } => {
-                                    MetaTypeKind::Protocol
-                                }
-                                crate::meta::TypeDefinition::Alias { .. } => MetaTypeKind::Alias,
-                                crate::meta::TypeDefinition::Newtype { .. } => {
-                                    MetaTypeKind::Newtype
-                                }
-                            }
-                        } else {
-                            MetaTypeKind::Unknown
-                        }
-                    } else {
-                        MetaTypeKind::Unknown
-                    }
-                }
-                _ => MetaTypeKind::Unknown,
-            };
+            let kind = MetaTypeKind::resolve(ty, |name| ctx.get_type_definition(name))
+                .map_err(|message| MetaError::TypeReductionFailed {
+                    ty: verum_ast::pretty::format_type(ty),
+                    message,
+                })?;
             Ok(kind.to_meta_value())
         }
         _ => Err(MetaError::TypeMismatch {

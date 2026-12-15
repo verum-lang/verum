@@ -38,7 +38,7 @@
 use verum_ast::ty::{PathSegment, TypeKind};
 use verum_common::{List, Text};
 
-use crate::meta::TypeKind as MetaTypeKind;
+use crate::meta::builtins::reflection::meta_kind_of;
 use crate::meta::builtins::context_requirements::{BuiltinInfo, BuiltinRegistry};
 use crate::meta::builtins::type_props::compute_type_name;
 use crate::meta::context::{ConstValue, MetaContext};
@@ -249,69 +249,6 @@ fn meta_is_tuple(_ctx: &mut MetaContext, args: List<ConstValue>) -> Result<Const
 
     match &args[0] {
         ConstValue::Type(ty) => Ok(ConstValue::Bool(matches!(ty.kind, TypeKind::Tuple(_)))),
-        _ => Err(MetaError::TypeMismatch {
-            expected: Text::from("Type"),
-            found: args[0].type_name(),
-        }),
-    }
-}
-
-/// Get type kind classification
-fn meta_kind_of(ctx: &mut MetaContext, args: List<ConstValue>) -> Result<ConstValue, MetaError> {
-    if args.len() != 1 {
-        return Err(MetaError::ArityMismatch {
-            expected: 1,
-            got: args.len(),
-        });
-    }
-
-    match &args[0] {
-        ConstValue::Type(ty) => {
-            let kind = match ty.kind.callable_form() {
-                TypeKind::Tuple(_) => MetaTypeKind::Tuple,
-                TypeKind::Array { .. } => MetaTypeKind::Array,
-                TypeKind::Slice { .. } => MetaTypeKind::Slice,
-                TypeKind::Reference { .. }
-                | TypeKind::CheckedReference { .. }
-                | TypeKind::UnsafeReference { .. } => MetaTypeKind::Reference,
-                TypeKind::Pointer { .. } => MetaTypeKind::Pointer,
-                TypeKind::Function { .. } | TypeKind::Rank2Function { .. } => MetaTypeKind::Function,
-                TypeKind::Never => MetaTypeKind::Never,
-                TypeKind::Unit => MetaTypeKind::Unit,
-                TypeKind::Unknown => MetaTypeKind::Infer,
-                TypeKind::Bool
-                | TypeKind::Char
-                | TypeKind::Int
-                | TypeKind::Float
-                | TypeKind::Text => MetaTypeKind::Primitive,
-                TypeKind::Path(path) => {
-                    // Look up in type definitions
-                    if let Some(first) = path.segments.first() {
-                        let type_name =
-                            segment_name(first).unwrap_or_else(|| Text::from("unknown"));
-                        if let Some(def) = ctx.get_type_definition(&type_name) {
-                            match def {
-                                crate::meta::TypeDefinition::Struct { .. } => MetaTypeKind::Struct,
-                                crate::meta::TypeDefinition::Enum { .. } => MetaTypeKind::Enum,
-                                crate::meta::TypeDefinition::Protocol { .. } => {
-                                    MetaTypeKind::Protocol
-                                }
-                                crate::meta::TypeDefinition::Alias { .. } => MetaTypeKind::Alias,
-                                crate::meta::TypeDefinition::Newtype { .. } => {
-                                    MetaTypeKind::Newtype
-                                }
-                            }
-                        } else {
-                            MetaTypeKind::Unknown
-                        }
-                    } else {
-                        MetaTypeKind::Unknown
-                    }
-                }
-                _ => MetaTypeKind::Unknown,
-            };
-            Ok(kind.to_meta_value())
-        }
         _ => Err(MetaError::TypeMismatch {
             expected: Text::from("Type"),
             found: args[0].type_name(),

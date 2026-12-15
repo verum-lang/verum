@@ -183,7 +183,7 @@ impl DeriveError {
                 }
             };
 
-            let (pattern, body) = if variant.is_unit {
+            let (pattern, body) = if variant.is_unit() {
                 // Unit variant: Self::Variant => "message"
                 let pattern = Pattern::new(
                     PatternKind::Variant {
@@ -193,7 +193,7 @@ impl DeriveError {
                     span,
                 );
                 (pattern, string_lit(message.as_str(), span))
-            } else if variant.is_tuple {
+            } else if variant.is_tuple() {
                 // Tuple variant: Self::Variant(..) => "message"
                 // Use wildcard pattern for simplicity
                 let wildcard_patterns: List<Pattern> = variant
@@ -537,7 +537,7 @@ impl DeriveError {
     fn generate_format_string(
         &self,
         template: &Text,
-        _fields: &List<super::common::FieldInfo>,
+        _fields: &List<super::common::DeriveField>,
         span: Span,
     ) -> Expr {
         let (parts, exprs) = parse_format_template(template.as_str(), span);
