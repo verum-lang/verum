@@ -1246,15 +1246,8 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
         } else {
             None
         };
-        carried_name.and_then(|name| {
-            module.resolve_function_by_name_ranked(name).or_else(|| {
-                // A mount's recorded id belongs to its producing module;
-                // only its canonical name survives function-table rebasing.
-                module.mount_alias_target(name).and_then(|(_, canonical)| {
-                    module.resolve_function_by_name_ranked(canonical)
-                })
-            })
-        }).and_then(|id| module.get_function(id)).ok_or(carried_name)
+        carried_name.and_then(|name| module.resolve_carried_call(name))
+            .and_then(|id| module.get_function(id)).ok_or(carried_name)
     }
 
     /// Get the function name index for O(1) lookups.

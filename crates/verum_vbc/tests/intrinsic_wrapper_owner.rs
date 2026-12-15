@@ -228,3 +228,149 @@ fn mounted_intrinsic_body_keeps_its_carried_qualified_owner() {
     assert_eq!(module.synthesize_intrinsic_band_wrappers(), 1);
     assert_eq!(module.resolve_band_id(BAND), Some(actual));
 }
+
+fn merge_mounts(module: VbcModule) -> VbcModule {
+    use verum_vbc::mono::{ModuleMerger, MonomorphizationResolver};
+    ModuleMerger::new(module, None, List::new().into(), MonomorphizationResolver::new())
+        .merge()
+        .unwrap()
+        .0
+}
+
+fn number_descriptors(module: &mut VbcModule) {
+    for (index, body) in module.functions.iter_mut().enumerate() {
+        body.id = FunctionId(index as u32);
+    }
+}
+
+#[test]
+fn mounted_overloads_need_a_verified_local_id_in_either_order() {
+    use verum_vbc::reachability::analyze_with_roots;
+    let spelling = "core.front.choose";
+    let key = "core.provider.choose";
+    for reverse in [false, true] {
+        for proven in [false, true] {
+            let mut module = VbcModule::new("core.provider".into());
+            let values = if reverse { [17, 99] } else { [99, 17] };
+            let ids = values.map(|value| constant(&mut module, key, value, true));
+            let selected = ids[usize::from(!reverse)];
+            let other = ids[usize::from(reverse)];
+            // The other overload has a distinct calling convention.
+            module.get_function_mut(other).unwrap().params.clear();
+            let unrelated = constant(&mut module, "core.foreign.choose", 41, true);
+            alias(&mut module, spelling, key, if proven { selected } else { unrelated });
+            let main = call(&mut module, spelling, 1);
+            number_descriptors(&mut module);
+            let mut linked = merge_mounts(module);
+            let (hint, target) = linked.mount_alias_target(spelling).unwrap();
+            assert_eq!(target, key);
+            assert_eq!(hint, if proven { selected } else { FunctionId(u32::MAX) });
+            let reached = analyze_with_roots(&linked, &[]).unwrap();
+            assert_eq!(reached.reachable_ids.contains(&selected.0), proven);
+            assert!(!reached.reachable_ids.contains(&other.0));
+            assert!(!reached.reachable_ids.contains(&unrelated.0));
+            let explicit = analyze_with_roots(&linked, &[other.0]).unwrap();
+            assert!(explicit.reachable_ids.contains(&other.0));
+            let expected = proven.then_some(selected);
+            assert_eq!(linked.resolve_carried_call(spelling), expected);
+            assert_eq!(linked.resolve_external_bands().len(), 1);
+            assert_eq!(linked.synthesize_intrinsic_band_wrappers(), usize::from(proven));
+            assert_eq!(linked.resolve_band_id(BAND), expected);
+            if proven {
+                let result = Interpreter::new(Shared::new(linked).into_arc()).execute_function(main).unwrap();
+                assert_eq!(result.as_i64(), 17);
+            }
+        }
+    }
+}
+
+#[test]
+fn entry_relative_and_legacy_local_hints_survive_relocation() {
+    use verum_vbc::reachability::analyze_with_roots;
+    for key in ["core.provider.choose", ""] {
+        let mut module = VbcModule::new("core.provider".into());
+        let old = constant(&mut module, "choose", 17, true);
+        constant(&mut module, "other.choose", 99, true);
+        number_descriptors(&mut module);
+        alias(&mut module, "core.front.choose", key, old);
+        // Old IDs stay attached to their declarations until merger compaction.
+        module.functions.reverse();
+        let linked = merge_mounts(module);
+        let (local, canonical) = linked.mount_alias_target("core.front.choose").unwrap();
+        assert_eq!(canonical, key);
+        assert_eq!(local, FunctionId(1));
+        assert_eq!(linked.get_string(linked.get_function(local).unwrap().name), Some("choose"));
+        let reached = analyze_with_roots(&linked, &[]).unwrap();
+        assert!(reached.reachable_ids.contains(&local.0));
+        assert!(!reached.reachable_ids.contains(&old.0));
+    }
+}
+
+#[test]
+fn conflicting_export_rows_do_not_select_a_body_or_fall_back_to_a_suffix() {
+    use verum_vbc::reachability::analyze_with_roots;
+    let spelling = "core.front.choose";
+    for reverse in [false, true] {
+        let mut module = VbcModule::new("probe".into());
+        for owner in ["core.alpha.choose", "core.beta.choose"] {
+            let id = constant(&mut module, owner, 17, true);
+            alias(&mut module, spelling, owner, id);
+        }
+        if reverse {
+            module.mount_aliases.reverse();
+        }
+        constant(&mut module, "other.front.choose", 99, true);
+        call(&mut module, spelling, 1);
+        number_descriptors(&mut module);
+        let mut linked = merge_mounts(module);
+        assert_eq!(linked.resolve_carried_call(spelling), None);
+        assert!(analyze_with_roots(&linked, &[]).unwrap().reachable_ids.is_empty());
+        assert_eq!(linked.resolve_external_bands().len(), 1);
+        assert_eq!(linked.synthesize_intrinsic_band_wrappers(), 0);
+        assert_eq!(linked.resolve_band_id(BAND), None);
+    }
+}
+
+#[test]
+fn unresolved_export_cycles_cannot_hide_a_unique_reexport_or_capture_a_leaf() {
+    let spelling = "core.front.choose";
+    let middle = "core.middle.choose";
+    let mut module = VbcModule::new("probe".into());
+    let wrong = constant(&mut module, "core.foreign.choose", 99, true);
+    let actual = constant(&mut module, "core.provider.choose", 17, true);
+    number_descriptors(&mut module);
+    alias(&mut module, spelling, middle, wrong);
+    alias(&mut module, middle, spelling, wrong);
+    let mut linked = merge_mounts(module);
+    assert_eq!(linked.resolve_carried_call(spelling), None);
+    alias(&mut linked, middle, "core.provider.choose", actual);
+    assert_eq!(linked.resolve_carried_call(spelling), Some(actual));
+}
+
+#[test]
+fn relative_mount_hint_cannot_rehome_a_foreign_declaration() {
+    use verum_vbc::reachability::analyze_with_roots;
+    let spelling = "core.front.choose";
+    let key = "core.provider.choose";
+    for (entry, owner, valid) in [
+        ("core.provider", "core.foreign", false),
+        ("application", "core.provider", true),
+    ] {
+        let mut module = VbcModule::new(entry.into());
+        let id = constant(&mut module, "choose", 17, true);
+        let origin = module.intern_string(owner);
+        module.get_function_mut(id).unwrap().origin_module = Some(origin);
+        alias(&mut module, spelling, key, id);
+        call(&mut module, spelling, 1);
+        number_descriptors(&mut module);
+        let mut linked = merge_mounts(module);
+        let expected = valid.then_some(id);
+        assert_eq!(linked.resolve_carried_call(spelling), expected);
+        assert_eq!(linked.mount_alias_target(spelling).unwrap().0, expected.unwrap_or(FunctionId(u32::MAX)));
+        let roots = analyze_with_roots(&linked, &[]).unwrap();
+        assert_eq!(roots.reachable_ids.contains(&id.0), valid);
+        assert_eq!(linked.resolve_external_bands().len(), 1);
+        assert_eq!(linked.synthesize_intrinsic_band_wrappers(), usize::from(valid));
+        assert_eq!(linked.resolve_band_id(BAND), expected);
+    }
+}

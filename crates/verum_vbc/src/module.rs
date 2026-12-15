@@ -1626,6 +1626,109 @@ impl VbcModule {
         self.resolve_band_id(id).unwrap_or(FunctionId(id))
     }
 
+    /// Bind a row in the current table. A verified local ID can distinguish
+    /// overloads. A foreign or pre-compaction ID cannot vote for a body.
+    fn local_mount_target(&self, hint: FunctionId, canonical: StringId) -> ExternalTarget {
+        let Some(key) = self.get_string(canonical) else { return ExternalTarget::Invalid };
+        if let Some(body) = self.get_function(hint)
+            && body.id == hint && body.has_definition()
+            && let Some(name) = self.get_string(body.name).filter(|name| !name.is_empty())
+        {
+            if key.is_empty() || key == name {
+                return ExternalTarget::Defined(hint.0);
+            }
+            // A short descriptor belongs to its declared source owner.
+            // Only older descriptors without an owner inherit the entry.
+            if let Ok(owner) = declaration_origin(&self.name, body.origin_module, |id| self.get_string(id)) {
+                let qualified = qualify_module_name(owner, name);
+                if qualified == key || qualified == qualify_module_name(&self.name, key) {
+                    return ExternalTarget::Defined(hint.0);
+                }
+            }
+        }
+        // A legacy ID-only row cannot be reconstructed by name. A bare
+        // spelling likewise does not authorize a global leaf search.
+        if !key.contains('.') {
+            return ExternalTarget::Imported;
+        }
+        let mut bodies = self.functions_named(key).filter(|(_, body)| body.has_definition());
+        match (bodies.next(), bodies.next()) {
+            (Some((slot, _)), None) => ExternalTarget::Defined(slot.0),
+            (None, _) => ExternalTarget::Imported,
+            _ => ExternalTarget::Invalid,
+        }
+    }
+
+    /// Keep the canonical intent when another entry still owns the body.
+    pub(crate) fn relocated_mount_hint(&self, hint: Option<FunctionId>, key: StringId) -> FunctionId {
+        match self.local_mount_target(hint.unwrap_or(FunctionId(u32::MAX)), key) {
+            ExternalTarget::Defined(slot) => FunctionId(slot),
+            _ => FunctionId(u32::MAX),
+        }
+    }
+
+    /// Same-name rows can describe different spellings of a re-export.
+    /// Missing alternatives add no candidate. Conflicting bodies cannot
+    /// be disambiguated by the order of the rows or the function table.
+    fn merge_mount_target(current: ExternalTarget, next: ExternalTarget) -> ExternalTarget {
+        match (current, next) {
+            (ExternalTarget::Imported, target) | (target, ExternalTarget::Imported) => target,
+            (a, b) if a == b => a,
+            _ => ExternalTarget::Invalid,
+        }
+    }
+
+    /// Each row of a re-export chain is already visited by this pass.
+    /// Resolve roots once per spelling, including valid legacy local IDs.
+    pub(crate) fn mount_alias_roots(&self) -> impl Iterator<Item = FunctionId> + '_ {
+        let mut roots = Map::new();
+        for &(alias, hint, key) in &self.mount_aliases {
+            let Some(name) = self.get_string(alias).filter(|name| !name.is_empty()) else { continue };
+            if self.mount_alias_shadowed_by_definition(name) { continue; }
+            let target = roots.entry(name).or_insert(ExternalTarget::Imported);
+            *target = Self::merge_mount_target(*target, self.local_mount_target(hint, key));
+        }
+        roots.into_values().filter_map(|target| match target {
+            ExternalTarget::Defined(slot) => Some(self.functions[slot as usize].id),
+            _ => None,
+        })
+    }
+
+    /// A band reference requires a qualified carried target. Walk transitive
+    /// exports iteratively and visit each spelling at most once, including cycles.
+    fn mounted_call_target(&self, alias: &str) -> Option<ExternalTarget> {
+        if self.mount_aliases.is_empty() || self.mount_alias_shadowed_by_definition(alias) {
+            return None;
+        }
+        let mut result = None;
+        let mut initial = Some(alias);
+        let mut pending = List::new();
+        let mut seen = verum_common::Set::new();
+        while let Some(name) = initial.take().or_else(|| pending.pop()) {
+            for &(row, hint, canonical) in &self.mount_aliases {
+                if self.get_string(row) != Some(name) { continue; }
+                let selected = result.get_or_insert(ExternalTarget::Imported);
+                let Some(key) = self.get_string(canonical).filter(|key| key.contains('.')) else { continue };
+                let target = self.local_mount_target(hint, canonical);
+                if target == ExternalTarget::Imported && key != alias && seen.insert(key) {
+                    pending.push(key);
+                }
+                *selected = Self::merge_mount_target(*selected, target);
+            }
+        }
+        result
+    }
+
+    /// Resolve a carried call identically for reachability and native lowering.
+    /// An unresolved mount must not fall through to a suffix of the alias.
+    pub fn resolve_carried_call(&self, name: &str) -> Option<FunctionId> {
+        match self.mounted_call_target(name) {
+            Some(ExternalTarget::Defined(slot)) => Some(FunctionId(slot)),
+            Some(_) => None,
+            None => self.resolve_function_by_name_ranked(name),
+        }
+    }
+
     /// A body under the exact carried name owns that spelling. Historical
     /// archives can also retain an earlier mount row after a local declaration
     /// reclaimed it; replaying that row must not replace the declaration.
@@ -1669,7 +1772,8 @@ impl VbcModule {
     /// chase that reads only the first table asks for a body that was
     /// never supposed to exist under that name.
     ///
-    /// Returns `(real id, canonical spelling)`.
+    /// Returns `(recorded ID hint, canonical spelling)` for metadata replay.
+    /// Executable calls use [`Self::resolve_carried_call`] after relocation.
     #[inline]
     pub fn mount_alias_target(&self, alias: &str) -> Option<(FunctionId, &str)> {
         if self.mount_alias_shadowed_by_definition(alias) {
@@ -2879,41 +2983,18 @@ impl VbcModule {
             // Alias IDs are archive-local; only a carried qualified target and
             // its exact executable descriptor authorize this fallback. More
             // than one target intent may be carried for the same alias.
-            if !self.mount_alias_shadowed_by_definition(&name) {
-                let mut has_alias = false;
-                let real_decl = self.mount_aliases.iter().find_map(|(alias, _, target)| {
-                    if self.get_string(*alias) != Some(name.as_str()) {
-                        return None;
-                    }
-                    has_alias = true;
-                    let target = self.get_string(*target)?;
-                    if !target.contains('.') {
-                        return None;
-                    }
-                    self.function_indices_named(target).iter().find_map(|index| {
-                        let function = &self.functions[*index as usize];
-                        (!crate::stub_ranges::is_name_resolved_stub_id(function.id.0)
-                            && (function.bytecode_length > 0
-                                || function.instructions.as_ref().is_some_and(|body| !body.is_empty())))
-                            .then_some(FunctionId(*index))
-                    })
-                });
-                if let Some(real) = real_decl {
+            if let Some(target) = self.mounted_call_target(&name) {
+                if let ExternalTarget::Defined(slot) = target {
                     if trace {
-                        eprintln!("[band-wrapper] {name}: carried declaration resolves to fn#{}", real.0);
+                        eprintln!("[band-wrapper] {name}: carried declaration resolves to fn#{slot}");
                     }
-                    self.resolved_band_map.insert(band_id, real);
+                    self.resolved_band_map.insert(band_id, FunctionId(slot));
                     bound += 1;
-                    continue;
+                } else if trace {
+                    eprintln!("[band-wrapper] {name}: no unambiguous carried declaration");
                 }
-                // A declared target with no available body is not a license
-                // to invoke a same-leaf intrinsic with a different signature.
-                if has_alias {
-                    if trace {
-                        eprintln!("[band-wrapper] {name}: carried declaration has no exact body");
-                    }
-                    continue;
-                }
+                // No missing or ambiguous alias can authorize a same-leaf intrinsic.
+                continue;
             }
             let mangled = mangle(&name);
             let fid = if let Some(&fid) = synthesized_by_name.get(&mangled) {

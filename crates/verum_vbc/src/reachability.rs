@@ -155,7 +155,7 @@ pub(crate) fn analyze_body_roots<'a>(
             push(fid.0, &mut out, &mut queue);
         }
     }
-    for (_alias, fid, _canon) in &module.mount_aliases {
+    for fid in module.mount_alias_roots() {
         push(fid.0, &mut out, &mut queue);
     }
 
@@ -167,11 +167,8 @@ pub(crate) fn analyze_body_roots<'a>(
         }
         if crate::stub_ranges::is_xmod_name_reference(id) || crate::stub_ranges::is_stub_id(id) {
             if let Some(name) = external_names.get(&id) {
-                // Ranked discipline (exact → head-strip → qualified
-                // suffix) — the same resolver the AOT band-id chase
-                // uses, so the walk and the lowering agree on which
-                // band calls have concrete targets.
-                if let Some(fid) = module.resolve_function_by_name_ranked(name) {
+                // Use the same carried declaration as the native call.
+                if let Some(fid) = module.resolve_carried_call(name) {
                     return Some(fid.0);
                 }
             }

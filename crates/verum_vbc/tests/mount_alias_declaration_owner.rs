@@ -202,3 +202,42 @@ fn top_level_renamed_mount_is_reclaimed_with_configured_or_main_owner() {
         }
     }
 }
+
+#[test]
+fn reexport_roots_follow_the_declared_function_after_compaction() {
+    use verum_vbc::mono::{ModuleMerger, MonomorphizationResolver};
+    use verum_vbc::reachability::analyze_with_roots;
+
+    // The writer sorts by name after declaration capture. The first slot
+    // previously named upstream.choose and now belongs to a generic body.
+    let source = r#"
+        module upstream { public fn choose() -> Int { 7 } }
+        module isolated { public fn run<T>(f: fn() -> T) -> T { f() } }
+        module facade { public mount upstream.{choose}; }
+    "#;
+    let mut image = roundtrip(source);
+    let target = image.find_function_by_name("upstream.choose").unwrap();
+    let innocent = image.find_function_by_name("isolated.run").unwrap();
+    let (recorded, key) = image.mount_alias_target("facade.choose").unwrap();
+    assert_eq!(key, "upstream.choose");
+    assert_eq!(recorded, target);
+
+    // Simulate an older producer or a split archive with a colliding hint.
+    // Exact roots win. An independent direct root must still keep run alive.
+    for (_, id, _) in &mut image.mount_aliases {
+        *id = innocent;
+    }
+    for linked in [
+        image.clone(),
+        ModuleMerger::new(image, None, List::new().into(), MonomorphizationResolver::new())
+            .merge()
+            .unwrap()
+            .0,
+    ] {
+        let reached = analyze_with_roots(&linked, &[]).unwrap();
+        assert!(reached.reachable_ids.contains(&target.0));
+        assert!(!reached.reachable_ids.contains(&innocent.0));
+        let reached = analyze_with_roots(&linked, &[innocent.0]).unwrap();
+        assert!(reached.reachable_ids.contains(&innocent.0));
+    }
+}

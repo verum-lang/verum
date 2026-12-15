@@ -25134,7 +25134,10 @@ impl VbcCodegen {
                 // the load-time authority — per-entry fid renumbering
                 // makes cross-entry fids unmappable at replay.
                 let target_sid = module.intern_string(&target_key);
-                emitted.push((sid, fid, target_sid));
+                // Capture happened before the function table was compacted.
+                let hint = func_id_remap.get(&fid.0).copied().map(FunctionId);
+                let local = module.relocated_mount_hint(hint, target_sid);
+                emitted.push((sid, local, target_sid));
             }
             tracing::debug!(
                 target: "verum_vbc::codegen::mount_aliases",

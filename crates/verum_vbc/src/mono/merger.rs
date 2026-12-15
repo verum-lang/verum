@@ -332,6 +332,13 @@ impl ModuleMerger {
         // converted back to byte form by its fixup pass).
         Self::reencode_bytecode(&mut output);
 
+        // The string table is shared. Validate remapped local IDs against
+        // the final function table, preserving unresolved cross-entry intent.
+        for &(alias, hint, canonical) in &self.user_module.mount_aliases {
+            let local = output.relocated_mount_hint(self.mapping.get(hint), canonical);
+            output.mount_aliases.push((alias, local, canonical));
+        }
+
         // The merged module is executable before serialization.
         output.finalize_header();
 
