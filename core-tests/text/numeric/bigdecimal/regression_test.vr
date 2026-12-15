@@ -2,10 +2,7 @@
 // core-tests/text/numeric/bigdecimal/regression_test.vr
 // =============================================================================
 //
-// One @test per past defect (or open defect class) in
-// `core/text/numeric/bigdecimal.vr`.  Inherits the same §A defect class
-// as `core/text/numeric/bigint` (task #24 — method-return loses digits
-// List field).
+// Preserve decimal coefficients across method calls.
 // =============================================================================
 
 mount core.text.numeric.bigdecimal.{BigDecimal};
@@ -41,11 +38,9 @@ fn guard_from_int_negative_is_negative() {
 }
 
 // =============================================================================
-// §A (transitive) — BigInt method-return loses digits.  Every BigDecimal
-// arithmetic delegates to the BigInt coefficient; pinned via task #24.
+// Verify the text of the resulting sum and product.
 // =============================================================================
 
-@ignore("T5259: Give selected AOT tests one entry point without colliding with standalone main")
 @test
 fn regression_a_add_basic() {
     let a = BigDecimal.from_int(3);
@@ -56,7 +51,6 @@ fn regression_a_add_basic() {
     };
 }
 
-@ignore("T5259: Give selected AOT tests one entry point without colliding with standalone main")
 @test
 fn regression_a_mul_basic() {
     let a = BigDecimal.from_int(3);
@@ -65,6 +59,20 @@ fn regression_a_mul_basic() {
         Ok(r) => assert_eq(r.to_text(), "12"),
         Err(_) => panic("BigDecimal mul must succeed"),
     };
+}
+
+// Commutativity alone can hold when both products are zero. Check each
+// coefficient and both operand orders against their mathematical values.
+@test
+fn regression_exact_coefficient_arithmetic() {
+    let a = BigInt.from_int(3);
+    let b = BigInt.from_int(7);
+    let ab = a.add(&b);
+    let ba = b.add(&a);
+    let product = a.mul(&b);
+    assert_eq(ab.to_text(), "10");
+    assert_eq(ba.to_text(), "10");
+    assert_eq(product.to_text(), "21");
 }
 
 fn main() {}
