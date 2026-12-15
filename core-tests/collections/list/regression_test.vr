@@ -140,16 +140,16 @@ fn regression_list_fill_value_clone_dispatch() {
     assert_eq(xs.get(3), Maybe.Some(0));
 }
 
-@ignore("T5269: Restore comparator and dependency-list contracts in public collection regressions")
 @test
 fn regression_list_is_sorted_ref_deref_compare() {
-    // Expected: is_sorted on a sorted List<Int> returns true.
-    // Actual: stdlib uses `&*self.ptr.offset(i)` then compares `a > b`
-    // — comparing references-to-Int rather than the Int values
-    // themselves. Not a layout issue (the deref reaches the right
-    // pointer); the comparison operator picks address-comparison.
+    // Compare values at adjacent addresses. A decreasing pair must
+    // change the answer even when the allocation order stays the same.
     let xs: List<Int> = [1, 2, 3, 4, 5];
+    let equal: List<Int> = [1, 2, 2, 4, 5];
+    let inverted: List<Int> = [1, 3, 2, 4, 5];
     assert(xs.is_sorted());
+    assert(equal.is_sorted());
+    assert(!inverted.is_sorted());
 }
 
 @test

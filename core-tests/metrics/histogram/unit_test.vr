@@ -10,23 +10,23 @@ mount core.base.maybe.{Maybe, Some, None};
 mount core.base.result.{Result, Ok, Err};
 
 // =============================================================================
-// Section 1: HistogramBuckets record construction
+// Section 1: HistogramBuckets public construction and bounds
 // =============================================================================
 
 @test
 fn test_histogram_buckets_empty_bounds() {
     let empty: List<Float> = [];
-    let b: HistogramBuckets = HistogramBuckets { bounds: empty };
-    assert_eq(b.bounds.len(), 0);
+    let b: HistogramBuckets = HistogramBuckets.custom(&empty[..]);
+    assert_eq(b.len(), 0);
 }
 
 @test
 fn test_histogram_buckets_single_bound() {
     let mut bounds: List<Float> = [];
     bounds.push(1.0);
-    let b: HistogramBuckets = HistogramBuckets { bounds: bounds };
-    assert_eq(b.bounds.len(), 1);
-    assert_eq(b.bounds[0], 1.0);
+    let b: HistogramBuckets = HistogramBuckets.custom(&bounds[..]);
+    assert_eq(b.len(), 1);
+    assert_eq(b.bounds()[0], 1.0);
 }
 
 @test
@@ -44,10 +44,17 @@ fn test_histogram_buckets_canonical_prometheus_default() {
     bounds.push(2.5);
     bounds.push(5.0);
     bounds.push(10.0);
-    let b: HistogramBuckets = HistogramBuckets { bounds: bounds };
-    assert_eq(b.bounds.len(), 11);
-    assert_eq(b.bounds[0], 0.005);
-    assert_eq(b.bounds[10], 10.0);
+    let b: HistogramBuckets = HistogramBuckets.custom(&bounds[..]);
+    let defaults = HistogramBuckets.defaults();
+    assert_eq(defaults.len(), 11);
+    assert_eq(b.len(), 11);
+    let mut i = 0;
+    while i < b.len() {
+        assert_eq(defaults.bounds()[i], b.bounds()[i]);
+        i = i + 1;
+    }
+    assert_eq(b.bounds()[0], 0.005);
+    assert_eq(b.bounds()[10], 10.0);
 }
 
 @test
@@ -56,34 +63,22 @@ fn test_histogram_buckets_field_independence() {
     let mut nonempty: List<Float> = [];
     nonempty.push(1.0);
     nonempty.push(2.0);
-    let a: HistogramBuckets = HistogramBuckets { bounds: empty1 };
-    let b: HistogramBuckets = HistogramBuckets { bounds: nonempty };
-    assert_eq(a.bounds.len(), 0);
-    assert_eq(b.bounds.len(), 2);
+    let a: HistogramBuckets = HistogramBuckets.custom(&empty1[..]);
+    let b: HistogramBuckets = HistogramBuckets.custom(&nonempty[..]);
+    assert_eq(a.len(), 0);
+    assert_eq(b.len(), 2);
 }
 
 // =============================================================================
-// observe — the operation the histogram exists for (A118)
-// =============================================================================
-//
-// Everything above pins bucket LAYOUT. Nothing recorded a sample, so
-// `observe` was on the repository's unexercised-methods roster — and it
-// was broken: it ends in `AtomicF64.fetch_add`, whose CAS retry loop
-// called `AtomicU64.compare_exchange_weak`, a spelling `core/sync/atomic.vr`
-// did not declare. Measured 2026-09-12: `Histogram.observe(5.0)` answered
-// `Panic: method 'AtomicU64.compare_exchange_weak' not found`.
-//
-// The reads were fine throughout, which is why nothing noticed: a fresh
-// histogram's snapshot answers 0 whether or not `observe` works.
-
+// Record samples and read a consistent count and sum.
 @test
-@ignore("AtomicU64 loses any value at or above 2^47: load reads the raw eight bytes of the field, so a NaN-boxed value comes back as its box. Every normal double bit pattern is above that, so AtomicF64 cannot hold one. Boundary and four controls recorded 2026-09-12 (A118).")  // T5281
 fn test_histogram_counts_and_sums_what_it_observes() {
     let b = HistogramBuckets.linear(0.0, 10.0, 5);
     let h = Histogram.new(b);
 
     let empty = h.snapshot();
     assert(empty.count() == 0_u64);
+    assert(empty.sum() == 0.0);
 
     h.observe(5.0);
     h.observe(15.0);

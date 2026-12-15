@@ -81,7 +81,6 @@ fn regression_aot_cfg_from_attribute_recognizes() {
     assert(CfgPredicate.from_attribute(&a) is Some);
 }
 
-@ignore("T5262: Exercise ignored meta fixtures through public span and metadata declarations")
 @test
 fn regression_aot_repr_from_attribute_recognizes() {
     let a = Attribute.with_args(Text.from("repr"), [
