@@ -1677,7 +1677,9 @@ pub(crate) const PRECOMPILE_SCHEMA_VERSION: &str =
     // v61: retain source parameter kinds for mixed type/meta protocols.
     // v62: VBC2.33 and CoreMetadata5 preserve declared protocol method dispatch.
     // v115: CoreMetadata47 carries declaration-bound destructive reads.
-    "v115-closed-receiver-exchanges";
+    // v116: VBC 2.147 carries bounded integer operands and preserves
+    // runtime forward borrows. A stale bake can lack both contracts.
+    "v116-bounded-integers-forward-borrows";
 
 /// T3: blake3 hash of every `core/**/*.vr` file's content, sorted
 /// by relative path, mixed with [`PRECOMPILE_SCHEMA_VERSION`].

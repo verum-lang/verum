@@ -690,11 +690,8 @@ fn main() {{
         }
     }
 
-    // A present but unrelated index must force a refresh. With the baker
-    // unavailable, the ordinary build must fail before any bytes can be embedded.
-    fs::write(cache.join("runtime.core_metadata"), b"another producer's metadata").unwrap();
     let output = last_out.unwrap();
-    let build = |bootstrap: bool| {
+    let build = |bootstrap: bool, allow_stale: bool| {
         let mut command = Command::new(std::env::current_exe().unwrap());
         command.args(["--exact", "cargo_rechecks_auto_precompile_policy_on_environment_changes", "--nocapture"])
             .env(CHILD, "1").env_remove("VERUM_NO_AUTO_PRECOMPILE")
@@ -704,9 +701,30 @@ fn main() {{
             .env("OUT_DIR", &output).env("PATH", root.path().join("no-executables"))
             .current_dir(root.path());
         if bootstrap { command.env("VERUM_NO_AUTO_PRECOMPILE", "1"); }
+        if allow_stale { command.env("VERUM_ALLOW_STALE_STDLIB", "1"); }
         command.output().unwrap()
     };
-    let bootstrap = build(true);
+    // Keep the previous receipt and all three payloads intact. A changed
+    // producer requires a new bake, even with a matching source tree.
+    write(root.path(), PARSER_DECLARATIONS, b"// changed producer");
+    let schema = cache.join("runtime.vbca.schema");
+    fs::write(&schema, "v115-closed-receiver-exchanges").unwrap();
+    let old = build(false, true);
+    let error = String::from_utf8_lossy(&old.stderr);
+    assert!(!old.status.success(), "accepted an obsolete bake");
+    assert!(error.contains("No previous bake with compatible schema"), "{error}");
+
+    // The explicit development override still permits a matching schema.
+    fs::write(schema, build_script::PRECOMPILE_SCHEMA_VERSION).unwrap();
+    let current = build(false, true);
+    assert!(current.status.success(), "{}", String::from_utf8_lossy(&current.stderr));
+    assert!(String::from_utf8_lossy(&current.stdout).contains("Using STALE stdlib"));
+    write(root.path(), PARSER_DECLARATIONS, PARSER_SOURCE);
+
+    // A present but unrelated index must force a refresh. With the baker
+    // unavailable, the ordinary build must fail before any bytes can be embedded.
+    fs::write(cache.join("runtime.core_metadata"), b"another producer's metadata").unwrap();
+    let bootstrap = build(true, false);
     assert!(bootstrap.status.success());
     assert!(String::from_utf8(bootstrap.stdout).unwrap().contains("Source-only stdlib bootstrap"));
     for file in [
@@ -718,7 +736,7 @@ fn main() {{
         assert!(fs::read(output.join(file)).unwrap().is_empty(), "stale {file} survived");
     }
     assert_eq!(fs::read(cache.join("runtime.core_metadata")).unwrap(), b"another producer's metadata");
-    let rejected = build(false);
+    let rejected = build(false, false);
     assert!(!rejected.status.success());
     let failure = String::from_utf8_lossy(&rejected.stderr);
     assert!(failure.contains("verum_stdlib_precompiler invocation failed"), "{failure}");
