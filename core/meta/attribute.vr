@@ -481,7 +481,7 @@ public type CfgPredicate is
     /// Simple predicate: `@cfg(unix)`
     | Simple(Text)
     /// Key-value: `@cfg(target_os = "linux")`
-    | KeyValue { public key: Text, public value: Text }
+    | KeyValue { key: Text, value: Text }
     /// All predicates: `@cfg(all(unix, feature = "foo"))`
     | All(List<CfgPredicate>)
     /// Any predicate: `@cfg(any(windows, target_os = "macos"))`
@@ -490,6 +490,14 @@ public type CfgPredicate is
     | Not(Heap<CfgPredicate>);
 
 implement CfgPredicate {
+    /// Read a key-value predicate without exposing its representation.
+    public fn as_key_value(&self) -> Maybe<(Text, Text)> {
+        match self {
+            CfgPredicate.KeyValue { key, value } => Maybe.Some((key.clone(), value.clone())),
+            _ => Maybe.None,
+        }
+    }
+
     /// Evaluate predicate against configuration
     @compiler_intrinsic
     public fn evaluate(&self) -> Bool;

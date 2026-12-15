@@ -281,13 +281,10 @@ fn cfg_pair(key: Text, value: Text) -> CfgPredicate {
 @test
 fn test_cfg_predicate_key_value() {
     let p: CfgPredicate = cfg_pair(Text.from("target_os"), Text.from("linux"));
-    match p {
-        CfgPredicate.KeyValue { key, value } => {
-            assert_eq(key, Text.from("target_os"));
-            assert_eq(value, Text.from("linux"));
-        },
-        _ => assert(false),
-    }
+    assert(p is CfgPredicate.KeyValue);
+    let (key, value) = p.as_key_value().unwrap();
+    assert_eq(key, Text.from("target_os"));
+    assert_eq(value, Text.from("linux"));
 }
 
 @test
@@ -312,13 +309,10 @@ fn test_cfg_nested_preserves_named_argument() {
             let terms: List<CfgPredicate> = children;
             assert_eq(terms.len(), 2);
             assert(terms[0] is CfgPredicate.Simple);
-            match terms[1] {
-                CfgPredicate.KeyValue { key, value } => {
-                    assert_eq(key, Text.from("feature"));
-                    assert_eq(value, Text.from("simd"));
-                },
-                _ => assert(false),
-            }
+            assert(terms[0].as_key_value() is Maybe.None);
+            let (key, value) = terms[1].as_key_value().unwrap();
+            assert_eq(key, Text.from("feature"));
+            assert_eq(value, Text.from("simd"));
         },
         _ => assert(false),
     }
