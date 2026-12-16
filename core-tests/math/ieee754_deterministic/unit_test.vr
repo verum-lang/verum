@@ -1,7 +1,7 @@
 // Expected base-two IEEE encodings use an independent 256-bit interval oracle.
 // Repeated integer square roots enclose 2^(1/2^j). Multiplying the
 // factors selected by the exact fractional bits gives the target values.
-mount core.math.ieee754_deterministic.{exp, expf, exp2, exp2f, expm1, expm1f, ln, lnf, log2, log2f};
+mount core.math.ieee754_deterministic.{exp, expf, exp2, exp2f, expm1, expm1f, ln, lnf, log2, log2f, log10, log10f};
 
 fn result64(x: UInt64) -> UInt64 {
    @intrinsic("f64_to_bits", exp2(@intrinsic("f64_from_bits", x)))
@@ -396,4 +396,93 @@ fn test_log_reduction_and_rounding() {
     check_logs32(0x3f800100_u32, 0x37ffff00_u32, 0x3838a983_u32);
     check_logs32(0x61bcc2f4_u32, 0x423e1700_u32, 0x42891ef0_u32);
     check_logs32(0x323cc6c1_u32, 0xc1929c8d_u32, 0xc1d38407_u32);
+}
+
+// Both adjacent bounds of a 122-digit decimal log10 and the independent
+// ratio of two 320-bit integer square-root enclosures round to these bits.
+fn check_log10_64(x: UInt64, expected: UInt64) {
+    assert_eq(@intrinsic("f64_to_bits", log10(@intrinsic("f64_from_bits", x))), expected);
+}
+fn check_log10_32(x: UInt32, expected: UInt32) {
+    assert_eq(@intrinsic("f32_to_bits", log10f(@intrinsic("f32_from_bits", x))), expected);
+}
+
+@test
+fn test_log10_special_values() {
+    check_log10_64(0x0000000000000000_u64, 0xfff0000000000000_u64);
+    check_log10_64(0x8000000000000000_u64, 0xfff0000000000000_u64);
+    check_log10_64(0x8000000000000001_u64, 0x7ff8000000000000_u64);
+    check_log10_64(0xbff0000000000000_u64, 0x7ff8000000000000_u64);
+    check_log10_64(0x7ff0000000000000_u64, 0x7ff0000000000000_u64);
+    check_log10_64(0xfff0000000000000_u64, 0x7ff8000000000000_u64);
+    check_log10_64(0x7ff0000000000001_u64, 0x7ff8000000000000_u64);
+    check_log10_64(0xfff0000000000001_u64, 0x7ff8000000000000_u64);
+    check_log10_64(0x7ff8000000000000_u64, 0x7ff8000000000000_u64);
+    check_log10_64(0x3ff0000000000000_u64, 0x0000000000000000_u64);
+    check_log10_32(0x00000000_u32, 0xff800000_u32);
+    check_log10_32(0x80000000_u32, 0xff800000_u32);
+    check_log10_32(0x80000001_u32, 0x7fc00000_u32);
+    check_log10_32(0xbf800000_u32, 0x7fc00000_u32);
+    check_log10_32(0x7f800000_u32, 0x7f800000_u32);
+    check_log10_32(0xff800000_u32, 0x7fc00000_u32);
+    check_log10_32(0x7f800001_u32, 0x7fc00000_u32);
+    check_log10_32(0xff800001_u32, 0x7fc00000_u32);
+    check_log10_32(0x7fc00000_u32, 0x7fc00000_u32);
+    check_log10_32(0x3f800000_u32, 0x00000000_u32);
+}
+
+@test
+fn test_log10_range_and_powers() {
+    check_log10_64(0x0000000000000001_u64, 0xc07434e6420f4374_u64);
+    check_log10_64(0x0000000000000002_u64, 0xc07430153d3b1b95_u64);
+    check_log10_64(0x0000000000000003_u64, 0xc0742d43f829af7e_u64);
+    check_log10_64(0x000fffffffffffff_u64, 0xc0733a7146f72a42_u64);
+    check_log10_64(0x0010000000000000_u64, 0xc0733a7146f72a42_u64);
+    check_log10_64(0x0010000000000001_u64, 0xc0733a7146f72a42_u64);
+    check_log10_64(0x3fe0000000000000_u64, 0xbfd34413509f79ff_u64);
+    check_log10_64(0x4000000000000000_u64, 0x3fd34413509f79ff_u64);
+    check_log10_64(0x4023ffffffffffff_u64, 0x3fefffffffffffff_u64);
+    check_log10_64(0x4024000000000000_u64, 0x3ff0000000000000_u64);
+    check_log10_64(0x4024000000000001_u64, 0x3ff0000000000000_u64);
+    check_log10_64(0x4480f0cf064dd592_u64, 0x4036000000000000_u64);
+    check_log10_64(0x7fefffffffffffff_u64, 0x40734413509f79ff_u64);
+    check_log10_32(0x00000001_u32, 0xc23369f4_u32);
+    check_log10_32(0x00000002_u32, 0xc23235b3_u32);
+    check_log10_32(0x00000003_u32, 0xc2318161_u32);
+    check_log10_32(0x007fffff_u32, 0xc217b818_u32);
+    check_log10_32(0x00800000_u32, 0xc217b818_u32);
+    check_log10_32(0x00800001_u32, 0xc217b818_u32);
+    check_log10_32(0x3f000000_u32, 0xbe9a209b_u32);
+    check_log10_32(0x40000000_u32, 0x3e9a209b_u32);
+    check_log10_32(0x411fffff_u32, 0x3f7fffff_u32);
+    check_log10_32(0x41200000_u32, 0x3f800000_u32);
+    check_log10_32(0x41200001_u32, 0x3f800000_u32);
+    check_log10_32(0x501502f9_u32, 0x41200000_u32);
+    check_log10_32(0x7f7fffff_u32, 0x421a209b_u32);
+}
+
+@test
+fn test_log10_near_one_and_rounding() {
+    check_log10_64(0x3feffffffffffffd_u64, 0xbca4d89c4fdd2bcc_u64);
+    check_log10_64(0x3feffffffffffffe_u64, 0xbc9bcb7b1526e50f_u64);
+    check_log10_64(0x3fefffffffffffff_u64, 0xbc8bcb7b1526e50f_u64);
+    check_log10_64(0x3ff0000000000001_u64, 0x3c9bcb7b1526e50d_u64);
+    check_log10_64(0x3ff0000000000002_u64, 0x3cabcb7b1526e50c_u64);
+    check_log10_64(0x3ff0000000000003_u64, 0x3cb4d89c4fdd2bc9_u64);
+    check_log10_64(0x6da0000000000000_u64, 0x406b81b1939bb0ae_u64);
+    check_log10_64(0x1240000000000000_u64, 0xc06b81b1939bb0ae_u64);
+    check_log10_64(0x0300000000000000_u64, 0xc07258116403d868_u64);
+    check_log10_64(0x7ce0000000000000_u64, 0x407258116403d868_u64);
+    check_log10_64(0x3ffcc4022c2ca9fc_u64, 0x3fd04de51d8056a1_u64);
+    check_log10_32(0x3f7ffffd_u32, 0xb3a6c4e3_u32);
+    check_log10_32(0x3f7ffffe_u32, 0xb35e5bda_u32);
+    check_log10_32(0x3f7fffff_u32, 0xb2de5bd9_u32);
+    check_log10_32(0x3f800001_u32, 0x335e5bd8_u32);
+    check_log10_32(0x3f800002_u32, 0x33de5bd7_u32);
+    check_log10_32(0x3f800003_u32, 0x3426c4e1_u32);
+    check_log10_32(0x3f518301_u32, 0xbdb23da2_u32);
+    check_log10_32(0x3f4e3a6f_u32, 0xbdc04a57_u32);
+    check_log10_32(0x3f7b4afb_u32, 0xbc040d15_u32);
+    check_log10_32(0x007fffe3_u32, 0xc217b818_u32);
+    check_log10_32(0x00460227_u32, 0xc218c472_u32);
 }

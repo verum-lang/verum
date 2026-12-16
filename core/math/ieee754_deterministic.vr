@@ -1,7 +1,8 @@
 // Square roots use width-specific VBC instructions. Hypotenuses and cube
-// roots use exact integer arithmetic on IEEE encodings. Natural and base-two
-// exponentials and logarithms use adaptive fixed-point enclosures. Calls to remaining
-// unavailable deterministic operations trap at the call site.
+// roots use exact integer arithmetic on IEEE encodings. Natural and binary
+// exponentials and natural, binary and decimal logarithms use adaptive
+// fixed-point enclosures.
+// Calls to unavailable deterministic operations trap at the call site.
 // Host transcendental functions cannot establish a bit-exact contract.
 
 @arch_module(
@@ -515,20 +516,62 @@ fn log_quotient(remainder: &mut [Int], denominator: &[Int], digits: &mut [Int], 
     }
 }
 
+type LogarithmBase is Natural | Binary | Decimal;
+
+// Write S = 2^(22*size), A = S*|ln(x)|, D = S*ln(10).
+// The input value V and logarithm L already satisfy
+//   0 <= A - V < 6 + 4*1074,  0 <= S*ln(2) - L < 4.
+// Compute Q = floor(S*R/T) with R = floor(V/2048) and
+// T = ceil((3*L + F + 18)/4), where F encloses ln(5/4) from below.
+// Thus 0 <= A/2048 - R < 4 and 0 <= T - D/4 < 6.
+// Since |ln(x)| < 745 and 2 < ln(10) < 3, R < S/2 <= T < S.
+// Scaling these errors by S/T < 2 and A/(512*D) < 1, then
+// accounting for the floor, gives 0 <= S*A/(512*D) - Q < 21.
+@deterministic_fp(strict)
+fn log10_quotient(fraction: &mut [Int], logarithm: &mut [Int],
+                  value: &mut [Int], size: Int) {
+    let mut i = 0;
+    while i <= size { fraction[i] = 0; i = i + 1; }
+    // ln(10) = 3*ln(2) + 2*atanh(1/9). The latter loses < 6 units.
+    log_fraction(1, 9, fraction, size);
+    let mut carry = 18 + 3;
+    i = 0;
+    while i < size {
+        let digit = 3 * logarithm[i] + fraction[i] + carry;
+        logarithm[i] = digit & 0x3fffff;
+        carry = digit >> 22;
+        i = i + 1;
+    }
+    // Divide numerator by 2^11 and denominator by 2^2. Both
+    // results fit the fractional limbs used by log_quotient.
+    let mut high = value[size];
+    value[size] = 0;
+    while i > 0 {
+        i = i - 1;
+        fraction[i] = (high << 11) + (value[i] >> 11);
+        high = value[i] & 0x7ff;
+        let digit = logarithm[i];
+        logarithm[i] = (carry << 20) + (digit >> 2);
+        carry = digit & 3;
+    }
+    log_quotient(fraction, &logarithm[..], value, size);
+}
+
 @deterministic_fp(strict)
 fn log_interval(k: Int, numerator: Int, denominator: Int, width: Int, bias: Int,
-                binary: Bool, size: Int) -> Int {
+                base: LogarithmBase, size: Int) -> Int {
     let mut fraction = exp2_digits(size + 1);
     let mut logarithm = exp2_digits(size);
     let mut value = exp2_digits(size + 1);
     if numerator != 0 { log_fraction(numerator, denominator, &mut fraction[..], size); }
-    if k != 0 || binary {
+    if k != 0 || base is not LogarithmBase.Natural {
         exp2_fraction(&mut value[..], size, 0, 0, true);
         exp2_argument(&value[..], &mut logarithm[..], size);
     }
+    let mut shift = 0 - 22 * size;
     let mut error_bound = 6 + 4 * k;
     let mut i = 0;
-    if binary {
+    if base is LogarithmBase.Binary {
         // A <= S*ln(u) <= A+6, D-4 <= S*ln(2) <= D. Since
         // ln(u) < ln(2), dividing by D loses < 2*(6+4) units
         // plus the final floor. The integer part k stays exact.
@@ -551,8 +594,13 @@ fn log_interval(k: Int, numerator: Int, denominator: Int, width: Int, bias: Int,
             i = i + 1;
         }
         value[size] = carry;
+        if base is LogarithmBase.Decimal {
+            log10_quotient(&mut fraction[..], &mut logarithm[..], &mut value[..], size);
+            shift = shift + 9;
+            error_bound = 21;
+        }
     }
-    let lower = scaled_round(&value[..], size, 0 - 22 * size, width, bias, false);
+    let lower = scaled_round(&value[..], size, shift, width, bias, false);
     i = 0;
     while i <= size {
         let digit = value[i] + error_bound;
@@ -560,12 +608,12 @@ fn log_interval(k: Int, numerator: Int, denominator: Int, width: Int, bias: Int,
         error_bound = digit >> 22;
         i = i + 1;
     }
-    let upper = scaled_round(&value[..], size, 0 - 22 * size, width, bias, false);
+    let upper = scaled_round(&value[..], size, shift, width, bias, false);
     if lower == upper { lower } else { -1 }
 }
 
 @deterministic_fp(strict)
-fn log_magnitude(bits: Int, negative: Bool, width: Int, bias: Int, binary: Bool) -> Int {
+fn log_magnitude(bits: Int, negative: Bool, width: Int, bias: Int, base: LogarithmBase) -> Int {
     let infinity = (2 * bias + 1) << width;
     let unit = 1 << width;
     if bits == 0 { return infinity; }
@@ -582,7 +630,7 @@ fn log_magnitude(bits: Int, negative: Bool, width: Int, bias: Int, binary: Bool)
     // x = 2^exponent * m/unit. Write max(x,1/x) = 2^k * u with
     // 1 <= u < 2 to add positive terms even immediately below one.
     let mut k = if exponent < 0 { 0 - exponent } else { exponent };
-    if binary && m == unit {
+    if base is LogarithmBase.Binary && m == unit {
         let mut high = 0;
         while (k >> high) > 1 { high = high + 1; }
         return ((bias + high - 1) << width) + (k << (width - high));
@@ -594,14 +642,14 @@ fn log_magnitude(bits: Int, negative: Bool, width: Int, bias: Int, binary: Bool)
         numerator = 2 * unit - m;
         denominator = 2 * unit + m;
     }
-    // Every nonzero result is normal: even the neighbours of one
-    // have |ln(x)| >= 2^(-width-1). A nonzero logarithm of a positive
-    // rational cannot be algebraic (Hermite-Lindemann), and a rational
-    // log2 of a rational is integral. Only powers of two needed special
-    // handling. At the limit all long division steps still fit in Int.
+    // Every nonzero result is normal, even for the neighbours of one:
+    // |ln(x)| >= 2^(-width-1) and ln(10) < 3. A nonzero natural log
+    // of a rational is transcendental. Rational logs of rationals in
+    // bases 2 and 10 are integers (use the exponent of the prime 2).
+    // No result can lie exactly on a non-integral rounding midpoint.
     let mut size = if width > 23 { 3 } else { 2 };
     while size <= 4096 {
-        let rounded = log_interval(k, numerator, denominator, width, bias, binary, size);
+        let rounded = log_interval(k, numerator, denominator, width, bias, base, size);
         if rounded >= 0 { return rounded; }
         size = 2 * size;
     }
@@ -609,10 +657,10 @@ fn log_magnitude(bits: Int, negative: Bool, width: Int, bias: Int, binary: Bool)
 }
 
 @deterministic_fp(strict)
-fn log_result64(x: Float, binary: Bool) -> Float {
+fn log_result64(x: Float, base: LogarithmBase) -> Float {
     let bits = @intrinsic("f64_to_bits", x);
     let input = (bits & 0x7fffffffffffffff_u64) as Int;
-    let magnitude = log_magnitude(input, (bits & 0x8000000000000000_u64) != 0_u64, 52, 1023, binary);
+    let magnitude = log_magnitude(input, (bits & 0x8000000000000000_u64) != 0_u64, 52, 1023, base);
     let sign = if input < 0x3ff0000000000000 && magnitude <= 0x7ff0000000000000 {
         0x8000000000000000_u64
     } else { 0_u64 };
@@ -620,10 +668,10 @@ fn log_result64(x: Float, binary: Bool) -> Float {
 }
 
 @deterministic_fp(strict)
-fn log_result32(x: Float32, binary: Bool) -> Float32 {
+fn log_result32(x: Float32, base: LogarithmBase) -> Float32 {
     let bits = @intrinsic("f32_to_bits", x);
     let input = (bits & 0x7fffffff_u32) as Int;
-    let magnitude = log_magnitude(input, (bits & 0x80000000_u32) != 0_u32, 23, 127, binary);
+    let magnitude = log_magnitude(input, (bits & 0x80000000_u32) != 0_u32, 23, 127, base);
     let sign = if input < 0x3f800000 && magnitude <= 0x7f800000 { 0x80000000_u32 } else { 0_u32 };
     @intrinsic("f32_from_bits", sign | (magnitude as UInt32))
 }
@@ -632,19 +680,19 @@ fn log_result32(x: Float32, binary: Bool) -> Float32 {
 /// −∞ for `x == 0`.
 @deterministic_fp(strict)
 public fn ln(x: Float) -> Float {
-    log_result64(x, false)
+    log_result64(x, LogarithmBase.Natural)
 }
 
 /// Correctly-rounded `log_2(x)`.
 @deterministic_fp(strict)
 public fn log2(x: Float) -> Float {
-    log_result64(x, true)
+    log_result64(x, LogarithmBase.Binary)
 }
 
 /// Correctly-rounded `log_10(x)`.
 @deterministic_fp(strict)
 public fn log10(x: Float) -> Float {
-    @intrinsic("verum.libm_deterministic.log10", x)
+    log_result64(x, LogarithmBase.Decimal)
 }
 
 /// Correctly-rounded `ln(1 + x)` — accurate for small `x` where
@@ -864,9 +912,9 @@ public fn expm1f(x: Float32) -> Float32 {
     @intrinsic("f32_from_bits", result_sign | (magnitude as UInt32))
 }
 
-@deterministic_fp(strict) public fn lnf(x: Float32)   -> Float32 { log_result32(x, false) }
-@deterministic_fp(strict) public fn log2f(x: Float32) -> Float32 { log_result32(x, true) }
-@deterministic_fp(strict) public fn log10f(x: Float32) -> Float32 { @intrinsic("verum.libm_deterministic.log10f", x) }
+@deterministic_fp(strict) public fn lnf(x: Float32)   -> Float32 { log_result32(x, LogarithmBase.Natural) }
+@deterministic_fp(strict) public fn log2f(x: Float32) -> Float32 { log_result32(x, LogarithmBase.Binary) }
+@deterministic_fp(strict) public fn log10f(x: Float32) -> Float32 { log_result32(x, LogarithmBase.Decimal) }
 @deterministic_fp(strict) public fn ln1pf(x: Float32) -> Float32 { @intrinsic("verum.libm_deterministic.ln1pf", x) }
 @deterministic_fp(strict) public fn powf(x: Float32, y: Float32) -> Float32 { @intrinsic("verum.libm_deterministic.powf", x, y) }
 @deterministic_fp(strict)
