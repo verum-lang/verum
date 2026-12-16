@@ -212,3 +212,38 @@ fn callable_allowance_keeps_the_selected_producer_witness_and_direction() {
         }
     }
 }
+
+#[test]
+fn a_callback_can_supply_the_receiver_after_its_first_projected_parameter() {
+    let (mut compiler, _) = compiler();
+    for (name, id) in [("First", 0), ("Second", 7)] {
+        compiler.ctx.current_generic_param_ids.insert(name.into(), id);
+    }
+    let generic = |id| TypeRef::Generic(TypeParamId(id));
+    let signature = |is_async, base, receiver, result| TypeRef::Function {
+        is_async,
+        params: vec![member(base), receiver],
+        return_type: Box::new(result),
+        contexts: Default::default(),
+    };
+    let formal = signature(true, generic(0), generic(0), generic(1));
+    for (member_base, result, accepted) in [
+        (7, TypeId::INT, true),
+        (7, TypeId::NEVER, true),
+        (0, TypeId::INT, false),
+    ] {
+        let actual = signature(false, generic(member_base), generic(7), TypeRef::Concrete(result));
+        let mut bindings = TypeSubstitution::empty();
+        assert_eq!(
+            compiler.bind_callable_operand(&formal, &actual, &mut bindings),
+            accepted,
+        );
+        if accepted {
+            assert_eq!(bindings.get(TypeParamId(0)), Some(&generic(7)));
+            let witness = (result != TypeId::NEVER).then_some(TypeRef::Concrete(result));
+            assert_eq!(bindings.get(TypeParamId(1)), witness.as_ref());
+        } else {
+            assert!(bindings.is_empty());
+        }
+    }
+}

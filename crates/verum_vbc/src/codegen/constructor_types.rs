@@ -344,7 +344,7 @@ impl VbcCodegen {
         // Actuals already belong to this body even while some callee slots
         // remain open. Retain their proven equations in partial substitutions.
         let Some(actual) = self.body_declaration_type(actual) else { return false; };
-        if fully_bound(pattern, bindings) {
+        let compare_bound = |pattern: &TypeRef, bindings: &TypeSubstitution| {
             // Only a complete callee substitution moves this pattern into
             // the caller's scope. There its projections and body premises can
             // be normalized without interpreting a caller ID as a callee slot.
@@ -362,12 +362,15 @@ impl VbcCodegen {
             if self.current_protocol_bounds.is_empty() { return false; }
             let Some(expected) = self.qualify_bound_projections(&expected, &self.current_protocol_bounds) else { return false };
             let Some(actual) = self.qualify_bound_projections(&actual, &self.current_protocol_bounds) else { return false };
-            return crate::mono::match_declared_types(&expected, &actual, &mut rigid);
+            crate::mono::match_declared_types(&expected, &actual, &mut rigid)
+        };
+        if fully_bound(pattern, bindings) {
+            return compare_bound(pattern, bindings);
         }
         let try_bind = |pattern: &TypeRef| {
-            let mut selected = bindings.clone();
-            (crate::mono::match_declared_types(pattern, &actual, &mut selected)
-                && fully_bound(pattern, &selected)).then_some(selected)
+            crate::mono::infer_operand_bindings(pattern, &actual, bindings, |selected, deferred| {
+                fully_bound(pattern, selected) && (!deferred || compare_bound(pattern, selected))
+            })
         };
         let selected = try_bind(pattern).or_else(|| {
             let expanded = self.expand_signature_aliases(pattern)?;
@@ -1600,11 +1603,22 @@ impl VbcCodegen {
                 return false;
             }
             let mut selected = bindings.clone();
+            let diverges = return_type.as_ref() == &TypeRef::Concrete(TypeId::NEVER);
             if !expected_params.iter().zip(params).all(|(expected, supplied)|
                 self.bind_source_declaration(expected, supplied, &mut selected))
-                || (return_type.as_ref() != &TypeRef::Concrete(crate::types::TypeId::NEVER)
-                    && !self.bind_source_declaration(expected_result, return_type, &mut selected))
             {
+                // A later input or result can supply the receiver of an
+                // earlier projection. Retry the whole open signature with
+                // the allowances already checked at this boundary.
+                if fully_bound(formal, bindings) { return false; }
+                let Some(mut required) = self.expand_signature_aliases(formal) else { return false; };
+                let TypeRef::Function { is_async: allowed, return_type: output, .. } = &mut required
+                    else { return false; };
+                *allowed = *is_async;
+                if diverges { **output = TypeRef::Concrete(TypeId::NEVER); }
+                return self.bind_source_declaration(&required, actual, bindings);
+            }
+            if !diverges && !self.bind_source_declaration(expected_result, return_type, &mut selected) {
                 return false;
             }
             *bindings = selected;

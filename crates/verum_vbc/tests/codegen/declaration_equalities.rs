@@ -138,3 +138,71 @@ fn protocol_member_substitution_uses_the_formal_receiver_before_instantiation() 
     assert_eq!(params, [projection(generic(0)), projection(TypeRef::Concrete(TypeId::INT)), generic(1)]);
     assert_eq!(*return_type, TypeRef::Tuple(vec![generic(1)]));
 }
+
+#[test]
+fn partial_operands_keep_caller_ids_rigid_and_do_not_infer_from_nested_members() {
+    use crate::mono::TypeSubstitution;
+
+    let mut cg = VbcCodegen::new();
+    for (name, id) in [("First", 0), ("Second", 7)] {
+        cg.ctx.current_generic_param_ids.insert(name.into(), id);
+    }
+    let integer = TypeRef::Concrete(TypeId::INT);
+    let nested = |arg, receiver| {
+        TypeRef::Tuple(vec![arg, TypeRef::Slice(Box::new(projection(receiver)))])
+    };
+    let pattern = nested(generic(7), generic(0));
+    let mut selected = TypeSubstitution::empty();
+    for receiver in [generic(0), generic(7)] {
+        let actual = nested(integer.clone(), receiver);
+        assert!(!cg.bind_source_declaration(&pattern, &actual, &mut selected));
+        assert!(selected.is_empty(), "a rejected member leaked a sibling binding");
+    }
+
+    // Caller slot 7 is the receiver witness. Binding callee slot 7 to Int
+    // must not substitute into that witness a second time.
+    selected.bind(TypeParamId(0), generic(7));
+    let wrong = nested(integer.clone(), generic(0));
+    assert!(!cg.bind_source_declaration(&pattern, &wrong, &mut selected));
+    assert!(selected.get(TypeParamId(7)).is_none());
+    let actual = nested(integer.clone(), generic(7));
+    assert!(cg.bind_source_declaration(&pattern, &actual, &mut selected));
+    assert_eq!(selected.get(TypeParamId(0)), Some(&generic(7)));
+    assert_eq!(selected.get(TypeParamId(7)), Some(&integer));
+}
+
+#[test]
+fn operand_equations_use_independent_evidence_even_after_the_projection() {
+    use crate::mono::TypeSubstitution;
+
+    let mut cg = VbcCodegen::new();
+    cg.ctx.current_generic_param_ids.insert("Outer".into(), 7);
+    let boolean = TypeRef::Concrete(TypeId::BOOL);
+    let mut equations = DeclarationEqualities::default();
+    equations.add(&cg, projection(generic(7)), boolean.clone()).unwrap();
+    cg.current_type_equalities = equations;
+
+    // Under the local binder, indices 1 and 8 denote callee slot 0 and
+    // caller slot 7. The return type supplies independent receiver evidence.
+    let ranked = |member, receiver| TypeRef::Rank2Function {
+        is_async: false,
+        type_param_count: 1,
+        params: vec![generic(0), member],
+        return_type: Box::new(receiver),
+        contexts: Default::default(),
+    };
+    let formal = ranked(projection(generic(1)), generic(1));
+    for (actual, accepted) in [
+        (ranked(boolean.clone(), generic(8)), true),
+        (ranked(TypeRef::Concrete(TypeId::INT), generic(8)), false),
+        (ranked(boolean, generic(0)), false),
+    ] {
+        let mut selected = TypeSubstitution::empty();
+        assert_eq!(cg.bind_source_declaration(&formal, &actual, &mut selected), accepted);
+        if accepted {
+            assert_eq!(selected.get(TypeParamId(0)), Some(&generic(7)));
+        } else {
+            assert!(selected.is_empty());
+        }
+    }
+}

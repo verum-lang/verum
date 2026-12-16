@@ -19,7 +19,32 @@ pub(crate) fn unify(pattern: &TypeRef, actual: &TypeRef, bindings: &mut TypeSubs
 }
 
 fn match_types(pattern: &TypeRef, actual: &TypeRef, bindings: &mut TypeSubstitution, concrete_only: bool) -> bool {
-    match_types_scoped(pattern, actual, bindings, concrete_only, 0, 0)
+    let mut state = MatchBindings { slots: bindings, deferred: None };
+    match_types_scoped(pattern, actual, &mut state, concrete_only, 0, 0)
+}
+
+struct MatchBindings<'a> {
+    slots: &'a mut TypeSubstitution,
+    /// Only operand inference can defer a projection for a rigid comparison.
+    deferred: Option<&'a mut bool>,
+}
+
+/// Equality of two associated members cannot identify their receivers.
+/// Gather evidence from independent positions in either order, then commit
+/// only after the caller has checked the complete substituted declaration.
+pub(crate) fn infer_operand_bindings(
+    pattern: &TypeRef,
+    actual: &TypeRef,
+    initial: &TypeSubstitution,
+    validate: impl FnOnce(&TypeSubstitution, bool) -> bool,
+) -> Option<TypeSubstitution> {
+    let mut candidate = initial.clone();
+    let mut deferred = false;
+    let mut state = MatchBindings { slots: &mut candidate, deferred: Some(&mut deferred) };
+    if !match_types_scoped(pattern, actual, &mut state, false, 0, 0) {
+        return None;
+    }
+    validate(&candidate, deferred).then_some(candidate)
 }
 
 /// Strengthen `ty` out of `drop_binders` intervening de Bruijn binders.
@@ -153,7 +178,7 @@ fn lower_from_binders(ty: &TypeRef, drop_binders: u32) -> Option<TypeRef> {
 fn match_protocol_application(
     pattern: &crate::types::ProtocolApplication,
     actual: &crate::types::ProtocolApplication,
-    bindings: &mut TypeSubstitution,
+    bindings: &mut MatchBindings<'_>,
     concrete_only: bool,
     binders: u32,
     depth: usize,
@@ -168,7 +193,7 @@ fn match_protocol_application(
 fn match_types_scoped(
     pattern: &TypeRef,
     actual: &TypeRef,
-    bindings: &mut TypeSubstitution,
+    bindings: &mut MatchBindings<'_>,
     concrete_only: bool,
     binders: u32,
     depth: usize,
@@ -177,6 +202,12 @@ fn match_types_scoped(
         return false;
     }
     use TypeRef as T;
+    if matches!(pattern, T::AssociatedProjection { .. })
+        && let Some(deferred) = bindings.deferred.as_deref_mut()
+    {
+        *deferred = true;
+        return true;
+    }
     match (pattern, actual) {
         (T::Generic(id), _) => {
             let idx = u32::from(id.0);
@@ -190,10 +221,10 @@ fn match_types_scoped(
             let Some(lowered) = lower_from_binders(actual, binders) else {
                 return false;
             };
-            match bindings.get(outer) {
+            match bindings.slots.get(outer) {
                 Some(bound) => bound == &lowered,
                 None if !concrete_only || discovery::concrete(&lowered) => {
-                    bindings.bind(outer, lowered);
+                    bindings.slots.bind(outer, lowered);
                     true
                 }
                 _ => false,
