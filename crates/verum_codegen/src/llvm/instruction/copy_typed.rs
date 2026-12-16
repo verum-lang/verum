@@ -2080,7 +2080,12 @@ pub(super) fn lower<'ctx>(
         ))?;
         ctx.array_storage.emitted_transfers.insert(copy_pc);
     }
-    let values = lower_roots(ctx, &[source], &plan, &[NodeId(0)], List::new(), None, children)?;
+    let site = if matches!(plan.nodes[root.0], CopyNode::List { .. }) {
+        CopySite::List { src, dst }
+    } else {
+        CopySite::Other
+    };
+    let values = lower_roots(ctx, &[source], &plan, &[NodeId(0)], List::new(), site, children)?;
     let value = ctx.builder().build_int_to_ptr(values[0], ctx.types().ptr_type(),
         "typed_copy_result").or_llvm_err()?;
     ctx.set_register(dst.0, value.into());
@@ -2138,14 +2143,49 @@ pub(super) fn capture_values<'ctx>(ctx: &mut FunctionContext<'_, 'ctx>,
     let base = unsafe { ctx.builder().build_in_bounds_gep(ctx.types().i8_type(), allocation,
         &[ctx.types().i64_type().const_int(0u64.wrapping_sub(prefix), true)], "capture_allocation").or_llvm_err()? };
     let size = prefix + RuntimeLowering::OWNED_CLOSURE_PREFIX + 8 * fields.len() as u64;
-    Ok(lower_roots(ctx, sources, &plan, fields, callable_roots, Some((base, size)), Default::default())?
+    let site = CopySite::Captures { allocation: base, bytes: size };
+    Ok(lower_roots(ctx, sources, &plan, fields, callable_roots, site, Default::default())?
         .into_iter().map(Into::into).collect())
+}
+
+// The caller owns the diagnostic. Keep the checked helper's status, rollback
+// and output ABI independent of the VBC site that selected its copy plan.
+#[derive(Clone, Copy)]
+enum CopySite<'ctx> {
+    List {
+        src: Reg,
+        dst: Reg,
+    },
+    Captures {
+        allocation: PointerValue<'ctx>,
+        bytes: u64,
+    },
+    Other,
+}
+
+impl CopySite<'_> {
+    fn abort(self, ctx: &FunctionContext<'_, '_>, reason: &str) -> Result<()> {
+        // Format constants while constructing the refusal blocks. No site
+        // operands or diagnostic instructions are needed on a successful copy.
+        if let Self::List { src, dst } = self {
+            let message = format!(
+                "{reason} in {} at VBC instruction {} (CloneTyped, r{} -> r{}, List)",
+                ctx.function_name(),
+                ctx.current_vbc_instr_idx(),
+                src.0,
+                dst.0,
+            );
+            emit_runtime_abort(ctx, &message, "typed_copy_failure")
+        } else {
+            emit_runtime_abort(ctx, reason, "typed_copy_failure")
+        }
+    }
 }
 
 fn lower_roots<'ctx>(ctx: &mut FunctionContext<'_, 'ctx>,
     sources: &[BasicValueEnum<'ctx>], plan: &CopyPlan, roots: &[NodeId],
     callable_roots: List<(NodeId, usize, bool)>,
-    uncommitted_allocation: Option<(PointerValue<'ctx>, u64)>,
+    site: CopySite<'ctx>,
     packed_children: verum_common::Map<usize, u64>,
 ) -> Result<List<IntValue<'ctx>>> {
     let module = ctx.vbc_module().or_internal("typed copy requires declarations")?;
@@ -2447,7 +2487,7 @@ fn lower_roots<'ctx>(ctx: &mut FunctionContext<'_, 'ctx>,
         .build_conditional_branch(accepted, done, refused)
         .or_llvm_err()?;
     ctx.builder().position_at_end(refused);
-    if let Some((allocation, bytes)) = uncommitted_allocation {
+    if let CopySite::Captures { allocation, bytes } = site {
         // The transaction already rolled back its captures. No other owner
         // can see this closure until its environment is fully initialized.
         super::super::object_storage::release_os(context, ctx.builder(), llvm_module, allocation, bytes)?;
@@ -2467,15 +2507,11 @@ fn lower_roots<'ctx>(ctx: &mut FunctionContext<'_, 'ctx>,
         .or_llvm_err()?;
     for ((_, block), reason) in cases.iter().zip(CopyFailure::ALL) {
         ctx.builder().position_at_end(*block);
-        emit_runtime_abort(ctx, reason.message(), "typed_copy_failure")?;
+        site.abort(ctx, reason.message())?;
         ctx.builder().build_unreachable().or_llvm_err()?;
     }
     ctx.builder().position_at_end(unknown);
-    emit_runtime_abort(
-        ctx,
-        "typed copy returned an invalid failure code",
-        "typed_copy_failure",
-    )?;
+    site.abort(ctx, "typed copy returned an invalid failure code")?;
     ctx.builder().build_unreachable().or_llvm_err()?;
     ctx.builder().position_at_end(done);
     let mut outputs = List::with_capacity(roots.len());

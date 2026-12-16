@@ -65,6 +65,95 @@ fn unknown_array_copy_names_the_failed_transfer() {
     assert!(detail.contains("runtime-sized array copy needs its selected storage representation"));
 }
 
+#[test]
+fn list_copy_failures_keep_their_reason_and_distinguish_the_vbc_transfers() {
+    use verum_codegen::llvm::{FunctionContext, instruction::lower_instruction};
+    use verum_vbc::{Reg, TypeId, TypeRef, copy_plan::CopyFailure};
+
+    let wire = image(
+        r#"
+        module core.collections.list;
+        public type List<T> is { public len: Int };
+        fn main() -> Int { 0 }
+        "#,
+    );
+    let owner = wire
+        .types
+        .iter()
+        .find(|t| {
+            wire.get_string(t.name)
+                .is_some_and(|name| name == "List" || name == "core.collections.list.List")
+        })
+        .expect("declared List")
+        .id;
+    let ty = TypeRef::Instantiated {
+        base: owner,
+        args: vec![TypeRef::Concrete(TypeId::U8)],
+    };
+    let context = Context::create();
+    let mut lowering = VbcToLlvmLowering::new(
+        &context,
+        LoweringConfig::debug("copy_sites").with_debug_info(false),
+    );
+    lowering.lower_module(&wire).unwrap();
+    let module = lowering.module();
+    let word = context.i64_type();
+    let signature = context
+        .void_type()
+        .fn_type(&[word.into(), word.into()], false);
+    let function = module.add_function("native_pair", signature, None);
+    let mut ctx = FunctionContext::with_vbc_module(&context, module, &wire, function, "pair.save");
+    ctx.builder()
+        .position_at_end(context.append_basic_block(function, "entry"));
+    ctx.set_register(3, function.get_nth_param(0).unwrap());
+    ctx.set_register(5, function.get_nth_param(1).unwrap());
+    // A temporary destination can be reused. The failing source and PC
+    // still belong to one specific copy, even with debug metadata disabled.
+    let sites = [(17, 3), (23, 5)];
+    for (pc, src) in sites {
+        ctx.set_current_vbc_instr_idx(pc);
+        lower_instruction(
+            &mut ctx,
+            &Instruction::CloneTyped {
+                dst: Reg(9),
+                src: Reg(src),
+                type_ref: ty.clone(),
+            },
+        )
+        .unwrap();
+    }
+    ctx.builder().build_return(None).unwrap();
+    lowering.verify().unwrap();
+    let ir = lowering.get_ir();
+    let caller = ir
+        .split_once("@native_pair(")
+        .unwrap()
+        .1
+        .split_once("\n}")
+        .unwrap()
+        .0;
+    assert_eq!(
+        caller.matches("call i32 @verum_typed_value_copy").count(),
+        2
+    );
+    for (pc, src) in sites {
+        for reason in CopyFailure::ALL {
+            let expected = format!(
+                "{} in pair.save at VBC instruction {pc} (CloneTyped, r{src} -> r9, List)",
+                reason.message()
+            );
+            let constant = ir.as_str()
+                .lines()
+                .find(|line| line.contains(&expected))
+                .unwrap_or_else(|| panic!("missing {expected}"));
+            let symbol = constant.split_once(" = ").unwrap().0;
+            let call = format!("@verum_panic(ptr {symbol}, i64 {},", expected.len());
+            assert_eq!(caller.matches(&call).count(), 1, "{expected}");
+        }
+    }
+    assert!(!ir.contains("pair.save at VBC instruction 23 (CloneTyped, r3 -> r9"));
+}
+
 fn image(source: &str) -> VbcModule {
     source_image::specialize(source_image::module(source))
 }
