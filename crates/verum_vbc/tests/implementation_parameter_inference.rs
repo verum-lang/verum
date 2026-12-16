@@ -66,6 +66,83 @@ fn callable_argument_and_associated_result_contracts_are_preserved() {
     }
 }
 
+/// The selected protocol slot owns the method. A descriptor carries both its
+/// fully qualified linkage and the source declaration's local member name.
+fn assert_grant(module: VbcModule, owner: &str, name: &str, granted: bool) {
+    let wire = verum_vbc::serialize::serialize_module(&module).unwrap();
+    for module in [
+        module,
+        verum_vbc::deserialize::deserialize_module_validated(&wire).unwrap(),
+    ] {
+        let declared = |local| {
+            module
+                .types
+                .iter()
+                .find(|ty| module.get_string(ty.name) == Some(local))
+                .expect("declared type")
+        };
+        let receiver = declared(name);
+        let protocol = declared("Granted");
+        let mut matches = receiver
+            .protocols
+            .iter()
+            .filter(|row| row.protocol.0 == protocol.id.0);
+        let local = format!("{name}.stamp");
+        let qualified = format!("{owner}.{local}");
+        assert!(
+            module
+                .functions
+                .iter()
+                .all(|method| { module.get_string(method.name) != Some(local.as_str()) }),
+            "unexpected unqualified linkage {local}"
+        );
+
+        if !granted {
+            assert!(matches.next().is_none(), "unproved Granted row on {name}");
+            assert!(
+                module.functions.iter().all(|method| {
+                    module.get_string(method.name) != Some(qualified.as_str())
+                        && !(method.parent_type == Some(receiver.id)
+                            && method
+                                .declaration_identity
+                                .as_ref()
+                                .is_some_and(|identity| {
+                                    module.get_string(identity.source_name) == Some("stamp")
+                                }))
+                }),
+                "unproved {qualified} body"
+            );
+            continue;
+        }
+        let row = matches.next().expect("proved Granted row");
+        assert!(matches.next().is_none(), "duplicate Granted row");
+        let [id] = row.methods.as_slice() else {
+            panic!("Granted declares one method")
+        };
+        let method = module
+            .get_function(verum_vbc::module::FunctionId(*id))
+            .expect("Granted.stamp must select a callable");
+        assert_eq!(method.parent_type, Some(receiver.id));
+        assert_eq!(
+            method.origin_module.and_then(|id| module.get_string(id)),
+            Some(owner)
+        );
+        assert_eq!(module.get_string(method.name), Some(qualified.as_str()));
+        let identity = method
+            .declaration_identity
+            .as_ref()
+            .expect("source declaration");
+        assert_eq!(module.get_string(identity.source_name), Some("stamp"));
+        assert!(
+            method
+                .instructions
+                .as_ref()
+                .is_some_and(|body| !body.is_empty())
+                || method.bytecode_length > 0
+        );
+    }
+}
+
 #[test]
 fn generic_receiver_retains_the_callable_hypothesis_in_its_implementation_scope() {
     let source = r#"
@@ -83,27 +160,7 @@ fn generic_receiver_retains_the_callable_hypothesis_in_its_implementation_scope(
     let module = VbcCodegen::with_config(CodegenConfig::new("inference"))
         .compile_module(&module)
         .expect("the implementation's declared callable bound is a lexical premise");
-    let receiver = module
-        .types
-        .iter()
-        .find(|ty| module.get_string(ty.name) == Some("Transformer"))
-        .expect("the generic receiver is declared");
-    let method = module
-        .functions
-        .iter()
-        .find(|method| {
-            method.parent_type == Some(receiver.id)
-                && module.get_string(method.name) == Some("Transformer.stamp")
-        })
-        .expect("the proved blanket body belongs to the declared receiver");
-    assert!(
-        !method
-            .instructions
-            .as_deref()
-            .unwrap_or_default()
-            .is_empty()
-            || method.bytecode_length > 0
-    );
+    assert_grant(module, "inference", "Transformer", true);
 }
 
 #[test]
@@ -135,26 +192,10 @@ fn associated_output_determines_a_parameter_only_from_the_same_subject_and_proto
             let module = module.expect(
                 "the selected family's associated output uniquely determines the hidden parameter",
             );
-            let receiver = module
-                .types
-                .iter()
-                .find(|ty| module.get_string(ty.name) == Some("Carrier"))
-                .unwrap();
-            assert!(
-                module
-                    .functions
-                    .iter()
-                    .any(|method| method.parent_type == Some(receiver.id)
-                        && module.get_string(method.name) == Some("Carrier.stamp"))
-            );
+            assert_grant(module, "evidence", "Carrier", true);
         } else {
             match module {
-                Ok(module) => assert!(
-                    !module
-                        .functions
-                        .iter()
-                        .any(|method| module.get_string(method.name) == Some("Carrier.stamp"))
-                ),
+                Ok(module) => assert_grant(module, "evidence", "Carrier", false),
                 Err(error) => {
                     let diagnostic = error.to_string();
                     assert!(
