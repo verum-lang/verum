@@ -5,24 +5,7 @@
 mount core.prelude.*;
 mount core.collections.bloom.{BloomFilter, BloomConfig};
 
-// =============================================================================
-// §A — BloomFilter construction gated on fill_secure CSPRNG
-//
-// Every public constructor (`new`, `with_target`, `with_defaults`,
-// `try_new`, `try_with_target`) routes through `try_new` which
-// calls `fill_secure(&mut key[..])` to generate the HMAC-SHA256
-// key.  `fill_secure` lowers to `core.sys.common.random_bytes`
-// which is missing from the VBC dispatch table — same shape as the
-// closed Reservoir replacement-phase defect.
-//
-// Pre-fix surface: every test panics at construction with
-// "[lenient] BloomFilter.try_new compiled to panic-stub: undefined
-// function: fill_secure (in function BloomFilter.try_new)".
-//
-// Architectural fix path: register `core.sys.common.random_bytes`
-// in the VBC dispatch table (same intrinsic landing pad as
-// reservoir §1).  Once landed, every pin below flips active.
-// =============================================================================
+// Construction, insertion, membership and reset through the public API.
 
 @test
 fn regression_bloom_with_target_constructible() {
@@ -44,87 +27,65 @@ fn regression_bloom_with_defaults_constructible() {
     assert(bf.bits_len() > 0);
 }
 
-// REGRESSION (§B.1): `BloomFilter.insert(&key)` panics with
-// `IndexOutOfBounds {index:64, length:64}` deep in the
-// `probe_offsets → hmac_sha256` chain.  The CSPRNG dispatch chain
-// closed via random_u64 (task #13), unblocking all constructors;
-// the insert path now exposes a SEPARATE defect class — somewhere
-// in `core.mac.hmac.HmacSha256.new` / `.finalize`'s
-// SHA-256 block processing, an index 64 access on a 64-element
-// buffer fires.  Class to investigate: `[Byte; 64]` array
-// indexing in hmac/sha256 internals.
-//
-// Re-checked 2026-05-25 — also surfaces a GetE pointer-mismatch
-// (post task #47 stage-3 stubs) when called with proper slices.
-// Tracked as task #17.
-@ignore  // T0146 probe: RED in BOTH dispatch modes — gated on the hmac/sha256 IndexOutOfBounds{64,64} class, NOT bare-name dispatch. Un-ignore when that closes.  // T5281
 @test
 fn regression_bloom_insert_contains_round_trip() {
     let mut bf = BloomFilter.with_target(1024, 1000);
     let key: [Byte; 4] = [1, 2, 3, 4];
-    bf.insert(&key);
-    assert(bf.contains(&key));
+    assert(!bf.contains(&key[0..4]));
+    bf.insert(&key[0..4]);
+    assert(bf.contains(&key[0..4]));
 }
 
-// REGRESSION (§B.2): same shape as §B.1 — `check_and_set` calls
-// `contains → probe_offsets → hmac_sha256` chain.
-@ignore  // T0146 probe: RED in BOTH dispatch modes — gated on the hmac/sha256 IndexOutOfBounds{64,64} class, NOT bare-name dispatch. Un-ignore when that closes.  // T5281
 @test
 fn regression_bloom_check_and_set_idempotent() {
     let mut bf = BloomFilter.with_target(1024, 1000);
     let key: [Byte; 4] = [9, 8, 7, 6];
-    let was_present_first = bf.check_and_set(&key);
-    let was_present_second = bf.check_and_set(&key);
+    let was_present_first = bf.check_and_set(&key[0..4]);
+    let was_present_second = bf.check_and_set(&key[0..4]);
     assert(!was_present_first);
     assert(was_present_second);
 }
 
-// REGRESSION (§B.3): same shape as §B.1 — `insert` chain.
-@ignore  // T0146 probe: RED in BOTH dispatch modes — gated on the hmac/sha256 IndexOutOfBounds{64,64} class, NOT bare-name dispatch. Un-ignore when that closes.  // T5281
 @test
 fn regression_bloom_admitted_counter_increments_on_insert() {
     let mut bf = BloomFilter.with_target(1024, 1000);
     let a: [Byte; 2] = [1, 2];
     let b: [Byte; 2] = [3, 4];
-    bf.insert(&a);
-    bf.insert(&b);
+    bf.insert(&a[0..2]);
+    bf.insert(&b[0..2]);
     assert_eq(bf.admitted(), 2_u64);
 }
 
-// REGRESSION (§B.4): same shape as §B.1 — `insert` chain.
-@ignore  // T0146 probe: RED in BOTH dispatch modes — gated on the hmac/sha256 IndexOutOfBounds{64,64} class, NOT bare-name dispatch. Un-ignore when that closes.  // T5281
 @test
 fn regression_bloom_clear_resets_admitted_counter() {
     let mut bf = BloomFilter.with_target(1024, 1000);
     let a: [Byte; 2] = [1, 2];
-    bf.insert(&a);
+    bf.insert(&a[0..2]);
     assert_eq(bf.admitted(), 1_u64);
     bf.clear();
+    assert(!bf.contains(&a[0..2]));
     assert_eq(bf.admitted(), 0_u64);
 }
 
-// CLOSED 2026-05-17 — BloomFilter.try_with_target correctly returns
-// `Result.Err(_)` on invalid fp_rate.
 @test
 fn regression_bloom_try_with_target_invalid_fp_rate() {
     let r = BloomFilter.try_with_target(1024, 0);
     assert(r is Err(_));
 }
 
-// =============================================================================
-// §F — PASS-GUARD pins for the configuration surface (no constructor needed)
-// =============================================================================
+// The two bucket sizes have distinct probe counts. Exercise both inputs
+// through the filter instead of constructing a private configuration.
 
 @test
 fn pass_guard_bloom_config_defaults_shape() {
-    let cfg = BloomConfig.defaults();
-    assert_eq(cfg.capacity, 1_048_576);
-    assert_eq(cfg.fp_rate_ppm, 1000);
+    let bf = BloomFilter.new(BloomConfig.defaults());
+    assert_eq(bf.bits_len(), 1_048_576 * 15);
+    assert_eq(bf.hash_count(), 10);
 }
 
 @test
-fn pass_guard_bloom_config_literal_round_trip() {
-    let cfg = BloomConfig { capacity: 65536, fp_rate_ppm: 100 };
-    assert_eq(cfg.capacity, 65536);
-    assert_eq(cfg.fp_rate_ppm, 100);
+fn pass_guard_bloom_target_shape() {
+    let bf = BloomFilter.with_target(65536, 100);
+    assert_eq(bf.bits_len(), 65536 * 19);
+    assert_eq(bf.hash_count(), 13);
 }

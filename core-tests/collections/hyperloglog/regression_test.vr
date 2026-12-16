@@ -7,15 +7,6 @@ mount core.collections.hyperloglog.{
     HyperLogLog, HllError, DEFAULT_PRECISION,
 };
 
-// =============================================================================
-// §A — HyperLogLog construction gated on fill_secure CSPRNG
-//
-// `HyperLogLog.new(p)` calls `fill_secure(&mut key[..])` for the
-// HMAC-SHA256 keyed hash.  Missing `core.sys.common.random_bytes`
-// intrinsic blocks construction — same defect class as Bloom /
-// CountMin / Reservoir.
-// =============================================================================
-
 @test
 fn regression_hll_new_constructible() {
     let hll = HyperLogLog.new(DEFAULT_PRECISION);
@@ -29,10 +20,6 @@ fn regression_hll_estimate_on_empty_is_zero() {
     assert_eq(hll.estimate(), 0_u64);
 }
 
-// REGRESSION (§B.1): `hll.add(&item)` routes through `hash64`
-// which uses `hmac_sha256` — gated on the IndexOutOfBounds {64,64}
-// defect in hmac/sha256 block processing.  Same shape as Bloom §B.
-@ignore  // T0146 probe: RED both modes — hmac/sha256 class, not dispatch.  // T5267
 @test
 fn regression_hll_add_then_estimate_at_least_one() {
     let mut hll = HyperLogLog.new(DEFAULT_PRECISION);
