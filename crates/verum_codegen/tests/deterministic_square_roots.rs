@@ -175,7 +175,7 @@ fn integer_root_rounding_survives_serialization_and_native_lowering() {
 
 #[test]
 fn base_two_exponentials_agree_across_serialization_and_native_lowering() {
-    check_exponential_client(
+    check_exp_log_client(
         r#"
         fn main() -> Int {
             test_exp2_special_values();
@@ -190,7 +190,7 @@ fn base_two_exponentials_agree_across_serialization_and_native_lowering() {
 
 #[test]
 fn natural_exponentials_agree_across_serialization_and_native_lowering() {
-    check_exponential_client(
+    check_exp_log_client(
         r#"
         fn main() -> Int {
             test_exp_special_values();
@@ -206,7 +206,7 @@ fn natural_exponentials_agree_across_serialization_and_native_lowering() {
 
 #[test]
 fn exponential_minus_one_agrees_across_serialization_and_native_lowering() {
-    check_exponential_client(
+    check_exp_log_client(
         r#"
         fn main() -> Int {
             test_expm1_special_values();
@@ -219,13 +219,27 @@ fn exponential_minus_one_agrees_across_serialization_and_native_lowering() {
     );
 }
 
-fn check_exponential_client(entry: &str) {
+#[test]
+fn logarithms_agree_across_serialization_and_native_lowering() {
+    check_exp_log_client(
+        r#"
+        fn main() -> Int {
+            test_log_special_values();
+            test_log_range_and_powers();
+            test_log_reduction_and_rounding();
+            73
+        }
+        "#,
+    );
+}
+
+fn check_exp_log_client(entry: &str) {
     let client = format!(
         "{}\n{entry}",
         include_str!("../../../core-tests/math/ieee754_deterministic/unit_test.vr")
     );
     let module = stdlib_client::module(
-        "math/ieee754_deterministic.vr round_root exp2_digits exp2_fraction exp2_argument exp2_series exp2_round expm1_round exp_remainder exp_interval exp_magnitude exp expf exp2 exp2f expm1 expm1f",
+        "math/ieee754_deterministic.vr round_root exp2_digits exp2_fraction exp2_argument scaled_product exp2_series exp2_round scaled_round expm1_round exp_remainder exp_interval exp_magnitude exp expf exp2 exp2f expm1 expm1f log_fraction log_quotient log_interval log_magnitude log_result64 log_result32 ln lnf log2 log2f",
         &client,
     );
     let wire = deserialize_module_validated(&serialize_module(&module).unwrap()).unwrap();

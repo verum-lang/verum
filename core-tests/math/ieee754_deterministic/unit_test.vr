@@ -1,7 +1,7 @@
 // Expected base-two IEEE encodings use an independent 256-bit interval oracle.
 // Repeated integer square roots enclose 2^(1/2^j). Multiplying the
 // factors selected by the exact fractional bits gives the target values.
-mount core.math.ieee754_deterministic.{exp, expf, exp2, exp2f, expm1, expm1f};
+mount core.math.ieee754_deterministic.{exp, expf, exp2, exp2f, expm1, expm1f, ln, lnf, log2, log2f};
 
 fn result64(x: UInt64) -> UInt64 {
    @intrinsic("f64_to_bits", exp2(@intrinsic("f64_from_bits", x)))
@@ -300,4 +300,100 @@ fn test_expm1_reduction_and_rounding() {
     assert_eq(expm1_bits32(0x3d219bdb_u32), 0x3d24d6dd_u32);
     assert_eq(expm1_bits32(0x402f5c83_u32), 0x4167cc0e_u32);
     assert_eq(expm1_bits32(0x3a8c8d61_u32), 0x3a8ca0ae_u32);
+}
+
+// Decimal ln at 106 digits, bounded by its two neighbours. Divide
+// by the positive interval for ln(2) for log2. Both endpoints and
+// an independent 320-bit square-root interval oracle agree at the target width.
+fn check_logs64(x: UInt64, natural: UInt64, binary: UInt64) {
+    assert_eq(@intrinsic("f64_to_bits", ln(@intrinsic("f64_from_bits", x))), natural);
+    assert_eq(@intrinsic("f64_to_bits", log2(@intrinsic("f64_from_bits", x))), binary);
+}
+fn check_logs32(x: UInt32, natural: UInt32, binary: UInt32) {
+    assert_eq(@intrinsic("f32_to_bits", lnf(@intrinsic("f32_from_bits", x))), natural);
+    assert_eq(@intrinsic("f32_to_bits", log2f(@intrinsic("f32_from_bits", x))), binary);
+}
+
+@test
+fn test_log_special_values() {
+    check_logs64(0x0000000000000000_u64, 0xfff0000000000000_u64, 0xfff0000000000000_u64);
+    check_logs64(0x8000000000000000_u64, 0xfff0000000000000_u64, 0xfff0000000000000_u64);
+    check_logs64(0x8000000000000001_u64, 0x7ff8000000000000_u64, 0x7ff8000000000000_u64);
+    check_logs64(0xbff0000000000000_u64, 0x7ff8000000000000_u64, 0x7ff8000000000000_u64);
+    check_logs64(0x7ff0000000000000_u64, 0x7ff0000000000000_u64, 0x7ff0000000000000_u64);
+    check_logs64(0xfff0000000000000_u64, 0x7ff8000000000000_u64, 0x7ff8000000000000_u64);
+    check_logs64(0x7ff0000000000001_u64, 0x7ff8000000000000_u64, 0x7ff8000000000000_u64);
+    check_logs64(0xfff0000000000001_u64, 0x7ff8000000000000_u64, 0x7ff8000000000000_u64);
+    check_logs64(0x7ff8000000000000_u64, 0x7ff8000000000000_u64, 0x7ff8000000000000_u64);
+    check_logs64(0x3ff0000000000000_u64, 0x0000000000000000_u64, 0x0000000000000000_u64);
+    check_logs32(0x00000000_u32, 0xff800000_u32, 0xff800000_u32);
+    check_logs32(0x80000000_u32, 0xff800000_u32, 0xff800000_u32);
+    check_logs32(0x80000001_u32, 0x7fc00000_u32, 0x7fc00000_u32);
+    check_logs32(0xbf800000_u32, 0x7fc00000_u32, 0x7fc00000_u32);
+    check_logs32(0x7f800000_u32, 0x7f800000_u32, 0x7f800000_u32);
+    check_logs32(0xff800000_u32, 0x7fc00000_u32, 0x7fc00000_u32);
+    check_logs32(0x7f800001_u32, 0x7fc00000_u32, 0x7fc00000_u32);
+    check_logs32(0xff800001_u32, 0x7fc00000_u32, 0x7fc00000_u32);
+    check_logs32(0x7fc00000_u32, 0x7fc00000_u32, 0x7fc00000_u32);
+    check_logs32(0x3f800000_u32, 0x00000000_u32, 0x00000000_u32);
+}
+
+@test
+fn test_log_range_and_powers() {
+    check_logs64(0x0000000000000001_u64, 0xc0874385446d71c3_u64, 0xc090c80000000000_u64);
+    check_logs64(0x0000000000000002_u64, 0xc0873df9b3adb335_u64, 0xc090c40000000000_u64);
+    check_logs64(0x0000000000000003_u64, 0xc0873abb4f301b42_u64, 0xc090c1a8ff971811_u64);
+    check_logs64(0x0008000000000000_u64, 0xc08628b76e3a7b61_u64, 0xc08ff80000000000_u64);
+    check_logs64(0x000fffffffffffff_u64, 0xc086232bdd7abcd2_u64, 0xc08ff00000000000_u64);
+    check_logs64(0x0010000000000000_u64, 0xc086232bdd7abcd2_u64, 0xc08ff00000000000_u64);
+    check_logs64(0x0010000000000001_u64, 0xc086232bdd7abcd2_u64, 0xc08ff00000000000_u64);
+    check_logs64(0x3fe0000000000000_u64, 0xbfe62e42fefa39ef_u64, 0xbff0000000000000_u64);
+    check_logs64(0x4000000000000000_u64, 0x3fe62e42fefa39ef_u64, 0x3ff0000000000000_u64);
+    check_logs64(0x7fe0000000000000_u64, 0x408628b76e3a7b61_u64, 0x408ff80000000000_u64);
+    check_logs64(0x7fefffffffffffff_u64, 0x40862e42fefa39ef_u64, 0x4090000000000000_u64);
+    check_logs32(0x00000001_u32, 0xc2ce8ed0_u32, 0xc3150000_u32);
+    check_logs32(0x00000002_u32, 0xc2cd2bec_u32, 0xc3140000_u32);
+    check_logs32(0x00000003_u32, 0xc2cc5c53_u32, 0xc3136a40_u32);
+    check_logs32(0x00400000_u32, 0xc2b00f34_u32, 0xc2fe0000_u32);
+    check_logs32(0x007fffff_u32, 0xc2aeac50_u32, 0xc2fc0000_u32);
+    check_logs32(0x00800000_u32, 0xc2aeac50_u32, 0xc2fc0000_u32);
+    check_logs32(0x00800001_u32, 0xc2aeac50_u32, 0xc2fc0000_u32);
+    check_logs32(0x3f000000_u32, 0xbf317218_u32, 0xbf800000_u32);
+    check_logs32(0x40000000_u32, 0x3f317218_u32, 0x3f800000_u32);
+    check_logs32(0x7f000000_u32, 0x42b00f34_u32, 0x42fe0000_u32);
+    check_logs32(0x7f7fffff_u32, 0x42b17218_u32, 0x43000000_u32);
+}
+
+@test
+fn test_log_reduction_and_rounding() {
+    check_logs64(0x3feffffffffffffd_u64, 0xbcb8000000000001_u64, 0xbcc14ff58be0a23f_u64);
+    check_logs64(0x3feffffffffffffe_u64, 0xbcb0000000000001_u64, 0xbcb71547652b82ff_u64);
+    check_logs64(0x3fefffffffffffff_u64, 0xbca0000000000000_u64, 0xbca71547652b82fe_u64);
+    check_logs64(0x3ff0000000000001_u64, 0x3cafffffffffffff_u64, 0x3cb71547652b82fd_u64);
+    check_logs64(0x3ff0000000000002_u64, 0x3cbffffffffffffe_u64, 0x3cc71547652b82fd_u64);
+    check_logs64(0x3ff0000000000003_u64, 0x3cc7fffffffffffe_u64, 0x3cd14ff58be0a23d_u64);
+    check_logs64(0x3fe8000000000000_u64, 0xbfd269621134db92_u64, 0xbfda8ff971810a5e_u64);
+    check_logs64(0x3ff8000000000000_u64, 0x3fd9f323ecbf984c_u64, 0x3fe2b803473f7ad1_u64);
+    check_logs64(0x3fffffffffffffff_u64, 0x3fe62e42fefa39ee_u64, 0x3fefffffffffffff_u64);
+    check_logs64(0x4000000000000001_u64, 0x3fe62e42fefa39f1_u64, 0x3ff0000000000001_u64);
+    check_logs64(0x3ff0000000000006_u64, 0x3cd7fffffffffffc_u64, 0x3ce14ff58be0a23b_u64);
+    check_logs64(0x3feffffffffffff4_u64, 0xbcd8000000000005_u64, 0xbce14ff58be0a242_u64);
+    check_logs64(0x55bbfe4292f7fa70_u64, 0x406e38c974dbe0b1_u64, 0x4075cce97dbe08f0_u64);
+    check_logs64(0x3ff0200000000000_u64, 0x3f7fe02a6b106789_u64, 0x3f86fe50b6ef0851_u64);
+    check_logs64(0x0005cc72eae838a3_u64, 0xc0862b4a84a76921_u64, 0xc08ffbb6dcc6ffbd_u64);
+    check_logs32(0x3f7ffffd_u32, 0xb4400001_u32, 0xb48a7fad_u32);
+    check_logs32(0x3f7ffffe_u32, 0xb4000001_u32, 0xb438aa3c_u32);
+    check_logs32(0x3f7fffff_u32, 0xb3800000_u32, 0xb3b8aa3c_u32);
+    check_logs32(0x3f800001_u32, 0x33ffffff_u32, 0x3438aa3a_u32);
+    check_logs32(0x3f800002_u32, 0x347ffffe_u32, 0x34b8aa3a_u32);
+    check_logs32(0x3f800003_u32, 0x34bffffe_u32, 0x350a7fab_u32);
+    check_logs32(0x3f400000_u32, 0xbe934b11_u32, 0xbed47fcc_u32);
+    check_logs32(0x3fc00000_u32, 0x3ecf991f_u32, 0x3f15c01a_u32);
+    check_logs32(0x3fffffff_u32, 0x3f317217_u32, 0x3f7fffff_u32);
+    check_logs32(0x40000001_u32, 0x3f31721a_u32, 0x3f800001_u32);
+    check_logs32(0x3f800006_u32, 0x353ffffc_u32, 0x358a7fa9_u32);
+    check_logs32(0x3f7ffff4_u32, 0xb5400005_u32, 0xb58a7fb0_u32);
+    check_logs32(0x3f800100_u32, 0x37ffff00_u32, 0x3838a983_u32);
+    check_logs32(0x61bcc2f4_u32, 0x423e1700_u32, 0x42891ef0_u32);
+    check_logs32(0x323cc6c1_u32, 0xc1929c8d_u32, 0xc1d38407_u32);
 }

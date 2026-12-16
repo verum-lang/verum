@@ -696,7 +696,7 @@ reports may describe a smaller set of tests or a different build.
 | `term/widget/block` | 21 | 0 | 0 | 0 | **unverified** 0 @ignore annotations across 1 test declaration. |
 | `compress/mod_brotli` | 250 | 0 | 0 | 0 | **stable** 6 passed / 0 failed on the SDK 39 interpreter. 0 @ignore annotations across 6 test declarations. Covers block contexts, dictionary transforms, decoding limits, malformed streams and encoder history. |
 | `compress/mod_zstd` | 124 | 0 | 0 | 0 | **stable** 5 passed / 0 failed on the SDK 39 interpreter. 0 @ignore annotations across 5 test declarations. Covers checksums, dictionary history, concatenated frames, output limits, encoding and Huffman decoding. |
-| `math/ieee754_deterministic` | 303 | 0 | 0 | 0 | **partial** 13 test declarations and 0 @ignore annotations. The 220 bit comparisons cover exp, exp2 and expm1 at both widths, including cancellation, subnormals and range boundaries. Other deterministic operations remain unavailable. |
+| `math/ieee754_deterministic` | 399 | 0 | 0 | 0 | **partial** 16 test declarations and 0 @ignore annotations. The 364 bit comparisons cover exp, exp2, expm1, ln and log2 at both widths, including cancellation, subnormals, domain and range boundaries. Other deterministic operations remain unavailable. |
 
 ## Status legend
 
