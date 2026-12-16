@@ -66,6 +66,7 @@
 )
 module core.async.backoff;
 
+mount core.intrinsics.arithmetic.{saturating_add};
 mount core.time.duration.{Duration};
 // Inlined: use core.sys.common.random_bytes(...) directly (task #11).
 
@@ -219,7 +220,7 @@ fn fibonacci_us(base_us: UInt64, n: Int) -> UInt64 {
     let mut b: UInt64 = 1_u64;
     let mut i: Int = 0;
     while i < n {
-        let sum = a.saturating_add(b);
+        let sum = saturating_add(a, b);
         a = b;
         b = sum;
         i = i + 1;
@@ -248,13 +249,7 @@ fn random_u64() -> UInt64 {
     @intrinsic("random_u64")
 }
 
-// Saturating helpers live here until UInt64 gets them via core.
 implement UInt64 {
-    fn saturating_add(&self, other: UInt64) -> UInt64 {
-        let max: UInt64 = 0xFFFFFFFFFFFFFFFF_u64;
-        if *self > max - other { max } else { *self + other }
-    }
-
     fn saturating_mul_3(&self) -> UInt64 {
         let max: UInt64 = 0xFFFFFFFFFFFFFFFF_u64;
         if *self > max / 3_u64 { max } else { *self * 3_u64 }
