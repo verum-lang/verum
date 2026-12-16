@@ -7460,7 +7460,8 @@ impl VbcCodegen {
                 .filter_map(|k| {
                     self.ctx
                         .lookup_function_with_arity(k, args.len())
-                        .filter(|info| info.param_count == args.len())
+                        .filter(|info| info.param_count == args.len()
+                            && !self.qualified_only_functions.contains(&info.id))
                         .map(|info| (k.clone(), info.clone()))
                 })
                 .collect();
@@ -7842,6 +7843,7 @@ impl VbcCodegen {
                     .filter(|(k, info)| {
                         (k.ends_with(&suffix) || k.as_str() == func_name)
                             && info.param_count == args.len()
+                            && !self.qualified_only_functions.contains(&info.id)
                             && is_free_fn(info)
                     })
                     .map(|(k, info)| (k.clone(), info.clone()))

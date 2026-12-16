@@ -1125,6 +1125,10 @@ pub struct VbcCodegen {
     /// Exact parsed source owners for the distinct files of a mounted unit.
     /// Empty for normal projects, whose unit already supplies its canonical owner.
     mounted_file_owners: std::collections::HashMap<verum_ast::FileId, String>,
+    qualified_call_files: Set<verum_ast::FileId>,
+    /// Absolute call edges are not lexical imports. Their registered IDs
+    /// must remain out of unscoped overload and suffix candidate sets.
+    qualified_only_functions: Set<FunctionId>,
     count_module_scope: Option<verum_common::Text>,
     declared_count_bindings: verum_common::Map<(verum_common::Text, verum_common::Text), FunctionInfo>,
     /// Successfully selected imports retain their actual lexical count scope.
@@ -2485,6 +2489,8 @@ impl VbcCodegen {
             module_constant_bindings: verum_common::Map::new(),
             source_module_owners: Default::default(),
             mounted_file_owners: Default::default(),
+            qualified_call_files: Default::default(),
+            qualified_only_functions: Default::default(),
             count_module_scope: None,
             declared_count_bindings: verum_common::Map::new(),
             scoped_count_imports: verum_common::Map::new(),
@@ -8815,6 +8821,9 @@ impl VbcCodegen {
                 );
             }
         }
+        let files = MountedSourceFiles::new(core_root, std::iter::once(module.file_id).collect(), None)?;
+        let calls = files.root.as_ref().map(|(_, root)|
+            self.qualified_call_owners(&mut module_with_prelude, root)).unwrap_or_default();
         let module = &module_with_prelude;
 
         // Mount resolution: parse imported .vr files and register their declarations.
@@ -8822,7 +8831,7 @@ impl VbcCodegen {
         // conflict with built-in variants (None, Some, Ok, Err, etc.).
         // Use prefer_existing_functions to avoid overwriting builtins.
         self.set_prefer_existing_functions(true);
-        let mounts = self.resolve_mounts(module, source_path, core_root);
+        let mounts = self.resolve_mounted_sources(&[(module, source_path)], core_root, files, calls);
         self.set_prefer_existing_functions(false);
         mounts?;
 
@@ -9350,6 +9359,15 @@ impl VbcCodegen {
         core_root: &str,
         session: Option<SourceMountSession<'_>>,
     ) -> CodegenResult<()> {
+        let ids = roots.iter().map(|(module, _)| module.file_id).collect();
+        let files = MountedSourceFiles::new(core_root, ids, session)?;
+        self.resolve_mounted_sources(roots, core_root, files, Default::default())
+    }
+
+    fn resolve_mounted_sources(
+        &mut self, roots: &[(&Module, &str)], core_root: &str, mut imported: MountedSourceFiles<'_>,
+        calls: std::collections::BTreeSet<Text>,
+    ) -> CodegenResult<()> {
         let mut entries = Vec::new();
         let mut resolved_files: std::collections::HashSet<String> =
             std::collections::HashSet::new();
@@ -9363,11 +9381,29 @@ impl VbcCodegen {
         let Some((_, source_path)) = entries.first() else { return Ok(()); };
         mount_cost::reset();
         let t0 = std::time::Instant::now();
-        // Claim identities across the reachable graph before collecting any declaration.
-        let ids = entries.iter().map(|(module, _)| module.file_id).collect();
-        let mut imported = MountedSourceFiles::new(core_root, ids, session)?;
         for &(module, path) in &entries {
             self.resolve_mounts_recursive(module, path, core_root, &mut resolved_files, &mut imported)?;
+        }
+        // Explicit mounts have precedence. An additional absolute call edge
+        // loads its signature without creating new unqualified bindings.
+        let mut call_files = Set::new();
+        let mut scoped = Set::new();
+        if let Some((_, root)) = &imported.root {
+            for owner in calls {
+                let path = source_mounts::mount_path_parts(&owner);
+                let Some((_, candidates)) = Self::module_path_to_source_candidates(
+                    &path, source_path, core_root, root,
+                ) else { continue };
+                for candidate in candidates {
+                    let Some(canonical) = imported.filesystem.canonicalize(&candidate) else { continue };
+                    if resolved_files.insert(canonical) {
+                        let file = Text::from(candidate);
+                        call_files.insert(file.clone());
+                        imported.qualified_sources.push(file);
+                    }
+                    break;
+                }
+            }
         }
         // A qualified declaration can name a file which imports its
         // owner. Drain these edges before the declaration prepass,
@@ -9375,6 +9411,7 @@ impl VbcCodegen {
         while let Some(path) = imported.qualified_sources.pop() {
             let file = path.as_str();
             let mut dependency = imported.parse(file)?;
+            if call_files.contains(&path) { scoped.insert(dependency.file_id); }
             imported.retain_owner(file, &dependency);
             self.resolve_mounts_recursive(&dependency, file, core_root, &mut resolved_files, &mut imported)?;
             verum_ast::prelude::inject_implicit_prelude_mount(&mut dependency);
@@ -9396,12 +9433,14 @@ impl VbcCodegen {
             .chain(files.iter().copied()).collect();
         let collect = std::time::Instant::now();
         let previous = std::mem::replace(&mut self.mounted_file_owners, imported.owners);
+        let prior_files = std::mem::replace(&mut self.qualified_call_files, scoped);
         // A mounted source can refer back to the entry file. Publish that
         // source's real declarations before resolving any imported signatures,
         // but leave its registration/body pass to the caller exactly once.
         let result = self.prepare_owned_unit_declarations(&graph)
             .and_then(|()| self.collect_prepared_owned_declarations(&files));
         self.config.module_name = parent;
+        self.qualified_call_files = prior_files;
         self.mounted_file_owners = previous;
         mount_cost::add_collect(collect.elapsed());
         mount_cost::report(source_path, t0.elapsed());
@@ -11235,7 +11274,11 @@ impl VbcCodegen {
         }
 
         self.capture_declaration_interface(func, source_signature, &info, &name, None, &dense, &shadow)?;
-        self.ctx.register_function(name.clone(), info.clone());
+        if self.qualified_call_files.contains(&func.span.file_id) {
+            self.qualified_only_functions.insert(info.id);
+        } else {
+            self.ctx.register_function(name.clone(), info.clone());
+        }
         if self.nested_function_scope.is_empty() {
             self.ctx.register_source_function(&name, &info);
         }

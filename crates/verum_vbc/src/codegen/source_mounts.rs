@@ -8,6 +8,154 @@ use verum_common::{Map, Set, Text};
 #[path = "../../tests/codegen/source_lexical_scopes.rs"]
 mod lexical_scope_tests;
 
+/// Collect only absolute call edges in the bodies compiled by this unit.
+/// The existing mutable AST walker exposes direct children by reference.
+/// We use it on the prepared source without cloning or rewriting any node.
+impl VbcCodegen {
+    pub(super) fn qualified_call_owners(&self, module: &mut verum_ast::Module, root: &str) -> BTreeSet<Text> {
+        use verum_ast::expr::ConditionKind;
+        use verum_ast::{Block, Expr, ExprKind as E, FunctionBody, FunctionParamKind, StmtKind as S};
+        use verum_common::List;
+        enum Work<'a> {
+            Item(&'a mut Item),
+            Function(&'a mut verum_ast::FunctionDecl),
+            Block(&'a mut Block),
+            Expr(&'a mut Expr),
+        }
+        let head = root.split('.').next().unwrap_or(root);
+        let mut owners = BTreeSet::new();
+        let mut pending: List<_> = module.items.iter_mut().map(Work::Item).collect();
+        while let Some(work) = pending.pop() {
+            let expr = match work {
+                Work::Item(item) => {
+                    if !self.should_compile_item(item) { continue; }
+                    match &mut item.kind {
+                        ItemKind::Function(function) => pending.push(Work::Function(function)),
+                        ItemKind::Impl(decl) => {
+                            for member in &mut decl.items {
+                                if let verum_ast::decl::ImplItemKind::Function(function) = &mut member.kind
+                                    && self.cfg_evaluator.should_include(&member.attributes)
+                                {
+                                    pending.push(Work::Function(function));
+                                }
+                            }
+                        }
+                        ItemKind::Module(inner) => {
+                            if let Some(items) = &mut inner.items { pending.extend(items.iter_mut().map(Work::Item)); }
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
+                Work::Function(function) => {
+                    if !self.cfg_evaluator.should_include(&function.attributes)
+                        || function.params.iter().any(|p| matches!(&p.kind,
+                            FunctionParamKind::Regular { pattern, .. } if pattern.binds_name(head)))
+                    { continue; }
+                    match &mut function.body {
+                        Some(FunctionBody::Expr(expr)) => pending.push(Work::Expr(expr)),
+                        Some(FunctionBody::Block(block)) => pending.push(Work::Block(block)),
+                        None => {}
+                    }
+                    continue;
+                }
+                Work::Block(block) => {
+                    // A let shadows the root only after its initializer and
+                    // its failure branch. Other blocks have their own queue entry.
+                    let mut shadowed = false;
+                    for stmt in &mut block.stmts {
+                        if !self.should_compile_stmt(stmt) { continue; }
+                        match &mut stmt.kind {
+                            S::Let { value, pattern, .. } => {
+                                if let Some(value) = value { pending.push(Work::Expr(value)); }
+                                shadowed = pattern.binds_name(head);
+                            }
+                            S::LetElse { value, pattern, else_block, .. } => {
+                                pending.push(Work::Expr(value));
+                                pending.push(Work::Block(else_block));
+                                shadowed = pattern.binds_name(head);
+                            }
+                            S::Expr { expr, .. } | S::Defer(expr) | S::Errdefer(expr) => pending.push(Work::Expr(expr)),
+                            S::Item(item) => pending.push(Work::Item(item)),
+                            S::Provide { value, .. } => pending.push(Work::Expr(value)),
+                            S::ProvideScope { value, block, .. } => {
+                                pending.push(Work::Expr(value));
+                                pending.push(Work::Expr(block));
+                            }
+                            S::Empty => {}
+                        }
+                        if shadowed { break; }
+                    }
+                    if !shadowed && let Some(expr) = &mut block.expr { pending.push(Work::Expr(expr)); }
+                    continue;
+                }
+                Work::Expr(expr) => expr,
+            };
+            // Only a written path can supply a provider before lexical lookup.
+            let owner = match &expr.kind {
+                E::MethodCall { receiver, .. } => Self::constant_path(receiver),
+                E::Call { func, .. } => Self::constant_path(func)
+                    .and_then(|path| path.rsplit_once('.').map(|(owner, _)| owner.to_owned())),
+                _ => None,
+            };
+            if let Some(owner) = owner
+                && (owner == root || owner.strip_prefix(root).is_some_and(|s| s.starts_with('.')))
+            {
+                owners.insert(owner.into());
+            }
+            if !matches!(&expr.kind, E::Block(_) | E::Unsafe(_) | E::Async(_) | E::Meta(_)
+                | E::Loop { .. } | E::While { .. } | E::Closure { .. } | E::For { .. }
+                | E::ForAwait { .. } | E::If { .. } | E::Match { .. })
+            {
+                verum_ast::visit_mut::each_child_expr_and_item_mut(
+                    expr, &mut |child| pending.push(Work::Expr(child)), &mut |_| {},
+                );
+                continue;
+            }
+            match &mut expr.kind {
+                E::Block(block) | E::Unsafe(block) | E::Async(block) | E::Meta(block)
+                | E::Loop { body: block, .. } => pending.push(Work::Block(block)),
+                E::While { condition, body, .. } => {
+                    pending.push(Work::Expr(condition));
+                    pending.push(Work::Block(body));
+                }
+                E::Closure { params, body, .. } => {
+                    if !params.iter().any(|p| p.pattern.binds_name(head)) { pending.push(Work::Expr(body)); }
+                }
+                E::For { pattern, iter, body, .. }
+                | E::ForAwait { pattern, async_iterable: iter, body, .. } => {
+                    pending.push(Work::Expr(iter));
+                    if !pattern.binds_name(head) { pending.push(Work::Block(body)); }
+                }
+                E::If { condition, then_branch, else_branch } => {
+                    if let Some(other) = else_branch { pending.push(Work::Expr(other)); }
+                    let mut shadowed = false;
+                    for cond in &mut condition.conditions {
+                        match cond {
+                            ConditionKind::Expr(value) => pending.push(Work::Expr(value)),
+                            ConditionKind::Let { pattern, value } => {
+                                pending.push(Work::Expr(value));
+                                if pattern.binds_name(head) { shadowed = true; break; }
+                            }
+                        }
+                    }
+                    if !shadowed { pending.push(Work::Block(then_branch)); }
+                }
+                E::Match { expr, arms } => {
+                    pending.push(Work::Expr(expr));
+                    for arm in arms {
+                        if arm.pattern.binds_name(head) { continue; }
+                        if let Some(guard) = &mut arm.guard { pending.push(Work::Expr(guard)); }
+                        pending.push(Work::Expr(&mut arm.body));
+                    }
+                }
+                _ => unreachable!("only scoped expressions remain"),
+            }
+        }
+        owners
+    }
+}
+
 pub(super) fn mount_path_parts(written: &str) -> Vec<String> {
     if let Some(tail) = written.strip_prefix("..") {
         std::iter::once(".".to_owned())

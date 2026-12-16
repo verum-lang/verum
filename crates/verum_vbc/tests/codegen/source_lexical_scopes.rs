@@ -79,3 +79,33 @@ fn anonymous_implementation_owner_is_explicit_and_survives_the_wire() {
     absent.as_object_mut().unwrap().remove("origin_module");
     assert!(serde_json::from_value::<AssociatedImplementationSource>(absent).is_err());
 }
+
+#[test]
+fn qualified_sources_follow_the_visible_root_through_patterns_and_long_chains() {
+    let mut source = verum_fast_parser::Parser::new(&format!(
+        r#"
+        fn hidden(core: Local) {{ core.bad.arg(); }}
+        fn probe(value: Maybe<Local>) {{
+            if let Maybe.Some(core) = core.init.take(value) {{
+                core.bad.then_call();
+            }} else {{
+                core.fallback.run();
+            }}
+            {{
+                let (core, rest) = core.seed.pair();
+                core.bad.pair_call();
+            }}
+            let task = |core: Local| core.bad.closure_call();
+            match value {{
+                Maybe.Some(core) => core.bad.arm_call(),
+                Maybe.None => core.empty.run(),
+            }}
+            core.good.start(){};
+        }}
+        "#,
+        ".next()".repeat(192),
+    )).parse_module().unwrap();
+    let owners = VbcCodegen::new().qualified_call_owners(&mut source, "core");
+    let paths: verum_common::List<_> = owners.iter().map(|p| p.as_str()).collect();
+    assert_eq!(paths.as_slice(), &["core.empty", "core.fallback", "core.good", "core.init", "core.seed"]);
+}

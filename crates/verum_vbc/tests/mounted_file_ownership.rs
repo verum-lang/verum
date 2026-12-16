@@ -554,3 +554,71 @@ fn qualified_alias_does_not_invent_a_missing_type_or_import_a_short_name() {
         );
     }
 }
+
+#[test]
+fn qualified_call_retains_the_provider_borrow_without_importing_its_siblings() {
+    use verum_vbc::types::{CbgrTier, Mutability, TypeId, TypeRef};
+    use verum_vbc::instruction::Instruction;
+    let f = Fixture::new();
+    f.write("core/mod.vr", "module core;");
+    f.write("core/prelude/mod.vr", "module core.prelude;");
+    f.write(
+        "core/api/sink.vr",
+        "module core.api.sink;
+         public fn emit(message: &Text) {}
+         public fn other(message: &Text) {}",
+    );
+    f.write("core/api/inactive.vr", "this file must never be parsed");
+    let compile = |statement: &str| {
+        let source = format!(
+            r#"module core.entry;
+               @cfg(target_os = "linux")
+               fn skipped(message: &Text) {{ core.api.inactive.emit(message); }}
+               fn probe(message: &Text) {{ core.api.sink.emit(message); {statement} }}"#
+        );
+        f.write("core/entry.vr", &source);
+        let mut cg = VbcCodegen::with_config(
+            CodegenConfig::new("core.entry")
+                .with_validation()
+                .with_strict_codegen()
+                .with_target(verum_ast::cfg::TargetConfig::macos_aarch64()),
+        );
+        let module = cg.compile_module_with_mounts(
+            &Parser::new(&source).parse_module().unwrap(),
+            f.0.join("core/entry.vr").to_str().unwrap(),
+            f.0.join("core").to_str().unwrap(),
+        )?;
+        let functions = cg.export_functions();
+        let selected = &functions["core.api.sink.emit"];
+        let Some(TypeRef::Function { params, .. }) = &selected.callable_signature else {
+            panic!("the selected provider lost its signature");
+        };
+        let borrow = TypeRef::reference(
+            TypeRef::Concrete(TypeId::TEXT),
+            Mutability::Immutable,
+            CbgrTier::Tier0,
+        );
+        assert_eq!(params.as_slice(), &[borrow]);
+        Ok::<_, verum_vbc::codegen::CodegenError>(module)
+    };
+    let module = compile("").expect("qualified call has a source provider");
+    let wire = verum_vbc::serialize::serialize_module(&module).unwrap();
+    for module in [module, verum_vbc::deserialize::deserialize_module(&wire).unwrap()] {
+        // The standalone image contains the caller and a symbolic link to
+        // the external provider. Check the actual call before and after wire.
+        let [(target, name)] = module.external_function_names.as_slice() else {
+            panic!("expected exactly one external call target");
+        };
+        assert_eq!(module.get_string(*name), Some("core.api.sink.emit"));
+        let id = module.find_function_by_name("core.entry.probe").unwrap();
+        let caller = module.get_function(id).unwrap();
+        let start = caller.bytecode_offset as usize;
+        let end = start + caller.bytecode_length as usize;
+        let code = verum_vbc::bytecode::decode_instructions(&module.bytecode[start..end]).unwrap();
+        assert!(code.iter().any(|op| matches!(op, Instruction::Call { func_id, args, .. }
+            if *func_id == target.0 && args.count == 1)));
+    }
+    for missing in ["core.api.absent.emit(message);", "other(message);"] {
+        assert!(compile(missing).is_err(), "unexpected binding for {missing}");
+    }
+}
