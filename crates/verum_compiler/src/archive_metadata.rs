@@ -38,7 +38,7 @@
 use indexmap::IndexSet;
 use std::collections::HashMap;
 
-use verum_common::{List, Maybe, OrderedMap, Text};
+use verum_common::{List, Map, Maybe, OrderedMap, Text};
 use verum_types::core_metadata::{
     CoreMetadata, FieldDescriptor, FunctionDescriptor, GenericParam,
     ImplementationDescriptor, MethodSignature, ParamDescriptor, ProtocolDescriptor,
@@ -46,7 +46,7 @@ use verum_types::core_metadata::{
 };
 use verum_vbc::archive::VbcArchive;
 use verum_vbc::module::VbcModule;
-use verum_vbc::types::{TypeKind, TypeRef, VariantKind};
+use verum_vbc::types::{TypeKind, TypeParamDescriptor, TypeRef, VariantKind};
 
 fn is_structural_method_owner(ty: &verum_vbc::types::TypeDescriptor, name: &str) -> bool {
     match ty.structural_method_kind() {
@@ -1421,6 +1421,45 @@ pub(crate) fn free_function_name_matches_declaration(name: &str, owner: &str, le
         || name.strip_prefix(owner).and_then(|tail| tail.strip_prefix('.')) == Some(leaf))
 }
 
+/// Raw VBC spellings belong to one module. Resolve only the names needed
+/// by rendered references and keep the separate qualified declaration map.
+struct ModuleTypeNames<'a> {
+    module: &'a VbcModule,
+    names: std::cell::OnceCell<Map<u32, &'a str>>,
+}
+
+impl<'a> ModuleTypeNames<'a> {
+    fn get(&self, id: u32) -> Maybe<&'a str> {
+        self.names.get_or_init(|| {
+            self.module.types.iter().filter_map(|ty| {
+                self.module.get_string(ty.name).map(|name| (ty.id.0, name))
+            }).collect()
+        }).get(&id).copied()
+    }
+}
+
+/// A declaration owns its parameter IDs. Share their spellings between
+/// fields, aliases, defaults and function bounds, even for shadow slots.
+struct GenericParameters<'a> {
+    src: &'a [TypeParamDescriptor],
+    module: &'a VbcModule,
+    names: std::cell::OnceCell<Map<u16, &'a str>>,
+}
+
+impl<'a> GenericParameters<'a> {
+    fn new(src: &'a [TypeParamDescriptor], module: &'a VbcModule) -> Self {
+        Self { src, module, names: Default::default() }
+    }
+
+    fn names(&self) -> &Map<u16, &'a str> {
+        self.names.get_or_init(|| {
+            self.src.iter().filter_map(|tp| {
+                self.module.get_string(tp.name).map(|name| (tp.id.0, name))
+            }).collect()
+        })
+    }
+}
+
 fn register_module_metadata(
     module: &VbcModule,
     module_name: &str,
@@ -1430,17 +1469,7 @@ fn register_module_metadata(
     open_methods: &verum_common::Set<u32>,
     non_exported_helpers: &verum_common::Set<u32>,
 ) {
-    let type_id_to_name: HashMap<u32, String> = module
-        .types
-        .iter()
-        .filter_map(|t| {
-            module
-                .strings
-                .get(t.name)
-                .map(|n| (t.id.0, n.to_string()))
-        })
-        .collect();
-
+    let type_id_to_name = ModuleTypeNames { module, names: Default::default() };
     let declaration_names: verum_common::Map<u32, Text> = module.types.iter()
         .filter_map(|ty| {
             let name = module.get_string(ty.name)?;
@@ -1492,18 +1521,9 @@ fn register_module_metadata(
         // collision policy documented at the insert below.
         let simple_slot_was_occupied = meta.types.contains_key(&type_name);
 
+        let generics = GenericParameters::new(&ty.type_params, module);
         let kind = match ty.kind {
             TypeKind::Record => {
-                // Generic record types (`type Pair<A,B> is { a: A, b: B }`)
-                // need the same TypeParamId → param-name map as Sum
-                // types so generic-param fields don't render as
-                // opaque `__generic_{idx}` placeholders.
-                let mut record_param_id_to_name: HashMap<u16, String> = HashMap::new();
-                for tp in ty.type_params.iter() {
-                    if let Some(n) = module.strings.get(tp.name) {
-                        record_param_id_to_name.insert(tp.id.0, n.to_string());
-                    }
-                }
                 let fields: List<FieldDescriptor> = ty
                     .fields
                     .iter()
@@ -1523,7 +1543,7 @@ fn register_module_metadata(
                         let rendered = type_ref_to_text_with_params(
                             f.declaration_type.as_ref().unwrap_or(&f.type_ref),
                             &type_id_to_name,
-                            &record_param_id_to_name,
+                            generics.names(),
                         );
                         // `__opaque_typeref` joins the list, and not as
                         // tidiness: it is what a `TypeRef::Rank2Function`
@@ -1574,20 +1594,6 @@ fn register_module_metadata(
                 TypeDescriptorKind::Record { fields }
             }
             TypeKind::Sum => {
-                // Build the parent's TypeParamId → param-name map so
-                // `TypeRef::Generic(idx)` slots in tuple/record
-                // variants render as the source-level name (T, E, K,
-                // V, …) instead of the opaque `__generic_{idx}`
-                // placeholder.  Required so the typechecker's
-                // structural parser can match the variant payload's
-                // type name back to the parent's `generic_params`
-                // entries at use sites.
-                let mut sum_param_id_to_name: HashMap<u16, String> = HashMap::new();
-                for tp in ty.type_params.iter() {
-                    if let Some(n) = module.strings.get(tp.name) {
-                        sum_param_id_to_name.insert(tp.id.0, n.to_string());
-                    }
-                }
                 let cases: List<VariantCase> = ty
                     .variants
                     .iter()
@@ -1600,14 +1606,14 @@ fn register_module_metadata(
                                     tys.push(Text::from(type_ref_to_text_with_params(
                                         p,
                                         &type_id_to_name,
-                                        &sum_param_id_to_name,
+                                        generics.names(),
                                     )));
                                 }
                                 for f in v.fields.iter() {
                                     tys.push(Text::from(type_ref_to_text_with_params(
                                         f.declaration_type.as_ref().unwrap_or(&f.type_ref),
                                         &type_id_to_name,
-                                        &sum_param_id_to_name,
+                                        generics.names(),
                                     )));
                                 }
                                 // Generic-payload fallback: stale
@@ -1656,7 +1662,7 @@ fn register_module_metadata(
                                         ty: Text::from(type_ref_to_text_with_params(
                                             f.declaration_type.as_ref().unwrap_or(&f.type_ref),
                                             &type_id_to_name,
-                                            &sum_param_id_to_name,
+                                            generics.names(),
                                         )),
                                         declared_visibility: field_declared_visibility(f, module),
                                         is_public: matches!(
@@ -1710,13 +1716,6 @@ fn register_module_metadata(
                 // `crates/verum_types/src/AGENTS.md`: every method
                 // signature comes from the protocol's own variants,
                 // not a hardcoded list.
-                let proto_param_id_to_name: HashMap<u16, String> =
-                    ty.type_params
-                        .iter()
-                        .filter_map(|tp| {
-                            module.strings.get(tp.name).map(|n| (tp.id.0, n.to_string()))
-                        })
-                        .collect();
                 let required_methods: List<MethodSignature> = ty
                     .variants
                     .iter()
@@ -1749,7 +1748,7 @@ fn register_module_metadata(
                                 ty: Text::from(type_ref_to_text_with_params(
                                     p_ref,
                                     &type_id_to_name,
-                                    &proto_param_id_to_name,
+                                    generics.names(),
                                 )),
                                 // Protocol-method payloads are bare
                                 // TypeRefs — no default channel and
@@ -1762,7 +1761,7 @@ fn register_module_metadata(
                         let return_type = Text::from(type_ref_to_text_with_params(
                             ret_ref,
                             &type_id_to_name,
-                            &proto_param_id_to_name,
+                            generics.names(),
                         ));
                         let contexts: List<Text> = ctx_refs
                             .iter()
@@ -1798,9 +1797,7 @@ fn register_module_metadata(
                     .iter()
                     .filter(|entry| is_superprotocol_edge(ty, entry))
                     .filter_map(|pi| {
-                        type_id_to_name
-                            .get(&pi.protocol.0)
-                            .map(|s| Text::from(s.as_str()))
+                        type_id_to_name.get(pi.protocol.0).map(Text::from)
                     })
                     .collect();
 
@@ -1840,7 +1837,7 @@ fn register_module_metadata(
                     } else {
                         Maybe::None
                     },
-                    generic_params: convert_generic_params(&ty.type_params, module),
+                    generic_params: convert_generic_params(&generics, &type_id_to_name),
                     super_protocols: super_protocols.clone(),
                     associated_types: List::new(),
                     required_methods: required_methods.clone(),
@@ -1904,17 +1901,6 @@ fn register_module_metadata(
                 TypeDescriptorKind::Opaque
             }
             TypeKind::Alias => {
-                // Build a TypeParamId → param-name map from the
-                // alias's own type_params so the rendered target
-                // string preserves source-level param names
-                // (`Result<T, StreamError>` rather than
-                // `Result<__generic_0, StreamError>`).
-                let mut param_id_to_name: HashMap<u16, String> = HashMap::new();
-                for tp in ty.type_params.iter() {
-                    if let Some(n) = module.strings.get(tp.name) {
-                        param_id_to_name.insert(tp.id.0, n.to_string());
-                    }
-                }
                 let target = ty
                     .alias_target
                     .as_ref()
@@ -1927,7 +1913,7 @@ fn register_module_metadata(
                                 .unwrap_or(ty_module_path.as_str());
                             Some(verum_common::qualified_name::qualify_module_name(owner, name).to_string())
                         },
-                        &param_id_to_name,
+                        generics.names(),
                     )))
                     .unwrap_or_default();
                 // T0533 — the alias TypeRef render is opaque
@@ -1968,9 +1954,7 @@ fn register_module_metadata(
             .iter()
             .filter(|entry| !is_superprotocol_edge(ty, entry))
             .filter_map(|pi| {
-                type_id_to_name
-                    .get(&pi.protocol.0)
-                    .map(|s| Text::from(s.as_str()))
+                type_id_to_name.get(pi.protocol.0).map(Text::from)
             })
             .collect();
 
@@ -1996,7 +1980,7 @@ fn register_module_metadata(
             } else {
                 Maybe::None
             },
-            generic_params: convert_generic_params(&ty.type_params, module),
+            generic_params: convert_generic_params(&generics, &type_id_to_name),
             kind,
             size: if ty.size > 0 {
                 Maybe::Some(ty.size as usize)
@@ -2702,7 +2686,10 @@ fn register_module_metadata(
             } else {
                 Maybe::None
             },
-            generic_params: convert_generic_params(&fn_desc.type_params, module),
+            generic_params: convert_generic_params(
+                &GenericParameters::new(&fn_desc.type_params, module),
+                &type_id_to_name,
+            ),
             params,
             return_type,
             contexts,
@@ -2852,23 +2839,11 @@ fn register_module_metadata(
 }
 
 fn convert_generic_params(
-    src: &[verum_vbc::types::TypeParamDescriptor],
-    module: &VbcModule,
+    generics: &GenericParameters<'_>,
+    type_id_to_name: &ModuleTypeNames<'_>,
 ) -> List<GenericParam> {
-    // **Type-id → name index** (used for function-type bound
-    // serialisation).  Built once per metadata pass; the per-param
-    // type_bounds list is sparse (only HOFs carry any), so the
-    // overhead is paid only when needed.
-    let type_id_to_name: HashMap<u32, String> = module
-        .types
-        .iter()
-        .filter_map(|t| module.strings.get(t.name).map(|n| (t.id.0, n.to_string())))
-        .collect();
-    let param_id_to_name: HashMap<u16, String> = src
-        .iter()
-        .filter_map(|tp| module.strings.get(tp.name).map(|n| (tp.id.0, n.to_string())))
-        .collect();
-    src.iter()
+    let module = generics.module;
+    generics.src.iter()
         .map(|tp| GenericParam {
             name: module
                 .strings
@@ -2889,8 +2864,8 @@ fn convert_generic_params(
             default: match &tp.default {
                 Some(tr) => Maybe::Some(Text::from(type_ref_to_text_with_params(
                     tr,
-                    &type_id_to_name,
-                    &param_id_to_name,
+                    type_id_to_name,
+                    generics.names(),
                 ))),
                 None => Maybe::None,
             },
@@ -2900,8 +2875,8 @@ fn convert_generic_params(
                 .map(|tr| {
                     Text::from(type_ref_to_text_with_params(
                         tr,
-                        &type_id_to_name,
-                        &param_id_to_name,
+                        type_id_to_name,
+                        generics.names(),
                     ))
                 })
                 .collect(),
@@ -2918,7 +2893,7 @@ fn collect_type_impls(
     module: &VbcModule,
     module_name: &str,
     impls: &mut IndexSet<CollectedImplementation>,
-    type_id_to_name: &HashMap<u32, String>,
+    type_id_to_name: &ModuleTypeNames<'_>,
 ) {
     let target_name = match module.strings.get(ty.name) {
         Some(s) => Text::from(s),
@@ -2950,7 +2925,7 @@ fn collect_type_impls(
         // and the typechecker's `metadata.implementations` consumer
         // at infer.rs:2401 silently registered every impl under a
         // blank protocol name.
-        let (protocol_name, is_shadow_proto) = match type_id_to_name.get(&proto_impl.protocol.0) {
+        let (protocol_name, is_shadow_proto) = match type_id_to_name.get(proto_impl.protocol.0) {
             // Canonicalize the bake-internal shadow-stub spelling
             // (`shadowed$FromResidual$137` — a foreign protocol
             // referenced by an impl before/without its declaring
@@ -2966,7 +2941,7 @@ fn collect_type_impls(
                 .and_then(|rest| rest.rsplit_once('$'))
             {
                 Some((canon, _id)) => (Text::from(canon), true),
-                None => (Text::from(s.as_str()), false),
+                None => (Text::from(s), false),
             },
             None => continue,
         };
@@ -3104,9 +3079,9 @@ fn collect_type_impls(
 /// [`CoreMetadata`]'s `Text`-typed fields.
 fn type_ref_to_text(
     ty: &TypeRef,
-    type_id_to_name: &HashMap<u32, String>,
+    type_id_to_name: &ModuleTypeNames<'_>,
 ) -> String {
-    type_ref_to_text_with_params(ty, type_id_to_name, &HashMap::new())
+    type_ref_to_text_with_params(ty, type_id_to_name, &Map::new())
 }
 
 /// Like `type_ref_to_text` but maps `TypeRef::Generic(idx)` back to
@@ -3118,10 +3093,10 @@ fn type_ref_to_text(
 /// `"Result<__generic_0, StreamError>"`.
 fn type_ref_to_text_with_params(
     ty: &TypeRef,
-    type_id_to_name: &HashMap<u32, String>,
-    param_id_to_name: &HashMap<u16, String>,
+    type_id_to_name: &ModuleTypeNames<'_>,
+    param_id_to_name: &Map<u16, &str>,
 ) -> String {
-    render_type_ref(ty, &|id| type_id_to_name.get(&id).cloned(), param_id_to_name)
+    render_type_ref(ty, &|id| type_id_to_name.get(id).map(str::to_owned), param_id_to_name)
 }
 
 /// Semantic types name the declaration, never its private import alias. Keep
@@ -3139,7 +3114,7 @@ fn declaration_type_to_text(
         let name = names.get(&id).map(|name| name.to_string());
         if name.is_none() { complete.set(false); }
         name
-    }, &HashMap::new());
+    }, &Map::new());
     complete.get().then(|| Text::from(rendered))
 }
 
@@ -3147,7 +3122,7 @@ fn declaration_type_to_text(
 fn render_type_ref(
     ty: &TypeRef,
     declared_name: &impl Fn(u32) -> Option<String>,
-    param_id_to_name: &HashMap<u16, String>,
+    param_id_to_name: &Map<u16, &str>,
 ) -> String {
     match ty {
         TypeRef::Concrete(tid) => {
@@ -3163,7 +3138,7 @@ fn render_type_ref(
             // opaque placeholder if no mapping is available.
             param_id_to_name
                 .get(&pid.0)
-                .cloned()
+                .map(|name| (*name).to_owned())
                 .unwrap_or_else(|| format!("__generic_{}", pid.0))
         }
         TypeRef::Instantiated { base, args } => {
@@ -3198,11 +3173,11 @@ fn render_type_ref(
             )
         }
         TypeRef::Dynamic(object) => {
-            let mut inner = HashMap::new();
+            let mut inner = Map::new();
             for (index, name) in param_id_to_name {
-                if let Some(index) = index.checked_add(1) { inner.insert(index, name.clone()); }
+                if let Some(index) = index.checked_add(1) { inner.insert(index, *name); }
             }
-            inner.insert(0, "Self".into());
+            inner.insert(0, "Self");
             let render = |ty| render_type_ref(ty, declared_name, &inner);
             let bounds: verum_common::List<_> = object.bounds.iter().map(|application| {
                 let name = declared_name(application.protocol.0)

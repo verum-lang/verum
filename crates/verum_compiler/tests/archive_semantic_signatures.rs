@@ -24,6 +24,50 @@ fn anonymous_root_type_retains_its_scope_in_published_metadata() {
 }
 
 #[test]
+fn generic_names_are_local_to_the_module_and_declaration() {
+    let mut builder = ArchiveBuilder::new();
+    for (owner, item) in [("core.left", "LeftItem"), ("core.right", "RightItem")] {
+        // Independent producers allocate the same numeric slots for different names.
+        let source = format!(
+            "module {owner};
+             public type {item}<T> is {{ value: T }};
+             public type Pair<A, B = {item}<A>> is {{ first: A, second: B }};
+             public fn keep<X, F: fn(X) -> {item}<X>>(callback: F) -> F {{ callback }}"
+        );
+        let ast = Parser::new(&source).parse_module().unwrap();
+        let module = VbcCodegen::with_config(CodegenConfig::new(owner))
+            .compile_module(&ast)
+            .unwrap();
+        builder.add_module(owner, &module, &[]).unwrap();
+    }
+    let metadata = archive_to_core_metadata(&builder.finish()).unwrap();
+    let bytes = verum_types::core_metadata::encode_metadata(&metadata).unwrap();
+    let metadata = verum_types::core_metadata::decode_metadata(&bytes).unwrap();
+    for (owner, item) in [("core.left", "LeftItem"), ("core.right", "RightItem")] {
+        let pair = metadata
+            .types
+            .get(&Text::from(format!("{owner}.Pair")))
+            .unwrap();
+        let params = &pair.generic_params;
+        assert_eq!(
+            params[1].default.as_ref().unwrap().as_str(),
+            format!("{item}<A>")
+        );
+        let keep = metadata
+            .functions
+            .get(&Text::from(format!("{owner}.keep")))
+            .unwrap();
+        let callback = &keep.generic_params[1];
+        assert_eq!(callback.pid, Some(1));
+        assert_eq!(callback.type_bounds.len(), 1);
+        assert_eq!(
+            callback.type_bounds[0].as_str(),
+            format!("fn(X) -> {item}<X>")
+        );
+    }
+}
+
+#[test]
 fn nominal_universe_declarations_survive_archive_and_sidecar() {
     for declaration_only in [false, true] {
         let mut archive = ArchiveBuilder::new();
