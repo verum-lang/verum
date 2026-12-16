@@ -292,3 +292,60 @@ fn structural_slice_keeps_the_whole_generic_element_witness() {
         16
     );
 }
+
+#[test]
+fn returned_slice_receiver_uses_the_existing_borrow_for_a_chained_call() {
+    use verum_vbc::Instruction as I;
+
+    let source = r#"
+        fn window(values: &mut [Int]) -> &mut [Int] { values }
+        fn probe() -> Int {
+            let mut values: [Int; 2] = [11, 37];
+            window(&mut values[0..2]).swap(0, 1);
+            values[0]
+        }
+    "#;
+    let module = compile(source).unwrap();
+    let window = module
+        .find_function_by_name("array_dispatch_test.window")
+        .unwrap();
+    let probe = module
+        .find_function_by_name("array_dispatch_test.probe")
+        .unwrap();
+    let function = module.get_function(probe).unwrap();
+    let encoded =
+        &module.bytecode[function.bytecode_offset as usize..][..function.bytecode_length as usize];
+    let body = verum_vbc::bytecode::decode_instructions(encoded).expect("decoded caller");
+    let (call, slice) = body
+        .iter()
+        .enumerate()
+        .find_map(|(pc, op)| match op {
+            I::Call { dst, func_id, .. } if *func_id == window.0 => Some((pc, *dst)),
+            _ => None,
+        })
+        .expect("the selected slice producer");
+    let next = &body[call + 1..];
+    assert!(
+        !next.iter().any(
+            |op| matches!(op, I::RefMut { src, .. } | I::RefLocal { src, .. } if *src == slice)
+        )
+    );
+    assert!(next.iter().any(
+        |op| matches!(op, I::CallM { receiver, .. } if *receiver == slice)
+            || matches!(op, I::Mov { src, .. } if *src == slice)
+    ));
+    assert_eq!(execute(source).unwrap().as_i64(), 37);
+}
+
+#[test]
+fn returned_shared_slice_cannot_supply_a_mutable_method() {
+    let source = r#"
+        fn window(values: &[Int]) -> &[Int] { values }
+        fn probe() {
+            let values: [Int; 2] = [11, 37];
+            window(&values[0..2]).swap(0, 1);
+        }
+    "#;
+    let error = compile(source).expect_err("a shared slice is not writable");
+    assert!(error.to_string().contains("writable"), "{error}");
+}

@@ -15438,6 +15438,9 @@ impl VbcCodegen {
         let receiver_result_declaration = self.declared_expression_result(
             receiver, Some(receiver_reg), receiver_start, self.ctx.instructions.len(),
         );
+        // Preserve the actual result before method lookup normalizes a
+        // reference to its nominal owner for dispatch.
+        let returned_slice = Self::returned_slice_mode(receiver, receiver_result_declaration.as_ref());
         let reference_receiver = matches!(
             &receiver_result_declaration,
             Some(crate::types::TypeRef::Reference { .. })
@@ -17099,7 +17102,7 @@ impl VbcCodegen {
         } else if !receiver_is_borrowed
             && resolved_method.as_ref().is_some_and(|method| method.takes_self_mut_ref)
         {
-            self.borrow_mutable_receiver(receiver, receiver_reg)?
+            self.borrow_mutable_receiver(receiver, receiver_reg, returned_slice)?
         } else {
             receiver_reg
         };
@@ -18721,7 +18724,8 @@ impl VbcCodegen {
                     self.ctx.pop_disambig_context(saved);
                 }
                 let wrapped = if i == 0 && func_info.takes_self_mut_ref {
-                    let receiver = self.borrow_mutable_receiver(arg, arg_val)?;
+                    let returned_slice = Self::returned_slice_mode(arg, actual.as_ref());
+                    let receiver = self.borrow_mutable_receiver(arg, arg_val, returned_slice)?;
                     if receiver != arg_val { self.ctx.free_temp(arg_val); }
                     receiver
                 } else { arg_val };
@@ -34430,12 +34434,36 @@ impl VbcCodegen {
         }
     }
 
-    /// Reborrow the selected receiver place. A parameter or a pattern payload
-    /// already containing a reference keeps its original storage identity.
-    fn borrow_mutable_receiver(&mut self, expr: &Expr, src: Reg) -> CodegenResult<Reg> {
-        if let Some(crate::types::TypeRef::Reference { mutability, .. }) = Self::named_place_binding(expr)
-            .and_then(|name| self.declared_named_binding_type(name, src))
+    /// A call returning a managed slice borrow already selected the slice.
+    /// Borrowing its temporary again would select the result register instead.
+    fn returned_slice_mode(
+        expr: &Expr, result: Option<&crate::types::TypeRef>,
+    ) -> Option<crate::types::Mutability> {
+        use crate::types::TypeRef;
+        if !matches!(&Self::normalized_place(expr).kind,
+            ExprKind::Call { .. } | ExprKind::MethodCall { .. })
         {
+            return None;
+        }
+        match result {
+            Some(TypeRef::Reference { inner, mutability, tier: CbgrTier::Tier0 })
+                if matches!(inner.as_ref(), TypeRef::Slice(_)) => Some(*mutability),
+            _ => None,
+        }
+    }
+
+    /// A named reference and a selected call returning a slice borrow
+    /// both keep the original storage identity and access mode.
+    fn borrow_mutable_receiver(
+        &mut self, expr: &Expr, src: Reg, returned_slice: Option<crate::types::Mutability>,
+    ) -> CodegenResult<Reg> {
+        let binding = Self::named_place_binding(expr)
+            .and_then(|name| self.declared_named_binding_type(name, src));
+        let mode = match binding {
+            Some(crate::types::TypeRef::Reference { mutability, .. }) => Some(mutability),
+            _ => returned_slice,
+        };
+        if let Some(mutability) = mode {
             if mutability == crate::types::Mutability::Immutable {
                 return Err(CodegenError::with_span(
                     CodegenErrorKind::InvalidSourceSignature("a mutable receiver requires writable storage".into()),
