@@ -171,7 +171,14 @@ struct DeclaredExport {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum GlobOrigin { ImplicitPrelude, Written }
+enum GlobOrigin { ImplicitPrelude, ImplicitSiblings, Written }
+
+impl GlobOrigin {
+    // The single-file driver adds a private sibling glob to approximate
+    // unit compilation. It cannot compete with a written import. The
+    // implicit language prelude is the last resort in either namespace.
+    const LOOKUP: [Self; 3] = [Self::Written, Self::ImplicitSiblings, Self::ImplicitPrelude];
+}
 
 impl ModuleExports {
     fn mount_glob(&mut self, path: WrittenMountPath, origin: GlobOrigin) {
@@ -765,9 +772,11 @@ impl VbcCodegen {
                         if mount.visibility.is_public() {
                             exports.globs.insert(path.clone());
                         }
-                        let origin = if mount.span.is_empty()
-                            && path.0.as_str() == verum_ast::prelude::IMPLICIT_PRELUDE
-                        { GlobOrigin::ImplicitPrelude } else { GlobOrigin::Written };
+                        let origin = match (mount.span.is_empty(), path.0.as_str()) {
+                            (true, verum_ast::prelude::IMPLICIT_PRELUDE) => GlobOrigin::ImplicitPrelude,
+                            (true, "super") => GlobOrigin::ImplicitSiblings,
+                            _ => GlobOrigin::Written,
+                        };
                         exports.mount_glob(path, origin);
                     }
                     if !mount.visibility.is_public() {
@@ -1082,30 +1091,28 @@ impl VbcCodegen {
             .modules
             .get(scope)?
             .lexical_globs;
-        let mut found = None;
-        let mut inaccessible = false;
-        let mut unresolved = false;
-        for root in roots.keys() {
-            let path = format!("{}.{name}", root.select(self, scope));
-            let candidates = self.source_export_candidates_in(&path, Some(scope), Some(DeclarationNamespace::Type));
-            inaccessible |= candidates.inaccessible || candidates.unresolved;
-            unresolved |= candidates.unresolved;
-            if candidates.declarations.is_empty() || candidates.only_values() {
-                continue;
+        for rank in GlobOrigin::LOOKUP {
+            let mut found = None;
+            let mut inaccessible = false;
+            for (root, origin) in roots {
+                if *origin != rank { continue; }
+                let path = format!("{}.{name}", root.select(self, scope));
+                let candidates = self.source_export_candidates_in(&path, Some(scope), Some(DeclarationNamespace::Type));
+                if candidates.unresolved { return Some(None); }
+                inaccessible |= candidates.inaccessible;
+                if candidates.declarations.is_empty() || candidates.only_values() {
+                    continue;
+                }
+                let Some(nominal) = candidates.nominal() else { return Some(None); };
+                if found.as_ref().is_some_and(|other| other != nominal) {
+                    return Some(None);
+                }
+                found = Some(nominal.clone());
             }
-            let Some(nominal) = candidates.nominal() else {
-                return Some(None);
-            };
-            if found.as_ref().is_some_and(|other| other != nominal) {
-                return Some(None);
-            }
-            found = Some(nominal.clone());
+            // Only a genuinely absent name can fall through to a lower rank.
+            if found.is_some() || inaccessible { return Some(found); }
         }
-        if unresolved { return Some(None); }
-        match found {
-            Some(canonical) => Some(Some(canonical)),
-            None => inaccessible.then_some(None),
-        }
+        None
     }
 
     pub(super) fn source_export_type_id(
@@ -1397,7 +1404,7 @@ impl VbcCodegen {
         }) {
             return results;
         }
-        for rank in [GlobOrigin::Written, GlobOrigin::ImplicitPrelude] {
+        for rank in GlobOrigin::LOOKUP {
             for (root, origin) in &scope.lexical_globs {
                 if *origin != rank {
                     continue;
@@ -1431,7 +1438,7 @@ impl VbcCodegen {
             super::CodegenErrorKind::InvalidSourceMount(vec![
                 format!("{reason} wildcard value `{name}` in `{owner}`")
             ]));
-        for rank in [GlobOrigin::Written, GlobOrigin::ImplicitPrelude] {
+        for rank in GlobOrigin::LOOKUP {
             let mut found = BTreeMap::<String, BTreeSet<DeclarationCategory>>::new();
             let mut inaccessible = false;
             for (root, origin) in &scope.lexical_globs {

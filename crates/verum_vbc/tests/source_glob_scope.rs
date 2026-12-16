@@ -207,3 +207,49 @@ fn inherited_bodies_resolve_globbed_callables_in_the_protocols_lexical_scope() {
         }
     }
 }
+
+#[test]
+fn written_globs_select_nominal_owners_before_synthetic_siblings_and_prelude() {
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
+    write(root, "mod.vr", "module core;");
+    write(root, "prelude/mod.vr", "module core.prelude; public type Token is { ambient: Int };");
+    write(root, "catalog/mod.vr", "module core.catalog; public type Token is { serial: Int };");
+    write(root, "hidden/mod.vr", "module core.hidden; private type Token is { secret: Int };");
+    write(root, "group/mod.vr", "module core.group; public mount .entry.Wrapped as Token;");
+    let path = root.join("group/entry.vr");
+    for (mounts, expected) in [
+        ("mount core.catalog.*;", Some(("core.catalog", "Token"))),
+        ("", Some(("core.group.entry", "Wrapped"))),
+        ("mount core.catalog.*; mount super.*; mount core.catalog.Token;", Some(("core.catalog", "Token"))),
+        ("mount super.*; mount core.catalog.*;", None),
+        ("mount core.catalog.*; mount super.*;", None),
+        ("mount core.prelude.*; mount core.catalog.*;", None),
+        ("mount core.hidden.*;", None),
+    ] {
+        let source = format!(
+            "module core.group.entry; {mounts}
+             public type Wrapped is {{ item: Int }};
+             public type Holder is {{ token: Token }};"
+        );
+        fs::write(&path, &source).unwrap();
+        let result = VbcCodegen::with_config(CodegenConfig::new("core.group.entry").with_validation())
+            .compile_module_with_mounts(
+                &Parser::new(&source).parse_module().unwrap(),
+                path.to_str().unwrap(),
+                root.to_str().unwrap(),
+            );
+        let Some((owner, name)) = expected else {
+            let error = result.expect_err("an explicit ambiguity or inaccessible type cannot fall through");
+            assert!(error.to_string().contains("Token"), "{mounts}: {error}");
+            continue;
+        };
+        let module = result.unwrap_or_else(|error| panic!("{mounts}: {error}"));
+        let wire = deserialize_module(&serialize_module(&module).unwrap()).unwrap();
+        let holder = wire.types.iter().find(|ty| wire.get_string(ty.name) == Some("Holder")).unwrap();
+        let id = holder.fields[0].declaration_type.as_ref().unwrap().base_type_id().unwrap();
+        let selected = wire.get_type(id).unwrap();
+        assert_eq!(wire.get_string(selected.name), Some(name), "{mounts}");
+        assert_eq!(selected.origin_module.and_then(|id| wire.get_string(id)), Some(owner), "{mounts}");
+    }
+}
