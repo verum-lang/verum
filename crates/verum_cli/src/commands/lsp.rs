@@ -33,9 +33,12 @@ pub(crate) fn release_library()
             if bytes.is_empty() {
                 return Ok(None);
             }
-            verum_lsp::library_metadata::LibraryMetadata::decode(bytes)
-                .map(Some)
-                .map_err(|error| error.to_string())
+            verum_lsp::library_metadata::LibraryMetadata::decode_with_archive(
+                bytes,
+                Some(verum_compiler::embedded_stdlib_vbc::get_runtime_archive),
+            )
+            .map(Some)
+            .map_err(|error| error.to_string())
         })
         .clone()
         .map_err(CliError::Custom)

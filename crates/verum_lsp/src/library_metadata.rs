@@ -24,13 +24,25 @@ impl LibraryMetadata {
     /// Decode the same sidecar embedded in release compilers. Invalid or
     /// incompatible artifacts are errors, never a source-fallback trigger.
     pub fn decode(bytes: &[u8]) -> Result<Arc<Self>> {
+        Self::decode_with_archive(bytes, None)
+    }
+
+    /// The embedded compiler supplies its immutable VBC archive. A standalone
+    /// declaration sidecar does not establish executable receiver evidence.
+    pub fn decode_with_archive(
+        bytes: &[u8],
+        archive: Option<verum_types::core_metadata::ProjectionArchive>,
+    ) -> Result<Arc<Self>> {
         ensure!(!bytes.is_empty(), "Library metadata is empty");
         ensure!(
             bytes.len() as u64 <= ARTIFACT_LIMIT,
             "Library metadata exceeds size limit"
         );
-        let core = verum_types::core_metadata::decode_metadata(bytes)
+        let mut core = verum_types::core_metadata::decode_metadata(bytes)
             .map_err(|error| anyhow::anyhow!("Invalid or incompatible library metadata: {error}"))?;
+        if let Some(loader) = archive {
+            core.bind_receiver_projections(loader);
+        }
         let mut registry = verum_modules::ModuleRegistry::new();
         for module in verum_types::module_projection::project_modules(&core, None, |_| {
             registry.allocate_id()

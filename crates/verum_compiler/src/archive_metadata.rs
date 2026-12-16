@@ -631,6 +631,8 @@ pub(crate) fn archive_to_core_metadata_raw(archive: &VbcArchive) -> Result<CoreM
         count_constants: OrderedMap::new(),
         synchronous_bodies: OrderedMap::new(),
         receiver_exchanges: OrderedMap::new(),
+        receiver_projections: OrderedMap::new(),
+        receiver_projection_members: List::new(),
     };
 
     // METADATA-DETERMINISM-1 (the live #17-ph2 root): the archive index
@@ -819,6 +821,11 @@ pub(crate) fn archive_to_core_metadata_raw(archive: &VbcArchive) -> Result<CoreM
     attach_declared_methods(&mut meta);
     synchrony.publish(&mut meta);
     exchanges.publish(&mut meta);
+    if !meta.receiver_projections.is_empty() {
+        meta.receiver_projection_members = archive.index.iter()
+            .map(|entry| (Text::from(entry.name.as_str()), entry.content_hash))
+            .collect();
+    }
     verum_types::core_metadata::validate_source_callable_owners(&meta)?;
     Ok(meta)
 }

@@ -17678,7 +17678,20 @@ impl TypeChecker {
                                 && (tc.scoped_receiver_has_no_other_loans(span, parameters, &scoped)?
                                     || tc.scoped_receiver_has_observed_inputs(span, args, parameters.unwrap_or_default(), &scoped)?);
                             let receiver_writes = borrow.map(|(expr, mutable, ty)| (expr, mutable, ty, fields, bounded));
-                            tc.retain_possible_call_writes(span, args, parameters, None, receiver_writes, &scoped)?;
+                            if writes.is_none() && kind == Some(crate::core_metadata::ReceiverKind::SelfMut)
+                                && borrowed_deref_target.is_none()
+                                && let Some(actual) = receiver_type.as_ref()
+                                && let Some((place, true, declared, _, _)) = receiver_writes
+                                && tc.archived_inputs_are_independent(span, actual, receiver, args)
+                            {
+                                // No stored loan can cross between the two places. Still
+                                // invalidate value refinements and check each operand's writes.
+                                tc.retain_possible_call_writes(span, &[], Some(&[]), None,
+                                    Some((place, true, declared, Some(&[]), false)), &scoped)?;
+                                tc.retain_possible_call_writes(span, args, parameters, None, None, &scoped)?;
+                            } else {
+                                tc.retain_possible_call_writes(span, args, parameters, None, receiver_writes, &scoped)?;
+                            }
                         }
                     }
                 }

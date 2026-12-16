@@ -12,6 +12,11 @@ use verum_vbc::{
     instruction::{CbgrSubOpcode, MemSubOpcode},
 };
 
+#[path = "core_metadata_projection.rs"]
+mod projection;
+pub(crate) use projection::FieldAccess;
+pub use projection::{ProjectionArchive, ReceiverProjection};
+
 type Site = (Text, u32, u32, u32);
 
 fn site(owner: &Text, signature: &FunctionDecl) -> Site {
@@ -60,7 +65,7 @@ impl Definition {
         Some(site(&self.owner, self.signature.as_ref()?))
     }
 
-    fn matches(&self, meta: &CoreMetadata, parent: Option<&Text>) -> bool {
+    fn matches_header(&self, meta: &CoreMetadata, parent: Option<&Text>) -> bool {
         let Some(decl) = meta.functions.get(&self.name) else {
             return false;
         };
@@ -81,6 +86,13 @@ impl Definition {
             && decl.contexts.is_empty()
             && ordinary(signature)
             && decl.params.len() == signature.params.len()
+    }
+
+    fn matches(&self, meta: &CoreMetadata, parent: Option<&Text>) -> bool {
+        let Some(signature) = &self.signature else {
+            return false;
+        };
+        self.matches_header(meta, parent)
             && if parent.is_some() {
                 matches!(signature.params.as_slice(),[p] if matches!(p.kind,FunctionParamKind::SelfRefMut))
             } else {
@@ -198,7 +210,7 @@ impl CoreMetadata {
     }
 
     pub(super) fn validate_receiver_exchanges(&self) -> Result<(), Text> {
-        if self.receiver_exchanges.is_empty() {
+        if self.receiver_exchanges.is_empty() && self.receiver_projections.is_empty() {
             return Ok(());
         }
         let mut sites = Map::new();
@@ -213,6 +225,22 @@ impl CoreMetadata {
             for decl in [&row.method, row.dependency()] {
                 if let Some(key) = decl.key() {
                     sites.insert(key, &decl.name);
+                }
+            }
+        }
+        for (key, row) in &self.receiver_projections {
+            if row.method.key().as_ref() != Some(key) || !row.matches(self) {
+                return Err(format!("invalid receiver projection for {}", row.method.name).into());
+            }
+            for decl in row.definitions() {
+                let key = decl
+                    .key()
+                    .ok_or_else(|| Text::from("missing projection source signature"))?;
+                if sites
+                    .insert(key, &decl.name)
+                    .is_some_and(|old| old != &decl.name)
+                {
+                    return Err("ambiguous receiver projection declaration".into());
                 }
             }
         }
@@ -593,6 +621,7 @@ pub struct ArchiveExchanges {
     seen: Set<Text>,
     repeated: Set<Text>,
     candidates: List<ReceiverExchange>,
+    projections: List<ReceiverProjection>,
 }
 
 impl ArchiveExchanges {
@@ -612,6 +641,9 @@ impl ArchiveExchanges {
             }
             if f.id.0 as usize != index {
                 continue;
+            }
+            if let Some(row) = projection::analyze(module, f) {
+                self.projections.push(row);
             }
             let Some((parent, sum, parameters)) = method(module, f) else {
                 continue;
@@ -639,12 +671,21 @@ impl ArchiveExchanges {
     /// direct proof admitted in the first pass. No recursive edges.
     pub fn publish(self, meta: &mut CoreMetadata) {
         meta.receiver_exchanges.clear();
-        if self.candidates.is_empty() {
+        meta.receiver_projections.clear();
+        meta.receiver_projection_members.clear();
+        if self.candidates.is_empty() && self.projections.is_empty() {
             return;
         }
         let mut pending = Map::new();
         for row in &self.candidates {
             for decl in [&row.method, row.dependency()] {
+                if let Some(key) = decl.key() {
+                    pending.insert(key, 0u8);
+                }
+            }
+        }
+        for row in &self.projections {
+            for decl in row.definitions() {
                 if let Some(key) = decl.key() {
                     pending.insert(key, 0u8);
                 }
@@ -666,6 +707,14 @@ impl ArchiveExchanges {
             !self.repeated.contains(&decl.name)
                 && decl.key().is_some_and(|key| pending.get(&key) == Some(&1))
         };
+        for row in self.projections {
+            if row.definitions().all(unique)
+                && row.matches(meta)
+                && let Some(key) = row.method.key()
+            {
+                meta.receiver_projections.insert(key, row);
+            }
+        }
         for direct in [true, false] {
             for row in &self.candidates {
                 if matches!(row.transfer, Transfer::Direct { .. }) != direct

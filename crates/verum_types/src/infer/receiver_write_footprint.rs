@@ -3,6 +3,8 @@
 //! whole exclusive receiver must supply its own checked write footprint.
 #[path = "receiver_write_footprint/reborrow.rs"]
 mod reborrow;
+#[path = "receiver_write_footprint/independent.rs"]
+mod independent;
 #[path = "receiver_write_footprint/slot_borrow.rs"]
 mod slot_borrow;
 #[path = "receiver_write_footprint/sum_reborrow.rs"]

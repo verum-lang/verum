@@ -1679,7 +1679,8 @@ pub(crate) const PRECOMPILE_SCHEMA_VERSION: &str =
     // v115: CoreMetadata47 carries declaration-bound destructive reads.
     // v116: VBC 2.147 carries bounded integer operands and preserves
     // runtime forward borrows. A stale bake can lack both contracts.
-    "v116-bounded-integers-forward-borrows";
+    // v117: CoreMetadata49 carries archive-bound receiver field projections.
+    "v117-receiver-projections";
 
 /// T3: blake3 hash of every `core/**/*.vr` file's content, sorted
 /// by relative path, mixed with [`PRECOMPILE_SCHEMA_VERSION`].

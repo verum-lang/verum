@@ -52,12 +52,14 @@ mod source_signature_wire;
 // Schema 47 retains declaration-owned receiver exchanges proved from VBC.
 // Schema 48 retains private callback aliases that require synchronous capture cleanup.
 // Older descriptors can erase that obligation at an imported installation site.
-pub const CORE_METADATA_VERSION: u32 = 48;
+// Schema 49 records receiver field projections passed to closed static calls.
+pub const CORE_METADATA_VERSION: u32 = 49;
 #[path = "core_metadata_synchronous.rs"]
 mod synchronous;
 #[path = "core_metadata_exchange.rs"]
 mod exchange;
-pub use exchange::{ArchiveExchanges, ReceiverExchange};
+pub use exchange::{ArchiveExchanges, ReceiverExchange, ReceiverProjection, ProjectionArchive};
+pub(crate) use exchange::FieldAccess;
 pub use synchronous::{ArchiveSynchrony, SynchronousBody};
 
 /// Framed sidecars reject stale schemas before decoding their AST payloads.
@@ -640,6 +642,10 @@ pub struct CoreMetadata {
     pub count_constants: OrderedMap<Text, i64>,
     /// Closed destructive reads derived from the actual archive bodies.
     pub receiver_exchanges: OrderedMap<(Text, u32, u32, u32), ReceiverExchange>,
+    /// Exact receiver fields lent to helpers, derived from selected VBC.
+    pub receiver_projections: OrderedMap<(Text, u32, u32, u32), ReceiverProjection>,
+    /// Member identity for each validated module in the archive, in index order.
+    pub receiver_projection_members: List<(Text, u64)>,
     /// Declaration owner and source span to exact, checked archive definition.
     pub synchronous_bodies: OrderedMap<(Text, u32, u32, u32), SynchronousBody>,
 }
