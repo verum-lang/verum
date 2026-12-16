@@ -402,3 +402,69 @@ fn unknown_or_refused_source_bindings_never_acquire_language_authority() {
         assert!(ordinary.contains(expected), "{ordinary}");
     }
 }
+
+#[test]
+fn token_clone_checks_the_literals_imported_alias_in_its_own_scope() {
+    let metadata = verum_compiler::embedded_stdlib_metadata::get_runtime_metadata()
+        .expect("published stdlib metadata");
+    let check = |source: &str| {
+        let mut module = Parser::new(source).parse_module().unwrap();
+        verum_vbc::source::derives::expand_source_derives(&mut module.items, true).unwrap();
+        let mut checker = TypeChecker::with_minimal_context();
+        checker.register_builtins();
+        checker.set_core_metadata(metadata.clone());
+        checker.set_current_module_path("probe.main");
+        let mut errors = List::new();
+        let declarations = checker.with_prepared_module(&module, |checker| {
+            errors.extend(
+                checker
+                    .check_prepared_module_bodies(&module)
+                    .iter()
+                    .map(|e| e.to_diagnostic()),
+            );
+        });
+        errors.extend(declarations.iter().map(|e| e.to_diagnostic()));
+        errors.extend(
+            checker
+                .take_deferred_errors()
+                .iter()
+                .map(|e| e.to_diagnostic()),
+        );
+        errors.extend(
+            checker
+                .diagnostic_sources()
+                .iter()
+                .map(|e| e.to_diagnostic()),
+        );
+        errors
+    };
+    let client = r#"
+        mount core.meta.token.Token;
+        fn main() {
+            let original = Token.ident("label");
+            let copy = original.clone();
+            assert(original.is_ident() && copy.is_ident());
+        }
+    "#;
+    for prefix in ["", "type Bytes is { marker: Int };"] {
+        let errors = check(&format!("{prefix}\n{client}"));
+        assert!(errors.is_empty(), "{prefix}: {errors:?}");
+    }
+    let rejected = check(
+        r#"
+        mount core.base.protocols.Clone;
+        type Payload is { code: Int };
+        @derive(Clone)
+        type Envelope is { value: Payload };
+        fn duplicate(original: Envelope) -> Envelope { original.clone() }
+    "#,
+    );
+    assert!(
+        rejected.iter().any(|error| {
+            error.code() == Some("E405")
+                && error.message().contains("Payload")
+                && error.message().contains("Clone")
+        }),
+        "{rejected:?}"
+    );
+}

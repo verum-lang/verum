@@ -2869,7 +2869,12 @@ impl TypeChecker {
         // So the fix is NOT here. Registration is necessary and not
         // sufficient; lookup is the other half, and until lookup prefers a
         // qualified entry, publishing one does harm.
-        if let Some(simple_desc) = metadata.types.get(&name_text)
+        // A mounted transparent alias owns its target, parameter order and
+        // declaration key. The bare context slot can still hold a language
+        // placeholder or a homonym in the consuming file even when both
+        // archive indices name the same declaration.
+        if !matches!(desc.kind, crate::core_metadata::TypeDescriptorKind::Alias { .. })
+            && let Some(simple_desc) = metadata.types.get(&name_text)
             && Self::metadata_declaring_key(simple_desc) == Self::metadata_declaring_key(&desc)
             && std::mem::discriminant(&simple_desc.kind)
                 == std::mem::discriminant(&desc.kind)

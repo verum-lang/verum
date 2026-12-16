@@ -808,3 +808,65 @@ fn descriptor_only_archives_use_the_representation_field_owner_and_type() {
         }
     }
 }
+
+#[test]
+fn a_retained_alias_uses_its_declared_target_despite_an_ambient_placeholder() {
+    use verum_types::core_metadata::{CoreMetadata, TypeDescriptor, TypeDescriptorKind};
+
+    let mut metadata = CoreMetadata::default();
+    let alias = TypeDescriptor {
+        source_declaration: None,
+        name: "Bytes".into(),
+        module_path: "archive.defining".into(),
+        origin_module_path: None,
+        generic_params: List::new(),
+        kind: TypeDescriptorKind::Alias {
+            target: "Bool".into(),
+        },
+        size: None,
+        alignment: None,
+        methods: List::new(),
+        implements: List::new(),
+        decl_span: None,
+        is_public: true,
+        is_transparent_wrapper: false,
+        resource_discipline: verum_common::ResourceDiscipline::Unrestricted,
+    };
+    // Both archive keys agree. The bare checker slot already holds the
+    // language's byte-sequence placeholder, unrelated to this declaration.
+    for key in ["Bytes", "archive.defining.Bytes"] {
+        metadata.types.insert(key.into(), alias.clone());
+        metadata.type_declaration_order.push(key.into());
+    }
+    add_archive_record(
+        &mut metadata,
+        "archive.surface",
+        "Slot",
+        "flag",
+        "Bytes",
+        true,
+    );
+    metadata
+        .declaration_type_bindings
+        .entry("archive.surface".into())
+        .or_default()
+        .insert("Bytes".into(), Some("archive.defining.Bytes".into()));
+
+    for eager in [false, true] {
+        for (result, accepted) in [("Bool", true), ("Int", false)] {
+            let source = format!(
+                "mount archive.surface.Slot; fn inspect(slot:Slot)->{result} {{slot.flag}}"
+            );
+            let errors = check(
+                &mut archive_checker(metadata.clone(), eager),
+                "realm.client",
+                &[("realm.client", source.as_str())],
+            );
+            assert_eq!(
+                errors.is_empty(),
+                accepted,
+                "eager={eager} {result}: {errors:?}"
+            );
+        }
+    }
+}
