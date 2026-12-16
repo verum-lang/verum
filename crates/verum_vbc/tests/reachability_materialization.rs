@@ -263,3 +263,176 @@ fn virtual_call_follows_the_selected_slot_even_for_unconstructed_receivers() {
     assert!(!reach.reachable_ids.contains(&4), "unrelated protocol");
     assert!(!reach.reachable_ids.contains(&5), "unrelated method slot");
 }
+
+// T5381: two implementation modules may extend the same scalar. Neither
+// declaration is a reason to instantiate the same method on a different type.
+fn scalar_extensions() -> VbcModule {
+    use verum_fast_parser::Parser;
+    use verum_vbc::codegen::VbcCodegen;
+    let source = r#"
+        module one { implement Int { public fn adjust(self) -> Int { self } } }
+        module two { implement Int { fn adjust(&self) -> Int { *self } } }
+        module wide {
+            fn bounded<T>(x: T) -> T { @intrinsic("saturating_add", x, x) }
+            implement Int128 { public fn adjust(self) -> Int128 { bounded(self) } }
+            implement UInt128 { public fn adjust(self) -> UInt128 { bounded(self) } }
+        }
+        fn main() -> Int { 0 }
+    "#;
+    let ast = Parser::new(source).parse_module().unwrap();
+    let mut image = VbcCodegen::new().compile_module(&ast).unwrap();
+    let method = image.intern_string("Int.adjust");
+    let entry = image.find_function_by_name("main").unwrap();
+    let body = [
+        Instruction::LoadI {
+            dst: Reg(0),
+            value: 7,
+        },
+        Instruction::CallM {
+            dst: Reg(1),
+            receiver: Reg(0),
+            method_id: method.0,
+            args: RegRange {
+                start: Reg(0),
+                count: 0,
+            },
+        },
+        Instruction::Ret { value: Reg(1) },
+    ];
+    let offset = image.bytecode.len();
+    let length = verum_vbc::bytecode::encode_instructions_with_fixup(&body, &mut image.bytecode);
+    let main = image.get_function_mut(entry).unwrap();
+    main.bytecode_offset = offset as u32;
+    main.bytecode_length = length as u32;
+    main.register_count = 2;
+    main.instructions = Some(body.into());
+    image
+}
+
+#[test]
+fn ambiguous_scalar_dispatch_retains_both_declarations_and_only_live_specializations() {
+    use verum_vbc::module::Constant;
+    use verum_vbc::mono::program_instantiations;
+
+    let source = scalar_extensions();
+    let bytes = verum_vbc::serialize::serialize_module(&source).unwrap();
+    let decoded = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+    for mut image in [source, decoded] {
+        let id = |name| image.find_function_by_name(name).unwrap();
+        let a = id("one.Int.adjust");
+        let b = id("two.Int.adjust");
+        let signed = id("wide.Int128.adjust");
+        let unsigned = id("wide.UInt128.adjust");
+        let generic = id("wide.bounded");
+        assert!(image.source_instance_method("Int.adjust", 0).is_none());
+        let live = reachability::analyze(&image).unwrap();
+        for expected in [a, b] {
+            assert!(live.reachable_ids.contains(&expected.0));
+        }
+        for dead in [signed, unsigned] {
+            assert!(!live.reachable_ids.contains(&dead.0));
+        }
+        assert!(!live.called_method_names.contains("adjust"));
+        let graph = program_instantiations(&image, None).unwrap();
+        assert!(graph.get_instantiations(generic).is_none());
+
+        // The function reference is an independent root. Its unsupported
+        // arithmetic remains visible with the exact signed 128-bit witness.
+        image.constants.push(Constant::Function(signed));
+        let live = reachability::analyze(&image).unwrap();
+        assert!(live.reachable_ids.contains(&signed.0));
+        assert!(!live.reachable_ids.contains(&unsigned.0));
+        let graph = program_instantiations(&image, None).unwrap();
+        assert!(graph.contains(generic, &[TypeRef::Concrete(TypeId::I128)]));
+        assert!(!graph.contains(generic, &[TypeRef::Concrete(TypeId::U128)]));
+    }
+}
+
+#[test]
+fn ambiguous_scalar_dispatch_with_unresolved_evidence_stays_conservative() {
+    let mut image = scalar_extensions();
+    let id = image.find_function_by_name("main").unwrap();
+    let first = image.find_function_by_name("wide.Int128.adjust").unwrap();
+    let other = image.find_function_by_name("wide.UInt128.adjust").unwrap();
+    let second = image.find_function_by_name("two.Int.adjust").unwrap();
+    let mut conflict = image.clone();
+    conflict.get_function_mut(second).unwrap().parent_type = Some(TypeId::U128);
+    assert!(conflict.scalar_instance_method("Int.adjust", 0).is_none());
+    let live = reachability::analyze(&conflict).unwrap();
+    assert!(live.called_method_names.contains("adjust"));
+    assert!(live.reachable_ids.contains(&first.0));
+    assert!(live.reachable_ids.contains(&other.0));
+
+    let body = image
+        .get_function_mut(id)
+        .unwrap()
+        .instructions
+        .as_mut()
+        .unwrap();
+    body.insert(
+        1,
+        Instruction::BindMethodReceiver {
+            type_ref: TypeRef::Generic(verum_vbc::types::TypeParamId(0)),
+        },
+    );
+    let live = reachability::analyze(&image).unwrap();
+    assert!(live.called_method_names.contains("adjust"));
+    for wide in [first, other] {
+        assert!(live.reachable_ids.contains(&wide.0));
+    }
+}
+
+#[test]
+fn a_witnessed_generic_method_retains_its_declaration_before_specialization() {
+    use verum_fast_parser::Parser;
+    use verum_vbc::codegen::VbcCodegen;
+    let source = r#"
+        type Slot<T> is { item: T };
+        implement<T> Slot<T> { fn fetch(self) -> T { self.item } }
+        type Other is { item: Int };
+        implement Other { fn fetch(self) -> Int { self.item } }
+        fn read(slot: Slot<Int>) -> Int { slot.fetch() }
+    "#;
+    let ast = Parser::new(source).parse_module().unwrap();
+    let mut image = VbcCodegen::new().compile_module(&ast).unwrap();
+    let caller = image.find_function_by_name("read").unwrap();
+    let generic = image.find_function_by_name("Slot.fetch").unwrap();
+    let unrelated = image.find_function_by_name("Other.fetch").unwrap();
+    let method = image.intern_string("Slot.fetch");
+    let actual = TypeRef::Concrete(TypeId::INT);
+    let selected = image
+        .witnessed_source_method(method, 0, std::slice::from_ref(&actual))
+        .unwrap()
+        .unwrap();
+    assert_eq!(selected.0, generic);
+    assert!(
+        image
+            .specialized_function_id(generic, &selected.1)
+            .is_none()
+    );
+
+    for (ty, exact) in [
+        (actual, true),
+        (TypeRef::Generic(verum_vbc::types::TypeParamId(0)), false),
+    ] {
+        image.get_function_mut(caller).unwrap().instructions = Some(vec![
+            Instruction::SetCallWitness {
+                type_args: vec![ty],
+            },
+            Instruction::CallM {
+                dst: Reg(1),
+                receiver: Reg(0),
+                method_id: method.0,
+                args: RegRange {
+                    start: Reg(0),
+                    count: 0,
+                },
+            },
+            Instruction::Ret { value: Reg(1) },
+        ]);
+        let live = reachability::analyze_with_roots(&image, &[caller.0]).unwrap();
+        assert!(live.reachable_ids.contains(&generic.0));
+        assert_eq!(live.reachable_ids.contains(&unrelated.0), !exact);
+        assert_eq!(live.called_method_names.contains("fetch"), !exact);
+    }
+}

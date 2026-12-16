@@ -1827,6 +1827,17 @@ impl VbcModule {
     /// Identify an exact source-owned instance before name-based native
     /// dispatch. Reachability uses the same receiver and arity evidence.
     pub fn source_instance_method(&self, selector: &str, argc: u8) -> Option<FunctionId> {
+        let candidates = self.source_instance_bodies(selector, argc)?;
+        let [id] = candidates.as_slice() else { return None };
+        Some(*id)
+    }
+
+    /// A short scalar selector may identify the receiver without selecting a
+    /// unique implementation. Reachability needs the entire proven set. A
+    /// direct call still requires exactly one declaration.
+    pub(crate) fn source_instance_bodies(
+        &self, selector: &str, argc: u8,
+    ) -> Option<SmallVec<[FunctionId; 2]>> {
         self.find_function_by_name(selector)
             .and_then(|id| self.get_function(id))
             .filter(|target| {
@@ -1841,16 +1852,24 @@ impl VbcModule {
                         self.get_string(parameter.name) == Some("self")
                     })
             })
-            .map(|target| target.id)
-            .or_else(|| self.scalar_instance_method(selector, argc))
+            .map(|target| smallvec::smallvec![target.id])
+            .or_else(|| self.scalar_instance_bodies(selector, argc))
     }
 
     /// Resolve a source instance method encoded with the short spelling of a scalar.
     /// A competing declaration requires an exact selector from the producer.
     pub fn scalar_instance_method(&self, selector: &str, argc: u8) -> Option<FunctionId> {
+        let candidates = self.scalar_instance_bodies(selector, argc)?;
+        let [id] = candidates.as_slice() else { return None };
+        Some(*id)
+    }
+
+    fn scalar_instance_bodies(
+        &self, selector: &str, argc: u8,
+    ) -> Option<SmallVec<[FunctionId; 2]>> {
         let (owner, member) = selector.split_once('.')?;
         let scalar = TypeId::from_well_known_scalar_name(owner)?;
-        let mut candidates = self.functions_with_suffix(selector).filter(|(_, function, name)| {
+        let candidates = self.functions_with_suffix(selector).filter(|(_, function, name)| {
             let origin = function.origin_module.and_then(|id| self.get_string(id));
             let declared_member = function.declaration_identity.as_ref()
                 .filter(|identity| identity.lexical_parent.is_none())
@@ -1861,11 +1880,19 @@ impl VbcModule {
                 && function.source_signature.as_ref().is_some_and(|declaration| declaration.is_method())
                 && function.params.len() == usize::from(argc) + 1
         });
-        let (id, function, _) = candidates.next()?;
-        (candidates.next().is_none()
-            && function.parent_type == Some(scalar)
-            && function.source_receiver == Some(TypeRef::Concrete(scalar))
-            && function.type_params.is_empty()).then_some(id)
+        let mut bodies = SmallVec::new();
+        for (id, function, _) in candidates {
+            // Conflicting evidence invalidates the whole set. Never drop one
+            // competitor to make a different declaration appear unique.
+            if function.parent_type != Some(scalar)
+                || function.source_receiver != Some(TypeRef::Concrete(scalar))
+                || !function.type_params.is_empty()
+            {
+                return None;
+            }
+            bodies.push(id);
+        }
+        (!bodies.is_empty()).then_some(bodies)
     }
 
     /// A call witness identifies generic arguments. The complete source selector

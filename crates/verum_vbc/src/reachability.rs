@@ -12,8 +12,9 @@
 //!  ids are chased through `external_function_names` the same way
 //!  the runtime does (exact name first).
 //!  * A concrete call witness and an exact source selector can identify
-//!  one already emitted body. Without this evidence, method dispatch
-//!  retains every function matching the bare method name. A
+//!  one already emitted body. A short scalar selector with several
+//!  proven implementations retains all of them. Without receiver evidence,
+//!  dispatch retains every function matching the bare method name. A
 //!  candidate's declared parent identifies its implementation, not whether
 //!  a receiver can arrive through a parameter, foreign call, or stored value.
 //!  Absence of `New`/`NewG` cannot exclude that candidate. A constructed type
@@ -273,8 +274,10 @@ pub(crate) fn analyze_body_roots<'a>(
                 }
                 Instruction::CallM { method_id, .. } => {
                     let method = crate::types::StringId(*method_id);
-                    if let Some(id) = crate::mono::exact_method_body(module, instrs, index) {
-                        push(id.0, out, queue);
+                    if let Some(targets) = crate::mono::closed_method_bodies(module, instrs, index) {
+                        for id in targets {
+                            push(id.0, out, queue);
+                        }
                         continue;
                     }
                     if let Some(name) = module.strings.get(method) {

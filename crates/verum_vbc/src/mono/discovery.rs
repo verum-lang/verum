@@ -442,9 +442,9 @@ pub(super) fn bound_method_call(
 
 /// Reuse discovery's declaration and sidecar rules for executable edges.
 /// A dispatch through an object remains open even with a single local owner.
-pub(crate) fn exact_method_body(
+pub(crate) fn closed_method_bodies(
     module: &VbcModule, instructions: &[Instruction], index: usize,
-) -> Option<FunctionId> {
+) -> Option<smallvec::SmallVec<[FunctionId; 2]>> {
     let call @ Instruction::CallM { method_id, args, .. } = instructions.get(index)? else {
         return None;
     };
@@ -462,7 +462,7 @@ pub(crate) fn exact_method_body(
             if !selector.contains('.') || selector.starts_with("dyn:") {
                 return None;
             }
-            return module.source_instance_method(selector, args.count);
+            return module.source_instance_bodies(selector, args.count);
         }
     };
     let witness = prefix?;
@@ -473,13 +473,29 @@ pub(crate) fn exact_method_body(
     let previous = index.checked_sub(2).and_then(|i| instructions.get(i));
     let targets = bound_method_call(module, previous, witness, Some(call)).ok()?;
     let [(generic, arguments)] = targets.as_slice() else { return None };
-    let id = module.specialized_function_id(*generic, arguments)?;
+    let Some(id) = module.specialized_function_id(*generic, arguments) else {
+        // Discovery precedes specialization. A complete source selector
+        // and concrete witness already establish which generic declaration
+        // to visit. The CallM itself still requests its concrete body.
+        // A missing or non-unique body for an existing receipt is not
+        // evidence for narrowing a runtime dispatch.
+        if matches!(witness, Instruction::SetCallWitness { .. })
+            && !module.get_string(method)?.starts_with("dyn:")
+            && !arguments.is_empty()
+            && module.get_function(*generic)?.has_definition()
+            && !module.specializations.iter().any(|entry|
+                entry.generic_fn == *generic && entry.type_args == *arguments)
+        {
+            return Some(smallvec::smallvec![*generic]);
+        }
+        return None;
+    };
     let target = module.get_function(id)?;
     if target.params.len() == usize::from(args.count) {
-        return Some(id);
+        return Some(smallvec::smallvec![id]);
     }
     let name = module.get_string(target.name)?;
-    (module.source_instance_method(name, args.count) == Some(id)).then_some(id)
+    (module.source_instance_method(name, args.count) == Some(id)).then(|| smallvec::smallvec![id])
 }
 
 /// Destruction can call generic user glue even though it has no CallG operand.
