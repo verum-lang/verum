@@ -52,14 +52,16 @@ mount core.math.constants.TAU;
 // which principle 2 — no magic, every dependency explicit — forbids
 // twice over.
 mount core.context.random.{Random};
-mount super.elementary.{sqrt, exp, log, sin, cos, abs};
 mount core.random.deterministic.{RandomKey};
 mount super.gpu.{ComputeDevice, DeviceId, DeviceInfo};
 mount super.complex.Complex;
 // Mounted rather than inherited: the prelude used to publish math's
 // 28 names into every file, which §4ter forbids — the language does
 // not name `sqrt` or Euler's number.
-mount core.math.elementary.{pow};
+// Keep scalar calls distinct from the public tensor operations below.
+mount core.math.elementary.{
+    sqrt as scalar_sqrt, cos as scalar_cos, exp as scalar_exp, log as scalar_log, pow
+};
 
 // =============================================================================
 // Data Types
@@ -742,7 +744,8 @@ implement<T: RealField> TensorView<T> {
             strides_list.push(*st);
         }
         TensorView {
-            base: base.clone(),
+            // A handle value copy retains the kernel storage and copies its metadata.
+            base: *base,
             offset,
             shape: shape_list,
             strides: strides_list,
@@ -760,7 +763,7 @@ implement<T: RealField> TensorView<T> {
         new_strides.swap(n - 1, n - 2);
 
         TensorView {
-            base: self.base.clone(),
+            base: self.base,
             offset: self.offset,
             shape: new_shape,
             strides: new_strides,
@@ -780,7 +783,7 @@ implement<T: RealField> TensorView<T> {
         }
 
         TensorView {
-            base: self.base.clone(),
+            base: self.base,
             offset: self.offset,
             shape: new_shape,
             strides: new_strides,
@@ -1637,7 +1640,7 @@ public fn scaled_dot_product_attention<T: RealField>(
 // Helper: standard 1/sqrt(d) attention scale.
 // #74 Tier B — pure scalar arithmetic, no tensor ops.
 public fn attention_scale<T: RealField>(d_k: USize) -> T {
-    let denom: Float = sqrt(d_k as Float);
+    let denom: Float = scalar_sqrt(d_k as Float);
     (1.0 / denom) as T
 }
 
@@ -1662,7 +1665,7 @@ public fn dropout_inference<T: RealField>(x: &DynTensor<T>, _rate: Float) -> Dyn
 public fn glorot_uniform<T: RealField>(shape: &[USize], fan_in: USize, fan_out: USize) -> DynTensor<T>
     using [Random, ComputeDevice]
 {
-    let a: Float = sqrt(6.0 / ((fan_in + fan_out) as Float));
+    let a: Float = scalar_sqrt(6.0 / ((fan_in + fan_out) as Float));
     let u01 = rand<T>(shape);
     // Map [0, 1) -> [-a, a)
     let scaled = mul_scalar(&u01, (2.0 * a) as T);
@@ -1677,7 +1680,7 @@ public fn glorot_uniform<T: RealField>(shape: &[USize], fan_in: USize, fan_out: 
 public fn he_uniform<T: RealField>(shape: &[USize], fan_in: USize) -> DynTensor<T>
     using [Random, ComputeDevice]
 {
-    let a: Float = sqrt(6.0 / (fan_in as Float));
+    let a: Float = scalar_sqrt(6.0 / (fan_in as Float));
     let u01 = rand<T>(shape);
     let scaled = mul_scalar(&u01, (2.0 * a) as T);
     sub_scalar(&scaled, a as T)
@@ -1690,7 +1693,7 @@ public fn he_uniform<T: RealField>(shape: &[USize], fan_in: USize) -> DynTensor<
 public fn glorot_normal<T: RealField>(shape: &[USize], fan_in: USize, fan_out: USize) -> DynTensor<T>
     using [Random, ComputeDevice]
 {
-    let sigma: Float = sqrt(2.0 / ((fan_in + fan_out) as Float));
+    let sigma: Float = scalar_sqrt(2.0 / ((fan_in + fan_out) as Float));
     let z = randn<T>(shape);
     mul_scalar(&z, sigma as T)
 }
@@ -1701,7 +1704,7 @@ public fn glorot_normal<T: RealField>(shape: &[USize], fan_in: USize, fan_out: U
 public fn he_normal<T: RealField>(shape: &[USize], fan_in: USize) -> DynTensor<T>
     using [Random, ComputeDevice]
 {
-    let sigma: Float = sqrt(2.0 / (fan_in as Float));
+    let sigma: Float = scalar_sqrt(2.0 / (fan_in as Float));
     let z = randn<T>(shape);
     mul_scalar(&z, sigma as T)
 }
@@ -1717,7 +1720,7 @@ public fn cosine_lr_schedule(t: USize, total: USize, lr_min: Float, lr_max: Floa
         return lr_max;
     }
     let progress: Float = (t as Float) / (total as Float);
-    let cos_term: Float = cos(3.14159265358979 * progress);
+    let cos_term: Float = scalar_cos(3.14159265358979 * progress);
     lr_min + (lr_max - lr_min) * 0.5 * (1.0 + cos_term)
 }
 
@@ -1756,7 +1759,7 @@ public fn step_lr_schedule(t: USize, step_size: USize, lr_max: Float, gamma: Flo
 // Exponential learning-rate decay: `lr_max * exp(-decay_rate * t)`.
 // #74 Tier B — smooth continuous decay. `decay_rate > 0`.
 public fn exponential_lr_schedule(t: USize, lr_max: Float, decay_rate: Float) -> Float {
-    lr_max * exp(-decay_rate * (t as Float))
+    lr_max * scalar_exp(-decay_rate * (t as Float))
 }
 
 // Softmax along axis
@@ -1912,7 +1915,7 @@ public fn sample_variance<T: RealField>(x: &DynTensor<T>) -> T {
 // #74 Tier B — sqrt(sample_variance(x)).
 public fn sample_std_dev<T: RealField>(x: &DynTensor<T>) -> T {
     let v: Float = sample_variance(x) as Float;
-    sqrt(v) as T
+    scalar_sqrt(v) as T
 }
 
 // Cumulative sum along axis: `out[i] = sum(x[..=i])` along `axis`.
@@ -2059,7 +2062,7 @@ public fn std_dev_axis<T: RealField>(x: &DynTensor<T>, axis: ISize) -> DynTensor
 // `square` + `mean` + `sqrt`.
 public fn rms<T: RealField>(x: &DynTensor<T>) -> T {
     let m: Float = mean(&square(x)) as Float;
-    sqrt(m) as T
+    scalar_sqrt(m) as T
 }
 
 // L1 normalisation: x / sum(|x|).
@@ -2079,7 +2082,7 @@ public fn l1_normalize<T: RealField>(x: &DynTensor<T>) -> DynTensor<T> {
 // + apply per-row.
 public fn l2_normalize<T: RealField>(x: &DynTensor<T>) -> DynTensor<T> {
     let sq_sum: Float = sum(&square(x)) as Float;
-    let n: T = sqrt(sq_sum) as T;
+    let n: T = scalar_sqrt(sq_sum) as T;
     div_scalar(x, n)
 }
 
@@ -2113,7 +2116,7 @@ public fn sum_squared_error<T: RealField>(pred: &DynTensor<T>, target: &DynTenso
 // #74 Tier B — same units as the inputs, unlike raw MSE.
 public fn rmse<T: RealField>(pred: &DynTensor<T>, target: &DynTensor<T>) -> T {
     let m: Float = mean_squared_error(pred, target) as Float;
-    sqrt(m) as T
+    scalar_sqrt(m) as T
 }
 
 // Cosine similarity between two 1-D tensors: dot(a, b) / (||a||_2 * ||b||_2).
@@ -2125,7 +2128,7 @@ public fn cosine_similarity<T: RealField>(a: &DynTensor<T>, b: &DynTensor<T>) ->
     let dot_ab = tensor_dot(a, b);
     let norm_a: Float = sum(&square(a)) as Float;
     let norm_b: Float = sum(&square(b)) as Float;
-    let denom: T = (sqrt(norm_a) * sqrt(norm_b)) as T;
+    let denom: T = (scalar_sqrt(norm_a) * scalar_sqrt(norm_b)) as T;
     dot_ab / denom
 }
 
@@ -2133,7 +2136,7 @@ public fn cosine_similarity<T: RealField>(a: &DynTensor<T>, b: &DynTensor<T>) ->
 // #74 Tier B — composes `square_diff` + `sum` + `sqrt`.
 public fn euclidean_distance<T: RealField>(a: &DynTensor<T>, b: &DynTensor<T>) -> T {
     let s: Float = sum(&square_diff(a, b)) as Float;
-    sqrt(s) as T
+    scalar_sqrt(s) as T
 }
 
 // Manhattan (L1) distance: sum(|a - b|).
@@ -3078,7 +3081,7 @@ public fn tensor_dot<T: RealField>(a: &DynTensor<T>, b: &DynTensor<T>) -> T {
 // Vector norm
 public fn norm<T: RealField>(x: &DynTensor<T>, ord: Float) -> T {
     if ord == 2.0 {
-        sqrt(sum(&square(x)) as Float) as T
+        scalar_sqrt(sum(&square(x)) as Float) as T
     } else if ord == 1.0 {
         scalar_reduction(&tensor_abs(x), ReduceOp.Sum) as T
     } else if ord == Float.INFINITY {
@@ -3087,7 +3090,7 @@ public fn norm<T: RealField>(x: &DynTensor<T>, ord: Float) -> T {
         let abs_x = tensor_abs(x);
         let powered = tensor_pow(&abs_x, &full_like(x, ord as T));
         let total = sum(&powered) as Float;
-        exp(log(total) / ord) as T
+        scalar_exp(scalar_log(total) / ord) as T
     }
 }
 
@@ -3412,7 +3415,7 @@ public fn global_max_pool<T: RealField>(input: &DynTensor<T>) -> DynTensor<T> {
 /// If the current norm <= `max_norm`, returns `g` unchanged.
 public fn clip_grad_norm<T: RealField>(g: &DynTensor<T>, max_norm: T) -> DynTensor<T> {
     let n_sq: Float = sum(&square(g)) as Float;
-    let cur_norm: T = sqrt(n_sq) as T;
+    let cur_norm: T = scalar_sqrt(n_sq) as T;
     if cur_norm <= max_norm {
         return g.clone();
     }

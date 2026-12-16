@@ -276,6 +276,11 @@ fn main() {
 /// negligible cost.
 #[cfg(test)]
 fn compile_stdlib_file(path: &str) -> Result<(), String> {
+    compile_stdlib_module(path).map(drop)
+}
+
+#[cfg(test)]
+fn compile_stdlib_module(path: &str) -> Result<crate::VbcModule, String> {
     let source =
         std::fs::read_to_string(path).map_err(|e| format!("Failed to read {}: {}", path, e))?;
 
@@ -296,9 +301,7 @@ fn compile_stdlib_file(path: &str) -> Result<(), String> {
 
     codegen
         .compile_module_with_mounts(&module, path, &core_root)
-        .map_err(|e| format!("Codegen error in {}: {}", path, e))?;
-
-    Ok(())
+        .map_err(|e| format!("Codegen error in {}: {}", path, e))
 }
 
 /// Walk up from `path`'s directory until a directory whose final
@@ -1341,9 +1344,41 @@ fn test_compile_stdlib_math_linalg() {
 /// Tests compilation of core/math/tensor.vr
 #[test]
 fn test_compile_stdlib_math_tensor() {
+    use crate::{Instruction, types::TypeRef};
+
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../core/math/tensor.vr");
-    if std::path::Path::new(path).exists() {
-        compile_stdlib_file(path).expect("Failed to compile math/tensor.vr");
+    let module = compile_stdlib_module(path).expect("Failed to compile math/tensor.vr");
+    let handle = module
+        .types
+        .iter()
+        .find(|ty| {
+            ty.origin_module.and_then(|id| module.get_string(id)) == Some("core.math.tensor")
+                && matches!(
+                    module.get_string(ty.name),
+                    Some("TensorHandle" | "core.math.tensor.TensorHandle")
+                )
+        })
+        .expect("tensor storage handle");
+    for method in ["as_strided", "transpose", "permute"] {
+        let name = format!("core.math.tensor.TensorView.{method}");
+        let entry = module.find_function_by_name(&name).expect(&name);
+        let code = module
+            .get_function(entry)
+            .unwrap()
+            .instructions
+            .as_ref()
+            .unwrap();
+        // The view's first field owns a typed handle copy, including the
+        // retain for the kernel allocation. A borrowed register cannot escape.
+        assert!(
+            code.windows(2).any(|pair| {
+                matches!(pair, [
+                    Instruction::CloneTyped { dst, type_ref: TypeRef::Concrete(id), .. },
+                    Instruction::SetF { field_idx: 0, value, .. }
+                ] if *id == handle.id && dst == value)
+            }),
+            "{name} must own its base"
+        );
     }
 }
 

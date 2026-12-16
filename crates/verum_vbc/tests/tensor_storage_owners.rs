@@ -42,6 +42,27 @@ fn test_module() -> VbcModule {
             assert(@vbc(TENSOR_GET_SCALAR, retained.buffer, 2) == 7.25);
             @vbc(TENSOR_GET_SCALAR, changed, 2)
         }
+        type Window is { base: Envelope };
+        fn borrowed_window(base: &Envelope) -> Window {
+            Window { base: *base }
+        }
+        fn projected_window(source: &Window) -> Window {
+            Window { base: source.base }
+        }
+        fn kept_window() -> Window {
+            let original = made();
+            let first = borrowed_window(&original);
+            let second = projected_window(&first);
+            assert(@vbc(TENSOR_GET_SCALAR, original.buffer, 3) == 7.25);
+            assert(@vbc(TENSOR_GET_SCALAR, first.base.buffer, 3) == 7.25);
+            second
+        }
+        fn through_windows() -> Float {
+            let retained = kept_window();
+            let changed: TensorStorage = @vbc(TENSOR_SET_SCALAR, retained.base.buffer, 2, -3.5);
+            assert(@vbc(TENSOR_GET_SCALAR, retained.base.buffer, 2) == 7.25);
+            @vbc(TENSOR_GET_SCALAR, changed, 2)
+        }
         fn fabricated() {
             let impostor: TensorStorage = TensorStorage {};
             let copied = impostor;
@@ -129,6 +150,7 @@ fn copies_outlive_the_creator_and_refuse_values_without_kernel_storage() {
         let image = Shared::new(image).into_arc();
         for (name, error) in [
             ("positive", None),
+            ("through_windows", None),
             ("fabricated", Some("kernel-issued tensor storage")),
             ("invalid_dtype", Some("invalid tensor element dtype")),
         ] {
