@@ -1888,6 +1888,12 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             }
         }
 
+        // Program roots and linkage are final. Source reachability includes
+        // same-selector alternatives even when the emitted calls bypass them.
+        if entry_index.is_some() {
+            super::instruction::dispatch_obligation::check_program(&self.module)?;
+        }
+
         // Actual runtime replacements are now complete. Source-call evidence
         // survives only for bodies still matching their emission seal.
         let mut native_calls = self.native_calls.discard_stale(&self.module);

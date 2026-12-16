@@ -37,6 +37,7 @@ use verum_common::well_known_types::type_names as tn;
 
 mod allocation_result;
 mod drop_typed;
+pub(super) mod dispatch_obligation;
 mod heap_slot;
 mod retain_copy;
 mod copy_typed;
@@ -75,6 +76,14 @@ mod inverse_trig;
 /// so the fallthrough is dead code, and not emitting `unreachable` keeps the
 /// rest of the enclosing VBC basic block lowerable into well-formed IR.
 pub(super) fn emit_runtime_abort(ctx: &FunctionContext<'_, '_>, message: &str, name: &str) -> Result<()> {
+    emit_abort_site(ctx, message, name).map(|_| ())
+}
+
+fn emit_abort_site<'ctx>(
+    ctx: &FunctionContext<'_, 'ctx>,
+    message: &str,
+    name: &str,
+) -> Result<verum_llvm::values::CallSiteValue<'ctx>> {
     let message_ptr = ctx.builder().build_global_string_ptr(message, name).or_llvm_err()?;
     let length = ctx.llvm_context().i64_type().const_int(message.len() as u64, false);
     emit_panic_bytes(ctx, message_ptr.as_pointer_value(), length)
@@ -95,7 +104,7 @@ fn emit_panic_bytes<'ctx>(
     ctx: &FunctionContext<'_, 'ctx>,
     message: verum_llvm::values::PointerValue<'ctx>,
     length: verum_llvm::values::IntValue<'ctx>,
-) -> Result<()> {
+) -> Result<verum_llvm::values::CallSiteValue<'ctx>> {
     let llvm_ctx = ctx.llvm_context();
     let module = ctx.get_module();
     let builder = ctx.builder();
@@ -126,8 +135,7 @@ fn emit_panic_bytes<'ctx>(
             ],
             "",
         )
-        .or_llvm_err()?;
-    Ok(())
+        .or_llvm_err()
 }
 
 /// Emit a malloc call with null check and OOM abort.
@@ -20856,54 +20864,11 @@ fn lower_call_method<'ctx>(
                     0,
                 );
             }
-            // No candidate anywhere in the module. This used to degrade
-            // to a CONST-ZERO STUB — the register held 0 and execution
-            // continued, which is the wrong-VALUE (not crashing) failure
-            // mode the runtime-type-switch's old default arm shared.
-            // Same soundness rule as there now: never fabricate a
-            // result. The site still registers in the codegen-warn
-            // summary (and hard-errors under VERUM_STRICT_MONO), and at
-            // runtime the call aborts with the method's name instead of
-            // computing garbage. The register is still set (to 0) so the
-            // following — unreachable — IR stays well-formed.
-            let cur_fn = ctx.function_name().as_str().to_string();
-            super::error::record_unresolved_generic_call(
-                &cur_fn,
-                format!(
-                    "CallM method '{}' unresolved at codegen — lowered to a runtime abort",
-                    method_name_str
-                ),
-            );
-            if std::env::var_os("VERUM_AOT_TRACE_CALLM").is_some() {
-                eprintln!(
-                    "[callm]   UNRESOLVED -> runtime abort: method={:?} in fn {}",
-                    method_name_str, cur_fn
-                );
-            }
-            // NAME THE FUNCTION THE ABORT IS IN. Without it the runtime
-            // message says only which METHOD could not be resolved, and
-            // one method is unresolved in many bodies at once — measured
-            // on one programme: `from_iter` unresolved in `Args.collect`,
-            // `ChainIter.collect` and `ChunksIter.collect` simultaneously,
-            // while `Range.collect` and `MappedIter.collect` resolved
-            // fine. Which of them the process actually reached could not
-            // be read off the panic at all, so the question "is this the
-            // body I just fixed?" cost a compile-log cross-reference —
-            // and the compile log is REPLAYED FROM THE OBJECT CACHE
-            // unless that cache is cleared, so the cross-reference could
-            // be answering about a different binary.
-            //
-            // `cur_fn` is already in hand one line above.
-            let abort_msg = format!(
-                "AOT dispatch fault: method '{}' has no compiled candidate in \
-                 this module (in `{}`) — the static resolver could not name \
-                 the call and no `Type.{}` body exists to switch over \
-                 (compiler defect: type-carry / missing monomorphisation). \
-                 Refusing to fabricate a result.",
-                method_name_str, cur_fn, method_name_str
-            );
-            emit_runtime_abort(ctx, &abort_msg, "callm_unresolved_msg")?;
-            ctx.set_register(dst.0, ctx.types().i64_type().const_zero().into());
+            // Static selection, intrinsic lowering and the complete runtime
+            // switch have all failed. Record only this unconditional failure,
+            // never the default arm of a switch with real candidates.
+            dispatch_obligation::emit(ctx, &method_name_str, receiver, args.count)?;
+            ctx.set_register(dst.0, ctx.types().i64_type().get_undef().into());
             return Ok(());
         }
     };

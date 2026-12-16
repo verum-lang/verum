@@ -673,25 +673,15 @@ pub fn check_no_signature_mismatches() -> Result<()> {
 // Unresolved-generic-call diagnostic registry
 // ============================================================================
 //
-// Best-practice compiler diagnostic (fail-fast, actionable): AOT lowering
-// degrades an unresolvable Call target to a const-zero stub so the enclosing
-// function can finish lowering.  That is a graceful *codegen* fallback, but a
-// SILENT one — the stub produces wrong results or a runtime SIGSEGV.  The
-// canonical trigger is a generic function calling a protocol method on a type
-// parameter (`future.poll()` in `future_poll_sync<F: Future>`): the call is
-// emitted as a `dyn:Protocol.method` dispatch token that the interpreter
-// resolves via the runtime protocol registry, but AOT has no concrete target
-// for it unless the call site was monomorphized for the concrete receiver.
-// Recording every such stub and surfacing it (warning by default, hard error
-// under `VERUM_STRICT_MONO=1`) turns a silent-SIGSEGV into a visible, greppable
-// signal — the same registry+strict-gate discipline as the signature-mismatch
-// diagnostic above.
+// This audit covers both missing direct calls and terminal CallM failures.
+// Its conservative VBC reachability tags cannot say which physical fallback
+// was emitted or which bodies survived native selection. The executable
+// CallM gate separately checks actual emitted uses after body replacement.
 
-/// One un-devirtualized/unresolved call that AOT lowering degraded to a
-/// const-zero stub.
+/// One call site whose target could not be resolved during AOT lowering.
 #[derive(Debug, Clone)]
 pub struct UnresolvedGenericCall {
-    /// The enclosing function being lowered when the stub was emitted.
+    /// The enclosing function being lowered when the site was recorded.
     pub caller: String,
     /// What could not be resolved (fn-id, dispatch token, or other detail).
     pub detail: String,
@@ -726,9 +716,7 @@ fn unresolved_generic_call_registry() -> &'static Mutex<Vec<UnresolvedGenericCal
     REGISTRY.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-/// Record an unresolved call that degraded to a const-zero stub during AOT
-/// lowering.  Public so the instruction lowerer (a different module) can
-/// report into the process-global registry.
+/// Record an unresolved call during AOT lowering for the diagnostic reports.
 pub fn record_unresolved_generic_call(caller: &str, detail: String) {
     // Reachability tag (T0103): conservative default is `true` when no
     // walk was installed — the strict gate must never under-count.
@@ -814,28 +802,25 @@ pub fn last_unresolved_counts() -> (usize, usize) {
     )
 }
 
-/// Render the same warning text a cold lowering would have printed,
-/// from counts recovered elsewhere (the cache sidecar). Deliberately
-/// says WHERE the numbers came from: a replayed warning must not read
-/// as a fresh measurement.
-pub fn replayed_unresolved_warning(total: usize, reachable: usize) -> String {
+/// Only the counts survive in the cache, so avoid inferring a fallback
+/// instruction or an execution outcome from the summary.
+fn unresolved_summary(total: usize, reachable: usize) -> String {
     format!(
-        "{} unresolved call(s) degraded to a const-zero stub during AOT \
-         lowering ({} in REACHABLE code) — replayed from the object \
-         cache, which served this binary without re-running lowering. \
-         The binary is the one those counts describe. Set \
-         VERUM_NO_OBJECT_CACHE=1 to re-measure.",
-        total, reachable
+        "{total} unresolved call(s) during AOT lowering \
+         ({reachable} potentially reachable by the conservative VBC walk, {} other sites)",
+        total.saturating_sub(reachable),
     )
 }
 
-/// Drain + surface the unresolved-generic-call stubs.
-///
-/// **Default** (warning): stderr, `Ok(())`.  **Strict** (`VERUM_STRICT_MONO=1`):
-/// hard `LlvmLoweringError::Internal`.  These stubs are the AOT symptom of the
-/// missing generic-monomorphization-context propagation
-/// (VBC-GENERIC-INSTANTIATION): a generic function's protocol-method call on a
-/// type parameter has no concrete AOT target.
+pub fn replayed_unresolved_warning(total: usize, reachable: usize) -> String {
+    format!(
+        "{} — replayed from the object cache without re-running lowering. \
+         Set VERUM_NO_OBJECT_CACHE=1 to re-measure.",
+        unresolved_summary(total, reachable)
+    )
+}
+
+/// Drain the audit. Strict mode uses the conservative VBC reachability tags.
 pub fn check_no_unresolved_generic_calls() -> Result<()> {
     let calls = take_unresolved_generic_calls();
     if calls.is_empty() {
@@ -847,7 +832,6 @@ pub fn check_no_unresolved_generic_calls() -> Result<()> {
         .filter(|c| seen.insert((c.caller.clone(), c.detail.clone())))
         .collect();
     let reachable_count = unique.iter().filter(|c| c.reachable).count();
-    let dead_count = unique.len() - reachable_count;
     // Publish before the message is built: the check drains its
     // registry, so this is the only surviving record of the counts once
     // it returns (T1157).
@@ -879,15 +863,7 @@ pub fn check_no_unresolved_generic_calls() -> Result<()> {
         .map(|n| if n == 0 { usize::MAX } else { n })
         .unwrap_or(15);
     let mut lines: Vec<String> = Vec::with_capacity(max_shown.min(64) + 3);
-    lines.push(format!(
-        "{} unresolved call(s) degraded to a const-zero stub during AOT \
-         lowering ({} in REACHABLE code, {} in dead/unreached baked bodies) \
-         — an unresolved target in reachable code is a wrong-result or \
-         SIGSEGV at runtime:",
-        unique.len(),
-        reachable_count,
-        dead_count
-    ));
+    lines.push(unresolved_summary(unique.len(), reachable_count));
     let mut ordered: Vec<&&UnresolvedGenericCall> = unique.iter().collect();
     ordered.sort_by_key(|c| !c.reachable);
     for c in ordered.iter().take(max_shown) {
@@ -921,13 +897,9 @@ pub fn check_no_unresolved_generic_calls() -> Result<()> {
         ));
     }
     lines.push(
-        "cause: typically a generic function calling a protocol method on a \
-         type parameter (e.g. `future.poll()` in `future_poll_sync<F: Future>`) \
-         emitted as a `dyn:Protocol.method` token with no concrete AOT target — \
-         the call site was not monomorphized for the receiver.  The interpreter \
-         resolves this via the runtime protocol registry; AOT needs \
-         monomorphization-context propagation (VBC-GENERIC-INSTANTIATION).  Set \
-         VERUM_STRICT_MONO=1 to elevate this to a hard error."
+        "Check the selected method body and concrete type arguments. \
+         Unresolved calls can abort execution or return incorrect results. \
+         Set VERUM_STRICT_MONO=1 to reject every potentially reachable site."
             .to_string(),
     );
     let message = lines.join("\n");

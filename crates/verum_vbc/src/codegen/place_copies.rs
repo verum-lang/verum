@@ -124,6 +124,12 @@ impl VbcCodegen {
         {
             return Some(declared.clone());
         }
+        // Both endpoints determine the canonical Range<T>. Preserve that
+        // declaration after emission so a method on the range can select its
+        // actual receiver implementation, including through parentheses.
+        if matches!(expr.kind, ExprKind::Range { start: Some(_), end: Some(_), .. }) {
+            return self.source_expression_declaration(expr, None, depth + 1);
+        }
         if let Some(result) = self.type_property_result(expr) { return Some(result); }
         if let Some(name) = Self::literal_default_type_name(expr)
             && let Some(id) = crate::types::TypeId::from_well_known_scalar_name(&name) {

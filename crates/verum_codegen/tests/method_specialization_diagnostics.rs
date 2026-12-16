@@ -54,3 +54,76 @@ fn missing_witness_names_the_specialized_method_and_the_calling_instruction() {
     }
     assert!(!error.contains("FunctionId(") && !error.contains("TypeId("), "{error}");
 }
+
+/// Model an imported CallM without a bound generic witness. The receiver
+/// declaration and the caller are real serialized VBC, not register guesses.
+fn ordinary_method(selector: &str) -> verum_vbc::VbcModule {
+    use verum_vbc::instruction::{Instruction, Reg, RegRange};
+    let wire = source_image::module(
+        r#"
+        type Cell is { value: Int };
+        fn probe(cell: &Cell) -> Int { cell.value }
+        implement Cell { fn later_value(&self) -> Int { self.value } }
+        fn main() -> Int { let cell = Cell { value: 73 }; probe(&cell) }
+    "#,
+    );
+    let mut module = source_image::specialize(wire);
+    let probe = module.find_function_by_name("probe").unwrap();
+    let method_id = module.strings.intern(selector).0;
+    let body = vec![
+        Instruction::CallM {
+            dst: Reg(1),
+            receiver: Reg(0),
+            method_id,
+            args: RegRange {
+                start: Reg(0),
+                count: 0,
+            },
+        },
+        Instruction::Ret { value: Reg(1) },
+    ];
+    let offset = module.bytecode.len() as u32;
+    let length = verum_vbc::bytecode::encode_instructions_with_fixup(&body, &mut module.bytecode);
+    let caller = module.get_function_mut(probe).unwrap();
+    caller.register_count = caller.register_count.max(2);
+    caller.bytecode_offset = offset;
+    caller.bytecode_length = length as u32;
+    caller.instructions = Some(body);
+    module
+}
+
+#[test]
+fn a_live_method_without_any_dispatch_candidate_refuses_an_executable() {
+    let context = Context::create();
+    let mut lower = VbcToLlvmLowering::new(
+        &context,
+        LoweringConfig::debug("missing-method").with_debug_info(false),
+    );
+    let error = lower
+        .lower_module(&ordinary_method("Cell.unavailable_value"))
+        .expect_err("a known dispatch failure must not reach the linker")
+        .to_string();
+    for detail in [
+        "probe",
+        "VBC instruction 0",
+        "CallM",
+        "Cell.unavailable_value",
+        "receiver r0",
+        "no compiled candidate",
+    ] {
+        assert!(error.contains(detail), "{error}");
+    }
+}
+
+#[test]
+fn candidate_with_a_later_source_body_does_not_refuse_an_executable() {
+    let context = Context::create();
+    let mut lower = VbcToLlvmLowering::new(
+        &context,
+        LoweringConfig::debug("late-method").with_debug_info(false),
+    );
+    lower
+        .lower_module(&ordinary_method("Cell.later_value"))
+        .expect("known later body");
+    lower.module().verify().expect("well-formed dispatch");
+}

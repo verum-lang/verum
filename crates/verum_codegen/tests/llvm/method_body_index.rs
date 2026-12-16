@@ -109,3 +109,62 @@ fn an_already_emitted_llvm_body_does_not_need_a_vbc_descriptor() {
     ));
     assert!(method_will_have_body(function, &vbc, None, "Range.next"));
 }
+
+#[test]
+fn only_an_obligation_reachable_from_a_native_root_is_fatal() {
+    use super::dispatch_obligation::check_program;
+    use verum_llvm::{memory_buffer::MemoryBuffer, module::Linkage};
+    // The marked site lives in an internal recursive component. A separate
+    // unmarked panic in main models a legal runtime rejection.
+    let ir = br#"
+declare void @verum_panic()
+define internal i64 @candidate() {
+    call void @verum_panic() #0
+    %v = call i64 @candidate()
+    ret i64 %v
+}
+define internal i64 @wrapper() {
+    %v = call i64 @candidate()
+    ret i64 %v
+}
+define i64 @main() {
+    call void @verum_panic()
+    ret i64 0
+}
+attributes #0 = { "verum.missing-method"="candidate at instruction 9" }
+"#;
+    let context = Context::create();
+    let module = context
+        .create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(ir, "dispatch"))
+        .unwrap();
+    module.verify().unwrap();
+    check_program(&module).expect("unused recursive component and unmarked panic");
+    module
+        .get_function("wrapper")
+        .unwrap()
+        .set_linkage(Linkage::External);
+    let error = check_program(&module).expect_err("exported wrapper reaches the failed dispatch");
+    assert!(
+        error.to_string().contains("candidate at instruction 9"),
+        "{error}"
+    );
+    let site = module
+        .get_function("candidate")
+        .unwrap()
+        .get_first_basic_block()
+        .unwrap()
+        .get_first_instruction()
+        .unwrap();
+    site.erase_from_basic_block();
+    module.verify().unwrap();
+    check_program(&module).expect("replacement has removed the actual failed site");
+}
+
+#[test]
+fn cached_counts_do_not_invent_a_runtime_result() {
+    let message = crate::llvm::error::replayed_unresolved_warning(7, 2);
+    for detail in ["7 unresolved call(s)", "2 potentially reachable", "5 other sites", "object cache"] {
+        assert!(message.contains(detail), "{message}");
+    }
+    assert!(!message.contains("const-zero"), "{message}");
+}

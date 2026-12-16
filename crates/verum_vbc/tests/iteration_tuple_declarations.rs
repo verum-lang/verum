@@ -272,6 +272,13 @@ const RANGE_CURSORS: &str = concat!(
 );
 
 fn check_conversion(source: &str, symbols: &str, entry: &str, owner: &str, expected_heads: &[&str]) {
+    check_iterator_member(source, symbols, entry, owner, expected_heads, "core.base.iterator.IntoIterator", "into_iter");
+}
+
+fn check_iterator_member(
+    source: &str, symbols: &str, entry: &str, owner: &str, expected_heads: &[&str],
+    protocol_name: &str, method: &str,
+) {
     use verum_ast::{decl::ImplKind, pretty::format_type};
     use verum_vbc::{Instruction, module::qualify_module_name};
 
@@ -284,8 +291,8 @@ fn check_conversion(source: &str, symbols: &str, entry: &str, owner: &str, expec
             let origin = ty.origin_module.and_then(|id| module.get_string(id)).unwrap_or(&module.name);
             qualify_module_name(origin, module.get_string(ty.name).unwrap()) == identity
         }).unwrap();
-        let protocol = declared_type("core.base.iterator.IntoIterator");
-        let member = protocol.variants.iter().find(|v| module.get_string(v.name) == Some("into_iter")).unwrap();
+        let protocol = declared_type(protocol_name);
+        let member = protocol.variants.iter().find(|v| module.get_string(v.name) == Some(method)).unwrap();
         let rows = &declared_type(owner).protocols;
         let expected: verum_common::List<_> = expected_heads.iter().map(|head| {
             let row = rows.iter().find(|row| {
@@ -305,10 +312,51 @@ fn check_conversion(source: &str, symbols: &str, entry: &str, owner: &str, expec
         }).collect();
         assert_eq!(calls, expected);
         assert!(!instructions.iter().any(|op| matches!(op, Instruction::CallM { method_id, .. }
-            if module.get_string(verum_vbc::types::StringId(*method_id)).is_some_and(|name| name.ends_with("into_iter")))));
+            if module.get_string(verum_vbc::types::StringId(*method_id)).is_some_and(|name| name.ends_with(method)))));
         let mut vm = Interpreter::try_new_validated(module.into()).unwrap();
         assert_eq!(vm.execute_function(id).unwrap().try_as_i64(), Some(1));
     }
+}
+
+const REVERSE_CURSORS: &str =
+    "DoubleEndedIterator DoubleEndedIterator#next_back DoubleEndedIterator#rev \
+     DoubleEndedIterator@Range<Int>.next_back Iterator@Range<Int8>.next \
+     IntoIterator@Range<Int8>.into_iter DoubleEndedIterator@Range<Int8>.next_back \
+     Rev Iterator@Rev<I>.next IntoIterator@Rev<I>.into_iter";
+
+#[test]
+fn reverse_ranges_do_not_inherit_another_integer_implementation() {
+    // This fixture provides forward iteration for UInt64 but only the
+    // Int and Int8 receivers implement DoubleEndedIterator.
+    let symbols = format!(
+        "{RANGE_CURSORS} {REVERSE_CURSORS} Iterator@Range<UInt64>.next IntoIterator@Range<UInt64>.into_iter");
+    let source = r#"module range_client;
+mount core.base.iterator.DoubleEndedIterator;
+fn unavailable(low: UInt64, high: UInt64) { (low..high).rev(); }
+"#;
+    let error = cursor_module(source, &symbols).unwrap_err();
+    let message = error.to_string();
+    assert!(message.contains("does not select a unique implementation") && message.contains("Range.rev"), "{error}");
+}
+
+#[test]
+fn reverse_ranges_preserve_each_concrete_double_ended_receiver() {
+    let symbols = format!("{RANGE_CURSORS} {REVERSE_CURSORS}");
+    let source = r#"module range_client;
+mount core.base.iterator.DoubleEndedIterator;
+fn probe_reverse() -> Int {
+    let mut digits = 0;
+    for value in (1..5).rev() { digits = digits * 10 + value; }
+    for value in ((6 as Int8)..=(7 as Int8)).rev() {
+        digits = digits * 10 + (value as Int);
+    }
+    if digits == 432176 { 1 } else { 0 }
+}
+"#;
+    check_iterator_member(
+        source, &symbols, "range_client.probe_reverse", "core.base.iterator.Range",
+        &["Range<Int>", "Range<Int8>"], "core.base.iterator.DoubleEndedIterator", "rev",
+    );
 }
 
 #[test]
