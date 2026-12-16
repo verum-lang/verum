@@ -8,6 +8,45 @@ use verum_codegen::llvm::{
 };
 use verum_vbc::{Instruction, VbcModule, instruction::MemSubOpcode};
 
+#[test]
+fn unknown_array_copy_names_the_failed_transfer() {
+    use verum_codegen::llvm::{FunctionContext, instruction::lower_instruction};
+    use verum_vbc::{Reg, TypeId, TypeRef};
+
+    let context = Context::create();
+    let module = context.create_module("copy_diagnostic");
+    let wire = VbcModule::new("copy_diagnostic".into());
+    let word = context.i64_type();
+    let signature = context.void_type().fn_type(&[word.into()], false);
+    let function = module.add_function("copy_field", signature, None);
+    let mut ctx =
+        FunctionContext::with_vbc_module(&context, &module, &wire, function, "copy_field");
+    ctx.builder()
+        .position_at_end(context.append_basic_block(function, "entry"));
+    ctx.set_register(3, function.get_nth_param(0).unwrap());
+    ctx.set_current_vbc_instr_idx(17);
+    let copy = Instruction::CloneTyped {
+        dst: Reg(9),
+        src: Reg(3),
+        type_ref: TypeRef::Array {
+            element: Box::new(TypeRef::Concrete(TypeId::U32)),
+            length: 5,
+        },
+    };
+    let error = lower_instruction(&mut ctx, &copy).expect_err("no producer proof");
+    let LlvmLoweringError::UnprovenArrayStorage(detail) = error else {
+        panic!("{error}");
+    };
+    assert!(
+        detail.starts_with(&format!(
+            "copy_field at VBC instruction 17 (CloneTyped, r3 -> r9, element type #{}, length 5)",
+            TypeId::U32.0,
+        )),
+        "{detail}"
+    );
+    assert!(detail.contains("fixed-array copy needs its selected storage representation"));
+}
+
 fn image(source: &str) -> VbcModule {
     source_image::specialize(source_image::module(source))
 }

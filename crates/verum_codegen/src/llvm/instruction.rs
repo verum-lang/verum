@@ -2818,7 +2818,25 @@ fn lower_instruction_impl<'ctx>(
             float_math::lower(ctx, *dst, *a, Some(*b), type_ref),
         Instruction::ScalarBitcast { dst, src, source, target } =>
             scalar_bitcast::lower(ctx, *dst, *src, source, target),
-        Instruction::CloneTyped { dst, src, type_ref } => copy_typed::lower(ctx, *dst, *src, type_ref),
+        Instruction::CloneTyped { dst, src, type_ref } => {
+            copy_typed::lower(ctx, *dst, *src, type_ref).map_err(|error| match error {
+                LlvmLoweringError::UnprovenArrayStorage(reason) => {
+                    // Report the failed transfer without formatting a nested type tree.
+                    let shape = match type_ref {
+                        TypeRef::Array { element, length } => match element.as_ref() {
+                            TypeRef::Concrete(id) => format!(", element type #{}, length {length}", id.0),
+                            _ => format!(", length {length}"),
+                        },
+                        _ => Default::default(),
+                    };
+                    LlvmLoweringError::UnprovenArrayStorage(format!(
+                        "{} at VBC instruction {} (CloneTyped, r{} -> r{}{shape}): {reason}",
+                        ctx.function_name(), ctx.current_vbc_instr_idx(), src.0, dst.0,
+                    ).into())
+                }
+                other => other,
+            })
+        }
         Instruction::PtrWriteRecord { address, value, type_ref, unaligned } =>
             flat_record::write(ctx, *address, *value, type_ref, *unaligned),
         Instruction::DerefWideRef { dst, reference } => {
