@@ -1725,6 +1725,13 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                     };
                     if pos != operands.len() { return BodyFacts::unknown(instructions.len()); }
                     use_input(place, 2, &state);
+                    // Descriptor exchange observes the current object at a
+                    // mutable place. A scalar exchange only consumes the cell.
+                    if sites.get(&pc).is_some_and(|site|
+                        site.contains(&ReferenceSiteKind::ValueInput(place.0)))
+                    {
+                        use_input(place, 1, &state);
+                    }
                     use_input(value, 4, &state);
                     may_write = true;
                     state.invalidate_storage();
@@ -2019,13 +2026,18 @@ pub(super) fn apply<'ctx>(
             let indexed = proved.or_else(|| {
                 let cells = incoming.get(&id)?;
                 let instruction = analysis.declaration(id)?.instructions.as_ref()?.get(site.instruction)?;
-                if !matches!(instruction, verum_vbc::Instruction::GetF { obj, .. }
-                    | verum_vbc::Instruction::SetF { obj, .. } if obj.0 == register)
-                {
-                    return None;
-                }
-                // Opaque operations can forget the VBC register's origin.
-                // The emitted field receiver can still be the unchanged input.
+                // Only a recorded object observation can use a proved
+                // incoming cell. Match the exact receiver, including the
+                // place operand of descriptor exchange.
+                let receiver = match instruction {
+                    I::GetF { obj, .. } | I::SetF { obj, .. } => *obj,
+                    I::MemExtended { sub_op, operands } if *sub_op == Mem::Replace as u8 => {
+                        let [_, place, _] = super::instruction::exact_operand_registers(operands).ok()?;
+                        place
+                    }
+                    _ => return None,
+                };
+                if receiver.0 != register { return None; }
                 let parameter = foreign_records::original_parameter(anchor, value, &mut observation_budget)?;
                 cells.get(&parameter).copied()
             });

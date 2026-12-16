@@ -17,7 +17,7 @@ use verum_llvm::{
 use verum_vbc::{
     Instruction, Reg, TypeId, TypeRef, VbcModule,
     codegen::{CodegenConfig, VbcCodegen}, deserialize::deserialize_module,
-    instruction::TextSubOpcode, module::Constant, serialize::serialize_module,
+    instruction::{MemSubOpcode, TextSubOpcode}, module::Constant, serialize::serialize_module,
 };
 
 static NATIVE: Mutex<()> = Mutex::new(());
@@ -42,6 +42,8 @@ struct Native {
     destroy: Release,
     destroy_helper: Release,
     replace: unsafe extern "C" fn(u64, u64),
+    exchange: unsafe extern "C" fn(u64, u64) -> u64,
+    exchange_word: unsafe extern "C" fn(u64, u64) -> u64,
     literal: Literal,
     duplicate: Duplicate,
     copy: Duplicate,
@@ -65,6 +67,8 @@ impl Native {
                 destroy: *library.get(b"destroy").unwrap(),
                 destroy_helper: *library.get(b"destroy_helper").unwrap(),
                 replace: *library.get(b"replace").unwrap(),
+                exchange: *library.get(b"exchange").unwrap(),
+                exchange_word: *library.get(b"exchange_word").unwrap(),
                 literal: *library.get(b"literal").unwrap(),
                 duplicate: *library.get(b"duplicate").unwrap(),
                 copy: *library.get(b"copy").unwrap(),
@@ -184,6 +188,22 @@ fn operations<'ctx>(context: &'ctx Context, module: &Module<'ctx>, wire: &VbcMod
         src: Reg(0), type_ref: TypeRef::Concrete(TypeId::TEXT),
     }).unwrap();
     lower_instruction(&mut ctx, &Instruction::RetV).unwrap();
+    for (name, text) in [("exchange", true), ("exchange_word", false)] {
+        let function = module.add_function(name, word.fn_type(&[word.into(), word.into()], false), None);
+        let mut ctx = FunctionContext::with_vbc_module(context, module, wire, function, name);
+        ctx.builder().position_at_end(context.append_basic_block(function, "entry"));
+        for (i, parameter) in function.get_params().into_iter().enumerate() {
+            ctx.set_register(i as u16, parameter);
+            if text { ctx.mark_text_register(i as u16); }
+        }
+        let mut operands = Default::default();
+        for reg in [Reg(2), Reg(0), Reg(1)] { verum_vbc::encoding::encode_reg(reg, &mut operands); }
+        lower_instruction(&mut ctx, &Instruction::MemExtended {
+            sub_op: MemSubOpcode::Replace as u8, operands,
+        }).unwrap();
+        let displaced = ctx.get_register(2).unwrap().into_int_value();
+        ctx.builder().build_return(Some(&displaced)).unwrap();
+    }
     let function = module.add_function("replace", context.void_type().fn_type(&[word.into(), word.into()], false), None);
     let mut ctx = FunctionContext::with_vbc_module(context, module, wire, function, "replace");
     ctx.builder().position_at_end(context.append_basic_block(function, "entry"));
@@ -286,7 +306,7 @@ fn with_native_profile(optimized: bool, run: impl FnOnce(&Native, &Path)) {
     machine.write_to_file(module, FileType::Object, &object).unwrap();
     let mut linker = Command::new("cc");
     linker.arg(&object).args(["-dynamiclib", "-nostdlib", "-lSystem", "-Wl,-dead_strip"]);
-    for name in ["allocate", "adopt", "adopt_wide", "release", "release_wide", "erase", "destroy", "destroy_helper", "replace", "literal", "duplicate", "copy", "copy_wide", "from_cstr", "snapshot", "arm"] {
+    for name in ["allocate", "adopt", "adopt_wide", "release", "release_wide", "erase", "destroy", "destroy_helper", "replace", "exchange", "exchange_word", "literal", "duplicate", "copy", "copy_wide", "from_cstr", "snapshot", "arm"] {
         linker.arg(format!("-Wl,-exported_symbol,_{name}"));
     }
     let output = linker.arg("-o").arg(&image).output().unwrap();
@@ -464,13 +484,64 @@ fn native_text_replacement_transfers_bytes_and_preserves_descriptor_domains() {
     });
 }
 
+#[test]
+fn native_replace_returns_the_displaced_text_and_transfers_capacity() {
+    with_native(|native, _| {
+        // SAFETY: each descriptor comes from a native producer. Read only
+        // live payloads, and destroy each returned owner once via DropTyped.
+        unsafe {
+            let target = (native.literal)();
+            let pooled = *(target as *const u64);
+            let source = (native.duplicate)(target);
+            let data = *(source as *const u64);
+            let before = native.counts();
+            let old = (native.exchange)(target, source);
+            assert_eq!(native.counts(), before);
+            assert_eq!(old, source);
+            assert_eq!(std::slice::from_raw_parts(old as *const u64, 3), &[pooled, 6, 0]);
+            assert_eq!(*(target as *const u64), data);
+            (native.destroy)(old);
+            assert_eq!(native.counts(), [before[0], before[1], before[2] + 1]);
+            assert_eq!(std::slice::from_raw_parts(data as *const u8, 6), b"pooled");
+
+            // Multiple grow steps must update the original descriptor and
+            // leave the previous buffer accessible until the caller drops it.
+            for capacity in [16, 32] {
+                let fresh = (native.allocate)(capacity + 1, 1);
+                assert!(!fresh.is_null());
+                fresh.write(73);
+                let replacement = (native.adopt)(fresh, 1, capacity);
+                let previous = *(target as *const u64);
+                let before = native.counts();
+                let old = (native.exchange)(target, replacement);
+                assert_eq!(native.counts(), before);
+                assert_eq!(*(old as *const u64), previous);
+                assert_eq!(std::slice::from_raw_parts(target as *const u64, 3), &[fresh as u64, 1, capacity]);
+                (native.destroy)(old);
+                assert_eq!(native.counts(), [before[0] + 1, before[1] + 2, before[2]]);
+                assert_eq!(native.last(1), previous);
+                assert_eq!(*fresh, 73);
+            }
+            (native.destroy)(target);
+
+            let mut cell = 11_u64;
+            assert_eq!((native.exchange_word)(&mut cell as *mut u64 as u64, 73), 11);
+            assert_eq!(cell, 73);
+        }
+    });
+}
+
 fn refused_case(native: &Native, case: &str) {
     // SAFETY: even the negative cases use real live allocations. Only the
     // declared dimensions or receipt are corrupted, never the pointer origin.
     unsafe {
         let data = (native.allocate)(9, 1);
         assert!(!data.is_null());
-        if case.starts_with("replace") {
+        if case == "exchange_alias" {
+            let owner = (native.adopt)(data, 1, 8);
+            (native.arm)();
+            (native.exchange)(owner, owner);
+        } else if case.starts_with("replace") {
             let target = (native.literal)();
             let source = (native.adopt)(data, 1, 8);
             match case {
@@ -517,7 +588,7 @@ fn native_storage_rejects_invalid_receipts_and_shapes_before_side_effects() {
         return;
     }
     with_native(|_, image| {
-        for case in ["replace_receipt", "replace_static", "replace_shape", "receipt_release", "receipt_destroy", "receipt_helper", "negative_length", "negative_capacity", "length_exceeds_capacity", "null_nonempty", "null_reserved", "extent_exceeds_limit"] {
+        for case in ["exchange_alias", "replace_receipt", "replace_static", "replace_shape", "receipt_release", "receipt_destroy", "receipt_helper", "negative_length", "negative_capacity", "length_exceeds_capacity", "null_nonempty", "null_reserved", "extent_exceeds_limit"] {
             let output = Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "native_storage_rejects_invalid_receipts_and_shapes_before_side_effects", "--nocapture"])
                 .env(IMAGE_ENV, image).env(CASE_ENV, case).output().unwrap();

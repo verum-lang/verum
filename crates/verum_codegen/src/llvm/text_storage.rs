@@ -379,7 +379,7 @@ pub(super) fn define_release_functions<'ctx>(
         builder.position_at_end(done);
         builder.build_return(None).or_llvm_err()?;
     }
-    define_replace_function(context, module)?;
+    define_exchange_function(context, module)?;
     Ok(())
 }
 
@@ -446,14 +446,14 @@ pub(super) fn define_try_zero_owned<'ctx>(
     Ok(function)
 }
 
-/// Replace the value behind an existing Text reference without changing that
-/// descriptor's identity. Data ownership moves; the consumed source descriptor
-/// retires in its own allocator domain.
-fn define_replace_function<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Result<()> {
+/// Keep each descriptor in its issuing allocator domain. Exchange the byte
+/// ownership with its payload. Replace returns the displaced owner through
+/// the source descriptor, while DerefMut retires it immediately.
+fn define_exchange_function<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Result<()> {
     let word = context.i64_type();
     let pointer_type = context.ptr_type(AddressSpace::default());
-    let function = get_or_declare_function(module, "verum_text_replace",
-        context.void_type().fn_type(&[word.into(), word.into()], false));
+    let function = get_or_declare_function(module, "verum_text_exchange",
+        context.void_type().fn_type(&[word.into(), word.into(), context.bool_type().into()], false));
     if function.count_basic_blocks() != 0 { return Ok(()); }
     function.set_linkage(Linkage::Internal);
     let builder = context.create_builder();
@@ -482,23 +482,31 @@ fn define_replace_function<'ctx>(context: &'ctx Context, module: &Module<'ctx>) 
         let (fields, _) = checked_bytes(context, &builder, module, descriptor, owned)?;
         states.push((descriptor, borrowed, owned, fields));
     }
+    let keep = function.get_nth_param(2).or_internal("Text exchange result policy")?.into_int_value();
     let done = context.append_basic_block(function, "text_replacement_done");
     let replace = context.append_basic_block(function, "text_replace_distinct_value");
+    let retire = context.append_basic_block(function, "text_retire_displaced");
     let same = builder.build_int_compare(IntPredicate::EQ, destination, source, "text_same_descriptor").or_llvm_err()?;
+    // A store to itself is a no-op. Returning the same live owner twice is
+    // impossible, so reject that exchange before publishing either payload.
+    let duplicate = builder.build_and(same, keep, "text_duplicate_owner").or_llvm_err()?;
+    let valid = builder.build_not(duplicate, "text_unique_owner").or_llvm_err()?;
+    require(context, &builder, module, valid, "text_exchange_valid")?;
     builder.build_conditional_branch(same, done, replace).or_llvm_err()?;
     builder.position_at_end(replace);
-    let release = module.get_function("verum_text_release_storage").or_internal("Text storage release")?;
-    builder.build_call(release, &[destination.into()], "").or_llvm_err()?;
-    let (target, target_borrowed, _, _) = states[0];
-    let (consumed, source_borrowed, source_owned, fields) = states[1];
-    for (offset, value) in [super::runtime::TEXT_PTR_OFFSET, super::runtime::TEXT_LEN_OFFSET, super::runtime::TEXT_CAP_OFFSET].into_iter().zip(fields) {
-        builder.build_store(slot(context, &builder, target, offset)?, value).or_llvm_err()?;
-        builder.build_store(slot(context, &builder, consumed, offset)?, word.const_zero()).or_llvm_err()?;
+    for (target, incoming) in [(states[0], states[1]), (states[1], states[0])] {
+        let (descriptor, borrowed, _, _) = target;
+        let (_, _, owned, fields) = incoming;
+        let offsets = [super::runtime::TEXT_PTR_OFFSET, super::runtime::TEXT_LEN_OFFSET, super::runtime::TEXT_CAP_OFFSET];
+        for (offset, value) in offsets.into_iter().zip(fields) {
+            builder.build_store(slot(context, &builder, descriptor, offset)?, value).or_llvm_err()?;
+        }
+        let owner = builder.build_int_add(borrowed, word.const_int(1, false), "text_owned_receipt").or_llvm_err()?;
+        let receipt = builder.build_select(owned, owner, borrowed, "text_new_receipt").or_llvm_err()?;
+        builder.build_store(slot(context, &builder, descriptor, RECEIPT_OFFSET)?, receipt).or_llvm_err()?;
     }
-    let owned_receipt = builder.build_int_add(target_borrowed, word.const_int(1, false), "text_replacement_owned_receipt").or_llvm_err()?;
-    let target_receipt = builder.build_select(source_owned, owned_receipt, target_borrowed, "text_replacement_receipt").or_llvm_err()?;
-    builder.build_store(slot(context, &builder, target, RECEIPT_OFFSET)?, target_receipt).or_llvm_err()?;
-    builder.build_store(slot(context, &builder, consumed, RECEIPT_OFFSET)?, source_borrowed).or_llvm_err()?;
+    builder.build_conditional_branch(keep, done, retire).or_llvm_err()?;
+    builder.position_at_end(retire);
     let free = module.get_function("verum_text_free").or_internal("Text descriptor release")?;
     builder.build_call(free, &[source.into()], "").or_llvm_err()?;
     builder.build_unconditional_branch(done).or_llvm_err()?;

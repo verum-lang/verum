@@ -2282,6 +2282,32 @@ fn untag_slot_ptr<'ctx>(
         .or_llvm_err()
 }
 
+/// A Text reference may already carry the descriptor, not a cell holding
+/// its address. The consumed descriptor can carry the displaced value back
+/// to the VBC caller, which owns the decision to drop or use that value.
+fn exchange_text_descriptor<'ctx>(
+    ctx: &mut FunctionContext<'_, 'ctx>,
+    destination: PointerValue<'ctx>,
+    source_reg: u16,
+    previous: verum_common::Maybe<u16>,
+) -> Result<()> {
+    let word = ctx.types().i64_type();
+    let flag = ctx.llvm_context().bool_type();
+    let source = as_i64(ctx, ctx.get_register(source_reg)?, "replacement_text_source")?;
+    let destination = ctx.builder().build_ptr_to_int(destination, word, "replacement_text_destination").or_llvm_err()?;
+    let exchange = super::error::get_or_declare_function(ctx.get_module(), "verum_text_exchange",
+        ctx.types().void_type().fn_type(&[word.into(), word.into(), flag.into()], false));
+    let keep = flag.const_int(u64::from(previous.is_some()), false);
+    ctx.builder().build_call(exchange, &[destination.into(), source.into(), keep.into()], "").or_llvm_err()?;
+    ctx.unmark_owned_text_register(source_reg);
+    ctx.consume_register_slot(source_reg);
+    if let Some(dst) = previous {
+        ctx.set_register(dst, source.into());
+        ctx.mark_text_register(dst);
+    }
+    Ok(())
+}
+
 /// Only ordinary word slots can carry the optional low-bit slot marker.
 fn managed_ref_storage<'ctx>(
     ctx: &FunctionContext<'_, 'ctx>, reference: BasicValueEnum<'ctx>,
@@ -6965,15 +6991,7 @@ fn lower_instruction_impl<'ctx>(
             // identity. The storage receipt transfers only the source bytes;
             // each descriptor still retires through its issuing allocator.
             if replace_text {
-                let word = ctx.types().i64_type();
-                let source = as_i64(ctx, store_val, "replacement_text_source")?;
-                let destination = ctx.builder().build_ptr_to_int(ptr, word, "replacement_text_destination").or_llvm_err()?;
-                let replace = super::error::get_or_declare_function(ctx.get_module(), "verum_text_replace",
-                    ctx.types().void_type().fn_type(&[word.into(), word.into()], false));
-                ctx.builder().build_call(replace, &[destination.into(), source.into()], "").or_llvm_err()?;
-                ctx.unmark_owned_text_register(value.0);
-                ctx.set_register(value.0, word.const_zero().into());
-                return Ok(());
+                return exchange_text_descriptor(ctx, ptr, value.0, None);
             }
 
             let scalar_integer = store_val.is_int_value() && store_val.into_int_value().get_type().get_bit_width() <= 64;
@@ -27175,6 +27193,18 @@ fn lower_mem_extended<'ctx>(
             let dst = read_reg_varlen(operands, &mut pos)?;
             let ptr_reg = read_reg_varlen(operands, &mut pos)?;
             let new_val_reg = read_reg_varlen(operands, &mut pos)?;
+            // Only direct descriptor references exchange payloads. A slot
+            // holding a descriptor address still exchanges one native word.
+            let text = |reg| ctx.is_text_register(reg) || ctx.is_string_register(reg);
+            if text(ptr_reg) && text(new_val_reg)
+                && ctx.interior_reference(ptr_reg) != Some(InteriorReference::SlotAddress)
+                && !ref_tagging_enabled()
+            {
+                let value = ctx.get_register(ptr_reg)?;
+                let descriptor = ctx.reference_value_view(ptr_reg, value)?;
+                let destination = as_ptr(ctx, descriptor, "text_exchange_target")?;
+                return exchange_text_descriptor(ctx, destination, new_val_reg, Some(dst));
+            }
             let ptr = reference_slot_operand(ctx, ptr_reg)?;
             let new_val = ctx.get_register(new_val_reg)?;
             if !ptr.is_struct_value() && new_val.is_int_value()
