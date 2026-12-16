@@ -2754,6 +2754,9 @@ pub(super) fn apply<'ctx>(
                 // place operand of descriptor exchange.
                 let receiver = match instruction {
                     I::GetF { obj, .. } | I::SetF { obj, .. } => *obj,
+                    // A list slot is still a place after an opaque operation.
+                    // Only the container has a recorded object view.
+                    I::Len { arr, .. } | I::GetE { arr, .. } | I::SetE { arr, .. } => *arr,
                     I::MemExtended { sub_op, operands } if *sub_op == Mem::Replace as u8 => {
                         let [_, place, _] = super::instruction::exact_operand_registers(operands).ok()?;
                         place
@@ -2908,3 +2911,7 @@ mod budget_tests;
 #[cfg(test)]
 #[path = "../../tests/llvm/returned_field_spills.rs"]
 mod field_spill_tests;
+
+#[cfg(test)]
+#[path = "../../tests/llvm/list_cell_observations.rs"]
+mod list_cell_observations;
