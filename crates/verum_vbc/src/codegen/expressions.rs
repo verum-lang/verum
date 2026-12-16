@@ -1701,7 +1701,7 @@ impl VbcCodegen {
                 if let Some(selected) = self.bound_method_value(base, field.as_str(), expected.as_ref())? {
                     self.compile_bound_method_value(base, field, selected)
                 } else {
-                    self.compile_field_access(base, &field.name)
+                    self.compile_field_access(base, &field.name, expr.span, None)
                 }
             }
             ExprKind::TupleIndex { expr: base, index } => {
@@ -15442,8 +15442,8 @@ impl VbcCodegen {
             ExprKind::Field { expr: base, field } => {
                 self.ctx.stats.expressions_compiled += 1;
                 self.ctx.set_current_span(receiver.span);
-                self.compile_field_access_with_writeback(
-                    base, field.name.as_str(), Some(&mut field_writeback_target),
+                self.compile_field_access(
+                    base, field.name.as_str(), receiver.span, Some(&mut field_writeback_target),
                 )?
             }
             _ => self.compile_expr(receiver)?,
@@ -25031,14 +25031,11 @@ impl VbcCodegen {
         Ok(Some(dst))
     }
 
-    fn compile_field_access(&mut self, base: &Expr, field: &str) -> CodegenResult<Option<Reg>> {
-        self.compile_field_access_with_writeback(base, field, None)
-    }
-
-    fn compile_field_access_with_writeback(
+    fn compile_field_access(
         &mut self,
         base: &Expr,
         field: &str,
+        span: verum_ast::Span,
         writeback: Option<&mut Option<FieldWriteback>>,
     ) -> CodegenResult<Option<Reg>> {
         if std::env::var("VERUM_DEBUG_FIELDS2").is_ok() {
@@ -25535,6 +25532,23 @@ impl VbcCodegen {
                 if is_type_name(type_name)
                     && let Some(value) = resolve_type_static_constant(type_name, field)
                 {
+                    // A folded scalar constant keeps its language declaration.
+                    // LoadK/LoadI encode the payload only. A count is always Int,
+                    // even when the owning scalar is unsigned or floating-point.
+                    use crate::types::{TypeId, TypeRef};
+                    if span.start < span.end
+                        && let Some(owner) = TypeId::from_well_known_scalar_name(type_name)
+                        && self.nominal_type_id(type_name) == Some(owner)
+                        && !self.ctx.current_generic_param_ids.contains_key(type_name)
+                        && owner.declared_scalar_identity(type_name).is_numeric()
+                    {
+                        let declared = if field == "BITS" {
+                            TypeId::INT
+                        } else {
+                            owner.declared_scalar_identity(type_name)
+                        };
+                        self.ctx.declared_result_types.insert(span, Some(TypeRef::Concrete(declared)));
+                    }
                     let result = self.ctx.alloc_temp();
                     let is_float_type =
                         matches!(type_name, "Float" | "Float32" | "Float64" | "f32" | "f64");

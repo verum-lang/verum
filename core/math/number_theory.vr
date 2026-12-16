@@ -69,7 +69,7 @@ implement Nat {
     public fn pred(&self) -> Nat {
         match self {
             Zero => Zero,
-            Succ(n) => n.clone(),
+            Succ(n) => n.as_ref().clone(),
         }
     }
 
@@ -78,7 +78,7 @@ implement Nat {
     public fn clone(&self) -> Nat {
         match self {
             Zero => Zero,
-            Succ(n) => Succ(Heap.new(n.clone())),
+            Succ(n) => Succ(Heap.new(n.as_ref().clone())),
         }
     }
 }

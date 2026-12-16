@@ -347,3 +347,61 @@ fn raw_integer_assignments_preserve_neighbouring_elements() {
         assert_eq!(shorts, expected, "{lane} Int16");
     }
 }
+
+#[test]
+fn folded_scalar_fields_retain_their_own_type_through_branch_joins() {
+    let ast = Parser::new(
+        r#"
+        module folded;
+        type Sample is { amount: Int, width: Int, byte: UInt8 };
+        fn sample(flag: Bool, value: UInt64) -> Sample {
+            let amount = if flag { Int.MIN } else if value > 0_u64 { -(value as Int) } else { value as Int };
+            let width = if flag { UInt8.BITS } else { 0 };
+            let byte = if flag { UInt8.MAX } else { 1_u8 };
+            Sample { amount: amount, width: width, byte: byte }
+        }
+        fn probe() -> Int {
+            let a = sample(true, 0_u64);
+            let b = sample(false, 3_u64);
+            if a.amount == Int.MIN && a.width == 8 && a.byte == 255_u8
+                && b.amount == -3 && b.width == 0 && b.byte == 1_u8 { 1 } else { 0 }
+        }
+        "#,
+    )
+    .parse_module()
+    .unwrap();
+    let module = VbcCodegen::new().compile_module(&ast).unwrap();
+    let decoded = deserialize_module(&serialize_module(&module).unwrap()).unwrap();
+    for module in [module, decoded] {
+        let entry = module
+            .functions
+            .iter()
+            .find(|f| module.get_string(f.name).is_some_and(|s| s == "folded.probe"))
+            .unwrap()
+            .id;
+        let mut vm = Interpreter::try_new_validated(module.into()).unwrap();
+        vm.run_global_ctors().unwrap();
+        assert_eq!(vm.execute_function(entry).unwrap().as_i64(), 1);
+    }
+}
+
+#[test]
+fn incompatible_folded_branches_do_not_acquire_the_destination_type() {
+    let ast = Parser::new(
+        r#"
+        module inconsistent;
+        type Amount is { value: Int };
+        fn sample(flag: Bool) -> Amount {
+            let amount = if flag { Int.MIN } else { UInt8.MAX };
+            Amount { value: amount }
+        }
+        "#,
+    )
+    .parse_module()
+    .unwrap();
+    let error = VbcCodegen::new().compile_module(&ast).unwrap_err();
+    assert!(
+        error.to_string().contains("value copy requires its retained source declaration"),
+        "{error}"
+    );
+}
