@@ -595,6 +595,7 @@ pub(super) struct Analysis<'a, 'ctx> {
     cache: Map<u32, BodyFacts>,
     active: Set<u32>,
     work: usize,
+    borrowed_fields: Set<(u32, usize)>,
 }
 
 /// Return the only instruction which can enter this recovery handler. Scalar
@@ -624,6 +625,32 @@ fn single_protected_call(
         }
     }
     None
+}
+
+/// A read-only identity call does not publish its argument. Its caller
+/// observes the same word in the result register. Do not count this one
+/// return as an escape in the caller as well as the later use of that word.
+fn shared_identity_body(fd: &FunctionDescriptor) -> bool {
+    use verum_vbc::types::{CbgrTier, Mutability};
+    let Some([Some(input)]) = fd.semantic_parameter_types() else { return false };
+    if !matches!(input, TypeRef::Reference {
+        tier: CbgrTier::Tier0, mutability: Mutability::Immutable, ..
+    }) || fd.semantic_return.as_ref() != Some(input) {
+        return false;
+    }
+    let Some((I::Ret { value }, prefix)) = fd.instructions.as_deref().and_then(|body| body.split_last()) else {
+        return false;
+    };
+    if prefix.len() > 16 { return false; }
+    let mut current = Reg(0);
+    for op in prefix {
+        match op {
+            I::Mov { dst, src } if *src == current => current = *dst,
+            I::Nop => {}
+            _ => return false,
+        }
+    }
+    *value == current
 }
 
 /// Identify the only native argument holding a freshly emitted shared spill.
@@ -700,6 +727,7 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
             cache: Map::new(),
             active: Set::new(),
             work: 0,
+            borrowed_fields: Set::new(),
         }
     }
     #[cfg(test)]
@@ -1534,7 +1562,20 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                                         argument.view,
                                         ArgumentView::FieldCellOrRegister(_)
                                     ) && state.cells.get(&reg) == Some(&false));
-                                use_input(Reg(reg), if identity { demand } else { 8 }, &state);
+                                // State::put restores the parameter origin on the returned
+                                // register. A carrier adaptation, a join or any other use
+                                // of the parameter inside the callee defeats this proof.
+                                let forwarded = identity && demand == 4 && index == 0
+                                    && receipt.arguments.len() == 1 && receipt.result_view == ResultView::Word
+                                    && !multiple_calls.contains(&pc) && !callee.may_write
+                                    && matches!(callee.result, R::Parameter(0, _))
+                                    && matches!(value, R::Parameter(origin, _)
+                                        if state.parameter_origins.get(&reg).is_some_and(|origins|
+                                            origins.len() == 1 && origins.contains(&origin)))
+                                    && self.declaration(*id).is_some_and(shared_identity_body);
+                                if !forwarded {
+                                    use_input(Reg(reg), if identity { demand } else { 8 }, &state);
+                                }
                                 // Aliased shared storage must remain live across effects. A
                                 // private spill reaches only this object-consuming argument,
                                 // so writes through other inputs cannot replace its word.
@@ -1581,7 +1622,8 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                     ));
                     let layout = state.raw(*obj).owner().filter(|_| boxed_load)
                         .and_then(|owner| counted_allocation_field(self.module, owner, *field_idx));
-                    write = Some((*dst, layout.unwrap_or(R::Unknown)));
+                    let stored = boxed_load && self.borrowed_fields.contains(&(instance, pc));
+                    write = Some((*dst, if stored { R::Slot } else { layout.unwrap_or(R::Unknown) }));
                 }
                 I::Len { dst, arr, .. } => {
                     // A packed extent can be constant. Only a native length read
@@ -1699,7 +1741,11 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                 }
                 I::SetF { obj, value, .. } => {
                     use_input(*obj, 1, &state);
-                    use_input(*value, 4, &state);
+                    // A proven stored record borrow consumes the place. The
+                    // mixed-input pass can then read that place at prior GetF
+                    // observations while leaving the original address live.
+                    let demand = if self.borrowed_fields.contains(&(instance, pc)) { 2 } else { 4 };
+                    use_input(*value, demand, &state);
                     may_write = true;
                     state.invalidate_storage();
                 }
@@ -2038,6 +2084,475 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
     }
 }
 
+mod borrowed_fields {
+    //! Prove the representation of a stored mutable record borrow from the
+    //! complete set of selected calls. The field declaration only selects a
+    //! candidate. Every path must end at a local cell issued by native lowering.
+    use super::*;
+    use verum_llvm::values::AsValueRef;
+    use verum_vbc::types::{CbgrTier, Mutability, TypeKind};
+
+    pub(super) fn field_owner(module: &VbcModule, fd: &FunctionDescriptor, reg: Reg, field: u32) -> Option<TypeId> {
+        let TypeRef::Reference { inner, tier: CbgrTier::Tier0, .. } =
+            fd.semantic_parameter_types()?.get(usize::from(reg.0))?.as_ref()?
+        else {
+            return None;
+        };
+        let owner = module.get_type(match inner.as_ref() {
+            TypeRef::Concrete(id) | TypeRef::Instantiated { base: id, .. } => *id,
+            _ => return None,
+        })?;
+        let TypeRef::Reference { inner, tier: CbgrTier::Tier0, mutability: Mutability::Mutable } =
+            owner.fields.get(field as usize)?.declaration_type.as_ref()?
+        else {
+            return None;
+        };
+        let target = module.get_type(match inner.as_ref() {
+            TypeRef::Concrete(id) | TypeRef::Instantiated { base: id, .. } => *id,
+            _ => return None,
+        })?;
+        (owner.kind == TypeKind::Record
+            && target.kind == TypeKind::Record
+            && !owner.is_transparent_wrapper
+            && !target.is_transparent_wrapper)
+            .then_some(owner.id)
+    }
+
+    type Path = List<(TypeId, u32)>;
+    type Edge = (u32, usize);
+
+    // The selected record argument can change other fields, such as cursor
+    // positions, without replacing its borrow. Reject publication of the owner,
+    // mutation of the selected field or any operation outside this small set.
+    pub(super) fn stable_input(body: &[I], reg: Reg, field: u32) -> bool {
+        body.iter().all(|op| match op {
+            I::LoadI { dst, .. }
+            | I::LoadSmallI { dst, .. }
+            | I::LoadUnit { dst }
+            | I::LoadTrue { dst }
+            | I::LoadFalse { dst }
+            | I::GetF { dst, .. }
+            | I::MakeVariantTyped { dst, .. } => *dst != reg,
+            I::Mov { dst, src } => *src != reg && *dst != reg,
+            I::CloneTyped { dst, src, type_ref } => {
+                *src != reg && *dst != reg && verum_vbc::drop_plan::has_trivial_cleanup(type_ref)
+            }
+            I::BinaryI { dst, a, b, .. } | I::CmpI { dst, a, b, .. } => *dst != reg && *a != reg && *b != reg,
+            // A different register is not evidence of a different owner.
+        // Only a sibling on this very record is known disjoint.
+        I::SetF { obj, field_idx, value } => *obj == reg && *field_idx != field && *value != reg,
+            I::CallM { dst, receiver, args, .. } => *dst != reg && *receiver != reg && !args.iter().any(|arg| arg == reg),
+            I::Call { dst, args, .. } | I::CallG { dst, args, .. } => *dst != reg && !args.iter().any(|arg| arg == reg),
+            I::DropTyped { src, type_ref } => *src != reg && verum_vbc::drop_plan::has_trivial_cleanup(type_ref),
+            I::Ret { value } => *value != reg,
+            I::JmpIf { cond, .. } | I::JmpNot { cond, .. } => *cond != reg,
+            I::SetCallWitness { .. } | I::BindMethodReceiver { .. } | I::Jmp { .. } | I::Nop => true,
+            _ => false,
+        })
+    }
+
+    // A cursor can remain live across a for loop. Require a single step
+    // immediately after the receiver witness and a backedge whose body never
+    // publishes or replaces that cursor. The exit must leave this region.
+    pub(super) fn unmodified_loop(body: &[I], head: usize, reg: Reg) -> bool {
+        if !matches!(body.get(head), Some(I::BindMethodReceiver { .. }))
+            || !matches!(body.get(head+1), Some(I::CallM { dst, receiver, args, .. })
+                if *receiver == reg && *dst != reg && args.count == 0)
+        {
+            return false;
+        }
+        let Some(I::CallM { dst: result, .. }) = body.get(head + 1) else { return false };
+        let mut element = None;
+        let mut exit = None;
+        for (pc, op) in body.iter().enumerate().skip(head + 2) {
+            match op {
+                I::IsVar { dst, value, .. } if *dst != reg && *value != reg => {}
+                I::JmpIf { cond, offset } if *cond != reg && *offset > 0 && exit.is_none() => {
+                    exit = pc.checked_add_signed(*offset as isize)
+                }
+                I::GetVariantData { dst, variant, field: 0 } if *dst != reg && *variant == *result && element.is_none() => {
+                    element = Some(*dst)
+                }
+                I::Mov { dst, src } if *dst != reg && *src != reg && Some(*dst) != element => {
+                    if Some(*src) == element {
+                        element = Some(*dst);
+                    }
+                }
+                I::LoadI { dst, .. } if *dst != reg && Some(*dst) != element => {}
+                I::BinaryI { dst, a, b, .. } if *dst != reg && *a != reg && *b != reg && Some(*dst) != element => {}
+                I::ChkRef { ref_reg } if Some(*ref_reg) == element => {}
+                I::Deref { dst, ref_reg } if *dst != reg && *dst != *ref_reg && Some(*ref_reg) == element => {}
+                I::DerefMut { ref_reg, value } if Some(*ref_reg) == element && *value != reg => {}
+                I::Jmp { offset } => {
+                    if pc.checked_add_signed(*offset as isize) != Some(head) || exit != Some(pc + 1) {
+                        return false;
+                    }
+                    // No edge from outside this loop may bypass its producer.
+                    return body.iter().enumerate().all(|(index, op)| match op {
+                        I::Jmp { offset }
+                        | I::JmpIf { offset, .. }
+                        | I::JmpNot { offset, .. }
+                        | I::JmpCmp { offset, .. }
+                        | I::TryBegin { handler_offset: offset } => {
+                            index == pc
+                                || index
+                                    .checked_add_signed(*offset as isize)
+                                    .is_some_and(|target| !(head..=pc).contains(&target))
+                        }
+                        I::Switch { .. } => false,
+                        _ => true,
+                    });
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    // Once a field is passed to a nested consumer, the rest of the
+    // forwarding body must neither expose nor replace its parent record.
+    pub(super) fn projection_tail(
+        body: &[I],
+        parent: Reg,
+        structural_drop: impl Fn(usize, Reg, TypeId) -> bool,
+    ) -> bool {
+        body.iter().enumerate().all(|(index, op)| match op {
+            I::Mov { dst, src } => *dst != parent && *src != parent,
+            I::IsVar { dst, value, .. } => *dst != parent && *value != parent,
+            I::GetVariantData { dst, variant, .. } => *dst != parent && *variant != parent,
+            I::Unpack { dst_start, tuple, count } => {
+                *tuple != parent
+                    && dst_start.0.checked_add(u16::from(*count)).is_some_and(|end| !(dst_start.0..end).contains(&parent.0))
+            }
+            I::SetVariantData { variant, value, .. } => *variant != parent && *value != parent,
+            I::LoadTrue { dst } | I::LoadFalse { dst } | I::LoadUnit { dst } | I::MakeVariantTyped { dst, .. } => {
+                *dst != parent
+            }
+            I::JmpIf { cond, offset } | I::JmpNot { cond, offset } => *cond != parent && *offset > 0,
+            I::Jmp { offset } => *offset > 0,
+            I::Panic { .. } | I::Nop => true,
+            // A destructor may call user code even when its register is
+            // distinct. Require a trivial plan or the selected structural
+            // cleanup of this exact constructor, source and instruction.
+            I::DropTyped { src, type_ref } if *src != parent => {
+                verum_vbc::drop_plan::has_trivial_cleanup(type_ref)
+                    || match type_ref {
+                        TypeRef::Instantiated { base, .. } | TypeRef::Concrete(base) =>
+                            structural_drop(index, *src, *base),
+                        _ => false,
+                    }
+            }
+            I::Ret { value } => *value != parent,
+            _ => false,
+        })
+    }
+
+    struct Proof<'a, 'ctx> {
+        analysis: &'a Analysis<'a, 'ctx>,
+        incoming: Map<u32, List<Edge>>,
+        budget: std::cell::Cell<usize>,
+        stores: Set<(u32, usize)>,
+        inactive: Set<usize>,
+    }
+
+    impl Proof<'_, '_> {
+        fn charge(&self, cost: usize) -> Option<()> {
+            let left = self.budget.get().checked_sub(cost);
+            self.budget.set(left.unwrap_or(0));
+            left.map(|_| ())
+        }
+
+        fn marker(&self, id: u32, pc: usize, expected: ReferenceSiteKind) -> bool {
+            self.analysis.sites.get(&id).is_some_and(|sites| {
+                self.charge(sites.len()).is_some() && sites.iter().any(|s| s.instruction == pc && s.kind == expected)
+            })
+        }
+
+        fn prove(&mut self, instance: u32, parameter: Reg, path: Path) -> Option<()> {
+            let mut pending = List::from_iter([(instance, parameter, path)]);
+            let mut remaining = 128usize;
+            while let Some((id, formal, path)) = pending.pop() {
+                let edges = self.incoming.get(&id)?;
+                remaining = remaining.checked_sub(edges.len().max(1))?;
+                if edges.is_empty() {
+                    return None;
+                }
+                let edges = (*edges).clone();
+                let mut users = Set::new();
+                let mut function = None;
+                let mut live = false;
+                for &(caller, edge) in &edges {
+                    let (_, receipt) = &self.analysis.calls[&caller][edge];
+                    let target = receipt.call.get_called_fn_value()?;
+                    if function.replace(target).is_some_and(|first| first != target)
+                        || !users.insert(receipt.call.as_value_ref() as usize)
+                    {
+                        return None;
+                    }
+                    if self.inactive.contains(&(receipt.call.as_value_ref() as usize)) {
+                        continue;
+                    }
+                    live = true;
+                    let actual = receipt.arguments.get(usize::from(formal.0))?.carrier_register()?;
+                    let mut site = (caller, receipt.instruction, actual, path.clone());
+                    loop {
+                        remaining = remaining.checked_sub(1)?;
+                        let (source, stop, word, fields) = site;
+                        match self.origin(source, stop, word, fields)? {
+                            Origin::Cell => break,
+                            Origin::Input(reg, fields) => {
+                                pending.push((source, reg, fields));
+                                break;
+                            }
+                            Origin::Result(target, end, result, fields) => site = (target, end, result, fields),
+                        }
+                    }
+                }
+                if !live || !mixed_inputs::all_uses_are_calls(function?, &users) {
+                    return None;
+                }
+            }
+            Some(())
+        }
+
+        fn origin(&mut self, id: u32, stop: usize, mut word: Reg, mut path: Path) -> Option<Origin> {
+            let fd = self.analysis.declaration(id)?;
+            let body = fd.instructions.as_deref()?;
+            if body.len() > 256 || path.len() > 8 {
+                return None;
+            }
+            self.charge(4 * body.len() + 1)?;
+            let mut targets = Set::new();
+            for (pc, op) in body.iter().enumerate() {
+                match op {
+                    I::Jmp { offset }
+                    | I::JmpIf { offset, .. }
+                    | I::JmpNot { offset, .. }
+                    | I::JmpCmp { offset, .. }
+                    | I::TryBegin { handler_offset: offset } => {
+                        let target = pc.checked_add_signed(*offset as isize)?;
+                        if target >= body.len()
+                            || (pc >= stop
+                                && target < stop
+                                && !(target + 1 == stop && !path.is_empty() && unmodified_loop(body, target, word)))
+                        {
+                            return None;
+                        }
+                        targets.insert(target);
+                    }
+                    I::Switch { .. } => return None,
+                    _ => {}
+                }
+            }
+            for (pc, op) in body.get(..stop)?.iter().enumerate().rev() {
+                // Parameters not written on any path retain their word even
+                // across a join before the constructor.
+                if (word.0 as usize) < fd.params.len() {
+                    self.charge(pc + 1)?;
+                    if body[..=pc].iter().all(|op| match op {
+                        I::LoadI { dst, .. }
+                        | I::LoadUnit { dst }
+                        | I::Mov { dst, .. }
+                        | I::GetF { dst, .. }
+                        | I::New { dst, .. } => *dst != word,
+                        I::CloneTyped { dst, src, type_ref } => {
+                            *dst != word && *src != word && verum_vbc::drop_plan::has_trivial_cleanup(type_ref)
+                        }
+                        I::Jmp { .. } | I::JmpIf { .. } | I::JmpNot { .. } | I::Nop => true,
+                        _ => false,
+                    }) {
+                        return Some(Origin::Input(word, path));
+                    }
+                }
+                if targets.contains(&(pc + 1))
+                    && !(pc + 2 == stop && !path.is_empty() && unmodified_loop(body, pc + 1, word))
+                {
+                    return None;
+                }
+                match op {
+                    I::Mov { dst, src } if *dst == word => word = *src,
+                    I::RefLocal { dst, src }
+                        if *dst == word && self.marker(id, pc, ReferenceSiteKind::SlotOutput(dst.0)) =>
+                    {
+                        if path.is_empty() {
+                            return Some(Origin::Cell);
+                        }
+                        word = *src;
+                    }
+                    I::CbgrExtended { sub_op, operands }
+                        if *sub_op == verum_vbc::instruction::CbgrSubOpcode::RefField.to_byte() && !path.is_empty() =>
+                    {
+                        let ([dst, base], field) =
+                            verum_vbc::encoding::decode_record_field_projection(operands, &mut 0).ok()?;
+                        let owner = nominal(fd.semantic_parameter_types()?.get(base.0 as usize)?.as_ref()?)?;
+                        if pc != 0
+                            || !projection_tail(body.get(stop + 1..)?, base, |offset, source, owner| {
+                                self.marker(id, stop + 1 + offset, ReferenceSiteKind::TupleSumDrop {
+                                    source: source.0, owner,
+                                })
+                            })
+                            || targets.contains(&0)
+                            || dst != word
+                            || !self.marker(
+                                id,
+                                pc,
+                                ReferenceSiteKind::FieldOutput { register: dst.0, base: base.0, slot: false },
+                            )
+                            || !self.marker(id, pc, ReferenceSiteKind::BoxedWordField { base: base.0, field })
+                        {
+                            return None;
+                        }
+                        path.push((owner, field));
+                        return Some(Origin::Input(base, path));
+                    }
+                    I::SetF { obj, field_idx, value } if *obj == word && !path.is_empty() => {
+                        if *value == word {
+                            return None;
+                        }
+                        let &(owner, field) = path.last()?;
+                        if *field_idx == field {
+                            if !self.marker(id, pc, ReferenceSiteKind::BoxedWordField { base: word.0, field })
+                                || !self.fresh(id, body, pc, word, owner, field, &targets)
+                            {
+                                return None;
+                            }
+                            path.pop();
+                            if path.is_empty() {
+                                self.stores.insert((id, pc));
+                            }
+                            word = *value;
+                        }
+                    }
+                    I::Call { dst, .. } | I::CallG { dst, .. } | I::CallM { dst, .. }
+                        if *dst == word && !path.is_empty() =>
+                    {
+                        let selected = self.analysis.calls.get(&id)?;
+                        self.charge(selected.len())?;
+                        let mut edges = selected.iter().filter(|(_, r)| r.instruction == pc);
+                        let (target, call) = edges.next()?;
+                        if edges.next().is_some() || call.result_view != ResultView::Word {
+                            return None;
+                        }
+                        let callee = self.analysis.declaration(*target)?.instructions.as_deref()?;
+                        if callee.len() > 256 {
+                            return None;
+                        }
+                        self.charge(callee.len())?;
+                        let (I::Ret { value }, prefix) = callee.split_last()? else {
+                            return None;
+                        };
+                        if prefix.iter().any(|op| matches!(op, I::Ret { .. } | I::RetV | I::TailCall { .. })) {
+                            return None;
+                        }
+                        return Some(Origin::Result(*target, prefix.len(), *value, path));
+                    }
+                    I::LoadI { dst, .. }
+                    | I::LoadSmallI { dst, .. }
+                    | I::LoadUnit { dst }
+                    | I::LoadTrue { dst }
+                    | I::LoadFalse { dst }
+                    | I::New { dst, .. }
+                    | I::GetF { dst, .. }
+                        if *dst != word => {}
+                    I::Mov { dst, src } if *dst != word && *src != word => {}
+                    I::DropTyped { src, type_ref }
+                        if *src != word && verum_vbc::drop_plan::has_trivial_cleanup(type_ref) => {}
+                    I::SetCallWitness { .. } | I::BindMethodReceiver { .. } | I::TryBegin { .. } | I::TryEnd | I::Nop => {}
+                    _ => return None,
+                }
+            }
+            ((word.0 as usize) < fd.params.len()).then_some(Origin::Input(word, path))
+        }
+
+        fn fresh(
+            &self,
+            id: u32,
+            body: &[I],
+            end: usize,
+            word: Reg,
+            owner: TypeId,
+            field: u32,
+            targets: &Set<usize>,
+        ) -> bool {
+            if self.charge(end).is_none() {
+                return false;
+            }
+            for (pc, op) in body[..end].iter().enumerate().rev() {
+                if targets.contains(&(pc + 1)) {
+                    return false;
+                }
+                match op {
+                    I::New { dst, type_id, field_count } if *dst == word => {
+                        return *type_id == owner.0
+                            && field < *field_count
+                            && self.marker(id, pc, ReferenceSiteKind::RecordAllocation { fields: *field_count });
+                    }
+                    I::SetF { obj, field_idx, value } if (*obj != word || *field_idx != field) && *value != word => {}
+                    I::LoadI { dst, .. } | I::LoadSmallI { dst, .. } | I::GetF { dst, .. } | I::New { dst, .. }
+                        if *dst != word => {}
+                    I::Mov { dst, src } if *dst != word && *src != word => {}
+                    I::CallM { dst, receiver, args, .. }
+                        if *dst != word && *receiver != word && !args.iter().any(|arg| arg == word) => {}
+                    I::Call { dst, args, .. } | I::CallG { dst, args, .. }
+                        if *dst != word && !args.iter().any(|arg| arg == word) => {}
+                    I::SetCallWitness { .. } | I::Nop => {}
+                    _ => return false,
+                }
+            }
+            false
+        }
+    }
+
+    enum Origin {
+        Cell,
+        Input(Reg, Path),
+        Result(u32, usize, Reg, Path),
+    }
+
+    pub(super) fn resolve(analysis: &Analysis<'_, '_>) -> Set<(u32, usize)> {
+        let mut candidates = List::new();
+        let mut ids: List<_> = analysis.sites.keys().copied().collect();
+        ids.sort_unstable();
+        for id in ids {
+            let Some(fd) = analysis.declaration(id) else { continue };
+            let Some(body) = fd.instructions.as_deref().filter(|body| body.len() <= 256) else { continue };
+            for (pc, op) in body.iter().enumerate() {
+                let I::GetF { obj, field_idx, .. } = op else { continue };
+                let Some(owner) = field_owner(analysis.module, fd, *obj, *field_idx) else { continue };
+                if candidates.len() >= 4096 {
+                    return Set::new();
+                }
+                if stable_input(body, *obj, *field_idx) {
+                    candidates.push((id, pc, *obj, owner, *field_idx));
+                }
+            }
+        }
+        if candidates.is_empty() {
+            return Set::new();
+        }
+        let inactive = mixed_inputs::unreachable_calls(analysis.calls.values().flatten().map(|(_, r)| r.call));
+        let mut proof =
+            Proof { analysis, incoming: Map::new(), stores: Set::new(), inactive, budget: std::cell::Cell::new(1_000_000) };
+        for (&caller, calls) in analysis.calls {
+            for (index, &(target, _)) in calls.iter().enumerate() {
+                proof.incoming.entry(target).or_default().push((caller, index));
+            }
+        }
+        let mut proved = Set::new();
+        for (id, pc, obj, owner, field) in candidates {
+            proof.stores.clear();
+            if proof.marker(id, pc, ReferenceSiteKind::BoxedWordField { base: obj.0, field })
+                && proof.prove(id, obj, List::from_iter([(owner, field)])).is_some()
+                && !proof.stores.is_empty()
+            {
+                proved.insert((id, pc));
+                proved.extend(proof.stores.iter().copied());
+            }
+        }
+        proved
+    }
+}
+
 mod mixed_inputs;
 pub(super) use mixed_inputs::all_uses_are_calls;
 mod foreign_records;
@@ -2063,6 +2578,7 @@ pub(super) fn apply<'ctx>(
         return Ok(());
     }
     let mut analysis = Analysis::for_bodies(vbc, calls, sites, authority.declarations());
+    analysis.borrowed_fields = borrowed_fields::resolve(&analysis);
     let mut plans: List<(InstructionValue<'ctx>, Option<u32>, BasicValueEnum<'ctx>, bool)> = List::new();
     let mut scalar_reads = List::new();
     let mut field_offsets = List::new();

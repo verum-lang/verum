@@ -1244,3 +1244,140 @@ fn repeated_condition_is_not_threaded_through_a_write_or_backedge() {
     assert_eq!(repeated_condition_target(&back, 0, 2), 2);
     assert_eq!(repeated_condition_target(&back, 2, 0), 0);
 }
+
+#[test]
+fn forwarding_a_shared_word_requires_the_unmodified_parameter_and_exact_return() {
+    let ast = verum_fast_parser::Parser::new(
+        "type Item is { n: Int }; fn forward(value: &Item) -> &Item { value }"
+    ).parse_module().unwrap();
+    let module = verum_vbc::codegen::VbcCodegen::new().compile_module(&ast).unwrap();
+    let id = module.find_function_by_name("forward").unwrap();
+    let mut fd = module.get_function(id).unwrap().clone();
+    fd.instructions = Some(vec![I::Mov { dst: Reg(1), src: Reg(0) }, I::Ret { value: Reg(1) }]);
+    assert!(shared_identity_body(&fd));
+    for op in [
+        I::LoadI { dst: Reg(1), value: 0 },
+        I::SetF { obj: Reg(0), field_idx: 0, value: Reg(1) },
+        I::Mov { dst: Reg(2), src: Reg(0) },
+        I::Jmp { offset: 1 },
+    ] {
+        fd.instructions = Some(vec![op, I::Ret { value: Reg(1) }]);
+        assert!(!shared_identity_body(&fd));
+    }
+    fd.instructions = Some(vec![I::Ret { value: Reg(0) }]);
+    assert!(shared_identity_body(&fd));
+    fd.semantic_return = None;
+    assert!(!shared_identity_body(&fd));
+}
+
+#[test]
+fn mutable_borrow_projection_excludes_owned_scalar_and_shared_fields() {
+    let ast = verum_fast_parser::Parser::new(
+        "type UnitRow is { x: Int, y: Int }; type Owner is { child: &mut UnitRow, owned: UnitRow, scalar: &mut Int, other: &UnitRow }; fn observe(it: &mut Owner) -> Int { it.child.x }"
+    ).parse_module().unwrap();
+    let module = verum_vbc::codegen::VbcCodegen::new().compile_module(&ast).unwrap();
+    let id = module.find_function_by_name("observe").unwrap();
+    let fd = module.get_function(id).unwrap();
+    let owner = module.types.iter().find(|ty| module.get_type_name(ty.id).as_deref() == Some("Owner")).unwrap();
+    assert_eq!(borrowed_fields::field_owner(&module, fd, Reg(0), 0), Some(owner.id));
+    for field in [1, 2, 3, 4] {
+        assert_eq!(borrowed_fields::field_owner(&module, fd, Reg(0), field), None);
+    }
+    assert_eq!(borrowed_fields::field_owner(&module, fd, Reg(1), 0), None);
+}
+
+#[test]
+fn a_cursor_update_must_not_rebind_or_publish_the_borrowed_owner() {
+    let retains = |op| borrowed_fields::stable_input(&[op], Reg(0), 0);
+    assert!(retains(I::SetF { obj: Reg(0), field_idx: 1, value: Reg(1) }));
+    for op in [
+        I::SetF { obj: Reg(0), field_idx: 0, value: Reg(1) },
+        I::SetF { obj: Reg(1), field_idx: 0, value: Reg(0) },
+        I::Mov { dst: Reg(0), src: Reg(1) },
+        I::Mov { dst: Reg(1), src: Reg(0) },
+        I::DerefMut { ref_reg: Reg(1), value: Reg(0) },
+        I::Ret { value: Reg(0) },
+        I::RefLocal { dst: Reg(1), src: Reg(0) },
+    ] {
+        assert!(!retains(op));
+    }
+}
+
+#[test]
+fn a_loop_witness_requires_the_same_cursor_and_exact_entry_and_exit_edges() {
+    let none = verum_vbc::instruction::RegRange::new(Reg(0), 0);
+    let mut body = [
+        I::Nop,
+        I::BindMethodReceiver { type_ref: TypeRef::Concrete(TypeId(21)) },
+        I::CallM { dst: Reg(1), receiver: Reg(0), method_id: 3, args: none },
+        I::IsVar { dst: Reg(2), value: Reg(1), tag: 0 },
+        I::JmpIf { cond: Reg(2), offset: 3 },
+        I::Mov { dst: Reg(3), src: Reg(1) },
+        I::Jmp { offset: -5 },
+        I::RetV,
+    ];
+    let retained = |body: &[I]| borrowed_fields::unmodified_loop(body, 1, Reg(0));
+    assert!(retained(&body));
+    for (pc, op) in [
+        (0, I::Jmp { offset: 1 }),
+        (0, I::Jmp { offset: 5 }),
+        (5, I::DerefMut { ref_reg: Reg(7), value: Reg(9) }),
+        (5, I::Mov { dst: Reg(0), src: Reg(1) }),
+        (5, I::Mov { dst: Reg(1), src: Reg(0) }),
+        (4, I::JmpIf { cond: Reg(2), offset: 2 }),
+        (6, I::Jmp { offset: -4 }),
+    ] {
+        let original = std::mem::replace(&mut body[pc], op);
+        assert!(!retained(&body));
+        body[pc] = original;
+    }
+}
+
+#[test]
+fn forwarding_a_stored_borrow_rejects_parent_mutation_and_aliases() {
+    let tail = |op| borrowed_fields::projection_tail(&[op], Reg(0), |_, _, _| false);
+    assert!(tail(I::Mov { dst: Reg(5), src: Reg(4) }));
+    for op in [
+        I::DerefMut { ref_reg: Reg(0), value: Reg(2) },
+        I::SetF { obj: Reg(0), field_idx: 0, value: Reg(2) },
+        I::SetVariantData { variant: Reg(3), field: 0, value: Reg(0) },
+        I::Mov { dst: Reg(3), src: Reg(0) },
+        I::Jmp { offset: -1 },
+        I::Ret { value: Reg(0) },
+    ] {
+        assert!(!tail(op));
+    }
+}
+
+#[test]
+fn a_write_through_a_second_formal_cannot_prove_disjoint_storage() {
+    let read = I::GetF { dst: Reg(3), obj: Reg(0), field_idx: 0 };
+    let writes = |obj, field_idx| {
+        let store = I::SetF { obj, field_idx, value: Reg(2) };
+        borrowed_fields::stable_input(&[store, read.clone()], Reg(0), 0)
+    };
+    assert!(writes(Reg(0), 1));
+    assert!(!writes(Reg(0), 0));
+    assert!(!writes(Reg(1), 0));
+    assert!(!writes(Reg(1), 1));
+}
+
+#[test]
+fn a_nontrivial_drop_after_projection_needs_the_exact_structural_receipt() {
+    let owner = TypeId(4096);
+    let body = [
+        I::Nop,
+        I::DropTyped { src: Reg(2), type_ref: TypeRef::Concrete(owner) },
+    ];
+    let retained = |site| {
+        borrowed_fields::projection_tail(&body, Reg(0), |pc, src, ty| site == Some((pc, src, ty)))
+    };
+    assert!(retained(Some((1, Reg(2), owner))));
+    assert!(!retained(None));
+    assert!(!retained(Some((0, Reg(2), owner))));
+    assert!(!retained(Some((1, Reg(3), owner))));
+    assert!(!retained(Some((1, Reg(2), TypeId(4097)))));
+    assert!(!borrowed_fields::projection_tail(&body, Reg(2), |_, _, _| true));
+    let trivial = I::DropTyped { src: Reg(2), type_ref: TypeRef::Concrete(TypeId::INT) };
+    assert!(borrowed_fields::projection_tail(&[trivial], Reg(0), |_, _, _| false));
+}

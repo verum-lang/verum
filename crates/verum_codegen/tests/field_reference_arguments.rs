@@ -881,3 +881,274 @@ fn packed_field_reference_survives_projection_into_a_second_sum() {
     "#,
     );
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn packed_field_reference_forward() {
+    check_linked_probe(
+        r#"
+        type Choice<T> is Absent | Present(T);
+        type Bucket<K, V> is { key: K, value: V };
+
+        fn pair<K, V>(slot: &mut Bucket<K, V>, take: Bool) -> Choice<(&K, &mut V)> {
+            if !take { return Choice.Absent; }
+            Choice.Present((&slot.key, &mut slot.value))
+        }
+
+        fn scan<K, V>(slot: &mut Bucket<K, V>, take: Bool) -> Choice<(&K, &mut V)> {
+            let mut pos = 0;
+            while pos < 1 {
+                pos = pos + 1;
+                if take {
+                    return pair(slot, take);
+                }
+            }
+            Choice.Absent
+        }
+
+        fn step<K, V>(slot: &mut Bucket<K, V>, take: Bool) -> Choice<&mut V> {
+            match scan(slot, take) {
+                Choice.Present((_key, value)) => Choice.Present(value),
+                Choice.Absent => Choice.Absent,
+            }
+        }
+
+        fn update(slot: &mut Bucket<Int, Int>, take: Bool) -> Int {
+            match step(slot, take) {
+                Choice.Present(value) => {
+                    let before = *value;
+                    if before != 61 { return 1; }
+                    *value = before + 12;
+                    before
+                },
+                Choice.Absent => 0,
+            }
+        }
+
+        fn main() -> Int {
+            let mut slot: Bucket<Int, Int> = Bucket { key: 17, value: 61 };
+            if update(&mut slot, false) != 0 { return 2; }
+            if update(&mut slot, true) != 61 { return 3; }
+            if slot.key != 17 { return 4; }
+            slot.value
+        }
+    "#,
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn packed_field_reference_compose() {
+    check_linked_probe(
+        r#"
+        type Choice<T> is Absent | Present(T);
+        type Bucket<K, V> is { key: K, value: V };
+
+        fn select_slot<K, V>(slot: &Bucket<K, V>) -> &Bucket<K, V> {
+            slot
+        }
+
+        fn pair<K, V>(slot: &mut Bucket<K, V>, take: Bool) -> Choice<(&K, &mut V)> {
+            if !take { return Choice.Absent; }
+            Choice.Present((&select_slot(slot).key, &mut slot.value))
+        }
+
+        fn step<K, V>(slot: &mut Bucket<K, V>, take: Bool) -> Choice<&mut V> {
+            match pair(slot, take) {
+                Choice.Present((_key, value)) => Choice.Present(value),
+                Choice.Absent => Choice.Absent,
+            }
+        }
+
+        fn update(slot: &mut Bucket<Int, Int>, take: Bool) -> Int {
+            match step(slot, take) {
+                Choice.Present(value) => {
+                    let before = *value;
+                    if before != 61 { return 1; }
+                    *value = before + 12;
+                    before
+                },
+                Choice.Absent => 0,
+            }
+        }
+
+        fn main() -> Int {
+            let mut slot: Bucket<Int, Int> = Bucket { key: 17, value: 61 };
+            if update(&mut slot, false) != 0 { return 2; }
+            if update(&mut slot, true) != 61 { return 3; }
+            if slot.key != 17 { return 4; }
+            slot.value
+        }
+    "#,
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn packed_field_reference_wrapped() {
+    check_linked_probe(
+        r#"
+        type Choice<T> is Absent | Present(T);
+        type Bucket<K, V> is { key: K, value: V };
+
+        fn pair<K, V>(slot: &mut Bucket<K, V>, take: Bool) -> Choice<(&K, &mut V)> {
+            if !take { return Choice.Absent; }
+            Choice.Present((&slot.key, &mut slot.value))
+        }
+
+        type Cursor<K, V> is { slot: &mut Bucket<K, V>, pos: Int, limit: Int };
+        type Values<K, V> is { cursor: Cursor<K, V> };
+
+        fn scan<K, V>(cursor: &mut Cursor<K, V>) -> Choice<(&K, &mut V)> {
+            while cursor.pos < cursor.limit {
+                cursor.pos = cursor.pos + 1;
+                return pair(cursor.slot, true);
+            }
+            Choice.Absent
+        }
+
+        fn step<K, V>(it: &mut Values<K, V>) -> Choice<&mut V> {
+            match scan(&mut it.cursor) {
+                Choice.Present((_key, value)) => Choice.Present(value),
+                Choice.Absent => Choice.Absent,
+            }
+        }
+
+        fn update(slot: &mut Bucket<Int, Int>, take: Bool) -> Int {
+            let limit = if take { 1 } else { 0 };
+            let mut it: Values<Int, Int> = Values { cursor: Cursor { slot: slot, pos: 0, limit: limit } };
+            match step(&mut it) {
+                Choice.Present(value) => {
+                    let before = *value;
+                    if before != 61 { return 1; }
+                    *value = before + 12;
+                    before
+                },
+                Choice.Absent => 0,
+            }
+        }
+
+        fn main() -> Int {
+            let mut slot: Bucket<Int, Int> = Bucket { key: 17, value: 61 };
+            if update(&mut slot, false) != 0 { return 2; }
+            if update(&mut slot, true) != 61 { return 3; }
+            if slot.key != 17 { return 4; }
+            slot.value
+        }
+    "#,
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn packed_field_reference_consumer() {
+    check_linked_probe(
+        r#"
+        type Choice<T> is Absent | Present(T);
+        type Bucket<K, V> is { key: K, value: V };
+
+        fn pair<K, V>(slot: &mut Bucket<K, V>, take: Bool) -> Choice<(&K, &mut V)> {
+            if !take { return Choice.Absent; }
+            Choice.Present((&slot.key, &mut slot.value))
+        }
+
+        fn step<K, V>(slot: &mut Bucket<K, V>, take: Bool) -> Choice<&mut V> {
+            match pair(slot, take) {
+                Choice.Present((_key, value)) => Choice.Present(value),
+                Choice.Absent => Choice.Absent,
+            }
+        }
+
+        fn update(slot: &mut Bucket<Int, Int>, take: Bool) -> Int {
+            let mut go = take;
+            let mut total = 0;
+            loop {
+                match step(slot, go) {
+                    Choice.Present(value) => {
+                        let before = *value;
+                        if before != 61 { return 1; }
+                        *value = before + 12;
+                        total = total + before;
+                        go = false;
+                    },
+                    Choice.Absent => break,
+                }
+            }
+            total
+        }
+
+        fn main() -> Int {
+            let mut slot: Bucket<Int, Int> = Bucket { key: 17, value: 61 };
+            if update(&mut slot, false) != 0 { return 2; }
+            if update(&mut slot, true) != 61 { return 3; }
+            if slot.key != 17 { return 4; }
+            slot.value
+        }
+    "#,
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn packed_field_reference_survives_a_record_factory_that_reads_its_borrow() {
+    check_linked_probe(
+        r#"
+        type Choice<T> is Absent | Present(T);
+        type Bucket<K, V> is { key: K, value: V, limit: Int };
+
+        fn pair<K, V>(slot: &mut Bucket<K, V>, take: Bool) -> Choice<(&K, &mut V)> {
+            if !take { return Choice.Absent; }
+            Choice.Present((&slot.key, &mut slot.value))
+        }
+
+        type Cursor<K, V> is { slot: &mut Bucket<K, V>, pos: Int, limit: Int };
+        type Values<K, V> is { cursor: Cursor<K, V> };
+
+        fn scan<K, V>(cursor: &mut Cursor<K, V>) -> Choice<(&K, &mut V)> {
+            while cursor.pos < cursor.limit {
+                cursor.pos = cursor.pos + 1;
+                return pair(cursor.slot, true);
+            }
+            Choice.Absent
+        }
+
+        fn step<K, V>(it: &mut Values<K, V>) -> Choice<&mut V> {
+            match scan(&mut it.cursor) {
+                Choice.Present((_key, value)) => Choice.Present(value),
+                Choice.Absent => Choice.Absent,
+            }
+        }
+
+        fn build_cursor<K, V>(slot: &mut Bucket<K, V>) -> Cursor<K, V> {
+            let limit = slot.limit;
+            Cursor { slot: slot, pos: 0, limit: limit }
+        }
+
+        fn build_values<K, V>(slot: &mut Bucket<K, V>) -> Values<K, V> {
+            Values { cursor: build_cursor(slot) }
+        }
+
+        fn update(slot: &mut Bucket<Int, Int>) -> Int {
+            let mut it: Values<Int, Int> = build_values(slot);
+            match step(&mut it) {
+                Choice.Present(value) => {
+                    let before = *value;
+                    if before != 61 { return 1; }
+                    *value = before + 12;
+                    before
+                },
+                Choice.Absent => 0,
+            }
+        }
+
+        fn main() -> Int {
+            let mut slot: Bucket<Int, Int> = Bucket { key: 17, value: 61, limit: 0 };
+            if update(&mut slot) != 0 { return 2; }
+            slot.limit = 1;
+            if update(&mut slot) != 61 { return 3; }
+            if slot.key != 17 { return 4; }
+            slot.value
+        }
+    "#,
+    );
+}
