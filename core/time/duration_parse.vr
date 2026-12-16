@@ -62,6 +62,7 @@
 module core.time.duration_parse;
 
 mount core.collections.list.{List};
+mount core.intrinsics.arithmetic.{checked_add, checked_mul};
 mount core.time.duration.{Duration, NANOS_PER_MICRO, NANOS_PER_MILLI, NANOS_PER_SEC, NANOS_PER_MIN, NANOS_PER_HOUR};
 
 /// Nanoseconds per day.
@@ -199,19 +200,19 @@ fn parse_compact(b: &[Byte]) -> Result<Duration, DurationParseError> {
             Result.Err(e) => return Result.Err(e),
         };
 
-        let int_contribution = int_part.checked_mul(unit_ns)
+        let int_contribution = checked_mul(int_part, unit_ns)
             .ok_or(DurationParseError.Overflow)?;
-        total_ns = total_ns.checked_add(int_contribution)
+        total_ns = checked_add(total_ns, int_contribution)
             .ok_or(DurationParseError.Overflow)?;
 
         // Fraction: `frac_digits / 10^n * unit_ns`.
         if frac_end > frac_start {
             let frac_digits = parse_int_bytes(b, frac_start, frac_end)?;
             let divisor = pow10(frac_end - frac_start)?;
-            let frac_mul = frac_digits.checked_mul(unit_ns)
+            let frac_mul = checked_mul(frac_digits, unit_ns)
                 .ok_or(DurationParseError.Overflow)?;
             let frac_contribution = frac_mul / divisor;
-            total_ns = total_ns.checked_add(frac_contribution)
+            total_ns = checked_add(total_ns, frac_contribution)
                 .ok_or(DurationParseError.Overflow)?;
         }
 
@@ -281,16 +282,16 @@ fn parse_iso8601(b: &[Byte]) -> Result<Duration, DurationParseError> {
             }
         };
 
-        total_ns = total_ns.checked_add(int_part.checked_mul(unit_ns)
+        total_ns = checked_add(total_ns, checked_mul(int_part, unit_ns)
             .ok_or(DurationParseError.Overflow)?)
             .ok_or(DurationParseError.Overflow)?;
 
         if frac_end > frac_start {
             let frac_digits = parse_int_bytes(b, frac_start, frac_end)?;
             let divisor = pow10(frac_end - frac_start)?;
-            let frac_mul = frac_digits.checked_mul(unit_ns)
+            let frac_mul = checked_mul(frac_digits, unit_ns)
                 .ok_or(DurationParseError.Overflow)?;
-            total_ns = total_ns.checked_add(frac_mul / divisor)
+            total_ns = checked_add(total_ns, frac_mul / divisor)
                 .ok_or(DurationParseError.Overflow)?;
         }
     }
@@ -343,23 +344,16 @@ fn is_ws(c: Byte) -> Bool {
         || c == ('\r' as Byte) || c == ('\n' as Byte)
 }
 
-/// Parse a digit slice into Int with explicit overflow detection.
-/// Returns `Result.Err(Overflow)` if the digit sequence would exceed
-/// Int.MAX; the parent parser's `checked_mul` chain assumes the
-/// returned value is ≤ Int.MAX, so we MUST surface overflow here
-/// rather than silently wrap. Pre-multiply guard `v > Int.MAX/10`
-/// fires on 19-digit values that would overflow the next multiply.
+/// Reject an out-of-range digit before either arithmetic operation.
 fn parse_int_bytes(b: &[Byte], start: Int, end: Int) -> Result<Int, DurationParseError> {
     let mut v: Int = 0;
     let mut i: Int = start;
     while i < end {
-        if v > 922_337_203_685_477_580 {           // Int.MAX / 10
+        let digit = (b[i] - ('0' as Byte)) as Int;
+        if v > (Int.MAX - digit) / 10 {
             return Result.Err(DurationParseError.Overflow);
         }
-        v = v * 10 + ((b[i] - ('0' as Byte)) as Int);
-        if v < 0 {                                  // wrap-around defence
-            return Result.Err(DurationParseError.Overflow);
-        }
+        v = v * 10 + digit;
         i = i + 1;
     }
     Result.Ok(v)
@@ -394,37 +388,4 @@ fn slice_text(b: &[Byte], start: Int, end: Int) -> Text {
     let mut i: Int = start;
     while i < end { out.push(b[i]); i = i + 1; }
     Text.from_utf8_lossy(out.as_slice())
-}
-
-// =============================================================================
-// Saturating arithmetic helpers
-// =============================================================================
-
-implement Int {
-    fn checked_mul(&self, rhs: Int) -> Maybe<Int> {
-        // Simple overflow guard. Int is 64-bit signed, range
-        // [-9.2e18, 9.2e18]. For duration nanoseconds, the max
-        // meaningful product is ~584 years in ns (5.8e18), well
-        // within range — we just flag egregious overflow.
-        if *self == 0 || rhs == 0 { return Maybe.Some(0); }
-        // Int.MIN * -1: the product wraps back to Int.MIN and the
-        // verifying division Int.MIN / -1 itself overflows — reject
-        // before any arithmetic runs (same guard as Duration.checked_mul).
-        if (*self == Int.min_value() && rhs == -1)
-            || (rhs == Int.min_value() && *self == -1) {
-            return Maybe.None;
-        }
-        let result = *self * rhs;
-        if rhs != 0 && result / rhs != *self { return Maybe.None; }
-        Maybe.Some(result)
-    }
-
-    fn checked_add(&self, rhs: Int) -> Maybe<Int> {
-        let result = *self + rhs;
-        // Sign change when both inputs same sign → overflow.
-        if (*self > 0 && rhs > 0 && result < 0) || (*self < 0 && rhs < 0 && result > 0) {
-            return Maybe.None;
-        }
-        Maybe.Some(result)
-    }
 }

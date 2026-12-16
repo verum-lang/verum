@@ -280,3 +280,19 @@ fn test_parse_too_long_returns_input_too_long_variant() {
 }
 
 fn main() {}
+
+@test
+fn checked_components_keep_the_last_representable_nanosecond() {
+    assert_eq(parse(&"9223372036854775807ns".to_text()).unwrap().as_nanos(), Int.MAX);
+    assert_eq(parse(&"9223372036854775806ns1ns".to_text()).unwrap().as_nanos(), Int.MAX);
+    assert_eq(parse(&"PT1H30M".to_text()).unwrap().as_secs(), 5400);
+    assert_eq(parse(&"1.25s".to_text()).unwrap().as_millis(), 1250);
+}
+
+@test
+fn checked_components_reject_decimal_product_and_sum_overflow() {
+    assert(parse(&"9223372036854775808ns".to_text()) is Result.Err(DurationParseError.Overflow));
+    assert(parse(&"9223372036854775807ns1ns".to_text()) is Result.Err(DurationParseError.Overflow));
+    assert(parse(&"9223372037s".to_text()) is Result.Err(DurationParseError.Overflow));
+    assert(parse(&"PT9223372037S".to_text()) is Result.Err(DurationParseError.Overflow));
+}
