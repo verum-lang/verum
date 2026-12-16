@@ -699,6 +699,31 @@ fn lower_parameter_value<'ctx>(
     Ok(value)
 }
 
+/// Store a declared user argument and its scalar-reference convention together.
+/// A closure's environment is separate. Its first user register follows its
+/// captures, regardless of where this parameter sits in the native signature.
+/// MOV must preserve an incoming address so CallM does not spill it again.
+fn initialize_parameter_register<'ctx>(
+    ctx: &mut FunctionContext<'_, 'ctx>,
+    register: u16,
+    value: BasicValueEnum<'ctx>,
+    declared: &TypeRef,
+) -> Result<()> {
+    let value = lower_parameter_value(ctx, value, declared)?;
+    ctx.set_register(register, value);
+    if let TypeRef::Reference { inner, .. } = declared
+        && let TypeRef::Concrete(id) = inner.as_ref()
+        && matches!(
+            *id,
+            TypeId::INT | TypeId::FLOAT | TypeId::BOOL | TypeId::U8 | TypeId::I8
+                | TypeId::U16 | TypeId::I16 | TypeId::U32 | TypeId::I32 | TypeId::U64 | TypeId::F32
+        )
+    {
+        ctx.mark_ref_param_register(register);
+    }
+    Ok(())
+}
+
 /// Map VBC CallingConvention to LLVM calling convention ID.
 fn to_llvm_calling_convention(cc: &CallingConvention) -> u32 {
     use llvm_calling_conventions::*;
@@ -3370,8 +3395,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             for (j, param) in llvm_fn.get_param_iter().skip(1).enumerate() {
                 let declared = &vbc_func.descriptor.params.get(j + 1)
                     .or_internal("closure parameter lacks its declaration")?.type_ref;
-                let value = lower_parameter_value(&ctx, param, declared)?;
-                ctx.set_register((capture_count + j) as u16, value);
+                initialize_parameter_register(&mut ctx, (capture_count + j) as u16, param, declared)?;
             }
 
             // Mark closure user-parameter registers based on VBC type info.
@@ -3440,8 +3464,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             for (i, param) in llvm_fn.get_param_iter().enumerate() {
                 let declared = &vbc_func.descriptor.params.get(i)
                     .or_internal("native parameter lacks its declaration")?.type_ref;
-                let value = lower_parameter_value(&ctx, param, declared)?;
-                ctx.set_register(i as u16, value);
+                initialize_parameter_register(&mut ctx, i as u16, param, declared)?;
                 // Mark string registers for Text parameters so that CmpG/Print
                 // can correctly dispatch string comparison/printing.
                 // Mark list registers for List parameters so that GetE/SetE
@@ -3453,33 +3476,6 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                         TypeRef::Reference { inner, .. } => inner.as_ref(),
                         other => other,
                     };
-                    // task #41: mark a scalar `&T` reference parameter. A comparison
-                    // (`a == b`) with exactly one such operand must compare the
-                    // pointee VALUE — the AOT stores a scalar `&T` param as a raw
-                    // pointer indistinguishable from an Int, so CmpI /
-                    // lower_cmp_generic deref this operand (the interpreter already
-                    // auto-derefs the CBGR-ref at runtime). Only scalar pointees are
-                    // marked; &Text/&List/&Map keep their string/list/map handling.
-                    if matches!(&p.type_ref, TypeRef::Reference { .. }) {
-                        if let TypeRef::Concrete(tid) = effective_type {
-                            if matches!(
-                                *tid,
-                                TypeId::INT
-                                    | TypeId::FLOAT
-                                    | TypeId::BOOL
-                                    | TypeId::U8
-                                    | TypeId::I8
-                                    | TypeId::U16
-                                    | TypeId::I16
-                                    | TypeId::U32
-                                    | TypeId::I32
-                                    | TypeId::U64
-                                    | TypeId::F32
-                            ) {
-                                ctx.mark_ref_param_register(i as u16);
-                            }
-                        }
-                    }
                     let is_text = match effective_type {
                         TypeRef::Concrete(tid) => *tid == TypeId::TEXT,
                         _ => false,

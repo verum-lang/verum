@@ -1248,3 +1248,43 @@ fn callable_entry_forwards_the_selected_mutable_receiver_to_an_object_reader() {
     "#,
     );
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn closure_method_spills_only_the_dereferenced_value() {
+    check_linked_probe(
+        r#"
+        implement Int {
+            fn difference(&self, other: &Int) -> Int { *self - *other }
+        }
+        fn apply(left: &Int, right: &Int, f: fn(&Int, &Int) -> Int) -> Int {
+            f(left, right)
+        }
+        fn main() -> Int {
+            let low = 17;
+            let high = 90;
+            apply(&low, &high, |a, b| (*b).difference(a))
+        }
+    "#,
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn captured_closure_maps_borrows_after_captures_and_preserves_plain_values() {
+    check_linked_probe(
+        r#"
+        implement Int {
+            fn difference(&self, other: &Int) -> Int { *self - *other }
+        }
+        fn apply(left: &Int, right: Int, f: fn(&Int, Int) -> Int) -> Int {
+            f(left, right)
+        }
+        fn main() -> Int {
+            let bias = 2;
+            let low = 17;
+            apply(&low, 88, |a, b| b.difference(a) + bias)
+        }
+    "#,
+    );
+}
