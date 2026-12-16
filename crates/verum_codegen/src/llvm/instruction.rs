@@ -21221,10 +21221,9 @@ fn lower_selected_method<'ctx>(
     });
     if param_count > args.count as usize {
         if let Some(fd) = cell_declaration.filter(|fd| parameter_uses_cell_address(fd, 0)) {
-            receiver_view = if matches!(receiver_view, super::native_call::ArgumentView::Register(_)) {
-                super::native_call::ArgumentView::FieldCellOrRegister(receiver.0)
-            } else { super::native_call::ArgumentView::Adjusted(receiver.0) };
-            receiver_val = field_address_or_value(ctx, receiver.0, receiver_val, "refield_self_addr")?;
+            let selected = field_address_or_value(ctx, receiver.0, receiver_val, "refield_self_addr")?;
+            receiver_view = receiver_view.after_field_selection(receiver_val, selected);
+            receiver_val = selected;
             if let Some(place) = indexed_callback::declared(ctx, fd, 0, receiver, receiver_val)? {
                 receiver_val = place;
                 receiver_view = super::native_call::ArgumentView::Adjusted(receiver.0);
@@ -21265,10 +21264,9 @@ fn lower_selected_method<'ctx>(
             view = super::native_call::ArgumentView::TemporaryCell(r.0);
         }
         if let Some(fd) = cell_declaration.filter(|fd| parameter_uses_cell_address(fd, pidx)) {
-            view = if matches!(view, super::native_call::ArgumentView::Register(_)) {
-                super::native_call::ArgumentView::FieldCellOrRegister(r.0)
-            } else { super::native_call::ArgumentView::Adjusted(r.0) };
-            v = field_address_or_value(ctx, r.0, v, "refield_arg_addr")?;
+            let selected = field_address_or_value(ctx, r.0, v, "refield_arg_addr")?;
+            view = view.after_field_selection(v, selected);
+            v = selected;
             if let Some(place) = indexed_callback::declared(ctx, fd, pidx, r, v)? {
                 v = place;
                 view = super::native_call::ArgumentView::Adjusted(r.0);

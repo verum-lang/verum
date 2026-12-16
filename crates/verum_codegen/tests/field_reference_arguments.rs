@@ -1198,3 +1198,28 @@ fn recursive_place_input_preserves_replacement_and_reads_after_it() {
     "#,
     );
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn scalar_method_reads_the_returned_field_instead_of_a_second_cell() {
+    check_linked_probe(
+        r#"
+        type Pair is { left: Int, right: Int };
+        implement Pair {
+            fn left_ref(&self) -> &Int { &self.left }
+            fn right_ref(&self) -> &Int { &self.right }
+        }
+        implement Int {
+            fn read_cell(&self) -> Int { *self }
+        }
+        fn main() -> Int {
+            let pair = Pair { left: 17, right: 56 };
+            let plain = 31;
+            if plain.read_cell() != 31 { return 1; }
+            if pair.left_ref().read_cell() != 17 { return 2; }
+            if pair.right_ref().read_cell() != 56 { return 3; }
+            pair.left_ref().read_cell() + pair.right_ref().read_cell()
+        }
+    "#,
+    );
+}

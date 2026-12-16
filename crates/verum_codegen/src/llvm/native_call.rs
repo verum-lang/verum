@@ -29,6 +29,16 @@ pub(crate) enum ArgumentView {
 }
 
 impl ArgumentView {
+    /// A declaration may request a field sidecar even when none exists.
+    /// Preserve the spill receipt only if the selected operand is unchanged.
+    pub(super) fn after_field_selection(self, before: BasicValueEnum<'_>, after: BasicValueEnum<'_>) -> Self {
+        match self {
+            Self::Register(reg) => Self::FieldCellOrRegister(reg),
+            Self::TemporaryCell(_) if before.as_value_ref() == after.as_value_ref() => self,
+            _ => self.opaque(),
+        }
+    }
+
     /// An integral pointer and a register word carry the same address only
     /// across a direct cast at the selected target's full pointer width.
     pub(crate) fn after_coercion(

@@ -287,6 +287,8 @@ pub(super) struct BodyFacts {
     receiving_cells: SelectedArguments<mixed_inputs::Incoming>,
     /// A loaded word is only a candidate until its exact address operand is checked.
     projected_inputs: SelectedArguments<u16>,
+    /// Exact field cells that were wrapped again for a read-only place consumer.
+    field_spills: SelectedArguments<u16>,
     pub may_write: bool,
     /// True only for direct object reads preceding any possible mutation
     /// of the shared cell on every incoming path.
@@ -306,6 +308,7 @@ impl BodyFacts {
             private_foreign_spills: Map::new(),
             receiving_cells: Map::new(),
             projected_inputs: Map::new(),
+            field_spills: Map::new(),
             may_write: true,
             entry_reads: List::new(),
             no_normal_return: false,
@@ -863,6 +866,7 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
         let mut private_foreign_spills = Map::new();
         let mut receiving_cells: SelectedArguments<mixed_inputs::Incoming> = Map::new();
         let mut projected_inputs: SelectedArguments<u16> = Map::new();
+        let mut field_spills: SelectedArguments<u16> = Map::new();
         let mut recursive_inputs: SelectedArguments<mixed_inputs::Incoming> = Map::new();
         let mut any_write = false;
         let mut entry_reads = List::from_elem(true, fd.params.len());
@@ -920,6 +924,7 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
             private_foreign_spills.remove(&pc);
             receiving_cells.remove(&pc);
             projected_inputs.remove(&pc);
+            field_spills.remove(&pc);
             recursive_inputs.remove(&pc);
             let mut edges: List<(usize, State)> = List::new();
             if let Some(&handler) = readonly_recoveries.get(&pc) {
@@ -1575,6 +1580,12 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                                     ArgumentView::Adjusted(reg) => (reg, R::Unknown),
                                 };
                                 let demand = callee.parameter_uses.get(index).copied().unwrap_or(8);
+                                if matches!(argument.view, ArgumentView::TemporaryCell(_))
+                                    && !multiple_calls.contains(&pc) && demand == 2 && !callee.may_write
+                                    && matches!(state.registers.get(&reg), Some(R::ObjectFieldSlot | R::ReadOnlyFieldSlot))
+                                {
+                                    field_spills.entry(pc).or_default().entry(*id).or_default().insert(index, reg);
+                                }
                                 if recursive && argument.carrier_register().is_some()
                                     && let Some(place) = value.incoming_place()
                                 {
@@ -2114,6 +2125,7 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
             private_foreign_spills,
             receiving_cells,
             projected_inputs,
+            field_spills,
             may_write: any_write,
             entry_reads,
             no_normal_return,
@@ -2594,6 +2606,7 @@ mod mixed_inputs;
 pub(super) use mixed_inputs::all_uses_are_calls;
 mod foreign_records;
 mod field_arguments;
+mod field_spills;
 
 /// Compute the complete edit plan before changing any sealed body. Each load
 /// is a use-local view; original registers and cell addresses remain untouched.
@@ -2619,6 +2632,7 @@ pub(super) fn apply<'ctx>(
     analysis.borrowed_fields = borrowed_fields::resolve(&analysis);
     let mut plans: List<(InstructionValue<'ctx>, Option<u32>, BasicValueEnum<'ctx>, bool)> = List::new();
     let mut scalar_reads = List::new();
+    let mut spill_edits = List::new();
     let mut field_offsets = List::new();
     let mut ids: List<_> = sites.keys().copied().collect();
     ids.sort_unstable();
@@ -2706,6 +2720,9 @@ pub(super) fn apply<'ctx>(
             plans.push((anchor, None, value, indexed));
         }
         for (target, call) in calls.get(&id).into_iter().flatten() {
+            if let Some(arguments) = facts.field_spills.get(&call.instruction).and_then(|bodies| bodies.get(target)) {
+                field_spills::plan(call, arguments, &mut spill_edits);
+            }
             let Some(arguments) = facts.call_inputs.get(&call.instruction).and_then(|bodies| bodies.get(target)) else {
                 continue;
             };
@@ -2727,6 +2744,7 @@ pub(super) fn apply<'ctx>(
             }
         }
     }
+    field_spills::apply(spill_edits)?;
     foreign_records::apply(context, foreign_operands)?;
     field_arguments::apply(context, field_arguments, &incoming)?;
     for (gep, offset) in field_offsets {
@@ -2838,3 +2856,7 @@ impl<'ctx> RecordLoads<'ctx> {
 #[cfg(test)]
 #[path = "../../tests/llvm/returned_representation_budget.rs"]
 mod budget_tests;
+
+#[cfg(test)]
+#[path = "../../tests/llvm/returned_field_spills.rs"]
+mod field_spill_tests;
