@@ -1515,6 +1515,14 @@ impl super::VbcCodegen {
     pub(super) fn publish_binding_type(&mut self, name: &str, ast: &verum_ast::Type) {
         let Some(ty) = self.source_type_in_current_scope(ast) else { return };
         self.publish_resolved_binding_type(name, &ty);
+        // Preserve an explicit scalar owner at publication. Rendering the
+        // carrier alone would rewrite USize/ISize to UInt64/Int64.
+        if let Some(TypeRef::Concrete(id)) = self.expand_declared_alias(ty)
+            && id.is_numeric()
+            && let Some(owner) = self.scalar_source_owner(&Self::render_field_type_name(ast, true), id)
+        {
+            self.ctx.variable_type_names.insert(name.to_owned(), owner.to_string());
+        }
     }
 
     /// Keep method selection and ownership tied to the same declared binding.

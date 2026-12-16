@@ -788,3 +788,71 @@ fn narrow_foreign_references_preserve_bool_and_unicode_value_tags() {
         assert_eq!(actual_letter.bits(), verum_vbc::Value::from_char('λ').bits());
     }
 }
+
+#[test]
+fn shadowed_alias_uses_its_own_method_and_restores_the_outer_binding() {
+    check(
+        &format!(
+            r#"{DECLARATIONS}
+type Word is USize;
+type Count is Word;
+fn probe() -> Int {{
+    let value: Count = 5;
+    let inner = {{
+        let value: UInt64 = 6;
+        let buffer = value.to_be_bytes();
+        buffer[0] as Int
+    }};
+    let mut parts = value.to_be_bytes();
+    parts.push(53);
+    inner * 10000 + (parts[0] as Int) * 100 + parts.len()
+}}
+"#
+        ),
+        173703,
+    );
+}
+
+#[test]
+fn unrelated_local_method_does_not_inherit_the_previous_scalar_owner() {
+    check(
+        &format!(
+            r#"{DECLARATIONS}
+type Label is {{ code: Int }};
+implement Label {{
+    public fn to_be_bytes(self) -> Int {{ self.code }}
+}}
+fn probe() -> Int {{
+    let value: USize = 1;
+    let inner = {{
+        let value = Label {{ code: 73 }};
+        value.to_be_bytes()
+    }};
+    let bytes = value.to_be_bytes();
+    inner + (bytes[0] as Int)
+}}
+"#
+        ),
+        110,
+    );
+}
+
+#[test]
+fn cast_through_an_alias_does_not_keep_the_initializers_method_owner() {
+    check(
+        &format!(
+            r#"{DECLARATIONS}
+type Size is ISize;
+type Count is Size;
+fn probe() -> Int {{
+    let initial: Int64 = -1;
+    let mut changed = ((initial as Count)).to_be_bytes();
+    changed.push(79);
+    let fixed = initial.to_be_bytes();
+    (fixed[0] as Int) * 10000 + (changed[0] as Int) * 100 + changed.len()
+}}
+"#
+        ),
+        294303,
+    );
+}

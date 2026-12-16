@@ -12984,7 +12984,10 @@ impl VbcCodegen {
             let Some(candidate) = self.ctx.lookup_qualified_function(&key) else { continue };
             let Some(declaration) = self.declared_callable_descriptors.get(&candidate.id) else { continue };
             let Some(parent) = declaration.parent_type else { continue };
-            if TypeId::from_well_known_scalar_name(spelling) != Some(parent)
+            // Pointer-width spelling shares the ABI carrier PTR, while its
+            // method's source declaration retains a signed or unsigned ID.
+            let Some(nominal) = TypeId::from_well_known_scalar_name(spelling) else { continue };
+            if nominal.declared_scalar_identity(spelling) != parent
                 || !declaration.has_source_body
                 || declaration.params.len() != arity
                 || declaration.params.first().is_some_and(|parameter|
@@ -13003,30 +13006,52 @@ impl VbcCodegen {
         Ok(selected)
     }
 
-    /// A parameter's written scalar spelling belongs to its live binding.
-    /// Int and Int64, for example, have one TypeId but can declare different
-    /// methods. Use the same declaration for result inference and emission.
-    pub(super) fn scalar_parameter_method(
-        &self, receiver: &Expr, method: &str, argument_count: usize,
-    ) -> Option<(verum_common::Text, &FunctionInfo, crate::types::TypeRef)> {
-        use crate::types::{TypeId, TypeRef};
-        let name = Self::named_place_binding(receiver)?;
-        let binding = self.ctx.lookup_var(name)?;
-        if binding.kind != super::registers::RegisterKind::Parameter { return None; }
-        let ty = self.declared_named_binding_type(name, binding.reg)?;
-        let TypeRef::Concrete(id) = crate::receiver_methods::pointee(&ty) else { return None; };
+    /// A carrier alone cannot recover pointer-sized spelling or distinguish
+    /// it from an equally wide fixed-width method declaration.
+    pub(super) fn scalar_source_owner(
+        &self, declared: &str, id: crate::types::TypeId,
+    ) -> Option<verum_common::Text> {
+        use crate::types::TypeId;
         if !id.is_numeric() { return None; }
-        let written = Self::method_receiver_type_name(self.ctx.variable_type_names.get(name)?);
-        // Pointer-sized integers retain PTR in the nominal table. Their
-        // semantic signatures already distinguish signed and unsigned slots.
-        let nominal = TypeId::from_well_known_scalar_name(written)?;
-        if nominal.declared_scalar_identity(written) != *id
-            || self.nominal_type_id(written) != Some(nominal)
-            || self.ctx.current_generic_param_ids.contains_key(written)
+        let written = Self::method_receiver_type_name(declared);
+        if self.ctx.current_generic_param_ids.contains_key(written) { return None; }
+        let resolved = self.resolve_type_alias(written);
+        let nominal = TypeId::from_well_known_scalar_name(&resolved)?;
+        if nominal.declared_scalar_identity(&resolved) != id
+            || self.nominal_type_id(&resolved) != Some(nominal)
+            || self.ctx.current_generic_param_ids.contains_key(&resolved)
         {
             return None;
         }
-        let key = self.numeric_method_key(written, method, argument_count)?;
+        Some(resolved.into())
+    }
+
+    /// Storage-identical scalar declarations can own different methods.
+    /// Recover the selected source name from a live binding or cast only
+    /// when the expression's own type independently agrees with that owner.
+    pub(super) fn scalar_operand_method(
+        &self, receiver: &Expr, method: &str, argument_count: usize,
+    ) -> Option<(verum_common::Text, &FunctionInfo, crate::types::TypeRef)> {
+        use crate::types::TypeRef;
+        let receiver = Self::normalized_place(receiver);
+        let (declared, ty) = match &receiver.kind {
+            ExprKind::Cast { ty, .. } => {
+                (Self::render_field_type_name(ty, true), self.source_type_in_current_scope(ty)?)
+            }
+            ExprKind::Path(_) => {
+                let name = Self::named_place_binding(receiver)?;
+                let binding = self.ctx.lookup_var(name)?;
+                if self.ctx.is_raw_pointer(binding.reg) { return None; }
+                let ty = self.declared_named_binding_type(name, binding.reg)?;
+                (self.ctx.variable_type_names.get(name)?.to_owned(), ty)
+            }
+            _ => return None,
+        };
+        let expanded = self.expand_declared_alias(ty)?;
+        let TypeRef::Concrete(id) = crate::receiver_methods::pointee(&expanded) else { return None; };
+        if !id.is_numeric() { return None; }
+        let resolved = self.scalar_source_owner(&declared, *id)?;
+        let key = self.numeric_method_key(&resolved, method, argument_count)?;
         let function = self.ctx.lookup_qualified_function(&key)?;
         function.param_names.first().is_some_and(|param| param == "self")
             .then_some((key.into(), function, TypeRef::Concrete(*id)))
@@ -13071,6 +13096,14 @@ impl VbcCodegen {
             format!("{owner}.{method}")
         };
         let info = self.ctx.lookup_qualified_function(&candidate)?;
+        // A nested nominal can also publish a short key, e.g. foreign.USize.
+        // Only a declaration of the selected scalar may claim it here.
+        if let Some(nominal) = crate::types::TypeId::from_well_known_scalar_name(owner) {
+            let declaration = self.declared_callable_descriptors.get(&info.id)?;
+            if declaration.parent_type != Some(nominal.declared_scalar_identity(owner)) {
+                return None;
+            }
+        }
         (info.has_source_body && info.param_count == argument_count + 1 && info.variant_tag.is_none())
             .then_some(candidate)
     }
@@ -15993,18 +16026,19 @@ impl VbcCodegen {
         // Check receiver type to prefix method name for correct dispatch.
         // For primitive types (Byte, Int32, UInt64), use type$ prefix.
         // For named struct types (MapFlags, MemProt, etc.), use Type:: prefix.
-        let scalar_parameter = self.scalar_parameter_method(receiver, method.name.as_str(), args.len());
-        let (parameter_key, selected) = match scalar_parameter {
+        let scalar_operand = self.scalar_operand_method(receiver, method.name.as_str(), args.len());
+        let (scalar_owner_key, selected) = match scalar_operand {
             Some((key, function, owner)) => (Some(key),
                 Some(index_projection::DeclaredReceiverMethod::Function(function, owner))),
             None => (None, receiver_result_declaration.as_ref().map(|receiver|
                 self.declared_receiver_call(receiver, method.name.as_str(), args, type_args, 0)).transpose()?.flatten()),
         };
-        // Structural catalogues can publish a short lookup key. Preserve the
-        // selected declaration's identity independently of that spelling.
-        let selected_sequence = match &selected {
+        // Structural catalogues and built-in scalar methods can publish a
+        // short key. It is not executable linkage: two same-width receivers
+        // can have different bodies and even return different storage.
+        let selected_declaration = match &selected {
             Some(index_projection::DeclaredReceiverMethod::Function(function, owner))
-                if is_sequence(owner) => Some(function.id),
+                if is_sequence(owner) || scalar_owner_key.is_some() => Some(function.id),
             _ => None,
         };
         let (member, function_owner, applied_method) = match selected {
@@ -16028,7 +16062,7 @@ impl VbcCodegen {
             && let Some(identity) = self.type_by_id(member.owner).and_then(|ty| self.type_declaration_identity(ty))
         {
             format!("dyn:{identity}.{}", method.name)
-        } else if let Some(key) = parameter_key.as_ref() {
+        } else if let Some(key) = scalar_owner_key.as_ref() {
             key.to_string()
         } else if let Some(declared) = self.declared_numeric_receiver_method(
             receiver, method.name.as_str(), args.len(),
@@ -16772,7 +16806,7 @@ impl VbcCodegen {
         // A declared alias can carry arguments that have no parseable display
         // spelling. Select its callable and self witness structurally. A Deref
         // adjustment must already have been emitted before using the target.
-        let typed_receiver = if parameter_key.is_none()
+        let typed_receiver = if scalar_owner_key.is_none()
             && let (Some(receiver), Some(owner)) = (receiver_result_declaration.as_ref(), function_owner)
             && (crate::receiver_methods::pointee(receiver) == &owner
                 || self.expand_declared_alias(receiver.clone())
@@ -16824,10 +16858,10 @@ impl VbcCodegen {
         } else { effective_method_name };
         // The VM and native graph resolve witnessed CallM by exact linkage.
         // A later specialization must not inherit another method's identity.
-        let sequence_selector = instance_method.as_ref()
-            .filter(|function| Some(function.id) == selected_sequence)
+        let declaration_selector = instance_method.as_ref()
+            .filter(|function| Some(function.id) == selected_declaration)
             .and_then(|function| self.declared_callable_name(function.id));
-        let method_id = self.intern_string(sequence_selector.as_deref().unwrap_or(&effective_method_name));
+        let method_id = self.intern_string(declaration_selector.as_deref().unwrap_or(&effective_method_name));
         let receiver_slots = usize::from(static_method.is_none());
         let resolved_method = instance_method.or_else(|| static_method.map(|(function, _)| function));
         let resolvable_fid = resolved_method.as_ref()

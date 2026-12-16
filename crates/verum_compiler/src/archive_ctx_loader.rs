@@ -2245,26 +2245,97 @@ fn builtin_method_spelling<'a>(
     module: &'a VbcModule,
     function: &verum_vbc::module::FunctionDescriptor,
 ) -> Option<(&'a str, &'a str)> {
+    use verum_common::well_known_types::{WellKnownType, type_names};
+
     let parent = function.parent_type?;
     let owner = module.get_type(parent)?;
     let name = module.get_string(owner.name)?;
-    let origin = verum_common::well_known_types::WellKnownType::declaring_source_module(name)?;
+    let origin = module.get_string(function.origin_module?)?;
     let declaration = function.declaration_identity.as_ref()?;
     let signature = function.source_signature.as_ref()?;
-    let spelling = module.get_string(function.name)?.strip_prefix(origin)?.strip_prefix('.')?;
+    let spelling = module
+        .get_string(function.name)?
+        .strip_prefix(origin)?
+        .strip_prefix('.')?;
     let (receiver, member) = spelling.split_once('.')?;
-    if receiver != name || member != signature.name.name.as_str()
+    let definition = function.source_definition?;
+    let scope = definition.implementation_scope?;
+    if member != signature.name.name.as_str()
         || module.get_string(declaration.source_name) != Some(member)
         || declaration.lexical_parent.is_some()
-        || function.origin_module.and_then(|id| module.get_string(id)) != Some(origin)
-        || owner.origin_module.and_then(|id| module.get_string(id)) != Some(origin)
-        || !function.has_source_body || !function.has_definition()
-        || function.source_receiver.as_ref().and_then(TypeRef::base_type_id) != Some(parent)
-        || function.source_definition.and_then(|d| d.implementation_scope).is_none()
+        || !function.has_source_body
+        || !function.has_definition()
+        || function
+            .source_receiver
+            .as_ref()
+            .and_then(TypeRef::base_type_id)
+            != Some(parent)
     {
         return None;
     }
-    Some((name, spelling))
+    if parent.is_numeric() {
+        // A scalar carrier may have been interned by any module. Even inside
+        // primitives, Int, Int64 and ISize share one parent ID but have distinct
+        // inherent methods and result representations. Verify the implementing
+        // declaration, never infer the receiver spelling from that shared ID.
+        if origin != WellKnownType::declaring_source_module(type_names::INT)?
+            || definition.version != verum_ast::source_definition::VERSION
+            || owner.canonical_scalar_type_id(name) != Some(parent)
+            || !matches!(function.source_receiver, Some(TypeRef::Concrete(id)) if id == parent)
+            || TypeId::from_well_known_scalar_name(receiver).is_none()
+            || TypeId::from_well_known_scalar_name(type_names::canonical_identity_name(receiver))
+                != Some(parent)
+            || scalar_inherent_scope(origin, receiver)? != scope
+        {
+            return None;
+        }
+    } else if receiver != name
+        || origin != WellKnownType::declaring_source_module(name)?
+        || owner.origin_module.and_then(|id| module.get_string(id)) != Some(origin)
+    {
+        return None;
+    }
+    Some((receiver, spelling))
+}
+
+/// Only plain inherent declarations of a built-in scalar introduce implicit
+/// method names. Reuse the same declaration selector as source compilation.
+fn scalar_inherent_scope(origin: &str, receiver: &str) -> Option<[u8; 32]> {
+    use verum_ast::decl::{ImplDecl, ImplKind};
+    use verum_ast::ty::{Ident, Path, Type, TypeKind};
+    use verum_common::well_known_types::type_names;
+
+    let span = verum_common::Span::dummy();
+    let ty = match receiver {
+        type_names::INT => Type::int(span),
+        type_names::FLOAT => Type::float(span),
+        name => Type::new(TypeKind::Path(Path::single(Ident::new(name, span))), span),
+    };
+    let item = verum_ast::Item {
+        kind: verum_ast::ItemKind::Impl(ImplDecl {
+            is_unsafe: false,
+            generics: Default::default(),
+            kind: ImplKind::Inherent(ty),
+            generic_where_clause: None,
+            meta_where_clause: None,
+            specialize_attr: None,
+            items: Default::default(),
+            span,
+        }),
+        attributes: Default::default(),
+        span,
+    };
+    let mut hasher = blake3::Hasher::new();
+    verum_ast::source_definition::encode_implementation_scope(
+        &item,
+        origin,
+        verum_ast::source_definition::Limits::default(),
+        &mut |bytes| {
+            hasher.update(bytes);
+        },
+    )
+    .ok()?;
+    Some(*hasher.finalize().as_bytes())
 }
 
 /// Decode each function's bytecode and harvest its call edges.

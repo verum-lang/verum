@@ -706,3 +706,83 @@ fn executable_local_functions_keep_free_paths_but_are_not_admitted_as_metadata()
         "{dependencies:?}"
     );
 }
+
+#[test]
+fn same_width_scalar_alias_requires_the_actual_implementation_scope() {
+    use verum_fast_parser::Parser;
+    use verum_vbc::codegen::{CodegenConfig, VbcCodegen};
+
+    let origin = "core.base.primitives";
+    let declarations = Parser::new(
+        r#"
+        module core.base.primitives;
+        implement Int { public fn sample(self) -> Int { 11 } }
+        implement ISize { public fn sample(self) -> Int { 13 } }
+    "#,
+    )
+    .parse_module()
+    .unwrap();
+    let mut module = VbcCodegen::with_config(CodegenConfig::new(origin))
+        .compile_module(&declarations)
+        .unwrap();
+    let mut method = |owner: &str| {
+        let key = format!("{owner}.sample");
+        let full = format!("{origin}.{key}");
+        let mut body = module
+            .functions
+            .iter()
+            .find(|f| {
+                module
+                    .get_string(f.name)
+                    .is_some_and(|name| name == key || name == full)
+            })
+            .unwrap()
+            .clone();
+        body.name = module.strings.intern(&full);
+        body
+    };
+    let int = method("Int");
+    let size = method("ISize");
+    assert_eq!(int.parent_type, size.parent_type);
+    assert_eq!(
+        builtin_method_spelling(&module, &int),
+        Some(("Int", "Int.sample"))
+    );
+    assert_eq!(
+        builtin_method_spelling(&module, &size),
+        Some(("ISize", "ISize.sample"))
+    );
+
+    let mut wrong = size.clone();
+    wrong.name = int.name;
+    assert_eq!(builtin_method_spelling(&module, &wrong), None);
+    let mut wrong = size.clone();
+    wrong.source_definition = int.source_definition;
+    assert_eq!(builtin_method_spelling(&module, &wrong), None);
+    let mut wrong = size.clone();
+    wrong.origin_module = None;
+    assert_eq!(builtin_method_spelling(&module, &wrong), None);
+    let mut wrong = size.clone();
+    wrong.source_receiver = Some(TypeRef::Concrete(TypeId::U64));
+    assert_eq!(builtin_method_spelling(&module, &wrong), None);
+    let mut wrong = size.clone();
+    wrong.source_definition.as_mut().unwrap().version += 1;
+    assert_eq!(builtin_method_spelling(&module, &wrong), None);
+    let carrier = module.type_index_by_id(size.parent_type.unwrap()).unwrap();
+    module.types[carrier].origin_module = Some(module.strings.intern("other.owner"));
+    assert_eq!(
+        builtin_method_spelling(&module, &size),
+        Some(("ISize", "ISize.sample"))
+    );
+    let mut wrong = size.clone();
+    wrong.origin_module = module.types[carrier].origin_module;
+    wrong.name = module.strings.intern("other.owner.ISize.sample");
+    assert_eq!(builtin_method_spelling(&module, &wrong), None);
+    let mut wrong = size;
+    wrong
+        .source_definition
+        .as_mut()
+        .unwrap()
+        .implementation_scope = None;
+    assert_eq!(builtin_method_spelling(&module, &wrong), None);
+}

@@ -865,3 +865,109 @@ fn a_generic_guard_extracted_by_match_is_destroyed_on_early_return() {
     "#;
     assert_eq!(execute_from_archive(source), 17);
 }
+
+fn scalar_conversion_targets<'a>(
+    module: &'a verum_vbc::VbcModule,
+    caller: &str,
+) -> verum_common::List<&'a str> {
+    use verum_vbc::{FunctionId, Instruction, StringId};
+
+    let id = module
+        .find_function_by_name(&format!("app.{caller}"))
+        .unwrap();
+    let function = module.get_function(id).unwrap();
+    let start = function.bytecode_offset as usize;
+    let end = start + function.bytecode_length as usize;
+    verum_vbc::bytecode::decode_instructions(&module.bytecode[start..end])
+        .unwrap()
+        .iter()
+        .filter_map(|op| match op {
+            Instruction::CallM { method_id, .. } => module.get_string(StringId(*method_id)),
+            Instruction::Call { func_id, .. } | Instruction::CallG { func_id, .. } => module
+                .get_function(FunctionId(*func_id))
+                .and_then(|f| module.get_string(f.name)),
+            _ => None,
+        })
+        .filter(|name| name.ends_with("to_be_bytes") || name.ends_with("from_be_bytes"))
+        .collect()
+}
+
+#[test]
+fn numeric_archive_methods_preserve_their_declared_return_storage() {
+    let module = compile_from_archive(
+        r#"
+        module app;
+        mount core.collections.list.List;
+
+        fn signed(value: ISize) -> List<Byte> { value.to_be_bytes() }
+        fn unsigned(value: USize) -> List<Byte> { value.to_be_bytes() }
+        fn fixed(value: Int64) -> [Byte; 8] { value.to_be_bytes() }
+
+        fn main() -> Int {
+            let mut first = signed(-2 as ISize);
+            let mut second = unsigned(1 as USize);
+            let third = fixed(-2 as Int64);
+            assert(first.len() == 8 && second.len() == 8 && third.len() == 8);
+            assert((first[0] as Int) == 255 && (first[7] as Int) == 254);
+            assert((second[0] as Int) == 0 && (second[7] as Int) == 1);
+            assert((third[0] as Int) == 255 && (third[7] as Int) == 254);
+            first.push(99);
+            second.push(42);
+            assert(first.len() == 9 && second.len() == 9);
+            (first[8] as Int) + (second[8] as Int)
+        }
+    "#,
+    );
+    for (caller, owner) in [
+        ("signed", "ISize"),
+        ("unsigned", "USize"),
+        ("fixed", "Int64"),
+    ] {
+        let expected = format!("core.base.primitives.{owner}.to_be_bytes");
+        assert_eq!(
+            scalar_conversion_targets(&module, caller).as_slice(),
+            &[expected.as_str()]
+        );
+    }
+    let wire = verum_vbc::serialize::serialize_module(&module).unwrap();
+    assert_eq!(execute_main(module), 141);
+    let decoded = verum_vbc::deserialize::deserialize_module(&wire).unwrap();
+    assert_eq!(execute_main(decoded), 141);
+}
+
+#[test]
+fn scalar_static_calls_keep_their_archive_method_owners() {
+    let source = r#"
+        module app;
+        mount core.collections.list.List;
+
+        fn main() -> Int {
+            let first: List<Byte> = ISize.to_be_bytes(-2 as ISize);
+            let second: List<Byte> = USize.to_be_bytes(1 as USize);
+            let third: [Byte; 8] = Int.to_be_bytes(-2);
+            let fourth: [Byte; 8] = UInt64.to_be_bytes(1 as UInt64);
+            assert((ISize.from_be_bytes(first) as Int) == -2);
+            assert((USize.from_be_bytes(second) as Int) == 1);
+            assert(Int.from_be_bytes(third) == -2);
+            assert((UInt64.from_be_bytes(fourth) as Int) == 1);
+            42
+        }
+    "#;
+    let module = compile_from_archive(source);
+    // A fixed array and a List can expose the same eight bytes. Check which
+    // decoder the compiler actually selected as well as the returned values.
+    assert_eq!(
+        scalar_conversion_targets(&module, "main").as_slice(),
+        &[
+            "core.base.primitives.ISize.to_be_bytes",
+            "core.base.primitives.USize.to_be_bytes",
+            "core.base.primitives.Int.to_be_bytes",
+            "core.base.primitives.UInt64.to_be_bytes",
+            "core.base.primitives.ISize.from_be_bytes",
+            "core.base.primitives.USize.from_be_bytes",
+            "core.base.primitives.Int.from_be_bytes",
+            "core.base.primitives.UInt64.from_be_bytes",
+        ]
+    );
+    assert_eq!(execute_main(module), 42);
+}
