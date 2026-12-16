@@ -11,7 +11,7 @@ use verum_fast_parser::FastParser;
 use verum_modules::{
     ModuleId, ModuleInfo, ModulePath, ModuleRegistry, extract_exports_from_module,
 };
-use verum_types::{TypeChecker, core_metadata::*};
+use verum_types::{TypeChecker, TypeError, core_metadata::*};
 
 const ALPHA: &str = "core.parameter_alpha";
 const BETA: &str = "core.parameter_beta";
@@ -79,11 +79,49 @@ fn descriptor(owner: &str, alias: bool) -> TypeDescriptor {
     }
 }
 
-fn check(source: &str, surface: Surface, reverse: bool) -> List<Text> {
+#[derive(Debug)]
+struct ObservedError {
+    detail: Text,
+    arity: Option<Text>,
+}
+
+// T5392: Debug has no diagnostic code. Preserve the selected declaration
+// and check the public rendering separately from the supplied argument count.
+fn observe(error: &TypeError) -> ObservedError {
+    let arity = if let TypeError::TypeArgumentCount(application) = error {
+        assert_eq!((application.expected, application.supplied), (2, 3));
+        let diagnostic = error.to_diagnostic();
+        assert_eq!(diagnostic.code(), Some("E407"));
+        let constructor = application.constructor.as_str();
+        assert!(diagnostic.message().starts_with(&format!(
+            "type `{constructor}` takes 2 type argument(s), but 3 were supplied"
+        )));
+        let prefix = format!("{ALPHA}.");
+        Some(
+            constructor
+                .strip_prefix(&prefix)
+                .unwrap_or(constructor)
+                .into(),
+        )
+    } else {
+        None
+    };
+    ObservedError {
+        detail: format!("{error:?}").into(),
+        arity,
+    }
+}
+
+fn check(source: &str, surface: Surface, reverse: bool) -> List<ObservedError> {
     check_with_ambient(source, surface, reverse, BETA)
 }
 
-fn check_with_ambient(source: &str, surface: Surface, reverse: bool, ambient: &str) -> List<Text> {
+fn check_with_ambient(
+    source: &str,
+    surface: Surface,
+    reverse: bool,
+    ambient: &str,
+) -> List<ObservedError> {
     let owners = if reverse {
         [BETA, ALPHA]
     } else {
@@ -162,21 +200,21 @@ fn check_with_ambient(source: &str, surface: Surface, reverse: bool, ambient: &s
     for item in &ast.items {
         if let ItemKind::Mount(import) = &item.kind {
             if let Err(error) = checker.process_import(import, "demo.main", &registry) {
-                errors.push(format!("{error:?}").into());
+                errors.push(observe(&error));
             }
         }
     }
     for item in &ast.items {
         if let ItemKind::Function(function) = &item.kind {
             if let Err(error) = checker.register_function_signature(function) {
-                errors.push(format!("{error:?}").into());
+                errors.push(observe(&error));
             }
         }
     }
     for item in &ast.items {
         if !matches!(item.kind, ItemKind::Mount(_)) {
             if let Err(error) = checker.check_item(item) {
-                errors.push(format!("{error:?}").into());
+                errors.push(observe(&error));
             }
         }
     }
@@ -184,14 +222,9 @@ fn check_with_ambient(source: &str, surface: Surface, reverse: bool, ambient: &s
         checker
             .take_deferred_errors()
             .into_iter()
-            .map(|error| Text::from(format!("{error:?}"))),
+            .map(|error| observe(&error)),
     );
-    errors.extend(
-        checker
-            .diagnostic_sources()
-            .iter()
-            .map(|error| Text::from(format!("{error:?}"))),
-    );
+    errors.extend(checker.diagnostic_sources().iter().map(observe));
     errors
 }
 
@@ -234,16 +267,16 @@ fn assert_arity_refusal(source: &str, name: &str) {
         for reverse in [false, true] {
             let errors = check(source, surface, reverse);
             assert!(
-                errors.iter().any(|error| error.contains("E407")
-                    && error.contains(name)
-                    && error.contains("takes 2 type argument(s)")),
+                errors
+                    .iter()
+                    .any(|error| error.arity.as_deref() == Some(name)),
                 "{surface:?}, reverse={reverse}: {errors:?}"
             );
             assert!(
                 !errors
                     .iter()
-                    .any(|error| error.contains("ImportItemNotFound")
-                        || error.contains("TypeNotFound")),
+                    .any(|error| error.detail.contains("ImportItemNotFound")
+                        || error.detail.contains("TypeNotFound")),
                 "setup must resolve: {errors:?}"
             );
         }
@@ -340,16 +373,16 @@ fn check_constructed() -> Int { probe(make()) + probe(make_error()) }
                 ALPHA,
             );
             assert!(
-                errors.iter().any(|error| error.contains("Mismatch")
-                    && error.contains("Text")
-                    && error.contains("Int")),
+                errors.iter().any(|error| error.detail.contains("Mismatch")
+                    && error.detail.contains("Text")
+                    && error.detail.contains("Int")),
                 "a constructor must use the defaulted error slot: {surface:?}, reverse={reverse}: {errors:?}"
             );
             assert!(
                 !errors
                     .iter()
-                    .any(|error| error.contains("TypeNotFound")
-                        || error.contains("ImportItemNotFound")),
+                    .any(|error| error.detail.contains("TypeNotFound")
+                        || error.detail.contains("ImportItemNotFound")),
                 "setup must resolve: {errors:?}"
             );
         }
@@ -386,14 +419,16 @@ fn ambient_templates_reject_the_foreign_declarations_arity() {
             for reverse in [false, true] {
                 let errors = check_with_ambient(source, surface, reverse, ALPHA);
                 assert!(
-                    errors.iter().any(|error| error.contains("E407")
-                        && error.contains(name)
-                        && error.contains("takes 2 type argument(s)")),
+                    errors
+                        .iter()
+                        .any(|error| error.arity.as_deref() == Some(name)),
                     "{name}, {surface:?}, reverse={reverse}: {errors:?}"
                 );
                 assert!(
-                    !errors.iter().any(|error| error.contains("TypeNotFound")
-                        || error.contains("ImportItemNotFound")),
+                    !errors
+                        .iter()
+                        .any(|error| error.detail.contains("TypeNotFound")
+                            || error.detail.contains("ImportItemNotFound")),
                     "setup must resolve: {errors:?}"
                 );
             }
