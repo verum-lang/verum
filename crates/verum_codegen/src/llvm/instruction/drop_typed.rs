@@ -26,7 +26,21 @@ pub(super) fn lower<'ctx>(
     // runtime slot without wiping compile-time type marks for sibling fall-through blocks.
     ctx.consume_register_slot(src.0);
     match plan {
-        Ok(plan) => emit(ctx, value, &plan),
+        Ok(plan) => {
+            emit(ctx, value, &plan)?;
+            // Only this structural plan releases a sum and its tuple shells
+            // without following any field or invoking a user destructor.
+            if let DropPlan::Sum { owner, variants } = &plan
+                && variants.iter().all(|(_, fields)| fields.iter().all(|field|
+                    matches!(field, DropPlan::Record { owner: TypeId::TUPLE, fields, .. }
+                        if fields.iter().all(|part| matches!(part, DropPlan::Ignore)))))
+            {
+                ctx.record_reference_site(super::super::native_call::ReferenceSiteKind::TupleSumDrop {
+                    source: src.0, owner: *owner,
+                });
+            }
+            Ok(())
+        }
         Err(reason) if !ty.is_generic() => Err(LlvmLoweringError::UnprovenOwnedDestruction(reason)),
         Err(reason) => {
             // Erased originals coexist with monomorphized bodies. Calling an

@@ -986,3 +986,261 @@ fn a_terminal_arm_needs_a_chain_of_selected_nonreturning_bodies() {
         assert_eq!(facts.entry_reads[0], early);
     }
 }
+
+#[test]
+fn tuple_field_reads_require_the_exact_slot_and_a_live_address_on_all_edges() {
+    use verum_vbc::instruction::CbgrSubOpcode;
+    let ast = verum_fast_parser::Parser::new("fn probe(input: Int, take: Bool) -> Int { input }")
+        .parse_module()
+        .unwrap();
+    let mut module = verum_vbc::codegen::VbcCodegen::new()
+        .compile_module(&ast)
+        .unwrap();
+    let id = module.find_function_by_name("probe").unwrap();
+    let calls = Map::from_iter([(id.0, List::new())]);
+    let address = |tuple, source, index| ReferenceSiteKind::PackedFieldCell {
+        tuple,
+        source,
+        index,
+    };
+    let expected = address(5, 4, 1);
+    let replaced = I::LoadI {
+        dst: Reg(4),
+        value: 19,
+    };
+    for (receipt, branch, extracted, read, proven) in [
+        (Some(expected), I::Nop, 2, 6, true),
+        (None, I::Nop, 2, 6, false),
+        (Some(address(5, 4, 0)), I::Nop, 2, 6, false),
+        (Some(address(5, 3, 1)), I::Nop, 2, 6, false),
+        (Some(address(6, 4, 1)), I::Nop, 2, 6, false),
+        (Some(expected), replaced, 2, 6, false),
+        (Some(expected), I::Nop, 3, 6, false),
+        (Some(expected), I::Nop, 2, 5, false),
+    ] {
+        module.get_function_mut(id).unwrap().instructions = Some(vec![
+            I::CbgrExtended {
+                sub_op: CbgrSubOpcode::RefField.to_byte(),
+                operands: vec![3, 0, 1],
+            },
+            I::Mov {
+                dst: Reg(4),
+                src: Reg(3),
+            },
+            I::JmpIf {
+                cond: Reg(1),
+                offset: 2,
+            },
+            branch,
+            I::Pack {
+                dst: Reg(5),
+                src_start: Reg(3),
+                count: 2,
+            },
+            // The first destination overwrites the tuple register.
+            I::Unpack {
+                dst_start: Reg(5),
+                tuple: Reg(5),
+                count: extracted,
+            },
+            I::Deref {
+                dst: Reg(8),
+                ref_reg: Reg(read),
+            },
+            I::Ret { value: Reg(8) },
+        ]);
+        let at = |instruction, kind| ReferenceSite {
+            instruction,
+            kind,
+            anchor: None,
+        };
+        let mut receipts = List::from_iter([
+            at(
+                0,
+                ReferenceSiteKind::FieldOutput {
+                    register: 3,
+                    base: 0,
+                    slot: false,
+                },
+            ),
+            at(6, ReferenceSiteKind::ValueInput(read)),
+        ]);
+        if let Some(marker) = receipt {
+            receipts.push(at(4, marker));
+        }
+        let sites = Map::from_iter([(id.0, receipts)]);
+        let facts = Analysis::new(&module, &calls, &sites).body(id);
+        assert_eq!(
+            facts
+                .value_inputs
+                .get(&6)
+                .is_some_and(|regs| regs.contains_key(&read)),
+            proven
+        );
+    }
+}
+
+#[test]
+fn retiring_an_input_sum_only_preserves_a_separate_repacked_reference() {
+    let owner = TypeId(600);
+    let received = R::Sum(
+        owner,
+        List::from_iter([(
+            1,
+            List::from_elem(R::PackedFields { count: 2, cells: 2 }, 1),
+        )]),
+    );
+    let rewrapped = R::Sum(
+        owner,
+        List::from_iter([(1, List::from_elem(R::PackedField, 1))]),
+    );
+    let mut state = State::default();
+    state.put(Reg(1), received.clone());
+    state.put(Reg(2), rewrapped.clone());
+    state.sums.insert(1, SumOrigin::Received);
+    state.sums.insert(2, SumOrigin::Fresh);
+    let mut success = state.clone();
+    success.retire_tuple_sum(Reg(1), owner);
+    assert_eq!(success.projection(Reg(2), 0), R::PackedField);
+    assert_eq!(success.value(Reg(1)), R::Unknown);
+
+    let mut other = state.clone();
+    other.sums.remove(&2);
+    let mut joined = state.join(&other);
+    joined.retire_tuple_sum(Reg(1), owner);
+    assert_eq!(joined.projection(Reg(2), 0), R::Unknown);
+    let mut rebound = state.clone();
+    rebound.put(Reg(1), received);
+    rebound.retire_tuple_sum(Reg(1), owner);
+    assert_eq!(rebound.projection(Reg(2), 0), R::Unknown);
+    let mut wrong_owner = state.clone();
+    wrong_owner.retire_tuple_sum(Reg(1), TypeId(601));
+    assert_eq!(wrong_owner.projection(Reg(2), 0), R::Unknown);
+    state.invalidate_storage();
+    assert_eq!(state.projection(Reg(2), 0), R::Unknown);
+    assert!(state.sums.is_empty());
+}
+
+#[test]
+fn nested_pattern_retests_only_thread_the_same_unchanged_condition() {
+    let ast = verum_fast_parser::Parser::new("fn choose(input: Int, take: Bool) -> Int { input }")
+        .parse_module()
+        .unwrap();
+    let mut module = verum_vbc::codegen::VbcCodegen::new()
+        .compile_module(&ast)
+        .unwrap();
+    let id = module.find_function_by_name("choose").unwrap();
+    let calls = Map::from_iter([(id.0, List::new())]);
+    let at = |instruction, kind| ReferenceSite {
+        instruction,
+        kind,
+        anchor: None,
+    };
+    let sites = Map::from_iter([(
+        id.0,
+        List::from_iter([
+            at(1, ReferenceSiteKind::SlotOutput(2)),
+            at(
+                10,
+                ReferenceSiteKind::PayloadOutput {
+                    register: 5,
+                    raw_word: true,
+                },
+            ),
+        ]),
+    )]);
+    let repeat = I::JmpNot {
+        cond: Reg(4),
+        offset: 3,
+    };
+    for (next, expected) in [
+        (repeat, R::ObjectFieldSlot),
+        (
+            I::JmpNot {
+                cond: Reg(1),
+                offset: 3,
+            },
+            R::Unknown,
+        ),
+        (
+            I::JmpIf {
+                cond: Reg(4),
+                offset: 3,
+            },
+            R::Unknown,
+        ),
+    ] {
+        module.get_function_mut(id).unwrap().instructions = Some(vec![
+            I::JmpNot {
+                cond: Reg(1),
+                offset: 5,
+            },
+            I::GetVariantDataRef {
+                dst: Reg(2),
+                variant: Reg(0),
+                field: 0,
+            },
+            I::MakeVariantTyped {
+                dst: Reg(3),
+                type_id: 600,
+                tag: 1,
+                field_count: 1,
+            },
+            I::SetVariantData {
+                variant: Reg(3),
+                field: 0,
+                value: Reg(2),
+            },
+            I::Jmp { offset: 2 },
+            I::MakeVariantTyped {
+                dst: Reg(3),
+                type_id: 600,
+                tag: 0,
+                field_count: 0,
+            },
+            I::IsVar {
+                dst: Reg(4),
+                value: Reg(3),
+                tag: 1,
+            },
+            // Only the negative path jumps straight to the repeated test.
+            I::JmpNot {
+                cond: Reg(4),
+                offset: 2,
+            },
+            I::LoadTrue { dst: Reg(4) },
+            next,
+            I::GetVariantData {
+                dst: Reg(5),
+                variant: Reg(3),
+                field: 0,
+            },
+            I::Ret { value: Reg(5) },
+            I::Panic { message_id: 0 },
+        ]);
+        assert_eq!(
+            Analysis::new(&module, &calls, &sites).body(id).result,
+            expected
+        );
+    }
+}
+
+#[test]
+fn repeated_condition_is_not_threaded_through_a_write_or_backedge() {
+    let jump = |offset| I::JmpIf {
+        cond: Reg(0),
+        offset,
+    };
+    let code = [jump(2), I::Nop, jump(1), I::Ret { value: Reg(0) }];
+    assert_eq!(repeated_condition_target(&code, 0, 2), 3);
+    let write = [
+        jump(1),
+        I::LoadFalse { dst: Reg(0) },
+        jump(1),
+        I::Ret { value: Reg(0) },
+    ];
+    assert_eq!(repeated_condition_target(&write, 0, 1), 1);
+    let back = [jump(2), I::Nop, jump(-2)];
+    assert_eq!(repeated_condition_target(&back, 0, 2), 2);
+    assert_eq!(repeated_condition_target(&back, 2, 0), 0);
+}

@@ -22,6 +22,10 @@ pub(super) enum Representation {
     LoadedElement,
     /// A preloaded field word with a separately retained address in this frame.
     LoadedField,
+    /// Positions actually stored as field addresses by this tuple producer.
+    PackedFields { count: u8, cells: u64 },
+    /// A projected field address. This fact only authorizes a read at Deref.
+    PackedField,
     Slot,
     /// The selected native producer computed the address of a boxed field.
     ObjectFieldSlot,
@@ -244,6 +248,26 @@ impl R {
     }
 }
 
+/// A taken edge can land on another test of exactly the same register
+/// and polarity. There is no intervening write on that edge. Joining it
+/// with the fallthrough path before evaluating the second condition would
+/// incorrectly admit it to the second fallthrough (e.g. an absent payload
+/// in a nested pattern). Follow only one validated forward edge here.
+fn repeated_condition_target(body: &[I], pc: usize, target: usize) -> usize {
+    if target <= pc {
+        return target;
+    }
+    match (body.get(pc), body.get(target)) {
+        (Some(I::JmpNot { cond, .. }), Some(I::JmpNot { cond: again, offset }))
+        | (Some(I::JmpIf { cond, .. }), Some(I::JmpIf { cond: again, offset }))
+            if cond == again && *offset > 0 =>
+        {
+            target.checked_add(*offset as usize).filter(|&next| next < body.len()).unwrap_or(target)
+        }
+        _ => target,
+    }
+}
+
 /// Instruction, selected native callee, and formal parameter.
 type SelectedArguments<T> = Map<usize, Map<u32, Map<usize, T>>>;
 
@@ -288,8 +312,16 @@ impl BodyFacts {
         }
     }
 }
+/// Relative age, valid only until another call, heap write or loop edge.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SumOrigin {
+    Received,
+    Fresh,
+}
+
 #[derive(Clone, Default, PartialEq, Eq)]
 struct State {
+    sums: Map<u16, SumOrigin>,
     after_write: bool,
     registers: Map<u16, R>,
     objects: Map<usize, R>,
@@ -351,6 +383,7 @@ impl State {
         // A copied boolean still describes the old source word once that
         // register is rebound. No later branch may narrow its replacement.
         self.registers.retain(|_, fact| !matches!(fact, R::RegisterTest(source, _) if *source == reg));
+        self.sums.remove(&reg.0);
         self.parameter_origins.remove(&reg.0);
         if let R::Parameter(index, _) = value {
             self.parameter_origins.entry(reg.0).or_default().insert(index);
@@ -399,9 +432,32 @@ impl State {
         self.registers.retain(|_, fact| !matches!(fact, R::LoadedElement | R::InlineRecord { .. }));
         self.invalidate_heap();
     }
+    /// A returned sum of tuples may be consumed after its lent elements
+    /// have been projected into a new sum. The new allocation cannot be
+    /// owned by the older input. Preserve only its element representation,
+    /// never the previous allocation, aliases, tags or cleanup authority.
+    fn retire_tuple_sum(&mut self, source: Reg, owner: TypeId) {
+        let mut detached = Map::new();
+        if self.sums.get(&source.0) == Some(&SumOrigin::Received)
+            && matches!(self.raw(source), R::Sum(actual, _) if actual == owner)
+        {
+            for (&reg, &origin) in &self.sums {
+                if origin != SumOrigin::Fresh { continue; }
+                let value = self.value(Reg(reg));
+                if matches!(&value, R::Sum(_, variants) if variants.iter().all(|(_, fields)|
+                    fields.iter().all(|field| matches!(field, R::PackedField))))
+                {
+                    detached.insert(reg, value);
+                }
+            }
+        }
+        self.invalidate_storage();
+        self.registers.extend(detached);
+    }
     fn invalidate_heap(&mut self) {
+        self.sums.clear();
         for value in self.registers.values_mut() {
-            if matches!(value, R::Parameter(..) | R::Allocation(_) | R::Sum(..) | R::RegisterTest(..)) {
+            if matches!(value, R::Parameter(..) | R::Allocation(_) | R::Sum(..) | R::PackedFields { .. } | R::RegisterTest(..)) {
                 *value = R::Unknown;
             }
         }
@@ -435,6 +491,11 @@ impl State {
                 .entry(*reg)
                 .or_default()
                 .extend(origins.iter().copied());
+        }
+        for (&reg, &origin) in &self.sums {
+            if other.sums.get(&reg) == Some(&origin) {
+                result.sums.insert(reg, origin);
+            }
         }
         for (&reg, &cell) in &self.cells {
             if other.cells.get(&reg) == Some(&cell) {
@@ -825,6 +886,10 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
             let mut write: Option<(Reg, R)> = None;
             let mut written_cell = Some(false);
             let mut written_origin = None;
+            let mut written_sum = None;
+            if matches!(instruction, I::Call { .. } | I::CallM { .. } | I::CallG { .. }) {
+                state.sums.clear();
+            }
             let reads_text_object = matches!(instruction, I::TextExtended { sub_op, .. }
                 if matches!(TextSubOpcode::from_byte(*sub_op), Some(TextSubOpcode::Copy | TextSubOpcode::AsBytes)))
                 || matches!(instruction, I::CloneTyped { type_ref: TypeRef::Concrete(TypeId::TEXT), .. });
@@ -851,6 +916,7 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                 }
                 if demand == 1 && state.registers.get(&reg.0).is_some_and(|value| {
                     value.permits_object_view()
+                        || (matches!(value, R::PackedField) && matches!(instruction, I::Deref { .. }))
                         || (matches!(value, R::ReadOnlyFieldSlot | R::SharedLocalSlot)
                             && (reads_text_object || matches!(instruction, I::Deref { .. } | I::GetF { .. }
                                 | I::GetE { .. } | I::Len { .. } | I::IsVar { .. }
@@ -863,6 +929,7 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
             match instruction {
                 I::Mov { dst, src } => {
                     write = Some((*dst, state.raw(*src)));
+                    written_sum = state.sums.get(&src.0).copied();
                     written_cell = state.cells.get(&src.0).copied();
                     written_origin = state.parameter_origins.get(&src.0).cloned();
                 }
@@ -944,22 +1011,35 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                     if dst_start.0.checked_add(u16::from(count.saturating_sub(1))).is_none() {
                         return BodyFacts::unknown(instructions.len());
                     }
-                    // Unpack reads the tuple and overwrites just its destinations.
-                    // Extracted words alone establish neither a cell nor an object.
+                    // Capture before any destination can overwrite the tuple.
                     use_input(*tuple, 8, &state);
-                    for register in verum_vbc::instruction::RegRange::new(*dst_start, *count).iter() {
-                        state.put(register, R::Unknown);
+                    let cells = match state.raw(*tuple) {
+                        R::PackedFields { count: width, cells } if width == *count && width <= 64 => cells,
+                        _ => 0,
+                    };
+                    for (i, register) in verum_vbc::instruction::RegRange::new(*dst_start, *count).iter().enumerate() {
+                        let field = if i < 64 && cells & (1_u64 << i) != 0 { R::PackedField } else { R::Unknown };
+                        state.put(register, field);
                     }
                 }
                 I::Pack { dst, src_start, count } => {
                     if src_start.0.checked_add(u16::from(count.saturating_sub(1))).is_none() {
                         return BodyFacts::unknown(instructions.len());
                     }
-                    // Each element retains its actual word in the tuple.
-                    for reg in verum_vbc::instruction::RegRange::new(*src_start, *count).iter() {
+                    // The receipt selects an operand, but the sidecar can be
+                    // zero on some paths. Require its presence on every path.
+                    let mut cells = 0_u64;
+                    for (i, reg) in verum_vbc::instruction::RegRange::new(*src_start, *count).iter().enumerate() {
                         use_input(reg, 8, &state);
+                        if *count <= 64 && state.cells.get(&reg.0) == Some(&true)
+                            && sites.get(&pc).is_some_and(|markers| markers.contains(
+                                &ReferenceSiteKind::PackedFieldCell { tuple: dst.0, source: reg.0, index: i as u8 }))
+                        {
+                            cells |= 1_u64 << i;
+                        }
                     }
-                    write = Some((*dst, R::Value));
+                    let tuple = if cells == 0 { R::Value } else { R::PackedFields { count: *count, cells } };
+                    write = Some((*dst, tuple));
                 }
                 I::MemExtended { sub_op, operands }
                     if matches!(verum_vbc::instruction::MemSubOpcode::from_byte(*sub_op),
@@ -1204,6 +1284,9 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                     let mut variants = List::new();
                     variants.push((*tag, List::from_elem(R::Unknown, *field_count as usize)));
                     state.objects.insert(pc, R::Sum(TypeId(*type_id), variants));
+                    if !state.sums.is_empty() {
+                        written_sum = Some(SumOrigin::Fresh);
+                    }
                     write = Some((*dst, R::Allocation(pc)));
                 }
                 I::SetVariantData {
@@ -1247,14 +1330,22 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                     edges.push(((pc as i64 + i64::from(*offset)) as usize, state.clone()));
                 }
                 I::JmpIf { cond, offset } | I::JmpNot { cond, offset } => {
-                    let target = pc as i64 + i64::from(*offset);
+                    let target = (pc as i64 + i64::from(*offset)) as usize;
+                    let target = repeated_condition_target(instructions, pc, target);
                     use_input(*cond, 8, &state);
                     let mut yes = state.clone();
                     yes.assume_variant_test(*cond);
+                    // On the opposite edge a returned sum cannot still be
+                    // the tested constructor. Keep all remaining alternatives.
+                    if let R::RegisterTest(subject, tag) = state.raw(*cond)
+                        && let Some(R::Sum(_, variants)) = state.registers.get_mut(&subject.0)
+                    {
+                        variants.retain(|(actual, _)| *actual != tag);
+                    }
                     if matches!(instruction, I::JmpIf { .. }) {
-                        edges.push((target as usize, yes));
+                        edges.push((target, yes));
                     } else {
-                        edges.push((target as usize, state.clone()));
+                        edges.push((target, state.clone()));
                         state = yes;
                     }
                 }
@@ -1478,6 +1569,9 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                         state.invalidate_storage();
                         R::Unknown
                     };
+                    if matches!(result, R::Sum(..)) {
+                        written_sum = Some(SumOrigin::Received);
+                    }
                     write = Some((*dst, result));
                 }
                 I::GetF { dst, obj, field_idx } => {
@@ -1759,7 +1853,15 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                 I::DropTyped { src, .. } => {
                     use_input(*src, 4, &state);
                     may_write = true;
-                    state.invalidate_storage();
+                    let structural = sites.get(&pc).into_iter().flatten().find_map(|site| match site {
+                        ReferenceSiteKind::TupleSumDrop { source, owner } if *source == src.0 => Some(*owner),
+                        _ => None,
+                    });
+                    if let Some(owner) = structural {
+                        state.retire_tuple_sum(*src, owner);
+                    } else {
+                        state.invalidate_storage();
+                    }
                     write = Some((*src, R::Value));
                 }
                 I::DropRef { src } => {
@@ -1860,6 +1962,9 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                     value = R::Unknown;
                 }
                 state.put(dst, value);
+                if let Some(origin) = written_sum {
+                    state.sums.insert(dst.0, origin);
+                }
                 if let Some(origin) = written_origin {
                     state.parameter_origins.insert(dst.0, origin);
                 }
@@ -1890,6 +1995,7 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                         matches!(value, R::Value | R::LoadedElement | R::LoadedField | R::Slot | R::IndexedSlot | R::ObjectFieldSlot | R::ReadOnlyFieldSlot | R::MutableLocalSlot | R::SharedLocalSlot | R::Parameter(..))
                     });
                     incoming.guards.clear();
+                    incoming.sums.clear();
                     incoming.objects.clear();
                 }
                 if branch_targets.contains(&target) {

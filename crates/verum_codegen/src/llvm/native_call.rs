@@ -164,6 +164,10 @@ pub(crate) enum ReferenceSiteKind {
         base: u16,
         slot: bool,
     },
+    /// The native tuple word selected the field sidecar when present.
+    PackedFieldCell { tuple: u16, source: u16, index: u8 },
+    /// Structural sum cleanup has no user code and releases at most its tuple.
+    TupleSumDrop { source: u16, owner: verum_vbc::TypeId },
     PayloadOutput {
         register: u16,
         raw_word: bool,

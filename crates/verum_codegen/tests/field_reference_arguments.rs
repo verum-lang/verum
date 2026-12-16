@@ -838,3 +838,46 @@ fn packed_field_reference_uses_the_payload_argument_of_a_generic_sum() {
     "#,
     );
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn packed_field_reference_survives_projection_into_a_second_sum() {
+    check_linked_probe(
+        r#"
+        type Choice<T> is Absent | Present(T);
+        type Bucket<K, V> is { key: K, value: V };
+
+        fn pair<K, V>(slot: &mut Bucket<K, V>, take: Bool) -> Choice<(&K, &mut V)> {
+            if !take { return Choice.Absent; }
+            Choice.Present((&slot.key, &mut slot.value))
+        }
+
+        fn step<K, V>(slot: &mut Bucket<K, V>, take: Bool) -> Choice<&mut V> {
+            match pair(slot, take) {
+                Choice.Present((_key, value)) => Choice.Present(value),
+                Choice.Absent => Choice.Absent,
+            }
+        }
+
+        fn update(slot: &mut Bucket<Int, Int>, take: Bool) -> Int {
+            match step(slot, take) {
+                Choice.Present(value) => {
+                    let before = *value;
+                    if before != 61 { return 1; }
+                    *value = before + 12;
+                    before
+                },
+                Choice.Absent => 0,
+            }
+        }
+
+        fn main() -> Int {
+            let mut slot: Bucket<Int, Int> = Bucket { key: 17, value: 61 };
+            if update(&mut slot, false) != 0 { return 2; }
+            if update(&mut slot, true) != 61 { return 3; }
+            if slot.key != 17 { return 4; }
+            slot.value
+        }
+    "#,
+    );
+}

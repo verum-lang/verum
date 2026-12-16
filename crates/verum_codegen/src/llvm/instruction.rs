@@ -5861,7 +5861,13 @@ fn lower_instruction_impl<'ctx>(
             for i in 0..*count {
                 let src_reg = src_start.0 + i as u16;
                 let value = if cells.as_ref().is_some_and(|positions| positions.contains(&i)) {
-                    reference_slot_operand(ctx, src_reg)?
+                    let operand = reference_slot_operand(ctx, src_reg)?;
+                    if !operand.is_struct_value() && ctx.tracks_field_reference(src_reg) {
+                        ctx.record_reference_site(super::native_call::ReferenceSiteKind::PackedFieldCell {
+                            tuple: dst.0, source: src_reg, index: i,
+                        });
+                    }
+                    operand
                 } else {
                     ctx.get_register(src_reg)?
                 };
