@@ -25,6 +25,66 @@ implement ISize {
 }
 "#;
 
+// T5376: a missing local must fail at the receiver, before a later use
+// of the result or a same-named free function can change the diagnosis.
+#[test]
+fn unknown_scalar_place_cannot_select_an_existing_method_body() {
+    use verum_vbc::codegen::CodegenErrorKind;
+
+    for (prefix, expression) in [
+        ("", "absent.to_be_bytes(); 71"),
+        ("", "let result = absent.to_be_bytes(); 71"),
+        ("", "let result = absent.to_be_bytes(); result[0] as Int"),
+        ("fn bytes() -> Int { 17 }", "absent.bytes()"),
+    ] {
+        let source = format!(
+            r#"{DECLARATIONS}
+{prefix}
+fn probe() -> Int {{
+    let x: USize = 7;
+    {expression}
+}}
+"#
+        );
+        let ast = Parser::new(&source)
+            .parse_module()
+            .expect("receiver syntax");
+        for owner in ["main", "numeric_owner"] {
+            let result = VbcCodegen::with_config(CodegenConfig::new(owner)).compile_module(&ast);
+            let Err(error) = result else {
+                panic!("{owner}: missing receiver accepted in {expression}");
+            };
+            assert!(
+                matches!(&error.kind, CodegenErrorKind::UndefinedVariable(name) if name == "absent"),
+                "{owner}: {expression}: {error}"
+            );
+            let span = error.span.expect("missing receiver span");
+            assert_eq!(&source[span.start as usize..span.end as usize], "absent");
+        }
+    }
+}
+
+#[test]
+fn declared_receivers_keep_local_implicit_static_and_mounted_dispatch() {
+    check(
+        r#"
+module child { public fn read() -> Int { 11 } }
+mount child as selected;
+type Holder is { value: Int };
+implement Holder {
+    fn make(value: Int) -> Holder { Holder { value } }
+    fn read(&self) -> Int { self.value }
+    fn forward(&self) -> Int { self.read() }
+}
+fn probe() -> Int {
+    let local = Holder.make(51);
+    local.forward() + child.read() + selected.read()
+}
+"#,
+        73,
+    );
+}
+
 fn compile(source: &str) -> VbcModule {
     let ast = Parser::new(source)
         .parse_module()

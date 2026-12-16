@@ -15239,6 +15239,21 @@ impl VbcCodegen {
                         && !is_type_name(first)
                 })
                 .unwrap_or(false);
+            // All qualified lookups have failed. A bare value-shaped
+            // receiver still needs a declaration before the bare-leaf
+            // fallback or a forward module stub may consume its method.
+            if head_is_module_shaped && parts.len() == 2 && !is_qualified_module_path
+                && let Some(name) = Self::named_place_binding(receiver)
+                && name == parts[0]
+                && self.ctx.lookup_function_in_scope(name).is_none()
+                && self.ctx.current_generic_param_id(name).is_none()
+                && self.nominal_type_id(name).is_none()
+                && !self.declared_receiver_namespace(name)
+            {
+                return Err(CodegenError::with_span(
+                    CodegenErrorKind::UndefinedVariable(name.to_owned()), receiver.span,
+                ));
+            }
             // #17 migration #7: scope-aware probe — when a method
             // call's receiver looks like a value reference (not a
             // qualified-module path) AND a free fn matches the method

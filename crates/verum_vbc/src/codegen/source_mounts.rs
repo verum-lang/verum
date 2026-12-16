@@ -806,6 +806,28 @@ impl VbcCodegen {
         Some((parents.len() == 1).then(|| parents.first().unwrap().as_str()))
     }
 
+    /// A mounted or forward-declared module may still be awaiting a body.
+    /// This only establishes that the receiver exists. Method selection and
+    /// visibility remain with the ordinary qualified lookup.
+    pub(super) fn declared_receiver_namespace(&self, name: &str) -> bool {
+        let mut scope = self.lexical_type_scope();
+        if self.source_mount_binding(scope, name).is_some() || self.source_export_scope(name).is_some() {
+            return true;
+        }
+        let mut visited = Set::new();
+        while visited.insert(scope) {
+            if self.source_export_scope(scope)
+                .and_then(|exports| exports.declarations.get(name))
+                .is_some_and(|items| items.iter().any(|item| item.category == DeclarationCategory::Namespace))
+            {
+                return true;
+            }
+            let Some(Some(parent)) = self.lexical_type_parent(scope) else { break };
+            scope = parent;
+        }
+        false
+    }
+
     /// A namespace binding requires its declaration in the parent and the loaded child scope.
     pub(super) fn declared_namespace_mount(&self, path: &str, consumer: &str) -> super::CodegenResult<bool> {
         let Some((owner, name)) = path.rsplit_once('.') else { return Ok(false) };
