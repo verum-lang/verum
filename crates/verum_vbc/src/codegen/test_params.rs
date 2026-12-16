@@ -281,14 +281,6 @@ fn compile_stdlib_file(path: &str) -> Result<(), String> {
 
 #[cfg(test)]
 fn compile_stdlib_module(path: &str) -> Result<crate::VbcModule, String> {
-    let source =
-        std::fs::read_to_string(path).map_err(|e| format!("Failed to read {}: {}", path, e))?;
-
-    let mut parser = Parser::new(&source);
-    let module = parser
-        .parse_module()
-        .map_err(|e| format!("Parse error in {}: {:?}", path, e))?;
-
     let core_root = derive_core_root(path).ok_or_else(|| {
         format!(
             "compile_stdlib_file: could not derive core/ root from path {}",
@@ -296,12 +288,44 @@ fn compile_stdlib_module(path: &str) -> Result<crate::VbcModule, String> {
         )
     })?;
 
-    let config = CodegenConfig::new(path).with_validation();
-    let mut codegen = VbcCodegen::with_config(config);
+    compile_stdlib_entry(path, &core_root).map(|(module, _)| module)
+}
 
+fn compile_stdlib_entry(path: &str, core_root: &str) -> Result<(crate::VbcModule, bool), String> {
+    // Keep the physical path for loading and diagnostics. The compiler
+    // needs the same logical group it would get as a mounted source.
+    let mut files = super::MountedSourceFiles::new(core_root, Default::default(), None)
+        .map_err(|e| format!("Reading stdlib root {core_root}: {e}"))?;
+    let parent = files
+        .parent_for(path)
+        .ok_or_else(|| format!("Missing stdlib owner for {path} under {core_root}"))?;
+    compile_stdlib_group(path, core_root, &parent)
+}
+
+fn compile_stdlib_group(
+    path: &str,
+    core_root: &str,
+    parent: &str,
+) -> Result<(crate::VbcModule, bool), String> {
+    let source =
+        std::fs::read_to_string(path).map_err(|e| format!("Failed to read {}: {}", path, e))?;
+    let mut parser = Parser::new(&source);
+    let module = parser
+        .parse_module()
+        .map_err(|e| format!("Parse error in {}: {:?}", path, e))?;
+    let owner = VbcCodegen::source_file_module_path(parent, std::path::Path::new(path), &module);
+    let config = CodegenConfig::new(owner).with_validation();
+    // The compiler returns an empty VBC module for a target-excluded file.
+    // Do not count that successful selection as evidence for its bodies.
+    let selected = verum_ast::cfg::CfgEvaluator::with_config(config.target_config.clone())
+        .source_module_selection(&module, &config.module_name)
+        .map_err(|span| format!("Invalid module cfg in {path}: {span:?}"))?
+        .include;
+    let mut codegen = VbcCodegen::with_config(config);
     codegen
-        .compile_module_with_mounts(&module, path, &core_root)
-        .map_err(|e| format!("Codegen error in {}: {}", path, e))
+        .compile_module_with_mounts(&module, path, core_root)
+        .map(|compiled| (compiled, selected))
+        .map_err(|e| format!("Codegen error in {path}: {e}"))
 }
 
 /// Walk up from `path`'s directory until a directory whose final
@@ -319,27 +343,30 @@ fn derive_core_root(path: &str) -> Option<String> {
     None
 }
 
-/// Backwards-compat wrapper retained for call sites that explicitly
-/// thread a `core_root`.  Delegates to `compile_module_with_mounts`
-/// directly with the supplied root.
-#[cfg(test)]
 fn compile_stdlib_file_with_mounts(path: &str, core_root: &str) -> Result<(), String> {
-    let source =
-        std::fs::read_to_string(path).map_err(|e| format!("Failed to read {}: {}", path, e))?;
+    compile_stdlib_entry(path, core_root).map(drop)
+}
 
-    let mut parser = Parser::new(&source);
-    let module = parser
-        .parse_module()
-        .map_err(|e| format!("Parse error in {}: {:?}", path, e))?;
-
-    let config = CodegenConfig::new(path).with_validation();
-    let mut codegen = VbcCodegen::with_config(config);
-
-    codegen
-        .compile_module_with_mounts(&module, path, core_root)
-        .map_err(|e| format!("Codegen error in {}: {}", path, e))?;
-
-    Ok(())
+/// The filename locates the declaration. It cannot name the module
+/// of a short header or a sibling that omits its header.
+#[test]
+fn stdlib_fixture_uses_declared_and_file_owners() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("core");
+    std::fs::create_dir(&root).unwrap();
+    let header = root.join("mod.vr");
+    let sibling = root.join("plain.vr");
+    std::fs::write(
+        &header,
+        "module probe;\nfn identity(value: Int) -> Int { value }\n",
+    )
+    .unwrap();
+    std::fs::write(&sibling, "fn sibling(value: Int) -> Int { value }\n").unwrap();
+    for (file, expected) in [(header, "probe"), (sibling, "probe.plain")] {
+        let module = compile_stdlib_module(file.to_str().unwrap()).unwrap();
+        assert_eq!(module.name, expected);
+        assert!(module.functions.iter().any(|f| f.has_source_body));
+    }
 }
 
 /// Tests compilation of core/base/maybe.vr
@@ -1438,95 +1465,111 @@ fn test_compile_stdlib_intrinsics_gpu() {
     compile_stdlib_file(path).expect("Failed to compile intrinsics/gpu.vr");
 }
 
-/// Batch test: tries to compile all core/ .vr files and reports results.
-/// This is an informational test that tracks overall compilation coverage.
+/// Compile each source through a fresh, validated mounted-file entry.
+/// A distinct child protects the remaining inventory even with panic=abort.
 #[test]
-#[ignore = "T0839: FIELD-GUESS-HARD-1 refusal (codegen/mod.rs positional emission) — feature-unified workspace runs gate the unit tier on this red (T0839 tracks the six)"]
+#[ignore = "T0839: exhaustive independent source compilation; run this exact test with --ignored --nocapture"]
 fn test_compile_stdlib_coverage_report() {
-    let core_root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../core/");
-    let mut passed = 0u32;
-    let mut failed = 0u32;
-    let mut skipped = 0u32;
-    let mut failures: Vec<(String, String)> = Vec::new();
+    use std::path::Path;
+    use std::process::Command;
+    use verum_common::{List, Text};
 
-    // Collect all .vr files excluding mod.vr
-    let mut files: Vec<String> = Vec::new();
-    fn collect_vr_files(dir: &str, files: &mut Vec<String>) {
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    collect_vr_files(&path.to_string_lossy(), files);
-                } else if path.extension().map(|e| e == "vr").unwrap_or(false)
-                    && path.file_name().map(|n| n != "mod.vr").unwrap_or(false)
-                {
-                    files.push(path.to_string_lossy().to_string());
-                }
+    const TEST: &str = "codegen::test_params::test_compile_stdlib_coverage_report";
+    const ENTRY: &str = "VERUM_VBC_STDLIB_CENSUS_ENTRY";
+    const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../core");
+    let root = Path::new(ROOT);
+    if let Some(entry) = std::env::var_os(ENTRY) {
+        let path = Path::new(&entry);
+        assert!(path.starts_with(root) && path.extension().is_some_and(|e| e == "vr"));
+        let path = path.to_str().expect("UTF-8 source path");
+        let (_, selected) = compile_stdlib_entry(path, ROOT).unwrap_or_else(|e| panic!("{e}"));
+        let status = if selected {
+            "compiled"
+        } else {
+            "target-excluded"
+        };
+        println!("\nT0839 {status} {path}");
+        return;
+    }
+
+    let mut dirs = List::new();
+    let mut sources = List::new();
+    dirs.push(root.to_owned());
+    while let Some(dir) = dirs.pop() {
+        let entries = std::fs::read_dir(&dir)
+            .unwrap_or_else(|e| panic!("cannot read {}: {e}", dir.display()));
+        for entry in entries {
+            let entry = entry.unwrap_or_else(|e| panic!("listing {}: {e}", dir.display()));
+            let path = entry.path();
+            let kind = entry
+                .file_type()
+                .unwrap_or_else(|e| panic!("inspecting {}: {e}", path.display()));
+            assert!(!kind.is_symlink(), "unexpected symlink: {}", path.display());
+            if kind.is_dir() {
+                dirs.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "vr") {
+                assert!(kind.is_file(), "unexpected source: {}", path.display());
+                sources.push(path);
             }
         }
     }
-    collect_vr_files(core_root, &mut files);
-    files.sort();
-
-    for file_path in &files {
-        // The census must SURVIVE what it counts: a FIELD-GUESS-HARD-1
-        // refusal is a panic by design, and uncaught it killed the
-        // whole sweep at the first offending file — a coverage report
-        // that dies on failure #1 reports nothing.
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            compile_stdlib_file(file_path)
-        }))
-        .unwrap_or_else(|p| {
-            let msg = p
-                .downcast_ref::<String>()
-                .cloned()
-                .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
-                .unwrap_or_else(|| "panic (non-string payload)".to_string());
-            Err(format!("panic: {msg}"))
-        });
-        match outcome {
-            Ok(()) => passed += 1,
-            Err(e) => {
-                // Distinguish parse errors from codegen errors
-                if e.contains("Parse error") || e.contains("Failed to read") {
-                    skipped += 1;
-                } else {
-                    failed += 1;
-                    let short_path = file_path.rsplit("core/").next().unwrap_or(file_path);
-                    failures.push((short_path.to_string(), e));
-                }
-            }
-        }
-    }
-
-    println!("\n=== Stdlib Compilation Coverage ===");
-    println!("Total files: {}", files.len());
-    println!("Compiled OK: {}", passed);
-    println!("Codegen failures: {}", failed);
-    println!("Parse errors (skipped): {}", skipped);
-    println!(
-        "Coverage: {:.1}%",
-        (passed as f64 / files.len() as f64) * 100.0
-    );
-
-    if !failures.is_empty() {
-        println!("\nCodegen failures:");
-        for (path, err) in &failures {
-            // Show first 120 chars of error
-            let short_err = if err.len() > 120 { &err[..120] } else { err };
-            println!("  {} → {}", path, short_err);
-        }
-    }
-
-    // We expect at least 190 files to compile successfully (with mount resolution).
-    // Before mount resolution: ~50 files compiled.
-    // After mount resolution: ~199 files compile (76.8% coverage).
+    sources.sort();
     assert!(
-        passed >= 190,
-        "Expected at least 190 stdlib files to compile, got {}. Failures: {:?}",
-        passed,
-        failures.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>()
+        sources.contains(&root.join("mod.vr")),
+        "missing core/mod.vr"
     );
+    let exe = std::env::current_exe().expect("current libtest executable");
+    let mut compiled = 0;
+    let mut excluded = 0;
+    let mut failures = List::<Text>::new();
+    for path in &sources {
+        let source = path.to_str().expect("UTF-8 source path");
+        let child = Command::new(&exe)
+            .args([
+                "--exact",
+                TEST,
+                "--include-ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(ENTRY, source)
+            .output();
+        let problem = match child {
+            Err(e) => format!("spawn: {e}"),
+            Ok(output) => {
+                let stdout = Text::from_utf8_lossy(&output.stdout);
+                let stderr = Text::from_utf8_lossy(&output.stderr);
+                let compiled_row = format!("T0839 compiled {source}");
+                let excluded_row = format!("T0839 target-excluded {source}");
+                let mut rows = stdout.as_str().lines().filter(|s| s.starts_with("T0839 "));
+                if output.status.success() {
+                    match (rows.next(), rows.next()) {
+                        (Some(row), None) if row == compiled_row => {
+                            compiled += 1;
+                            println!("{row}");
+                            continue;
+                        }
+                        (Some(row), None) if row == excluded_row => {
+                            excluded += 1;
+                            println!("{row}");
+                            continue;
+                        }
+                        _ => (),
+                    }
+                }
+                format!("{}\n{stdout}\n{stderr}", output.status)
+            }
+        };
+        eprintln!("T0839 failed {source}: {problem}");
+        failures.push(source.into());
+    }
+    println!(
+        "T0839 total={} compiled={compiled} target-excluded={excluded} failed={}",
+        sources.len(),
+        failures.len()
+    );
+    assert!(compiled > 0);
+    assert_eq!(compiled + excluded, sources.len(), "{failures:?}");
 }
 
 /// Tests dereference assignment (*self = value).
