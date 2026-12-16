@@ -608,20 +608,20 @@ public type Seek is protocol {
 
     // Get current position.
     fn stream_position(&mut self) -> IoResult<Int> {
-        self.seek(Current(0))
+        self.seek(SeekFrom.Current(0))
     }
 
     // Rewind to beginning.
     fn rewind(&mut self) -> IoResult<()> {
-        self.seek(Start(0))?;
+        self.seek(SeekFrom.Start(0))?;
         Result.Ok(())
     }
 
     // Get stream length.
     fn stream_len(&mut self) -> IoResult<Int> {
         let old_pos = self.stream_position()?;
-        let len = self.seek(End(0))?;
-        self.seek(Start(old_pos))?;
+        let len = self.seek(SeekFrom.End(0))?;
+        self.seek(SeekFrom.Start(old_pos))?;
         Result.Ok(len)
     }
 };
