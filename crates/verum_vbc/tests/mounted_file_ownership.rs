@@ -356,6 +356,89 @@ fn headerless_file_owns_inline_glob_exports() {
     assert_eq!(carry.return_type.base_type_id(), Some(parcel.id));
 }
 #[test]
+fn mounted_context_signature_selects_only_the_named_type_providers() {
+    use verum_vbc::TypeRef;
+
+    let f = Fixture::new();
+    f.write("core/mod.vr", "module core;");
+    f.write("core/prelude/mod.vr", "module core.prelude;");
+    f.write(
+        "core/api/inbox.vr",
+        "module core.api.inbox; public mount core.model.input.Request; private type Hidden is { n: Int };",
+    );
+    f.write(
+        "core/api/outbox.vr",
+        "module core.api.outbox; public mount core.model.output.Reply;",
+    );
+    f.write(
+        "core/api/other.vr",
+        "module core.api.other; public type Unused is { n: Int };",
+    );
+    f.write(
+        "core/model/input.vr",
+        "module core.model.input; public type Request is { n: Int };",
+    );
+    f.write(
+        "core/model/output.vr",
+        "module core.model.output; public type Reply is { n: Int };",
+    );
+    let source = "module core.entry; mount core.service; fn main() -> Int { 42 }";
+    f.write("core/entry.vr", source);
+    let compile = |input: &str| {
+        f.write(
+            "core/service.vr",
+            &format!(
+                "module core.service; public context Transport {{
+                    fn exchange(value: {input}) -> core.api.outbox.Reply;
+                }}"
+            ),
+        );
+        VbcCodegen::with_config(CodegenConfig::new("core.entry").with_validation())
+            .compile_module_with_mounts(
+                &Parser::new(source).parse_module().unwrap(),
+                f.0.join("core/entry.vr").to_str().unwrap(),
+                f.0.join("core").to_str().unwrap(),
+            )
+    };
+    let module = compile("core.api.inbox.Request").unwrap();
+    let wire = verum_vbc::serialize::serialize_module(&module).unwrap();
+    let module = verum_vbc::deserialize::deserialize_module(&wire).unwrap();
+    let ty = |name: &str| {
+        module
+            .types
+            .iter()
+            .find(|t| module.get_string(t.name) == Some(name))
+    };
+    assert!(
+        ty("Unused").is_none(),
+        "a sibling was loaded without an edge"
+    );
+    let method = &ty("Transport").unwrap().variants[0];
+    let Some(TypeRef::Function {
+        params,
+        return_type,
+        ..
+    }) = &method.payload
+    else {
+        panic!("missing context signature");
+    };
+    assert_eq!(
+        params.as_slice(),
+        &[TypeRef::Concrete(ty("Request").unwrap().id)]
+    );
+    assert_eq!(**return_type, TypeRef::Concrete(ty("Reply").unwrap().id));
+    for input in ["core.api.inbox.Hidden", "core.api.inbox.Absent", "Reply"] {
+        let error = compile(input).expect_err("an inaccessible or unmounted name must not resolve");
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("unresolved nominal type '{input}'")),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn self_value_receiver_keeps_expression_semantics() {
     let source = "module fixture; type Wrapper is {value:Int}; implement Wrapper { public fn read(&self)->Int {self.value} } public fn probe()->Int{let value=Wrapper{value:42};value.read()}";
     let module = VbcCodegen::with_config(CodegenConfig::new("fixture").with_validation())
@@ -374,6 +457,100 @@ fn self_value_receiver_keeps_expression_semantics() {
                 .unwrap()
                 .try_as_i64(),
             Some(42)
+        );
+    }
+}
+
+fn qualified_alias_graph(
+    target: verum_ast::cfg::TargetConfig,
+    alpha_name: &str,
+    extra: &str,
+) -> Result<verum_vbc::VbcModule, verum_vbc::codegen::CodegenError> {
+    let f = Fixture::new();
+    f.write("core/mod.vr", "module core;");
+    f.write("core/prelude/mod.vr", "module core.prelude;");
+    f.write(
+        "core/facade.vr",
+        &format!(
+            r#"module core.facade;
+               public type Sequence is {{ index: Int }};
+               @cfg(target_os = "linux")
+               public type Selected is core.backends.alpha.Parcel;
+               @cfg(target_os = "macos")
+               public type Selected is core.backends.beta.Parcel;
+               {extra}"#
+        ),
+    );
+    for (backend, name) in [("alpha", alpha_name), ("beta", "Parcel")] {
+        f.write(
+            &format!("core/backends/{backend}.vr"),
+            &format!(
+                "module core.backends.{backend}; mount core.facade.Sequence;
+                 public type {name} is {{ serial: Sequence }};"
+            ),
+        );
+    }
+    // A root-level entry has no synthetic sibling glob. Neither provider
+    // is reachable by mount, and each has an edge back to the alias owner.
+    let source = "module core.entry; mount core.facade.Selected; fn main() -> Int { 42 }";
+    f.write("core/entry.vr", source);
+    VbcCodegen::with_config(
+        CodegenConfig::new("core.entry")
+            .with_validation()
+            .with_target(target),
+    )
+    .compile_module_with_mounts(
+        &Parser::new(source).parse_module().unwrap(),
+        f.0.join("core/entry.vr").to_str().unwrap(),
+        f.0.join("core").to_str().unwrap(),
+    )
+}
+
+#[test]
+fn qualified_alias_loads_only_the_selected_provider_across_a_cycle() {
+    use verum_ast::cfg::TargetConfig;
+    for (target, owner) in [
+        (TargetConfig::linux_x86_64(), "core.backends.alpha"),
+        (TargetConfig::macos_aarch64(), "core.backends.beta"),
+    ] {
+        let module = qualified_alias_graph(target, "Parcel", "").unwrap();
+        let wire = verum_vbc::serialize::serialize_module(&module).unwrap();
+        let module = verum_vbc::deserialize::deserialize_module(&wire).unwrap();
+        let mut providers = module
+            .types
+            .iter()
+            .filter(|ty| module.strings.get(ty.name) == Some("Parcel"));
+        let provider = providers.next().unwrap();
+        assert!(providers.next().is_none(), "inactive provider was loaded");
+        assert_eq!(
+            provider.origin_module.and_then(|id| module.strings.get(id)),
+            Some(owner)
+        );
+        let alias = module
+            .types
+            .iter()
+            .find(|ty| module.strings.get(ty.name) == Some("Selected"))
+            .unwrap();
+        assert_eq!(
+            alias.alias_target,
+            Some(verum_vbc::types::TypeRef::Concrete(provider.id))
+        );
+    }
+}
+
+#[test]
+fn qualified_alias_does_not_invent_a_missing_type_or_import_a_short_name() {
+    use verum_ast::cfg::TargetConfig;
+    for (alpha_name, extra, missing) in [
+        ("Other", "", "core.backends.alpha.Parcel"),
+        ("Parcel", "type Leaked is { packet: Parcel };", "Parcel"),
+    ] {
+        let err = qualified_alias_graph(TargetConfig::linux_x86_64(), alpha_name, extra)
+            .expect_err("the named type must exist in its declaration scope");
+        assert!(
+            err.to_string()
+                .contains(&format!("unresolved nominal type '{missing}'")),
+            "{err}"
         );
     }
 }
