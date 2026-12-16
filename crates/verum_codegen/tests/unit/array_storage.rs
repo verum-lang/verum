@@ -2131,7 +2131,7 @@ fn closed_read_authority_binds_call_destination_and_evidence_at_one_site() {
         },
         Instruction::Ret { value: Reg(5) },
     ];
-    let proof = packed_returns::PackedReturn {
+    let proof = packed_returns::ProjectedReturn {
         target: FunctionId(53),
         fact: ArrayResultFact::Packed {
             width: 1,
@@ -2151,12 +2151,12 @@ fn closed_read_authority_binds_call_destination_and_evidence_at_one_site() {
         .unwrap();
     assert_eq!(inputs.len(), 1);
     assert_eq!(inputs.get(&2), Some(&(Reg(4), Some(proof.fact))));
-    assert_eq!(storage.packed_calls.get(&0), Some(&(Reg(3), proof.target)));
-    let wrong = packed_returns::PackedReturn {
+    assert_eq!(storage.projection_calls.get(&0), Some(&(Reg(3), proof.target)));
+    let wrong = packed_returns::ProjectedReturn {
         target: FunctionId(54),
         ..proof
     };
-    let changed = packed_returns::PackedReturn {
+    let changed = packed_returns::ProjectedReturn {
         edge: Some((2, Reg(7), FunctionId(77))),
         ..proof
     };
@@ -2236,7 +2236,7 @@ fn a_selected_byte_output_keeps_the_generic_barrier_and_guards_its_store() {
     let flow = InstructionFlow::build(&VbcModule::new("output".into()), &body).unwrap();
     let (site, shape, receiver) = flow.returned_word(&body).unwrap().unwrap();
     assert_eq!(site, 2);
-    let proof = packed_returns::PackedReturn {
+    let proof = packed_returns::ProjectedReturn {
         target: FunctionId(1),
         fact: shape.unwrap(),
         receiver,
@@ -2249,11 +2249,11 @@ fn a_selected_byte_output_keeps_the_generic_barrier_and_guards_its_store() {
         .unwrap();
     assert!(storage.preflight_allocations(&flow, &body).is_err());
     for disputed in [
-        packed_returns::PackedReturn {
+        packed_returns::ProjectedReturn {
             receiver: Some((0, Reg(3))),
             ..proof
         },
-        packed_returns::PackedReturn {
+        packed_returns::ProjectedReturn {
             edge: Some((0, Reg(3), FunctionId(2))),
             ..proof
         },
@@ -2295,4 +2295,253 @@ fn a_selected_byte_output_keeps_the_generic_barrier_and_guards_its_store() {
         .expect("checked byte index");
     assert!(compare < address, "{ir}");
     assert_eq!(ir.matches("call void @verum_panic").count(), 1, "{ir}");
+}
+
+#[test]
+fn returned_list_word_supports_checked_reads_from_selected_byte_factories() {
+    use crate::llvm::{
+        LoweringConfig, VbcToLlvmLowering, vbc_lowering::instruction_flow::InstructionFlow,
+    };
+    use verum_vbc::codegen::CodegenConfig;
+    for (factory, source) in [
+        (
+            "arrayclient.main.zeroed",
+            r#"
+            fn zeroed(calls: &mut Int) -> [Byte; 2] {
+                *calls = *calls + 1;
+                [7_u8, 9_u8]
+            }
+            fn main() -> Int {
+                let mut calls = 0;
+                let bytes: [Byte; 2] = zeroed(&mut calls);
+                assert(calls == 1);
+                assert(bytes[0] == 7_u8);
+                bytes[1] as Int + 64
+            }
+        "#,
+        ),
+        (
+            "arrayclient.main.Factory.zeroed",
+            r#"
+            fn uninit() -> [Byte; 2] {
+                let bytes: [Byte; 2] = [33_u8; 2];
+                bytes
+            }
+            type Factory is {};
+            implement Factory {
+                fn zeroed() -> [Byte; 2] { [40_u8; 2] }
+            }
+            fn main() -> Int {
+                let first: [Byte; 2] = uninit();
+                let second: [Byte; 2] = Factory.zeroed();
+                first[1] as Int + second[0] as Int
+            }
+        "#,
+        ),
+    ] {
+        let module = VbcCodegen::with_config(CodegenConfig::new("arrayclient.main"))
+            .compile_module(&Parser::new(source).parse_module().unwrap())
+            .unwrap();
+        let body = |name: &str| {
+            module
+                .get_function(module.find_function_by_name(name).unwrap())
+                .unwrap()
+                .instructions
+                .as_deref()
+                .unwrap()
+        };
+        let builder = body(factory);
+        assert_eq!(straight_line_array_return(builder), None, "{factory}");
+        assert!(
+            InstructionFlow::build(&module, builder)
+                .unwrap()
+                .returned_list_word(builder)
+                .unwrap()
+        );
+        let main = body("arrayclient.main.main");
+        assert_eq!(
+            main.iter()
+                .filter(|op| matches!(op, Instruction::GetE { .. }))
+                .count(),
+            2
+        );
+        let context = Context::create();
+        let mut lowering = VbcToLlvmLowering::new(&context, LoweringConfig::debug("array_clients"));
+        lowering.lower_module(&module).unwrap();
+        lowering.module().verify().unwrap();
+        let ir = lowering.module().print_to_string().to_string();
+        assert!(ir.lines().any(|line| line.contains("call ") && line.contains("@verum_list_storage_read(")), "{factory}");
+    }
+}
+
+#[test]
+fn returned_list_word_requires_live_unpublished_storage_on_every_path() {
+    use crate::llvm::vbc_lowering::instruction_flow::InstructionFlow;
+    use verum_vbc::instruction::Instruction as I;
+    let module = VbcModule::new("list_builder".into());
+    let inspect = |op: I| {
+        let body = [
+            I::NewList {
+                dst: Reg(1),
+                capacity_hint: 0,
+            },
+            I::Mov {
+                dst: Reg(2),
+                src: Reg(1),
+            },
+            I::JmpIf {
+                cond: Reg(0),
+                offset: 2,
+            },
+            op,
+            I::Ret { value: Reg(2) },
+        ];
+        InstructionFlow::build(&module, &body)
+            .unwrap()
+            .returned_list_word(&body)
+            .unwrap()
+    };
+    assert!(inspect(I::ListPush {
+        list: Reg(1),
+        val: Reg(0)
+    }));
+    for op in [
+        I::ListPush {
+            list: Reg(1),
+            val: Reg(2),
+        },
+        I::LoadI {
+            dst: Reg(2),
+            value: 0,
+        },
+        I::Mov {
+            dst: Reg(3),
+            src: Reg(1),
+        },
+        I::RefLocal {
+            dst: Reg(3),
+            src: Reg(1),
+        },
+        I::DerefMut {
+            ref_reg: Reg(0),
+            value: Reg(1),
+        },
+        I::DropRef { src: Reg(1) },
+        I::Ret { value: Reg(0) },
+        I::Jmp { offset: -3 },
+    ] {
+        assert!(!inspect(op.clone()), "{op:?}");
+    }
+}
+
+#[test]
+fn returned_list_word_is_confined_to_one_selected_read_origin() {
+    use crate::llvm::vbc_lowering::instruction_flow::InstructionFlow;
+    use verum_vbc::{
+        FunctionId,
+        instruction::{CbgrSubOpcode, Instruction as I, RegRange},
+    };
+    let module = VbcModule::new("read_origins".into());
+    let list = packed_returns::ProjectedReturn {
+        target: FunctionId(40),
+        fact: ArrayResultFact::List,
+        edge: None,
+        receiver: None,
+    };
+    let packed = packed_returns::ProjectedReturn {
+        target: FunctionId(41),
+        fact: ArrayResultFact::Packed {
+            width: 1,
+            count: 2,
+            float: false,
+        },
+        ..list
+    };
+    let call = |dst, id| I::Call {
+        dst: Reg(dst),
+        func_id: id,
+        args: RegRange::new(Reg(0), 0),
+    };
+    let inspect = |other, after| {
+        let body = [
+            call(1, 40),
+            call(2, 41),
+            I::JmpIf {
+                cond: Reg(0),
+                offset: 3,
+            },
+            I::Mov {
+                dst: Reg(3),
+                src: Reg(1),
+            },
+            I::Jmp { offset: 2 },
+            I::Mov {
+                dst: Reg(3),
+                src: Reg(other),
+            },
+            I::GetE {
+                dst: Reg(4),
+                arr: Reg(3),
+                idx: Reg(0),
+            },
+            after,
+            I::Ret { value: Reg(4) },
+        ];
+        let mut storage = ArrayStorage::for_body(&body, &[]);
+        let flow = InstructionFlow::build(&module, &body).unwrap();
+        let mut inputs = ContainerInputs::new();
+        storage
+            .returned_projections(&flow, &body, &mut inputs, |id, arity| match (id, arity) {
+                (40, 0) => Some(list),
+                (41, 0) => Some(packed),
+                _ => None,
+            })
+            .unwrap();
+        (storage, inputs)
+    };
+    let (mut storage, inputs) = inspect(1, I::Nop);
+    assert_eq!(inputs.get(&6), Some(&(Reg(3), Some(ArrayResultFact::List))));
+    assert_eq!(
+        storage.projection_calls.get(&0),
+        Some(&(Reg(1), list.target))
+    );
+    assert!(
+        storage
+            .selected_call_result(0, Reg(1), None, Some(&packed))
+            .is_err()
+    );
+    storage
+        .selected_call_result(0, Reg(1), None, Some(&list))
+        .unwrap();
+    assert!(storage.call_result(Reg(2), Some(packed.fact)).is_err());
+    assert_eq!(storage.get(Reg(1)), None);
+
+    for (other, after) in [
+        (2, I::Nop), // packed and List carriers meet at the same GetE
+        (0, I::Nop), // one predecessor lacks a selected allocation
+        (
+            1,
+            I::SetE {
+                arr: Reg(1),
+                idx: Reg(0),
+                value: Reg(4),
+            },
+        ),
+        (
+            1,
+            I::CbgrExtended {
+                sub_op: CbgrSubOpcode::RefSlice.to_byte(),
+                operands: vec![5, 1, 0, 0],
+            },
+        ),
+    ] {
+        let (mut rejected, inputs) = inspect(other, after);
+        assert!(inputs.is_empty());
+        assert!(rejected.projection_calls.is_empty());
+        assert!(
+            rejected
+                .selected_call_result(0, Reg(1), None, Some(&list))
+                .is_err()
+        );
+    }
 }

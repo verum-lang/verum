@@ -10,13 +10,13 @@ impl<'ctx> NativeCallAuthority<'ctx> {
         function: FunctionValue<'ctx>,
         reads: Set<Read>,
         mut receivers: Set<(usize, verum_vbc::Reg)>,
-        packed: Map<usize, (verum_vbc::Reg, verum_vbc::FunctionId)>,
+        projections: Map<usize, (verum_vbc::Reg, verum_vbc::FunctionId)>,
     ) {
-        if !reads.is_empty() || !receivers.is_empty() || !packed.is_empty() {
+        if !reads.is_empty() || !receivers.is_empty() || !projections.is_empty() {
             receivers.extend(reads.iter().filter_map(|read| read.receiver));
             let name: Text = function.get_name().to_string_lossy().as_ref().into();
             self.byte_copies
-                .push((name, self.next_instance, reads, receivers, packed));
+                .push((name, self.next_instance, reads, receivers, projections));
         }
     }
 
@@ -35,11 +35,11 @@ impl<'ctx> NativeCallAuthority<'ctx> {
             .map(|body| (body.instance, body))
             .collect();
         let mut remaining = 262_144usize;
-        for (name, instance, uses, receivers, packed) in &self.byte_copies {
+        for (name, instance, uses, receivers, projections) in &self.byte_copies {
             // A projection can name a wrapper. Every direct edge must
             // still return the exact call word after runtime selection and
             // reference adaptation. A missing or ambiguous edge is opaque.
-            for (&root, &(dst, expected)) in packed {
+            for (&root, &(dst, expected)) in projections {
                 if self.bodies.get(name).is_none_or(|caller| caller.instance != *instance) {
                     return Err(LlvmLoweringError::UnprovenArrayStorage(
                         format!("{name} at VBC instruction {root}: stale returned slice caller").into(),
@@ -50,14 +50,14 @@ impl<'ctx> NativeCallAuthority<'ctx> {
                 loop {
                     let (pc, dst, declared) = required;
                     let fail = || LlvmLoweringError::UnprovenArrayStorage(
-                        format!("{name} at VBC instruction {root}: returned array lost its selected packed producer at {pc}").into(),
+                        format!("{name} at VBC instruction {root}: returned array lost its selected producer at {pc}").into(),
                     );
                     let outgoing = calls.get(&owner).ok_or_else(fail)?;
                     remaining = remaining.checked_sub(outgoing.len() + 1).ok_or_else(fail)?;
                     let mut matches = outgoing.iter().filter(|(_, edge)| edge.instruction == pc);
                     let (id, edge) = matches.next().ok_or_else(fail)?;
                     let target = by_id.get(id).ok_or_else(fail)?;
-                    let proof = returns.packed.get(&target.function).ok_or_else(fail)?;
+                    let proof = returns.projections.get(&target.function).ok_or_else(fail)?;
                     if matches.next().is_some()
                         || target.declaration != declared
                         || proof.target != declared

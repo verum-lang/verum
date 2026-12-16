@@ -34,7 +34,7 @@ pub(super) enum SelectedContainer {
 #[derive(Default)]
 pub(super) struct ArrayReturns<'ctx> {
     /// These results prove storage only at a selected projection or read.
-    pub packed: Map<FunctionValue<'ctx>, packed_returns::PackedReturn>,
+    pub projections: Map<FunctionValue<'ctx>, packed_returns::ProjectedReturn>,
     pub arrays: Map<FunctionValue<'ctx>, ArrayResultFact>,
     pub scalar_lists: Map<FunctionValue<'ctx>, scalar_lists::ScalarList>,
     pub list_reads: Map<FunctionValue<'ctx>, Set<Reg>>,
@@ -98,7 +98,7 @@ pub(super) fn selected_source_returns<'ctx>(
             .or_insert(Some(index));
     }
     let mut returns = ArrayReturns::default();
-    let mut packed = packed_returns::Plan::default();
+    let mut projections = packed_returns::Plan::default();
     let mut forwarders = fresh_results::Forwarders::default();
     let mut callers = verum_common::List::new();
     for (target, owner) in owners {
@@ -136,7 +136,7 @@ pub(super) fn selected_source_returns<'ctx>(
                 {
                     returns.scalar_lists.insert(target, proof);
                 }
-                packed.observe(module, descriptor, target, &selected, body, &mut returns);
+                projections.observe(module, descriptor, target, &selected, body, &mut returns);
                 forwarders.observe(module, descriptor, target, &selected, body, &mut returns);
             }
             TypeRef::Concrete(verum_vbc::types::TypeId::TEXT)
@@ -148,7 +148,7 @@ pub(super) fn selected_source_returns<'ctx>(
             _ => {}
         }
     }
-    packed.finish(&mut returns);
+    projections.finish(&mut returns);
     forwarders.finish(&mut returns);
     scalar_lists::plan_list_reads(module, &selected, &callers, &mut returns);
     returns
@@ -322,10 +322,10 @@ pub(super) struct ArrayStorage {
     // A single selected local output. Its proof never licenses a generic
     // container operation, field copy or separate array-valued call.
     private_byte_output: Maybe<Reg>,
-    pub(super) packed_calls: Map<usize, (Reg, verum_vbc::module::FunctionId)>,
+    pub(super) projection_calls: Map<usize, (Reg, verum_vbc::module::FunctionId)>,
     // A read-only call can coexist with unrelated generic operations. The
-    // corresponding native edge in packed_calls must still be discharged.
-    closed_reads: Map<usize, packed_returns::PackedReturn>,
+    // corresponding native edge in projection_calls must still be discharged.
+    closed_reads: Map<usize, packed_returns::ProjectedReturn>,
     scalar_calls: Map<usize, scalar_lists::ScalarList>,
     straight_line: bool,
 }

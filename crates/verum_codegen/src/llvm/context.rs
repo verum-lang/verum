@@ -3235,15 +3235,15 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
                 (proof.target == callee.id && callee.params.len() == usize::from(arity)).then_some(*proof)
             })?;
         }
-        if !returns.packed.is_empty() {
-            let own = returns.packed.get(&self.function()).copied();
+        if !returns.projections.is_empty() {
+            let own = returns.projections.get(&self.function()).copied();
             if let Some(proof) = own
                 && (self.vbc_function_id != Some(proof.target)
                     || self.vbc_module().and_then(|m| m.get_function(proof.target))
                         .and_then(|f| f.instructions.as_deref()) != Some(body))
             {
                 return Err(LlvmLoweringError::UnprovenArrayStorage(
-                    "packed result body differs from its selected source".into()));
+                    "array result body differs from its selected source".into()));
             }
             if let Some(proof) = own {
                 storage.admit_byte_output(flow, body, parameters.len(), proof)?;
@@ -3252,7 +3252,7 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
             storage.returned_projections(flow, body, inputs, |id, arity| {
                 let callee = self.resolve_call_declaration(id).ok()?;
                 let target = self.resolve_func_id(callee.id.0)?;
-                let proof = returns.packed.get(&target)?;
+                let proof = returns.projections.get(&target)?;
                 (proof.target == callee.id && callee.params.len() == usize::from(arity)).then_some(*proof)
             })?;
         }
@@ -3317,7 +3317,7 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
         if fact.is_some() || declared_array {
             let pc = self.current_vbc_instr_idx();
             self.array_storage.selected_call_result(
-                pc, destination, fact, self.array_returns.packed.get(&target),
+                pc, destination, fact, self.array_returns.projections.get(&target),
             ).map_err(|error| self.array_storage_error(error, Some(pc)))?;
             // An operand borrowed directly from a no-argument initializer
             // must still be the actual result word of the selected callee.

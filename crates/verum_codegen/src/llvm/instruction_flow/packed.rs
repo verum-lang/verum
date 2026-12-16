@@ -367,6 +367,81 @@ impl InstructionFlow {
     }
 }
 
+impl InstructionFlow {
+    /// Establish a local List header at every normal return. This does not
+    /// prove a length, an element range, or a contiguous byte representation.
+    /// User code can update an argument before construction. Once a List is
+    /// live there must be no indirect access, publication or release of any
+    /// alias. All aliases must agree at a join, including on loop backedges.
+    pub(in crate::llvm) fn returned_list_word(&self, body: &[I]) -> Result<bool> {
+        use verum_vbc::types::TypeRef;
+        if body.is_empty()
+            || body.len() > 4096
+            || self.reachable[body.len()]
+            || !body.iter().any(|op| matches!(op, I::NewList { .. }))
+        {
+            return Ok(false);
+        }
+        let mut returned = false;
+        let mut valid = true;
+        let mut conflict = false;
+        self.propagate(
+            body,
+            Set::<Reg>::new(),
+            &Set::new(),
+            |block, owners| {
+                for pc in block {
+                    let op = &body[pc];
+                    match op {
+                        I::NewList { dst, .. } if owners.is_empty() => {
+                            owners.insert(*dst);
+                        }
+                        I::Mov { dst, src } if owners.contains(src) && owners.len() < 64 => {
+                            owners.insert(*dst);
+                        }
+                        I::ListPush { list, val }
+                            if owners.contains(list) && !owners.contains(val) => {}
+                        I::Ret { value } if owners.contains(value) => returned = true,
+                        I::ChkRef { .. } | I::Deref { .. } | I::DerefMut { .. }
+                            if owners.is_empty() => {}
+                        I::Jmp { .. } | I::Nop => {}
+                        I::JmpNot { cond, .. } | I::JmpIf { cond, .. }
+                            if !owners.contains(cond) => {}
+                        I::DropTyped { src, type_ref }
+                            if !owners.contains(src)
+                                && verum_vbc::drop_plan::has_trivial_cleanup(type_ref) => {}
+                        I::CloneTyped {
+                            dst,
+                            src,
+                            type_ref: TypeRef::Concrete(id),
+                        } if id.is_numeric() && !owners.contains(src) && !owners.contains(dst) => {}
+                        I::LoadI { .. }
+                        | I::LoadSmallI { .. }
+                        | I::Mov { .. }
+                        | I::BinaryI { .. }
+                        | I::UnaryI { .. }
+                        | I::CmpI { .. }
+                        | I::CmpU { .. }
+                            if Operands::decode(op)
+                                .is_some_and(|roles| roles.preserves_slice_parameters(owners)) => {}
+                        _ => {
+                            valid = false;
+                            return;
+                        }
+                    }
+                }
+            },
+            |prior, incoming| {
+                // No intersection here: losing even a possible alias would
+                // let a later store through it go unnoticed.
+                conflict |= *prior != *incoming;
+                false
+            },
+        )?;
+        Ok(valid && returned && !conflict)
+    }
+}
+
 /// A declared length hint cannot establish physical storage. Intersect
 /// selected return facts at each join, including backedges. Recovery gets
 /// no facts from the protected region, even for an apparently direct call.

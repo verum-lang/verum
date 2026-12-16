@@ -4942,7 +4942,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             &ctx.array_storage.read_storage);
         self.native_calls.require_byte_copies(
             llvm_fn, std::mem::take(&mut ctx.array_storage.copy_reads), projection_slots,
-            std::mem::take(&mut ctx.array_storage.packed_calls),
+            std::mem::take(&mut ctx.array_storage.projection_calls),
         );
         self.native_calls.require_list_uses(llvm_fn, std::mem::take(&mut ctx.array_storage.list_uses));
         self.native_calls.capture(func_id, llvm_fn, std::mem::take(&mut ctx.native_calls),

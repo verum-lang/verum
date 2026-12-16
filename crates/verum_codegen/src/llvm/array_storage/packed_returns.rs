@@ -14,7 +14,7 @@ use verum_vbc::{
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::llvm) struct PackedReturn {
+pub(in crate::llvm) struct ProjectedReturn {
     pub target: FunctionId,
     pub fact: ArrayResultFact,
     pub edge: Maybe<(usize, Reg, FunctionId)>,
@@ -24,7 +24,7 @@ pub(in crate::llvm) struct PackedReturn {
 #[derive(Default)]
 pub(super) struct Plan<'ctx> {
     // A failed lookup, cycle or mismatched declaration leaves the chain unproved.
-    pending: Map<FunctionValue<'ctx>, List<(FunctionValue<'ctx>, PackedReturn)>>,
+    pending: Map<FunctionValue<'ctx>, List<(FunctionValue<'ctx>, ProjectedReturn)>>,
 }
 
 impl<'ctx> Plan<'ctx> {
@@ -71,6 +71,23 @@ impl<'ctx> Plan<'ctx> {
         let Ok(flow) = InstructionFlow::build(module, body) else {
             return;
         };
+        // The ordinary return summary already covers linear List builders.
+        // A non-linear builder proves only the representation of a closed
+        // indexed read. Do not promote this to a general array result fact.
+        if !returns.arrays.contains_key(&target)
+            && matches!(flow.returned_list_word(body), Ok(true))
+        {
+            returns.projections.insert(
+                target,
+                ProjectedReturn {
+                    target: f.id,
+                    fact: ArrayResultFact::List,
+                    edge: None,
+                    receiver: None,
+                },
+            );
+            return;
+        }
         let Ok(Some((pc, shape, receiver))) = flow.returned_word(body) else {
             return;
         };
@@ -79,7 +96,7 @@ impl<'ctx> Plan<'ctx> {
             float: false,
             count: *length,
         };
-        let mut proof = PackedReturn {
+        let mut proof = ProjectedReturn {
             target: f.id,
             fact,
             edge: None,
@@ -89,7 +106,7 @@ impl<'ctx> Plan<'ctx> {
             I::MemExtended { sub_op, .. }
                 if *sub_op == MemSubOpcode::NewByteArray.to_byte() && shape == Some(fact) =>
             {
-                returns.packed.insert(target, proof);
+                returns.projections.insert(target, proof);
             }
             I::Call { func_id, args, dst } => {
                 let Ok(callee) = FunctionContext::resolve_call_in(module, f.func_id_base, *func_id)
@@ -116,17 +133,17 @@ impl<'ctx> Plan<'ctx> {
 
     pub(super) fn finish(mut self, returns: &mut ArrayReturns<'ctx>) {
         // Each certified leaf enters once. A cycle cannot supply its own seed.
-        let mut work: List<_> = returns.packed.keys().copied().collect();
+        let mut work: List<_> = returns.projections.keys().copied().collect();
         while let Some(callee) = work.pop() {
             let Some(users) = self.pending.remove(&callee) else {
                 continue;
             };
-            let source = returns.packed[&callee];
+            let source = returns.projections[&callee];
             for (caller, proof) in users {
                 if proof.fact == source.fact
                     && proof.edge.is_some_and(|(_, _, id)| id == source.target)
                 {
-                    returns.packed.insert(caller, proof);
+                    returns.projections.insert(caller, proof);
                     work.push(caller);
                 }
             }
@@ -140,7 +157,7 @@ impl ArrayStorage {
         flow: &InstructionFlow,
         body: &[I],
         params: usize,
-        proof: PackedReturn,
+        proof: ProjectedReturn,
     ) -> Result<()> {
         if self.has_generic_access && !self.straight_line
             && proof.edge.is_none() && proof.receiver.is_none()
@@ -158,7 +175,7 @@ impl ArrayStorage {
         flow: &InstructionFlow,
         body: &[I],
         inputs: &mut ContainerInputs,
-        selected: impl Fn(u32, u8) -> Maybe<PackedReturn>,
+        selected: impl Fn(u32, u8) -> Maybe<ProjectedReturn>,
     ) -> Result<()> {
         let reads = self.has_generic_access && !self.straight_line;
         if body.len() > 4096
@@ -185,6 +202,11 @@ impl ArrayStorage {
             let Some(producer) = selected(*func_id, args.count) else {
                 continue;
             };
+            // A List header permits a checked GetE. It cannot stand in
+            // for contiguous bytes in a range projection.
+            if producer.fact == ArrayResultFact::List && !read {
+                continue;
+            }
             if let Some(prior) = inputs.get(&pc)
                 && *prior != (reg, Some(producer.fact))
             {
@@ -195,7 +217,7 @@ impl ArrayStorage {
             if read {
                 self.closed_reads.insert(site, producer);
             }
-            self.packed_calls.insert(site, (*dst, producer.target));
+            self.projection_calls.insert(site, (*dst, producer.target));
             inputs.insert(pc, (reg, Some(producer.fact)));
         }
         Ok(())
@@ -206,17 +228,17 @@ impl ArrayStorage {
         site: usize,
         dst: Reg,
         fact: Maybe<ArrayResultFact>,
-        selected: Maybe<&PackedReturn>,
+        selected: Maybe<&ProjectedReturn>,
     ) -> Result<()> {
         let Some(required) = self.closed_reads.get(&site) else {
             return self.call_result(dst, fact);
         };
         if selected != Some(required)
-            || self.packed_calls.get(&site) != Some(&(dst, required.target))
+            || self.projection_calls.get(&site) != Some(&(dst, required.target))
             || fact.is_some_and(|other| other != required.fact)
         {
             return Err(LlvmLoweringError::UnprovenArrayStorage(
-                "packed read lost its selected call result".into(),
+                "array read lost its selected call result".into(),
             ));
         }
         // Only the proven GetE inputs receive geometry. Keep the generic
