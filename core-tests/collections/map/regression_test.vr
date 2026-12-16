@@ -8,15 +8,9 @@
 mount core.prelude.*;
 
 // =============================================================================
-// §A  Static-constructor name resolution.
-//
-//   Same defect class as List.from / List.of / Deque.with_capacity /
-//   Set.from: `Map.from(pairs)` and `Map.with_capacity(n)` are real
-//   stdlib static methods but their function IDs don't propagate to
-//   user-side bytecode.
+// §A  Static constructors accept pairs and an initial capacity.
 // =============================================================================
 
-@ignore("T5297: check linked Map storage owners and typed drops in both tiers")
 @test
 fn regression_map_from_undefined_function() {
     let m: Map<Int, Int> = Map.from([(1, 10), (2, 20)]);

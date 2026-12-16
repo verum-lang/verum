@@ -32,10 +32,9 @@ fn pass_guard_ring_nodes_for_key_empty_list() {
 }
 
 // =============================================================================
-// §A — Node add/remove gated on Text construction (Text.from issues)
+// §A — Adding one physical node increments the node count
 // =============================================================================
 
-@ignore("T5267: Prove native digest array projections in consistent_hash, count_min and hyperloglog")
 @test
 fn regression_ring_add_node_increments_count() {
     let mut r = ConsistentHashRing.new();
