@@ -17,6 +17,10 @@ mod field_arguments;
 mod byte_copies;
 mod list_arguments;
 
+#[cfg(test)]
+#[path = "../../tests/llvm/native_body_seal.rs"]
+mod native_body_seal_tests;
+
 /// Physical adaptation performed by call lowering, before the native call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ArgumentView {
@@ -249,24 +253,76 @@ pub(crate) const MAX_ARGUMENTS: usize = 1024;
 pub(crate) const MAX_ARGUMENT_WORDS: usize = 524_288;
 const MAX_BODY_INSTRUCTIONS: usize = 262_144;
 
-/// Linkage-only demotion is not a change to source-body semantics. Function
-/// type/calling convention and the entire body remain part of the seal.
-fn body_seal(function: FunctionValue<'_>) -> Option<blake3::Hash> {
-    if function.count_basic_blocks() == 0
-        || function
-            .get_basic_blocks()
-            .iter()
-            .flat_map(|block| block.get_instructions())
-            .take(MAX_BODY_INSTRUCTIONS + 1)
-            .count()
-            > MAX_BODY_INSTRUCTIONS
+/// LLVM assigns !dbg slots across the whole module. Filling in an earlier
+/// declaration can renumber a later function's slots without changing a
+/// single instruction. Only a complete, trailing numeric attachment qualifies.
+/// Keep comments, quoted operands and other metadata byte-for-byte.
+fn debug_slot_prefix(line: &str) -> Option<&str> {
+    let (prefix, digits) = line.strip_suffix('\n')?.rsplit_once(", !dbg !")?;
+    if digits.is_empty()
+        || !digits.bytes().all(|digit| digit.is_ascii_digit())
+        || prefix.contains(';')
+        || prefix.bytes().filter(|&byte| byte == b'"').count() % 2 != 0
     {
         return None;
     }
+    Some(prefix)
+}
+
+fn hash_body_text(digest: &mut blake3::Hasher, body: &str, locations: usize) {
+    if locations != 0 {
+        let mut candidate = digest.clone();
+        let mut slots = 0;
+        for line in body.split_inclusive('\n') {
+            if let Some(prefix) = debug_slot_prefix(line) {
+                candidate.update(prefix.as_bytes());
+                candidate.update(b", !dbg !\0\n");
+                slots += 1;
+            } else {
+                candidate.update(line.as_bytes());
+            }
+        }
+        // Unfamiliar assembly (for example, another metadata attachment
+        // after !dbg) retains the original, strict comparison.
+        if slots == locations {
+            *digest = candidate;
+            return;
+        }
+    }
+    digest.update(body.as_bytes());
+}
+
+/// Linkage-only demotion is not a change to source-body semantics. Function
+/// type/calling convention and the entire body remain part of the seal.
+fn body_seal(function: FunctionValue<'_>) -> Option<blake3::Hash> {
+    if function.count_basic_blocks() == 0 {
+        return None;
+    }
+    let mut digest = blake3::Hasher::new();
+    let debug = function.get_subprogram().is_some();
+    let mut locations = 0usize;
+    for (index, instruction) in function
+        .get_basic_blocks()
+        .iter()
+        .flat_map(|block| block.get_instructions())
+        .enumerate()
+    {
+        if index == MAX_BODY_INSTRUCTIONS {
+            return None;
+        }
+        if debug && let Some(location) = instruction.get_debug_location() {
+            // Context-local identity only, never persisted or dereferenced.
+            // Changing or moving an attachment invalidates the source receipt
+            // even if LLVM happens to give the new location the old slot.
+            digest.update(&index.to_le_bytes());
+            digest.update(&(location.as_mut_ptr() as usize).to_le_bytes());
+            locations += 1;
+        }
+    }
+    digest.update(&locations.to_le_bytes());
     let printed = function.print_to_string();
     let text = printed.to_str().ok()?;
     let (_, body) = text.split_once("{\n")?;
-    let mut digest = blake3::Hasher::new();
     digest.update(function.get_type().print_to_string().to_bytes());
     digest.update(&function.get_call_conventions().to_le_bytes());
     for location in std::iter::once(verum_llvm::attributes::AttributeLoc::Function)
@@ -297,7 +353,7 @@ fn body_seal(function: FunctionValue<'_>) -> Option<blake3::Hash> {
             }
         }
     }
-    digest.update(body.as_bytes());
+    hash_body_text(&mut digest, body, locations);
     Some(digest.finalize())
 }
 

@@ -1223,3 +1223,28 @@ fn scalar_method_reads_the_returned_field_instead_of_a_second_cell() {
     "#,
     );
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn callable_entry_forwards_the_selected_mutable_receiver_to_an_object_reader() {
+    check_linked_probe(
+        r#"
+        type Batch is { first: Int, length: Int };
+        implement Batch {
+            fn count(&self) -> Int { self.length }
+            fn inspect(&mut self, compare: fn(Int, Int) -> Int) -> Int {
+                measure(self.count(), compare)
+            }
+        }
+        fn measure(n: Int, compare: fn(Int, Int) -> Int) -> Int {
+            compare(n, 17)
+        }
+        fn main() -> Int {
+            let mut batch = Batch { first: 9, length: 90 };
+            let result = batch.inspect(|a, b| a - b);
+            if batch.first != 9 || batch.length != 90 { return 1; }
+            result
+        }
+    "#,
+    );
+}

@@ -1096,6 +1096,72 @@ fn native_front_removal_transfers_the_affine_element() {
 }
 
 #[test]
+fn private_retain_consumes_the_list_object_from_the_local_place() {
+    use verum_llvm::{
+        module::Linkage,
+        values::{BasicValue, InstructionOpcode as Op, InstructionValue},
+    };
+    fn input(instruction: InstructionValue<'_>) -> InstructionValue<'_> {
+        instruction
+            .get_operand(0)
+            .unwrap()
+            .value()
+            .unwrap()
+            .as_instruction_value()
+            .unwrap()
+    }
+    // Two different predicates select two private bodies. Their declarations
+    // precede emission in reverse order, so debug slots can be renumbered.
+    let source = r#"
+        fn filter_even() -> Int {
+            let mut xs: List<Int> = [1, 2, 3, 4, 5];
+            xs.retain(|item| *item % 2 == 0);
+            xs.retain(|item| *item < 4);
+            xs.len()
+        }
+    "#;
+    let vbc = list_storage::compile(source, false);
+    for debug in [false, true] {
+        let context = Context::create();
+        let mut lower = VbcToLlvmLowering::new(
+            &context,
+            LoweringConfig::debug("retain").with_debug_info(debug),
+        );
+        lower.lower_module(&vbc).expect("source LLVM");
+        lower.finalize_debug_info();
+        let caller = lower.module().get_function("filter_even").unwrap();
+        let mut selected = Set::new();
+        for instruction in caller.get_basic_blocks().into_iter().flat_map(|b| b.get_instructions()) {
+            let Some(target) = CallSiteValue::try_from(instruction)
+                .ok()
+                .and_then(|call| call.get_called_fn_value())
+            else {
+                continue;
+            };
+            let name = target.get_name().to_str().unwrap();
+            if name.split('$').next() != Some("core.collections.list.List.retain") {
+                continue;
+            }
+            assert!(matches!(target.get_linkage(), Linkage::Internal | Linkage::Private));
+            selected.insert(target.as_value_ref());
+            // A register load alone still carries the local address. The
+            // unoptimized call must read the object from that address once.
+            let receiver = input(instruction);
+            assert_eq!(receiver.get_opcode(), Op::Load);
+            let address = input(receiver);
+            assert_eq!(
+                address.get_opcode(),
+                Op::IntToPtr,
+                "debug={debug}: {}",
+                instruction.print_to_string()
+            );
+            assert_eq!(input(address).get_opcode(), Op::Load);
+        }
+        assert_eq!(selected.len(), 2, "distinct private retain calls");
+    }
+}
+
+#[test]
 fn native_retain_preserves_element_ownership() {
     with_methods(list_storage::RETAIN_OWNERSHIP, false, |_, engine| {
         for name in list_storage::RETAIN_PROBES {

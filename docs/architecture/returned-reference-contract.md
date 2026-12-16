@@ -810,12 +810,25 @@ post-adaptation original-cell arguments, value results and conservative cycles.
 
 The first T1578 implementation unit records the actual emitted `Call`, `CallG`,
 and exact `CallM` sites. It keeps the selected native body's source FunctionId,
-a deterministic seal of its LLVM type, calling convention, attributes and body,
+a context-local seal of its LLVM type, calling convention, attributes and body,
 and compact instruction positions for arguments and normalized results. Runtime
 replacement, missing bodies, incompatible arity or calling convention invalidate
 that evidence. Final resolution rebuilds handles from the live sealed body;
 removed instructions are not retained across runtime emission. Linkage-only
 internalization does not change the seal.
+
+LLVM can renumber debug metadata when an earlier function receives its body.
+The seal records each instruction's position and debug location identity in
+the current LLVM context. It normalizes only trailing numeric debug slots
+when their count agrees with the attached locations. Changed operands, moved
+locations and changes to other metadata still invalidate the receipt. These
+identities stay in the lowering session and are never serialized.
+
+A List parameter can carry a mutable cell through a call that also observes
+the object. At a recorded length, element read or element write, a local load
+requires agreement among all possible callers and evidence that the
+container operand still comes from that parameter. Reassigning the register
+invalidates this inference. The index and stored value are separate operands.
 
 An argument records register passthrough, conditional original-field-cell
 selection, temporary scalar-cell materialization, or an unclassified adjustment.
