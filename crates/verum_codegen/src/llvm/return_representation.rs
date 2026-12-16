@@ -1101,6 +1101,36 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                     let tuple = if cells == 0 { R::Value } else { R::PackedFields { count: *count, cells } };
                     write = Some((*dst, tuple));
                 }
+                I::MemExtended { sub_op, operands } if *sub_op == Mem::PtrRead.to_byte() => {
+                    // The selected LLVM read still takes its width at byte 2.
+                    // Prove only envelopes for which both decoders agree.
+                    let [_, _, width, stamp @ ..] = operands.as_slice() else {
+                        return BodyFacts::unknown(instructions.len());
+                    };
+                    let Ok([dst, address]) = super::instruction::exact_operand_registers(&operands[..2]) else {
+                        return BodyFacts::unknown(instructions.len());
+                    };
+                    if dst.0 >= fd.register_count || address.0 >= fd.register_count {
+                        return BodyFacts::unknown(instructions.len());
+                    }
+                    match (*width, stamp) {
+                        (1 | 2 | 4 | 8, []) => {}
+                        (size, [a, b, c, d]) if size > 8 && size.is_multiple_of(8) => {
+                            let owner = TypeId(u32::from_le_bytes([*a, *b, *c, *d]));
+                            if owner.is_builtin() || self.module.get_type(owner).is_none_or(|record|
+                                record.id != owner || record.kind != verum_vbc::types::TypeKind::Record
+                                    || record.fields.len() != usize::from(size / 8))
+                            {
+                                return BodyFacts::unknown(instructions.len());
+                            }
+                        }
+                        _ => return BodyFacts::unknown(instructions.len()),
+                    }
+                    // Reading an address consumes only that operand. A new
+                    // destination never inherits the previous word's origins.
+                    use_input(address, 2, &state);
+                    write = Some((dst, R::Unknown));
+                }
                 I::MemExtended { sub_op, operands }
                     if matches!(verum_vbc::instruction::MemSubOpcode::from_byte(*sub_op),
                         Some(verum_vbc::instruction::MemSubOpcode::PtrAddT
@@ -2001,6 +2031,24 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                             written_origin = state.parameter_origins.get(&source).cloned();
                         }
                     }
+                }
+                I::FfiExtended { sub_op, operands }
+                    if *sub_op == verum_vbc::instruction::SystemSubOpcode::StructFieldStore.to_byte() =>
+                {
+                    let Ok(([value, address], _)) =
+                        verum_vbc::encoding::ForeignScalarField::decode(operands, &mut 0)
+                    else {
+                        return BodyFacts::unknown(instructions.len());
+                    };
+                    if address.0 >= fd.register_count || value.0 >= fd.register_count {
+                        return BodyFacts::unknown(instructions.len());
+                    }
+                    // A raw field store publishes its value and changes the
+                    // pointed-to storage. It cannot read unrelated arguments.
+                    use_input(address, 2, &state);
+                    use_input(value, 4, &state);
+                    may_write = true;
+                    state.invalidate_storage();
                 }
                 I::FfiExtended { sub_op, operands }
                     if *sub_op == verum_vbc::instruction::SystemSubOpcode::StructFieldAddr as u8 =>

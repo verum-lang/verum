@@ -1034,3 +1034,19 @@ object address. A scalar reference carries the address of the stored word.
 The native return analysis retains the selected representation when another
 record holds and returns the reference. The public `noop_context().waker()`
 path exercises this case across the factory call and subsequent cloning.
+
+### A field reference used as a scalar receiver
+
+When a method returns a scalar field reference, the selected field producer
+can already supply the address its next receiver expects. A second spill
+would make the method read that address as a value. The native planner may
+forward the original word only for a proven field slot and a single selected
+read-only consumer. It checks the final call operand, local allocation,
+single store and sole pointer conversion before updating the call. An
+unrelated temporary or an additional use prevents the rewrite.
+
+An indirect read and a scalar field store describe their own operands.
+The return analysis records those uses without assigning them to unrelated
+parameters. A store still invalidates tracked memory. Unknown encodings
+cannot establish a representation. The regression tests cover read-only
+scalar methods, malformed layouts and both kinds of rejected spill.

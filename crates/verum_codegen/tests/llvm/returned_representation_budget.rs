@@ -99,6 +99,122 @@ fn writing_a_flat_record_consumes_its_owner_and_preserves_a_separate_input() {
 }
 
 #[test]
+fn flat_reads_and_scalar_stores_observe_only_their_own_operands() {
+    use verum_vbc::{encoding::ForeignScalarField, instruction::SystemSubOpcode, module::CType};
+    let ast = verum_fast_parser::Parser::new(
+        "type Row is { a: Int, b: Int, c: Int, d: Int }; fn inspect(owner: &mut Row, address: Int, value: Int) -> Int { owner.b }",
+    ).parse_module().unwrap();
+    let mut module = verum_vbc::codegen::VbcCodegen::new()
+        .compile_module(&ast)
+        .unwrap();
+    let id = module.find_function_by_name("inspect").unwrap();
+    let row = module
+        .types
+        .iter()
+        .find(|t| module.get_type_name(t.id).as_deref() == Some("Row"))
+        .unwrap()
+        .id;
+    let calls = Map::from_iter([(id.0, List::new())]);
+    let mut observe = |ops: &[I]| {
+        let fd = module.get_function_mut(id).unwrap();
+        fd.register_count = 9;
+        let mut body = vec![I::GetF {
+            dst: Reg(3),
+            obj: Reg(0),
+            field_idx: 1,
+        }];
+        body.extend_from_slice(ops);
+        body.push(I::Ret { value: Reg(3) });
+        fd.instructions = Some(body);
+        Analysis::new(&module, &calls, &Map::new()).body(id)
+    };
+    let read = |operands| I::MemExtended {
+        sub_op: Mem::PtrRead.to_byte(),
+        operands,
+    };
+    let field = ForeignScalarField {
+        slot: 16,
+        offset: 16,
+        kind: CType::I64,
+        is_char: false,
+    };
+    let store = |operands| I::FfiExtended {
+        sub_op: SystemSubOpcode::StructFieldStore.to_byte(),
+        operands,
+    };
+    let write_field = |value, address| store(field.encode(value, address));
+    let flat = |width, owner: TypeId| {
+        let mut ops = vec![4, 1, width];
+        ops.extend_from_slice(&owner.0.to_le_bytes());
+        read(ops)
+    };
+    let fact = observe(&[flat(32, row), write_field(Reg(2), Reg(1))]);
+    assert_eq!(fact.parameter_uses.as_slice(), [1, 2, 4]);
+    assert!(fact.may_write);
+    for width in [1, 2, 4, 8] {
+        let fact = observe(&[read(vec![4, 1, width])]);
+        assert_eq!(fact.parameter_uses.as_slice(), [1, 2, 0]);
+        assert!(!fact.may_write);
+    }
+    // A real use of the receiver's address or value must block the
+    // object-only convention. Replacing another input kills its old origin.
+    for (op, uses) in [
+        (read(vec![4, 0, 8]), [1 | 2, 0, 0]),
+        (write_field(Reg(2), Reg(0)), [1 | 2, 0, 4]),
+        (write_field(Reg(0), Reg(1)), [1 | 4, 2, 0]),
+    ] {
+        assert_eq!(observe(&[op]).parameter_uses.as_slice(), uses);
+    }
+    assert_eq!(
+        observe(&[read(vec![2, 1, 8]), write_field(Reg(2), Reg(1))])
+            .parameter_uses
+            .as_slice(),
+        [1, 2, 0]
+    );
+
+    let encoded = field.encode(Reg(2), Reg(1));
+    let mut trailing = encoded.clone();
+    trailing.push(0);
+    let mut unknown_kind = encoded.clone();
+    *unknown_kind.last_mut().unwrap() = 0xff;
+    for op in [
+        read(vec![4, 1]),
+        read(vec![4, 1, 0]),
+        read(vec![4, 1, 8, 0]),
+        read(vec![4, 1, 32]),
+        read(vec![4, 1, 32, 0, 0, 0]),
+        read(vec![4, 1, 32, 0, 0, 0, 0, 0]),
+        read(vec![4, 0x80, 1, 8]),
+        read(vec![9, 1, 8]),
+        flat(15, row),
+        flat(24, row),
+        flat(32, TypeId(u32::MAX)),
+        store(encoded[..encoded.len() - 1].to_vec()),
+        store(trailing),
+        store(unknown_kind),
+        write_field(Reg(9), Reg(1)),
+    ] {
+        assert!(observe(&[op.clone()]).parameter_uses.is_empty(), "{op:?}");
+    }
+    for op in [
+        I::MemExtended {
+            sub_op: 0xff,
+            operands: vec![4, 1, 8],
+        },
+        I::FfiExtended {
+            sub_op: 0xff,
+            operands: encoded,
+        },
+    ] {
+        assert_ne!(
+            observe(&[op.clone()]).parameter_uses.first(),
+            Some(&1),
+            "{op:?}"
+        );
+    }
+}
+
+#[test]
 fn allocating_a_list_preserves_unrelated_parameters_and_checks_the_packed_extent() {
     let ast = verum_fast_parser::Parser::new("fn collect(owner: Int, capacity: Int) -> Int { owner }")
         .parse_module().unwrap();
