@@ -224,6 +224,53 @@ fn probe() -> Int {{
 }
 
 #[test]
+fn parameter_spelling_selects_the_method_and_its_result_before_value_copy() {
+    let integer = "implement Int { fn encode(self) -> Text { \"short\" } }";
+    let wide = "implement Int64 { fn encode(self) -> Int { self as Int } }";
+    for (first, second) in [(integer, wide), (wide, integer)] {
+        check(
+            &format!(
+                r#"
+{first}
+{second}
+fn distance(a: Int64, b: Int64) -> Int {{
+    let diff = a.encode() - (b).encode();
+    if diff < 0 {{ 0 - diff }} else {{ diff }}
+}}
+fn label(a: Int) -> Text {{
+    let text = a.encode();
+    text
+}}
+fn probe() -> Int {{
+    if label(1) == "short" {{ distance(3_i64, 17_i64) + distance(9_i64, 4_i64) }} else {{ 0 }}
+}}
+"#,
+            ),
+            19,
+        );
+    }
+}
+
+#[test]
+fn signed_and_unsigned_pointer_parameters_preserve_their_own_copy_results() {
+    check(
+        r#"
+implement ISize { fn magnitude(self) -> Int { self as Int } }
+implement USize { fn magnitude(self) -> Text { "unsigned" } }
+fn distance(a: ISize, b: ISize) -> Int {
+    let diff = a.magnitude() - b.magnitude();
+    if diff < 0 { 0 - diff } else { diff }
+}
+fn label(a: USize) -> Text { let result = a.magnitude(); result }
+fn probe() -> Int {
+    if label(1 as USize) == "unsigned" { distance(3 as ISize, 17 as ISize) } else { 0 }
+}
+"#,
+        14,
+    );
+}
+
+#[test]
 fn reversed_declaration_order_keeps_same_width_owners_separate() {
     check(
         r#"

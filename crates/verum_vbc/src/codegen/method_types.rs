@@ -211,7 +211,10 @@ impl VbcCodegen {
                 continue;
             }
             if let Some(owner) = types.callable.as_ref() {
-                let selected = self.declared_receiver_call(owner, method.name.as_str(), args, type_args, 0);
+                let selected = match self.scalar_parameter_method(receiver, method.as_str(), args.len()) {
+                    Some((_, function, owner)) => Ok(Some(index_projection::DeclaredReceiverMethod::Function(function, owner))),
+                    None => self.declared_receiver_call(owner, method.name.as_str(), args, type_args, 0),
+                };
                 // A parametric receiver has no ambient method family. Its
                 // bounds are the complete evidence, including an absent or
                 // ambiguous result. Do not recover a foreign same-leaf result.

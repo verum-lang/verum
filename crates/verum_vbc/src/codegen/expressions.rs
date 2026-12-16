@@ -13001,6 +13001,35 @@ impl VbcCodegen {
         Ok(selected)
     }
 
+    /// A parameter's written scalar spelling belongs to its live binding.
+    /// Int and Int64, for example, have one TypeId but can declare different
+    /// methods. Use the same declaration for result inference and emission.
+    pub(super) fn scalar_parameter_method(
+        &self, receiver: &Expr, method: &str, argument_count: usize,
+    ) -> Option<(verum_common::Text, &FunctionInfo, crate::types::TypeRef)> {
+        use crate::types::{TypeId, TypeRef};
+        let name = Self::named_place_binding(receiver)?;
+        let binding = self.ctx.lookup_var(name)?;
+        if binding.kind != super::registers::RegisterKind::Parameter { return None; }
+        let ty = self.declared_named_binding_type(name, binding.reg)?;
+        let TypeRef::Concrete(id) = crate::receiver_methods::pointee(&ty) else { return None; };
+        if !id.is_numeric() { return None; }
+        let written = Self::method_receiver_type_name(self.ctx.variable_type_names.get(name)?);
+        // Pointer-sized integers retain PTR in the nominal table. Their
+        // semantic signatures already distinguish signed and unsigned slots.
+        let nominal = TypeId::from_well_known_scalar_name(written)?;
+        if nominal.declared_scalar_identity(written) != *id
+            || self.nominal_type_id(written) != Some(nominal)
+            || self.ctx.current_generic_param_ids.contains_key(written)
+        {
+            return None;
+        }
+        let key = self.numeric_method_key(written, method, argument_count)?;
+        let function = self.ctx.lookup_qualified_function(&key)?;
+        function.param_names.first().is_some_and(|param| param == "self")
+            .then_some((key.into(), function, TypeRef::Concrete(*id)))
+    }
+
     /// A numeric carrier does not identify its source method owner. Prefer an
     /// exact registered declaration before the width-only dispatch fallback.
     fn declared_numeric_receiver_method(
@@ -13021,33 +13050,27 @@ impl VbcCodegen {
         if !(carrier.is_numeric() || carrier == crate::types::TypeId::PTR) {
             return None;
         }
-        let mut owners = Vec::with_capacity(2);
-        owners.push(direct.as_str());
-        if aliased != direct {
-            owners.push(aliased.as_str());
-        }
-        for owner in owners {
-            let candidate = if let Some(mounted) = self.mounted_type_path(owner) {
-                // A mount names the declaration. Equal scalar IDs are not proof
-                // that another owner with the same storage width is its alias.
-                format!("{mounted}.{method}")
-            } else if !owner.contains('.')
-                && let Some(module) = self.ctx.current_source_module.as_ref()
-                && self.ctx.lookup_qualified_function(&format!("{module}.{owner}.{method}")).is_some()
-            {
-                format!("{module}.{owner}.{method}")
-            } else {
-                format!("{owner}.{method}")
-            };
-            if let Some(info) = self.ctx.lookup_qualified_function(&candidate)
-                && info.has_source_body
-                && usize::from(info.param_count) == argument_count + 1
-                && info.variant_tag.is_none()
-            {
-                return Some(candidate);
-            }
-        }
-        None
+        self.numeric_method_key(&direct, method, argument_count).or_else(|| {
+            (aliased != direct).then(|| self.numeric_method_key(&aliased, method, argument_count)).flatten()
+        })
+    }
+
+    fn numeric_method_key(&self, owner: &str, method: &str, argument_count: usize) -> Option<String> {
+        let candidate = if let Some(mounted) = self.mounted_type_path(owner) {
+            // A mount names the declaration. Equal scalar IDs are not proof
+            // that another owner with the same storage width is its alias.
+            format!("{mounted}.{method}")
+        } else if !owner.contains('.')
+            && let Some(module) = self.ctx.current_source_module.as_ref()
+            && self.ctx.lookup_qualified_function(&format!("{module}.{owner}.{method}")).is_some()
+        {
+            format!("{module}.{owner}.{method}")
+        } else {
+            format!("{owner}.{method}")
+        };
+        let info = self.ctx.lookup_qualified_function(&candidate)?;
+        (info.has_source_body && info.param_count == argument_count + 1 && info.variant_tag.is_none())
+            .then_some(candidate)
     }
 
     /// Reference bindings already carry their pointee's nominal name. A
@@ -15968,8 +15991,13 @@ impl VbcCodegen {
         // Check receiver type to prefix method name for correct dispatch.
         // For primitive types (Byte, Int32, UInt64), use type$ prefix.
         // For named struct types (MapFlags, MemProt, etc.), use Type:: prefix.
-        let selected = receiver_result_declaration.as_ref().map(|receiver|
-            self.declared_receiver_call(receiver, method.name.as_str(), args, type_args, 0)).transpose()?.flatten();
+        let scalar_parameter = self.scalar_parameter_method(receiver, method.name.as_str(), args.len());
+        let (parameter_key, selected) = match scalar_parameter {
+            Some((key, function, owner)) => (Some(key),
+                Some(index_projection::DeclaredReceiverMethod::Function(function, owner))),
+            None => (None, receiver_result_declaration.as_ref().map(|receiver|
+                self.declared_receiver_call(receiver, method.name.as_str(), args, type_args, 0)).transpose()?.flatten()),
+        };
         // Structural catalogues can publish a short lookup key. Preserve the
         // selected declaration's identity independently of that spelling.
         let selected_sequence = match &selected {
@@ -15998,6 +16026,8 @@ impl VbcCodegen {
             && let Some(identity) = self.type_by_id(member.owner).and_then(|ty| self.type_declaration_identity(ty))
         {
             format!("dyn:{identity}.{}", method.name)
+        } else if let Some(key) = parameter_key.as_ref() {
+            key.to_string()
         } else if let Some(declared) = self.declared_numeric_receiver_method(
             receiver, method.name.as_str(), args.len(),
         ) {
@@ -16740,7 +16770,8 @@ impl VbcCodegen {
         // A declared alias can carry arguments that have no parseable display
         // spelling. Select its callable and self witness structurally. A Deref
         // adjustment must already have been emitted before using the target.
-        let typed_receiver = if let (Some(receiver), Some(owner)) = (receiver_result_declaration.as_ref(), function_owner)
+        let typed_receiver = if parameter_key.is_none()
+            && let (Some(receiver), Some(owner)) = (receiver_result_declaration.as_ref(), function_owner)
             && (crate::receiver_methods::pointee(receiver) == &owner
                 || self.expand_declared_alias(receiver.clone())
                     .is_some_and(|expanded| crate::receiver_methods::pointee(&expanded) == &owner))
