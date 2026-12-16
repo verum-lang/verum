@@ -36,6 +36,7 @@ module core.intrinsics.arithmetic;
 mount core.base.maybe.Maybe;
 mount core.base.protocols.Integer;
 mount core.intrinsics.bitwise.{ashr, bitxor, lshr, shl, clz};
+mount core.intrinsics.control.panic;
 
 // =============================================================================
 // SECTION 1: Basic Arithmetic

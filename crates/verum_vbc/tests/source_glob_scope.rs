@@ -253,3 +253,89 @@ fn written_globs_select_nominal_owners_before_synthetic_siblings_and_prelude() {
         assert_eq!(selected.origin_module.and_then(|id| wire.get_string(id)), Some(owner), "{mounts}");
     }
 }
+
+#[test]
+fn a_named_callable_selects_one_of_two_implicit_sibling_exports() {
+    use verum_vbc::instruction::Instruction;
+
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
+    write(root, "mod.vr", "module core;");
+    write(root, "prelude/mod.vr", "module core.prelude;");
+    write(
+        root,
+        "group/mod.vr",
+        "module core.group; public mount .alpha.*; public mount .beta.*;",
+    );
+    write(
+        root,
+        "group/alpha.vr",
+        "module core.group.alpha; public fn picked() -> Int { 11 }",
+    );
+    write(
+        root,
+        "group/beta.vr",
+        "module core.group.beta; public fn picked() -> Int { 29 }",
+    );
+    let path = root.join("group/entry.vr");
+    let alpha = "core.group.alpha.picked";
+    let beta = "core.group.beta.picked";
+    for selected in [None, Some(alpha), Some(beta)] {
+        let import = selected
+            .map(|name| format!("mount {name};"))
+            .unwrap_or_default();
+        let source =
+            format!("module core.group.entry; {import} public fn probe() -> Int {{ picked() }}");
+        fs::write(&path, &source).unwrap();
+        let mut generator =
+            VbcCodegen::with_config(CodegenConfig::new("core.group.entry").with_validation());
+        let result = generator.compile_module_with_mounts(
+            &Parser::new(&source).parse_module().unwrap(),
+            path.to_str().unwrap(),
+            root.to_str().unwrap(),
+        );
+        let Some(name) = selected else {
+            let error = result
+                .expect_err("both sibling exports must remain ambiguous")
+                .to_string();
+            assert!(
+                error.contains("ambiguous wildcard value `picked`")
+                    && error.contains(alpha)
+                    && error.contains(beta),
+                "{error}"
+            );
+            continue;
+        };
+        // Imported bodies are not part of a standalone module. A Call operand
+        // names an external declaration through the consumer's name table.
+        let module = result.unwrap();
+        let ctx = generator.ctx_mut();
+        let id = |name: &str| ctx.lookup_qualified_function(name).unwrap().id;
+        assert_ne!(id(alpha), id(beta));
+        let wire = deserialize_module(&serialize_module(&module).unwrap()).unwrap();
+        for module in [module, wire] {
+            let entry = module
+                .find_function_by_name("core.group.entry.probe")
+                .unwrap();
+            let probe = module.get_function(entry).unwrap();
+            let mut pc = probe.bytecode_offset as usize;
+            let end = pc + probe.bytecode_length as usize;
+            let mut called = None;
+            while pc < end {
+                let op =
+                    verum_vbc::bytecode::decode_instruction(&module.bytecode, &mut pc).unwrap();
+                if let Instruction::Call { func_id, .. } | Instruction::TailCall { func_id, .. } =
+                    op
+                {
+                    assert!(verum_vbc::stub_ranges::is_xmod_name_reference(func_id));
+                    assert!(
+                        called.replace(func_id).is_none(),
+                        "multiple calls in {name}"
+                    );
+                }
+            }
+            let callee = called.expect("missing imported call");
+            assert_eq!(module.band_reference_name(callee), Some(name), "{name}");
+        }
+    }
+}
