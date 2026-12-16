@@ -415,6 +415,19 @@ impl RegisterAllocator {
         Some(binding)
     }
 
+    /// A reverse lookup observes only the selected declaration. Observing
+    /// candidates during a map scan would make unrelated owners' retirement
+    /// depend on the iteration order.
+    pub(super) fn lookup_binding_by_identity(
+        &self,
+        reg: Reg,
+        id: verum_common::value_use::BindingId,
+    ) -> verum_common::Maybe<&RegisterInfo> {
+        let binding = self.variables.values().find(|b| b.reg == reg && b.binding_id == id)?;
+        binding.observe_lookup();
+        Some(binding)
+    }
+
     pub(super) fn foreign_record_owner(&self, name: &str) -> Option<crate::types::TypeId> {
         self.variables.get(name)?.foreign_record_owner
     }

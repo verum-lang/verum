@@ -594,11 +594,11 @@ impl VbcCodegen {
 
     fn copy_active_declaration(&self, reg: Reg) -> Maybe<TypeRef> {
         let fact = self.ctx.registers.value_uses.active.get(&reg)?;
-        self.ctx.registers.all_variable_names().iter().any(|name| {
-            self.ctx.lookup_var(name).is_some_and(|binding| binding.reg == reg
-                && binding.binding_id == fact.id && !binding.is_cell
-                && binding.pattern_alias != Some(super::registers::PatternAlias::Explicit))
-        }).then(|| fact.declaration_type.clone()).flatten()
+        let binding = self.ctx.registers.lookup_binding_by_identity(reg, fact.id)?;
+        if binding.is_cell || binding.pattern_alias == Some(super::registers::PatternAlias::Explicit) {
+            return None;
+        }
+        fact.declaration_type.clone()
     }
 
     fn copy_selected_call_result(
@@ -768,3 +768,7 @@ impl VbcCodegen {
             .then_some(expanded)
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/codegen/copy_argument_declaration.rs"]
+mod copy_argument_declaration_tests;

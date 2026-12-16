@@ -707,3 +707,89 @@ fn a_forwarding_arm_cannot_consume_a_field_observed_by_its_guard() {
         assert!(error.to_string().contains("still owned by the scrutinee"), "{error}");
     }
 }
+
+#[test]
+fn earlier_generic_argument_does_not_observe_an_independent_match_subject() {
+    use verum_vbc::{
+        Instruction as I,
+        types::{TypeId, TypeRef},
+    };
+
+    for observed in [false, true] {
+        let prior_read = if observed {
+            "match second { Choice.Left(_) => 0, Choice.Right(_) => 1 };"
+        } else {
+            ""
+        };
+        let source = format!(
+            r#"
+            type Choice<A, B> is Left(A) | Right(B);
+            fn echo<T>(item: T) -> T {{ item }}
+            fn pick() -> Text {{
+                let first: Choice<Int, Text> = Choice.Left(42);
+                let second: Choice<Int, Text> = Choice.Right("hello");
+                match first {{ Choice.Left(n) => echo(n), Choice.Right(_) => 0 }};
+                {prior_read}
+                match second {{ Choice.Left(_) => "", Choice.Right(word) => echo(word) }}
+            }}
+            fn probe() -> Int {{ if pick() == "hello" {{ 73 }} else {{ 0 }} }}
+        "#
+        );
+        for unit in [false, true] {
+            let module = compile(&source, unit).unwrap();
+            let wire = verum_vbc::serialize::serialize_module(&module).unwrap();
+            let decoded = verum_vbc::deserialize::deserialize_module(&wire).unwrap();
+            let pick = module.find_function_by_name("payload.pick").unwrap();
+            assert_eq!(
+                module.get_function(pick).unwrap().value_uses,
+                decoded.get_function(pick).unwrap().value_uses
+            );
+            for module in [module, decoded] {
+                verum_vbc::validate::validate_module(&module).unwrap();
+                let function = module.get_function(pick).unwrap();
+                let start = function.bytecode_offset as usize;
+                let end = start + function.bytecode_length as usize;
+                let body =
+                    verum_vbc::bytecode::decode_instructions(&module.bytecode[start..end]).unwrap();
+                let mut calls = body.iter().filter_map(|op| match op {
+                    I::CallG { type_args, .. } => Some(type_args.as_slice()),
+                    _ => None,
+                });
+                assert_eq!(calls.next().unwrap(), &[TypeRef::Concrete(TypeId::INT)]);
+                assert_eq!(calls.next().unwrap(), &[TypeRef::Concrete(TypeId::TEXT)]);
+                let (index, owner) = body
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find_map(|(index, op)| match op {
+                        I::GetVariantData {
+                            variant, field: 0, ..
+                        } => Some((index, *variant)),
+                        _ => None,
+                    })
+                    .unwrap();
+                let tail = &body[index + 1..];
+                let cleared = tail.windows(2).any(|ops| {
+                    matches!(ops, [
+                    I::LoadUnit { dst },
+                    I::SetVariantData { variant, field: 0, value },
+                ] if dst == value && *variant == owner)
+                });
+                let copied = tail.iter().any(|op| {
+                    matches!(
+                        op,
+                        I::CloneTyped {
+                            type_ref: TypeRef::Concrete(TypeId::TEXT),
+                            ..
+                        }
+                    )
+                });
+                assert_eq!((cleared, copied), (!observed, observed), "{body:?}");
+                let entry = module.find_function_by_name("payload.probe").unwrap();
+                let mut vm = Interpreter::new(module.into());
+                vm.run_global_ctors().unwrap();
+                assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(73));
+            }
+        }
+    }
+}
