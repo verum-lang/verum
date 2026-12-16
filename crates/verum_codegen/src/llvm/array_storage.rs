@@ -292,6 +292,9 @@ pub(crate) struct ByteView {
 
 #[derive(Default)]
 pub(super) struct ArrayStorage {
+    pub(super) field_transfer: Maybe<super::vbc_lowering::instruction_flow::field_transfer::Transfer>,
+    pub(super) field_transfer_emitted: bool,
+    pub(super) list_reader: Maybe<super::vbc_lowering::instruction_flow::list_loans::Reader>,
     // Facts describe VBC instruction inputs. Native helper set_register calls
     // do not advance them; finish_instruction performs one atomic transfer.
     facts: ArrayResultFacts,
@@ -481,6 +484,27 @@ impl ArrayStorage {
         }).unwrap_or(register)
     }
 
+    pub(super) fn require_list_reader(
+        &mut self,
+        reader: super::vbc_lowering::instruction_flow::list_loans::Reader,
+        inputs: &mut ContainerInputs,
+    ) {
+        if !self.has_generic_access
+            || reader.inputs.keys().any(|pc| inputs.contains_key(pc))
+            || reader.producers.keys().any(|pc| self.scalar_calls.contains_key(pc))
+        {
+            return;
+        }
+        // Every generic operand is now covered by a must-live List
+        // obligation or by the unchanged slice ABI. The seal is mandatory.
+        for (&site, &(_, proof)) in &reader.producers {
+            self.scalar_calls.insert(site, proof);
+        }
+        inputs.extend(reader.inputs.iter().map(|(&pc, &source)| (pc, source)));
+        self.list_reader = Some(reader);
+        self.has_generic_access = false;
+    }
+
     pub(super) fn check_parameters(
         &self,
         parameters: &[verum_vbc::module::ParamDescriptor],
@@ -529,6 +553,14 @@ impl ArrayStorage {
     pub(super) fn begin_instruction(&mut self, instruction: &Instruction) {
         self.advance_views(instruction);
         self.pending_result = None;
+        if let Instruction::CloneTyped { src, type_ref: TypeRef::Array { .. }, .. } = instruction
+            && let Some((input, Some(fact @ (ArrayResultFact::List | ArrayResultFact::Packed { .. })))) = self.projection
+            && input == *src
+        {
+            // This input is conditional on the verified incoming field stores.
+            // Transfer it with the same checked copy rule as a local producer.
+            self.facts.record_selected_result(input, fact);
+        }
         self.moved_array = match instruction {
             Instruction::Mov { dst, src }
             | Instruction::CloneTyped { dst, src, type_ref: TypeRef::Array { .. } }

@@ -974,7 +974,7 @@ fn mixed_list_fallback_cannot_revive_a_rejected_final_access() {
             I::RetV,
         ];
         let flow = InstructionFlow::build(&module, &body).unwrap();
-        let mut inputs = flow.packed_projections(&body).unwrap().0;
+        let mut inputs = flow.packed_projections(&body, &Default::default()).unwrap().0;
         let mut storage = ArrayStorage::for_body(&body, &[]);
         storage
             .classify_inputs(&flow, &body, &[], &mut inputs, |_, _| None)
@@ -1068,7 +1068,7 @@ fn fresh_table_results_and_byte_list_loans_do_not_share_authority() {
     };
     let classify = |body: &[I]| {
         let flow = InstructionFlow::build(&module, body).unwrap();
-        let mut inputs = flow.packed_projections(body).unwrap().0;
+        let mut inputs = flow.packed_projections(body, &Default::default()).unwrap().0;
         let mut storage = ArrayStorage::for_body(body, &[]);
         storage
             .classify_inputs(&flow, body, &[], &mut inputs, |id, arity| {
@@ -1236,7 +1236,7 @@ fn private_typed_tables_do_not_change_the_carriers_of_loop_inputs() {
         ];
         if let Some((pc, op)) = edit { body[pc] = op; }
         let flow = InstructionFlow::build(&module, &body)?;
-        let mut inputs = flow.packed_projections(&body)?.0;
+        let mut inputs = flow.packed_projections(&body, &Default::default())?.0;
         let mut storage = ArrayStorage::for_body(&body, &params);
         storage.classify_inputs(&flow, &body, &params, &mut inputs, |_, _| None)?;
         storage.check_parameters(&params)?;

@@ -127,7 +127,7 @@ fn multiple_slices_keep_a_call_dependency_across_cleanup_and_unrelated_calls() {
     assert_eq!(uses.len(), 2);
     assert_eq!(uses.get(&5), Some(&(Reg(4), 2)));
     assert_eq!(uses.get(&7), Some(&(Reg(4), 2)));
-    assert!(graph(&body).packed_projections(&body).unwrap().0.is_empty());
+    assert!(graph(&body).packed_projections(&body, &Default::default()).unwrap().0.is_empty());
     for op in [
         direct(6, 3),
         I::LoadUnit { dst: Reg(4) },

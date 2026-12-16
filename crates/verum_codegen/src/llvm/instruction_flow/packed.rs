@@ -73,8 +73,9 @@ impl InstructionFlow {
     pub(in crate::llvm) fn packed_projections(
         &self,
         body: &[I],
+        field_inputs: &ContainerInputs,
     ) -> Result<(ContainerInputs, Set<(usize, Reg)>)> {
-        let trace = self.trace_packed(body, false, false)?;
+        let trace = self.trace_packed(body, false, false, Some(field_inputs))?;
         Ok((trace.inputs, trace.slots))
     }
 
@@ -82,14 +83,14 @@ impl InstructionFlow {
         &self,
         body: &[I],
     ) -> Result<Maybe<(usize, Maybe<ArrayResultFact>, Maybe<(usize, Reg)>)>> {
-        Ok(self.trace_packed(body, true, true)?.returned)
+        Ok(self.trace_packed(body, true, true, None)?.returned)
     }
 
     pub(in crate::llvm) fn returned_projection_sources(
         &self,
         body: &[I],
     ) -> Result<Map<usize, (Reg, usize)>> {
-        Ok(self.trace_packed(body, true, false)?.projections)
+        Ok(self.trace_packed(body, true, false, None)?.projections)
     }
 
     fn trace_packed(
@@ -97,6 +98,7 @@ impl InstructionFlow {
         body: &[I],
         include_calls: bool,
         track_return: bool,
+        field_inputs: Maybe<&ContainerInputs>,
     ) -> Result<PackedTrace> {
         let mut trace = PackedTrace::default();
         if body.len() > 4096 || body.is_empty() {
@@ -104,8 +106,9 @@ impl InstructionFlow {
         }
         if !include_calls && (!body.iter().any(|op| matches!(op, I::CbgrExtended { sub_op, .. }
             if CbgrSubOpcode::from_byte(*sub_op) == Some(CbgrSubOpcode::RefSlice)))
-            || !body.iter().any(|op| matches!(op, I::MemExtended { sub_op, .. }
-                if matches!(MemSubOpcode::from_byte(*sub_op), Some(MemSubOpcode::NewByteArray | MemSubOpcode::NewTypedArray))))) {
+            || field_inputs.is_none_or(|inputs| inputs.is_empty())
+                && !body.iter().any(|op| matches!(op, I::MemExtended { sub_op, .. }
+                    if matches!(MemSubOpcode::from_byte(*sub_op), Some(MemSubOpcode::NewByteArray | MemSubOpcode::NewTypedArray))))) {
             return Ok(trace);
         }
         // Refuse fallthrough, mixed exits, and any recovery return. This
@@ -173,6 +176,21 @@ impl InstructionFlow {
             };
             if self.starts.binary_search(&pc).is_ok() {
                 local.clear();
+            }
+            // The field input is conditional on every sealed native caller.
+            // CloneTyped allocates an independent object. Reuse the VBC
+            // transfer to check its exact element encoding and count, then
+            // let the existing all-path origin analysis track the new handle.
+            // A declaration, an unrelated register or a List provides no
+            // evidence for a packed projection. Return summaries never see
+            // this conditional input.
+            if let I::CloneTyped { dst, src, type_ref: verum_vbc::TypeRef::Array { .. } } = op
+                && let Some(&(source, Some(fact @ ArrayResultFact::Packed { .. }))) =
+                    field_inputs.and_then(|inputs| inputs.get(&pc))
+                && source == *src
+            {
+                local.record_selected_result(*src, fact);
+                operands.assignment = Assignment::Allocate(*dst);
             }
             local.observe(op);
             if include_calls && let I::Call { dst, .. } = op {

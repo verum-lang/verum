@@ -239,7 +239,7 @@ fn array_projections_require_one_live_allocation_on_every_path() {
         let pc = body.len();
         body.push(read(register));
         body.push(I::RetV);
-        flow(&body).unwrap().packed_projections(&body).unwrap().0.get(&pc).copied()
+        flow(&body).unwrap().packed_projections(&body, &Default::default()).unwrap().0.get(&pc).copied()
     };
     let geometry = ArrayResultFact::Packed { width: 4, float: false, count: 7 };
     let addressed = |local| I::LocalStorage {
@@ -321,7 +321,7 @@ fn a_reused_byte_allocation_requires_the_actual_private_receiver_slot() {
         I::CbgrExtended { sub_op: CbgrSubOpcode::RefSlice.to_byte(), operands: vec![15, 9, 2, 1, 1, 1] },
         I::RetV,
     ];
-    let (inputs, slots) = flow(&body).unwrap().packed_projections(&body).unwrap();
+    let (inputs, slots) = flow(&body).unwrap().packed_projections(&body, &Default::default()).unwrap();
     assert!(inputs[&7].1.is_some());
     assert_eq!(slots.len(), 1);
     assert!(slots.contains(&(0, Reg(7))));
@@ -333,7 +333,7 @@ fn a_reused_byte_allocation_requires_the_actual_private_receiver_slot() {
         (6, I::IterNext { dst: Reg(6), has_next: Reg(9), iter: Reg(3) }),
     ] {
         let old = std::mem::replace(&mut body[pc], changed);
-        let (inputs, slots) = flow(&body).unwrap().packed_projections(&body).unwrap();
+        let (inputs, slots) = flow(&body).unwrap().packed_projections(&body, &Default::default()).unwrap();
         assert!(inputs.get(&7).is_none_or(|(_, shape)| shape.is_none()), "{body:?}");
         assert!(slots.is_empty());
         body[pc] = old;
@@ -354,10 +354,10 @@ fn a_rethrow_only_owner_cleanup_preserves_the_normal_packed_projection() {
         I::DropTyped { src: Reg(5), type_ref: TypeRef::Concrete(TypeId::TEXT) },
         I::RethrowException,
     ];
-    let known = flow(&body).unwrap().packed_projections(&body).unwrap().0;
+    let known = flow(&body).unwrap().packed_projections(&body, &Default::default()).unwrap().0;
     assert_eq!(known.get(&4), Some(&(Reg(3), Some(ArrayResultFact::Packed { width: 1, float: false, count: 7 }))));
     body[8] = I::RetV;
-    assert!(flow(&body).unwrap().packed_projections(&body).unwrap().0.is_empty());
+    assert!(flow(&body).unwrap().packed_projections(&body, &Default::default()).unwrap().0.is_empty());
 }
 
 #[test]
@@ -402,7 +402,7 @@ fn an_opaque_operation_only_blocks_projections_it_can_reach() {
         ]);
         body.extend_from_slice(tail);
         body.push(I::RetV);
-        flow(&body).unwrap().packed_projections(&body).unwrap().0
+        flow(&body).unwrap().packed_projections(&body, &Default::default()).unwrap().0
     };
     let known = inputs(&[project.clone(), opaque.clone(), project.clone()]);
     let bytes = ArrayResultFact::Packed { width: 1, float: false, count: 4 };
@@ -1677,4 +1677,892 @@ fn a_private_byte_output_crosses_loops_but_cannot_become_a_generic_input() {
             disputed[pc]
         );
     }
+}
+
+#[test]
+fn argument_field_proof_requires_the_actual_stored_array() {
+    use super::parameter_fields::{self, Source};
+    use verum_common::Map;
+    use verum_vbc::{
+        array_storage::ArrayResultFact as Fact,
+        instruction::{MemSubOpcode, RegRange},
+        module::{FunctionDescriptor, ParamDescriptor},
+        types::{FieldDescriptor, TypeDescriptor, TypeId, TypeKind, TypeRef},
+    };
+    let id = TypeId(TypeId::FIRST_USER);
+    let value = TypeRef::Concrete(id);
+    let words = TypeRef::Array {
+        element: Box::new(TypeRef::Concrete(TypeId::U32)),
+        length: 8,
+    };
+    let bytes = TypeRef::Array {
+        element: Box::new(TypeRef::Concrete(TypeId::U8)),
+        length: 64,
+    };
+    let mut module = VbcModule::new("parameter_fields".into());
+    let mut owner = TypeDescriptor {
+        id,
+        kind: TypeKind::Record,
+        resource_discipline: verum_common::ResourceDiscipline::Unrestricted,
+        ..Default::default()
+    };
+    for (index, field) in [words.clone(), bytes.clone()].into_iter().enumerate() {
+        owner.fields.push(FieldDescriptor {
+            offset: (index * 8) as u32,
+            type_ref: field.clone(),
+            declaration_type: Some(field),
+            ..Default::default()
+        });
+    }
+    module.add_type(owner);
+    let mut f = FunctionDescriptor {
+        semantic_params: Some(List::from_iter([Some(value.clone())])),
+        register_count: 12,
+        ..Default::default()
+    };
+    f.params.push(ParamDescriptor {
+        type_ref: value.clone(),
+        ..Default::default()
+    });
+    let body = [
+        I::TryBegin { handler_offset: 12 },
+        I::GetF {
+            dst: Reg(1),
+            obj: Reg(0),
+            field_idx: 0,
+        },
+        I::CloneTyped {
+            dst: Reg(2),
+            src: Reg(1),
+            type_ref: words,
+        },
+        I::Mov {
+            dst: Reg(3),
+            src: Reg(2),
+        },
+        I::Jmp { offset: 6 },
+        I::GetF {
+            dst: Reg(4),
+            obj: Reg(0),
+            field_idx: 1,
+        },
+        I::CloneTyped {
+            dst: Reg(5),
+            src: Reg(4),
+            type_ref: bytes.clone(),
+        },
+        I::TryEnd,
+        I::Ret { value: Reg(5) },
+        I::Unreachable,
+        I::LoadUnit { dst: Reg(7) },
+        I::Jmp { offset: -6 },
+        I::DropTyped {
+            src: Reg(0),
+            type_ref: value.clone(),
+        },
+        I::RethrowException,
+    ];
+    let analyze = |f: &FunctionDescriptor, body: &[I]| {
+        let graph = InstructionFlow::build(&module, body).unwrap();
+        let mut inputs = Map::new();
+        let reads = parameter_fields::requirements(&module, f, body, &graph, &mut inputs);
+        assert_eq!(inputs.len(), reads.len());
+        reads
+    };
+    let reads = analyze(&f, &body);
+    assert_eq!(reads.len(), 2);
+    assert_eq!(reads[0].expected, Fact::List);
+    assert_eq!(
+        reads[1].expected,
+        Fact::Packed {
+            width: 1,
+            float: false,
+            count: 64
+        }
+    );
+
+    let mut erased = f.clone();
+    erased.semantic_params = None;
+    assert!(analyze(&erased, &body).is_empty());
+    let mut rebound = body.clone();
+    rebound[3] = I::Mov {
+        dst: Reg(0),
+        src: Reg(2),
+    };
+    assert_eq!(analyze(&f, &rebound).len(), 1);
+    let mut looped = body.clone();
+    looped[8] = I::Jmp { offset: -7 };
+    assert!(analyze(&f, &looped).is_empty());
+    let mut changed = body.clone();
+    changed[2] = I::CloneTyped {
+        dst: Reg(2),
+        src: Reg(1),
+        type_ref: bytes,
+    };
+    assert!(analyze(&f, &changed).is_empty());
+
+    let mut caller = vec![
+        I::New {
+            dst: Reg(0),
+            type_id: id.0,
+            field_count: 2,
+        },
+        I::NewList {
+            dst: Reg(1),
+            capacity_hint: 8,
+        },
+        I::LoadI {
+            dst: Reg(2),
+            value: 7,
+        },
+    ];
+    for _ in 0..8 {
+        caller.push(I::ListPush {
+            list: Reg(1),
+            val: Reg(2),
+        });
+    }
+    let field0 = caller.len();
+    caller.extend([
+        I::SetF {
+            obj: Reg(0),
+            field_idx: 0,
+            value: Reg(1),
+        },
+        I::LoadI {
+            dst: Reg(1),
+            value: 64,
+        },
+        I::LoadI {
+            dst: Reg(3),
+            value: 0,
+        },
+        I::MemExtended {
+            sub_op: MemSubOpcode::NewByteArray.to_byte(),
+            operands: vec![2, 1, 3],
+        },
+        I::SetF {
+            obj: Reg(0),
+            field_idx: 1,
+            value: Reg(2),
+        },
+        I::Mov {
+            dst: Reg(6),
+            src: Reg(0),
+        },
+        I::Call {
+            dst: Reg(7),
+            func_id: 123,
+            args: RegRange::new(Reg(6), 1),
+        },
+        I::Ret { value: Reg(7) },
+    ]);
+    let source = |ops: &[I], index: usize| {
+        let supplier = FunctionDescriptor {
+            instructions: Some(ops.to_vec()),
+            ..Default::default()
+        };
+        parameter_fields::source(
+            &module,
+            &supplier,
+            Some((ops.len() - 2, Reg(6))),
+            reads[index],
+        )
+    };
+    for (i, pc) in [field0, field0 + 4].into_iter().enumerate() {
+        assert_eq!(
+            source(&caller, i),
+            Some(Source::Stored {
+                allocation: 0,
+                pc,
+                object: Reg(0),
+                array: None
+            })
+        );
+    }
+    let mut wrong_extent = caller.clone();
+    wrong_extent[field0 + 1] = I::LoadI {
+        dst: Reg(1),
+        value: 32,
+    };
+    assert_eq!(source(&wrong_extent, 1), None);
+    let mut wrong_source = caller.clone();
+    wrong_source[field0] = I::SetF {
+        obj: Reg(0),
+        field_idx: 0,
+        value: Reg(2),
+    };
+    assert_eq!(source(&wrong_source, 0), None);
+    for barrier in [
+        I::RefMut {
+            dst: Reg(8),
+            src: Reg(6),
+        },
+        I::SetF {
+            obj: Reg(0),
+            field_idx: 0,
+            value: Reg(3),
+        },
+        I::DropTyped {
+            src: Reg(0),
+            type_ref: value.clone(),
+        },
+        I::CloneTyped {
+            dst: Reg(6),
+            src: Reg(0),
+            type_ref: value.clone(),
+        },
+        I::JmpIf {
+            cond: Reg(1),
+            offset: 1,
+        },
+    ] {
+        let mut changed = caller.clone();
+        changed.insert(changed.len() - 2, barrier);
+        assert_eq!(source(&changed, 0), None);
+    }
+}
+#[test]
+fn field_loans_require_preservation_and_a_compatible_transaction() {
+    use super::field_transfer::{elements_only, packed_children, preserves, transfer};
+    use verum_vbc::{
+        instruction::{CbgrSubOpcode as Cbgr, MemSubOpcode as Mem, RegRange},
+        module::{FunctionDescriptor, ParamDescriptor},
+        types::{CbgrTier, FieldDescriptor, Mutability, TypeDescriptor, TypeId, TypeKind, TypeRef},
+    };
+    let mut module = VbcModule::new("private_record".into());
+    let id = TypeId(TypeId::FIRST_USER);
+    let user = TypeRef::Concrete(id);
+    let array = |id, length| TypeRef::Array {
+        element: Box::new(TypeRef::Concrete(id)),
+        length,
+    };
+    let words = array(TypeId::U32, 3);
+    let bytes = array(TypeId::U8, 9);
+    let mut record = TypeDescriptor {
+        id,
+        kind: TypeKind::Record,
+        resource_discipline: verum_common::ResourceDiscipline::Unrestricted,
+        ..Default::default()
+    };
+    for (i, ty) in [words.clone(), bytes.clone(), TypeRef::Concrete(TypeId::INT)]
+        .into_iter()
+        .enumerate()
+    {
+        record.fields.push(FieldDescriptor {
+            type_ref: ty.clone(),
+            declaration_type: Some(ty),
+            offset: i as u32 * 8,
+            ..Default::default()
+        });
+    }
+    module.add_type(record);
+    let call = |dst, start, count| I::Call {
+        dst: Reg(dst),
+        func_id: 1,
+        args: RegRange::new(Reg(start), count),
+    };
+    let mov = |dst, src| I::Mov {
+        dst: Reg(dst),
+        src: Reg(src),
+    };
+    let mut caller = FunctionDescriptor {
+        register_count: 9,
+        instructions: Some(vec![
+            call(0, 0, 0),
+            mov(1, 0),
+            I::RefLocal {
+                dst: Reg(2),
+                src: Reg(1),
+            },
+            mov(3, 2),
+            call(2, 3, 1),
+            I::CloneTyped {
+                dst: Reg(4),
+                src: Reg(1),
+                type_ref: user.clone(),
+            },
+            mov(5, 4),
+            call(6, 5, 1),
+            I::RetV,
+        ]),
+        ..Default::default()
+    };
+    let tr = transfer(&module, &caller).unwrap();
+    let body = caller.instructions.as_deref().unwrap();
+    assert_eq!(tr.needs.len(), 2);
+    assert!(tr.supplies(body, (7, Reg(5)), tr.needs[0]));
+    assert!(!tr.supplies(body, (7, Reg(1)), tr.needs[1]));
+    let mut rebound = body.to_vec();
+    rebound[6] = mov(5, 1);
+    assert!(!tr.supplies(&rebound, (7, Reg(5)), tr.needs[0]));
+    let plan = verum_vbc::copy_plan::build(&module, &user).unwrap();
+    let packed = packed_children(&module, &plan, &tr).unwrap();
+    assert_eq!(packed.len(), 1);
+    assert_eq!(packed.values().next().copied(), Some(9));
+    let mut mismatch = tr.clone();
+    mismatch.needs[1].expected = tr.needs[0].expected;
+    assert!(packed_children(&module, &plan, &mismatch).is_none());
+    mismatch.needs.pop();
+    assert!(packed_children(&module, &plan, &mismatch).is_none());
+    caller.instructions.as_mut().unwrap()[3] = mov(3, 0);
+    assert!(transfer(&module, &caller).is_none());
+
+    let borrowed = |ty: TypeRef, ops| {
+        let mut f = FunctionDescriptor {
+            return_type: TypeRef::Concrete(TypeId::UNIT),
+            semantic_return: Some(TypeRef::Concrete(TypeId::UNIT)),
+            semantic_params: Some(List::from_iter([Some(TypeRef::Reference {
+                inner: Box::new(ty.clone()),
+                mutability: Mutability::Mutable,
+                tier: CbgrTier::Tier0,
+            })])),
+            register_count: 10,
+            instructions: Some(ops),
+            ..Default::default()
+        };
+        f.params.push(ParamDescriptor {
+            type_ref: ty,
+            ..Default::default()
+        });
+        f
+    };
+    let method = borrowed(
+        user,
+        vec![
+            I::LoadI {
+                dst: Reg(2),
+                value: 0,
+            },
+            I::SetF {
+                obj: Reg(0),
+                field_idx: 2,
+                value: Reg(2),
+            },
+            I::GetF {
+                dst: Reg(1),
+                obj: Reg(0),
+                field_idx: 1,
+            },
+            I::MemExtended {
+                sub_op: Mem::ByteArrayStore.to_byte(),
+                operands: vec![1, 2, 2],
+            },
+            I::CbgrExtended {
+                sub_op: Cbgr::RefField.to_byte(),
+                operands: vec![3, 0, 0],
+            },
+            mov(4, 3),
+            call(5, 4, 1),
+            I::RetV,
+        ],
+    );
+    let check = |f: &FunctionDescriptor| preserves(&module, f, id, &mut 1000);
+    let proof = check(&method).unwrap();
+    assert!(proof.projections.contains(&(4, Reg(3))));
+    assert!(proof.calls.contains(&(6, 0)));
+    assert!(preserves(&module, &method, id, &mut 2).is_none());
+    for (pc, replacement) in [
+        (
+            1,
+            I::SetF {
+                obj: Reg(0),
+                field_idx: 1,
+                value: Reg(2),
+            },
+        ),
+        (
+            1,
+            I::SetF {
+                obj: Reg(0),
+                field_idx: 0,
+                value: Reg(2),
+            },
+        ),
+        (1, mov(2, 0)),
+        (3, call(5, 1, 1)),
+        (3, I::Ret { value: Reg(1) }),
+        (
+            5,
+            I::SetF {
+                obj: Reg(0),
+                field_idx: 2,
+                value: Reg(3),
+            },
+        ),
+        (
+            4,
+            I::CbgrExtended {
+                sub_op: Cbgr::RefField.to_byte(),
+                operands: vec![3, 0, 0, 1],
+            },
+        ),
+        (
+            7,
+            I::DropTyped {
+                src: Reg(4),
+                type_ref: words.clone(),
+            },
+        ),
+    ] {
+        let mut changed = method.clone();
+        changed.instructions.as_mut().unwrap()[pc] = replacement;
+        assert!(check(&changed).is_none(), "instruction {pc}");
+    }
+    let leaf = borrowed(
+        words.clone(),
+        vec![
+            I::LoadI {
+                dst: Reg(1),
+                value: 0,
+            },
+            I::GetE {
+                dst: Reg(2),
+                arr: Reg(0),
+                idx: Reg(1),
+            },
+            I::SetE {
+                arr: Reg(0),
+                idx: Reg(1),
+                value: Reg(2),
+            },
+            I::RetV,
+        ],
+    );
+    assert!(elements_only(&leaf, &words));
+    assert!(!elements_only(&leaf, &bytes));
+    let mut erased = leaf.clone();
+    erased.semantic_params = None;
+    assert!(!elements_only(&erased, &words));
+    for change in [
+        mov(3, 0),
+        mov(0, 3),
+        call(4, 0, 1),
+        I::Ret { value: Reg(0) },
+        I::SetE {
+            arr: Reg(0),
+            idx: Reg(1),
+            value: Reg(0),
+        },
+    ] {
+        let mut replaced = leaf.clone();
+        replaced.instructions.as_mut().unwrap()[2] = change;
+        assert!(!elements_only(&replaced, &words));
+    }
+}
+
+#[test]
+fn list_loan_uses_need_exact_incoming_places_and_an_independent_table() {
+    use super::{
+        list_loans::{Loan, copied, loan, reader},
+        parameter_fields::Requirement,
+    };
+    use crate::llvm::array_storage::scalar_lists::ScalarList;
+    use verum_vbc::{
+        array_storage::ArrayResultFact as Fact,
+        instruction::{CbgrSubOpcode, RegRange},
+        module::{FunctionDescriptor, FunctionId, ParamDescriptor},
+        types::{CbgrTier, Mutability, TypeId, TypeRef},
+    };
+    let module = VbcModule::new("word_loans".into());
+    let array = TypeRef::Array {
+        element: Box::new(TypeRef::Concrete(TypeId::U32)),
+        length: 3,
+    };
+    let mut f = FunctionDescriptor {
+        return_type: TypeRef::Concrete(TypeId::UNIT),
+        semantic_return: Some(TypeRef::Concrete(TypeId::UNIT)),
+        semantic_params: Some(List::from_iter([Some(TypeRef::Reference {
+            inner: Box::new(array.clone()),
+            mutability: Mutability::Mutable,
+            tier: CbgrTier::Tier0,
+        })])),
+        register_count: 12,
+        ..Default::default()
+    };
+    f.params.push(ParamDescriptor {
+        type_ref: array.clone(),
+        ..Default::default()
+    });
+    let mov = |dst, src| I::Mov {
+        dst: Reg(dst),
+        src: Reg(src),
+    };
+    let call = |start, count| I::Call {
+        dst: Reg(2),
+        func_id: 71,
+        args: RegRange::new(Reg(start), count),
+    };
+    let get = |arr| I::GetE {
+        dst: Reg(5),
+        arr: Reg(arr),
+        idx: Reg(1),
+    };
+    let set = |arr| I::SetE {
+        arr: Reg(arr),
+        idx: Reg(1),
+        value: Reg(5),
+    };
+    let flow = |body: &[I]| InstructionFlow::build(&module, body).unwrap();
+    let table = ScalarList {
+        target: FunctionId(71),
+        length: 4,
+        maximum: u32::MAX as u64,
+    };
+    let inspect = |body: &[I], selected| {
+        let mut leaf = f.clone();
+        leaf.instructions = Some(body.to_vec());
+        reader(&flow(body), &leaf, |_, _| selected)
+    };
+    let body = [
+        I::LoadI {
+            dst: Reg(1),
+            value: 0,
+        },
+        call(0, 0),
+        mov(3, 2),
+        get(0),
+        set(0),
+        get(3),
+        I::RetV,
+    ];
+    let use_sites = inspect(&body, Some(table)).unwrap();
+    assert_eq!(use_sites.producers[&1], (Reg(2), table));
+    assert_eq!(use_sites.inputs.len(), 3);
+    assert_eq!(use_sites.inputs[&5], (Reg(3), Some(Fact::List)));
+    assert!(inspect(&body, None).is_none());
+    for (pc, op) in [
+        (
+            0,
+            I::JmpIf {
+                cond: Reg(6),
+                offset: 3,
+            },
+        ),
+        (2, mov(3, 5)),
+        (3, mov(3, 6)),
+        (4, set(3)),
+        (3, mov(5, 0)),
+        (5, get(4)),
+        (4, mov(0, 1)),
+    ] {
+        let mut altered = body.clone();
+        altered[pc] = op;
+        assert!(
+            inspect(&altered, Some(table)).is_none(),
+            "replacement at {pc}"
+        );
+    }
+    let need = Requirement {
+        read: 0,
+        parameter: Reg(0),
+        owner: TypeId(TypeId::FIRST_USER),
+        field: 0,
+        expected: Fact::List,
+    };
+    let caller = [
+        I::GetF {
+            dst: Reg(1),
+            obj: Reg(0),
+            field_idx: 0,
+        },
+        I::CloneTyped {
+            dst: Reg(2),
+            src: Reg(1),
+            type_ref: array.clone(),
+        },
+        mov(3, 2),
+        I::RefMut {
+            dst: Reg(4),
+            src: Reg(3),
+        },
+        mov(6, 4),
+        I::Call {
+            dst: Reg(8),
+            func_id: 87,
+            args: RegRange::new(Reg(6), 1),
+        },
+        get(3),
+        I::RetV,
+    ];
+    let checked = copied(&flow(&caller), &caller, need).unwrap();
+    assert_eq!(checked.reads[&6], (Reg(3), Some(Fact::List)));
+    assert!(checked.calls.contains(&(
+        5,
+        Loan::Copy {
+            site: 3,
+            source: Reg(3),
+            reg: Reg(4)
+        }
+    )));
+    for (pc, op) in [
+        (3, mov(4, 3)),
+        (4, mov(6, 7)),
+        (
+            4,
+            I::JmpIf {
+                cond: Reg(7),
+                offset: 1,
+            },
+        ),
+        (6, I::Ret { value: Reg(4) }),
+        (
+            6,
+            I::SetF {
+                obj: Reg(0),
+                field_idx: 0,
+                value: Reg(4),
+            },
+        ),
+    ] {
+        let mut altered = caller.clone();
+        altered[pc] = op;
+        assert!(
+            copied(&flow(&altered), &altered, need).is_none(),
+            "loan at {pc}"
+        );
+    }
+    let mut retired = caller.to_vec();
+    retired.insert(
+        5,
+        I::DropTyped {
+            src: Reg(3),
+            type_ref: array,
+        },
+    );
+    assert!(copied(&flow(&retired), &retired, need).is_none());
+    let mut from_field = [
+        I::CbgrExtended {
+            sub_op: CbgrSubOpcode::RefField.to_byte(),
+            operands: vec![4, 0, 1],
+        },
+        mov(6, 4),
+        call(6, 1),
+        I::RetV,
+    ];
+    assert_eq!(
+        loan(&flow(&from_field), &from_field, 2),
+        Some(Loan::Projected {
+            site: 0,
+            field: 1,
+            reg: Reg(4)
+        })
+    );
+    from_field[1] = I::JmpIf {
+        cond: Reg(5),
+        offset: 1,
+    };
+    assert!(loan(&flow(&from_field), &from_field, 2).is_none());
+}
+
+/// A by-value record owns a numeric buffer. The read happens after a
+/// conditional element update, in a different block from the fresh copy.
+#[test]
+fn packed_record_copy_requires_one_live_origin_at_each_slice() {
+    use super::parameter_fields;
+    use crate::llvm::array_storage::ContainerInputs;
+    use verum_vbc::{
+        array_storage::ArrayResultFact as Fact,
+        instruction::{CbgrSubOpcode, MemSubOpcode as Mem, RegRange},
+        module::{FunctionDescriptor, ParamDescriptor},
+        types::{FieldDescriptor, TypeDescriptor, TypeId, TypeKind, TypeRef},
+    };
+    let id = TypeId(TypeId::FIRST_USER);
+    let holder = TypeRef::Concrete(id);
+    let bytes = TypeRef::Array {
+        element: Box::new(TypeRef::Concrete(TypeId::U8)),
+        length: 5,
+    };
+    let mut module = VbcModule::new("array_projection".into());
+    let mut record = TypeDescriptor {
+        id,
+        kind: TypeKind::Record,
+        resource_discipline: verum_common::ResourceDiscipline::Unrestricted,
+        ..Default::default()
+    };
+    record.fields.push(FieldDescriptor {
+        type_ref: bytes.clone(),
+        declaration_type: Some(bytes.clone()),
+        ..Default::default()
+    });
+    module.add_type(record);
+    let mut consumer = FunctionDescriptor {
+        register_count: 12,
+        semantic_params: Some(List::from_iter([Some(holder.clone())])),
+        ..Default::default()
+    };
+    consumer.params.push(ParamDescriptor {
+        type_ref: holder,
+        ..Default::default()
+    });
+    let mem = |op: Mem, ops| I::MemExtended {
+        sub_op: op.to_byte(),
+        operands: ops,
+    };
+    let mov = |dst, src| I::Mov {
+        dst: Reg(dst),
+        src: Reg(src),
+    };
+    let slice = I::CbgrExtended {
+        sub_op: CbgrSubOpcode::RefSlice.to_byte(),
+        operands: vec![8, 6, 3, 4, 1, 1],
+    };
+    let body = [
+        I::GetF {
+            dst: Reg(1),
+            obj: Reg(0),
+            field_idx: 0,
+        },
+        I::CloneTyped {
+            dst: Reg(2),
+            src: Reg(1),
+            type_ref: bytes.clone(),
+        },
+        mov(6, 2),
+        I::LoadI {
+            dst: Reg(3),
+            value: 0,
+        },
+        I::LoadI {
+            dst: Reg(4),
+            value: 5,
+        },
+        I::LoadTrue { dst: Reg(5) },
+        I::JmpNot {
+            cond: Reg(5),
+            offset: 2,
+        },
+        mem(Mem::ByteArrayStore, vec![6, 3, 3]),
+        slice.clone(),
+        I::RetV,
+    ];
+    let graph = |ops: &[I]| InstructionFlow::build(&module, ops).unwrap();
+    let mut seeds = ContainerInputs::new();
+    let required =
+        parameter_fields::requirements(&module, &consumer, &body, &graph(&body), &mut seeds);
+    assert_eq!(required.len(), 1);
+    let fact = Fact::Packed {
+        width: 1,
+        float: false,
+        count: 5,
+    };
+    assert_eq!(seeds[&1], (Reg(1), Some(fact)));
+
+    let mut caller = FunctionDescriptor {
+        instructions: Some(vec![
+            I::New {
+                dst: Reg(0),
+                type_id: id.0,
+                field_count: 1,
+            },
+            I::LoadI {
+                dst: Reg(1),
+                value: 5,
+            },
+            I::LoadI {
+                dst: Reg(2),
+                value: 0,
+            },
+            mem(Mem::NewByteArray, vec![3, 1, 2]),
+            I::SetF {
+                obj: Reg(0),
+                field_idx: 0,
+                value: Reg(3),
+            },
+            I::Call {
+                dst: Reg(5),
+                func_id: 1,
+                args: RegRange::new(Reg(0), 1),
+            },
+            I::RetV,
+        ]),
+        ..Default::default()
+    };
+    let origin = |f: &FunctionDescriptor| {
+        parameter_fields::source(&module, f, Some((5, Reg(0))), required[0])
+    };
+    assert!(matches!(
+        origin(&caller),
+        Some(parameter_fields::Source::Stored { pc: 4, .. })
+    ));
+    caller.instructions.as_mut().unwrap()[3] = I::NewList {
+        dst: Reg(3),
+        capacity_hint: 5,
+    };
+    assert!(origin(&caller).is_none());
+
+    let at_slice = |instructions: &[I], roots: &ContainerInputs| {
+        graph(instructions)
+            .packed_projections(instructions, roots)
+            .unwrap()
+            .0
+            .get(&(instructions.len() - 2))
+            .copied()
+            .and_then(|(_, f)| f)
+    };
+    assert_eq!(at_slice(&body, &seeds), Some(fact));
+    assert_eq!(at_slice(&body, &ContainerInputs::new()), None);
+    assert!(
+        graph(&body)
+            .returned_projection_sources(&body)
+            .unwrap()
+            .is_empty()
+    );
+    for (source, shape) in [
+        (Reg(7), fact),
+        (Reg(1), Fact::List),
+        (
+            Reg(1),
+            Fact::Packed {
+                width: 1,
+                float: false,
+                count: 4,
+            },
+        ),
+        (
+            Reg(1),
+            Fact::Packed {
+                width: 2,
+                float: false,
+                count: 5,
+            },
+        ),
+    ] {
+        let mut altered = seeds.clone();
+        altered.insert(1, (source, Some(shape)));
+        assert_eq!(at_slice(&body, &altered), None);
+    }
+    for instruction in [
+        I::NewList {
+            dst: Reg(6),
+            capacity_hint: 5,
+        },
+        mem(Mem::NewByteArray, vec![6, 4, 3]),
+        I::DropTyped {
+            src: Reg(2),
+            type_ref: bytes.clone(),
+        },
+        I::RefLocal {
+            dst: Reg(9),
+            src: Reg(6),
+        },
+        mov(6, 7),
+    ] {
+        let mut altered = body.clone();
+        altered[7] = instruction;
+        assert_eq!(at_slice(&altered, &seeds), None);
+    }
+    let mut looped = body.to_vec();
+    looped.insert(7, I::Jmp { offset: -1 });
+    looped[6] = I::JmpNot {
+        cond: Reg(5),
+        offset: 3,
+    };
+    assert_eq!(at_slice(&looped, &seeds), Some(fact));
+    looped[7] = I::DropTyped {
+        src: Reg(2),
+        type_ref: bytes,
+    };
+    looped[8] = I::Jmp { offset: -2 };
+    assert_eq!(at_slice(&looped, &seeds), None);
 }

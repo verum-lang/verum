@@ -11,6 +11,12 @@ mod local_tables;
 mod scalar_lists;
 #[path = "instruction_flow/copied_arrays.rs"]
 pub(in crate::llvm) mod copied_arrays;
+#[path = "instruction_flow/parameter_fields.rs"]
+pub(in crate::llvm) mod parameter_fields;
+#[path = "instruction_flow/field_transfer.rs"]
+pub(in crate::llvm) mod field_transfer;
+#[path = "instruction_flow/list_loans.rs"]
+pub(in crate::llvm) mod list_loans;
 #[path = "instruction_flow/packed.rs"]
 mod packed;
 #[path = "instruction_flow/byte_lists.rs"]

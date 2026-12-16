@@ -3261,6 +3261,23 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
         {
             storage.install_copy(module, id, body, copy);
         }
+        if let Some(module) = self.vbc_module()
+            && let Some(descriptor) = self.vbc_function_id.and_then(|id| module.get_function(id))
+            && matches!(descriptor.params.first().map(|p| &p.type_ref),
+                Some(verum_vbc::TypeRef::Array { .. }))
+            && descriptor.instructions.as_deref() == Some(body)
+            && let Some(reader) = super::vbc_lowering::instruction_flow::list_loans::reader(
+                flow, descriptor, |id, arity| {
+                    let callee = self.resolve_call_declaration(id).ok()?;
+                    let target = self.resolve_func_id(callee.id.0)?;
+                    let proof = returns.scalar_lists.get(&target)?;
+                    (proof.target == callee.id && callee.params.len() == usize::from(arity))
+                        .then_some(*proof)
+                },
+            )
+        {
+            storage.require_list_reader(reader, inputs);
+        }
         self.array_returns = returns;
         self.array_storage = storage;
         self.array_storage.check_parameters(parameters)

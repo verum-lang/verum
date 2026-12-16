@@ -1117,3 +1117,224 @@ fn returned_slice_requires_the_live_word_through_the_entire_chain() {
         assert!(check(&changed).is_err());
     }
 }
+
+/// Use a real LLVM call and real field addresses. Here the captured graph,
+/// not execution of the helper, is the subject of the negative controls.
+#[test]
+fn incoming_field_array_requires_every_original_direct_argument() {
+    use crate::llvm::{
+        array_storage::ArrayReturns,
+        native_call::{
+            NativeArgument, NativeCallAuthority, NativeCallReceipt, ReferenceSite,
+            ReferenceSiteKind,
+        },
+        vbc_lowering::instruction_flow::parameter_fields::Requirement,
+    };
+    use verum_common::List;
+    use verum_vbc::{
+        FunctionId, Instruction as I, Reg,
+        array_storage::ArrayResultFact as Fact,
+        instruction::RegRange,
+        module::{FunctionDescriptor, ParamDescriptor},
+        types::{FieldDescriptor, TypeDescriptor, TypeId, TypeKind, TypeRef},
+    };
+    let id = TypeId(TypeId::FIRST_USER);
+    let owner = TypeRef::Concrete(id);
+    let array = TypeRef::Array {
+        element: Box::new(TypeRef::Concrete(TypeId::U32)),
+        length: 1,
+    };
+    let mut wire = VbcModule::new("incoming_arrays".into());
+    let mut record = TypeDescriptor {
+        id,
+        kind: TypeKind::Record,
+        resource_discipline: verum_common::ResourceDiscipline::Unrestricted,
+        ..Default::default()
+    };
+    record.fields.push(FieldDescriptor {
+        type_ref: array.clone(),
+        declaration_type: Some(array.clone()),
+        ..Default::default()
+    });
+    wire.add_type(record);
+    let mut reader = FunctionDescriptor {
+        id: FunctionId(0),
+        semantic_params: Some(List::from_iter([Some(owner.clone())])),
+        instructions: Some(vec![
+            I::GetF {
+                dst: Reg(1),
+                obj: Reg(0),
+                field_idx: 0,
+            },
+            I::CloneTyped {
+                dst: Reg(2),
+                src: Reg(1),
+                type_ref: array,
+            },
+            I::RetV,
+        ]),
+        ..Default::default()
+    };
+    reader.params.push(ParamDescriptor {
+        type_ref: owner,
+        ..Default::default()
+    });
+    wire.add_function(reader);
+    wire.add_function(FunctionDescriptor {
+        id: FunctionId(1),
+        instructions: Some(vec![
+            I::New {
+                dst: Reg(0),
+                type_id: id.0,
+                field_count: 1,
+            },
+            I::NewList {
+                dst: Reg(1),
+                capacity_hint: 1,
+            },
+            I::LoadI {
+                dst: Reg(2),
+                value: 7,
+            },
+            I::ListPush {
+                list: Reg(1),
+                val: Reg(2),
+            },
+            I::SetF {
+                obj: Reg(0),
+                field_idx: 0,
+                value: Reg(1),
+            },
+            I::Call {
+                dst: Reg(3),
+                func_id: 0,
+                args: RegRange::new(Reg(0), 1),
+            },
+            I::RetV,
+        ]),
+        ..Default::default()
+    });
+    let context = Context::create();
+    let module = context.create_module("field_edges");
+    let ptr = context.ptr_type(Default::default());
+    let word = context.i64_type();
+    let signature = context.void_type().fn_type(&[ptr.into()], false);
+    let selected = module.add_function("inspect", signature, Some(Linkage::Internal));
+    let caller = module.add_function("supply", context.void_type().fn_type(&[], false), None);
+    let mut authority = NativeCallAuthority::default();
+    let builder = context.create_builder();
+    let mut anchors = List::new();
+    let mut allocation = None;
+    for function in [selected, caller] {
+        builder.position_at_end(context.append_basic_block(function, "entry"));
+        let base = if function == selected {
+            function.get_first_param().unwrap().into_pointer_value()
+        } else {
+            let storage = builder.build_alloca(word.array_type(4), "record").unwrap();
+            allocation = Some(storage);
+            storage
+        };
+        // SAFETY: this non-inbounds GEP forms a field address in the synthetic
+        // IR only. The fixture is verified and inspected without execution.
+        let address = unsafe {
+            builder
+                .build_gep(
+                    context.i8_type(),
+                    base,
+                    &[word.const_int(24, false)],
+                    "field",
+                )
+                .unwrap()
+        };
+        anchors.push(address.as_instruction_value().unwrap());
+        if function == selected {
+            builder.build_return(None).unwrap();
+        }
+    }
+    let arg = allocation.unwrap();
+    let call = builder.build_call(selected, &[arg.into()], "").unwrap();
+    builder.build_return(None).unwrap();
+    module.verify().unwrap();
+    let field = Requirement {
+        read: 0,
+        parameter: Reg(0),
+        owner: id,
+        field: 0,
+        expected: Fact::List,
+    };
+    authority.require_field_copies(selected, List::from_iter([field]), true, FunctionId(0));
+    let site = |instruction, anchor| ReferenceSite {
+        instruction,
+        kind: ReferenceSiteKind::BoxedWordField { base: 0, field: 0 },
+        anchor: Some(anchor),
+    };
+    authority.capture(
+        0,
+        selected,
+        List::new(),
+        List::from_iter([site(0, anchors[0])]),
+    );
+    authority.require_field_copies(caller, List::new(), true, FunctionId(1));
+    authority.capture(
+        1,
+        caller,
+        List::from_iter([NativeCallReceipt {
+            instruction: 5,
+            destination: 3,
+            call,
+            arguments: List::from_iter([NativeArgument {
+                view: ArgumentView::Register(0),
+                value: arg.into(),
+            }]),
+            result: None,
+            result_view: ResultView::Opaque,
+        }]),
+        List::from_iter([
+            ReferenceSite {
+                instruction: 0,
+                kind: ReferenceSiteKind::RecordAllocation { fields: 1 },
+                anchor: arg.as_instruction_value(),
+            },
+            site(4, anchors[1]),
+        ]),
+    );
+    let edges = authority.discard_stale(&module);
+    let sites = authority.resolve_reference_sites(&edges);
+    let returns = ArrayReturns::default();
+    authority
+        .verify_field_copies(&wire, &edges, &sites, &returns)
+        .unwrap();
+    let mut missing = sites.clone();
+    missing.get_mut(&1).unwrap().remove(0);
+    assert!(
+        authority
+            .verify_field_copies(&wire, &edges, &missing, &returns)
+            .is_err()
+    );
+    missing.remove(&1);
+    assert!(
+        authority
+            .verify_field_copies(&wire, &edges, &missing, &returns)
+            .is_err()
+    );
+    let mut adjusted = edges.clone();
+    adjusted.get_mut(&1).unwrap()[0].1.arguments[0].view = ArgumentView::Adjusted(0);
+    assert!(
+        authority
+            .verify_field_copies(&wire, &adjusted, &sites, &returns)
+            .is_err()
+    );
+    let mut absent = edges.clone();
+    absent.remove(&1);
+    assert!(
+        authority
+            .verify_field_copies(&wire, &absent, &sites, &returns)
+            .is_err()
+    );
+    selected.set_linkage(Linkage::External);
+    assert!(
+        authority
+            .verify_field_copies(&wire, &edges, &sites, &returns)
+            .is_err()
+    );
+}

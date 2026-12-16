@@ -1880,6 +1880,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
         super::return_representation::apply(
             self.context, &self.module, vbc_module, &self.native_calls, &native_calls, &sites,
         )?;
+        self.native_calls.verify_field_copies(vbc_module, &native_calls, &sites, &self.array_returns)?;
         self.native_calls.verify_byte_views(&native_calls)?;
         self.native_calls.verify_byte_copies(&native_calls, &sites, &self.array_returns)?;
         self.native_calls.verify_list_uses(vbc_module, &native_calls, list_drops, &sites)?;
@@ -3042,7 +3043,24 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
         // decoded instruction offsets, including recovery and comparison branches.
         let flow = InstructionFlow::build(vbc_module, &vbc_func.instructions)?;
         flow.check_context_scopes(&vbc_func.instructions)?;
-        let (mut packed_projections, projection_slots) = flow.packed_projections(&vbc_func.instructions)?;
+        let mut field_inputs = super::array_storage::ContainerInputs::new();
+        let field_body = vbc_module.get_function(vbc_func.descriptor.id).filter(|declaration| {
+            vbc_func.instructions.len() <= instruction_flow::parameter_fields::LIMIT
+                && declaration.has_source_body && !declaration.is_generic && declaration.type_params.is_empty()
+                && declaration.intrinsic_name.is_none() && declaration.closure_capture_count.is_none()
+                && declaration.contexts.is_empty() && !declaration.is_generator && !declaration.is_gpu_only
+                && declaration.invocation_type_params == 0 && declaration.suspend_point_count == 0
+                && declaration.instructions.as_deref() == Some(vbc_func.instructions.as_slice())
+        });
+        let field_reads = field_body.map(|declaration|
+            instruction_flow::parameter_fields::requirements(
+                vbc_module, declaration, &vbc_func.instructions, &flow, &mut field_inputs,
+            )
+        ).unwrap_or_default();
+        let (mut packed_projections, projection_slots) =
+            flow.packed_projections(&vbc_func.instructions, &field_inputs)?;
+        // The two maps describe disjoint instructions: CloneTyped and RefSlice.
+        packed_projections.extend(field_inputs);
         ctx.initialize_array_storage(
             self.array_returns.clone(),
             &mut packed_projections,
@@ -3050,6 +3068,17 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             &vbc_func.instructions,
             &vbc_func.descriptor.params,
         )?;
+        let mut copied_loans = verum_common::List::new();
+        for &need in &field_reads {
+            if let Some(copied) = instruction_flow::list_loans::copied(
+                &flow, &vbc_func.instructions, need,
+            ) && copied.reads.keys().all(|pc| !packed_projections.contains_key(pc)) {
+                packed_projections.extend(copied.reads.iter().map(|(&pc, &source)| (pc, source)));
+                copied_loans.push(copied);
+            }
+        }
+        ctx.array_storage.field_transfer = field_body.and_then(|declaration|
+            instruction_flow::field_transfer::transfer(vbc_module, declaration));
         ctx.array_storage.has_projection_slots |= !projection_slots.is_empty();
         ctx.foreign_record_inputs = flow.foreign_record_inputs(vbc_module, &vbc_func.instructions, &vbc_func.descriptor)?;
         let callable_inputs = flow.callable_inputs(vbc_module, &vbc_func.instructions, inputs, places)?;
@@ -4938,6 +4967,20 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
 
         // A speculative byte load is admissible only after every actual use
         // of this exact sealed body has supplied a full shared cell.
+        if let Some(transfer) = ctx.array_storage.field_transfer.take() {
+            if !ctx.array_storage.field_transfer_emitted {
+                return Err(LlvmLoweringError::UnprovenArrayStorage(
+                    format!("{} at VBC instruction {}: missing structural copy", ctx.function_name(), transfer.copy.pc).into()
+                ));
+            }
+            self.native_calls.require_transfer(llvm_fn, transfer);
+        }
+        self.native_calls.require_list_loans(
+            llvm_fn, copied_loans, ctx.array_storage.list_reader.take(),
+        );
+        self.native_calls.require_field_copies(
+            llvm_fn, field_reads, field_body.is_some(), vbc_func.descriptor.id,
+        );
         self.native_calls.require_byte_views(llvm_fn, std::mem::take(&mut ctx.array_storage.byte_reads),
             &ctx.array_storage.read_storage);
         self.native_calls.require_byte_copies(

@@ -13,6 +13,7 @@ use verum_llvm::{
 };
 
 mod byte_arguments;
+mod field_arguments;
 mod byte_copies;
 mod list_arguments;
 
@@ -210,6 +211,12 @@ struct SourceBody<'ctx> {
 pub(crate) struct NativeCallAuthority<'ctx> {
     bodies: Map<Text, SourceBody<'ctx>>,
     next_instance: u32,
+    list_loans: List<(Text, u32,
+        List<super::vbc_lowering::instruction_flow::list_loans::CopyUses>,
+        verum_common::Maybe<super::vbc_lowering::instruction_flow::list_loans::Reader>)>,
+    field_transfers: List<(Text, u32, super::vbc_lowering::instruction_flow::field_transfer::Transfer)>,
+    field_sources: Map<u32, (FunctionValue<'ctx>, verum_vbc::FunctionId)>,
+    field_copies: List<(Text, u32, List<super::vbc_lowering::instruction_flow::parameter_fields::Requirement>)>,
     byte_reads: List<(Text, u32, Map<verum_vbc::Reg, (u64, super::array_storage::ReadStorage)>)>,
     byte_copies: List<(Text, u32,
         verum_common::Set<super::vbc_lowering::instruction_flow::copied_arrays::Read>,
@@ -282,6 +289,10 @@ fn body_seal(function: FunctionValue<'_>) -> Option<blake3::Hash> {
 impl<'ctx> NativeCallAuthority<'ctx> {
     pub(crate) fn clear(&mut self) {
         self.bodies.clear();
+        self.list_loans.clear();
+        self.field_transfers.clear();
+        self.field_sources.clear();
+        self.field_copies.clear();
         self.byte_reads.clear();
         self.byte_copies.clear();
         self.list_uses.clear();

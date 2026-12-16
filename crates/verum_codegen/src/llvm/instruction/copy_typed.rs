@@ -34,6 +34,7 @@ struct Emitter<'a, 'ctx> {
     callable_targets: verum_common::Map<NodeId, List<u64>>,
     callable_roots: List<(NodeId, usize, bool)>,
     root_results: PointerValue<'ctx>,
+    packed_children: verum_common::Map<usize, u64>,
 }
 impl<'a, 'ctx> Emitter<'a, 'ctx> {
     fn integer(&self, n: u64) -> IntValue<'ctx> {
@@ -1933,6 +1934,20 @@ impl<'a, 'ctx> Emitter<'a, 'ctx> {
                 Ok(())
             }
             CopyNode::List { element, .. } => self.list(frame, *element, None, plan),
+            CopyNode::Array { .. } if self.packed_children.contains_key(&id) => {
+                // A raw primitive child is a leaf. Use the same work, byte
+                // budget and rollback journal as its enclosing record.
+                let bytes = self.integer(self.packed_children[&id]);
+                let source = self.pointer(self.load(frame, 0)?)?;
+                self.guard(
+                    self.builder.build_is_not_null(source, "copy_child_present").or_llvm_err()?,
+                    "copy_child_live",
+                )?;
+                let target = self.raw(bytes)?;
+                self.memcpy(target, source, bytes)?;
+                self.store(frame, 32, self.word(target)?)?;
+                self.jump(self.finish)
+            }
             CopyNode::Array { element, fixed_length, .. } => self.list(frame, *element, *fixed_length, plan),
             CopyNode::Map { owner, .. } => self.container(frame, *owner, true),
             CopyNode::Deque { owner, .. } => self.container(frame, *owner, false),
@@ -2045,7 +2060,23 @@ pub(super) fn lower<'ctx>(
     // A structural copy can invoke declared retain code, whose writes are
     // outside the local environment producer proof.
     ctx.clear_callable_producers();
-    let values = lower_roots(ctx, &[source], &plan, &[NodeId(0)], List::new(), None)?;
+    let mut children = verum_common::Map::new();
+    if let Some(tr) = ctx.array_storage.field_transfer.as_ref()
+        && tr.copy.pc == ctx.current_vbc_instr_idx()
+    {
+        if tr.copy.dst != dst || tr.needs.iter().any(|need| need.parameter != src) {
+            return Err(LlvmLoweringError::UnprovenArrayStorage(
+                "structural array copy operands differ from their selected plan".into(),
+            ));
+        }
+        children = crate::llvm::vbc_lowering::instruction_flow::field_transfer::packed_children(
+            module, &plan, tr,
+        ).ok_or_else(|| LlvmLoweringError::UnprovenArrayStorage(
+            "structural array copy differs from its field declarations".into(),
+        ))?;
+        ctx.array_storage.field_transfer_emitted = true;
+    }
+    let values = lower_roots(ctx, &[source], &plan, &[NodeId(0)], List::new(), None, children)?;
     let value = ctx.builder().build_int_to_ptr(values[0], ctx.types().ptr_type(),
         "typed_copy_result").or_llvm_err()?;
     ctx.set_register(dst.0, value.into());
@@ -2053,6 +2084,8 @@ pub(super) fn lower<'ctx>(
         mark_register_from_return_type(ctx, dst.0, ty);
     }
     if matches!(plan.nodes[root.0], CopyNode::Text) { ctx.mark_text_register(dst.0); }
+    // Raw copies return above. This array copy issued an actual List object.
+    if matches!(plan.nodes[root.0], CopyNode::Array { .. }) { ctx.mark_list_register(dst.0); }
     Ok(())
 }
 
@@ -2088,7 +2121,7 @@ pub(super) fn capture_values<'ctx>(ctx: &mut FunctionContext<'_, 'ctx>,
     let base = unsafe { ctx.builder().build_in_bounds_gep(ctx.types().i8_type(), allocation,
         &[ctx.types().i64_type().const_int(0u64.wrapping_sub(prefix), true)], "capture_allocation").or_llvm_err()? };
     let size = prefix + RuntimeLowering::OWNED_CLOSURE_PREFIX + 8 * fields.len() as u64;
-    Ok(lower_roots(ctx, sources, &plan, fields, callable_roots, Some((base, size)))?
+    Ok(lower_roots(ctx, sources, &plan, fields, callable_roots, Some((base, size)), Default::default())?
         .into_iter().map(Into::into).collect())
 }
 
@@ -2096,6 +2129,7 @@ fn lower_roots<'ctx>(ctx: &mut FunctionContext<'_, 'ctx>,
     sources: &[BasicValueEnum<'ctx>], plan: &CopyPlan, roots: &[NodeId],
     callable_roots: List<(NodeId, usize, bool)>,
     uncommitted_allocation: Option<(PointerValue<'ctx>, u64)>,
+    packed_children: verum_common::Map<usize, u64>,
 ) -> Result<List<IntValue<'ctx>>> {
     let module = ctx.vbc_module().or_internal("typed copy requires declarations")?;
     let registry = ctx.callable_entries.and_then(|entries| entries.borrow().registry);
@@ -2215,6 +2249,7 @@ fn lower_roots<'ctx>(ctx: &mut FunctionContext<'_, 'ctx>,
         callable_targets,
         callable_roots,
         root_results: result,
+        packed_children,
     };
     for cell in [
         stack,
