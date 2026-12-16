@@ -19,14 +19,32 @@ pub(super) fn lower<'ctx>(
             "bounded integer arithmetic requires VBC 2.147",
         ));
     }
+    // A generic body can receive its first concrete witness after archive
+    // validation. Identify the selected instance at the failing instruction.
+    let diagnostic = |reason: &str| {
+        let declaration = match ty {
+            TypeRef::Concrete(id) => id.well_known_name(),
+            _ => None,
+        };
+        let witness = declaration
+            .map(|name| name.to_owned())
+            .unwrap_or_else(|| format!("{ty:?}"));
+        LlvmLoweringError::type_lowering(format!(
+            "{reason} in {} at VBC instruction {} ({op:?}<{witness}>, r{}, r{})",
+            ctx.function().get_name().to_string_lossy(),
+            ctx.current_vbc_instr_idx(),
+            lhs.0,
+            rhs.0,
+        ))
+    };
     if let Some(caller) = ctx.vbc_body() {
         for reg in [lhs, rhs] {
             verum_vbc::type_layout::check_integer_parameter(module, caller, reg, ty)
-                .map_err(LlvmLoweringError::type_lowering)?;
+                .map_err(diagnostic)?;
         }
     }
     let layout = verum_vbc::type_layout::bounded_integer_with(ty, |id| module.get_type(id))
-        .map_err(LlvmLoweringError::type_lowering)?;
+        .map_err(diagnostic)?;
     let Some((bits, signed)) = layout else {
         // As for typed floating operations, a retained generic template
         // cannot execute without a substituted declaration.

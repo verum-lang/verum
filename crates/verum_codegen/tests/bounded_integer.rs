@@ -86,7 +86,7 @@ fn exact_overflow_pairs_retain_the_declared_width_and_sign() {
 
 #[test]
 fn a_decoded_operand_conflicting_with_its_parameter_is_refused() {
-    for forged in [TypeId::U8, TypeId::I16, TypeId::FLOAT] {
+    for forged in [TypeId::U8, TypeId::I16, TypeId::FLOAT, TypeId::U128] {
         let mut image = source_module();
         let mut changed = 0;
         for f in &mut image.functions {
@@ -106,7 +106,14 @@ fn a_decoded_operand_conflicting_with_its_parameter_is_refused() {
             LoweringConfig::debug("forged").with_target("x86_64-unknown-linux-gnu"),
         );
         let error = lowering.lower_module(&image).unwrap_err();
-        assert!(error.to_string().contains("bounded arithmetic"), "{error}");
+        let message = error.to_string();
+        let witness = forged.well_known_name().unwrap();
+        assert!(message.contains("bounded arithmetic"), "{message}");
+        assert!(
+            message.contains("saturate_signed at VBC instruction ")
+                && message.contains(&format!("SaturatingMul<{witness}>, r")),
+            "{message}"
+        );
     }
 }
 
