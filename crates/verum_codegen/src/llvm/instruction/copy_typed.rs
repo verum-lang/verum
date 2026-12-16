@@ -2065,8 +2065,8 @@ pub(super) fn lower<'ctx>(
     // outside the local environment producer proof.
     ctx.clear_callable_producers();
     let mut children = verum_common::Map::new();
-    if let Some(tr) = ctx.array_storage.field_transfer.as_ref()
-        && tr.copy.pc == ctx.current_vbc_instr_idx()
+    let copy_pc = ctx.current_vbc_instr_idx();
+    if let Some(tr) = ctx.array_storage.field_transfers.get(&copy_pc)
     {
         if tr.copy.dst != dst || tr.needs.iter().any(|need| need.parameter != src) {
             return Err(LlvmLoweringError::UnprovenArrayStorage(
@@ -2078,7 +2078,7 @@ pub(super) fn lower<'ctx>(
         ).ok_or_else(|| LlvmLoweringError::UnprovenArrayStorage(
             "structural array copy differs from its field declarations".into(),
         ))?;
-        ctx.array_storage.field_transfer_emitted = true;
+        ctx.array_storage.emitted_transfers.insert(copy_pc);
     }
     let values = lower_roots(ctx, &[source], &plan, &[NodeId(0)], List::new(), None, children)?;
     let value = ctx.builder().build_int_to_ptr(values[0], ctx.types().ptr_type(),

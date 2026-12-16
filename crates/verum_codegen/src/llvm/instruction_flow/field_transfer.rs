@@ -3,7 +3,7 @@
 //! are still required, including for a copy with no subsequent readers.
 use super::{
     Edges,
-    parameter_fields::{LIMIT, Producer, Requirement, field_requirement, path},
+    parameter_fields::{LIMIT, Producer, Requirement, field_requirement},
 };
 use crate::llvm::array_storage::operands::{Assignment, Operands};
 use verum_common::{List, Maybe, Set};
@@ -15,31 +15,62 @@ use verum_vbc::{
     types::{Mutability, TypeId, TypeRef},
 };
 
-#[derive(Debug, Clone)]
-pub(in crate::llvm) struct Transfer {
-    pub origin: Producer,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::llvm) struct Parent {
+    pub owner: TypeId,
+    pub field: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(in crate::llvm) enum Origin {
+    Constructed(Producer),
+    Projected {
+        parent: Parent,
+        input: Reg,
+        read: usize,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(in crate::llvm) struct Loan {
     pub borrow: Producer,
     pub call: usize,
+}
+
+#[derive(Debug, Clone)]
+pub(in crate::llvm) struct Transfer {
+    pub origin: Origin,
+    pub loans: List<Loan>,
     pub copy: Producer,
+    // Some only when the copied root contains the array-bearing record.
+    pub parent: Maybe<Parent>,
     pub needs: List<Requirement>,
 }
 
+// Closed intervals of fallthrough instructions. A jump into their middle
+// would bypass a constructor, a definition of the receiver or a store.
+fn arrivals(body: &[I]) -> Maybe<List<u8>> {
+    if body.len() > LIMIT {
+        return None;
+    }
+    let mut count = List::from_elem(0u8, body.len() + 1);
+    count[0] = 1;
+    for (pc, op) in body.iter().enumerate() {
+        Edges::of(op)
+            .successors(pc, body.len(), |to| count[to] = count[to].saturating_add(1))
+            .ok()?;
+    }
+    Some(count)
+}
+
 impl Transfer {
-    // The abstract source is usable only at the actual outgoing operand.
-    pub(in crate::llvm) fn supplies(
-        &self,
-        body: &[I],
-        site: (usize, Reg),
-        need: Requirement,
-    ) -> bool {
+    pub(in crate::llvm) fn reaches(&self, body: &[I], site: (usize, Reg)) -> bool {
         let (end, reg) = site;
         if end <= self.copy.pc
             || end >= body.len()
-            || !self.needs.iter().any(|item| {
-                item.owner == need.owner
-                    && item.field == need.field
-                    && item.expected == need.expected
-            })
+            || !matches!(body[end], I::Call { .. })
+            || arrivals(body)
+                .is_none_or(|n| n.as_slice()[self.copy.pc + 1..=end].iter().any(|&x| x != 1))
         {
             return false;
         }
@@ -53,7 +84,22 @@ impl Transfer {
             }
             value = *dst;
         }
-        value == reg && path(body).contains(&end)
+        value == reg
+    }
+
+    pub(in crate::llvm) fn supplies(
+        &self,
+        body: &[I],
+        site: (usize, Reg),
+        need: Requirement,
+    ) -> bool {
+        self.parent.is_none()
+            && self.needs.iter().any(|item| {
+                item.owner == need.owner
+                    && item.field == need.field
+                    && item.expected == need.expected
+            })
+            && self.reaches(body, site)
     }
 }
 
@@ -61,86 +107,57 @@ fn scalar(ty: &TypeRef) -> bool {
     matches!(ty, TypeRef::Concrete(id) if id.is_numeric())
 }
 
-/// Recognize one isolated allocation. Only an original, unrelated parameter
-/// may accompany its exclusive place. A recovery or backedge ends this path.
-pub(in crate::llvm) fn transfer(module: &VbcModule, f: &FunctionDescriptor) -> Maybe<Transfer> {
-    let body = f.instructions.as_deref()?;
-    if body.len() > LIMIT
-        || !matches!(body.first(),Some(I::Call { args, .. }) if args.count==0)
-        || !body.iter().any(|op| matches!(op, I::RefLocal { .. }))
+fn list(module: &VbcModule, ty: &TypeRef) -> bool {
+    use verum_common::well_known_types::{RuntimeCopyStorage, WellKnownType};
+    matches!(ty, TypeRef::Instantiated {base, args}
+        if args.len()==1 && scalar(&args[0])
+            && module.declared_runtime_carrier(*base).and_then(WellKnownType::runtime_copy_storage)==Some(RuntimeCopyStorage::List))
+}
+
+fn parent_field(module: &VbcModule, owner: TypeId) -> Maybe<(Parent, TypeId)> {
+    let record = module.get_type(owner)?;
+    if owner.is_builtin()
+        || record.id != owner
+        || record.kind != verum_vbc::types::TypeKind::Record
+        || !record.type_params.is_empty()
+        || record.is_transparent_wrapper
+        || record.fields.len() > 64
+        || record.declared_layout.as_ref().is_some_and(|layout| {
+            let slot = verum_common::layout::VALUE_SLOT_SIZE;
+            layout.alignment != slot || layout.size != record.fields.len() as u64 * slot
+        })
     {
         return None;
     }
-    let local = |reg: Reg| usize::from(reg.0) >= f.params.len() && reg.0 < f.register_count;
-    let mut order = path(body).into_iter().enumerate();
-    let mut next = || {
-        let (i, pc) = order.next()?;
-        (i == pc).then_some((pc, &body[pc]))
-    };
-    let (pc, I::Call { dst, .. }) = next()? else {
-        return None;
-    };
-    if !local(*dst) {
-        return None;
-    }
-    let origin = Producer { pc, dst: *dst };
-    let (_, I::Mov { src, dst: place }) = next()? else {
-        return None;
-    };
-    if *src != origin.dst || !local(*place) {
-        return None;
-    }
-    let mut entry = next()?;
-    if matches!(entry.1, I::TryBegin { .. }) {
-        entry = next()?;
-    }
-    let (pc, I::RefLocal { dst, src }) = entry else {
-        return None;
-    };
-    if src != place || !local(*dst) || dst == place {
-        return None;
-    }
-    let borrow = Producer { pc, dst: *dst };
-    let (_, I::Mov { src, dst: first }) = next()? else {
-        return None;
-    };
-    if *src != borrow.dst || !local(*first) || first == place {
-        return None;
-    }
-    let mut entry = next()?;
-    let mut count = 1;
-    if let I::Mov { dst, src } = entry.1 {
-        if first.0.checked_add(1)? != dst.0
-            || dst == place
-            || !local(*dst)
-            || usize::from(src.0) >= f.params.len()
+    let mut result = None;
+    for (index, field) in record.fields.iter().enumerate() {
+        if field.declaration_type.as_ref() != Some(&field.type_ref)
+            || u64::from(field.offset) != index as u64 * verum_common::layout::VALUE_SLOT_SIZE
         {
             return None;
         }
-        count = 2;
-        entry = next()?;
+        if scalar(&field.type_ref) || list(module, &field.type_ref) {
+            continue;
+        }
+        let TypeRef::Concrete(child) = field.type_ref else {
+            return None;
+        };
+        if result.is_some() || child.is_builtin() || child == owner {
+            return None;
+        }
+        result = Some((
+            Parent {
+                owner,
+                field: index as u32,
+            },
+            child,
+        ));
     }
-    let (call, I::Call { dst, args, .. }) = entry else {
-        return None;
-    };
-    if !local(*dst) || dst == place || args.start != *first || args.count != count {
-        return None;
-    }
-    let (
-        pc,
-        I::CloneTyped {
-            dst,
-            src,
-            type_ref: TypeRef::Concrete(owner),
-        },
-    ) = next()?
-    else {
-        return None;
-    };
-    if src != place || !local(*dst) || dst == src {
-        return None;
-    }
-    let record = module.get_type(*owner)?;
+    result
+}
+
+fn needs(module: &VbcModule, owner: TypeId, copy: Producer, src: Reg) -> Maybe<List<Requirement>> {
+    let record = module.get_type(owner)?;
     if record.fields.len() > 64 {
         return None;
     }
@@ -154,21 +171,284 @@ pub(in crate::llvm) fn transfer(module: &VbcModule, f: &FunctionDescriptor) -> M
         if !scalar(&field.type_ref) {
             needs.push(field_requirement(
                 module,
-                *owner,
-                pc,
-                *src,
+                owner,
+                copy.pc,
+                src,
                 i as u32,
                 &field.type_ref,
             )?);
         }
     }
-    (!needs.is_empty()).then_some(Transfer {
-        origin,
-        borrow,
-        call,
-        copy: Producer { pc, dst: *dst },
-        needs,
+    (!needs.is_empty()).then_some(needs)
+}
+
+// A locally constructed object cannot alias the inputs used to prepare a
+// slice. Keep that separation through the last loan, including dead copies of
+// a cell address. An opaque use or overwrite of the selected place ends it.
+fn constructed(
+    module: &VbcModule,
+    f: &FunctionDescriptor,
+    count: &[u8],
+    start: usize,
+) -> Maybe<Transfer> {
+    let body = f.instructions.as_deref()?;
+    let local = |reg: Reg| usize::from(reg.0) >= f.params.len() && reg.0 < f.register_count;
+    let I::Call { dst, args, .. } = &body[start] else {
+        return None;
+    };
+    if !local(*dst) || args.count > 1 {
+        return None;
+    }
+    let origin = Producer {
+        pc: start,
+        dst: *dst,
+    };
+    let I::Mov { src, dst: place } = *body.get(start + 1)? else {
+        return None;
+    };
+    if count[start + 1] != 1 || src != origin.dst || !local(place) || place == src {
+        return None;
+    }
+    let mut held = Set::from_iter([place, origin.dst]);
+    let mut loans = List::new();
+    let mut pending = None;
+    let mut slice = None;
+    let mut pc = start + 2;
+    while pc < body.len() && pc - start <= 128 && count[pc] == 1 {
+        match &body[pc] {
+            I::TryBegin { .. } if pc == start + 2 => {}
+            I::RefLocal { dst, src }
+                if pending.is_none() && *src == place && local(*dst) && *dst != place =>
+            {
+                pending = Some(Producer { pc, dst: *dst });
+                slice = None;
+                held.insert(*dst);
+            }
+            I::Mov { dst: first, src } if pending.is_some_and(|borrow| borrow.dst == *src) => {
+                if !local(*first) || *first == place {
+                    return None;
+                }
+                held.insert(*first);
+                pc += 1;
+                let mut len = 1;
+                if let I::Mov { dst, src } = *body.get(pc)? {
+                    if count[pc] != 1
+                        || dst.0 != first.0.checked_add(1)?
+                        || !local(dst)
+                        || dst == place
+                        || held.contains(&src)
+                        || src.0 >= f.register_count
+                    {
+                        return None;
+                    }
+                    // A sibling temporary is admissible only as the live
+                    // result of this loan's independent slice preparation.
+                    if !matches!(slice,Some(reg) if reg==src)
+                        && usize::from(src.0) >= f.params.len()
+                    {
+                        return None;
+                    }
+                    held.remove(&dst);
+                    pc += 1;
+                    len = 2;
+                }
+                let I::Call { dst, args, .. } = body.get(pc)? else {
+                    return None;
+                };
+                if count[pc] != 1
+                    || !local(*dst)
+                    || *dst == place
+                    || args.start != *first
+                    || args.count != len
+                    || loans.len() >= 16
+                {
+                    return None;
+                }
+                held.remove(dst);
+                loans.push(Loan {
+                    borrow: pending.take()?,
+                    call: pc,
+                });
+            }
+            I::New { dst, .. }
+                if !loans.is_empty() && pending.is_none() && local(*dst) && *dst != place =>
+            {
+                held.remove(dst);
+            }
+            I::CloneTyped {
+                dst,
+                src,
+                type_ref: TypeRef::Concrete(root),
+            } if !loans.is_empty()
+                && pending.is_none()
+                && *src == place
+                && local(*dst)
+                && *dst != place =>
+            {
+                let copy = Producer { pc, dst: *dst };
+                let (parent, owner) = if let Some((parent, child)) = parent_field(module, *root) {
+                    (Some(parent), child)
+                } else {
+                    (None, *root)
+                };
+                if parent.is_none() && args.count != 0 {
+                    return None;
+                }
+                // Reusing a register that was address-taken before construction
+                // can make a seemingly unrelated receiver alias the same cell.
+                for (at, op) in body.iter().enumerate() {
+                    match op {
+                        I::RefLocal { src, .. }
+                            if *src == place && loans.iter().any(|loan| loan.borrow.pc == at) => {}
+                        I::RefLocal { src, .. }
+                        | I::Ref { src, .. }
+                        | I::RefMut { src, .. }
+                        | I::RefObj { src, .. }
+                        | I::RefChecked { src, .. }
+                        | I::RefUnsafe { src, .. }
+                        | I::LocalStorage { local: src, .. }
+                            if *src == place =>
+                        {
+                            return None;
+                        }
+                        _ => {}
+                    }
+                }
+                return Some(Transfer {
+                    origin: Origin::Constructed(origin),
+                    loans,
+                    copy,
+                    parent,
+                    needs: needs(module, owner, copy, place)?,
+                });
+            }
+            // Only instructions preparing the independent second argument
+            // may intervene. No receiver argument is passed to those calls.
+            op @ (I::LoadI { .. }
+            | I::LoadSmallI { .. }
+            | I::BinaryI { .. }
+            | I::GetF { .. }
+            | I::CallM { .. }
+            | I::SetCallWitness { .. }
+            | I::CbgrExtended { .. })
+                if pending.is_some() =>
+            {
+                if let I::CbgrExtended { sub_op, .. } = op
+                    && !matches!(
+                        Cbgr::from_byte(*sub_op),
+                        Some(Cbgr::RefField | Cbgr::RefSlice | Cbgr::CapAttenuate)
+                    )
+                {
+                    return None;
+                }
+                let ops = Operands::for_packed_result(op)?;
+                if ops.escapes.iter().any(|r| held.contains(r))
+                    || ops.projection.is_some_and(|r| held.contains(&r))
+                {
+                    return None;
+                }
+                match ops.assignment {
+                    Assignment::None => {}
+                    Assignment::Overwrite(dst)
+                        if local(dst) && dst != place && Some(dst) != pending.map(|b| b.dst) =>
+                    {
+                        held.remove(&dst);
+                        if matches!(op, I::CallM { .. }) || ops.projection.is_some() {
+                            slice = Some(dst);
+                        } else if slice == Some(dst) {
+                            slice = None;
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        }
+        pc += 1;
+    }
+    None
+}
+
+fn projected(module: &VbcModule, f: &FunctionDescriptor, count: &[u8]) -> Maybe<Transfer> {
+    let body = f.instructions.as_deref()?;
+    let read = body
+        .iter()
+        .take_while(|op| matches!(op, I::TryBegin { .. }))
+        .count();
+    let I::GetF {
+        dst: raw,
+        obj: input,
+        field_idx,
+    } = *body.get(read)?
+    else {
+        return None;
+    };
+    let I::CloneTyped {
+        dst,
+        src,
+        type_ref: TypeRef::Concrete(child),
+    } = *body.get(read + 1)?
+    else {
+        return None;
+    };
+    let owner = super::parameter_fields::parameter(f, input)?;
+    let (parent, expected) = parent_field(module, owner)?;
+    let local = |r: Reg| usize::from(r.0) >= f.params.len() && r.0 < f.register_count;
+    if child != expected
+        || field_idx != parent.field
+        || src != raw
+        || !local(dst)
+        || !local(raw)
+        || count[..=read + 1].iter().any(|&n| n != 1)
+    {
+        return None;
+    }
+    let copy = Producer { pc: read + 1, dst };
+    Some(Transfer {
+        origin: Origin::Projected {
+            parent,
+            input,
+            read,
+        },
+        loans: List::new(),
+        copy,
+        parent: None,
+        needs: needs(module, child, copy, src)?,
     })
+}
+
+pub(in crate::llvm) fn transfers(module: &VbcModule, f: &FunctionDescriptor) -> List<Transfer> {
+    let mut found = List::new();
+    let Some(body) = f.instructions.as_deref() else {
+        return found;
+    };
+    if body.len() > LIMIT
+        || !body.iter().any(|op| {
+            matches!(
+                op,
+                I::CloneTyped {
+                    type_ref: TypeRef::Concrete(_),
+                    ..
+                }
+            )
+        })
+    {
+        return found;
+    }
+    let Some(count) = arrivals(body) else {
+        return found;
+    };
+    if let Some(tr) = projected(module, f, &count) {
+        found.push(tr);
+    }
+    for (pc, op) in body.iter().enumerate() {
+        if matches!(op, I::Call { .. })
+            && let Some(tr) = constructed(module, f, &count, pc)
+        {
+            found.push(tr);
+        }
+    }
+    found
 }
 
 fn borrowed(f: &FunctionDescriptor, inner: &TypeRef) -> bool {
@@ -433,9 +713,213 @@ pub(in crate::llvm) fn preserves(
     Some(result)
 }
 
-/// Only direct children of a flat record can share this plan. Validate the
-/// actual node identity, extent and primitive cleanup before selecting a raw
-/// child. The normal copy emitter handles every List child.
+/// The only normal return must publish an entirely initialized, fresh parent.
+/// Its nested field is exactly the independently checked structural copy.
+pub(in crate::llvm) struct Installation {
+    pub allocation: usize,
+    pub object: Reg,
+    pub stores: List<(usize, u32)>,
+}
+
+pub(in crate::llvm) fn installation(
+    module: &VbcModule,
+    f: &FunctionDescriptor,
+    parent: Parent,
+    child: TypeId,
+    tr: &Transfer,
+) -> Maybe<Installation> {
+    let body = f.instructions.as_deref()?;
+    if !matches!(tr.origin, Origin::Constructed(_))
+        || tr.parent.is_some()
+        || tr.needs.first()?.owner != child
+        || parent_field(module, parent.owner)? != (parent, child)
+        || f.return_type != TypeRef::Concrete(parent.owner)
+        || f.semantic_return.as_ref() != Some(&f.return_type)
+        || body
+            .iter()
+            .filter(|op| matches!(op, I::Ret { .. } | I::RetV | I::TailCall { .. }))
+            .count()
+            != 1
+    {
+        return None;
+    }
+    let count = arrivals(body)?;
+    if count[body.len()] != 0 {
+        return None;
+    }
+    let allocation = tr.copy.pc.checked_sub(1)?;
+    let I::New {
+        dst: object,
+        type_id,
+        field_count,
+    } = body[allocation]
+    else {
+        return None;
+    };
+    let record = module.get_type(parent.owner)?;
+    if type_id != parent.owner.0
+        || field_count as usize != record.fields.len()
+        || object == tr.copy.dst
+    {
+        return None;
+    }
+    let mut stores = List::new();
+    let mut seen = Set::new();
+    let mut pc = tr.copy.pc + 1;
+    let mut value = tr.copy.dst;
+    while stores.len() < record.fields.len() {
+        if count[pc] != 1 {
+            return None;
+        }
+        let I::SetF {
+            obj,
+            field_idx,
+            value: stored,
+        } = *body.get(pc)?
+        else {
+            return None;
+        };
+        if obj != object
+            || stored != value
+            || !seen.insert(field_idx)
+            || stores.is_empty() && field_idx != parent.field
+        {
+            return None;
+        }
+        record.fields.get(field_idx as usize)?;
+        stores.push((pc, field_idx));
+        pc += 1;
+        if stores.len() == record.fields.len() {
+            break;
+        }
+        // Sibling copies cannot touch or share the parent or its freshly
+        // installed child. The source shape excludes custom copying code.
+        let I::CloneTyped { dst, src, type_ref } = body.get(pc)? else {
+            return None;
+        };
+        let I::SetF {
+            field_idx: next, ..
+        } = body.get(pc + 1)?
+        else {
+            return None;
+        };
+        if count[pc] != 1
+            || *src == object
+            || *dst == object
+            || *src == tr.copy.dst
+            || *src == tr.needs.first()?.parameter
+            || (!scalar(type_ref) && !list(module, type_ref))
+            || record.fields.get(*next as usize)?.type_ref != *type_ref
+        {
+            return None;
+        }
+        value = *dst;
+        pc += 1;
+    }
+    let mut result = object;
+    let mut aliases = Set::from_iter([object, tr.copy.dst]);
+    for _ in 0..body.len() {
+        if count[pc] != 1 {
+            return None;
+        }
+        match body.get(pc)? {
+            I::Mov { dst, src } if *src == result => {
+                result = *dst;
+                aliases.insert(*dst);
+            }
+            I::DropTyped { src, type_ref }
+                if !aliases.contains(src)
+                    && (scalar(type_ref)
+                        || list(module, type_ref)
+                        || *src == tr.needs.first()?.parameter
+                            && *type_ref == TypeRef::Concrete(child)) => {}
+            I::TryEnd => {}
+            I::Jmp { offset } => {
+                pc = pc.checked_add_signed(*offset as isize)?;
+                continue;
+            }
+            I::Ret { value } if *value == result => {
+                return Some(Installation {
+                    allocation,
+                    object,
+                    stores,
+                });
+            }
+            _ => return None,
+        }
+        pc += 1;
+    }
+    None
+}
+
+/// A field reference already supplies the loaded child word. Only a direct,
+/// unmodified handoff of that word and the independent slice can use it.
+pub(in crate::llvm) fn forwarded(f: &FunctionDescriptor, parent: Parent) -> Maybe<Loan> {
+    if !borrowed(f, &TypeRef::Concrete(parent.owner)) || f.params.len() != 2 {
+        return None;
+    }
+    let body = f.instructions.as_deref()?;
+    if body.len() > LIMIT {
+        return None;
+    }
+    let I::CbgrExtended { sub_op, operands } = body.first()? else {
+        return None;
+    };
+    let mut cursor = 0;
+    let ([dst, base], field) =
+        verum_vbc::encoding::decode_record_field_projection(operands, &mut cursor).ok()?;
+    let local = |r: Reg| r.0 >= 2 && r.0 < f.register_count;
+    if *sub_op != Cbgr::RefField.to_byte()
+        || cursor != operands.len()
+        || base != Reg(0)
+        || field != parent.field
+        || !local(dst)
+    {
+        return None;
+    }
+    let mut pc = 1;
+    let mut receiver = dst;
+    while let Some(I::Mov { dst, src }) = body.get(pc) {
+        if *src != receiver {
+            break;
+        }
+        if !local(*dst) {
+            return None;
+        }
+        receiver = *dst;
+        pc += 1;
+    }
+    let I::Mov {
+        dst: slice,
+        src: Reg(1),
+    } = *body.get(pc)?
+    else {
+        return None;
+    };
+    if !local(slice) || slice.0 != receiver.0.checked_add(1)? {
+        return None;
+    }
+    let call = pc + 1;
+    let I::Call {
+        dst: result, args, ..
+    } = body.get(call)?
+    else {
+        return None;
+    };
+    if !local(*result) || args.start != receiver || args.count != 2 {
+        return None;
+    }
+    match &body[call + 1..] {
+        [I::RetV] => {}
+        [I::Mov { src, dst }, I::RetV] if src == result && local(*dst) => {}
+        _ => return None,
+    }
+    Some(Loan {
+        borrow: Producer { pc: 0, dst },
+        call,
+    })
+}
+
 pub(in crate::llvm) fn packed_children(
     module: &VbcModule,
     plan: &verum_vbc::copy_plan::CopyPlan,
@@ -445,7 +929,39 @@ pub(in crate::llvm) fn packed_children(
         copy_plan::CopyNode,
         drop_plan::{self, DropPlan},
     };
-    let CopyNode::Record { owner, fields } = plan.nodes.first()? else {
+    // Follow one checked parent slot. Every other child must be a scalar or
+    // a list of scalars; no sibling can share a packed node or invoke glue.
+    let index = if let Some(parent) = tr.parent {
+        let CopyNode::Record { owner, fields } = plan.nodes.first()? else {
+            return None;
+        };
+        let (declared, child) = parent_field(module, *owner)?;
+        if parent != declared || child != tr.needs.first()?.owner {
+            return None;
+        }
+        let record = module.get_type(*owner)?;
+        if fields.len() != record.fields.len() {
+            return None;
+        }
+        for (i, node) in fields.iter().enumerate() {
+            if i == parent.field as usize {
+                continue;
+            }
+            let ty = &record.fields[i].type_ref;
+            match plan.nodes.get(node.0)? {
+                CopyNode::Identity if scalar(ty) => {}
+                CopyNode::List { owner, element }
+                    if list(module, ty)
+                        && matches!(ty,TypeRef::Instantiated{base,..} if base==owner)
+                        && matches!(plan.nodes.get(element.0)?, CopyNode::Identity) => {}
+                _ => return None,
+            }
+        }
+        fields.get(parent.field as usize)?.0
+    } else {
+        0
+    };
+    let CopyNode::Record { owner, fields } = plan.nodes.get(index)? else {
         return None;
     };
     let record = module.get_type(*owner)?;

@@ -484,7 +484,7 @@ fn text_length_proof_intersects_incoming_edges_and_rechecks_backedges() {
         let flow = InstructionFlow::build(&module, body).unwrap();
         flow.selected_container_inputs(body, |id, argc| {
             (id == 8 && argc == 0).then_some(SelectedContainer::Text)
-        }).unwrap().is_some()
+        }).unwrap().inputs.is_some()
     };
     let mut body = [
         call.clone(), Instruction::JmpNot { cond: Reg(0), offset: 2 },
@@ -524,7 +524,7 @@ fn local_list_lengths_need_a_live_producer_on_every_edge() {
     let module = VbcModule::new("list_lengths".into());
     let analyze = |body: &[Instruction]| {
         let flow = InstructionFlow::build(&module, body).unwrap();
-        flow.selected_container_inputs(body, |_, _| None).unwrap()
+        flow.selected_container_inputs(body, |_, _| None).unwrap().inputs
     };
     let allocate = Instruction::NewList { dst: Reg(1), capacity_hint: 0 };
     let bytes = Instruction::MemExtended {
@@ -1549,6 +1549,7 @@ fn packed_scalar_reads_preserve_the_selected_layout_across_backedges() {
             },
         )
         .unwrap()
+        .inputs
     };
     // One call, a local owner, and a shift/read/or fold. The tail edge
     // can execute any number of times without reselecting the producer.

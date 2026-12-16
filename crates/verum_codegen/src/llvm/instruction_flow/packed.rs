@@ -1,7 +1,7 @@
 //! Provenance of fresh packed allocations at a range projection. An element
 //! view can modify the elements but cannot replace the source array's storage.
 use super::InstructionFlow;
-use crate::llvm::array_storage::{ContainerInputs, SelectedContainer};
+use crate::llvm::array_storage::{ContainerInputs, SelectedContainer, SelectedInputs};
 use crate::llvm::Result;
 use crate::llvm::array_storage::operands::{Assignment, Operands};
 use verum_common::{List, Map, Maybe, Set};
@@ -501,13 +501,17 @@ impl InstructionFlow {
         &self,
         body: &[I],
         selected: impl Fn(u32, u8) -> Maybe<SelectedContainer>,
-    ) -> Result<Maybe<ContainerInputs>> {
+    ) -> Result<SelectedInputs> {
         const TEXT_HINT: u8 = 5; // Instruction::Len
         if body.is_empty() || body.len() > 4096 {
-            return Ok(None);
+            return Ok(SelectedInputs::default());
         }
         let mut inputs = ContainerInputs::new();
         let mut proven = true;
+        let mut conflict = None;
+        let scalar = |entry: Maybe<&SelectedContainer>| {
+            matches!(entry, None | Some(SelectedContainer::ReplacedByInteger))
+        };
         self.propagate(
             body,
             Map::<Reg, SelectedContainer>::new(),
@@ -519,6 +523,9 @@ impl InstructionFlow {
                         I::Len { arr, .. } | I::GetE { arr, .. } | I::SetE { arr, .. } => {
                             let mut packed = false;
                             match state.get(arr) {
+                                Some(SelectedContainer::ReplacedByInteger) => {
+                                    conflict.get_or_insert((pc, *arr, "integer result used as a container"));
+                                }
                                 Some(SelectedContainer::Text)
                                     if matches!(op, I::Len { type_hint: TEXT_HINT, .. }) => {}
                                 Some(SelectedContainer::LocalList)
@@ -537,7 +544,7 @@ impl InstructionFlow {
                                 // The selected packed load checks its index and
                                 // reads a scalar. Only its destination changes.
                                 // List reads and stores may run ownership code.
-                                I::GetE { dst, idx, .. } if packed && !state.contains_key(idx) => {
+                                I::GetE { dst, idx, .. } if packed && scalar(state.get(idx)) => {
                                     state.remove(dst);
                                 }
                                 _ => state.clear(),
@@ -556,7 +563,7 @@ impl InstructionFlow {
                         // Publishing a tracked value is not covered here.
                         I::ListPush { list, val }
                             if matches!(state.get(list), Some(SelectedContainer::LocalList))
-                                && !state.contains_key(val) => {}
+                                && scalar(state.get(val)) => {}
                         I::MemExtended { sub_op, .. }
                             if *sub_op == MemSubOpcode::NewByteList.to_byte() =>
                         {
@@ -584,10 +591,27 @@ impl InstructionFlow {
                         // successful path non-linear in emission order. Integer
                         // arithmetic on unrelated registers cannot alter the
                         // selected result, but always kills its destination.
-                        I::BinaryI { dst, a, b, .. } | I::Bitwise { dst, a, b, .. }
-                            if !state.contains_key(a) && !state.contains_key(b) =>
-                        {
-                            state.remove(dst);
+                        I::BinaryI { dst, a, b, .. } | I::Bitwise { dst, a, b, .. } => {
+                            use verum_vbc::instruction::BitwiseOp;
+                            // A contradictory use cannot fall back to a generic
+                            // List probe when a different producer is certified.
+                            let rhs = !matches!(op, I::Bitwise { op: BitwiseOp::Not, .. });
+                            for reg in [*a, *b].into_iter().take(if rhs { 2 } else { 1 }) {
+                                if matches!(state.get(&reg), Some(SelectedContainer::Array(_)
+                                    | SelectedContainer::FreshPacked(_)))
+                                {
+                                    conflict.get_or_insert((pc, reg, "array result used as an integer"));
+                                }
+                            }
+                            if !scalar(state.get(a)) || (rhs && !scalar(state.get(b))) {
+                                state.clear();
+                            } else if matches!(state.remove(dst), Some(SelectedContainer::Array(_)
+                                | SelectedContainer::FreshPacked(_) | SelectedContainer::ReplacedByInteger))
+                            {
+                                // Keep the scalar through moves and joins, but
+                                // allow a new producer to reuse this register.
+                                state.insert(*dst, SelectedContainer::ReplacedByInteger);
+                            }
                         }
                         I::LoadI { dst, .. } | I::LoadSmallI { dst, .. }
                         | I::LoadK { dst, .. } | I::LoadUnit { dst }
@@ -613,7 +637,10 @@ impl InstructionFlow {
                 count != prior.len()
             },
         )?;
-        Ok(proven.then_some(inputs))
+        Ok(SelectedInputs {
+            inputs: (proven && conflict.is_none()).then_some(inputs),
+            conflict,
+        })
     }
 }
 

@@ -75,6 +75,7 @@ impl<'ctx> NativeCallAuthority<'ctx> {
         calls: &Map<u32, List<(u32, NativeCallReceipt<'ctx>)>>,
         sites: &Map<u32, List<ReferenceSite<'ctx>>>,
         returns: &ArrayReturns<'ctx>,
+        record_loads: &crate::llvm::return_representation::RecordLoads<'ctx>,
     ) -> Result<()> {
         if self.field_copies.is_empty()
             && self.runtime_arrays.is_empty()
@@ -144,7 +145,7 @@ impl<'ctx> NativeCallAuthority<'ctx> {
             arg.carrier_register() == Some(reg)
                 && actual.is_some_and(|value| value.as_value_ref() == arg.value.as_value_ref())
         };
-        let borrower = |caller: u32, pc: usize| {
+        let selected_call = |caller: u32, pc: usize, record: bool| {
             let (target, edge) = (*edges.get(&(caller, pc))?)?;
             let I::Call { args, dst, .. } =
                 declaration(caller)?.instructions.as_deref()?.get(pc)?
@@ -155,9 +156,18 @@ impl<'ctx> NativeCallAuthority<'ctx> {
                 && edge.call.get_called_fn_value() == Some(by_id.get(&target)?.function)
                 && edge.arguments.len() == usize::from(args.count)
                 && declaration(target)?.params.len() == edge.arguments.len()
-                && args.iter().enumerate().all(|(i, r)| unchanged(edge, i, r)))
+                && args.iter().enumerate().all(|(i, r)| {
+                    if record && i == 0 {
+                        // RefLocal supplied the address of the owner's slot.
+                        // The object consumer needs its exact loaded word.
+                        record_loads.matches(edge, r)
+                    } else {
+                        unchanged(edge, i, r)
+                    }
+                }))
             .then_some(target)
         };
+        let borrower = |caller, pc| selected_call(caller, pc, false);
         // Copying a runtime-sized array through List storage is a conditional
         // lowering. Require all uses of the exact selected body, including
         // potentially different argument registers in different callers.
@@ -169,15 +179,23 @@ impl<'ctx> NativeCallAuthority<'ctx> {
                         parameter.0,
                     ).into())
                 };
-                let selected = self.bodies.get(name).filter(|body| body.instance == *instance)
-                    .ok_or_else(|| fail("the original selected body"))?.function;
+                let selected = self
+                    .bodies
+                    .get(name)
+                    .filter(|body| body.instance == *instance)
+                    .ok_or_else(|| fail("the original selected body"))?
+                    .function;
                 let mut uses = Set::new();
                 for &(caller, edge) in incoming.get(instance).into_iter().flatten() {
-                    let body = declaration(caller).and_then(|f| f.instructions.as_deref())
+                    let body = declaration(caller)
+                        .and_then(|f| f.instructions.as_deref())
                         .ok_or_else(|| fail("a matching caller body"))?;
-                    remaining = remaining.checked_sub(body.len() + 1)
+                    remaining = remaining
+                        .checked_sub(body.len() + 1)
                         .ok_or_else(|| fail("the analysis budget"))?;
-                    let reg = edge.arguments.get(usize::from(parameter.0))
+                    let reg = edge
+                        .arguments
+                        .get(usize::from(parameter.0))
                         .and_then(|arg| arg.carrier_register())
                         .ok_or_else(|| fail("an unmodified argument"))?;
                     if borrower(caller, edge.instruction) != Some(*instance)
@@ -194,7 +212,14 @@ impl<'ctx> NativeCallAuthority<'ctx> {
                 }
             }
         }
-        let mut checked = Map::new();
+        // Each copy and loan has a separate instruction identity. Every
+        // admitted output below creates mandatory obligations in this pass.
+        let mut outputs = Map::<u32, List<_>>::new();
+        for (_, instance, tr) in &self.field_transfers {
+            outputs.entry(*instance).or_default().push(tr);
+        }
+        let mut checked = Map::<_, List<_>>::new();
+        let mut forwarders = Map::<u32, Set<_>>::new();
         let mut pending = List::new();
         let mut proven_words = Set::new();
         let mut projections = Map::new();
@@ -207,80 +232,244 @@ impl<'ctx> NativeCallAuthority<'ctx> {
             let Some(owner) = tr.needs.first().map(|need| need.owner) else {
                 return Err(fail("record owner"));
             };
-            let sites_here = sites
-                .get(instance)
-                .ok_or_else(|| fail("place observations"))?;
-            remaining = remaining
-                .checked_sub(sites_here.len())
-                .ok_or_else(|| fail("observation budget"))?;
-            if self
+            let selected = self
                 .bodies
                 .get(name)
-                .is_none_or(|body| body.instance != *instance)
-                || !sites_here.iter().any(|site| {
-                    site.instruction == tr.borrow.pc
-                        && site.kind == ReferenceSiteKind::SlotOutput(tr.borrow.dst.0)
-                        && site.anchor.is_some_and(|inst| {
-                            inst.get_opcode() == verum_llvm::values::InstructionOpcode::Alloca
-                        })
-                })
-            {
-                return Err(fail("an exact local place"));
-            }
-            let target = borrower(*instance, tr.call)
-                .ok_or_else(|| fail("an unchanged mutable argument"))?;
-            let callee = declaration(target).ok_or_else(|| fail("the selected mutable body"))?;
-            let effects = field_transfer::preserves(module, callee, owner, &mut remaining)
-                .ok_or_else(|| fail("a storage-preserving body"))?;
-            if effects
-                .fields
-                .iter()
-                .any(|&(pc, field)| !boxed.contains(&(target, pc, 0, field)))
-            {
-                return Err(fail("boxed field addresses"));
-            }
-            for &(pc, reg) in &effects.projections {
-                proven_words.insert((target, pc, reg));
-                let observations = sites
-                    .get(&target)
-                    .ok_or_else(|| fail("field observations"))?;
-                remaining = remaining
-                    .checked_sub(observations.len())
-                    .ok_or_else(|| fail("projection budget"))?;
-                if !observations.iter().any(|site| {
-                    site.instruction == pc
-                        && site.kind
-                            == ReferenceSiteKind::FieldOutput {
-                                register: reg.0,
-                                base: 0,
-                                slot: false,
-                            }
-                }) {
-                    return Err(fail("loaded field words"));
+                .filter(|body| body.instance == *instance)
+                .ok_or_else(|| fail("the selected copy body"))?
+                .function;
+            let origin = match tr.origin {
+                field_transfer::Origin::Constructed(origin) => origin,
+                field_transfer::Origin::Projected {
+                    parent,
+                    input,
+                    read,
+                } => {
+                    if !boxed.contains(&(*instance, read, input.0, parent.field))
+                        || tr.parent.is_some()
+                        || !tr.loans.is_empty()
+                    {
+                        return Err(fail("the selected boxed child read"));
+                    }
+                    let mut uses = Set::new();
+                    for &(caller, edge) in incoming
+                        .get(instance)
+                        .ok_or_else(|| fail("all enclosing arguments"))?
+                    {
+                        let reg = edge
+                            .arguments
+                            .get(usize::from(input.0))
+                            .and_then(|arg| arg.carrier_register())
+                            .ok_or_else(|| fail("an enclosing argument register"))?;
+                        let body = declaration(caller)
+                            .and_then(|f| f.instructions.as_deref())
+                            .ok_or_else(|| fail("the enclosing caller body"))?;
+                        let candidates = outputs
+                            .get(&caller)
+                            .ok_or_else(|| fail("the enclosing copy"))?;
+                        remaining = remaining
+                            .checked_sub((body.len() + 1) * candidates.len())
+                            .ok_or_else(|| fail("enclosing input budget"))?;
+                        if selected_call(caller, edge.instruction, false) != Some(*instance)
+                            || !uses.insert(edge.call.as_value_ref() as usize)
+                            || !candidates.iter().any(|outer| {
+                                outer.parent == Some(parent)
+                                    && outer.needs.first().is_some_and(|need| need.owner == owner)
+                                    && outer.reaches(body, (edge.instruction, reg))
+                            })
+                        {
+                            return Err(fail("an unchanged enclosing record copy"));
+                        }
+                    }
+                    if !all_uses_are_calls(selected, &uses) {
+                        return Err(fail("complete enclosing inputs"));
+                    }
+                    continue;
                 }
-            }
-            for &(pc, field) in &effects.calls {
-                projections.insert((target, pc), (owner, field));
-                let leaf = borrower(target, pc)
-                    .and_then(declaration)
-                    .ok_or_else(|| fail("the selected element operation"))?;
-                let ty = module
-                    .get_type(owner)
-                    .and_then(|t| t.fields.get(field as usize))
-                    .ok_or_else(|| fail("a retained field type"))?;
-                remaining = remaining
-                    .checked_sub(leaf.instructions.as_ref().map_or(0, |ops| ops.len()) + 1)
-                    .ok_or_else(|| fail("element observation budget"))?;
-                if !field_transfer::elements_only(leaf, &ty.type_ref) {
-                    return Err(fail("an element-only field loan"));
+            };
+            // A parent is justified only by the selected constructor storing
+            // an independently verified fresh child, never by a field type.
+            let (constructor, child) = if let Some(parent) = tr.parent {
+                let init = selected_call(*instance, origin.pc, false)
+                    .ok_or_else(|| fail("the selected enclosing constructor"))?;
+                let (_, edge) = edges
+                    .get(&(*instance, origin.pc))
+                    .copied()
+                    .flatten()
+                    .ok_or_else(|| fail("one enclosing constructor edge"))?;
+                if edge.result_view != ResultView::Word
+                    || edge.destination != origin.dst.0
+                    || edge.result.map(|value| value.as_value_ref())
+                        != Some(edge.call.as_value_ref())
+                {
+                    return Err(fail("the actual enclosing result"));
                 }
-            }
-            let constructor =
-                producer(*instance, tr.origin).ok_or_else(|| fail("a selected constructor"))?;
+                let f = declaration(init).ok_or_else(|| fail("the enclosing constructor body"))?;
+                let candidates = outputs
+                    .get(&init)
+                    .ok_or_else(|| fail("an installed child copy"))?;
+                remaining = remaining
+                    .checked_sub(
+                        candidates.len() * (f.instructions.as_ref().map_or(0, |ops| ops.len()) + 1),
+                    )
+                    .ok_or_else(|| fail("child installation budget"))?;
+                let (child, stored) = candidates
+                    .iter()
+                    .find_map(|&child| {
+                        field_transfer::installation(module, f, parent, owner, child)
+                            .map(|installed| (child, installed))
+                    })
+                    .ok_or_else(|| {
+                        fail("the unique returned parent with an installed child copy")
+                    })?;
+                if !allocations.contains(&(init, stored.allocation, stored.stores.len()))
+                    || stored
+                        .stores
+                        .iter()
+                        .any(|&(pc, field)| !boxed.contains(&(init, pc, stored.object.0, field)))
+                {
+                    return Err(fail("a boxed parent allocation and its exact stores"));
+                }
+                let field_transfer::Origin::Constructed(source) = child.origin else {
+                    return Err(fail("a fresh child"));
+                };
+                (
+                    producer(init, source).ok_or_else(|| fail("the selected child constructor"))?,
+                    child,
+                )
+            } else {
+                (
+                    producer(*instance, origin).ok_or_else(|| fail("a selected constructor"))?,
+                    tr,
+                )
+            };
             for &need in &tr.needs {
                 pending.push((name, constructor, need, Request::Returned, tr.copy.pc));
             }
-            checked.insert(*instance, tr);
+            let sites_here = sites
+                .get(instance)
+                .ok_or_else(|| fail("place observations"))?;
+            for loan in &tr.loans {
+                remaining = remaining
+                    .checked_sub(sites_here.len() + 1)
+                    .ok_or_else(|| fail("observation budget"))?;
+                if !sites_here.iter().any(|site| {
+                    site.instruction == loan.borrow.pc
+                        && site.kind == ReferenceSiteKind::SlotOutput(loan.borrow.dst.0)
+                        && site.anchor.is_some_and(|inst| {
+                            inst.get_opcode() == verum_llvm::values::InstructionOpcode::Alloca
+                        })
+                }) {
+                    return Err(fail("an exact local place"));
+                }
+                let receiver = selected_call(*instance, loan.call, true).ok_or_else(|| {
+                    fail("the selected local record load and unchanged accompanying arguments")
+                })?;
+                let (source, call, target) = if let Some(parent) = tr.parent {
+                    let f =
+                        declaration(receiver).ok_or_else(|| fail("the enclosing mutable body"))?;
+                    let observations = sites
+                        .get(&receiver)
+                        .ok_or_else(|| fail("a nested field observation"))?;
+                    remaining = remaining
+                        .checked_sub(
+                            f.instructions.as_ref().map_or(0, |ops| ops.len())
+                                + observations.len()
+                                + 1,
+                        )
+                        .ok_or_else(|| fail("forwarding budget"))?;
+                    let projection = field_transfer::forwarded(f, parent)
+                        .ok_or_else(|| fail("a direct nested field loan"))?;
+                    if !boxed.contains(&(receiver, projection.borrow.pc, 0, parent.field))
+                        || !observations.iter().any(|site| {
+                            site.instruction == projection.borrow.pc
+                                && site.kind
+                                    == ReferenceSiteKind::FieldOutput {
+                                        register: projection.borrow.dst.0,
+                                        base: 0,
+                                        slot: false,
+                                    }
+                        })
+                    {
+                        return Err(fail("the nested field word"));
+                    }
+                    let (_, edge) = edges
+                        .get(&(*instance, loan.call))
+                        .copied()
+                        .flatten()
+                        .ok_or_else(|| fail("a unique parent loan"))?;
+                    if !forwarders
+                        .entry(receiver)
+                        .or_default()
+                        .insert(edge.call.as_value_ref() as usize)
+                    {
+                        return Err(fail("a distinct parent loan"));
+                    }
+                    let inner = borrower(receiver, projection.call)
+                        .ok_or_else(|| fail("the unchanged nested receiver and slice"))?;
+                    (receiver, projection.call, inner)
+                } else {
+                    (*instance, loan.call, receiver)
+                };
+                checked
+                    .entry((source, call))
+                    .or_default()
+                    .push((target, constructor, child));
+                let callee =
+                    declaration(target).ok_or_else(|| fail("the selected mutable body"))?;
+                let effects = field_transfer::preserves(module, callee, owner, &mut remaining)
+                    .ok_or_else(|| fail("a storage-preserving body"))?;
+                if effects
+                    .fields
+                    .iter()
+                    .any(|&(pc, field)| !boxed.contains(&(target, pc, 0, field)))
+                {
+                    return Err(fail("boxed field addresses"));
+                }
+                for &(pc, reg) in &effects.projections {
+                    proven_words.insert((target, pc, reg));
+                    let observations = sites
+                        .get(&target)
+                        .ok_or_else(|| fail("field observations"))?;
+                    remaining = remaining
+                        .checked_sub(observations.len())
+                        .ok_or_else(|| fail("projection budget"))?;
+                    if !observations.iter().any(|site| {
+                        site.instruction == pc
+                            && site.kind
+                                == ReferenceSiteKind::FieldOutput {
+                                    register: reg.0,
+                                    base: 0,
+                                    slot: false,
+                                }
+                    }) {
+                        return Err(fail("loaded field words"));
+                    }
+                }
+                for &(pc, field) in &effects.calls {
+                    projections.insert((target, pc), (owner, field));
+                    let leaf = borrower(target, pc)
+                        .and_then(declaration)
+                        .ok_or_else(|| fail("the selected element operation"))?;
+                    let ty = module
+                        .get_type(owner)
+                        .and_then(|t| t.fields.get(field as usize))
+                        .ok_or_else(|| fail("a retained field type"))?;
+                    remaining = remaining
+                        .checked_sub(leaf.instructions.as_ref().map_or(0, |ops| ops.len()) + 1)
+                        .ok_or_else(|| fail("element observation budget"))?;
+                    if !field_transfer::elements_only(leaf, &ty.type_ref) {
+                        return Err(fail("an element-only field loan"));
+                    }
+                }
+            }
+        }
+        for (id, uses) in forwarders {
+            if !all_uses_are_calls(by_id[&id].function, &uses) {
+                return Err(LlvmLoweringError::UnprovenArrayStorage(
+                    "nested field receiver has unverified parent inputs".into(),
+                ));
+            }
         }
         for (name, root, requirements) in &self.field_copies {
             for &need in requirements {
@@ -357,12 +546,16 @@ impl<'ctx> NativeCallAuthority<'ctx> {
                     let body = f.instructions.as_deref().ok_or_else(fail)?;
                     remaining = remaining.checked_sub(body.len() + 1).ok_or_else(fail)?;
                     if let Some(site) = site
-                        && let Some(tr) = checked.get(&caller)
-                        && tr.supplies(body, site, need)
+                        && let Some(candidates) = outputs.get(&caller)
                     {
-                        // This transfer's independent constructor and mutation
-                        // obligations are in the same mandatory work set.
-                        continue;
+                        remaining = remaining
+                            .checked_sub(candidates.len() * (body.len() + 1))
+                            .ok_or_else(fail)?;
+                        if candidates.iter().any(|tr| tr.supplies(body, site, need)) {
+                            // This transfer's independent constructor and mutation
+                            // obligations are in the same mandatory work set.
+                            continue;
+                        }
                     }
                     match parameter_fields::source(module, f, site, need).ok_or_else(fail)? {
                         Source::Parameter(input) => {
@@ -547,43 +740,43 @@ impl<'ctx> NativeCallAuthority<'ctx> {
                     remaining = remaining
                         .checked_sub(1)
                         .ok_or_else(|| fail("record input budget"))?;
-                    let tr = checked
-                        .get(&outer)
+                    let records = checked
+                        .get(&(outer, loan.instruction))
                         .ok_or_else(|| fail("a private record"))?;
-                    if tr.call != loan.instruction
-                        || borrower(outer, tr.call) != Some(caller)
-                        || !borrowers.insert(loan.call.as_value_ref() as usize)
-                    {
+                    if !borrowers.insert(loan.call.as_value_ref() as usize) {
                         return Err(fail("a checked unique record loan"));
                     }
-                    let need = tr
-                        .needs
-                        .iter()
-                        .find(|n| n.field == field && n.owner == owner)
-                        .ok_or_else(|| fail("the selected record field"))?;
-                    let init =
-                        producer(outer, tr.origin).ok_or_else(|| fail("a record constructor"))?;
-                    let created =
-                        declaration(init).ok_or_else(|| fail("a record constructor body"))?;
-                    remaining = remaining
-                        .checked_sub(created.instructions.as_ref().map_or(0, |b| b.len()))
-                        .ok_or_else(|| fail("constructor budget"))?;
-                    let Some(Source::Stored {
-                        array: Some(array), ..
-                    }) = parameter_fields::source(module, created, None, *need)
-                    else {
-                        return Err(fail("a stored List producer"));
-                    };
-                    let output =
-                        producer(init, array).ok_or_else(|| fail("a direct List result"))?;
-                    let proof = returns
-                        .scalar_lists
-                        .get(&by_id[&output].function)
-                        .ok_or_else(|| fail("a selected array with a checked List extent"))?;
-                    if proof.target != by_id[&output].declaration
-                        || !matches!(ty,verum_vbc::TypeRef::Array{length,..} if *length==proof.length)
-                    {
-                        return Err(fail("the declared List extent"));
+                    for &(target, init, tr) in records {
+                        if target != caller {
+                            return Err(fail("the selected record mutation"));
+                        }
+                        let need = tr
+                            .needs
+                            .iter()
+                            .find(|n| n.field == field && n.owner == owner)
+                            .ok_or_else(|| fail("the selected record field"))?;
+                        let created =
+                            declaration(init).ok_or_else(|| fail("a record constructor body"))?;
+                        remaining = remaining
+                            .checked_sub(created.instructions.as_ref().map_or(0, |b| b.len()))
+                            .ok_or_else(|| fail("constructor budget"))?;
+                        let Some(Source::Stored {
+                            array: Some(array), ..
+                        }) = parameter_fields::source(module, created, None, *need)
+                        else {
+                            return Err(fail("a stored List producer"));
+                        };
+                        let output =
+                            producer(init, array).ok_or_else(|| fail("a direct List result"))?;
+                        let proof = returns
+                            .scalar_lists
+                            .get(&by_id[&output].function)
+                            .ok_or_else(|| fail("a selected array with a checked List extent"))?;
+                        if proof.target != by_id[&output].declaration
+                            || !matches!(ty,verum_vbc::TypeRef::Array{length,..} if *length==proof.length)
+                        {
+                            return Err(fail("the declared List extent"));
+                        }
                     }
                 }
                 if !all_uses_are_calls(by_id[&caller].function, &borrowers) {

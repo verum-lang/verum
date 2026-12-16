@@ -1877,10 +1877,14 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
         self.native_calls.complete_list_inputs(
             self.context, &self.module, vbc_module, &sites, &mut native_calls,
         )?;
+        let mut record_loads = super::return_representation::RecordLoads::default();
         super::return_representation::apply(
             self.context, &self.module, vbc_module, &self.native_calls, &native_calls, &sites,
+            &mut record_loads,
         )?;
-        self.native_calls.verify_field_copies(vbc_module, &native_calls, &sites, &self.array_returns)?;
+        self.native_calls.verify_field_copies(
+            vbc_module, &native_calls, &sites, &self.array_returns, &record_loads,
+        )?;
         self.native_calls.verify_byte_views(&native_calls)?;
         self.native_calls.verify_byte_copies(&native_calls, &sites, &self.array_returns)?;
         self.native_calls.verify_list_uses(vbc_module, &native_calls, list_drops, &sites)?;
@@ -3084,8 +3088,15 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                 copied_loans.push(copied);
             }
         }
-        ctx.array_storage.field_transfer = field_body.and_then(|declaration|
-            instruction_flow::field_transfer::transfer(vbc_module, declaration));
+        if let Some(declaration) = field_body {
+            for tr in instruction_flow::field_transfer::transfers(vbc_module, declaration) {
+                if flow.reachable[tr.copy.pc] && ctx.array_storage.field_transfers.insert(tr.copy.pc, tr).is_some() {
+                    return Err(LlvmLoweringError::UnprovenArrayStorage(
+                        "ambiguous structural copy observations".into(),
+                    ));
+                }
+            }
+        }
         ctx.array_storage.has_projection_slots |= !projection_slots.is_empty();
         ctx.foreign_record_inputs = flow.foreign_record_inputs(vbc_module, &vbc_func.instructions, &vbc_func.descriptor)?;
         let callable_inputs = flow.callable_inputs(vbc_module, &vbc_func.instructions, inputs, places)?;
@@ -4974,8 +4985,8 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
 
         // A speculative byte load is admissible only after every actual use
         // of this exact sealed body has supplied a full shared cell.
-        if let Some(transfer) = ctx.array_storage.field_transfer.take() {
-            if !ctx.array_storage.field_transfer_emitted {
+        for (pc, transfer) in std::mem::take(&mut ctx.array_storage.field_transfers) {
+            if !ctx.array_storage.emitted_transfers.contains(&pc) {
                 return Err(LlvmLoweringError::UnprovenArrayStorage(
                     format!("{} at VBC instruction {}: missing structural copy", ctx.function_name(), transfer.copy.pc).into()
                 ));

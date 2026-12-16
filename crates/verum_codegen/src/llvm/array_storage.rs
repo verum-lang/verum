@@ -29,6 +29,28 @@ pub(super) enum SelectedContainer {
     FreshPacked(ArrayResultFact),
     ByteCopy(byte_copies::ByteCopy),
     Array(ArrayResultFact),
+    /// A selected array register was reused for integer arithmetic. Only
+    /// a subsequent container use conflicts with this new scalar value.
+    ReplacedByInteger,
+}
+
+/// Missing evidence permits another independent proof. A concrete conflict
+/// must stop lowering even if an unrelated producer has a valid storage proof.
+#[derive(Default)]
+pub(super) struct SelectedInputs {
+    pub inputs: Maybe<ContainerInputs>,
+    pub conflict: Maybe<(usize, Reg, &'static str)>,
+}
+
+impl SelectedInputs {
+    pub(super) fn checked(self) -> Result<Maybe<ContainerInputs>> {
+        if let Some((pc, reg, reason)) = self.conflict {
+            return Err(LlvmLoweringError::UnprovenArrayStorage(
+                format!("at VBC instruction {pc}: {reason} in r{}", reg.0).into(),
+            ));
+        }
+        Ok(self.inputs)
+    }
 }
 
 #[derive(Default)]
@@ -292,8 +314,8 @@ pub(crate) struct ByteView {
 
 #[derive(Default)]
 pub(super) struct ArrayStorage {
-    pub(super) field_transfer: Maybe<super::vbc_lowering::instruction_flow::field_transfer::Transfer>,
-    pub(super) field_transfer_emitted: bool,
+    pub(super) field_transfers: Map<usize, super::vbc_lowering::instruction_flow::field_transfer::Transfer>,
+    pub(super) emitted_transfers: Set<usize>,
     pub(super) list_reader: Maybe<super::vbc_lowering::instruction_flow::list_loans::Reader>,
     // Facts describe VBC instruction inputs. Native helper set_register calls
     // do not advance them; finish_instruction performs one atomic transfer.
@@ -443,7 +465,7 @@ impl ArrayStorage {
             inputs.extend(proven);
             self.has_generic_access = false;
         } else if self.has_generic_access && !self.straight_line
-            && let Some(proven) = flow.selected_container_inputs(body, &selected)?
+            && let Some(proven) = flow.selected_container_inputs(body, &selected)?.checked()?
         {
             inputs.extend(proven);
             self.has_generic_access = false;

@@ -2567,6 +2567,7 @@ pub(super) fn apply<'ctx>(
     authority: &super::native_call::NativeCallAuthority<'ctx>,
     calls: &Map<u32, List<(u32, NativeCallReceipt<'ctx>)>>,
     sites: &Map<u32, List<ReferenceSite<'ctx>>>,
+    record_loads: &mut RecordLoads<'ctx>,
 ) -> super::error::Result<()> {
     use super::error::{BuildExt, LlvmLoweringError};
     use verum_llvm::values::{AsValueRef, BasicValue, BasicValueEnum, InstructionOpcode, InstructionValue, IntValue};
@@ -2741,10 +2742,17 @@ pub(super) fn apply<'ctx>(
             } else {
                 loaded
             };
+            // Competing conversions are not interchangeable. Check the
+            // original word immediately before committing the replacement.
+            let record_input = index == 0 && !indexed
+                && instruction.get_operand(index).and_then(|op| op.value()) == Some(value);
             if !instruction.set_operand(index, adapted) {
                 return Err(LlvmLoweringError::internal(
                     "validated reference operand disappeared",
                 ));
+            }
+            if record_input {
+                record_loads.0.insert(instruction, (value, adapted));
             }
         } else {
             let replacement = loaded.as_instruction_value().ok_or_else(|| {
@@ -2755,6 +2763,38 @@ pub(super) fn apply<'ctx>(
         }
     }
     Ok(())
+}
+
+/// The first operand of a mutable record call can start as the address
+/// of a private local. Only the non-indexed load actually installed by
+/// this pass proves the object word at that same call.
+#[derive(Default)]
+pub(in crate::llvm) struct RecordLoads<'ctx>(
+    Map<
+        verum_llvm::values::InstructionValue<'ctx>,
+        (
+            verum_llvm::values::BasicValueEnum<'ctx>,
+            verum_llvm::values::BasicValueEnum<'ctx>,
+        ),
+    >,
+);
+
+impl<'ctx> RecordLoads<'ctx> {
+    pub(in crate::llvm) fn matches(&self, edge: &NativeCallReceipt<'ctx>, register: Reg) -> bool {
+        use verum_llvm::values::{AsValueRef, InstructionValue};
+        let Some(arg) = edge.arguments.first() else {
+            return false;
+        };
+        // SAFETY: the edge was resolved from the live, sealed caller. This
+        // pass only changed the operand and did not replace the call.
+        let call = unsafe { InstructionValue::new(edge.call.as_value_ref()) };
+        let Some(&(before, after)) = self.0.get(&call) else {
+            return false;
+        };
+        arg.carrier_register() == Some(register)
+            && arg.value.as_value_ref() == before.as_value_ref()
+            && call.get_operand(0).and_then(|operand| operand.value()) == Some(after)
+    }
 }
 
 #[cfg(test)]

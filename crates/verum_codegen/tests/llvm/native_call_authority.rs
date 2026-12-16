@@ -1302,39 +1302,39 @@ fn incoming_field_array_requires_every_original_direct_argument() {
     let sites = authority.resolve_reference_sites(&edges);
     let returns = ArrayReturns::default();
     authority
-        .verify_field_copies(&wire, &edges, &sites, &returns)
+        .verify_field_copies(&wire, &edges, &sites, &returns, &Default::default())
         .unwrap();
     let mut missing = sites.clone();
     missing.get_mut(&1).unwrap().remove(0);
     assert!(
         authority
-            .verify_field_copies(&wire, &edges, &missing, &returns)
+            .verify_field_copies(&wire, &edges, &missing, &returns, &Default::default())
             .is_err()
     );
     missing.remove(&1);
     assert!(
         authority
-            .verify_field_copies(&wire, &edges, &missing, &returns)
+            .verify_field_copies(&wire, &edges, &missing, &returns, &Default::default())
             .is_err()
     );
     let mut adjusted = edges.clone();
     adjusted.get_mut(&1).unwrap()[0].1.arguments[0].view = ArgumentView::Adjusted(0);
     assert!(
         authority
-            .verify_field_copies(&wire, &adjusted, &sites, &returns)
+            .verify_field_copies(&wire, &adjusted, &sites, &returns, &Default::default())
             .is_err()
     );
     let mut absent = edges.clone();
     absent.remove(&1);
     assert!(
         authority
-            .verify_field_copies(&wire, &absent, &sites, &returns)
+            .verify_field_copies(&wire, &absent, &sites, &returns, &Default::default())
             .is_err()
     );
     selected.set_linkage(Linkage::External);
     assert!(
         authority
-            .verify_field_copies(&wire, &edges, &sites, &returns)
+            .verify_field_copies(&wire, &edges, &sites, &returns, &Default::default())
             .is_err()
     );
 }
@@ -1393,7 +1393,7 @@ fn runtime_array_copy_checks_the_final_selected_argument() {
     let sites = authority.resolve_reference_sites(&calls);
     let returns = ArrayReturns::default();
     authority
-        .verify_field_copies(&image, &calls, &sites, &returns)
+        .verify_field_copies(&image, &calls, &sites, &returns, &Default::default())
         .unwrap();
     let target = lower.functions[&selected];
     let mut adjusted = calls.clone();
@@ -1404,7 +1404,7 @@ fn runtime_array_copy_checks_the_final_selected_argument() {
         .expect("the native graph must contain the real source call");
     edge.1.arguments[0].view = ArgumentView::Adjusted(0);
     assert!(matches!(
-        authority.verify_field_copies(&image, &adjusted, &sites, &returns),
+        authority.verify_field_copies(&image, &adjusted, &sites, &returns, &Default::default()),
         Err(LlvmLoweringError::UnprovenArrayStorage(_))
     ));
     let mut absent = calls;
@@ -1413,7 +1413,7 @@ fn runtime_array_copy_checks_the_final_selected_argument() {
     }
     assert!(
         authority
-            .verify_field_copies(&image, &absent, &sites, &returns)
+            .verify_field_copies(&image, &absent, &sites, &returns, &Default::default())
             .is_err()
     );
 }
@@ -1490,4 +1490,206 @@ fn method_array_reads_require_the_selected_native_word_after_adaptation() {
         }
         assert!(verify(&changed).is_err());
     }
+}
+
+#[test]
+fn record_load_is_bound_to_the_original_cell_register_and_final_operand() {
+    use crate::llvm::{
+        native_call::{
+            NativeArgument, NativeCallAuthority, NativeCallReceipt, ReferenceSite,
+            ReferenceSiteKind,
+        },
+        return_representation::{self, RecordLoads},
+    };
+    use verum_common::List;
+    use verum_llvm::values::{AsValueRef, InstructionValue};
+    use verum_vbc::{Instruction as I, Reg, instruction::RegRange};
+
+    // Keep a real mutable record and shared slice declaration. Fix the
+    // operand registers so mutations can distinguish both physical words.
+    let mut vbc = compile(
+        r#"
+        type Cell is { value: Int };
+        fn measure(cell: &mut Cell, data: &[Byte]) { cell.value = data.len(); }
+        fn caller(data: &[Byte]) {
+            let mut cell = Cell { value: 0 };
+            measure(&mut cell, data);
+        }
+    "#,
+    );
+    let measure = id(&vbc, "measure");
+    let caller = id(&vbc, "caller");
+    vbc.functions[measure as usize].instructions = Some(vec![
+        I::Len {
+            dst: Reg(2),
+            arr: Reg(1),
+            type_hint: 0,
+        },
+        I::SetF {
+            obj: Reg(0),
+            value: Reg(2),
+            field_idx: 0,
+        },
+        I::RetV,
+    ]);
+    let f = &mut vbc.functions[caller as usize];
+    let cell_type = f
+        .instructions
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find_map(|op| {
+            if let I::New { type_id, .. } = op {
+                Some(*type_id)
+            } else {
+                None
+            }
+        })
+        .unwrap();
+    f.register_count = f.register_count.max(6);
+    f.instructions = Some(vec![
+        I::New {
+            dst: Reg(1),
+            type_id: cell_type,
+            field_count: 1,
+        },
+        I::RefLocal {
+            dst: Reg(2),
+            src: Reg(1),
+        },
+        I::Mov {
+            dst: Reg(3),
+            src: Reg(2),
+        },
+        I::Mov {
+            dst: Reg(4),
+            src: Reg(0),
+        },
+        I::Call {
+            dst: Reg(5),
+            func_id: measure,
+            args: RegRange::new(Reg(3), 2),
+        },
+        I::RetV,
+    ]);
+    let ctx = Context::create();
+    let module = ctx.create_module("record_load");
+    module.set_triple(&verum_llvm::targets::TargetTriple::create(
+        "aarch64-apple-darwin",
+    ));
+    let word = ctx.i64_type();
+    let unit = ctx.void_type();
+    let callee = module.add_function(
+        "measure",
+        unit.fn_type(&[word.into(), word.into()], false),
+        Some(Linkage::Internal),
+    );
+    let owner = module.add_function("caller", unit.fn_type(&[word.into()], false), None);
+    let builder = ctx.create_builder();
+    builder.position_at_end(ctx.append_basic_block(callee, "entry"));
+    let ptr = ctx.ptr_type(Default::default());
+    let object = builder
+        .build_int_to_ptr(
+            callee.get_first_param().unwrap().into_int_value(),
+            ptr,
+            "object",
+        )
+        .unwrap();
+    let shared = builder
+        .build_int_to_ptr(
+            callee.get_nth_param(1).unwrap().into_int_value(),
+            ptr,
+            "slice",
+        )
+        .unwrap();
+    // SAFETY: plain non-inbounds address calculations in this IR-only
+    // fixture. No test invokes the callee with fabricated object storage.
+    let (field, extent) = unsafe {
+        (
+            builder
+                .build_gep(
+                    ctx.i8_type(),
+                    object,
+                    &[word.const_int(verum_common::layout::object_field_offset(0), false)],
+                    "value",
+                )
+                .unwrap(),
+            builder
+                .build_gep(word, shared, &[word.const_int(1, false)], "extent")
+                .unwrap(),
+        )
+    };
+    let size = builder.build_load(word, extent, "size").unwrap();
+    builder.build_store(field, size).unwrap();
+    builder.build_return(None).unwrap();
+    builder.position_at_end(ctx.append_basic_block(owner, "entry"));
+    let slot = builder.build_alloca(word, "local").unwrap();
+    let record = builder.build_alloca(word.array_type(4), "record").unwrap();
+    let bits = builder
+        .build_ptr_to_int(record, word, "owner_word")
+        .unwrap();
+    builder.build_store(slot, bits).unwrap();
+    let original = builder
+        .build_ptr_to_int(slot, word, "original_cell")
+        .unwrap();
+    let slice = owner.get_first_param().unwrap();
+    let call = builder
+        .build_call(callee, &[original.into(), slice.into()], "")
+        .unwrap();
+    builder.build_return(None).unwrap();
+    module.verify().unwrap();
+
+    let mut authority = NativeCallAuthority::default();
+    authority.capture(measure, callee, List::new(), List::new());
+    authority.capture(
+        caller,
+        owner,
+        List::from_iter([NativeCallReceipt {
+            instruction: 4,
+            destination: 5,
+            call,
+            arguments: List::from_iter([
+                NativeArgument {
+                    view: ArgumentView::Register(3),
+                    value: original.into(),
+                },
+                NativeArgument {
+                    view: ArgumentView::Register(4),
+                    value: slice.into(),
+                },
+            ]),
+            result: None,
+            result_view: ResultView::Word,
+        }]),
+        List::from_iter([ReferenceSite {
+            instruction: 1,
+            kind: ReferenceSiteKind::SlotOutput(2),
+            anchor: slot.as_instruction_value(),
+        }]),
+    );
+    let calls = authority.discard_stale(&module);
+    let sites = authority.resolve_reference_sites(&calls);
+    let edge = &calls.values().flatten().next().unwrap().1;
+    let mut loads = RecordLoads::default();
+    assert!(!loads.matches(edge, Reg(3)));
+    return_representation::apply(&ctx, &module, &vbc, &authority, &calls, &sites, &mut loads)
+        .unwrap();
+    module.verify().unwrap();
+    assert!(loads.matches(edge, Reg(3)));
+    assert!(!loads.matches(edge, Reg(4)));
+    let mut adjusted = edge.clone();
+    adjusted.arguments[0].view = ArgumentView::Adjusted(3);
+    assert!(!loads.matches(&adjusted, Reg(3)));
+    let mut other = edge.clone();
+    other.arguments[0].value = slice.into();
+    assert!(!loads.matches(&other, Reg(3)));
+    // SAFETY: the module owns this live, verified call throughout the test.
+    let instruction = unsafe { InstructionValue::new(edge.call.as_value_ref()) };
+    assert_eq!(instruction.get_operand(1).unwrap().value(), Some(slice));
+    let loaded = instruction.get_operand(0).unwrap().value().unwrap();
+    assert_ne!(loaded.as_value_ref(), original.as_value_ref());
+    assert!(instruction.set_operand(0, original));
+    assert!(!loads.matches(edge, Reg(3)));
+    assert!(instruction.set_operand(0, loaded));
+    assert!(loads.matches(edge, Reg(3)));
 }

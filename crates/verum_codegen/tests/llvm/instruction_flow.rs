@@ -2046,7 +2046,7 @@ fn argument_field_proof_requires_the_actual_stored_array() {
 }
 #[test]
 fn field_loans_require_preservation_and_a_compatible_transaction() {
-    use super::field_transfer::{elements_only, packed_children, preserves, transfer};
+    use super::field_transfer::{elements_only, packed_children, preserves, transfers};
     use verum_vbc::{
         instruction::{CbgrSubOpcode as Cbgr, MemSubOpcode as Mem, RegRange},
         module::{FunctionDescriptor, ParamDescriptor},
@@ -2110,7 +2110,7 @@ fn field_loans_require_preservation_and_a_compatible_transaction() {
         ]),
         ..Default::default()
     };
-    let tr = transfer(&module, &caller).unwrap();
+    let tr = transfers(&module, &caller).pop().unwrap();
     let body = caller.instructions.as_deref().unwrap();
     assert_eq!(tr.needs.len(), 2);
     assert!(tr.supplies(body, (7, Reg(5)), tr.needs[0]));
@@ -2128,7 +2128,7 @@ fn field_loans_require_preservation_and_a_compatible_transaction() {
     mismatch.needs.pop();
     assert!(packed_children(&module, &plan, &mismatch).is_none());
     caller.instructions.as_mut().unwrap()[3] = mov(3, 0);
-    assert!(transfer(&module, &caller).is_none());
+    assert!(transfers(&module, &caller).is_empty());
 
     let borrowed = |ty: TypeRef, ops| {
         let mut f = FunctionDescriptor {
@@ -2846,5 +2846,441 @@ fn runtime_array_literal_tracks_the_argument_and_rejects_nonlocal_or_opaque_prod
         let mut changed = body.clone();
         changed[pc] = op;
         assert!(!literal(&changed, 4, Reg(2)), "mutation at {pc}");
+    }
+}
+
+#[test]
+fn selected_integer_overwrite_cannot_reauthorize_a_container() {
+    use crate::llvm::{LlvmLoweringError, array_storage::SelectedContainer};
+    use verum_vbc::{
+        array_storage::ArrayResultFact,
+        instruction::{BinaryIntOp, BitwiseOp, RegRange},
+    };
+    let mov = |dst, src| I::Mov {
+        dst: Reg(dst),
+        src: Reg(src),
+    };
+    let mul = |dst, a, b| I::BinaryI {
+        op: BinaryIntOp::Mul,
+        dst: Reg(dst),
+        a: Reg(a),
+        b: Reg(b),
+    };
+    let inspect = |op, restore, array, index| {
+        let body = [
+            I::Call {
+                dst: Reg(1),
+                func_id: 9,
+                args: RegRange::new(Reg(0), 0),
+            },
+            mov(2, 1),
+            op,
+            restore,
+            I::GetE {
+                dst: Reg(4),
+                arr: Reg(array),
+                idx: Reg(index),
+            },
+            I::Ret { value: Reg(4) },
+        ];
+        flow(&body)
+            .unwrap()
+            .selected_container_inputs(&body, |id, argc| {
+                (id == 9 && argc == 0).then_some(SelectedContainer::Array(ArrayResultFact::List))
+            })
+            .unwrap()
+    };
+    for (op, next, arr) in [
+        (mul(3, 2, 0), I::Nop, 2),
+        (mul(3, 0, 2), I::Nop, 2),
+        (mul(2, 0, 0), I::Nop, 2),
+        (mul(2, 0, 0), mov(3, 2), 3),
+    ] {
+        let check = inspect(op, next, arr, 0);
+        assert!(check.inputs.is_none());
+        assert!(matches!(
+            check.checked(),
+            Err(LlvmLoweringError::UnprovenArrayStorage(_))
+        ));
+    }
+    // Recycle the array register as an integer index, or restore an
+    // independent live alias. Neither use consumes an integer as an array.
+    for (op, next, arr, index) in [
+        (mul(2, 0, 0), I::Nop, 1, 2),
+        (mul(2, 0, 0), mov(2, 1), 2, 0),
+        (
+            I::Bitwise {
+                op: BitwiseOp::Not,
+                dst: Reg(3),
+                a: Reg(0),
+                b: Reg(2),
+            },
+            I::Nop,
+            2,
+            0,
+        ),
+    ] {
+        let inputs = inspect(op, next, arr, index).checked().unwrap().unwrap();
+        assert_eq!(
+            inputs.get(&4),
+            Some(&(Reg(arr), Some(ArrayResultFact::List)))
+        );
+    }
+}
+
+#[test]
+fn nested_arrays_require_matching_installed_and_forwarded_child_words() {
+    use super::field_transfer::{
+        Origin, Parent, forwarded, installation, packed_children, transfers,
+    };
+    use verum_vbc::{
+        instruction::{CbgrSubOpcode as Cbgr, RegRange},
+        module::{FunctionDescriptor, ParamDescriptor},
+        types::{CbgrTier, FieldDescriptor, Mutability, TypeDescriptor, TypeId, TypeKind, TypeRef},
+    };
+    let mut module = VbcModule::new("nested_arrays".into());
+    let child = TypeId(TypeId::FIRST_USER);
+    let parent = Parent {
+        owner: TypeId(child.0 + 1),
+        field: 0,
+    };
+    let inner = TypeRef::Concrete(child);
+    let outer = TypeRef::Concrete(parent.owner);
+    let bytes = TypeRef::Array {
+        element: Box::new(TypeRef::Concrete(TypeId::U8)),
+        length: 11,
+    };
+    for (id, ty) in [(child, bytes), (parent.owner, inner.clone())] {
+        let mut record = TypeDescriptor {
+            id,
+            kind: TypeKind::Record,
+            resource_discipline: verum_common::ResourceDiscipline::Unrestricted,
+            ..Default::default()
+        };
+        record.fields.push(FieldDescriptor {
+            type_ref: ty.clone(),
+            declaration_type: Some(ty),
+            offset: 0,
+            ..Default::default()
+        });
+        module.add_type(record);
+    }
+    let call = |dst, start, count| I::Call {
+        dst: Reg(dst),
+        func_id: 0,
+        args: RegRange::new(Reg(start), count),
+    };
+    let mov = |dst, src| I::Mov {
+        dst: Reg(dst),
+        src: Reg(src),
+    };
+    let local = |dst, src| I::RefLocal {
+        dst: Reg(dst),
+        src: Reg(src),
+    };
+    let copy = |dst, src, ty: &TypeRef| I::CloneTyped {
+        dst: Reg(dst),
+        src: Reg(src),
+        type_ref: ty.clone(),
+    };
+    let function = |body| FunctionDescriptor {
+        register_count: 16,
+        instructions: Some(body),
+        ..Default::default()
+    };
+    let mut constructor = function(vec![
+        I::LoadUnit { dst: Reg(5) },
+        call(2, 0, 0),
+        mov(3, 2),
+        local(4, 3),
+        I::CallM {
+            dst: Reg(7),
+            receiver: Reg(1),
+            method_id: 1,
+            args: RegRange::new(Reg(0), 0),
+        },
+        mov(8, 4),
+        mov(9, 7),
+        call(7, 8, 2),
+        I::New {
+            dst: Reg(7),
+            type_id: parent.owner.0,
+            field_count: 1,
+        },
+        copy(4, 3, &inner),
+        I::SetF {
+            obj: Reg(7),
+            field_idx: 0,
+            value: Reg(4),
+        },
+        mov(4, 7),
+        I::DropTyped {
+            src: Reg(3),
+            type_ref: inner.clone(),
+        },
+        I::Jmp { offset: 1 },
+        I::Ret { value: Reg(4) },
+    ]);
+    constructor.return_type = outer.clone();
+    constructor.semantic_return = Some(outer.clone());
+    let installed = |f: &FunctionDescriptor| {
+        let transfer = transfers(&module, f).pop()?;
+        installation(&module, f, parent, child, &transfer)
+    };
+    let actual = installed(&constructor).unwrap();
+    assert_eq!((actual.allocation, actual.object), (8, Reg(7)));
+    assert_eq!(actual.stores.as_slice(), &[(10, 0)]);
+    for (pc, op) in [
+        (0, I::Jmp { offset: 10 }),
+        (0, local(1, 3)),
+        (6, mov(9, 11)),
+        (
+            4,
+            I::CallM {
+                dst: Reg(7),
+                receiver: Reg(3),
+                method_id: 1,
+                args: RegRange::new(Reg(0), 0),
+            },
+        ),
+        (
+            4,
+            I::LoadI {
+                dst: Reg(4),
+                value: 0,
+            },
+        ),
+        (6, mov(9, 4)),
+        (
+            8,
+            I::New {
+                dst: Reg(3),
+                type_id: parent.owner.0,
+                field_count: 1,
+            },
+        ),
+        (
+            10,
+            I::SetF {
+                obj: Reg(7),
+                field_idx: 0,
+                value: Reg(3),
+            },
+        ),
+        (11, mov(4, 3)),
+        (
+            12,
+            I::DropTyped {
+                src: Reg(7),
+                type_ref: outer.clone(),
+            },
+        ),
+        (13, I::Ret { value: Reg(3) }),
+    ] {
+        let mut malformed = constructor.clone();
+        malformed.instructions.as_mut().unwrap()[pc] = op;
+        assert!(installed(&malformed).is_none(), "producer at {pc}");
+    }
+    let mut caller = function(vec![
+        mov(2, 0),
+        call(3, 2, 1),
+        mov(4, 3),
+        local(5, 4),
+        mov(6, 5),
+        mov(7, 1),
+        call(5, 6, 2),
+        copy(8, 4, &outer),
+        mov(9, 8),
+        call(8, 9, 1),
+        I::RetV,
+    ]);
+    for _ in 0..2 {
+        caller.params.push(ParamDescriptor {
+            type_ref: TypeRef::Slice(Box::new(TypeRef::Concrete(TypeId::U8))),
+            ..Default::default()
+        });
+    }
+    let tr = transfers(&module, &caller).pop().unwrap();
+    assert_eq!(tr.parent, Some(parent));
+    let body = caller.instructions.as_deref().unwrap();
+    assert!(tr.reaches(body, (9, Reg(9))));
+    assert!(!tr.supplies(body, (9, Reg(9)), tr.needs[0]));
+    let plan = verum_vbc::copy_plan::build(&module, &outer).unwrap();
+    assert_eq!(
+        packed_children(&module, &plan, &tr)
+            .unwrap()
+            .values()
+            .next()
+            .copied(),
+        Some(11)
+    );
+    let mut mismatched = tr.clone();
+    mismatched.parent.as_mut().unwrap().field = 1;
+    assert!(packed_children(&module, &plan, &mismatched).is_none());
+
+    let slice = TypeRef::Slice(Box::new(TypeRef::Concrete(TypeId::U8)));
+    let mut forwarding = function(vec![
+        I::CbgrExtended {
+            sub_op: Cbgr::RefField.to_byte(),
+            operands: vec![2, 0, 0],
+        },
+        mov(4, 2),
+        mov(5, 4),
+        mov(6, 1),
+        call(2, 5, 2),
+        mov(3, 2),
+        I::RetV,
+    ]);
+    for ty in [outer.clone(), slice.clone()] {
+        forwarding.params.push(ParamDescriptor {
+            type_ref: ty,
+            ..Default::default()
+        });
+    }
+    forwarding.semantic_params = Some(List::from_iter([
+        Some(TypeRef::Reference {
+            inner: Box::new(outer.clone()),
+            mutability: Mutability::Mutable,
+            tier: CbgrTier::Tier0,
+        }),
+        Some(TypeRef::Reference {
+            inner: Box::new(slice),
+            mutability: Mutability::Immutable,
+            tier: CbgrTier::Tier0,
+        }),
+    ]));
+    forwarding.return_type = TypeRef::Concrete(TypeId::UNIT);
+    forwarding.semantic_return = Some(forwarding.return_type.clone());
+    let loan = forwarded(&forwarding, parent).unwrap();
+    assert_eq!((loan.borrow.dst, loan.call), (Reg(2), 4));
+    for (pc, op) in [
+        (
+            0,
+            I::CbgrExtended {
+                sub_op: Cbgr::RefField.to_byte(),
+                operands: vec![2, 0, 1],
+            },
+        ),
+        (
+            0,
+            I::CbgrExtended {
+                sub_op: Cbgr::RefField.to_byte(),
+                operands: vec![2, 0, 0, 0],
+            },
+        ),
+        (1, mov(4, 0)),
+        (2, mov(5, 1)),
+        (3, mov(6, 2)),
+        (4, call(2, 4, 2)),
+        (5, mov(3, 0)),
+    ] {
+        let mut malformed = forwarding.clone();
+        malformed.instructions.as_mut().unwrap()[pc] = op;
+        assert!(forwarded(&malformed, parent).is_none(), "forwarder at {pc}");
+    }
+
+    let mut reader = function(vec![
+        I::GetF {
+            dst: Reg(15),
+            obj: Reg(0),
+            field_idx: 0,
+        },
+        copy(2, 15, &inner),
+        mov(3, 2),
+        call(2, 3, 1),
+        call(5, 0, 0),
+        mov(6, 5),
+        local(7, 6),
+        mov(11, 7),
+        mov(12, 1),
+        call(9, 11, 2),
+        local(9, 6),
+        I::LoadSmallI {
+            dst: Reg(7),
+            value: 0,
+        },
+        I::LoadI {
+            dst: Reg(8),
+            value: 3,
+        },
+        I::CbgrExtended {
+            sub_op: Cbgr::RefSlice.to_byte(),
+            operands: vec![10, 2, 7, 8, 0, 1],
+        },
+        mov(11, 9),
+        mov(12, 10),
+        call(10, 11, 2),
+        copy(13, 6, &inner),
+        mov(14, 13),
+        call(13, 14, 1),
+        I::RetV,
+    ]);
+    reader.params.push(ParamDescriptor {
+        type_ref: outer.clone(),
+        ..Default::default()
+    });
+    reader.semantic_params = Some(List::from_iter([Some(outer)]));
+    reader.params.push(ParamDescriptor {
+        type_ref: TypeRef::Slice(Box::new(TypeRef::Concrete(TypeId::U8))),
+        ..Default::default()
+    });
+    reader
+        .semantic_params
+        .as_mut()
+        .unwrap()
+        .push(Some(reader.params[1].type_ref.clone()));
+    let both = transfers(&module, &reader);
+    assert_eq!(both.len(), 2);
+    assert!(matches!(both[0].origin,Origin::Projected{input:Reg(0),read:0,parent:p} if p==parent));
+    let body = reader.instructions.as_deref().unwrap();
+    assert!(both[0].supplies(body, (3, Reg(3)), both[1].needs[0]));
+    assert!(both[1].supplies(body, (19, Reg(14)), both[0].needs[0]));
+    assert_eq!(
+        both[1]
+            .loans
+            .iter()
+            .map(|loan| loan.call)
+            .collect::<List<_>>(),
+        List::from_iter([9, 16])
+    );
+    for (pc, op) in [
+        (
+            0,
+            I::GetF {
+                dst: Reg(15),
+                obj: Reg(0),
+                field_idx: 1,
+            },
+        ),
+        (9, call(9, 12, 2)),
+        (10, local(9, 5)),
+        (
+            11,
+            I::LoadSmallI {
+                dst: Reg(6),
+                value: 0,
+            },
+        ),
+        (
+            13,
+            I::CbgrExtended {
+                sub_op: Cbgr::RefSlice.to_byte(),
+                operands: vec![10, 6, 7, 8, 0, 1],
+            },
+        ),
+        (15, mov(12, 6)),
+        (15, mov(12, 7)),
+        (
+            13,
+            I::LoadI {
+                dst: Reg(10),
+                value: 0,
+            },
+        ),
+        (16, call(10, 11, 1)),
+    ] {
+        let mut malformed = reader.clone();
+        malformed.instructions.as_mut().unwrap()[pc] = op;
+        assert_eq!(transfers(&module, &malformed).len(), 1, "reader at {pc}");
     }
 }
