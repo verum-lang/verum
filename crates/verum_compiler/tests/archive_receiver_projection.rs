@@ -242,20 +242,33 @@ fn verify_call(metadata: &std::sync::Arc<CoreMetadata>, paired: bool) {
             assert(driver.poll(&mut cx) is Poll.Ready(_));
         }
     "#;
-    let accepted = check(source);
-    if !paired {
+    let retained = source
+        .replace("done: Bool", "done: Bool, previous: &Context")
+        .replace("self.done = true;", "self.previous = cx; self.done = true;")
+        .replace(
+            "let source=Step { done:false };",
+            "let old=noop_context(); let source=Step { done:false, previous:&old };",
+        );
+    let expect_conflicting_borrow = |errors: &List<Text>| {
         assert!(
-            accepted
+            errors
                 .iter()
                 .any(|e| e.starts_with("E310") && e.contains("cx")),
-            "{accepted:?}"
+            "{errors:?}"
         );
         assert!(
-            accepted
+            errors
                 .iter()
                 .any(|e| e.starts_with("E312") && e.contains("driver")),
-            "{accepted:?}"
+            "{errors:?}"
         );
+    };
+    // An inconsistent stored field type must never hide the actual loan in
+    // a retaining stream, including after a successful cached replay.
+    expect_conflicting_borrow(&check(&retained));
+    let accepted = check(source);
+    if !paired {
+        expect_conflicting_borrow(&accepted);
         return;
     }
     assert!(accepted.is_empty(), "{accepted:?}");
@@ -320,35 +333,12 @@ fn verify_call(metadata: &std::sync::Arc<CoreMetadata>, paired: bool) {
             .any(|e| e.starts_with("E312") && e.contains("driver")),
         "{errors:?}"
     );
-    let retained = source
-        .replace("done: Bool", "done: Bool, previous: &Context")
-        .replace("self.done = true;", "self.previous = cx; self.done = true;")
-        .replace(
-            "let source=Step { done:false };",
-            "let old=noop_context(); let source=Step { done:false, previous:&old };",
-        );
     let single = check(&retained.replace("assert(driver.poll(&mut cx) is Poll.Ready(_));", ""));
     assert!(single.is_empty(), "{single:?}");
-    for invalid in [
-        retained,
-        source
-            .replace("fn run()", "fn run(action:fn(Int)->Job)")
-            .replace("Some(1),create", "Some(1),action"),
-    ] {
-        let rejected = check(&invalid);
-        assert!(
-            rejected
-                .iter()
-                .any(|e| e.starts_with("E310") && e.contains("cx")),
-            "{rejected:?}"
-        );
-        assert!(
-            rejected
-                .iter()
-                .any(|e| e.starts_with("E312") && e.contains("driver")),
-            "{rejected:?}"
-        );
-    }
+    let opaque = source
+        .replace("fn run()", "fn run(action:fn(Int)->Job)")
+        .replace("Some(1),create", "Some(1),action");
+    expect_conflicting_borrow(&check(&opaque));
 }
 
 fn verify_archive_mutations(archive: &verum_vbc::archive::VbcArchive, metadata: &CoreMetadata) {

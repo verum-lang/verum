@@ -58,6 +58,7 @@ fn concurrent_paused_source_keeps_the_driver_pending() {
     let source = ConcurrentSource { pause: true, remaining: 0, delay: 0 };
     let mut driver = source.for_each_concurrent(Maybe.Some(1), start_child);
     assert(driver.poll(&mut cx) is Poll.Pending);
+    assert(driver.poll(&mut cx) is Poll.Ready(_));
 }
 
 @test
@@ -82,6 +83,8 @@ fn concurrent_unlimited_waits_for_children_after_eof() {
     let source = ConcurrentSource { pause: false, remaining: 3, delay: 2 };
     let mut driver = source.for_each_concurrent(Maybe.None, start_child);
     assert(driver.poll(&mut cx) is Poll.Pending);
+    assert(driver.poll(&mut cx) is Poll.Pending);
+    assert(driver.poll(&mut cx) is Poll.Ready(_));
 }
 
 // Each poll owns its context and borrows the same driver for one step.
@@ -114,6 +117,14 @@ fn concurrent_limit_one_reuses_the_released_slot() {
     assert(!Advance { future: &mut driver, cx: noop_context() }.finish());
     assert(!Advance { future: &mut driver, cx: noop_context() }.finish());
     assert(Advance { future: &mut driver, cx: noop_context() }.finish());
+
+    // Reuse a single caller-owned context while the driver admits a new child.
+    let mut cx = noop_context();
+    let next_source = ConcurrentSource { pause: false, remaining: 2, delay: 1 };
+    let mut direct = next_source.for_each_concurrent(Maybe.Some(1), start_child);
+    assert(direct.poll(&mut cx) is Poll.Pending);
+    assert(direct.poll(&mut cx) is Poll.Pending);
+    assert(direct.poll(&mut cx) is Poll.Ready(_));
 }
 
 @test
@@ -133,6 +144,12 @@ fn concurrent_always_ready_source_yields_then_resumes() {
     let mut driver = source.for_each_concurrent(Maybe.Some(1), start);
     assert(!Advance { future: &mut driver, cx: noop_context() }.finish());
     assert(Advance { future: &mut driver, cx: noop_context() }.finish());
+
+    let mut cx = noop_context();
+    let next_source = ConcurrentSource { pause: false, remaining: 65, delay: 0 };
+    let mut direct = next_source.for_each_concurrent(Maybe.Some(1), start_child);
+    assert(direct.poll(&mut cx) is Poll.Pending);
+    assert(direct.poll(&mut cx) is Poll.Ready(_));
 }
 
 fn main() {}
