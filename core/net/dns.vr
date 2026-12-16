@@ -1697,7 +1697,8 @@ fn build_ptr_name(addr: &IpAddr) -> Text {
         }
         IpAddr.V6(ref v6) => {
             let octets = v6.octets();
-            let mut nibbles = List.new();
+            // Two hexadecimal digits per octet, including leading zeros.
+            let mut nibbles: List<Text> = List.with_capacity(32);
 
             // Reverse nibbles.
             for i in (0..16).rev() {
@@ -2070,6 +2071,9 @@ fn test_build_ptr_name() {
     let ipv4_2 = IpAddr.V4(Ipv4Addr.new(192, 168, 1, 1));
     let ptr_2 = build_ptr_name(&ipv4_2);
     assert_eq(ptr_2, "1.1.168.192.in-addr.arpa");
+
+    let ipv6 = IpAddr.V6(Ipv6Addr.new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 0xabcd));
+    assert_eq(build_ptr_name(&ipv6), "d.c.b.a.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa");
 }
 
 @test

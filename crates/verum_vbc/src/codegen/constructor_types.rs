@@ -131,6 +131,47 @@ impl VbcCodegen {
     pub(super) fn result_local_declarations<'a>(
         &self, block: &verum_ast::Block, value: &'a Expr, expected: &TypeRef,
     ) -> Option<verum_common::Map<&'a str, Option<TypeRef>>> {
+        use verum_ast::expr::ConditionKind;
+        let value = Self::normalized_place(value);
+        if !matches!(value.kind, ExprKind::If { .. } | ExprKind::Block(_)) {
+            return self.direct_result_locals(block, value, expected);
+        }
+        // Project the result through expression-only branches. A block
+        // introducing its own statements or a pattern can shadow the local
+        // or the constructor qualifier. Let that scope handle its own demand.
+        let mut pending = verum_common::List::new();
+        pending.push(value);
+        let mut names = verum_common::Map::new();
+        while let Some(expr) = pending.pop() {
+            let expr = Self::normalized_place(expr);
+            match &expr.kind {
+                ExprKind::If { condition, then_branch, else_branch: Some(other) } => {
+                    pending.push(other.as_ref());
+                    if then_branch.stmts.is_empty()
+                        && condition.conditions.iter().all(|c| matches!(c, ConditionKind::Expr(_)))
+                        && let Some(tail) = then_branch.expr.as_deref()
+                    {
+                        pending.push(tail);
+                    }
+                }
+                ExprKind::Block(inner) if inner.stmts.is_empty() => {
+                    if let Some(tail) = inner.expr.as_deref() { pending.push(tail); }
+                }
+                _ => {
+                    let Some(branch) = self.direct_result_locals(block, expr, expected) else { continue };
+                    for (name, requested) in branch {
+                        let previous = names.entry(name).or_insert_with(|| requested.clone());
+                        if *previous != requested { *previous = None; }
+                    }
+                }
+            }
+        }
+        (!names.is_empty()).then_some(names)
+    }
+
+    fn direct_result_locals<'a>(
+        &self, block: &verum_ast::Block, value: &'a Expr, expected: &TypeRef,
+    ) -> Option<verum_common::Map<&'a str, Option<TypeRef>>> {
         let mut names = verum_common::Map::new();
         if let Some(name) = Self::named_place_binding(value) {
             names.insert(name, Some(expected.clone()));
@@ -1846,6 +1887,9 @@ impl VbcCodegen {
                     }
                     let owner = expanded.filter(|ty| matches!(ty, TypeRef::Instantiated { .. }));
                     return output(callable, owner.as_ref(), type_args, args);
+                }
+                if let Some((_, function, owner)) = self.scalar_parameter_method(receiver, method.as_str(), args.len()) {
+                    return output(function, Some(&owner), type_args, args);
                 }
                 if let Some(receiver) = self.source_expression_declaration(receiver, None, depth + 1) {
                     if let Some((function, owner)) = self.declared_static_receiver_method(&receiver, method.as_str(), args.len()).ok()? {

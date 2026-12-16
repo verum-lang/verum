@@ -271,10 +271,22 @@ fn positional_result_demands_require_the_selected_owner_and_unique_type() {
     assert_eq!(result.get(&0), Some(&TypeRef::Concrete(TypeId::BOOL)));
     assert_eq!(result.get(&1), Some(&TypeRef::Concrete(TypeId::INT)));
     for tail in [
+        "{ let mut x = make(); if flag { Packet.Empty } else { Packet.Pair(x,0) } }",
+        "{ let mut x = make(); if flag { Packet.Pair(x,0) } else if cond { Packet.Pair(x,1) } else { Packet.Empty } }",
+        "{ let mut x = make(); if let Some(x) = opt { Packet.Empty } else { Packet.Pair(x,0) } }",
+    ] {
+        assert_eq!(demands(tail).get(&0), Some(&TypeRef::Concrete(TypeId::BOOL)), "{tail}");
+    }
+    for tail in [
         "{ let x = make(); Packet.Pair(x,x) }",
         "{ let x = make(); Other.Pair(x,true) }",
         "{ let x = make(); Packet.Pair(x) }",
         "{ let x = make(); let Packet = value; Packet.Pair(x,true) }",
+        "{ let x = make(); if flag { Packet.Pair(x,0) } else { Packet.Pair(true,x) } }",
+        "{ let x = make(); if flag { Packet.Pair(x,x) } else { Packet.Pair(x,0) } }",
+        "{ let x = make(); if flag { Packet.Empty } else { let x = true; Packet.Pair(x,0) } }",
+        "{ let x = make(); if let Some(x) = opt { Packet.Pair(x,0) } else { Packet.Empty } }",
+        "{ let x = make(); if flag { Other.Pair(x,0) } else { Packet.Empty } }",
     ] {
         assert!(demands(tail).is_empty(), "{tail}");
     }

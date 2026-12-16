@@ -53,6 +53,13 @@ mount core.math.elementary.{sqrt, log, cos, sin, exp, abs, floor};
 // until now (T0780 census).
 mount core.collections.list.{List};
 
+// List capacities are signed. Check the count before narrowing it, even
+// when the caller's result list is empty.
+fn list_capacity(count: USize) -> Int {
+    assert(count <= (Int.MAX as USize), "sample count exceeds the maximum list length");
+    count as Int
+}
+
 // =============================================================================
 // Random Key (Functional PRNG State)
 // =============================================================================
@@ -88,7 +95,7 @@ implement RandomKey {
 
     // Split into n independent subkeys
     public fn split_n(self, n: USize) -> List<RandomKey> {
-        let mut keys = List.with_capacity(n);
+        let mut keys = List.with_capacity(list_capacity(n));
         let mut current = self;
 
         for _ in 0..n {
@@ -369,7 +376,7 @@ public fn bernoulli(key: RandomKey, p: Float) -> Bool {
 // Sample n Bernoulli values
 public fn bernoulli_vec(key: RandomKey, n: USize, p: Float) -> List<Bool> {
     let keys = key.split_n(n);
-    let mut v = List.with_capacity(n);
+    let mut v = List.with_capacity(list_capacity(n));
     for i in 0..n {
         v.push(bernoulli(keys[i], p));
     }
@@ -527,7 +534,7 @@ fn pow(base: Float, exp: Float) -> Float {
 // Generate random permutation of [0, n)
 public fn permutation(key: RandomKey, n: USize) -> List<USize> {
     // Fisher-Yates shuffle
-    let mut perm: List<USize> = List.with_capacity(n);
+    let mut perm: List<USize> = List.with_capacity(list_capacity(n));
     for i in 0..n {
         perm.push(i as USize);
     }
@@ -557,7 +564,7 @@ public fn choice<T: Copy>(key: RandomKey, v: &List<T>) -> T {
 // Random choice with replacement
 public fn choice_with_replacement<T: Copy>(key: RandomKey, v: &List<T>, n: USize) -> List<T> {
     let mut current = key;
-    let mut result: List<T> = List.with_capacity(n);
+    let mut result: List<T> = List.with_capacity(list_capacity(n));
 
     for _ in 0..n {
         let (draw, next) = current.split();
@@ -574,7 +581,7 @@ public fn choice_without_replacement<T: Copy>(key: RandomKey, v: &List<T>, n: US
     assert(n <= v.len(), "cannot choose more elements than available");
 
     let perm = permutation(key, v.len());
-    let mut result: List<T> = List.with_capacity(n);
+    let mut result: List<T> = List.with_capacity(list_capacity(n));
 
     for i in 0..n {
         result.push(v[perm[i]]);
