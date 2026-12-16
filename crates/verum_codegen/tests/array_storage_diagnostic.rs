@@ -45,6 +45,24 @@ fn unknown_array_copy_names_the_failed_transfer() {
         "{detail}"
     );
     assert!(detail.contains("fixed-array copy needs its selected storage representation"));
+
+    let dynamic = Instruction::CloneTyped {
+        dst: Reg(9),
+        src: Reg(3),
+        type_ref: TypeRef::Instantiated {
+            base: TypeId::ARRAY,
+            args: vec![TypeRef::Concrete(TypeId::INT)],
+        },
+    };
+    let error = lower_instruction(&mut ctx, &dynamic).expect_err("no selected argument");
+    let LlvmLoweringError::UnprovenArrayStorage(detail) = error else {
+        panic!("{error}");
+    };
+    assert!(
+        detail.contains(&format!("element type #{}, runtime length", TypeId::INT.0)),
+        "{detail}"
+    );
+    assert!(detail.contains("runtime-sized array copy needs its selected storage representation"));
 }
 
 fn image(source: &str) -> VbcModule {
@@ -1386,5 +1404,34 @@ fn p256_private_import_runs_the_stdlib_boundaries_in_the_native_image() {
         let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
         let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
         source_image::run_module(wire, |_| {});
+    }
+}
+
+#[test]
+fn a_missing_next_method_cannot_turn_a_loop_into_an_empty_sequence() {
+    use verum_codegen::llvm::{FunctionContext, instruction::lower_instruction};
+    use verum_vbc::Reg;
+
+    let context = Context::create();
+    let module = context.create_module("iterator_diagnostic");
+    let wire = VbcModule::new("iterator_diagnostic".into());
+    let word = context.i64_type();
+    let signature = context.void_type().fn_type(&[word.into()], false);
+    let function = module.add_function("consume", signature, None);
+    let mut ctx = FunctionContext::with_vbc_module(&context, &module, &wire, function, "consume");
+    ctx.builder()
+        .position_at_end(context.append_basic_block(function, "entry"));
+    ctx.set_register(0, function.get_nth_param(0).unwrap());
+    ctx.mark_custom_iter_register(0, "Cursor".into());
+    let next = Instruction::IterNext {
+        iter: Reg(0),
+        dst: Reg(1),
+        has_next: Reg(2),
+    };
+    let error = lower_instruction(&mut ctx, &next).expect_err("missing Cursor.next");
+    assert!(matches!(&error, LlvmLoweringError::UnsupportedInstruction(_)));
+    let detail = error.to_string();
+    for expected in ["consume", "Cursor.next", "IterNext", "r0"] {
+        assert!(detail.contains(expected), "{detail}");
     }
 }

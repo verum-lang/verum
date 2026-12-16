@@ -2827,6 +2827,11 @@ fn lower_instruction_impl<'ctx>(
                             TypeRef::Concrete(id) => format!(", element type #{}, length {length}", id.0),
                             _ => format!(", length {length}"),
                         },
+                        TypeRef::Instantiated { base: verum_vbc::TypeId::ARRAY, args }
+                            if args.len() == 1 => match &args[0] {
+                                TypeRef::Concrete(id) => format!(", element type #{}, runtime length", id.0),
+                                _ => ", runtime length".into(),
+                            },
                         _ => Default::default(),
                     };
                     LlvmLoweringError::UnprovenArrayStorage(format!(
@@ -43818,6 +43823,14 @@ fn lower_iter_next<'ctx>(
         let has_next_name = format!("{}.has_next", type_name);
         let next_name = format!("{}.next", type_name);
 
+        // Missing method selection cannot be represented by a successful
+        // end-of-input. Both iterator protocols need a concrete next body.
+        let next_fn = module.get_function(&next_name).ok_or_else(|| {
+            LlvmLoweringError::unsupported(format!(
+                "{} needs {next_name} for IterNext on r{}",
+                ctx.function_name(), iter.0,
+            ))
+        })?;
         if let Some(has_next_fn) = module.get_function(&has_next_name) {
             // Protocol 1: has_next() + next() — separate check/advance
             let has_next_raw = ctx
@@ -43863,10 +43876,6 @@ fn lower_iter_next<'ctx>(
                 .or_llvm_err()?;
 
             ctx.builder().position_at_end(then_bb);
-            let next_fn = module.get_function(&next_name).or_internal_else(|| format!(
-                    "Custom iterator '{}' has has_next but missing next method",
-                    type_name
-                ))?;
             let next_val = ctx
                 .builder()
                 .build_call(next_fn, &[iter_as_i64.into()], "next_val")
@@ -43896,29 +43905,6 @@ fn lower_iter_next<'ctx>(
             // Returns a Maybe variant: None (tag=0) or Some(value) (tag=1, payload at field 0)
             //
 
-            // Defensive fallback (#106 Path B.4): when neither has_next
-            // nor next is registered for this type, the type is being
-            // mis-monomorphised by an Iterator-protocol blanket impl
-            // — typical for `Heap<T>` / `Map<K,V>` / `List<T>` etc.
-            // where downstream methods (`.product`, `.sum`) call
-            // `self.fold(...)` which internally walks the iterator.
-            // Rather than skip the entire enclosing function, emit
-            // a "permanently exhausted" iterator: dst=0, has_next=0.
-            // Subsequent code reads tag=0 (None) and exits the
-            // iteration loop cleanly.
-            //
-
-            // Accumulates as ~30 stdlib functions per typical
-            // `mount core.*` build (Heap.product, Map.sum, List.iter
-            // chains on types without proper iterator state).
-            let next_fn = match module.get_function(&next_name) {
-                Some(f) => f,
-                None => {
-                    ctx.set_register(dst.0, i64_type.const_zero().into());
-                    ctx.set_register(has_next.0, i64_type.const_zero().into());
-                    return Ok(());
-                }
-            };
             let maybe_val = ctx
                 .builder()
                 .build_call(next_fn, &[iter_as_i64.into()], "maybe_val")

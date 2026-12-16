@@ -67,6 +67,14 @@ struct PackedTrace {
     pub returned: Maybe<(usize, Maybe<ArrayResultFact>, Maybe<(usize, Reg)>)>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TraceKind {
+    Local,
+    Return,
+    Call,
+    Method,
+}
+
 impl InstructionFlow {
     /// An entry with unknown geometry records a possible packed input and
     /// prevents a List or raw-stride fallback at that instruction.
@@ -75,7 +83,7 @@ impl InstructionFlow {
         body: &[I],
         field_inputs: &ContainerInputs,
     ) -> Result<(ContainerInputs, Set<(usize, Reg)>)> {
-        let trace = self.trace_packed(body, false, false, Some(field_inputs))?;
+        let trace = self.trace_packed(body, TraceKind::Local, Some(field_inputs))?;
         Ok((trace.inputs, trace.slots))
     }
 
@@ -83,23 +91,31 @@ impl InstructionFlow {
         &self,
         body: &[I],
     ) -> Result<Maybe<(usize, Maybe<ArrayResultFact>, Maybe<(usize, Reg)>)>> {
-        Ok(self.trace_packed(body, true, true, None)?.returned)
+        Ok(self.trace_packed(body, TraceKind::Return, None)?.returned)
     }
 
     pub(in crate::llvm) fn returned_projection_sources(
         &self,
         body: &[I],
     ) -> Result<Map<usize, (Reg, usize)>> {
-        Ok(self.trace_packed(body, true, false, None)?.projections)
+        Ok(self.trace_packed(body, TraceKind::Call, None)?.projections)
+    }
+
+    pub(in crate::llvm) fn method_read_sources(
+        &self,
+        body: &[I],
+    ) -> Result<Map<usize, (Reg, usize)>> {
+        Ok(self.trace_packed(body, TraceKind::Method, None)?.projections)
     }
 
     fn trace_packed(
         &self,
         body: &[I],
-        include_calls: bool,
-        track_return: bool,
+        kind: TraceKind,
         field_inputs: Maybe<&ContainerInputs>,
     ) -> Result<PackedTrace> {
+        let include_calls = kind != TraceKind::Local;
+        let track_return = kind == TraceKind::Return;
         let mut trace = PackedTrace::default();
         if body.len() > 4096 || body.is_empty() {
             return Ok(trace);
@@ -193,7 +209,15 @@ impl InstructionFlow {
                 operands.assignment = Assignment::Allocate(*dst);
             }
             local.observe(op);
-            if include_calls && let I::Call { dst, .. } = op {
+            if kind == TraceKind::Method {
+                // Spend the bounded origin bits only on method sites. Other
+                // allocations overwrite destinations and cannot justify a read.
+                if let I::CallM { dst, .. } = op {
+                    operands.assignment = Assignment::Allocate(*dst);
+                } else if let Assignment::Allocate(dst) = operands.assignment {
+                    operands.assignment = Assignment::Overwrite(dst);
+                }
+            } else if include_calls && let I::Call { dst, .. } = op {
                 operands.assignment = Assignment::Allocate(*dst);
             }
             if let Assignment::Allocate(dst) = operands.assignment {
@@ -202,7 +226,11 @@ impl InstructionFlow {
                 }
                 allocations.insert(pc, 1u16 << shapes.len());
                 let prior = receivers.get(&dst).copied().map(|site| (site, dst));
-                let shape = if matches!(op, I::Call { .. }) { None } else { local.get(dst) };
+                let shape = if matches!(op, I::Call { .. } | I::CallM { .. }) {
+                    None
+                } else {
+                    local.get(dst)
+                };
                 shapes.push((shape, prior, pc));
             }
             if let I::CallM { receiver, args, .. } = op {
@@ -285,7 +313,12 @@ impl InstructionFlow {
                                 if let Some(origin) = slots.get(&arr) {
                                     if let Some(bit) = origin.exact.checked_ilog2() {
                                         let producer = shapes[bit as usize].2;
-                                        if matches!(body[producer], I::Call { .. }) {
+                                        // The method fact arrives during emission, not in
+                                        // a summary. No earlier PC may consume it, even
+                                        // when an out-of-order jump dominates that read.
+                                        if kind == TraceKind::Method && producer >= pc {
+                                            rejected |= origin.possible;
+                                        } else if matches!(body[producer], I::Call { .. } | I::CallM { .. }) {
                                             trace.projections.insert(pc, (arr, producer));
                                         }
                                     } else {

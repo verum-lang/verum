@@ -219,6 +219,7 @@ pub(crate) struct NativeCallAuthority<'ctx> {
         List<super::vbc_lowering::instruction_flow::list_loans::CopyUses>,
         verum_common::Maybe<super::vbc_lowering::instruction_flow::list_loans::Reader>)>,
     field_transfers: List<(Text, u32, super::vbc_lowering::instruction_flow::field_transfer::Transfer)>,
+    runtime_arrays: List<(Text, u32, List<(verum_vbc::Reg, usize)>)>,
     field_sources: Map<u32, (FunctionValue<'ctx>, verum_vbc::FunctionId)>,
     field_copies: List<(Text, u32, List<super::vbc_lowering::instruction_flow::parameter_fields::Requirement>)>,
     byte_reads: List<(Text, u32, Map<verum_vbc::Reg, (u64, super::array_storage::ReadStorage)>)>,
@@ -296,6 +297,7 @@ impl<'ctx> NativeCallAuthority<'ctx> {
         self.list_loans.clear();
         self.field_transfers.clear();
         self.field_sources.clear();
+        self.runtime_arrays.clear();
         self.field_copies.clear();
         self.byte_reads.clear();
         self.byte_copies.clear();

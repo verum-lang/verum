@@ -2566,3 +2566,163 @@ fn packed_record_copy_requires_one_live_origin_at_each_slice() {
     looped[8] = I::Jmp { offset: -2 };
     assert_eq!(at_slice(&looped, &seeds), None);
 }
+
+#[test]
+fn runtime_array_copy_requires_the_original_parameter_on_every_path() {
+    use super::runtime_arrays;
+    use verum_common::Map;
+    use verum_vbc::{
+        TypeId, TypeRef,
+        array_storage::ArrayResultFact,
+        module::{FunctionDescriptor, ParamDescriptor},
+    };
+    let array = TypeRef::Instantiated {
+        base: TypeId::ARRAY,
+        args: vec![TypeRef::Concrete(TypeId::INT)],
+    };
+    let mut f = FunctionDescriptor {
+        register_count: 4,
+        semantic_params: Some(List::from_iter([Some(array.clone())])),
+        ..Default::default()
+    };
+    f.params.push(ParamDescriptor {
+        type_ref: array.clone(),
+        ..Default::default()
+    });
+    let body = [
+        I::TryBegin { handler_offset: 8 },
+        I::Len {
+            dst: Reg(1),
+            arr: Reg(0),
+            type_hint: 0,
+        },
+        I::TypeResource {
+            dst: Reg(2),
+            type_ref: array.clone(),
+        },
+        I::JmpIf {
+            cond: Reg(2),
+            offset: 3,
+        },
+        I::LoadUnit { dst: Reg(0) },
+        I::Jmp { offset: 2 },
+        I::CloneTyped {
+            src: Reg(0),
+            dst: Reg(3),
+            type_ref: array.clone(),
+        },
+        I::RetV,
+        I::RethrowException,
+    ];
+    let inspect = |f: &FunctionDescriptor, ops: &[I]| {
+        let mut inputs = Map::new();
+        let needs = runtime_arrays::copies(f, ops, &flow(ops).unwrap(), &mut inputs).unwrap();
+        assert_eq!(needs.is_empty(), inputs.is_empty());
+        inputs.get(&6).copied()
+    };
+    assert_eq!(
+        inspect(&f, &body),
+        Some((Reg(0), Some(ArrayResultFact::List)))
+    );
+    for (pc, op) in [
+        (0, I::TryBegin { handler_offset: 6 }),
+        (
+            1,
+            I::RefLocal {
+                dst: Reg(1),
+                src: Reg(0),
+            },
+        ),
+        (
+            1,
+            I::NewList {
+                dst: Reg(0),
+                capacity_hint: 1,
+            },
+        ),
+        (
+            2,
+            I::TypeResource {
+                dst: Reg(0),
+                type_ref: array.clone(),
+            },
+        ),
+        (5, I::Jmp { offset: 1 }),
+        (7, I::Jmp { offset: -1 }),
+    ] {
+        let mut changed = body.clone();
+        changed[pc] = op;
+        assert_eq!(inspect(&f, &changed), None, "mutation at {pc}");
+    }
+    f.params[0].is_mut = true;
+    assert_eq!(inspect(&f, &body), None);
+    f.params[0].is_mut = false;
+    f.semantic_params = None;
+    assert_eq!(inspect(&f, &body), None);
+}
+
+#[test]
+fn runtime_array_literal_tracks_the_argument_and_rejects_nonlocal_or_opaque_producers() {
+    use super::runtime_arrays::literal;
+    use verum_vbc::instruction::RegRange;
+    let body = [
+        I::NewList {
+            dst: Reg(0),
+            capacity_hint: 1,
+        },
+        I::LoadI {
+            dst: Reg(1),
+            value: 7,
+        },
+        I::ListPush {
+            list: Reg(0),
+            val: Reg(1),
+        },
+        I::Mov {
+            dst: Reg(2),
+            src: Reg(0),
+        },
+        I::Call {
+            dst: Reg(0),
+            func_id: 1,
+            args: RegRange::new(Reg(2), 1),
+        },
+        I::RetV,
+    ];
+    assert!(literal(&body, 4, Reg(2)));
+    assert!(!literal(&body, 4, Reg(1)));
+    let mut twice = body[..5].to_vec();
+    twice.extend_from_slice(&body);
+    assert!(literal(&twice, 9, Reg(2)));
+    twice[5] = I::Nop;
+    assert!(!literal(&twice, 9, Reg(2)));
+    for (pc, op) in [
+        (0, I::Nop),
+        (
+            1,
+            I::JmpIf {
+                cond: Reg(1),
+                offset: 3,
+            },
+        ),
+        (
+            2,
+            I::RefLocal {
+                dst: Reg(3),
+                src: Reg(0),
+            },
+        ),
+        (
+            3,
+            I::Mov {
+                dst: Reg(2),
+                src: Reg(1),
+            },
+        ),
+        (3, I::LoadUnit { dst: Reg(2) }),
+    ] {
+        let mut changed = body.clone();
+        changed[pc] = op;
+        assert!(!literal(&changed, 4, Reg(2)), "mutation at {pc}");
+    }
+}

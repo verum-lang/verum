@@ -13,6 +13,8 @@ mod scalar_lists;
 pub(in crate::llvm) mod copied_arrays;
 #[path = "instruction_flow/parameter_fields.rs"]
 pub(in crate::llvm) mod parameter_fields;
+#[path = "instruction_flow/runtime_arrays.rs"]
+pub(in crate::llvm) mod runtime_arrays;
 #[path = "instruction_flow/field_transfer.rs"]
 pub(in crate::llvm) mod field_transfer;
 #[path = "instruction_flow/list_loans.rs"]

@@ -2545,3 +2545,332 @@ fn returned_list_word_is_confined_to_one_selected_read_origin() {
         );
     }
 }
+
+#[test]
+fn method_array_reads_bind_the_emitted_count_only_to_the_live_result() {
+    use crate::llvm::vbc_lowering::instruction_flow::InstructionFlow;
+    use verum_vbc::instruction::{Instruction as I, RegRange};
+
+    let module = VbcModule::new("method_arrays".into());
+    let make = I::CallM {
+        dst: Reg(1),
+        receiver: Reg(0),
+        method_id: 17,
+        args: RegRange::new(Reg(0), 0),
+    };
+    let read = I::GetE {
+        dst: Reg(3),
+        arr: Reg(2),
+        idx: Reg(0),
+    };
+    let alias = I::Mov {
+        dst: Reg(2),
+        src: Reg(1),
+    };
+    let body = [
+        make.clone(),
+        alias.clone(),
+        I::JmpIf {
+            cond: Reg(0),
+            offset: 2,
+        },
+        I::Nop,
+        read.clone(),
+        I::JmpIf {
+            cond: Reg(3),
+            offset: -1,
+        },
+        make,
+        alias,
+        read,
+        I::Ret { value: Reg(3) },
+    ];
+    let flow = InstructionFlow::build(&module, &body).unwrap();
+    let mut storage = ArrayStorage::for_body(&body, &[]);
+    storage.plan_method_reads(&flow, &body).unwrap();
+    let shape = |count| {
+        Some(ArrayResultFact::Packed {
+            width: 1,
+            float: false,
+            count,
+        })
+    };
+    storage.select_projection(4, &body[4], None).unwrap();
+    assert_eq!(storage.get(Reg(2)), None);
+    assert!(storage.call_result(Reg(1), shape(4)).is_err());
+    assert!(storage.emitted_byte_result(0, Reg(2), 4).is_err());
+    assert!(storage.emitted_byte_result(1, Reg(1), 4).is_err());
+    storage.emitted_byte_result(0, Reg(1), 4).unwrap();
+    assert!(storage.emitted_byte_result(0, Reg(1), 8).is_err());
+    assert!(storage.select_projection(4, &body[2], None).is_err());
+    assert!(
+        storage
+            .select_projection(4, &body[4], Some((Reg(2), Some(ArrayResultFact::List))))
+            .is_err()
+    );
+    storage.select_projection(4, &body[4], None).unwrap();
+    assert_eq!(storage.get(Reg(1)), None);
+    assert_eq!(storage.get(Reg(2)), shape(4));
+    storage.select_projection(5, &body[5], None).unwrap();
+    assert_eq!(storage.get(Reg(2)), None);
+
+    // Same method, destination and read register. The second invocation
+    // must earn its own extent and cannot rewrite the first one.
+    storage.select_projection(8, &body[8], None).unwrap();
+    assert_eq!(storage.get(Reg(2)), None);
+    storage.emitted_byte_result(6, Reg(1), 8).unwrap();
+    storage.select_projection(8, &body[8], None).unwrap();
+    assert_eq!(storage.get(Reg(2)), shape(8));
+    storage.select_projection(4, &body[4], None).unwrap();
+    assert_eq!(storage.get(Reg(2)), shape(4));
+}
+
+#[test]
+fn method_array_reads_reject_mixed_storage_and_stale_aliases() {
+    use crate::llvm::vbc_lowering::instruction_flow::InstructionFlow;
+    use verum_vbc::instruction::{Instruction as I, RegRange};
+
+    let module = VbcModule::new("method_aliases".into());
+    let make = I::CallM {
+        dst: Reg(1),
+        receiver: Reg(0),
+        method_id: 17,
+        args: RegRange::new(Reg(0), 0),
+    };
+    let read = I::GetE {
+        dst: Reg(3),
+        arr: Reg(2),
+        idx: Reg(0),
+    };
+    let alias = I::Mov {
+        dst: Reg(2),
+        src: Reg(1),
+    };
+    let reject = |body: &[I], site| {
+        let flow = InstructionFlow::build(&module, body).unwrap();
+        let mut storage = ArrayStorage::for_body(body, &[]);
+        storage.plan_method_reads(&flow, body).unwrap();
+        assert!(
+            storage.emitted_byte_result(site, Reg(1), 4).is_err(),
+            "{body:?}"
+        );
+    };
+    for op in [
+        I::NewList {
+            dst: Reg(2),
+            capacity_hint: 0,
+        },
+        I::LoadI {
+            dst: Reg(2),
+            value: 0,
+        },
+        I::Ref {
+            dst: Reg(4),
+            src: Reg(1),
+        },
+        I::DropTyped {
+            src: Reg(1),
+            type_ref: TypeRef::Array {
+                element: Box::new(TypeRef::Concrete(verum_vbc::TypeId::U8)),
+                length: 4,
+            },
+        },
+        I::SetE {
+            arr: Reg(2),
+            idx: Reg(0),
+            value: Reg(3),
+        },
+        I::Len {
+            type_hint: 0,
+            dst: Reg(4),
+            arr: Reg(1),
+        },
+        I::Mov {
+            dst: Reg(2),
+            src: Reg(0),
+        },
+    ] {
+        // One read looks valid in isolation. The later unsupported use
+        // must also prevent admission of the earlier one.
+        reject(
+            &[
+                make.clone(),
+                alias.clone(),
+                read.clone(),
+                I::JmpIf {
+                    cond: Reg(0),
+                    offset: 2,
+                },
+                op,
+                read.clone(),
+                I::Ret { value: Reg(3) },
+            ],
+            0,
+        );
+    }
+    // CFG dominance alone cannot supply a result before its LLVM emitter runs.
+    reject(
+        &[
+            I::Jmp { offset: 3 },
+            read.clone(),
+            I::Ret { value: Reg(3) },
+            make.clone(),
+            alias.clone(),
+            read.clone(),
+            I::Jmp { offset: -5 },
+        ],
+        3,
+    );
+    // A prior loop iteration's alias is not the current allocation.
+    reject(
+        &[
+            make,
+            I::JmpIf {
+                cond: Reg(0),
+                offset: 3,
+            },
+            alias,
+            I::Jmp { offset: -3 },
+            read,
+            I::Ret { value: Reg(3) },
+        ],
+        0,
+    );
+}
+
+#[test]
+fn method_array_reads_lower_to_checked_byte_loads_across_branches() {
+    use crate::llvm::{LoweringConfig, VbcToLlvmLowering};
+    use verum_llvm::values::AnyValue;
+
+    // The standalone parser does not import the standard library. Supply
+    // the UInt32 declaration, then separately exercise the inline emitter
+    // with Int32. The two consumers must use the same checked byte loads.
+    let declared = r#"
+        implement UInt32 {
+            public fn to_be_bytes(self) -> [Byte; 4] {
+                let bytes: [Byte; 4] = [17; 4];
+                bytes
+            }
+        }
+    "#;
+    for (owner, declaration) in [("UInt32", declared), ("Int32", "")] {
+        let source = format!(
+            r#"
+            {declaration}
+            fn sample(word: {owner}, index: Int) -> Int {{
+                let bytes: [Byte; 4] = word.to_be_bytes();
+                if index == 0 {{
+                    bytes[0] as Int
+                }} else {{
+                    bytes[index] as Int
+                }}
+            }}
+        "#
+        );
+        let module = VbcCodegen::new()
+            .compile_module(&Parser::new(&source).parse_module().unwrap())
+            .unwrap();
+        let sample = module
+            .get_function(module.find_function_by_name("sample").unwrap())
+            .unwrap();
+        let body = sample.instructions.as_deref().unwrap();
+        assert_eq!(
+            body.iter()
+                .filter(|op| matches!(op, Instruction::CallM { .. }))
+                .count(),
+            1,
+            "{owner}"
+        );
+        assert_eq!(
+            body.iter()
+                .filter(|op| matches!(op, Instruction::GetE { .. }))
+                .count(),
+            2,
+            "{owner}"
+        );
+        let context = Context::create();
+        let mut lowering = VbcToLlvmLowering::new(
+            &context,
+            LoweringConfig::debug("method_arrays").with_debug_info(false),
+        );
+        lowering.lower_module(&module).unwrap();
+        lowering.module().verify().unwrap();
+        let ir = lowering
+            .module()
+            .get_function("sample")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        if declaration.is_empty() {
+            assert!(ir.contains("siv_bytes"), "{ir}");
+        } else {
+            assert!(
+                ir.lines()
+                    .any(|line| line.contains("call ") && line.contains("@UInt32.to_be_bytes(")),
+                "{ir}"
+            );
+            assert!(!ir.contains("siv_bytes"), "{ir}");
+        }
+        assert!(
+            ir.lines()
+                .any(|line| line.contains("icmp ult i64") && line.ends_with(", 4")),
+            "{ir}"
+        );
+        assert_eq!(ir.matches("load i8,").count(), 2, "{ir}");
+        assert!(
+            !ir.lines()
+                .any(|line| line.contains("call ") && line.contains("@verum_list_storage_read(")),
+            "{ir}"
+        );
+    }
+}
+
+#[test]
+fn runtime_array_copy_iterates_the_allocated_list_even_with_a_named_array_descriptor() {
+    use crate::llvm::{LoweringConfig, VbcToLlvmLowering};
+    use verum_llvm::values::AnyValue;
+    use verum_vbc::{Instruction as I, Reg, TypeId, TypeRef};
+
+    let source = r#"
+        type NamedArray is { field: Int };
+        fn first(items: [Int; _]) -> Int { items.len() }
+        fn main() -> Int { first([7, 3]) }
+    "#;
+    let mut image = VbcCodegen::new()
+        .compile_module(&Parser::new(source).parse_module().unwrap())
+        .unwrap();
+    // The full archive supplies a name for ARRAY. Recreate the lookup in
+    // the compact image where a bare TypeId would otherwise hide the bug.
+    if image.get_type_name(TypeId::ARRAY).is_none() {
+        let owner = image.types.iter().position(|t| {
+            image.get_string(t.name) == Some("NamedArray")
+        }).unwrap();
+        image.types[owner].id = TypeId::ARRAY;
+    }
+    assert!(image.get_type_name(TypeId::ARRAY).is_some());
+    let id = image.find_function_by_name("first").unwrap();
+    let body = &mut image.functions[id.0 as usize];
+    body.register_count = 6;
+    let ty = TypeRef::Instantiated {
+        base: TypeId::ARRAY,
+        args: vec![TypeRef::Concrete(TypeId::INT)],
+    };
+    body.instructions = Some(vec![
+        I::CloneTyped { dst: Reg(1), src: Reg(0), type_ref: ty },
+        I::Mov { dst: Reg(2), src: Reg(1) },
+        I::IterNew { dst: Reg(3), iterable: Reg(2) },
+        I::IterNext { dst: Reg(4), has_next: Reg(5), iter: Reg(3) },
+        I::Ret { value: Reg(4) },
+    ]);
+    let ctx = Context::create();
+    let mut lower = VbcToLlvmLowering::new(
+        &ctx,
+        LoweringConfig::debug("array_iteration").with_debug_info(false),
+    );
+    lower.lower_module(&image).unwrap();
+    lower.module().verify().unwrap();
+    let ir = lower.module().get_function("first").unwrap().print_to_string().to_string();
+    assert!(ir.contains("iterl_has_elem") && ir.contains("iterl_next_idx"), "{ir}");
+    assert!(!ir.contains("iter_self"), "{ir}");
+}

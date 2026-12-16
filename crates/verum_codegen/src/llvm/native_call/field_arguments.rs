@@ -1,4 +1,4 @@
-//! Discharge conditional record-field reads against the final native graph.
+//! Discharge conditional array argument and record-field reads against the final native graph.
 //! No incoming edge may be omitted, rewritten or supplied by an opaque body.
 use super::{NativeCallAuthority, NativeCallReceipt, ReferenceSite, ReferenceSiteKind, ResultView};
 use crate::llvm::{
@@ -6,7 +6,7 @@ use crate::llvm::{
     error::{LlvmLoweringError, Result},
     return_representation::all_uses_are_calls,
     vbc_lowering::instruction_flow::parameter_fields::{self, Producer, Requirement, Source},
-    vbc_lowering::instruction_flow::{InstructionFlow, field_transfer, list_loans},
+    vbc_lowering::instruction_flow::{InstructionFlow, field_transfer, list_loans, runtime_arrays},
 };
 use verum_common::{List, Map, Set, Text};
 use verum_llvm::values::{AsValueRef, FunctionValue, InstructionValue};
@@ -39,6 +39,16 @@ impl<'ctx> NativeCallAuthority<'ctx> {
         let name: Text = function.get_name().to_string_lossy().as_ref().into();
         self.field_transfers.push((name, self.next_instance, tr));
     }
+    pub(in crate::llvm) fn require_runtime_arrays(
+        &mut self,
+        function: FunctionValue<'ctx>,
+        copies: List<(Reg, usize)>,
+    ) {
+        if !copies.is_empty() {
+            let name: Text = function.get_name().to_string_lossy().as_ref().into();
+            self.runtime_arrays.push((name, self.next_instance, copies));
+        }
+    }
     pub(in crate::llvm) fn require_field_copies(
         &mut self,
         function: FunctionValue<'ctx>,
@@ -67,6 +77,7 @@ impl<'ctx> NativeCallAuthority<'ctx> {
         returns: &ArrayReturns<'ctx>,
     ) -> Result<()> {
         if self.field_copies.is_empty()
+            && self.runtime_arrays.is_empty()
             && self.field_transfers.is_empty()
             && self.list_loans.is_empty()
         {
@@ -147,6 +158,42 @@ impl<'ctx> NativeCallAuthority<'ctx> {
                 && args.iter().enumerate().all(|(i, r)| unchanged(edge, i, r)))
             .then_some(target)
         };
+        // Copying a runtime-sized array through List storage is a conditional
+        // lowering. Require all uses of the exact selected body, including
+        // potentially different argument registers in different callers.
+        for (name, instance, copies) in &self.runtime_arrays {
+            for &(parameter, pc) in copies {
+                let fail = |why: &str| {
+                    LlvmLoweringError::UnprovenArrayStorage(format!(
+                        "{name} at VBC instruction {pc} (CloneTyped): runtime array parameter r{} lacks {why}",
+                        parameter.0,
+                    ).into())
+                };
+                let selected = self.bodies.get(name).filter(|body| body.instance == *instance)
+                    .ok_or_else(|| fail("the original selected body"))?.function;
+                let mut uses = Set::new();
+                for &(caller, edge) in incoming.get(instance).into_iter().flatten() {
+                    let body = declaration(caller).and_then(|f| f.instructions.as_deref())
+                        .ok_or_else(|| fail("a matching caller body"))?;
+                    remaining = remaining.checked_sub(body.len() + 1)
+                        .ok_or_else(|| fail("the analysis budget"))?;
+                    let reg = edge.arguments.get(usize::from(parameter.0))
+                        .and_then(|arg| arg.carrier_register())
+                        .ok_or_else(|| fail("an unmodified argument"))?;
+                    if borrower(caller, edge.instruction) != Some(*instance)
+                        || !uses.insert(edge.call.as_value_ref() as usize)
+                    {
+                        return Err(fail("an unchanged direct call"));
+                    }
+                    if !runtime_arrays::literal(body, edge.instruction, reg) {
+                        return Err(fail("a proven List argument"));
+                    }
+                }
+                if !all_uses_are_calls(selected, &uses) {
+                    return Err(fail("complete incoming calls"));
+                }
+            }
+        }
         let mut checked = Map::new();
         let mut pending = List::new();
         let mut proven_words = Set::new();

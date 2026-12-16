@@ -1338,3 +1338,156 @@ fn incoming_field_array_requires_every_original_direct_argument() {
             .is_err()
     );
 }
+
+#[test]
+fn runtime_array_copy_checks_the_final_selected_argument() {
+    use crate::llvm::{LlvmLoweringError, array_storage::ArrayReturns};
+    use verum_vbc::{Instruction as I, Reg, TypeId, TypeRef};
+
+    let mut image = compile(
+        r#"
+        fn copy_length(items: [Int; _]) -> Int { items.len() }
+        fn main() -> Int { copy_length([1, 2, 3]) }
+    "#,
+    );
+    // Isolate the typed copy produced by a specialized consuming iteration
+    // while leaving the parser, parameter declarations and caller unchanged.
+    let selected = id(&image, "copy_length");
+    let f = &mut image.functions[selected as usize];
+    let ty = TypeRef::Instantiated {
+        base: TypeId::ARRAY,
+        args: vec![TypeRef::Concrete(TypeId::INT)],
+    };
+    assert_eq!(f.params[0].type_ref, ty);
+    f.register_count = f.register_count.max(3);
+    f.instructions = Some(vec![
+        I::CloneTyped {
+            src: Reg(0),
+            dst: Reg(1),
+            type_ref: ty.clone(),
+        },
+        I::Len {
+            dst: Reg(2),
+            arr: Reg(1),
+            type_hint: 0,
+        },
+        I::DropTyped {
+            src: Reg(1),
+            type_ref: ty.clone(),
+        },
+        I::DropTyped {
+            src: Reg(0),
+            type_ref: ty,
+        },
+        I::Ret { value: Reg(2) },
+    ]);
+    let ctx = Context::create();
+    let mut lower = VbcToLlvmLowering::new(
+        &ctx,
+        LoweringConfig::debug("array_literal").with_debug_info(false),
+    );
+    lower.lower_module(&image).unwrap();
+    lower.verify().unwrap();
+    let authority = &lower.native_calls;
+    let calls = authority.resolve(lower.module());
+    let sites = authority.resolve_reference_sites(&calls);
+    let returns = ArrayReturns::default();
+    authority
+        .verify_field_copies(&image, &calls, &sites, &returns)
+        .unwrap();
+    let target = lower.functions[&selected];
+    let mut adjusted = calls.clone();
+    let edge = adjusted
+        .values_mut()
+        .flat_map(|outgoing| outgoing.iter_mut())
+        .find(|(_, receipt)| receipt.call.get_called_fn_value() == Some(target))
+        .expect("the native graph must contain the real source call");
+    edge.1.arguments[0].view = ArgumentView::Adjusted(0);
+    assert!(matches!(
+        authority.verify_field_copies(&image, &adjusted, &sites, &returns),
+        Err(LlvmLoweringError::UnprovenArrayStorage(_))
+    ));
+    let mut absent = calls;
+    for entries in absent.values_mut() {
+        entries.retain(|(_, receipt)| receipt.call.get_called_fn_value() != Some(target));
+    }
+    assert!(
+        authority
+            .verify_field_copies(&image, &absent, &sites, &returns)
+            .is_err()
+    );
+}
+
+#[test]
+fn method_array_reads_require_the_selected_native_word_after_adaptation() {
+    use verum_vbc::Instruction as I;
+    let module = compile(
+        r#"
+        implement UInt64 {
+            public fn to_be_bytes(self) -> [Byte; 8] {
+                let bytes: [Byte; 8] = [17; 8];
+                bytes
+            }
+        }
+        fn consume(index: Int) -> Int {
+            let word: UInt64 = 7;
+            let bytes: [Byte; 8] = word.to_be_bytes();
+            if index == 0 { bytes[0] as Int } else { bytes[index] as Int }
+        }
+        "#,
+    );
+    let consumer = module.find_function_by_name("consume").unwrap();
+    let instructions = module
+        .get_function(consumer)
+        .unwrap()
+        .instructions
+        .as_deref()
+        .unwrap();
+    let pc = instructions
+        .iter()
+        .position(|op| matches!(op, I::CallM { .. }))
+        .unwrap();
+    let context = Context::create();
+    let mut lower = VbcToLlvmLowering::new(
+        &context,
+        LoweringConfig::debug("returned_method").with_debug_info(false),
+    );
+    lower.lower_module(&module).unwrap();
+    lower.module().verify().unwrap();
+    let calls = lower.native_calls.resolve(lower.module());
+    let sites = lower.native_calls.resolve_reference_sites(&calls);
+    let verify = |edges: &_| {
+        lower
+            .native_calls
+            .verify_byte_copies(edges, &sites, &lower.array_returns)
+    };
+    verify(&calls).unwrap();
+    let caller = lower
+        .native_calls
+        .declarations()
+        .iter()
+        .find_map(|(&instance, declaration)| (*declaration == consumer).then_some(instance))
+        .unwrap();
+    let edges = calls.get(&caller).unwrap();
+    assert_eq!(edges.len(), 1);
+    assert_eq!(edges[0].1.instruction, pc);
+    assert_eq!(
+        lower.native_calls.declarations()[&edges[0].0].0,
+        id(&module, "UInt64.to_be_bytes")
+    );
+    // Change only the captured producer, while source, method name, declared
+    // array extent, and both reads remain the same.
+    for mutation in 0..6 {
+        let mut changed = calls.clone();
+        let edges = changed.get_mut(&caller).unwrap();
+        match mutation {
+            0 => edges.clear(),
+            1 => edges[0].1.result = None,
+            2 => edges[0].1.result_view = ResultView::Opaque,
+            3 => edges[0].1.destination += 1,
+            4 => edges[0].1.instruction += 1,
+            _ => edges.push(edges[0].clone()),
+        }
+        assert!(verify(&changed).is_err());
+    }
+}

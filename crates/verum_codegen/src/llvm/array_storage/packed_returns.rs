@@ -230,6 +230,24 @@ impl ArrayStorage {
         fact: Maybe<ArrayResultFact>,
         selected: Maybe<&ProjectedReturn>,
     ) -> Result<()> {
+        // A source instance method has a real native call edge. Register
+        // its exact target for the same post-adaptation receipt check as a
+        // direct call, including every forwarding edge back to the allocation.
+        if self.method_reads.as_ref().is_some_and(|plan| plan.producers.contains_key(&site))
+            && let Some(proof) = selected
+            && let ArrayResultFact::Packed { width: 1, float: false, count } = proof.fact
+        {
+            if fact.is_some_and(|other| other != proof.fact)
+                || self.projection_calls.contains_key(&site)
+            {
+                return Err(LlvmLoweringError::UnprovenArrayStorage(
+                    "conflicting selected method array result".into(),
+                ));
+            }
+            self.emitted_byte_result(site, dst, count)?;
+            self.projection_calls.insert(site, (dst, proof.target));
+            return Ok(());
+        }
         let Some(required) = self.closed_reads.get(&site) else {
             return self.call_result(dst, fact);
         };
@@ -244,6 +262,110 @@ impl ArrayStorage {
         // Only the proven GetE inputs receive geometry. Keep the generic
         // access barrier intact for other calls, allocations and parameters.
         self.mark_array(dst);
+        Ok(())
+    }
+}
+
+/// A method is only a symbolic origin until the emitter supplies an
+/// allocation or a selected return proof. Neither the selector nor the
+/// declaration can prove the layout.
+#[derive(Default)]
+pub(super) struct MethodReads {
+    origins: Map<usize, (Reg, usize)>,
+    producers: Map<usize, (Reg, Maybe<u64>)>,
+}
+
+impl ArrayStorage {
+    pub(in crate::llvm) fn plan_method_reads(
+        &mut self,
+        flow: &InstructionFlow,
+        body: &[I],
+    ) -> Result<()> {
+        if !self.has_generic_access
+            || self.straight_line
+            || body.len() > 4096
+            || !body.iter().any(|op| matches!(op, I::CallM { .. }))
+            || !body.iter().any(|op| matches!(op, I::GetE { .. }))
+        {
+            return Ok(());
+        }
+        let origins = flow.method_read_sources(body)?;
+        if origins.is_empty() {
+            return Ok(());
+        }
+        let mut producers = Map::new();
+        for &(_, site) in origins.values() {
+            let I::CallM { dst, .. } = body[site] else {
+                return Err(LlvmLoweringError::UnprovenArrayStorage(
+                    "expected a method result at the array producer".into(),
+                ));
+            };
+            producers.insert(site, (dst, None));
+        }
+        self.method_reads = Some(Box::new(MethodReads { origins, producers }));
+        Ok(())
+    }
+
+    /// An emitted allocation or a selected body with a mandatory native
+    /// receipt supplies the count. Never publish it as a register-wide fact.
+    pub(in crate::llvm) fn emitted_byte_result(
+        &mut self,
+        pc: usize,
+        dst: Reg,
+        count: u64,
+    ) -> Result<()> {
+        let Some((expected, emitted)) = self
+            .method_reads
+            .as_mut()
+            .and_then(|plan| plan.producers.get_mut(&pc))
+        else {
+            return self.call_result(
+                dst,
+                Some(ArrayResultFact::Packed {
+                    width: 1,
+                    float: false,
+                    count,
+                }),
+            );
+        };
+        if *expected != dst || emitted.is_some() || count == 0 {
+            return Err(LlvmLoweringError::UnprovenArrayStorage(
+                "unexpected native byte array producer".into(),
+            ));
+        }
+        *emitted = Some(count);
+        self.mark_array(dst);
+        Ok(())
+    }
+
+    pub(in crate::llvm) fn select_projection(
+        &mut self,
+        pc: usize,
+        op: &I,
+        mut input: Maybe<(Reg, Maybe<ArrayResultFact>)>,
+    ) -> Result<()> {
+        if let Some(plan) = &self.method_reads
+            && let Some(&(source, site)) = plan.origins.get(&pc)
+            && let Some(&(_, Some(count))) = plan.producers.get(&site)
+        {
+            if !matches!(op, I::GetE { arr, .. } if *arr == source)
+                || input.is_some()
+                || self.byte_reads.contains_key(&source)
+            {
+                return Err(LlvmLoweringError::UnprovenArrayStorage(
+                    "conflicting method result at array read".into(),
+                ));
+            }
+            input = Some((
+                source,
+                Some(ArrayResultFact::Packed {
+                    width: 1,
+                    float: false,
+                    count,
+                }),
+            ));
+        }
+        self.set_projection(input);
         Ok(())
     }
 }

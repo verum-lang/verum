@@ -329,6 +329,7 @@ pub(super) struct ArrayStorage {
     // A read-only call can coexist with unrelated generic operations. The
     // corresponding native edge in projection_calls must still be discharged.
     closed_reads: Map<usize, packed_returns::ProjectedReturn>,
+    method_reads: Maybe<Box<packed_returns::MethodReads>>,
     scalar_calls: Map<usize, scalar_lists::ScalarList>,
     straight_line: bool,
 }

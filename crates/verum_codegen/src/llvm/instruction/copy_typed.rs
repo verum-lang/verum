@@ -2042,7 +2042,11 @@ pub(super) fn lower<'ctx>(
                 }
                 Some(ArrayResultFact::List) => break,
                 _ if packed.is_some() => return Err(LlvmLoweringError::UnprovenArrayStorage(
-                    "fixed-array copy needs its selected storage representation".into(),
+                    if fixed_length.is_some() {
+                        "fixed-array copy needs its selected storage representation"
+                    } else {
+                        "runtime-sized array copy needs its selected storage representation"
+                    }.into(),
                 )),
                 _ => break,
             },
@@ -2080,12 +2084,25 @@ pub(super) fn lower<'ctx>(
     let value = ctx.builder().build_int_to_ptr(values[0], ctx.types().ptr_type(),
         "typed_copy_result").or_llvm_err()?;
     ctx.set_register(dst.0, value.into());
-    if matches!(ty, TypeRef::Concrete(_) | TypeRef::Instantiated { .. }) {
+    // A packed array returned above. The copy machine produced a List
+    // here, even if the archive names the generic Array descriptor.
+    // Publishing that descriptor as a record selects custom iterator
+    // dispatch instead of the length and element cursor of this allocation.
+    if matches!(plan.nodes[root.0], CopyNode::Array { .. }) {
+        ctx.mark_list_register(dst.0);
+        match ty {
+            TypeRef::Instantiated { base: TypeId::ARRAY, args } => {
+                ctx.set_generic_type_args(dst.0, args.clone());
+            }
+            TypeRef::Array { element, .. } => {
+                ctx.set_generic_type_args(dst.0, vec![(**element).clone()]);
+            }
+            _ => {}
+        }
+    } else if matches!(ty, TypeRef::Concrete(_) | TypeRef::Instantiated { .. }) {
         mark_register_from_return_type(ctx, dst.0, ty);
     }
     if matches!(plan.nodes[root.0], CopyNode::Text) { ctx.mark_text_register(dst.0); }
-    // Raw copies return above. This array copy issued an actual List object.
-    if matches!(plan.nodes[root.0], CopyNode::Array { .. }) { ctx.mark_list_register(dst.0); }
     Ok(())
 }
 

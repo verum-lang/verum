@@ -3278,6 +3278,7 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
         {
             storage.require_list_reader(reader, inputs);
         }
+        storage.plan_method_reads(flow, body)?;
         self.array_returns = returns;
         self.array_storage = storage;
         self.array_storage.check_parameters(parameters)
@@ -3306,8 +3307,14 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
         self.array_storage.enter_block(previous);
     }
 
-    pub(super) fn set_array_projection(&mut self, input: Maybe<(Reg, Maybe<ArrayResultFact>)>) {
-        self.array_storage.set_projection(input);
+    pub(super) fn set_array_projection(
+        &mut self,
+        pc: usize,
+        op: &Instruction,
+        input: Maybe<(Reg, Maybe<ArrayResultFact>)>,
+    ) -> Result<()> {
+        self.array_storage.select_projection(pc, op, input)
+            .map_err(|error| self.array_storage_error(error, Some(pc)))
     }
 
     pub(super) fn array_storage_fact(&self, register: Reg) -> Maybe<ArrayResultFact> {
@@ -3359,9 +3366,9 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
 
     /// Called by the primitive emitter after allocating exactly `count` bytes.
     pub(super) fn record_packed_byte_result(&mut self, destination: Reg, count: u64) -> Result<()> {
-        let fact = ArrayResultFact::Packed { width: 1, float: false, count };
-        self.array_storage.call_result(destination, Some(fact))
-            .map_err(|error| self.array_storage_error(error, Some(self.current_vbc_instr_idx())))
+        let pc = self.current_vbc_instr_idx();
+        self.array_storage.emitted_byte_result(pc, destination, count)
+            .map_err(|error| self.array_storage_error(error, Some(pc)))
     }
 
     /// Propagate a failure recorded by the legacy infallible set_register API.

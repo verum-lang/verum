@@ -3068,6 +3068,13 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             &vbc_func.instructions,
             &vbc_func.descriptor.params,
         )?;
+        let runtime_copies = if let Some(declaration) = field_body {
+            instruction_flow::runtime_arrays::copies(
+                declaration, &vbc_func.instructions, &flow, &mut packed_projections,
+            )?
+        } else {
+            verum_common::List::new()
+        };
         let mut copied_loans = verum_common::List::new();
         for &need in &field_reads {
             if let Some(copied) = instruction_flow::list_loans::copied(
@@ -4673,7 +4680,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             let integer_inputs = integer_word_inputs.get(&instr_idx).copied().unwrap_or_default();
             ctx.integer_word_inputs = integer_inputs.words;
             ctx.conditional_integer_inputs = integer_inputs.conditional;
-            ctx.set_array_projection(packed_projections.get(&instr_idx).copied());
+            ctx.set_array_projection(instr_idx, instr, packed_projections.get(&instr_idx).copied())?;
             use instruction_flow::callable::{consumers, Origin};
             let mut reaching_callables = smallvec::SmallVec::<[verum_vbc::FunctionId; 2]>::new();
             ctx.current_indexed_places.clear();
@@ -4978,6 +4985,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
         self.native_calls.require_list_loans(
             llvm_fn, copied_loans, ctx.array_storage.list_reader.take(),
         );
+        self.native_calls.require_runtime_arrays(llvm_fn, runtime_copies);
         self.native_calls.require_field_copies(
             llvm_fn, field_reads, field_body.is_some(), vbc_func.descriptor.id,
         );
