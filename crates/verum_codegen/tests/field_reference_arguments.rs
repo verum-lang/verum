@@ -682,3 +682,159 @@ fn indexing_and_comparing_fields_preserve_the_containing_records_argument_conven
         }
     "#);
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn packed_field_reference_updates_only_the_selected_field() {
+    check_linked_probe(
+        r#"
+        type Cell is { key: Int, value: Int };
+        fn borrow(cell: &mut Cell, left: Bool) -> (Int, &mut Int) {
+            let value = if left { &mut cell.key } else { &mut cell.value };
+            (11, value)
+        }
+        fn change(cell: &mut Cell, left: Bool) -> Int {
+            let (marker, value) = borrow(cell, left);
+            let old = *value;
+            *value = old + marker;
+            old
+        }
+        fn main() -> Int {
+            let mut cell = Cell { key: 3, value: 51 };
+            if change(&mut cell, false) != 51 { return 1; }
+            if cell.key != 3 || cell.value != 62 { return 2; }
+            if change(&mut cell, true) != 3 { return 3; }
+            if cell.key != 14 || cell.value != 62 { return 4; }
+            73
+        }
+    "#,
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn packed_field_reference_survives_a_variant_payload() {
+    check_linked_probe(
+        r#"
+        type Entry is { key: Int, value: Int };
+        type Pick is Present((Int, &mut Int)) | Absent;
+        fn select_entry(item: &mut Entry, take: Bool) -> Pick {
+            if !take { return Pick.Absent; }
+            Pick.Present((item.key, &mut item.value))
+        }
+        fn increment(item: &mut Entry, take: Bool) -> Int {
+            match select_entry(item, take) {
+                Pick.Present((key, value)) => {
+                    let prior = *value;
+                    *value = prior + key;
+                    prior
+                },
+                Pick.Absent => 0,
+            }
+        }
+        fn main() -> Int {
+            let mut item = Entry { key: 13, value: 60 };
+            if increment(&mut item, false) != 0 { return 1; }
+            if increment(&mut item, true) != 60 { return 2; }
+            if item.key != 13 { return 3; }
+            item.value
+        }
+    "#,
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn packed_field_reference_does_not_turn_copied_values_into_addresses() {
+    check_linked_probe(
+        r#"
+        type Cell is { key: Int, value: Int };
+        fn snapshot(cell: &Cell) -> (Int, Int) {
+            let alias = &cell.value;
+            (cell.key, *alias)
+        }
+        fn main() -> Int {
+            let mut cell = Cell { key: 8, value: 65 };
+            let (key, value) = snapshot(&cell);
+            cell.value = 7;
+            if key != 8 || value != 65 { return 1; }
+            key + value
+        }
+    "#,
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn packed_field_reference_keeps_a_borrowed_record_readable_beside_a_mutable_scalar() {
+    // Both tuple operands come from RefField. One consumer projects the
+    // borrowed record directly and the other writes through a scalar cell.
+    check_linked_probe(
+        r#"
+        type Reading is { code: Int, delta: Int };
+        type Catalog is { reserved: Int, reading: Reading, neighbor: Int };
+        type Cell is { key: Int, value: Int };
+        type Selection is Present((&Reading, &mut Int)) | Absent;
+        fn select_entry(catalog: &Catalog, cell: &mut Cell, take: Bool) -> Selection {
+            if !take { return Selection.Absent; }
+            Selection.Present((&catalog.reading, &mut cell.value))
+        }
+        fn update(catalog: &Catalog, cell: &mut Cell, take: Bool) -> Int {
+            match select_entry(catalog, cell, take) {
+                Selection.Present((reading, value)) => {
+                    if reading.code != 3 { return 1; }
+                    *value = *value + reading.delta;
+                    reading.delta
+                },
+                Selection.Absent => 0,
+            }
+        }
+        fn main() -> Int {
+            let catalog = Catalog {
+                reserved: 4, reading: Reading { code: 3, delta: 13 }, neighbor: 29
+            };
+            let mut cell = Cell { key: 17, value: 60 };
+            if update(&catalog, &mut cell, false) != 0 { return 2; }
+            if update(&catalog, &mut cell, true) != 13 { return 3; }
+            if cell.key != 17 || catalog.reading.delta != 13 { return 4; }
+            cell.value
+        }
+    "#,
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn packed_field_reference_uses_the_payload_argument_of_a_generic_sum() {
+    check_linked_probe(
+        r#"
+        type Reading is { code: Int, delta: Int };
+        type Catalog is { padding: Int, reading: Reading };
+        type Cell is { key: Int, value: Int };
+        type Choice<T> is Absent | Present(T);
+        fn query(catalog: &Catalog, cell: &mut Cell, take: Bool) -> Choice<(&mut Int, &Reading)> {
+            if !take { return Choice.Absent; }
+            Choice.Present((&mut cell.value, &catalog.reading))
+        }
+        fn update(catalog: &Catalog, cell: &mut Cell, take: Bool) -> Int {
+            match query(catalog, cell, take) {
+                Choice.Present((value, reading)) => {
+                    if reading.code != 5 { return 1; }
+                    let old = *value;
+                    *value = old + reading.delta;
+                    old
+                },
+                Choice.Absent => 0,
+            }
+        }
+        fn main() -> Int {
+            let catalog = Catalog { padding: 7, reading: Reading { code: 5, delta: 12 } };
+            let mut cell = Cell { key: 17, value: 61 };
+            if update(&catalog, &mut cell, false) != 0 { return 2; }
+            if update(&catalog, &mut cell, true) != 61 { return 3; }
+            if cell.key != 17 || catalog.reading.code != 5 { return 4; }
+            cell.value
+        }
+    "#,
+    );
+}

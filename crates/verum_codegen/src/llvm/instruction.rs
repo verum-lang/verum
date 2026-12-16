@@ -5849,9 +5849,23 @@ fn lower_instruction_impl<'ctx>(
             let mut values = Vec::new();
             // Collect element types from source registers for tuple type tracking
             let mut elem_types = Vec::new();
+            let cells = (0..*count)
+                .any(|i| {
+                    src_start
+                        .0
+                        .checked_add(u16::from(i))
+                        .is_some_and(|reg| ctx.tracks_field_reference(reg))
+                })
+                .then(|| returned_tuple_cells(ctx, instr))
+                .flatten();
             for i in 0..*count {
                 let src_reg = src_start.0 + i as u16;
-                let reg_val = as_i64(ctx, ctx.get_register(src_reg)?, "reg_val")?;
+                let value = if cells.as_ref().is_some_and(|positions| positions.contains(&i)) {
+                    reference_slot_operand(ctx, src_reg)?
+                } else {
+                    ctx.get_register(src_reg)?
+                };
+                let reg_val = as_i64(ctx, value, "reg_val")?;
                 values.push(reg_val);
                 // Infer element type from register marks
                 let elem_type = if ctx.is_list_register(src_reg) {
@@ -11250,6 +11264,115 @@ fn field_address_or_value<'ctx>(
     ctx.builder()
         .build_select(present, address, raw, name)
         .or_llvm_err()
+}
+
+/// Select the tuple's actual destination before consuming any field-address
+/// sidecar. A local tuple with the same arity as the result is not evidence.
+/// Only follow one bounded normal path from this Pack into the return word,
+/// optionally through a single payload field of a returned sum.
+fn returned_tuple_cells(
+    ctx: &FunctionContext<'_, '_>,
+    pack: &Instruction,
+) -> verum_common::Maybe<verum_common::Set<u8>> {
+    use verum_vbc::{
+        instruction::Instruction as I,
+        types::{TypeKind, VariantKind},
+    };
+    let I::Pack { dst, count, .. } = pack else {
+        return None;
+    };
+    let function = ctx.vbc_body()?;
+    let body = function.instructions.as_deref()?;
+    let mut pc = ctx.current_vbc_instr_idx();
+    if body.get(pc)? != pack {
+        return None;
+    }
+    let mut live = *dst;
+    let mut payload = None;
+    pc += 1;
+    let mut remaining = 64usize;
+    loop {
+        remaining = remaining.checked_sub(1)?;
+        match body.get(pc)? {
+            I::Ret { value } if *value == live => break,
+            I::Mov { dst, src } if *src == live => live = *dst,
+            I::SetVariantData {
+                value,
+                variant,
+                field,
+            } if *value == live && *variant != live && payload.is_none() => {
+                payload = Some(*field as usize);
+                live = *variant;
+            }
+            I::DropTyped { src, type_ref }
+                if *src != live && verum_vbc::drop_plan::has_trivial_cleanup(type_ref) => {}
+            I::TryEnd | I::Nop => {}
+            I::Jmp { offset } if *offset > 0 => {
+                pc = pc.checked_add(*offset as usize)?;
+                continue;
+            }
+            _ => return None,
+        }
+        pc += 1;
+    }
+
+    let classify = |ty: &TypeRef| {
+        let TypeRef::Tuple(fields) = ty else {
+            return None;
+        };
+        if fields.len() != usize::from(*count) {
+            return None;
+        }
+        let mut cells = verum_common::Set::new();
+        for (index, field) in fields.iter().enumerate() {
+            // Only established scalar and callable argument conventions select
+            // the cell. A generic parameter must be specialized first.
+            if type_uses_cell_address(field)
+                || matches!(field, TypeRef::Reference { inner, .. }
+                    if matches!(inner.as_ref(), TypeRef::Function { .. }))
+            {
+                cells.insert(index as u8);
+            }
+        }
+        Some(cells)
+    };
+
+    let result = function.semantic_return.as_ref()?;
+    let Some(index) = payload else {
+        return classify(result);
+    };
+    let (owner, args) = match result {
+        TypeRef::Concrete(id) => (*id, &[][..]),
+        TypeRef::Instantiated { base, args } => (*base, args.as_slice()),
+        _ => return None,
+    };
+    let declaration = ctx.vbc_module()?.get_type(owner)?;
+    if declaration.kind != TypeKind::Sum
+        || declaration.type_params.len() != args.len()
+        || declaration.variants.len() > 64
+    {
+        return None;
+    }
+    let substitution = verum_vbc::mono::TypeSubstitution::new(&declaration.type_params, args);
+    let mut agreed = None;
+    for variant in &declaration.variants {
+        // SetVariantData carries a field position but no constructor tag.
+        // Every constructor with that position must agree on its carrier.
+        if variant.kind == VariantKind::Tuple && usize::from(variant.arity) != variant.fields.len()
+        {
+            return None;
+        }
+        let Some(field) = variant.fields.get(index) else {
+            continue;
+        };
+        let ty = substitution.apply(field.declaration_type.as_ref()?).ok()?;
+        let cells = classify(&ty)?;
+        if agreed.as_ref().is_some_and(|prior| prior != &cells) {
+            return None;
+        }
+        agreed = Some(cells);
+    }
+    agreed
 }
 
 /// Mutable memory operations need the selected field cell even when the
