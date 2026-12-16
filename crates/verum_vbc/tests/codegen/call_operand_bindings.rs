@@ -247,3 +247,35 @@ fn a_callback_can_supply_the_receiver_after_its_first_projected_parameter() {
         }
     }
 }
+
+#[test]
+fn positional_result_demands_require_the_selected_owner_and_unique_type() {
+    let ast = verum_fast_parser::Parser::new(
+        "module operand; type Packet<A,B> is Empty | Pair(B,A); type Other<A,B> is Empty | Pair(B,A);",
+    ).parse_module().unwrap();
+    let mut cg = VbcCodegen::with_config(CodegenConfig::new("operand"));
+    cg.collect_unit_declarations(&[&ast]).unwrap();
+    cg.ctx.function_return_declaration = Some(
+        cg.semantic_type_in_current_scope("Packet<Int,Bool>")
+            .unwrap(),
+    );
+    let demands = |text: &str| {
+        let expression = verum_fast_parser::Parser::new(text).parse_expr().unwrap();
+        let ExprKind::Block(block) = &expression.kind else {
+            panic!("expected block")
+        };
+        cg.result_binding_statements(block, ResultDemand::CallableReturn)
+            .unwrap_or_default()
+    };
+    let result = demands("{ let mut x = make(); let y = make(); Packet.Pair(x,y) }");
+    assert_eq!(result.get(&0), Some(&TypeRef::Concrete(TypeId::BOOL)));
+    assert_eq!(result.get(&1), Some(&TypeRef::Concrete(TypeId::INT)));
+    for tail in [
+        "{ let x = make(); Packet.Pair(x,x) }",
+        "{ let x = make(); Other.Pair(x,true) }",
+        "{ let x = make(); Packet.Pair(x) }",
+        "{ let x = make(); let Packet = value; Packet.Pair(x,true) }",
+    ] {
+        assert!(demands(tail).is_empty(), "{tail}");
+    }
+}

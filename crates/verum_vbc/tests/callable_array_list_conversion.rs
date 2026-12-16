@@ -236,3 +236,39 @@ fn empty_list_infers_its_receiver_from_the_selected_method_arguments() {
         assert_eq!(vm.execute_function(entry).unwrap().as_i64(), 42);
     }
 }
+
+#[test]
+fn returned_sum_payload_types_a_fresh_list_before_loop_entry() {
+    let module = declared_list::compile_consumer(
+        r#"
+        module consumer;
+        mount core.collections.list.List;
+        mount core.base.maybe.Maybe;
+        fn collect(enabled: Bool) -> Maybe<List<Int>> {
+            match enabled {
+                true => {
+                    let mut values = List.new();
+                    let mut i = 20;
+                    while i < 22 {
+                        values.push(i);
+                        i = i + 1;
+                    }
+                    Maybe.Some(values)
+                },
+                false => Maybe.None,
+            }
+        }
+        fn probe() -> Int {
+            match collect(true) {
+                Maybe.Some(xs) => xs[0] + xs[1],
+                Maybe.None => 0,
+            }
+        }
+    "#,
+    );
+    for module in declared_list::source_and_wire(module) {
+        let entry = module.find_function_by_name("consumer.probe").unwrap();
+        let mut vm = Interpreter::try_new_validated(Arc::new(module)).unwrap();
+        assert_eq!(vm.execute_function(entry).unwrap().as_i64(), 41);
+    }
+}

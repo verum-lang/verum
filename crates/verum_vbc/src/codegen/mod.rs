@@ -21028,7 +21028,7 @@ impl VbcCodegen {
             _ if demand.is_callable_return() => (tail, self.ctx.function_return_declaration.as_ref()?),
             _ => return None,
         };
-        let mut names = self.result_local_declarations(value, expected)?;
+        let mut names = self.result_local_declarations(block, value, expected)?;
         let mut bindings = verum_common::Map::new();
         for (index, stmt) in block.stmts.iter().enumerate().rev() {
             if names.is_empty() { break; }

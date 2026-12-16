@@ -126,17 +126,54 @@ impl VbcCodegen {
         demands
     }
 
-    /// A returned record constrains a local only through its own field.
+    /// A returned constructor constrains a local only through its own field.
     /// Two incompatible demands on one binding supply no usable context.
     pub(super) fn result_local_declarations<'a>(
-        &self, value: &'a Expr, expected: &TypeRef,
+        &self, block: &verum_ast::Block, value: &'a Expr, expected: &TypeRef,
     ) -> Option<verum_common::Map<&'a str, Option<TypeRef>>> {
         let mut names = verum_common::Map::new();
         if let Some(name) = Self::named_place_binding(value) {
             names.insert(name, Some(expected.clone()));
             return Some(names);
         }
-        let ExprKind::Record { path, fields, .. } = &Self::normalized_place(value).kind else { return None };
+        let mut constrain = |name: &'a str, ty: TypeRef| {
+            let slot = names.entry(name).or_insert_with(|| Some(ty.clone()));
+            if slot.as_ref() != Some(&ty) { *slot = None; }
+        };
+        let value = Self::normalized_place(value);
+        if let ExprKind::MethodCall { receiver, method, type_args, args } = &value.kind {
+            // This scan precedes local binding. A value shadow in the block
+            // must prevent a same-spelled nominal from supplying a payload.
+            use verum_ast::StmtKind;
+            let qualifier = Self::named_place_binding(receiver)?;
+            if !type_args.is_empty() || args.is_empty() || self.is_value_receiver_binding(qualifier)
+                || block.stmts.iter().any(|stmt| match &stmt.kind {
+                    StmtKind::Let { pattern, .. } | StmtKind::LetElse { pattern, .. } =>
+                        pattern.binds_name(qualifier) && self.should_compile_stmt(stmt),
+                    _ => false,
+                })
+            {
+                return None;
+            }
+            let result = self.expand_declared_alias(expected.clone())?;
+            let owner = self.type_by_id(result.base_type_id()?)?;
+            if owner.kind != TypeKind::Sum || self.nominal_type_id(qualifier)? != owner.id {
+                return None;
+            }
+            let variant = self.scrutinee_variant(owner, method.as_str())?;
+            if variant.kind != crate::types::VariantKind::Tuple
+                || usize::from(variant.arity) != args.len() || variant.fields.len() != args.len()
+            {
+                return None;
+            }
+            for (index, argument) in args.iter().enumerate() {
+                if let Some(name) = Self::named_place_binding(argument) {
+                    constrain(name, self.projected_variant_field(&result, variant.tag, index as u32)?);
+                }
+            }
+            return Some(names);
+        }
+        let ExprKind::Record { path, fields, .. } = &value.kind else { return None };
         let result = self.expand_declared_alias(expected.clone())?;
         let declared = self.path_type_in_current_scope(path)?;
         let owner = self.type_by_id(result.base_type_id()?)?;
@@ -154,8 +191,7 @@ impl VbcCodegen {
                 self.ctx.strings.get(member.name.0 as usize).is_some_and(|n| n == field.name.as_str()))
             else { continue };
             let Some(ty) = self.declared_field_at(&result, ordinal).filter(|ty| self.declared_type_in_scope(ty)) else { continue };
-            let slot = names.entry(name).or_insert_with(|| Some(ty.clone()));
-            if slot.as_ref() != Some(&ty) { *slot = None; }
+            constrain(name, ty);
         }
         Some(names)
     }
