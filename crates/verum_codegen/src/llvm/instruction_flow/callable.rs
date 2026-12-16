@@ -172,6 +172,7 @@ fn transfer(
         | I::UnaryI { dst, .. }
         | I::UnaryF { dst, .. }
         | I::GetF { dst, .. }
+        | I::TypeResource { dst, .. }
         | I::GetTag { dst, .. }
         | I::GetVariantData { dst, .. }
         | I::MakeVariant { dst, .. }
@@ -195,7 +196,13 @@ fn transfer(
         }
         I::Call { dst, args, .. } | I::CallG { dst, args, .. } | I::CallM { dst, args, .. }
         | I::CallClosure { dst, args, .. } | I::CallClosureTyped { dst, args, .. } => {
-            release_aliases(facts, args.iter());
+            // Method witnesses don't consume anything, but the following
+            // call can take ownership through either a receiver or an argument.
+            let receiver = match instruction {
+                I::CallM { receiver, .. } => Some(*receiver),
+                _ => None,
+            };
+            release_aliases(facts, receiver.into_iter().chain(args.iter()));
             facts.remove(dst);
             facts.retain(|slot, _| !exposed.contains(slot));
         }
@@ -214,7 +221,11 @@ fn transfer(
             release_aliases(facts, std::iter::once(*val));
             facts.retain(|slot, _| !exposed.contains(slot));
         }
-        I::SetCallWitness { .. } | I::Nop
+        // These bind type information for the following method call. They
+        // never publish, overwrite or consume the live callable in a loop.
+        // The exceptional edge of an assertion still receives no facts.
+        I::BindMethodReceiver { .. } | I::BindProtocolReceiver { .. }
+        | I::SetCallWitness { .. } | I::Assert { .. } | I::Nop
         | I::Jmp { .. }
         | I::JmpIf { .. }
         | I::JmpNot { .. }

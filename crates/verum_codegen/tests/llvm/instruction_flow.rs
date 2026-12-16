@@ -8,6 +8,128 @@ fn flow(instructions: &[I]) -> crate::llvm::Result<InstructionFlow> {
 }
 
 #[test]
+fn callable_flow_retains_loop_inputs_across_receiver_witnesses_only_while_live() {
+    use super::callable::Origin;
+    use verum_vbc::{TypeId, TypeRef, instruction::RegRange};
+    let int = TypeRef::Concrete(TypeId::INT);
+    let signature = TypeRef::Function {
+        params: vec![int.clone()],
+        return_type: Box::new(TypeRef::Concrete(TypeId::BOOL)),
+        is_async: false,
+        contexts: Default::default(),
+    };
+    let module = VbcModule::new("callback_loop".into());
+    let observe = |body: &[I]| {
+        let graph = flow(body).unwrap();
+        let origins = graph
+            .callable_inputs(&module, body, &[(Reg(1), 0)], &[])
+            .unwrap();
+        origins.get(&(4, Reg(1))).cloned()
+    };
+    // A loop calls an unrelated method using a pending receiver declaration.
+    // The comparator is neither an argument nor the receiver of that call.
+    let body = [
+        I::BindMethodReceiver {
+            type_ref: int.clone(),
+        },
+        I::CallM {
+            dst: Reg(2),
+            receiver: Reg(0),
+            method_id: 1,
+            args: RegRange::new(Reg(3), 0),
+        },
+        I::TypeResource {
+            dst: Reg(5),
+            type_ref: signature.clone(),
+        },
+        I::Assert {
+            cond: Reg(6),
+            message_id: 0,
+        },
+        I::CallClosureTyped {
+            dst: Reg(4),
+            closure: Reg(1),
+            args: RegRange::new(Reg(2), 1),
+            type_ref: signature.clone(),
+        },
+        I::JmpIf {
+            cond: Reg(4),
+            offset: -5,
+        },
+        I::RetV,
+    ];
+    for binding in [
+        body[0].clone(),
+        I::BindProtocolReceiver {
+            receiver: int.clone(),
+            application: int.clone(),
+        },
+        I::SetCallWitness {
+            type_args: vec![int.clone()],
+        },
+    ] {
+        let mut changed = body.clone();
+        changed[0] = binding;
+        assert_eq!(observe(&changed).unwrap().as_slice(), &[Origin::Input(1)]);
+    }
+    for (pc, op) in [
+        (
+            1,
+            I::CallM {
+                dst: Reg(1),
+                receiver: Reg(0),
+                method_id: 1,
+                args: RegRange::new(Reg(3), 0),
+            },
+        ),
+        (
+            1,
+            I::CallM {
+                dst: Reg(2),
+                receiver: Reg(1),
+                method_id: 1,
+                args: RegRange::new(Reg(3), 0),
+            },
+        ),
+        (
+            1,
+            I::CallM {
+                dst: Reg(2),
+                receiver: Reg(0),
+                method_id: 1,
+                args: RegRange::new(Reg(1), 1),
+            },
+        ),
+        (
+            2,
+            I::TypeResource {
+                dst: Reg(1),
+                type_ref: signature.clone(),
+            },
+        ),
+        (
+            3,
+            I::DropTyped {
+                src: Reg(1),
+                type_ref: signature,
+            },
+        ),
+        (
+            3,
+            I::RefLocal {
+                dst: Reg(5),
+                src: Reg(1),
+            },
+        ),
+        (3, I::TryBegin { handler_offset: 1 }),
+    ] {
+        let mut changed = body.clone();
+        changed[pc] = op;
+        assert!(observe(&changed).is_none(), "mutation at {pc}");
+    }
+}
+
+#[test]
 fn a_terminal_instruction_has_no_normal_successor() {
     for terminal in [
         I::RetV,
