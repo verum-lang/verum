@@ -3276,6 +3276,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                 }
             }
         }
+        let scalar_inputs = flow.scalar_inputs(vbc_module, &vbc_func.instructions, &word_params)?;
         let integer_word_inputs = flow.integer_word_inputs(
             vbc_module, &vbc_func.instructions, word_params, wide_parameters, &wide_int_regs,
         )?;
@@ -4693,6 +4694,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                 continue;
             }
 
+            ctx.scalar_input = scalar_inputs.get(&instr_idx).copied();
             let integer_inputs = integer_word_inputs.get(&instr_idx).copied().unwrap_or_default();
             ctx.integer_word_inputs = integer_inputs.words;
             ctx.conditional_integer_inputs = integer_inputs.conditional;

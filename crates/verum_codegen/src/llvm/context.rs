@@ -305,6 +305,8 @@ pub struct FunctionContext<'a, 'ctx> {
     /// single-slot-per-register invariant the uniform-i64 model pins,
     /// widened to 16 bytes only where the pre-scan proves it is needed.
     wide_int_registers: std::collections::HashSet<u16>,
+    /// Class shared by all reaching values of the current scalar operands.
+    pub(super) scalar_input: Maybe<super::vbc_lowering::instruction_flow::scalars::ScalarClass>,
     /// Machine-word operands proven on every incoming edge at the current operation.
     pub(super) integer_word_inputs: [Maybe<Reg>; 2],
     pub(super) conditional_integer_inputs: [Maybe<Reg>; 2],
@@ -936,6 +938,7 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
             addressed_scalars: Map::new(),
             alloca_register_types: HashMap::new(),
             wide_int_registers: std::collections::HashSet::new(),
+            scalar_input: None,
             integer_word_inputs: [None; 2],
             conditional_integer_inputs: [None; 2],
             integer_width_flags: Map::new(),
@@ -1078,6 +1081,7 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
             addressed_scalars: Map::new(),
             alloca_register_types: HashMap::new(),
             wide_int_registers: std::collections::HashSet::new(),
+            scalar_input: None,
             integer_word_inputs: [None; 2],
             conditional_integer_inputs: [None; 2],
             integer_width_flags: Map::new(),

@@ -11,7 +11,9 @@ use verum_llvm::{
     values::AnyValue,
 };
 use verum_vbc::{
-    bytecode::{decode_instructions, encode_instruction},
+    bytecode::{
+        decode_instructions, encode_instructions_with_fixup, jump_offsets_to_instr_indices,
+    },
     codegen::VbcCodegen,
     deserialize::deserialize_module,
     encoding::encode_reg,
@@ -24,24 +26,20 @@ use verum_vbc::{
     value::Value,
 };
 
+#[cfg(target_os = "macos")]
+#[allow(dead_code)]
+#[path = "support/source_image.rs"]
+mod source_image;
+#[allow(dead_code)]
+#[path = "../../verum_vbc/tests/support/stdlib_client.rs"]
+mod stdlib_client;
+
 fn probe(op: MathSubOpcode, wide: bool, preserve: bool) -> VbcModule {
-    let mut module = VbcModule::new("float_classification".into());
-    let mut function = FunctionDescriptor::new(module.intern_string("probe"));
-    function.params.push(ParamDescriptor {
-        type_ref: TypeRef::Concrete(TypeId::FLOAT),
-        ..Default::default()
-    });
-    function.return_type = TypeRef::Concrete(if preserve {
-        TypeId::FLOAT
-    } else {
-        TypeId::BOOL
-    });
     let (src, dst) = if wide {
         (Reg(257), Reg(270))
     } else {
         (Reg(0), Reg(1))
     };
-    function.register_count = dst.0 + 1;
     let mut operands = List::new().into();
     encode_reg(dst, &mut operands);
     encode_reg(src, &mut operands);
@@ -59,15 +57,32 @@ fn probe(op: MathSubOpcode, wide: bool, preserve: bool) -> VbcModule {
     body.push(Instruction::Ret {
         value: if preserve { src } else { dst },
     });
-    for instruction in &body {
-        encode_instruction(instruction, &mut module.bytecode);
-    }
+    let result = if preserve {
+        TypeId::FLOAT
+    } else {
+        TypeId::BOOL
+    };
+    scalar_probe(result, dst.0 + 1, &body)
+}
+
+fn scalar_probe(result: TypeId, registers: u16, body: &[Instruction]) -> VbcModule {
+    let mut module = VbcModule::new("float_classification".into());
+    let mut function = FunctionDescriptor::new(module.intern_string("probe"));
+    function.params.push(ParamDescriptor {
+        type_ref: TypeRef::Concrete(TypeId::FLOAT),
+        ..Default::default()
+    });
+    function.return_type = TypeRef::Concrete(result);
+    function.register_count = registers;
+    encode_instructions_with_fixup(body, &mut module.bytecode);
     function.bytecode_length = module.bytecode.len() as u32;
     module.add_function(function);
     let mut wire =
         deserialize_module(&serialize_module(&module).expect("serialize")).expect("reload");
     validate_module(&wire).expect("valid VBC carrier and opcode");
-    wire.functions[0].instructions = Some(decode_instructions(&wire.bytecode).expect("decode"));
+    let mut code = decode_instructions(&wire.bytecode).expect("decode");
+    jump_offsets_to_instr_indices(&mut code);
+    wire.functions[0].instructions = Some(code);
     wire
 }
 
@@ -366,4 +381,191 @@ fn scalar_inequality_is_true_for_either_nan_operand() {
             assert_eq!(unsafe { native.call(a, b) }, a != b, "native {a} != {b}");
         }
     });
+}
+
+// The allocator may reuse slots after both ends of a move have died.
+// A later floating multiply uses r2 and defines r4. Neither fact makes
+// the earlier integer in r1 (via the old move) or r4 into a Float.
+#[test]
+fn dynamic_conversions_follow_the_current_definition_of_a_reused_slot() {
+    use verum_vbc::instruction::{BinaryFloatOp, Instruction as I};
+
+    let body = [
+        I::LoadI {
+            dst: Reg(1),
+            value: 0,
+        },
+        I::Mov {
+            dst: Reg(2),
+            src: Reg(1),
+        },
+        I::LoadI {
+            dst: Reg(1),
+            value: 1022,
+        },
+        I::CvtToI {
+            dst: Reg(3),
+            src: Reg(1),
+        },
+        I::LoadI {
+            dst: Reg(4),
+            value: 8,
+        },
+        I::CvtToF {
+            dst: Reg(2),
+            src: Reg(4),
+        },
+        I::BinaryF {
+            op: BinaryFloatOp::Mul,
+            dst: Reg(4),
+            a: Reg(0),
+            b: Reg(2),
+        },
+        I::CvtToF {
+            dst: Reg(5),
+            src: Reg(3),
+        },
+        I::BinaryF {
+            op: BinaryFloatOp::Add,
+            dst: Reg(6),
+            a: Reg(4),
+            b: Reg(5),
+        },
+        I::CvtToI {
+            dst: Reg(7),
+            src: Reg(6),
+        },
+        I::Ret { value: Reg(7) },
+    ];
+    // trunc(x * 8 + 1022), including genuine floating conversion and saturation.
+    check_dynamic_conversions(
+        scalar_probe(TypeId::INT, 8, &body),
+        &[
+            (0.0, 1022),
+            (1.875, 1037),
+            (-128.3125, -4),
+            (f64::NAN, 0),
+            (f64::INFINITY, i64::MAX),
+            (f64::NEG_INFINITY, i64::MIN),
+        ],
+    );
+}
+
+#[test]
+fn a_literal_and_an_integer_sum_merge_before_a_float_conversion() {
+    use verum_vbc::instruction::{BinaryFloatOp, BinaryIntOp, CompareOp, Instruction as I};
+
+    // Both paths produce integers in r3. Only the subsequent multiplication
+    // reuses r3 for a float. Losing a class at the join can break both paths.
+    let body = [
+        I::LoadF {
+            dst: Reg(1),
+            value: 0.0,
+        },
+        I::CmpF {
+            op: CompareOp::Lt,
+            dst: Reg(2),
+            a: Reg(0),
+            b: Reg(1),
+        },
+        I::JmpIf {
+            cond: Reg(2),
+            offset: 3,
+        },
+        I::LoadI {
+            dst: Reg(3),
+            value: 8,
+        },
+        I::Jmp { offset: 4 },
+        I::LoadI {
+            dst: Reg(4),
+            value: 5,
+        },
+        I::LoadI {
+            dst: Reg(5),
+            value: 7,
+        },
+        I::BinaryI {
+            op: BinaryIntOp::Add,
+            dst: Reg(3),
+            a: Reg(4),
+            b: Reg(5),
+        },
+        I::CvtToF {
+            dst: Reg(6),
+            src: Reg(3),
+        },
+        I::BinaryF {
+            op: BinaryFloatOp::Mul,
+            dst: Reg(3),
+            a: Reg(0),
+            b: Reg(6),
+        },
+        I::CvtToI {
+            dst: Reg(7),
+            src: Reg(3),
+        },
+        I::Ret { value: Reg(7) },
+    ];
+    check_dynamic_conversions(
+        scalar_probe(TypeId::INT, 8, &body),
+        &[(2.0, 16), (-2.0, -24)],
+    );
+}
+
+fn check_dynamic_conversions(module: VbcModule, cases: &[(f64, i64)]) {
+    let id = module.find_function_by_name("probe").unwrap();
+    let mut vm = Interpreter::try_new_validated(Arc::new(module.clone())).unwrap();
+    with_native(&module, |engine| {
+        // SAFETY: scalar_probe declares exactly (Float) -> Int for this image.
+        let native =
+            unsafe { engine.get_function::<unsafe extern "C" fn(f64) -> i64>("probe") }.unwrap();
+        for &(x, expected) in cases {
+            let interpreted = vm
+                .execute_function_with_args(id, &[Value::from_f64(x)])
+                .unwrap();
+            assert_eq!(interpreted.try_as_i64(), Some(expected), "VM {x:?}");
+            // SAFETY: native is the checked scalar function and the engine is live.
+            assert_eq!(unsafe { native.call(x) }, expected, "native {x:?}");
+        }
+    });
+}
+
+#[test]
+fn ldexp_preserves_significands_across_exponent_and_normalization_casts() {
+    let client = r#"
+        mount core.math.ieee754.ldexp;
+        mount core.intrinsics.conversion.{f64_to_bits, f64_from_bits};
+
+        fn scaled(bits: UInt64, shift: Int) -> UInt64 {
+            f64_to_bits(ldexp(f64_from_bits(bits), shift))
+        }
+
+        fn main() -> Int {
+            // The reduced polynomial from exp(-1) needs only an exponent decrement.
+            if scaled(0x3fe78b563529dc8a_u64, -1) != 0x3fd78b563529dc8a_u64 { return 1; }
+            if scaled(0xbfd78b563529dc8a_u64, 1) != 0xbfe78b563529dc8a_u64 { return 2; }
+            // Minimum subnormal times 2^52 is exactly the minimum normal.
+            if scaled(1_u64, 52) != 0x0010000000000000_u64 { return 3; }
+            if scaled(0x0010000000000000_u64, -1) != 0x0008000000000000_u64 { return 4; }
+            if scaled(0x8000000000000000_u64, 53) != 0x8000000000000000_u64 { return 5; }
+            73
+        }
+    "#;
+    let module = stdlib_client::module(
+        "intrinsics/conversion.vr f64_to_bits f64_from_bits\n\
+         math/constants.vr INFINITY NEG_INFINITY\n\
+         math/ieee754.vr is_zero is_nan is_infinite signbit ldexp",
+        client,
+    );
+    let wire =
+        verum_vbc::deserialize::deserialize_module_validated(&serialize_module(&module).unwrap())
+            .unwrap();
+    for image in [module, wire.clone()] {
+        let id = image.find_function_by_name("main").unwrap();
+        let mut vm = Interpreter::try_new_validated(Arc::new(image)).unwrap();
+        assert_eq!(vm.execute_function(id).unwrap().try_as_i64(), Some(73));
+    }
+    #[cfg(target_os = "macos")]
+    source_image::run_module(wire, |_| {});
 }

@@ -27,6 +27,8 @@ pub(in crate::llvm) mod byte_lists;
 pub(in crate::llvm) mod foreign;
 #[path = "instruction_flow/integer.rs"]
 mod integer;
+#[path = "instruction_flow/scalars.rs"]
+pub(in crate::llvm) mod scalars;
 #[path = "instruction_flow/type_tests.rs"]
 pub(super) mod type_tests;
 

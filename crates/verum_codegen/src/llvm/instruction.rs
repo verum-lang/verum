@@ -2466,11 +2466,14 @@ fn legacy_cvt_passthru() -> bool {
 /// ONE authority (T0104 Leg-A) for "does this scalar register currently hold a
 /// float?" at AOT. Tier-0 dispatches polymorphic scalar ops on the runtime
 /// NaN-box tag; AOT registers are unboxed i64/f64 with side-table class marks,
-/// so we stand in for the tag with: the LLVM value is a `FloatValue`, OR the
-/// register carries a float class-mark, OR the VBC pre-scan flagged it as a
-/// float operand. Every dynamic scalar lowering (CvtToI / CvtToF / the Poly*
+/// so a proven reaching value takes precedence over both the physical slot
+/// type and any function-wide pre-scan hints. With no proof, keep the
+/// existing classification. Dynamic lowering (CvtToI / CvtToF / the Poly*
 /// family) consults this single predicate — no ad-hoc per-site float checks.
 fn scalar_reg_is_float(ctx: &FunctionContext<'_, '_>, reg: u16, val: BasicValueEnum<'_>) -> bool {
+    if let Some(class) = ctx.scalar_input {
+        return class == super::vbc_lowering::instruction_flow::scalars::ScalarClass::Float;
+    }
     matches!(val, BasicValueEnum::FloatValue(_))
         || ctx.is_float_register(reg)
         || ctx.is_prescan_float_register(reg)
@@ -3088,9 +3091,12 @@ fn lower_instruction_impl<'ctx>(
             // (e.g. a slice-length add); dispatching float there yields a float that
             // crashes a downstream int consumer (RefSlice len, :23621). Promote both
             // to f64, do the float op, re-mark dst float. UDiv/UMod fall through.
-            let a_float = matches!(va, BasicValueEnum::FloatValue(_)) || ctx.is_float_register(a.0);
-            let b_float = matches!(vb, BasicValueEnum::FloatValue(_)) || ctx.is_float_register(b.0);
-            if a_float || b_float {
+            let float_inputs = match ctx.scalar_input {
+                Some(class) => class == super::vbc_lowering::instruction_flow::scalars::ScalarClass::Float,
+                None => matches!(va, BasicValueEnum::FloatValue(_)) || ctx.is_float_register(a.0)
+                    || matches!(vb, BasicValueEnum::FloatValue(_)) || ctx.is_float_register(b.0),
+            };
+            if float_inputs {
                 let fl = as_f64(ctx, va, "binaryi_flhs")?;
                 let fr = as_f64(ctx, vb, "binaryi_frhs")?;
                 let fresult = match op {
