@@ -68,17 +68,31 @@ impl VbcCodegen {
         literal: &verum_ast::ArrayExpr,
     ) -> super::CodegenResult<Reg> {
         use super::error::CodegenOptionExt;
+        use crate::array_storage::ArrayResultFact;
         use verum_ast::ArrayExpr;
 
         let result = self.ctx.alloc_temp();
         match literal {
             ArrayExpr::Repeat { value, .. } => {
+                // The extent is evaluated before the seed. Only an unexposed
+                // temporary keeps its integer value across a call in the seed.
+                let extent = self.ctx.array_result_facts.get(count);
                 let seed = self.compile_expr(value)?.or_internal("packed array seed has no value")?;
+                if let Some(fact @ ArrayResultFact::Integer(_)) = extent
+                    && self.ctx.array_result_facts.get(count).is_none()
+                    && !self.ctx.registers.is_local_register(count)
+                    && !self.ctx.registers.is_referent_pinned(count)
+                {
+                    self.ctx.array_result_facts.record_selected_result(count, fact);
+                }
                 self.emit_packed_broadcast(result, count, seed, packed.format())?;
                 self.ctx.free_temp(seed);
             }
             ArrayExpr::List(elements) => {
                 self.emit_zeroed_packed_allocation(result, count, packed);
+                // This fresh buffer is private to the initializer. Element
+                // expressions can call arbitrary code, but cannot replace it.
+                let storage = self.ctx.array_result_facts.get(result);
                 let width = (packed.width != 1).then_some(packed.width as u8);
                 for (position, element) in elements.iter().enumerate() {
                     let value = self.compile_expr(element)?.or_internal("packed array element has no value")?;
@@ -87,6 +101,9 @@ impl VbcCodegen {
                     self.emit_packed_store(result, index, value, width);
                     self.ctx.free_temp(index);
                     self.ctx.free_temp(value);
+                }
+                if let Some(fact @ ArrayResultFact::Packed { .. }) = storage {
+                    self.ctx.array_result_facts.record_selected_result(result, fact);
                 }
             }
         }
@@ -141,6 +158,13 @@ impl VbcCodegen {
         let more = self.ctx.alloc_temp();
         self.ctx.emit(Instruction::LoadI { dst: index, value: 0 });
         self.emit_packed_allocation(dst, count, index, Some(format));
+        // The generated loop has no calls or external entries. Every path,
+        // including the zero-length exit, retains the allocation just emitted.
+        // It writes only the fresh payload and the two private loop registers.
+        // Ordinary control flow continues to discard unproved storage facts.
+        let mut invariant = std::mem::take(&mut self.ctx.array_result_facts);
+        invariant.forget(index);
+        invariant.forget(more);
         let next = self.ctx.new_label("broadcast_lane");
         let done = self.ctx.new_label("broadcast_end");
         self.ctx.define_label(&next);
@@ -150,6 +174,7 @@ impl VbcCodegen {
         self.ctx.emit(Instruction::UnaryI { dst: index, src: index, op: crate::instruction::UnaryIntOp::Inc });
         self.ctx.emit_backward_jump(&next, |offset| Instruction::Jmp { offset })?;
         self.ctx.define_label(&done);
+        self.ctx.array_result_facts = invariant;
         self.ctx.free_temp(more);
         self.ctx.free_temp(index);
         Ok(())

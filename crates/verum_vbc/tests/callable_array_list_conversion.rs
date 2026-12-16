@@ -8,9 +8,10 @@ mod declared_list;
 use std::sync::Arc;
 use verum_fast_parser::Parser;
 use verum_vbc::codegen::{CodegenConfig, VbcCodegen};
-use verum_vbc::interpreter::Interpreter;
+use verum_vbc::interpreter::{Interpreter, InterpreterError, InterpreterResult};
+use verum_vbc::Value;
 
-fn runs(source: &str) {
+fn execute(source: &str) -> InterpreterResult<Value> {
     let ast = Parser::new(source).parse_module().expect("source grammar");
     let module = VbcCodegen::with_config(CodegenConfig::new("array_list_returns"))
         .compile_module(&ast).expect("source lowering");
@@ -19,8 +20,11 @@ fn runs(source: &str) {
     let entry = module.functions.iter().find(|function| module.get_string(function.name)
         .is_some_and(|name| name == "probe" || name.ends_with(".probe")))
         .expect("declared probe").id;
-    let actual = Interpreter::new(Arc::new(module)).execute_function(entry)
-        .expect("declared List supports indexing, length and growth");
+    Interpreter::try_new_validated(Arc::new(module))?.execute_function(entry)
+}
+
+fn runs(source: &str) {
+    let actual = execute(source).expect("declared List supports indexing, length and growth");
     assert_eq!(actual.as_i64(), 1);
 }
 
@@ -71,6 +75,77 @@ fn probe() -> Int { let mut xs = make(); xs.push(3.75);
     assert_eq(xs.len(), 3); assert_eq(xs[0], 1.25); assert_eq(xs[1], -2.5);
     assert_eq(xs[2], 3.75); 1 }
 "#);
+}
+
+#[test]
+fn float32_broadcast_converts_on_empty_and_nonempty_return_paths() {
+    runs(r#"
+fn make(empty: Bool) -> List<Float32> {
+    if empty { let zero: [Float32; 0] = [1.5; 0]; return zero; }
+    let filled: [Float32; 2] = [-2.25; 2];
+    filled
+}
+fn probe() -> Int {
+    let mut empty = make(true);
+    empty.push(3.75);
+    assert_eq(empty.len(), 1);
+    assert_eq(empty[0], 3.75);
+    let mut filled = make(false);
+    filled.push(4.5);
+    assert_eq(filled.len(), 3);
+    assert_eq(filled[0], -2.25);
+    assert_eq(filled[1], -2.25);
+    assert_eq(filled[2], 4.5);
+    1
+}
+"#);
+}
+
+#[test]
+fn packed_initializers_retain_only_their_private_storage_across_calls() {
+    runs(r#"
+fn seed() -> Int16 { -42 }
+fn repeated() -> List<Int16> {
+    let values: [Int16; 2] = [seed(); 2];
+    let other: [Float; 3] = [0.5; 3];
+    values
+}
+fn listed() -> List<Int16> {
+    let values: [Int16; 2] = [seed(), seed()];
+    values
+}
+fn probe() -> Int {
+    let mut a = repeated();
+    a.push(7 as Int16);
+    assert_eq(a.len(), 3);
+    assert_eq(a[0], -42);
+    assert_eq(a[2], 7);
+    let mut b = listed();
+    b.push(9 as Int16);
+    assert_eq(b.len(), 3);
+    assert_eq(b[1], -42);
+    assert_eq(b[2], 9);
+    1
+}
+"#);
+}
+
+#[test]
+fn unwinding_drops_the_grown_float_list_without_masking_the_original_panic() {
+    let error = execute(r#"
+fn make() -> List<Float> {
+    let pair: [Float; 2] = [-2.5; 2];
+    pair
+}
+fn probe() -> Int {
+    let mut values = make();
+    values.push(3.75);
+    assert_eq(values[2], 3.75);
+    panic("after float list growth")
+}
+"#).expect_err("the original panic must escape the caller");
+    assert!(matches!(error, InterpreterError::Panic { ref message }
+        if message == "after float list growth"), "{error:?}");
 }
 
 #[test]
