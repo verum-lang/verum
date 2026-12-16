@@ -1152,3 +1152,49 @@ fn packed_field_reference_survives_a_record_factory_that_reads_its_borrow() {
     "#,
     );
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn recursive_object_input_reads_each_new_local() {
+    check_linked_probe(
+        r#"
+        type Pair is { first: Int, second: Int };
+        fn visit(pair: &mut Pair, depth: Int) -> Int {
+            if depth == 0 { return pair.second; }
+            let mut next: Pair = Pair { first: pair.first + 1, second: pair.second };
+            pair.first + visit(&mut next, depth - 1)
+        }
+        fn main() -> Int {
+            let mut pair: Pair = Pair { first: 17, second: 38 };
+            visit(&mut pair, 2)
+        }
+    "#,
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn recursive_place_input_preserves_replacement_and_reads_after_it() {
+    check_linked_probe(
+        r#"
+        type Pair is { first: Int, second: Int };
+        fn replace(pair: &mut Pair, first: Int, second: Int) {
+            *pair = Pair { first: first, second: second };
+        }
+        fn visit(pair: &mut Pair, depth: Int) -> Int {
+            if depth == 0 { return pair.second; }
+            let first = pair.first;
+            let second = pair.second;
+            replace(pair, first + 1, second);
+            let mut next: Pair = Pair { first: pair.first, second: pair.second };
+            pair.first + visit(&mut next, depth - 1)
+        }
+        fn main() -> Int {
+            let mut pair: Pair = Pair { first: 16, second: 38 };
+            let result = visit(&mut pair, 2);
+            if pair.first != 17 || pair.second != 38 { return 1; }
+            result
+        }
+    "#,
+    );
+}

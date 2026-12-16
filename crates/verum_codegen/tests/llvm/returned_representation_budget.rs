@@ -1381,3 +1381,140 @@ fn a_nontrivial_drop_after_projection_needs_the_exact_structural_receipt() {
     let trivial = I::DropTyped { src: Reg(2), type_ref: TypeRef::Concrete(TypeId::INT) };
     assert!(borrowed_fields::projection_tail(&[trivial], Reg(0), |_, _, _| false));
 }
+
+#[test]
+fn recursive_operand_requires_a_complete_unique_register_and_joined_slot_proof() {
+    use crate::llvm::native_call::NativeArgument;
+    use verum_llvm::context::Context;
+    use verum_vbc::instruction::RegRange;
+
+    let ast = verum_fast_parser::Parser::new(
+        "type Pair is { first: Int, second: Int }; fn step(pair: &mut Pair) -> Int { pair.first }",
+    )
+    .parse_module()
+    .unwrap();
+    let mut module = verum_vbc::codegen::VbcCodegen::new()
+        .compile_module(&ast)
+        .unwrap();
+    let id = module.find_function_by_name("step").unwrap();
+    let context = Context::create();
+    let native = context.create_module("recursive_operand");
+    let word = context.i64_type();
+    let step = native.add_function("step", word.fn_type(&[word.into()], false), None);
+    let builder = context.create_builder();
+    builder.position_at_end(context.append_basic_block(step, "entry"));
+    let value = step.get_nth_param(0).unwrap().into();
+    let call = builder.build_call(step, &[value], "next").unwrap();
+    builder.build_unreachable().unwrap();
+    let direct = ArgumentView::Register(3);
+    let slot = ReferenceSiteKind::SlotOutput(3);
+    let rewrite = I::LoadI {
+        dst: Reg(3),
+        value: 4,
+    };
+    let place = I::Deref {
+        dst: Reg(2),
+        ref_reg: Reg(0),
+    };
+    for (read, view, marker, branch, duplicate, work, object, mixed) in [
+        (I::Nop, direct, slot, I::Nop, false, 0, true, false),
+        (place.clone(), direct, slot, I::Nop, false, 0, false, true),
+        (
+            I::Nop,
+            direct,
+            ReferenceSiteKind::SlotOutput(2),
+            I::Nop,
+            false,
+            0,
+            false,
+            false,
+        ),
+        (
+            I::Nop,
+            ArgumentView::Adjusted(3),
+            slot,
+            I::Nop,
+            false,
+            0,
+            false,
+            false,
+        ),
+        (
+            I::Nop,
+            direct,
+            slot,
+            rewrite.clone(),
+            false,
+            0,
+            false,
+            false,
+        ),
+        (place, direct, slot, rewrite, false, 0, false, false),
+        (I::Nop, direct, slot, I::Nop, true, 0, false, false),
+        (I::Nop, direct, slot, I::Nop, false, 1_999_994, false, false),
+    ] {
+        module.get_function_mut(id).unwrap().instructions = Some(vec![
+            I::GetF {
+                dst: Reg(1),
+                obj: Reg(0),
+                field_idx: 0,
+            },
+            read,
+            I::RefLocal {
+                dst: Reg(3),
+                src: Reg(1),
+            },
+            I::JmpIf {
+                cond: Reg(1),
+                offset: 2,
+            },
+            branch,
+            I::Call {
+                dst: Reg(4),
+                func_id: id.0,
+                args: RegRange::new(Reg(3), 1),
+            },
+            I::Ret { value: Reg(4) },
+        ]);
+        let edge = NativeCallReceipt {
+            instruction: 5,
+            destination: 4,
+            call,
+            arguments: List::from_iter([NativeArgument { view, value }]),
+            result: None,
+            result_view: ResultView::Opaque,
+        };
+        let mut edges = List::from_iter([(id.0, edge.clone())]);
+        if duplicate {
+            edges.push((id.0, edge));
+        }
+        let calls = Map::from_iter([(id.0, edges)]);
+        let sites = Map::from_iter([(
+            id.0,
+            List::from_iter([ReferenceSite {
+                instruction: 2,
+                kind: marker,
+                anchor: None,
+            }]),
+        )]);
+        let mut analysis = Analysis::new(&module, &calls, &sites);
+        analysis.work = work;
+        let before = analysis.body(id);
+        analysis.finish_recursive_inputs();
+        let body = &analysis.cache[&id.0];
+        assert_eq!(body.parameter_uses, before.parameter_uses);
+        assert!(body.may_write);
+        assert_eq!(body.result, R::Unknown);
+        assert_eq!(!body.call_inputs.is_empty(), object);
+        assert_eq!(!body.receiving_cells.is_empty(), mixed);
+        if object {
+            assert!(!body.call_inputs[&5][&id.0][&0]);
+        }
+        if mixed {
+            assert!(matches!(
+                body.receiving_cells[&5][&id.0][&0],
+                mixed_inputs::Incoming::Cell { indexed: false }
+            ));
+        }
+    }
+}

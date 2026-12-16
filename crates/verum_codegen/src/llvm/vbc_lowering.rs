@@ -1638,12 +1638,6 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                 &self.module, entry_function, vbc_module.functions[index].arity() == 1,
             )?;
         }
-        // The final dump includes native runtime and source bodies.
-        if let Ok(path) = std::env::var("VERUM_DUMP_IR_FINAL") {
-            let _ = self.module.print_to_file(std::path::Path::new(&path));
-            tracing::debug!("[IR dump, post-platform] wrote to {}", path);
-        }
-
         // Architectural-invariant gate: every declaration of an
         // LLVM function symbol must agree on its `fn_type` across
         // all 240+ `get_or_declare_function` call sites and the
@@ -1888,6 +1882,15 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
         self.native_calls.verify_byte_views(&native_calls)?;
         self.native_calls.verify_byte_copies(&native_calls, &sites, &self.array_returns)?;
         self.native_calls.verify_list_uses(vbc_module, &native_calls, list_drops, &sites)?;
+
+        // Report the selected physical arguments and reference views, after
+        // all native call adaptations and their receipt checks have finished.
+        if let Ok(path) = std::env::var("VERUM_DUMP_IR_FINAL") {
+            match self.module.print_to_file(std::path::Path::new(&path)) {
+                Ok(()) => tracing::debug!("[IR dump, post-lowering] wrote to {}", path),
+                Err(error) => tracing::warn!("[IR dump, post-lowering] could not write {}: {}", path, error),
+            }
+        }
 
         // Phase 4: Verify the module
         // Skip verification here — GlobalDCE in pipeline.rs will remove dead

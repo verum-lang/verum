@@ -916,6 +916,15 @@ a conditional replacement and forwarding through another proven parameter.
 An exported or address-taken function, an omitted call, or an unresolved
 argument prevents this inference.
 
+A direct recursive call can supply a fresh place, such as a mutable borrow
+of a child node. While the target is being analyzed, the caller retains the
+joined place evidence for each unadapted register argument at that site.
+After all selected bodies have summaries, a single pass matches those places
+to parameter uses. An object-only parameter can receive a load from a proven
+cell. A mixed parameter still requires the complete incoming proof above.
+An ambiguous target or incomplete analysis supplies no such evidence.
+The recursive result remains unknown and the call may still write.
+
 An erased method call carries the declared protocol receiver into VBC.
 The native switch reads the current object's type from its header. Each
 selected implementation has its own argument receipt at that instruction.

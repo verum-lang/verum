@@ -594,6 +594,7 @@ pub(super) struct Analysis<'a, 'ctx> {
     declarations: Map<u32, FunctionId>,
     cache: Map<u32, BodyFacts>,
     active: Set<u32>,
+    recursive_inputs: Map<u32, SelectedArguments<mixed_inputs::Incoming>>,
     work: usize,
     borrowed_fields: Set<(u32, usize)>,
 }
@@ -726,6 +727,7 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
             declarations,
             cache: Map::new(),
             active: Set::new(),
+            recursive_inputs: Map::new(),
             work: 0,
             borrowed_fields: Set::new(),
         }
@@ -749,6 +751,29 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                     }
                 )
             })
+    }
+
+    // A back edge initially sees an opaque target. Once every selected body
+    // has a summary, match its final input demand to the caller's joined
+    // carrier. This cannot refine return, alias or write facts through a cycle.
+    fn finish_recursive_inputs(&mut self) {
+        for (caller, edges) in std::mem::take(&mut self.recursive_inputs) {
+            for (pc, targets) in edges {
+                for (target, arguments) in targets {
+                    for (index, place) in arguments {
+                        let Some(&demand) = self.cache.get(&target).and_then(|b| b.parameter_uses.get(index)) else {
+                            continue;
+                        };
+                        let Some(body) = self.cache.get_mut(&caller) else { continue };
+                        if mixed_inputs::observes_mixed(demand) {
+                            body.receiving_cells.entry(pc).or_default().entry(target).or_default().insert(index, place);
+                        } else if demand == 1 && let mixed_inputs::Incoming::Cell { indexed } = place {
+                            body.call_inputs.entry(pc).or_default().entry(target).or_default().insert(index, indexed);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn emitted_body(&mut self, instance: u32) -> BodyFacts {
@@ -838,6 +863,7 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
         let mut private_foreign_spills = Map::new();
         let mut receiving_cells: SelectedArguments<mixed_inputs::Incoming> = Map::new();
         let mut projected_inputs: SelectedArguments<u16> = Map::new();
+        let mut recursive_inputs: SelectedArguments<mixed_inputs::Incoming> = Map::new();
         let mut any_write = false;
         let mut entry_reads = List::from_elem(true, fd.params.len());
         let mut fallthrough = false;
@@ -894,6 +920,7 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
             private_foreign_spills.remove(&pc);
             receiving_cells.remove(&pc);
             projected_inputs.remove(&pc);
+            recursive_inputs.remove(&pc);
             let mut edges: List<(usize, State)> = List::new();
             if let Some(&handler) = readonly_recoveries.get(&pc) {
                 // The selected callee cannot write through an alias. The
@@ -1501,6 +1528,7 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                 }
                 I::Call { dst, args, .. } | I::CallG { dst, args, .. } | I::CallM { dst, args, .. } => {
                     let result = if let Some((id, receipt)) = calls.get(&pc) {
+                        let recursive = self.active.contains(id) && !multiple_calls.contains(&pc);
                         let callee = self.emitted_body(*id);
                         // The missing value arm of a projection may end in a
                         // chain of calls. Only a single selected direct edge
@@ -1547,6 +1575,11 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                                     ArgumentView::Adjusted(reg) => (reg, R::Unknown),
                                 };
                                 let demand = callee.parameter_uses.get(index).copied().unwrap_or(8);
+                                if recursive && argument.carrier_register().is_some()
+                                    && let Some(place) = value.incoming_place()
+                                {
+                                    recursive_inputs.entry(pc).or_default().entry(*id).or_default().insert(index, place);
+                                }
                                 if mixed_inputs::observes_mixed(demand)
                                     && matches!(argument.view, ArgumentView::Register(_))
                                 {
@@ -2067,6 +2100,10 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
             && returns.is_none() && !fallthrough;
         let result = returns.unwrap_or(R::Unknown);
         let result = if result.bounded() { result } else { R::Unknown };
+        // Never retain a partial path proof after a failed analysis.
+        if !recursive_inputs.is_empty() {
+            self.recursive_inputs.insert(instance, recursive_inputs);
+        }
         BodyFacts {
             result,
             value_inputs,
@@ -2588,6 +2625,7 @@ pub(super) fn apply<'ctx>(
     for &id in &ids {
         if !analysis.cache.contains_key(&id) { analysis.emitted_body(id); }
     }
+    analysis.finish_recursive_inputs();
     let foreign_operands = foreign_records::plan(sites, calls, &analysis.cache);
     let field_arguments = field_arguments::plan(context, &mut analysis, sites, calls);
     let mut refined = Map::new();
