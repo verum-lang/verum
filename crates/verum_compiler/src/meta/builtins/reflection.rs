@@ -52,7 +52,6 @@ use verum_common::{Heap, List, Maybe, Text};
 use super::context_requirements::{BuiltinInfo, BuiltinRegistry};
 use super::type_props::compute_type_name;
 use super::{ConstValue, MetaContext, MetaError};
-use crate::meta::TypeKind as MetaTypeKind;
 
 /// Helper function to extract the name from a PathSegment
 fn segment_name(segment: &PathSegment) -> Option<Text> {
@@ -673,7 +672,7 @@ pub(super) fn meta_kind_of(ctx: &mut MetaContext, args: List<ConstValue>) -> Res
 
     match &args[0] {
         ConstValue::Type(ty) => {
-            let kind = MetaTypeKind::resolve(ty, |name| ctx.get_type_definition(name))
+            let kind = crate::meta::reflection::type_kind::resolve(ty, |name| ctx.get_type_definition(name))
                 .map_err(|message| MetaError::TypeReductionFailed {
                     ty: verum_ast::pretty::format_type(ty),
                     message,

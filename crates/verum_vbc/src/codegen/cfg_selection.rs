@@ -3,6 +3,22 @@ use super::{CodegenError, CodegenErrorKind, CodegenResult, VbcCodegen};
 use verum_ast::decl::{ImplDecl, ImplItem};
 
 impl VbcCodegen {
+    /// Standalone source arrives directly from the parser, unlike a compiler
+    /// unit that was selected and expanded before type checking. A generated
+    /// implementation has to be present before any body looks it up.
+    pub(super) fn prepare_source_items(&self, module: &mut verum_ast::Module) -> CodegenResult<()> {
+        crate::source::select_members(&mut module.items, &self.cfg_evaluator)
+            .map_err(|span| CodegenError::with_span(
+                CodegenErrorKind::InvalidSourceSignature("invalid @cfg in source declaration".into()),
+                span,
+            ))?;
+        crate::source::derives::expand_source_derives(&mut module.items, true)
+            .map_err(|error| CodegenError::with_span(
+                CodegenErrorKind::InvalidSourceSignature(error.to_string()),
+                error.span(),
+            ))
+    }
+
     /// File headers and top-level module metadata share one target-selection rule.
     pub(super) fn selected_source_module(&self, module: &verum_ast::Module, parent: &str) -> CodegenResult<bool> {
         let owner = self.source_file_owner(module, parent);

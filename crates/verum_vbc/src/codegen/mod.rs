@@ -8771,6 +8771,7 @@ impl VbcCodegen {
         // sight and died "undefined function" while compiling
         // verbatim in production.
         let mut module_with_prelude = module.clone();
+        self.prepare_source_items(&mut module_with_prelude)?;
         verum_ast::prelude::inject_implicit_prelude_mount(&mut module_with_prelude);
         // A multi-file DIRECTORY module compiles as a unit in
         // production (the bake's entry granularity): a file may use
@@ -9381,12 +9382,15 @@ impl VbcCodegen {
         }
         let parent = self.config.module_name.clone();
         let mut files = Vec::new();
-        for module in &imported.modules {
+        for module in &mut imported.modules {
             let selected = match imported.owners.get(&module.file_id) {
                 Some(owner) => self.selected_source_owner(module, owner)?,
                 None => self.selected_source_module(module, &parent)?,
             };
-            if selected { files.push((parent.as_str(), module)); }
+            if selected {
+                self.prepare_source_items(module)?;
+                files.push((parent.as_str(), &*module));
+            }
         }
         let graph: Vec<_> = entries.iter().map(|&(module, _)| (parent.as_str(), module))
             .chain(files.iter().copied()).collect();

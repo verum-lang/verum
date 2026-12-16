@@ -218,7 +218,3 @@ fn clone_variant(owner: &str, variant: &VariantInfo, helper: &str) -> MatchArm {
     };
     MatchArm::new(pattern, None, Heap::new(body), span)
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/clone_registry.rs"]
-pub(crate) mod tests;

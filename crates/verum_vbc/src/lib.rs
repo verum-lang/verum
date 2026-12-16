@@ -159,6 +159,9 @@ pub mod intrinsics;
 #[cfg(feature = "codegen")]
 pub mod codegen;
 
+#[cfg(feature = "codegen")]
+pub mod source;
+
 /// TokenStream serialization for VBC heap storage.
 ///
 /// Provides serialization and deserialization of TokenStream for the VBC meta-system.

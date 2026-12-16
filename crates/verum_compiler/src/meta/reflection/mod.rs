@@ -35,7 +35,7 @@
 //! Pass 1 parses and registers meta handlers, Pass 2 expands using complete
 //! registry, Pass 3+ performs semantic analysis. Sandboxed execution (no I/O).
 
-pub mod field_info;
+pub use verum_vbc::source::reflection::{field_info, variant_info};
 pub mod function_info;
 pub mod generic_param;
 pub mod method_resolution;
@@ -46,7 +46,6 @@ pub mod protocol_info;
 pub mod trait_bound;
 pub mod type_info;
 pub mod type_kind;
-pub mod variant_info;
 
 // Re-export all public types for convenient access
 pub use field_info::{FieldInfo, FieldOffset};

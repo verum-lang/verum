@@ -178,15 +178,19 @@ pub(super) fn borrow(value: Expr) -> Expr {
 
 /// Keep the source access policy, including protected and internal, intact
 /// until a derive has finished inspecting the declaration.
-pub type FieldInfo = crate::meta::reflection::FieldInfo<Visibility>;
+pub type FieldInfo = crate::source::reflection::FieldInfo<Visibility>;
 
 /// The shared reflection data and the syntax needed to emit new code have
 /// different lifetimes. Keep the AST payload out of the reflected record.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DeriveField {
+    /// Reflection data retained for the source field.
     pub info: FieldInfo,
+    /// Original type syntax, including any refinement.
     pub ty: Type,
+    /// Tuple members require a numeric projection.
     pub is_positional: bool,
+    /// Initializer used by builders and default generation.
     pub default_value: verum_common::Maybe<Expr>,
 }
 
@@ -209,6 +213,7 @@ fn documentation(attributes: &[verum_ast::Attribute]) -> Option<Text> {
 }
 
 impl DeriveField {
+    /// Preserve the declared type, visibility, attributes and source location.
     pub fn from_record_field(field: &RecordField, index: usize) -> Self {
         let mut info = FieldInfo::from_type(
             field.name.name.clone(), &field.ty, index as i64, field.visibility.clone(),
@@ -296,11 +301,12 @@ impl DeriveField {
 }
 
 /// The variant record is shared. Only its field payload carries codegen syntax.
-pub type VariantInfo = crate::meta::reflection::VariantInfo<DeriveField>;
+pub type VariantInfo = crate::source::reflection::VariantInfo<DeriveField>;
 
 impl VariantInfo {
+    /// Retain the constructor's payload shape and declaration order.
     pub fn from_variant(variant: &Variant, index: usize) -> Self {
-        use crate::meta::reflection::VariantKind;
+        use crate::source::reflection::VariantKind;
         let (kind, fields) = match &variant.data {
             None => (VariantKind::Unit, List::new()),
             Some(VariantData::Tuple(types)) => (
@@ -774,7 +780,7 @@ impl DeriveContext {
     }
 
     /// The receiver type in a generated signature uses the same path as parsed `Self`.
-    pub(super) fn self_type(span: Span) -> Type {
+    pub fn self_type(span: Span) -> Type {
         let path = Path::new(std::iter::once(PathSegment::SelfValue).collect(), span);
         Type::new(TypeKind::Path(path), span)
     }
@@ -809,41 +815,80 @@ impl DeriveContext {
 #[derive(Debug, Clone)]
 pub enum DeriveError {
     /// Unknown derive macro
-    UnknownDerive { name: Text, span: Span },
+    UnknownDerive {
+        /// Requested generator name.
+        name: Text,
+        /// Location of the offending source.
+        span: Span,
+    },
 
     /// The derive supplies multiple declarations which must be applied together.
-    RequiresGroup { name: Text, span: Span },
+    RequiresGroup {
+        /// Requested generator name.
+        name: Text,
+        /// Location of the offending source.
+        span: Span,
+    },
 
     /// Unsupported type kind
-    UnsupportedTypeKind { kind: Text, hint: Text, span: Span },
+    UnsupportedTypeKind {
+        /// Unsupported declaration shape.
+        kind: Text,
+        /// Suggested correction.
+        hint: Text,
+        /// Location of the offending source.
+        span: Span,
+    },
 
     /// A named field has a malformed derive option.
-    InvalidFieldOption { field: Text, message: Text, span: Span },
+    InvalidFieldOption {
+        /// Field declaring the option.
+        field: Text,
+        /// Explanation of the failure.
+        message: Text,
+        /// Location of the offending source.
+        span: Span,
+    },
 
     /// Field doesn't implement required protocol
     FieldNotImplement {
+        /// Name of the stored component.
         field_name: Text,
+        /// Declared type of the component.
         field_type: Type,
+        /// Required protocol.
         protocol: Text,
+        /// Location of the offending source.
         span: Span,
     },
 
     /// Variant pattern matching failed
     VariantPatternError {
+        /// Affected constructor.
         variant_name: Text,
+        /// Explanation of the failure.
         message: Text,
+        /// Location of the offending source.
         span: Span,
     },
 
     /// Refinement type without default value
     RefinementNoDefault {
+        /// Name of the refinement.
         type_name: Text,
+        /// Suggested correction.
         hint: Text,
+        /// Location of the offending source.
         span: Span,
     },
 
     /// Internal error
-    Internal { message: Text, span: Span },
+    Internal {
+        /// Explanation of the failure.
+        message: Text,
+        /// Location of the offending source.
+        span: Span,
+    },
 }
 
 impl std::fmt::Display for DeriveError {
@@ -927,7 +972,7 @@ mod tests {
         let variant = VariantInfo {
             name: Text::from("Some"),
             fields: List::from(vec![DeriveField::positional(&Type::int(span), 0, span)]),
-            kind: crate::meta::reflection::VariantKind::Tuple,
+            kind: crate::source::reflection::VariantKind::Tuple,
             attributes: List::new(),
             doc: None,
             index: 0,
