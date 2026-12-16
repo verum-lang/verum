@@ -132,11 +132,19 @@ impl VbcCodegen {
         {
             return;
         }
-        let Some(TypeRef::Concrete(payload @ (TypeId::BOOL | TypeId::INT))) =
+        let Some(TypeRef::Concrete(payload)) =
             self.ctx.registers.value_uses.captured_declaration(binding)
         else {
             return;
         };
+        // The accessor replaces one scalar in place. Boxed 128-bit numbers
+        // require their own lifetime, as do nominal and borrowed payloads.
+        // Keep the exact numeric identity in both the tuple and accessor.
+        if payload != TypeId::BOOL
+            && (!payload.is_numeric() || matches!(payload, TypeId::I128 | TypeId::U128))
+        {
+            return;
+        }
         let source = binding.reg;
         let slot = self.next_func_id;
         let owner = self.ctx.define_var(&format!("$scalar_owner${slot}"), false);
@@ -250,6 +258,8 @@ impl VbcCodegen {
             self.ctx.emit(I::LoadFalse { dst: flag });
             self.ctx.emit(if cell.payload == TypeId::BOOL {
                 I::LoadFalse { dst: value }
+            } else if cell.payload.is_float() {
+                I::LoadF { dst: value, value: 0.0 }
             } else {
                 I::LoadI {
                     dst: value,

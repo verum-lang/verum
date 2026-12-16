@@ -1938,7 +1938,7 @@ impl VbcCodegen {
             // Unified destructuring: supports tuple, record, and nested patterns on the LHS
             // with assignment operators (=, +=, -=, etc.)
             ExprKind::DestructuringAssign { pattern, op, value } => {
-                // First compile the value expression
+                let value_start = self.ctx.instructions.len();
                 let value_reg = self.compile_expr(value)?.ok_or_else(|| {
                     crate::codegen::CodegenError::internal(
                         "destructuring assignment value produced no result",
@@ -1950,9 +1950,7 @@ impl VbcCodegen {
                     // Compile pattern binding (assigns parts of value_reg to pattern variables)
                     self.compile_pattern_bind(pattern, value_reg)?;
                 } else {
-                    // Compound assignment: (a, b) += (da, db)
-                    // For each element: var = var op value_element
-                    self.compile_compound_destructuring(pattern, value_reg, op)?;
+                    self.compile_compound_destructuring(pattern, op, value, value_reg, value_start)?;
                 }
                 Ok(None) // Assignment doesn't produce a value
             }
@@ -23738,22 +23736,55 @@ impl VbcCodegen {
         Ok(())
     }
 
-    /// Compiles compound destructuring assignment: (a, b) += (da, db)
-    ///
-    /// For each element in the pattern, this:
-    /// 1. Loads the current variable value
-    /// 2. Unpacks the corresponding value element
-    /// 3. Applies the binary operation
-    /// 4. Stores the result back to the variable
-    ///
-    /// Unified destructuring with compound assignment: for each element in the pattern,
-    /// loads the current variable, unpacks the corresponding value element, applies the
-    /// binary operator (+=, -=, etc.), and stores the result back.
+    /// Evaluate the right side once and retain each observed operand for its last use.
     fn compile_compound_destructuring(
+        &mut self,
+        pattern: &verum_ast::Pattern,
+        op: &verum_ast::BinOp,
+        value: &Expr,
+        value_reg: Reg,
+        value_start: usize,
+    ) -> CodegenResult<()> {
+        // Compound assignment observes the RHS without transferring
+        // its fields. Protect only a newly produced owner while the
+        // individual updates and any captured setters can unwind.
+        let mut owner = if self.observation_owns_temporary(value, value_reg) {
+            self.declared_expression_result(
+                value, Some(value_reg), value_start, self.ctx.instructions.len(),
+            ).filter(|ty| self.declaration_requires_drop(ty))
+        } else {
+            None
+        };
+        let mut target = pattern;
+        while let verum_ast::PatternKind::Paren(inner) = &target.kind {
+            target = inner;
+        }
+        // An unpacked scalar no longer borrows the tuple. Retire
+        // that storage before arithmetic can fault, even on a
+        // non-unwinding instruction such as integer division.
+        let unpack_owner = owner.take_if(|ty| matches!((&target.kind, ty),
+            (verum_ast::PatternKind::Tuple(slots), crate::TypeRef::Tuple(fields))
+                if !slots.is_empty() && fields.len() == slots.len()
+                    && fields.iter().all(crate::drop_plan::has_trivial_cleanup)));
+        let unwind = owner.as_ref().map(|_| {
+            self.begin_initialized_unwind([value_reg].into_iter().collect())
+        });
+        let compiled = self.emit_compound_destructuring(
+            target, value_reg, op, unpack_owner.as_ref(),
+        );
+        if let (Some(region), Some(ty)) = (unwind, &owner) {
+            self.end_local_unwind(region, [(value_reg, ty.clone())].into_iter().collect());
+        }
+        self.retire_observed_operand(value, value_reg, owner.as_ref());
+        compiled
+    }
+
+    fn emit_compound_destructuring(
         &mut self,
         pattern: &verum_ast::Pattern,
         value_reg: Reg,
         op: &verum_ast::BinOp,
+        unpack_owner: Option<&crate::TypeRef>,
     ) -> CodegenResult<()> {
         use verum_ast::PatternKind;
 
@@ -23774,6 +23805,10 @@ impl VbcCodegen {
                     tuple: value_reg,
                     count: elements.len() as u8,
                 });
+
+                if let Some(ty) = unpack_owner {
+                    self.emit_local_drop(value_reg, Some(ty));
+                }
 
                 // Apply compound operation to each element
                 for (i, elem_pattern) in elements.iter().enumerate() {
@@ -23806,8 +23841,6 @@ impl VbcCodegen {
                 }
                 Ok(())
             }
-
-            PatternKind::Paren(inner) => self.compile_compound_destructuring(inner, value_reg, op),
 
             PatternKind::Ident { .. } => {
                 // Single identifier - apply compound operation directly
