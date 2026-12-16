@@ -6743,6 +6743,19 @@ impl VbcCodegen {
                         dst: dest,
                         ref_reg: inner_reg,
                     });
+                } else if matches!(Self::normalized_place(inner).kind,
+                    ExprKind::Call { .. } | ExprKind::MethodCall { .. })
+                    && !self.ctx.is_raw_pointer(inner_reg)
+                    && matches!(&reference, Some(crate::types::TypeRef::Concrete(id))
+                        if id.is_numeric() || matches!(*id, crate::types::TypeId::BOOL | crate::types::TypeId::CHAR))
+                {
+                    // The declared result of this call is already a primitive
+                    // value. Preserve the type checker's value projection.
+                    // Reference returns and user Deref methods were handled
+                    // above, independently of their machine word width.
+                    if dest != inner_reg {
+                        self.ctx.emit(Instruction::Mov { dst: dest, src: inner_reg });
+                    }
                 } else {
                     // Generic Value-sized deref - tier affects whether we emit ChkRef.
                     let tier = self.get_deref_tier_for_expr(inner);

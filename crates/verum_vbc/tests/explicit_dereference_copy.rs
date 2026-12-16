@@ -904,3 +904,35 @@ fn implicit_assignment_after_explicit_dereference_materializes_once() {
         check(&body, 79);
     }
 }
+
+#[test]
+fn owned_call_results_are_values_and_borrowed_call_results_still_load() {
+    for body in [
+        "fn read() -> Int { 73 } fn probe() -> Int { *read() }",
+        r#"
+        type Reading<T> is { value: T };
+        implement<T> Reading<T> {
+            fn read(self) -> T { self.value }
+        }
+        fn probe() -> Int {
+            let item: Reading<Int> = Reading { value: 73 };
+            *item.read()
+        }
+        "#,
+    ] {
+        let images = source_and_wire(body);
+        for (route, module) in &images {
+            let ops = operations(module);
+            assert!(
+                !ops.iter().any(|op| matches!(op,
+                    Instruction::ChkRef { .. } | Instruction::Deref { .. })),
+                "{route}: {ops:?}",
+            );
+        }
+        check_images(images, 73);
+    }
+    check(
+        "fn borrow(x: &Int) -> &Int { x } fn probe() -> Int { let n = 73; *borrow(&n) }",
+        73,
+    );
+}
