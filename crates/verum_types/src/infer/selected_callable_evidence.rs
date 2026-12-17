@@ -149,9 +149,21 @@ impl TypeChecker {
         let Some(Type::Function { params, contexts, .. }) = self.type_registry.explicit_input_target(span) else { return false };
         if params.len() != args.len() || contexts.as_ref().is_some_and(|c| !c.is_empty()) { return false; }
         let params: List<_> = params.iter().map(|ty| self.unifier.apply(ty)).collect();
-        args.iter().zip(&params).all(|(arg, parameter)| self.observed_operand_type(arg)
-            .is_some_and(|actual| self.types_equivalent(parameter, &actual)))
-            && self.record_encloses_parameters(&body, &params, result, span)
+        args.iter().zip(&params).all(|(arg, parameter)| {
+            let Some(actual) = self.observed_operand_type(arg) else { return false };
+            if self.types_equivalent(parameter, &actual) { return true; }
+            // An inline closure can prove a stricter computational bound
+            // than the field requires. Only that header can be weakened:
+            // neither argument types nor the result undergo a conversion.
+            let (
+                Type::Function { params: inputs, return_type: output, contexts: None, .. },
+                Type::Function { params: required, return_type: result, contexts: None, .. },
+            ) = (&actual, parameter) else { return false };
+            inputs == required && output == result
+                && self.subtyping.callable_header_is_subtype(&actual, parameter)
+                && !self.deref_adjustments.contains_key(&arg.span)
+                && self.callable_has_closed_environment(arg)
+        }) && self.record_encloses_parameters(&body, &params, result, span)
     }
 
     /// A checked body can exclude shared arguments from its return. The caller

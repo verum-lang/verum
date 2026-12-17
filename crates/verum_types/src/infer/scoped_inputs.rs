@@ -81,7 +81,7 @@ impl TypeChecker {
     /// A scoped mutation may put any of its evaluated inputs into the receiver.
     /// The write pass retains their complete bounds in every possible destination.
     pub(super) fn scoped_receiver_has_observed_inputs(
-        &self, call: Span, arguments: &[verum_ast::Expr], parameters: &[Type], scoped: &ScopedBorrowOperands,
+        &mut self, call: Span, arguments: &[verum_ast::Expr], parameters: &[Type], scoped: &ScopedBorrowOperands,
     ) -> Result<bool> {
         if !scoped.receiver || arguments.len() != parameters.len()
             || !matches!(self.type_registry.lookup_call_target(call),
@@ -91,9 +91,23 @@ impl TypeChecker {
         }
         for (argument, parameter) in arguments.iter().zip(parameters) {
             let head = self.place_reference_head(parameter, argument.span)?;
+            // A callback can supply additional loans via its environment,
+            // invocation or result. Require evidence for all three, even
+            // when the selected method scopes its receiver.
+            if self.is_callable_value(&head) {
+                if self.deref_adjustments.contains_key(&argument.span)
+                    || !self.observed_known_owned_payload(argument)
+                    || !self.observed_operand_origins(argument).is_some_and(|loans| loans.is_empty())
+                    || !self.callable_has_closed_environment(argument)
+                    || !self.observed_operand_type(argument)
+                        .is_some_and(|ty| self.independent_callback(&ty, argument.span))
+                {
+                    return Ok(false);
+                }
+                continue;
+            }
             if matches!(head, Type::Pointer { .. } | Type::VolatilePointer { .. }
                 | Type::UnsafeReference { .. } | Type::DynProtocol { .. })
-                || self.is_callable_value(&head)
                 || self.deref_adjustments.contains_key(&argument.span)
                 || self.may_supply_call_borrow(&head) && !self.observed_known_owned_payload(argument)
             {

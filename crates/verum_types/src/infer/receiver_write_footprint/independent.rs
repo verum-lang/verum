@@ -132,7 +132,7 @@ impl TypeChecker {
     // A shared borrow of an opaque callback is usable here only under
     // a checked computational bound that forbids mutating its captures.
     // No argument or result can convey a reference to either place.
-    fn independent_callback(&mut self, callback: &Type, span: Span) -> bool {
+    pub(in crate::infer) fn independent_callback(&mut self, callback: &Type, span: Span) -> bool {
         let Type::Function {
             params,
             return_type,

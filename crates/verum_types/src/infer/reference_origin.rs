@@ -2622,6 +2622,17 @@ impl TypeChecker {
         {
             return true;
         }
+        // A selected module function or a proved capture-free closure has
+        // a complete empty environment. The function type alone, or an
+        // empty candidate list for an opaque value, cannot establish this.
+        if !self.deref_adjustments.contains_key(&value.span)
+            && (matches!(value.kind, ExprKind::Closure { .. })
+                || matches!(value.kind, ExprKind::Path(_))
+                    && matches!(self.type_registry.lookup_expr(value.span), Some(Type::Function { .. })))
+            && self.callable_has_closed_environment(value)
+        {
+            return true;
+        }
         match &value.kind {
             ExprKind::Path(_) => {
                 self.reference_result_origin(value).is_some()

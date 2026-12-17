@@ -4197,3 +4197,127 @@ fn borrowed_slot_exchange_is_not_a_second_read_of_a_local_payload() {
     let found = exchange_errors(source, "swap_slot(self, Pocket.Empty)", "self.inner.extract()");
     assert!(found.is_empty(), "{found:?}");
 }
+
+// A scoped write can permute the receiver's stored loans. The constructor
+// must have a complete bound for the actual callable, even when it is empty.
+const LOCAL_CACHE: &str = "
+    mount auxiliary.Option;
+    public type Cache<T> is { state:State<T> };
+    type State<T> is
+        | Deferred {factory:fn()->T, cached:Option<T>}
+        | Supplied {value:T, ready:Bool};
+    implement<T> Cache<T> {
+        public fn new(factory:fn()->T) -> Self {
+            Cache {state:State.Deferred{factory:factory,cached:Option.None}}
+        }
+        public fn touch(@noescape &mut self) {
+            match &mut self.state {
+                State.Supplied {ready,..} => { *ready=true; },
+                State.Deferred {..} => {},
+            };
+        }
+    }";
+
+fn deferred_cache_errors(cache: &str, client: &str) -> List<Text> {
+    let modules = [
+        (
+            "auxiliary",
+            "public type Option<T> is None | Some(T);".into(),
+        ),
+        ("cache", cache.into()),
+        ("consumer", format!("mount cache.Cache; {client}").into()),
+    ];
+    let owner = registered_owner_errors("cache", modules.clone());
+    assert!(owner.is_empty(), "{owner:?}");
+    registered_errors(modules)
+}
+
+#[test]
+fn scoped_mutation_preserves_a_proven_empty_callable_environment() {
+    for (setup, factory) in [
+        ("", "fn()->Int {7}"),
+        ("", "produce"),
+        ("let compute=fn()->Int {7};", "compute"),
+    ] {
+        let client = format!(
+            "fn produce()->Int {{7}} fn valid() {{
+            {setup} let mut p=Cache.new({factory}); p.touch(); p.touch();
+        }}"
+        );
+        let found = deferred_cache_errors(LOCAL_CACHE, &client);
+        assert!(found.is_empty(), "{factory}: {found:?}");
+    }
+}
+
+#[test]
+fn local_capture_and_unknown_mutator_remain_checked() {
+    let capture = deferred_cache_errors(
+        LOCAL_CACHE,
+        "fn produce()->Int {7}
+         fn escape()->Cache<Int> {
+             let short=7; let held=&short; let produce=move || *held;
+             let mut p=Cache.new(produce); p.touch(); p
+         }",
+    );
+    assert!(
+        capture
+            .iter()
+            .any(|e| e.contains("`short` does not live long enough")),
+        "{capture:?}"
+    );
+
+    let unscoped = deferred_cache_errors(
+        &LOCAL_CACHE.replace("@noescape ", ""),
+        "fn bad() {let mut p=Cache.new(fn()->Int {7}); p.touch(); p.touch();}",
+    );
+    assert!(
+        unscoped
+            .iter()
+            .any(|e| e.contains("after a possible write")),
+        "{unscoped:?}"
+    );
+
+    let opaque = deferred_cache_errors(
+        LOCAL_CACHE,
+        "fn alter(slot:&mut Cache<Int>);
+         fn bad() {let mut p=Cache.new(fn()->Int {7}); alter(&mut p); p.touch();}",
+    );
+    assert!(
+        opaque.iter().any(|e| e.contains("after a possible write")),
+        "{opaque:?}"
+    );
+}
+
+#[test]
+fn scoped_higher_order_write_requires_an_independent_operation() {
+    let cache = format!(
+        "{LOCAL_CACHE}
+        implement<T> Cache<T> {{
+            public fn apply<F:fn(Int)->Int>(@noescape &mut self, operation:F)->Int {{
+                self.touch(); operation(7)
+            }}
+        }}"
+    );
+    for (operation, accepted) in [
+        ("fn(x:Int)->Int {x}", true),
+        ("move |x:Int| x+*held", false),
+        ("other", false),
+    ] {
+        let client = format!(
+            "fn use_cache(other:fn(Int)->Int) {{
+            let short=4; let held=&short;
+            let mut p=Cache.new(fn()->Int {{7}});
+            let _=p.apply({operation}); p.touch();
+        }}"
+        );
+        let found = deferred_cache_errors(&cache, &client);
+        if accepted {
+            assert!(found.is_empty(), "{operation}: {found:?}");
+        } else {
+            assert!(
+                found.iter().any(|e| e.contains("after a possible write")),
+                "{operation}: {found:?}"
+            );
+        }
+    }
+}
