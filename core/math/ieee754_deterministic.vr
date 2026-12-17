@@ -339,17 +339,174 @@ public fn tan(x: Float) -> Float {
     circular64(x, CircularFunction.Tangent)
 }
 
+// For B=2^22, S=B^size and an exact integer w=S*z^2, compute
+// floor(S*z) from the bit pairs of w*S. At each step the prefix is
+// root^2 + rest with 0 <= rest <= 2*root. Taking the next bit costs
+// 4*root+1. An extra limb holds all intermediate carries.
+@deterministic_fp(strict)
+fn asin_root(w: &[Int], root: &mut [Int], size: Int) {
+    let mut rest = exp2_digits(size + 1);
+    let mut trial = exp2_digits(size + 1);
+    let mut places = 22 * size;
+    while places > 0 {
+        places = places - 1;
+        let pos = 2 * places - 22 * size;
+        let pair = if pos < 0 { 0 } else { (w[pos / 22] >> (pos % 22)) & 3 };
+        let mut debt = pair - 1;
+        let mut i = 0;
+        while i <= size {
+            let digit = 4 * (rest[i] - root[i]) + debt;
+            let limb = digit & 0x3fffff;
+            trial[i] = limb;
+            debt = (digit - limb) / 0x400000;
+            i = i + 1;
+        }
+        let take = debt >= 0;
+        let mut carry = if take { 1 } else { 0 };
+        let mut lower = pair;
+        i = 0;
+        while i <= size {
+            let digit = 2 * root[i] + carry;
+            root[i] = digit & 0x3fffff;
+            carry = digit >> 22;
+            let rem = 4 * rest[i] + lower;
+            rest[i] = if take { trial[i] } else { rem & 0x3fffff };
+            lower = rem >> 22;
+            i = i + 1;
+        }
+    }
+}
+
+// For 0 <= z <= 1/2, asin(z) = z*Y_0, where k=2j+1 and
+// Y_j = 1/k + k/(k+1)*z^2*Y_(j+1). Both exact and computed Y_j
+// are bounded by 4/(3k). With P=22*size and S=2^P, stopping at
+// j=P/2 loses less than one unit of S*Y_0 by geometric decay.
+@deterministic_fp(strict)
+fn asin_series(bits: Int, width: Int, bias: Int, term: &mut [Int], size: Int) {
+    let unit = 1 << width;
+    let one = bias << width;
+    let mut q = exp2_digits(size + 1);
+    let mut w = exp2_digits(size);
+    let mut product = exp2_digits(2 * size + 1);
+    if bits > one - unit {
+        // In this binade z^2 = (1-|x|)/2 is exactly representable
+        // because P >= width+2. Never round the root to the input format.
+        exp2_fraction(&mut w[..], size, one - bits, width + 2, false);
+        asin_root(&w[..], &mut q[..], size);
+    } else {
+        let residue = if bits < unit { bits } else { unit + (bits & (unit - 1)) };
+        let shift = width + bias - (if bits < unit { 1 } else { bits >> width });
+        exp2_fraction(&mut q[..], size, residue, shift, false);
+        scaled_product(&q[..], &q[..], &mut product[..], size);
+        let mut i = 0;
+        while i < size { w[i] = product[i + size]; i = i + 1; }
+    }
+    // In either case 0 <= S*z-q < 1 and 0 <= S*z^2-w < 2.
+    // Each step rounds three quantities and adds < 2*4/9 from w,
+    // hence < 4 units before attenuation by at most 1/4 per step.
+    let mut value = exp2_digits(size + 1);
+    let mut j = 11 * size;
+    while j >= 0 {
+        let k = 2 * j + 1;
+        scaled_product(&value[..], &w[..], &mut product[..], size);
+        // v = floor(value*w/S) <= S/9. Evaluate
+        // floor(S/k) + v - floor(v/(k+1)) by two long divisions.
+        let mut first = 1 % k;
+        let mut second = 0;
+        value[size] = 1 / k;
+        let mut i = size;
+        while i > 0 {
+            i = i - 1;
+            let a = first << 22;
+            let v = product[i + size];
+            let b = (second << 22) + v;
+            value[i] = a / k + v - b / (k + 1);
+            first = a % k;
+            second = b % (k + 1);
+        }
+        let mut carry = 0;
+        while i < size {
+            let digit = value[i] + carry;
+            let limb = digit & 0x3fffff;
+            value[i] = limb;
+            carry = (digit - limb) / 0x400000;
+            i = i + 1;
+        }
+        value[size] = value[size] + carry;
+        j = j - 1;
+    }
+    // Including the final product and the error of q, the total
+    // absolute error is < 1 + 4/3 + (1 + 4*4/3)/2 < 6 units.
+    scaled_product(&value[..], &q[..], &mut product[..], size);
+    let mut i = 0;
+    while i < size { term[i] = product[i + size]; i = i + 1; }
+}
+
+@deterministic_fp(strict)
+fn asin_magnitude(bits: Int, negative: Bool, cosine: Bool, width: Int, bias: Int) -> Int {
+    let unit = 1 << width;
+    let one = bias << width;
+    if bits > one { return ((2 * bias + 1) << width) | (unit >> 1); }
+    if cosine && !negative && bits == one { return 0; }
+    // asin(x)-x < x^3 for 0 < x <= 1/2. Here x^2 < 2^(-width-1),
+    // so even the half spacing above a subnormal input suffices.
+    if !cosine && bits < ((bias - (width + 3) / 2) << width) { return bits; }
+    // For |x| > 1/2, acos(|x|) = 2*asin(sqrt((1-|x|)/2)).
+    // The only nonzero angles near zero are normal after the tiny exit.
+    let reduced = bits > one - unit;
+    let mut octants = if reduced { 2 } else { 0 };
+    let mut factor = if reduced { -2 } else { 1 };
+    if cosine {
+        if negative { octants = 2 + octants; }
+        else { octants = 2 - octants; factor = 0 - factor; }
+    }
+    let error = if reduced { 12 } else { 6 };
+    let extra = if octants != 0 { 0 } else if reduced { width / 2 } else { bias - (bits >> width) };
+    let mut size = (width + extra + 33) / 22;
+    while size <= 4096 {
+        let mut term = exp2_digits(size + 1);
+        // If |x| < 1/S then q = 0 and S*asin(|x|) < 4/3.
+        // A retry always rechecks the exponent at its new precision.
+        if bits != one && (bits >> width) + 22 * size >= bias {
+            asin_series(bits, width, bias, &mut term[..], size);
+        }
+        let rounded = angle_round(&term[..], octants, factor, error, width, bias, size);
+        if rounded >= 0 { return rounded; }
+        size = 2 * size;
+    }
+    panic("inverse sine or cosine exhausted the precision budget")
+}
+
+@deterministic_fp(strict)
+fn asin_result64(x: Float, cosine: Bool) -> Float {
+    let bits = @intrinsic("f64_to_bits", x);
+    let sign = bits & 0x8000000000000000_u64;
+    let magnitude = asin_magnitude((bits & 0x7fffffffffffffff_u64) as Int, sign != 0_u64, cosine, 52, 1023);
+    let keep = if cosine || magnitude > 0x7ff0000000000000 { 0_u64 } else { sign };
+    @intrinsic("f64_from_bits", keep | (magnitude as UInt64))
+}
+
+@deterministic_fp(strict)
+fn asin_result32(x: Float32, cosine: Bool) -> Float32 {
+    let bits = @intrinsic("f32_to_bits", x);
+    let sign = bits & 0x80000000_u32;
+    let magnitude = asin_magnitude((bits & 0x7fffffff_u32) as Int, sign != 0_u32, cosine, 23, 127);
+    let keep = if cosine || magnitude > 0x7f800000 { 0_u32 } else { sign };
+    @intrinsic("f32_from_bits", keep | (magnitude as UInt32))
+}
+
+
 /// Correctly-rounded `asin(x)` for `x ∈ [-1, 1]`. Returns NaN outside
 /// the domain.
 @deterministic_fp(strict)
 public fn asin(x: Float) -> Float {
-    @intrinsic("verum.libm_deterministic.asin", x)
+    asin_result64(x, false)
 }
 
 /// Correctly-rounded `acos(x)`.
 @deterministic_fp(strict)
 public fn acos(x: Float) -> Float {
-    @intrinsic("verum.libm_deterministic.acos", x)
+    asin_result64(x, true)
 }
 
 /// Correctly-rounded `atan(x)` over the entire real line.
@@ -1000,18 +1157,15 @@ fn atan_tiny(a: Int, b: Int, gap: Int, width: Int, bias: Int) -> Int {
 // Both summands carry absolute errors. Form the lower endpoint using
 // signed carries, then require agreement across the full enclosure.
 @deterministic_fp(strict)
-fn atan_interval(a: Int, b: Int, gap: Int, octants: Int, subtract: Bool,
-                 width: Int, bias: Int, size: Int) -> Int {
+fn angle_round(term: &[Int], octants: Int, factor: Int, error: Int,
+               width: Int, bias: Int, size: Int) -> Int {
     let mut angle = exp2_digits(size + 1);
-    let mut term = exp2_digits(size + 1);
     if octants != 0 { atan_octant(&mut angle[..], size); }
-    if a != 0 { odd_fraction(a, b, gap, &mut term[..], size, true); }
-    let bound = 5 + octants * (if size <= 6 { 1 } else { 10 });
-    let sign = if subtract { -1 } else { 1 };
+    let bound = error + octants * (if size <= 6 { 1 } else { 10 });
     let mut carry = 0 - bound;
     let mut i = 0;
     while i < size {
-        let digit = octants * angle[i] + sign * term[i] + carry;
+        let digit = octants * angle[i] + factor * term[i] + carry;
         let limb = digit & 0x3fffff;
         angle[i] = limb;
         carry = (digit - limb) / 0x400000;
@@ -1020,6 +1174,15 @@ fn atan_interval(a: Int, b: Int, gap: Int, octants: Int, subtract: Bool,
     if carry < 0 { return -1; }
     angle[size] = carry;
     round_interval(&mut angle[..], size, 0 - 22 * size, width, bias, 2 * bound)
+}
+
+@deterministic_fp(strict)
+fn atan_interval(a: Int, b: Int, gap: Int, octants: Int, subtract: Bool,
+                 width: Int, bias: Int, size: Int) -> Int {
+    let mut term = exp2_digits(size + 1);
+    if a != 0 { odd_fraction(a, b, gap, &mut term[..], size, true); }
+    let sign = if subtract { -1 } else { 1 };
+    angle_round(&term[..], octants, sign, 5, width, bias, size)
 }
 
 @deterministic_fp(strict)
@@ -1614,8 +1777,8 @@ public fn cbrt(x: Float) -> Float {
 @deterministic_fp(strict) public fn sinf(x: Float32)  -> Float32 { circular32(x, CircularFunction.Sine) }
 @deterministic_fp(strict) public fn cosf(x: Float32)  -> Float32 { circular32(x, CircularFunction.Cosine) }
 @deterministic_fp(strict) public fn tanf(x: Float32)  -> Float32 { circular32(x, CircularFunction.Tangent) }
-@deterministic_fp(strict) public fn asinf(x: Float32) -> Float32 { @intrinsic("verum.libm_deterministic.asinf", x) }
-@deterministic_fp(strict) public fn acosf(x: Float32) -> Float32 { @intrinsic("verum.libm_deterministic.acosf", x) }
+@deterministic_fp(strict) public fn asinf(x: Float32) -> Float32 { asin_result32(x, false) }
+@deterministic_fp(strict) public fn acosf(x: Float32) -> Float32 { asin_result32(x, true) }
 @deterministic_fp(strict) public fn atanf(x: Float32) -> Float32 {
     atan_result32(x, @intrinsic("f32_from_bits", 0x3f800000_u32))
 }

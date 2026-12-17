@@ -746,6 +746,138 @@ fn test_ln1p_reduction_and_domain() {
     check_ln1p_32(0x7f7fffff_u32, 0x42b17218_u32);
 }
 
+mount core.math.ieee754_deterministic.{asin, asinf, acos, acosf};
+
+// Independent reference bits enclose atan(x/sqrt(1-x^2)) or its
+// complement using directed 288-bit square roots, nine half-angle
+// reductions and an alternating series. Below 2^-80 use [x,x+x^3]
+// for positive asin(x). Both bounds round to the same target bits.
+fn check_arcs_64(bits: UInt64, sine: UInt64, cosine: UInt64) {
+    let x: Float = @intrinsic("f64_from_bits", bits);
+    assert_eq(@intrinsic("f64_to_bits", asin(x)), sine);
+    assert_eq(@intrinsic("f64_to_bits", acos(x)), cosine);
+}
+fn check_arcs_32(bits: UInt32, sine: UInt32, cosine: UInt32) {
+    let x: Float32 = @intrinsic("f32_from_bits", bits);
+    assert_eq(@intrinsic("f32_to_bits", asinf(x)), sine);
+    assert_eq(@intrinsic("f32_to_bits", acosf(x)), cosine);
+}
+
+@test
+fn test_asin_acos_domain_and_axes() {
+    check_arcs_64(0x0000000000000000_u64, 0x0000000000000000_u64, 0x3ff921fb54442d18_u64);
+    check_arcs_64(0x0000000000000001_u64, 0x0000000000000001_u64, 0x3ff921fb54442d18_u64);
+    check_arcs_64(0x000fffffffffffff_u64, 0x000fffffffffffff_u64, 0x3ff921fb54442d18_u64);
+    check_arcs_64(0x0010000000000000_u64, 0x0010000000000000_u64, 0x3ff921fb54442d18_u64);
+    check_arcs_64(0x3ff0000000000000_u64, 0x3ff921fb54442d18_u64, 0x0000000000000000_u64);
+    check_arcs_64(0x3ff0000000000001_u64, 0x7ff8000000000000_u64, 0x7ff8000000000000_u64);
+    check_arcs_64(0x7fefffffffffffff_u64, 0x7ff8000000000000_u64, 0x7ff8000000000000_u64);
+    check_arcs_64(0x7ff0000000000000_u64, 0x7ff8000000000000_u64, 0x7ff8000000000000_u64);
+    check_arcs_64(0x7ff0000000000001_u64, 0x7ff8000000000000_u64, 0x7ff8000000000000_u64);
+    check_arcs_64(0x7ff8000000000601_u64, 0x7ff8000000000000_u64, 0x7ff8000000000000_u64);
+    check_arcs_64(0x8000000000000000_u64, 0x8000000000000000_u64, 0x3ff921fb54442d18_u64);
+    check_arcs_64(0x8000000000000001_u64, 0x8000000000000001_u64, 0x3ff921fb54442d18_u64);
+    check_arcs_64(0x800fffffffffffff_u64, 0x800fffffffffffff_u64, 0x3ff921fb54442d18_u64);
+    check_arcs_64(0x8010000000000000_u64, 0x8010000000000000_u64, 0x3ff921fb54442d18_u64);
+    check_arcs_64(0xbff0000000000000_u64, 0xbff921fb54442d18_u64, 0x400921fb54442d18_u64);
+    check_arcs_64(0xbff0000000000001_u64, 0x7ff8000000000000_u64, 0x7ff8000000000000_u64);
+    check_arcs_64(0xffefffffffffffff_u64, 0x7ff8000000000000_u64, 0x7ff8000000000000_u64);
+    check_arcs_64(0xfff0000000000000_u64, 0x7ff8000000000000_u64, 0x7ff8000000000000_u64);
+    check_arcs_64(0xfff0000000000001_u64, 0x7ff8000000000000_u64, 0x7ff8000000000000_u64);
+    check_arcs_64(0xfff8000000000601_u64, 0x7ff8000000000000_u64, 0x7ff8000000000000_u64);
+    check_arcs_32(0x00000000_u32, 0x00000000_u32, 0x3fc90fdb_u32);
+    check_arcs_32(0x00000001_u32, 0x00000001_u32, 0x3fc90fdb_u32);
+    check_arcs_32(0x007fffff_u32, 0x007fffff_u32, 0x3fc90fdb_u32);
+    check_arcs_32(0x00800000_u32, 0x00800000_u32, 0x3fc90fdb_u32);
+    check_arcs_32(0x3f800000_u32, 0x3fc90fdb_u32, 0x00000000_u32);
+    check_arcs_32(0x3f800001_u32, 0x7fc00000_u32, 0x7fc00000_u32);
+    check_arcs_32(0x7f7fffff_u32, 0x7fc00000_u32, 0x7fc00000_u32);
+    check_arcs_32(0x7f800000_u32, 0x7fc00000_u32, 0x7fc00000_u32);
+    check_arcs_32(0x7f800001_u32, 0x7fc00000_u32, 0x7fc00000_u32);
+    check_arcs_32(0x7fc00601_u32, 0x7fc00000_u32, 0x7fc00000_u32);
+    check_arcs_32(0x80000000_u32, 0x80000000_u32, 0x3fc90fdb_u32);
+    check_arcs_32(0x80000001_u32, 0x80000001_u32, 0x3fc90fdb_u32);
+    check_arcs_32(0x807fffff_u32, 0x807fffff_u32, 0x3fc90fdb_u32);
+    check_arcs_32(0x80800000_u32, 0x80800000_u32, 0x3fc90fdb_u32);
+    check_arcs_32(0xbf800000_u32, 0xbfc90fdb_u32, 0x40490fdb_u32);
+    check_arcs_32(0xbf800001_u32, 0x7fc00000_u32, 0x7fc00000_u32);
+    check_arcs_32(0xff7fffff_u32, 0x7fc00000_u32, 0x7fc00000_u32);
+    check_arcs_32(0xff800000_u32, 0x7fc00000_u32, 0x7fc00000_u32);
+    check_arcs_32(0xff800001_u32, 0x7fc00000_u32, 0x7fc00000_u32);
+    check_arcs_32(0xffc00601_u32, 0x7fc00000_u32, 0x7fc00000_u32);
+}
+
+@test
+fn test_asin_acos_reduction_and_endpoints() {
+    check_arcs_64(0x3e3fffffffffffff_u64, 0x3e3fffffffffffff_u64, 0x3ff921fb52442d18_u64);
+    check_arcs_64(0x3e40000000000000_u64, 0x3e40000000000000_u64, 0x3ff921fb52442d18_u64);
+    check_arcs_64(0x3e40000000000001_u64, 0x3e40000000000001_u64, 0x3ff921fb52442d18_u64);
+    check_arcs_64(0x3e50000000000000_u64, 0x3e50000000000000_u64, 0x3ff921fb50442d18_u64);
+    check_arcs_64(0x3fdfffffffffffff_u64, 0x3fe0c152382d7365_u64, 0x3ff0c152382d7366_u64);
+    check_arcs_64(0x3fe0000000000000_u64, 0x3fe0c152382d7366_u64, 0x3ff0c152382d7366_u64);
+    check_arcs_64(0x3fe0000000000001_u64, 0x3fe0c152382d7367_u64, 0x3ff0c152382d7365_u64);
+    check_arcs_64(0x3feffffffffffffe_u64, 0x3ff921fb4e9c057f_u64, 0x3e56a09e667f3bcd_u64);
+    check_arcs_64(0x3fefffffffffffff_u64, 0x3ff921fb50442d18_u64, 0x3e50000000000000_u64);
+    check_arcs_64(0xbe3fffffffffffff_u64, 0xbe3fffffffffffff_u64, 0x3ff921fb56442d18_u64);
+    check_arcs_64(0xbe40000000000000_u64, 0xbe40000000000000_u64, 0x3ff921fb56442d18_u64);
+    check_arcs_64(0xbe40000000000001_u64, 0xbe40000000000001_u64, 0x3ff921fb56442d18_u64);
+    check_arcs_64(0xbe50000000000000_u64, 0xbe50000000000000_u64, 0x3ff921fb58442d18_u64);
+    check_arcs_64(0xbfdfffffffffffff_u64, 0xbfe0c152382d7365_u64, 0x4000c152382d7365_u64);
+    check_arcs_64(0xbfe0000000000000_u64, 0xbfe0c152382d7366_u64, 0x4000c152382d7366_u64);
+    check_arcs_64(0xbfe0000000000001_u64, 0xbfe0c152382d7367_u64, 0x4000c152382d7366_u64);
+    check_arcs_64(0xbfeffffffffffffe_u64, 0xbff921fb4e9c057f_u64, 0x400921fb5170194b_u64);
+    check_arcs_64(0xbfefffffffffffff_u64, 0xbff921fb50442d18_u64, 0x400921fb52442d18_u64);
+    check_arcs_32(0x38ffffff_u32, 0x38ffffff_u32, 0x3fc90bdb_u32);
+    check_arcs_32(0x39000000_u32, 0x39000000_u32, 0x3fc90bdb_u32);
+    check_arcs_32(0x39000001_u32, 0x39000001_u32, 0x3fc90bdb_u32);
+    check_arcs_32(0x39800000_u32, 0x39800000_u32, 0x3fc907db_u32);
+    check_arcs_32(0x3effffff_u32, 0x3f060a91_u32, 0x3f860a92_u32);
+    check_arcs_32(0x3f000000_u32, 0x3f060a92_u32, 0x3f860a92_u32);
+    check_arcs_32(0x3f000001_u32, 0x3f060a93_u32, 0x3f860a91_u32);
+    check_arcs_32(0x3f7ffffe_u32, 0x3fc8ffdb_u32, 0x3a000000_u32);
+    check_arcs_32(0x3f7fffff_u32, 0x3fc9048a_u32, 0x39b504f3_u32);
+    check_arcs_32(0xb8ffffff_u32, 0xb8ffffff_u32, 0x3fc913db_u32);
+    check_arcs_32(0xb9000000_u32, 0xb9000000_u32, 0x3fc913db_u32);
+    check_arcs_32(0xb9000001_u32, 0xb9000001_u32, 0x3fc913db_u32);
+    check_arcs_32(0xb9800000_u32, 0xb9800000_u32, 0x3fc917db_u32);
+    check_arcs_32(0xbeffffff_u32, 0xbf060a91_u32, 0x40060a92_u32);
+    check_arcs_32(0xbf000000_u32, 0xbf060a92_u32, 0x40060a92_u32);
+    check_arcs_32(0xbf000001_u32, 0xbf060a93_u32, 0x40060a92_u32);
+    check_arcs_32(0xbf7ffffe_u32, 0xbfc8ffdb_u32, 0x404907db_u32);
+    check_arcs_32(0xbf7fffff_u32, 0xbfc9048a_u32, 0x40490a32_u32);
+}
+
+// The first three pairs in each format straddle the first rounding
+// changes of asin(x) away from x and acos(±x) away from pi/2.
+
+@test
+fn test_asin_acos_midpoint_rounding() {
+    check_arcs_64(0x3e57137449123ef5_u64, 0x3e57137449123ef5_u64, 0x3ff921fb4e7f5006_u64);
+    check_arcs_64(0x3e57137449123ef6_u64, 0x3e57137449123ef7_u64, 0x3ff921fb4e7f5006_u64);
+    check_arcs_64(0x3ca8d313198a2e03_u64, 0x3ca8d313198a2e03_u64, 0x3ff921fb54442d18_u64);
+    check_arcs_64(0x3ca8d313198a2e04_u64, 0x3ca8d313198a2e04_u64, 0x3ff921fb54442d17_u64);
+    check_arcs_64(0xbc8cb3b399d747f2_u64, 0xbc8cb3b399d747f2_u64, 0x3ff921fb54442d18_u64);
+    check_arcs_64(0xbc8cb3b399d747f3_u64, 0xbc8cb3b399d747f3_u64, 0x3ff921fb54442d19_u64);
+    check_arcs_64(0x3fcede4eceb826a3_u64, 0x3fcf2cfb46165b47_u64, 0x3ff53c5beb8161af_u64);
+    check_arcs_64(0xbfd1f2813ec7e544_u64, 0xbfd230f584c2556c_u64, 0x3ffdae38b574c273_u64);
+    check_arcs_64(0x3fc549f607da406f_u64, 0x3fc56367c8ef13f5_u64, 0x3ff6758e5b264a9a_u64);
+    check_arcs_64(0xbfd49b8641f5c70b_u64, 0xbfd4fb386e0b4601_u64, 0x3ffe60c96fc6fe98_u64);
+    check_arcs_64(0x3fcfd8d0b4a6bf11_u64, 0x3fd017ae7db8fb2b_u64, 0x3ff51c0fb4d5ee4e_u64);
+    check_arcs_64(0xbfc11ed2564ffb44_u64, 0xbfc12bfef9f5d1d2_u64, 0x3ffb477b3382e752_u64);
+    check_arcs_32(0x3a1285fe_u32, 0x3a1285fe_u32, 0x3fc8fd8a_u32);
+    check_arcs_32(0x3a1285ff_u32, 0x3a128600_u32, 0x3fc8fd8a_u32);
+    check_arcs_32(0x328885a3_u32, 0x328885a3_u32, 0x3fc90fdb_u32);
+    check_arcs_32(0x328885a4_u32, 0x328885a4_u32, 0x3fc90fda_u32);
+    check_arcs_32(0xb3ddde97_u32, 0xb3ddde97_u32, 0x3fc90fdb_u32);
+    check_arcs_32(0xb3ddde98_u32, 0xb3ddde98_u32, 0x3fc90fdc_u32);
+    check_arcs_32(0xbf5188b1_u32, 0xbf7572b0_u32, 0x4021e499_u32);
+    check_arcs_32(0x3ef84a7d_u32, 0x3f019cc4_u32, 0x3f884178_u32);
+    check_arcs_32(0x3eaa4b91_u32, 0x3ead9a3f_u32, 0x3f9da94b_u32);
+    check_arcs_32(0x3e3cad60_u32, 0x3e3dc2f1_u32, 0x3fb1577c_u32);
+    check_arcs_32(0x3f702602_u32, 0x3f9bc826_u32, 0x3eb51ed5_u32);
+    check_arcs_32(0xbefc4079_u32, 0xbf03e1ed_u32, 0x40058068_u32);
+}
+
 // Expected bits use nine monotone half-angle reductions with directed
 // 288-bit square-root bounds. For very small positive q, the exact
 // rationals q-q^3/3 and q-q^3/3+q^5/5 resolve even subnormal midpoints.
