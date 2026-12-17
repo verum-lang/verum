@@ -1,6 +1,6 @@
 // Square roots use width-specific VBC instructions. Hypotenuses and cube
 // roots use exact integer arithmetic on IEEE encodings. Natural and binary
-// exponentials, logarithms and arctangents use adaptive fixed-point
+// exponentials, logarithms and circular functions use adaptive fixed-point
 // enclosures.
 // Calls to unavailable deterministic operations trap at the call site.
 // Host transcendental functions cannot establish a bit-exact contract.
@@ -23,24 +23,320 @@ public fn sqrt(x: Float) -> Float {
     @intrinsic("sqrt_f64", x)
 }
 
+type CircularFunction is Sine | Cosine | Tangent;
+
+// Little-endian prefix of 2/pi. The most significant 55 radix-2^22
+// digits suffice for a first pass even at exponent 1023. For an exact
+// check of the table, bound pi/4 = 4*atan(1/5) - atan(1/239) between
+// the corresponding alternating sums with 270 and 271 terms. Both
+// reciprocals of twice the endpoints give the same 1210-bit floor.
+// Additional precision uses the same bounded octant as arctangent.
+@deterministic_fp(strict)
+fn circular_turns(count: Int) -> List<Int> {
+    if count <= 55 {
+        let prefix: List<Int> = [
+            0x31edae, 0x33046f, 0x021580, 0x1f8d5d, 0x2d7ec4,
+            0x2ea6bf, 0x2294a4, 0x0739f7, 0x05ecf4, 0x3ebe5f,
+            0x09eeb1, 0x2a2d75, 0x1a797f, 0x3463f6, 0x026dd3,
+            0x0f27cb, 0x34d9fb, 0x26d1f6, 0x22d682, 0x2f2f11,
+            0x16603f, 0x3ffde0, 0x07fe25, 0x39283b, 0x3e2ef7,
+            0x09c845, 0x14ce7d, 0x163983, 0x04e647, 0x05f7e4,
+            0x1c09ad, 0x04e99c, 0x3aed12, 0x235f52, 0x0fba20,
+            0x3129a7, 0x37ac72, 0x21cfe1, 0x027464, 0x092eea,
+            0x0b8019, 0x2424dd, 0x091b8e, 0x0561b7, 0x2f7aef,
+            0x25163a, 0x24107f, 0x193c43, 0x2d8a56, 0x0ddc0d,
+            0x347d4d, 0x3c2757, 0x1054a7, 0x36e4e4, 0x28be60
+        ];
+        let mut selected = exp2_digits(count);
+        let mut i = 0;
+        while i < count {
+            selected[i] = prefix[55 - count + i];
+            i = i + 1;
+        }
+        return selected;
+    }
+    let mut octant = exp2_digits(count + 1);
+    atan_octant(&mut octant[..], count);
+    let mut half = exp2_digits(count);
+    half[count - 1] = 0x200000;
+    let mut turns = exp2_digits(count);
+    log_quotient(&mut half[..], &octant[..], &mut turns[..], count);
+    turns
+}
+
+// Payne-Hanek reduction. With S = 2^(22*size), take six spare bits
+// above the exponent. Even the computed 2/pi has error < 12 ulps
+// (octant error < 10 and octant > 3/4). Multiplying by x < 2^(e+1)
+// costs < 1/S. The product uses three limbs for the input significand.
+// Extract the quadrant modulo four and the fraction of a quarter turn.
+// Either adjacent quadrant is valid near the half-way cut.
+@deterministic_fp(strict)
+fn circular_reduce(bits: Int, width: Int, bias: Int, angle: &mut [Int], size: Int) -> Int {
+    let unit = 1 << width;
+    let significand = unit | (bits & (unit - 1));
+    let e = (bits >> width) - bias;
+    if e < -1 {
+        exp2_fraction(angle, size, significand, width - e, false);
+        return 0;
+    }
+    let count = size + (e + 27) / 22;
+    let turns = circular_turns(count);
+    let mut product = exp2_digits(if count + 4 > 2 * size + 1 { count + 4 } else { 2 * size + 1 });
+    let mut carry = 0;
+    let mut i = 0;
+    while i < count + 3 {
+        let mut digit = carry;
+        if i < count { digit = digit + turns[i] * (significand & 0x3fffff); }
+        if i > 0 && i <= count {
+            digit = digit + turns[i - 1] * ((significand >> 22) & 0x3fffff);
+        }
+        if i >= 2 && i < count + 2 {
+            digit = digit + turns[i - 2] * (significand >> 44);
+        }
+        product[i] = digit & 0x3fffff;
+        carry = digit >> 22;
+        i = i + 1;
+    }
+    let drop_bits = 22 * (count - size) + width - e;
+    let offset = drop_bits / 22;
+    let shift = drop_bits % 22;
+    let mut fraction = exp2_digits(size + 1);
+    i = 0;
+    while i <= size {
+        fraction[i] = ((product[offset + i] >> shift)
+            | (product[offset + i + 1] << (22 - shift))) & 0x3fffff;
+        i = i + 1;
+    }
+    let mut quadrant = fraction[size] & 3;
+    fraction[size] = 0;
+    if fraction[size - 1] >= 0x200000 {
+        quadrant = ((quadrant + 1) & 3) | 4;
+        i = 0;
+        while i < size {
+            fraction[i] = 0x3fffff - fraction[i];
+            i = i + 1;
+        }
+    }
+    // Truncation or its complement adds at most one unit. Multiplying
+    // by pi/2 with the octant enclosure gives angular error < 16/S.
+    let mut octant = exp2_digits(size + 1);
+    atan_octant(&mut octant[..], size);
+    scaled_product(&fraction[..], &octant[..], &mut product[..], size);
+    i = 0;
+    while i < size {
+        angle[i] = ((product[size + i] << 1) & 0x3fffff) | (product[size + i - 1] >> 21);
+        i = i + 1;
+    }
+    quadrant
+}
+
+
+// Horner steps for cos(z) or sin(z)/z, |z| <= pi/4 + 16/S.
+// At each step form 1 - floor(v*floor(z*z*S)/d)/S with 0 <= v <= 1
+// and d >= 2. The local error is < 1.5 units, the contraction < 1/2.
+// Keeping at least 14 + ceil(log2(S)/4) powers makes the alternating
+// tail < 1 unit by the factorial bound. The final product costs < 1.
+// Including argument reduction and the unit Lipschitz bound gives
+// absolute error < 24/S for either function.
+@deterministic_fp(strict)
+fn circular_series(angle: &[Int], squared: &[Int], sine: Bool, size: Int) -> List<Int> {
+    let mut value = exp2_digits(size + 1);
+    let mut product = exp2_digits(2 * size + 1);
+    value[size] = 1;
+    let mut j = 14 + 2 * ((22 * size + 7) / 8);
+    while j >= 2 {
+        let divisor = j * (if sine { j + 1 } else { j - 1 });
+        scaled_product(&value[..], squared, &mut product[..], size);
+        let mut remainder = 0;
+        let mut i = size;
+        while i > 0 {
+            i = i - 1;
+            let dividend = (remainder << 22) + product[size + i];
+            remainder = dividend % divisor;
+            value[i] = dividend / divisor;
+        }
+        let mut carry = 1;
+        while i < size {
+            let digit = 0x3fffff - value[i] + carry;
+            value[i] = digit & 0x3fffff;
+            carry = digit >> 22;
+            i = i + 1;
+        }
+        value[size] = carry;
+        j = j - 2;
+    }
+    if sine {
+        scaled_product(&value[..], angle, &mut product[..], size);
+        let mut i = 0;
+        while i <= size { value[i] = product[size + i]; i = i + 1; }
+    }
+    value
+}
+
+// Clamp to the unit interval. A nonpositive lower endpoint cannot
+// certify the sign, particularly when a quadrant contains a pole.
+@deterministic_fp(strict)
+fn circular_endpoint(value: &[Int], digits: &mut [Int], size: Int, delta: Int) -> Bool {
+    let mut carry = delta;
+    let mut nonzero = false;
+    let mut i = 0;
+    while i < size {
+        let digit = value[i] + carry;
+        let limb = digit & 0x3fffff;
+        digits[i] = limb;
+        if limb != 0 { nonzero = true; }
+        carry = (digit - limb) / 0x400000;
+        i = i + 1;
+    }
+    digits[size] = value[size] + carry;
+    if digits[size] == 0 { return nonzero; }
+    if digits[size] < 0 { return false; }
+    i = 0;
+    while i < size { digits[i] = 0; i = i + 1; }
+    true
+}
+
+// Evaluate opposite endpoints of the ratio, including the reciprocal
+// near odd quadrants. Normalize D to [1/2,1) exactly by doubling.
+// floor(N*S/4) leaves room for division. Truncation of N/4 costs
+// < 2 units in the quotient and division itself costs < 1.
+@deterministic_fp(strict)
+fn circular_ratio(n: &[Int], d: &[Int], upper: Bool, size: Int, width: Int, bias: Int) -> Int {
+    let mut numerator = exp2_digits(size + 1);
+    let mut denominator = exp2_digits(size + 1);
+    let delta = if upper { 24 } else { -24 };
+    if !circular_endpoint(n, &mut numerator[..], size, delta) { return -1; }
+    if !circular_endpoint(d, &mut denominator[..], size, 0 - delta) { return -1; }
+    let mut i = 0;
+    while i < size {
+        numerator[i] = (numerator[i] >> 2) | ((numerator[i + 1] & 3) << 20);
+        i = i + 1;
+    }
+    numerator[size] = 0;
+    let mut scale = 2 - 22 * size;
+    let mut quotient = exp2_digits(size + 1);
+    if denominator[size] == 1 {
+        i = 0;
+        while i < size { quotient[i] = numerator[i]; i = i + 1; }
+    } else {
+        while denominator[size - 1] < 0x200000 {
+            let mut carry = 0;
+            i = 0;
+            while i < size {
+                let digit = (denominator[i] << 1) + carry;
+                denominator[i] = digit & 0x3fffff;
+                carry = digit >> 22;
+                i = i + 1;
+            }
+            scale = scale + 1;
+        }
+        log_quotient(&mut numerator[..], &denominator[..], &mut quotient[..], size);
+    }
+    if upper {
+        let mut carry = 3;
+        i = 0;
+        while carry > 0 {
+            let digit = quotient[i] + carry;
+            quotient[i] = digit & 0x3fffff;
+            carry = digit >> 22;
+            i = i + 1;
+        }
+    }
+    scaled_round(&quotient[..], size, scale, width, bias, false)
+}
+
+
+@deterministic_fp(strict)
+fn circular_value(angle: &[Int], sine: Bool, ratio: Bool, size: Int, width: Int, bias: Int) -> Int {
+    let mut product = exp2_digits(2 * size + 1);
+    scaled_product(angle, angle, &mut product[..], size);
+    let mut squared = exp2_digits(size);
+    let mut i = 0;
+    while i < size { squared[i] = product[size + i]; i = i + 1; }
+    let value = circular_series(angle, &squared[..], sine, size);
+    if ratio {
+        let divisor = circular_series(angle, &squared[..], !sine, size);
+        let lo = circular_ratio(&value[..], &divisor[..], false, size, width, bias);
+        if lo < 0 { return -1; }
+        let hi = circular_ratio(&value[..], &divisor[..], true, size, width, bias);
+        return if lo == hi { lo } else { -1 };
+    }
+    let mut lower = exp2_digits(size + 1);
+    if !circular_endpoint(&value[..], &mut lower[..], size, -24) { return -1; }
+    round_interval(&mut lower[..], size, 0 - 22 * size, width, bias, 48)
+}
+
+// Encode negative results as -1 - magnitude so negative zero is distinct.
+@deterministic_fp(strict)
+fn circular_result(bits: Int, negative: Bool, width: Int, bias: Int, op: CircularFunction) -> Int {
+    let infinity = (2 * bias + 1) << width;
+    if bits >= infinity { return infinity | (1 << (width - 1)); }
+    let cosine = op is CircularFunction.Cosine;
+    let tangent = op is CircularFunction.Tangent;
+    let exponent = (bits >> width) - bias;
+    // Here |sin(x)-x| and |tan(x)-x| are below |x|^3, smaller than
+    // half even the closer spacing. Also 1-cos(x) <= x^2/2.
+    if 2 * exponent < 0 - width - 4 {
+        if cosine { return bias << width; }
+        return if negative { -1 - bits } else { bits };
+    }
+    let mut size = (width + 40) / 22;
+    while size <= 4096 {
+        let mut angle = exp2_digits(size + 1);
+        let sector = circular_reduce(bits, width, bias, &mut angle[..], size);
+        let odd = (sector & 1) != 0;
+        let flipped = (sector & 4) != 0;
+        let phase = if cosine { sector + 1 } else { sector };
+        let sine = odd == cosine;
+        let rounded = circular_value(&angle[..], sine, tangent, size, width, bias);
+        if rounded >= 0 {
+            let inverted = if tangent { odd != flipped }
+                           else { ((phase & 2) != 0) != (sine && flipped) };
+            return if inverted != (!cosine && negative) { -1 - rounded } else { rounded };
+        }
+        size = size * 2;
+    }
+    panic("circular reduction exhausted the precision budget before proving rounding")
+}
+
+@deterministic_fp(strict)
+fn circular64(x: Float, op: CircularFunction) -> Float {
+    let bits = @intrinsic("f64_to_bits", x);
+    let result = circular_result((bits & 0x7fffffffffffffff_u64) as Int,
+        (bits & 0x8000000000000000_u64) != 0_u64, 52, 1023, op);
+    let code = if result < 0 { 0x8000000000000000_u64 | ((-1 - result) as UInt64) }
+               else { result as UInt64 };
+    @intrinsic("f64_from_bits", code)
+}
+
+@deterministic_fp(strict)
+fn circular32(x: Float32, op: CircularFunction) -> Float32 {
+    let bits = @intrinsic("f32_to_bits", x);
+    let result = circular_result((bits & 0x7fffffff_u32) as Int,
+        (bits & 0x80000000_u32) != 0_u32, 23, 127, op);
+    let code = if result < 0 { 0x80000000_u32 | ((-1 - result) as UInt32) }
+               else { result as UInt32 };
+    @intrinsic("f32_from_bits", code)
+}
+
+
 /// Correctly-rounded `sin(x)` — returns `round-to-nearest-even` of
 /// the infinite-precision sin. Bit-identical on every implementation.
 @deterministic_fp(strict)
 public fn sin(x: Float) -> Float {
-    @intrinsic("verum.libm_deterministic.sin", x)
+    circular64(x, CircularFunction.Sine)
 }
 
 /// Correctly-rounded `cos(x)`.
 @deterministic_fp(strict)
 public fn cos(x: Float) -> Float {
-    @intrinsic("verum.libm_deterministic.cos", x)
+    circular64(x, CircularFunction.Cosine)
 }
 
-/// Correctly-rounded `tan(x)`. Diverges at π/2 + k·π — caller is
-/// responsible for staying inside a finite domain.
+/// Correctly-rounded `tan(x)`. No finite binary input is a pole.
 @deterministic_fp(strict)
 public fn tan(x: Float) -> Float {
-    @intrinsic("verum.libm_deterministic.tan", x)
+    circular64(x, CircularFunction.Tangent)
 }
 
 /// Correctly-rounded `asin(x)` for `x ∈ [-1, 1]`. Returns NaN outside
@@ -268,8 +564,8 @@ fn expm1_round(value: &[Int], digits: &mut [Int], size: Int,
     scaled_round(&digits[..], last, scale - precision, width, bias, tail)
 }
 
-// Round the nonnegative integer in digits times 2^shift. The caller
-// has excluded subnormal output. Require at least one guard bit.
+// Round a nonnegative integer times 2^shift. Subnormals share
+// the smallest normal's spacing. Require at least one guard bit.
 @deterministic_fp(strict)
 fn scaled_round(digits: &[Int], top: Int, shift: Int, width: Int, bias: Int, tail: Bool) -> Int {
     let mut last = top;
@@ -277,11 +573,22 @@ fn scaled_round(digits: &[Int], top: Int, shift: Int, width: Int, bias: Int, tai
     let mut leading = digits[last];
     let mut high = 0;
     while leading > 1 { leading = leading >> 1; high = high + 1; }
-    let places = width - high;
-    if 22 * last <= places { return -1; }
     let exponent = shift + 22 * last + high;
     if exponent > bias { return (2 * bias + 1) << width; }
-    let prefix = (exponent + bias - 1) << width;
+    if exponent < 0 - bias - width { return 0; }
+    let scale = if exponent < 1 - bias { 1 - bias } else { exponent };
+    let places = width - high + exponent - scale;
+    if 22 * last <= places { return -1; }
+    if places < 0 {
+        let mut sticky = tail;
+        let mut i = 0;
+        while i < last {
+            if digits[i] != 0 { sticky = true; }
+            i = i + 1;
+        }
+        return round_root(digits[last], 0 - places, sticky);
+    }
+    let prefix = (scale + bias - 1) << width;
     prefix + exp2_round(digits, last, places, tail)
 }
 
@@ -1170,9 +1477,9 @@ public fn cbrt(x: Float) -> Float {
 // =============================================================================
 
 @deterministic_fp(strict) public fn sqrtf(x: Float32) -> Float32 { @intrinsic("sqrt_f32", x) }
-@deterministic_fp(strict) public fn sinf(x: Float32)  -> Float32 { @intrinsic("verum.libm_deterministic.sinf", x) }
-@deterministic_fp(strict) public fn cosf(x: Float32)  -> Float32 { @intrinsic("verum.libm_deterministic.cosf", x) }
-@deterministic_fp(strict) public fn tanf(x: Float32)  -> Float32 { @intrinsic("verum.libm_deterministic.tanf", x) }
+@deterministic_fp(strict) public fn sinf(x: Float32)  -> Float32 { circular32(x, CircularFunction.Sine) }
+@deterministic_fp(strict) public fn cosf(x: Float32)  -> Float32 { circular32(x, CircularFunction.Cosine) }
+@deterministic_fp(strict) public fn tanf(x: Float32)  -> Float32 { circular32(x, CircularFunction.Tangent) }
 @deterministic_fp(strict) public fn asinf(x: Float32) -> Float32 { @intrinsic("verum.libm_deterministic.asinf", x) }
 @deterministic_fp(strict) public fn acosf(x: Float32) -> Float32 { @intrinsic("verum.libm_deterministic.acosf", x) }
 @deterministic_fp(strict) public fn atanf(x: Float32) -> Float32 {

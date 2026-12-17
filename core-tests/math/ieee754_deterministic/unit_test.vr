@@ -3,6 +3,145 @@
 // factors selected by the exact fractional bits gives the target values.
 mount core.math.ieee754_deterministic.{exp, expf, exp2, exp2f, expm1, expm1f, ln, lnf, log2, log2f, log10, log10f, ln1p, ln1pf, atan, atanf, atan2, atan2f};
 
+// Expected bits are direct nearest-even roundings of both endpoints
+// of 1760-bit interval evaluations on the exact binary inputs.
+mount core.math.ieee754_deterministic.{sin, sinf, cos, cosf, tan, tanf};
+
+fn check_circular64(arg: UInt64, s: UInt64, c: UInt64, t: UInt64) {
+    let x: Float64 = @intrinsic("f64_from_bits", arg);
+    assert_eq(@intrinsic("f64_to_bits", sin(x)), s);
+    assert_eq(@intrinsic("f64_to_bits", cos(x)), c);
+    assert_eq(@intrinsic("f64_to_bits", tan(x)), t);
+}
+
+@test
+fn test_circular64() {
+    check_circular64(0x0000000000000000_u64, 0x0000000000000000_u64, 0x3ff0000000000000_u64, 0x0000000000000000_u64);
+    check_circular64(0x8000000000000000_u64, 0x8000000000000000_u64, 0x3ff0000000000000_u64, 0x8000000000000000_u64);
+    check_circular64(0x0000000000000001_u64, 0x0000000000000001_u64, 0x3ff0000000000000_u64, 0x0000000000000001_u64);
+    check_circular64(0x8000000000000001_u64, 0x8000000000000001_u64, 0x3ff0000000000000_u64, 0x8000000000000001_u64);
+    check_circular64(0x000fffffffffffff_u64, 0x000fffffffffffff_u64, 0x3ff0000000000000_u64, 0x000fffffffffffff_u64);
+    check_circular64(0x0010000000000000_u64, 0x0010000000000000_u64, 0x3ff0000000000000_u64, 0x0010000000000000_u64);
+    check_circular64(0x7ff0000000000000_u64, 0x7ff8000000000000_u64, 0x7ff8000000000000_u64, 0x7ff8000000000000_u64);
+    check_circular64(0xfff0000000000000_u64, 0x7ff8000000000000_u64, 0x7ff8000000000000_u64, 0x7ff8000000000000_u64);
+    check_circular64(0x7ff0000000000001_u64, 0x7ff8000000000000_u64, 0x7ff8000000000000_u64, 0x7ff8000000000000_u64);
+    check_circular64(0xfff0000000000001_u64, 0x7ff8000000000000_u64, 0x7ff8000000000000_u64, 0x7ff8000000000000_u64);
+    check_circular64(0x7fefffffffffffff_u64, 0x3f7452fc98b34e97_u64, 0xbfefffe62ecfab75_u64, 0xbf74530cfe729484_u64);
+    check_circular64(0xffefffffffffffff_u64, 0xbf7452fc98b34e97_u64, 0xbfefffe62ecfab75_u64, 0x3f74530cfe729484_u64);
+    check_circular64(0x3fdfffffffffffff_u64, 0x3fdeaee8744b05ef_u64, 0x3fec1528065b7d50_u64, 0x3fe17b4f5bf3474a_u64);
+    check_circular64(0x3fe0000000000000_u64, 0x3fdeaee8744b05f0_u64, 0x3fec1528065b7d50_u64, 0x3fe17b4f5bf3474a_u64);
+    check_circular64(0x3fe0000000000001_u64, 0x3fdeaee8744b05f2_u64, 0x3fec1528065b7d4f_u64, 0x3fe17b4f5bf3474c_u64);
+    check_circular64(0xbfe0000000000000_u64, 0xbfdeaee8744b05f0_u64, 0x3fec1528065b7d50_u64, 0xbfe17b4f5bf3474a_u64);
+    check_circular64(0x3fefffffffffffff_u64, 0x3feaed548f090ced_u64, 0x3fe14a280fb5068c_u64, 0x3ff8eb245cbee3a4_u64);
+    check_circular64(0x3ff0000000000000_u64, 0x3feaed548f090cee_u64, 0x3fe14a280fb5068c_u64, 0x3ff8eb245cbee3a6_u64);
+    check_circular64(0x3ff0000000000001_u64, 0x3feaed548f090cef_u64, 0x3fe14a280fb5068a_u64, 0x3ff8eb245cbee3a9_u64);
+    check_circular64(0xbff0000000000000_u64, 0xbfeaed548f090cee_u64, 0x3fe14a280fb5068c_u64, 0xbff8eb245cbee3a6_u64);
+    check_circular64(0x3fe921fb54442d17_u64, 0x3fe6a09e667f3bcc_u64, 0x3fe6a09e667f3bcd_u64, 0x3feffffffffffffd_u64);
+    check_circular64(0x3fe921fb54442d18_u64, 0x3fe6a09e667f3bcc_u64, 0x3fe6a09e667f3bcd_u64, 0x3fefffffffffffff_u64);
+    check_circular64(0x3fe921fb54442d19_u64, 0x3fe6a09e667f3bcd_u64, 0x3fe6a09e667f3bcc_u64, 0x3ff0000000000001_u64);
+    check_circular64(0xbfe921fb54442d18_u64, 0xbfe6a09e667f3bcc_u64, 0x3fe6a09e667f3bcd_u64, 0xbfefffffffffffff_u64);
+    check_circular64(0x3ff921fb54442d17_u64, 0x3ff0000000000000_u64, 0x3cb469898cc51702_u64, 0x4329153d9443ed0b_u64);
+    check_circular64(0x3ff921fb54442d18_u64, 0x3ff0000000000000_u64, 0x3c91a62633145c07_u64, 0x434d02967c31cdb5_u64);
+    check_circular64(0x3ff921fb54442d19_u64, 0x3ff0000000000000_u64, 0xbca72cece675d1fd_u64, 0xc33617a15494767a_u64);
+    check_circular64(0xbff921fb54442d18_u64, 0xbff0000000000000_u64, 0x3c91a62633145c07_u64, 0xc34d02967c31cdb5_u64);
+    check_circular64(0x400921fb54442d17_u64, 0x3cc469898cc51702_u64, 0xbff0000000000000_u64, 0xbcc469898cc51702_u64);
+    check_circular64(0x400921fb54442d18_u64, 0x3ca1a62633145c07_u64, 0xbff0000000000000_u64, 0xbca1a62633145c07_u64);
+    check_circular64(0x400921fb54442d19_u64, 0xbcb72cece675d1fd_u64, 0xbff0000000000000_u64, 0x3cb72cece675d1fd_u64);
+    check_circular64(0xc00921fb54442d18_u64, 0xbca1a62633145c07_u64, 0xbff0000000000000_u64, 0x3ca1a62633145c07_u64);
+    check_circular64(0x4012d97c7f3321d1_u64, 0xbff0000000000000_u64, 0xbcd34f272993d141_u64, 0x430a8410087262e4_u64);
+    check_circular64(0x4012d97c7f3321d2_u64, 0xbff0000000000000_u64, 0xbcaa79394c9e8a0a_u64, 0x4333570efd768923_u64);
+    check_circular64(0x4012d97c7f3321d3_u64, 0xbff0000000000000_u64, 0x3cc961b1acd85d7d_u64, 0xc3142c0d64d5de51_u64);
+    check_circular64(0xc012d97c7f3321d2_u64, 0x3ff0000000000000_u64, 0xbcaa79394c9e8a0a_u64, 0xc333570efd768923_u64);
+    check_circular64(0x401921fb54442d17_u64, 0xbcd469898cc51702_u64, 0x3ff0000000000000_u64, 0xbcd469898cc51702_u64);
+    check_circular64(0x401921fb54442d18_u64, 0xbcb1a62633145c07_u64, 0x3ff0000000000000_u64, 0xbcb1a62633145c07_u64);
+    check_circular64(0x401921fb54442d19_u64, 0x3cc72cece675d1fd_u64, 0x3ff0000000000000_u64, 0x3cc72cece675d1fd_u64);
+    check_circular64(0xc01921fb54442d18_u64, 0x3cb1a62633145c07_u64, 0x3ff0000000000000_u64, 0x3cb1a62633145c07_u64);
+    check_circular64(0x433921fb54442d17_u64, 0xbfee9e0cfffac76f_u64, 0x3fd29bf53f75c4d3_u64, 0xc00a53126f117dac_u64);
+    check_circular64(0x433921fb54442d18_u64, 0xbfd16d19f4c9c64d_u64, 0x3feeca7b2677cecd_u64, 0xbfd21c462a0e1bd3_u64);
+    check_circular64(0x433921fb54442d19_u64, 0x3fe533b518fb58a9_u64, 0x3fe7f7ddcb246636_u64, 0x3fec4e895204d795_u64);
+    check_circular64(0xc33921fb54442d18_u64, 0x3fd16d19f4c9c64d_u64, 0x3feeca7b2677cecd_u64, 0x3fd21c462a0e1bd3_u64);
+    check_circular64(0x7fcfffffffffffff_u64, 0x3fe6996db7ff7689_u64, 0x3fe6a7ccccd1d881_u64, 0x3fefebb36f827965_u64);
+    check_circular64(0x7fd0000000000000_u64, 0xbfee945553d8889d_u64, 0xbfd2db727a9faf5f_u64, 0x4009f23253fb549d_u64);
+    check_circular64(0x7fd0000000000001_u64, 0xbfe8f6487a9f084f_u64, 0x3fe405bbd1a67a7c_u64, 0xbff3f282083deab1_u64);
+    check_circular64(0xffd0000000000000_u64, 0x3fee945553d8889d_u64, 0xbfd2db727a9faf5f_u64, 0xc009f23253fb549d_u64);
+    check_circular64(0x3e2fffffffffffff_u64, 0x3e2fffffffffffff_u64, 0x3ff0000000000000_u64, 0x3e2fffffffffffff_u64);
+    check_circular64(0x3e30000000000000_u64, 0x3e30000000000000_u64, 0x3ff0000000000000_u64, 0x3e30000000000000_u64);
+    check_circular64(0x3e30000000000001_u64, 0x3e30000000000001_u64, 0x3ff0000000000000_u64, 0x3e30000000000001_u64);
+    check_circular64(0xbe30000000000000_u64, 0xbe30000000000000_u64, 0x3ff0000000000000_u64, 0xbe30000000000000_u64);
+    check_circular64(0x7e37e43c8800759c_u64, 0xbfea2c16b010e385_u64, 0xbfe2699022adc4c1_u64, 0x3ff6be411f37ac77_u64);
+    check_circular64(0x7fe45f306dc9c883_u64, 0x3fcd1492dd1234de_u64, 0x3fef29c83fa1bdd3_u64, 0x3fcddc794ec441f6_u64);
+    check_circular64(0x4415af1d78b58c40_u64, 0xbfe4a5e605fd6450_u64, 0x3fe872720fc60d3d_u64, 0xbfeb06fbbe995394_u64);
+    check_circular64(0x432921fb54442d20_u64, 0xbfe51ce87303ffdd_u64, 0xbfe80bf58cfd32f6_u64, 0x3fec188b39f09789_u64);
+}
+
+
+fn check_circular32(arg: UInt32, s: UInt32, c: UInt32, t: UInt32) {
+    let x: Float32 = @intrinsic("f32_from_bits", arg);
+    assert_eq(@intrinsic("f32_to_bits", sinf(x)), s);
+    assert_eq(@intrinsic("f32_to_bits", cosf(x)), c);
+    assert_eq(@intrinsic("f32_to_bits", tanf(x)), t);
+}
+
+@test
+fn test_circular32() {
+    check_circular32(0x00000000_u32, 0x00000000_u32, 0x3f800000_u32, 0x00000000_u32);
+    check_circular32(0x80000000_u32, 0x80000000_u32, 0x3f800000_u32, 0x80000000_u32);
+    check_circular32(0x00000001_u32, 0x00000001_u32, 0x3f800000_u32, 0x00000001_u32);
+    check_circular32(0x80000001_u32, 0x80000001_u32, 0x3f800000_u32, 0x80000001_u32);
+    check_circular32(0x007fffff_u32, 0x007fffff_u32, 0x3f800000_u32, 0x007fffff_u32);
+    check_circular32(0x00800000_u32, 0x00800000_u32, 0x3f800000_u32, 0x00800000_u32);
+    check_circular32(0x7f800000_u32, 0x7fc00000_u32, 0x7fc00000_u32, 0x7fc00000_u32);
+    check_circular32(0xff800000_u32, 0x7fc00000_u32, 0x7fc00000_u32, 0x7fc00000_u32);
+    check_circular32(0x7f800001_u32, 0x7fc00000_u32, 0x7fc00000_u32, 0x7fc00000_u32);
+    check_circular32(0xff800001_u32, 0x7fc00000_u32, 0x7fc00000_u32, 0x7fc00000_u32);
+    check_circular32(0x7f7fffff_u32, 0xbf0599b3_u32, 0x3f5a5f96_u32, 0xbf1c9eca_u32);
+    check_circular32(0xff7fffff_u32, 0x3f0599b3_u32, 0x3f5a5f96_u32, 0x3f1c9eca_u32);
+    check_circular32(0x3effffff_u32, 0x3ef57743_u32, 0x3f60a940_u32, 0x3f0bda7a_u32);
+    check_circular32(0x3f000000_u32, 0x3ef57744_u32, 0x3f60a940_u32, 0x3f0bda7b_u32);
+    check_circular32(0x3f000001_u32, 0x3ef57745_u32, 0x3f60a940_u32, 0x3f0bda7c_u32);
+    check_circular32(0xbf000000_u32, 0xbef57744_u32, 0x3f60a940_u32, 0xbf0bda7b_u32);
+    check_circular32(0x3f7fffff_u32, 0x3f576aa4_u32, 0x3f0a5141_u32, 0x3fc75921_u32);
+    check_circular32(0x3f800000_u32, 0x3f576aa4_u32, 0x3f0a5140_u32, 0x3fc75923_u32);
+    check_circular32(0x3f800001_u32, 0x3f576aa6_u32, 0x3f0a513f_u32, 0x3fc75926_u32);
+    check_circular32(0xbf800000_u32, 0xbf576aa4_u32, 0x3f0a5140_u32, 0xbfc75923_u32);
+    check_circular32(0x3f490fda_u32, 0x3f3504f3_u32, 0x3f3504f4_u32, 0x3f7fffff_u32);
+    check_circular32(0x3f490fdb_u32, 0x3f3504f3_u32, 0x3f3504f3_u32, 0x3f800000_u32);
+    check_circular32(0x3f490fdc_u32, 0x3f3504f4_u32, 0x3f3504f2_u32, 0x3f800001_u32);
+    check_circular32(0xbf490fdb_u32, 0xbf3504f3_u32, 0x3f3504f3_u32, 0xbf800000_u32);
+    check_circular32(0x3fc90fda_u32, 0x3f800000_u32, 0x33a22169_u32, 0x4b4a1bda_u32);
+    check_circular32(0x3fc90fdb_u32, 0x3f800000_u32, 0xb33bbd2e_u32, 0xcbae8a4a_u32);
+    check_circular32(0x3fc90fdc_u32, 0x3f800000_u32, 0xb42eef4c_u32, 0xcabb50c8_u32);
+    check_circular32(0xbfc90fdb_u32, 0xbf800000_u32, 0xb33bbd2e_u32, 0x4bae8a4a_u32);
+    check_circular32(0x40490fda_u32, 0x34222169_u32, 0xbf800000_u32, 0xb4222169_u32);
+    check_circular32(0x40490fdb_u32, 0xb3bbbd2e_u32, 0xbf800000_u32, 0x33bbbd2e_u32);
+    check_circular32(0x40490fdc_u32, 0xb4aeef4c_u32, 0xbf800000_u32, 0x34aeef4c_u32);
+    check_circular32(0xc0490fdb_u32, 0x33bbbd2e_u32, 0xbf800000_u32, 0xb3bbbd2e_u32);
+    check_circular32(0x4096cbe3_u32, 0xbf800000_u32, 0xb4f9990f_u32, 0x4a03487e_u32);
+    check_circular32(0x4096cbe4_u32, 0xbf800000_u32, 0x324cde2e_u32, 0xcc9ff26d_u32);
+    check_circular32(0x4096cbe5_u32, 0xbf800000_u32, 0x35033379_u32, 0xc9f9c10b_u32);
+    check_circular32(0xc096cbe4_u32, 0x3f800000_u32, 0x324cde2e_u32, 0x4c9ff26d_u32);
+    check_circular32(0x40c90fda_u32, 0xb4a22169_u32, 0x3f800000_u32, 0xb4a22169_u32);
+    check_circular32(0x40c90fdb_u32, 0x343bbd2e_u32, 0x3f800000_u32, 0x343bbd2e_u32);
+    check_circular32(0x40c90fdc_u32, 0x352eef4c_u32, 0x3f800000_u32, 0x352eef4c_u32);
+    check_circular32(0xc0c90fdb_u32, 0xb43bbd2e_u32, 0x3f800000_u32, 0xb43bbd2e_u32);
+    check_circular32(0x4b490fda_u32, 0xbf1781e9_u32, 0x3f4e5a53_u32, 0xbf3bf58d_u32);
+    check_circular32(0x4b490fdb_u32, 0x3eb78f68_u32, 0x3f6efb67_u32, 0x3ec4a1ad_u32);
+    check_circular32(0x4b490fdc_u32, 0x3f7aaf79_u32, 0x3e4f91ad_u32, 0x409a9698_u32);
+    check_circular32(0xcb490fdb_u32, 0xbeb78f68_u32, 0x3f6efb67_u32, 0xbec4a1ad_u32);
+    check_circular32(0x7e7fffff_u32, 0xbf7d9797_u32, 0xbe0c1d9d_u32, 0x40e7aa0d_u32);
+    check_circular32(0x7e800000_u32, 0x3ea91216_u32, 0x3f71a3c8_u32, 0x3eb31e44_u32);
+    check_circular32(0x7e800001_u32, 0xbf758d73_u32, 0xbe90c665_u32, 0x405919bd_u32);
+    check_circular32(0xfe800000_u32, 0xbea91216_u32, 0x3f71a3c8_u32, 0xbeb31e44_u32);
+    check_circular32(0x387fffff_u32, 0x387fffff_u32, 0x3f800000_u32, 0x387fffff_u32);
+    check_circular32(0x38800000_u32, 0x38800000_u32, 0x3f800000_u32, 0x38800000_u32);
+    check_circular32(0x38800001_u32, 0x38800001_u32, 0x3f800000_u32, 0x38800001_u32);
+    check_circular32(0xb8800000_u32, 0xb8800000_u32, 0x3f800000_u32, 0xb8800000_u32);
+    check_circular32(0x7c2d5e3b_u32, 0xbf7b2810_u32, 0x3e463fb2_u32, 0xc0a228f8_u32);
+    check_circular32(0x60ad78ec_u32, 0x3f281569_u32, 0x3f411723_u32, 0x3f5ed890_u32);
+    check_circular32(0x4b490fed_u32, 0xbeedbcb1_u32, 0x3f62bac1_u32, 0xbf0636dd_u32);
+    check_circular32(0xc9c90fdb_u32, 0xbd3bac5b_u32, 0x3f7fbb2c_u32, 0xbd3bdede_u32);
+}
+
 fn result64(x: UInt64) -> UInt64 {
    @intrinsic("f64_to_bits", exp2(@intrinsic("f64_from_bits", x)))
 }
