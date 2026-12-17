@@ -12,14 +12,12 @@
 //   * default_plugin_name → "caching_sha2_password"
 //   * auth_switch_response identity (payload pass-through)
 //
-// StmtParam 9-variant ADT + param_* helpers exercise cross-module record-
-// payload variant tag, sister of journal §A — covered at language level under
-// vcs/specs/L2-standard/database/mysql/wire/.
+// Parameter coverage includes the serialized IEEE data after the type vector.
 // =============================================================================
 
 mount core.database.mysql.wire.frontend.{
     com_query, com_ping, com_quit, com_init_db, com_reset_connection,
-    com_stmt_prepare, com_stmt_close, com_stmt_reset,
+    com_stmt_prepare, com_stmt_close, com_stmt_reset, com_stmt_execute, StmtParam,
     ssl_request, auth_switch_response,
     default_plugin_name,
     MY_TYPE_TINY, MY_TYPE_SHORT, MY_TYPE_LONG, MY_TYPE_FLOAT, MY_TYPE_DOUBLE,
@@ -30,6 +28,35 @@ mount core.database.mysql.wire.frontend.{
 // =============================================================================
 // Section 1: COM_QUERY / COM_PING / COM_QUIT one-byte builders
 // =============================================================================
+
+@test
+fn test_stmt_execute_keeps_both_halves_and_rounds_single_precision() {
+    let mut params: List<StmtParam> = List.new();
+    // The sign and low mantissa bit must both survive the unsigned split.
+    let tiny: Float64 = @intrinsic("f64_from_bits", 0x8000000000000001_u64);
+    params.push(StmtParam.SpDouble(tiny));
+    // First binary64 above the binary32 midpoint between 1 and 1 + 2^-23.
+    params.push(StmtParam.SpFloat(1.000000059604645));
+    let packet = com_stmt_execute(17, &params);
+    assert_eq(packet.len(), 28);
+    assert_eq(packet[10], 0_u8);
+    assert_eq(packet[11], 1_u8);
+    assert_eq(packet[12], 5_u8);
+    assert_eq(packet[13], 0_u8);
+    assert_eq(packet[14], 4_u8);
+    assert_eq(packet[15], 0_u8);
+    assert_eq(packet[16], 1_u8);
+    let mut i = 17;
+    while i < 23 {
+        assert_eq(packet[i], 0_u8);
+        i = i + 1;
+    }
+    assert_eq(packet[23], 0x80_u8);
+    assert_eq(packet[24], 1_u8);
+    assert_eq(packet[25], 0_u8);
+    assert_eq(packet[26], 0x80_u8);
+    assert_eq(packet[27], 0x3f_u8);
+}
 
 @test
 fn test_com_query_starts_with_com_query_byte() {

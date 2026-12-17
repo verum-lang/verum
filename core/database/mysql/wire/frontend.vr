@@ -273,15 +273,15 @@ fn encode_param_value(out: &mut List<Byte>, p: &StmtParam) {
             put_u32_le(out, hi);
         }
         SpDouble(x)  => {
-            let bits: Int64 = float_to_bits_double(x);
-            let lo: Int = (bits as Int) & 0xFFFFFFFF;
-            let hi: Int = ((bits as Int) >> 32) & 0xFFFFFFFF;
-            put_u32_le(out, lo);
-            put_u32_le(out, hi);
+            // Split the unsigned carrier before either half is converted to Int.
+            let bits: UInt64 = @intrinsic("f64_to_bits", *x);
+            put_u32_le(out, (bits & 0xffffffff_u64) as Int);
+            put_u32_le(out, (bits >> 32) as Int);
         }
         SpFloat(x)   => {
-            let bits: Int = float_to_bits_single(x);
-            put_u32_le(out, bits);
+            // SpFloat accepts Float. Round once at the single-precision boundary.
+            let bits: UInt32 = @intrinsic("f32_to_bits", (*x) as Float32);
+            put_u32_le(out, bits as Int);
         }
         SpString(s)  => {
             put_lenenc_string(out, s.as_bytes());
@@ -291,15 +291,6 @@ fn encode_param_value(out: &mut List<Byte>, p: &StmtParam) {
         }
     }
 }
-
-/// IEEE 754 double → 64-bit little-endian. Implementation defers
-/// to `core.math.float_bits_f64` if available; v1 uses an intrinsic
-/// helper.
-@intrinsic("f64_to_bits")
-fn float_to_bits_double(x: Float64) -> Int64;
-
-@intrinsic("f32_to_bits")
-fn float_to_bits_single(x: Float) -> Int;
 
 /// Build a COM_STMT_EXECUTE packet body. Layout per MySQL docs:
 ///
