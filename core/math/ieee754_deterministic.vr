@@ -364,22 +364,147 @@ public fn atan2(y: Float, x: Float) -> Float {
     atan_result64(y, x)
 }
 
+type HyperbolicTarget is Sinh | Cosh | Tanh;
+
+// For y = |x| (sine and cosine) or 2|x| (tangent), write
+// exp(y) = 2^k * Z/S, S = 2^P, S <= Z < 2S. After reduction and
+// exp2_series we have V <= Z <= V+E, E = 6 + 2*(1+4*k).
+//
+// For sinh and cosh, set C = S*2^(-2k) and D = Z. The desired
+// magnitude is (Z +/- S*C/D) * 2^(k-1-P). For tanh use
+// C = S*2^(-k), D = Z+C and magnitude (S - 2*S*C/D) * 2^(-P).
+// Keeping k separate avoids overflow in the last finite binade.
+@deterministic_fp(strict)
+fn hyperbolic_interval(whole: Int, residue: Int, shift: Int, target: HyperbolicTarget,
+                       width: Int, bias: Int, size: Int) -> Int {
+    let mut value = exp2_digits(size + 1);
+    let mut z = exp2_digits(size + 1);
+    let (k, valid) = exp_reduce(whole, residue, shift, false, &mut value[..], &mut z[..], size);
+    if !valid { return -1; }
+    let mut product = exp2_digits(2 * size + 1);
+    exp2_series(&z[..], &mut value[..], &mut product[..], size);
+
+    // Reuse z for floor(C). Normalize both inputs of log_quotient
+    // by t = 2 or 4, so S/2 <= floor((V + optional C)/t) < S.
+    let tangent = target is HyperbolicTarget.Tanh;
+    let bit = 22 * size - (if tangent { k } else { 2 * k });
+    let mut denominator = exp2_digits(size + 1);
+    let mut carry = 0;
+    let mut i = 0;
+    while i <= size {
+        let unit = if bit >= 0 && i == bit / 22 { 1 << (bit % 22) } else { 0 };
+        z[i] = unit;
+        let digit = value[i] + carry + (if tangent { unit } else { 0 });
+        denominator[i] = digit & 0x3fffff;
+        carry = digit >> 22;
+        i = i + 1;
+    }
+    let normalizer = if denominator[size] >= 2 { 2 } else { 1 };
+    let mut distinct = false;
+    i = 0;
+    while i < size {
+        z[i] = (z[i] + (z[i + 1] << 22)) >> normalizer & 0x3fffff;
+        denominator[i] = (denominator[i] + (denominator[i + 1] << 22)) >> normalizer & 0x3fffff;
+        if z[i] != denominator[i] { distinct = true; }
+        i = i + 1;
+    }
+    if !distinct { return -1; }
+    // The numerator loses < 1 unit and the denominator < 1+E/t.
+    // Since C/D <= 1 and the normalized denominator is >= S/2,
+    // the quotient differs from S*C/D by < E+5 including its floor.
+    log_quotient(&mut z[..], &denominator[..], &mut product[..], size);
+
+    // The signed sum costs at most 2E+5 units, the tangent 2E+10.
+    // Subtract the radius first and round both ends of the interval.
+    let radius = 2 * (8 + 8 * k) + 10;
+    let factor = if tangent { -2 } else if target is HyperbolicTarget.Sinh { -1 } else { 1 };
+    carry = 0 - radius;
+    i = 0;
+    while i < size {
+        let term = if tangent { 0 } else { value[i] };
+        let digit = term + factor * product[i] + carry;
+        let limb = digit & 0x3fffff;
+        value[i] = limb;
+        carry = (digit - limb) / 0x400000;
+        i = i + 1;
+    }
+    let high = if tangent { 1 } else { value[size] };
+    if high + carry < 0 { return -1; }
+    value[size] = high + carry;
+    let power = if tangent { 0 } else { k - 1 };
+    round_interval(&mut value[..], size, power - 22 * size, width, bias, 2 * radius)
+}
+
+@deterministic_fp(strict)
+fn hyperbolic_magnitude(bits: Int, target: HyperbolicTarget, width: Int, bias: Int) -> Int {
+    let infinity = (2 * bias + 1) << width;
+    let unit = 1 << width;
+    if bits > infinity { return infinity | (unit >> 1); }
+    let exponent = (bits >> width) - bias;
+    // Here x^2 < 2^(-width-2). The odd functions differ from x
+    // by at most |x|^3, below half the narrower adjacent spacing.
+    // Likewise cosh(x)-1 <= x^2. This includes signed zero and subnormals.
+    if exponent < 0 - (width + 3) / 2 {
+        return if target is HyperbolicTarget.Cosh { bias << width } else { bits };
+    }
+    let tangent = target is HyperbolicTarget.Tanh;
+    // 1-tanh(32) < 2*exp(-64) < 2^-63. Since exp(3) > 16,
+    // even sinh(1024) > exp(1023)/4 lies above binary64 overflow.
+    if tangent && exponent >= 5 { return bias << width; }
+    if exponent >= 10 { return infinity; }
+    let significand = unit + (bits & (unit - 1));
+    let shift = width - exponent - (if tangent { 1 } else { 0 });
+    let whole = if shift > width { 0 } else { significand >> shift };
+    let residue = if shift > width { significand } else { significand & ((1 << shift) - 1) };
+
+    // Account for cancellation near zero. Only endpoint agreement
+    // certifies rounding, regardless of the initial precision.
+    let extra = if exponent < 0 && target is not HyperbolicTarget.Cosh { 0 - exponent } else { 0 };
+    let mut size = (width + 36 + extra) / 22;
+    while size <= 4096 {
+        let rounded = hyperbolic_interval(whole, residue, shift, target, width, bias, size);
+        if rounded >= 0 { return rounded; }
+        size = 2 * size;
+    }
+    panic("hyperbolic function exhausted the precision budget before proving rounding")
+}
+
+@deterministic_fp(strict)
+fn hyperbolic_result64(x: Float, target: HyperbolicTarget) -> Float {
+    let bits = @intrinsic("f64_to_bits", x);
+    let magnitude = hyperbolic_magnitude((bits & 0x7fffffffffffffff_u64) as Int, target, 52, 1023);
+    let sign = if target is HyperbolicTarget.Cosh || magnitude > 0x7ff0000000000000 {
+        0_u64
+    } else { bits & 0x8000000000000000_u64 };
+    @intrinsic("f64_from_bits", sign | (magnitude as UInt64))
+}
+
+@deterministic_fp(strict)
+fn hyperbolic_result32(x: Float32, target: HyperbolicTarget) -> Float32 {
+    let bits = @intrinsic("f32_to_bits", x);
+    let magnitude = hyperbolic_magnitude((bits & 0x7fffffff_u32) as Int, target, 23, 127);
+    let sign = if target is HyperbolicTarget.Cosh || magnitude > 0x7f800000 {
+        0_u32
+    } else { bits & 0x80000000_u32 };
+    @intrinsic("f32_from_bits", sign | (magnitude as UInt32))
+}
+
 /// Correctly-rounded `sinh(x)`.
 @deterministic_fp(strict)
 public fn sinh(x: Float) -> Float {
-    @intrinsic("verum.libm_deterministic.sinh", x)
+    hyperbolic_result64(x, HyperbolicTarget.Sinh)
 }
 
 /// Correctly-rounded `cosh(x)`.
 @deterministic_fp(strict)
 public fn cosh(x: Float) -> Float {
-    @intrinsic("verum.libm_deterministic.cosh", x)
+    hyperbolic_result64(x, HyperbolicTarget.Cosh)
 }
 
 /// Correctly-rounded `tanh(x)`.
 @deterministic_fp(strict)
 public fn tanh(x: Float) -> Float {
-    @intrinsic("verum.libm_deterministic.tanh", x)
+    hyperbolic_result64(x, HyperbolicTarget.Tanh)
 }
 
 // Little-endian digits in radix 2^22. A multiply with both carries is
@@ -598,6 +723,25 @@ fn scaled_round(digits: &[Int], top: Int, shift: Int, width: Int, bias: Int, tai
 // |x| < 2048, B = 2^22 and ln(2) > 1/2 the deficit is less than
 // (2 + 8*2048)/B < 1. Check both possible integers against every limb.
 @deterministic_fp(strict)
+fn exp_reduce(whole: Int, residue: Int, shift: Int, negative: Bool,
+              fraction: &mut [Int], z: &mut [Int], size: Int) -> (Int, Bool) {
+    let mut logarithm = exp2_digits(size);
+    // All digits set gives S-1 as the lower endpoint for S*1.
+    exp2_fraction(z, size, 0, 0, true);
+    exp2_argument(&z[..], &mut logarithm[..], size);
+    exp2_fraction(fraction, size, residue, shift, false);
+    let quotient = ((whole << 22) + fraction[size - 1]) / (logarithm[size - 1] + 2);
+    let mut scale = if negative { 0 - quotient - 1 } else { quotient };
+    if !exp_remainder(&fraction[..], &logarithm[..], z, size, whole, negative, scale) {
+        scale = if negative { scale - 1 } else { scale + 1 };
+        if !exp_remainder(&fraction[..], &logarithm[..], z, size, whole, negative, scale) {
+            return (0, false);
+        }
+    }
+    (scale, true)
+}
+
+@deterministic_fp(strict)
 fn exp_interval(whole: Int, residue: Int, shift: Int, negative: Bool,
                 width: Int, bias: Int, binary: Bool, minus_one: Bool, size: Int) -> Int {
     let mut value = exp2_digits(size + 1);
@@ -608,19 +752,9 @@ fn exp_interval(whole: Int, residue: Int, shift: Int, negative: Bool,
         exp2_fraction(&mut value[..], size, residue, shift, negative);
         exp2_argument(&value[..], &mut z[..], size);
     } else {
-        let mut logarithm = exp2_digits(size);
-        // All digits set gives S-1 as the lower endpoint for S*1.
-        exp2_fraction(&mut z[..], size, 0, 0, true);
-        exp2_argument(&z[..], &mut logarithm[..], size);
-        exp2_fraction(&mut value[..], size, residue, shift, false);
-        let quotient = ((whole << 22) + value[size - 1]) / (logarithm[size - 1] + 2);
-        scale = if negative { 0 - quotient - 1 } else { quotient };
-        if !exp_remainder(&value[..], &logarithm[..], &mut z[..], size, whole, negative, scale) {
-            scale = if negative { scale - 1 } else { scale + 1 };
-            if !exp_remainder(&value[..], &logarithm[..], &mut z[..], size, whole, negative, scale) {
-                return -1;
-            }
-        }
+        let (binade, valid) = exp_reduce(whole, residue, shift, negative, &mut value[..], &mut z[..], size);
+        if !valid { return -1; }
+        scale = binade;
         error_bound = 1 + 4 * (if scale < 0 { 0 - scale } else { scale });
     }
     // Integral powers of two were handled before reduction. Here a
@@ -1486,9 +1620,9 @@ public fn cbrt(x: Float) -> Float {
     atan_result32(x, @intrinsic("f32_from_bits", 0x3f800000_u32))
 }
 @deterministic_fp(strict) public fn atan2f(y: Float32, x: Float32) -> Float32 { atan_result32(y, x) }
-@deterministic_fp(strict) public fn sinhf(x: Float32) -> Float32 { @intrinsic("verum.libm_deterministic.sinhf", x) }
-@deterministic_fp(strict) public fn coshf(x: Float32) -> Float32 { @intrinsic("verum.libm_deterministic.coshf", x) }
-@deterministic_fp(strict) public fn tanhf(x: Float32) -> Float32 { @intrinsic("verum.libm_deterministic.tanhf", x) }
+@deterministic_fp(strict) public fn sinhf(x: Float32) -> Float32 { hyperbolic_result32(x, HyperbolicTarget.Sinh) }
+@deterministic_fp(strict) public fn coshf(x: Float32) -> Float32 { hyperbolic_result32(x, HyperbolicTarget.Cosh) }
+@deterministic_fp(strict) public fn tanhf(x: Float32) -> Float32 { hyperbolic_result32(x, HyperbolicTarget.Tanh) }
 /// Binary32 natural exponential, with the same rounding contract as exp.
 @deterministic_fp(strict)
 public fn expf(x: Float32) -> Float32 {

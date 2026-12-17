@@ -3,6 +3,8 @@
 // factors selected by the exact fractional bits gives the target values.
 mount core.math.ieee754_deterministic.{exp, expf, exp2, exp2f, expm1, expm1f, ln, lnf, log2, log2f, log10, log10f, ln1p, ln1pf, atan, atanf, atan2, atan2f};
 
+mount core.math.ieee754_deterministic.{sinh, cosh, tanh, sinhf, coshf, tanhf};
+
 // Expected bits are direct nearest-even roundings of both endpoints
 // of 1760-bit interval evaluations on the exact binary inputs.
 mount core.math.ieee754_deterministic.{sin, sinf, cos, cosf, tan, tanf};
@@ -970,4 +972,191 @@ fn test_atan2_subnormal_ratios() {
     check_atan2_32(0x00000007_u32, 0x3fffffff_u32, 0x00000004_u32);
     check_atan2_32(0x00000007_u32, 0x40000000_u32, 0x00000003_u32);
     check_atan2_32(0x00000007_u32, 0x40000001_u32, 0x00000003_u32);
+}
+
+// Hyperbolic reference encodings from directed Taylor bounds at x/2048
+// followed by eleven double-angle steps and one final IEEE rounding.
+fn check_hyper_64(x: UInt64, s: UInt64, c: UInt64, t: UInt64) {
+    assert_eq(@intrinsic("f64_to_bits", sinh(@intrinsic("f64_from_bits", x))), s);
+    assert_eq(@intrinsic("f64_to_bits", cosh(@intrinsic("f64_from_bits", x))), c);
+    assert_eq(@intrinsic("f64_to_bits", tanh(@intrinsic("f64_from_bits", x))), t);
+}
+
+@test
+fn test_hyperbolic_64_special() {
+    check_hyper_64(0x0000000000000000_u64, 0x0000000000000000_u64, 0x3ff0000000000000_u64, 0x0000000000000000_u64);
+    check_hyper_64(0x8000000000000000_u64, 0x8000000000000000_u64, 0x3ff0000000000000_u64, 0x8000000000000000_u64);
+    check_hyper_64(0x0000000000000001_u64, 0x0000000000000001_u64, 0x3ff0000000000000_u64, 0x0000000000000001_u64);
+    check_hyper_64(0x8000000000000001_u64, 0x8000000000000001_u64, 0x3ff0000000000000_u64, 0x8000000000000001_u64);
+    check_hyper_64(0x000fffffffffffff_u64, 0x000fffffffffffff_u64, 0x3ff0000000000000_u64, 0x000fffffffffffff_u64);
+    check_hyper_64(0x0010000000000000_u64, 0x0010000000000000_u64, 0x3ff0000000000000_u64, 0x0010000000000000_u64);
+    check_hyper_64(0x0010000000000001_u64, 0x0010000000000001_u64, 0x3ff0000000000000_u64, 0x0010000000000001_u64);
+    check_hyper_64(0x800fffffffffffff_u64, 0x800fffffffffffff_u64, 0x3ff0000000000000_u64, 0x800fffffffffffff_u64);
+    check_hyper_64(0x7fefffffffffffff_u64, 0x7ff0000000000000_u64, 0x7ff0000000000000_u64, 0x3ff0000000000000_u64);
+    check_hyper_64(0xffefffffffffffff_u64, 0xfff0000000000000_u64, 0x7ff0000000000000_u64, 0xbff0000000000000_u64);
+    check_hyper_64(0x7ff0000000000000_u64, 0x7ff0000000000000_u64, 0x7ff0000000000000_u64, 0x3ff0000000000000_u64);
+    check_hyper_64(0xfff0000000000000_u64, 0xfff0000000000000_u64, 0x7ff0000000000000_u64, 0xbff0000000000000_u64);
+    check_hyper_64(0x7ff0000000000001_u64, 0x7ff8000000000000_u64, 0x7ff8000000000000_u64, 0x7ff8000000000000_u64);
+    check_hyper_64(0xfff8000000000035_u64, 0x7ff8000000000000_u64, 0x7ff8000000000000_u64, 0x7ff8000000000000_u64);
+}
+
+@test
+fn test_hyperbolic_64_boundaries() {
+    check_hyper_64(0x3e3fffffffffffff_u64, 0x3e3fffffffffffff_u64, 0x3ff0000000000000_u64, 0x3e3fffffffffffff_u64);
+    check_hyper_64(0x3e40000000000000_u64, 0x3e40000000000000_u64, 0x3ff0000000000000_u64, 0x3e40000000000000_u64);
+    check_hyper_64(0x3e40000000000001_u64, 0x3e40000000000001_u64, 0x3ff0000000000000_u64, 0x3e40000000000001_u64);
+    check_hyper_64(0x3fefffffffffffff_u64, 0x3ff2cd9fc44eb982_u64, 0x3ff8b07551d9f550_u64, 0x3fe85efab514f394_u64);
+    check_hyper_64(0x3ff0000000000000_u64, 0x3ff2cd9fc44eb982_u64, 0x3ff8b07551d9f550_u64, 0x3fe85efab514f394_u64);
+    check_hyper_64(0x3ff0000000000001_u64, 0x3ff2cd9fc44eb984_u64, 0x3ff8b07551d9f551_u64, 0x3fe85efab514f395_u64);
+    check_hyper_64(0x3fdfffffffffffff_u64, 0x3fe0acd00fe63b96_u64, 0x3ff20ac1862ae8d0_u64, 0x3fdd9353d7568af3_u64);
+    check_hyper_64(0x3fe0000000000000_u64, 0x3fe0acd00fe63b97_u64, 0x3ff20ac1862ae8d0_u64, 0x3fdd9353d7568af3_u64);
+    check_hyper_64(0x3fe0000000000001_u64, 0x3fe0acd00fe63b98_u64, 0x3ff20ac1862ae8d1_u64, 0x3fdd9353d7568af5_u64);
+    check_hyper_64(0x403fffffffffffff_u64, 0x42c1f43fcc4b661b_u64, 0x42c1f43fcc4b661b_u64, 0x3ff0000000000000_u64);
+    check_hyper_64(0x4040000000000000_u64, 0x42c1f43fcc4b662c_u64, 0x42c1f43fcc4b662c_u64, 0x3ff0000000000000_u64);
+    check_hyper_64(0x4040000000000001_u64, 0x42c1f43fcc4b6650_u64, 0x42c1f43fcc4b6650_u64, 0x3ff0000000000000_u64);
+    check_hyper_64(0x408fffffffffffff_u64, 0x7ff0000000000000_u64, 0x7ff0000000000000_u64, 0x3ff0000000000000_u64);
+    check_hyper_64(0x4090000000000000_u64, 0x7ff0000000000000_u64, 0x7ff0000000000000_u64, 0x3ff0000000000000_u64);
+    check_hyper_64(0x4090000000000001_u64, 0x7ff0000000000000_u64, 0x7ff0000000000000_u64, 0x3ff0000000000000_u64);
+    check_hyper_64(0x3e4fffffffffffff_u64, 0x3e4fffffffffffff_u64, 0x3ff0000000000000_u64, 0x3e4ffffffffffffe_u64);
+    check_hyper_64(0x3e50000000000000_u64, 0x3e50000000000000_u64, 0x3ff0000000000001_u64, 0x3e4fffffffffffff_u64);
+    check_hyper_64(0x3e50000000000001_u64, 0x3e50000000000001_u64, 0x3ff0000000000001_u64, 0x3e50000000000001_u64);
+    check_hyper_64(0x3fe62e42fefa39ee_u64, 0x3fe7fffffffffffe_u64, 0x3ff4000000000000_u64, 0x3fe3333333333332_u64);
+    check_hyper_64(0x3fe62e42fefa39ef_u64, 0x3fe8000000000000_u64, 0x3ff4000000000000_u64, 0x3fe3333333333333_u64);
+    check_hyper_64(0x3fe62e42fefa39f0_u64, 0x3fe8000000000001_u64, 0x3ff4000000000000_u64, 0x3fe3333333333334_u64);
+    check_hyper_64(0x3fd62e42fefa39ee_u64, 0x3fd6a09e667f3bcb_u64, 0x3ff0f876ccdf6cd9_u64, 0x3fd5555555555554_u64);
+    check_hyper_64(0x3fd62e42fefa39ef_u64, 0x3fd6a09e667f3bcc_u64, 0x3ff0f876ccdf6cd9_u64, 0x3fd5555555555555_u64);
+    check_hyper_64(0x3fd62e42fefa39f0_u64, 0x3fd6a09e667f3bcd_u64, 0x3ff0f876ccdf6cd9_u64, 0x3fd5555555555556_u64);
+    check_hyper_64(0x40330fc1931f09c9_u64, 0x4196a09e667f3bbf_u64, 0x4196a09e667f3bc0_u64, 0x3fefffffffffffff_u64);
+    check_hyper_64(0x40330fc1931f09ca_u64, 0x4196a09e667f3bd6_u64, 0x4196a09e667f3bd6_u64, 0x3ff0000000000000_u64);
+    check_hyper_64(0x40330fc1931f09cb_u64, 0x4196a09e667f3bed_u64, 0x4196a09e667f3bed_u64, 0x3ff0000000000000_u64);
+    check_hyper_64(0x40862e42fefa39ee_u64, 0x7fdffffffffffb2a_u64, 0x7fdffffffffffb2a_u64, 0x3ff0000000000000_u64);
+    check_hyper_64(0x40862e42fefa39ef_u64, 0x7fdfffffffffff2a_u64, 0x7fdfffffffffff2a_u64, 0x3ff0000000000000_u64);
+    check_hyper_64(0x40862e42fefa39f0_u64, 0x7fe0000000000195_u64, 0x7fe0000000000195_u64, 0x3ff0000000000000_u64);
+    check_hyper_64(0x408633ce8fb9f87d_u64, 0x7feffffffffffd3b_u64, 0x7feffffffffffd3b_u64, 0x3ff0000000000000_u64);
+    check_hyper_64(0x408633ce8fb9f87e_u64, 0x7ff0000000000000_u64, 0x7ff0000000000000_u64, 0x3ff0000000000000_u64);
+    check_hyper_64(0x408633ce8fb9f87f_u64, 0x7ff0000000000000_u64, 0x7ff0000000000000_u64, 0x3ff0000000000000_u64);
+}
+
+@test
+fn test_hyperbolic_64_rounding() {
+    check_hyper_64(0x3fc0000000000000_u64, 0x3fc00aaccd00d2f1_u64, 0x3ff0200aac16db6f_u64, 0x3fbfd5992bc4b835_u64);
+    check_hyper_64(0xbfc0000000000000_u64, 0xbfc00aaccd00d2f1_u64, 0x3ff0200aac16db6f_u64, 0xbfbfd5992bc4b835_u64);
+    check_hyper_64(0x3fec000000000000_u64, 0x3fefb6538d14eafc_u64, 0x3ff686a148e1e0d1_u64, 0x3fe686650b8c2015_u64);
+    check_hyper_64(0xbfec000000000000_u64, 0xbfefb6538d14eafc_u64, 0x3ff686a148e1e0d1_u64, 0xbfe686650b8c2015_u64);
+    check_hyper_64(0xbff0000000000000_u64, 0xbff2cd9fc44eb982_u64, 0x3ff8b07551d9f550_u64, 0xbfe85efab514f394_u64);
+    check_hyper_64(0x4000000000000000_u64, 0x400d03cf63b6e19f_u64, 0x400e18fa0df2d9bc_u64, 0x3feed9505e1bc3d4_u64);
+    check_hyper_64(0xc000000000000000_u64, 0xc00d03cf63b6e19f_u64, 0x400e18fa0df2d9bc_u64, 0xbfeed9505e1bc3d4_u64);
+    check_hyper_64(0x401e000000000000_u64, 0x408c402addb5198d_u64, 0x408c402bffaed3ce_u64, 0x3feffffeb78a3c73_u64);
+    check_hyper_64(0xc01e000000000000_u64, 0xc08c402addb5198d_u64, 0x408c402bffaed3ce_u64, 0xbfeffffeb78a3c73_u64);
+    check_hyper_64(0x4028400000000000_u64, 0x40f6834ab890f553_u64, 0x40f6834ab896a4d9_u64, 0x3feffffffff7eb1b_u64);
+    check_hyper_64(0xc028400000000000_u64, 0xc0f6834ab890f553_u64, 0x40f6834ab896a4d9_u64, 0xbfeffffffff7eb1b_u64);
+    check_hyper_64(0x4041000000000000_u64, 0x42f0953e2f3a1ef7_u64, 0x42f0953e2f3a1ef7_u64, 0x3ff0000000000000_u64);
+    check_hyper_64(0xc041000000000000_u64, 0xc2f0953e2f3a1ef7_u64, 0x42f0953e2f3a1ef7_u64, 0xbff0000000000000_u64);
+    check_hyper_64(0x4056400000000000_u64, 0x47e51c2cc3433801_u64, 0x47e51c2cc3433801_u64, 0x3ff0000000000000_u64);
+    check_hyper_64(0xc056400000000000_u64, 0xc7e51c2cc3433801_u64, 0x47e51c2cc3433801_u64, 0xbff0000000000000_u64);
+    check_hyper_64(0x4086300000000000_u64, 0x7fe3e21a464507f9_u64, 0x7fe3e21a464507f9_u64, 0x3ff0000000000000_u64);
+    check_hyper_64(0xc086300000000000_u64, 0xffe3e21a464507f9_u64, 0x7fe3e21a464507f9_u64, 0xbff0000000000000_u64);
+    check_hyper_64(0xc08633ce8fb9f87d_u64, 0xffeffffffffffd3b_u64, 0x7feffffffffffd3b_u64, 0xbff0000000000000_u64);
+    check_hyper_64(0xbfe235e90e4251ea_u64, 0xbfe335a53b18d873_u64, 0x3ff2a958513fb439_u64, 0xbfe0784a7162dcf1_u64);
+    check_hyper_64(0x406a56ef8ec924cc_u64, 0x52dffffffffffff1_u64, 0x52dffffffffffff1_u64, 0x3ff0000000000000_u64);
+    check_hyper_64(0x406a56ef8ec924cb_u64, 0x52dffffffffffef1_u64, 0x52dffffffffffef1_u64, 0x3ff0000000000000_u64);
+    check_hyper_64(0x407a56ef8ec924cd_u64, 0x65e00000000000f1_u64, 0x65e00000000000f1_u64, 0x3ff0000000000000_u64);
+    check_hyper_64(0xc030c6b52c8045ee_u64, 0xc1626aad7ab422fd_u64, 0x41626aad7ab42319_u64, 0xbfefffffffffffd0_u64);
+    check_hyper_64(0xbefb165976b8b5fe_u64, 0xbefb165976c5a66b_u64, 0x3ff000000016edc7_u64, 0xbefb1659769ed525_u64);
+    check_hyper_64(0x4022ad711afa4170_u64, 0x40b6351d0b28fe15_u64, 0x40b6351d10ec8820_u64, 0x3feffffff7b1d000_u64);
+    check_hyper_64(0xc0118edd5f55c838_u64, 0xc04425b27e934181_u64, 0x4044274909c189cb_u64, 0xbfeffd7a7bad582e_u64);
+    check_hyper_64(0xc01973c2a5bc8ec9_u64, 0xc072201329ade434_u64, 0x4072201a3988cd15_u64, 0xbfeffff388456613_u64);
+}
+
+fn check_hyper_32(x: UInt32, s: UInt32, c: UInt32, t: UInt32) {
+    assert_eq(@intrinsic("f32_to_bits", sinhf(@intrinsic("f32_from_bits", x))), s);
+    assert_eq(@intrinsic("f32_to_bits", coshf(@intrinsic("f32_from_bits", x))), c);
+    assert_eq(@intrinsic("f32_to_bits", tanhf(@intrinsic("f32_from_bits", x))), t);
+}
+
+@test
+fn test_hyperbolic_32_special() {
+    check_hyper_32(0x00000000_u32, 0x00000000_u32, 0x3f800000_u32, 0x00000000_u32);
+    check_hyper_32(0x80000000_u32, 0x80000000_u32, 0x3f800000_u32, 0x80000000_u32);
+    check_hyper_32(0x00000001_u32, 0x00000001_u32, 0x3f800000_u32, 0x00000001_u32);
+    check_hyper_32(0x80000001_u32, 0x80000001_u32, 0x3f800000_u32, 0x80000001_u32);
+    check_hyper_32(0x007fffff_u32, 0x007fffff_u32, 0x3f800000_u32, 0x007fffff_u32);
+    check_hyper_32(0x00800000_u32, 0x00800000_u32, 0x3f800000_u32, 0x00800000_u32);
+    check_hyper_32(0x00800001_u32, 0x00800001_u32, 0x3f800000_u32, 0x00800001_u32);
+    check_hyper_32(0x807fffff_u32, 0x807fffff_u32, 0x3f800000_u32, 0x807fffff_u32);
+    check_hyper_32(0x7f7fffff_u32, 0x7f800000_u32, 0x7f800000_u32, 0x3f800000_u32);
+    check_hyper_32(0xff7fffff_u32, 0xff800000_u32, 0x7f800000_u32, 0xbf800000_u32);
+    check_hyper_32(0x7f800000_u32, 0x7f800000_u32, 0x7f800000_u32, 0x3f800000_u32);
+    check_hyper_32(0xff800000_u32, 0xff800000_u32, 0x7f800000_u32, 0xbf800000_u32);
+    check_hyper_32(0x7f800001_u32, 0x7fc00000_u32, 0x7fc00000_u32, 0x7fc00000_u32);
+    check_hyper_32(0xffc00035_u32, 0x7fc00000_u32, 0x7fc00000_u32, 0x7fc00000_u32);
+}
+
+@test
+fn test_hyperbolic_32_boundaries() {
+    check_hyper_32(0x38ffffff_u32, 0x38ffffff_u32, 0x3f800000_u32, 0x38ffffff_u32);
+    check_hyper_32(0x39000000_u32, 0x39000000_u32, 0x3f800000_u32, 0x39000000_u32);
+    check_hyper_32(0x39000001_u32, 0x39000001_u32, 0x3f800000_u32, 0x39000001_u32);
+    check_hyper_32(0x3f7fffff_u32, 0x3f966cfd_u32, 0x3fc583aa_u32, 0x3f42f7d5_u32);
+    check_hyper_32(0x3f800000_u32, 0x3f966cfe_u32, 0x3fc583ab_u32, 0x3f42f7d6_u32);
+    check_hyper_32(0x3f800001_u32, 0x3f966d00_u32, 0x3fc583ac_u32, 0x3f42f7d6_u32);
+    check_hyper_32(0x3effffff_u32, 0x3f056680_u32, 0x3f90560c_u32, 0x3eec9a9e_u32);
+    check_hyper_32(0x3f000000_u32, 0x3f056680_u32, 0x3f90560c_u32, 0x3eec9a9f_u32);
+    check_hyper_32(0x3f000001_u32, 0x3f056682_u32, 0x3f90560c_u32, 0x3eec9aa0_u32);
+    check_hyper_32(0x41ffffff_u32, 0x560fa1ec_u32, 0x560fa1ec_u32, 0x3f800000_u32);
+    check_hyper_32(0x42000000_u32, 0x560fa1fe_u32, 0x560fa1fe_u32, 0x3f800000_u32);
+    check_hyper_32(0x42000001_u32, 0x560fa222_u32, 0x560fa222_u32, 0x3f800000_u32);
+    check_hyper_32(0x447fffff_u32, 0x7f800000_u32, 0x7f800000_u32, 0x3f800000_u32);
+    check_hyper_32(0x44800000_u32, 0x7f800000_u32, 0x7f800000_u32, 0x3f800000_u32);
+    check_hyper_32(0x44800001_u32, 0x7f800000_u32, 0x7f800000_u32, 0x3f800000_u32);
+    check_hyper_32(0x39b504f2_u32, 0x39b504f2_u32, 0x3f800000_u32, 0x39b504f2_u32);
+    check_hyper_32(0x39b504f3_u32, 0x39b504f3_u32, 0x3f800000_u32, 0x39b504f3_u32);
+    check_hyper_32(0x39b504f4_u32, 0x39b504f4_u32, 0x3f800001_u32, 0x39b504f4_u32);
+    check_hyper_32(0x3f317217_u32, 0x3f3fffff_u32, 0x3fa00000_u32, 0x3f199999_u32);
+    check_hyper_32(0x3f317218_u32, 0x3f400000_u32, 0x3fa00000_u32, 0x3f19999a_u32);
+    check_hyper_32(0x3f317219_u32, 0x3f400001_u32, 0x3fa00000_u32, 0x3f19999a_u32);
+    check_hyper_32(0x3eb17217_u32, 0x3eb504f2_u32, 0x3f87c3b6_u32, 0x3eaaaaaa_u32);
+    check_hyper_32(0x3eb17218_u32, 0x3eb504f3_u32, 0x3f87c3b6_u32, 0x3eaaaaab_u32);
+    check_hyper_32(0x3eb17219_u32, 0x3eb504f4_u32, 0x3f87c3b6_u32, 0x3eaaaaac_u32);
+    check_hyper_32(0x41102cb2_u32, 0x457fffe8_u32, 0x457fffe9_u32, 0x3f7fffff_u32);
+    check_hyper_32(0x41102cb3_u32, 0x457ffff8_u32, 0x457ffff9_u32, 0x3f7fffff_u32);
+    check_hyper_32(0x41102cb4_u32, 0x45800004_u32, 0x45800004_u32, 0x3f800000_u32);
+    check_hyper_32(0x42b17217_u32, 0x7effff84_u32, 0x7effff84_u32, 0x3f800000_u32);
+    check_hyper_32(0x42b17218_u32, 0x7f000002_u32, 0x7f000002_u32, 0x3f800000_u32);
+    check_hyper_32(0x42b17219_u32, 0x7f000042_u32, 0x7f000042_u32, 0x3f800000_u32);
+    check_hyper_32(0x42b2d4fb_u32, 0x7f7fff6c_u32, 0x7f7fff6c_u32, 0x3f800000_u32);
+    check_hyper_32(0x42b2d4fc_u32, 0x7f7fffec_u32, 0x7f7fffec_u32, 0x3f800000_u32);
+    check_hyper_32(0x42b2d4fd_u32, 0x7f800000_u32, 0x7f800000_u32, 0x3f800000_u32);
+}
+
+@test
+fn test_hyperbolic_32_rounding() {
+    check_hyper_32(0x3e000000_u32, 0x3e005566_u32, 0x3f810055_u32, 0x3dfeacc9_u32);
+    check_hyper_32(0xbe000000_u32, 0xbe005566_u32, 0x3f810055_u32, 0xbdfeacc9_u32);
+    check_hyper_32(0x3f600000_u32, 0x3f7db29c_u32, 0x3fb4350a_u32, 0x3f343328_u32);
+    check_hyper_32(0xbf600000_u32, 0xbf7db29c_u32, 0x3fb4350a_u32, 0xbf343328_u32);
+    check_hyper_32(0xbf800000_u32, 0xbf966cfe_u32, 0x3fc583ab_u32, 0xbf42f7d6_u32);
+    check_hyper_32(0x40000000_u32, 0x40681e7b_u32, 0x4070c7d0_u32, 0x3f76ca83_u32);
+    check_hyper_32(0xc0000000_u32, 0xc0681e7b_u32, 0x4070c7d0_u32, 0xbf76ca83_u32);
+    check_hyper_32(0x40f00000_u32, 0x44620157_u32, 0x44620160_u32, 0x3f7ffff6_u32);
+    check_hyper_32(0xc0f00000_u32, 0xc4620157_u32, 0x44620160_u32, 0xbf7ffff6_u32);
+    check_hyper_32(0x41420000_u32, 0x47b41a56_u32, 0x47b41a56_u32, 0x3f800000_u32);
+    check_hyper_32(0xc1420000_u32, 0xc7b41a56_u32, 0x47b41a56_u32, 0xbf800000_u32);
+    check_hyper_32(0x42080000_u32, 0x5784a9f1_u32, 0x5784a9f1_u32, 0x3f800000_u32);
+    check_hyper_32(0xc2080000_u32, 0xd784a9f1_u32, 0x5784a9f1_u32, 0xbf800000_u32);
+    check_hyper_32(0x42b20000_u32, 0x7f28e166_u32, 0x7f28e166_u32, 0x3f800000_u32);
+    check_hyper_32(0xc2b20000_u32, 0xff28e166_u32, 0x7f28e166_u32, 0xbf800000_u32);
+    check_hyper_32(0x44318000_u32, 0x7f800000_u32, 0x7f800000_u32, 0x3f800000_u32);
+    check_hyper_32(0xc4318000_u32, 0xff800000_u32, 0x7f800000_u32, 0xbf800000_u32);
+    check_hyper_32(0xc2b2d4fb_u32, 0xff7fff6c_u32, 0x7f7fff6c_u32, 0xbf800000_u32);
+    check_hyper_32(0x39e8a245_u32, 0x39e8a246_u32, 0x3f800001_u32, 0x39e8a244_u32);
+    check_hyper_32(0x402d9bc7_u32, 0x40f00a64_u32, 0x40f22a06_u32, 0x3f7dc14e_u32);
+    check_hyper_32(0xbefedfec_u32, 0xbf04c429_u32, 0x3f90309c_u32, 0xbeebb7d5_u32);
+    check_hyper_32(0xba1272cf_u32, 0xba1272cf_u32, 0x3f800001_u32, 0xba1272ce_u32);
+    check_hyper_32(0x3f88e53d_u32, 0x3fa486d0_u32, 0x3fd07430_u32, 0x3f4a0dad_u32);
+    check_hyper_32(0xbf085fcb_u32, 0xbf0eea9a_u32, 0x3f92987b_u32, 0xbef99334_u32);
+    check_hyper_32(0x4025ab72_u32, 0x40d3c60e_u32, 0x40d62d7c_u32, 0x3f7d2065_u32);
+    check_hyper_32(0x3f6bcb16_u32, 0x3f8749c2_u32, 0x3fba3e7f_u32, 0x3f39f57d_u32);
+    check_hyper_32(0xbfdfe37b_u32, 0xc0326be6_u32, 0x403d8d7d_u32, 0xbf70f77d_u32);
+    check_hyper_32(0x3eb2b328_u32, 0x3eb659a1_u32, 0x3f87e032_u32, 0x3eabc7d2_u32);
 }
