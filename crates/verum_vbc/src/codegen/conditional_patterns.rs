@@ -1,5 +1,5 @@
 //! Ownership of temporary sums in refutable conditions.
-use super::{CodegenError, CodegenResult, VbcCodegen};
+use super::{CodegenResult, VbcCodegen};
 use crate::codegen::registers::{BindingObservation, PatternAlias};
 use crate::instruction::{Instruction, Reg};
 use crate::types::{TypeKind, TypeRef};
@@ -66,12 +66,7 @@ impl VbcCodegen {
         expr: &Expr,
         failure: &str,
     ) -> CodegenResult<ConditionalSubject> {
-        let start = self.ctx.instructions.len();
-        let value = self
-            .compile_expr(expr)?
-            .ok_or_else(|| CodegenError::internal("conditional pattern has no scrutinee"))?;
-        let ty =
-            self.declared_expression_result(expr, Some(value), start, self.ctx.instructions.len());
+        let (value, ty) = self.compile_pattern_subject(expr)?;
         let owned = self.owns_pattern_temporary(expr, value) && ty
             .as_ref()
             .and_then(TypeRef::base_type_id)
@@ -84,12 +79,12 @@ impl VbcCodegen {
             failure: None,
             fields: List::new(),
         };
-        if let Some(ty) = ty.filter(|_| owned) {
-            subject.register = self.own_pattern_subject(value, &ty);
-            subject.declared = Some(ty);
+        if let Some(ty) = ty.as_ref().filter(|_| owned) {
+            subject.register = self.own_pattern_subject(value, ty);
+            subject.declared = Some(ty.clone());
             subject.failure = Some(self.ctx.new_label("condition_unmatched"));
         }
-        let previous = self.enter_scrutinee_type_for_bind(expr, std::iter::once(pattern));
+        let previous = self.enter_scrutinee_type_for_bind(expr, ty.as_ref(), std::iter::once(pattern));
         let test = self.ctx.alloc_temp();
         self.compile_pattern_test(pattern, subject.register, test)?;
         self.ctx
@@ -97,7 +92,7 @@ impl VbcCodegen {
                 Instruction::JmpNot { cond: test, offset }
             });
         self.ctx.free_temp(test);
-        self.compile_pattern_bind_from_expr(pattern, subject.register, expr)?;
+        self.compile_pattern_bind_from_expr(pattern, subject.register, expr, ty.as_ref())?;
         self.exit_scrutinee_type_for_bind(previous);
 
         // A direct owned field can outlive its temporary shell, including an

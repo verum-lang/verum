@@ -1737,14 +1737,11 @@ impl VbcCodegen {
         value: &verum_ast::Expr,
         else_block: &verum_ast::Block,
     ) -> CodegenResult<Option<Reg>> {
-        // Compile value
-        let value_reg = self
-            .compile_expr(value)?
-            .or_internal("let-else value has no value")?;
+        let (value_reg, ty) = self.compile_pattern_subject(value)?;
 
         // Scope the pattern evidence to its test. The else block may
         // contain unrelated patterns and does not inherit this declaration.
-        let previous = self.enter_scrutinee_type_for_bind(value, std::iter::once(pattern));
+        let previous = self.enter_scrutinee_type_for_bind(value, ty.as_ref(), std::iter::once(pattern));
         let match_reg = self.ctx.alloc_temp();
         self.compile_pattern_test(pattern, value_reg, match_reg)?;
         self.exit_scrutinee_type_for_bind(previous);
@@ -1768,8 +1765,8 @@ impl VbcCodegen {
         // T0147: carry the scrutinee's static type into the bind, exactly
         // as `compile_match` does — otherwise the payload binding loses
         // its type and a field access on it mis-resolves.
-        let bind_prev = self.enter_scrutinee_type_for_bind(value, std::iter::once(pattern));
-        self.compile_pattern_bind_from_expr(pattern, value_reg, value)?;
+        let bind_prev = self.enter_scrutinee_type_for_bind(value, ty.as_ref(), std::iter::once(pattern));
+        self.compile_pattern_bind_from_expr(pattern, value_reg, value, ty.as_ref())?;
         self.exit_scrutinee_type_for_bind(bind_prev);
 
         Ok(None)

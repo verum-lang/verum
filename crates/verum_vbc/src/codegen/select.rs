@@ -689,7 +689,9 @@ impl VbcCodegen {
                 if let Some(output) = &operand.output_type {
                     self.bind_produced_pattern(pattern, operand.result, output)?;
                 } else {
-                    self.compile_pattern_bind_from_expr(pattern, operand.result, arm.future.as_ref().unwrap())?;
+                    let future = arm.future.as_ref().unwrap();
+                    let declaration = self.declared_expression_result(future, None, 0, 0);
+                    self.compile_pattern_bind_from_expr(pattern, operand.result, future, declaration.as_ref())?;
                 }
             }
             let start = self.ctx.instructions.len();

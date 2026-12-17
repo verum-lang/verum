@@ -185,3 +185,92 @@ fn discovery_does_not_turn_current_module_mount_into_parent_export() {
     // candidate facade must never authorize a different written namespace.
     assert_refused(compile("mount .Context;", false, true, false));
 }
+
+fn relative_subject(body: &str) -> Result<VbcModule, CodegenError> {
+    use std::fs;
+    use verum_ast::cfg::TargetConfig;
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().join("core");
+    let sys = root.join("sys");
+    let edge = sys.join("edge");
+    fs::create_dir_all(&edge).unwrap();
+    fs::write(root.join("mod.vr"), "module core; public module sys;").unwrap();
+    fs::write(
+        sys.join("mod.vr"),
+        "module core.sys; public module edge; public module common;",
+    )
+    .unwrap();
+    fs::write(
+        edge.join("mod.vr"),
+        "module core.sys.edge; public module peer;",
+    )
+    .unwrap();
+    fs::write(
+        edge.join("peer.vr"),
+        r#"module core.sys.edge.peer;
+        mount core.sys.common.{Problem,Reply};
+        public fn ask(flags: UInt32)->Reply<Int, Problem> { Reply.Fault(Problem {code: 73}) }"#,
+    )
+    .unwrap();
+    let source = format!(
+        r#"@no_implicit_prelude module core.sys.common;
+        public type Reply<A,B> is Received(A) | Fault(B);
+        public type Problem is {{ code: Int }};
+        public type Other is Received(Int) | Fault(Int);
+        public fn send()->Reply<Int,Problem> {{ {body} }}"#
+    );
+    let entry = sys.join("common.vr");
+    fs::write(&entry, &source).unwrap();
+    let ast = Parser::new(&source).parse_module().unwrap();
+    let config = CodegenConfig::new("core.sys.common")
+        .with_target(TargetConfig::for_target("x86_64-unknown-linux-gnu"))
+        .with_validation();
+    VbcCodegen::with_config(config).compile_module_with_mounts(
+        &ast,
+        entry.to_str().unwrap(),
+        root.to_str().unwrap(),
+    )
+}
+
+#[test]
+fn selected_relative_call_supplies_each_refutable_payload() {
+    for body in [
+        r#"match super.edge.peer.ask(0) {
+            Reply.Received(n) => { return Reply.Received(n); }
+            Reply.Fault(e) => { return Reply.Fault(e); }
+        }"#,
+        r#"if let Reply.Fault(e) = super.edge.peer.ask(0) {
+            return Reply.Fault(e);
+        }
+        Reply.Received(1)"#,
+        r#"let Reply.Fault(e) = super.edge.peer.ask(0) else { return Reply.Received(1); };
+        Reply.Fault(e)"#,
+    ] {
+        let module = relative_subject(body).unwrap_or_else(|error| panic!("{body}: {error}"));
+        let selected = module
+            .find_function_by_name("core.sys.common.send")
+            .expect("mounted consumer");
+        assert!(module.get_function(selected).unwrap().has_source_body);
+    }
+}
+
+#[test]
+fn relative_call_cannot_supply_another_sums_payload() {
+    let error = relative_subject(
+        r#"match super.edge.peer.ask(0) {
+        Other.Fault(e) => { return Reply.Received(e); }
+        _ => { return Reply.Received(1); }
+    }"#,
+    )
+    .expect_err("another sum has an identically named variant");
+    let text = error.to_string();
+    assert!(
+        matches!(error.kind, CodegenErrorKind::UnsupportedPattern(_)),
+        "{text}"
+    );
+    assert!(
+        text.contains("Other::Fault") && text.contains("core.sys.common.Reply"),
+        "{text}"
+    );
+    assert!(error.span.is_some(), "{text}");
+}

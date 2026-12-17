@@ -19984,13 +19984,7 @@ impl VbcCodegen {
         } else {
             None
         };
-        let scrutinee_start = self.ctx.instructions.len();
-        let scrutinee_reg = self
-            .compile_expr(scrutinee)?
-            .or_internal("match scrutinee has no value")?;
-        let scrutinee_type = self.declared_expression_result(
-            scrutinee, Some(scrutinee_reg), scrutinee_start, self.ctx.instructions.len(),
-        );
+        let (scrutinee_reg, scrutinee_type) = self.compile_pattern_subject(scrutinee)?;
         let temporary = self.owns_pattern_temporary(scrutinee, scrutinee_reg);
         let retires_owner = returning_owner == Some(scrutinee_reg) || temporary;
         let mut can_transfer = retires_owner
@@ -20010,8 +20004,9 @@ impl VbcCodegen {
         // Heap<T>/Shared<T> unwrap) for the payload-type inference in
         // `compile_pattern_bind` / `compile_pattern_test`.  Single
         // authority — shared with every refutable-binding site (T0147).
-        let bind_prev =
-            self.enter_scrutinee_type_for_bind(scrutinee, arms.iter().map(|a| &a.pattern));
+        let bind_prev = self.enter_scrutinee_type_for_bind(
+            scrutinee, scrutinee_type.as_ref(), arms.iter().map(|a| &a.pattern),
+        );
 
         let result = self.ctx.alloc_temp();
         let end_label = self.ctx.new_label("match_end");
@@ -20039,7 +20034,9 @@ impl VbcCodegen {
             // available when evaluating the guard expression.
             self.ctx.enter_scope();
             let bind_start = self.ctx.instructions.len();
-            self.compile_pattern_bind_from_expr(&arm.pattern, scrutinee_reg, scrutinee)?;
+            self.compile_pattern_bind_from_expr(
+                &arm.pattern, scrutinee_reg, scrutinee, scrutinee_type.as_ref(),
+            )?;
             let bind_end = self.ctx.instructions.len();
 
             // Check guard if present (pattern variables are now available)
@@ -20625,6 +20622,20 @@ impl VbcCodegen {
         Ok((count, fields))
     }
 
+    /// Resolve the subject while its exact producer interval is still available.
+    /// A relative call can resolve to a mounted declaration only after lowering.
+    /// The test, payload bindings and owner cleanup all need that same evidence.
+    pub(super) fn compile_pattern_subject(
+        &mut self, expression: &Expr,
+    ) -> CodegenResult<(Reg, Option<crate::TypeRef>)> {
+        let start = self.ctx.instructions.len();
+        let value = self.compile_expr(expression)?.or_internal("pattern subject has no value")?;
+        let declaration = self.declared_expression_result(
+            expression, Some(value), start, self.ctx.instructions.len(),
+        );
+        Ok((value, declaration))
+    }
+
     /// Set [`CodegenContext::match_scrutinee_type`]
     /// for a pattern binding against `scrutinee`, applying the
     /// `Heap<T>`/`Shared<T>` transparent-wrapper unwrap.
@@ -20655,6 +20666,7 @@ impl VbcCodegen {
     pub(crate) fn enter_scrutinee_type_for_bind<'p>(
         &mut self,
         scrutinee: &Expr,
+        declaration: Option<&crate::TypeRef>,
         patterns: impl Iterator<Item = &'p verum_ast::Pattern>,
     ) -> Option<String> {
         // Resolved BEFORE the `take()` below, so a nested scrutinee still
@@ -20662,7 +20674,11 @@ impl VbcCodegen {
         // preserving `compile_match`'s pre-T0147 ordering exactly.
         // `extract_expr_type_name` handles variables, field access, method
         // calls etc.
-        let scrutinee_type = self.pattern_subject_type(scrutinee);
+        let scrutinee_type = match declaration {
+            Some(ty) => self.scoped_callable_type_name(ty, Some(&self.ctx.current_generic_param_ids))
+                .map(|name| name.to_string()),
+            None => self.pattern_subject_type(scrutinee),
+        };
         self.enter_pattern_subject(scrutinee_type, patterns)
     }
 
@@ -20907,10 +20923,13 @@ impl VbcCodegen {
                                 pattern.span,
                             ));
                         }
-                        let tag = self.pattern_variant_tag(&dot_name).ok_or_else(|| CodegenError::internal(format!(
-                            "no declared tag for variant pattern '{}' on {:?}",
-                            variant_name, self.ctx.match_scrutinee_type
-                        )))?;
+                        let tag = self.pattern_variant_tag(&dot_name).ok_or_else(|| CodegenError::with_span(
+                            CodegenErrorKind::UnsupportedPattern(format!(
+                                "no declared tag for variant pattern '{}' on {}",
+                                variant_name, self.ctx.match_scrutinee_type.as_deref().unwrap_or("unknown subject"),
+                            )),
+                            pattern.span,
+                        ))?;
                         self.ctx.emit(Instruction::IsVar {
                             dst: result,
                             value: scrutinee,
@@ -22200,10 +22219,14 @@ impl VbcCodegen {
         pattern: &verum_ast::Pattern,
         scrutinee: Reg,
         expression: &Expr,
+        declaration: Option<&crate::TypeRef>,
     ) -> CodegenResult<()> {
-        let mode = self.pattern_binding_mode(expression);
-        let declaration = self.declared_expression_result(expression, None, 0, 0);
-        let declaration = match (&mode, declaration.as_ref()) {
+        let mode = match declaration {
+            Some(crate::TypeRef::Reference { mutability, tier, .. }) =>
+                PatternBindingMode::Borrowed(*mutability, *tier),
+            _ => self.pattern_binding_mode(expression),
+        };
+        let declaration = match (&mode, declaration) {
             (PatternBindingMode::Borrowed(..), Some(crate::types::TypeRef::Reference { inner, .. })) => Some(inner.as_ref()),
             (_, declaration) => declaration,
         };
