@@ -80,10 +80,82 @@ fn check(metadata: &mut Arc<CoreMetadata>) {
         got.iter().any(|e| e.contains("transmute")),
         "a bare name has no representation authority: {got:?}"
     );
+    // Only the concrete numeric operation can discharge this call.
+    // A shadowed callback or an asynchronous input is still observable.
+    let read = r#"
+        mount core.base.maybe.Maybe;
+        mount core.context.provider.{get_context as read_slot, has_context, ScopedProvider};
+        fn consume() -> Int {
+            let sp = ScopedProvider.new(61, 73);
+            sp.run(fn() -> Int {
+                if !has_context(61) { return 0; }
+                let current: Maybe<Int> = read_slot(61);
+                match current { Maybe.Some(n) => n, Maybe.None => 0, }
+            })
+        }
+    "#;
+    let typed = r#"
+        mount core.base.maybe.Maybe;
+        mount core.context.provider.get_context;
+        fn consume() {
+            let action: fn() -> Maybe<Int> = || get_context<Int>(61);
+        }
+    "#;
+    for source in [read, typed] {
+        let got = errors(metadata, source);
+        assert!(got.is_empty(), "{source}: {got:?}");
+    }
+    let reject = |metadata: &Arc<CoreMetadata>, source: &str| {
+        let got = errors(metadata, source);
+        assert!(
+            got.iter().any(|e| e.starts_with("E400 ")),
+            "{source}: {got:?}"
+        );
+    };
+    for ty in ["Float32", "Text"] {
+        reject(metadata, &typed.replace("<Int>", &format!("<{ty}>")));
+    }
+    reject(
+        metadata,
+        &typed
+            .replace("consume()", "consume(slot: async fn() -> Int)")
+            .replace("(61)", "(slot())"),
+    );
+    let target = Text::from("core.intrinsics.memory.transmute");
+    let original = Arc::make_mut(metadata)
+        .functions
+        .get_mut(&target)
+        .unwrap()
+        .source_signature
+        .take()
+        .unwrap();
+    reject(metadata, typed);
+    // A declaration at precisely the same span cannot borrow the body
+    // selected for a different header.
+    let mut substituted = original.clone();
+    substituted.is_async = true;
+    Arc::make_mut(metadata)
+        .functions
+        .get_mut(&target)
+        .unwrap()
+        .source_signature = Some(substituted);
+    reject(metadata, typed);
+    Arc::make_mut(metadata)
+        .functions
+        .get_mut(&target)
+        .unwrap()
+        .source_signature = Some(original);
+    let loader = Arc::make_mut(metadata).runtime_archive.take().unwrap();
+    reject(metadata, typed);
+    Arc::make_mut(metadata).bind_runtime_archive(loader);
+    let got = errors(metadata, typed);
+    assert!(got.is_empty(), "{got:?}");
+
     // Retaining the exact same declaration and loader cannot compensate for
     // a different member inventory. The sidecar alone proves no operation.
     let inventory = &mut Arc::make_mut(metadata).receiver_projection_members;
     inventory[0].1 ^= 1;
+    reject(metadata, typed);
     for source in [inferred.as_str(), renamed, pointer] {
         let got = errors(metadata, source);
         assert!(got.is_empty(), "{source}: {got:?}");

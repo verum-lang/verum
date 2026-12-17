@@ -12,6 +12,19 @@ use verum_vbc::{
     types::PropertySet,
 };
 
+#[path = "core_metadata_scalar_sum.rs"]
+mod scalar_sum;
+
+// The archive's exact-name resolution also handles pre-registered
+// imports. Never apply its suffix fallback to synchrony. A missing,
+// conflicting or unproved definition must keep the edge open.
+fn by_name_edge(id: u32) -> bool {
+    use verum_vbc::stub_ranges;
+    id != stub_ranges::REMAP_POISON_ID
+        && (stub_ranges::is_xmod_name_reference(id)
+            || stub_ranges::is_name_resolved_stub_id(id))
+}
+
 type Site = (Text, u32, u32, u32);
 
 /// Snapshot of the verified declaration. A fresh signature at a recycled
@@ -150,6 +163,7 @@ impl ArchiveSynchrony {
                     || f.properties
                         .intersects(PropertySet::ASYNC | PropertySet::GENERATOR)
                     || f.is_const
+                    || f.is_generator
                     || !f.contexts.is_empty()
                     || f.closure_capture_count.is_some()
                     || f.suspend_point_count != 0
@@ -180,11 +194,15 @@ impl ArchiveSynchrony {
                 for instruction in &body {
                     if let Instruction::Call { func_id, args, .. } = instruction {
                         let id = FunctionId(*func_id);
-                        let target = if verum_vbc::stub_ranges::in_xmod_call_band(*func_id) {
+                        let target = if by_name_edge(*func_id) {
+                            if module.get_function(id).is_some() {
+                                return None;
+                            }
                             externals.get(&id).copied().flatten()?
                         } else {
                             let selected = module.get_function(id)?;
-                            if selected.id != id
+                            if externals.contains_key(&id)
+                                || selected.id != id
                                 || !selected.has_source_body
                                 || !selected.has_definition()
                                 || selected.params.len() != usize::from(args.count)

@@ -1018,6 +1018,17 @@ impl Visitor for Calls<'_> {
                     {
                         PropertyRequirement::source_callable(false)
                     }
+                    // Discharge this invocation only. A bare generic function
+                    // value has no numeric witnesses, and the argument walk
+                    // below must still account for its own computation.
+                    Some(Type::Function { params, return_type, contexts: None,
+                        property_requirement: PropertyRequirement::Unrestricted, .. })
+                        if matches!(&expression.kind, ExprKind::Call { func, args, .. }
+                            if args.len() == 1 && matches!(func.kind, ExprKind::Path(_)))
+                            && self.checker.checked_scalar_sum_call(expression.span, params, return_type) =>
+                    {
+                        PropertyRequirement::source_callable(false)
+                    }
                     Some(Type::Function {
                         property_requirement,
                         ..
@@ -1916,6 +1927,31 @@ impl TypeChecker {
         } else {
             (result == output).then_some(bound)
         }
+    }
+
+    pub(super) fn checked_scalar_sum_call(
+        &self,
+        span: Span,
+        params: &[Type],
+        result: &Type,
+    ) -> bool {
+        let [input] = params else { return false };
+        let Some((owner, source)) = self.type_registry.callable_declaration(span) else {
+            return false;
+        };
+        if source.body.is_some() || source.generics.len() != 1 || source.params.len() != 1 {
+            return false;
+        }
+        let Some((head, [payload])) = self.conversion_nominal_head(result) else {
+            return false;
+        };
+        let (Some(from), Some(to)) = (self.concrete_scalar(input), self.concrete_scalar(payload))
+        else {
+            return false;
+        };
+        self.core_metadata.as_ref().is_some_and(|metadata| {
+            metadata.synchronous_scalar_sum(owner, source, from, &head, to).is_some()
+        })
     }
 
     pub(super) fn source_callable_requirement(

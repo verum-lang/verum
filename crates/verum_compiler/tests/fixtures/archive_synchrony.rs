@@ -231,3 +231,88 @@ fn panic_text_retirement_in_an_archive_is_synchronous_only_with_checked_code() {
         assert!(errors.iter().any(|e| e.starts_with("E400")), "{errors:?}");
     }
 }
+
+#[test]
+fn exact_imported_edges_require_one_body_and_one_binding() {
+    use verum_types::core_metadata::ArchiveSynchrony;
+    use verum_vbc::{
+        FunctionId, Instruction,
+        bytecode::{decode_instructions, encode_instructions},
+        stub_ranges,
+    };
+
+    let module = produce(PROVIDER, false);
+    let mut metadata = publish(&module).unwrap();
+    let callee = module
+        .find_function_by_name("archive.equalities.reading")
+        .unwrap();
+    let caller = module
+        .find_function_by_name("archive.equalities.read_twice")
+        .unwrap();
+    let label = module.get_function(callee).unwrap().name;
+    for raw in [stub_ranges::STAGE3_BASE, stub_ranges::XMOD_FRESH_BAND_BASE] {
+        for mutation in [
+            "none",
+            "unknown",
+            "ambiguous",
+            "suffix",
+            "missing",
+            "async",
+            "collision",
+        ] {
+            let mut m = module.clone();
+            let id = FunctionId(if mutation == "collision" {
+                callee.0
+            } else {
+                raw
+            });
+            let f = m.get_function(caller).unwrap();
+            let bytes = &m.bytecode[f.bytecode_offset as usize..][..f.bytecode_length as usize];
+            let mut body = decode_instructions(bytes).unwrap();
+            let mut changed = false;
+            for op in &mut body {
+                if let Instruction::Call { func_id, .. } = op {
+                    assert_eq!(*func_id, callee.0);
+                    *func_id = id.0;
+                    changed = true;
+                }
+            }
+            assert!(changed);
+            let offset = m.bytecode.len();
+            encode_instructions(&body, &mut m.bytecode);
+            let length = m.bytecode.len() - offset;
+            let f = m.get_function_mut(caller).unwrap();
+            f.bytecode_offset = offset as u32;
+            f.bytecode_length = length as u32;
+            f.instructions = None;
+            if mutation != "unknown" {
+                let target = if mutation == "suffix" {
+                    m.intern_string("reading")
+                } else {
+                    label
+                };
+                m.external_function_names.push((id, target));
+            }
+            match mutation {
+                "ambiguous" => m.external_function_names.push((id, label)),
+                "missing" => m.get_function_mut(callee).unwrap().has_source_body = false,
+                "async" => m.get_function_mut(callee).unwrap().properties |= PropertySet::ASYNC,
+                _ => {}
+            }
+            let mut proof = ArchiveSynchrony::default();
+            proof.observe(&m);
+            proof.publish(&mut metadata);
+            for eager in [false, true] {
+                let issues = consumer_errors(&metadata, CLIENT, eager);
+                if mutation == "none" {
+                    assert!(issues.is_empty(), "{raw} {issues:?}");
+                } else {
+                    assert!(
+                        issues.iter().any(|e| e.starts_with("E400")),
+                        "{raw} {mutation}: {issues:?}"
+                    );
+                }
+            }
+        }
+    }
+}

@@ -146,7 +146,7 @@ impl TypeChecker {
                 && forwarded_parameter_index(source, value) == Some(0))
     }
 
-    fn concrete_scalar(&self, ty: &Type) -> Option<TypeRef> {
+    pub(super) fn concrete_scalar(&self, ty: &Type) -> Option<TypeRef> {
         if !self.forwarding_scalar(ty) {
             return None;
         }
