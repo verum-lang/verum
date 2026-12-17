@@ -151,7 +151,7 @@ fn concrete_receiver_condition_uses_only_active_associated_types() {
         let wire = verum_vbc::serialize::serialize_module(&module).unwrap();
         for module in [
             module,
-            verum_vbc::deserialize::deserialize_module(&wire).unwrap(),
+            verum_vbc::deserialize::deserialize_module_validated(&wire).unwrap(),
         ] {
             let receiver = module
                 .types
@@ -162,15 +162,24 @@ fn concrete_receiver_condition_uses_only_active_associated_types() {
                             == Some("cfg_probe")
                 })
                 .unwrap();
-            // Local names and their declaration owner are separate wire fields.
-            let present = module.functions.iter().any(|function| {
-                module.get_string(function.name) == Some("Cell.tagged")
-                    && function.origin_module.and_then(|id| module.get_string(id))
-                        == Some("cfg_probe")
-                    && function.parent_type == Some(receiver.id)
+            // Check the declaration independently of the qualified linkage. A
+            // wrong owner or a changed spelling must not hide an inactive body.
+            let mut methods = module.functions.iter().filter(|function| {
+                function
+                    .source_signature
+                    .as_ref()
+                    .is_some_and(|source| source.name.name.as_str() == "tagged")
             });
-            assert_eq!(present, expected, "{target}");
-            if expected {
+            let selected = methods.next();
+            assert_eq!(selected.is_some(), expected, "{target}");
+            assert!(methods.next().is_none(), "duplicate method on {target}");
+            if let Some(function) = selected {
+                assert_eq!(module.get_string(function.name), Some("cfg_probe.Cell.tagged"));
+                assert_eq!(
+                    function.origin_module.and_then(|id| module.get_string(id)),
+                    Some("cfg_probe")
+                );
+                assert_eq!(function.parent_type, Some(receiver.id));
                 let entry = module.find_function_by_name("cfg_probe.run").unwrap();
                 let value = Interpreter::new(Arc::new(module))
                     .execute_function(entry)
