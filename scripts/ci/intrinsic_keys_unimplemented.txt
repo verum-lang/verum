@@ -124,10 +124,6 @@ verum.libm_deterministic.acos
 verum.libm_deterministic.acosf
 verum.libm_deterministic.asin
 verum.libm_deterministic.asinf
-verum.libm_deterministic.atan
-verum.libm_deterministic.atan2
-verum.libm_deterministic.atan2f
-verum.libm_deterministic.atanf
 verum.libm_deterministic.cos
 verum.libm_deterministic.cosf
 verum.libm_deterministic.cosh

@@ -1,7 +1,7 @@
 // Expected base-two IEEE encodings use an independent 256-bit interval oracle.
 // Repeated integer square roots enclose 2^(1/2^j). Multiplying the
 // factors selected by the exact fractional bits gives the target values.
-mount core.math.ieee754_deterministic.{exp, expf, exp2, exp2f, expm1, expm1f, ln, lnf, log2, log2f, log10, log10f, ln1p, ln1pf};
+mount core.math.ieee754_deterministic.{exp, expf, exp2, exp2f, expm1, expm1f, ln, lnf, log2, log2f, log10, log10f, ln1p, ln1pf, atan, atanf, atan2, atan2f};
 
 fn result64(x: UInt64) -> UInt64 {
    @intrinsic("f64_to_bits", exp2(@intrinsic("f64_from_bits", x)))
@@ -603,4 +603,232 @@ fn test_ln1p_reduction_and_domain() {
     check_ln1p_32(0x4b7fffff_u32, 0x41851592_u32);
     check_ln1p_32(0x4b800000_u32, 0x41851592_u32);
     check_ln1p_32(0x7f7fffff_u32, 0x42b17218_u32);
+}
+
+// Expected bits use nine monotone half-angle reductions with directed
+// 288-bit square-root bounds. For very small positive q, the exact
+// rationals q-q^3/3 and q-q^3/3+q^5/5 resolve even subnormal midpoints.
+fn check_atan_64(x: UInt64, expected: UInt64) {
+    assert_eq(@intrinsic("f64_to_bits", atan(@intrinsic("f64_from_bits", x))), expected);
+}
+fn check_atan2_64(y: UInt64, x: UInt64, expected: UInt64) {
+    assert_eq(@intrinsic("f64_to_bits", atan2(@intrinsic("f64_from_bits", y), @intrinsic("f64_from_bits", x))), expected);
+}
+fn check_atan_32(x: UInt32, expected: UInt32) {
+    assert_eq(@intrinsic("f32_to_bits", atanf(@intrinsic("f32_from_bits", x))), expected);
+}
+fn check_atan2_32(y: UInt32, x: UInt32, expected: UInt32) {
+    assert_eq(@intrinsic("f32_to_bits", atan2f(@intrinsic("f32_from_bits", y), @intrinsic("f32_from_bits", x))), expected);
+}
+
+@test
+fn test_atan_special_and_reduction() {
+    check_atan_64(0x0000000000000000_u64, 0x0000000000000000_u64);
+    check_atan_64(0x8000000000000000_u64, 0x8000000000000000_u64);
+    check_atan_64(0x7ff0000000000000_u64, 0x3ff921fb54442d18_u64);
+    check_atan_64(0xfff0000000000000_u64, 0xbff921fb54442d18_u64);
+    check_atan_64(0x7ff0000000000001_u64, 0x7ff8000000000000_u64);
+    check_atan_64(0xfff0000000000001_u64, 0x7ff8000000000000_u64);
+    check_atan_64(0x7ff8000000000000_u64, 0x7ff8000000000000_u64);
+    check_atan_64(0x0000000000000001_u64, 0x0000000000000001_u64);
+    check_atan_64(0x8000000000000001_u64, 0x8000000000000001_u64);
+    check_atan_64(0x000fffffffffffff_u64, 0x000fffffffffffff_u64);
+    check_atan_64(0x0010000000000000_u64, 0x0010000000000000_u64);
+    check_atan_64(0x7fefffffffffffff_u64, 0x3ff921fb54442d18_u64);
+    check_atan_64(0x3c6fffffffffffff_u64, 0x3c6fffffffffffff_u64);
+    check_atan_64(0x3c70000000000000_u64, 0x3c70000000000000_u64);
+    check_atan_64(0x3c70000000000001_u64, 0x3c70000000000001_u64);
+    check_atan_64(0x3c80000000000000_u64, 0x3c80000000000000_u64);
+    check_atan_64(0x3ff0000000000000_u64, 0x3fe921fb54442d18_u64);
+    check_atan_64(0xbff0000000000000_u64, 0xbfe921fb54442d18_u64);
+    check_atan_64(0x3fdfffffffffffff_u64, 0x3fddac670561bb4f_u64);
+    check_atan_64(0x3fe0000000000001_u64, 0x3fddac670561bb51_u64);
+    check_atan_64(0x3fefffffffffffff_u64, 0x3fe921fb54442d18_u64);
+    check_atan_64(0x3ff0000000000001_u64, 0x3fe921fb54442d19_u64);
+    check_atan_64(0x3fffffffffffffff_u64, 0x3ff1b6e192ebbe44_u64);
+    check_atan_64(0x4000000000000001_u64, 0x3ff1b6e192ebbe45_u64);
+    check_atan_64(0x3fe0000000000000_u64, 0x3fddac670561bb4f_u64);
+    check_atan_64(0xbfe0000000000000_u64, 0xbfddac670561bb4f_u64);
+    check_atan_64(0x4000000000000000_u64, 0x3ff1b6e192ebbe44_u64);
+    check_atan_64(0xc000000000000000_u64, 0xbff1b6e192ebbe44_u64);
+    check_atan_64(0x3fe13f520ed5d06b_u64, 0x3fdfa35042a0f8f8_u64);
+    check_atan_64(0x40040cfe26f63646_u64, 0x3ff30f0107c67015_u64);
+    check_atan_64(0x40018528fbdc1c40_u64, 0x3ff2477d39da92b3_u64);
+    check_atan_64(0x400922b67aed65ea_u64, 0x3ff433db11c1b267_u64);
+    check_atan_32(0x00000000_u32, 0x00000000_u32);
+    check_atan_32(0x80000000_u32, 0x80000000_u32);
+    check_atan_32(0x7f800000_u32, 0x3fc90fdb_u32);
+    check_atan_32(0xff800000_u32, 0xbfc90fdb_u32);
+    check_atan_32(0x7f800001_u32, 0x7fc00000_u32);
+    check_atan_32(0xff800001_u32, 0x7fc00000_u32);
+    check_atan_32(0x7fc00000_u32, 0x7fc00000_u32);
+    check_atan_32(0x00000001_u32, 0x00000001_u32);
+    check_atan_32(0x80000001_u32, 0x80000001_u32);
+    check_atan_32(0x007fffff_u32, 0x007fffff_u32);
+    check_atan_32(0x00800000_u32, 0x00800000_u32);
+    check_atan_32(0x7f7fffff_u32, 0x3fc90fdb_u32);
+    check_atan_32(0x31ffffff_u32, 0x31ffffff_u32);
+    check_atan_32(0x32000000_u32, 0x32000000_u32);
+    check_atan_32(0x32000001_u32, 0x32000001_u32);
+    check_atan_32(0x32800000_u32, 0x32800000_u32);
+    check_atan_32(0x3f800000_u32, 0x3f490fdb_u32);
+    check_atan_32(0xbf800000_u32, 0xbf490fdb_u32);
+    check_atan_32(0x3effffff_u32, 0x3eed6337_u32);
+    check_atan_32(0x3f000001_u32, 0x3eed633a_u32);
+    check_atan_32(0x3f7fffff_u32, 0x3f490fda_u32);
+    check_atan_32(0x3f800001_u32, 0x3f490fdc_u32);
+    check_atan_32(0x3fffffff_u32, 0x3f8db70c_u32);
+    check_atan_32(0x40000001_u32, 0x3f8db70d_u32);
+    check_atan_32(0x3f000000_u32, 0x3eed6338_u32);
+    check_atan_32(0xbf000000_u32, 0xbeed6338_u32);
+    check_atan_32(0x40000000_u32, 0x3f8db70d_u32);
+    check_atan_32(0xc0000000_u32, 0xbf8db70d_u32);
+    check_atan_32(0x40629a72_u32, 0x3fa5d40e_u32);
+    check_atan_32(0x4034599c_u32, 0x3f9d69e1_u32);
+    check_atan_32(0x402997ad_u32, 0x3f9adf79_u32);
+    check_atan_32(0x3f10e18e_u32, 0x3f03d70b_u32);
+}
+
+@test
+fn test_atan2_axes_and_infinities() {
+    check_atan2_64(0x0000000000000000_u64, 0x0000000000000000_u64, 0x0000000000000000_u64);
+    check_atan2_64(0x0000000000000000_u64, 0x8000000000000000_u64, 0x400921fb54442d18_u64);
+    check_atan2_64(0x0000000000000000_u64, 0x7ff0000000000000_u64, 0x0000000000000000_u64);
+    check_atan2_64(0x0000000000000000_u64, 0xfff0000000000000_u64, 0x400921fb54442d18_u64);
+    check_atan2_64(0x8000000000000000_u64, 0x0000000000000000_u64, 0x8000000000000000_u64);
+    check_atan2_64(0x8000000000000000_u64, 0x8000000000000000_u64, 0xc00921fb54442d18_u64);
+    check_atan2_64(0x8000000000000000_u64, 0x7ff0000000000000_u64, 0x8000000000000000_u64);
+    check_atan2_64(0x8000000000000000_u64, 0xfff0000000000000_u64, 0xc00921fb54442d18_u64);
+    check_atan2_64(0x7ff0000000000000_u64, 0x0000000000000000_u64, 0x3ff921fb54442d18_u64);
+    check_atan2_64(0x7ff0000000000000_u64, 0x8000000000000000_u64, 0x3ff921fb54442d18_u64);
+    check_atan2_64(0x7ff0000000000000_u64, 0x7ff0000000000000_u64, 0x3fe921fb54442d18_u64);
+    check_atan2_64(0x7ff0000000000000_u64, 0xfff0000000000000_u64, 0x4002d97c7f3321d2_u64);
+    check_atan2_64(0xfff0000000000000_u64, 0x0000000000000000_u64, 0xbff921fb54442d18_u64);
+    check_atan2_64(0xfff0000000000000_u64, 0x8000000000000000_u64, 0xbff921fb54442d18_u64);
+    check_atan2_64(0xfff0000000000000_u64, 0x7ff0000000000000_u64, 0xbfe921fb54442d18_u64);
+    check_atan2_64(0xfff0000000000000_u64, 0xfff0000000000000_u64, 0xc002d97c7f3321d2_u64);
+    check_atan2_64(0x3ff0000000000000_u64, 0x7ff0000000000000_u64, 0x0000000000000000_u64);
+    check_atan2_64(0xbff0000000000000_u64, 0x7ff0000000000000_u64, 0x8000000000000000_u64);
+    check_atan2_64(0x3ff0000000000000_u64, 0xfff0000000000000_u64, 0x400921fb54442d18_u64);
+    check_atan2_64(0xbff0000000000000_u64, 0xfff0000000000000_u64, 0xc00921fb54442d18_u64);
+    check_atan2_64(0x7ff0000000000001_u64, 0x7ff0000000000000_u64, 0x7ff8000000000000_u64);
+    check_atan2_64(0x3ff0000000000000_u64, 0xfff0000000000001_u64, 0x7ff8000000000000_u64);
+    check_atan2_32(0x00000000_u32, 0x00000000_u32, 0x00000000_u32);
+    check_atan2_32(0x00000000_u32, 0x80000000_u32, 0x40490fdb_u32);
+    check_atan2_32(0x00000000_u32, 0x7f800000_u32, 0x00000000_u32);
+    check_atan2_32(0x00000000_u32, 0xff800000_u32, 0x40490fdb_u32);
+    check_atan2_32(0x80000000_u32, 0x00000000_u32, 0x80000000_u32);
+    check_atan2_32(0x80000000_u32, 0x80000000_u32, 0xc0490fdb_u32);
+    check_atan2_32(0x80000000_u32, 0x7f800000_u32, 0x80000000_u32);
+    check_atan2_32(0x80000000_u32, 0xff800000_u32, 0xc0490fdb_u32);
+    check_atan2_32(0x7f800000_u32, 0x00000000_u32, 0x3fc90fdb_u32);
+    check_atan2_32(0x7f800000_u32, 0x80000000_u32, 0x3fc90fdb_u32);
+    check_atan2_32(0x7f800000_u32, 0x7f800000_u32, 0x3f490fdb_u32);
+    check_atan2_32(0x7f800000_u32, 0xff800000_u32, 0x4016cbe4_u32);
+    check_atan2_32(0xff800000_u32, 0x00000000_u32, 0xbfc90fdb_u32);
+    check_atan2_32(0xff800000_u32, 0x80000000_u32, 0xbfc90fdb_u32);
+    check_atan2_32(0xff800000_u32, 0x7f800000_u32, 0xbf490fdb_u32);
+    check_atan2_32(0xff800000_u32, 0xff800000_u32, 0xc016cbe4_u32);
+    check_atan2_32(0x3f800000_u32, 0x7f800000_u32, 0x00000000_u32);
+    check_atan2_32(0xbf800000_u32, 0x7f800000_u32, 0x80000000_u32);
+    check_atan2_32(0x3f800000_u32, 0xff800000_u32, 0x40490fdb_u32);
+    check_atan2_32(0xbf800000_u32, 0xff800000_u32, 0xc0490fdb_u32);
+    check_atan2_32(0x7f800001_u32, 0x7f800000_u32, 0x7fc00000_u32);
+    check_atan2_32(0x3f800000_u32, 0xff800001_u32, 0x7fc00000_u32);
+}
+
+@test
+fn test_atan2_quadrants_and_rounding() {
+    check_atan2_64(0x3ff0000000000000_u64, 0x3ff0000000000000_u64, 0x3fe921fb54442d18_u64);
+    check_atan2_64(0x3ff0000000000000_u64, 0x3ff0000000000001_u64, 0x3fe921fb54442d17_u64);
+    check_atan2_64(0x3ff0000000000001_u64, 0x3ff0000000000000_u64, 0x3fe921fb54442d19_u64);
+    check_atan2_64(0x3ff0000000000000_u64, 0x4000000000000000_u64, 0x3fddac670561bb4f_u64);
+    check_atan2_64(0x4000000000000000_u64, 0x3ff0000000000000_u64, 0x3ff1b6e192ebbe44_u64);
+    check_atan2_64(0x3ff0000000000000_u64, 0xbff0000000000000_u64, 0x4002d97c7f3321d2_u64);
+    check_atan2_64(0x3ff0000000000000_u64, 0xbff0000000000001_u64, 0x4002d97c7f3321d2_u64);
+    check_atan2_64(0x3ff0000000000001_u64, 0xbff0000000000000_u64, 0x4002d97c7f3321d2_u64);
+    check_atan2_64(0x3ff0000000000000_u64, 0xc000000000000000_u64, 0x40056c6e7397f5ae_u64);
+    check_atan2_64(0x4000000000000000_u64, 0xbff0000000000000_u64, 0x4000468a8ace4df6_u64);
+    check_atan2_64(0xbff0000000000000_u64, 0x3ff0000000000000_u64, 0xbfe921fb54442d18_u64);
+    check_atan2_64(0xbff0000000000000_u64, 0x3ff0000000000001_u64, 0xbfe921fb54442d17_u64);
+    check_atan2_64(0xbff0000000000001_u64, 0x3ff0000000000000_u64, 0xbfe921fb54442d19_u64);
+    check_atan2_64(0xbff0000000000000_u64, 0x4000000000000000_u64, 0xbfddac670561bb4f_u64);
+    check_atan2_64(0xc000000000000000_u64, 0x3ff0000000000000_u64, 0xbff1b6e192ebbe44_u64);
+    check_atan2_64(0xbff0000000000000_u64, 0xbff0000000000000_u64, 0xc002d97c7f3321d2_u64);
+    check_atan2_64(0xbff0000000000000_u64, 0xbff0000000000001_u64, 0xc002d97c7f3321d2_u64);
+    check_atan2_64(0xbff0000000000001_u64, 0xbff0000000000000_u64, 0xc002d97c7f3321d2_u64);
+    check_atan2_64(0xbff0000000000000_u64, 0xc000000000000000_u64, 0xc0056c6e7397f5ae_u64);
+    check_atan2_64(0xc000000000000000_u64, 0xbff0000000000000_u64, 0xc000468a8ace4df6_u64);
+    check_atan2_64(0x3fe19f9748af61a1_u64, 0x3feaf0041a7ebcff_u64, 0x3fe289fcc7cffb0e_u64);
+    check_atan2_64(0x3fe9f19dd34455d2_u64, 0x3ff53f300abef6bc_u64, 0x3fe18a45d7143516_u64);
+    check_atan2_64(0x3fe810948acefe87_u64, 0x3ff175001e202d26_u64, 0x3fe34fb438cfc22d_u64);
+    check_atan2_64(0x3fe2940d82eadb45_u64, 0x3fec35df5fd56f21_u64, 0x3fe2a2c8371e30f2_u64);
+    check_atan2_32(0x3f800000_u32, 0x3f800000_u32, 0x3f490fdb_u32);
+    check_atan2_32(0x3f800000_u32, 0x3f800001_u32, 0x3f490fda_u32);
+    check_atan2_32(0x3f800001_u32, 0x3f800000_u32, 0x3f490fdc_u32);
+    check_atan2_32(0x3f800000_u32, 0x40000000_u32, 0x3eed6338_u32);
+    check_atan2_32(0x40000000_u32, 0x3f800000_u32, 0x3f8db70d_u32);
+    check_atan2_32(0x3f800000_u32, 0xbf800000_u32, 0x4016cbe4_u32);
+    check_atan2_32(0x3f800000_u32, 0xbf800001_u32, 0x4016cbe4_u32);
+    check_atan2_32(0x3f800001_u32, 0xbf800000_u32, 0x4016cbe4_u32);
+    check_atan2_32(0x3f800000_u32, 0xc0000000_u32, 0x402b6374_u32);
+    check_atan2_32(0x40000000_u32, 0xbf800000_u32, 0x40023454_u32);
+    check_atan2_32(0xbf800000_u32, 0x3f800000_u32, 0xbf490fdb_u32);
+    check_atan2_32(0xbf800000_u32, 0x3f800001_u32, 0xbf490fda_u32);
+    check_atan2_32(0xbf800001_u32, 0x3f800000_u32, 0xbf490fdc_u32);
+    check_atan2_32(0xbf800000_u32, 0x40000000_u32, 0xbeed6338_u32);
+    check_atan2_32(0xc0000000_u32, 0x3f800000_u32, 0xbf8db70d_u32);
+    check_atan2_32(0xbf800000_u32, 0xbf800000_u32, 0xc016cbe4_u32);
+    check_atan2_32(0xbf800000_u32, 0xbf800001_u32, 0xc016cbe4_u32);
+    check_atan2_32(0xbf800001_u32, 0xbf800000_u32, 0xc016cbe4_u32);
+    check_atan2_32(0xbf800000_u32, 0xc0000000_u32, 0xc02b6374_u32);
+    check_atan2_32(0xc0000000_u32, 0xbf800000_u32, 0xc0023454_u32);
+    check_atan2_32(0x4021ea03_u32, 0x3f51f877_u32, 0x3fa0eece_u32);
+    check_atan2_32(0x3f0d9d2a_u32, 0x3f22c47d_u32, 0x3f374c9b_u32);
+    check_atan2_32(0x404b6464_u32, 0x3ff78a79_u32, 0x3f83169c_u32);
+    check_atan2_32(0x4034599c_u32, 0x3f5c6f8f_u32, 0x3fa31a50_u32);
+}
+
+@test
+fn test_atan2_subnormal_ratios() {
+    check_atan2_64(0x0000000000000001_u64, 0x7fefffffffffffff_u64, 0x0000000000000000_u64);
+    check_atan2_64(0x8000000000000001_u64, 0x7fefffffffffffff_u64, 0x8000000000000000_u64);
+    check_atan2_64(0x7fefffffffffffff_u64, 0x0000000000000001_u64, 0x3ff921fb54442d18_u64);
+    check_atan2_64(0x0000000000000001_u64, 0x0000000000000001_u64, 0x3fe921fb54442d18_u64);
+    check_atan2_64(0x0000000000000001_u64, 0x0000000000000002_u64, 0x3fddac670561bb4f_u64);
+    check_atan2_64(0x0000000000000002_u64, 0x0000000000000003_u64, 0x3fe2d0ead6066395_u64);
+    check_atan2_64(0x0000000000000003_u64, 0x0000000000000002_u64, 0x3fef730bd281f69b_u64);
+    check_atan2_64(0x000fffffffffffff_u64, 0x0010000000000000_u64, 0x3fe921fb54442d17_u64);
+    check_atan2_64(0x0010000000000000_u64, 0x000fffffffffffff_u64, 0x3fe921fb54442d19_u64);
+    check_atan2_64(0x0010000000000001_u64, 0x4000000000000000_u64, 0x0008000000000000_u64);
+    check_atan2_64(0x001fffffffffffff_u64, 0x4000000000000000_u64, 0x000fffffffffffff_u64);
+    check_atan2_64(0x0000000000000001_u64, 0x3fffffffffffffff_u64, 0x0000000000000001_u64);
+    check_atan2_64(0x0000000000000001_u64, 0x4000000000000000_u64, 0x0000000000000000_u64);
+    check_atan2_64(0x0000000000000001_u64, 0x4000000000000001_u64, 0x0000000000000000_u64);
+    check_atan2_64(0x0000000000000003_u64, 0x3fffffffffffffff_u64, 0x0000000000000002_u64);
+    check_atan2_64(0x0000000000000003_u64, 0x4000000000000000_u64, 0x0000000000000001_u64);
+    check_atan2_64(0x0000000000000003_u64, 0x4000000000000001_u64, 0x0000000000000001_u64);
+    check_atan2_64(0x0000000000000007_u64, 0x3fffffffffffffff_u64, 0x0000000000000004_u64);
+    check_atan2_64(0x0000000000000007_u64, 0x4000000000000000_u64, 0x0000000000000003_u64);
+    check_atan2_64(0x0000000000000007_u64, 0x4000000000000001_u64, 0x0000000000000003_u64);
+    check_atan2_32(0x00000001_u32, 0x7f7fffff_u32, 0x00000000_u32);
+    check_atan2_32(0x80000001_u32, 0x7f7fffff_u32, 0x80000000_u32);
+    check_atan2_32(0x7f7fffff_u32, 0x00000001_u32, 0x3fc90fdb_u32);
+    check_atan2_32(0x00000001_u32, 0x00000001_u32, 0x3f490fdb_u32);
+    check_atan2_32(0x00000001_u32, 0x00000002_u32, 0x3eed6338_u32);
+    check_atan2_32(0x00000002_u32, 0x00000003_u32, 0x3f168757_u32);
+    check_atan2_32(0x00000003_u32, 0x00000002_u32, 0x3f7b985f_u32);
+    check_atan2_32(0x007fffff_u32, 0x00800000_u32, 0x3f490fda_u32);
+    check_atan2_32(0x00800000_u32, 0x007fffff_u32, 0x3f490fdc_u32);
+    check_atan2_32(0x00800001_u32, 0x40000000_u32, 0x00400000_u32);
+    check_atan2_32(0x00ffffff_u32, 0x40000000_u32, 0x007fffff_u32);
+    check_atan2_32(0x00000001_u32, 0x3fffffff_u32, 0x00000001_u32);
+    check_atan2_32(0x00000001_u32, 0x40000000_u32, 0x00000000_u32);
+    check_atan2_32(0x00000001_u32, 0x40000001_u32, 0x00000000_u32);
+    check_atan2_32(0x00000003_u32, 0x3fffffff_u32, 0x00000002_u32);
+    check_atan2_32(0x00000003_u32, 0x40000000_u32, 0x00000001_u32);
+    check_atan2_32(0x00000003_u32, 0x40000001_u32, 0x00000001_u32);
+    check_atan2_32(0x00000007_u32, 0x3fffffff_u32, 0x00000004_u32);
+    check_atan2_32(0x00000007_u32, 0x40000000_u32, 0x00000003_u32);
+    check_atan2_32(0x00000007_u32, 0x40000001_u32, 0x00000003_u32);
 }
