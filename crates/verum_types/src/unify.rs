@@ -40,17 +40,14 @@ struct VariantRegistrationJournal {
 ///
 /// Hindley-Milner type inference: algorithm W with let-polymorphism, constraint collection, and unification
 pub struct Unifier {
-    /// Count of unifications performed (for metrics)
+    /// Lifetime metric, independent of the work allowed for one constraint.
     pub unify_count: usize,
+    /// One budget per root unification, shared by sibling rules and alias retries.
+    /// Exhaustion remains terminal even if a rule wraps an error as a mismatch.
+    comparison_budget: std::result::Result<u32, UnificationLimit>,
     /// Current recursion depth for unify_inner (prevents stack overflow)
     unify_depth: u32,
-    /// Maximum permitted unify_inner recursion depth (#304).
-    /// Pre-fix this was a hardcoded `MAX_UNIFY_DEPTH = 50`
-    /// constant; embedders running heavy generic-type inference
-    /// could not raise the cap. Default 50 stays for backward
-    /// compatibility (50 frames × ~2500 lines of match arms ≈
-    /// the safe stack-frame budget on 64MB-stack threads); use
-    /// `with_max_unify_depth` to override.
+    /// Maximum permitted depth of the current chain of rules.
     max_unify_depth: u32,
     /// Accumulated substitution from all unifications
     /// This is composed with each new unification result
@@ -222,11 +219,32 @@ pub struct RigidVar {
 
 const MAX_ALIAS_EXPANSION_DEPTH: usize = 30;
 
-/// Default `unify_inner` recursion budget (#304). 50 frames ×
-/// ~2500-line match arms ≈ the safe stack-frame budget on
-/// 64 MiB-stack threads. Embedders with deeper generic-type
-/// inference can raise via `Unifier::with_max_unify_depth`.
+/// Default recursion budget for a chain of unification rules.
 pub const DEFAULT_MAX_UNIFY_DEPTH: u32 = 50;
+
+const MAX_UNIFY_COMPARISONS: u32 = 50_000;
+
+#[derive(Clone, Copy)]
+enum UnificationLimit {
+    Depth,
+    Comparisons,
+}
+
+impl UnificationLimit {
+    fn error(self, span: Span) -> TypeError {
+        let msg: Text = match self {
+            Self::Depth => "type inference recursion limit exceeded".into(),
+            Self::Comparisons => format!(
+                "type inference iteration limit exceeded while solving one constraint ({MAX_UNIFY_COMPARISONS} type comparisons)"
+            ).into(),
+        };
+        if span.is_dummy() {
+            TypeError::Other(msg)
+        } else {
+            TypeError::OtherWithCodeSpanned { code: "E321".into(), msg, span }
+        }
+    }
+}
 
 impl Unifier {
     pub fn new() -> Self {
@@ -290,6 +308,7 @@ impl Unifier {
 
         Self {
             unify_count: 0,
+            comparison_budget: Ok(MAX_UNIFY_COMPARISONS),
             unify_depth: 0,
             max_unify_depth: DEFAULT_MAX_UNIFY_DEPTH,
             substitution: Substitution::new(),
@@ -1604,7 +1623,10 @@ impl Unifier {
     }
 
     pub fn unify(&mut self, t1: &Type, t2: &Type, span: Span) -> Result<Substitution> {
-        self.unify_count += 1;
+        self.unify_count = self.unify_count.saturating_add(1);
+        if self.unify_depth == 0 {
+            self.comparison_budget = Ok(MAX_UNIFY_COMPARISONS);
+        }
 
         // Guard against stack overflow from recursive unification
         self.unify_depth += 1;
@@ -1651,14 +1673,6 @@ impl Unifier {
     }
 
     fn unify_impl(&mut self, t1: &Type, t2: &Type, span: Span) -> Result<Substitution> {
-        // Guard against infinite unification loops
-        const MAX_UNIFY_CALLS: usize = 50_000;
-        if self.unify_count > MAX_UNIFY_CALLS {
-            return Err(TypeError::Other(verum_common::Text::from(
-                "type inference iteration limit exceeded (possible infinite loop)",
-            )));
-        }
-
         // Apply current substitution to both types before unifying
         let t1_resolved = t1.try_apply_subst(&self.substitution).map_err(|message| TypeError::UniverseBinding { message, span })?;
         let t2_resolved = t2.try_apply_subst(&self.substitution).map_err(|message| TypeError::UniverseBinding { message, span })?;
@@ -1669,22 +1683,25 @@ impl Unifier {
         // being used interchangeably with `UInt8`.
         let result = self.unify_inner(&t1_resolved, &t2_resolved, span);
 
-        let new_subst = match result {
-            Ok(s) => s,
-            Err(_) if !self.type_aliases.is_empty() => {
+        let result = match result {
+            Err(_) if self.comparison_budget.is_ok() && !self.type_aliases.is_empty() => {
                 let t1_expanded = self.try_expand_alias(&t1_resolved);
                 let t2_expanded = self.try_expand_alias(&t2_resolved);
                 let t1_use = t1_expanded.as_ref().unwrap_or(&t1_resolved);
                 let t2_use = t2_expanded.as_ref().unwrap_or(&t2_resolved);
                 // Only retry if at least one side was expanded
                 if t1_expanded.is_some() || t2_expanded.is_some() {
-                    self.unify_inner(t1_use, t2_use, span)?
+                    self.unify_inner(t1_use, t2_use, span)
                 } else {
-                    return result;
+                    result
                 }
             }
-            Err(_) => return result,
+            other => other,
         };
+        // A coercion rule may reword a child failure. Only commit a solution
+        // after checking the original resource outcome of the whole request.
+        self.comparison_budget.map_err(|limit| limit.error(span))?;
+        let new_subst = result?;
 
         // Compose with accumulated substitution (fast-skip empty substitutions
         // to avoid quadratic HashMap re-traversal when unification adds no bindings).
@@ -1704,15 +1721,16 @@ impl Unifier {
         // Bound recursive rule expansion, including alias/projection cycles.
         // Rule temporaries live in individual handlers rather than one giant
         // recursive frame. Type substitution uses its own explicit work stack.
-        self.unify_depth += 1;
-        if self.unify_depth > self.max_unify_depth {
-            self.unify_depth -= 1;
-            return Err(TypeError::Other(verum_common::Text::from(
-                "type inference recursion limit exceeded",
-            )));
+        if self.unify_depth >= self.max_unify_depth {
+            self.comparison_budget = Err(UnificationLimit::Depth);
         }
+        self.comparison_budget = self.comparison_budget.and_then(|remaining| {
+            remaining.checked_sub(1).ok_or(UnificationLimit::Comparisons)
+        });
+        self.comparison_budget.map_err(|limit| limit.error(span))?;
+        self.unify_depth += 1;
         let result = self.unify_inner_impl(t1, t2, span);
-        self.unify_depth = self.unify_depth.saturating_sub(1);
+        self.unify_depth -= 1;
         // T0722 hunt, verdict edition. `VERUM_TRACE_UNIFY=<substring>` prints
         // the pair AND what the unifier decided about it.
         //
