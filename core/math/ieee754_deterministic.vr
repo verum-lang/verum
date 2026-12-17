@@ -1,8 +1,7 @@
 // Square roots use width-specific VBC instructions. Hypotenuses and cube
-// roots use exact integer arithmetic on IEEE encodings. Natural and binary
-// exponentials, logarithms and circular functions use adaptive fixed-point
-// enclosures.
-// Calls to unavailable deterministic operations trap at the call site.
+// roots use exact integer arithmetic on IEEE encodings. Exponentials,
+// logarithms, circular and hyperbolic functions use adaptive fixed-point
+// enclosures. Powers resolve dyadic ties exactly before refinement.
 // Host transcendental functions cannot establish a bit-exact contract.
 
 @arch_module(
@@ -1352,10 +1351,34 @@ fn log10_quotient(fraction: &mut [Int], logarithm: &mut [Int],
 }
 
 @deterministic_fp(strict)
+fn binary_log_digits(k: Int, fraction: &mut [Int], value: &mut [Int], size: Int) {
+    let mut logarithm = exp2_digits(size);
+    exp2_fraction(value, size, 0, 0, true);
+    exp2_argument(&value[..], &mut logarithm[..], size);
+    let mut i = 0;
+    // A <= S*ln(u) <= A+6, D-4 <= S*ln(2) <= D. Since
+    // ln(u) < ln(2), dividing by D loses < 2*(6+4) units
+    // plus the final floor. The integer part k stays exact.
+    let mut carry = 4;
+    while i < size {
+        let digit = logarithm[i] + carry;
+        logarithm[i] = digit & 0x3fffff;
+        carry = digit >> 22;
+        i = i + 1;
+    }
+    log_quotient(fraction, &logarithm[..], value, size);
+    value[size] = k;
+}
+
+@deterministic_fp(strict)
 fn log_interval(k: Int, fraction: &mut [Int], fraction_error: Int, width: Int,
                 bias: Int, base: LogarithmBase, size: Int) -> Int {
-    let mut logarithm = exp2_digits(size);
     let mut value = exp2_digits(size + 1);
+    if base is LogarithmBase.Binary {
+        binary_log_digits(k, fraction, &mut value[..], size);
+        return round_interval(&mut value[..], size, 0 - 22 * size, width, bias, 21);
+    }
+    let mut logarithm = exp2_digits(size);
     if k != 0 || base is not LogarithmBase.Natural {
         exp2_fraction(&mut value[..], size, 0, 0, true);
         exp2_argument(&value[..], &mut logarithm[..], size);
@@ -1363,34 +1386,18 @@ fn log_interval(k: Int, fraction: &mut [Int], fraction_error: Int, width: Int,
     let mut shift = 0 - 22 * size;
     let mut error_bound = fraction_error + 4 * k;
     let mut i = 0;
-    if base is LogarithmBase.Binary {
-        // A <= S*ln(u) <= A+6, D-4 <= S*ln(2) <= D. Since
-        // ln(u) < ln(2), dividing by D loses < 2*(6+4) units
-        // plus the final floor. The integer part k stays exact.
-        let mut carry = 4;
-        while i < size {
-            let digit = logarithm[i] + carry;
-            logarithm[i] = digit & 0x3fffff;
-            carry = digit >> 22;
-            i = i + 1;
-        }
-        log_quotient(fraction, &logarithm[..], &mut value[..], size);
-        value[size] = k;
+    let mut carry = 0;
+    while i < size {
+        let digit = k * logarithm[i] + fraction[i] + carry;
+        value[i] = digit & 0x3fffff;
+        carry = digit >> 22;
+        i = i + 1;
+    }
+    value[size] = carry;
+    if base is LogarithmBase.Decimal {
+        log10_quotient(fraction, &mut logarithm[..], &mut value[..], size);
+        shift = shift + 9;
         error_bound = 21;
-    } else {
-        let mut carry = 0;
-        while i < size {
-            let digit = k * logarithm[i] + fraction[i] + carry;
-            value[i] = digit & 0x3fffff;
-            carry = digit >> 22;
-            i = i + 1;
-        }
-        value[size] = carry;
-        if base is LogarithmBase.Decimal {
-            log10_quotient(fraction, &mut logarithm[..], &mut value[..], size);
-            shift = shift + 9;
-            error_bound = 21;
-        }
     }
     round_interval(&mut value[..], size, shift, width, bias, error_bound)
 }
@@ -1413,13 +1420,7 @@ fn round_interval(value: &mut [Int], size: Int, shift: Int, width: Int,
 }
 
 @deterministic_fp(strict)
-fn log_magnitude(bits: Int, negative: Bool, width: Int, bias: Int, base: LogarithmBase) -> Int {
-    let infinity = (2 * bias + 1) << width;
-    let unit = 1 << width;
-    if bits == 0 { return infinity; }
-    if negative || bits > infinity { return infinity | (unit >> 1); }
-    if bits == infinity { return infinity; }
-    if bits == bias << width { return 0; }
+fn log_normalize(bits: Int, width: Int, bias: Int, unit: Int) -> (Int, Int) {
     let mut exponent = (bits >> width) - bias;
     let mut m = unit + (bits & (unit - 1));
     if bits < unit {
@@ -1427,20 +1428,35 @@ fn log_magnitude(bits: Int, negative: Bool, width: Int, bias: Int, base: Logarit
         m = bits;
         while m < unit { m = 2 * m; exponent = exponent - 1; }
     }
-    // x = 2^exponent * m/unit. Write max(x,1/x) = 2^k * u with
-    // 1 <= u < 2 to add positive terms even immediately below one.
-    let mut k = if exponent < 0 { 0 - exponent } else { exponent };
+    (m, exponent)
+}
+
+// x = 2^exponent * m/unit. Write max(x,1/x) = 2^k * u with
+// 1 <= u < 2 to add positive terms even immediately below one.
+// The last two components give (u-1)/(u+1) for odd_fraction.
+@deterministic_fp(strict)
+fn log_parts(exponent: Int, m: Int, unit: Int) -> (Int, Int, Int) {
+    if exponent < 0 && m != unit {
+        return (0 - exponent - 1, 2 * unit - m, 2 * unit + m);
+    }
+    let k = if exponent < 0 { 0 - exponent } else { exponent };
+    (k, m - unit, m + unit)
+}
+
+@deterministic_fp(strict)
+fn log_magnitude(bits: Int, negative: Bool, width: Int, bias: Int, base: LogarithmBase) -> Int {
+    let infinity = (2 * bias + 1) << width;
+    let unit = 1 << width;
+    if bits == 0 { return infinity; }
+    if negative || bits > infinity { return infinity | (unit >> 1); }
+    if bits == infinity { return infinity; }
+    if bits == bias << width { return 0; }
+    let (m, exponent) = log_normalize(bits, width, bias, unit);
+    let (k, numerator, denominator) = log_parts(exponent, m, unit);
     if base is LogarithmBase.Binary && m == unit {
         let mut high = 0;
         while (k >> high) > 1 { high = high + 1; }
         return ((bias + high - 1) << width) + (k << (width - high));
-    }
-    let mut numerator = m - unit;
-    let mut denominator = m + unit;
-    if exponent < 0 && m != unit {
-        k = k - 1;
-        numerator = 2 * unit - m;
-        denominator = 2 * unit + m;
     }
     // Every nonzero result is normal, even for the neighbours of one:
     // |ln(x)| >= 2^(-width-1) and ln(10) < 3. A nonzero natural log
@@ -1604,14 +1620,211 @@ public fn ln1p(x: Float) -> Float {
     @intrinsic("f64_from_bits", result_sign | (magnitude as UInt64))
 }
 
-/// Correctly-rounded `x^y`. Three special cases per IEEE 754-2019
-/// Annex F:
-///   * `pow(0, 0) == 1`
-///   * `pow(±0, y < 0) == ±∞`
-///   * `pow(NaN, 0) == 1`  (vs `pow(NaN, anything else) == NaN`)
+// Return -1 for a noninteger exponent, otherwise its parity. Once
+// the spacing exceeds one, every representable integer is even.
+@deterministic_fp(strict)
+fn pow_parity(bits: Int, width: Int, bias: Int) -> Int {
+    let exponent = (bits >> width) - bias;
+    if bits == 0 || exponent > width { return 0; }
+    if exponent < 0 { return -1; }
+    let shift = width - exponent;
+    let unit = 1 << width;
+    let m = unit + (bits & (unit - 1));
+    if (m & ((1 << shift) - 1)) != 0 { return -1; }
+    (m >> shift) & 1
+}
+
+// A finite rounding midpoint, including the overflow threshold and all
+// subnormal ties, is an odd integer of at most width+2 bits times a power
+// of two. Write x = a*2^b with a odd, and |y| = n/2^d in lowest terms.
+// A dyadic result requires 2^d to divide b and a to have 2^d-th root
+// integral, by comparing prime valuations. Negative powers also require
+// a = 1. Test these conditions before using any approximate logarithm.
+// Return -1 if this calculation cannot encounter a rounding midpoint.
+@deterministic_fp(strict)
+fn pow_exact(m: Int, exponent: Int, y: Int, ey: Int, negative_y: Bool,
+             width: Int, bias: Int) -> Int {
+    let mut n = y;
+    let mut shift = ey - width;
+    while shift < 0 && (n & 1) == 0 { n = n >> 1; shift = shift + 1; }
+    // For an odd root >= 3 the numerator would already be too wide.
+    // For root 1 the nonzero binary exponent would have magnitude >= 2048.
+    // For shift >= 0 the normalized significand is already >= 2^23.
+    if n > 2048 { return -1; }
+    let mut a = m;
+    let mut b = exponent - width;
+    while (a & 1) == 0 { a = a >> 1; b = b + 1; }
+    if negative_y && a != 1 { return -1; }
+    while shift < 0 {
+        if b % 2 != 0 { return -1; }
+        b = b / 2;
+        if a > 1 {
+            // a has at most 53 bits. Every square tested fits in 54.
+            let mut lo = 1;
+            let mut hi = 1 << 27;
+            while hi - lo > 1 {
+                let mid = (lo + hi) >> 1;
+                if mid * mid <= a { lo = mid; } else { hi = mid; }
+            }
+            if lo * lo != a { return -1; }
+            a = lo;
+        }
+        shift = shift + 1;
+    }
+    let mut odd = 1;
+    if a > 1 {
+        let limit = ((1 << (width + 2)) - 1) / a;
+        let mut i = 0;
+        while i < n {
+            if odd > limit { return -1; }
+            odd = odd * a;
+            i = i + 1;
+        }
+    }
+    let power = if negative_y { 0 - b * n } else { b * n };
+    let mut high = 0;
+    while (odd >> high) > 1 { high = high + 1; }
+    let top = power + high;
+    if top > bias { return (2 * bias + 1) << width; }
+    if top < 0 - bias - width { return 0; }
+    let scale = if top < 1 - bias { 1 - bias } else { top };
+    let discarded = scale - width - power;
+    let kept = if discarded > 0 { round_root(odd, discarded, false) }
+               else { odd << (0 - discarded) };
+    ((scale + bias - 1) << width) + kept
+}
+
+// Bound |y*log2(x)| on the grid S = 2^(22*size). Use enough extra
+// limbs to absorb the positive exponent of |y|. The normalized factor
+// y/2^(width+1) lies in [1/2,1) and is exact. binary_log_digits loses
+// at most 21 units, the product floor and final shift each lose < 1.
+// Return the integer part or 2048 if saturation is certain.
+@deterministic_fp(strict)
+fn pow_product(k: Int, numerator: Int, denominator: Int, y: Int, ey: Int,
+               width: Int, digits: &mut [Int], size: Int) -> Int {
+    let extra = if ey < 0 { 0 } else { ey / 22 + 1 };
+    let count = size + extra;
+    let mut fraction = exp2_digits(count + 1);
+    let mut value = exp2_digits(count + 1);
+    if numerator != 0 {
+        odd_fraction(numerator, denominator, 0, &mut fraction[..], count, false);
+        binary_log_digits(k, &mut fraction[..], &mut value[..], count);
+    } else { value[count] = k; }
+    exp2_fraction(&mut fraction[..], count, y, width + 1, false);
+    let mut product = exp2_digits(2 * count + 1);
+    scaled_product(&value[..], &fraction[..], &mut product[..], count);
+
+    let places = 22 * extra - ey - 1;
+    let skip = places / 22;
+    let shift = places % 22;
+    let mut previous = 0;
+    let mut i = count;
+    let mut whole = 0;
+    while i >= skip {
+        let current = product[count + i];
+        let digit = (current >> shift) | ((previous << (22 - shift)) & 0x3fffff);
+        previous = current;
+        let j = i - skip;
+        if j > size {
+            if digit != 0 { return 2048; }
+        } else if j == size {
+            if digit >= 2048 { return 2048; }
+            whole = digit;
+        } else { digits[j] = digit; }
+        i = i - 1;
+    }
+    whole
+}
+
+@deterministic_fp(strict)
+fn pow_interval(k: Int, numerator: Int, denominator: Int, y: Int, ey: Int,
+                negative: Bool, width: Int, bias: Int, size: Int) -> Int {
+    let mut value = exp2_digits(size + 1);
+    let whole = pow_product(k, numerator, denominator, y, ey, width, &mut value[..], size);
+    if whole == 2048 { return if negative { 0 } else { (2 * bias + 1) << width }; }
+    // A lower endpoint W for the unsigned product gives -W-23 for
+    // the negative product. Complement the digits and propagate the
+    // borrow into the exponent, including just below integer powers.
+    let mut scale = whole;
+    if negative {
+        let mut carry = 1 - 23;
+        let mut i = 0;
+        while i < size {
+            let digit = 0x3fffff - value[i] + carry;
+            let limb = digit & 0x3fffff;
+            value[i] = limb;
+            carry = (digit - limb) / 0x400000;
+            i = i + 1;
+        }
+        scale = 0 - whole - 1 + carry;
+    }
+    let mut z = exp2_digits(size);
+    exp2_argument(&value[..], &mut z[..], size);
+    let mut product = exp2_digits(2 * size + 1);
+    exp2_series(&z[..], &mut value[..], &mut product[..], size);
+    // The exact reduced argument is between z/S and (z+4+23)/S,
+    // even across a binade boundary. It is < 1, so exp' < 3.
+    // Including the series truncation gives 5+3*(4+23) = 86.
+    round_interval(&mut value[..], size, scale - 22 * size, width, bias, 86)
+}
+
+@deterministic_fp(strict)
+fn pow_magnitude(x: Int, negative_x: Bool, y: Int, negative_y: Bool,
+                 parity: Int, width: Int, bias: Int) -> Int {
+    let unit = 1 << width;
+    let one = bias << width;
+    let infinity = (2 * bias + 1) << width;
+    let nan = infinity | (unit >> 1);
+    if y == 0 || (x == one && !negative_x) { return one; }
+    if x > infinity || y > infinity { return nan; }
+    let negative = (x < one) != negative_y;
+    if y == infinity {
+        if x == one { return one; }
+        return if negative { 0 } else { infinity };
+    }
+    if x == 0 || x == infinity { return if negative { 0 } else { infinity }; }
+    if negative_x && parity < 0 { return nan; }
+    if x == one { return one; }
+    if y == one && !negative_y { return x; }
+
+    // 2^(-width-1) <= |ln(x)| < 1024 away from x = 1.
+    // The small product is below 2^(-width-3), so exp rounds to one.
+    // The large product has magnitude >= 2048 and must saturate.
+    let ey = (y >> width) - bias;
+    if ey <= 0 - width - 14 { return one; }
+    if ey >= width + 12 { return if negative { 0 } else { infinity }; }
+    let my = unit + (y & (unit - 1));
+    let (m, exponent) = log_normalize(x, width, bias, unit);
+    let exact = pow_exact(m, exponent, my, ey, negative_y, width, bias);
+    if exact >= 0 { return exact; }
+
+    let (k, numerator, denominator) = log_parts(exponent, m, unit);
+    let mut size = if width > 23 { 3 } else { 2 };
+    while size + 3 <= 4096 {
+        let rounded = pow_interval(k, numerator, denominator, my, ey, negative, width, bias, size);
+        if rounded >= 0 { return rounded; }
+        size = size * 2;
+    }
+    panic("power exhausted the precision budget before proving rounding")
+}
+
+/// Correctly rounded x raised to y. Zero exponents and positive base one
+/// yield one even with a NaN operand. Only odd integer exponents preserve
+/// the base sign for zero or infinite results. A negative finite nonzero
+/// base with a finite noninteger exponent yields canonical NaN.
 @deterministic_fp(strict)
 public fn pow(x: Float, y: Float) -> Float {
-    @intrinsic("verum.libm_deterministic.pow", x, y)
+    let x_bits: UInt64 = @intrinsic("f64_to_bits", x);
+    let y_bits: UInt64 = @intrinsic("f64_to_bits", y);
+    let a = (x_bits & 0x7fffffffffffffff_u64) as Int;
+    let b = (y_bits & 0x7fffffffffffffff_u64) as Int;
+    let parity = pow_parity(b, 52, 1023);
+    let magnitude = pow_magnitude(a, (x_bits & 0x8000000000000000_u64) != 0_u64,
+        b, (y_bits & 0x8000000000000000_u64) != 0_u64, parity, 52, 1023);
+    let sign = if parity == 1 && magnitude <= 0x7ff0000000000000 {
+        x_bits & 0x8000000000000000_u64
+    } else { 0_u64 };
+    @intrinsic("f64_from_bits", sign | (magnitude as UInt64))
 }
 
 // Two base-2^54 limbs suffice for a squared 55-bit integer. Split each
@@ -1630,7 +1843,7 @@ fn square_high(n: Int) -> Int {
     a * a + ((2 * a * b + ((b * b) >> 27)) >> 27)
 }
 
-// The root contains one or two guard bits. At a midpoint any nonzero
+// Round an integer with guard bits. At a midpoint any nonzero
 // remainder puts the exact value above the midpoint, otherwise choose even.
 @deterministic_fp(strict)
 fn round_root(root: Int, guard_bits: Int, remainder: Bool) -> Int {
@@ -1829,7 +2042,20 @@ public fn ln1pf(x: Float32) -> Float32 {
     let result_sign = if magnitude > 0x7f800000 { 0_u32 } else { sign };
     @intrinsic("f32_from_bits", result_sign | (magnitude as UInt32))
 }
-@deterministic_fp(strict) public fn powf(x: Float32, y: Float32) -> Float32 { @intrinsic("verum.libm_deterministic.powf", x, y) }
+@deterministic_fp(strict)
+public fn powf(x: Float32, y: Float32) -> Float32 {
+    let x_bits: UInt32 = @intrinsic("f32_to_bits", x);
+    let y_bits: UInt32 = @intrinsic("f32_to_bits", y);
+    let a = (x_bits & 0x7fffffff_u32) as Int;
+    let b = (y_bits & 0x7fffffff_u32) as Int;
+    let parity = pow_parity(b, 23, 127);
+    let magnitude = pow_magnitude(a, (x_bits & 0x80000000_u32) != 0_u32,
+        b, (y_bits & 0x80000000_u32) != 0_u32, parity, 23, 127);
+    let sign = if parity == 1 && magnitude <= 0x7f800000 {
+        x_bits & 0x80000000_u32
+    } else { 0_u32 };
+    @intrinsic("f32_from_bits", sign | (magnitude as UInt32))
+}
 @deterministic_fp(strict)
 public fn hypotf(x: Float32, y: Float32) -> Float32 {
     let a = @intrinsic("f32_to_bits", x) & 0x7fffffff_u32;

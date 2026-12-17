@@ -120,8 +120,6 @@ verum.k8s.patch
 verum.k8s.watch
 verum.k8s.watch_next
 verum.k8s.watch_poll
-verum.libm_deterministic.pow
-verum.libm_deterministic.powf
 verum.mlir.emit
 verum.mlir.emit_typed
 verum.p256.ecdh
