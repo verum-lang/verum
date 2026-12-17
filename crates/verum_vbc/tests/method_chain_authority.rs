@@ -21,7 +21,13 @@ type Items<T> is { value: T };
 type Mapped<I, F> is { iter: I, f: F };
 implement<T> Source<T> { fn iter(&self) -> Items<T> { Items { value: self.value } } }
 implement<T> Items<T> { fn map<F: fn(T) -> T>(self, f: F) -> Mapped<Self, F> { Mapped { iter: self, f: f } } }
-implement<I, F> Mapped<I, F> { fn collect<C>(self) -> C { C.from_iter(self) } }
+type FromSequence<S> is protocol { fn from_iter(iter: S) -> Self; };
+implement<F: fn(Int) -> Int> FromSequence<Mapped<Items<Int>, F>> for Int {
+    fn from_iter(iter: Mapped<Items<Int>, F>) -> Self { (iter.f)(iter.iter.value) }
+}
+implement<I, F> Mapped<I, F> {
+    fn collect<C: FromSequence<Mapped<I, F>>>(self) -> C { C.from_iter(self) }
+}
 "#;
 
 fn compile(source: &str) -> (VbcCodegen, VbcModule) {
@@ -50,6 +56,45 @@ fn an_unconstrained_callback_cannot_invent_the_chains_missing_witness() {
     assert!(matches!(&error.kind, verum_vbc::codegen::CodegenErrorKind::UnsupportedExpr(message)
         if message == "owned closure parameter requires a complete declaration and binding inventory"),
         "{error}");
+}
+
+#[test]
+fn unbound_static_member_cannot_receive_the_owned_receiver() {
+    let source = ENV.replace("C: FromSequence<Mapped<I, F>>", "C");
+    let error = match compile_checked(&source) {
+        Ok(_) => panic!("the result type has no from_iter bound"),
+        Err(error) => error,
+    };
+    assert!(
+        matches!(&error.kind, verum_vbc::codegen::CodegenErrorKind::UnsupportedExpr(message)
+        if message == "owned parameter requires a complete declaration and binding inventory"),
+        "{error}"
+    );
+    let span = error.span.unwrap();
+    assert_eq!(
+        &source[span.start as usize..span.end as usize],
+        "C.from_iter(self)"
+    );
+}
+
+#[test]
+fn a_bound_collection_executes_the_callback_after_serialization() {
+    let (_, module) = compile(&format!(
+        "{ENV}\n{}",
+        r#"
+fn run() -> Int {
+    let g: Source<Int> = Source { value: 70 };
+    g.iter().map(|x| x + 3).collect<Int>()
+}
+"#
+    ));
+    let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+    let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+    for module in [module, wire] {
+        let entry = module.find_function_by_name("chain.run").unwrap();
+        let mut vm = verum_vbc::interpreter::Interpreter::try_new_validated(module.into()).unwrap();
+        assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(73));
+    }
 }
 
 fn function<'a>(module: &'a VbcModule, name: &str) -> &'a FunctionDescriptor {
