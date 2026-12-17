@@ -1,13 +1,15 @@
-//! A derived Glue rule for a single fiber on a provably total face.
+//! Derived strict Glue rules for a total face or a finite partial cover.
 //!
 //! The caller supplies a well-formed lexical context and a scoped canonical
 //! cofibration, as for Context::entails_face. A surface elaborator must check
-//! dimension names before normalizing the face. In this context Glue reduces
+//! dimension names before normalizing the face. On a total face Glue reduces
 //! to the fiber. We retain a checked graph over the chosen base so projection
 //! can be replayed by the ordinary Pi, Sigma and Path rules.
 //!
 //! Only strict isomorphisms are supported. This does not assign a typing or
-//! reduction rule to arbitrary CoreTerm::Glue, partial systems or VBC values.
+//! reduction rule to arbitrary CoreTerm::Glue, open families or VBC values.
+//! GlueCover checks a finite partial system by restriction to each wall
+//! and comparison on all nonempty intersections.
 
 use crate::{
     AxiomRegistry, Context, CoreTerm, FaceFormula, KernelError, UniverseLevel, infer, normalize,
@@ -16,12 +18,30 @@ use crate::{
 use thiserror::Error;
 use verum_common::{Heap, List, Text};
 
-/// Failure to derive the total-face rule.
+mod partial;
+pub use partial::{GlueAgreement, GlueCover, PartialGlue};
+
+/// Failure to derive a strict Glue rule.
 #[derive(Debug, Error)]
 pub enum GlueError {
     /// A contradictory context would prove every face.
     #[error("the current face assumptions are contradictory")]
     EmptyContext,
+    /// The requested finite system exceeds the checked face limits.
+    #[error("Glue face or cover exceeds the finite rule's size limit")]
+    CoverLimit,
+    /// The domain of the cover and the requested face must coincide.
+    #[error("the Glue walls do not exactly cover the requested face")]
+    Coverage,
+    /// A restriction may imply the union without implying any one wall.
+    #[error("the requested subface is not contained in a single Glue wall")]
+    NoSingleWall,
+    /// Empty faces have no elements to supply.
+    #[error("an unreachable Glue wall cannot supply boundary evidence")]
+    EmptyWall,
+    /// Every wall requires one point.
+    #[error("expected exactly one Glue point per wall")]
+    PointCount,
     /// A partial face requires a system of walls.
     #[error("the current context does not imply the Glue face")]
     PartialFace,
@@ -29,7 +49,7 @@ pub enum GlueError {
     #[error("expected Glue carrier and fiber in the same concrete universe")]
     Universe,
     /// Restricted input fragment, checked before recursive kernel operations.
-    #[error("term outside the bounded Pi/Sigma/Path fragment of total Glue")]
+    #[error("term outside the bounded Pi/Sigma/Path fragment of strict Glue")]
     UnsupportedTerm,
     /// The expected family, face or maps changed after construction.
     #[error("the Glue indices differ from the introduction")]
@@ -43,7 +63,7 @@ pub enum GlueError {
 /// A fiber may itself be an application T(i) in the lexical context.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GlueIndex<'a> {
-    /// Face which must hold throughout the current context.
+    /// Face which must hold in the context of this wall.
     pub face: &'a FaceFormula,
     /// Base type A.
     pub carrier: &'a CoreTerm,
