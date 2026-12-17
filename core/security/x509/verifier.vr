@@ -67,7 +67,7 @@ mount core.security.x509.crl_client.{
 mount core.security.x509.ocsp.{CertStatus};
 mount core.security.x509.ext.ext_key_usage.{ExtKeyUsagePurpose};
 mount net.http.{HttpClient};
-mount time.system_time.{epoch_seconds};
+mount core.time.system_time.{epoch_seconds};
 
 // =============================================================================
 // Purpose

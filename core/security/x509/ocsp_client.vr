@@ -87,7 +87,7 @@ mount core.security.x509.oid.{Oid};
 mount core.hash.legacy.sha1.{Sha1};
 mount core.hash.crypto.sha256.{Sha256};
 mount core.net.http.{HttpClient, Request, Response, StatusCode, HttpError};
-mount time.system_time.{epoch_seconds};
+mount core.time.system_time.{epoch_seconds};
 
 // =============================================================================
 // Constants

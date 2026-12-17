@@ -241,3 +241,96 @@ fn single_head_glob_selects_the_lexical_namespace() {
         Some(TypeRef::Concrete(token.id))
     );
 }
+
+fn clock_owner(path: &str) -> Result<VbcModule, CodegenError> {
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path().join("core");
+    for dir in ["parent", "time", "prelude"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    for (file, source) in [
+        (
+            "mod.vr",
+            "module core; public module parent; public module time;",
+        ),
+        ("prelude/mod.vr", "module core.prelude;"),
+        (
+            "time/mod.vr",
+            "module core.time; public module system_time;",
+        ),
+        (
+            "time/system_time.vr",
+            "module core.time.system_time; public fn seconds() -> Int { 73 }",
+        ),
+        (
+            "parent/mod.vr",
+            "module core.parent; public module time; public module sibling; public module consumer;",
+        ),
+        (
+            "parent/time.vr",
+            "module core.parent.time; public fn local() -> Int { 1 }",
+        ),
+        (
+            "parent/sibling.vr",
+            "module core.parent.sibling; public fn seconds() -> Int { 29 }",
+        ),
+    ] {
+        fs::write(root.join(file), source).unwrap();
+    }
+    let entry = root.join("parent/consumer.vr");
+    let source = format!(
+        "module core.parent.consumer; mount {path}.{{seconds}}; fn main() -> Int {{ seconds() }}"
+    );
+    fs::write(&entry, &source).unwrap();
+    VbcCodegen::with_config(CodegenConfig::new("core.parent.consumer").with_validation())
+        .compile_module_with_mounts(
+            &Parser::new(&source).parse_module().unwrap(),
+            entry.to_str().unwrap(),
+            root.to_str().unwrap(),
+        )
+}
+
+#[test]
+fn a_clock_function_uses_the_selected_namespace() {
+    let module = clock_owner("core.time.system_time").unwrap();
+    let wire = deserialize_module(&serialize_module(&module).unwrap()).unwrap();
+    for module in [module, wire] {
+        let real = "module core.time.system_time; public fn seconds() -> Int { 73 }";
+        let provider =
+            VbcCodegen::with_config(CodegenConfig::new("core.time.system_time").with_validation())
+                .compile_module(&Parser::new(real).parse_module().unwrap())
+                .unwrap();
+        let foreign =
+            VbcCodegen::with_config(CodegenConfig::new("core.parent.sibling").with_validation())
+                .compile_module(
+                    &Parser::new("module core.parent.sibling; public fn seconds() -> Int { 29 }")
+                        .parse_module()
+                        .unwrap(),
+                )
+                .unwrap();
+        let mut linker = verum_vbc::linker::VbcLinker::new("aarch64-apple-darwin");
+        linker.add_user_module(foreign).unwrap();
+        linker.add_user_module(provider).unwrap();
+        linker.add_user_module(module).unwrap();
+        let linked = linker.finalize();
+        let main = linked
+            .find_function_by_name("core.parent.consumer.main")
+            .unwrap();
+        let value = Interpreter::new(Arc::new(linked))
+            .execute_function(main)
+            .unwrap()
+            .try_as_i64();
+        assert_eq!(value, Some(73));
+    }
+}
+#[test]
+fn a_missing_clock_namespace_cannot_select_a_sibling_function() {
+    for path in ["time.system_time", "core.parent.time.system_time"] {
+        let err = clock_owner(path).unwrap_err().to_string();
+        assert!(
+            err.contains("no callable declaration")
+                && err.contains("core.parent.time.system_time.seconds"),
+            "{path}: {err}"
+        );
+    }
+}

@@ -68,7 +68,7 @@ mount core.security.x509.crl.{
 mount core.security.x509.oid.{Oid};
 mount core.net.http.{HttpClient, Request, Response, StatusCode, HttpError};
 mount sync.rwlock.{RwLock};
-mount time.system_time.{epoch_seconds};
+mount core.time.system_time.{epoch_seconds};
 
 // =============================================================================
 // Constants
