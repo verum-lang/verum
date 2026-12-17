@@ -1,0 +1,82 @@
+// The ambient bridge frame and ScopedProvider use the same slot table.
+// Check the selected value while shadowed, then use the typed getter on
+// the restored parent. Keep the full provider and umbrella suites as well.
+mount core.context.provider.{ScopedProvider, get_context, has_context};
+mount core.runtime.ctx_bridge.{env_ctx_get, env_ctx_set, env_ctx_end};
+mount core.base.maybe.Maybe;
+mount core.base.result.Result;
+mount core.sys.common.CONTEXT_STACK_DEPTH;
+
+fn check_parent_integer(slot: Int, expected: Int) {
+    assert(has_context(slot));
+    let value: Maybe<Int> = get_context(slot);
+    match value {
+        Maybe.Some(n) => assert_eq(n, expected),
+        Maybe.None => panic("parent binding was lost"),
+    }
+}
+
+@test
+fn scoped_run_and_try_run_restore_inherited_integer() {
+    assert(!has_context(61));
+    env_ctx_set(61, 4242);
+    check_parent_integer(61, 4242);
+    let inner = ScopedProvider.new(61, -77);
+    let value: Int = inner.run(fn() -> Int {
+        assert(has_context(61));
+        env_ctx_get(61)
+    });
+    assert_eq(value, -77);
+    check_parent_integer(61, 4242);
+    let success: Result<Int, Int> = inner.try_run(fn() -> Result<Int, Int> {
+        assert(has_context(61));
+        Result.Ok(env_ctx_get(61))
+    });
+    match success {
+        Result.Ok(n) => assert_eq(n, -77),
+        Result.Err(_) => panic("expected a successful callback"),
+    };
+    check_parent_integer(61, 4242);
+    let failure: Result<Int, Int> = inner.try_run(fn() -> Result<Int, Int> {
+        assert(has_context(61));
+        Result.Err(env_ctx_get(61))
+    });
+    match failure {
+        Result.Err(n) => assert_eq(n, -77),
+        Result.Ok(_) => panic("expected a failed callback"),
+    };
+    check_parent_integer(61, 4242);
+    env_ctx_end(61);
+    assert(!has_context(61));
+    let missing: Maybe<Int> = get_context(61);
+    assert(missing is Maybe.None);
+}
+
+@test
+fn scoped_failure_unwinds_the_frame_before_rethrow() {
+    assert(!has_context(62));
+    env_ctx_set(62, 73);
+    let inner = ScopedProvider.new(62, 30);
+    let mut attempts = 0;
+    while attempts < CONTEXT_STACK_DEPTH {
+        // Return normally on an absent or incorrect installation. This
+        // makes a missed binding distinguishable from the deliberate failure.
+        let caught = try {
+            let _ = inner.run(fn() -> Int {
+                let current = env_ctx_get(62);
+                if current == 30 { assert_eq(current, 73); }
+                current
+            });
+            false
+        } recover |_| { true };
+        assert(caught);
+        check_parent_integer(62, 73);
+        attempts = attempts + 1;
+    }
+    // A leaked frame on every throw would exhaust the depth bound.
+    let value: Int = inner.run(fn() -> Int { env_ctx_get(62) });
+    assert_eq(value, 30);
+    check_parent_integer(62, 73);
+    env_ctx_end(62);
+    assert(!has_context(62));
+}

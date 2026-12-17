@@ -1,0 +1,18 @@
+// @test: typecheck-pass
+// @tier: 0
+// @level: L2
+// @tags: context, borrow
+
+module reset_after_borrow;
+mount core.context.provider.Provider;
+
+fn read_then_reset(provider: &mut Provider<Int>) -> Int {
+    let result = {
+        let held: &Int = provider.get_ref();
+        *held
+    };
+    provider.reset();
+    result
+}
+
+fn main() {}

@@ -1,0 +1,17 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @tags: context, borrow
+// @expected-error: E310
+// @expected-error-count: 1
+
+module reset_while_borrowed;
+mount core.context.provider.Provider;
+
+fn invalidate(provider: &mut Provider<Int>) -> Int {
+    let held: &Int = provider.get_ref();
+    provider.reset();
+    *held
+}
+
+fn main() {}

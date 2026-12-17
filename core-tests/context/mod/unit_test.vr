@@ -98,8 +98,13 @@ fn test_umbrella_lazy_provider_alias() {
 @test
 fn test_umbrella_scoped_provider_new() {
     let sp = ScopedProvider.new(5, 44);
-    assert_eq(sp.slot_id, 5);
-    assert_eq(sp.value, 44);
+    assert(!has_context(5));
+    let installed: Maybe<Int> = sp.run(fn() -> Maybe<Int> { get_context(5) });
+    match installed {
+        Maybe.Some(value) => assert_eq(value, 44),
+        Maybe.None => panic("the scoped value was not installed"),
+    };
+    assert(!has_context(5));
 }
 
 @test

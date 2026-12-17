@@ -16,7 +16,8 @@
 // runtime semantics are tested at the language level, not here.
 // =============================================================================
 
-mount core.context.provider.{Provider, LazyProvider, ScopedProvider, has_context};
+mount core.context.provider.{Provider, LazyProvider, ScopedProvider, get_context, has_context};
+mount core.base.maybe.Maybe;
 mount core.base.result.{Result, Ok, Err};
 
 // =============================================================================
@@ -135,17 +136,18 @@ fn test_lazy_provider_is_alias_for_provider() {
 //
 // ScopedProvider stores (slot_id, value) for compiler-emitted
 // `provide ... in { ... }` lowering. `run` pushes the value into TLS
-// slot, runs the body, pops the value out. Tests below construct
-// ScopedProviders and assert structural properties only.
+// slot, runs the body, pops the value out. Observe the supplied slot through the public API.
 
 @test
 fn test_scoped_provider_new_holds_slot_id_and_value() {
     let sp = ScopedProvider.new(42, 100);
-    // Implementation-private access via the structural fields would
-    // require the type to expose them; we instead trust `run` end-to-end.
-    // Here, sanity-check: the value passed survives construction.
-    assert_eq(sp.value, 100);
-    assert_eq(sp.slot_id, 42);
+    assert(!has_context(42));
+    let installed: Maybe<Int> = sp.run(fn() -> Maybe<Int> { get_context(42) });
+    match installed {
+        Maybe.Some(value) => assert_eq(value, 100),
+        Maybe.None => panic("the scoped value was not installed"),
+    };
+    assert(!has_context(42));
 }
 
 // =============================================================================
