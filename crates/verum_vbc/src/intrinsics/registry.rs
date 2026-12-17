@@ -1688,6 +1688,14 @@ impl Intrinsic {
         match self.strategy {
             CodegenStrategy::DirectOpcode(Opcode::Nop) if matches!(self.category, IntrinsicCategory::Control) =>
                 Some((&[], UNIT)),
+            CodegenStrategy::InlineSequence(InlineSequenceId::F32ToBits) =>
+                Some((&[Scalar(TypeId::F32)], Scalar(TypeId::U32))),
+            CodegenStrategy::InlineSequence(InlineSequenceId::F32FromBits) =>
+                Some((&[Scalar(TypeId::U32)], Scalar(TypeId::F32))),
+            CodegenStrategy::InlineSequence(InlineSequenceId::F64ToBits) =>
+                Some((&[Scalar(TypeId::F64)], Scalar(TypeId::U64))),
+            CodegenStrategy::InlineSequence(InlineSequenceId::F64FromBits) =>
+                Some((&[Scalar(TypeId::U64)], Scalar(TypeId::F64))),
             CodegenStrategy::ExtendedSubOp(Ext::Trap) => Some((&[], Scalar(TypeId::NEVER))),
             CodegenStrategy::ExtendedSubOp(Ext::DebugTrap) => Some((&[], UNIT)),
             CodegenStrategy::ExtendedSubOp(Ext::Assume) => Some((&[Scalar(TypeId::BOOL)], UNIT)),

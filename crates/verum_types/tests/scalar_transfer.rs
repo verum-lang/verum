@@ -101,3 +101,51 @@ fn representation_evidence_cannot_be_inferred_from_storage_size() {
         assert!(got.is_empty(), "{body}: {got:?}");
     }
 }
+
+#[test]
+fn fixed_ieee_results_do_not_need_context() {
+    let got = errors(
+        r#"
+        fn narrow(bits: UInt32) -> UInt32 {
+            let f = @intrinsic("f32_from_bits", bits);
+            let u = @vbc(f32_to_bits, f);
+            u
+        }
+        fn wide(bits: UInt64) -> UInt64 {
+            let f = @vbc(f64_from_bits, bits);
+            let u = @intrinsic("f64_to_bits", f);
+            u
+        }
+        fn literal() -> Float { @intrinsic("f64_from_bits", 17) }
+        fn explicit_narrow(x: Float) -> UInt32 { @intrinsic("f64_to_bits", x) as UInt32 }
+        fn shadow() -> Int { f64_to_bits(2) }
+        fn f64_to_bits(x: Int) -> Int { x + 3 }
+        "#,
+    );
+    assert!(got.is_empty(), "{got:?}");
+}
+
+#[test]
+fn fixed_ieee_widths_reject_wrong_operands_results_and_arity() {
+    let mut accepted = List::new();
+    for source in [
+        r#"fn bad(x: UInt32) -> Float { @intrinsic("f64_from_bits", x) }"#,
+        r#"fn bad(x: UInt64) -> Float32 { @vbc(f32_from_bits, x) }"#,
+        r#"fn bad(x: Int64) -> Float { @intrinsic("f64_from_bits", x) }"#,
+        r#"fn bad(x: Float32) -> UInt64 { @intrinsic("f64_to_bits", x) }"#,
+        r#"fn bad(x: Float) -> UInt32 { @vbc(f32_to_bits, x) }"#,
+        r#"fn bad(x: Float) -> UInt32 { @intrinsic("f64_to_bits", x) }"#,
+        r#"fn bad(x: Float) { let y: UInt32 = @intrinsic("f64_to_bits", x); }"#,
+        r#"fn bad() -> Float { @intrinsic("f64_from_bits", 1u32) }"#,
+        r#"fn bad(x: UInt32) -> Bool { @intrinsic("f32_from_bits", x) }"#,
+        r#"fn bad(x: UInt64) -> Float { @intrinsic("f64_from_bits", x, x) }"#,
+        r#"fn bad() -> UInt32 { @vbc(f32_to_bits) }"#,
+        r#"fn bad() -> Float { @intrinsic("f64_from_bits", missing) }"#,
+    ] {
+        let got = errors(source);
+        if got.is_empty() {
+            accepted.push(source);
+        }
+    }
+    assert!(accepted.is_empty(), "accepted {accepted:?}");
+}

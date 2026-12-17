@@ -224,7 +224,7 @@ public fn read_fixed64(buf: &[Byte], pos: Int) -> Result<(UInt64, Int), Protobuf
 // the same binary: `f32_to_bits(1.0)` = 1065353216, `f64_to_bits(1.0)` =
 // 4607182418800017408, and `f32_to_bits(0.0)` = 0 as the control.
 public fn write_float32(out: &mut List<Byte>, value: Float) {
-    write_fixed32(out, @intrinsic("f32_to_bits", value) as UInt32);
+    write_fixed32(out, @intrinsic("f32_to_bits", value as Float32) as UInt32);
 }
 
 public fn write_float64(out: &mut List<Byte>, value: Float) {

@@ -1060,11 +1060,11 @@ fn transfer_word<T: Copy>(value: T) -> UInt64 {
     // The checked identity selects the registered operation for this exact
     // carrier, preserving every floating bit including the NaN payload.
     if T.id == Float32.id {
-        let bits: UInt32 = @intrinsic("f32_to_bits", value);
+        let bits: UInt32 = @intrinsic("f32_to_bits", value as Float32);
         return bits as UInt64;
     }
     if T.id == Float.id {
-        let bits: UInt64 = @intrinsic("f64_to_bits", value);
+        let bits: UInt64 = @intrinsic("f64_to_bits", value as Float);
         return bits;
     }
     value as UInt64

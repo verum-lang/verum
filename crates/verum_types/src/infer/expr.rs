@@ -2356,6 +2356,7 @@ impl TypeChecker {
         let expected = &expected;
         result.ty = self.type_under_caller_equalities(&result.ty, expr.span)?;
         self.check_cleanup_conversion(expr, &mut result.ty, expected)?;
+        self.check_fixed_result(expr, expected)?;
         // Initialization and subsequent writes share the same value boundary.
         // Check literal range before equality can accept an integer coercion.
         self.check_integer_literal_fits(expr, expected)?;
@@ -12071,6 +12072,9 @@ impl TypeChecker {
                 instruction::{Opcode, TypeInspection},
                 intrinsics::registry::{CodegenStrategy, InlineSequenceId},
             };
+            if let Some(result) = self.fixed_scalar_operation(operation.intrinsic, args, expr.span) {
+                return result;
+            }
             if let Some(arity) = operation.intrinsic.integer_dispatch_arity() {
                 let operands = &args.as_slice()[1..];
                 if operands.len() != arity {

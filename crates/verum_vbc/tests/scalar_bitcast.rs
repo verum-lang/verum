@@ -292,3 +292,28 @@ fn remap_rewrites_each_alias_identity_once() {
         }
     ));
 }
+
+#[test]
+fn fixed_ieee_declarations_cannot_change_registered_widths() {
+    for source in [
+        r#"@intrinsic("f64_from_bits") fn other(x: UInt32) -> Float;"#,
+        r#"@intrinsic("f32_from_bits") fn other(x: UInt32) -> Float;"#,
+        r#"@intrinsic("f32_to_bits") fn other(x: Float32) -> UInt64;"#,
+        r#"@intrinsic("f64_to_bits") fn other(x: Float32) -> UInt64;"#,
+    ] {
+        assert!(compile(source).is_err(), "accepted {source}");
+    }
+    let module = compile(
+        r#"
+        @intrinsic("f64_from_bits") fn decode(x: UInt64) -> Float;
+        @intrinsic("f64_to_bits") fn encode(x: Float) -> UInt64;
+        fn exact(x: UInt64) -> UInt64 { encode(decode(x)) }
+    "#,
+    )
+    .unwrap();
+    let reopened = reopen(&module).unwrap();
+    for bits in [0_i64, i64::MIN, 0x7ff0_0000_0000_0001_i64] {
+        let result = run(&reopened, "exact", Value::from_i64(bits)).unwrap();
+        assert_eq!(result.try_as_i64(), Some(bits));
+    }
+}

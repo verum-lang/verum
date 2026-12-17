@@ -326,6 +326,23 @@ fn test_write_float32_one_point_zero() {
 }
 
 @test
+fn test_write_float32_rounds_once_before_transport() {
+    // 1 + 2^-24 is exactly halfway and rounds down to the even encoding.
+    let mut b: List<Byte> = List.new();
+    write_float32(&mut b, 1.000000059604644775390625);
+    write_float32(&mut b, 1.000000059604645);
+    assert_eq(b.len(), 8);
+    assert_eq(b[0], 0);
+    assert_eq(b[1], 0);
+    assert_eq(b[2], 128);
+    assert_eq(b[3], 63);
+    assert_eq(b[4], 1);
+    assert_eq(b[5], 0);
+    assert_eq(b[6], 128);
+    assert_eq(b[7], 63);
+}
+
+@test
 fn test_write_float32_zero() {
     // Positive zero is all-bits-zero in binary32 — the control that
     // separates "reinterpreted correctly" from "returned nothing".

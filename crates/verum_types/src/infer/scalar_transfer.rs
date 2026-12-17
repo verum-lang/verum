@@ -10,6 +10,124 @@ use verum_ast::{FunctionDecl, Span};
 use verum_vbc::{TypeId, TypeRef, intrinsics::registry::CodegenStrategy};
 
 impl TypeChecker {
+    // A fixed opcode has both widths before contextual inference. Translate
+    // the registry signature for either source spelling. Generic bitcasts
+    // still need independent witnesses, resolved after checking the call.
+    pub(super) fn fixed_scalar_operation(
+        &mut self,
+        operation: &verum_vbc::intrinsics::registry::Intrinsic,
+        args: &[verum_ast::Expr],
+        span: Span,
+    ) -> Option<Result<Type>> {
+        use verum_vbc::intrinsics::registry::OpcodeType::Scalar;
+
+        fn representation(id: TypeId) -> Option<Type> {
+            match id {
+                TypeId::F32 => Some(Type::f32_refined(0.0)),
+                TypeId::F64 => Some(Type::float()),
+                TypeId::U32 => Some(Type::u32_refined(0)),
+                TypeId::U64 => Some(Type::uint64()),
+                _ => None,
+            }
+        }
+
+        let ([Scalar(input)], Scalar(output)) = operation.opcode_signature()? else {
+            return None;
+        };
+        let (source, result) = (representation(*input)?, representation(output)?);
+        let [_, value] = args else {
+            return Some(Err(TypeError::wrong_arg_count(
+                operation.name.into(),
+                1,
+                args.len().saturating_sub(1),
+                span,
+            )));
+        };
+        Some(
+            self.check_fixed_operand(value, &source, *input)
+                .map(|_| result),
+        )
+    }
+
+    // Ordinary numeric unification permits cross-width coercion. A direct
+    // opcode result must retain its declared width until an explicit cast.
+    pub(super) fn check_fixed_result(
+        &self,
+        mut expr: &verum_ast::Expr,
+        expected: &Type,
+    ) -> Result<()> {
+        use verum_ast::ExprKind;
+        use verum_vbc::intrinsics::{lookup_intrinsic, registry::OpcodeType::Scalar};
+
+        while let ExprKind::Paren(inner) = &expr.kind {
+            expr = inner;
+        }
+        let ExprKind::MetaFunction { name, args, .. } = &expr.kind else {
+            return Ok(());
+        };
+        let Some(([Scalar(_)], Scalar(output))) =
+            super::callable_properties::intrinsic_operation_name(name.name.as_str(), args)
+                .and_then(|key| lookup_intrinsic(&key))
+                .and_then(|info| info.intrinsic.opcode_signature())
+        else {
+            return Ok(());
+        };
+        let expected = self
+            .unifier
+            .normalize_aliases(&self.unifier.apply(expected));
+        if let Some(actual) = self.concrete_scalar(&expected)
+            && actual != TypeRef::Concrete(output)
+        {
+            return Err(TypeError::OtherWithCodeSpanned {
+                code: "E0444".into(),
+                msg: format!(
+                    "operation returns `{}`, expected `{expected}`",
+                    output.well_known_name().unwrap_or("scalar")
+                )
+                .into(),
+                span: expr.span,
+            });
+        }
+        Ok(())
+    }
+
+    fn check_fixed_operand(
+        &mut self,
+        value: &verum_ast::Expr,
+        expected: &Type,
+        id: TypeId,
+    ) -> Result<()> {
+        use verum_ast::{ExprKind, LiteralKind};
+
+        // A bare numeric literal has no width until checked. An already
+        // typed value must keep its representation through the operation.
+        if let ExprKind::Literal(lit) = &value.kind {
+            match &lit.kind {
+                LiteralKind::Int(n)
+                    if n.suffix.is_none() && matches!(id, TypeId::U32 | TypeId::U64) =>
+                {
+                    return self.check_expr(value, expected).map(|_| ());
+                }
+                LiteralKind::Float(n)
+                    if n.suffix.is_none() && matches!(id, TypeId::F32 | TypeId::F64) =>
+                {
+                    return self.check_expr(value, expected).map(|_| ());
+                }
+                _ => {}
+            }
+        }
+        let actual = self.synth_expr(value)?.ty;
+        let actual = self.unifier.normalize_aliases(&self.unifier.apply(&actual));
+        if self.concrete_scalar(&actual) == Some(TypeRef::Concrete(id)) {
+            return Ok(());
+        }
+        Err(TypeError::OtherWithCodeSpanned {
+            code: "E0444".into(),
+            msg: format!("fixed representation requires `{expected}`, found `{actual}`").into(),
+            span: value.span,
+        })
+    }
+
     pub(super) fn scalar_transfer_candidate(&self, span: Span) -> bool {
         let Some((_, source)) = self.type_registry.callable_declaration(span) else {
             return false;
