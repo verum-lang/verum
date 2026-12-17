@@ -10,12 +10,12 @@ fn stored_loans_still_require_a_proved_exchange_for_every_write() {
     verify_archived_iterator(&metadata);
 }
 
-fn verify_archived_iterator(metadata: &std::sync::Arc<CoreMetadata>) {
+fn check_client(metadata: &std::sync::Arc<CoreMetadata>) -> impl Fn(&str) -> List<Text> + '_ {
     let mut registry = verum_modules::ModuleRegistry::new();
     for module in project_modules(metadata, None, |_| registry.allocate_id()).unwrap() {
         registry.register(module);
     }
-    let check = |source: &str| {
+    move |source: &str| {
         let mut program = Parser::new(source).parse_module().unwrap();
         let mut checker = TypeChecker::new_with_core(metadata.clone());
         checker.set_module_registry_direct(registry.clone());
@@ -45,7 +45,11 @@ fn verify_archived_iterator(metadata: &std::sync::Arc<CoreMetadata>) {
                 .into()
             })
             .collect::<List<Text>>()
-    };
+    }
+}
+
+fn verify_archived_iterator(metadata: &std::sync::Arc<CoreMetadata>) {
+    let check = check_client(metadata);
     let source = r#"
         mount core.base.maybe.{Maybe, MaybeIter};
         fn touch<T>(place: &mut T);
@@ -233,5 +237,187 @@ fn verify_archive_mutations(archive: &verum_vbc::archive::VbcArchive, metadata: 
         );
         module.bytecode.truncate(limit);
         module.functions[i] = original;
+    }
+}
+
+const IMPORTED_EXCHANGE: &str = r#"
+    mount core.base.memory.drop;
+    mount core.base.memory.replace as replace_value;
+    fn store<T>(@noescape slot: &mut T, value: T) {
+        let previous: T = replace_value(slot, value);
+        drop(previous);
+    }"#;
+
+#[test]
+fn archived_exchange_follows_the_selected_function_and_keeps_input_loans() {
+    let metadata =
+        verum_compiler::embedded_stdlib_metadata::get_runtime_metadata().expect("fresh stdlib");
+    let check = check_client(&metadata);
+    let valid = check(IMPORTED_EXCHANGE);
+    assert!(valid.is_empty(), "{valid:?}");
+    let shadowed = IMPORTED_EXCHANGE.replace(
+        "mount core.base.memory.replace as replace_value;",
+        "fn replace_value<T>(slot: &mut T, value: T) -> T;",
+    );
+    let errors = check(&shadowed);
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.starts_with("E312") && error.contains("slot")),
+        "{errors:?}"
+    );
+    let stolen = format!(
+        "{IMPORTED_EXCHANGE}
+        fn bad(input: &Int) -> &Int {{
+            let mut p = input;
+            {{ let local = 73; store(&mut p, &local); }}
+            p
+        }}"
+    );
+    let errors = check(&stolen);
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.starts_with("E312") && error.contains("local")),
+        "{errors:?}"
+    );
+}
+
+// Keep the metadata rows needed by this client. No declaration can grant
+// itself a write footprint when detached from its own executable.
+fn exchange_surface() -> CoreMetadata {
+    let full =
+        verum_compiler::embedded_stdlib_metadata::get_runtime_metadata().expect("fresh stdlib");
+    let mut m = CoreMetadata::default();
+    m.version = full.version;
+    m.module_reexports.entry("core.prelude".into()).or_default();
+    m.receiver_projection_members = full.receiver_projection_members.clone();
+    for name in ["core.base.memory.drop", "core.base.memory.replace"] {
+        let key = Text::from(name);
+        m.functions
+            .insert(key.clone(), full.functions.get(&key).unwrap().clone());
+    }
+    m.bind_runtime_archive(verum_compiler::embedded_stdlib_vbc::get_runtime_archive);
+    m
+}
+
+fn expect_slot_errors(metadata: CoreMetadata, rejected: bool) {
+    let errors = check_client(&std::sync::Arc::new(metadata))(IMPORTED_EXCHANGE);
+    assert_eq!(errors.len(), usize::from(rejected), "{errors:?}");
+    assert!(
+        errors
+            .iter()
+            .all(|e| e.starts_with("E312") && e.contains("slot")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn archived_exchange_rejects_stale_or_ambiguous_declarations() {
+    let selected = exchange_surface();
+    expect_slot_errors(selected.clone(), false);
+    let key = Text::from("core.base.memory.replace");
+    let mut detached = selected.clone();
+    detached.runtime_archive = None;
+    expect_slot_errors(detached, true);
+    let mut stale = selected.clone();
+    stale.receiver_projection_members[0].1 ^= 1;
+    expect_slot_errors(stale, true);
+    let mut swapped = selected.clone();
+    swapped.functions.get_mut(&key).unwrap().params.swap(0, 1);
+    expect_slot_errors(swapped, true);
+    let mut foreign = selected.clone();
+    foreign.functions.get_mut(&key).unwrap().module_path = "core.intrinsics".into();
+    expect_slot_errors(foreign, true);
+    let mut ambiguous = selected;
+    let mut alias = ambiguous.functions.get(&key).unwrap().clone();
+    alias.name = "core.base.memory.other".into();
+    ambiguous.functions.insert(alias.name.clone(), alias);
+    expect_slot_errors(ambiguous, true);
+}
+
+#[test]
+fn archived_exchange_requires_owned_input_and_verified_transfer_control_flow() {
+    use std::sync::OnceLock;
+    use verum_vbc::{
+        Instruction,
+        archive::{ArchiveBuilder, VbcArchive},
+        bytecode,
+        instruction::CompareOp,
+        value_use::ValueUsePlan,
+    };
+
+    fn altered_archive(change: usize) -> VbcArchive {
+        let archive = verum_compiler::embedded_stdlib_vbc::get_runtime_archive().unwrap();
+        let mut module = archive.load_module("core.base").unwrap();
+        let key = module
+            .functions
+            .iter()
+            .position(|f| module.get_string(f.name) == Some("core.base.memory.replace"))
+            .unwrap();
+        let f = &mut module.functions[key];
+        match change {
+            0 => {}
+            1 => {
+                f.has_source_body = false;
+                f.owned_value_parameters = false;
+                f.source_definition = None;
+            }
+            2 => f.owned_value_parameters = false,
+            3 => f.value_uses.as_mut().unwrap().signature_hash[0] ^= 1,
+            4 => {
+                // Reseal both the body and signature after reversing the
+                // copy/transfer choice. A valid seal alone proves no semantics.
+                let start = f.bytecode_offset as usize;
+                let end = start + f.bytecode_length as usize;
+                let mut ops = bytecode::decode_instructions(&module.bytecode[start..end]).unwrap();
+                bytecode::jump_offsets_to_instr_indices(&mut ops);
+                let cmp = ops
+                    .iter_mut()
+                    .find_map(|op| match op {
+                        Instruction::CmpI { op, .. } if *op == CompareOp::Eq => Some(op),
+                        _ => None,
+                    })
+                    .unwrap();
+                *cmp = CompareOp::Ne;
+                let receipt = f.value_uses.take().unwrap();
+                f.value_uses = Some(ValueUsePlan::new(&ops, receipt.uses, f).unwrap());
+                let mut bytes = List::new().into();
+                bytecode::encode_instructions_with_fixup(&ops, &mut bytes);
+                module.bytecode[start..end].copy_from_slice(&bytes);
+            }
+            _ => unreachable!(),
+        }
+        let mut builder = ArchiveBuilder::new().with_compression();
+        builder.add_module("core.base", &module, &[]).unwrap();
+        let result = builder.finish();
+        result
+            .load_module("core.base")
+            .expect("mutation remains loadable");
+        result
+    }
+    fn loader<const N: usize>() -> Option<&'static VbcArchive> {
+        static FIXTURES: [OnceLock<VbcArchive>; 5] = [const { OnceLock::new() }; 5];
+        Some(FIXTURES[N].get_or_init(|| altered_archive(N)))
+    }
+    for (index, load) in [
+        loader::<0> as verum_types::core_metadata::ProjectionArchive,
+        loader::<1>,
+        loader::<2>,
+        loader::<3>,
+        loader::<4>,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut metadata = exchange_surface();
+        metadata.receiver_projection_members = load()
+            .unwrap()
+            .index
+            .iter()
+            .map(|entry| (entry.name.as_str().into(), entry.content_hash))
+            .collect();
+        metadata.bind_runtime_archive(load);
+        expect_slot_errors(metadata, index != 0);
     }
 }

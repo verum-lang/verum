@@ -1706,8 +1706,28 @@ impl TypeChecker {
                 .then_some((slot,value))
         }
 
+        let selected = |owner: &Text, function: &FunctionDecl| -> Option<(usize, usize)> {
+            if function.body.is_some() { return direct(function); }
+            if !has_explicit_source_semantics(function) || function.params.len() != 2
+                || function.generics.len() != 1 || function.is_method()
+                || generic_name(input_type(function, 1)?)? != value_type(function, 0)? {
+                return None;
+            }
+            let meta = self.core_metadata.as_deref()?;
+            let name = verum_common::qualified_name::qualify_module_name(owner, &function.name.name);
+            let decl = meta.functions.get(&name)?;
+            if decl.name != name || decl.origin_module_path.as_ref().unwrap_or(&decl.module_path) != owner
+                || decl.source_signature.as_ref() != Some(function) {
+                return None;
+            }
+            // Only executable evidence is cached. Recheck the selected
+            // declaration above on every use, even at a previously seen span.
+            let accepted = *self.source_type_registration.slot_exchanges.borrow_mut()
+                .entry(name.clone()).or_insert_with(|| meta.replay_owned_slot_exchange(&name).is_some());
+            accepted.then_some((0, 1))
+        };
         let (owner, function) = self.type_registry.callable_declaration(span)?;
-        if let Some((slot, value)) = direct(function) { return Some((slot, Some(value))); }
+        if let Some((slot, value)) = selected(owner, function) { return Some((slot, Some(value))); }
         if !has_explicit_source_semantics(function) { return None; }
         let forwarded = Self::source_forwarding_expression(function)?;
         let ExprKind::Call { func, args, type_args } = &forwarded.kind
@@ -1717,7 +1737,7 @@ impl TypeChecker {
         }
         let ExprKind::Path(path) = &func.kind else { return None; };
         let (destination, incoming) = match self.type_registry.callable_declaration(forwarded.span) {
-            Some((_, leaf)) => direct(leaf)?,
+            Some((declaring, leaf)) => selected(declaring, leaf)?,
             None => {
                 let (_, leaf) = self.source_function_for_properties(owner, &path.as_ident()?.name)?;
                 direct(leaf.declaration())?

@@ -433,6 +433,264 @@ fn local_slot_exchange(module: &VbcModule, f: &FunctionDescriptor) -> Option<()>
     returned.then_some(())
 }
 
+/// Arbitrary incoming values need stronger evidence than an empty sum. The
+/// existing slot proof checks both paths, all register reads, the single write
+/// and return of the old payload. Additionally require the checked generic
+/// handoff emitted by emit_generic_value_handoff and its owned-parameter exits.
+/// No other cleanup, call, branch, or duplicated move is admitted.
+fn owned_slot_exchange(module: &VbcModule, f: &FunctionDescriptor) -> Option<()> {
+    use Instruction::*;
+    use verum_common::{
+        ResourceDiscipline,
+        value_use::{ValueUseOperation, ValueUseSite},
+    };
+    use verum_vbc::instruction::CompareOp;
+
+    local_slot_exchange(module, f)?;
+    let identity = f.source_definition.as_ref()?;
+    if !f.owned_value_parameters
+        || !f.is_generic
+        || f.invocation_type_params != 0
+        || f.instructions.is_some()
+        || f.intrinsic_name.is_some()
+        || identity.version != verum_ast::source_definition::VERSION
+        || identity.implementation_scope.is_some()
+    {
+        return None;
+    }
+    let mut ops = decode_instructions(code(module, f)?).ok()?;
+    // The slot proof validated wire destinations. Compare the canonical body
+    // and signature with the producer's seals before reading its use site.
+    verum_vbc::bytecode::jump_offsets_to_instr_indices(&mut ops);
+    let plan = f.value_uses.as_ref()?;
+    let [usage] = plan.uses.as_slice() else {
+        return None;
+    };
+    let generic = TypeRef::Generic(TypeParamId(0));
+    if !plan.matches_body(&ops)
+        || !plan.matches_signature(f)
+        || usage.operand != Reg(1)
+        || usage.instruction != 11
+        || usage.declaration_type.as_ref() != Some(&generic)
+        || usage.event.site != ValueUseSite::Local
+        || usage.event.operation != ValueUseOperation::Unknown
+        || usage.event.destination.is_some()
+    {
+        return None;
+    }
+    // Offsets are now relative instruction indices. The unknown case must
+    // trap, the unrestricted arm alone may clone, and both exits must drop
+    // only the input register (cleared on the transfer arm).
+    let [
+        TryBegin { handler_offset: 17 },
+        TypeResource { dst: mode, .. },
+        LoadI {
+            dst: zero,
+            value: unknown,
+        },
+        CmpI {
+            op: CompareOp::Ne,
+            dst: known,
+            a: tag,
+            b: threshold,
+        },
+        Assert { cond: check, .. },
+        LoadI {
+            dst: one,
+            value: unrestricted,
+        },
+        CmpI {
+            op: CompareOp::Eq,
+            dst: copy,
+            a: resource,
+            b: expected,
+        },
+        JmpIf {
+            cond: branch,
+            offset: 4,
+        },
+        Mov {
+            dst: moved,
+            src: Reg(1),
+        },
+        LoadUnit { dst: Reg(1) },
+        Jmp { offset: 2 },
+        CloneTyped {
+            dst: cloned,
+            src: Reg(1),
+            ..
+        },
+        MemExtended { operands, .. },
+        Mov {
+            dst: result,
+            src: old,
+        },
+        DropTyped { src: Reg(1), .. },
+        TryEnd,
+        Ret { value },
+        DropTyped { src: Reg(1), .. },
+        RethrowException,
+    ] = ops.as_slice()
+    else {
+        return None;
+    };
+    let [output, 0, input] = operands.as_slice() else {
+        return None;
+    };
+    (*unknown == ResourceDiscipline::Unknown as i64
+        && *unrestricted == ResourceDiscipline::Unrestricted as i64
+        && tag == mode
+        && threshold == zero
+        && check == known
+        && resource == mode
+        && expected == one
+        && copy == branch
+        && mode != zero
+        && mode != known
+        && mode != one
+        && moved == cloned
+        && moved.0 == u16::from(*input)
+        && old.0 == u16::from(*output)
+        && result == value
+        && old != moved)
+        .then_some(())
+}
+
+impl CoreMetadata {
+    /// Replay only the definition selected by the mounted declaration. A
+    /// sidecar, including one with a matching signature, grants no authority
+    /// without the paired, validated executable member.
+    pub(crate) fn replay_owned_slot_exchange(&self, name: &Text) -> Option<()> {
+        let decl = self.functions.get(name)?;
+        let signature = decl.source_signature.as_ref()?;
+        let [binder] = signature.generics.as_slice() else {
+            return None;
+        };
+        let verum_ast::ty::GenericParamKind::Type {
+            name: formal,
+            bounds,
+            default: None,
+        } = &binder.kind
+        else {
+            return None;
+        };
+        let [generic] = decl.generic_params.as_slice() else {
+            return None;
+        };
+        let [slot, value] = decl.params.as_slice() else {
+            return None;
+        };
+        if self.version != super::CORE_METADATA_VERSION
+            || binder.is_implicit
+            || !bounds.is_empty()
+            || generic.name != formal.name
+            || generic.pid != Some(0)
+            || !generic.bounds.is_empty()
+            || !generic.type_bounds.is_empty()
+            || generic.default.is_some()
+            || !decl.impl_generic_names.is_empty()
+            || decl.intrinsic_id.is_some()
+            || decl.explicit_type_param_ids.as_deref() != Some(&[Some(0)][..])
+            || slot.ty != "&mut __generic_0"
+            || value.ty != "__generic_0"
+            || decl.return_type != value.ty
+            || slot.declared_ty.as_str().strip_prefix("&mut ") != Some(formal.as_str())
+            || value.declared_ty != formal.name
+            || slot.name == value.name
+        {
+            return None;
+        }
+        // A second canonical symbol may not claim the same source site.
+        let owner = decl
+            .origin_module_path
+            .as_ref()
+            .unwrap_or(&decl.module_path);
+        if self.functions.iter().any(|(key, other)| {
+            key != name
+                && key == &other.name
+                && other
+                    .origin_module_path
+                    .as_ref()
+                    .unwrap_or(&other.module_path)
+                    == owner
+                && other
+                    .source_signature
+                    .as_ref()
+                    .is_some_and(|sig| sig.span == signature.span)
+        }) {
+            return None;
+        }
+        let module = self.paired_member(self.runtime_archive?, &decl.module_path)?;
+        let mut targets = module
+            .functions
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| module.get_string(f.name) == Some(name.as_str()));
+        let (index, f) = targets.next()?;
+        let [param] = f.type_params.as_slice() else {
+            return None;
+        };
+        let [dest, src] = f.params.as_slice() else {
+            return None;
+        };
+        let generic = TypeRef::Generic(TypeParamId(0));
+        // ABI slots erase exclusivity. local_slot_exchange requires the
+        // actual semantic parameter to be a mutable tier-zero reference.
+        let abi_reference = matches!(&dest.type_ref, TypeRef::Reference {inner, tier: CbgrTier::Tier0,..} if inner.as_ref()==&generic);
+        if targets.next().is_some()
+            || f.id.0 as usize != index
+            || !Definition::selected(&module, f)?.matches(self, None)
+            || module
+                .function_variants
+                .iter()
+                .any(|v| v.function_id == f.id)
+            || module.get_string(param.name)? != formal.as_str()
+            || !param.bounds.is_empty()
+            || !param.type_bounds.is_empty()
+            || param.default.is_some()
+            || src.type_ref != generic
+            || !abi_reference
+        {
+            return None;
+        }
+        for ((source, row), abi) in signature
+            .params
+            .iter()
+            .zip(decl.params.iter())
+            .zip(f.params.iter())
+        {
+            let FunctionParamKind::Regular {
+                pattern,
+                default_value: None,
+                ..
+            } = &source.kind
+            else {
+                return None;
+            };
+            let verum_ast::PatternKind::Ident {
+                by_ref: false,
+                mutable: false,
+                name,
+                subpattern: None,
+            } = &pattern.kind
+            else {
+                return None;
+            };
+            if !source.attributes.is_empty()
+                || row.name != name.name
+                || row.has_default
+                || row.default_literal.is_some()
+                || module.get_string(abi.name)? != name.as_str()
+                || abi.is_mut
+                || abi.default.is_some()
+            {
+                return None;
+            }
+        }
+        owned_slot_exchange(&module, f)
+    }
+}
+
 fn nominal(module: &VbcModule, ty: &TypeDescriptor) -> Option<Text> {
     let owner = verum_vbc::module::declaration_origin(&module.name, ty.origin_module, |i| {
         module.get_string(i)

@@ -62,6 +62,8 @@ pub(super) struct ReceiverResultForwarder {
 pub(crate) struct SourceTypeRegistration {
     /// Selected unary call sites whose result may still be constrained by context.
     pub(super) pending_scalar_calls: List<verum_ast::Span>,
+    /// Replay each owned slot exchange once per attached immutable archive.
+    pub(super) slot_exchanges: std::cell::RefCell<Map<Text, bool>>,
     pub(super) metadata_members: Option<MetadataMemberQueue>,
     pub(super) prelude: super::source_declarations::SourcePrelude,
     pub(super) evidence_declarations: Option<verum_common::Heap<super::callable_properties::EvidenceDeclarations>>,

@@ -1560,6 +1560,7 @@ impl TypeChecker {
     ) {
         self.install_metadata_nominal_identity(identities);
         self.core_metadata = Maybe::Some(metadata);
+        self.source_type_registration.slot_exchanges.get_mut().clear();
         self.metadata_names = std::cell::OnceCell::new();
         self.metadata_own_surface = std::cell::RefCell::new(None);
         self.metadata_declaring_modules = std::cell::OnceCell::new();
