@@ -139,7 +139,9 @@ fn foreign_glue_is_an_ordinary_value_and_cannot_authorize_builtin_elimination() 
         builder.add_module("application", &module, &[]).unwrap();
         let stored = builder.finish().load_module_by_index(0).unwrap();
         for image in [module, stored] {
-            let run = image.find_function_by_name("application.foreign.run").unwrap();
+            let run = image
+                .find_function_by_name("application.foreign.run")
+                .unwrap();
             let result = Interpreter::new(image.into()).execute_function(run);
             if let Some(value) = expected {
                 assert_eq!(result.unwrap().try_as_i64(), Some(value));
@@ -164,4 +166,66 @@ fn strict_compilation_rejects_an_open_namespace_without_a_lowering() {
 fn ordinary_bodies_have_no_unavailable_operations() {
     let (_, sites) = lower("fn sample() -> Int { 42 }", true).unwrap();
     assert!(sites.is_empty());
+}
+
+#[test]
+fn malformed_intrinsic_operands_are_rejected_even_in_permissive_lowering() {
+    for operand in ["", "42", "key"] {
+        let source = format!("fn probe(key: Text) -> Int {{ @intrinsic({operand}) }}");
+        for strict in [false, true] {
+            let err = lower(&source, strict)
+                .err()
+                .expect("an invalid operation cannot produce Nil");
+            assert!(err.to_string().contains("@intrinsic"), "{err:?}");
+            let span = err.span.expect("invalid operation location");
+            let located = &source[span.start as usize..span.end as usize];
+            assert_eq!(
+                located,
+                if operand.is_empty() {
+                    "@intrinsic()"
+                } else {
+                    operand
+                }
+            );
+        }
+    }
+}
+
+#[test]
+fn strict_lowering_requires_a_registered_intrinsic_at_the_call() {
+    let source = r#"fn probe() -> Int { @intrinsic("unavailable.test.operation") }"#;
+    let err = lower(source, true)
+        .err()
+        .expect("strict codegen must refuse an unregistered key");
+    let message = err.to_string();
+    assert!(
+        message.contains("unavailable.test.operation") && message.contains("registry"),
+        "{err:?}"
+    );
+    let span = err.span.expect("unknown operation location");
+    assert_eq!(
+        &source[span.start as usize..span.end as usize],
+        r#"@intrinsic("unavailable.test.operation")"#
+    );
+    let (_, sites) = lower(source, false).unwrap();
+    assert_eq!(sites.len(), 1);
+    assert_eq!(
+        sites[0].operation.as_str(),
+        r#"@intrinsic("unavailable.test.operation")"#
+    );
+    for strict in [false, true] {
+        let (module, sites) = lower(
+            r#"module application.sample; fn probe() -> Float { @intrinsic("sqrt_f64", 9.0) }"#,
+            strict,
+        )
+        .unwrap();
+        assert!(sites.is_empty());
+        let id = module
+            .find_function_by_name("application.sample.probe")
+            .unwrap();
+        let value = Interpreter::new(Arc::new(module))
+            .execute_function(id)
+            .unwrap();
+        assert_eq!(value.try_as_f64(), Some(3.0));
+    }
 }

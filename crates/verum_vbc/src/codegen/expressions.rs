@@ -37269,17 +37269,25 @@ impl VbcCodegen {
         expr_span: verum_ast::Span,
         demand: ResultDemand,
     ) -> CodegenResult<Option<Reg>> {
-        let Some(name) = args.first().and_then(|op| Self::intrinsic_operand_name("intrinsic", op)) else {
-            self.ctx.emit(Instruction::LoadNil { dst: dest });
-            return Ok(Some(dest));
-        };
+        // An unchecked AST can bypass the parser and the meta-function
+        // argument check. Only a literal names an operation in the registry.
+        let name = args.first()
+            .and_then(|op| Self::intrinsic_operand_name("intrinsic", op))
+            .ok_or_else(|| CodegenError::unsupported_expr(
+                "@intrinsic requires a literal Text operation name",
+            ).at_source(args.first().map_or(expr_span, |op| op.span)))?;
         let intrinsic_name = name.as_ref();
 
         // Look up intrinsic in registry
         let intrinsic_info = match lookup_intrinsic(intrinsic_name) {
             Some(info) => info,
+            None if self.config.strict_codegen => {
+                return Err(CodegenError::unsupported_expr(format!(
+                    "@intrinsic({intrinsic_name:?}) has no registry entry",
+                )).at_source(expr_span));
+            }
             None => {
-                // Intrinsic not found: emit a TRAP, not a nil.
+                // Permissive builds still record the site and trap at runtime.
                 //
                 // The nil fallback existed so that deliberate
                 // not-yet-implemented host subsystems (verum.tls.*,
