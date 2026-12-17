@@ -853,7 +853,12 @@ impl Inference<'_> {
     }
 }
 
-fn fresh_term_name(ctx: &Context, stem: &str, terms: &[&CoreTerm], reserved: &[Text]) -> Text {
+pub(crate) fn fresh_term_name(
+    ctx: &Context,
+    stem: &str,
+    terms: &[&CoreTerm],
+    reserved: &[Text],
+) -> Text {
     for index in 0u64.. {
         let candidate = Text::from(format!("_kernel_{stem}_{index}"));
         if ctx.lookup(candidate.as_str()).is_none()

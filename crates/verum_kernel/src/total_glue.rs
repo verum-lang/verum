@@ -1,0 +1,246 @@
+//! A derived Glue rule for a single fiber on a provably total face.
+//!
+//! The caller supplies a well-formed lexical context and a scoped canonical
+//! cofibration, as for Context::entails_face. A surface elaborator must check
+//! dimension names before normalizing the face. In this context Glue reduces
+//! to the fiber. We retain a checked graph over the chosen base so projection
+//! can be replayed by the ordinary Pi, Sigma and Path rules.
+//!
+//! Only strict isomorphisms are supported. This does not assign a typing or
+//! reduction rule to arbitrary CoreTerm::Glue, partial systems or VBC values.
+
+use crate::{
+    AxiomRegistry, Context, CoreTerm, FaceFormula, KernelError, UniverseLevel, infer, normalize,
+    verify_full,
+};
+use thiserror::Error;
+use verum_common::{Heap, List, Text};
+
+/// Failure to derive the total-face rule.
+#[derive(Debug, Error)]
+pub enum GlueError {
+    /// A contradictory context would prove every face.
+    #[error("the current face assumptions are contradictory")]
+    EmptyContext,
+    /// A partial face requires a system of walls.
+    #[error("the current context does not imply the Glue face")]
+    PartialFace,
+    /// The specialized fiber and base must be small at the same level.
+    #[error("expected Glue carrier and fiber in the same concrete universe")]
+    Universe,
+    /// Restricted input fragment, checked before recursive kernel operations.
+    #[error("term outside the bounded Pi/Sigma/Path fragment of total Glue")]
+    UnsupportedTerm,
+    /// The expected family, face or maps changed after construction.
+    #[error("the Glue indices differ from the introduction")]
+    IndexMismatch,
+    /// An ordinary typing or dimension judgment failed.
+    #[error(transparent)]
+    Kernel(#[from] KernelError),
+}
+
+/// Exact indices of a single fiber, already specialized at this face.
+/// A fiber may itself be an application T(i) in the lexical context.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GlueIndex<'a> {
+    /// Face which must hold throughout the current context.
+    pub face: &'a FaceFormula,
+    /// Base type A.
+    pub carrier: &'a CoreTerm,
+    /// Fiber type T.
+    pub fiber: &'a CoreTerm,
+    /// Candidate f : T → A.
+    pub forward: &'a CoreTerm,
+    /// Candidate g : A → T.
+    pub inverse: &'a CoreTerm,
+}
+
+/// Only a checked introduction can supply a receiver for unglue.
+/// The context and indices stay fixed for the lifetime of the derivation.
+#[derive(Debug)]
+pub struct TotalGlue<'a> {
+    ctx: &'a Context,
+    index: GlueIndex<'a>,
+    graph: CoreTerm,
+    pair: CoreTerm,
+    binder: Text,
+}
+
+// Keep the recursive kernel calls and cloning below a small, fixed input
+// depth. Traversal itself must reject arbitrarily deep inputs iteratively.
+fn bounded(term: &CoreTerm) -> Result<(), GlueError> {
+    use CoreTerm::*;
+    let mut pending = List::new();
+    pending.push((term, 0));
+    let mut count = 0;
+    while let Some((node, depth)) = pending.pop() {
+        count += 1;
+        if depth > 16 || count > 256 {
+            return Err(GlueError::UnsupportedTerm);
+        }
+        let mut push = |child| pending.push((child, depth + 1));
+        match node {
+            Var(_) | Universe(UniverseLevel::Concrete(_)) => {}
+            Lam {
+                domain: a, body: b, ..
+            }
+            | Pi {
+                domain: a,
+                codomain: b,
+                ..
+            }
+            | Sigma {
+                fst_ty: a,
+                snd_ty: b,
+                ..
+            }
+            | Pair(a, b)
+            | App(a, b) => {
+                push(a.as_ref());
+                push(b.as_ref());
+            }
+            PathTy { carrier, lhs, rhs } => {
+                push(carrier.as_ref());
+                push(lhs.as_ref());
+                push(rhs.as_ref());
+            }
+            Fst(a) | Snd(a) | Refl(a) => push(a.as_ref()),
+            _ => return Err(GlueError::UnsupportedTerm),
+        }
+    }
+    Ok(())
+}
+
+fn app(f: &CoreTerm, x: CoreTerm) -> CoreTerm {
+    CoreTerm::App(Heap::new(f.clone()), Heap::new(x))
+}
+
+fn refl(x: CoreTerm) -> CoreTerm {
+    CoreTerm::Refl(Heap::new(x))
+}
+
+fn path(ty: &CoreTerm, lhs: CoreTerm, rhs: CoreTerm) -> CoreTerm {
+    CoreTerm::PathTy {
+        carrier: Heap::new(ty.clone()),
+        lhs: Heap::new(lhs),
+        rhs: Heap::new(rhs),
+    }
+}
+
+fn lam(binder: &Text, domain: &CoreTerm, body: CoreTerm) -> CoreTerm {
+    CoreTerm::Lam {
+        binder: binder.clone(),
+        domain: Heap::new(domain.clone()),
+        body: Heap::new(body),
+    }
+}
+
+fn pi(binder: &Text, domain: &CoreTerm, codomain: CoreTerm) -> CoreTerm {
+    CoreTerm::Pi {
+        binder: binder.clone(),
+        domain: Heap::new(domain.clone()),
+        codomain: Heap::new(codomain),
+    }
+}
+
+impl<'a> GlueIndex<'a> {
+    /// Check the strict equivalence and the graph value (t, refl(a)).
+    /// This rule accepts Pi/Sigma/Path syntax with at most 256 nodes and
+    /// nesting depth 16 per input. The checking registry is empty.
+    pub fn introduce(
+        self,
+        ctx: &'a Context,
+        point: &CoreTerm,
+        base: &CoreTerm,
+    ) -> Result<TotalGlue<'a>, GlueError> {
+        if !ctx.entails_face(self.face)? {
+            return Err(GlueError::PartialFace);
+        }
+        if ctx.face_assumption().is_bottom() {
+            return Err(GlueError::EmptyContext);
+        }
+        let Self {
+            carrier: a,
+            fiber: t,
+            forward: f,
+            inverse: g,
+            ..
+        } = self;
+        for term in [a, t, f, g, point, base] {
+            bounded(term)?;
+        }
+        let axioms = AxiomRegistry::new();
+        let level = infer(ctx, a, &axioms)?;
+        if !matches!(level, CoreTerm::Universe(UniverseLevel::Concrete(_)))
+            || infer(ctx, t, &axioms)? != level
+        {
+            return Err(GlueError::Universe);
+        }
+        // All free names in the types have already been scoped. The maps,
+        // point and base are checked in the original context before binding.
+        let binder = crate::infer::fresh_term_name(ctx, "glue", &[a, t, f, g, point, base], &[]);
+        let x = CoreTerm::Var(binder.clone());
+        let check = |term: &CoreTerm, ty: &CoreTerm| verify_full(ctx, term, ty, &axioms);
+        check(f, &pi(&binder, t, a.clone()))?;
+        check(g, &pi(&binder, a, t.clone()))?;
+
+        // Both equations must hold at a generic variable, independently
+        // of the supplied point. Their actual witnesses are reflexivity.
+        let section = lam(&binder, a, refl(x.clone()));
+        let retraction = lam(&binder, t, refl(x.clone()));
+        let round_trip = |ty, outer, inner| {
+            pi(
+                &binder,
+                ty,
+                path(ty, app(outer, app(inner, x.clone())), x.clone()),
+            )
+        };
+        check(&section, &round_trip(a, f, g))?;
+        check(&retraction, &round_trip(t, g, f))?;
+
+        // For precisely this checked retraction, ap(f, refl(x)) computes
+        // to refl(f(x)). Check it against the composite endpoints AND
+        // against section(f(x)) in the iterated path type.
+        let fx = app(f, x.clone());
+        let endpoints = path(a, app(f, app(g, fx.clone())), fx.clone());
+        let CoreTerm::Refl(endpoint) = normalize(&app(&retraction, x.clone())) else {
+            return Err(GlueError::UnsupportedTerm);
+        };
+        let ap = refl(app(f, *endpoint));
+        let triangle = path(&endpoints, ap.clone(), app(&section, fx));
+        check(&lam(&binder, t, refl(ap)), &pi(&binder, t, triangle))?;
+
+        check(point, t)?;
+        check(base, a)?;
+        let graph = CoreTerm::Sigma {
+            binder: binder.clone(),
+            fst_ty: Heap::new(t.clone()),
+            snd_ty: Heap::new(path(a, app(f, x), base.clone())),
+        };
+        let pair = CoreTerm::Pair(Heap::new(point.clone()), Heap::new(refl(base.clone())));
+        check(&pair, &graph)?;
+        Ok(TotalGlue {
+            ctx,
+            index: self,
+            graph,
+            pair,
+            binder,
+        })
+    }
+}
+
+impl TotalGlue<'_> {
+    /// Derive (λ h : Σ(t:T). Path<A>(f(t), a). f(fst h)) (t, refl(a)).
+    /// The returned unreduced term retains its graph for independent replay.
+    pub fn unglue(&self, expected: GlueIndex<'_>) -> Result<CoreTerm, GlueError> {
+        if self.index != expected {
+            return Err(GlueError::IndexMismatch);
+        }
+        let receiver = CoreTerm::Var(self.binder.clone());
+        let body = app(self.index.forward, CoreTerm::Fst(Heap::new(receiver)));
+        let projection = lam(&self.binder, &self.graph, body);
+        let term = app(&projection, self.pair.clone());
+        verify_full(self.ctx, &term, self.index.carrier, &AxiomRegistry::new())?;
+        Ok(term)
+    }
+}
