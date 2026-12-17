@@ -149,3 +149,61 @@ fn fixed_ieee_widths_reject_wrong_operands_results_and_arity() {
     }
     assert!(accepted.is_empty(), "accepted {accepted:?}");
 }
+
+#[test]
+fn fixed_scalar_prototypes_are_checked_before_body_analysis() {
+    for (op, declaration) in [
+        ("f64_to_bits", "float_to_bits_double(x: Float64) -> Int64"),
+        ("f32_to_bits", "float_to_bits_single(x: Float) -> Int"),
+        ("f64_to_bits", "encode(x: Float32) -> UInt64"),
+        ("f32_to_bits", "encode(x: Float32) -> UInt64"),
+        ("f32_to_bits", "encode(x: Float32) -> Int32"),
+        ("f64_from_bits", "decode(x: UInt32) -> Float64"),
+        ("f64_from_bits", "decode(x: Int64) -> Float64"),
+        ("f32_from_bits", "decode(x: Int32) -> Float32"),
+        ("f32_from_bits", "decode(x: UInt32) -> Float64"),
+        ("f32_from_bits", "decode(x: UInt64) -> Float32"),
+        ("f64_from_bits", "decode(x: UInt64) -> Float32"),
+        ("f64_to_bits", "encode() -> UInt64"),
+        ("f32_from_bits", "decode(x: UInt32, y: UInt32) -> Float32"),
+        ("f64_to_bits", "encode(x: Float64)"),
+        ("f32_to_bits", "encode<T>(x: T) -> UInt32"),
+    ] {
+        let source = format!(r#"@intrinsic("{op}") fn {declaration};"#);
+        let module = Parser::new(&source).parse_module().expect("declaration");
+        let mut checker = TypeChecker::with_minimal_context();
+        checker.register_primitives();
+        checker.set_current_module_path("example");
+        let got = checker.prepare_module_declarations(&module);
+        assert!(
+            matches!(got.as_slice(), [error]
+            if error.to_diagnostic().code() == Some("E0444")
+            && error.to_string().contains(op)),
+            "{source}: {got:?}"
+        );
+        let verum_ast::ItemKind::Function(function) = &module.items[0].kind else {
+            unreachable!()
+        };
+        let issue = checker
+            .register_intrinsic_function(function, op)
+            .expect_err("invalid opcode alias");
+        assert_eq!(issue.to_diagnostic().code(), Some("E0444"), "{issue}");
+    }
+}
+
+#[test]
+fn fixed_scalar_aliases_accept_declared_widths_and_explicit_conversion() {
+    let got = errors(
+        r#"
+        @intrinsic("f32_from_bits") fn decode32(x: UInt32) -> Float32;
+        @intrinsic("f32_to_bits") fn encode32(x: Float32) -> UInt32;
+        @intrinsic("f64_from_bits") fn decode64(x: UInt64) -> Float64;
+        @intrinsic("f64_to_bits") fn encode64(x: Float) -> UInt64;
+        fn round32(x: UInt32) -> UInt32 { encode32(decode32(x)) }
+        fn round64(x: UInt64) -> UInt64 { encode64(decode64(x)) }
+        fn signed(x: Float) -> Int64 { encode64(x) as Int64 }
+        fn f64_to_bits(x: Float) -> Int { 42 }
+    "#,
+    );
+    assert!(got.is_empty(), "{got:?}");
+}

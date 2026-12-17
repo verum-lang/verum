@@ -6904,6 +6904,8 @@ impl TypeChecker {
             Type::Unit
         };
 
+        let signature = self.check_fixed_scalar_declaration(func, &param_types, Some(&return_type));
+
         // One carrier for signature wrapping (throws/generator/async —
         // the async law lives THERE, not in per-site copies).
         let return_for_sig = self.wrap_return_type_for_sig_full(
@@ -6925,9 +6927,6 @@ impl TypeChecker {
             TypeScheme::poly_with_implicit(type_param_vars.clone(), func_type, implicit_type_vars)
         };
 
-        // Register using the INTRINSIC NAME, not the function name
-        self.ctx.env.insert_value(intrinsic_name, scheme);
-
         // Restore previous types instead of removing
         for (name, saved) in saved_types {
             match saved {
@@ -6935,6 +6934,10 @@ impl TypeChecker {
                 None => self.ctx.remove_type(&name),
             }
         }
+
+        signature?;
+        // Register using the INTRINSIC NAME, not the function name
+        self.ctx.env.insert_value(intrinsic_name, scheme);
 
         tracing::debug!(
             "Registered intrinsic: {} (from function {})",

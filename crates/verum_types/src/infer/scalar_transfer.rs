@@ -1,5 +1,5 @@
-//! Diagnose scalar representation contradictions after contextual inference.
-//! This check can reject a call only. It supplies no borrow, ownership or
+//! Diagnose fixed scalar signatures at declaration and generic transfers after inference.
+//! A signature check supplies no borrow, ownership or
 //! value-validity evidence and never converts an unknown layout to a scalar.
 use super::{
     TypeChecker,
@@ -13,12 +13,9 @@ impl TypeChecker {
     // A fixed opcode has both widths before contextual inference. Translate
     // the registry signature for either source spelling. Generic bitcasts
     // still need independent witnesses, resolved after checking the call.
-    pub(super) fn fixed_scalar_operation(
-        &mut self,
+    fn fixed_scalar_signature(
         operation: &verum_vbc::intrinsics::registry::Intrinsic,
-        args: &[verum_ast::Expr],
-        span: Span,
-    ) -> Option<Result<Type>> {
+    ) -> Option<(TypeId, Type, Type)> {
         use verum_vbc::intrinsics::registry::OpcodeType::Scalar;
 
         fn representation(id: TypeId) -> Option<Type> {
@@ -35,6 +32,65 @@ impl TypeChecker {
             return None;
         };
         let (source, result) = (representation(*input)?, representation(output)?);
+        Some((*input, source, result))
+    }
+
+    // Before publishing either the source name or the opcode name, validate
+    // the actual types without numeric coercion. A prototype has no body from
+    // which the operand or result could later acquire the right width.
+    pub(super) fn check_fixed_scalar_declaration(
+        &self,
+        function: &FunctionDecl,
+        params: &[Type],
+        result: Option<&Type>,
+    ) -> Result<()> {
+        let Some(info) = crate::core_pipeline::extract_intrinsic_name(function)
+            .and_then(|key| verum_vbc::intrinsics::lookup_intrinsic(&key))
+        else {
+            return Ok(());
+        };
+        if Self::fixed_scalar_signature(info.intrinsic).is_none()
+            || !self.cfg_evaluator.should_include(&function.attributes)
+        {
+            return Ok(());
+        }
+
+        let scalar = |ty: &Type| {
+            self.concrete_scalar(&self.unifier.normalize_aliases(&self.unifier.apply(ty)))
+        };
+        let operands: verum_common::List<_> = params.iter().map(scalar).collect();
+        let output = result.and_then(scalar);
+        if let Some(reason) = info.intrinsic.opcode_signature_error(
+            operands.iter().map(Option::as_ref),
+            output.as_ref(),
+            |_| None,
+        ) {
+            let inputs = params
+                .iter()
+                .map(ToString::to_string)
+                .collect::<verum_common::List<_>>()
+                .join(", ");
+            let output = result.map_or_else(|| "()".into(), ToString::to_string);
+            return Err(TypeError::OtherWithCodeSpanned {
+                code: "E0444".into(),
+                msg: format!(
+                    "{reason}, declared {}({inputs}) -> {output}",
+                    function.name.name
+                )
+                .into(),
+                span: function.name.span,
+            });
+        }
+        Ok(())
+    }
+
+    pub(super) fn fixed_scalar_operation(
+        &mut self,
+        operation: &verum_vbc::intrinsics::registry::Intrinsic,
+        args: &[verum_ast::Expr],
+        span: Span,
+    ) -> Option<Result<Type>> {
+        let (input, source, result) = Self::fixed_scalar_signature(operation)?;
         let [_, value] = args else {
             return Some(Err(TypeError::wrong_arg_count(
                 operation.name.into(),
@@ -44,7 +100,7 @@ impl TypeChecker {
             )));
         };
         Some(
-            self.check_fixed_operand(value, &source, *input)
+            self.check_fixed_operand(value, &source, input)
                 .map(|_| result),
         )
     }

@@ -145,6 +145,7 @@ impl TypeChecker {
                 .as_ref()
                 .map(|ty| self.declared_type(ty))
                 .transpose()?;
+            self.check_fixed_scalar_declaration(declaration, &params, output.as_ref())?;
             Ok((params, output))
         })();
         self.source_type_registration.term_parameters = prior;
