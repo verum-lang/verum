@@ -13,7 +13,7 @@
 //
 
 // Architecture:
-//  CtxGet VBC opcode → instruction.rs → env_ctx_get() → ctx_get() → TLS slot
+//  CtxGet VBC opcode → instruction.rs → env_ctx_get() → ctx_slot_word() → TLS slot
 //  CtxProvide opcode → instruction.rs → env_ctx_provide() → ctx_set() → TLS slot
 //  Spawn opcode → instruction.rs → fork_current_env() → shallow copy
 //
@@ -21,7 +21,7 @@
 // per-tier store seam.  Under Tier-1 AOT it reaches the platform TLS slot
 // table; under the Tier-0 interpreter it reaches the interpreter's
 // ContextStack — the SAME store the CtxProvide/CtxGet opcodes use — via
-// the `__ctx_slot_*_raw` intrinsics in core/sys/common.vr.  These bridge
+// the typed context slot intrinsics in core/sys/common.vr.  These bridge
 // functions therefore round-trip identically on both tiers and must never
 // grow a parallel store.
 //
@@ -37,7 +37,7 @@
     lifecycle: Lifecycle.Definition
 )
 module core.runtime.ctx_bridge;
-mount sys.common.{ctx_get, ctx_set, ctx_clear, CONTEXT_SLOT_COUNT};
+mount sys.common.{ctx_get, ctx_slot_word, ctx_set, ctx_clear, CONTEXT_SLOT_COUNT};
 mount core.intrinsics.runtime.mem_raw.{load_i64};
 
 // =============================================================================
@@ -49,13 +49,7 @@ mount core.intrinsics.runtime.mem_raw.{load_i64};
 /// out of range.
 /// Called by AOT-compiled CtxGet instruction.
 public fn env_ctx_get(slot_id: Int) -> Int {
-    if slot_id < 0 || slot_id >= CONTEXT_SLOT_COUNT {
-        return 0;
-    }
-    match ctx_get(slot_id as UInt8) {
-        Maybe.Some(ptr) => ptr as Int,
-        Maybe.None => 0,
-    }
+    ctx_slot_word(slot_id)
 }
 
 /// Set a context value in the current execution environment.

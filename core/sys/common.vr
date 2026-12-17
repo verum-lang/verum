@@ -1581,6 +1581,16 @@ public fn ctx_get(slot: UInt8) -> Maybe<&unsafe Byte> {
     if pointer.is_null() { Maybe.None } else { Maybe.Some(pointer) }
 }
 
+// Scalar bridge to the same typed slot read used by ctx_get. Check
+// the full index before any conversion and project only non-null
+// pointers. The numeric slot opcode treats other carriers differently.
+public(cog) fn ctx_slot_word(slot: Int) -> Int {
+    if slot < 0 { return 0; }
+    if slot >= CONTEXT_SLOT_COUNT { return 0; }
+    let pointer = __ctx_slot_get_pointer(slot);
+    if pointer.is_null() { 0 } else { pointer as Int }
+}
+
 /// The caller owns the exclusive access required to modify the pointed-to value.
 @inline
 public fn ctx_get_mut(slot: UInt8) -> Maybe<&unsafe Byte> { ctx_get(slot) }

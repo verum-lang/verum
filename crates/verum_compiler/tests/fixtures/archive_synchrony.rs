@@ -17,6 +17,52 @@ const CLIENT: &str = r#"
 "#;
 
 #[test]
+fn projecting_a_slot_pointer_is_synchronous_but_does_not_authorize_other_operations() {
+    use verum_vbc::{Instruction, bytecode::decode_instructions, instruction::Opcode};
+
+    let source = r#"
+        module archive.equalities;
+        @intrinsic("ctx_slot_get_pointer")
+        fn read_slot(slot: Int) -> &unsafe Byte;
+        public fn reading() -> Int {
+            let pointer = read_slot(61);
+            pointer as Int
+        }
+        public fn read_twice() -> Int { let one = reading(); reading() }
+    "#;
+    let mut module = produce(source, false);
+    let id = module
+        .find_function_by_name("archive.equalities.reading")
+        .unwrap();
+    let f = module.get_function(id).unwrap();
+    let start = f.bytecode_offset as usize;
+    let end = start + f.bytecode_length as usize;
+    let ops = decode_instructions(&module.bytecode[start..end]).unwrap();
+    let index = ops
+        .iter()
+        .position(|op| matches!(op, Instruction::CvtToI { .. }))
+        .unwrap();
+    let metadata = publish(&module).unwrap();
+    for eager in [false, true] {
+        let issues = consumer_errors(&metadata, CLIENT, eager);
+        assert!(issues.is_empty(), "{issues:?}");
+    }
+    // Same register layout, distinct operation. A declaration or source
+    // signature cannot confer synchrony on a different archived instruction.
+    let mut prefix = Default::default();
+    verum_vbc::bytecode::encode_instructions(&ops[..index], &mut prefix);
+    let offset = start + prefix.len();
+    assert_eq!(module.bytecode[offset], Opcode::CvtToI as u8);
+    module.bytecode[offset] = Opcode::CvtToF as u8;
+    module.get_function_mut(id).unwrap().instructions = None;
+    let metadata = publish(&module).unwrap();
+    for eager in [false, true] {
+        let issues = consumer_errors(&metadata, CLIENT, eager);
+        assert!(issues.iter().any(|e| e.starts_with("E400")), "{issues:?}");
+    }
+}
+
+#[test]
 fn construction_uses_only_proved_synchronous_calls() {
     for interface in [true, false] {
         let metadata = publish(&produce(PROVIDER, interface)).expect("publish");

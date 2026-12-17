@@ -14,7 +14,8 @@
 module core.context.provider;
 
 mount super.scope.Scope;
-mount super.super.runtime.ctx_bridge.{env_ctx_get, env_ctx_set, env_ctx_end};
+mount super.super.runtime.ctx_bridge.{env_ctx_get, env_ctx_set};
+mount core.sys.common.{ctx_push_frame, ctx_pop_frame};
 // The slot bridge carries an Int. Only values with a matching numeric
 // representation can cross this boundary. Object transport needs its own
 // ownership and lifetime protocol.
@@ -111,6 +112,25 @@ implement<T: Clone> Provider<T> {
 /// Lazy context provider — alias for Provider<T> for backwards compatibility.
 public type LazyProvider<T> is Provider<T>;
 
+// env_ctx_set overwrites the visible slot. A separate frame preserves
+// the parent binding, including its carrier and context method table.
+// Install inside the protected block so a failed write also unwinds.
+fn with_scoped_value<R>(slot_id: Int, raw_value: Int, body: fn() -> R) -> R {
+    match ctx_push_frame() {
+        Result.Ok(_) => {},
+        Result.Err(_) => panic("context frame limit reached"),
+    };
+    let result = try {
+        env_ctx_set(slot_id, raw_value);
+        body()
+    } recover |failure| {
+        ctx_pop_frame();
+        throw failure
+    };
+    ctx_pop_frame();
+    result
+}
+
 /// ScopedProvider — provides a context within a lexical scope using
 /// the runtime TLS-based context stack.
 ///
@@ -142,27 +162,14 @@ implement ScopedProvider<T> {
         ScopedProvider { slot_id: slot_id, value: value }
     }
 
-    /// Run a function with this context provided, then clean up.
-    ///
-
-    /// This is the runtime implementation of `provide Context = value in { body }`.
-    /// The context is pushed onto the TLS stack before the body executes
-    /// and popped after the body completes (even on error).
+    /// Run the body in a child frame. A nested provision of the same
+    /// slot shadows its parent until the body returns or unwinds.
     public fn run<R>(&self, body: fn() -> R) -> R {
-        // Push context onto the TLS stack
         let raw_value: Int = transmute<T, Int>(self.value);
-        env_ctx_set(self.slot_id, raw_value);
-        // Execute the body
-        let result = body();
-        // Pop context from the TLS stack (restore to 0 / not-set)
-        env_ctx_end(self.slot_id);
-        result
+        with_scoped_value(self.slot_id, raw_value, body)
     }
 
-    /// Like `run`, but for a fallible body. The context slot is popped
-    /// (`env_ctx_end`) BEFORE the `Result` is returned, so cleanup happens
-    /// on both the `Ok` and `Err` paths — the caller can `?`-propagate the
-    /// error without leaking the provided slot.
+    /// The frame is popped before returning either Ok or Err.
     ///
     /// ```verum
     /// let out = ScopedProvider.new(slot, value).try_run(fn() -> Result<R, E> {
@@ -170,12 +177,7 @@ implement ScopedProvider<T> {
     /// })?;   // slot already popped, even if this is Err
     /// ```
     public fn try_run<R, E>(&self, body: fn() -> Result<R, E>) -> Result<R, E> {
-        let raw_value: Int = transmute<T, Int>(self.value);
-        env_ctx_set(self.slot_id, raw_value);
-        let result = body();
-        // Pop BEFORE returning so the slot is released on Ok and Err alike.
-        env_ctx_end(self.slot_id);
-        result
+        self.run(body)
     }
 }
 

@@ -300,6 +300,10 @@ fn local_instruction(module: &VbcModule, instruction: &Instruction) -> bool {
         | JmpNot { .. }
         | Not { .. }
         | CmpI { .. }
+        // CvtToI reads a scalar or projects a VM address, checking the
+        // carrier locally. Native lowering uses integer and pointer casts
+        // or saturating float conversion. Neither invokes user code.
+        | CvtToI { .. }
         | Ret { .. }
         | RetV
         | PanicValue { .. }
