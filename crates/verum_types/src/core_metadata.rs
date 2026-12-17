@@ -54,6 +54,8 @@ mod source_signature_wire;
 // Older descriptors can erase that obligation at an imported installation site.
 // Schema 49 records receiver field projections passed to closed static calls.
 pub const CORE_METADATA_VERSION: u32 = 49;
+#[path = "core_metadata_scalar.rs"]
+mod scalar;
 #[path = "core_metadata_synchronous.rs"]
 mod synchronous;
 #[path = "core_metadata_exchange.rs"]
@@ -646,6 +648,9 @@ pub struct CoreMetadata {
     pub receiver_projections: OrderedMap<(Text, u32, u32, u32), ReceiverProjection>,
     /// Member identity for each validated module in the archive, in index order.
     pub receiver_projection_members: List<(Text, u64)>,
+    /// In-process evidence only. A decoded declaration never selects its own executable.
+    #[serde(skip)]
+    pub runtime_archive: Maybe<ProjectionArchive>,
     /// Declaration owner and source span to exact, checked archive definition.
     pub synchronous_bodies: OrderedMap<(Text, u32, u32, u32), SynchronousBody>,
 }

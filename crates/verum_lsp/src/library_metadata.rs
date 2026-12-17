@@ -41,7 +41,7 @@ impl LibraryMetadata {
         let mut core = verum_types::core_metadata::decode_metadata(bytes)
             .map_err(|error| anyhow::anyhow!("Invalid or incompatible library metadata: {error}"))?;
         if let Some(loader) = archive {
-            core.bind_receiver_projections(loader);
+            core.bind_runtime_archive(loader);
         }
         let mut registry = verum_modules::ModuleRegistry::new();
         for module in verum_types::module_projection::project_modules(&core, None, |_| {

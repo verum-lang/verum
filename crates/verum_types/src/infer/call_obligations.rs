@@ -177,11 +177,14 @@ impl TypeChecker {
             .checked_add(1)
             .ok_or_else(|| TypeError::Other("value-obligation scope depth exhausted".into()))?;
         let parent = std::mem::take(&mut self.pending_value_obligations);
+        let transfers = std::mem::take(&mut self.source_type_registration.pending_scalar_calls);
         self.value_obligation_scope_depth = depth;
         let result = infer(self).and_then(|value| {
             self.discharge_value_obligations()?;
+            self.check_scalar_transfers()?;
             Ok(value)
         });
+        self.source_type_registration.pending_scalar_calls = transfers;
         self.pending_value_obligations = parent;
         self.value_obligation_scope_depth = previous_depth;
         result

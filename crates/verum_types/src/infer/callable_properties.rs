@@ -1156,6 +1156,9 @@ impl TypeChecker {
             *properties = Some(known.clone());
         }
         self.type_registry.register_declared_static_target(span, target, scheme);
+        if self.value_obligation_scope_depth != 0 && self.scalar_transfer_candidate(span) {
+            self.source_type_registration.pending_scalar_calls.push(span);
+        }
     }
 
     pub(super) fn publish_checked_method_contract(

@@ -63,7 +63,7 @@ pub fn get_runtime_metadata() -> Option<Arc<CoreMetadata>> {
             };
             match decode_metadata(wire_bytes) {
                 Ok(mut meta) => {
-                    meta.bind_receiver_projections(crate::embedded_stdlib_vbc::get_runtime_archive);
+                    meta.bind_runtime_archive(crate::embedded_stdlib_vbc::get_runtime_archive);
                     tracing::info!(
                         target: "embedded_stdlib_metadata",
                         "loaded precompiled stdlib metadata ({} types, {} functions, {} protocols, {:.1} KB embedded / {:.1} KB wire)",

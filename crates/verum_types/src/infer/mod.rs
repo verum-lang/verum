@@ -33,6 +33,7 @@ mod source_protocol_header;
 mod source_dyn_protocol;
 mod universe_parameters;
 mod atomic_access;
+mod scalar_transfer;
 mod call_obligations;
 mod applied_consumed_results;
 mod delegated_receiver_results;

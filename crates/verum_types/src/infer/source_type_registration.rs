@@ -60,6 +60,8 @@ pub(super) struct ReceiverResultForwarder {
 
 #[derive(Debug, Default)]
 pub(crate) struct SourceTypeRegistration {
+    /// Selected unary call sites whose result may still be constrained by context.
+    pub(super) pending_scalar_calls: List<verum_ast::Span>,
     pub(super) metadata_members: Option<MetadataMemberQueue>,
     pub(super) prelude: super::source_declarations::SourcePrelude,
     pub(super) evidence_declarations: Option<verum_common::Heap<super::callable_properties::EvidenceDeclarations>>,

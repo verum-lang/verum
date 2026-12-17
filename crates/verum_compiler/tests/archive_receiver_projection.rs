@@ -41,7 +41,7 @@ fn verify_detached(
     // The very same records gain authority only when the archive agrees.
     std::sync::Arc::get_mut(&mut candidate)
         .unwrap()
-        .bind_receiver_projections(loader);
+        .bind_runtime_archive(loader);
     verify_call(&candidate, true);
     for mutation in ["read", "destination", "inventory"] {
         restore(&mut candidate);
@@ -97,7 +97,7 @@ fn verify_detached(
             _ => unreachable!(),
         }
         *row = bincode::deserialize(&bytes).unwrap();
-        checked.bind_receiver_projections(loader);
+        checked.bind_runtime_archive(loader);
         verify_call(&candidate, false);
     }
     // Use the previously admitted, cached row too. Mutating the selected
@@ -105,7 +105,7 @@ fn verify_detached(
     restore(&mut candidate);
     std::sync::Arc::get_mut(&mut candidate)
         .unwrap()
-        .bind_receiver_projections(loader);
+        .bind_runtime_archive(loader);
     verify_call(&candidate, true);
     replace_stream_storage(std::sync::Arc::get_mut(&mut candidate).unwrap());
     verify_call(&candidate, false);

@@ -49,7 +49,8 @@ impl CoreMetadata {
     /// Bind to the immutable runtime selected by the compiler. The bake
     /// receipt covers all members, including those outside a selected
     /// method's module which could otherwise contain a second definition.
-    pub fn bind_receiver_projections(&mut self, loader: ProjectionArchive) {
+    pub fn bind_runtime_archive(&mut self, loader: ProjectionArchive) {
+        self.runtime_archive = Some(loader);
         let mut members = Map::new();
         for row in self.receiver_projections.values_mut() {
             let member: &mut std::sync::Arc<std::sync::OnceLock<Option<List<ReceiverProjection>>>> =
@@ -58,11 +59,11 @@ impl CoreMetadata {
         }
     }
 
-    fn replay_projection_member(
+    pub(crate) fn paired_member(
         &self,
         loader: ProjectionArchive,
         member: &Text,
-    ) -> Option<List<ReceiverProjection>> {
+    ) -> Option<VbcModule> {
         let archive = loader()?;
         if archive.index.len() != archive.module_data.len()
             || !self
@@ -89,6 +90,15 @@ impl CoreMetadata {
         if module.name.as_str() != member.as_str() {
             return None;
         }
+        Some(module)
+    }
+
+    fn replay_projection_member(
+        &self,
+        loader: ProjectionArchive,
+        member: &Text,
+    ) -> Option<List<ReceiverProjection>> {
+        let module = self.paired_member(loader, member)?;
         let mut graph = ArchiveExchanges::default();
         graph.observe(&module);
         Some(
