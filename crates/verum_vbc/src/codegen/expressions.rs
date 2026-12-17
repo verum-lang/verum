@@ -5975,90 +5975,11 @@ impl VbcCodegen {
         // Tier-2 RefUnsafe variants opt out of generation tracking
         // entirely, so the legacy register-ref path is fine for them.
         //
-        // **Variant-ctor exclusion (task #25 fundamental fix)**:
-        // `&TypeName.VariantName` (e.g. `&Signal.Kill`) parses as a
-        // Field expression too — but the "field" here is a unit-variant
-        // constructor, not a record field on a value.  Pre-fix the
-        // `RefField` branch fired indiscriminately:
-        //
-        //   1. `resolve_field_index(Some("Signal"), "Kill")` returned
-        //      Kill's variant tag (6) used as a field offset.
-        //   2. `compile_expr(receiver=Signal_path)` produced a Nil /
-        //      garbage value for the bare type name.
-        //   3. The emitted `RefField base=garbage, field=6` then
-        //      crashed at runtime with
-        //      `RefField: field 6 (offset 48+8=56) exceeds object data
-        //      size 8` OR silently returned Hup (variant 0 = first
-        //      variant) via misread.
-        //
-        // Detect the variant-ctor shape — `receiver` is a single-segment
-        // Path whose name is registered as a Type (has a TypeId or
-        // functions-with-prefix), and `field` is a registered variant of
-        // that type — and FALL THROUGH to the generic `compile_expr(inner)
-        // → Ref` path, which routes through compile_field_access →
-        // compile_variant_constructor_with_tag_named_and_parent and
-        // produces a proper variant value before referencing.
-        let inner_is_type_namespace_chain = matches!(op, UnOp::Ref | UnOp::RefMut)
-            && {
-                if let ExprKind::Field {
-                    expr: receiver,
-                    field,
-                } = &inner.kind
-                {
-                    if let ExprKind::Path(p) = &receiver.kind
-                        && p.segments.len() == 1
-                        && let verum_ast::ty::PathSegment::Name(ident) = &p.segments[0]
-                    {
-                        let type_name = ident.name.as_str();
-                        // Type-name shape: first letter uppercase + not a
-                        // local variable + registered as a TypeId OR has
-                        // qualified-name entries in the function table
-                        // (variants are registered under `Type.Variant`).
-                        let is_type = type_name
-                            .chars()
-                            .next()
-                            .is_some_and(|c| c.is_ascii_uppercase())
-                            && self.ctx.get_var_reg(type_name).is_err()
-                            && (self.type_name_to_id.contains_key(type_name)
-                                || self.ctx.has_functions_with_prefix(&format!(
-                                    "{}.",
-                                    type_name
-                                )));
-                        // Variant shape: the `Type.field` qualified name
-                        // resolves to a function with `variant_tag` set.
-                        // Const shape: the `Type.field` qualified name
-                        // resolves to a function with `is_const = true` —
-                        // this catches `&FileDesc.STDIN` etc. where STDIN
-                        // is an associated `const` (parses identically to
-                        // `&record.field`).  Pre-fix this hit the indis-
-                        // criminate RefField branch which called
-                        // `resolve_field_index("FileDesc", "STDIN")` →
-                        // garbage offset (1) → runtime panic `RefField:
-                        // field 1 (offset 8+8=16) exceeds object data
-                        // size 8` on the transparent-wrapper FileDesc
-                        // (single 8-byte Int payload).  Same class as
-                        // Task #25 (`&Signal.Kill` variant-ctor exclusion).
-                        let qualified = format!("{}.{}", type_name, field.name);
-                        let qualified_info = self.ctx.lookup_function(&qualified);
-                        let is_variant = qualified_info
-                            .as_ref()
-                            .and_then(|fi| fi.variant_tag)
-                            .is_some();
-                        let is_assoc_const = qualified_info
-                            .as_ref()
-                            .map(|fi| fi.is_const)
-                            .unwrap_or(false);
-                        is_type && (is_variant || is_assoc_const)
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                }
-            };
-
+        // A unit case denotes a constructed value even when its type was
+        // renamed at the mount. Borrow its temporary, never a field on the
+        // type qualifier. Lexical values still shadow the declaration.
         if matches!(op, UnOp::Ref | UnOp::RefMut)
-            && !inner_is_type_namespace_chain
+            && !self.is_declared_unit_constructor_value(inner)
             && let ExprKind::Field {
                 expr: receiver,
                 field,
@@ -14036,132 +13957,6 @@ impl VbcCodegen {
             }
         }
 
-        // ──────────────────────────────────────────────────────────
-        // **Phase 0a — chained `<TypeName>.<Variant>.<method>()` materialisation.**
-        //
-        // When the receiver is `Field { Path(TypeName), Variant }` whose
-        // qualified `<TypeName>.<Variant>` resolves to a 0-arg variant
-        // constructor, materialise the receiver via `MakeVariant` BEFORE
-        // any downstream branch attempts `compile_expr(Path(TypeName))`
-        // (the `field_writeback_target` block at line ~8142 was the
-        // structural offender — it called `compile_expr(base)` on the
-        // bare `Path(LogLevel)`, which `compile_simple_path` rejects
-        // because `LogLevel` is neither a local variable nor a
-        // well-known type-name in `is_type_name`).  Pinned by
-        // `core-tests/base/primitives/regression_test.vr::regression_chained_type_variant_method_pinned`.
-        if let ExprKind::Field { expr: base, field } = &receiver.kind
-            && let ExprKind::Path(ref base_path) = base.kind
-            && base_path.segments.len() == 1
-            && let PathSegment::Name(ref type_ident) = base_path.segments[0]
-            && type_ident
-                .name
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_ascii_uppercase())
-            && self.ctx.get_var_reg(type_ident.name.as_str()).is_err()
-        {
-            let type_name = type_ident.name.to_string();
-            let variant = field.name.to_string();
-            let qualified_verum = format!("{}.{}", type_name, variant);
-            let qualified_rust = format!("{}::{}", type_name, variant);
-            if let Some(func_info) = self
-                .ctx
-                .lookup_qualified_function(&qualified_verum)
-                .or_else(|| self.ctx.lookup_qualified_function(&qualified_rust))
-                .cloned()
-                && let Some(tag) = func_info.variant_tag
-                && func_info.param_count == 0
-            {
-                // Materialise the receiver as MakeVariant, then emit
-                // `CallM` for the trailing method.  Mirrors the path that
-                // `let x = TypeName.Variant; x.method()` would take.
-                let receiver_reg = self.ctx.alloc_temp();
-                self.emit_make_variant(receiver_reg, tag, 0, Some(type_name.as_str()));
-
-                // Compile arguments
-                let args_start = if !args.is_empty() {
-                    let mut arg_vals: Vec<Reg> = Vec::with_capacity(args.len());
-                    for arg in args.iter() {
-                        let v = self
-                            .compile_expr(arg)?
-                            .or_internal("chained TypeName.Variant arg has no value")?;
-                        arg_vals.push(v);
-                    }
-                    let first = self.ctx.registers.alloc_fresh();
-                    for _ in 1..args.len() {
-                        self.ctx.registers.alloc_fresh();
-                    }
-                    for (i, arg_val) in arg_vals.iter().enumerate() {
-                        let d = Reg(first.0 + i as u16);
-                        if *arg_val != d {
-                            self.ctx.emit(Instruction::Mov {
-                                dst: d,
-                                src: *arg_val,
-                            });
-                            self.ctx.free_temp(*arg_val);
-                        }
-                    }
-                    first
-                } else {
-                    Reg(0)
-                };
-
-                let dst = self.ctx.alloc_temp();
-                // **§G case 1 — qualify the `method_id`.**
-                //
-                // The receiver was materialised via `emit_make_variant`,
-                // which may demote to a legacy `MakeVariant` with a
-                // synthetic `type_id` carrying no recoverable type name.
-                // A BARE `method_id` (just `method.name`) then forces
-                // runtime dispatch to recover the receiver type from the
-                // heap header — which fails for the demoted form, so the
-                // dispatcher falls back to a first-suffix-wins bare scan
-                // and picks the WRONG type's same-named method
-                // (`SupervisionStrategy.OneForOne.description()` returned a
-                // sibling type's `description`). The receiver type is
-                // statically known here (`type_name`, the LEFT side of
-                // `Type.Variant`), so intern the QUALIFIED `Type.method`
-                // when that method exists — exactly as the let-bound
-                // Path-receiver and operator-method arms do. Do no harm:
-                // fall back to the bare name when no qualified method is
-                // registered.
-                let qualified_method = format!("{}.{}", type_name, method.name);
-                let method_id = if self.ctx.lookup_function(&qualified_method).is_some() {
-                    self.intern_string(&qualified_method)
-                } else {
-                    // The type IS known here — `qualified_method` was just
-                    // built from it. The bare name goes out only because
-                    // the function table has no entry for it YET: an impl
-                    // in a module compiled later, or a protocol default.
-                    // That makes this the registry-completeness half of
-                    // T0753, not the caller-discards-what-it-holds half
-                    // that `call_method_id` closed.
-                    //
-                    // Counted rather than fixed here, because the fix is
-                    // to populate the table before this question is asked
-                    // (T0640's "one shared entry point", T0723's AST
-                    // pre-pass) and that wants to know WHICH names it must
-                    // cover.
-                    crate::codegen::bare_method::record(
-                        &type_name.to_string(),
-                        method.name.as_str(),
-                    );
-                    self.intern_string(method.name.as_str())
-                };
-                self.ctx.emit(Instruction::CallM {
-                    dst,
-                    receiver: receiver_reg,
-                    method_id,
-                    args: crate::instruction::RegRange {
-                        start: args_start,
-                        count: args.len() as u8,
-                    },
-                });
-                self.ctx.free_temp(receiver_reg);
-                return Ok(Some(dst));
-            }
-        }
-
         if let Some(member) = self.default_static_member(receiver, method.name.as_str(), args.len())? {
             let (function, witnesses) = self.default_static_implementation(&member, method)?;
             self.ctx.pending_static_call_type_args = (!witnesses.is_empty()).then_some(witnesses);
@@ -15399,7 +15194,10 @@ impl VbcCodegen {
         let mut field_writeback_target = None;
         let receiver_start = self.ctx.instructions.len();
         let receiver_reg = match &receiver.kind {
-            ExprKind::Field { expr: base, field } => {
+            // Constructors have their own result declaration and no field
+            // to write back. Compile them in their own expression scope so
+            // their nominal type cannot become the method's return type.
+            ExprKind::Field { expr: base, field } if !receiver_is_constructor_value => {
                 self.ctx.stats.expressions_compiled += 1;
                 self.ctx.set_current_span(receiver.span);
                 self.compile_field_access(

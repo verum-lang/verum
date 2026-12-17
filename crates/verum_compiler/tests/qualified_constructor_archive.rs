@@ -298,12 +298,18 @@ fn a_mounted_case_does_not_expose_private_inherent_methods() {
         }"#;
     let archive = compile_provider(provider, "public fn probe()->Int {73}").unwrap();
     for eager in [false, true] {
-        for expression in [
-            "Scope.Singleton.rank()",
-            "{ let s: Scope = Scope.Request; s.rank() }",
-            "core.provider.Scope.Singleton.rank()",
+        let direct = "mount core.provider.Scope;";
+        let renamed = "mount core.provider.Scope as Lifetime;
+            type Scope is Request | Singleton;
+            implement Scope { public fn private_rank(&self) -> Int { 0 } }";
+        for (imports, expression) in [
+            (direct, "Scope.Singleton.rank()"),
+            (direct, "{ let s: Scope = Scope.Request; s.rank() }"),
+            (direct, "core.provider.Scope.Singleton.rank()"),
+            (renamed, "Lifetime.Singleton.rank()"),
+            (renamed, "{ let s: Lifetime = Lifetime.Request; s.rank() }"),
         ] {
-            let client = format!("mount core.provider.Scope; fn read() -> Int {{ {expression} }}");
+            let client = format!("{imports} fn read() -> Int {{ {expression} }}");
             let found = archive_errors(&mut archive_checker(&archive, eager), &client);
             assert!(found.is_empty(), "eager={eager}, {client}: {found:?}");
             let denied = client.replace(".rank()", ".private_rank()");

@@ -111,3 +111,47 @@ fn changed_tag_cannot_publish_a_different_case() {
         fn probe() -> Int { let value: Mark = Cold; 73 }").unwrap_err();
     assert!(reason.contains("variant"), "{reason}");
 }
+
+#[test]
+fn renamed_sum_case_is_a_borrowable_value_with_its_declared_tag() {
+    let alpha = provider("alpha", "module alpha; public type Mark is Cold | Warm;");
+    let beta = provider("beta", "module beta; public type Mark is Warm | Cold;");
+    for libs in [[&alpha, &beta], [&beta, &alpha]] {
+        let image = consumer(&libs, "module app;
+            mount alpha.Mark as Selected;
+            type Mark is Warm | Cold;
+            fn pick(x: &Selected) -> Int {
+                match *x { Selected.Warm => 73, _ => 0 }
+            }
+            fn probe() -> Int { pick(&Selected.Warm) }").unwrap();
+        assert_eq!(execute(image), 73);
+    }
+}
+
+#[test]
+fn renamed_case_implicit_self_uses_the_imported_method() {
+    let owner = Parser::new(r#"module alpha;
+        public type Scope is Request | Singleton;
+        implement Scope {
+            public fn label(&self) -> Text { "imported" }
+            public fn rank(&self) -> Int {
+                match self { Scope.Request => 10, Scope.Singleton => 71 }
+            }
+        }"#).parse_module().unwrap();
+    let client = Parser::new(r#"module app;
+        mount alpha.Scope as Lifetime;
+        type Scope is Singleton | Request;
+        implement Scope { fn rank(&self) -> Int { 2 } }
+        fn probe() -> Int {
+            assert_eq(Lifetime.Singleton.label(), "imported");
+            Lifetime.Singleton.rank() + Scope.Singleton.rank()
+        }"#)
+        .parse_module().unwrap();
+    for modules in [[&owner, &client], [&client, &owner]] {
+        let mut cg = VbcCodegen::with_config(CodegenConfig::new("app"));
+        cg.initialize();
+        cg.collect_unit_declarations(&modules).unwrap();
+        cg.compile_unit_items(&modules, ItemFailurePolicy::Strict).unwrap();
+        assert_eq!(execute(cg.finalize_module().unwrap()), 73);
+    }
+}

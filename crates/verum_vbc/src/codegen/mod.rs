@@ -2109,6 +2109,14 @@ impl VbcCodegen {
     /// `Maybe.Some` patterns are unchanged.
     pub(crate) fn resolve_variant_path_alias(&self, dotted: &str) -> String {
         if let Some((ty, variant)) = dotted.rsplit_once('.') {
+            // A renamed mount selects the declaring sum. Its unqualified
+            // target can name an unrelated local type in the caller.
+            if self.mounted_type_path(ty).is_some()
+                && let Some(sum) = self.declared_sum_descriptor(ty)
+                && let Some(owner) = self.type_declaration_identity(sum)
+            {
+                return format!("{owner}.{variant}");
+            }
             let resolved = self.resolve_type_alias(ty);
             if resolved != ty {
                 return format!("{}.{}", resolved, variant);
