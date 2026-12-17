@@ -262,3 +262,54 @@ fn associated_member_calls_use_their_declaring_protocol() {
     let error = compile(&ambiguous).expect_err("two declarations provide the same method");
     assert!(error.to_string().contains("ambiguous protocol method"), "{error}");
 }
+
+#[test]
+fn concrete_default_and_inherent_overload_retain_distinct_source_bodies() {
+    let definitions = r#"module receiver_defaults;
+        type Device is { n:Int };
+        type Pollable is protocol {
+            fn await_value(&self, amount: Int, limit: Int) -> Int;
+            fn poll(&self) -> Int { self.await_value(1, 2) }
+        };
+    "#;
+    let inherent = r#"implement Device {
+        fn await_value(&self, ticks: Int) -> Int { self.n + ticks }
+    }"#;
+    let implementation = r#"implement Pollable for Device {
+        fn await_value(&self, amount: Int, limit: Int) -> Int { self.n + amount + limit }
+    }"#;
+    for (first, second) in [(inherent, implementation), (implementation, inherent)] {
+        let source = format!(
+            "{definitions} {first} {second}
+        fn main() -> Int {{
+            let device = Device {{ n: 4 }};
+            device.poll() * 10 + device.await_value(5)
+        }}"
+        );
+        run(compile(&source).expect("selected nominal methods"), 79);
+        let bad = source.replace("self.await_value(1, 2)", "self.await_value(1, 2, 3)");
+        let error = compile(&bad).unwrap_err().to_string();
+        assert!(
+            error.contains("await_value") && error.contains("in inherited default"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn wrong_owner_or_static_sibling_cannot_satisfy_a_missing_instance_arity() {
+    let source = r#"module receiver_defaults;
+        type Device is { n:Int };
+        type Other is { n:Int };
+        implement Device {
+            fn await_value(&self, amount: Int) -> Int { self.n + amount }
+            fn await_value(a:Int,b:Int,c:Int)->Int { a + b + c }
+        }
+        implement Other {
+            fn await_value(&self, amount:Int, limit:Int) -> Int { self.n + amount + limit }
+        }
+        fn main() -> Int { Device { n:4 }.await_value(1,2) }
+    "#;
+    let error = compile(source).unwrap_err().to_string();
+    assert!(error.contains("await_value"), "{error}");
+}

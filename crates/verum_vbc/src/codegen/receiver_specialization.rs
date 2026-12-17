@@ -278,8 +278,15 @@ impl VbcCodegen {
         source: Option<&(verum_common::Text, verum_ast::Span)>,
     ) -> CodegenResult<Option<&FunctionInfo>> {
         let actual = receiver.map(pointee);
+        // A concrete self type need not distinguish siblings when their
+        // *arities* already differ. The registry retains such implementations
+        // under ordinal linkage, independently of the free-function arity keys.
+        // Keep a checked call site and a compatible primary authoritative.
+        let concrete_overload = source.is_none() && takes_receiver
+            && matches!(actual, Some(TypeRef::Concrete(_)))
+            && self.ctx.functions.get(family).is_some_and(|first| first.param_count != arity);
         let has_receiver_family = match actual {
-            Some(TypeRef::Concrete(_)) => !takes_receiver,
+            Some(TypeRef::Concrete(_)) => !takes_receiver || concrete_overload,
             Some(TypeRef::Instantiated { .. } | TypeRef::Array { .. } | TypeRef::Slice(_)) => true,
             _ => false,
         };
@@ -331,6 +338,21 @@ impl VbcCodegen {
             } else { self.declared_callable_descriptors.get(&candidate.id)
                 .and_then(|descriptor| descriptor.source_receiver.as_ref()) };
             candidates.push((candidate.id, candidate, pattern));
+        }
+        if concrete_overload {
+            let mut selected = None;
+            for (id, function, pattern) in candidates {
+                if pattern.map(pointee) != Some(actual) {
+                    continue;
+                }
+                if selected.is_some_and(|prior: &FunctionInfo| prior.id != id) {
+                    return Err(CodegenError::new(CodegenErrorKind::InvalidSourceSignature(
+                        format!("no unique implementation of {family} for {actual:?} at arity {arity}"),
+                    )));
+                }
+                selected = Some(function);
+            }
+            return Ok(selected);
         }
         select(family, actual, candidates.into_iter())
             .map_err(|message| CodegenError::new(CodegenErrorKind::InvalidSourceSignature(message)))
