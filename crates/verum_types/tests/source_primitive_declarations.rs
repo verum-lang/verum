@@ -218,3 +218,34 @@ fn a_cubical_path_binds_its_carrier_and_both_endpoints() {
         "mount example.types.Route; fn keep(p:Route<Int,Bool>(2,true))->Route<Int,Bool>(2,true){p}",
     );
 }
+
+#[test]
+fn imported_glue_resolves_the_relation_in_its_declaration_scope() {
+    let provider = "
+        public type I is @builtin_interval;
+        public type Rel<X, Y> is { forward: fn(X) -> Y, inverse: fn(Y) -> X };
+        public type Join<B>(face: I, fibre: fn(I) -> Type, evidence: fn(j: I) -> Rel<fibre(j), B>) is @builtin_glue;";
+    let consumer = "
+        mount example.types.I;
+        mount example.types.Join as Bound;
+        mount example.types.Rel as Actual;
+        type Rel<X, Y> is { forward: fn(X) -> Y, inverse: fn(Y) -> X };
+        fn take(i: I, t: fn(I) -> Type, e: fn(I) -> Actual<Int, Bool>, x: Bound<Bool>(i, t, e)) -> Bool {
+            @builtin_unglue(x)
+        }";
+    accepts(provider, consumer);
+    let found = errors(
+        provider,
+        &consumer.replace("Actual<Int, Bool>", "Rel<Int, Bool>"),
+    );
+    assert!(
+        found.iter().any(|e| e.contains("@builtin_glue")),
+        "{found:?}"
+    );
+
+    let found = errors(&provider.replace("Rel<fibre(j), B>", "Bool"), consumer);
+    assert!(
+        found.iter().any(|e| e.contains("@builtin_glue")),
+        "invalid declaration: {found:?}"
+    );
+}

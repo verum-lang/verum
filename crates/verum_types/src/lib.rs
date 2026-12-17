@@ -2023,10 +2023,10 @@ pub enum TypeError {
         span: verum_ast::Span,
     },
 
-    /// The kernel path family must retain its carrier and both endpoint domains,
-    /// including when reached through a lazy import.
+    /// Preserve failures in cubical declaration telescopes, including
+    /// when a type is reached through a lazy import.
     #[error("{message}")]
-    InvalidCubicalPathDeclaration {
+    InvalidCubicalDeclaration {
         message: Text,
         span: verum_ast::Span,
     },
@@ -2272,7 +2272,7 @@ impl TypeError {
             AsmOutputNotLvalue { span } => *span,
             AnalysisCancelled | RecursionLimit(_) | Other(_) | OtherWithCode { .. } => verum_ast::span::Span::dummy(),
             OtherWithCodeSpanned { span, .. } => *span,
-            SourceRegistration { span, .. } | UniverseBinding { span, .. } | InvalidCubicalPathDeclaration { span, .. }
+            SourceRegistration { span, .. } | UniverseBinding { span, .. } | InvalidCubicalDeclaration { span, .. }
             | UnknownRecordOrigin { span } | SharedReferenceWrite { span } => *span,
             DependentReceiverMutation { mutation, .. } => *mutation,
             PositivityViolation { span, .. } => *span,
@@ -2289,7 +2289,7 @@ impl TypeError {
     pub fn is_soundness_critical(&self) -> bool {
         matches!(self, TypeError::PositivityViolation { .. } | TypeError::UniverseBinding { .. }
             | TypeError::SourceRegistration { .. }
-            | TypeError::InvalidCubicalPathDeclaration { .. }
+            | TypeError::InvalidCubicalDeclaration { .. }
             | TypeError::DependentReceiverMutation { .. } | TypeError::SharedReferenceWrite { .. } | TypeError::UnknownRecordOrigin { .. })
     }
 
@@ -3547,7 +3547,7 @@ impl TypeError {
                 builder.build()
             }
 
-            InvalidCubicalPathDeclaration { message, span } => {
+            InvalidCubicalDeclaration { message, span } => {
                 let mut builder = DiagnosticBuilder::error().code("E405").message(message.as_str());
                 if let Some(position) = convert_span(*span) {
                     builder = builder.span(position);

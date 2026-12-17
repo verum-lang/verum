@@ -277,8 +277,8 @@ impl From<TypeError> for VerumError {
             error @ (TypeError::DependentReceiverMutation { .. } | TypeError::SharedReferenceWrite { .. } | TypeError::UnknownRecordOrigin { .. }) => VerumError::Other {
                 message: error.to_string().into(),
             },
-            TypeError::InvalidCubicalPathDeclaration { message, span } => VerumError::Other {
-                message: format!("invalid cubical path declaration at {span}: {message}").into(),
+            TypeError::InvalidCubicalDeclaration { message, span } => VerumError::Other {
+                message: format!("invalid cubical declaration at {span}: {message}").into(),
             },
             TypeError::SourceRegistration { message, span } => VerumError::Other {
                 message: format!("{message} at {span}").into(),

@@ -67,6 +67,8 @@ use verum_modules::{ModulePath, ModuleRegistry, NameResolver, resolver::NameKind
 #[derive(Clone, Copy)]
 pub(super) enum ApplicationForm {
     Expanded,
+    /// Only the immediate head of a value application can omit its indices.
+    DependentHead,
     Nominal,
     DeclaredSum,
 }
@@ -1194,7 +1196,23 @@ fn substitute_refinement_binder(
         // Select the declaration before resolving arguments can enter another
         // declaration. Keep recursive argument elaboration separate from the
         // telescope/substitution workspace used only after its children return.
-        let (base_ty, parameter_key) = self.elaborate_generic_base(base)?;
+        let (base_ty, mut parameter_key) = self.elaborate_generic_base(base)?;
+        // A renamed mount can be published as a flat reference to the
+        // completed declaration. It has no type parameters of its own.
+        if let Some(local) = &parameter_key
+            && self.explicit_imports.contains(local.as_str())
+            && let Type::Named { path, args } = &base_ty
+            && args.is_empty()
+        {
+            let owner = self.path_to_string(path);
+            if owner != *local
+                && self.source_type_registration.is_completed(&owner)
+                && self.ctx.resolve_alias(&owner).is_some()
+            {
+                self.require_source_dependencies(&owner, base.span)?;
+                parameter_key = Some(owner);
+            }
+        }
         let source_arguments = elaborated.is_none();
         let type_args = match elaborated {
             Some(arguments) => arguments,
@@ -1490,8 +1508,16 @@ fn substitute_refinement_binder(
                 });
             }
             if let Some(expanded) = self.unifier.expand_alias_head(key, &type_args) {
-                return expanded.try_apply_subst(&argument_scope).map_err(|msg|
-                    TypeError::OtherWithCodeSpanned { code: "E407".into(), msg, span: ast_ty.span });
+                let applied = expanded.try_apply_subst(&argument_scope).map_err(|msg|
+                    TypeError::OtherWithCodeSpanned { code: "E407".into(), msg, span: ast_ty.span })?;
+                if !matches!(form, ApplicationForm::DependentHead) && Self::glue_signature(&applied).is_some() {
+                    return Err(TypeError::OtherWithCodeSpanned {
+                        code: "E405".into(),
+                        msg: "@builtin_glue requires face, family and equivalence arguments".into(),
+                        span: ast_ty.span,
+                    });
+                }
+                return Ok(applied);
             }
         }
 

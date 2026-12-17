@@ -163,6 +163,72 @@ fn cubical_elimination_rejects_forged_values_and_invalid_arity() {
 }
 
 #[test]
+fn glue_equivalence_family_uses_its_own_bound_point_and_carrier() {
+    let declaration = |codomain: &str| {
+        format!(
+            "type I is @builtin_interval;
+             type Rel<X, Y> is {{ forward: fn(X) -> Y, inverse: fn(Y) -> X }};
+             type Join<B>(face: I, fibre: fn(I) -> Type, evidence: fn(j: I) -> {codomain}) is @builtin_glue;"
+        )
+    };
+    let valid = declaration("Rel<fibre(j), B>");
+    let found = errors(&valid);
+    assert!(found.is_empty(), "{found:?}");
+    for codomain in [
+        "Bool",
+        "UnboundRelation<fibre(j), B>",
+        "Rel<Int, B>",
+        "Rel<fibre(face), B>",
+        "Rel<other(j), B>",
+        "Rel<fibre(j), Bool>",
+        "Rel<B, fibre(j)>",
+    ] {
+        let found = errors(&declaration(codomain));
+        assert!(
+            found
+                .iter()
+                .any(|e| e.contains("InvalidCubicalDeclaration") && e.contains("@builtin_glue")),
+            "{codomain} {found:?}"
+        );
+    }
+}
+
+#[test]
+fn glue_application_checks_the_shapes_of_preceding_value_arguments() {
+    // Domain checks do not establish that an arbitrary family is constant
+    // or discharge the kernel obligation for an actual equivalence.
+    let valid = "type I is @builtin_interval;
+        type Rel<X, Y> is { forward: fn(X) -> Y, inverse: fn(Y) -> X };
+        type Other<X, Y> is { forward: fn(X) -> Y, inverse: fn(Y) -> X };
+        type Join<B>(face: I, fibre: fn(I) -> Type, evidence: fn(j: I) -> Rel<fibre(j), B>) is @builtin_glue;
+        fn take(i: I, t: fn(I) -> Type, e: fn(I) -> Rel<Int, Bool>, x: Join<Bool>(i, t, e)) -> Bool { @builtin_unglue(x) }";
+    let found = errors(valid);
+    assert!(found.is_empty(), "{found:?}");
+    for (original, replacement) in [
+        ("i: I", "i: Int"),
+        ("t: fn(I) -> Type", "t: fn(Int) -> Type"),
+        ("t: fn(I) -> Type", "t: fn(I) -> Int"),
+        (", e: fn(I)", ", e: fn(Int)"),
+        ("e: fn(I) -> Rel", "e: async fn(I) -> Rel"),
+        ("t: fn(I) -> Type", "t: async fn(I) -> Type"),
+        ("Join<Bool>(i, t, e)", "Join<Bool>"),
+        ("Rel<Int, Bool>", "Bool"),
+        ("Rel<Int, Bool>", "Other<Int, Bool>"),
+        ("i, t, e", "i, e, t"),
+        ("i, t, e", "i, t, unknown_e"),
+    ] {
+        assert_eq!(valid.matches(original).count(), 1, "{original}");
+        let found = errors(&valid.replace(original, replacement));
+        assert!(
+            found.iter().any(|e| e.contains("E405")),
+            "{replacement} {found:?}"
+        );
+    }
+    let found = errors(&valid.replace("Rel<Int, Bool>", "Rel<Int, Int>"));
+    assert!(found.iter().any(|e| e.contains("Mismatch")), "{found:?}");
+}
+
+#[test]
 fn cubical_elimination_preserves_the_declared_carrier() {
     let primitive = r#"
 type I is @builtin_interval;

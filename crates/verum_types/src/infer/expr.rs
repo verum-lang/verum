@@ -12687,17 +12687,12 @@ impl TypeChecker {
             // never by the result requested by its caller. This does not
             // discharge the kernel's outstanding boundary obligations.
             "builtin_unglue" => {
-                use verum_ast::ty::CubicalTypePrimitive;
                 let [argument] = args.as_slice() else {
                     return Err(TypeError::wrong_arg_count("@builtin_unglue".into(), 1, args.len(), expr.span));
                 };
                 let value = self.synth_expr(argument)?;
                 let domain = self.unifier.apply(&value.ty);
-                if let Type::Named { path, args } = &domain
-                    && let Some(marker) = path.as_ident()
-                    && CubicalTypePrimitive::from_marker(&marker.name) == Some(CubicalTypePrimitive::Glue)
-                    && let [carrier] = args.as_slice()
-                {
+                if let Some((carrier, _)) = Self::glue_signature(&domain) {
                     carrier.clone()
                 } else {
                     return Err(TypeError::OtherWithCodeSpanned {

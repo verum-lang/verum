@@ -128,7 +128,11 @@ impl TypeChecker {
         for index in value_args {
             self.check_record_index_expression(index)?;
         }
-        let carrier = self.ast_to_type(carrier)?;
+        let carrier = self.ast_to_type_with_form(carrier, ApplicationForm::DependentHead)?;
+        // Validate only a selected primitive, including renamed aliases.
+        if let Some((base, relation)) = Self::glue_signature(&carrier) {
+            self.check_glue_indices(base, relation, value_args, ast_ty.span)?;
+        }
         if carrier.contains_record_field() {
             return Err(TypeError::UniverseBinding {
                 message:
@@ -138,6 +142,63 @@ impl TypeChecker {
             });
         }
         Ok(carrier)
+    }
+
+    pub(super) fn glue_signature(ty: &Type) -> Option<(&Type, &Text)> {
+        use verum_ast::ty::CubicalTypePrimitive;
+        if let Type::Named { path, args } = ty
+            && path.as_ident().and_then(|id| CubicalTypePrimitive::from_marker(&id.name)) == Some(CubicalTypePrimitive::Glue)
+            && let [base, Type::TypeConstructor { name, arity: 2, .. }] = args.as_slice()
+        {
+            Some((base, name))
+        } else {
+            None
+        }
+    }
+
+    fn check_glue_indices(&mut self, base: &Type, relation: &Text, args: &[Expr], span: Span) -> Result<()> {
+        let malformed = |span| TypeError::OtherWithCodeSpanned {
+            code: "E405".into(),
+            msg: "@builtin_glue expects an interval, a type family and an equivalence family to its carrier".into(),
+            span,
+        };
+        let [face, family, equivalence] = args else { return Err(malformed(span)) };
+        let face_ty = self.index_expression(face)?.type_of();
+        if !self.types_equivalent(&face_ty, &Type::Interval) {
+            return Err(malformed(face.span));
+        }
+        for (index, parameter) in [family, equivalence].into_iter().enumerate() {
+            let signature = self.index_expression(parameter)?.type_of();
+            use crate::computational_properties::PropertyRequirement;
+            let Type::Function { params, return_type, contexts, property_requirement, properties, .. } = signature
+                else { return Err(malformed(parameter.span)) };
+            if contexts.is_some()
+                || !PropertyRequirement::source_callable(false).satisfied_by(&property_requirement, properties.as_ref())
+                || !matches!(params.as_slice(), [domain] if self.types_equivalent(domain, &Type::Interval))
+            {
+                return Err(malformed(parameter.span));
+            }
+            if index == 0 {
+                if !matches!(*return_type, Type::Universe { .. }) {
+                    return Err(malformed(parameter.span));
+                }
+            } else {
+                let Some((owner, [_, output])) = self.conversion_nominal_head(&return_type) else {
+                    return Err(malformed(parameter.span));
+                };
+                if &owner != relation {
+                    return Err(malformed(parameter.span));
+                }
+                if !self.types_equivalent(output, base) {
+                    return Err(TypeError::Mismatch {
+                        expected: base.to_text(),
+                        actual: output.to_text(),
+                        span: parameter.span,
+                    });
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn elaborate_refinement_type(&mut self, ast_ty: &verum_ast::Type, form: ApplicationForm) -> Result<Type> {
