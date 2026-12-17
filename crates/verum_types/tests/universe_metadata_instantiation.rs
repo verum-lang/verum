@@ -253,7 +253,13 @@ fn metadata_replays_callable_universe_bounds_at_actual_calls() {
         false,
     );
     assert!(
-        strict.iter().any(|error| error.contains("async fn")),
+        strict.iter().any(|error| {
+            error.contains("E400")
+                && error.as_str().split_once("', found '").is_some_and(|(expected, actual)| {
+                    expected.ends_with("[bound: excludes {Async}; observed: unknown]")
+                        && actual.contains("[bound: unrestricted; observed: unknown]")
+                })
+        }),
         "unknown imported body acquired a NonAsync guarantee: {strict:?}"
     );
 }
