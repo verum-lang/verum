@@ -1634,3 +1634,54 @@ fn recursive_operand_requires_a_complete_unique_register_and_joined_slot_proof()
         }
     }
 }
+
+#[test]
+fn t5428_float_conversions_preserve_only_independent_argument_demands() {
+    use verum_vbc::instruction::ArithSubOpcode as Arithmetic;
+    let source = "fn read(owner: Int, scalar: Int) -> Int { scalar }";
+    let ast = verum_fast_parser::Parser::new(source)
+        .parse_module()
+        .unwrap();
+    let mut module = verum_vbc::codegen::VbcCodegen::new()
+        .compile_module(&ast)
+        .unwrap();
+    let id = module.find_function_by_name("read").unwrap();
+    let calls = Map::from_iter([(id.0, List::new())]);
+    let mut observe = |op| {
+        let f = &mut module.functions[id.0 as usize];
+        f.register_count = 4;
+        f.instructions = Some(vec![
+            op,
+            I::GetF {
+                dst: Reg(3),
+                obj: Reg(0),
+                field_idx: 0,
+            },
+            I::Ret { value: Reg(3) },
+        ]);
+        Analysis::new(&module, &calls, &Map::new())
+            .body(id)
+            .parameter_uses
+    };
+    for kind in [
+        Arithmetic::FptruncF,
+        Arithmetic::FpextF,
+        Arithmetic::F32ToBits,
+        Arithmetic::F32FromBits,
+        Arithmetic::F64ToBits,
+        Arithmetic::F64FromBits,
+    ] {
+        let convert = |operands| I::ArithExtended {
+            sub_op: kind.to_byte(),
+            operands,
+        };
+        assert_eq!(observe(convert(vec![2, 1])).as_slice(), [1, 8]);
+        assert_eq!(observe(convert(vec![2, 0])).as_slice(), [9, 0]);
+        assert_eq!(observe(convert(vec![0, 1])).as_slice(), [0, 8]);
+        for invalid in [vec![2], vec![2, 1, 0], vec![2, 4], vec![4, 1]] {
+            assert!(observe(convert(invalid)).is_empty());
+        }
+    }
+    assert_eq!(observe(I::DebugPrint { value: Reg(1) }).as_slice(), [1, 8]);
+    assert_eq!(observe(I::DebugPrint { value: Reg(0) }).as_slice(), [9, 0]);
+}

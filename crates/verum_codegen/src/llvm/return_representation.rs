@@ -1024,6 +1024,27 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                 I::TypeResource { dst, .. } | I::TypeIdentity { dst, .. } | I::TypeLayout { dst, .. } => {
                     write = Some((*dst, R::Value));
                 }
+                I::DebugPrint { value } => use_input(*value, 8, &state),
+                I::ArithExtended { sub_op, operands } if matches!(
+                    verum_vbc::instruction::ArithSubOpcode::from_byte(*sub_op),
+                    Some(verum_vbc::instruction::ArithSubOpcode::FptruncF
+                        | verum_vbc::instruction::ArithSubOpcode::FpextF
+                        | verum_vbc::instruction::ArithSubOpcode::F32ToBits
+                        | verum_vbc::instruction::ArithSubOpcode::F32FromBits
+                        | verum_vbc::instruction::ArithSubOpcode::F64ToBits
+                        | verum_vbc::instruction::ArithSubOpcode::F64FromBits)
+                ) => {
+                    // Only a complete pair proves a unary scalar operation.
+                    // Keep other argument origins live across conversions.
+                    let Ok([dst, src]) = super::instruction::exact_operand_registers(operands) else {
+                        return BodyFacts::unknown(instructions.len());
+                    };
+                    if dst.0 >= fd.register_count || src.0 >= fd.register_count {
+                        return BodyFacts::unknown(instructions.len());
+                    }
+                    use_input(src, 8, &state);
+                    write = Some((dst, R::Value));
+                }
                 I::Exp10 { dst, src, .. } | I::ScalarBitcast { dst, src, .. } |
                 I::Not { dst, src } | I::CvtToI { dst, src }
                 | I::UnaryI { dst, src, .. } | I::UnaryF { dst, src, .. } => {
@@ -2688,6 +2709,17 @@ pub(super) fn apply<'ctx>(
         if !analysis.cache.contains_key(&id) { analysis.emitted_body(id); }
     }
     analysis.finish_recursive_inputs();
+    if !authority.list_slots.is_empty() {
+        // A callee that exclusively consumes a place needs the address
+        // unchanged. Unknown, mixed and truncated inputs prove no ABI.
+        for (&id, facts) in &analysis.cache {
+            for (index, &demand) in facts.parameter_uses.iter().enumerate() {
+                if demand == 2 {
+                    record_loads.places.insert((id, index));
+                }
+            }
+        }
+    }
     let foreign_operands = foreign_records::plan(sites, calls, &analysis.cache);
     let field_arguments = field_arguments::plan(context, &mut analysis, sites, calls);
     let mut refined = Map::new();
@@ -2851,7 +2883,7 @@ pub(super) fn apply<'ctx>(
             };
             // Competing conversions are not interchangeable. Check the
             // original word immediately before committing the replacement.
-            let record_input = index == 0 && !indexed
+            let record_input = (index == 0 || !authority.list_slots.is_empty()) && !indexed
                 && instruction.get_operand(index).and_then(|op| op.value()) == Some(value);
             if !instruction.set_operand(index, adapted) {
                 return Err(LlvmLoweringError::internal(
@@ -2859,7 +2891,7 @@ pub(super) fn apply<'ctx>(
                 ));
             }
             if record_input {
-                record_loads.0.insert(instruction, (value, adapted));
+                record_loads.operands.insert((instruction, index), (value, adapted));
             }
         } else {
             let replacement = loaded.as_instruction_value().ok_or_else(|| {
@@ -2872,35 +2904,55 @@ pub(super) fn apply<'ctx>(
     Ok(())
 }
 
-/// The first operand of a mutable record call can start as the address
+/// A mutable record or List argument can start as the address
 /// of a private local. Only the non-indexed load actually installed by
 /// this pass proves the object word at that same call.
 #[derive(Default)]
-pub(in crate::llvm) struct RecordLoads<'ctx>(
-    Map<
-        verum_llvm::values::InstructionValue<'ctx>,
+pub(in crate::llvm) struct RecordLoads<'ctx> {
+    places: Set<(u32, usize)>,
+    operands: Map<
+        (verum_llvm::values::InstructionValue<'ctx>, u32),
         (
             verum_llvm::values::BasicValueEnum<'ctx>,
             verum_llvm::values::BasicValueEnum<'ctx>,
         ),
     >,
-);
+}
 
 impl<'ctx> RecordLoads<'ctx> {
     pub(in crate::llvm) fn matches(&self, edge: &NativeCallReceipt<'ctx>, register: Reg) -> bool {
+        self.matches_at(edge, 0, register)
+    }
+
+    pub(in crate::llvm) fn proves_argument(
+        &self, edge: &NativeCallReceipt<'ctx>, target: u32, index: usize, register: Reg,
+    ) -> bool {
+        if !self.places.contains(&(target, index)) {
+            return self.matches_at(edge, index, register);
+        }
         use verum_llvm::values::{AsValueRef, InstructionValue};
-        let Some(arg) = edge.arguments.first() else {
+        let Some(arg) = edge.arguments.get(index) else { return false; };
+        // SAFETY: this is a live, sealed call after operand adaptation.
+        let call = unsafe { InstructionValue::new(edge.call.as_value_ref()) };
+        arg.carrier_register() == Some(register)
+            && call.get_operand(index as u32).and_then(|op| op.value())
+                .is_some_and(|word| word.as_value_ref() == arg.value.as_value_ref())
+    }
+
+    fn matches_at(&self, edge: &NativeCallReceipt<'ctx>, index: usize, register: Reg) -> bool {
+        use verum_llvm::values::{AsValueRef, InstructionValue};
+        let Some(arg) = edge.arguments.get(index) else {
             return false;
         };
         // SAFETY: the edge was resolved from the live, sealed caller. This
         // pass only changed the operand and did not replace the call.
         let call = unsafe { InstructionValue::new(edge.call.as_value_ref()) };
-        let Some(&(before, after)) = self.0.get(&call) else {
+        let Some(&(before, after)) = self.operands.get(&(call, index as u32)) else {
             return false;
         };
         arg.carrier_register() == Some(register)
             && arg.value.as_value_ref() == before.as_value_ref()
-            && call.get_operand(0).and_then(|operand| operand.value()) == Some(after)
+            && call.get_operand(index as u32).and_then(|operand| operand.value()) == Some(after)
     }
 }
 

@@ -11214,7 +11214,7 @@ fn type_uses_cell_address(ty: &TypeRef) -> bool {
 /// Reference-cell provenance is applied before ABI coercion and recorded against
 /// the actual emitted operand. No method spelling supplies layout authority.
 fn declared_call_arguments<'ctx>(
-    ctx: &FunctionContext<'_, 'ctx>,
+    ctx: &mut FunctionContext<'_, 'ctx>,
     function: FunctionValue<'ctx>,
     declaration: &verum_vbc::module::FunctionDescriptor,
     arguments: &verum_vbc::instruction::RegRange,
@@ -11238,6 +11238,7 @@ fn declared_call_arguments<'ctx>(
         // The slot remains intact. Sealed caller and callee edges are checked
         // before accepting the native module.
         let register = ctx.array_storage.list_argument(ctx.current_vbc_instr_idx(), index, register);
+        ctx.require_list_slot_argument(declaration, index, register)?;
         let mut value = ctx.get_register(register.0)?;
         let mut view = ArgumentView::Register(register.0);
         if parameter_uses_cell_address(declaration, index) {

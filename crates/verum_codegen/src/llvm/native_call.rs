@@ -241,6 +241,7 @@ pub(crate) struct NativeCallAuthority<'ctx> {
         verum_common::Set<super::vbc_lowering::instruction_flow::copied_arrays::Read>,
         verum_common::Set<(usize, verum_vbc::Reg)>,
         Map<usize, (verum_vbc::Reg, verum_vbc::FunctionId)>)>,
+    pub(super) list_slots: List<(Text, u32, Map<(usize, usize), verum_vbc::Reg>)>,
     list_uses: List<(Text, u32,
         verum_common::Set<super::vbc_lowering::instruction_flow::byte_lists::Obligation>)>,
     receipt_count: usize,
@@ -367,6 +368,7 @@ impl<'ctx> NativeCallAuthority<'ctx> {
         self.field_copies.clear();
         self.byte_reads.clear();
         self.byte_copies.clear();
+        self.list_slots.clear();
         self.list_uses.clear();
         self.next_instance = 0;
         self.receipt_count = 0;

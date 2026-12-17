@@ -48,6 +48,146 @@ fn byte_list<'a>(module: &VbcModule, formal: &'a TypeRef) -> Option<&'a TypeRef>
     canonical.then_some(value)
 }
 
+impl crate::llvm::FunctionContext<'_, '_> {
+    /// A slot marker cannot authorize any load. It only obliges the late
+    /// reference pass to prove the selected representation of this operand.
+    pub(in crate::llvm) fn require_list_slot_argument(
+        &mut self,
+        target: &FunctionDescriptor,
+        index: usize,
+        register: Reg,
+    ) -> crate::llvm::Result<()> {
+        if !self.is_ref_param_register(register.0) {
+            return Ok(());
+        }
+        let Some(module) = self.vbc_module() else {
+            return Ok(());
+        };
+        let Some(param) = target.params.get(index) else {
+            return Ok(());
+        };
+        let Some(owner) = byte_list(module, &param.type_ref) else {
+            return Ok(());
+        };
+        // Only the loaded, declared object uses this ABI. A bootstrap
+        // carrier and an explicit address parameter cannot establish it.
+        if owner != &param.type_ref
+            || owner
+                .base_type_id()
+                .and_then(|id| module.get_type(id))
+                .is_none()
+        {
+            return Ok(());
+        }
+        let pc = self.current_vbc_instr_idx();
+        let declared = target
+            .semantic_parameter_types()
+            .and_then(|params| params.get(index));
+        let exclusive = matches!(declared,
+            Some(Some(TypeRef::Reference {
+                inner, mutability: verum_vbc::types::Mutability::Mutable,
+                tier: CbgrTier::Tier0,
+            })) if inner.as_ref() == owner
+        );
+        if !exclusive
+            || self
+                .array_storage
+                .list_slots
+                .insert((pc, index), register)
+                .is_some()
+        {
+            return Err(LlvmLoweringError::UnprovenArrayStorage(format!(
+                "mutable List slot at VBC instruction {pc} has no unique exclusive parameter {index}"
+            ).into()));
+        }
+        Ok(())
+    }
+}
+
+impl<'ctx> NativeCallAuthority<'ctx> {
+    pub(in crate::llvm) fn require_list_slots(
+        &mut self,
+        function: FunctionValue<'ctx>,
+        slots: Map<(usize, usize), Reg>,
+    ) {
+        if !slots.is_empty() {
+            self.list_slots.push((
+                function.get_name().to_string_lossy().as_ref().into(),
+                self.next_instance,
+                slots,
+            ));
+        }
+    }
+
+    /// Keep these obligations outside the bounded observation tables.
+    /// A dropped receipt, replaced function or truncated analysis must not
+    /// let an unproved slot escape into an object-consuming callee.
+    pub(in crate::llvm) fn verify_list_slots(
+        &self,
+        calls: &Map<u32, List<(u32, NativeCallReceipt<'ctx>)>>,
+        loads: &crate::llvm::return_representation::RecordLoads<'ctx>,
+    ) -> crate::llvm::Result<()> {
+        if self.list_slots.is_empty() {
+            return Ok(());
+        }
+        // complete_list_inputs can replace the register carrier. Only the
+        // exact operand already proved by verify_list_uses can take that path.
+        let mut supplied = Set::new();
+        for (_, id, uses) in &self.list_uses {
+            for item in uses {
+                if let Obligation::Forward {
+                    pc,
+                    index,
+                    source,
+                    carrier,
+                } = *item
+                {
+                    supplied.insert((*id, pc, index, source, carrier));
+                }
+            }
+        }
+        for (name, id, slots) in &self.list_slots {
+            let fail = |pc, index| {
+                LlvmLoweringError::UnprovenArrayStorage(format!(
+                "{name} at VBC instruction {pc}: mutable List slot has no proved object argument {index}"
+            ).into())
+            };
+            let mut edges = Map::new();
+            if self
+                .bodies
+                .get(name)
+                .is_some_and(|body| body.instance == *id)
+            {
+                for edge in calls.get(id).into_iter().flatten() {
+                    edges
+                        .entry(edge.1.instruction)
+                        .and_modify(|unique| *unique = None)
+                        .or_insert(Some(edge));
+                }
+            }
+            for (&(pc, index), &source) in slots {
+                let (target, receipt) = edges
+                    .get(&pc)
+                    .copied()
+                    .flatten()
+                    .ok_or_else(|| fail(pc, index))?;
+                let argument = receipt
+                    .arguments
+                    .get(index)
+                    .ok_or_else(|| fail(pc, index))?;
+                let carrier = argument.carrier_register().ok_or_else(|| fail(pc, index))?;
+                if carrier != source {
+                    if !supplied.contains(&(*id, pc, index, source, carrier)) {
+                        return Err(fail(pc, index));
+                    }
+                } else if !loads.proves_argument(receipt, *target, index, source) {
+                    return Err(fail(pc, index));
+                }
+            }
+        }
+        Ok(())
+    }
+}
 /// The physical descriptor may erase a reference around a heap
 /// object. Require the retained semantic mode and the same closed owner.
 fn shared_formal(

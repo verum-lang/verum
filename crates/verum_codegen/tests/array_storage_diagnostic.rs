@@ -1524,3 +1524,255 @@ fn a_missing_next_method_cannot_turn_a_loop_into_an_empty_sequence() {
         assert!(detail.contains(expected), "{detail}");
     }
 }
+
+/// No packed array or other caller may be needed to establish the object
+/// convention. A selected method reads its receiver fields from the object.
+fn standalone_byte_loan() -> VbcModule {
+    image(
+        r#"module core.collections.list;
+        public type List<T> is { public len: Int };
+        implement<T> List<T> {
+            public fn append_byte(&mut self, byte: T) { self.len = self.len + 1; }
+        }
+        fn write_fixed(out: &mut List<Byte>, value: UInt32) {
+            print(11);
+            out.append_byte((value & 255) as Byte);
+        }
+        fn write_float(out: &mut List<Byte>, value: Float) {
+            print(10);
+            write_fixed(out, @intrinsic("f32_to_bits", value as Float32) as UInt32);
+        }
+        fn main() -> Int {
+            let mut b: List<Byte> = List.new();
+            print(9);
+            write_float(&mut b, 1.0);
+            write_float(&mut b, 1.25);
+            b.len()
+        }"#,
+    )
+}
+
+/// Follow the selected call operand in the final IR. The one approved load
+/// must read the original owner's cell. A raw address passed through
+/// temporaries, a different stack slot and a second dereference all fail.
+fn assert_list_arguments(image: &VbcModule, selected: &str, index: u32, expected: usize) {
+    use verum_codegen::llvm::verum_llvm::values::{
+        BasicValue, CallSiteValue, InstructionOpcode as Op,
+    };
+    let context = Context::create();
+    let mut lowering = VbcToLlvmLowering::new(
+        &context,
+        LoweringConfig::debug("byte_arguments").with_debug_info(false),
+    );
+    lowering.lower_module(image).unwrap();
+    lowering.verify().unwrap();
+    let module = lowering.module();
+    let main = module.get_function("verum_main").unwrap();
+    let target = module.get_function(selected).unwrap();
+    let mut calls = 0;
+    let mut address = None;
+    for block in main.get_basic_blocks() {
+        for op in block.get_instructions() {
+            if op.get_opcode() == Op::PtrToInt
+                && let Some(ptr) = op.get_operand(0).and_then(|operand| operand.value())
+            {
+                if ptr
+                    .as_instruction_value()
+                    .is_some_and(|inst| inst.get_opcode() == Op::Alloca)
+                {
+                    address = Some(ptr);
+                }
+            }
+            if op.get_opcode() != Op::Call
+                || CallSiteValue::try_from(op).unwrap().get_called_fn_value() != Some(target)
+            {
+                continue;
+            }
+            let load = op
+                .get_operand(index)
+                .unwrap()
+                .value()
+                .unwrap()
+                .as_instruction_value()
+                .unwrap();
+            assert_eq!(load.get_opcode(), Op::Load);
+            let owner = address.expect("local list slot");
+            let input = load.get_operand(0).unwrap().value().unwrap();
+            if input != owner {
+                let cast = input.as_instruction_value().unwrap();
+                assert_eq!(cast.get_opcode(), Op::IntToPtr);
+                let mut word = cast.get_operand(0).unwrap().value().unwrap();
+                loop {
+                    let producer = word.as_instruction_value().unwrap();
+                    if producer.get_opcode() == Op::PtrToInt {
+                        assert_eq!(producer.get_operand(0).unwrap().value().unwrap(), owner);
+                        break;
+                    }
+                    assert_eq!(producer.get_opcode(), Op::Load);
+                    let cell = producer.get_operand(0).unwrap().value().unwrap();
+                    assert_eq!(
+                        cell.as_instruction_value().unwrap().get_opcode(),
+                        Op::Alloca
+                    );
+                    assert_ne!(cell, owner, "double load through List storage");
+                    let store = std::iter::successors(producer.get_previous_instruction(), |i| {
+                        i.get_previous_instruction()
+                    })
+                    .find(|i| {
+                        i.get_opcode() == Op::Store
+                            && i.get_operand(1).and_then(|o| o.value()) == Some(cell)
+                    })
+                    .expect("the call temporary must be initialized in its block");
+                    word = store.get_operand(0).unwrap().value().unwrap();
+                }
+            }
+            calls += 1;
+        }
+    }
+    assert_eq!(calls, expected);
+}
+
+#[test]
+fn t5428_standalone_list_passes_the_owner_word_at_both_calls() {
+    assert_list_arguments(
+        &standalone_byte_loan(),
+        "core.collections.list.write_float",
+        0,
+        2,
+    );
+}
+
+#[test]
+fn t5428_byte_only_forwarding_does_not_add_a_second_load() {
+    let simple = image(
+        r#"module core.collections.list;
+        public type List<T> is { public len: Int };
+        implement<T> List<T> {
+            public fn append_byte(&mut self, byte: T) { self.len = self.len + 1; }
+        }
+        fn append(out: &mut List<Byte>, value: Byte) {
+            out.append_byte(value);
+        }
+        fn forward_byte(out: &mut List<Byte>, value: Byte) {
+            append(out, value);
+        }
+        fn main() -> Int {
+            let mut b: List<Byte> = List.new();
+            forward_byte(&mut b, 42 as Byte);
+            assert_eq(b.len(), 1);
+            assert_eq(b[0], 42);
+            73
+        }"#,
+    );
+    assert_list_arguments(&simple, "core.collections.list.forward_byte", 0, 1);
+}
+
+#[test]
+fn t5428_standalone_list_rejects_slot_replacement_through_a_forwarded_alias() {
+    use verum_vbc::Reg;
+    let mut image = standalone_byte_loan();
+    let id = image
+        .find_function_by_name("core.collections.list.write_fixed")
+        .unwrap();
+    let ops = image.functions[id.0 as usize]
+        .instructions
+        .as_mut()
+        .unwrap();
+    ops.insert(
+        0,
+        Instruction::Mov {
+            dst: Reg(2),
+            src: Reg(0),
+        },
+    );
+    ops.insert(
+        1,
+        Instruction::DerefMut {
+            ref_reg: Reg(2),
+            value: Reg(1),
+        },
+    );
+    let error = lower(&image).expect_err("an alias can replace the caller's list");
+    assert!(
+        matches!(error, LlvmLoweringError::UnprovenArrayStorage(_)),
+        "{error}"
+    );
+}
+
+#[test]
+fn t5428_argument_is_proved_past_the_array_limit_or_rejected_at_the_analysis_limit() {
+    for count in [4097, 16_384, 16_385] {
+        let mut module = standalone_byte_loan();
+        let id = module
+            .find_function_by_name("core.collections.list.main")
+            .unwrap();
+        let body = module.functions[id.0 as usize]
+            .instructions
+            .as_mut()
+            .unwrap();
+        body.splice(
+            ..0,
+            std::iter::repeat_n(Instruction::Nop, count - body.len()),
+        );
+        if count <= 16_384 {
+            assert_list_arguments(&module, "core.collections.list.write_float", 0, 2);
+        } else {
+            let failure = lower(&module).expect_err("body over the proof limit");
+            assert!(
+                matches!(&failure,LlvmLoweringError::UnprovenArrayStorage(detail)
+                if detail.contains("mutable List slot") && detail.contains("object argument")),
+                "{failure}"
+            );
+        }
+    }
+}
+
+#[test]
+fn t5428_large_unrelated_scalar_loan_keeps_its_slot() {
+    let mut module = image(
+        "fn read(x: &mut Int) -> Int { *x }
+        fn main() -> Int { let mut n = 73; read(&mut n) }",
+    );
+    let id = module.find_function_by_name("main").unwrap();
+    let body = module.functions[id.0 as usize]
+        .instructions
+        .as_mut()
+        .unwrap();
+    let mut count = 0;
+    for op in &mut *body {
+        if let Instruction::RefMut { dst, src } | Instruction::RefLocal { dst, src } = *op {
+            *op = Instruction::RefLocal { dst, src };
+            count += 1;
+        }
+    }
+    assert_eq!(count, 1);
+    body.splice(..0, std::iter::repeat_n(Instruction::Nop, 4097));
+    lower(&module).expect("a scalar slot is already the selected parameter ABI");
+}
+
+#[test]
+fn t5428_second_list_argument_needs_its_own_selected_declaration() {
+    let mut sample = image(
+        r#"module core.collections.list;
+        public type List<T> is { public len: Int };
+        implement<T> List<T> {
+            public fn append_byte(&mut self, byte: T) { self.len = self.len + 1; }
+        }
+        fn forward(value: Byte, out: &mut List<Byte>) { out.append_byte(value); }
+        fn main() -> Int {
+            let mut b: List<Byte> = List.new();
+            forward(42 as Byte, &mut b);
+            b.len()
+        }"#,
+    );
+    let name = "core.collections.list.forward";
+    assert_list_arguments(&sample, name, 1, 1);
+    let id = sample.find_function_by_name(name).unwrap();
+    sample.functions[id.0 as usize].semantic_params = None;
+    let failure = lower(&sample).expect_err("erasing the selected mutable parameter");
+    assert!(
+        matches!(&failure,LlvmLoweringError::UnprovenArrayStorage(detail)
+        if detail.contains("exclusive parameter 1")),
+        "{failure}"
+    );
+}

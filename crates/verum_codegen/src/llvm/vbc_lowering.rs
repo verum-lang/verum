@@ -1913,6 +1913,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
         self.native_calls.verify_byte_views(&native_calls)?;
         self.native_calls.verify_byte_copies(&native_calls, &sites, &self.array_returns)?;
         self.native_calls.verify_list_uses(vbc_module, &native_calls, list_drops, &sites)?;
+        self.native_calls.verify_list_slots(&native_calls, &record_loads)?;
 
         // Report the selected physical arguments and reference views, after
         // all native call adaptations and their receipt checks have finished.
@@ -5013,6 +5014,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             llvm_fn, std::mem::take(&mut ctx.array_storage.copy_reads), projection_slots,
             std::mem::take(&mut ctx.array_storage.projection_calls),
         );
+        self.native_calls.require_list_slots(llvm_fn, std::mem::take(&mut ctx.array_storage.list_slots));
         self.native_calls.require_list_uses(llvm_fn, std::mem::take(&mut ctx.array_storage.list_uses));
         self.native_calls.capture(func_id, llvm_fn, std::mem::take(&mut ctx.native_calls),
             std::mem::take(&mut ctx.reference_sites));

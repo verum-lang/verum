@@ -333,6 +333,7 @@ pub(super) struct ArrayStorage {
     pub(super) returned_bytes: Maybe<ByteInitializer>,
     pub(super) has_byte_lists: bool,
     pub(super) has_projection_slots: bool,
+    pub(super) list_slots: Map<(usize, usize), Reg>,
     pub(super) list_uses: Set<super::vbc_lowering::instruction_flow::byte_lists::Obligation>,
     private_packed: Maybe<PrivatePackedArrays>,
     array_values: Set<Reg>,
