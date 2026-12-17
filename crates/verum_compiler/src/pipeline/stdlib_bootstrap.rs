@@ -53,6 +53,55 @@ struct BootstrapSources {
     selected: List<(Text, Text, verum_ast::Module)>,
 }
 
+/// The owner of the failing declaration comes from the selected source
+/// roster. A type mentioned in the diagnostic can belong to another module.
+fn declaration_graph_failure(
+    sources: &[(&str, &verum_ast::Module)],
+    error: verum_vbc::codegen::CodegenError,
+    source: Option<&verum_ast::SourceFile>,
+) -> (verum_diagnostics::Diagnostic, anyhow::Error) {
+    let origin = error.span.and_then(|span| {
+        if span.is_dummy() || span.is_empty() {
+            return None;
+        }
+        let mut candidates = sources
+            .iter()
+            .filter(|(_, ast)| ast.file_id == span.file_id);
+        let (owner, _) = candidates.next()?;
+        if owner.is_empty() || candidates.next().is_some() {
+            return None;
+        }
+        let file = source?;
+        // This also checks file identity, byte bounds and both UTF-8
+        // boundaries. Synthetic fallback positions are not source evidence.
+        let mut location = file.span_to_line_col(span)?;
+        if let Some(path) = &file.path {
+            location.file = path.display().to_string().into();
+        }
+        (!location.file.is_empty()).then_some((*owner, location))
+    });
+
+    let builder = verum_diagnostics::DiagnosticBuilder::error()
+        .code(error.code().unwrap_or(verum_diagnostics::codes::E0701));
+    let diagnostic = match origin {
+        Some((owner, location)) => builder
+            .message(format!(
+                "collecting stdlib declaration graph for {owner}: {error}"
+            ))
+            .span(location),
+        None => builder.message(format!("collecting stdlib declaration graph: {error}")),
+    }
+    .build();
+
+    // The standalone precompiler reports the error chain without rendering
+    // the session's diagnostics. Keep the same verified location on both paths.
+    let report = match diagnostic.primary_span() {
+        Some(location) => anyhow::anyhow!("{} at {location}", diagnostic.message()),
+        None => anyhow::anyhow!("{}", diagnostic.message()),
+    };
+    (diagnostic, report)
+}
+
 impl<'s> CompilationPipeline<'s> {
     fn bootstrap_config(&self) -> Result<&CoreConfig> {
         match &self.build_mode {
@@ -1296,7 +1345,12 @@ one module and therefore never seeded",
             .flat_map(|(_, files)| files.iter().map(|file| (file.owner.as_str(), &file.ast)))
             .collect();
         let interface = declarations.collect_owned_declaration_interface(&sources)
-            .map_err(|error| anyhow::anyhow!("collecting stdlib declaration graph: {error}"))?;
+            .map_err(|error| {
+                let source = error.span.and_then(|span| self.session.get_source(span.file_id));
+                let (diagnostic, failure) = declaration_graph_failure(&sources, error, source.as_deref());
+                self.session.emit_diagnostic(diagnostic);
+                failure
+            })?;
         // All units elaborate against the same selected protocol declarations.
         // Generic headers and inherited bodies can be used before their owner
         // reaches the executable compilation pass.
@@ -2430,6 +2484,10 @@ fn sanitize_global_function_info(
     }
     sanitized
 }
+
+#[cfg(test)]
+#[path = "../../tests/bootstrap/declaration_graph_diagnostics.rs"]
+mod declaration_graph_diagnostic_tests;
 
 #[cfg(test)]
 #[path = "../../tests/bootstrap/function_exports.rs"]
