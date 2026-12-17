@@ -89,7 +89,8 @@ fn null_ptr_mut_is_null() {
 
 @test
 fn zeroed_int_is_zero() {
-    let z: Int = zeroed();
+    // SAFETY: Zero is a valid Int bit pattern.
+    let z: Int = unsafe { zeroed() };
     assert_eq(z, 0);
 }
 

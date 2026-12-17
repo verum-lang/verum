@@ -20,50 +20,59 @@ mount core.intrinsics.memory.{
     ptr_add, null_ptr, ptr_is_null,
 };
 
+// SAFETY: Each live test buffer has eight-byte alignment. The tests use
+// offsets within the requested extent and release only the original address.
+fn allocate_test_buffer(size: Int) -> Int {
+    assert(size > 0);
+    let address = unsafe { cbgr_allocate(size, 8) };
+    assert(address != 0);
+    address
+}
+
 // =============================================================================
 // Section 1: typed-ref bulk ops agree with mem_raw Int-address ops
 // =============================================================================
 
 @test
 fn integration_memset_agrees_with_raw_memset() {
-    let a = cbgr_allocate(16, 8);
-    let b = cbgr_allocate(16, 8);
+    let a = allocate_test_buffer(16);
+    let b = allocate_test_buffer(16);
     // Same fill through the two independent front doors.
-    memset(ptr_to_mut_ref(a as *mut Byte), 42 as Byte, 12);
+    memset(unsafe { ptr_to_mut_ref(a as *mut Byte) }, 42 as Byte, 12);
     raw_memset(b, 42 as Byte, 12);
-    assert_eq(memcmp(ptr_to_ref(a as *const Byte), ptr_to_ref(b as *const Byte), 12), 0);
+    assert_eq(memcmp(unsafe { ptr_to_ref(a as *const Byte) }, unsafe { ptr_to_ref(b as *const Byte) }, 12), 0);
     assert_eq(raw_memcmp(a, b, 12), 0);
-    cbgr_deallocate(a);
-    cbgr_deallocate(b);
+    unsafe { cbgr_deallocate(a) };
+    unsafe { cbgr_deallocate(b) };
 }
 
 @test
 fn integration_memcpy_result_readable_via_raw_loads() {
-    let src = cbgr_allocate(8, 8);
-    let dst = cbgr_allocate(8, 8);
+    let src = allocate_test_buffer(8);
+    let dst = allocate_test_buffer(8);
     store_byte(src, 11);
     store_byte(src + 1, 22);
     store_byte(src + 2, 33);
-    memcpy(ptr_to_mut_ref(dst as *mut Byte), ptr_to_ref(src as *const Byte), 3);
+    memcpy(unsafe { ptr_to_mut_ref(dst as *mut Byte) }, unsafe { ptr_to_ref(src as *const Byte) }, 3);
     assert_eq(load_byte(dst), 11);
     assert_eq(load_byte(dst + 1), 22);
     assert_eq(load_byte(dst + 2), 33);
-    cbgr_deallocate(src);
-    cbgr_deallocate(dst);
+    unsafe { cbgr_deallocate(src) };
+    unsafe { cbgr_deallocate(dst) };
 }
 
 @test
 fn integration_two_module_memcmp_verdicts_agree() {
-    let a = cbgr_allocate(8, 8);
-    let b = cbgr_allocate(8, 8);
+    let a = allocate_test_buffer(8);
+    let b = allocate_test_buffer(8);
     store_byte(a, 1);
     store_byte(b, 2);
-    let typed = memcmp(ptr_to_ref(a as *const Byte), ptr_to_ref(b as *const Byte), 1);
+    let typed = memcmp(unsafe { ptr_to_ref(a as *const Byte) }, unsafe { ptr_to_ref(b as *const Byte) }, 1);
     let raw = raw_memcmp(a, b, 1);
     assert(typed < 0);
     assert(raw < 0);
-    cbgr_deallocate(a);
-    cbgr_deallocate(b);
+    unsafe { cbgr_deallocate(a) };
+    unsafe { cbgr_deallocate(b) };
 }
 
 // =============================================================================
@@ -73,26 +82,28 @@ fn integration_two_module_memcmp_verdicts_agree() {
 
 @test
 fn integration_memset_built_cstring_strlen() {
-    let a = cbgr_allocate(16, 8);
+    let a = allocate_test_buffer(16);
     // "AAAA\0" — fill four 0x41 bytes through the typed-ref door, keep the
-    // NUL from the zero-initialised bridge allocation.
-    memset(ptr_to_mut_ref(a as *mut Byte), 65 as Byte, 4);
+    // terminator outside the fill range.
+    store_byte(a + 4, 0);
+    memset(unsafe { ptr_to_mut_ref(a as *mut Byte) }, 65 as Byte, 4);
     assert_eq(strlen(a), 4);
-    cbgr_deallocate(a);
+    unsafe { cbgr_deallocate(a) };
 }
 
 @test
 fn integration_memmove_shifts_cstring_content() {
-    let a = cbgr_allocate(16, 8);
+    let a = allocate_test_buffer(16);
     // "XY\0" → shift to offset 1 → "XXY\0" (overlap-safe), strlen 3.
     store_byte(a, 88);      // 'X'
     store_byte(a + 1, 89);  // 'Y'
-    memmove(ptr_to_mut_ref((a + 1) as *mut Byte), ptr_to_ref(a as *const Byte), 2);
+    store_byte(a + 3, 0);
+    memmove(unsafe { ptr_to_mut_ref((a + 1) as *mut Byte) }, unsafe { ptr_to_ref(a as *const Byte) }, 2);
     assert_eq(load_byte(a), 88);
     assert_eq(load_byte(a + 1), 88);
     assert_eq(load_byte(a + 2), 89);
     assert_eq(strlen(a), 3);
-    cbgr_deallocate(a);
+    unsafe { cbgr_deallocate(a) };
 }
 
 // =============================================================================
@@ -101,27 +112,29 @@ fn integration_memmove_shifts_cstring_content() {
 
 @test
 fn integration_interior_pointer_memset_after_ptr_add() {
-    let a = cbgr_allocate(32, 8);
-    // Advance one Value-slot stride (8 bytes today) into the buffer,
-    // fill 4 bytes there; head bytes must stay zero.
-    let interior = ptr_add(a as *const Byte, 1);
-    memset(ptr_to_mut_ref(interior as Int as *mut Byte), 9 as Byte, 4);
+    let a = allocate_test_buffer(32);
+    // A one-byte advance preserves both adjacent guard bytes.
+    store_byte(a, 0);
+    store_byte(a + 5, 0);
+    let interior = unsafe { ptr_add(a as *const Byte, 1) };
+    memset(unsafe { ptr_to_mut_ref(interior as Int as *mut Byte) }, 9 as Byte, 4);
     assert_eq(load_byte(a), 0);
     let off = (interior as Int) - a;
+    assert_eq(off, 1);
     assert_eq(load_byte(a + off), 9);
     assert_eq(load_byte(a + off + 3), 9);
     assert_eq(load_byte(a + off + 4), 0);
-    cbgr_deallocate(a);
+    unsafe { cbgr_deallocate(a) };
 }
 
 @test
 fn integration_null_ptr_distinct_from_live_allocation() {
-    let a = cbgr_allocate(8, 8);
+    let a = allocate_test_buffer(8);
     let n: *const Byte = null_ptr();
     assert(ptr_is_null(n));
     assert(!ptr_is_null(a as *const Byte));
     assert((a as *const Byte as Int) != (n as Int));
-    cbgr_deallocate(a);
+    unsafe { cbgr_deallocate(a) };
 }
 
 // =============================================================================

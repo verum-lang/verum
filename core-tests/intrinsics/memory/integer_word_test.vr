@@ -5,9 +5,12 @@ mount core.intrinsics.platform.target_is_little_endian;
 
 @test
 fn integer_words_preserve_their_bytes() {
-    let allocation = unsafe { @intrinsic("alloc", 16, 8) };
-    let halves = allocation as *mut UInt32;
-    let words = allocation as *mut UInt64;
+    // SAFETY: Two eight-byte cells share one live allocation. Both words
+    // are fully initialized before reading and released with the same layout.
+    let allocation: &Byte = unsafe { @intrinsic("alloc", 16, 8) };
+    let bytes = allocation as *const Byte;
+    let halves = unsafe { bytes as *mut UInt32 };
+    let words = unsafe { bytes as *mut UInt64 };
     let low: ISize = if target_is_little_endian() { 0 } else { 1 };
     let high: ISize = 1 - low;
     let expected = 0x7ff8000000000031_u64;

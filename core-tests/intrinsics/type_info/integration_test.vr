@@ -31,8 +31,10 @@ fn integration_stride_matches_pointer_element_scale() {
     // view would observe the tier's representation, not the value.)
     let mut buf: List<UInt64> = [0 as UInt64, 0 as UInt64, 0 as UInt64];
     let p = buf.as_mut_ptr() as *const UInt64;
-    let p1 = ptr_add(p, 1);
-    let p2 = ptr_add(p, 2);
+    // SAFETY: The three initialized cells remain live without resizing.
+    // The two stores use distinct cells of the same mutable allocation.
+    let p1 = unsafe { ptr_add(p, 1) as *mut UInt64 };
+    let p2 = unsafe { ptr_add(p, 2) as *mut UInt64 };
     atomic_store_u64(p1, 22 as UInt64, ORDERING_SEQ_CST);
     atomic_store_u64(p2, 33 as UInt64, ORDERING_SEQ_CST);
     // Element-scale law: the three element addresses are distinct cells —
@@ -56,7 +58,6 @@ fn integration_size_equal_transmute_round_trip() {
     assert_eq(back, -1);
 }
 
-@ignore("MEM-TRANSMUTE-FLOAT-1 (task #13) — interp transmute<Float, UInt64> is identity over the NaN-boxed value, no bit reinterpret; blocked on VBC-GENERIC-INSTANTIATION-1 (task #14: generic dst type invisible at the @intrinsic arm). Use f64_to_bits for the portable form.")  // T5280
 @test
 fn integration_size_equal_float_bits_transmute() {
     assert_eq(Float64.size, UInt64.size);
@@ -84,17 +85,18 @@ fn integration_name_concatenates_as_text() {
 // =============================================================================
 // Section 4: generic-type layout model (shallow record-slot semantics)
 //
-// The VBC layout model: a record's size is `num_fields * 8` NaN-boxed slots
-// regardless of type arguments — `List<T>` is a 3-field header {len, cap,
-// ptr} → 24; `Maybe<T>` is a boxed immediate → 8.  Pinned so allocator-style
-// consumers (`cbgr_allocate(T.size, T.alignment)`) stay layout-correct.
+// List has three declared fields. An ordinary sum reserves one tag/count
+// slot and enough payload slots for its largest case. Maybe.Some has one
+// payload slot. The object header is outside both declared layouts.
 // =============================================================================
 
 @test
 fn integration_generic_type_layout_model() {
     assert_eq(List<Int>.size, 24);
     assert_eq(List<Int>.alignment, 8);
-    assert_eq(Maybe<Int>.size, 8);
+    assert_eq(Maybe<Int>.size, 16);
+    assert_eq(Maybe<Int>.alignment, 8);
+    assert_eq(Maybe<Int>.stride, 16);
 }
 
 @test

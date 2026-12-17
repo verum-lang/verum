@@ -3,9 +3,7 @@
 // =============================================================================
 //
 // Pinned regressions for `core/intrinsics/memory.vr` (value-level subset).
-// CLOSED defects are PASS-GUARDs; the raw-pointer surface that needs a live
-// allocation to test is tracked in `audit.md` §3 (MEM-RAWPTR-HARNESS-1), not
-// pinned here (an `@ignore` body would still need a fabricated pointer).
+// Raw pointer cases below use live buffers of known size and alignment.
 // =============================================================================
 
 mount core.prelude.*;
@@ -16,6 +14,15 @@ mount core.intrinsics.memory.{
     memset, memcpy, memcmp, ptr_to_ref, ptr_to_mut_ref,
     ptr_read, ptr_write, slice_len, ptr_is_aligned_to,
 };
+
+// SAFETY: Each live test buffer has eight-byte alignment. The tests use
+// offsets within the requested extent and release only the original address.
+fn allocate_test_buffer(size: Int) -> Int {
+    assert(size > 0);
+    let address = unsafe { cbgr_allocate(size, 8) };
+    assert(address != 0);
+    address
+}
 
 // MEM-NULLPTR-1: null_ptr / ptr_is_null returned nil.  The registry strategies
 // were `DirectOpcode(LoadI)` (no immediate to load) and `DirectOpcode(EqI)` (a
@@ -58,24 +65,16 @@ fn main() {
 }
 
 // =============================================================================
-// MEM-TRANSMUTE-FLOAT-1 (task #13) — OPEN, pinned
+// The payload must be reinterpreted in both directions. A register move
+// would preserve the carrier tag and lose the intended numeric bits.
 // =============================================================================
-// interp `transmute<Float, UInt64>` compiles to identity ("transmute is
-// identity at the value level in VBC", expressions.rs) — the NaN-boxed Float
-// passes through with its Float tag and NO bit reinterpretation happens;
-// f-strings render the result as "1.0".  AOT bitcasts correctly → cross-tier
-// divergence.  Root: the destination type of the generic is invisible at the
-// @intrinsic arm (VBC-GENERIC-INSTANTIATION-1, task #14).  Portable form
-// today: `f64_to_bits` / `bits_to_f64` (core.intrinsics.conversion).
 
-@ignore("MEM-TRANSMUTE-FLOAT-1 (task #13) — interp float↔int transmute is identity, no bit reinterpret; blocked on VBC-GENERIC-INSTANTIATION-1 (task #14).")  // T5280
 @test
 fn regression_transmute_float_to_bits_reinterprets() {
     let bits: UInt64 = transmute(1.0);
     assert_eq(bits, 4607182418800017408 as UInt64);
 }
 
-@ignore("MEM-TRANSMUTE-FLOAT-1 (task #13) — reverse direction of the same defect.")  // T5280
 @test
 fn regression_transmute_bits_to_float_reinterprets() {
     let f: Float = transmute(4607182418800017408 as UInt64);
@@ -103,35 +102,35 @@ fn regression_transmute_bits_to_float_reinterprets() {
 
 @test
 fn regression_memset_writes_through_int_tagged_address() {
-    let a = cbgr_allocate(8, 8);
-    memset(ptr_to_mut_ref(a as *mut Byte), 66 as Byte, 8);
+    let a = allocate_test_buffer(8);
+    memset(unsafe { ptr_to_mut_ref(a as *mut Byte) }, 66 as Byte, 8);
     assert_eq(load_byte(a), 66);
     assert_eq(load_byte(a + 7), 66);
-    cbgr_deallocate(a);
+    unsafe { cbgr_deallocate(a) };
 }
 
 @test
 fn regression_memcpy_copies_through_int_tagged_addresses() {
-    let src = cbgr_allocate(8, 8);
-    let dst = cbgr_allocate(8, 8);
+    let src = allocate_test_buffer(8);
+    let dst = allocate_test_buffer(8);
     store_byte(src, 123);
-    memcpy(ptr_to_mut_ref(dst as *mut Byte), ptr_to_ref(src as *const Byte), 1);
+    memcpy(unsafe { ptr_to_mut_ref(dst as *mut Byte) }, unsafe { ptr_to_ref(src as *const Byte) }, 1);
     assert_eq(load_byte(dst), 123);
-    cbgr_deallocate(src);
-    cbgr_deallocate(dst);
+    unsafe { cbgr_deallocate(src) };
+    unsafe { cbgr_deallocate(dst) };
 }
 
 @test
 fn regression_memcmp_compares_contents_not_addresses() {
-    let a = cbgr_allocate(8, 8);
-    let b = cbgr_allocate(8, 8);
-    memset(ptr_to_mut_ref(a as *mut Byte), 7 as Byte, 8);
-    memset(ptr_to_mut_ref(b as *mut Byte), 7 as Byte, 8);
+    let a = allocate_test_buffer(8);
+    let b = allocate_test_buffer(8);
+    memset(unsafe { ptr_to_mut_ref(a as *mut Byte) }, 7 as Byte, 8);
+    memset(unsafe { ptr_to_mut_ref(b as *mut Byte) }, 7 as Byte, 8);
     // Pre-fix this ranked the two ALLOCATION ADDRESSES (-1); the contents
     // are equal so the honest verdict is 0.
-    assert_eq(memcmp(ptr_to_ref(a as *const Byte), ptr_to_ref(b as *const Byte), 8), 0);
-    cbgr_deallocate(a);
-    cbgr_deallocate(b);
+    assert_eq(memcmp(unsafe { ptr_to_ref(a as *const Byte) }, unsafe { ptr_to_ref(b as *const Byte) }, 8), 0);
+    unsafe { cbgr_deallocate(a) };
+    unsafe { cbgr_deallocate(b) };
 }
 
 // =============================================================================
@@ -151,11 +150,11 @@ fn regression_memcmp_compares_contents_not_addresses() {
 
 @test
 fn regression_ptr_write_then_read_round_trips() {
-    let a = cbgr_allocate(16, 8);
+    let a = allocate_test_buffer(16);
     let p = a as *mut Int;
-    ptr_write(p, 424242);
-    assert_eq(ptr_read(p as *const Int), 424242);
-    cbgr_deallocate(a);
+    unsafe { ptr_write(p, 424242) };
+    assert_eq(unsafe { ptr_read(p as *const Int) }, 424242);
+    unsafe { cbgr_deallocate(a) };
 }
 
 // =============================================================================
@@ -184,10 +183,10 @@ fn regression_ptr_is_aligned_to_returns_bool_not_nil() {
     // UNREGISTERED (LoadNil, same class as MEM-NULLPTR-1); now a real
     // mask-and-compare.  The generic ptr_is_aligned<T> remains on the
     // task #16 width channel.
-    let a = cbgr_allocate(16, 8);
+    let a = allocate_test_buffer(16);
     let aligned = ptr_is_aligned_to(a as *const Int, 8);
     assert(aligned == true);
-    cbgr_deallocate(a);
+    unsafe { cbgr_deallocate(a) };
 }
 
 // =============================================================================
