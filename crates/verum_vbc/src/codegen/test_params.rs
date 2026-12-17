@@ -315,16 +315,8 @@ fn compile_stdlib_group(
         .map_err(|e| format!("Parse error in {}: {:?}", path, e))?;
     let owner = VbcCodegen::source_file_module_path(parent, std::path::Path::new(path), &module);
     let config = CodegenConfig::new(owner).with_validation();
-    // The compiler returns an empty VBC module for a target-excluded file.
-    // Do not count that successful selection as evidence for its bodies.
-    let selected = verum_ast::cfg::CfgEvaluator::with_config(config.target_config.clone())
-        .source_module_selection(&module, &config.module_name)
-        .map_err(|span| format!("Invalid module cfg in {path}: {span:?}"))?
-        .include;
-    let mut codegen = VbcCodegen::with_config(config);
-    codegen
-        .compile_module_with_mounts(&module, path, core_root)
-        .map(|compiled| (compiled, selected))
+    VbcCodegen::with_config(config)
+        .compile_mounted_entry(&module, path, core_root)
         .map_err(|e| format!("Codegen error in {path}: {e}"))
 }
 

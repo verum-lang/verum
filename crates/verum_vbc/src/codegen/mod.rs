@@ -650,6 +650,9 @@ pub struct SourceMountSession<'a> {
 /// Reachable sources retain their physical owners independently of the output module.
 struct MountedSourceFiles<'a> {
     filesystem: mount_filesystem::MountFilesystem,
+    mount_root: Option<std::path::PathBuf>,
+    headers: Map<std::path::PathBuf, Module>,
+    directories: Map<std::path::PathBuf, verum_ast::cfg::SourceModuleSelection>,
     modules: Vec<Module>,
     owners: std::collections::HashMap<verum_ast::FileId, String>,
     inline_globs: Set<Text>,
@@ -663,13 +666,16 @@ struct MountedSourceFiles<'a> {
 impl<'a> MountedSourceFiles<'a> {
     fn new(root: &str, entry_ids: Set<verum_ast::FileId>, session: Option<SourceMountSession<'a>>) -> CodegenResult<Self> {
         let mut files = Self { filesystem: Default::default(), modules: Vec::new(), owners: Default::default(),
+            mount_root: None, headers: Map::new(), directories: Map::new(),
             inline_globs: Set::new(), qualified_sources: Default::default(), root: None, entry_ids, session, next_id: 0 };
         if let Ok(path) = std::fs::canonicalize(root) {
+            files.mount_root = Some(path.clone());
             let header = path.join("mod.vr");
             if header.is_file() {
                 let module = files.parse(header.to_str().ok_or_else(||
                     CodegenError::internal("invalid root module source path"))?)?;
                 files.root = VbcCodegen::extract_source_module_name(&module).map(|name| (path, name));
+                files.headers.insert(header, module);
             }
         }
         Ok(files)
@@ -709,6 +715,13 @@ impl<'a> MountedSourceFiles<'a> {
     }
 
     fn parse(&mut self, path: &str) -> CodegenResult<Module> {
+        // Reuse the exact source snapshot that authorized the directory.
+        if std::path::Path::new(path).file_name().is_some_and(|name| name == "mod.vr")
+            && let Some(file) = self.filesystem.canonicalize(path)
+            && let Some(header) = self.headers.remove(&std::path::PathBuf::from(file))
+        {
+            return Ok(header);
+        }
         let snapshot;
         let disk;
         let (source, id) = if let Some(session) = &self.session {
@@ -8766,6 +8779,14 @@ impl VbcCodegen {
         source_path: &str,
         core_root: &str,
     ) -> CodegenResult<VbcModule> {
+        self.compile_mounted_entry(module, source_path, core_root)
+            .map(|(compiled, _)| compiled)
+    }
+
+    /// The census and ordinary compilation must observe one target decision.
+    fn compile_mounted_entry(
+        &mut self, module: &Module, source_path: &str, core_root: &str,
+    ) -> CodegenResult<(VbcModule, bool)> {
         self.reset();
         self.register_builtin_variants();
         self.register_stdlib_constants();
@@ -8773,7 +8794,12 @@ impl VbcCodegen {
         self.register_runtime_io_functions();
 
         if !self.selected_source_module(module, &self.config.module_name)? {
-            return self.build_module();
+            return self.build_module().map(|module| (module, false));
+        }
+        let mut files = MountedSourceFiles::new(core_root, std::iter::once(module.file_id).collect(), None)?;
+        files.remember_header(source_path, module);
+        if !files.selected_path(source_path, &self.cfg_evaluator)? {
+            return self.build_module().map(|module| (module, false));
         }
 
         // The implicit prelude is language semantics, and this entry
@@ -8829,7 +8855,6 @@ impl VbcCodegen {
                 );
             }
         }
-        let files = MountedSourceFiles::new(core_root, std::iter::once(module.file_id).collect(), None)?;
         let calls = files.root.as_ref().map(|(_, root)|
             self.qualified_call_owners(&mut module_with_prelude, root)).unwrap_or_default();
         let module = &module_with_prelude;
@@ -8861,7 +8886,7 @@ impl VbcCodegen {
         self.compile_unit_items(&[module], ItemFailurePolicy::Strict)?;
 
         // Build the VBC module
-        self.build_module()
+        self.build_module().map(|module| (module, true))
     }
 
     /// Compiles additional AST modules without resetting.
@@ -9368,7 +9393,10 @@ impl VbcCodegen {
         session: Option<SourceMountSession<'_>>,
     ) -> CodegenResult<()> {
         let ids = roots.iter().map(|(module, _)| module.file_id).collect();
-        let files = MountedSourceFiles::new(core_root, ids, session)?;
+        let mut files = MountedSourceFiles::new(core_root, ids, session)?;
+        for &(module, path) in roots {
+            files.remember_header(path, module);
+        }
         self.resolve_mounted_sources(roots, core_root, files, Default::default())
     }
 
@@ -9380,7 +9408,8 @@ impl VbcCodegen {
         let mut resolved_files: std::collections::HashSet<String> =
             std::collections::HashSet::new();
         for &(module, path) in roots {
-            if !self.selected_source_module(module, &self.config.module_name)? { continue; }
+            if !self.selected_source_module(module, &self.config.module_name)?
+                || !imported.selected_path(path, &self.cfg_evaluator)? { continue; }
             if let Ok(canonical) = std::fs::canonicalize(path) {
                 resolved_files.insert(canonical.to_string_lossy().to_string());
             }
@@ -9418,6 +9447,7 @@ impl VbcCodegen {
         // without adding a recursive frame per link in an alias chain.
         while let Some(path) = imported.qualified_sources.pop() {
             let file = path.as_str();
+            if !imported.selected_path(file, &self.cfg_evaluator)? { continue; }
             let mut dependency = imported.parse(file)?;
             if call_files.contains(&path) { scoped.insert(dependency.file_id); }
             imported.retain_owner(file, &dependency);
@@ -9480,6 +9510,7 @@ impl VbcCodegen {
             if imported.filesystem.canonicalize(&candidate).is_none() {
                 continue;
             }
+            if !imported.selected_path(&candidate, &self.cfg_evaluator)? { return Ok(()); }
             let parent_module = imported.parse(&candidate)?;
             let parent = imported.parent_for(&candidate).unwrap_or_else(|| root_owner.clone());
             let mut owner = Self::source_file_module_path(
@@ -9674,6 +9705,7 @@ impl VbcCodegen {
 
         // Parse each reachable module once, including transitive dependencies.
         for file_path in to_parse {
+            if !imported.selected_path(&file_path, &self.cfg_evaluator)? { continue; }
             let mut dependency = imported.parse(&file_path)?;
             imported.retain_owner(&file_path, &dependency);
             self.resolve_mounts_recursive(

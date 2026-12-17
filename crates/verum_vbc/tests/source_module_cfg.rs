@@ -221,3 +221,187 @@ fn protocol_prepass_skips_inactive_files_and_retains_invalid_cfg_error() {
         "{error}"
     );
 }
+
+const LINUX: &str = "x86_64-unknown-linux-gnu";
+
+fn mounted_fixture(
+    root: &std::path::Path,
+    path: &str,
+    target: &str,
+) -> Result<verum_vbc::VbcModule, verum_vbc::codegen::CodegenError> {
+    let entry = root.join(path);
+    let source = std::fs::read_to_string(&entry).unwrap();
+    let ast = Parser::new(&source).parse_module().unwrap();
+    codegen(target).compile_module_with_mounts(
+        &ast,
+        entry.to_str().unwrap(),
+        root.to_str().unwrap(),
+    )
+}
+
+#[test]
+fn inherited_defaults_belong_only_to_selected_backing_directories() {
+    use std::fs;
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
+    fs::create_dir_all(root.join("ports/edge")).unwrap();
+    fs::write(root.join("mod.vr"), "module fixture; public module ports;").unwrap();
+    fs::write(
+        root.join("ports/mod.vr"),
+        r#"module fixture.ports;
+        @cfg(target_os = "linux") public module edge;
+        public module query;"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("ports/query.vr"),
+        "@no_implicit_prelude module fixture.ports.query; public fn keep()->Int{73}",
+    )
+    .unwrap();
+    fs::write(
+        root.join("ports/edge/mod.vr"),
+        "module fixture.ports.edge; public module remote;",
+    )
+    .unwrap();
+    let driver = root.join("ports/edge/remote.vr");
+    let source = r#"module fixture.ports.edge.remote;
+        public type Pollable is protocol {
+            fn blocking(&self, value: Int) -> Int;
+            fn ready(&self) -> Int { self.blocking(3) }
+        };
+        public type SelectedDriver is { n:Int };
+        implement Pollable for SelectedDriver {
+            fn blocking(&self, value: Int) -> Int { self.n + value }
+        }"#;
+    fs::write(&driver, source).unwrap();
+    let contains = |module: &verum_vbc::VbcModule| {
+        module.functions.iter().any(|f| {
+            module
+                .get_string(f.name)
+                .is_some_and(|name| name.ends_with("SelectedDriver.ready"))
+                && f.has_source_body
+        })
+    };
+    let entry = "ports/query.vr";
+    let excluded = mounted_fixture(root, entry, MAC).unwrap();
+    assert!(
+        excluded
+            .find_function_by_name("fixture.ports.query.keep")
+            .is_some()
+    );
+    assert!(!contains(&excluded));
+    assert!(contains(&mounted_fixture(root, entry, LINUX).unwrap()));
+    // An actually selected default is still checked even if the entry
+    // never calls it. Reject the missing dependency without hiding errors.
+    fs::write(
+        &driver,
+        source.replace("self.blocking(3)", "no_such_operation()"),
+    )
+    .unwrap();
+    let err = mounted_fixture(root, entry, LINUX).unwrap_err().to_string();
+    assert!(
+        err.contains("in inherited default") && err.contains("no_such_operation"),
+        "{err}"
+    );
+    mounted_fixture(root, entry, MAC).unwrap();
+}
+
+#[test]
+fn inactive_ancestors_precede_named_glob_and_qualified_discovery() {
+    use std::fs;
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
+    fs::create_dir_all(root.join("ports/edge")).unwrap();
+    fs::write(
+        root.join("mod.vr"),
+        r#"module fixture;
+        @cfg(target_os = "linux") public module ports.edge;"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("ports/mod.vr"),
+        "module fixture.ports; public module edge;",
+    )
+    .unwrap();
+    fs::write(
+        root.join("ports/edge/mod.vr"),
+        "module fixture.ports.edge; public module remote;",
+    )
+    .unwrap();
+    fs::write(
+        root.join("ports/edge/remote.vr"),
+        "module fixture.ports.edge.remote; type Broken is {",
+    )
+    .unwrap();
+    for clause in [
+        "mount fixture.ports.*;",
+        "mount fixture.ports.edge.remote.Bad;",
+        "mount fixture.ports.edge.remote.*;",
+        "type Alias is fixture.ports.edge.remote.Bad;",
+    ] {
+        let source = format!(
+            "@no_implicit_prelude module fixture.entry; {clause} public fn keep()->Int{{73}}"
+        );
+        fs::write(root.join("entry.vr"), source).unwrap();
+        if let Err(err) = mounted_fixture(root, "entry.vr", MAC) {
+            // A live reference to an excluded provider may fail to resolve.
+            // It must never open that provider merely to produce the error.
+            let text = err.to_string();
+            assert!(
+                !text.contains("parsing mounted file")
+                    && (text.contains("Bad") || text.contains("remote")),
+                "{text}"
+            );
+        }
+        let error = mounted_fixture(root, "entry.vr", LINUX)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("parsing mounted file") && error.contains("remote.vr"),
+            "{clause}: {error}"
+        );
+    }
+}
+
+#[test]
+fn explicit_entry_intersects_parent_cfg_and_validates_later_attributes() {
+    use std::fs;
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
+    fs::create_dir_all(root.join("ports")).unwrap();
+    let header = root.join("mod.vr");
+    fs::write(
+        root.join("ports/remote.vr"),
+        "@no_implicit_prelude module fixture.ports.remote; public fn keep()->Int{73}",
+    )
+    .unwrap();
+    fs::write(
+        &header,
+        r#"module fixture;
+        @cfg(target_os = "windows") public module ports;
+        @cfg(target_os = "linux") public module ports;"#,
+    )
+    .unwrap();
+    for target in [MAC, WIN, LINUX] {
+        let module = mounted_fixture(root, "ports/remote.vr", target).unwrap();
+        assert_eq!(
+            module
+                .find_function_by_name("fixture.ports.remote.keep")
+                .is_some(),
+            target != MAC
+        );
+    }
+    fs::write(
+        &header,
+        r#"module fixture;
+        @cfg(target_os = "windows") @cfg(42) public module ports;"#,
+    )
+    .unwrap();
+    let error = mounted_fixture(root, "ports/remote.vr", MAC)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("invalid @cfg on module declaration"),
+        "{error}"
+    );
+}
