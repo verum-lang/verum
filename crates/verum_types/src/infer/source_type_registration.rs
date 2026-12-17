@@ -150,7 +150,9 @@ pub(crate) struct SourceTypeRegistration {
     pub(super) structural_methods:
         Map<Text, Vec<super::implementation_sources::ImportedStructuralMethod>>,
     pub headers: Vec<super::source_protocol_header::SourceProtocolHeader>,
-    pub(super) term_parameters: Option<Map<Text, Type>>,
+    /// A non-stable input still shadows its spelling in outer scopes.
+    /// Only the inner Some carries a checked term usable as an index.
+    pub(super) term_parameters: Option<Map<Text, Option<Type>>>,
     /// Named declarations whose dependent headers are currently being elaborated.
     pub(super) index_declarations: List<Text>,
     pub(super) body_terms: Map<u64, Type>,

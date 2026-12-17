@@ -894,7 +894,7 @@ public theorem transport_concat<A>(
     a: A, b: A, c: A,
     p: HottPath<A>(a, b),
     q: HottPath<A>(b, c),
-    B: fn(A) -> Type,
+    B: pure fn(A) -> Type,
     x: B(a),
 )
     -> HottPath<B(c)>(
@@ -907,7 +907,7 @@ proof by auto;
 @verify(formal)
 public theorem transport_refl<A>(
     a: A,
-    B: fn(A) -> Type,
+    B: pure fn(A) -> Type,
     x: B(a),
 )
     -> HottPath<B(a)>(transport(refl(a), x), x)

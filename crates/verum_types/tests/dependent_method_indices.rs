@@ -40,6 +40,70 @@ fn check_module(module: &verum_ast::Module) -> Result<TypeChecker, String> {
 }
 
 #[test]
+fn type_families_use_the_lexical_callable_and_its_actual_arguments() {
+    for name in ["T", "t"] {
+        let keep = format!(
+            "fn keep({name}:pure fn(Int)->Type, i:Int, j:Int, value:{name}(i)) -> {name}(i) {{ value }}"
+        );
+        register(&keep).unwrap();
+        let swapped = keep.replace(&format!("-> {name}(i)"), &format!("-> {name}(j)"));
+        let error = register(&swapped).err().expect("different point");
+        assert!(error.contains("Mismatch"), "{swapped} {error}");
+    }
+    for (family, result, accepted) in [("f", "i", true), ("g", "i", false), ("f", "j", false)] {
+        let source = format!(
+            "type Witness<A> is {{ proof:A }};
+             type Family is pure fn(Int)->Type;
+             fn keep(f:Family,g:Family,i:Int,j:Int,x:Witness<f(i)>)->Witness<{family}({result})>{{x}}"
+        );
+        let outcome = register(&source);
+        assert_eq!(outcome.is_ok(), accepted, "{source} {:?}", outcome.err());
+    }
+}
+
+#[test]
+fn type_families_open_under_a_call_and_close_over_their_own_binders() {
+    let keep = "fn keep(f:pure fn(Int)->Type, i:Int, value:f(i)) -> f(i) { value }";
+    for (body, accepted) in [
+        ("keep(t, i, value)", true),
+        ("keep(t, j, value)", false),
+        ("keep(u, i, value)", false),
+        ("let result:t(i) = value; result", true),
+        ("let result:t(j) = value; result", false),
+    ] {
+        let source = format!(
+            "{keep} fn relay(t:pure fn(Int)->Type, u:pure fn(Int)->Type, i:Int, j:Int, value:t(i))
+                -> t(i) {{ {body} }}"
+        );
+        let outcome = register(&source);
+        assert_eq!(outcome.is_ok(), accepted, "{source} {:?}", outcome.err());
+    }
+    register(
+        "fn pass(f:fn(t:pure fn(Int)->Type,i:Int,x:t(i))->t(i))
+                -> fn(u:pure fn(Int)->Type,j:Int,y:u(j))->u(j) { f }",
+    )
+    .unwrap();
+}
+
+#[test]
+fn type_families_require_pure_stable_well_sorted_applications() {
+    for (family, input, indices) in [
+        ("fn(Int)->Type", "i:Int", "i"),
+        ("async fn(Int)->Type", "i:Int", "i"),
+        ("pure fn(Int)->Int", "i:Int", "i"),
+        ("pure fn(Int)->Type", "i:Bool", "i"),
+        ("pure fn(Int)->Type", "i:Int", "i,i"),
+        ("pure fn(Int)->Type", "i:Int", "missing"),
+        ("pure fn(Int)->Type", "mut i:Int", "i"),
+        ("pure fn(&mut Int)->Type", "i:&mut Int", "i"),
+    ] {
+        let source = format!("fn reject(f:{family}, {input}, x:f({indices})) {{}}");
+        let error = register(&source).err().expect("invalid type family");
+        assert!(error.contains("E405"), "{source} {error}");
+    }
+}
+
+#[test]
 fn quotient_requires_evidence_from_the_declared_relation_in_order() {
     let mut declarations = Parser::new(include_str!("../../../core/math/hott.vr"))
         .parse_module()

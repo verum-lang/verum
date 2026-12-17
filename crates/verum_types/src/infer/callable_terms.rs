@@ -73,14 +73,14 @@ impl TypeChecker {
                         .unwrap()
                         .insert(
                             name.name.clone(),
-                            Type::Neutral(Box::new(NeutralTerm {
+                            Some(Type::Neutral(Box::new(NeutralTerm {
                                 head: NeutralHead::Parameter {
                                     owner: owner.clone(),
                                     slot,
                                 },
                                 operands: List::new(),
                                 sort: domain.clone(),
-                            })),
+                            }))),
                         );
                 }
                 domains.push(domain);

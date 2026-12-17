@@ -12692,7 +12692,7 @@ impl TypeChecker {
                 };
                 let value = self.synth_expr(argument)?;
                 let domain = self.unifier.apply(&value.ty);
-                if let Some((carrier, _)) = Self::glue_signature(&domain) {
+                if let Some((carrier, _, [_, _, _])) = Self::glue_signature(&domain) {
                     carrier.clone()
                 } else {
                     return Err(TypeError::OtherWithCodeSpanned {

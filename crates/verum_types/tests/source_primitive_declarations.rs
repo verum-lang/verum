@@ -220,29 +220,49 @@ fn a_cubical_path_binds_its_carrier_and_both_endpoints() {
 }
 
 #[test]
+fn renamed_function_opens_a_type_family_with_the_supplied_values() {
+    let provider = "public fn keep(f: pure fn(Int) -> Type, i: Int, x: f(i)) -> f(i) { x }";
+    let consumer = "mount example.types.keep as retain;
+        fn relay(t: pure fn(Int) -> Type, u: pure fn(Int) -> Type, n: Int, m: Int, y: t(n)) -> t(n) {
+            retain(t, n, y)
+        }";
+    accepts(provider, consumer);
+    refuses(provider, &consumer.replace("retain(t, n", "retain(u, n"));
+    refuses(provider, &consumer.replace("retain(t, n", "retain(t, m"));
+}
+
+#[test]
 fn imported_glue_resolves_the_relation_in_its_declaration_scope() {
     let provider = "
         public type I is @builtin_interval;
         public type Rel<X, Y> is { forward: fn(X) -> Y, inverse: fn(Y) -> X };
-        public type Join<B>(face: I, fibre: fn(I) -> Type, evidence: fn(j: I) -> Rel<fibre(j), B>) is @builtin_glue;";
+        public type Join<B>(face: I, fibre: pure fn(I) -> Type, evidence: fn(j: I) -> Rel<fibre(j), B>) is @builtin_glue;";
     let consumer = "
         mount example.types.I;
         mount example.types.Join as Bound;
         mount example.types.Rel as Actual;
         type Rel<X, Y> is { forward: fn(X) -> Y, inverse: fn(Y) -> X };
-        fn take(i: I, t: fn(I) -> Type, e: fn(I) -> Actual<Int, Bool>, x: Bound<Bool>(i, t, e)) -> Bool {
+        fn take(i: I, t: pure fn(I) -> Type, e: fn(k: I) -> Actual<t(k), Bool>, x: Bound<Bool>(i, t, e)) -> Bool {
             @builtin_unglue(x)
         }";
     accepts(provider, consumer);
     let found = errors(
         provider,
-        &consumer.replace("Actual<Int, Bool>", "Rel<Int, Bool>"),
+        &consumer.replace("Actual<t(k), Bool>", "Rel<t(k), Bool>"),
     );
     assert!(
         found.iter().any(|e| e.contains("@builtin_glue")),
         "{found:?}"
     );
 
+    refuses(
+        provider,
+        &consumer.replace("Actual<t(k), Bool>", "Actual<Int, Bool>"),
+    );
+    refuses(
+        provider,
+        &consumer.replace("Actual<t(k), Bool>", "Actual<t(i), Bool>"),
+    );
     let found = errors(&provider.replace("Rel<fibre(j), B>", "Bool"), consumer);
     assert!(
         found.iter().any(|e| e.contains("@builtin_glue")),

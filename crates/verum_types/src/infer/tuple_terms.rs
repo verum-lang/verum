@@ -147,7 +147,7 @@ impl TypeChecker {
                     .term_parameters
                     .as_mut()
                     .unwrap()
-                    .insert(name.name.clone(), parameter);
+                    .insert(name.name.clone(), Some(parameter));
                 domains.push(domain);
             }
             for domain in &mut domains {

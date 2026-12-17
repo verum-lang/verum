@@ -1510,7 +1510,9 @@ fn substitute_refinement_binder(
             if let Some(expanded) = self.unifier.expand_alias_head(key, &type_args) {
                 let applied = expanded.try_apply_subst(&argument_scope).map_err(|msg|
                     TypeError::OtherWithCodeSpanned { code: "E407".into(), msg, span: ast_ty.span })?;
-                if !matches!(form, ApplicationForm::DependentHead) && Self::glue_signature(&applied).is_some() {
+                if !matches!(form, ApplicationForm::DependentHead)
+                    && matches!(Self::glue_signature(&applied), Some((_, _, [])))
+                {
                     return Err(TypeError::OtherWithCodeSpanned {
                         code: "E405".into(),
                         msg: "@builtin_glue requires face, family and equivalence arguments".into(),

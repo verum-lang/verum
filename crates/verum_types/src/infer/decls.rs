@@ -383,8 +383,13 @@ impl TypeChecker {
                 _ => domain,
             };
             interval(self, domain)?;
-            if index == 1 && !matches!(return_type.kind, TypeKind::Universe { .. }) {
-                return Err(invalid());
+            if index == 1 && (!matches!(ty.kind, TypeKind::PureCallable(_))
+                || !matches!(return_type.kind, TypeKind::Universe { .. }))
+            {
+                return Err(TypeError::InvalidCubicalDeclaration {
+                    message: "@builtin_glue requires a pure type family".into(),
+                    span: ty.span,
+                });
             }
             if index == 2 {
                 use verum_ast::{pattern::PatternKind, ty::GenericArg};

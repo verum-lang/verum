@@ -154,10 +154,10 @@ public fn comp<A: fn(I) -> Type>(
 ///
 
 ///  Glue(A, φ, T, e) where T : φ → Type, e : (i : φ) → Equiv<T(i), A>
-public type Glue<A>(phi: I, T: fn(I) -> Type, e: fn(i: I) -> Equiv<T(i), A>) is @builtin_glue;
+public type Glue<A>(phi: I, T: pure fn(I) -> Type, e: fn(i: I) -> Equiv<T(i), A>) is @builtin_glue;
 
 /// Unglue: extract the underlying A value from a Glue type.
-public fn unglue<A>(phi: I, T: fn(I) -> Type, e: fn(i: I) -> Equiv<T(i), A>, g: Glue<A>(phi, T, e)) -> A {
+public fn unglue<A>(phi: I, T: pure fn(I) -> Type, e: fn(i: I) -> Equiv<T(i), A>, g: Glue<A>(phi, T, e)) -> A {
     @builtin_unglue(g)
 }
 

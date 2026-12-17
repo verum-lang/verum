@@ -95,6 +95,14 @@ impl TypeChecker {
                                 mutable: false,
                                 subpattern: None,
                             } => (name.name.clone(), ty),
+                            PatternKind::Ident { name, .. } => {
+                                self.source_type_registration
+                                    .term_parameters
+                                    .as_mut()
+                                    .unwrap()
+                                    .insert(name.name.clone(), None);
+                                continue;
+                            }
                             _ => continue,
                         }
                     }
@@ -122,14 +130,14 @@ impl TypeChecker {
                     .unwrap()
                     .insert(
                         name,
-                        neutral(
+                        Some(neutral(
                             NeutralHead::Parameter {
                                 owner: owner.clone(),
                                 slot,
                             },
                             List::new(),
                             ty,
-                        ),
+                        )),
                     );
             }
             let output = declaration
@@ -166,12 +174,15 @@ impl TypeChecker {
         ))
     }
 
-    pub(super) fn index_binding(&self, name: &str) -> Option<Type> {
+    fn index_slot(&self, name: &str) -> Option<&Option<Type>> {
         self.source_type_registration
             .term_parameters
             .as_ref()?
             .get(&Text::from(name))
-            .cloned()
+    }
+
+    pub(super) fn index_binding(&self, name: &str) -> Option<Type> {
+        self.index_slot(name)?.clone()
     }
 
     /// A first-class field or closure can refer to its caller's own formal
@@ -236,6 +247,42 @@ impl TypeChecker {
         })
     }
 
+    /// A term binder used as a type family is the same pure application
+    /// as in an index expression. Keep the head and every argument rigid
+    /// until the enclosing callable is opened with its actual arguments.
+    pub(super) fn dependent_family_application(
+        &mut self,
+        carrier: &verum_ast::Type,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<Option<Type>> {
+        let base = match &carrier.kind {
+            TypeKind::Generic { base, .. } => base.as_ref(),
+            _ => carrier,
+        };
+        let TypeKind::Path(path) = &base.kind else { return Ok(None) };
+        let Some(name) = path.as_ident() else { return Ok(None) };
+        if self.index_slot(name.as_str()).is_none()
+            && !(self.source_type_registration.term_parameters.is_none()
+                && self.ctx.env.flow_binding(&name.name).is_some())
+        {
+            return Ok(None);
+        }
+        if matches!(carrier.kind, TypeKind::Generic { .. }) {
+            return Err(invalid(span, "a bound type family expects value arguments"));
+        }
+        let function = self.index_leaf(&Expr::path(path.clone()))?;
+        let actuals = args
+            .iter()
+            .map(|arg| self.index_expression(arg))
+            .collect::<Result<List<_>>>()?;
+        let term = self.indexed_callable_application(function, &actuals, args, span)?;
+        if !matches!(term.type_of(), Type::Universe { .. }) {
+            return Err(invalid(span, format!("indexed callable `{name}` does not return a type")));
+        }
+        Ok(Some(term))
+    }
+
     pub(super) fn dependent_method_application(
         &mut self,
         carrier: &verum_ast::Type,
@@ -271,11 +318,11 @@ impl TypeChecker {
             _ => return Ok(None),
         };
         let result = if let Some(ty) = self.lookup_decl_param(name).cloned()
-            && self.index_binding(name).is_none()
+            && self.index_slot(name).is_none()
         {
             self.project_index_method(&ty, None, member, args, span)?
         } else if matches!(root, PathSegment::SelfValue)
-            || self.index_binding(name).is_some()
+            || self.index_slot(name).is_some()
             || self.source_type_registration.term_parameters.is_none()
                 && self.ctx.env.lookup(name).is_some()
         {
@@ -480,7 +527,9 @@ impl TypeChecker {
     fn indexed_callable_application(
         &self, function: Type, actuals: &[Type], args: &[Expr], span: Span,
     ) -> Result<Type> {
-        let mut signature = function.type_of();
+        // Aliases describe the callable contract. Its index identity still
+        // belongs to the selected value, even for two inputs of one alias.
+        let mut signature = self.unifier.normalize_aliases(&function.type_of());
         Self::open_callable_parameters(&mut signature, |slot, _| {
             actuals.get(slot).cloned().ok_or_else(|| invalid(span, "missing argument to dependent callable"))
         })?;
@@ -524,7 +573,7 @@ impl TypeChecker {
         let Some(first) = path.segments.first() else { return Ok(None) };
         let (mut namespace, used): (Text, usize) = match first {
             PathSegment::Name(name) => {
-                if self.index_binding(name.as_str()).is_some()
+                if self.index_slot(name.as_str()).is_some()
                     || self.lookup_decl_param(name.as_str()).is_some()
                     || self.ctx.env.lookup(name.as_str()).is_some()
                 {
@@ -782,7 +831,7 @@ impl TypeChecker {
                         ExprKind::Call { func, args, type_args } => {
                             if let ExprKind::Path(path) = &func.kind
                                 && let Some(name) = path.as_ident()
-                                && self.index_binding(name.as_str()).is_none()
+                                && self.index_slot(name.as_str()).is_none()
                                 && let Some(source) = self.declared_index_source(&name.name, func.span)?
                             {
                                 work.push(Step::Declared(Box::new(source), type_args, args, expr.span));
@@ -812,7 +861,7 @@ impl TypeChecker {
                             }
                             let subject = if let ExprKind::Path(path) = &receiver.kind
                                 && let Some(name) = path.as_ident()
-                                && self.index_binding(name.as_str()).is_none()
+                                && self.index_slot(name.as_str()).is_none()
                             {
                                 self.lookup_decl_param(name.as_str()).cloned()
                             } else {
@@ -839,8 +888,11 @@ impl TypeChecker {
         match &expr.kind {
             ExprKind::Path(path) if path.segments.len() == 1 => {
                 let name = path.as_ident().map(|id| id.as_str()).unwrap_or("self");
-                if let Some(term) = self.index_binding(name) {
-                    return self.stable_index(term, expr.span);
+                if let Some(binding) = self.index_slot(name) {
+                    let term = binding.as_ref().ok_or_else(|| {
+                        invalid(expr.span, "dependent index requires an immutable value parameter")
+                    })?;
+                    return self.stable_index(term.clone(), expr.span);
                 }
                 if let Some(ty) = self.lookup_decl_param(name)
                     && (self.ctx.env.lookup(name).is_none() || self.ctx.env.is_type_parameter_mirror(name))

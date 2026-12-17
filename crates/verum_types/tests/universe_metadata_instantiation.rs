@@ -121,6 +121,48 @@ fn round_trip_metadata_calls_instantiate_levels_independently() {
 }
 
 #[test]
+fn archived_type_family_reopens_the_index_from_the_caller() {
+    let module =
+        parse("public fn retain(f: pure fn(Int) -> Type, n: Int, value: f(n)) -> f(n) { value }");
+    let ItemKind::Function(function) = &module.items[0].kind else {
+        panic!("function")
+    };
+    let declaration = verum_ast::source_signature::source_signature(function, false)
+        .unwrap()
+        .unwrap();
+    let mut data = metadata(declaration);
+    let function = data
+        .functions
+        .get_mut(&Text::from("test.provider.retain"))
+        .unwrap();
+    function.params = ["f", "n", "value"]
+        .into_iter()
+        .map(|name| ParamDescriptor {
+            name: name.into(),
+            ty: "__opaque_src".into(),
+            declared_ty: "__opaque_src".into(),
+            has_default: false,
+            default_literal: None,
+        })
+        .collect();
+    let bytes = encode_metadata(&data).unwrap();
+    for eager in [false, true] {
+        for (args, accepted) in [("t, i, x", true), ("u, i, x", false), ("t, j, x", false)] {
+            let client = format!(
+                "fn relay(t: pure fn(Int) -> Type, u: pure fn(Int) -> Type, i: Int, j: Int, x: t(i))
+                  -> t(i) {{ test.provider.retain({args}) }}"
+            );
+            let errors = check(decode_metadata(&bytes).unwrap(), &client, true, eager);
+            assert_eq!(
+                errors.is_empty(),
+                accepted,
+                "{client} eager={eager}: {errors:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn invalid_carriers_cannot_fall_back_to_opaque_signature_strings() {
     let source = "fn use_it(x: Type(1)) -> Type(1) { test.provider.retain(x) }";
     let errors = check(metadata(declaration()), source, false, false);

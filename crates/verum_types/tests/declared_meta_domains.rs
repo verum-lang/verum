@@ -168,12 +168,19 @@ fn glue_equivalence_family_uses_its_own_bound_point_and_carrier() {
         format!(
             "type I is @builtin_interval;
              type Rel<X, Y> is {{ forward: fn(X) -> Y, inverse: fn(Y) -> X }};
-             type Join<B>(face: I, fibre: fn(I) -> Type, evidence: fn(j: I) -> {codomain}) is @builtin_glue;"
+             type Join<B>(face: I, fibre: pure fn(I) -> Type, evidence: fn(j: I) -> {codomain}) is @builtin_glue;"
         )
     };
     let valid = declaration("Rel<fibre(j), B>");
     let found = errors(&valid);
     assert!(found.is_empty(), "{found:?}");
+    let impure = errors(&valid.replace("pure fn(I)", "fn(I)"));
+    assert!(
+        impure
+            .iter()
+            .any(|e| e.contains("InvalidCubicalDeclaration")),
+        "{impure:?}"
+    );
     for codomain in [
         "Bool",
         "UnboundRelation<fibre(j), B>",
@@ -195,25 +202,32 @@ fn glue_equivalence_family_uses_its_own_bound_point_and_carrier() {
 
 #[test]
 fn glue_application_checks_the_shapes_of_preceding_value_arguments() {
-    // Domain checks do not establish that an arbitrary family is constant
-    // or discharge the kernel obligation for an actual equivalence.
+    // The witness must have the right domain at every point. This type
+    // check still cannot discharge the kernel obligation for an equivalence.
     let valid = "type I is @builtin_interval;
         type Rel<X, Y> is { forward: fn(X) -> Y, inverse: fn(Y) -> X };
         type Other<X, Y> is { forward: fn(X) -> Y, inverse: fn(Y) -> X };
-        type Join<B>(face: I, fibre: fn(I) -> Type, evidence: fn(j: I) -> Rel<fibre(j), B>) is @builtin_glue;
-        fn take(i: I, t: fn(I) -> Type, e: fn(I) -> Rel<Int, Bool>, x: Join<Bool>(i, t, e)) -> Bool { @builtin_unglue(x) }";
+        type Join<B>(face: I, fibre: pure fn(I) -> Type, evidence: fn(j: I) -> Rel<fibre(j), B>) is @builtin_glue;
+        fn take(i: I, t: pure fn(I) -> Type, e: fn(k: I) -> Rel<t(k), Bool>, x: Join<Bool>(i, t, e)) -> Bool { @builtin_unglue(x) }";
     let found = errors(valid);
     assert!(found.is_empty(), "{found:?}");
     for (original, replacement) in [
         ("i: I", "i: Int"),
-        ("t: fn(I) -> Type", "t: fn(Int) -> Type"),
-        ("t: fn(I) -> Type", "t: fn(I) -> Int"),
-        (", e: fn(I)", ", e: fn(Int)"),
-        ("e: fn(I) -> Rel", "e: async fn(I) -> Rel"),
-        ("t: fn(I) -> Type", "t: async fn(I) -> Type"),
+        ("t: pure fn(I) -> Type", "t: pure fn(Int) -> Type"),
+        ("t: pure fn(I) -> Type", "t: pure fn(I) -> Int"),
+        (", e: fn(k: I)", ", e: fn(k: Int)"),
+        ("e: fn(k: I) -> Rel", "e: async fn(k: I) -> Rel"),
+        ("t: pure fn(I) -> Type", "t: async fn(I) -> Type"),
+        ("t: pure fn(I) -> Type", "t: fn(I) -> Type"),
         ("Join<Bool>(i, t, e)", "Join<Bool>"),
-        ("Rel<Int, Bool>", "Bool"),
-        ("Rel<Int, Bool>", "Other<Int, Bool>"),
+        ("Rel<t(k), Bool>", "Bool"),
+        ("Rel<t(k), Bool>", "Other<t(k), Bool>"),
+        ("Rel<t(k), Bool>", "Rel<Int, Bool>"),
+        ("Rel<t(k), Bool>", "Rel<t(i), Bool>"),
+        (
+            "e: fn(k: I) -> Rel<t(k), Bool>",
+            "u: pure fn(I) -> Type, e: fn(k: I) -> Rel<u(k), Bool>",
+        ),
         ("i, t, e", "i, e, t"),
         ("i, t, e", "i, t, unknown_e"),
     ] {
@@ -224,7 +238,7 @@ fn glue_application_checks_the_shapes_of_preceding_value_arguments() {
             "{replacement} {found:?}"
         );
     }
-    let found = errors(&valid.replace("Rel<Int, Bool>", "Rel<Int, Int>"));
+    let found = errors(&valid.replace("Rel<t(k), Bool>", "Rel<t(k), Int>"));
     assert!(found.iter().any(|e| e.contains("Mismatch")), "{found:?}");
 }
 
@@ -233,20 +247,37 @@ fn cubical_elimination_preserves_the_declared_carrier() {
     let primitive = r#"
 type I is @builtin_interval;
 type Equiv<A, B> is { forward: fn(A) -> B, inverse: fn(B) -> A };
-type Join<A>(phi: I, family: fn(I) -> Type, equiv: fn(i: I) -> Equiv<family(i), A>) is @builtin_glue;
+type Join<A>(phi: I, family: pure fn(I) -> Type, equiv: fn(i: I) -> Equiv<family(i), A>) is @builtin_glue;
 "#;
-    let source = |result: &str| format!(
-        "{primitive} fn take(i: I, t: fn(I) -> Type, e: fn(I) -> Equiv<Int, Int>, x: Join<Int>(i, t, e)) -> {result} {{ @builtin_unglue(x) }}"
-    );
+    let source = |result: &str| {
+        format!(
+            "{primitive} fn take(i: I, t: pure fn(I) -> Type, e: fn(k: I) -> Equiv<t(k), Int>, x: Join<Int>(i, t, e)) -> {result} {{ @builtin_unglue(x) }}"
+        )
+    };
     let found = errors(&source("Int"));
     assert!(found.is_empty(), "{found:?}");
     let found = errors(&source("Bool"));
-    assert!(found.iter().any(|err| err.contains("Mismatch")), "{found:?}");
+    assert!(
+        found.iter().any(|err| err.contains("Mismatch")),
+        "{found:?}"
+    );
     let exchange = format!(
-        "{primitive} fn bad(i: I, t: fn(I) -> Type, e: fn(I) -> Equiv<Int, Int>, x: Join<Int>(i, t, e)) -> Join<Bool>(i, t, e) {{ x }}"
+        "{primitive} fn bad(i: I, t: pure fn(I) -> Type, e: fn(k: I) -> Equiv<t(k), Int>, x: Join<Int>(i, t, e)) -> Join<Bool>(i, t, e) {{ x }}"
     );
     let found = errors(&exchange);
-    assert!(found.iter().any(|err| err.contains("Mismatch")), "{found:?}");
+    assert!(
+        found.iter().any(|err| err.contains("Mismatch")),
+        "{found:?}"
+    );
+    for (indices, accepted) in [("i, t, e", true), ("j, t, e", false), ("i, u, h", false)] {
+        let source = format!(
+            "{primitive} fn keep(i: I, j: I, t: pure fn(I) -> Type, u: pure fn(I) -> Type,
+             e: fn(k: I) -> Equiv<t(k), Int>, h: fn(k: I) -> Equiv<u(k), Int>,
+             x: Join<Int>(i, t, e)) -> Join<Int>({indices}) {{ x }}"
+        );
+        let found = errors(&source);
+        assert_eq!(found.is_empty(), accepted, "{indices} {found:?}");
+    }
 }
 
 #[test]
