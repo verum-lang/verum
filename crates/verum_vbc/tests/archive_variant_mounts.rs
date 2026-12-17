@@ -155,3 +155,75 @@ fn renamed_case_implicit_self_uses_the_imported_method() {
         assert_eq!(execute(cg.finalize_module().unwrap()), 73);
     }
 }
+
+#[test]
+fn borrowed_payload_requires_an_explicit_value_for_fixed_float_opcodes() {
+    let payload = provider(
+        "data",
+        r#"module data;
+        public type Sample is Missing | Wide(Float64) | Narrow(Float32)
+            | Word(UInt64) | Half(UInt32);"#,
+    );
+    for (op, case, output) in [
+        ("f64_to_bits", "Wide", "UInt64"),
+        ("f32_to_bits", "Narrow", "UInt32"),
+        ("f64_from_bits", "Word", "Float64"),
+        ("f32_from_bits", "Half", "Float32"),
+    ] {
+        for prefix in [format!("@intrinsic(\"{op}\","), format!("@vbc({op},")] {
+            let source = |value: &str| {
+                format!(
+                    r#"module app;
+                mount data.Sample;
+                fn read(p: &Sample, fallback: {output}) -> {output} {{
+                    match p {{
+                        Sample.{case}(x) => {{
+                            let bits: {output} = {prefix} {value});
+                            bits
+                        }}
+                        _ => fallback,
+                    }}
+                }}"#
+                )
+            };
+            let reason = consumer(&[&payload], &source("x")).unwrap_err();
+            assert!(
+                reason.contains(op) && reason.contains("found a reference"),
+                "{reason}"
+            );
+            consumer(&[&payload], &source("*x")).unwrap();
+        }
+    }
+}
+
+#[test]
+fn fixed_float_calls_keep_the_declared_value_conversion_when_inlined() {
+    let payload = provider(
+        "data",
+        r#"module data;
+        public type Sample is Missing | Wide(Float64);"#,
+    );
+    for expression in [
+        r#"@intrinsic("f64_to_bits", *x)"#,
+        "@vbc(f64_to_bits, *x)",
+        "encode(x)",
+        "encode(*x)",
+        "ordinary(x)",
+    ] {
+        let source = format!(
+            r#"module app;
+            mount data.Sample;
+            @intrinsic("f64_to_bits") fn encode(value: Float64) -> UInt64;
+            fn ordinary(value: Float64) -> UInt64 {{ @intrinsic("f64_to_bits", value) }}
+            fn read(p: &Sample) -> UInt64 {{
+                match p {{ Sample.Wide(x) => {expression}, _ => 0 }}
+            }}
+            fn probe() -> Int {{
+                let item = Sample.Wide(-2.5);
+                read(&item) as Int
+            }}"#
+        );
+        let image = consumer(&[&payload], &source).unwrap();
+        assert_eq!(execute(image), (-2.5_f64).to_bits() as i64, "{expression}");
+    }
+}

@@ -123,6 +123,11 @@ struct CallInstantiation {
     rejection: Option<CodegenError>,
 }
 
+enum IntrinsicOperands {
+    Opcode,
+    Call,
+}
+
 enum FactoryReceiver<'a> {
     ExplicitSelf(&'a crate::types::TypeRef),
     Enclosing(&'a crate::types::TypeRef),
@@ -37031,7 +37036,7 @@ impl VbcCodegen {
             return self.compile_retain_copy(&args.as_slice()[1..], dest);
         }
 
-        let arg_regs = self.compile_intrinsic_operands(&intrinsic_info, &args.as_slice()[1..])?;
+        let arg_regs = self.compile_intrinsic_operands(&intrinsic_info, &args.as_slice()[1..], IntrinsicOperands::Opcode)?;
 
         // Emit instructions based on codegen strategy.  For `@intrinsic`
         // form args[0] is the name literal and args[1] (when present) is
@@ -37208,7 +37213,7 @@ impl VbcCodegen {
             return Ok(Some(dest));
         }
 
-        let arg_regs = self.compile_intrinsic_operands(&intrinsic_info, &args.as_slice()[1..])?;
+        let arg_regs = self.compile_intrinsic_operands(&intrinsic_info, &args.as_slice()[1..], IntrinsicOperands::Opcode)?;
 
         // Emit instructions based on codegen strategy.  args[1] (when
         // present) is the pointer operand for a ptr-arithmetic intrinsic.
@@ -37581,7 +37586,7 @@ impl VbcCodegen {
             return self.compile_retain_copy(args.as_slice(), dest);
         }
 
-        let arg_regs = self.compile_intrinsic_operands(info, args)?;
+        let arg_regs = self.compile_intrinsic_operands(info, args, IntrinsicOperands::Call)?;
 
         // Emit instructions based on codegen strategy.  For an imported
         // intrinsic call args[0] IS the pointer operand (no name literal),
@@ -37618,8 +37623,10 @@ impl VbcCodegen {
     }
 
     fn compile_intrinsic_operands(
-        &mut self, info: &crate::intrinsics::IntrinsicInfo, args: &[Expr],
+        &mut self, info: &crate::intrinsics::IntrinsicInfo, args: &[Expr], mode: IntrinsicOperands,
     ) -> CodegenResult<verum_common::List<Reg>> {
+        use crate::intrinsics::registry::OpcodeType::Scalar;
+        use crate::types::TypeRef;
         let mut registers = verum_common::List::with_capacity(args.len());
         use crate::intrinsics::registry::{CodegenStrategy, InlineSequenceId};
         if matches!(info.intrinsic.strategy, CodegenStrategy::Rdtscp
@@ -37648,6 +37655,28 @@ impl VbcCodegen {
                 self.receive_owned_place(arg, value, declared.as_ref(), ResultDemand::Used)?
             } else if let Some(owner) = enum_code {
                 self.compile_enum_code_operand(arg, value, start, owner)?
+            } else if let Some(([Scalar(input)], Scalar(output))) = info.intrinsic.opcode_signature()
+                && (input.is_float() || output.is_float())
+                && let Some(actual @ TypeRef::Reference { .. }) = self
+                    .copy_source_type(arg, value, start, self.ctx.instructions.len())
+                    .and_then(|ty| self.expand_declared_alias(ty))
+            {
+                // A raw operation receives its exact carrier. An inlined
+                // callable still owes the ordinary parameter conversion.
+                // Never guess a reference from the register's machine width.
+                let destination = TypeRef::Concrete(*input);
+                let loaded = match mode {
+                    IntrinsicOperands::Opcode => None,
+                    IntrinsicOperands::Call => self.receive_borrowed_pointee(
+                        value, Some(&actual), Some(&destination), arg.span,
+                    )?,
+                };
+                loaded.ok_or_else(|| CodegenError::with_span(
+                    CodegenErrorKind::InvalidSourceSignature(format!(
+                        "{} requires a {} value, found a reference",
+                        info.intrinsic.name, input.well_known_name().unwrap_or("scalar"),
+                    )), arg.span,
+                ))?
             } else { value };
             if received != value { self.ctx.free_temp(value); }
             registers.push(received);

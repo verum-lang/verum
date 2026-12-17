@@ -207,3 +207,38 @@ fn fixed_scalar_aliases_accept_declared_widths_and_explicit_conversion() {
     );
     assert!(got.is_empty(), "{got:?}");
 }
+
+#[test]
+fn fixed_scalar_operations_require_a_value_from_a_borrowed_variant() {
+    for (operation, field, output) in [
+        ("f64_to_bits", "Float64", "UInt64"),
+        ("f32_to_bits", "Float32", "UInt32"),
+        ("f64_from_bits", "UInt64", "Float64"),
+        ("f32_from_bits", "UInt32", "Float32"),
+    ] {
+        let source = |operand: &str| {
+            format!(
+                r#"
+            type Parameter is Empty | Payload({field});
+            fn convert(p: &Parameter, fallback: {output}) -> {output} {{
+                match p {{
+                    Payload(x) => {{
+                        let result: {output} = @intrinsic("{operation}", {operand});
+                        result
+                    }}
+                    Empty => fallback,
+                }}
+            }}
+        "#
+            )
+        };
+        let bad = errors(&source("x"));
+        assert!(
+            matches!(bad.as_slice(), [issue] if issue.starts_with("E0444 ")
+            && issue.contains("found `&")),
+            "{operation}: {bad:?}"
+        );
+        let good = errors(&source("*x"));
+        assert!(good.is_empty(), "{operation}: {good:?}");
+    }
+}
