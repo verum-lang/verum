@@ -428,8 +428,6 @@ public fn expm1(x: Float) -> Float {
 @deterministic_fp(strict)
 fn log_fraction(numerator: Int, denominator: Int, value: &mut [Int], size: Int) {
     let mut q = exp2_digits(size + 1);
-    let mut w = exp2_digits(size);
-    let mut product = exp2_digits(2 * size + 1);
     let mut rest = numerator;
     let mut i = size;
     while i > 0 {
@@ -440,7 +438,17 @@ fn log_fraction(numerator: Int, denominator: Int, value: &mut [Int], size: Int) 
         q[i] = ((a / denominator) << 14) + ((b / denominator) << 7) + c / denominator;
         rest = c % denominator;
     }
-    scaled_product(&q[..], &q[..], &mut product[..], size);
+    log_series(&q[..], value, size);
+}
+
+// q = floor(S*z) for 0 <= z <= 1/3. q and value have size+1
+// limbs including a zero integer limb, and value starts at zero.
+@deterministic_fp(strict)
+fn log_series(q: &[Int], value: &mut [Int], size: Int) {
+    let mut w = exp2_digits(size);
+    let mut product = exp2_digits(2 * size + 1);
+    let mut i = 0;
+    scaled_product(q, q, &mut product[..], size);
     while i < size { w[i] = product[i + size]; i = i + 1; }
 
     // Y_j = 2/(2j+1) + z^2*Y_(j+1), so Y_j <= 3/4 for j >= 1.
@@ -453,7 +461,7 @@ fn log_fraction(numerator: Int, denominator: Int, value: &mut [Int], size: Int) 
     while j >= 0 {
         scaled_product(&value[..], &w[..], &mut product[..], size);
         let divisor = 2 * j + 1;
-        rest = 2 % divisor;
+        let mut rest = 2 % divisor;
         value[size] = 2 / divisor;
         i = size;
         while i > 0 {
@@ -471,7 +479,7 @@ fn log_fraction(numerator: Int, denominator: Int, value: &mut [Int], size: Int) 
         }
         j = j - 1;
     }
-    scaled_product(&value[..], &q[..], &mut product[..], size);
+    scaled_product(&value[..], q, &mut product[..], size);
     i = 0;
     while i <= size { value[i] = product[i + size]; i = i + 1; }
 }
@@ -558,18 +566,16 @@ fn log10_quotient(fraction: &mut [Int], logarithm: &mut [Int],
 }
 
 @deterministic_fp(strict)
-fn log_interval(k: Int, numerator: Int, denominator: Int, width: Int, bias: Int,
-                base: LogarithmBase, size: Int) -> Int {
-    let mut fraction = exp2_digits(size + 1);
+fn log_interval(k: Int, fraction: &mut [Int], fraction_error: Int, width: Int,
+                bias: Int, base: LogarithmBase, size: Int) -> Int {
     let mut logarithm = exp2_digits(size);
     let mut value = exp2_digits(size + 1);
-    if numerator != 0 { log_fraction(numerator, denominator, &mut fraction[..], size); }
     if k != 0 || base is not LogarithmBase.Natural {
         exp2_fraction(&mut value[..], size, 0, 0, true);
         exp2_argument(&value[..], &mut logarithm[..], size);
     }
     let mut shift = 0 - 22 * size;
-    let mut error_bound = 6 + 4 * k;
+    let mut error_bound = fraction_error + 4 * k;
     let mut i = 0;
     if base is LogarithmBase.Binary {
         // A <= S*ln(u) <= A+6, D-4 <= S*ln(2) <= D. Since
@@ -582,7 +588,7 @@ fn log_interval(k: Int, numerator: Int, denominator: Int, width: Int, bias: Int,
             carry = digit >> 22;
             i = i + 1;
         }
-        log_quotient(&mut fraction[..], &logarithm[..], &mut value[..], size);
+        log_quotient(fraction, &logarithm[..], &mut value[..], size);
         value[size] = k;
         error_bound = 21;
     } else {
@@ -595,7 +601,7 @@ fn log_interval(k: Int, numerator: Int, denominator: Int, width: Int, bias: Int,
         }
         value[size] = carry;
         if base is LogarithmBase.Decimal {
-            log10_quotient(&mut fraction[..], &mut logarithm[..], &mut value[..], size);
+            log10_quotient(fraction, &mut logarithm[..], &mut value[..], size);
             shift = shift + 9;
             error_bound = 21;
         }
@@ -649,7 +655,9 @@ fn log_magnitude(bits: Int, negative: Bool, width: Int, bias: Int, base: Logarit
     // No result can lie exactly on a non-integral rounding midpoint.
     let mut size = if width > 23 { 3 } else { 2 };
     while size <= 4096 {
-        let rounded = log_interval(k, numerator, denominator, width, bias, base, size);
+        let mut fraction = exp2_digits(size + 1);
+        if numerator != 0 { log_fraction(numerator, denominator, &mut fraction[..], size); }
+        let rounded = log_interval(k, &mut fraction[..], 6, width, bias, base, size);
         if rounded >= 0 { return rounded; }
         size = 2 * size;
     }
@@ -695,11 +703,111 @@ public fn log10(x: Float) -> Float {
     log_result64(x, LogarithmBase.Decimal)
 }
 
+// For x > 0 write 1+x = 2^k * (1+4r), and for -1 < x < 0 write
+// 1+x = 2^(-k) * (1-2r), with 0 <= r < 1/4 in both cases.
+// The fractional log magnitude is 2*atanh(r/(1/2+r)) or
+// 2*atanh(r/(1-r)), respectively. Its derivative lies in [0,4].
+// Replacing r by floor(S*r)/S therefore loses < 4 fixed-point units.
+// The quotient is then exact down to the last stored digit, so the
+// ordinary log series costs < 6 additional units, as for ln.
+@deterministic_fp(strict)
+fn ln1p_fraction(residue: Int, shift: Int, extra: Int, negative: Bool,
+                 value: &mut [Int], size: Int) {
+    if residue == 0 && (extra == 0 || extra > 22 * size) { return; }
+    let mut remainder = exp2_digits(size);
+    exp2_fraction(&mut remainder[..], size, residue, shift, false);
+    // When x is so large that the added one falls below its least
+    // significant bit, it contributes a separate, non-overlapping bit.
+    if extra != 0 && extra <= 22 * size {
+        let bit = 22 * size - extra;
+        let limb = bit / 22;
+        remainder[limb] = remainder[limb] + (1 << (bit % 22));
+    }
+    let mut denominator = exp2_digits(size);
+    let mut borrow = 0;
+    let mut i = 0;
+    while i < size {
+        let digit = if negative { 0 - remainder[i] - borrow } else { remainder[i] };
+        denominator[i] = digit & 0x3fffff;
+        borrow = if digit < 0 { 1 } else { 0 };
+        i = i + 1;
+    }
+    if negative {
+        // S-R modulo S is zero only for R = 0, whose log term is zero.
+        if borrow == 0 { return; }
+    } else {
+        denominator[size - 1] = denominator[size - 1] + 0x200000;
+    }
+    let mut q = exp2_digits(size + 1);
+    log_quotient(&mut remainder[..], &denominator[..], &mut q[..], size);
+    log_series(&q[..], value, size);
+}
+
+@deterministic_fp(strict)
+fn ln1p_magnitude(bits: Int, negative: Bool, width: Int, bias: Int) -> Int {
+    let infinity = (2 * bias + 1) << width;
+    let unit = 1 << width;
+    if bits > infinity || (negative && bits > (bias << width)) {
+        return infinity | (unit >> 1);
+    }
+    if bits == infinity || (negative && bits == (bias << width)) { return infinity; }
+    // |ln(1+x)-x| <= x^2/(2*(1-|x|)). Below this cutoff it is
+    // strictly smaller than |x|*2^(-width-2), at most half the
+    // smaller adjacent spacing. This also covers subnormals and ±0.
+    if bits < ((bias - width - 2) << width) { return bits; }
+
+    let exponent = (bits >> width) - bias;
+    let mut k = 0;
+    let mut residue = unit + (bits & (unit - 1));
+    let mut shift = width - exponent;
+    let mut extra = 0;
+    if negative && exponent == -1 {
+        // Exact subtraction in [1/2,1). Normalize the positive
+        // difference to (1/2,1], including the neighbour of -1.
+        let mut difference = 2 * unit - residue;
+        while difference <= unit {
+            difference = difference << 1;
+            k = k + 1;
+        }
+        residue = 2 * unit - difference;
+    } else if exponent >= 0 {
+        k = exponent;
+        shift = width;
+        residue = residue - unit;
+        if exponent <= width {
+            residue = residue + (1 << (width - exponent));
+            if residue >= unit {
+                residue = residue - unit;
+                shift = shift + 1;
+                k = k + 1;
+            }
+        } else {
+            extra = exponent + 2;
+        }
+    }
+    shift = shift + (if negative { 1 } else { 2 });
+    let mut size = if width > 23 { 3 } else { 2 };
+    while size <= 4096 {
+        let mut fraction = exp2_digits(size + 1);
+        ln1p_fraction(residue, shift, extra, negative, &mut fraction[..], size);
+        let rounded = log_interval(k, &mut fraction[..], 10, width, bias,
+                                   LogarithmBase.Natural, size);
+        if rounded >= 0 { return rounded; }
+        size = 2 * size;
+    }
+    panic("ln1p exhausted the precision budget before proving rounding")
+}
+
 /// Correctly-rounded `ln(1 + x)` — accurate for small `x` where
 /// direct `ln(1+x)` loses bits.
 @deterministic_fp(strict)
 public fn ln1p(x: Float) -> Float {
-    @intrinsic("verum.libm_deterministic.ln1p", x)
+    let bits = @intrinsic("f64_to_bits", x);
+    let sign = bits & 0x8000000000000000_u64;
+    let magnitude = ln1p_magnitude((bits & 0x7fffffffffffffff_u64) as Int,
+        sign != 0_u64, 52, 1023);
+    let result_sign = if magnitude > 0x7ff0000000000000 { 0_u64 } else { sign };
+    @intrinsic("f64_from_bits", result_sign | (magnitude as UInt64))
 }
 
 /// Correctly-rounded `x^y`. Three special cases per IEEE 754-2019
@@ -915,7 +1023,16 @@ public fn expm1f(x: Float32) -> Float32 {
 @deterministic_fp(strict) public fn lnf(x: Float32)   -> Float32 { log_result32(x, LogarithmBase.Natural) }
 @deterministic_fp(strict) public fn log2f(x: Float32) -> Float32 { log_result32(x, LogarithmBase.Binary) }
 @deterministic_fp(strict) public fn log10f(x: Float32) -> Float32 { log_result32(x, LogarithmBase.Decimal) }
-@deterministic_fp(strict) public fn ln1pf(x: Float32) -> Float32 { @intrinsic("verum.libm_deterministic.ln1pf", x) }
+/// Correctly-rounded binary32 natural logarithm of the exact sum 1+x.
+@deterministic_fp(strict)
+public fn ln1pf(x: Float32) -> Float32 {
+    let bits = @intrinsic("f32_to_bits", x);
+    let sign = bits & 0x80000000_u32;
+    let magnitude = ln1p_magnitude((bits & 0x7fffffff_u32) as Int,
+        sign != 0_u32, 23, 127);
+    let result_sign = if magnitude > 0x7f800000 { 0_u32 } else { sign };
+    @intrinsic("f32_from_bits", result_sign | (magnitude as UInt32))
+}
 @deterministic_fp(strict) public fn powf(x: Float32, y: Float32) -> Float32 { @intrinsic("verum.libm_deterministic.powf", x, y) }
 @deterministic_fp(strict)
 public fn hypotf(x: Float32, y: Float32) -> Float32 {
