@@ -753,6 +753,7 @@ pub(super) use receiver_write_footprint::{ReceiverFieldInput, ReceiverLoanWrites
 mod guarded_reference;
 
 struct Calls<'a> {
+    unproved_call: Option<Span>,
     checker: &'a TypeChecker,
     bound: PropertyRequirement,
     source: Option<&'a mut SourceCalls>,
@@ -1070,6 +1071,13 @@ impl Visitor for Calls<'_> {
                     requirement
                 };
                 if self.source.is_none() && requirement.may_be_async() {
+                    if self.unproved_call.is_none() && self.obligations.is_none()
+                        && matches!(&expression.kind, ExprKind::Call { func, .. } if matches!(func.kind, ExprKind::Path(_)))
+                        && self.checker.type_registry.callable_declaration(expression.span)
+                            .is_some_and(|(_, source)| source.body.is_none())
+                    {
+                        self.unproved_call = Some(expression.span);
+                    }
                     tracing::debug!(target: "verum_types::callable_contract", owner = %self.checker.current_module_path,
                         span = ?expression.span, callable = ?target,
                         selected = ?self.checker.type_registry.callable_declaration(expression.span)
@@ -1231,9 +1239,16 @@ impl TypeChecker {
     }
 
     pub(super) fn callable_body_bound(&mut self, body: &Expr) -> PropertyRequirement {
-        if !self.synchronous_cleanup(ScopeCleanup::for_expression(self, body), None, None) { return PropertyRequirement::Unrestricted; }
+        self.callable_body_evidence(body).0
+    }
+
+    pub(super) fn callable_body_evidence(&mut self, body: &Expr) -> (PropertyRequirement, Option<Span>) {
+        if !self.synchronous_cleanup(ScopeCleanup::for_expression(self, body), None, None) {
+            return (PropertyRequirement::Unrestricted, None);
+        }
         let local = self.property_inferrer.infer_local_operations(body);
         let mut calls = Calls {
+            unproved_call: None,
             checker: self,
             bound: PropertyRequirement::AtMost(local),
             source: None,
@@ -1241,7 +1256,7 @@ impl TypeChecker {
             specialization: None,
         };
         calls.visit_expr(body);
-        calls.bound
+        (calls.bound, calls.unproved_call)
     }
 
     /// A callable executes more than its explicit body. Defaults and runtime
@@ -1315,6 +1330,7 @@ impl TypeChecker {
         if !self.synchronous_cleanup(ScopeCleanup::for_body(self, body), None, None) { return PropertyRequirement::Unrestricted; }
         let local = self.property_inferrer.infer_function_body(body);
         let mut calls = Calls {
+            unproved_call: None,
             checker: self,
             bound: PropertyRequirement::AtMost(local),
             source: None,
@@ -2071,6 +2087,7 @@ impl TypeChecker {
         }
         let mut source = SourceCalls::default();
         let mut calls = Calls {
+            unproved_call: None,
             checker: self,
             bound: PropertyRequirement::AtMost(local),
             source: Some(&mut source),

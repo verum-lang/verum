@@ -132,6 +132,200 @@ impl CoreMetadata {
     }
 }
 
+fn import_targets(module: &VbcModule) -> Map<FunctionId, Option<&str>> {
+    let mut externals = Map::new();
+    for (id, name) in &module.external_function_names {
+        let selected = module.get_string(*name);
+        if externals.insert(*id, selected).is_some() {
+            externals.insert(*id, None);
+        }
+    }
+    externals
+}
+
+fn direct_target<'a>(
+    module: &'a VbcModule,
+    externals: &Map<FunctionId, Option<&'a str>>,
+    func_id: u32,
+    arity: usize,
+) -> Option<&'a str> {
+    let id = FunctionId(func_id);
+    if by_name_edge(func_id) {
+        if module.get_function(id).is_some() {
+            return None;
+        }
+        return externals.get(&id).copied().flatten();
+    }
+    let selected = module.get_function(id)?;
+    if externals.contains_key(&id)
+        || selected.id != id
+        || !selected.has_source_body
+        || !selected.has_definition()
+        || selected.params.len() != arity
+    {
+        return None;
+    }
+    module.get_string(selected.name)
+}
+
+// Proof and diagnostics read exactly the same validated declaration and
+// instruction stream. A cached instruction vector is not archive evidence.
+fn executable_body<'a>(
+    module: &VbcModule,
+    f: &'a verum_vbc::FunctionDescriptor,
+) -> Option<(&'a FunctionDecl, List<Instruction>)> {
+    if !f.has_source_body || !f.has_definition() {
+        return None;
+    }
+    let signature = f.source_signature.as_ref()?;
+    if !eligible(signature)
+        || f.properties
+            .intersects(PropertySet::ASYNC | PropertySet::GENERATOR)
+        || f.is_const
+        || f.is_generator
+        || !f.contexts.is_empty()
+        || f.closure_capture_count.is_some()
+        || f.suspend_point_count != 0
+        || f.bytecode_length > 4096
+    {
+        return None;
+    }
+    let identity = f.declaration_identity.as_ref()?;
+    if identity.lexical_parent.is_some()
+        || module.get_string(identity.source_name)? != signature.name.name.as_str()
+    {
+        return None;
+    }
+    let start = f.bytecode_offset as usize;
+    let end = start.checked_add(f.bytecode_length as usize)?;
+    let body = decode_instructions(module.bytecode.get(start..end)?).ok()?;
+    if !matches!(
+        body.last(),
+        Some(Instruction::Ret { .. } | Instruction::RethrowException | Instruction::Panic { .. })
+    ) {
+        return None;
+    }
+
+    Some((signature, body.into()))
+}
+
+impl CoreMetadata {
+    /// Explain a failed check only. Do not turn an absent witness or an
+    /// incomplete traversal into a positive fact about any callable.
+    pub(crate) fn unproved_callback_path(
+        &self,
+        owner: &Text,
+        signature: &FunctionDecl,
+    ) -> Option<Text> {
+        let loader = self.runtime_archive?;
+        let name = verum_common::qualified_name::qualify_module_name(owner, &signature.name.name);
+        let selected = self.synchronous_definition(&name)?;
+        if selected.source_signature.as_ref() != Some(signature)
+            || selected
+                .origin_module_path
+                .as_ref()
+                .unwrap_or(&selected.module_path)
+                != owner
+            || selected.parent_type.is_some()
+            || !eligible(signature)
+        {
+            return None;
+        }
+
+        // Inspect only the exact, direct dependencies of a rejected call.
+        // Bound the queue, distinct physical members and bytecode per body.
+        let mut members = Map::new();
+        let mut visited = Set::new();
+        let mut queue = List::from_single((name.clone(), name));
+        let mut index = 0;
+        while index < queue.len() {
+            let (key, chain) = queue[index].clone();
+            index += 1;
+            if !visited.insert(key.clone()) {
+                continue;
+            }
+            let Some(d) = self.synchronous_definition(&key) else {
+                continue;
+            };
+            let Some(source) = d.source_signature.as_ref() else {
+                continue;
+            };
+            if !eligible(source)
+                || d.is_async
+                || d.is_const
+                || self.checked_synchronous(
+                    d.origin_module_path.as_ref().unwrap_or(&d.module_path),
+                    source,
+                )
+            {
+                continue;
+            }
+            if !members.contains_key(&d.module_path) {
+                if members.len() >= 4 {
+                    continue;
+                }
+                let member = self.paired_member(loader, &d.module_path)?;
+                members.insert(d.module_path.clone(), member);
+            }
+            let module = members.get(&d.module_path)?;
+            let mut matching = module
+                .functions
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| module.get_string(f.name) == Some(key.as_str()));
+            let Some((slot, f)) = matching.next() else {
+                continue;
+            };
+            if matching.next().is_some()
+                || f.id.0 as usize != slot
+                || f.params.len() != d.params.len()
+                || module
+                    .function_variants
+                    .iter()
+                    .any(|v| v.function_id == f.id)
+            {
+                continue;
+            }
+            let Some((signature, body)) = executable_body(module, f) else {
+                continue;
+            };
+            if signature != source {
+                continue;
+            }
+            if body.iter().any(|op| {
+                matches!(
+                    op,
+                    Instruction::CallClosure { .. } | Instruction::CallClosureTyped { .. }
+                )
+            }) {
+                return Some(chain);
+            }
+            let imports = import_targets(module);
+            for op in body {
+                if queue.len() >= 24 {
+                    break;
+                }
+                let Instruction::Call { func_id, args, .. } = op else {
+                    continue;
+                };
+                let arity = usize::from(args.count);
+                let Some(name) = direct_target(module, &imports, func_id, arity) else {
+                    continue;
+                };
+                let next = Text::from(name);
+                if !visited.contains(&next)
+                    && self
+                        .synchronous_definition(&next)
+                        .is_some_and(|d| d.params.len() == arity)
+                {
+                    queue.push((next, format!("{chain} -> {name}").into()));
+                }
+            }
+        }
+        None
+    }
+}
+
 /// One graph per complete archive. No partial result is safe to publish before
 /// the last member, as a second definition can make a previously unique edge
 /// ambiguous. Cycles without independent evidence remain unproved.
@@ -142,13 +336,7 @@ pub struct ArchiveSynchrony {
 
 impl ArchiveSynchrony {
     pub fn observe(&mut self, module: &VbcModule) {
-        let mut externals = Map::new();
-        for (id, name) in &module.external_function_names {
-            let selected = module.get_string(*name);
-            if externals.insert(*id, selected).is_some() {
-                externals.insert(*id, None);
-            }
-        }
+        let externals = import_targets(module);
         for f in &module.functions {
             let Some(name) = module.get_string(f.name) else {
                 continue;
@@ -158,59 +346,12 @@ impl ArchiveSynchrony {
             }
             let name = Text::from(name);
             let edges = || {
-                let signature = f.source_signature.as_ref()?;
-                if !eligible(signature)
-                    || f.properties
-                        .intersects(PropertySet::ASYNC | PropertySet::GENERATOR)
-                    || f.is_const
-                    || f.is_generator
-                    || !f.contexts.is_empty()
-                    || f.closure_capture_count.is_some()
-                    || f.suspend_point_count != 0
-                    || f.bytecode_length > 4096
-                {
-                    return None;
-                }
-                let identity = f.declaration_identity.as_ref()?;
-                if identity.lexical_parent.is_some()
-                    || module.get_string(identity.source_name)? != signature.name.name.as_str()
-                {
-                    return None;
-                }
-                let start = f.bytecode_offset as usize;
-                let end = start.checked_add(f.bytecode_length as usize)?;
-                let body = decode_instructions(module.bytecode.get(start..end)?).ok()?;
+                let (signature, body) = executable_body(module, f)?;
                 let mut calls = List::new();
-                if !matches!(
-                    body.last(),
-                    Some(
-                        Instruction::Ret { .. }
-                            | Instruction::RethrowException
-                            | Instruction::Panic { .. }
-                    )
-                ) {
-                    return None;
-                }
                 for instruction in &body {
                     if let Instruction::Call { func_id, args, .. } = instruction {
-                        let id = FunctionId(*func_id);
-                        let target = if by_name_edge(*func_id) {
-                            if module.get_function(id).is_some() {
-                                return None;
-                            }
-                            externals.get(&id).copied().flatten()?
-                        } else {
-                            let selected = module.get_function(id)?;
-                            if externals.contains_key(&id)
-                                || selected.id != id
-                                || !selected.has_source_body
-                                || !selected.has_definition()
-                                || selected.params.len() != usize::from(args.count)
-                            {
-                                return None;
-                            }
-                            module.get_string(selected.name)?
-                        };
+                        let target =
+                            direct_target(module, &externals, *func_id, usize::from(args.count))?;
                         calls.push((Text::from(target), usize::from(args.count)));
                     } else if !local_instruction(module, instruction) {
                         return None;
@@ -330,6 +471,12 @@ fn local_instruction(module: &VbcModule, instruction: &Instruction) -> bool {
         | TryBegin { .. }
         | TryEnd
         | RethrowException => true,
+        // A validated string constant creates local Text. A constant
+        // referencing a function, array or unknown entry grants no proof.
+        LoadK { const_id, .. } => matches!(
+            module.get_constant(verum_vbc::ConstId(*const_id)),
+            Some(verum_vbc::module::Constant::String(id)) if module.get_string(*id).is_some()
+        ),
         MakeVariantTyped {
             type_id,
             tag,
@@ -375,9 +522,12 @@ fn local_instruction(module: &VbcModule, instruction: &Instruction) -> bool {
         CloneTyped { type_ref, .. } => {
             use verum_vbc::copy_plan::{CopyNode, build};
             build(module, type_ref).is_ok_and(|plan| {
-                plan.nodes
-                    .iter()
-                    .all(|node| matches!(node, CopyNode::Identity | CopyNode::Sum { .. }))
+                // A direct Text copy uses local storage in both tiers. Do
+                // not generalize this to user Clone or capture retention.
+                matches!(plan.nodes.as_slice(), [CopyNode::Text])
+                    || plan.nodes.iter().all(|node| {
+                        matches!(node, CopyNode::Identity | CopyNode::Sum { .. })
+                    })
             })
         }
         DropTyped { type_ref, .. } => immediate_storage(module, type_ref),

@@ -80,6 +80,41 @@ fn check(metadata: &mut Arc<CoreMetadata>) {
         got.iter().any(|e| e.contains("transmute")),
         "a bare name has no representation authority: {got:?}"
     );
+    // The public function can run an installed handler. A bare matching
+    // name, a detached sidecar or a non-async function type is insufficient.
+    let callback = r#"
+        fn check() {
+            let action: fn(Int) -> Int = |x: Int| -> Int {
+                if x > 0 { x } else { panic("missing") }
+            };
+        }
+    "#;
+    let control = callback.replace("panic(\"missing\")", "0");
+    let got = errors(metadata, &control);
+    assert!(got.is_empty(), "{got:?}");
+    let chain =
+        "core.base.panic.panic -> core.base.panic.panic_at -> core.sys.init.notify_panic_handler";
+    let got = errors(metadata, callback);
+    assert!(
+        got.iter()
+            .any(|error| error.starts_with("E400 ") && error.contains(chain)),
+        "{got:?}"
+    );
+    let opaque = callback.replace("check()", "check(panic: async fn(Text) -> Int)");
+    let got = errors(metadata, &opaque);
+    assert!(
+        got.iter().any(|error| error.starts_with("E400 "))
+            && got.iter().all(|err| !err.contains(chain)),
+        "{got:?}"
+    );
+    let archive = Arc::make_mut(metadata).runtime_archive.take().unwrap();
+    let got = errors(metadata, callback);
+    assert!(
+        got.iter().any(|error| error.starts_with("E400 "))
+            && got.iter().all(|err| !err.contains(chain)),
+        "{got:?}"
+    );
+    Arc::make_mut(metadata).bind_runtime_archive(archive);
     // Only the concrete numeric operation can discharge this call.
     // A shadowed callback or an asynchronous input is still observable.
     let read = r#"

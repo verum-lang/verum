@@ -326,6 +326,7 @@ impl TypeChecker {
         if !self.synchronous_cleanup(ScopeCleanup::for_expression(self, expression), None, Some(&mut pending)) { return false; }
         let local = self.property_inferrer.infer_local_operations(expression);
         let mut calls = Calls {
+            unproved_call: None,
             checker: self,
             bound: PropertyRequirement::AtMost(local),
             source: None,
@@ -1706,6 +1707,7 @@ impl TypeChecker {
             bound = bound.join(&PropertyRequirement::AtMost(self.property_inferrer.infer_local_operations(value)));
         }
         let mut calls = Calls {
+            unproved_call: None,
             checker: self,
             bound,
             source: None,

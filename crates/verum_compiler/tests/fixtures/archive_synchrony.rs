@@ -316,3 +316,119 @@ fn exact_imported_edges_require_one_body_and_one_binding() {
         }
     }
 }
+
+#[test]
+fn archived_text_copy_and_literal_do_not_prove_callback_dispatch() {
+    use verum_types::core_metadata::ArchiveSynchrony;
+    use verum_vbc::{
+        Instruction, TypeId, TypeRef,
+        bytecode::{decode_instructions, encode_instructions},
+        module::Constant,
+    };
+
+    let provider = r#"
+        module archive.equalities;
+        public fn signal_at(msg: Text, file: Text, line: Int, column: Int) -> ! {
+            @intrinsic("panic_impl", msg, file, line, column)
+        }
+        public fn signal(msg: Text) -> ! { signal_at(msg, "", 0, 0) }
+        public fn notify(hook: fn()) { hook(); }
+    "#;
+    let client = r#"
+        module archive.client;
+        mount archive.equalities.signal;
+        fn check() {
+            let action: fn(Int) -> Int = |x: Int| -> Int {
+                if x > 0 { x } else { signal("missing") }
+            };
+        }
+    "#;
+    let module = produce(provider, false);
+    let mut metadata = publish(&module).unwrap();
+    let id = module
+        .find_function_by_name("archive.equalities.signal")
+        .unwrap();
+    let f = module.get_function(id).unwrap();
+    let bytes = &module.bytecode[f.bytecode_offset as usize..][..f.bytecode_length as usize];
+    let code = decode_instructions(bytes).unwrap();
+    let constant = code
+        .iter()
+        .find_map(|op| match op {
+            Instruction::LoadK { const_id, .. } => Some(*const_id as usize),
+            _ => None,
+        })
+        .unwrap();
+    assert!(matches!(module.constants[constant], Constant::String(_)));
+    let clone = code
+        .iter()
+        .position(|op| {
+            matches!(
+                op,
+                Instruction::CloneTyped {
+                    type_ref: TypeRef::Concrete(TypeId::TEXT),
+                    ..
+                }
+            )
+        })
+        .unwrap();
+    for mutation in [
+        "none",
+        "callable",
+        "unknown",
+        "invalid_string",
+        "different_constant",
+        "missing",
+        "suspends",
+    ] {
+        let mut m = module.clone();
+        let mut changed = code.clone();
+        match mutation {
+            "invalid_string" => {
+                m.constants[constant] = Constant::String(verum_vbc::types::StringId(u32::MAX))
+            }
+            "different_constant" => m.constants[constant] = Constant::Function(id),
+            "unknown" => {
+                if let Instruction::LoadK { const_id, .. } = changed
+                    .iter_mut()
+                    .find(|op| matches!(op, Instruction::LoadK { .. }))
+                    .unwrap()
+                {
+                    *const_id = u32::MAX;
+                }
+            }
+            "callable" => {
+                if let Instruction::CloneTyped { type_ref, .. } = &mut changed[clone] {
+                    let notify = m
+                        .find_function_by_name("archive.equalities.notify")
+                        .unwrap();
+                    *type_ref = m.get_function(notify).unwrap().params[0].type_ref.clone();
+                    assert!(matches!(type_ref, TypeRef::Function { .. }));
+                }
+            }
+            "missing" => m.get_function_mut(id).unwrap().has_source_body = false,
+            "suspends" => m.get_function_mut(id).unwrap().properties |= PropertySet::ASYNC,
+            _ => {}
+        }
+        let offset = m.bytecode.len();
+        encode_instructions(&changed, &mut m.bytecode);
+        let length = m.bytecode.len() - offset;
+        let f = m.get_function_mut(id).unwrap();
+        f.bytecode_offset = offset as u32;
+        f.bytecode_length = length as u32;
+        f.instructions = None;
+        let mut graph = ArchiveSynchrony::default();
+        graph.observe(&m);
+        graph.publish(&mut metadata);
+        for eager in [false, true] {
+            let got = consumer_errors(&metadata, client, eager);
+            if mutation == "none" {
+                assert!(got.is_empty(), "{got:?}");
+            } else {
+                assert!(
+                    got.iter().any(|err| err.starts_with("E400")),
+                    "{mutation}: {got:?}"
+                );
+            }
+        }
+    }
+}

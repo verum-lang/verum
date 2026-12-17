@@ -1659,13 +1659,13 @@ impl TypeChecker {
         params: &[verum_ast::expr::ClosureParam],
         inputs: &[Type],
         result: &Type,
-    ) -> crate::computational_properties::PropertyRequirement {
-        let mut bound = self.callable_body_bound(body);
+    ) -> (crate::computational_properties::PropertyRequirement, Option<Span>) {
+        let (mut bound, unproved_call) = self.callable_body_evidence(body);
         if !is_async && bound.may_be_async() && self.checked_source_calls_are_synchronous(body) {
             bound = crate::computational_properties::PropertyRequirement::source_callable(false);
         }
         if !is_async { self.include_closure_parameter_cleanup(params, inputs, result, body, &mut bound); }
-        Self::callable_bound_with_marker(bound, is_async)
+        (Self::callable_bound_with_marker(bound, is_async), unproved_call)
     }
 
     fn check_closure_expr(&mut self, expr: &Expr, expected: &Type) -> Result<InferResult> {
@@ -1779,7 +1779,7 @@ impl TypeChecker {
             };
             checker.current_function_return_type = Some(result.clone());
             checker.infer_closure_result(body, Some(&result))?;
-            let bound = checker.closure_callable_properties(body, *async_, params, &actual_inputs, &result);
+            let (bound, unproved_call) = checker.closure_callable_properties(body, *async_, params, &actual_inputs, &result);
             let actual = Type::Function {
                 params: actual_inputs,
                 return_type: Box::new(result),
@@ -1791,7 +1791,27 @@ impl TypeChecker {
             let mut actual = checker.unifier.try_apply(&actual, expr.span)?;
             let expected = checker.unifier.try_apply(&opened, expr.span)?;
             checker.check_cleanup_conversion(expr, &mut actual, &expected)?;
-            checker.check_callable_header(&actual, &expected, expr.span)?;
+            if let Err(error) = checker.check_callable_header(&actual, &expected, expr.span) {
+                // Only diagnose an already rejected, otherwise synchronous
+                // closure. Archive replay never changes the typing decision.
+                if !*async_
+                    && let Some(call) = unproved_call
+                    && let Type::Function { property_requirement: required, .. } = &expected
+                    && !required.may_be_async()
+                    && let Type::Function { property_requirement: known, properties: None, .. } = &actual
+                    && known.may_be_async()
+                    && let Some((owner, source)) = checker.type_registry.callable_declaration(call)
+                    && let Some(chain) = checker.core_metadata.as_ref()
+                        .and_then(|metadata| metadata.unproved_callback_path(owner, source))
+                {
+                    return Err(TypeError::OtherWithCodeSpanned {
+                        code: "E400".into(),
+                        msg: format!("{error}. The archive cannot prove synchronous callback invocation along {chain}").into(),
+                        span: expr.span,
+                    });
+                }
+                return Err(error);
+            }
             if let Type::Function {params, return_type, ..} = &mut actual {
                 Self::close_callable_parameters(params, return_type, &owner)?;
             }
@@ -6485,7 +6505,7 @@ impl TypeChecker {
 
         // Async callables obey the same eager output law as
         // named functions. Only explicit Future values are polled.
-        let properties = self.closure_callable_properties(body, *async_, params, &param_types, &ret_ty);
+        let (properties, _) = self.closure_callable_properties(body, *async_, params, &param_types, &ret_ty);
         let func_ty = if !*async_
             && properties.finite_footprint().is_some_and(|p| p.is_pure())
             && let (true, Some(param_name)) =
