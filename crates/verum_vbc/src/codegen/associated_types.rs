@@ -167,6 +167,34 @@ impl VbcCodegen {
         let method = method.ok_or_else(|| CodegenError::new(CodegenErrorKind::InvalidSourceSignature(
             "selected IntoIterator implementation has no into_iter body".into(),
         )))?;
+        // Archive filtering controls source visibility. A retained protocol
+        // implementation can still own a selected body without a mounted
+        // name (for example, a collection's private cursor type). Use only
+        // the descriptor whose relocation supplied this proven method slot.
+        // Materialize lazily so other retained dependencies stay private and
+        // generic witness inference observes the same declaration by ID.
+        if self.ctx.lookup_function_by_id(method).is_none() {
+            let declaration = self.declared_callable_descriptors.get(&method)
+                .filter(|entry| entry.id == method && entry.has_source_body
+                    && entry.source_signature.is_some() && entry.source_receiver.is_some()
+                    && entry.source_definition.and_then(|id| id.implementation_scope).is_some()
+                    && entry.closure_capture_count.is_none()
+                    && !entry.is_generator && entry.contexts.is_empty()
+                    && !entry.properties.contains(crate::types::PropertySet::ASYNC))
+                .ok_or_else(|| CodegenError::new(CodegenErrorKind::InvalidSourceSignature(
+                    "selected IntoIterator slot lacks a retained synchronous method declaration".into(),
+                )))?;
+            self.ctx.implicit_protocol_calls.insert(method, super::FunctionInfo {
+                id: method,
+                has_source_body: declaration.has_source_body,
+                param_count: declaration.params.len(),
+                callable_signature: declaration.semantic_callable_signature(),
+                return_type: Some(declaration.return_type.clone()),
+                explicit_type_param_ids: declaration.explicit_type_param_ids.clone(),
+                type_param_ids: declaration.type_params.iter().map(|p| p.id).collect(),
+                ..Default::default()
+            });
+        }
         Ok(Some((method, cursor)))
     }
 

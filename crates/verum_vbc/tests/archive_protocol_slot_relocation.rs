@@ -203,3 +203,110 @@ fn inherited_slot_requires_both_the_protocol_default_and_its_materialized_body()
     body.declared_default_methods.clear();
     refuses(&import(&abstract_member, None));
 }
+
+#[test]
+fn implicit_iteration_keeps_the_relocated_generic_method_without_mounting_its_name() {
+    use verum_vbc::codegen::{CodegenConfig, ItemFailurePolicy};
+
+    let source = Parser::new(
+        r#"
+        module core.base.iterator;
+        public type Maybe<T> is None | Some(T);
+        public type Iterator is protocol {
+            type Item;
+            fn next(&mut self) -> Maybe<Self.Item>;
+        };
+        public type IntoIterator is protocol {
+            type Item;
+            type IntoIter: Iterator<Item = Self.Item>;
+            fn into_iter(self) -> Self.IntoIter;
+        };
+        public type Cursor<T> is { item: T };
+        implement<T> Iterator for Cursor<T> {
+            type Item = T;
+            fn next(&mut self) -> Maybe<T> { Maybe.None }
+        }
+        implement<T> IntoIterator for Cursor<T> {
+            type Item = T;
+            type IntoIter = Cursor<T>;
+            fn into_iter(self) -> Cursor<T> { self }
+        }
+        public type Source<T> is { public cursor: Cursor<T> };
+        "#,
+    )
+    .parse_module()
+    .unwrap();
+    let mut producer = VbcCodegen::with_config(CodegenConfig::new("core.base.iterator"));
+    let provider = wire(&producer.compile_module(&source).unwrap());
+    let method = provider
+        .functions
+        .iter()
+        .find(|function| {
+            function.has_source_body
+                && function
+                    .declaration_identity
+                    .as_ref()
+                    .and_then(|identity| provider.get_string(identity.source_name))
+                    == Some("into_iter")
+        })
+        .unwrap();
+    let id = FunctionId(4000 + method.id.0);
+    let client = Parser::new(
+        r#"
+        module client;
+        mount core.base.iterator.Source;
+        fn into_iter(value: Int) -> Int { value }
+        fn consume(source: Source<Int>) {
+            for item in source.cursor { let _ = item; }
+        }
+        "#,
+    )
+    .parse_module()
+    .unwrap();
+
+    for omit in [false, true] {
+        let mut consumer = VbcCodegen::with_config(CodegenConfig::new("client"));
+        consumer.import_archive_module_types(&provider);
+        let ids: Map<_, _> = provider
+            .functions
+            .iter()
+            .filter(|f| !omit || f.id != method.id)
+            .map(|f| (f.id.0, FunctionId(4000 + f.id.0)))
+            .collect();
+        assert!(consumer.merge_archive_function_bodies(&provider, &ids.into()) > 0);
+        consumer.check_source_declaration_error().unwrap();
+        consumer.collect_unit_declarations(&[&client]).unwrap();
+        assert!(consumer.ctx_mut().lookup_function_by_id(id).is_none());
+        let result = consumer.compile_unit_items(&[&client], ItemFailurePolicy::Strict);
+        if omit {
+            let error = result.unwrap_err();
+            assert!(error.to_string().contains("no into_iter body"), "{error}");
+            continue;
+        }
+        result.unwrap();
+        assert!(
+            consumer
+                .ctx_mut()
+                .functions
+                .values()
+                .all(|info| info.id != id)
+        );
+        let linked = wire(&consumer.finalize_module_from_state().unwrap());
+        let caller = linked.find_function_by_name("client.consume").unwrap();
+        let descriptor = linked.get_function(caller).unwrap();
+        let start = descriptor.bytecode_offset as usize;
+        let code = verum_vbc::bytecode::decode_instructions(
+            &linked.bytecode[start..start + descriptor.bytecode_length as usize],
+        )
+        .unwrap();
+        assert!(
+            code.iter().any(|op| matches!(op,
+                Instruction::CallG { func_id, type_args, .. }
+                    if type_args.as_slice() == [TypeRef::Concrete(TypeId::INT)]
+                        && linked.get_function(FunctionId(*func_id))
+                            .is_some_and(|f| f.source_definition == method.source_definition)
+            )),
+            "{code:?}"
+        );
+    }
+}

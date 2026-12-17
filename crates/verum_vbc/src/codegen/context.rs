@@ -80,6 +80,11 @@ pub struct CodegenContext {
     /// archive cache. Supplemental registration reuses the same consumer ID.
     archive_function_ids: Map<Text, Map<u32, FunctionId>>,
 
+    /// Protocol slots can select a retained dependency without importing
+    /// its spelling. Only ID-based consumers (including generic argument
+    /// inference) may see these entries. Never export them as source names.
+    pub(super) implicit_protocol_calls: Map<FunctionId, FunctionInfo>,
+
     /// **Archive callee param TypeRefs** (T0330 mono-seed fallback).
     ///
     /// `record_generic_instantiation` derives a call's generic type
@@ -1681,6 +1686,7 @@ impl CodegenContext {
     pub fn new() -> Self {
         let mut context = Self {
             archive_function_ids: Map::new(),
+            implicit_protocol_calls: Map::new(),
             archive_fn_param_types: HashMap::new(),
             archive_fn_parameter_generics: Map::new(),
             semantic_fn_params: Map::new(),
@@ -4102,6 +4108,7 @@ impl CodegenContext {
         self.resolved_name_by_id.borrow().get(&id.0)
             .and_then(|name| self.functions.get(name))
             .filter(|info| info.id == id)
+            .or_else(|| self.implicit_protocol_calls.get(&id))
             .or_else(|| self.functions.values().find(|info| info.id == id))
     }
 
@@ -5107,6 +5114,7 @@ impl CodegenContext {
         self.intern_string_raw("");
         self.functions.clear();
         self.archive_function_ids.clear();
+        self.implicit_protocol_calls.clear();
         self.semantic_fn_params.clear();
         self.source_callable_bounds.clear();
         self.scoped_functions.clear();
