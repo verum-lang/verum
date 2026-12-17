@@ -1776,3 +1776,45 @@ fn t5428_second_list_argument_needs_its_own_selected_declaration() {
         "{failure}"
     );
 }
+
+#[test]
+fn t5428_list_argument_keeps_its_owner_across_borrowed_variant_projections() {
+    let module = image(
+        r#"module core.collections.list;
+        public type List<T> is { public len: Int };
+        implement<T> List<T> {
+            public fn append_byte(&mut self, byte: T) { self.len = self.len + 1; }
+        }
+        type Number is Empty | Double(Float64) | Single(Float);
+        fn word(dst: &mut List<Byte>, v: Int) {
+            let mut i = 0;
+            while i < 4 {
+                dst.append_byte(((v >> (i * 8)) & 255) as Byte);
+                i = i + 1;
+            }
+        }
+        fn emit(dst: &mut List<Byte>, p: &Number) {
+            match p {
+                Empty => {}
+                Double(x) => {
+                    let bits: UInt64 = @intrinsic("f64_to_bits", *x);
+                    word(dst, (bits & 0xffffffff_u64) as Int);
+                    word(dst, (bits >> 32) as Int);
+                }
+                Single(x) => {
+                    let bits: UInt32 = @intrinsic("f32_to_bits", (*x) as Float32);
+                    word(dst, bits as Int);
+                }
+            }
+        }
+        fn main() -> Int {
+            let mut dst: List<Byte> = List.new();
+            let a = Number.Double(-2.5);
+            let b = Number.Single(1.25);
+            emit(&mut dst, &a);
+            emit(&mut dst, &b);
+            dst.len()
+        }"#,
+    );
+    assert_list_arguments(&module, "core.collections.list.emit", 0, 2);
+}
