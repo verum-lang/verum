@@ -21,6 +21,7 @@ mount core.sys.common.{ctx_push_frame, ctx_pop_frame};
 // ownership and lifetime protocol.
 mount core.intrinsics.memory.{transmute};
 mount core.base.memory.drop;
+mount core.base.memory.replace as replace_value;
 
 /// Provider<T> — a type that lazily provides context values.
 ///
@@ -47,6 +48,43 @@ type ProviderStorage<T> is
     | Supplied { value: T, resolved: Bool }
     | Deferred { factory: fn() -> T, cached: Maybe<T> };
 
+// Keep the receiver's temporary borrow separate from the lifetime of
+// references stored in T. Retire the previous cache entry exactly once.
+fn store_cache<T>(@noescape slot: &mut T, value: T) {
+    let previous: T = replace_value(slot, value);
+    drop(previous);
+}
+
+implement<T: Clone> ProviderStorage<T> {
+    fn resolve(@noescape &mut self) {
+        match self {
+            ProviderStorage.Supplied { resolved, .. } => { *resolved = true; },
+            ProviderStorage.Deferred { factory, cached } => {
+                if cached.is_none() {
+                    store_cache(cached, Maybe.Some((*factory)()));
+                }
+            },
+        };
+    }
+
+    fn snapshot(@noescape &self) -> T {
+        match self {
+            ProviderStorage.Supplied { value, .. } => value.clone(),
+            ProviderStorage.Deferred { cached, .. } => match cached {
+                Maybe.Some(value) => value.clone(),
+                Maybe.None => unreachable(),
+            },
+        }
+    }
+
+    fn clear(@noescape &mut self) {
+        match self {
+            ProviderStorage.Supplied { resolved, .. } => { *resolved = false; },
+            ProviderStorage.Deferred { cached, .. } => { store_cache(cached, Maybe.None); },
+        };
+    }
+}
+
 implement<T: Clone> Provider<T> {
     /// Create a new provider with the given factory function.
     public fn new(factory: fn() -> T) -> Self {
@@ -59,15 +97,20 @@ implement<T: Clone> Provider<T> {
     }
 
     /// Return an owned copy of the cached value, invoking the factory on first access.
-    public fn get(&mut self) -> T {
-        self.get_ref().clone()
+    public fn get(@noescape &mut self) -> T {
+        self.storage.resolve();
+        self.storage.snapshot()
     }
 
     /// Borrow the cached value. The factory runs only when the cache is empty.
     public fn get_ref(&mut self) -> &T {
-        match &mut self.storage {
-            ProviderStorage.Supplied { value, resolved } => { *resolved = true; &*value },
-            ProviderStorage.Deferred { factory, cached } => cached.get_or_insert_with(*factory),
+        self.storage.resolve();
+        match &self.storage {
+            ProviderStorage.Supplied { value, .. } => value,
+            ProviderStorage.Deferred { cached, .. } => match cached {
+                Maybe.Some(value) => value,
+                Maybe.None => unreachable(),
+            },
         }
     }
 
@@ -81,11 +124,8 @@ implement<T: Clone> Provider<T> {
 
     /// Mark the provider unresolved. Its next read reuses a supplied value
     /// or invokes the factory again.
-    public fn reset(&mut self) {
-        match &mut self.storage {
-            ProviderStorage.Supplied { resolved, .. } => { *resolved = false; },
-            ProviderStorage.Deferred { cached, .. } => { drop(cached.take()); },
-        }
+    public fn reset(@noescape &mut self) {
+        self.storage.clear();
     }
 
     /// Functor map: resolve this provider and apply `f`, returning a new
@@ -98,13 +138,13 @@ implement<T: Clone> Provider<T> {
     /// over `self` and `f`); that is tracked as a follow-up. Eager `map`
     /// is sound and composes; mirror the `Maybe.map` / `Result.map`
     /// `<U, F: fn(T) -> U>` idiom.
-    public fn map<U: Clone, F: fn(T) -> U>(&mut self, f: F) -> Provider<U> {
+    public fn map<U: Clone, F: fn(T) -> U>(@noescape &mut self, f: F) -> Provider<U> {
         Provider.of(f(self.get()))
     }
 
     /// Monadic bind: resolve this provider, then hand the value to `f`
     /// which returns the next provider. Eager on `self` (see `map`).
-    public fn flat_map<U: Clone, F: fn(T) -> Provider<U>>(&mut self, f: F) -> Provider<U> {
+    public fn flat_map<U: Clone, F: fn(T) -> Provider<U>>(@noescape &mut self, f: F) -> Provider<U> {
         f(self.get())
     }
 }
