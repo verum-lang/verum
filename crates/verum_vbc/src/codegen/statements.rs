@@ -355,29 +355,6 @@ impl VbcCodegen {
         }
     }
 
-    /// T0178: is `expr` — after peeling `Paren` wrappers — a DIRECT call to
-    /// the `transmute` builtin (`transmute(x)` or `transmute<S, D>(x)`)? Used
-    /// by `compile_let` to stash a binding's annotated target type for the
-    /// `transmute` reinterpret decision without leaking it to an unrelated
-    /// transmute nested deeper in the initializer.
-    fn is_direct_transmute_call(expr: &verum_ast::Expr) -> bool {
-        use verum_ast::expr::ExprKind;
-        let mut cur = expr;
-        loop {
-            match &cur.kind {
-                ExprKind::Paren(inner) => cur = inner,
-                ExprKind::Call { func, .. } => {
-                    return matches!(
-                        &func.kind,
-                        ExprKind::Path(p)
-                            if p.as_ident().is_some_and(|i| i.name.as_str() == "transmute")
-                    );
-                }
-                _ => return false,
-            }
-        }
-    }
-
     /// Preserve named-place behavior. A new dereference copy additionally needs
     /// semantic value authority and unrestricted use from the exact declaration.
     pub(super) fn binds_a_copy_of_a_place(
@@ -1312,26 +1289,6 @@ impl VbcCodegen {
             Some(self.ctx.current_return_type_name.take())
         };
 
-        // T0178 (TRANSMUTE-NANBOX-FLOAT-1): a `let x: T = transmute(arg)`
-        // needs T at the transmute emit site to decide whether the cast
-        // crosses the Int<->Float NaN-box boundary. `type_args` (turbofish)
-        // is the primary channel; for the far more common inferred form we
-        // stash the annotation's base type name so the `transmute` arm in
-        // `try_compile_builtin` can read the target. Scoped to a DIRECT
-        // `transmute(...)` initializer (peeling `Paren`) so an unrelated
-        // transmute nested deeper in the initializer — e.g.
-        // `let x: Int = wrap(transmute(f))` — never mistakes this binding's
-        // type for its own target. `extract_base_type_name` yields the raw
-        // target name (`Float` / `Int` / `UInt64`) and `None` for reference
-        // targets, so every existing pointer/reference transmute stays a
-        // same-representation identity.
-        let saved_transmute_target = self.ctx.pending_transmute_target.take();
-        if let (Some(ann), Some(v)) = (ty, value)
-            && Self::is_direct_transmute_call(v)
-        {
-            self.ctx.pending_transmute_target = self.extract_base_type_name(ann);
-        }
-
         // T0496 (annotation leg): derive the binding annotation's generic
         // witnesses once, through the same authority as the explicit
         // TypeExpr-receiver form, so `let m: Matrix<Complex<Float>> =
@@ -1349,7 +1306,7 @@ impl VbcCodegen {
         // *direct* integer literal (bare or negated) is boxed at full width, so
         // `let acc: Int128 = 1; … acc = acc * i …` keeps 128-bit precision.
         // Scoped to a direct literal initializer so it cannot leak into a
-        // nested sub-expression's literal (mirrors the transmute save/restore).
+        // nested sub-expression's literal.
         let saved_i128_lit = self.ctx.pending_i128_literal_signed.take();
         if let (Some(ann), Some(v)) = (ty, value) {
             let ann_signed = match &ann.kind {
@@ -1458,8 +1415,6 @@ impl VbcCodegen {
                 }
             }
         }
-        // Restore regardless of whether the transmute arm consumed the hint.
-        self.ctx.pending_transmute_target = saved_transmute_target;
         self.ctx.pending_annotation_witnesses = saved_annotation_witnesses;
         // Restore the i128-literal hint (compile_literal `.take()`s it when it
         // fires; this bounds it to the initializer either way).

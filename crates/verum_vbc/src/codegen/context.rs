@@ -564,26 +564,13 @@ pub struct CodegenContext {
     /// sub-expression's literal.
     pub pending_i128_literal_signed: Option<bool>,
 
-    /// T0178 (TRANSMUTE-NANBOX-FLOAT-1): the annotated target type name of
-    /// a `let x: T = transmute(arg)` binding, stashed by `compile_let` for
-    /// the duration of the initializer compile ONLY when the initializer is
-    /// *directly* a `transmute(...)` call. The `transmute` arm of
-    /// `try_compile_builtin` reads it to decide whether the cast crosses the
-    /// Int<->Float NaN-box boundary (and must reinterpret the 64-bit payload
-    /// via `F64FromBits` / `F64ToBits`) or is a same-representation identity.
-    /// The explicit turbofish `type_args` are the primary channel; this field
-    /// carries the far more common inferred form. Scoped to the direct-value
-    /// case so a transmute nested deeper in the initializer never mistakes
-    /// this binding's type for its own target.
-    pub pending_transmute_target: Option<String>,
-
     /// T0496 (annotation leg): the current `let` binding's ANNOTATION,
     /// pre-derived as `(base type name, positional generic witnesses)`
     /// by `type_expr_witness_args` — the same ONE authority the explicit
     /// `Matrix<Complex<Float>>.zeros(...)` receiver form uses. A
     /// bare-path static call whose receiver type equals the base
     /// consumes it as its CallG witness vector. Scoped to the
-    /// initializer (saved/restored around it), like the transmute hint.
+    /// initializer (saved/restored around it).
     pub pending_annotation_witnesses: Option<(String, Vec<crate::types::TypeRef>)>,
 
     /// Registers that contain raw FFI pointers (not CBGR references).
@@ -1765,7 +1752,6 @@ impl CodegenContext {
             match_scrutinee_type: None,
             pending_let_tuple_types: None,
             pending_i128_literal_signed: None,
-            pending_transmute_target: None,
             pending_annotation_witnesses: None,
             raw_pointer_regs: HashSet::new(),
             generic_type_params: HashSet::new(),

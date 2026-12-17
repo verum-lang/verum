@@ -1739,6 +1739,7 @@ fn a_result_variable_cannot_supply_a_capture_cleanup_contract() {
         let client = format!(r#"
             mount provider.install;
             @sync_cleanup type Handler is fn(Int);
+            fn transmute<S,D>(value: S) -> D {{ @intrinsic("transmute", value) }}
             fn plain(x: Int) {{}}
             {definition}
             fn sample(given: fn(Int), owner: Handler) {{ unsafe {{ {statement} }} }}

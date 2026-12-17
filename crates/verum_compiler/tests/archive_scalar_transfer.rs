@@ -43,7 +43,23 @@ fn check(metadata: &mut Arc<CoreMetadata>) {
     assert!(got.is_empty(), "{got:?}");
     let inferred = format!("{mount} fn convert(x:Int32)->UInt64 {{ unsafe {{ cast_bits(x) }} }}");
     let explicit = "fn convert(x:UInt64)->Float32 { unsafe { core.intrinsics.conversion.bitcast<UInt64,Float32>(x) } }";
-    for source in [inferred.as_str(), explicit] {
+    let renamed =
+        "mount core.intrinsics.memory.transmute as bits; fn convert(x:Int32)->UInt64 { bits(x) }";
+    let mounted =
+        "mount core.intrinsics.memory.transmute; fn convert(x:Float)->UInt64 { transmute(x) }";
+    let got = errors(metadata, mounted);
+    assert!(got.is_empty(), "{got:?}");
+    for source in [
+        "mount core.intrinsics.runtime.cbgr.cbgr_allocate; fn allocate() -> Int { cbgr_allocate(8, 8) }",
+        "mount core.intrinsics.memory.ptr_add; fn advance(p:*const Byte) -> *const Byte { ptr_add(p, 1) }",
+    ] {
+        let got = errors(metadata, source);
+        assert!(
+            got.iter().any(|e| e.starts_with("E707 ")),
+            "{source}: {got:?}"
+        );
+    }
+    for source in [inferred.as_str(), explicit, renamed] {
         let got = errors(metadata, source);
         assert!(
             got.iter()
@@ -51,10 +67,25 @@ fn check(metadata: &mut Arc<CoreMetadata>) {
             "{source}: {got:?}"
         );
     }
+    let pointer =
+        "mount core.intrinsics.memory.transmute; fn convert(x:&Int)->Int { transmute(x) }";
+    let got = errors(metadata, pointer);
+    assert!(
+        got.iter()
+            .any(|e| e.starts_with("E0444 ") && e.contains("numeric scalars")),
+        "{got:?}"
+    );
+    let got = errors(metadata, "fn convert(x:UInt64)->Float { transmute(x) }");
+    assert!(
+        got.iter().any(|e| e.contains("transmute")),
+        "a bare name has no representation authority: {got:?}"
+    );
     // Retaining the exact same declaration and loader cannot compensate for
     // a different member inventory. The sidecar alone proves no operation.
     let inventory = &mut Arc::make_mut(metadata).receiver_projection_members;
     inventory[0].1 ^= 1;
-    let got = errors(metadata, &inferred);
-    assert!(got.is_empty(), "{got:?}");
+    for source in [inferred.as_str(), renamed, pointer] {
+        let got = errors(metadata, source);
+        assert!(got.is_empty(), "{source}: {got:?}");
+    }
 }

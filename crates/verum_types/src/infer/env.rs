@@ -7244,16 +7244,6 @@ impl TypeChecker {
         let channel_scheme = TypeScheme::poly(List::from_iter([channel_t]), channel_ty);
         self.define_builtin_value(verum_common::Text::from("channel"), channel_scheme);
 
-        // Register transmute function: unsafe fn transmute<T, U>(T) -> U
-        // Unsafe type-level cast
-        let transmute_t = TypeVar::fresh();
-        let transmute_u = TypeVar::fresh();
-        let transmute_params = List::from_iter([Type::Var(transmute_t)]);
-        let transmute_ty = Type::function(transmute_params, Type::Var(transmute_u));
-        let transmute_scheme =
-            TypeScheme::poly(List::from_iter([transmute_t, transmute_u]), transmute_ty);
-        self.define_builtin_value(verum_common::Text::from("transmute"), transmute_scheme);
-
         // Heap builtins
         let infinite_loop_t_var = TypeVar::fresh();
         let infinite_loop_t = Type::Var(infinite_loop_t_var);

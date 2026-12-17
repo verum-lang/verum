@@ -19,7 +19,9 @@ impl TypeChecker {
         }
         if source.body.is_none() {
             // Keep body-free candidates only. Their shape alone proves nothing.
-            return source.is_unsafe && source.generics.len() == 2;
+            // Safety qualifiers describe the caller's obligations. Only the
+            // paired executable member proves which operation actually runs.
+            return source.generics.len() == 2;
         }
         matches!(direct_intrinsic_body(source), Some((op, [value]))
             if matches!(op.strategy, CodegenStrategy::ScalarBitcast)
@@ -27,16 +29,49 @@ impl TypeChecker {
     }
 
     fn concrete_scalar(&self, ty: &Type) -> Option<TypeRef> {
-        let ty = self.unifier.normalize_aliases(ty);
-        if !self.forwarding_scalar(&ty) {
+        if !self.forwarding_scalar(ty) {
             return None;
         }
-        let name = match &ty {
+        let name = match ty {
             Type::Named { path, .. } => path.as_ident()?.name.as_str(),
             _ => ty.primitive_name()?,
         };
         let id = TypeId::from_well_known_scalar_name(name)?;
         (id != TypeId::PTR).then_some(TypeRef::Concrete(id))
+    }
+
+    // Reject a structural non-scalar even when its ABI size is a machine
+    // word. Leave aliases without a resolved declaration, type variables
+    // and dependent applications for witness resolution.
+    fn transfer_contradiction(&self, input: &Type, output: &Type) -> Option<&'static str> {
+        let input = self.unifier.normalize_aliases(input);
+        let output = self.unifier.normalize_aliases(output);
+        for ty in [&input, &output] {
+            if matches!(
+                ty,
+                Type::Text
+                    | Type::Bool
+                    | Type::Char
+                    | Type::Unit
+                    | Type::Reference { .. }
+                    | Type::CheckedReference { .. }
+                    | Type::UnsafeReference { .. }
+                    | Type::Pointer { .. }
+                    | Type::VolatilePointer { .. }
+                    | Type::Ownership { .. }
+                    | Type::Array { .. }
+                    | Type::Slice { .. }
+                    | Type::Tuple(_)
+                    | Type::Function { .. }
+                    | Type::Record(_)
+                    | Type::Variant(_)
+            ) {
+                return Some("bitcast requires declared numeric scalars");
+            }
+        }
+        let from = self.concrete_scalar(&input)?;
+        let to = self.concrete_scalar(&output)?;
+        verum_vbc::type_layout::scalar_bitcast_with(&from, &to, |_| None).err()
     }
 
     pub(super) fn check_scalar_transfers(&self) -> Result<()> {
@@ -55,13 +90,7 @@ impl TypeChecker {
             };
             let [input] = params.as_slice() else { continue };
             let (input, output) = (self.unifier.apply(input), self.unifier.apply(return_type));
-            let (Some(from), Some(to)) =
-                (self.concrete_scalar(&input), self.concrete_scalar(&output))
-            else {
-                continue;
-            };
-            let Err(reason) = verum_vbc::type_layout::scalar_bitcast_with(&from, &to, |_| None)
-            else {
+            let Some(reason) = self.transfer_contradiction(&input, &output) else {
                 continue;
             };
             // Never load a runtime member for a valid pair or unresolved call.

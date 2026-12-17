@@ -15,12 +15,9 @@ module core.context.provider;
 
 mount super.scope.Scope;
 mount super.super.runtime.ctx_bridge.{env_ctx_get, env_ctx_set, env_ctx_end};
-// `@bitcast` is not a meta-function: it types as `Unit` and this file
-// carried three `expected Int, found Unit` errors because of it. The real
-// `bitcast` (core/intrinsics/conversion.vr:94) exists but panics with
-// "not implemented in this build ... no registry entry". `transmute` is
-// implemented and measured working, including a record through a generic
-// and back (T1352).
+// The slot bridge carries an Int. Only values with a matching numeric
+// representation can cross this boundary. Object transport needs its own
+// ownership and lifetime protocol.
 mount core.intrinsics.memory.{transmute};
 mount core.base.memory.drop;
 

@@ -71,3 +71,33 @@ fn argument_and_unsafe_errors_take_priority() {
         );
     }
 }
+
+#[test]
+fn representation_evidence_cannot_be_inferred_from_storage_size() {
+    let transfer = r#"fn move_bits<S, D>(x:S) -> D { @intrinsic("transmute", x) }"#;
+    for (source, target) in [
+        ("Int", "Bool"),
+        ("Char", "UInt32"),
+        ("Float64", "UInt32"),
+        ("&Int", "Int"),
+        ("Int", "*const Int"),
+        ("(Int,Int)", "Int128"),
+        ("Text", "Int"),
+    ] {
+        let got = errors(&format!(
+            "{transfer} fn convert(x:{source}) -> {target} {{ move_bits(x) }}"
+        ));
+        assert!(
+            got.iter().any(|e| e.starts_with("E0444 ")),
+            "{source} to {target}: {got:?}"
+        );
+    }
+    for body in [
+        "fn numeric(x:Float32) -> UInt32 { move_bits(x) }",
+        "fn forward<S,D>(x:S) -> D { move_bits<S,D>(x) }",
+        "fn transmute(x:Text) -> Int { 42 } fn convert(x:Text) -> Int { transmute(x) }",
+    ] {
+        let got = errors(&format!("{transfer} {body}"));
+        assert!(got.is_empty(), "{body}: {got:?}");
+    }
+}

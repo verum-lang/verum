@@ -169,6 +169,52 @@ fn ordinary_bodies_have_no_unavailable_operations() {
 }
 
 #[test]
+fn numeric_transfers_retain_both_witnesses_after_archive_round_trip() {
+    let source = r#"module application.sample;
+        fn encode(x:Float) -> UInt64 { @intrinsic("transmute", x) }
+        fn decode(x:UInt64) -> Float { @intrinsic("transmute", x) }
+        fn bits() -> UInt64 { encode(1.0) }
+        fn number() -> Float { decode(4607182418800017408u64) }
+        fn transmute(x:Int) -> Int { x + 7 }
+        fn ordinary() -> Int { transmute(35) }
+    "#;
+    let (module, sites) = lower(source, true).unwrap();
+    assert!(sites.is_empty());
+    let mut builder = ArchiveBuilder::new().with_compression();
+    builder.add_module("application", &module, &[]).unwrap();
+    let stored = builder.finish().load_module_by_index(0).unwrap();
+    for module in [module, stored] {
+        let module = Arc::new(module);
+        let execute = |name: &str| {
+            let id = module
+                .find_function_by_name(&format!("application.sample.{name}"))
+                .unwrap();
+            Interpreter::new(module.clone())
+                .execute_function(id)
+                .unwrap()
+        };
+        assert_eq!(execute("bits").try_as_i64(), Some(1.0_f64.to_bits() as i64));
+        assert_eq!(execute("number").try_as_f64(), Some(1.0));
+        assert_eq!(execute("ordinary").try_as_i64(), Some(42));
+    }
+}
+
+#[test]
+fn numeric_transfers_refuse_width_and_carrier_mismatches_in_both_modes() {
+    for (input, output) in [("Float32", "UInt64"), ("Int", "Bool"), ("&Int", "UInt64")] {
+        let source =
+            format!(r#"fn convert(x:{input}) -> {output} {{ @intrinsic("transmute", x) }}"#);
+        for strict in [false, true] {
+            let err = lower(&source, strict).unwrap_err();
+            assert!(
+                err.to_string().contains("bitcast requires"),
+                "{source}: {err:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn malformed_intrinsic_operands_are_rejected_even_in_permissive_lowering() {
     for operand in ["", "42", "key"] {
         let source = format!("fn probe(key: Text) -> Int {{ @intrinsic({operand}) }}");

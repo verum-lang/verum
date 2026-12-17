@@ -9457,7 +9457,18 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
         mlir_op: None,
         doc: "Nearest-even remainder and signed low seven quotient bits, zero quotient on domain errors",
     },
-    // Float bit manipulation
+    // Both public operations require the same checked VBC representation.
+    // A spelling must never authorize an identity move between arbitrary types.
+    Intrinsic {
+        name: "transmute",
+        category: IntrinsicCategory::Conversion,
+        hints: &[IntrinsicHint::Generic, IntrinsicHint::Pure],
+        param_count: 1,
+        return_count: 1,
+        strategy: CodegenStrategy::ScalarBitcast,
+        mlir_op: None,
+        doc: "Transfer the bits of equal-width numeric scalars using both type witnesses",
+    },
     Intrinsic {
         name: "bitcast",
         category: IntrinsicCategory::Conversion,

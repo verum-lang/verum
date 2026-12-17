@@ -117,7 +117,9 @@ public fn replace<T>(dest: &mut T, src: T) -> T { @intrinsic("replace", dest, sr
 /// Forget value without running destructor
 public fn forget<T>(value: T) { @intrinsic("forget", value) }
 
-/// Transmute between types of same size (unsafe, use with care)
+/// Reinterpret the bits of equal-width integers and IEEE floating-point values.
+/// Both numeric representations must be known before execution. This does
+/// not convert addresses, references, aggregates or ownership-bearing values.
 public fn transmute<S, D>(value: S) -> D { @intrinsic("transmute", value) }
 
 /// Width of a physical element in an existing List buffer. This is not
