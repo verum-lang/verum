@@ -1023,52 +1023,42 @@ fn arith_extended_body(
             Ok(DispatchResult::Continue)
         }
 
+        // The register is the operand. A borrowed payload requires a checked
+        // dereference in VBC, never an implicit read by the bit operation.
         Some(ArithSubOpcode::F32ToBits) => {
-            // Reinterpret f32 bits as u32
-            // Format: dst:reg, src:reg
             let dst = read_reg(state)?;
             let src = read_reg(state)?;
-
-            let bits = state.get_reg(src).try_as_f32_bits().ok_or(InterpreterError::TypeMismatch {
-                expected: "Float32", got: "non-float", operation: "F32ToBits",
-            })?;
+            let value = state.get_reg(src);
+            let bits = value.try_as_f32_bits()
+                .ok_or_else(|| ieee_mismatch(value, "Float32", "F32ToBits"))?;
             state.set_reg(dst, Value::from_i64(i64::from(bits)));
             Ok(DispatchResult::Continue)
         }
-
         Some(ArithSubOpcode::F32FromBits) => {
-            // Reinterpret u32 bits as f32
-            // Format: dst:reg, src:reg
             let dst = read_reg(state)?;
             let src = read_reg(state)?;
-
-            let bits = state.get_reg(src).try_as_i64().ok_or(InterpreterError::TypeMismatch {
-                expected: "UInt32", got: "non-integer", operation: "F32FromBits",
-            })?;
-            state.set_reg(dst, Value::from_f32_bits(bits as u32));
+            let value = state.get_reg(src);
+            let bits = value.try_as_u64_bits()
+                .and_then(|bits| u32::try_from(bits).ok())
+                .ok_or_else(|| ieee_mismatch(value, "UInt32", "F32FromBits"))?;
+            state.set_reg(dst, Value::from_f32_bits(bits));
             Ok(DispatchResult::Continue)
         }
-
         Some(ArithSubOpcode::F64ToBits) => {
-            // Reinterpret f64 bits as u64
-            // Format: dst:reg, src:reg
             let dst = read_reg(state)?;
             let src = read_reg(state)?;
-
-            let v = lenient_f64(state.get_reg(src));
-            let bits = v.to_bits();
-
-            state.set_reg(dst, Value::from_i64(bits as i64));
+            let value = state.get_reg(src);
+            let float = value.try_as_f64()
+                .ok_or_else(|| ieee_mismatch(value, "Float64", "F64ToBits"))?;
+            state.set_reg(dst, Value::from_i64(float.to_bits() as i64));
             Ok(DispatchResult::Continue)
         }
-
         Some(ArithSubOpcode::F64FromBits) => {
-            // Reinterpret u64 bits as f64
-            // Format: dst:reg, src:reg
             let dst = read_reg(state)?;
             let src = read_reg(state)?;
-
-            let bits = lenient_i64(state.get_reg(src)) as u64;
+            let value = state.get_reg(src);
+            let bits = value.try_as_u64_bits()
+                .ok_or_else(|| ieee_mismatch(value, "UInt64", "F64FromBits"))?;
             state.set_reg(dst, super::super::exact_f64(bits, "F64FromBits")?);
             Ok(DispatchResult::Continue)
         }
@@ -1077,6 +1067,32 @@ fn arith_extended_body(
             feature: "unknown arithmetic sub-opcode",
             opcode: None,
         }),
+    }
+}
+
+#[cold]
+fn ieee_mismatch(
+    value: Value,
+    expected: &'static str,
+    operation: &'static str,
+) -> InterpreterError {
+    let got = if value.is_cbgr_ref() || value.is_cbgr_regref() {
+        "reference"
+    } else if value.is_boxed_i128() {
+        "128-bit integer"
+    } else if value.is_int() {
+        "incompatible integer"
+    } else if value.is_float() || value.is_nan_float() {
+        "float"
+    } else if value.is_bool() {
+        "Bool"
+    } else {
+        "non-numeric value"
+    };
+    InterpreterError::TypeMismatch {
+        expected,
+        got,
+        operation,
     }
 }
 

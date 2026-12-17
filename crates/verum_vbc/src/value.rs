@@ -1622,6 +1622,21 @@ impl Value {
         }
     }
 
+    /// Exact UInt64 register bits for fixed-width reinterpretation. A high
+    /// sign bit belongs to the word. Reject boxed 128-bit values and absent
+    /// entries instead of narrowing them or inventing a zero word.
+    #[inline]
+    pub(crate) fn try_as_u64_bits(self) -> Option<u64> {
+        if self.is_inline_int() {
+            return Some(self.as_i64() as u64);
+        }
+        if !self.is_boxed_int() {
+            return None;
+        }
+        let index = (self.0 & BOXED_INT_INDEX_MASK) as usize;
+        BOXED_INTS.lock().ok()?.get(index).map(|&value| value as u64)
+    }
+
     /// Tries to extract as i64.
     #[inline]
     pub fn try_as_i64(&self) -> Option<i64> {

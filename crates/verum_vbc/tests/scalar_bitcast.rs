@@ -317,3 +317,135 @@ fn fixed_ieee_declarations_cannot_change_registered_widths() {
         assert_eq!(result.try_as_i64(), Some(bits));
     }
 }
+
+// These tests exercise the VM boundary directly. Source-level checks reject
+// mismatched scalar representations before lowering, but loaded bytecode and
+// host calls must never turn a borrowed operand into the numeric value zero.
+#[test]
+fn fixed_ieee_requires_scalar_registers_in_memory_and_in_archives() {
+    let module = compile(
+        r#"
+        fn pack32(x: Float32) -> UInt32 { @intrinsic("f32_to_bits", x) }
+        fn unpack32(x: UInt32) -> Float32 { @intrinsic("f32_from_bits", x) }
+        fn pack64(x: Float64) -> UInt64 { @intrinsic("f64_to_bits", x) }
+        fn unpack64(x: UInt64) -> Float64 { @intrinsic("f64_from_bits", x) }
+    "#,
+    )
+    .unwrap();
+    let archived = reopen(&module).unwrap();
+    for m in [&module, &archived] {
+        for bits in [0_u32, 1, 0x8000_0001, 0x7fff_ffff, 0xffff_ffff] {
+            let x = run(m, "unpack32", Value::from_i64(i64::from(bits))).unwrap();
+            assert_eq!(
+                run(m, "pack32", x).unwrap().try_as_i64(),
+                Some(i64::from(bits))
+            );
+        }
+        for bits in [
+            0_u64,
+            1,
+            0x8000_0000_0000_0001,
+            (-2.5_f64).to_bits(),
+            1.75_f64.to_bits(),
+        ] {
+            let x = run(m, "unpack64", Value::from_i64(bits as i64)).unwrap();
+            assert_eq!(run(m, "pack64", x).unwrap().try_as_i64(), Some(bits as i64));
+        }
+        for (function, operation, expected, wrong) in [
+            ("pack32", "F32ToBits", "Float32", Value::from_i64(17)),
+            ("pack64", "F64ToBits", "Float64", Value::from_i64(17)),
+            ("unpack32", "F32FromBits", "UInt32", Value::from_f64(0.0)),
+            ("unpack64", "F64FromBits", "UInt64", Value::from_f64(0.0)),
+        ] {
+            let reference = Value::cbgr_regref(0, 1, false);
+            for bad in [
+                reference,
+                Value::from_bool(false),
+                wrong,
+                Value::from_u128(1_u128 << 100),
+            ] {
+                let result = run(m, function, bad);
+                assert!(
+                    matches!(&result,Err(InterpreterError::TypeMismatch{expected:ty,got,operation:op})
+                    if *ty==expected && *op==operation && (!bad.is_cbgr_regref() || *got=="reference")),
+                    "{function}: {result:?}"
+                );
+            }
+        }
+        for bad in [-1_i64, 1_i64 << 32] {
+            assert!(matches!(
+                run(m, "unpack32", Value::from_i64(bad)),
+                Err(InterpreterError::TypeMismatch {
+                    operation: "F32FromBits",
+                    ..
+                })
+            ));
+        }
+    }
+}
+
+#[test]
+fn matched_ieee_payload_is_not_a_value_until_dereferenced() {
+    let source = r#"
+        type Number is Missing | Real(Float64);
+        fn read(p: &Number) -> UInt64 {
+            match p {
+                Real(x) => @intrinsic("f64_to_bits", *x),
+                Missing => 0_u64,
+            }
+        }
+        fn projected(x: Float64) -> UInt64 {
+            let item = Number.Real(x);
+            read(&item)
+        }
+    "#;
+    let valid = compile(source).unwrap();
+    let archived = reopen(&valid).unwrap();
+    for module in [&valid, &archived] {
+        for bits in [
+            (-2.5_f64).to_bits(),
+            1.75_f64.to_bits(),
+            0x8000_0000_0000_0001,
+        ] {
+            let result = run(module, "projected", Value::from_f64(f64::from_bits(bits))).unwrap();
+            assert_eq!(result.try_as_i64(), Some(bits as i64));
+        }
+    }
+    // Inject a bytecode defect after lowering the valid source. The
+    // reference itself reaches the operation even though its pointee is valid.
+    let mut defect = valid;
+    let entry = defect.find_function_by_name("probe.read").unwrap();
+    let descriptor = defect.get_function(entry).unwrap();
+    let offset = descriptor.bytecode_offset as usize;
+    let code = &defect.bytecode[offset..][..descriptor.bytecode_length as usize];
+    let mut decoded = decode_instructions(code).unwrap();
+    let deref = decoded
+        .iter_mut()
+        .find(|op| matches!(op, Instruction::Deref { .. }))
+        .unwrap();
+    let Instruction::Deref { dst, ref_reg } = *deref else {
+        unreachable!()
+    };
+    *deref = Instruction::Mov { dst, src: ref_reg };
+    let offset = defect.bytecode.len();
+    for op in &decoded {
+        encode_instruction(op, &mut defect.bytecode);
+    }
+    let len = defect.bytecode.len() - offset;
+    let descriptor = defect.get_function_mut(entry).unwrap();
+    descriptor.bytecode_offset = offset as u32;
+    descriptor.bytecode_length = len as u32;
+    descriptor.instructions = None;
+    let result = run(&defect, "projected", Value::from_f64(-2.5));
+    assert!(
+        matches!(
+            result,
+            Err(InterpreterError::TypeMismatch {
+                operation: "F64ToBits",
+                got: "reference",
+                ..
+            })
+        ),
+        "{result:?}"
+    );
+}
