@@ -18,7 +18,9 @@
 //! rather than leaving a language-level symptom to be re-diagnosed.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use verum_common::{List, Text};
+use verum_types::core_metadata::CoreMetadata;
 
 /// `<target_root>/precompiled-stdlib/runtime.vbca`, derived the same way
 /// `verum_compiler`'s build script derives it (`derive_target_root`):
@@ -97,31 +99,17 @@ fn primitive_impls_survive_the_bake() {
     }
 }
 
-#[test]
-fn scalar_callbacks_require_their_selected_synchronous_operations() {
-    use std::sync::Arc;
+fn archived_clients() -> (Arc<CoreMetadata>, impl Fn(&Arc<CoreMetadata>, &str) -> List<Text>) {
     use verum_fast_parser::Parser;
-    use verum_types::{
-        TypeChecker, core_metadata::decode_metadata, module_projection::project_modules,
-    };
+    use verum_types::{TypeChecker, core_metadata::decode_metadata, module_projection::project_modules};
 
     let sidecar = archive_path().with_file_name("runtime.core_metadata");
-    let mut metadata = Arc::new(decode_metadata(&std::fs::read(sidecar).unwrap()).unwrap());
+    let metadata = Arc::new(decode_metadata(&std::fs::read(sidecar).unwrap()).unwrap());
     let mut registry = verum_modules::ModuleRegistry::new();
     for module in project_modules(&metadata, None, |_| registry.allocate_id()).unwrap() {
         registry.register(module);
     }
-    let text_client = |extra: &str, callback: &str| {
-        format!(
-            r#"mount core.base.maybe.Maybe;
-            {extra}
-            fn render() -> Text {{
-                let text = Maybe.Some(25).map({callback});
-                text.unwrap()
-            }}"#
-        )
-    };
-    let errors = |metadata: &Arc<verum_types::core_metadata::CoreMetadata>, source: &str| {
+    let errors = move |metadata: &Arc<CoreMetadata>, source: &str| {
         let mut program = Parser::new(source).parse_module().unwrap();
         let mut checker = TypeChecker::new_with_core(metadata.clone());
         checker.set_module_registry_direct(registry.clone());
@@ -145,6 +133,60 @@ fn scalar_callbacks_require_their_selected_synchronous_operations() {
             .chain(checker.diagnostic_sources().iter())
             .map(|error| Text::from(error.to_string()))
             .collect::<List<_>>()
+    };
+    (metadata, errors)
+}
+
+#[test]
+fn mounted_unit_cases_keep_their_archived_owner() {
+    let (metadata, errors) = archived_clients();
+    for import in ["mount core.context.scope.Scope;", "mount core.context.*;", ""] {
+        let scope = if import.is_empty() { "core.context.scope.Scope" } else { "Scope" };
+        let client = format!(
+            r#"{import}
+            fn use_scope() -> Bool {{
+                let inferred = {scope}.Request;
+                let bound: {scope} = {scope}.Singleton;
+                {scope}.Singleton.name() == bound.name()
+                    && {scope}.Request.rank() == inferred.rank()
+                    && {scope}.Transient.can_depend_on(bound)
+                    && !bound.can_depend_on(inferred)
+            }}"#
+        );
+        let found = errors(&metadata, &client);
+        assert!(found.is_empty(), "{client}: {found:?}");
+        let missing = client.replace("Request.rank()", "Request.missing_rank()");
+        let found = errors(&metadata, &missing);
+        assert!(
+            found.iter().any(|error| error.contains("missing_rank")
+                && error.contains("core.context.scope.Scope")),
+            "{missing}: {found:?}"
+        );
+    }
+
+    // An identical local sum has no right to call the imported implementation.
+    let shadow = "mount core.context.scope.Scope as Lifetime;
+        type Scope is Singleton | Request | Transient;
+        fn local()->Int { Scope.Singleton.rank() }";
+    let found = errors(&metadata, shadow);
+    assert!(
+        found.iter().any(|error| error.contains("rank") && error.contains("main.Scope")),
+        "{shadow}: {found:?}"
+    );
+}
+
+#[test]
+fn scalar_callbacks_require_their_selected_synchronous_operations() {
+    let (mut metadata, errors) = archived_clients();
+    let text_client = |extra: &str, callback: &str| {
+        format!(
+            r#"mount core.base.maybe.Maybe;
+            {extra}
+            fn render() -> Text {{
+                let text = Maybe.Some(25).map({callback});
+                text.unwrap()
+            }}"#
+        )
     };
     for callback in ["|x| x.to_string()", "|x| x.to_text()"] {
         let found = errors(&metadata, &text_client("", callback));

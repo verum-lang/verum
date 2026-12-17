@@ -109,7 +109,7 @@ public type Scope is Singleton | Request | Transient;
 /// assert(Scope.Transient.can_depend_on(Scope.Request) == true);
 /// ```
 implement Scope {
-    fn can_depend_on(&self, dependency: Scope) -> Bool {
+    public fn can_depend_on(&self, dependency: Scope) -> Bool {
         // Qualify variants `Scope.<Variant>` in match arms to avoid
         // task #17/#39 bare-name first-wins (Transient collides with
         // 4 sibling RestartStrategy variants; Request with
@@ -129,7 +129,7 @@ implement Scope {
         }
     }
 
-    fn name(&self) -> Text {
+    public fn name(&self) -> Text {
         match self {
             Scope.Singleton => "Singleton",
             Scope.Request => "Request",
@@ -139,7 +139,7 @@ implement Scope {
 
     /// Returns the ordinal rank of the scope (higher = shorter lived).
     /// Used internally for scope compatibility checks.
-    fn rank(&self) -> Int {
+    public fn rank(&self) -> Int {
         match self {
             Scope.Singleton => 0,
             Scope.Request => 1,

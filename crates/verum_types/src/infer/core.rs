@@ -5092,131 +5092,21 @@ impl TypeChecker {
                 .env
                 .insert(name.clone(), TypeScheme::mono(ty.clone()));
 
-            // Task #26 — for generic variant types, defer to
-            // `register_variant_signature_for_lazy` which performs
-            // the fresh-TypeVar substitution for payload positions
-            // and registers `__type_var_order_<name>` so subsequent
-            // `Result<Int, Int>` / `Maybe<Int>` use sites can
-            // substitute through the variant payloads correctly.
-            // Without this, the inline variant-building code below
-            // produced rigid `Type::Named { "T" }` / `Type::Named
-            // { "E" }` payloads — every `let r: Result<Int,Int> =
-            // Err(7)` then failed typecheck with `expected 'E',
-            // found 'Int'` because `ast_to_generic_type::Type::Variant`
-            // substitution (types.rs:1573) couldn't find any
-            // `Type::Var`s to map.
+            // A non-generic sum has an empty parameter telescope, not an
+            // absent one. Share the lazy producer so both loaders retain the
+            // original body and its slots under the exact declaring owner.
             if let TypeDescriptorKind::Variant { cases } = &type_desc.kind {
+                // Eager iteration visits dependencies in declaration order.
+                let mut pending_payload_deps = Default::default();
+                register_variant_signature_for_lazy(
+                    self, name, type_desc, cases, &mut pending_payload_deps,
+                );
                 if !type_desc.generic_params.is_empty() {
-                    let mut pending_payload_deps: Vec<verum_common::Text> = Vec::new();
-                    crate::infer::helpers::register_variant_signature_for_lazy(
-                        self, name, type_desc, cases, &mut pending_payload_deps,
-                    );
                     self.register_metadata_parameters(name, type_desc);
-                    // Eager loader handles dep ordering globally — the
-                    // pending list is per-call diagnostic only.
-                    drop(pending_payload_deps);
-                    // Skip the inline registration that would overwrite
-                    // with rigid Named payloads.
-                    if !type_desc.generic_params.is_empty() {
-                        self.type_generics_count
-                            .insert(name.clone(), type_desc.generic_params.len());
-                    }
-                    continue;
+                    self.type_generics_count
+                        .insert(name.clone(), type_desc.generic_params.len());
                 }
-            }
-
-            // CRITICAL FIX: Register variant type signatures for method lookup
-            // This enables methods defined on Maybe<T> to be found when the type
-            // has been normalized to its variant form (None | Some(T))
-            if let TypeDescriptorKind::Variant { cases } = &type_desc.kind {
-                // Build the variant type structure to compute its signature
-                let mut variant_map: indexmap::IndexMap<verum_common::Text, Type> =
-                    indexmap::IndexMap::new();
-                for case in cases.iter() {
-                    let payload_ty = match &case.payload {
-                        verum_common::Maybe::None => Type::Unit,
-                        verum_common::Maybe::Some(crate::core_metadata::VariantPayload::Tuple(
-                            types,
-                        )) => {
-                            if types.len() == 1 {
-                                // Single field tuple - unwrap for signature
-                                Type::Named {
-                                    path: Self::text_to_path(&types[0]),
-                                    args: verum_common::List::new(),
-                                }
-                            } else {
-                                // Multiple fields - create tuple
-                                Type::Tuple(
-                                    types
-                                        .iter()
-                                        .map(|t| Type::Named {
-                                            path: Self::text_to_path(t),
-                                            args: verum_common::List::new(),
-                                        })
-                                        .collect(),
-                                )
-                            }
-                        }
-                        verum_common::Maybe::Some(
-                            crate::core_metadata::VariantPayload::Record(fields),
-                        ) => {
-                            let field_map: indexmap::IndexMap<verum_common::Text, Type> = fields
-                                .iter()
-                                .map(|f| {
-                                    (
-                                        f.name.clone(),
-                                        Type::Named {
-                                            path: Self::text_to_path(&f.ty),
-                                            args: verum_common::List::new(),
-                                        },
-                                    )
-                                })
-                                .collect();
-                            Type::Record(field_map)
-                        }
-                    };
-                    variant_map.insert(case.name.clone(), payload_ty);
-                }
-
-                let variant_type = Type::Variant(variant_map.clone());
-                if let Some(sig) = Self::variant_type_signature(&variant_type) {
-                    self.register_variant_type_name_first_wins(sig.clone(), name.clone());
-                    if let Some(relaxed_sig) = Self::variant_type_signature_relaxed(&variant_type) {
-                        if relaxed_sig != sig {
-                            self.register_variant_type_name_first_wins(relaxed_sig, name.clone());
-                        }
-                    }
-                }
-
-                // Register variant constructor parent mappings for scope-aware resolution.
-                for (vname, _payload_ty) in &variant_map {
-                    let parents = self
-                        .variant_constructor_parents
-                        .entry(vname.clone())
-                        .or_default();
-                    if !parents.iter().any(|p| p == name) {
-                        parents.push(name.clone());
-                    }
-                }
-
-                // Register unit variant constructors as values in the env.
-                // This enables pattern matching and expression usage of stdlib variant
-                // constructors (e.g., `Less`, `Equal`, `Greater` from Ordering).
-                for (vname, payload_ty) in &variant_map {
-                    if *payload_ty == Type::Unit {
-                        // Only register short name if not already taken
-                        if self.ctx.env.lookup(vname.as_str()).is_none() {
-                            self.ctx
-                                .env
-                                .insert_mono(vname.clone(), variant_type.clone());
-                        }
-                    }
-                    // Always register qualified name (Type.Variant)
-                    let qualified_name: verum_common::Text = format!("{}.{}", name, vname).into();
-                    self.ctx
-                        .env
-                        .insert_mono(qualified_name, variant_type.clone());
-                }
+                continue;
             }
 
             // Register generic parameters count for later instantiation

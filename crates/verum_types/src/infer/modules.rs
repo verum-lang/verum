@@ -18780,6 +18780,10 @@ impl TypeChecker {
                             ));
                             return Ok(None);
                         }
+                        // Once the receiver and arity select this method, the
+                        // fast path owes the same visibility check as ordinary
+                        // call instantiation, including for archived signatures.
+                        self.check_value_declaration_visibility(&scheme, span)?;
                         Ok(Some((instance, scheme)))
                     }).transpose()?.flatten()
                 };
@@ -23725,8 +23729,14 @@ impl TypeChecker {
         written_segments.push(PathSegment::Name(method.clone()));
         let written_path = self.path_to_string(&verum_ast::Path::new(written_segments, span));
         segments.extend(suffix.into_iter().rev().map(PathSegment::Name));
-        segments.push(PathSegment::Name(method.clone()));
-        let path = verum_ast::Path::new(segments, span);
+        let mut path = verum_ast::Path::new(segments, receiver.span);
+        // Resolving an ordinary module name or alias may establish the
+        // constructor's owner only here. Its member is a value operation.
+        if self.declared_constructor_owner(&path, receiver.span)?.is_some() {
+            return Ok(None);
+        }
+        path.segments.push(PathSegment::Name(method.clone()));
+        path.span = span;
         // Constructors inhabit a type, not a module's callable namespace.
         // Resolve their written parent before consulting a cached value scheme.
         if self.declared_constructor_owner(&path, span)?.is_some() {

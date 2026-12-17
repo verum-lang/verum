@@ -289,6 +289,35 @@ fn constructor_payloads_survive_source_archive_and_wire() {
 }
 
 #[test]
+fn a_mounted_case_does_not_expose_private_inherent_methods() {
+    let provider = r#"module core.provider;
+        public type Scope is Singleton | Request;
+        implement Scope {
+            fn private_rank(&self) -> Int { 73 }
+            public fn rank(&self) -> Int { self.private_rank() }
+        }"#;
+    let archive = compile_provider(provider, "public fn probe()->Int {73}").unwrap();
+    for eager in [false, true] {
+        for expression in [
+            "Scope.Singleton.rank()",
+            "{ let s: Scope = Scope.Request; s.rank() }",
+            "core.provider.Scope.Singleton.rank()",
+        ] {
+            let client = format!("mount core.provider.Scope; fn read() -> Int {{ {expression} }}");
+            let found = archive_errors(&mut archive_checker(&archive, eager), &client);
+            assert!(found.is_empty(), "eager={eager}, {client}: {found:?}");
+            let denied = client.replace(".rank()", ".private_rank()");
+            let found = archive_errors(&mut archive_checker(&archive, eager), &denied);
+            assert!(
+                found.iter().any(|error| error.contains("private_rank")
+                    && (error.contains("VisibilityError") || error.contains("MethodNotFound"))),
+                "eager={eager}, {denied}: {found:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn archive_constructor_selection_preserves_payload_loan_rules() {
     let provider = "module core.provider; public type Choice<T> is Empty | Hold(T);";
     let archive = compile_provider(provider, "public fn probe()->Int {73}").unwrap();

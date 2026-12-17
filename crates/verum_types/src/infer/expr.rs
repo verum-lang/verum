@@ -8751,10 +8751,19 @@ impl TypeChecker {
                 self.resolve_qualified_type_with_parameter_key(path, operand.span)
             && let Some(scheme) = self.ctx.env.lookup(&format!("{owner}.{}", field.name)).cloned()
         {
-            let ty = self.instantiate_value_scheme(&scheme, expr.span)?;
+            // The lazy archive caches a sum body under Type.Case. It is a
+            // template for matching, not the case's value type. Use the same
+            // nominal constructor and visibility checks as a qualified path.
+            let cached_case = matches!(&scheme.ty, Type::Variant(cases) if cases.contains_key(&field.name))
+                && self.owner_declares_constructor(&owner, &field.name);
+            let ty = if cached_case {
+                self.selected_constructor_value(&owner, &field.name, expr.span)?
+            } else {
+                self.instantiate_value_scheme(&scheme, expr.span)?
+            };
             if !matches!(ty, Type::Function { .. })
-                && scheme.value_declaration.as_ref().is_some_and(|declaration|
-                    matches!(declaration.constructor, Some(crate::context::ConstructorIdentity::Case(_))))
+                && (cached_case || scheme.value_declaration.as_ref().is_some_and(|declaration|
+                    matches!(declaration.constructor, Some(crate::context::ConstructorIdentity::Case(_)))))
             {
                 // A selected case without a constructor argument has no stored loan.
                 self.record_owned_value_origins(expr.span, Some(List::new()), true);
