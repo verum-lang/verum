@@ -1029,6 +1029,23 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                     write = Some((*dst, R::Value));
                 }
                 I::DebugPrint { value } => use_input(*value, 8, &state),
+                I::SysExtended { sub_op, operands }
+                    if *sub_op == verum_vbc::instruction::SysSubOpcode::RandomU64.to_byte() =>
+                {
+                    // The native call has no input words. Its one result
+                    // replaces a register, without consuming a parameter
+                    // or changing the representation of other locals.
+                    let Ok([dst]) = super::instruction::exact_operand_registers(operands) else {
+                        return BodyFacts::unknown(instructions.len());
+                    };
+                    if dst.0 >= fd.register_count {
+                        return BodyFacts::unknown(instructions.len());
+                    }
+                    // Keep the call's write barrier for storage-derived facts.
+                    may_write = true;
+                    state.invalidate_storage();
+                    write = Some((dst, R::Value));
+                }
                 I::ArithExtended { sub_op, operands } if matches!(
                     verum_vbc::instruction::ArithSubOpcode::from_byte(*sub_op),
                     Some(verum_vbc::instruction::ArithSubOpcode::FptruncF

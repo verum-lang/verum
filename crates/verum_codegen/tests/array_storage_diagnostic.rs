@@ -1818,3 +1818,156 @@ fn t5428_list_argument_keeps_its_owner_across_borrowed_variant_projections() {
     );
     assert_list_arguments(&module, "core.collections.list.emit", 0, 2);
 }
+
+// A destination-only system instruction separates the object observations.
+// In one constructor the first local uses another packed byte List, in the
+// other a word List. Only the second owner may supply the call argument.
+fn t5511_list_writer(word_storage: bool) -> VbcModule {
+    // The declared owner gives &mut its local-slot ABI. Literal elements
+    // exercise the real ListPush VBC operation, without a source push body.
+    // Keep both backedges and an unrelated live List across the call.
+    let source = r#"module core.collections.list;
+        public type List<T> is { public len: Int };
+        fn write_bytes(out: &mut List<Byte>) {
+            let count = out.len();
+            let mut i = 0;
+            while i < count {
+                let word: UInt64 = @intrinsic("random_u64");
+                out[i] = (word & 255_u64) as Byte;
+                out[i] = ((word >> 8) & 255_u64) as Byte;
+                i = i + 1;
+            }
+        }
+        fn main() -> Int {
+            let mut first: List<UInt8> = [1_u8, 1_u8, 1_u8, 1_u8];
+            let mut j = 0;
+            while j < 4 { first[j] = 2_u8; j = j + 1; }
+            let mut bytes: List<Byte> = [
+                0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8,
+                0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8,
+                0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8,
+                0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8
+            ];
+            let mut k = 0;
+            while k < 32 { bytes[k] = 0_u8; k = k + 1; }
+            write_bytes(&mut bytes);
+            first.len() + bytes.len()
+        }"#;
+    let program = if word_storage {
+        image(
+            &source
+                .replace("List<UInt8>", "List<UInt32>")
+                .replace("1_u8", "1_u32")
+                .replace("2_u8", "2_u32"),
+        )
+    } else {
+        image(source)
+    };
+
+    // Without a nominal declaration the same source can instead produce
+    // RefMut and pass an object directly. Neither success nor failure of
+    // that route would exercise the native mutable-slot obligation.
+    let main = program
+        .find_function_by_name("core.collections.list.main")
+        .unwrap();
+    let body = program
+        .get_function(main)
+        .unwrap()
+        .instructions
+        .as_ref()
+        .unwrap();
+    let mut writes = body.iter().filter_map(|op| match op {
+        Instruction::SetE { arr, .. } => Some(*arr),
+        _ => None,
+    });
+    let first = writes.next().expect("first List loop");
+    let bytes = writes.next().expect("byte List loop");
+    assert_ne!(first, bytes);
+    assert_eq!(writes.next(), None);
+    let mut slots = body.iter().filter_map(|op| match op {
+        Instruction::RefLocal { src, .. } => Some(*src),
+        _ => None,
+    });
+    assert_eq!(slots.next(), Some(bytes), "{body:?}");
+    assert_eq!(slots.next(), None, "exactly one local List address");
+    assert_eq!(
+        body.iter()
+            .filter(|op| matches!(op,
+                Instruction::MemExtended { sub_op, .. }
+                    if *sub_op == MemSubOpcode::NewByteList.to_byte()
+            ))
+            .count(),
+        if word_storage { 1 } else { 2 },
+        "{body:?}"
+    );
+    program
+}
+
+#[test]
+fn t5511_scalar_system_result_preserves_the_actual_list_argument() {
+    use verum_vbc::{Reg, instruction::SysSubOpcode};
+    for word_storage in [false, true] {
+        let module = t5511_list_writer(word_storage);
+        let target = "core.collections.list.write_bytes";
+        let id = module.find_function_by_name(target).unwrap();
+        let body = module.functions[id.0 as usize]
+            .instructions
+            .as_ref()
+            .unwrap();
+        assert!(
+            body.iter()
+                .any(|op| matches!(op, Instruction::SysExtended {sub_op, ..}
+            if *sub_op == SysSubOpcode::RandomU64.to_byte()))
+        );
+        assert!(
+            body.iter()
+                .any(|op| matches!(op, Instruction::SetE { arr: Reg(0), .. }))
+        );
+        assert_list_arguments(&module, target, 0, 1);
+    }
+}
+
+#[test]
+fn t5511_unknown_system_operands_and_rebinding_cannot_prove_an_object() {
+    use verum_vbc::{Reg, instruction::SysSubOpcode};
+    for malformed in [true, false] {
+        let mut module = t5511_list_writer(false);
+        let id = module
+            .find_function_by_name("core.collections.list.write_bytes")
+            .unwrap();
+        let body = module.functions[id.0 as usize]
+            .instructions
+            .as_mut()
+            .unwrap();
+        let pc = body
+            .iter()
+            .position(|op| {
+                matches!(op, Instruction::SysExtended {sub_op, ..}
+            if *sub_op == SysSubOpcode::RandomU64.to_byte())
+            })
+            .unwrap();
+        if malformed {
+            let Instruction::SysExtended { operands, .. } = &mut body[pc] else {
+                unreachable!()
+            };
+            operands.push(0);
+        } else {
+            // The actual body now writes through the parameter as a cell,
+            // in addition to consuming it as a List object.
+            let store = body
+                .iter_mut()
+                .find(|op| matches!(op, Instruction::SetE { arr: Reg(0), .. }))
+                .unwrap();
+            *store = Instruction::DerefMut {
+                ref_reg: Reg(0),
+                value: Reg(0),
+            };
+        }
+        let error = lower(&module).expect_err("unproved List argument");
+        assert!(
+            matches!(&error, LlvmLoweringError::UnprovenArrayStorage(detail)
+            if detail.contains("mutable List slot") && detail.contains("object argument")),
+            "{error}"
+        );
+    }
+}
