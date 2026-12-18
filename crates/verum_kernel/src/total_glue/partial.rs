@@ -5,7 +5,7 @@
 
 use super::{GlueError, GlueIndex, bounded, closed_level, path, pi, refl};
 use crate::{AxiomRegistry, Context, CoreTerm, FaceFormula, verify_full};
-use verum_common::List;
+use verum_common::{Heap, List, Maybe};
 
 mod substitution;
 
@@ -33,15 +33,19 @@ pub struct PartialGlue<'a> {
     // the syntax of a reduced projection.
     points: List<CoreTerm>,
     projections: List<CoreTerm>,
+    // Keep the most recent substitution square, never the history of its
+    // inputs. A direct introduction has no predecessor.
+    substitution: Maybe<Heap<GlueAgreement>>,
 }
 
 /// Replayable ordinary terms under the requested face assumption.
 /// This output carries no authority to construct a PartialGlue.
 #[derive(Debug)]
 pub struct GlueAgreement {
-    /// Forward image of the point projected from its checked graph.
+    /// Projection of the restricted wall or the substituted projection
+    /// of the source system, before reducing it.
     pub projection: CoreTerm,
-    /// Path in the ambient carrier from the projection to the base.
+    /// Path from this term to the base or to the recomputed projection.
     pub goal: CoreTerm,
     /// Reflexivity checked against both endpoints.
     pub proof: CoreTerm,
@@ -180,11 +184,18 @@ impl<'a> GlueCover<'a> {
             base: base.clone(),
             points: points.iter().cloned().collect(),
             projections,
+            substitution: None,
         })
     }
 }
 
 impl PartialGlue<'_> {
+    /// After instantiate or reindex, replay the path from the original
+    /// projection under substitution to the projection of the rebuilt walls.
+    pub fn substitution_agreement(&self) -> Option<&GlueAgreement> {
+        self.substitution.as_deref()
+    }
+
     /// Project an introduction at exactly the checked family. The global
     /// computation is the base. An entailed wall can compute directly by
     /// its graph. No term from a merely possible wall may escape.

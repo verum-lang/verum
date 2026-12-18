@@ -525,3 +525,210 @@ fn glue_never_turns_open_or_overflowing_levels_into_equal_universes() {
         assert!(matches!(result, Err(GlueError::UnsupportedTerm)));
     }
 }
+
+fn check_projection_square(
+    ctx: &Context,
+    target: &verum_kernel::total_glue::PartialGlue<'_>,
+    expected: GlueCover<'_>,
+    from: &CoreTerm,
+) {
+    let square = target.substitution_agreement().unwrap();
+    let after = target.project(expected).unwrap();
+    assert_eq!(&square.projection, from);
+    let goal = CoreTerm::PathTy {
+        carrier: Heap::new(expected.carrier.clone()),
+        lhs: Heap::new(from.clone()),
+        rhs: Heap::new(after),
+    };
+    assert_eq!(square.goal, goal);
+    verify_full(ctx, &square.proof, &goal, &AxiomRegistry::new()).unwrap();
+}
+
+#[test]
+fn partial_unglue_commutes_with_both_orders_of_dependent_substitution() {
+    let a = v("A");
+    let family = |s| app(&v("T"), v(s));
+    let element = |s| app(&v("w"), v(s));
+    let ground = context()
+        .extend("T".into(), pi("t", &a, u()))
+        .extend("w".into(), pi("t", &a, family("t")));
+    let target = ground.extend_dimension("i".into()).unwrap();
+    // The lexical argument and the dimension deliberately have the same name.
+    let source = target.extend("i".into(), a.clone());
+    let face = Face::at_one("i");
+    let top = Face::top();
+    let ti = family("i");
+    let tx = family("x");
+    let id_i = lam("z", &ti, v("z"));
+    let id_x = lam("z", &tx, v("z"));
+    let walls = [wall(&face, &ti, &id_i)];
+    let original = cover(&face, &ti, &walls);
+    let point = app(&id_i, element("i"));
+    let open = original
+        .introduce(&source, &[point], &element("i"))
+        .unwrap();
+    assert!(open.substitution_agreement().is_none());
+
+    let eliminate = open.unglue_function(&target, original).unwrap();
+    let axioms = AxiomRegistry::new();
+    verify_full(&target, &eliminate, &pi("i", &a, ti.clone()), &axioms).unwrap();
+    assert!(verify_full(&target, &eliminate, &pi("i", &a, tx.clone()), &axioms).is_err());
+    assert_eq!(normalize(&eliminate), lam("i", &a, element("i")));
+
+    let halfway = [wall(&face, &tx, &id_x)];
+    let specialized = cover(&face, &tx, &halfway);
+    let x_first = open.instantiate(&target, &v("x"), specialized).unwrap();
+    check_projection_square(&target, &x_first, specialized, &app(&eliminate, v("x")));
+    let endpoint_walls = [wall(&top, &tx, &id_x)];
+    let endpoint = cover(&top, &tx, &endpoint_walls);
+    let left = x_first.reindex(&ground, "i", &I::one(), endpoint).unwrap();
+    check_projection_square(&ground, &left, endpoint, &element("x"));
+    let left_result = left.project(endpoint).unwrap();
+    assert_ne!(left_result, element("x"), "the endpoint must use its graph");
+    assert_eq!(normalize(&left_result), element("x"));
+
+    let bound = ground.extend("i".into(), a.clone());
+    let binding_walls = [wall(&top, &ti, &id_i)];
+    let binding = cover(&top, &ti, &binding_walls);
+    let dim_first = open.reindex(&bound, "i", &I::one(), binding).unwrap();
+    check_projection_square(&bound, &dim_first, binding, &element("i"));
+    let bound_elimination = dim_first.unglue_function(&ground, binding).unwrap();
+    let right = dim_first.instantiate(&ground, &v("x"), endpoint).unwrap();
+    check_projection_square(&ground, &right, endpoint, &app(&bound_elimination, v("x")));
+    assert_eq!(right.project(endpoint).unwrap(), left_result);
+    assert!(matches!(
+        open.instantiate(&target, &v("y"), specialized),
+        Err(GlueError::IndexMismatch)
+    ));
+}
+
+#[test]
+fn partial_unglue_does_not_accept_a_same_typed_change_of_argument() {
+    let target = context()
+        .extend_dimension("i".into())
+        .unwrap()
+        .extend_dimension("j".into())
+        .unwrap();
+    let a = v("A");
+    let source = target.extend("point".into(), a.clone());
+    let left = Face::at_zero("i");
+    let right = Face::at_one("j");
+    let face = left.or(&right);
+    let id = lam("z", &a, v("z"));
+    let walls = [wall(&left, &a, &id), wall(&right, &a, &id)];
+    let index = cover(&face, &a, &walls);
+    let points = [app(&id, v("point")), v("point")];
+    let glued = index.introduce(&source, &points, &v("point")).unwrap();
+    let function = glued.unglue_function(&target, index).unwrap();
+    let local = target.assume_face(&left.and(&right)).unwrap();
+    let instance = glued.instantiate(&local, &v("x"), index).unwrap();
+    check_projection_square(&local, &instance, index, &app(&function, v("x")));
+
+    // Both applications have the right type but this proof is about x.
+    let square = instance.substitution_agreement().unwrap();
+    let mut stale = square.goal.clone();
+    let CoreTerm::PathTy { lhs, .. } = &mut stale else {
+        panic!("missing path")
+    };
+    **lhs = app(&function, v("y"));
+    let axioms = AxiomRegistry::new();
+    verify_full(&local, lhs, &a, &axioms).unwrap();
+    assert!(matches!(
+        verify_full(&local, &square.proof, &stale, &axioms),
+        Err(KernelError::TypeMismatch { .. })
+    ));
+    let reversed = [walls[1], walls[0]];
+    assert!(matches!(
+        glued.unglue_function(&target, cover(&face, &a, &reversed)),
+        Err(GlueError::IndexMismatch)
+    ));
+    assert!(matches!(
+        glued.instantiate(&local, &v("x"), cover(&face, &a, &reversed)),
+        Err(GlueError::IndexMismatch)
+    ));
+}
+
+#[test]
+fn partial_unglue_requires_a_formed_binder_and_exact_telescope_even_without_walls() {
+    let a = v("A");
+    let empty = Face::bottom();
+    let index = cover(&empty, &a, &[]);
+    let ambient = context();
+    let target = ambient.extend_dimension("i".into()).unwrap();
+    let restriction = target.assume_face(&Face::at_zero("i")).unwrap();
+    let source = restriction.extend("arg".into(), a.clone());
+    let open = index.introduce(&source, &[], &v("x")).unwrap();
+    let function = open.unglue_function(&restriction, index).unwrap();
+    let image = open.instantiate(&restriction, &v("y"), index).unwrap();
+    check_projection_square(&restriction, &image, index, &app(&function, v("y")));
+    for wrong in [&ambient, &target, &source] {
+        assert!(matches!(
+            open.unglue_function(wrong, index),
+            Err(GlueError::ContextMismatch)
+        ));
+    }
+    let shadow = restriction.extend("x".into(), a.clone());
+    let invalid = index.introduce(&shadow, &[], &v("x")).unwrap();
+    assert!(matches!(
+        invalid.unglue_function(&restriction, index),
+        Err(GlueError::ContextMismatch)
+    ));
+    // A neutral argument with an unchecked raw Glue declaration must not
+    // acquire any projection through an independent constant section.
+    let raw = CoreTerm::Glue {
+        carrier: Heap::new(a.clone()),
+        phi: Heap::new(v("top")),
+        fiber: Heap::new(a.clone()),
+        equiv: Heap::new(lam("x", &a, v("x"))),
+    };
+    let unproved = restriction.extend("arg".into(), raw);
+    let invalid = index.introduce(&unproved, &[], &v("y")).unwrap();
+    assert!(matches!(
+        invalid.unglue_function(&restriction, index),
+        Err(GlueError::UnsupportedTerm)
+    ));
+    // x : A is a term, even if the projected base ignores arg.
+    let malformed = restriction.extend("arg".into(), v("x"));
+    let invalid = index.introduce(&malformed, &[], &v("y")).unwrap();
+    assert!(matches!(
+        invalid.unglue_function(&restriction, index),
+        Err(GlueError::Kernel(_))
+    ));
+}
+
+#[test]
+fn partial_unglue_preserves_a_dependent_pair_result_when_the_wall_is_not_selected() {
+    let target = context().extend_dimension("i".into()).unwrap();
+    let a = v("A");
+    let source = target.extend("z".into(), a.clone());
+    let sigma = CoreTerm::Sigma {
+        binder: "type".into(),
+        fst_ty: Heap::new(u()),
+        snd_ty: Heap::new(v("type")),
+    };
+    let face = Face::at_one("i");
+    let id = lam("q", &sigma, v("q"));
+    let walls = [wall(&face, &sigma, &id)];
+    let index = cover(&face, &sigma, &walls);
+    let pair = |name| CoreTerm::Pair(Heap::new(a.clone()), Heap::new(v(name)));
+    let open = index.introduce(&source, &[pair("z")], &pair("z")).unwrap();
+    let function = open.unglue_function(&target, index).unwrap();
+    let axioms = AxiomRegistry::new();
+    verify_full(&target, &function, &pi("z", &a, sigma.clone()), &axioms).unwrap();
+    let application = app(&function, v("x"));
+    verify_full(&target, &application, &sigma, &axioms).unwrap();
+    let image = open.instantiate(&target, &v("x"), index).unwrap();
+    check_projection_square(&target, &image, index, &application);
+    assert_eq!(normalize(&application), pair("x"));
+    let wrong = CoreTerm::Pair(Heap::new(a.clone()), Heap::new(u()));
+    assert!(index.introduce(&source, &[wrong.clone()], &wrong).is_err());
+    let mut malformed = function;
+    let CoreTerm::Lam { body, .. } = &mut malformed else {
+        panic!("missing binder")
+    };
+    let CoreTerm::App(_, projection) = &mut **body else {
+        panic!("missing result annotation")
+    };
+    **projection = wrong;
+    assert!(verify_full(&target, &malformed, &pi("z", &a, sigma), &axioms).is_err());
+}
