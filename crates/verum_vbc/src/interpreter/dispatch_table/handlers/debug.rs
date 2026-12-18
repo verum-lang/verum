@@ -399,26 +399,10 @@ fn format_value_for_print_depth(state: &InterpreterState, value: Value, depth: u
                 return format!("Tensor<{:?}>[{}]", h.dtype, dims);
             }
 
-            // Variant detection — TWO paths:
-            //  (1) Legacy synthetic-id form (`MakeVariant`): id is in
-            //  the `0x8000+tag` sentinel range.
-            //  (2) Typed form (`MakeVariantTyped`): id is the
-            //  concrete sum-type id, which lives in the user-id
-            //  range (≥ 0x100 per `alloc_user_type_id`'s skip
-            //  set, < 0x8000). We recognise these by consulting
-            //  the module's type table for a `TypeKind::Sum`
-            //  descriptor with this id.
-            //
-
-            // Both paths route to `format_variant_for_print_depth`,
-            // which uses the value's own header type_id to do the
-            // type-scoped variant-name lookup before falling back to
-            // the global sum-type scan.
-            if header.type_id.0 >= 0x8000
-                || state.module.types.iter().any(|td| {
-                    td.id == header.type_id && matches!(td.kind, crate::types::TypeKind::Sum)
-                })
-            {
+            // The allocator records the layout. Type IDs alone cannot
+            // distinguish variants from synthetic records, including the
+            // one-field message published by a named panic recovery.
+            if header.flags.contains(heap::ObjectFlags::VARIANT) {
                 return format_variant_for_print_depth(state, base_ptr, depth + 1);
             }
             if crate::interpreter::env_flags::is_set(crate::interpreter::env_flags::Flag::TraceListrepr) {
@@ -436,7 +420,7 @@ fn format_value_for_print_depth(state: &InterpreterState, value: Value, depth: u
                         )
                     });
                 eprintln!(
-                    "[fmt-gate] tid={} NOT Sum-gated; descriptor: {:?}",
+                    "[fmt-gate] tid={} not a variant allocation; descriptor: {:?}",
                     header.type_id.0, existing
                 );
             }
@@ -515,25 +499,20 @@ fn format_variant_for_print_depth(
     if depth >= MAX_PRINT_DEPTH {
         return "<...>".to_string();
     }
-    let data_offset = heap::OBJECT_HEADER_SIZE;
+    // SAFETY: the caller supplied a live object with the variant flag.
+    // Check the prefix before reading its count, and the allocation extent
+    // before reserving any output or traversing a single field.
     unsafe {
-        // Read the value's TYPE id from the heap header — required to
-        // disambiguate the variant tag, which is only unique per-type.
-        // Pre-fix this lookup walked EVERY type in the module and
-        // returned the first variant matching the tag; in practice the
-        // first match was almost never the right one (e.g., printing a
-        // `ShellError.SpawnFailed` { tag=1 } rendered as
-        // `file_write_all(...)` because some earlier-indexed sum type
-        // happened to have a `tag=1` variant called `file_write_all`).
-        // Reading `header.type_id` and scoping the lookup to that type
-        // alone is both correct AND faster (one `types[i]` indexed
-        // access instead of an O(N_types · N_variants) scan).
         let header = heap::ObjectHeader::ref_or_stub(base_ptr);
         let type_id = header.type_id;
-
-        let tag_ptr = base_ptr.add(data_offset) as *const u32;
-        let tag = *tag_ptr;
-        let field_count = *tag_ptr.add(1) as usize;
+        let Some(payload_size) = (header.size as usize).checked_sub(8) else {
+            return "<invalid variant>".to_string();
+        };
+        let (tag, count) = heap::variant_header_pair(base_ptr);
+        let field_count = count as usize;
+        if field_count.checked_mul(std::mem::size_of::<Value>()) != Some(payload_size) {
+            return "<invalid variant>".to_string();
+        }
 
         // Type-scoped variant-name lookup.  When the header carries a
         // real TypeId (the typed-emission path's
@@ -616,10 +595,9 @@ fn format_variant_for_print_depth(
         }
 
         // Read payload fields
-        let payload_ptr = base_ptr.add(data_offset + 8) as *const Value;
-        let mut parts = Vec::with_capacity(field_count);
+        let mut parts = verum_common::List::with_capacity(field_count);
         for i in 0..field_count {
-            let field = *payload_ptr.add(i);
+            let field = heap::variant_payload(base_ptr, i);
             parts.push(format_value_for_print_depth(state, field, depth + 1));
         }
 

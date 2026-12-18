@@ -386,3 +386,24 @@ fn a_conflicting_or_unknown_recovery_value_cannot_authorize_a_copy() {
         assert!(error.to_string().contains("retained source declaration"), "{error}");
     }
 }
+
+#[test]
+fn unhandled_recovery_formats_a_record_message_and_a_real_variant_by_layout() {
+    for (source, text) in [
+        ("fn cleanup() -> Int { 1 } fn probe() -> Int { try { assert(false); 0 } recover |error| { let _ = cleanup(); throw error } }", "assertion failed"),
+        ("type Failure is Code(Int) | Empty; fn probe() -> Int { throw Failure.Code(42) }", "Code(42)"),
+    ] {
+        let ast = Parser::new(source).parse_module().unwrap();
+        let mut codegen = VbcCodegen::with_config(CodegenConfig::new("exception_layout"));
+        canonical_drop::initialize(&mut codegen);
+        let image = codegen.compile_additional_module(&ast).unwrap();
+        let wire = deserialize_module_validated(&serialize_module(&image).unwrap()).unwrap();
+        for module in [image, wire] {
+            let entry = module.find_function_by_name("exception_layout.probe").unwrap();
+            let mut vm = Interpreter::try_new_validated(module.into()).unwrap();
+            let error = vm.execute_function(entry).unwrap_err().to_string();
+            assert!(error.contains("unhandled exception:") && error.contains(text), "{error}");
+            assert!(!error.contains("invalid variant"), "{error}");
+        }
+    }
+}
