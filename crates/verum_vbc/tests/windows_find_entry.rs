@@ -197,3 +197,121 @@ fn windows_find_entry_direct_and_wire() {
     "#,
     );
 }
+
+#[test]
+fn windows_reparse_paths_direct_and_wire() {
+    check_decoder(
+        "path_word path_dword decode_path_bytes decode_reparse_target \
+         mount:ERROR_INVALID_DATA mount:ERROR_NOT_SUPPORTED mount:OSError",
+        r#"
+    fn rejects_target(data: &[Byte], used: Int, expected: Int) -> Bool {
+        match decode_reparse_target(data, used) {
+            Result.Err(error) => error.code == expected,
+            Result.Ok(_) => false,
+        }
+    }
+
+    fn rejects_bytes(data: &[Byte], start: Int, size: Int) -> Bool {
+        match decode_path_bytes(data, start, size, false) {
+            Result.Err(error) => error.code == 13,
+            Result.Ok(_) => false,
+        }
+    }
+
+    fn probe() -> Int {
+        // SYMLINK tag, 20 payload bytes. PrintName is X, the substitute
+        // name starts two bytes later and is relative. No trailing NUL.
+        let mut data: [Byte; 48] = [0_u8; 48];
+        data[0] = 12_u8;
+        data[3] = 160_u8;
+        data[4] = 20_u8;
+        data[8] = 2_u8;
+        data[10] = 6_u8;
+        data[14] = 2_u8;
+        data[16] = 1_u8;
+        data[20] = 88_u8;
+        data[22] = 46_u8;
+        data[24] = 92_u8;
+        data[26] = 121_u8;
+        data[28] = 90_u8;
+        assert(path_word(&data[..], 2) == 0xA000);
+        assert(path_dword(&data[..], 0) == 0xA000000C);
+        match decode_reparse_target(&data[..], 28) {
+            Result.Ok(name) => assert(name == ".\\y"),
+            Result.Err(_) => panic("relative link"),
+        };
+
+        // Truncated header, inconsistent byte count and fields extending
+        // beyond the reply even though the backing buffer is larger.
+        assert(rejects_target(&data[..7], 7, 13));
+        assert(rejects_target(&data[..27], 28, 13));
+        assert(rejects_target(&data[..], 27, 13));
+        data[4] = 8_u8;
+        assert(rejects_target(&data[..], 16, 13));
+        data[4] = 20_u8;
+        data[10] = 8_u8;
+        assert(rejects_target(&data[..], 28, 13));
+        data[10] = 5_u8;
+        assert(rejects_target(&data[..], 28, 13));
+        data[10] = 0_u8;
+        assert(rejects_target(&data[..], 28, 13));
+        data[10] = 6_u8;
+        data[8] = 1_u8;
+        assert(rejects_target(&data[..], 28, 13));
+        data[8] = 2_u8;
+        data[12] = 8_u8;
+        assert(rejects_target(&data[..], 28, 13));
+        data[12] = 0_u8;
+        data[14] = 1_u8;
+        assert(rejects_target(&data[..], 28, 13));
+        data[14] = 2_u8;
+
+        // The same NT prefix is preserved on a relative link but converted
+        // to a Win32 verbatim path for an absolute substitute.
+        data[4] = 30_u8;
+        data[10] = 16_u8;
+        data[22] = 92_u8;
+        data[24] = 63_u8;
+        data[26] = 63_u8;
+        data[28] = 92_u8;
+        data[30] = 67_u8;
+        data[32] = 58_u8;
+        data[34] = 92_u8;
+        data[36] = 120_u8;
+        match decode_reparse_target(&data[..], 38) {
+            Result.Ok(name) => assert(name == "\\??\\C:\\x"),
+            Result.Err(_) => panic("preserve relative prefix"),
+        };
+        data[16] = 0_u8;
+        match decode_reparse_target(&data[..], 38) {
+            Result.Ok(name) => assert(name == "\\\\?\\C:\\x"),
+            Result.Err(_) => panic("absolute link"),
+        };
+
+        // A junction uses a 16-byte header, with no flags field.
+        data[0] = 3_u8;
+        data[8] = 6_u8;
+        data[12] = 4_u8;
+        match decode_reparse_target(&data[..], 38) {
+            Result.Ok(name) => assert(name == "\\\\?\\C:\\x"),
+            Result.Err(_) => panic("mount point"),
+        };
+        data[0] = 42_u8;
+        assert(rejects_target(&data[..], 38, 50));
+
+        // Packed path data must be nonempty, even, in bounds and valid UTF-16.
+        assert(rejects_bytes(&data[..], -2, 2));
+        assert(rejects_bytes(&data[..], 22, 0));
+        assert(rejects_bytes(&data[..], 21, 4));
+        assert(rejects_bytes(&data[..], 22, 3));
+        assert(rejects_bytes(&data[..23], 22, 2));
+        assert(rejects_bytes(&data[..], 48, 2));
+        data[24] = 0_u8;
+        assert(rejects_bytes(&data[..], 22, 6));
+        data[25] = 216_u8;
+        assert(rejects_bytes(&data[..], 22, 4));
+        0
+    }
+    "#,
+    );
+}
