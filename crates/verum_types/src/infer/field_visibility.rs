@@ -394,7 +394,45 @@ impl TypeChecker {
         expected: &Type,
         span: Span,
     ) -> Result<()> {
-        self.check_value_conversion_inner(actual, expected, span, &mut List::new())
+        self.check_value_conversion_inner(actual, expected, span, &mut List::new(), false)
+    }
+
+    /// Argument expressions can be borrowed or dereferenced. A stored
+    /// pointer or an already selected function value has no such adapter.
+    /// A fresh variable may yet be bound to the entire reference.
+    fn same_reference_layer(&self, from: &Type, to: &Type) -> bool {
+        let (slot, reference) = match (from.reference_parts(), to.reference_parts()) {
+            (Some(_), None) => (to, from),
+            (None, Some(_)) => (from, to),
+            _ => return true,
+        };
+        matches!(slot, Type::Var(v)
+            if !self.unifier.is_rigid(*v) && !reference.free_vars().contains(v))
+    }
+
+    /// Only transparent aliases with a reference head may reveal a tier.
+    /// Do not strip capabilities, refinements or nominal pointee owners.
+    pub(super) fn expand_callable_reference_alias(&self, slot: &mut Type) {
+        if matches!(slot, Type::Named { .. } | Type::Generic { .. }) {
+            let expanded = self.unifier.normalize_aliases(slot);
+            if expanded.reference_parts().is_some() {
+                *slot = expanded;
+            }
+        }
+    }
+
+    /// Contextual constructor checking and callable conversion can both
+    /// reach a parameter equation without unifying the two function types.
+    pub(super) fn match_callable_input(
+        &mut self, declared: &Type, offered: &Type, span: Span,
+    ) -> Result<()> {
+        let mut declared = self.unifier.try_apply(declared, span)?;
+        let mut offered = self.unifier.try_apply(offered, span)?;
+        self.expand_callable_reference_alias(&mut declared);
+        self.expand_callable_reference_alias(&mut offered);
+        let (left, right) = crate::unify::Unifier::callable_input_pair(&declared, &offered, span)?;
+        self.unifier.unify(left, right, span)?;
+        self.check_value_conversion_inner(&offered, &declared, span, &mut List::new(), true)
     }
 
     fn check_value_conversion_inner(
@@ -402,7 +440,8 @@ impl TypeChecker {
         actual: &Type,
         expected: &Type,
         span: Span,
-        visited: &mut List<(Type, Type)>,
+        visited: &mut List<(Type, Type, bool)>,
+        in_signature: bool,
     ) -> Result<()> {
         let actual = self.value_conversion_head(actual, false);
         let expected = self.value_conversion_head(expected, false);
@@ -410,7 +449,23 @@ impl TypeChecker {
         if actual == expected || actual.is_never() {
             return Ok(());
         }
-        let pair = (actual.clone(), expected.clone());
+        // This walk already reverses callable inputs, preserves outputs,
+        // and checks writes through mutable slots in both directions.
+        // Enforce the tier at every such boundary, including nested slots
+        // and aliases, before a general coercion can bypass unification.
+        if in_signature {
+            if !self.same_reference_layer(&actual, &expected) {
+                return Err(TypeError::Mismatch {
+                    expected: expected.diagnostic_text(),
+                    actual: actual.diagnostic_text(),
+                    span,
+                });
+            }
+            crate::unify::Unifier::check_callable_reference_flow(&actual, &expected, span)?;
+        }
+        let in_signature = in_signature
+            || matches!((&actual, &expected), (Type::Function { .. }, Type::Function { .. }));
+        let pair = (actual.clone(), expected.clone(), in_signature);
         if visited.contains(&pair) {
             return Ok(());
         }
@@ -430,7 +485,7 @@ impl TypeChecker {
             ) {
                 if from == to && from_args.len() == to_args.len() {
                     for (from, to) in from_args.iter().zip(to_args.iter()) {
-                        self.check_value_conversion_inner(from, to, span, visited)?;
+                        self.check_value_conversion_inner(from, to, span, visited, in_signature)?;
                     }
                 }
                 // Different nominal declarations still use ordinary nominal
@@ -456,27 +511,18 @@ impl TypeChecker {
                     // auto-borrow/deref cannot add or remove a pointer inside it.
                     let from_slot = self.value_conversion_head(from, false);
                     let to_slot = self.value_conversion_head(to, false);
-                    let differing_layer = match (from_slot.reference_parts(), to_slot.reference_parts()) {
-                        (Some(_), None) => Some((&to_slot, &from_slot)),
-                        (None, Some(_)) => Some((&from_slot, &to_slot)),
-                        _ => None,
-                    };
-                    if let Some((slot, reference)) = differing_layer {
-                        let may_infer_reference = matches!(slot, Type::Var(v)
-                            if !self.unifier.is_rigid(*v) && !reference.free_vars().contains(v));
-                        if !may_infer_reference {
-                            return Err(TypeError::Mismatch {
-                                expected: expected.diagnostic_text(),
-                                actual: actual.diagnostic_text(),
-                                span,
-                            });
-                        }
+                    if !self.same_reference_layer(&from_slot, &to_slot) {
+                        return Err(TypeError::Mismatch {
+                            expected: expected.diagnostic_text(),
+                            actual: actual.diagnostic_text(),
+                            span,
+                        });
                     }
-                    self.check_value_conversion_inner(from, to, span, visited)?;
+                    self.check_value_conversion_inner(from, to, span, visited, in_signature)?;
                     if *mutable {
                         // Writes through the converted reference travel in the
                         // opposite direction. They must preserve contracts too.
-                        self.check_value_conversion_inner(to, from, span, visited)?;
+                        self.check_value_conversion_inner(to, from, span, visited, in_signature)?;
                     }
                 }
                 (
@@ -487,7 +533,7 @@ impl TypeChecker {
                     to,
                 ) => {
                     self.check_resource_copy(to, span)?;
-                    self.check_value_conversion_inner(inner, to, span, visited)?;
+                    self.check_value_conversion_inner(inner, to, span, visited, in_signature)?;
                 }
                 (
                     from,
@@ -496,7 +542,7 @@ impl TypeChecker {
                     | Type::UnsafeReference { inner, .. }
                     | Type::Ownership { inner, .. },
                 ) => {
-                    self.check_value_conversion_inner(from, inner, span, visited)?;
+                    self.check_value_conversion_inner(from, inner, span, visited, in_signature)?;
                 }
                 (Type::Named { .. } | Type::Generic { .. }, Type::Record(fields)) => {
                     for name in fields.keys() {
@@ -508,7 +554,7 @@ impl TypeChecker {
                     if let Some(from_fields) = self.resolve_to_record_type(&actual) {
                         for (name, to) in fields {
                             if let Some(from) = from_fields.get(name) {
-                                self.check_value_conversion_inner(from, to, span, visited)?;
+                                self.check_value_conversion_inner(from, to, span, visited, in_signature)?;
                             }
                         }
                     }
@@ -523,7 +569,7 @@ impl TypeChecker {
                     if let Some(to_fields) = self.resolve_to_record_type(&expected) {
                         for (name, to) in &to_fields {
                             if let Some(from) = fields.get(name) {
-                                self.check_value_conversion_inner(from, to, span, visited)?;
+                                self.check_value_conversion_inner(from, to, span, visited, in_signature)?;
                             }
                         }
                     }
@@ -542,13 +588,13 @@ impl TypeChecker {
                 | (Type::Variant(from_fields), Type::Variant(to_fields)) => {
                     for (name, to) in to_fields {
                         if let Some(from) = from_fields.get(name) {
-                            self.check_value_conversion_inner(from, to, span, visited)?;
+                            self.check_value_conversion_inner(from, to, span, visited, in_signature)?;
                         }
                     }
                 }
                 (Type::Tuple(from), Type::Tuple(to)) if from.len() == to.len() => {
                     for (from, to) in from.iter().zip(to.iter()) {
-                        self.check_value_conversion_inner(from, to, span, visited)?;
+                        self.check_value_conversion_inner(from, to, span, visited, in_signature)?;
                     }
                 }
                 (
@@ -567,15 +613,15 @@ impl TypeChecker {
                     // The converted callable receives values promised by the
                     // target signature; those flow into the original parameters.
                     for (from, to) in from_params.iter().zip(to_params.iter()) {
-                        self.check_value_conversion_inner(to, from, span, visited)?;
+                        self.check_value_conversion_inner(to, from, span, visited, in_signature)?;
                     }
-                    self.check_value_conversion_inner(from_return, to_return, span, visited)?;
+                    self.check_value_conversion_inner(from_return, to_return, span, visited, in_signature)?;
                 }
                 (Type::Future { output: from }, Type::Future { output: to })
                 | (Type::GenRef { inner: from }, Type::GenRef { inner: to })
                 | (Type::Tensor { element: from, .. }, Type::Tensor { element: to, .. })
                 | (Type::Quantified { inner: from, .. }, Type::Quantified { inner: to, .. }) => {
-                    self.check_value_conversion_inner(from, to, span, visited)?;
+                    self.check_value_conversion_inner(from, to, span, visited, in_signature)?;
                 }
                 (
                     Type::Generator {
@@ -587,8 +633,8 @@ impl TypeChecker {
                         return_ty: to_return,
                     },
                 ) => {
-                    self.check_value_conversion_inner(from_yield, to_yield, span, visited)?;
-                    self.check_value_conversion_inner(from_return, to_return, span, visited)?;
+                    self.check_value_conversion_inner(from_yield, to_yield, span, visited, in_signature)?;
+                    self.check_value_conversion_inner(from_return, to_return, span, visited, in_signature)?;
                 }
                 (
                     Type::TypeApp {
@@ -600,9 +646,9 @@ impl TypeChecker {
                         args: to_args,
                     },
                 ) => {
-                    self.check_value_conversion_inner(from, to, span, visited)?;
+                    self.check_value_conversion_inner(from, to, span, visited, in_signature)?;
                     for (from, to) in from_args.iter().zip(to_args) {
-                        self.check_value_conversion_inner(from, to, span, visited)?;
+                        self.check_value_conversion_inner(from, to, span, visited, in_signature)?;
                     }
                 }
                 (
@@ -622,22 +668,22 @@ impl TypeChecker {
                     let to = to
                         .try_apply_subst(&alpha)
                         .map_err(|message| TypeError::UniverseBinding { message, span })?;
-                    self.check_value_conversion_inner(from, &to, span, visited)?;
+                    self.check_value_conversion_inner(from, &to, span, visited, in_signature)?;
                 }
                 (
                     Type::Array { element: from, .. } | Type::Slice { element: from },
                     Type::Array { element: to, .. } | Type::Slice { element: to },
                 ) => {
-                    self.check_value_conversion_inner(from, to, span, visited)?;
+                    self.check_value_conversion_inner(from, to, span, visited, in_signature)?;
                 }
                 (Type::Array { element: from, .. } | Type::Slice { element: from }, collection) => {
                     if let Some(to) = self.unifier.array_coercible_element(collection) {
-                        self.check_value_conversion_inner(from, to, span, visited)?;
+                        self.check_value_conversion_inner(from, to, span, visited, in_signature)?;
                     }
                 }
                 (collection, Type::Array { element: to, .. } | Type::Slice { element: to }) => {
                     if let Some(from) = self.unifier.array_coercible_element(collection) {
-                        self.check_value_conversion_inner(from, to, span, visited)?;
+                        self.check_value_conversion_inner(from, to, span, visited, in_signature)?;
                     }
                 }
                 _ => {}

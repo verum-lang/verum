@@ -392,6 +392,46 @@ fn a_scalar_result_releases_argument_temporaries_but_a_stored_owner_keeps_them()
 }
 
 #[test]
+fn reference_aliases_are_consumed_only_at_storage_boundaries() {
+    for tier in ["&mut", "&checked mut"] {
+        for alias in ["Slot", "Link<Int>"] {
+            let setup = format!(
+                "type Slot is {tier} Int; type Link<T> is {tier} T;
+                type Envelope is Wrap({alias}) | Empty;
+                fn take(x:{alias}) {{}} fn both(x:{alias}, y:{alias}) {{}}
+                fn probe(a:{tier} Int) {{"
+            );
+            accepted(&format!("{setup} take(a); take(a); *a=4; }}"));
+            for path in ["Wrap", "Envelope.Wrap"] {
+                let head = format!("{setup} take(a); let item={path}(a);");
+                accepted(&format!("{head} }}"));
+                moved(&format!("{head} *a; }}"), "a", &format!("{path}(a)"), "*a");
+            }
+            let source = format!("{setup} both(a,a); }}");
+            inspect(&source, |_, errors| {
+                let [
+                    TypeError::BorrowConflict {
+                        var,
+                        existing_borrow_span,
+                        existing_is_mut: true,
+                        new_borrow_span,
+                        new_is_mut: true,
+                        ..
+                    },
+                ] = errors
+                else {
+                    panic!("{source}: {errors:?}")
+                };
+                assert_eq!(var.as_str(), "a");
+                let at = source.rfind("a,a").unwrap() as u32;
+                assert_eq!(*existing_borrow_span, Span::new(at, at + 1, FileId::new(1)));
+                assert_eq!(*new_borrow_span, Span::new(at + 2, at + 3, FileId::new(1)));
+            });
+        }
+    }
+}
+
+#[test]
 fn immutable_constructor_aliases_keep_the_owner_and_consume_the_named_handle_once() {
     for (decl, binding) in [
         (ENVELOPE, "let create=Wrap;"),
@@ -671,4 +711,261 @@ fn nested_reads_obey_the_existing_type_substitution_budget() {
             "{excessive}: {errors:?}"
         );
     });
+}
+
+fn rejected_callable(source: &str, initializer: &str) {
+    inspect(source, |_, errors| {
+        let [TypeError::Mismatch { span, .. }] = errors else {
+            panic!("{source}: {errors:?}")
+        };
+        let start = source.rfind(initializer).unwrap() as u32;
+        assert_eq!(
+            *span,
+            Span::new(start, start + initializer.len() as u32, FileId::new(1)),
+            "{source}",
+        );
+    });
+}
+
+#[test]
+fn references_flow_into_parameters_and_out_of_results() {
+    for permission in ["", "mut "] {
+        for original in ["", "checked ", "unsafe "] {
+            for required in ["", "checked ", "unsafe "] {
+                let declared = format!("&{original}{permission}Int");
+                let offered = format!("&{required}{permission}Int");
+                let input_ok =
+                    original == required || (original.is_empty() && required == "checked ");
+                let result_ok =
+                    original == required || (original == "checked " && required.is_empty());
+                let binding =
+                    format!("fn probe(g:fn({declared})->Int) {{ let f:fn({offered})->Int=g; }}");
+                let output = format!("fn probe(g:fn()->{declared}) {{ let f:fn()->{offered}=g; }}");
+                if input_ok {
+                    accepted(&binding);
+                } else {
+                    rejected_callable(&binding, "g");
+                }
+                if result_ok {
+                    accepted(&output);
+                } else {
+                    rejected_callable(&output, "g");
+                }
+                for path in ["Wrap", "Envelope.Wrap"] {
+                    let source = format!(
+                        "type Envelope is Wrap({declared}) | Empty;
+                        fn probe() {{ let f:fn({offered})->Envelope={path}; }}"
+                    );
+                    if input_ok {
+                        accepted(&source);
+                    } else {
+                        rejected_callable(&source, path);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn callable_annotations_cannot_forge_reference_authority() {
+    rejected_callable(
+        "fn take(x:&checked mut Int)->Int { *x }
+         fn probe(a:&mut Int) { let n=take(a); }",
+        "a",
+    );
+    for (source, name) in [
+        (
+            "fn take(x:&checked mut Int)->Int { *x }
+          fn probe() { let f:fn(&mut Int)->Int=take; }",
+            "take",
+        ),
+        (
+            "fn take<T>(x:&checked mut T)->Int { 1 }
+          fn probe() { let f:fn(&mut Int)->Int=take; }",
+            "take",
+        ),
+        (
+            "fn probe(g:fn(&mut Int)->Int) { let f:fn(&Int)->Int=g; }",
+            "g",
+        ),
+        ("fn probe(g:fn()->&Int) { let f:fn()->&mut Int=g; }", "g"),
+        (
+            "type Managed is &mut Int; type StaticRef is &checked mut Int;
+          fn probe(g:fn(StaticRef)->Int) { let f:fn(Managed)->Int=g; }",
+            "g",
+        ),
+        (
+            "fn probe(g:fn(fn(&mut Int)->Int)->Int) {
+            let f:fn(fn(&checked mut Int)->Int)->Int=g; }",
+            "g",
+        ),
+        (
+            "fn first<T>(x:T)->T { x }
+          fn probe() { let f:fn(&mut Int)->&checked mut Int=first; }",
+            "first",
+        ),
+        (
+            "fn first<T>(x:T)->T { x }
+          fn probe() { let f:fn(&mut Int)->&unsafe mut Int=first; }",
+            "first",
+        ),
+        (
+            "fn first<T>(x:T)->T { x }
+          fn probe() { let f:fn(&unsafe mut Int)->&checked mut Int=first; }",
+            "first",
+        ),
+    ] {
+        rejected_callable(source, name);
+    }
+    accepted(
+        "type Managed is &mut Int; type StaticRef is &checked mut Int;
+        fn probe(g:fn(Managed)->Int) { let f:fn(StaticRef)->Int=g; }",
+    );
+    accepted(
+        "fn probe(g:fn(fn(&checked mut Int)->Int)->Int) {
+        let f:fn(fn(&mut Int)->Int)->Int=g; }",
+    );
+    accepted(
+        "fn take(x:&mut Int)->Int { *x }
+        fn probe(a:&checked mut Int) {
+            take(a); take(a);
+            let f:fn(&checked mut Int)->Int=take; f(a); f(a); *a;
+        }",
+    );
+    accepted(
+        "fn take<T>(x:&mut T)->Int { 1 }
+        fn probe() { let f:fn(&checked mut Int)->Int=take; }",
+    );
+}
+
+#[test]
+fn checked_operands_of_managed_constructor_aliases_are_still_stored() {
+    for (decl, result, path) in [
+        (ENVELOPE, "Envelope", "Wrap"),
+        (ENVELOPE, "Envelope", "Envelope.Wrap"),
+        (
+            "type Envelope<T> is Wrap(&mut T) | Empty;",
+            "Envelope<Int>",
+            "Envelope.Wrap",
+        ),
+    ] {
+        let init =
+            format!("let create:fn(&checked mut Int)->{result} = {path}; let item=create(a);");
+        let head = format!("{decl} fn probe(a:&checked mut Int) {{ {init}");
+        accepted(&format!("{head} }}"));
+        moved(&format!("{head} *a; }}"), "a", "create(a)", "*a");
+        moved(
+            &format!("{head} let other=create(a); }}"),
+            "a",
+            "create(a)",
+            "create(a)",
+        );
+        let local = format!("let mut n=1; let a=&checked mut n; {init}");
+        accepted(&format!("{decl} fn probe() {{ {local} }}"));
+        let source = format!("{decl} fn probe()->{result} {{ {local} item }}");
+        inspect(&source, |_, errors| {
+            let [TypeError::DanglingReference { var, ref_span, .. }] = errors else {
+                panic!("{source}: {errors:?}")
+            };
+            assert_eq!(var.as_str(), "n");
+            assert_eq!(ref_span.start as usize, source.rfind("item").unwrap());
+        });
+    }
+}
+
+#[test]
+fn callable_slots_neither_add_nor_remove_a_reference() {
+    for reference in [
+        "&Int",
+        "&mut Int",
+        "&checked Int",
+        "&checked mut Int",
+        "&unsafe Int",
+        "&unsafe mut Int",
+    ] {
+        for (from, to) in [(reference, "Int"), ("Int", reference)] {
+            rejected_callable(
+                &format!("fn probe(g:fn({from})->Int) {{ let f:fn({to})->Int=g; }}"),
+                "g",
+            );
+            rejected_callable(
+                &format!("fn probe(g:fn()->{from}) {{ let f:fn()->{to}=g; }}"),
+                "g",
+            );
+            for path in ["Wrap", "Envelope.Wrap"] {
+                rejected_callable(
+                    &format!(
+                        "type Envelope is Wrap({from}) | Empty;
+                    fn probe() {{ let f:fn({to})->Envelope={path}; }}"
+                    ),
+                    path,
+                );
+            }
+        }
+    }
+    accepted(
+        "fn first<T>(x:T)->T { x }
+        fn probe() { let f:fn(&checked mut Int)->&mut Int=first; }",
+    );
+    accepted(
+        "fn read(x:Int)->Int { x }
+        fn probe(x:&mut Int) { read(x); read(x); *x=3; }",
+    );
+}
+
+#[test]
+fn mutable_outer_reference_keeps_the_inner_tier_invariant() {
+    for (from, to) in [
+        ("&mut &Int", "&mut &checked Int"),
+        ("&mut &checked Int", "&mut &Int"),
+    ] {
+        rejected_callable(
+            &format!("fn probe(g:fn({from})->Int) {{ let f:fn({to})->Int=g; }}"),
+            "g",
+        );
+        rejected_callable(
+            &format!("fn probe(g:fn()->{from}) {{ let f:fn()->{to}=g; }}"),
+            "g",
+        );
+        for path in ["Wrap", "Envelope.Wrap"] {
+            rejected_callable(
+                &format!(
+                    "type Envelope is Wrap({from}) | Empty;
+                fn probe() {{ let f:fn({to})->Envelope={path}; }}"
+                ),
+                path,
+            );
+            accepted(&format!(
+                "type Envelope is Wrap({from}) | Empty;
+                fn probe() {{ let f:fn({from})->Envelope={path}; }}"
+            ));
+        }
+    }
+}
+
+#[test]
+fn transparent_reference_names_preserve_constructor_storage() {
+    for declared in ["Storage", "&mut Int"] {
+        for required in ["Loan", "&checked mut Int"] {
+            let prefix = format!(
+                "type Storage is &mut Int; type Loan is &checked mut Int;
+                type Envelope is Wrap({declared}) | Empty;"
+            );
+            for path in ["Wrap", "Envelope.Wrap"] {
+                let head = format!(
+                    "{prefix} fn probe(a:{required}) {{
+                    let create:fn({required})->Envelope={path}; let item=create(a);"
+                );
+                accepted(&format!("{head} }}"));
+                moved(&format!("{head} *a; }}"), "a", "create(a)", "*a");
+                let invalid = format!(
+                    "type Storage is &mut Int; type Loan is &checked mut Int;
+                    type Envelope is Wrap({required}) | Empty;
+                    fn probe() {{ let create:fn({declared})->Envelope={path}; }}"
+                );
+                rejected_callable(&invalid, path);
+            }
+        }
+    }
 }

@@ -8804,8 +8804,10 @@ impl TypeChecker {
         for (arg, param_ty) in args.iter().zip(param_types.iter()) {
             let resolved_param = self.unifier.apply(param_ty);
 
-            // Skip reference parameters - those are borrows, not moves
-            if self.is_reference_type(&resolved_param) {
+            // Use the same reference mode as check_call_loans, including
+            // transparent aliases. An ordinary call reborrows this slot.
+            // A constructor already transferred its stored handle.
+            if self.reference_mode(&resolved_param, arg.span)?.is_some() {
                 continue;
             }
 

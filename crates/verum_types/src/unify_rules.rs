@@ -110,6 +110,43 @@ impl Unifier {
             _ => Ok(Substitution::new()),
         }
     }
+    /// Check a reference that crosses a function signature, in the
+    /// direction in which the value travels. An ordinary function value
+    /// does not provide an FFI adapter or any additional proof.
+    pub(crate) fn check_callable_reference_flow(
+        from: &Type, to: &Type, span: Span,
+    ) -> Result<()> {
+        use verum_ast::expr::ReferenceKind::{Checked, Managed};
+        let (Some((_, writes, source)), Some((_, needs_write, target))) =
+            (from.reference_parts(), to.reference_parts()) else { return Ok(()); };
+        if source == target && (writes || !needs_write)
+            || source == Checked && target == Managed && writes == needs_write
+        {
+            return Ok(());
+        }
+        Err(TypeError::Mismatch {
+            expected: to.diagnostic_text(),
+            actual: from.diagnostic_text(),
+            span,
+        })
+    }
+
+    /// A function receives references promised by its target signature.
+    /// Nested callable parameters reverse the direction again. Keep the
+    /// original inference order for unrelated structural equations.
+    pub(crate) fn callable_input_pair<'a>(
+        declared: &'a Type, offered: &'a Type, span: Span,
+    ) -> Result<(&'a Type, &'a Type)> {
+        if declared.reference_parts().is_some() && offered.reference_parts().is_some() {
+            Self::check_callable_reference_flow(offered, declared, span)?;
+            Ok((offered, declared))
+        } else if matches!((declared, offered), (Function { .. }, Function { .. })) {
+            Ok((offered, declared))
+        } else {
+            Ok((declared, offered))
+        }
+    }
+
     pub(super) fn unify_functions(
         &mut self,
         t1: &Type,
@@ -179,28 +216,27 @@ impl Unifier {
         let context_subst = self.unify_contexts(c1, c2, span)?;
         let mut subst = context_subst;
 
-        // Unify parameters
+        // Apply earlier equations before checking the direction of a
+        // reference. A repeated parameter may just have acquired its tier.
         for (pt1, pt2) in p1.iter().zip(p2.iter()) {
-            let s = self.unify_inner(
-                &pt1.try_apply_subst(&subst)
-                    .map_err(|message| TypeError::UniverseBinding { message, span })?,
-                &pt2.try_apply_subst(&subst)
-                    .map_err(|message| TypeError::UniverseBinding { message, span })?,
-                span,
-            )?;
+            let declared = pt1.try_apply_subst(&subst)
+                .map_err(|message| TypeError::UniverseBinding { message, span })?;
+            let offered = pt2.try_apply_subst(&subst)
+                .map_err(|message| TypeError::UniverseBinding { message, span })?;
+            let (left, right) = Self::callable_input_pair(&declared, &offered, span)?;
+            let s = self.unify_inner(left, right, span)?;
             subst = subst
                 .compose(&s)
                 .map_err(|message| TypeError::UniverseBinding { message, span })?;
         }
 
-        // Unify return types
-        let s = self.unify_inner(
-            &r1.try_apply_subst(&subst)
-                .map_err(|message| TypeError::UniverseBinding { message, span })?,
-            &r2.try_apply_subst(&subst)
-                .map_err(|message| TypeError::UniverseBinding { message, span })?,
-            span,
-        )?;
+        // Return values travel from implementation to caller.
+        let result = r1.try_apply_subst(&subst)
+            .map_err(|message| TypeError::UniverseBinding { message, span })?;
+        let required = r2.try_apply_subst(&subst)
+            .map_err(|message| TypeError::UniverseBinding { message, span })?;
+        Self::check_callable_reference_flow(&result, &required, span)?;
+        let s = self.unify_inner(&result, &required, span)?;
         Ok(subst
             .compose(&s)
             .map_err(|message| TypeError::UniverseBinding { message, span })?)

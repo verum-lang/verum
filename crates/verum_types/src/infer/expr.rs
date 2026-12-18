@@ -1232,7 +1232,7 @@ impl TypeChecker {
                 let payload = payload.clone();
                 let param0 = param0.clone();
                 let taken = resolved_expected.clone();
-                self.unifier.unify(&payload, &param0, expr.span)?;
+                self.match_callable_input(&payload, &param0, expr.span)?;
                 if crate::ctor_trace_enabled() {
                     eprintln!(
                         "[ctor-trace]   T1234 poleB: '{}' taken from the \
@@ -2451,7 +2451,12 @@ impl TypeChecker {
         }
         // Try unification with original types first
         match self.unifier.unify(&result.ty, expected, span) {
-            Ok(_) => {
+            Ok(subst) => {
+                if !subst.is_empty() && matches!(expected, Type::Function { .. }) {
+                    // Instantiation can expose a tier inside a previously
+                    // unknown parameter or result.
+                    self.check_value_conversion_obligations(&result.ty, expected, span)?;
+                }
                 // =====================================================================
                 // REFINEMENT CHECK: Verify argument satisfies refined parameter type
                 // When the expected type is a refinement type (e.g., fn(x: Int{>= 0})),
@@ -2987,13 +2992,16 @@ impl TypeChecker {
                             // Check: expected_inner <: actual_inner (contravariance)
                             self.subtyping.is_subtype(expected_inner, actual_inner)
                                 || self.check_protocol_coercion(expected_inner, actual_inner)
-                                // Or direct match
-                                || self.unifier.unify(actual_p, expected_p, span).is_ok()
+                                || self.match_callable_input(actual_p, expected_p, span).is_ok()
                         });
                         let return_ok = self.subtyping.is_subtype(r1, r2)
                             || self.check_protocol_coercion(r1, r2)
                             || self.unifier.unify(r1, r2, span).is_ok();
                         if params_ok && return_ok {
+                            // A parameter may have fixed a generic result.
+                            // Ordinary return unification alone can admit
+                            // conversions reserved for FFI arguments.
+                            self.check_value_conversion_obligations(&result.ty, expected, span)?;
                             return Ok(InferResult::new(expected.clone()));
                         }
                     }

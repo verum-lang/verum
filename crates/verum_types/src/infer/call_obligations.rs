@@ -202,7 +202,7 @@ impl TypeChecker {
         Ok(instance.ty)
     }
 
-    /// An exact, closed function annotation fixes the arguments of the named
+    /// A closed function annotation fixes the arguments of the named
     /// initializer. Keep its result derivation without re-generalizing that
     /// annotation. The value expression already admitted the actual bounds.
     pub(super) fn monomorphic_source_alias(
@@ -228,7 +228,30 @@ impl TypeChecker {
         if !type_params.is_empty() || inputs.len() != params.len() || &required != contexts {
             return None;
         }
-        let types = inputs.iter().zip(params).chain(std::iter::once((output.as_ref(), return_type.as_ref())));
+        let mut inputs = inputs;
+        let mut selected = constructor.then(|| params.clone());
+        if let Some(selected) = &mut selected {
+            for slot in inputs.iter_mut().chain(selected.iter_mut()) {
+                self.expand_callable_reference_alias(slot);
+            }
+        }
+        let params = selected.as_ref().unwrap_or(params);
+        let operands = inputs.iter().zip(params).map(|(input, chosen)| {
+            // The selected constructor can accept a checked reference in
+            // a managed slot of identical permission. The alias retains
+            // its narrower domain and the original storage obligation.
+            // Compare the complete pointee types under the same matcher
+            // as the result; never relax a result or nested reference.
+            if constructor
+                && let (Type::Reference { mutable: a, inner: slot },
+                        Type::CheckedReference { mutable: b, inner: provided }) = (input, chosen)
+                && a == b
+            {
+                return (slot.as_ref(), provided.as_ref());
+            }
+            (input, chosen)
+        });
+        let types = operands.chain(std::iter::once((output.as_ref(), return_type.as_ref())));
         let mut matcher = crate::unify::Unifier::new();
         for (input, chosen) in types.clone() {
             matcher.unify(input, chosen, span).ok()?;
@@ -248,7 +271,7 @@ impl TypeChecker {
         let mut alias = TypeScheme::mono(annotation.clone());
         alias.callable_source = source.callable_source.clone();
         if constructor {
-            // The exact closed inputs and result above retain their owner
+            // The checked closed inputs and exact result retain their owner
             // even though the annotation fixes a fresh callable scheme.
             alias.value_declaration = source.value_declaration.clone();
         }
