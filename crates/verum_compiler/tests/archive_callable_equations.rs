@@ -50,6 +50,8 @@ mod implementation_parameter_results;
 
 #[path = "fixtures/archive_synchrony.rs"]
 mod archive_synchrony;
+#[path = "fixtures/archive_never_synchrony.rs"]
+mod archive_never_synchrony;
 #[path = "fixtures/archive_text_synchrony.rs"]
 mod archive_text_synchrony;
 #[path = "fixtures/archive_slice_synchrony.rs"]

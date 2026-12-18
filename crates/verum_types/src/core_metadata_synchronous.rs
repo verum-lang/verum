@@ -14,6 +14,8 @@ use verum_vbc::{
 
 #[path = "core_metadata_scalar_sum.rs"]
 mod scalar_sum;
+#[path = "core_metadata_never.rs"]
+mod never;
 #[path = "core_metadata_record.rs"]
 mod record;
 #[path = "core_metadata_storage.rs"]
@@ -202,7 +204,8 @@ fn executable_body<'a>(
     }
     let start = f.bytecode_offset as usize;
     let end = start.checked_add(f.bytecode_length as usize)?;
-    let body = decode_instructions(module.bytecode.get(start..end)?).ok()?;
+    let bytes = module.bytecode.get(start..end)?;
+    let body = decode_instructions(bytes).ok()?;
     if !matches!(
         body.last(),
         Some(
@@ -211,7 +214,11 @@ fn executable_body<'a>(
                 | Instruction::RethrowException
                 | Instruction::Panic { .. }
         )
-    ) || !body.iter().all(|op| text::valid_operand_shape(f, signature, op))
+    ) || !body.iter().enumerate().all(|(index, op)| {
+        text::valid_operand_shape(f, signature, op)
+            || matches!(op, Instruction::RetV)
+                && never::dead_unit_return(f, signature, bytes, &body) == Some(index)
+    })
     {
         return None;
     }
