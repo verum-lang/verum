@@ -1517,8 +1517,7 @@ impl TypeChecker {
         // Strategy 3: Check local environment with qualified name
         let qualified_name = segments.join(".");
         if let Some(scheme) = self.ctx.env.lookup(qualified_name.as_str()).cloned() {
-            let ty = self.instantiate_value_scheme(&scheme, span)?;
-            return Ok(InferResult::new(ty));
+            return self.instantiate_qualified_value(scheme, span);
         }
 
         // Provide helpful error message
@@ -1548,8 +1547,7 @@ impl TypeChecker {
         use verum_ast::ty::PathSegment;
         let Some(PathSegment::Name(case)) = path.segments.last() else { return Ok(None); };
         let Some(owner) = self.declared_constructor_owner(path, span)? else { return Ok(None); };
-        self.selected_constructor_value(owner.as_str(), case.name.as_str(), span)
-            .map(|ty| Some(InferResult::new(ty)))
+        self.selected_constructor_value(owner.as_str(), case.name.as_str(), span).map(Some)
     }
 
     pub(super) fn declared_constructor_owner(&mut self, path: &Path, span: Span) -> Result<Option<Text>> {

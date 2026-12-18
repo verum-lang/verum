@@ -8829,6 +8829,17 @@ impl TypeChecker {
             // Extract the variable name from the argument expression
             if let Some(root) = super::write_places::lexical_place_root(place) {
                 let name = Text::from(root);
+                if self.reads_named_referent(root, &resolved_param, arg.span)? {
+                    if self.borrow_tracker.has_live_loans()
+                        && let Some(error) = self.borrow_tracker.check_place_borrow(
+                            root, self.ctx.env.flow_binding(&name), None, false, arg.span,
+                        )
+                    {
+                        return Err(error);
+                    }
+                    self.affine_tracker.borrow_value(root, arg.span)?;
+                    continue;
+                }
                 self.check_borrowed_move(&name, &resolved_param, arg.span)?;
                 // Check if this variable is affine and consume it
                 if self.affine_tracker.is_affine_binding(name.as_str()) {

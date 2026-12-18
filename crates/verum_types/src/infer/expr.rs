@@ -2364,7 +2364,7 @@ impl TypeChecker {
     fn synth_and_check(&mut self, expr: &Expr, expected: &Type) -> Result<InferResult> {
         let mut operand = expr;
         while let ExprKind::Paren(inner) = &operand.kind { operand = inner; }
-        let result = if matches!(operand.kind, ExprKind::Path(_) | ExprKind::Field { .. })
+        let mut result = if matches!(operand.kind, ExprKind::Path(_) | ExprKind::Field { .. })
             && matches!(expected, Type::Function { .. })
         {
             let previous = self.source_type_registration.expected_callable.replace((operand.span, expected.clone()));
@@ -2379,7 +2379,17 @@ impl TypeChecker {
         } else {
             self.synth_expr(expr)?
         };
-        self.check_synthesized_value(expr, expected, result)
+        // Checking a constructor against a callable annotation can succeed
+        // by subtyping its property requirement after direct unification
+        // failed. Keep the selected declaration through either path. Only
+        // monomorphic_source_alias can authorize a typed immutable binding
+        // after rechecking the exact instantiated inputs and result.
+        let selected = result.qualified_constructor.take();
+        let mut checked = self.check_synthesized_value(expr, expected, result)?;
+        if matches!(checked.ty, Type::Function { .. }) {
+            checked.qualified_constructor = selected;
+        }
+        Ok(checked)
     }
 
     pub(super) fn check_synthesized_value(&mut self, expr: &Expr, expected: &Type, mut result: InferResult) -> Result<InferResult> {
@@ -8731,19 +8741,19 @@ impl TypeChecker {
             // nominal constructor and visibility checks as a qualified path.
             let cached_case = matches!(&scheme.ty, Type::Variant(cases) if cases.contains_key(&field.name))
                 && self.owner_declares_constructor(&owner, &field.name);
-            let ty = if cached_case {
+            let selected_case = cached_case || scheme.value_declaration.as_ref().is_some_and(|declaration|
+                matches!(declaration.constructor, Some(crate::context::ConstructorIdentity::Case(_))));
+            let result = if cached_case {
                 self.selected_constructor_value(&owner, &field.name, expr.span)?
             } else {
-                self.instantiate_value_scheme(&scheme, expr.span)?
+                self.instantiate_qualified_value(scheme, expr.span)?
             };
-            if !matches!(ty, Type::Function { .. })
-                && (cached_case || scheme.value_declaration.as_ref().is_some_and(|declaration|
-                    matches!(declaration.constructor, Some(crate::context::ConstructorIdentity::Case(_)))))
+            if selected_case && !matches!(result.ty, Type::Function { .. })
             {
                 // A selected case without a constructor argument has no stored loan.
                 self.record_owned_value_origins(expr.span, Some(List::new()), true);
             }
-            return Ok(InferResult::new(ty));
+            return Ok(result);
         }
 
         if let Some(property) = verum_ast::TypeProperty::from_str(field.name.as_str())
@@ -8905,8 +8915,7 @@ impl TypeChecker {
             if !contested
                 && let Some(scheme) = self.lookup_static_or_load_from_metadata(&qualified_name)
             {
-                let ty = self.instantiate_value_scheme(&scheme, expr.span)?;
-                return Ok(InferResult::new(ty));
+                return self.instantiate_qualified_value(scheme, expr.span);
             }
 
             // T0545 (name-resolution §3.3/§3.4) — when either
@@ -8978,7 +8987,7 @@ impl TypeChecker {
                 let resolved = self.expand_generic_to_variant(&resolved)?;
                 if let Type::Variant(variants) = &resolved {
                     if variants.contains_key(field_name) {
-                        return self.selected_constructor_value(type_name, field_name, expr.span).map(InferResult::new);
+                        return self.selected_constructor_value(type_name, field_name, expr.span);
                     }
                     // T0545: the mounted authority answered with a sum
                     // body that does NOT declare `field_name` — record
@@ -9002,7 +9011,7 @@ impl TypeChecker {
                 && let Type::Variant(variants) = &ty
             {
                 if variants.contains_key(field_name) {
-                    return self.selected_constructor_value(type_name, field_name, expr.span).map(InferResult::new);
+                    return self.selected_constructor_value(type_name, field_name, expr.span);
                 }
                 // T0545: flat-slot authority — captured only when the
                 // mount-scoped authority did not already answer.

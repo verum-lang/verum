@@ -9887,7 +9887,7 @@ impl TypeChecker {
                         use std::io::Write;
                         let _ = std::io::stderr().flush();
                     }
-                    let actual_ty = if let Some(ty_ast) = ty {
+                    let (actual_ty, qualified_constructor) = if let Some(ty_ast) = ty {
                         #[cfg(debug_assertions)]
                         {
                             // #[cfg(debug_assertions)]
@@ -9954,7 +9954,7 @@ impl TypeChecker {
                             }
                         }
 
-                        expected
+                        (expected, value_result.qualified_constructor)
                     } else {
                         // No type annotation - synthesize the type
                         #[cfg(debug_assertions)]
@@ -9965,7 +9965,7 @@ impl TypeChecker {
                             let _ = std::io::stderr().flush();
                         }
                         let value_result = self.synth_expr(val)?;
-                        value_result.ty.into_storage_type()
+                        (value_result.ty.into_storage_type(), value_result.qualified_constructor)
                     };
 
                     // CRITICAL: Apply unifier to resolve type variables before generalizing
@@ -10052,17 +10052,33 @@ impl TypeChecker {
                     let aliased_scheme = if !is_mutable_binding
                         && (ty.is_none() || matches!(&resolved_ty, Type::Function { .. }))
                     {
-                        if let ExprKind::Path(path) = &val.kind {
-                            let name = self.path_to_string(path);
-                            self.callee_scheme_with_mount_authority(name.as_str()).and_then(|scheme| {
-                                if ty.is_some() {
-                                    self.monomorphic_source_alias(&scheme, &resolved_ty, val.span)
-                                } else {
-                                    (scheme.callable_source.is_some() || scheme.returned_value.is_some() || !scheme.vars.is_empty()
-                                        || !scheme.universe_parameters().is_empty()).then_some(scheme)
-                                }
-                            })
-                        } else { None }
+                        let source = super::write_places::unparen(val);
+                        let direct = matches!(pattern.kind, verum_ast::PatternKind::Ident {
+                            mutable: false, by_ref: false, subpattern: None, ..
+                        });
+                        // A field can be an arbitrary callable. Only the selected
+                        // data declaration can identify it as a constructor.
+                        let selected = match (&source.kind, qualified_constructor) {
+                            (ExprKind::Field { .. } | ExprKind::Path(_), Some(scheme)) => Some(*scheme),
+                            (ExprKind::Path(path), None) => {
+                                let name = self.path_to_string(path);
+                                self.callee_scheme_with_mount_authority(name.as_str())
+                                    .filter(|scheme| path.as_ident().is_some() || !scheme.is_constructor_callable())
+                            }
+                            _ => None,
+                        };
+                        selected.and_then(|scheme| {
+                            let constructor = scheme.is_constructor_callable();
+                            if constructor && !direct {
+                                None
+                            } else if ty.is_some() {
+                                self.monomorphic_source_alias(&scheme, &resolved_ty, source.span)
+                            } else {
+                                (constructor || scheme.callable_source.is_some() || scheme.returned_value.is_some()
+                                    || !scheme.vars.is_empty() || !scheme.universe_parameters().is_empty())
+                                    .then_some(scheme)
+                            }
+                        })
                     } else { None };
 
                     // AMBIGUITY-E404-1 (T0585): an un-annotated binding whose

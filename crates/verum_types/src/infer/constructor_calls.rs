@@ -106,6 +106,17 @@ impl TypeChecker {
         self.check_sum_constructor_visibility(result, case, span)
     }
 
+    pub(super) fn instantiate_qualified_value(
+        &mut self, scheme: TypeScheme, span: Span,
+    ) -> Result<InferResult> {
+        let ty = self.instantiate_value_scheme(&scheme, span)?;
+        let mut result = InferResult::new(ty);
+        if scheme.is_constructor_callable() {
+            result.qualified_constructor = Some(verum_common::Heap::new(scheme));
+        }
+        Ok(result)
+    }
+
     /// Value-position constructors retain the same nominal application and
     /// fresh parameter telescope as call-position constructors.
     pub(super) fn selected_constructor_value(
@@ -113,13 +124,21 @@ impl TypeChecker {
         owner: &str,
         case: &str,
         span: Span,
-    ) -> Result<Type> {
+    ) -> Result<InferResult> {
         let owner = self.canonical_alias_target(owner);
         let owner = self.declared_sum_key(&owner).unwrap_or(owner);
-        if let Some(scheme) = self.source_type_registration.constructor_values
-            .get(&Text::from(format!("{owner}.{case}"))).cloned()
+        // The registration transaction publishes its staged schemes to
+        // the root on success. A cached template or an unrelated callable
+        // in that slot does not establish the identity of this case.
+        let key: Text = format!("{owner}.{case}").into();
+        if let Some(scheme) = self.source_type_registration.constructor_values.get(&key)
+            .or_else(|| self.ctx.env.lookup_in_root_only(&key))
+            .filter(|scheme| scheme.value_declaration.as_ref().is_some_and(|item|
+                item.name.as_str() == case && matches!(&item.constructor,
+                    Some(crate::context::ConstructorIdentity::Case(sum)) if *sum == owner)))
+            .cloned()
         {
-            return self.instantiate_value_scheme(&scheme, span);
+            return self.instantiate_qualified_value(scheme, span);
         }
         let unavailable = || TypeError::OtherWithCodeSpanned {
             code: "E405".into(),
@@ -142,7 +161,7 @@ impl TypeChecker {
         };
         self.check_sum_constructor_visibility(&Type::Named { path: Self::text_to_path(&owner), args: parameters.clone() }, case, span)?;
         let constructor = self.nominal_constructor_scheme(&owner, parameters, params, span)?;
-        self.instantiate_value_scheme(&constructor, span)
+        self.instantiate_value_scheme(&constructor, span).map(InferResult::new)
     }
 
     /// Records and selected sum constructors store their components by

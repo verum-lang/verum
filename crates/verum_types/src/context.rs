@@ -544,6 +544,11 @@ impl InstantiatedScheme {
 }
 
 impl TypeScheme {
+    pub(crate) fn is_constructor_callable(&self) -> bool {
+        matches!(self.ty, Type::Function { .. })
+            && self.value_declaration.as_ref().is_some_and(|item| item.constructor.is_some())
+    }
+
     pub(crate) fn unsafe_callable_name(&self) -> Option<&Text> {
         self.callable_source.as_ref()
             .filter(|(_, declaration)| declaration.is_unsafe)

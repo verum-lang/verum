@@ -536,6 +536,10 @@ pub struct InferResult {
     /// The selected consuming body has been checked against its declared
     /// requirements. Its result can retain the payload of its value operands.
     verified_consumed_payload: bool,
+    /// A qualified path can select a different constructor than the bare
+    /// name. Keep the actual declaration through an immutable let, without
+    /// a second lookup or a cache keyed by potentially shared source spans.
+    qualified_constructor: Option<Heap<TypeScheme>>,
     /// Inferred or checked type
     pub ty: Type,
     /// Any verification conditions generated
@@ -550,6 +554,7 @@ impl InferResult {
             receiver_kind: None,
             bound_member: None,
             verified_consumed_payload: false,
+            qualified_constructor: None,
         }
     }
 

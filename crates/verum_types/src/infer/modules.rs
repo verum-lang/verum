@@ -17884,7 +17884,7 @@ impl TypeChecker {
                 && let Some(owner) = self.declared_sum_key(&canonical_recv_type_name)
                 && self.owner_declares_constructor(&owner, &method.name)
             {
-                let ctor = self.selected_constructor_value(&owner, &method.name, span)?;
+                let ctor = self.selected_constructor_value(&owner, &method.name, span)?.ty;
                 self.check_selected_constructor_type_visibility(&ctor, &method.name, span)?;
                 return match ctor {
                     Type::Function { params, return_type, .. } =>

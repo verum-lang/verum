@@ -72,6 +72,43 @@ impl TypeChecker {
         }
     }
 
+    /// An ordinary value parameter may read through a named exclusive
+    /// reference. Reuse the checked conversion only for the exact pointee
+    /// and keep the same resource boundary as an explicit dereference.
+    /// Both argument loans and final consumption need this distinction.
+    pub(super) fn reads_named_referent(
+        &self, name: &str, parameter: &Type, span: Span,
+    ) -> Result<bool> {
+        let Some(binding) = self.affine_tracker.affine_binding_type(name) else {
+            return Ok(false);
+        };
+        if !self.is_exclusive_owned_component(binding) {
+            return Ok(false);
+        }
+        let target = self.place_reference_head(parameter, span)?;
+        if target.reference_parts().is_some()
+            || matches!(target, Type::Ownership { .. } | Type::Pointer { .. } | Type::VolatilePointer { .. })
+            || !self.protocol_dispatch_type_is_known(&target)
+        {
+            return Ok(false);
+        }
+        let mut current = self.place_reference_head(binding, span)?;
+        for _ in 0..64 {
+            let Some((inner, _, _)) = current.reference_parts() else {
+                return Ok(false);
+            };
+            current = self.place_reference_head(inner, span)?;
+            if current == target {
+                self.check_resource_copy(&current, span)?;
+                return Ok(true);
+            }
+        }
+        Err(TypeError::UniverseBinding {
+            message: "reference chain exceeds the resolution limit".into(),
+            span,
+        })
+    }
+
     pub(super) fn check_owned_place_read(
         &mut self, place: &Expr, value_type: &Type, source_type: Option<&Type>,
     ) -> Result<()> {

@@ -211,8 +211,8 @@ impl TypeChecker {
         annotation: &Type,
         span: Span,
     ) -> Option<TypeScheme> {
-        let declaration = source.callable_source.as_ref()?;
-        if declaration.1.is_method()
+        let constructor = source.is_constructor_callable();
+        if source.callable_source.as_ref().map_or(!constructor, |declaration| declaration.1.is_method())
             || source.impl_self_type.is_some()
             || !self.protocol_dispatch_type_is_known(annotation)
         {
@@ -233,11 +233,25 @@ impl TypeChecker {
         for (input, chosen) in types.clone() {
             matcher.unify(input, chosen, span).ok()?;
         }
-        if !types.into_iter().all(|(input, chosen)| matcher.apply(input) == *chosen) {
+        if !types.into_iter().all(|(input, chosen)| {
+            let matched = matcher.apply(input);
+            // Constructor schemes store a fully qualified owner in one
+            // identifier. An annotation can use several segments and its
+            // own spans. Compare the complete resolved heads and arguments,
+            // retaining reference tier and mutability. Unification or a
+            // matching case name alone cannot establish this identity.
+            matched == *chosen
+                || constructor && self.protocol_checker.read().resolved_heads_equal(&matched, chosen)
+        }) {
             return None;
         }
         let mut alias = TypeScheme::mono(annotation.clone());
-        alias.callable_source = Some(declaration.clone());
+        alias.callable_source = source.callable_source.clone();
+        if constructor {
+            // The exact closed inputs and result above retain their owner
+            // even though the annotation fixes a fresh callable scheme.
+            alias.value_declaration = source.value_declaration.clone();
+        }
         alias.returned_value = source.returned_value.clone();
         Some(alias)
     }

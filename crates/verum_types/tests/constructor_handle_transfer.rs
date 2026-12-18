@@ -390,3 +390,285 @@ fn a_scalar_result_releases_argument_temporaries_but_a_stored_owner_keeps_them()
         assert_eq!(ref_span.start as usize, source.rfind("item").unwrap());
     });
 }
+
+#[test]
+fn immutable_constructor_aliases_keep_the_owner_and_consume_the_named_handle_once() {
+    for (decl, binding) in [
+        (ENVELOPE, "let create=Wrap;"),
+        (ENVELOPE, "let create=Envelope.Wrap;"),
+        (ENVELOPE, "let first=(Envelope.Wrap); let create=(first);"),
+        (ENVELOPE, "let create:fn(&mut Int)->Envelope=Wrap;"),
+        (ENVELOPE, "let create:fn(&mut Int)->Envelope=Envelope.Wrap;"),
+        (
+            ENVELOPE,
+            "let first=Envelope.Wrap; let create:fn(&mut Int)->Envelope=first;",
+        ),
+        (
+            "mount core.carriers.Envelope;",
+            "let first=Envelope.Wrap; let create=first;",
+        ),
+        (
+            "type Envelope<T> is Wrap(T) | Empty;",
+            "let create=Envelope.Wrap;",
+        ),
+        (
+            "type Envelope<T> is Wrap(T) | Empty;",
+            "let create:fn(&mut Int)->Envelope<&mut Int> = Envelope.Wrap;",
+        ),
+    ] {
+        for (param, init) in [("", LOCAL), ("a:&mut Int", "")] {
+            let head = format!("{decl} fn probe({param}) {{ {init} {binding} let item=create(a);");
+            accepted(&format!("{head} }}"));
+            moved(&format!("{head} *a; }}"), "a", "create(a)", "*a");
+            moved(
+                &format!("{head} let other=create(a); }}"),
+                "a",
+                "create(a)",
+                "create(a)",
+            );
+        }
+    }
+}
+
+#[test]
+fn constructor_aliases_preserve_each_instantiated_operand_mode() {
+    let head = "type Message<T> is Put(Int,T) | Absent;
+        fn probe(a:&mut Int) { let first=Message.Put; let create=first;
+        let simple=create(0,1); let item=create(1,a);";
+    accepted(&format!("{head} }}"));
+    moved(&format!("{head} *a; }}"), "a", "create(1,a)", "*a");
+    let head = "type Message is Put(&checked mut Int, &checked mut Int) | Absent;
+        fn probe(a:&checked mut Int, b:&checked mut Int) { let create=Put;";
+    accepted(&format!("{head} let item=create(a,b); }}"));
+    moved(
+        &format!("{head} let item=create(a,a); }}"),
+        "a",
+        "create(a",
+        "a)",
+    );
+    accepted("type Envelope is Wrap(&Int) | Empty;
+        fn probe(a:&Int) { let create=Envelope.Wrap; let first=create(a); let second=create(a); *a; }");
+}
+
+#[test]
+fn both_named_and_direct_addresses_are_retained_by_the_aliased_constructor() {
+    for (init, operand) in [(LOCAL, "a"), ("let mut n=1;", "&mut n")] {
+        let setup = format!(
+            "{init} let first=Envelope.Wrap; let create=first; let item=create({operand});"
+        );
+        let head = format!("{ENVELOPE} fn probe() {{ {setup}");
+        accepted(&format!(
+            "{head} match item {{ Wrap(r)=>{{*r=3;}}, Empty=>{{}}, }}; }}"
+        ));
+        for (other, write) in [("&n", false), ("&mut n", true)] {
+            conflict(
+                &format!("{head} let other={other}; }}"),
+                "&mut n",
+                other,
+                write,
+            );
+        }
+        let source = format!("{ENVELOPE} fn probe()->Envelope {{ {setup} item }}");
+        inspect(&source, |_, errors| {
+            let [TypeError::DanglingReference { var, ref_span, .. }] = errors else {
+                panic!("{source}: {errors:?}")
+            };
+            assert_eq!(var.as_str(), "n");
+            let start = source.rfind("item").unwrap() as u32;
+            assert_eq!(*ref_span, Span::new(start, start + 4, FileId::new(1)));
+        });
+    }
+}
+
+#[test]
+fn the_same_callable_shape_and_leaf_cannot_grant_constructor_authority() {
+    let setup = format!("{ENVELOPE} fn touch(x:&mut Int)->Envelope {{Empty}}");
+    for (params, init) in [
+        ("", "let Wrap=touch; let create=Wrap;"),
+        ("", "let Wrap=touch; let create:fn(&mut Int)->Envelope=Wrap;"),
+        ("", "let mut create=Wrap; create=touch;"),
+        (", f:fn(&mut Int)->Envelope", "let create=f;"),
+        (
+            ", flag:Bool",
+            "let create:fn(&mut Int)->Envelope=if flag {Wrap} else {touch};",
+        ),
+        (", actions:Actions", "let create=actions.Wrap;"),
+        (
+            ", actions:Actions",
+            "let create:fn(&mut Int)->Envelope=actions.Wrap;",
+        ),
+    ] {
+        accepted(&format!(
+            "{setup} type Actions is {{Wrap:fn(&mut Int)->Envelope}};
+            fn probe(a:&mut Int{params}) {{ {init} create(a); create(a); *a; }}"
+        ));
+    }
+    let head = format!(
+        "{setup} fn probe(a:&mut Int) {{ let create=Envelope.Wrap;
+        {{ let create=touch; create(a); create(a); *a; }}; let item=create(a);"
+    );
+    accepted(&format!("{head} }}"));
+    moved(&format!("{head} *a; }}"), "a", "item=create(a)", "*a");
+}
+
+#[test]
+fn value_parameters_copy_pointees_without_consuming_the_reference() {
+    for reference in ["&mut Int", "&checked mut Int", "Cursor<Int>"] {
+        let head = format!(
+            "type Cursor<T> is &mut T; type Number is Int;
+            fn read(value:Number) {{}} fn both(a:Int,b:Int) {{}}
+            fn probe(x:{reference}) {{"
+        );
+        accepted(&format!("{head} read(x); read((x)); both(x,x); *x=3; }}"));
+    }
+    accepted(
+        "type Cell is { number:Int }; fn read(value:Cell) {}
+        fn probe(x:&mut Cell){ read(x); read(x); x.number=5; }",
+    );
+    accepted(
+        "fn read(value:Int) {} fn probe(x:&mut Int, flag:Bool) {
+        while flag {read(x);} *x=3; }",
+    );
+    accepted(
+        "fn read(value:Int) {} fn probe(x:&mut Int) {
+        let shared=&*x; read(x); *shared; }",
+    );
+}
+
+#[test]
+fn a_matched_mutable_payload_can_supply_multiple_scalar_constructors() {
+    let head = "type Input is Pair(Int,Int) | End; type Output is Value(Int) | Missing;
+        fn probe(mut item:Input, enabled:Bool) { while enabled { match &mut item {
+            Input.Pair(first,count) => {";
+    for operand in ["count", "*count"] {
+        accepted(&format!(
+            "{head}
+            if true && count < 0 {{ let bad=Output.Value({operand}); }}
+            let make=Output.Value; let good=make({operand}); *count=1;
+            }}, Input.End=>{{}}, }}; }} }}"
+        ));
+    }
+}
+
+#[test]
+fn an_implicit_read_still_requires_a_live_reference_and_copyable_payload() {
+    let decl = "type Holder is Stored(&mut Int) | Empty; fn read(value:Int) {}";
+    let source = format!(
+        "{decl} fn probe(x:&mut Int) {{
+        read(x); let item=Holder.Stored(x); read(x); }}"
+    );
+    moved(&source, "x", "Stored(x)", "read(x)");
+    let source = "type affine Ticket is Full(Int) | Absent;
+        fn take(t:Ticket){} fn probe(x:Ticket) {take(x); take(x);}";
+    moved(source, "x", "take(x)", "take(x)");
+    let source = "type affine Ticket is Full(Int) | Absent;
+        fn take(t:Ticket){} fn probe(x:&mut Ticket) {take(x);}";
+    inspect(source, |_, errors| {
+        let [TypeError::OtherWithCodeSpanned { code, msg, span }] = errors else {
+            panic!("{source}: {errors:?}")
+        };
+        assert_eq!(code.as_str(), "E310");
+        assert!(msg.contains("out of borrowed storage"));
+        let start = source.rfind("x)").unwrap() as u32;
+        assert_eq!(*span, Span::new(start, start + 1, FileId::new(1)));
+    });
+    conflict(
+        "fn read(value:Int) {} fn probe(x:&mut Int) {
+        let active=&mut *x; read(x); *active; }",
+        "&mut *x",
+        "read(x)",
+        false,
+    );
+}
+
+#[test]
+fn simultaneous_value_reads_still_conflict_with_exclusive_arguments() {
+    for (first, second, is_mut) in [("Int", "&mut Int", false), ("&mut Int", "Int", true)] {
+        let source =
+            format!("fn pair(a:{first}, b:{second}){{}} fn probe(x:&mut Int){{pair(x,x);}}");
+        inspect(&source, |_, errors| {
+            let [
+                TypeError::BorrowConflict {
+                    var,
+                    existing_borrow_span,
+                    existing_is_mut,
+                    new_borrow_span,
+                    new_is_mut,
+                },
+            ] = errors
+            else {
+                panic!("{source}: {errors:?}")
+            };
+            let start = source.rfind("x,x").unwrap() as u32;
+            assert_eq!(var.as_str(), "x");
+            assert_eq!((*existing_is_mut, *new_is_mut), (is_mut, !is_mut));
+            assert_eq!(
+                *existing_borrow_span,
+                Span::new(start, start + 1, FileId::new(1))
+            );
+            assert_eq!(
+                *new_borrow_span,
+                Span::new(start + 2, start + 3, FileId::new(1))
+            );
+        });
+    }
+}
+
+#[test]
+fn a_projection_or_pointer_argument_is_not_a_named_pointee_read() {
+    let head = "type Cell is {inner:&mut Int}; type Holder is Full(&mut Int)|Empty;
+        fn read(value:Int){} fn probe(c:Cell) {";
+    accepted(&format!(
+        "{head} read(c.inner); read(c.inner); *c.inner=3; }}"
+    ));
+    let source =
+        format!("{head} let first=Holder.Full(c.inner); let other=Holder.Full(c.inner); }}");
+    inspect(&source, |_, errors| {
+        let [
+            TypeError::PartiallyMovedValue {
+                name,
+                moved_field,
+                moved_at,
+                used_at,
+            },
+        ] = errors
+        else {
+            panic!("{source}: {errors:?}")
+        };
+        assert_eq!((name.as_str(), moved_field.as_str()), ("c", "inner"));
+        assert_eq!(moved_at.start as usize, source.find("c.inner").unwrap());
+        assert_eq!(used_at.start as usize, source.rfind("c.inner").unwrap());
+    });
+    let source = "fn put(p:*mut UInt32){} fn rounds(ptr:&mut UInt32, enabled:Bool) {
+        while enabled {put(ptr);} *ptr=9; }";
+    inspect(source, |_, errors| {
+        let [TypeError::AffineValueInLoop { name, use_span, .. }] = errors else {
+            panic!("{source}: {errors:?}")
+        };
+        assert_eq!(name.as_str(), "ptr");
+        let start = source.find("ptr)").unwrap() as u32;
+        assert_eq!(*use_span, Span::new(start, start + 3, FileId::new(1)));
+    });
+    accepted(&source.replace("put(ptr)", "put(&mut *ptr)"));
+}
+
+#[test]
+fn nested_reads_obey_the_existing_type_substitution_budget() {
+    let source = |depth| {
+        format!(
+            "fn read(value:Int){{}} fn probe(x:{}Int){{read(x);read(x);}}",
+            "&mut ".repeat(depth)
+        )
+    };
+    accepted(&source(28));
+    let excessive = source(29);
+    inspect(&excessive, |_, errors| {
+        assert!(
+            errors.iter().any(
+                |error| matches!(error,TypeError::UniverseBinding {message,..}
+            if message.contains("substitution exceeds its structural depth budget"))
+            ),
+            "{excessive}: {errors:?}"
+        );
+    });
+}

@@ -3325,8 +3325,19 @@ impl TypeChecker {
                 .map(|ty| self.reference_mode(ty, arg.span))
                 .transpose()?
                 .flatten();
+            // A copied pointee is a shared read. Keep it in the overlap
+            // check against exclusive siblings, but allow another read.
+            let read = if receiver_mode.is_none() && mode.is_none()
+                && let Some(parameter) = ty
+                && let Some(root) = super::write_places::lexical_place_root(arg)
+            {
+                self.reads_named_referent(root, parameter, arg.span)?
+            } else {
+                false
+            };
             let Some(mutable) = receiver_mode
                 .or(mode)
+                .or_else(|| read.then_some(false))
                 .or_else(|| self.argument_reference_mutability(arg))
             else {
                 continue;
