@@ -405,3 +405,82 @@ fn explicit_entry_intersects_parent_cfg_and_validates_later_attributes() {
         "{error}"
     );
 }
+
+#[test]
+fn read_dir_exports_match_the_selected_filesystem_provider() {
+    use verum_ast::{Item, ItemKind, PathSegment, cfg::CfgEvaluator, decl::MountTreeKind};
+
+    let fs = Parser::new(include_str!("../../../core/io/fs.vr"))
+        .parse_module()
+        .unwrap();
+    let io = Parser::new(include_str!("../../../core/io/mod.vr"))
+        .parse_module()
+        .unwrap();
+    let prelude = io
+        .items
+        .iter()
+        .find_map(|item| match &item.kind {
+            ItemKind::Module(m) if m.name.as_str() == "prelude" && m.visibility.is_public() => {
+                m.items.as_ref()
+            }
+            _ => None,
+        })
+        .expect("public core.io.prelude");
+
+    for (triple, expected) in [
+        (LINUX, 1),
+        (MAC, 1),
+        (WIN, 0),
+        ("x86_64-unknown-freebsd", 0),
+    ] {
+        let cfg = CfgEvaluator::with_config(TargetConfig::for_target(triple));
+        let providers = fs
+            .items
+            .iter()
+            .filter(|item| {
+                cfg.should_include_item(item)
+                    && matches!(&item.kind, ItemKind::Function(f)
+                    if f.name.as_str() == "read_dir" && f.visibility.is_public())
+            })
+            .count();
+        assert_eq!(providers, expected, "{triple} core.io.fs");
+
+        let exports = |items: &[Item], parent: bool| {
+            items
+                .iter()
+                .filter(|item| {
+                    let ItemKind::Mount(mount) = &item.kind else {
+                        return false;
+                    };
+                    let MountTreeKind::Path(path) = &mount.tree.kind else {
+                        return false;
+                    };
+                    if !cfg.should_include_item(item)
+                        || !mount.visibility.is_public()
+                        || mount.alias.is_some()
+                        || mount.tree.alias.is_some()
+                    {
+                        return false;
+                    }
+                    match path.segments.as_slice() {
+                        [
+                            PathSegment::Relative,
+                            PathSegment::Name(module),
+                            PathSegment::Name(name),
+                        ] => !parent && module.as_str() == "fs" && name.as_str() == "read_dir",
+                        [PathSegment::Super, PathSegment::Name(name)] => {
+                            parent && name.as_str() == "read_dir"
+                        }
+                        _ => false,
+                    }
+                })
+                .count()
+        };
+        assert_eq!(exports(&io.items, false), providers, "{triple} core.io");
+        assert_eq!(
+            exports(prelude, true),
+            providers,
+            "{triple} core.io.prelude"
+        );
+    }
+}
