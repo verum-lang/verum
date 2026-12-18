@@ -773,7 +773,7 @@ implement IOEngine for IocpDriver {
     /// allocation. File operations require an associated handle and a live
     /// overlapped request, which this batch interface does not yet retain.
     @must_use
-    fn submit(&mut self, ops: &[(CompletionOp, UInt64)]) -> Result<Int{>= 0}, EngineIoError> {
+    fn submit(&mut self, ops: &mut [(CompletionOp, UInt64)]) -> Result<Int{>= 0}, EngineIoError> {
         if !self.open { return Result.Err(EngineIoError.Closed); }
 
         let mut submitted = 0;
@@ -953,7 +953,7 @@ implement IOEngine for IocpDriver {
 // =============================================================================
 
 implement IOEngine for WindowsIoDriver {
-    fn submit(&mut self, ops: &[(CompletionOp, UInt64)]) -> Result<Int{>= 0}, EngineIoError> {
+    fn submit(&mut self, ops: &mut [(CompletionOp, UInt64)]) -> Result<Int{>= 0}, EngineIoError> {
         self.iocp.submit(ops)
     }
 

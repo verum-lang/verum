@@ -813,7 +813,7 @@ implement KqueueDriver {
 }
 
 implement IOEngine for KqueueDriver {
-    fn submit(&mut self, ops: &[(CompletionOp, UInt64)]) -> Result<Int{>= 0}, EngineIoError> {
+    fn submit(&mut self, ops: &mut [(CompletionOp, UInt64)]) -> Result<Int{>= 0}, EngineIoError> {
         if !self.open { return Result.Err(EngineIoError.Closed); }
         if let Result.Err(error) = self.flush_changes() { return Result.Err(convert_error(error)); }
         let mut submitted = 0;
@@ -937,7 +937,7 @@ implement IOEngine for KqueueDriver {
 
 /// Implement IOEngine for DarwinIoDriver (wrapper)
 implement IOEngine for DarwinIoDriver {
-    fn submit(&mut self, ops: &[(CompletionOp, UInt64)]) -> Result<Int{>= 0}, EngineIoError> {
+    fn submit(&mut self, ops: &mut [(CompletionOp, UInt64)]) -> Result<Int{>= 0}, EngineIoError> {
         self.kqueue.submit(ops)
     }
 

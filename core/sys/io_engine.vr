@@ -716,7 +716,10 @@ public type IOEngine is protocol {
     ///
 
     /// # Arguments
-    /// * `ops` - Slice of (operation, user_data) pairs to submit
+    /// * `ops` - Exclusive slice of operations and their completion tags.
+    ///   A driver can write through the destination buffers of accepted operations.
+    ///   Keep all accepted buffers alive until completion or cancellation and
+    ///   retain exclusive access to writable buffers throughout that interval.
     ///
 
     /// # Errors
@@ -729,7 +732,7 @@ public type IOEngine is protocol {
     /// - io_uring: Single syscall for entire batch
     /// - IOCP: Individual PostQueuedCompletionStatus per op
     @must_use("Submitted count should be checked to verify all ops were accepted")
-    fn submit(&mut self, ops: &[(CompletionOp, UInt64)]) -> Result<Int{>= 0}, EngineIoError>;
+    fn submit(&mut self, ops: &mut [(CompletionOp, UInt64)]) -> Result<Int{>= 0}, EngineIoError>;
 
     /// Transfer one operation to the driver. Keep its buffer alive until the
     /// corresponding completion or cancellation. A mutable buffer is exclusive for that interval.
@@ -1088,7 +1091,7 @@ implement OpBatch {
         self.ops.is_empty()
     }
 
-    /// Get operations as slice for submission
+    /// Inspect queued operations without lending their destination buffers.
     public fn as_slice(&self) -> &[(CompletionOp, UInt64)] {
         self.ops.as_slice()
     }
@@ -1100,7 +1103,7 @@ implement OpBatch {
     }
 
     /// Submit batch to engine
-    public fn submit_to<E: IOEngine>(&self, engine: &mut E) -> Result<Int{>= 0}, EngineIoError> {
-        engine.submit(self.as_slice())
+    public fn submit_to<E: IOEngine>(&mut self, engine: &mut E) -> Result<Int{>= 0}, EngineIoError> {
+        engine.submit(self.ops.as_mut_slice())
     }
 }
