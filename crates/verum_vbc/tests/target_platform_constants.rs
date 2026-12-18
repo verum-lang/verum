@@ -80,3 +80,95 @@ fn malformed_target_geometry_is_not_replaced_with_host_defaults() {
         assert!(error.to_string().contains(diagnostic), "{error}");
     }
 }
+
+#[test]
+fn windows_file_constants_have_a_single_active_source() {
+    use verum_ast::{PathSegment, cfg::CfgEvaluator, decl::MountTreeKind, pretty::format_type};
+    let cfg = CfgEvaluator::with_config(TargetConfig::for_target("x86_64-pc-windows-msvc"));
+    let parse = |source: &str| Parser::new(source).parse_module().unwrap();
+    let file = parse(include_str!("../../../core/io/file.vr"));
+    let windows = parse(include_str!("../../../core/sys/windows/mod.vr"));
+    let kernel = parse(include_str!("../../../core/sys/windows/kernel32.vr"));
+    let nt = parse(include_str!("../../../core/sys/windows/ntdll.vr"));
+
+    let declarations = |module: &Module, name: &str, ty: &str| {
+        module
+            .items
+            .iter()
+            .filter(|item| {
+                cfg.should_include_item(item)
+                    && matches!(&item.kind, ItemKind::Const(c)
+                    if c.name.as_str() == name && c.visibility.is_public()
+                    && format_type(&c.ty).as_str() == ty)
+            })
+            .count()
+    };
+    let imports = |module: &Module, name: &str, owner: &str, symbol: &str, public: bool| {
+        let mut count = 0;
+        for item in &module.items {
+            let ItemKind::Mount(mount) = &item.kind else {
+                continue;
+            };
+            if !cfg.should_include_item(item) {
+                continue;
+            }
+            let MountTreeKind::Nested { prefix, trees } = &mount.tree.kind else {
+                continue;
+            };
+            for leaf in trees {
+                let MountTreeKind::Path(path) = &leaf.kind else {
+                    continue;
+                };
+                let visible = leaf
+                    .alias
+                    .as_ref()
+                    .map_or(path.last_segment_name(), |a| a.as_str());
+                if visible != name {
+                    continue;
+                }
+                assert_eq!(mount.visibility.is_public(), public, "{name}");
+                assert_eq!(path.last_segment_name(), symbol, "{name}");
+                assert_eq!(prefix.segments.len(), 4, "{name}");
+                for (part, expected) in prefix
+                    .segments
+                    .iter()
+                    .zip(["core", "sys", "windows", owner])
+                {
+                    assert!(
+                        matches!(part, PathSegment::Name(n) if n.as_str() == expected),
+                        "{name}: {prefix}"
+                    );
+                }
+                count += 1;
+            }
+        }
+        count
+    };
+
+    for name in [
+        "O_RDONLY", "O_WRONLY", "O_RDWR", "O_CREAT", "O_EXCL", "O_TRUNC", "O_APPEND",
+    ] {
+        assert_eq!(declarations(&file, name, "Int"), 1, "{name}");
+        assert_eq!(imports(&file, name, "kernel32", name, false), 0, "{name}");
+    }
+    for (alias, name) in [
+        ("SEEK_SET", "FILE_BEGIN"),
+        ("SEEK_CUR", "FILE_CURRENT"),
+        ("SEEK_END", "FILE_END"),
+    ] {
+        assert_eq!(declarations(&kernel, name, "UInt32"), 1, "{name}");
+        assert_eq!(imports(&file, alias, "kernel32", name, false), 1, "{alias}");
+    }
+    for name in [
+        "GENERIC_READ",
+        "GENERIC_WRITE",
+        "GENERIC_EXECUTE",
+        "GENERIC_ALL",
+        "FILE_SHARE_READ",
+        "FILE_SHARE_WRITE",
+        "FILE_SHARE_DELETE",
+    ] {
+        assert_eq!(declarations(&nt, name, "UInt32"), 1, "{name}");
+        assert_eq!(imports(&windows, name, "ntdll", name, true), 1, "{name}");
+    }
+}

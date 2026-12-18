@@ -97,6 +97,17 @@ public mount ntstatus.{
 // NT Native API Re-exports
 // =============================================================================
 
+// File access rights and sharing modes
+public mount core.sys.windows.ntdll.{
+    GENERIC_READ,
+    GENERIC_WRITE,
+    GENERIC_EXECUTE,
+    GENERIC_ALL,
+    FILE_SHARE_READ,
+    FILE_SHARE_WRITE,
+    FILE_SHARE_DELETE,
+};
+
 public mount ntdll.{
     // Types
     Handle,
@@ -264,13 +275,6 @@ public mount kernel32.{
     STD_ERROR_HANDLE,
 
     // File constants
-    GENERIC_READ,
-    GENERIC_WRITE,
-    GENERIC_EXECUTE,
-    GENERIC_ALL,
-    FILE_SHARE_READ,
-    FILE_SHARE_WRITE,
-    FILE_SHARE_DELETE,
     CREATE_NEW,
     CREATE_ALWAYS,
     OPEN_EXISTING,

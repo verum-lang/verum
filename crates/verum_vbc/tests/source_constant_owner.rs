@@ -420,3 +420,91 @@ fn raw_syscall_results_preserve_success_and_distinct_kernel_errors() {
         }
     }
 }
+
+fn compile_constant_import(
+    declaration: &str,
+    consumer: &str,
+    target: &str,
+) -> Result<verum_vbc::VbcModule, verum_vbc::codegen::CodegenError> {
+    use std::fs;
+    use verum_ast::cfg::TargetConfig;
+    use verum_vbc::codegen::CodegenConfig;
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path().join("core");
+    fs::create_dir_all(root.join("prelude")).unwrap();
+    fs::write(
+        root.join("mod.vr"),
+        "module core; public module owner; public module other; public module client;",
+    )
+    .unwrap();
+    fs::write(root.join("prelude/mod.vr"), "module core.prelude;").unwrap();
+    fs::write(
+        root.join("owner.vr"),
+        "module core.owner; public const TAG: Int = 31; public fn anchor() -> Int { 1 }",
+    )
+    .unwrap();
+    fs::write(
+        root.join("other.vr"),
+        format!("module core.other; public const UNUSED: Int = 0; {declaration}"),
+    )
+    .unwrap();
+    let source = format!(
+        "module core.client; mount core.owner.anchor; mount core.other.TAG as chosen; public fn probe() -> Int {{ {consumer} }}"
+    );
+    let path = root.join("client.vr");
+    fs::write(&path, &source).unwrap();
+    let config = CodegenConfig::new("core.client")
+        .with_target(TargetConfig::for_target(target))
+        .with_validation();
+    VbcCodegen::with_config(config).compile_module_with_mounts(
+        &Parser::new(&source).parse_module().unwrap(),
+        path.to_str().unwrap(),
+        root.to_str().unwrap(),
+    )
+}
+
+#[test]
+fn a_constant_in_another_owner_cannot_rescue_an_unused_import() {
+    use verum_vbc::codegen::CodegenErrorKind;
+    for declaration in [
+        "",
+        "const TAG: Int = 73;",
+        r#"@cfg(target_os = "linux") public const TAG: Int = 73;"#,
+    ] {
+        for body in ["anchor()", "chosen"] {
+            let err = compile_constant_import(declaration, body, "x86_64-pc-windows-msvc")
+                .err()
+                .expect("only the selected owner may supply a constant");
+            assert!(
+                matches!(&err.kind, CodegenErrorKind::InvalidSourceMount(errors)
+                if errors.iter().any(|detail| detail.contains("core.other.TAG"))),
+                "{declaration} {body}: {err}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_active_constant_uses_its_selected_owner_despite_a_bare_collision() {
+    for (target, declaration) in [
+        ("x86_64-pc-windows-msvc", "public const TAG: Int = 73;"),
+        (
+            "x86_64-unknown-linux-gnu",
+            r#"@cfg(target_os = "linux") public const TAG: Int = 73;"#,
+        ),
+    ] {
+        let module = compile_constant_import(declaration, "chosen", target).unwrap();
+        let wire = verum_vbc::deserialize::deserialize_module(
+            &verum_vbc::serialize::serialize_module(&module).unwrap(),
+        )
+        .unwrap();
+        for module in [module, wire] {
+            verum_vbc::validate::validate_module(&module).unwrap();
+            let entry = module.find_function_by_name("core.client.probe").unwrap();
+            let value = Interpreter::new(module.into())
+                .execute_function(entry)
+                .unwrap();
+            assert_eq!(value.try_as_i64(), Some(73), "{target}");
+        }
+    }
+}

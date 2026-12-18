@@ -1071,7 +1071,11 @@ impl VbcCodegen {
                 || self.archive_variants.by_mount.get_borrowed(path).is_some())
                 .then(|| path.to_owned());
         };
-        let named_callable = source.declarations.contains_key(name) || source.named.contains_key(name)
+        // A bare constant is evidence of a value-name collision, never
+        // authority to answer a qualified import. Resolve the written
+        // owner even when the imported binding is never read.
+        let named_value = source.declarations.contains_key(name) || source.named.contains_key(name)
+            || self.ctx.functions.get(name).is_some_and(|info| info.is_const)
             || [name, alias].into_iter().any(|leaf| {
                 self.source_callable_names.contains(leaf)
                     || self.ctx.functions.get(leaf).is_some_and(|info| {
@@ -1082,7 +1086,7 @@ impl VbcCodegen {
                                 && info.param_names.first().is_none_or(|first| first != "self")
                     })
             });
-        named_callable.then(|| path.to_owned())
+        named_value.then(|| path.to_owned())
     }
 
     /// Archive-only dependencies have a shared executable registry for functions,

@@ -101,16 +101,16 @@ mount core.sys.darwin.libsystem.{
 mount core.sys.windows.kernel32.{
     safe_close as sys_close,
     Stat as SysStat,
-    O_RDONLY, O_WRONLY, O_RDWR, O_CREAT, O_EXCL, O_TRUNC, O_APPEND,
-    SEEK_SET, SEEK_CUR, SEEK_END,
+    // SetFilePointerEx takes a UInt32 move method. Keep the native type.
+    FILE_BEGIN as SEEK_SET,
+    FILE_CURRENT as SEEK_CUR,
+    FILE_END as SEEK_END,
 };
 
 // =============================================================================
-// Open Flags (Re-exported from sys layer for convenience)
+// Open flags
 // =============================================================================
-// These constants are re-exported for user convenience.
-
-// Platform-agnostic open flag values (POSIX standard)
+// These are the public File flags. Windows has no kernel32 O_* constants.
 /// Open for reading only.
 public const O_RDONLY: Int = 0x0000;
 /// Open for writing only.
