@@ -323,6 +323,28 @@ impl BorrowTracker {
         self.scope_depth
     }
 
+    /// A direct address in a literal already has an exclusive loan. Only the
+    /// original acquisition, in this region, can establish the transfer.
+    /// Overlap alone is insufficient, as is a loan held by another binding.
+    pub(crate) fn fresh_exclusive_loan(
+        &self,
+        root: &Text,
+        field: Maybe<&str>,
+        site: Span,
+    ) -> Maybe<RefId> {
+        let loan = self.overlapping_borrow(root, field, false)?;
+        (!site.is_empty() && loan.span == site && loan.scope_depth == self.scope_depth
+            && loan.target == *root && loan.field_path.as_deref() == field
+            && self.is_unheld_exclusive_loan(loan.id)).then_some(loan.id)
+    }
+
+    pub(crate) fn is_unheld_exclusive_loan(&self, id: RefId) -> bool {
+        self.ref_to_borrow.get(&id).is_some_and(|loan| {
+            loan.is_mutable && loan.scope_depth <= self.scope_depth
+                && !self.ref_id_to_holder.contains_key(&id)
+        })
+    }
+
     /// Loans created by this expression in its current evaluation region.
     pub(crate) fn expression_loans(&self, expression: Span) -> List<RefId> {
         self.borrows_by_scope.get(&self.scope_depth).into_iter().flatten()

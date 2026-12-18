@@ -664,18 +664,77 @@ impl TypeChecker {
         Ok(moved)
     }
 
+    /// Collect only addresses transferred directly into a constructed value.
+    /// A normal call, a computed result or a previously borrowed handle has
+    /// separate lifetime obligations. None can supply this evidence.
+    fn embedded_exclusive_loans(&mut self, value: &Expr) -> List<crate::context::LiteralLoan> {
+        let mut pending = List::from_single(value);
+        let mut acquired = List::new();
+        while let Some(value) = pending.pop() {
+            let value = unparen(value);
+            match &value.kind {
+                ExprKind::Tuple(parts) | ExprKind::Array(verum_ast::expr::ArrayExpr::List(parts)) => {
+                    pending.extend(parts.iter());
+                }
+                ExprKind::Record { fields, .. } => {
+                    pending.extend(fields.iter().filter_map(|field| field.value.as_ref()));
+                }
+                ExprKind::Call { args, .. } | ExprKind::MethodCall { args, .. }
+                    if self.type_registry.constructed_value(value.span).is_some() =>
+                {
+                    pending.extend(args.iter());
+                }
+                ExprKind::Unary { op: UnOp::RefMut | UnOp::RefCheckedMut, expr } => {
+                    // Use the same place projection as acquisition. A dynamic
+                    // subscript keeps the enclosing loan at its original width.
+                    let Some((root, path)) = self.borrow_place(expr) else { continue; };
+                    let Some(id) = self.borrow_tracker.fresh_exclusive_loan(&root, path.as_deref(), value.span) else {
+                        continue;
+                    };
+                    let Some(mut origin) = self.ctx.env.record_source(&root, false) else { continue; };
+                    if let Some(path) = path {
+                        origin.fields.extend(path.split('.').map(Text::from));
+                    }
+                    acquired.push((origin, id));
+                }
+                _ => {}
+            }
+        }
+        acquired
+    }
+
+    /// Read the subject's own saved acquisitions before a pattern can
+    /// shadow it. Never infer them from the name of an overlapping place.
+    pub(super) fn literal_subject_loans(
+        &mut self, subject: &Expr,
+    ) -> Option<verum_common::Shared<List<crate::context::LiteralLoan>>> {
+        let subject = unparen(subject);
+        let ExprKind::Path(path) = &subject.kind else { return None; };
+        if self.deref_adjustments.contains_key(&subject.span) { return None; }
+        self.ctx.env.literal_loans(&path.as_ident()?.name)
+    }
+
     pub(super) fn bind_aggregate_result(
         &mut self,
         value: &Expr,
         ty: &Type,
+        acquired: &mut List<crate::context::LiteralLoan>,
     ) -> crate::Result<Option<ReferenceOrigin>> {
         if self.reference_mode(ty, value.span)?.is_some() || !self.carries_stored_loan(ty) {
             return Ok(None);
         }
         let sources = self.aggregate_origins(value, ty);
         self.check_temporary_binding(&sources, value.span)?;
-        for source in &sources {
-            self.retain_origin(source, None, value.span)?;
+        if !sources.is_empty() {
+            *acquired = self.embedded_exclusive_loans(value);
+            for source in &sources {
+                if !acquired.iter().any(|(origin, _)| origin == source) {
+                    self.retain_origin(source, None, value.span)?;
+                }
+            }
+            // As with retain_origin, the aggregate keeps these loans in its
+            // lexical region. Do not link just its final field to a holder.
+            self.borrow_tracker.clear_last_borrow();
         }
         if let Some(fields) = self.evaluated_value_origins.get(&unparen(value).span)
             .filter(|observed| observed.complete).and_then(|observed| observed.fields.as_ref())

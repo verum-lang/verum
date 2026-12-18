@@ -1567,6 +1567,9 @@ pub(crate) enum ReferenceOrigin {
 
 pub(crate) type RecordFieldOrigins = Map<Text, RecordFieldOrigin>;
 
+/// An exact lexical place and the acquisition retained by a literal.
+pub(crate) type LiteralLoan = (crate::ty::RecordReceiver, crate::aliasing::RefId);
+
 #[derive(Clone, Debug)]
 pub(crate) struct RecordFieldOrigin {
     /// A call on the enclosing record can move an old loan between fields,
@@ -1710,6 +1713,9 @@ struct RecordPlace {
     reference: Option<ReferenceOrigin>,
     /// Binding identity of the other half of the same exclusive slice split.
     split_sibling: Option<u64>,
+    /// The scope keeps the loan active. This evidence only prevents
+    /// destructuring the same value from acquiring it a second time.
+    literal_loans: Maybe<Shared<List<LiteralLoan>>>,
     /// Origins inserted after construction into a proved owned storage slot.
     /// The existing binding still owns its original incoming loan identity.
     inserted_origins: List<crate::ty::RecordReceiver>,
@@ -1724,6 +1730,7 @@ impl RecordPlace {
     /// Its previous referent remains a candidate on paths that skip the store.
     fn may_replace_reference(&mut self) {
         self.split_sibling = None;
+        self.literal_loans = None;
         if let Some(ReferenceOrigin::OwnedRecord { fields, .. }) = &self.reference {
             for field in fields.values() {
                 field.invalidate_address();
@@ -2117,7 +2124,21 @@ impl TypeEnv {
     }
 
     pub(crate) fn set_reference_origin(&mut self, name: &str, source: ReferenceOrigin) {
-        self.record_places.entry(name.into()).or_default().reference = Some(source);
+        self.set_stored_origin(name, source, List::new());
+    }
+
+    pub(crate) fn set_stored_origin(
+        &mut self, name: &str, source: ReferenceOrigin, loans: List<LiteralLoan>,
+    ) {
+        let place = self.record_places.entry(name.into()).or_default();
+        place.reference = Some(source);
+        place.literal_loans = (!loans.is_empty()).then(|| Shared::new(loans));
+    }
+
+    pub(crate) fn literal_loans(&mut self, name: &str) -> Maybe<Shared<List<LiteralLoan>>> {
+        let place = self.local_record_place(name)?;
+        if !place.unverified_writes.is_empty() { return None; }
+        place.literal_loans.clone()
     }
 
     pub(crate) fn scope_parameter_borrow(&mut self, name: &Text) -> Option<()> {

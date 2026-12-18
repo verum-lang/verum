@@ -5607,6 +5607,11 @@ impl TypeChecker {
         // The pattern can shadow the subject's name. Read its ownership
         // evidence while it still denotes the value being destructured.
         let complete_scrutinee = self.complete_slot_value_origins(scrutinee);
+        let retained = if sources.is_empty() || scrutinee_ty.reference_parts().is_some() {
+            None
+        } else {
+            self.literal_subject_loans(scrutinee)
+        };
         let complete_payload = !bindings.is_empty() && complete_scrutinee
             && self.reference_mode(scrutinee_ty, scrutinee.span)?.is_none();
         if consumes {
@@ -5691,7 +5696,16 @@ impl TypeChecker {
                 complete_owned, complete_shared_ref, moved_sources, pattern.span)?;
             for (name, origin) in moved {
                 if scrutinee_ty.reference_parts().is_none() {
-                    for source in moved_sources { self.retain_origin(source, None, pattern.span)?; }
+                    for source in moved_sources {
+                        // Moving a field out of this owner keeps its exact
+                        // original loan alive. Other sources still need one.
+                        if retained.as_ref().is_some_and(|loans| loans.iter().any(|(origin, id)| {
+                            origin == source && self.borrow_tracker.is_unheld_exclusive_loan(*id)
+                        })) {
+                            continue;
+                        }
+                        self.retain_origin(source, None, pattern.span)?;
+                    }
                 }
                 self.ctx.env.set_reference_origin(&name, origin);
             }
@@ -11048,13 +11062,16 @@ impl TypeChecker {
         // statement. Retain the evaluated loan before a later clause mutates
         // the owner or shadows the source name.
         if let verum_ast::PatternKind::Ident { name, by_ref: false, subpattern: None, .. } = &pattern.kind {
+            let mut literal_loans = List::new();
             let origin = if let Some(mutable) = self.reference_mode(ty, value.span)? {
                 self.bind_reference_result(value, &name.name, !mutable)?
             } else {
-                self.bind_aggregate_result(value, ty)?
+                self.bind_aggregate_result(value, ty, &mut literal_loans)?
             };
             self.bind_pattern(pattern, ty)?;
-            if let Some(origin) = origin { self.ctx.env.set_reference_origin(&name.name, origin); }
+            if let Some(origin) = origin {
+                self.ctx.env.set_stored_origin(&name.name, origin, literal_loans);
+            }
             return Ok(());
         }
         let bindings = self.collect_pattern_bindings(pattern, ty)?;

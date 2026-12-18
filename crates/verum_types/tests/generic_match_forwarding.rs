@@ -92,7 +92,7 @@ implement<T> Lease<T> {{
     }}
 }}
 // Pass the original two exclusive loans across an ordinary call boundary.
-// Direct mutable borrows in record literals are tracked separately in T5122.
+// Also exercise the same transfer with direct borrows in the local literals.
 fn submit(count: &mut Count, slot: &mut Choice<Ticket>) {{
     let mut sink: Sink<Ticket> = Sink {{ slot: slot }};
     let lease: Lease<Ticket> = Lease {{ value: Choice.Held(Ticket {{ count: count }}) }};
@@ -103,6 +103,13 @@ fn probe() {{
     let mut count = Count {{ value: 0 }};
     let mut slot: Choice<Ticket> = Choice.Empty;
     submit(&mut count, &mut slot);
+}}
+fn local_owners() {{
+    let mut count = Count {{ value: 0 }};
+    let mut slot: Choice<Ticket> = Choice.Empty;
+    let mut sink: Sink<Ticket> = Sink {{ slot: &mut slot }};
+    let lease: Lease<Ticket> = Lease {{ value: Choice.Held(Ticket {{ count: &mut count }}) }};
+    lease.release(&mut sink);
 }}
 "#
             );

@@ -10132,6 +10132,7 @@ impl TypeChecker {
                     }
                     // Resolve an alias while its initializer's lexical bindings
                     // are still visible (the new pattern may shadow one).
+                    let mut literal_loans = List::new();
                     let origin = if let verum_ast::PatternKind::Ident { name, .. } = &pattern.kind {
                         if let Some(mutable) = self.reference_mode(&scheme.ty, val.span)? {
                             self.bind_reference_result(val, &name.name, !mutable)?
@@ -10141,7 +10142,7 @@ impl TypeChecker {
                             self.raw_store_destinations(val, &element)
                                 .map(|targets| crate::context::ReferenceOrigin::RawAddress(targets.into_boxed_slice()))
                         } else {
-                            self.bind_aggregate_result(val, &scheme.ty)?
+                            self.bind_aggregate_result(val, &scheme.ty, &mut literal_loans)?
                         }
                     } else { None };
                     let moved = self.destructured_let_origins(pattern, val, &scheme.ty)?;
@@ -10167,7 +10168,7 @@ impl TypeChecker {
                     }
                     self.record_split_slice_bindings(pattern, val, &scheme.ty);
                     if let (Some(origin), verum_ast::PatternKind::Ident { name, .. }) = (origin, &pattern.kind) {
-                        self.ctx.env.set_reference_origin(&name.name, origin);
+                        self.ctx.env.set_stored_origin(&name.name, origin, literal_loans);
                     }
 
                     // MLS Phase 2b-Followup propagation (#292):
