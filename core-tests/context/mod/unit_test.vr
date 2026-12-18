@@ -108,13 +108,11 @@ fn test_umbrella_scoped_provider_new() {
 }
 
 @test
-@ignore("A139: has_context answers `true` for every slot, so an unprovided one cannot be distinguished. Measured 2026-09-12 on slot 7, slot -1 and slot 9999. get_context follows it.")  // T5283
 fn test_umbrella_has_context_unprovided_slot() {
     assert(!has_context(210));
 }
 
 @test
-@ignore("A139: has_context answers `true` for every slot, so an unprovided one cannot be distinguished. Measured 2026-09-12 on slot 7, slot -1 and slot 9999. get_context follows it.")  // T5283
 fn test_umbrella_get_context_unprovided_is_none() {
     // `get_context<T>` returns Maybe.None for an unprovided slot. Carrier
     // type fixed by the binding annotation.
