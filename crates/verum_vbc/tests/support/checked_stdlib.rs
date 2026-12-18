@@ -3,16 +3,22 @@
 // Unselected functions are never granted evidence by name. Serialization
 // must still reject any new unchecked supplier added to the image.
 pub(super) fn check_pure_declarations(units: &mut [verum_ast::Module]) {
+    check_pure_declarations_for_target(units, verum_ast::cfg::TargetConfig::macos_aarch64());
+}
+
+pub(super) fn check_pure_declarations_for_target(
+    units: &mut [verum_ast::Module],
+    target: verum_ast::cfg::TargetConfig,
+) {
     use verum_ast::{
         ItemKind,
-        cfg::{CfgEvaluator, TargetConfig},
+        cfg::CfgEvaluator,
         decl::{ImplItemKind, MountTreeKind},
         source_signature::needs_pure_write_evidence as supplies_purity,
     };
     use verum_common::{List, Text};
     use verum_modules::{ModuleInfo, ModulePath, ModuleRegistry, extract_exports_from_module};
 
-    let target = TargetConfig::macos_aarch64();
     let cfg = CfgEvaluator::with_config(target.clone());
     let mut registry = ModuleRegistry::new();
     let mut selected = List::new();
@@ -29,14 +35,14 @@ pub(super) fn check_pure_declarations(units: &mut [verum_ast::Module]) {
             "core.collections.list" => &["List"],
             "core.sys.common" => &["OSError"],
             "core.sys.error" => &["OSErrorKind"],
-            "core.sys.darwin.errno" | "core.intrinsics.platform" => &[],
+            "core.sys.darwin.errno" | "core.sys.windows.winerror" | "core.intrinsics.platform" => &[],
             _ => continue,
         };
         let mut projection = unit.clone();
         projection.items.retain_mut(|item| {
             cfg.should_include_item(item)
                 && match &mut item.kind {
-                    ItemKind::Const(_) => owner == "core.sys.darwin.errno",
+                    ItemKind::Const(_) => matches!(owner, "core.sys.darwin.errno" | "core.sys.windows.winerror"),
                     ItemKind::Type(decl) => types.contains(&decl.name.as_str()),
                     ItemKind::Function(f) => {
                         supplies_purity(f)
