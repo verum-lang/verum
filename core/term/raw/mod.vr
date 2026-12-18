@@ -62,6 +62,8 @@ public module clipboard;
 
 @cfg(any(target_os = "linux", target_os = "macos"))
 public mount .termios.PosixTerminal;
+@cfg(target_os = "windows")
+public mount .wincon.WindowsTerminal;
 public mount .escape.{EscapeWriter, ClearMode};
 public mount .capabilities.{
     TermCapabilities, ColorSupportLevel as ColorProfile, UnicodeSupport, MouseProtocol,

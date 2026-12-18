@@ -108,6 +108,8 @@ public mount .raw.{
 
 @cfg(any(target_os = "linux", target_os = "macos"))
 public mount .raw.PosixTerminal;
+@cfg(target_os = "windows")
+public mount .raw.WindowsTerminal;
 
 // Layer 1: Events
 public mount .event.{

@@ -9,11 +9,15 @@
 module core.term.render.frame;
 
 mount core.io.IoResult;
-mount core.sys.FileDesc;
+mount core.sys.common.FileDesc;
 mount core.base.memory.swap;
 mount super.buffer.Buffer;
 mount super.diff.flush_diff;
-mount super.super.raw.{RawTerminal, PosixTerminal, TerminalSize, TermCapabilities, detect_capabilities, EscapeWriter};
+mount super.super.raw.{RawTerminal, TerminalSize, TermCapabilities, detect_capabilities, EscapeWriter};
+@cfg(any(target_os = "linux", target_os = "macos"))
+mount super.super.raw.termios.PosixTerminal as TerminalBackend;
+@cfg(target_os = "windows")
+mount super.super.raw.wincon.WindowsTerminal as TerminalBackend;
 mount super.super.style.profile.ColorProfile;
 mount super.super.raw.capabilities.ColorSupportLevel;
 mount super.super.layout.Rect;
@@ -67,7 +71,7 @@ public type Viewport is
 /// Terminal — main rendering object with double buffering.
 /// Combines Layer 0 (raw) and Layer 3 (render).
 public type Terminal is {
-    backend: PosixTerminal,
+    backend: TerminalBackend,
     front_buffer: Buffer,
     frame: Frame,
     viewport: Viewport,
@@ -81,12 +85,12 @@ public type Terminal is {
 implement Terminal {
     /// Create a terminal with auto-detected capabilities.
     public fn new() -> IoResult<Terminal> {
-        let backend = PosixTerminal.new()?;
+        let backend = TerminalBackend.new()?;
         let size: TerminalSize = backend.size()?;
         let w = size.columns;
         let h = size.rows;
 
-        let capabilities = detect_capabilities(FileDesc(0));
+        let capabilities = detect_capabilities(FileDesc.from_raw(0));
         let color_profile = match capabilities.color_support() {
             ColorSupportLevel.NoColor => ColorProfile.NoColor,
             ColorSupportLevel.Base16 => ColorProfile.Base16,
@@ -216,7 +220,7 @@ implement Terminal {
     }
 
     /// Get a mutable reference to the backend (for EventStream).
-    public fn backend_mut(&mut self) -> &mut PosixTerminal {
+    public fn backend_mut(&mut self) -> &mut TerminalBackend {
         &mut self.backend
     }
 

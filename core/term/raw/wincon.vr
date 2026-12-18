@@ -9,7 +9,7 @@
 
 // Windows Console API backend for RawTerminal.
 // Uses Virtual Terminal Processing (VTP) for ANSI escape support on
-// Windows 10 1607+ and falls back to native Console API otherwise.
+// Windows 10 1607+. Mode setup reports an error if VT is unavailable.
 //
 
 // Spec: 40-terminal-tui-architecture.md §4
@@ -23,19 +23,19 @@
 )
 module core.term.raw.wincon;
 
-mount core.sys.windows.ntdll.{Handle};
+mount core.sys.common.FileDesc;
+mount core.sys.windows.ntdll.Handle;
 mount core.sys.windows.kernel32.{
-    GetStdHandle, GetConsoleMode, SetConsoleMode, GetConsoleScreenBufferInfo,
-    STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
-    ENABLE_PROCESSED_INPUT, ENABLE_LINE_INPUT, ENABLE_ECHO_INPUT,
+    get_stdin, get_stdout, GetLastError, GetConsoleMode, SetConsoleMode,
     ENABLE_VIRTUAL_TERMINAL_INPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING,
-    ENABLE_WINDOW_INPUT, ENABLE_MOUSE_INPUT,
-    ENABLE_PROCESSED_OUTPUT, ENABLE_WRAP_AT_EOL_OUTPUT,
+    ENABLE_WINDOW_INPUT, ENABLE_MOUSE_INPUT, ENABLE_PROCESSED_OUTPUT,
     DISABLE_NEWLINE_AUTO_RETURN,
-    ConsoleScreenBufferInfo, Coord,
 };
-mount core.io.{IoResult, StreamError, IoErrorKind};
-mount super.{TerminalMode, TermiosState, TerminalSize, RawTerminal, CursorShape};
+mount core.collections.list.List;
+mount core.io.{Read, Write, IoResult, StreamError};
+mount super.{TerminalMode, TermiosState, TerminalSize, RawTerminal, CursorShape, blocking_read, write_chunk};
+mount super.screen.get_terminal_size;
+mount super.escape.{EscapeWriter, ClearMode, build_csi, build_osc, cursor_position};
 
 // =============================================================================
 // WindowsTerminal
@@ -48,23 +48,24 @@ public type WindowsTerminal is {
     input_handle: Handle,
     output_handle: Handle,
     write_buf: List<Byte>,
+    written: Int,
 };
 
 implement WindowsTerminal {
     /// Create a new WindowsTerminal.
     /// Saves current console input and output modes for later restoration.
     public fn new() -> IoResult<WindowsTerminal> {
-        let input_handle = GetStdHandle(STD_INPUT_HANDLE);
-        let output_handle = GetStdHandle(STD_OUTPUT_HANDLE);
+        let input_handle = get_stdin();
+        let output_handle = get_stdout();
 
         let mut input_mode: UInt32 = 0;
         let mut output_mode: UInt32 = 0;
 
-        if !GetConsoleMode(input_handle, &mut input_mode) {
-            return Result.Err(StreamError.new(IoErrorKind.Other));
+        if GetConsoleMode(input_handle, &mut input_mode) == 0 {
+            return Result.Err(StreamError.from_raw_os_error(GetLastError() as Int));
         }
-        if !GetConsoleMode(output_handle, &mut output_mode) {
-            return Result.Err(StreamError.new(IoErrorKind.Other));
+        if GetConsoleMode(output_handle, &mut output_mode) == 0 {
+            return Result.Err(StreamError.from_raw_os_error(GetLastError() as Int));
         }
 
         Result.Ok(WindowsTerminal {
@@ -73,13 +74,14 @@ implement WindowsTerminal {
                     input_mode: input_mode,
                     output_mode: output_mode,
                 },
-                fd: FileDesc(0),
+                fd: FileDesc.from_raw(input_handle.raw()),
                 is_raw: false,
                 is_alternate: false,
             },
             input_handle: input_handle,
             output_handle: output_handle,
             write_buf: List.new(),
+            written: 0,
         })
     }
 }
@@ -96,24 +98,31 @@ implement RawTerminal for WindowsTerminal {
             | ENABLE_VIRTUAL_TERMINAL_PROCESSING
             | DISABLE_NEWLINE_AUTO_RETURN;
 
-        if !SetConsoleMode(self.input_handle, raw_input) {
-            return Result.Err(StreamError.new(IoErrorKind.Other));
+        if SetConsoleMode(self.input_handle, raw_input) == 0 {
+            return Result.Err(StreamError.from_raw_os_error(GetLastError() as Int));
         }
-        if !SetConsoleMode(self.output_handle, raw_output) {
-            // Try to restore input mode on failure
-            let _ = SetConsoleMode(self.input_handle, self.mode.original.input_mode);
-            return Result.Err(StreamError.new(IoErrorKind.Other));
+        if SetConsoleMode(self.output_handle, raw_output) == 0 {
+            let code = GetLastError();
+            // Preserve the first error. Drop must retry a failed rollback.
+            if SetConsoleMode(self.input_handle, self.mode.original.input_mode) == 0 {
+                self.mode.is_raw = true;
+            }
+            return Result.Err(StreamError.from_raw_os_error(code as Int));
         }
-
         self.mode.is_raw = true;
         Result.Ok(())
     }
 
     fn disable_raw_mode(&mut self) -> IoResult<()> {
-        let ok_in = SetConsoleMode(self.input_handle, self.mode.original.input_mode);
-        let ok_out = SetConsoleMode(self.output_handle, self.mode.original.output_mode);
-        if !ok_in || !ok_out {
-            return Result.Err(StreamError.new(IoErrorKind.Other));
+        if !self.mode.is_raw { return Result.Ok(()); }
+        let input = SetConsoleMode(self.input_handle, self.mode.original.input_mode);
+        let input_error = if input == 0 { GetLastError() } else { 0_u32 };
+        let output = SetConsoleMode(self.output_handle, self.mode.original.output_mode);
+        if input == 0 {
+            return Result.Err(StreamError.from_raw_os_error(input_error as Int));
+        }
+        if output == 0 {
+            return Result.Err(StreamError.from_raw_os_error(GetLastError() as Int));
         }
         self.mode.is_raw = false;
         Result.Ok(())
@@ -135,27 +144,12 @@ implement RawTerminal for WindowsTerminal {
     }
 
     fn size(&self) -> IoResult<TerminalSize> {
-        let mut info = ConsoleScreenBufferInfo {
-            size: Coord { x: 0, y: 0 },
-            cursor_position: Coord { x: 0, y: 0 },
-            attributes: 0,
-            window: SmallRect { left: 0, top: 0, right: 0, bottom: 0 },
-            maximum_window_size: Coord { x: 0, y: 0 },
-        };
-        if !GetConsoleScreenBufferInfo(self.output_handle, &mut info) {
-            return Result.Err(StreamError.new(IoErrorKind.Other));
-        }
-        Result.Ok(TerminalSize {
-            columns: (info.window.right - info.window.left + 1) as Int,
-            rows: (info.window.bottom - info.window.top + 1) as Int,
-            pixel_width: Maybe.None,
-            pixel_height: Maybe.None,
-        })
+        get_terminal_size(FileDesc.from_raw(self.output_handle.raw()))
     }
 
     fn is_tty(&self) -> Bool {
         let mut mode: UInt32 = 0;
-        GetConsoleMode(self.output_handle, &mut mode)
+        GetConsoleMode(self.output_handle, &mut mode) != 0
     }
 
     fn set_mouse_capture(&mut self, enable: Bool) -> IoResult<()> {
@@ -221,37 +215,81 @@ implement Drop for WindowsTerminal {
 }
 
 // =============================================================================
-// Internal helpers
+// Buffered terminal I/O
 // =============================================================================
 
 implement WindowsTerminal {
     fn write_str(&mut self, s: &Text) -> IoResult<()> {
-        let bytes = s.as_bytes();
-        for i in 0..bytes.len() {
-            self.write_buf.push(bytes[i]);
-        }
+        self.write(s.as_bytes())?;
         Result.Ok(())
+    }
+}
+
+implement Read for WindowsTerminal {
+    fn read(&mut self, buf: &mut [Byte]) -> IoResult<Int> {
+        blocking_read(self.mode.fd, buf)
+    }
+}
+
+implement Write for WindowsTerminal {
+    fn write(&mut self, buf: &[Byte]) -> IoResult<Int> {
+        for i in 0..buf.len() {
+            self.write_buf.push(buf[i]);
+        }
+        Result.Ok(buf.len())
     }
 
     fn flush(&mut self) -> IoResult<()> {
-        // Write via VTP-enabled console output
-        if self.write_buf.len() == 0 {
-            return Result.Ok(());
+        let fd = FileDesc.from_raw(self.output_handle.raw());
+        // write_chunk packs list elements and rejects zero progress. A retry
+        // must resume at the first byte the console has not acknowledged.
+        while self.written < self.write_buf.len() {
+            let count = write_chunk(fd, &self.write_buf.as_slice()[self.written..])?;
+            self.written += count;
         }
-        let mut written: UInt32 = 0;
-        let ok = kernel32.WriteFile(
-            self.output_handle,
-            &self.write_buf[0] as &unsafe Byte,
-            self.write_buf.len() as UInt32,
-            &mut written,
-            0 as &mut kernel32.Overlapped,
-        );
         self.write_buf.clear();
-        // Win32 BOOL: 0 = FALSE. T0.4.5 — extern returns Int32, not Bool.
-        if ok == 0 {
-            Result.Err(StreamError.new(IoErrorKind.Other))
-        } else {
-            Result.Ok(())
+        self.written = 0;
+        Result.Ok(())
+    }
+}
+
+implement EscapeWriter for WindowsTerminal {
+    fn write_sequence(&mut self, sequence: Text) -> IoResult<()> {
+        self.write_str(&sequence)
+    }
+
+    fn write_csi(&mut self, params: List<Int>, final_byte: Byte) -> IoResult<()> {
+        self.write_sequence(build_csi(params.as_slice(), final_byte))
+    }
+
+    fn write_osc(&mut self, code: Int, data: Text) -> IoResult<()> {
+        self.write_sequence(build_osc(code, &data))
+    }
+
+    fn write_dcs(&mut self, data: Text) -> IoResult<()> {
+        self.write_sequence(f"\x1bP{data}\x1b\\")
+    }
+
+    fn move_to(&mut self, col: Int, row: Int) -> IoResult<()> {
+        self.write_sequence(cursor_position(row, col))
+    }
+
+    fn clear(&mut self, mode: ClearMode) -> IoResult<()> {
+        match mode {
+            ClearMode.All => self.write_str("\x1b[2J"),
+            ClearMode.Purge => self.write_str("\x1b[3J"),
+            ClearMode.AfterCursor => self.write_str("\x1b[0J"),
+            ClearMode.BeforeCursor => self.write_str("\x1b[1J"),
+            ClearMode.CurrentLine => self.write_str("\x1b[2K"),
+            ClearMode.UntilNewLine => self.write_str("\x1b[0K"),
         }
+    }
+
+    fn begin_sync(&mut self) -> IoResult<()> {
+        self.write_str("\x1b[?2026h")
+    }
+
+    fn end_sync(&mut self) -> IoResult<()> {
+        self.write_str("\x1b[?2026l")
     }
 }
