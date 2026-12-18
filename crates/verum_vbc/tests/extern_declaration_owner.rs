@@ -330,6 +330,10 @@ fn windows_metadata_permissions_follow_the_linked_symbol() {
     for (symbol, params, args) in [
         ("FindFirstFileW", "path: *const UInt16, data: *mut Byte", "0 as *const UInt16, 0 as *mut Byte"),
         ("FindNextFileW", "search: ISize, data: *mut Byte", "0 as ISize, 0 as *mut Byte"),
+        ("GetCurrentDirectoryW", "size: UInt32, data: *mut Byte", "0 as UInt32, 0 as *mut Byte"),
+        ("SetCurrentDirectoryW", "path: *const UInt16", "0 as *const UInt16"),
+        ("GetFinalPathNameByHandleW", "handle: ISize, data: *mut Byte, size: UInt32, flags: UInt32", "0 as ISize, 0 as *mut Byte, 0 as UInt32, 0 as UInt32"),
+        ("DeviceIoControl", "handle: ISize, request: UInt32, input: *const Byte, size: UInt32, data: *mut Byte, length: UInt32, count: *mut Byte, pending: *mut Byte", "0 as ISize, 0 as UInt32, 0 as *const Byte, 0 as UInt32, 0 as *mut Byte, 0 as UInt32, 0 as *mut Byte, 0 as *mut Byte"),
         ("FindClose", "search: ISize", "0 as ISize"),
         ("RemoveDirectoryW", "path: *const UInt16", "0 as *const UInt16"),
         ("DeleteFileW", "path: *const UInt16", "0 as *const UInt16"),

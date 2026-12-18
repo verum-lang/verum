@@ -417,6 +417,10 @@ fn windows_file_information_uses_dword_fields_and_signed_handles() {
                         | "CreateDirectoryW"
                         | "FindFirstFileW"
                         | "FindNextFileW"
+                        | "GetCurrentDirectoryW"
+                        | "SetCurrentDirectoryW"
+                        | "GetFinalPathNameByHandleW"
+                        | "DeviceIoControl"
                         | "FindClose"
                         | "RemoveDirectoryW"
                         | "DeleteFileW"
@@ -465,6 +469,10 @@ fn windows_file_information_uses_dword_fields_and_signed_handles() {
             ("CreateDirectoryW", I32, &[Ptr, StructPtr][..]),
             ("FindFirstFileW", Ssize, &[Ptr, Ptr][..]),
             ("FindNextFileW", I32, &[Ssize, Ptr][..]),
+            ("GetCurrentDirectoryW", U32, &[U32, Ptr][..]),
+            ("SetCurrentDirectoryW", I32, &[Ptr][..]),
+            ("GetFinalPathNameByHandleW", U32, &[Ssize, Ptr, U32, U32][..]),
+            ("DeviceIoControl", I32, &[Ssize, U32, Ptr, U32, Ptr, U32, Ptr, Ptr][..]),
             ("FindClose", I32, &[Ssize][..]),
             ("RemoveDirectoryW", I32, &[Ptr][..]),
             ("DeleteFileW", I32, &[Ptr][..]),

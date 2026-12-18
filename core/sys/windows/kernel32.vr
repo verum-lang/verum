@@ -288,6 +288,14 @@ extern "system" {
 
     fn CreateDirectoryW(path: &unsafe UInt16, security_attributes: &unsafe SecurityAttributes) -> Int32;
 
+    fn GetCurrentDirectoryW(size: UInt32, output: &unsafe mut Byte) -> UInt32;
+    fn SetCurrentDirectoryW(path: &unsafe UInt16) -> Int32;
+    fn GetFinalPathNameByHandleW(handle: ISize, output: &unsafe mut Byte, size: UInt32, flags: UInt32) -> UInt32;
+    fn DeviceIoControl(
+        handle: ISize, request: UInt32, input: &unsafe Byte, input_size: UInt32,
+        output: &unsafe mut Byte, size: UInt32, returned: &unsafe mut Byte, pending: &unsafe mut Byte,
+    ) -> Int32;
+
     fn FindFirstFileW(pattern: &unsafe UInt16, entry: &unsafe mut Byte) -> ISize;
     fn FindNextFileW(search: ISize, entry: &unsafe mut Byte) -> Int32;
     fn FindClose(search: ISize) -> Int32;
@@ -396,7 +404,126 @@ public(in core) fn windows_find_entry(data: &[Byte]) -> Result<(Text, UInt32), O
     Result.Err(OSError.from_code(ERROR_INVALID_DATA as Int))
 }
 
-type PathAction is CreateDirectory | RemoveDirectory | DeleteFile;
+// These read packed little-endian bytes only after the caller has
+// checked the complete fixed portion of the response.
+fn path_word(data: &[Byte], at: Int) -> Int {
+    (data[at] as Int) | ((data[at + 1] as Int) << 8)
+}
+
+fn path_dword(data: &[Byte], at: Int) -> Int {
+    path_word(data, at) | (path_word(data, at + 2) << 16)
+}
+
+fn decode_path_bytes(data: &[Byte], start: Int, size: Int, substitute: Bool) -> Result<Text, OSError> {
+    if start < 0 || size <= 0 || start % 2 != 0 || size % 2 != 0
+        || start > data.len() || size > data.len() - start {
+        return Result.Err(OSError.from_code(ERROR_INVALID_DATA as Int));
+    }
+    let mut units: List<Int> = List.new();
+    let mut i = start;
+    while i < start + size {
+        let unit = path_word(data, i);
+        if unit == 0 { return Result.Err(OSError.from_code(ERROR_INVALID_DATA as Int)); }
+        units.push(unit);
+        i += 2;
+    }
+    // Convert the NT substitute prefix \??\ to the Win32 verbatim
+    // prefix \\?\ without touching relative paths or normalizing names.
+    if substitute && units.len() >= 4 && units[0] == 92 && units[1] == 63
+        && units[2] == 63 && units[3] == 92 {
+        units[1] = 92;
+    }
+    match Text.from_utf16(&units[..]) {
+        Result.Ok(name) => Result.Ok(name),
+        Result.Err(_) => Result.Err(OSError.from_code(ERROR_INVALID_DATA as Int)),
+    }
+}
+
+fn read_resolved_path(handle: ISize, cwd: Bool, @noescape packed: &mut [Byte]) -> Result<Text, OSError> {
+    let capacity = packed.len() / 2;
+    // SAFETY: both APIs take a count of UTF-16 units including capacity
+    // for the terminator. The slice stays live for a synchronous call.
+    let count = unsafe {
+        if cwd { GetCurrentDirectoryW(capacity as UInt32, packed.as_mut_ptr()) }
+        else { GetFinalPathNameByHandleW(handle, packed.as_mut_ptr(), capacity as UInt32, 0) }
+    };
+    if count == 0 { return Result.Err(OSError.from_code(GetLastError() as Int)); }
+    if (count as Int) >= capacity {
+        return Result.Err(OSError.from_code(ERROR_INSUFFICIENT_BUFFER as Int));
+    }
+    decode_path_bytes(packed, 0, (count as Int) * 2, false)
+}
+
+public(in core) fn windows_current_dir() -> Result<Text, OSError> {
+    let mut packed: [Byte; 65536] = [0_u8; 65536];
+    read_resolved_path(0 as ISize, true, &mut packed[..])
+}
+
+// REPARSE_DATA_BUFFER offsets and lengths are bytes relative to
+// PathBuffer. Read the actual substitute name, never the display name.
+fn decode_reparse_target(data: &[Byte], used: Int) -> Result<Text, OSError> {
+    if used < 8 || used > data.len() || path_word(data, 4) != used - 8 {
+        return Result.Err(OSError.from_code(ERROR_INVALID_DATA as Int));
+    }
+    let tag = path_dword(data, 0);
+    let start = if tag == 0xA000000C { 20 } else if tag == 0xA0000003 { 16 } else {
+        return Result.Err(OSError.from_code(ERROR_NOT_SUPPORTED as Int));
+    };
+    if used < start { return Result.Err(OSError.from_code(ERROR_INVALID_DATA as Int)); }
+    let available = used - start;
+    let offset = path_word(data, 8);
+    let size = path_word(data, 10);
+    let display = path_word(data, 12);
+    let display_size = path_word(data, 14);
+    if offset > available || size > available - offset || display > available
+        || display_size > available - display || display % 2 != 0 || display_size % 2 != 0 {
+        return Result.Err(OSError.from_code(ERROR_INVALID_DATA as Int));
+    }
+    let relative = start == 20 && (path_dword(data, 16) & 1) != 0;
+    decode_path_bytes(data, start + offset, size, !relative)
+}
+
+fn read_link_handle(handle: ISize, @noescape data: &mut [Byte], @noescape count: &mut [Byte]) -> Result<Text, OSError> {
+    if count.len() < 4 { return Result.Err(OSError.from_code(ERROR_INSUFFICIENT_BUFFER as Int)); }
+    // SAFETY: FSCTL_GET_REPARSE_POINT has no input and uses the
+    // synchronous handle opened below. Both output buffers outlive it.
+    let ok = unsafe {
+        DeviceIoControl(handle, 0x000900A8, 0 as &unsafe Byte, 0,
+            data.as_mut_ptr(), data.len() as UInt32, count.as_mut_ptr(), 0 as &unsafe mut Byte)
+    };
+    if ok == 0 { return Result.Err(OSError.from_code(GetLastError() as Int)); }
+    decode_reparse_target(data, path_dword(count, 0))
+}
+
+public(in core) fn windows_resolve_path(path: &Text, follow: Bool) -> Result<Text, OSError> {
+    let mut packed: [Byte; 65536] = [0_u8; 65536];
+    resolve_path_in(path, follow, &mut packed[..])
+}
+
+fn resolve_path_in(path: &Text, follow: Bool, @noescape packed: &mut [Byte]) -> Result<Text, OSError> {
+    let handle = open_windows_query(path, follow, packed)?;
+    // The name has been consumed. Reuse its packed buffer for the result.
+    let result = if follow {
+        read_resolved_path(handle, false, packed)
+    } else {
+        let mut count: [Byte; 4] = [0_u8; 4];
+        read_link_handle(handle, &mut packed[..16384], &mut count[..])
+    };
+    if close_handle_native(handle) == 0 {
+        let code = GetLastError();
+        return match result {
+            Result.Err(error) => Result.Err(error),
+            Result.Ok(_) => Result.Err(OSError.from_code(code as Int)),
+        };
+    }
+    result
+}
+
+public(in core) fn windows_set_current_dir(path: &Text) -> Result<(), OSError> {
+    apply_path_action(path, PathAction.SetCurrentDirectory)
+}
+
+type PathAction is CreateDirectory | RemoveDirectory | DeleteFile | SetCurrentDirectory;
 
 public(in core) fn windows_create_directory(path: &Text) -> Result<(), OSError> {
     apply_path_action(path, PathAction.CreateDirectory)
@@ -429,6 +556,7 @@ fn apply_path_in(path: &Text, action: PathAction, @noescape packed: &mut [Byte])
         match action {
             PathAction.CreateDirectory => CreateDirectoryW(packed.as_ptr() as &unsafe UInt16, 0 as &unsafe SecurityAttributes),
             PathAction.RemoveDirectory => RemoveDirectoryW(packed.as_ptr() as &unsafe UInt16),
+            PathAction.SetCurrentDirectory => SetCurrentDirectoryW(packed.as_ptr() as &unsafe UInt16),
             PathAction.DeleteFile => DeleteFileW(packed.as_ptr() as &unsafe UInt16),
         }
     };
@@ -518,7 +646,7 @@ public(in core) fn windows_file_information(path: &Text, follow: Bool) -> Result
     query_windows_path(path, follow, &mut long_path[..])
 }
 
-fn query_windows_path(path: &Text, follow: Bool, @noescape packed: &mut [Byte]) -> Result<(WindowsFileInformation, Bool), OSError> {
+fn open_windows_query(path: &Text, follow: Bool, @noescape packed: &mut [Byte]) -> Result<ISize, OSError> {
     if encode_windows_path(path, packed) == 0 {
         return Result.Err(OSError.new(ERROR_INVALID_NAME as Int, "Invalid UTF-16 path"));
     }
@@ -536,6 +664,11 @@ fn query_windows_path(path: &Text, follow: Bool, @noescape packed: &mut [Byte]) 
         return Result.Err(OSError.from_code(GetLastError() as Int));
     }
 
+    Result.Ok(handle)
+}
+
+fn query_windows_path(path: &Text, follow: Bool, @noescape packed: &mut [Byte]) -> Result<(WindowsFileInformation, Bool), OSError> {
+    let handle = open_windows_query(path, follow, packed)?;
     // Capture the query error before closing. Close exactly once, including
     // on tag failure, and surface close errors after a successful query.
     let result = read_windows_file_information(handle, follow);
