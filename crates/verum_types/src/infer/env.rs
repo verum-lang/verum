@@ -12420,12 +12420,16 @@ with .to_float() or .to_int() (at {:?})",
         let Some((root, projection)) = self.borrow_place(expr) else { return Ok(()) };
         // Call arguments are temporary here. The conflict check must still
         // consider the exact same projections as persistent loans and writes.
-        if let Some(err) = self.borrow_tracker.check_place_borrow(
-            &root, projection.as_deref(), mutable, span,
-        ) {
+        let binding = self.ctx.env.flow_binding(&root);
+        let shared_projection = !mutable && self.projected_referent_mode(expr) == Some(false);
+        if (self.in_call_arg_context || shared_projection)
+            && let Some(err) = self.borrow_tracker.check_place_borrow(
+                &root, binding, projection.as_deref(), mutable, span,
+            )
+        {
             return Err(err);
         }
-        if !mutable && self.projected_referent_mode(expr) == Some(false) {
+        if shared_projection {
             let sources = self.ctx.env.reference_candidates(&root);
             if !sources.is_empty() {
                 // Reading the handle required the lexical permission above. The
@@ -12433,7 +12437,7 @@ with .to_float() or .to_int() (at {:?})",
                 // even when another reference is assigned to that handle.
                 let mut places = List::with_capacity(sources.len());
                 for source in sources {
-                    let target = self.ctx.env.record_storage_name(source.binding)
+                    let (target, slot) = self.ctx.env.record_loan_target(source.binding)
                         .ok_or(TypeError::UnknownRecordOrigin { span })?;
                     let mut fields = source.fields;
                     if let Some(projection) = &projection {
@@ -12441,33 +12445,23 @@ with .to_float() or .to_int() (at {:?})",
                     }
                     let path = (!fields.is_empty()).then(|| fields.join("."));
                     if let Some(err) = self.borrow_tracker.check_place_borrow(
-                        &target, path.as_deref(), false, span,
+                        &target, Some(slot), path.as_deref(), false, span,
                     ) {
                         return Err(err);
                     }
-                    places.push((target, path));
+                    places.push((target, slot, path));
                 }
-                for (target, path) in places {
-                    self.activate_reference_borrow(target, path.as_deref(), false, span)?;
+                if !self.in_call_arg_context {
+                    for (target, slot, path) in places {
+                        self.borrow_tracker.borrow_place(target, Some(slot), path.as_deref(), false, span)?;
+                    }
                 }
                 return Ok(());
             }
         }
-        self.activate_reference_borrow(root, projection.as_deref(), mutable, span)
-    }
-
-    fn activate_reference_borrow(
-        &mut self, root: Text, projection: Option<&str>, mutable: bool, span: Span,
-    ) -> Result<()> {
-        if self.in_call_arg_context {
-            return Ok(());
+        if !self.in_call_arg_context {
+            self.borrow_tracker.borrow_place(root, binding, projection.as_deref(), mutable, span)?;
         }
-        match (projection, mutable) {
-            (Some(field), true) => self.borrow_tracker.borrow_field_mut(root, field, span)?,
-            (Some(field), false) => self.borrow_tracker.borrow_field_immut(root, field, span)?,
-            (None, true) => self.borrow_tracker.borrow_mut(root, span)?,
-            (None, false) => self.borrow_tracker.borrow_immut(root, span)?,
-        };
         Ok(())
     }
 

@@ -8937,7 +8937,10 @@ impl TypeChecker {
                 || !self.types_equivalent(&ty, selected) { return None; }
             Some(place.fields.join("."))
         });
-        if let Some(error) = self.borrow_tracker.check_place_borrow(&owner, projection.as_deref(), true, span) {
+        let binding = if self.borrow_tracker.has_live_loans() {
+            self.ctx.env.flow_binding(&owner)
+        } else { None };
+        if let Some(error) = self.borrow_tracker.check_place_borrow(&owner, binding, projection.as_deref(), true, span) {
             return Err(error);
         }
         Ok(())

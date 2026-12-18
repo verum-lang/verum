@@ -5655,15 +5655,10 @@ impl TypeChecker {
                         .chain(binding.fields.iter().filter(|_| *exact).map(ToString::to_string))
                         .collect::<List<_>>().join(".");
                     let field = (!path.is_empty()).then_some(path);
-                    if let Some(error) = self.borrow_tracker.check_place_borrow(
-                        &root, field.as_deref(), binding.mutable, pattern.span,
-                    ) { return Err(error); }
-                    match (field, binding.mutable) {
-                        (Some(field), true) => self.borrow_tracker.borrow_field_mut(root.clone(), field, pattern.span)?,
-                        (Some(field), false) => self.borrow_tracker.borrow_field_immut(root.clone(), field, pattern.span)?,
-                        (None, true) => self.borrow_tracker.borrow_mut(root.clone(), pattern.span)?,
-                        (None, false) => self.borrow_tracker.borrow_immut(root.clone(), pattern.span)?,
-                    };
+                    let slot = self.ctx.env.flow_binding(root);
+                    self.borrow_tracker.borrow_place(
+                        root.clone(), slot, field.as_deref(), binding.mutable, pattern.span,
+                    )?;
                     self.borrow_tracker.clear_last_borrow();
                 }
                 let origins = binding_sources.entry(binding.name.clone()).or_default();

@@ -2816,14 +2816,20 @@ impl TypeEnv {
     }
 
     pub(crate) fn record_storage_name(&self, id: u64) -> Option<Text> {
+        self.record_loan_target(id).map(|(name, _)| name)
+    }
+
+    /// Follow the original binding through shadowing. A write can change
+    /// the value identity, but it cannot replace its lexical storage slot.
+    pub(crate) fn record_loan_target(&self, id: u64) -> Option<(Text, u64)> {
         let mut scope = Some(self);
         while let Some(env) = scope {
-            if let Some((name, _)) = env
+            if let Some((name, place)) = env
                 .record_places
                 .iter()
                 .find(|(_, place)| place.id == Some(id))
             {
-                return Some(name.clone());
+                return Some((name.clone(), place.flow_id.unwrap_or(id)));
             }
             scope = env.parent.as_deref();
         }

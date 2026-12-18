@@ -69,6 +69,9 @@ pub struct Borrow {
     pub id: RefId,
     /// The variable being borrowed
     pub target: Text,
+    /// The local slot remains fixed across writes and branch joins. Callers
+    /// without binding evidence must still conflict with every matching name.
+    binding: Maybe<u64>,
     /// Field path if borrowing a field (e.g., "x" for point.x)
     pub field_path: Option<Text>,
     /// Whether this is a mutable borrow
@@ -77,6 +80,12 @@ pub struct Borrow {
     pub span: Span,
     /// Scope depth where this borrow was created
     pub scope_depth: usize,
+}
+
+impl Borrow {
+    fn overlaps_binding(&self, binding: Maybe<u64>) -> bool {
+        self.binding.zip(binding).is_none_or(|(left, right)| left == right)
+    }
 }
 
 // ==================== Closure Capture Tracking ====================
@@ -329,12 +338,13 @@ impl BorrowTracker {
     pub(crate) fn fresh_exclusive_loan(
         &self,
         root: &Text,
+        binding: Maybe<u64>,
         field: Maybe<&str>,
         site: Span,
     ) -> Maybe<RefId> {
-        let loan = self.overlapping_borrow(root, field, false)?;
+        let loan = self.overlapping_borrow(root, binding, field, false)?;
         (!site.is_empty() && loan.span == site && loan.scope_depth == self.scope_depth
-            && loan.target == *root && loan.field_path.as_deref() == field
+            && loan.target == *root && loan.binding == binding && loan.field_path.as_deref() == field
             && self.is_unheld_exclusive_loan(loan.id)).then_some(loan.id)
     }
 
@@ -368,9 +378,9 @@ impl BorrowTracker {
     /// Storing a reference in an outer place transfers its live loans to that
     /// place's region. Preserve loan identity and access mode, including mutable
     /// loans; a scope boundary cannot turn an exclusive loan into a shared one.
-    pub(crate) fn retain_place_loans(&mut self, target: &Text, field: Option<&str>, region: usize) -> bool {
+    pub(crate) fn retain_place_loans(&mut self, target: &Text, binding: u64, field: Option<&str>, region: usize) -> bool {
         let loans: List<_> = self.ref_to_borrow.values().filter(|loan| {
-            loan.target == *target && match (loan.field_path.as_deref(), field) {
+            loan.target == *target && loan.binding == Some(binding) && match (loan.field_path.as_deref(), field) {
                 (Some(a), Some(b)) => a == b || a.strip_prefix(b).is_some_and(|s| s.starts_with('.'))
                     || b.strip_prefix(a).is_some_and(|s| s.starts_with('.')),
                 _ => true,
@@ -454,6 +464,37 @@ impl BorrowTracker {
         }
     }
 
+    pub(crate) fn has_live_loans(&self) -> bool {
+        !self.ref_to_borrow.is_empty()
+    }
+
+    /// Check the same lexical storage and projection used by temporary
+    /// arguments and writes, then record the loan in its evaluation region.
+    pub(crate) fn borrow_place(
+        &mut self, target: Text, binding: Maybe<u64>, field: Maybe<&str>,
+        mutable: bool, span: Span,
+    ) -> Result<RefId, TypeError> {
+        if let Some(error) = self.check_place_borrow(&target, binding, field, mutable, span) {
+            return Err(error);
+        }
+        Ok(self.activate_place_loan(target, binding, field.map(Text::from), mutable, span))
+    }
+
+    fn activate_place_loan(
+        &mut self, target: Text, binding: Maybe<u64>, field_path: Maybe<Text>,
+        is_mutable: bool, span: Span,
+    ) -> RefId {
+        let id = RefId::new();
+        let loan = Borrow {
+            id, target, binding, field_path, is_mutable, span, scope_depth: self.scope_depth,
+        };
+        if loan.field_path.is_none() {
+            self.last_borrow = List::from_single(id);
+        }
+        self.restore_live_loan(loan);
+        id
+    }
+
     /// Create an immutable borrow of a variable
     pub fn borrow_immut(
         &mut self,
@@ -476,20 +517,7 @@ impl BorrowTracker {
         }
 
         // Create the immutable borrow
-        let borrow = Borrow {
-            id: RefId::new(),
-            target: target.clone(),
-            field_path: None,
-            is_mutable: false,
-            span,
-            scope_depth: self.scope_depth,
-        };
-
-        let ref_id = borrow.id;
-        self.register_borrow(borrow);
-        // Track for NLL: link variable -> borrow in let statements
-        self.last_borrow = List::from_iter([ref_id]);
-        Ok(ref_id)
+        Ok(self.activate_place_loan(target, None, None, false, span))
     }
 
     /// Create a mutable borrow of a variable
@@ -554,20 +582,7 @@ impl BorrowTracker {
         }
 
         // Create the mutable borrow
-        let borrow = Borrow {
-            id: RefId::new(),
-            target: target.clone(),
-            field_path: None,
-            is_mutable: true,
-            span,
-            scope_depth: self.scope_depth,
-        };
-
-        let ref_id = borrow.id;
-        self.register_borrow(borrow);
-        // Track for NLL: link variable -> borrow in let statements
-        self.last_borrow = List::from_iter([ref_id]);
-        Ok(ref_id)
+        Ok(self.activate_place_loan(target, None, None, true, span))
     }
 
     /// Create an *immutable* borrow for a function call argument (NLL behavior).
@@ -689,7 +704,7 @@ impl BorrowTracker {
         }
 
         // The whole-value argument overlaps every retained field loan too.
-        if let Some(error) = self.check_place_borrow(&target, None, true, span) {
+        if let Some(error) = self.check_place_borrow(&target, None, None, true, span) {
             return Err(error);
         }
 
@@ -734,18 +749,7 @@ impl BorrowTracker {
             }
         }
 
-        let borrow = Borrow {
-            id: RefId::new(),
-            target: target.clone(),
-            field_path: Some(field),
-            is_mutable: false,
-            span,
-            scope_depth: self.scope_depth,
-        };
-
-        let ref_id = borrow.id;
-        self.register_field_borrow(Text::from(field_key), borrow);
-        Ok(ref_id)
+        Ok(self.activate_place_loan(target, None, Some(field), false, span))
     }
 
     /// Create an *immutable* FIELD/ELEMENT borrow for a call argument
@@ -844,18 +848,7 @@ impl BorrowTracker {
             });
         }
 
-        let borrow = Borrow {
-            id: RefId::new(),
-            target: target.clone(),
-            field_path: Some(field),
-            is_mutable: true,
-            span,
-            scope_depth: self.scope_depth,
-        };
-
-        let ref_id = borrow.id;
-        self.register_field_borrow(Text::from(field_key), borrow);
-        Ok(ref_id)
+        Ok(self.activate_place_loan(target, None, Some(field), true, span))
     }
 
     /// Release a borrow explicitly (when reference goes out of use)
@@ -915,11 +908,14 @@ impl BorrowTracker {
     /// data = 100; // OK: borrow ended at last use of r
     /// ```
     pub fn release_borrow_at_last_use(&mut self, holder: &str) {
-        let holder_text = Text::from(holder);
-        if let Some(loans) = self.ref_holders.remove(&holder_text) {
-            for ref_id in loans {
-                self.release_borrow_by_id(ref_id);
-            }
+        // LoanEnds certifies a local holder in this block only. An inner
+        // declaration can share its spelling with a still-live outer holder.
+        let released: List<_> = self.get_held_borrows(holder)
+            .filter(|loan| loan.scope_depth == self.scope_depth)
+            .map(|loan| loan.id)
+            .collect();
+        for id in released {
+            self.release_borrow_by_id(id);
         }
     }
 
@@ -1065,7 +1061,7 @@ impl BorrowTracker {
         is_mutable: bool,
         span: Span,
     ) -> Option<TypeError> {
-        self.check_place_borrow(target, None, is_mutable, span)
+        self.check_place_borrow(target, None, None, is_mutable, span)
     }
 
     /// A projection overlaps its ancestors and descendants. Independent fields
@@ -1073,11 +1069,12 @@ impl BorrowTracker {
     pub(crate) fn check_place_borrow(
         &self,
         target: &str,
+        binding: Maybe<u64>,
         projection: Option<&str>,
         mutable: bool,
         span: Span,
     ) -> Option<TypeError> {
-        let conflict = self.overlapping_borrow(target, projection, mutable)?;
+        let conflict = self.overlapping_borrow(target, binding, projection, mutable)?;
         Some(TypeError::BorrowConflict {
             var: target.into(),
             existing_borrow_span: conflict.span,
@@ -1090,17 +1087,18 @@ impl BorrowTracker {
     pub(crate) fn overlapping_borrow(
         &self,
         target: &str,
+        binding: Maybe<u64>,
         projection: Option<&str>,
         mutable: bool,
     ) -> Option<&Borrow> {
         let key = Text::from(target);
         self.active_mut_borrows
             .get(&key)
-            .and_then(|loans| loans.first())
+            .and_then(|loans| loans.iter().find(|loan| loan.overlaps_binding(binding)))
             .or_else(|| {
                 self.active_immut_borrows
                     .get(&key)
-                    .and_then(|loans| if mutable { loans.first() } else { None })
+                    .and_then(|loans| if mutable { loans.iter().find(|loan| loan.overlaps_binding(binding)) } else { None })
             })
             // Each reader owns a distinct loan, including two readers of
             // the same field in different scopes.
@@ -1108,6 +1106,7 @@ impl BorrowTracker {
                 self.ref_to_borrow.values().find(|loan| {
                     if loan.field_path.is_none()
                         || loan.target != key
+                        || !loan.overlaps_binding(binding)
                         || (!mutable && !loan.is_mutable)
                     {
                         return false;
@@ -1121,24 +1120,24 @@ impl BorrowTracker {
     /// Pin the original place across the parent's last use and the same
     /// projection on the handle while that handle remains accessible.
     pub(crate) fn retain_returned_place(
-        &mut self, holder: &str, original: (Text, &[Text]),
-        through: Option<(&Text, &[Text])>, mutable: bool, span: Span,
+        &mut self, holder: &str, original: (Text, u64, &[Text]),
+        through: Option<(&Text, Maybe<u64>, &[Text])>, mutable: bool, span: Span,
     ) -> Result<(), TypeError> {
         let path = |fields: &[Text]| (!fields.is_empty()).then(|| {
             Text::from(fields.iter().map(|name| name.as_str()).collect::<List<_>>().join("."))
         });
-        let mut places = List::from_single((original.0, path(original.1)));
-        if let Some((name, fields)) = through {
-            places.push((name.clone(), path(fields)));
+        let mut places = List::from_single((original.0, Some(original.1), path(original.2)));
+        if let Some((name, binding, fields)) = through {
+            places.push((name.clone(), binding, path(fields)));
         }
-        let parent_loans = through.and_then(|(name, _)| self.ref_holders.get(name));
-        for (root, field) in &places {
+        let parent_loans = through.and_then(|(name, _, _)| self.ref_holders.get(name));
+        for (root, binding, field) in &places {
             for borrow in self.ref_to_borrow.values() {
-                if borrow.target != *root || (!mutable && !borrow.is_mutable) { continue; }
+                if borrow.target != *root || !borrow.overlaps_binding(*binding) || (!mutable && !borrow.is_mutable) { continue; }
                 if !projections_overlap(field.as_deref(), borrow.field_path.as_deref()) { continue; }
                 // A reborrow may use the parent's own permission only on the
                 // original place and only within the projection the parent holds.
-                if *root == places[0].0 && (!mutable || borrow.is_mutable)
+                if *root == places[0].0 && *binding == places[0].1 && (!mutable || borrow.is_mutable)
                     && parent_loans.is_some_and(|loans| loans.contains(&borrow.id))
                     && borrow.field_path.as_deref().is_none_or(|prefix| field.as_deref().is_some_and(|child|
                         child == prefix || child.strip_prefix(prefix).is_some_and(|tail| tail.starts_with('.'))))
@@ -1151,17 +1150,8 @@ impl BorrowTracker {
                 });
             }
         }
-        for (root, field) in places {
-            let id = RefId::new();
-            let borrow = Borrow {
-                id, target: root.clone(), field_path: field.clone(), is_mutable: mutable,
-                span, scope_depth: self.scope_depth,
-            };
-            if let Some(field) = field {
-                self.register_field_borrow(format!("{root}.{field}").into(), borrow);
-            } else {
-                self.register_borrow(borrow);
-            }
+        for (root, binding, field) in places {
+            let id = self.activate_place_loan(root, binding, field, mutable, span);
             self.register_holder(holder, id);
         }
         self.clear_last_borrow();

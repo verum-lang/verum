@@ -374,10 +374,10 @@ impl TypeChecker {
     }
 
     pub(super) fn retain_iteration_origin(&mut self, origin: &RecordReceiver, span: verum_ast::Span) -> crate::Result<()> {
-        let root = self.ctx.env.record_storage_name(origin.binding)
+        let (root, slot) = self.ctx.env.record_loan_target(origin.binding)
             .ok_or(crate::TypeError::UnknownRecordOrigin { span })?;
         let field = (!origin.fields.is_empty()).then(|| origin.fields.join("."));
-        if !self.borrow_tracker.retain_place_loans(&root, field.as_deref(), self.borrow_tracker.scope_depth()) {
+        if !self.borrow_tracker.retain_place_loans(&root, slot, field.as_deref(), self.borrow_tracker.scope_depth()) {
             self.retain_origin(origin, None, span)?;
         }
         Ok(())
@@ -433,7 +433,7 @@ impl TypeChecker {
         span: verum_ast::Span,
     ) -> crate::Result<()> {
         for origin in origins {
-            let root = self.ctx.env.record_storage_name(origin.binding)
+            let (root, slot) = self.ctx.env.record_loan_target(origin.binding)
                 .ok_or(crate::TypeError::UnknownRecordOrigin { span })?;
             if self.ctx.env.storage_loan_region(origin.binding).is_some_and(|source| source > region) {
                 if let Some((_, output)) = self.source_type_registration.consumed_mutation_scope
@@ -454,9 +454,9 @@ impl TypeChecker {
                 });
             }
             let field = (!origin.fields.is_empty()).then(|| origin.fields.join("."));
-            if !self.borrow_tracker.retain_place_loans(&root, field.as_deref(), region) {
+            if !self.borrow_tracker.retain_place_loans(&root, slot, field.as_deref(), region) {
                 self.retain_origin(origin, None, span)?;
-                self.borrow_tracker.retain_place_loans(&root, field.as_deref(), region);
+                self.borrow_tracker.retain_place_loans(&root, slot, field.as_deref(), region);
             }
         }
         Ok(())
@@ -563,12 +563,14 @@ impl TypeChecker {
     }
 
     pub(super) fn check_borrowed_move(
-        &self,
+        &mut self,
         name: &verum_common::Text,
         ty: &Type,
         span: verum_ast::Span,
     ) -> crate::Result<()> {
-        if let Some(borrow) = self.borrow_tracker.overlapping_borrow(name, None, true)
+        if !self.borrow_tracker.has_live_loans() { return Ok(()); }
+        let binding = self.ctx.env.flow_binding(name);
+        if let Some(borrow) = self.borrow_tracker.overlapping_borrow(name, binding, None, true)
             && !self.protocol_checker.read().implements_protocol(
                 ty,
                 verum_common::well_known_types::WellKnownProtocol::Copy.as_str(),
@@ -688,7 +690,8 @@ impl TypeChecker {
                     // Use the same place projection as acquisition. A dynamic
                     // subscript keeps the enclosing loan at its original width.
                     let Some((root, path)) = self.borrow_place(expr) else { continue; };
-                    let Some(id) = self.borrow_tracker.fresh_exclusive_loan(&root, path.as_deref(), value.span) else {
+                    let binding = self.ctx.env.flow_binding(&root);
+                    let Some(id) = self.borrow_tracker.fresh_exclusive_loan(&root, binding, path.as_deref(), value.span) else {
                         continue;
                     };
                     let Some(mut origin) = self.ctx.env.record_source(&root, false) else { continue; };
@@ -1103,20 +1106,24 @@ impl TypeChecker {
         span: verum_ast::Span,
         mut inputs: impl Iterator<Item = &'a Expr>,
     ) -> crate::Result<()> {
-        let storage = self.ctx.env.record_storage_name(origin.binding)
+        let (storage, slot) = self.ctx.env.record_loan_target(origin.binding)
             .ok_or(crate::TypeError::UnknownRecordOrigin { span })?;
         let through = inputs.find_map(|input| {
             let input = self.reborrow_input_place(input);
             let name = lexical_place_root(field_root(input).0)?;
-            if name == storage.as_str() { return None; }
+            if name == storage.as_str() && self.ctx.env.flow_binding(&storage) == Some(slot) {
+                return None;
+            }
             let (argument, _) = self.call_input_place(input)?;
             let root = self.ctx.env.record_source(name, true)?;
             (argument.binding == origin.binding && origin.fields.starts_with(&argument.fields)
                 && root.binding == origin.binding && origin.fields.starts_with(&root.fields))
                 .then(|| (Text::from(name), root.fields.len()))
         });
-        let through = through.as_ref().map(|(name, start)| (name, &origin.fields.as_slice()[*start..]));
-        self.borrow_tracker.retain_returned_place(holder, (storage, &origin.fields), through, mutable, span)
+        let through = through.as_ref().map(|(name, start)| {
+            (name, self.ctx.env.flow_binding(name), &origin.fields.as_slice()[*start..])
+        });
+        self.borrow_tracker.retain_returned_place(holder, (storage, slot, &origin.fields), through, mutable, span)
     }
 
     pub(super) fn observe_match_arm_origins(&mut self, body: &Expr, needed: bool) {
@@ -3094,22 +3101,10 @@ impl TypeChecker {
         holder: Option<&str>,
         span: verum_ast::Span,
     ) -> crate::Result<()> {
-        let root = self
-            .ctx
-            .env
-            .record_storage_name(origin.binding)
+        let (root, slot) = self.ctx.env.record_loan_target(origin.binding)
             .ok_or(crate::TypeError::UnknownRecordOrigin { span })?;
-        let loan = if origin.fields.is_empty() {
-            self.borrow_tracker.borrow_immut(root, span)?
-        } else {
-            let field = origin
-                .fields
-                .iter()
-                .map(|f| f.as_str())
-                .collect::<Vec<_>>()
-                .join(".");
-            self.borrow_tracker.borrow_field_immut(root, field, span)?
-        };
+        let field = (!origin.fields.is_empty()).then(|| origin.fields.join("."));
+        let loan = self.borrow_tracker.borrow_place(root, Some(slot), field.as_deref(), false, span)?;
         self.borrow_tracker.clear_last_borrow();
         if let Some(holder) = holder {
             self.borrow_tracker.register_holder(holder, loan);

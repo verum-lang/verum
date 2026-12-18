@@ -419,8 +419,12 @@ impl TypeChecker {
         let borrowed = self.borrow_place(place);
         let written = self.flow_write_origins(place, borrowed.as_ref().map(|(name, _)| name), replaces_referent);
         if let Some((name, projection)) = borrowed {
+            let binding = if self.borrow_tracker.has_live_loans() {
+                self.ctx.env.flow_binding(&name)
+            } else { None };
             let conflict = self.borrow_tracker.check_place_borrow(
                 &name,
+                binding,
                 projection.as_deref(),
                 true,
                 write_site,
