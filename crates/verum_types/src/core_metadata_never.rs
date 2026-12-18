@@ -12,18 +12,26 @@ pub(super) fn dead_unit_return(
     use Instruction::*;
     // The first operation after installing the handler cannot fall through
     // in either tier. No branch or hidden call can enter the normal cleanup.
-    let [
-        TryBegin { handler_offset },
+    let [TryBegin { handler_offset }, trap, ..] = body else {
+        return None;
+    };
+    // Both instructions raise synchronously in the VM. Native lowering
+    // terminates the block after raising. A constant panic or an arbitrary
+    // non-returning call does not prove either operand/cleanup contract.
+    let operands: &[(verum_vbc::instruction::Reg, TypeId)] = match trap {
+        PanicValue { message } => &[(*message, TypeId::TEXT)],
         PanicAt {
             message,
             file,
             line,
             column,
-        },
-        ..,
-    ] = body
-    else {
-        return None;
+        } => &[
+            (*message, TypeId::TEXT),
+            (*file, TypeId::TEXT),
+            (*line, TypeId::INT),
+            (*column, TypeId::INT),
+        ],
+        _ => return None,
     };
     if f.return_type != TypeRef::Concrete(TypeId::NEVER)
         || f.semantic_return.as_ref() != Some(&f.return_type)
@@ -31,22 +39,14 @@ pub(super) fn dead_unit_return(
         || !source.generics.is_empty()
         || f.is_generic
         || f.source_receiver.is_some()
-        || source.params.len() != 4
-        || f.params.len() != 4
-        || f.register_count < 4
+        || source.params.len() != operands.len()
+        || f.params.len() != operands.len()
+        || usize::from(f.register_count) < operands.len()
     {
         return None;
     }
     let params = f.semantic_parameter_types()?;
-    for (index, (operand, ty)) in [
-        (*message, TypeId::TEXT),
-        (*file, TypeId::TEXT),
-        (*line, TypeId::INT),
-        (*column, TypeId::INT),
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    for (index, &(operand, ty)) in operands.iter().enumerate() {
         if usize::from(operand.0) != index
             || f.params[index].type_ref != TypeRef::Concrete(ty)
             || params[index].as_ref() != Some(&f.params[index].type_ref)

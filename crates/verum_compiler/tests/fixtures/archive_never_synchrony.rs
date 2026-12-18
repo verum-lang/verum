@@ -1,4 +1,4 @@
-//! The unit return generated after PanicAt must have no incoming path.
+//! The unit return generated after PanicValue or PanicAt must have no incoming path.
 use super::{produce, publish};
 use verum_types::core_metadata::ArchiveSynchrony;
 use verum_vbc::{
@@ -10,14 +10,32 @@ use verum_vbc::{
 
 #[test]
 fn a_never_returning_operation_checks_both_cleanup_paths_and_the_handler_target() {
-    use Instruction::*;
-    let source = r#"
+    check_retirement(
+        r#"
         module archive.equalities;
         public fn raise(message: Text, file: Text, line: Int, column: Int) -> ! {
             @intrinsic("panic_impl", message, file, line, column)
         }
         public fn invoke(callback: fn()) { callback(); }
-    "#;
+    "#,
+        true,
+    );
+}
+
+#[test]
+fn a_message_panic_requires_its_text_input_and_both_cleanup_paths() {
+    check_retirement(
+        r#"
+        module archive.equalities;
+        public fn raise(message: Text) -> ! { @intrinsic("panic", message) }
+        public fn invoke(callback: fn()) { callback(); }
+    "#,
+        false,
+    );
+}
+
+fn check_retirement(source: &str, located: bool) {
+    use Instruction::*;
     let module = produce(source, false);
     let mut metadata = publish(&module).unwrap();
     let id = module
@@ -59,7 +77,7 @@ fn a_never_returning_operation_checks_both_cleanup_paths_and_the_handler_target(
     .into_iter()
     .find(|op| matches!(op, CallClosureTyped { .. }))
     .unwrap();
-    assert!(
+    let shape = if located {
         matches!(
             ops.as_slice(),
             [
@@ -72,9 +90,22 @@ fn a_never_returning_operation_checks_both_cleanup_paths_and_the_handler_target(
                 DropTyped { .. },
                 RethrowException
             ]
-        ),
-        "{ops:?}"
-    );
+        )
+    } else {
+        matches!(
+            ops.as_slice(),
+            [
+                TryBegin { .. },
+                PanicValue { .. },
+                DropTyped { .. },
+                TryEnd,
+                RetV,
+                DropTyped { .. },
+                RethrowException
+            ]
+        )
+    };
+    assert!(shape, "{ops:?}");
     check(&module, true, "original");
     let ret = ops.iter().position(|op| matches!(op, RetV)).unwrap();
     for mutation in [
@@ -82,6 +113,9 @@ fn a_never_returning_operation_checks_both_cleanup_paths_and_the_handler_target(
         "target",
         "skip-cleanup",
         "wrong-operand",
+        "wrong-input",
+        "missing-input",
+        "wrong-trap",
         "call",
         "normal-drop",
         "unwind-drop",
@@ -102,11 +136,27 @@ fn a_never_returning_operation_checks_both_cleanup_paths_and_the_handler_target(
                     handler_offset: (ret + 2) as i32,
                 }
             }
-            "wrong-operand" => {
-                let PanicAt { line, .. } = &mut changed[1] else {
-                    unreachable!()
-                };
-                line.0 = 0;
+            "wrong-operand" => match &mut changed[1] {
+                PanicAt { line, .. } => line.0 = 0,
+                PanicValue { message } => message.0 = 1,
+                _ => unreachable!(),
+            },
+            "wrong-input" => {
+                altered.get_function_mut(id).unwrap().params[0].type_ref =
+                    TypeRef::Concrete(TypeId::INT)
+            }
+            "missing-input" => altered.get_function_mut(id).unwrap().semantic_params = None,
+            "wrong-trap" => {
+                changed[1] = match &ops[1] {
+                    PanicAt { message, .. } => PanicValue { message: *message },
+                    PanicValue { message } => PanicAt {
+                        message: *message,
+                        file: *message,
+                        line: *message,
+                        column: *message,
+                    },
+                    _ => unreachable!(),
+                }
             }
             "call" => changed[ret + 1] = callback.clone(),
             "normal-drop" => changed[2] = Nop,
