@@ -2011,7 +2011,7 @@ impl TypeChecker {
                 let ty = if field.ty.is_empty() {
                     Type::Var(crate::ty::TypeVar::fresh())
                 } else {
-                    parse_descriptor_type_string(field.ty.as_str())
+                    super::helpers::parse_metadata_member_type(field.ty.as_str(), descriptor, self.core_metadata.as_deref())
                 };
                 (field.name.clone(), ty)
             }).collect();
@@ -2564,7 +2564,7 @@ impl TypeChecker {
                     let field_ty = if f.ty.is_empty() {
                         Type::Var(crate::ty::TypeVar::fresh())
                     } else {
-                        parse_descriptor_type_string(f.ty.as_str())
+                        super::helpers::parse_metadata_member_type(f.ty.as_str(), type_desc, self.core_metadata.as_deref())
                     };
                     field_map.insert(f.name.clone(), field_ty);
                 }
@@ -3034,7 +3034,7 @@ impl TypeChecker {
                 let field_ty = if f.ty.is_empty() {
                     Type::Var(crate::ty::TypeVar::fresh())
                 } else {
-                    crate::infer::helpers::parse_descriptor_type_string(f.ty.as_str())
+                    super::helpers::parse_metadata_member_type(f.ty.as_str(), &desc, self.core_metadata.as_deref())
                 };
                 field_map.insert(f.name.clone(), field_ty);
             }
@@ -5208,7 +5208,7 @@ impl TypeChecker {
                         let field_ty = if f.ty.is_empty() {
                             Type::Var(crate::ty::TypeVar::fresh())
                         } else {
-                            parse_descriptor_type_string(f.ty.as_str())
+                            super::helpers::parse_metadata_member_type(f.ty.as_str(), type_desc, self.core_metadata.as_deref())
                         };
                         field_map.insert(f.name.clone(), field_ty);
                     }
@@ -5384,7 +5384,7 @@ impl TypeChecker {
         // generic instantiations like "List<Byte>" / "Maybe<Text>" /
         // "Result<T, E>" become proper `Type::Named { path, args }`,
         // not a single Ident with the whole generic name baked in.
-        let parse = crate::infer::helpers::parse_descriptor_type_string;
+        let parse = |raw: &str| super::helpers::parse_metadata_member_type(raw, desc, self.core_metadata.as_deref());
         let build_variant_payloads = |cases: &verum_common::List<
             crate::core_metadata::VariantCase,
         >|
@@ -5432,7 +5432,7 @@ impl TypeChecker {
                     path: Self::text_to_path(&Self::metadata_declaring_key(desc)),
                     args: verum_common::List::new(),
                 },
-                TypeDescriptorKind::Alias { target } => parse(target.as_str()),
+                TypeDescriptorKind::Alias { target } => crate::infer::helpers::parse_descriptor_type_string(target.as_str()),
                 TypeDescriptorKind::Opaque => Type::Named {
                     path: Self::text_to_path(&Self::metadata_declaring_key(desc)),
                     args: verum_common::List::new(),

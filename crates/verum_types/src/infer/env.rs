@@ -173,8 +173,7 @@ impl TypeChecker {
                     // declared generic param ("T", "List<T>") substitutes
                     // to the SAME var the return carries.
                     let parse = |s: &str| -> Type {
-                        let parsed =
-                            crate::infer::helpers::parse_descriptor_type_string(s);
+                        let parsed = super::helpers::parse_metadata_member_type(s, type_desc, Some(metadata));
                         if link_subst.is_empty() {
                             parsed
                         } else {

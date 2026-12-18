@@ -1571,7 +1571,40 @@ mod build_metadata_function_scheme_tests {
 /// blobs that never unify with `Type::Generic { name: "IoResult",
 /// args: [Type::Named { Metadata }] }` at call sites.
 pub fn parse_descriptor_type_string(raw: &str) -> Type {
-    parse_descriptor_type(raw, &|name| name.into())
+    parse_descriptor_type(raw, &|name| name.into(), None)
+}
+
+/// Compact fields carry a structural type spelling and the lexical
+/// bindings of the declaring file. Only that file can select a nominal
+/// array constructor. The caller's imports never establish this identity.
+pub(super) fn parse_metadata_member_type(
+    raw: &str,
+    declaration: &crate::core_metadata::TypeDescriptor,
+    metadata: Option<&crate::core_metadata::CoreMetadata>,
+) -> Type {
+    let Some(metadata) = metadata.filter(|_| raw.contains('<')) else {
+        return parse_descriptor_type_string(raw);
+    };
+    let owner = declaration.origin_module_path.as_ref().filter(|s| !s.is_empty())
+        .unwrap_or(&declaration.module_path);
+    let resolve = |head: &str| -> Option<Text> {
+        if head.contains('.') || declaration.generic_params.iter().any(|slot| slot.name.as_str() == head) {
+            return None;
+        }
+        let target = metadata.declaration_type_bindings.get(owner)?.get(&Text::from(head))?.as_ref()?;
+        let (module, leaf) = target.rsplit_once('.')?;
+        WKT::from_declaration(leaf, module)?.array_construction_element_parameter()?;
+        // A same-module declaration shadows mounts. A blocked or missing
+        // binding cannot be repaired by looking up a matching leaf.
+        let local = verum_common::qualified_name::qualify_module_name(owner, head);
+        if local != *target && TypeChecker::metadata_type_with_declaring_key(metadata, &local).is_some() {
+            return None;
+        }
+        let selected = TypeChecker::metadata_type_with_declaring_key(metadata, target)?;
+        selected.source_declaration.as_ref()?;
+        Some(target.clone())
+    };
+    parse_descriptor_type(raw, &|name| name.into(), Some(&resolve))
 }
 
 /// Interpret erased ABI spellings in the signature owner's scope. Identical
@@ -1599,7 +1632,7 @@ pub(super) fn parse_function_descriptor_type(
         // Even legacy metadata without a mount scope must not bind a bare
         // name to an unrelated protocol in the consumer.
         if name.contains('.') { name.into() } else { local }
-    })
+    }, None)
 }
 
 // Textual callables use the source grammar; declaration-bearing contexts and
@@ -1610,7 +1643,7 @@ fn parse_descriptor_callable(raw: &str, resolve_bound: &impl Fn(&str) -> Text) -
     let lower_type = |ty: &verum_ast::Type| {
         if matches!(ty.kind, verum_ast::TypeKind::Unit) { return Some(Type::Unit); }
         let spelling = raw.get(ty.span.start as usize..ty.span.end as usize)?;
-        Some(parse_descriptor_type(spelling, resolve_bound))
+        Some(parse_descriptor_type(spelling, resolve_bound, None))
     };
     let lower = |params: &List<verum_ast::Type>, output: &verum_ast::Type, is_async: bool| {
         let params = params.iter().map(&lower_type).collect::<Option<List<_>>>()?;
@@ -1636,8 +1669,12 @@ fn parse_descriptor_callable(raw: &str, resolve_bound: &impl Fn(&str) -> Text) -
     }
 }
 
-fn parse_descriptor_type(raw: &str, resolve_bound: &impl Fn(&str) -> Text) -> Type {
-    let parse = |nested: &str| parse_descriptor_type(nested, resolve_bound);
+fn parse_descriptor_type(
+    raw: &str,
+    resolve_bound: &impl Fn(&str) -> Text,
+    resolve_application: Option<&dyn Fn(&str) -> Option<Text>>,
+) -> Type {
+    let parse = |nested: &str| parse_descriptor_type(nested, resolve_bound, resolve_application);
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed == "()" {
         return Type::Unit;
@@ -1850,8 +1887,10 @@ fn parse_descriptor_type(raw: &str, resolve_bound: &impl Fn(&str) -> Text) -> Ty
                     args,
                 };
             }
+            let owner = resolve_application.and_then(|resolve| resolve(base))
+                .unwrap_or_else(|| Text::from(base));
             return Type::Named {
-                path: TypeChecker::text_to_path(&Text::from(base)),
+                path: TypeChecker::text_to_path(&owner),
                 args,
             };
         }
@@ -2070,7 +2109,7 @@ pub(crate) fn register_variant_signature_for_lazy(
         if let Some(tv) = param_to_var.get(t) {
             return Type::Var(*tv);
         }
-        let parsed = parse_descriptor_type_string(t.as_str());
+        let parsed = parse_metadata_member_type(t.as_str(), type_desc, checker.core_metadata.as_deref());
         // Substitute any remaining bare param names that appear inside
         // a parsed generic head (e.g. "List<T>" → Named { List, [Named { T }] }
         // → Named { List, [Var(T_fresh)] }).

@@ -1105,6 +1105,16 @@ impl TypeChecker {
             // carrier. Neither generic arity nor a marker spelling supplies it.
             let normalized = self.unifier.normalize_aliases(expected);
             let nominal = self.conversion_nominal_head(&normalized);
+            // A client may import only the enclosing sum or record. Load the
+            // selected declaration before asking for its storage contract.
+            if let Some((owner, _)) = &nominal
+                && let Some((module, leaf)) = owner.rsplit_once('.')
+                && WKT::from_declaration(leaf, module)
+                    .and_then(WKT::array_construction_element_parameter).is_some()
+                && !self.source_type_registration.is_completed(owner)
+            {
+                self.ensure_mounted_type_loaded_with_parameter_key(leaf, module);
+            }
             let element = nominal.as_ref().and_then(|(owner, arguments)| {
                 let carrier = self.declared_runtime_storage_carrier(owner)?;
                 arguments.get(carrier.array_construction_element_parameter()?).cloned()

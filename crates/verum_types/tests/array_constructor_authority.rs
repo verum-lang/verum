@@ -54,12 +54,19 @@ fn metadata(module: &Module) -> CoreMetadata {
 }
 
 fn errors(source: &str, input: Input) -> List<Text> {
+    errors_with(source, input, |_| {})
+}
+
+fn errors_with(source: &str, input: Input, configure: impl FnOnce(&mut CoreMetadata)) -> List<Text> {
     let interface = list_interface();
-    let eager_metadata = matches!(input, Input::EagerMetadata)
-        .then(|| Arc::new(metadata(&interface)));
+    let data = (!matches!(input, Input::Source)).then(|| {
+        let mut data = metadata(&interface);
+        configure(&mut data);
+        Arc::new(serde_json::from_slice::<CoreMetadata>(&serde_json::to_vec(&data).unwrap()).unwrap())
+    });
     let mut checker = match input {
         Input::Source | Input::EagerMetadata => TypeChecker::with_minimal_context(),
-        Input::LazyMetadata => TypeChecker::new_with_core(Arc::new(metadata(&interface))),
+        Input::LazyMetadata => TypeChecker::new_with_core(data.clone().unwrap()),
     };
     checker.register_primitives();
     let mut registry = ModuleRegistry::new();
@@ -68,6 +75,7 @@ fn errors(source: &str, input: Input) -> List<Text> {
             Input::Source => interface,
             _ => parse("", FileId::new(0)),
         }),
+        (MEMBER_OWNER, "", parse("", FileId::new(2))),
         ("consumer", source, parse(source, FileId::new(1))),
     ] {
         let id = registry.allocate_id();
@@ -82,8 +90,8 @@ fn errors(source: &str, input: Input) -> List<Text> {
     // Source admission captures observed registry dependencies. Configure the
     // registry before eager admission, just as the compiler does before lazy
     // admission; adding the owner afterward invalidates the captured absence.
-    if let Some(metadata) = eager_metadata {
-        checker.load_core_eager(metadata);
+    if let Input::EagerMetadata = input {
+        checker.load_core_eager(data.unwrap());
     }
     checker.set_current_module_path("consumer");
     let mut errors: List<Text> = checker.prepare_module_declarations(&module.ast)
@@ -161,4 +169,116 @@ fn structural_arrays_keep_their_extent_and_element_contract() {
 #[test]
 fn explicit_nominal_construction_remains_available() {
     allowed("public type Storage<T> is { public item: T }; fn probe() -> Storage<Int> { Storage { item: 7 } }");
+}
+
+const MEMBER_OWNER: &str = "core.events.failure";
+
+fn member_errors(input: Input, variant: bool, binding: Option<&str>, source: &str) -> List<Text> {
+    use verum_types::core_metadata::{FieldDescriptor, VariantCase, VariantPayload};
+    errors_with(source, input, |metadata| {
+        let fields = List::from_single(FieldDescriptor {
+            name: "chain".into(),
+            ty: "List<Text>".into(),
+            is_public: true,
+            declared_visibility: Some(verum_ast::Visibility::Public),
+        });
+        let kind = if variant {
+            TypeDescriptorKind::Variant {
+                cases: List::from_iter([
+                    VariantCase {
+                        name: "Empty".into(),
+                        payload: None,
+                    },
+                    VariantCase {
+                        name: "Chain".into(),
+                        payload: Some(VariantPayload::Record(fields)),
+                    },
+                ]),
+            }
+        } else {
+            TypeDescriptorKind::Record { fields }
+        };
+        let key: Text = format!("{MEMBER_OWNER}.Failure").into();
+        let descriptor = TypeDescriptor {
+            name: "Failure".into(),
+            module_path: "core.events".into(),
+            origin_module_path: Some(MEMBER_OWNER.into()),
+            source_declaration: None,
+            generic_params: List::new(),
+            kind,
+            size: None,
+            alignment: None,
+            methods: List::new(),
+            implements: List::new(),
+            decl_span: None,
+            is_public: true,
+            is_transparent_wrapper: false,
+            resource_discipline: ResourceDiscipline::Unknown,
+        };
+        metadata.types.insert(key.clone(), descriptor);
+        metadata.type_declaration_order.push(key);
+        metadata
+            .declaration_type_bindings
+            .entry(MEMBER_OWNER.into())
+            .or_default()
+            .insert("List".into(), binding.map(Text::from));
+    })
+}
+
+#[test]
+fn compact_fields_resolve_list_in_the_declaring_file() {
+    for input in [Input::LazyMetadata, Input::EagerMetadata] {
+        for (variant, constructor) in [(true, "Failure.Chain"), (false, "Failure")] {
+            let check = |imports: &str, expr: &str| {
+                let source = format!(
+                    "mount {MEMBER_OWNER}.Failure; {imports} fn probe() {{ let item={constructor} {{ chain:{expr} }}; }}"
+                );
+                let errors =
+                    member_errors(input, variant, Some("core.collections.list.List"), &source);
+                assert!(errors.is_empty(), "{input:?} {source}: {errors:?}");
+            };
+            check("mount core.collections.list.List;", r#"["A","B"]"#);
+            check("", "[]");
+            check("type List<T> is { item:T };", r#"["A"]"#);
+        }
+    }
+}
+
+#[test]
+fn compact_fields_check_each_element_and_never_adapt_a_fixed_array_variable() {
+    for input in [Input::LazyMetadata, Input::EagerMetadata] {
+        for (variant, constructor) in [(true, "Failure.Chain"), (false, "Failure")] {
+            for (value, needle) in [(r#"["A",true]"#, "Bool"), ("fixed", "[Text; 2]")] {
+                let source = format!(
+                    r#"mount {MEMBER_OWNER}.Failure; mount core.collections.list.List;
+                    fn probe() {{ let fixed:[Text;2]=["A","B"]; let item={constructor} {{ chain:{value} }}; }}"#
+                );
+                let errors =
+                    member_errors(input, variant, Some("core.collections.list.List"), &source);
+                assert!(
+                    errors
+                        .iter()
+                        .any(|message| message.contains("chain") && message.contains(needle)),
+                    "{input:?} {source}: {errors:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn the_importer_cannot_supply_a_missing_or_wrong_list_binding() {
+    let source = r#"mount core.events.failure.Failure; mount core.collections.list.List;
+        fn probe() { let item=Failure.Chain { chain:["A"] }; }"#;
+    for input in [Input::LazyMetadata, Input::EagerMetadata] {
+        for binding in [None, Some("foreign.collections.list.List")] {
+            let errors = member_errors(input, true, binding, source);
+            assert!(
+                errors
+                    .iter()
+                    .any(|message| message.contains("chain") && message.contains("[Text; 1]")),
+                "{input:?} {binding:?}: {errors:?}"
+            );
+        }
+    }
 }
