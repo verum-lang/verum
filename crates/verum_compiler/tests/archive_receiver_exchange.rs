@@ -570,6 +570,12 @@ fn archived_record_constructor_requires_a_paired_verified_body_on_every_path() {
             .collect();
         m.bind_runtime_archive(load);
         let errors = check_client(&metadata)(ARCHIVED_RECORD_CONSTRUCTION);
+        let callback = check_client(&metadata)(ARCHIVED_SCALAR_CONSTRUCTION);
+        if valid {
+            assert!(callback.is_empty(), "{callback:?}");
+        } else {
+            expect_unproved_callback(&callback);
+        }
         if valid {
             assert!(errors.is_empty(), "{errors:?}");
         } else {
@@ -583,4 +589,52 @@ fn archived_record_constructor_requires_a_paired_verified_body_on_every_path() {
             }
         }
     }
+}
+
+const ARCHIVED_SCALAR_CONSTRUCTION: &str = r#"
+    module consumer;
+    mount core.context.provider.Provider;
+    fn chain() {
+        let mut p = Provider.new(fn() -> Int { 5 });
+        let mut fm = p.flat_map(fn(x: Int) -> Provider<Int> { Provider.of(x + 100) });
+        assert_eq(fm.get(), 105);
+    }
+"#;
+
+fn expect_unproved_callback(errors: &List<Text>) {
+    assert!(
+        errors.iter().any(|error| error.starts_with("E400")
+            && error.contains("excludes {Async}")
+            && error.contains("Provider<Int>")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn archived_record_constructor_proves_only_the_selected_scalar_invocation() {
+    let metadata = verum_compiler::embedded_stdlib_metadata::get_runtime_metadata().unwrap();
+    let check = check_client(&metadata);
+    let errors = check(ARCHIVED_SCALAR_CONSTRUCTION);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let pending = ARCHIVED_SCALAR_CONSTRUCTION
+        .replace("fn chain()", "fn chain(work: async fn(Int) -> Int)")
+        .replace("x + 100", "work(x)");
+    expect_unproved_callback(&check(&pending));
+
+    let mut unpaired = (*metadata).clone();
+    unpaired.receiver_projection_members.clear();
+    expect_unproved_callback(&check_client(&std::sync::Arc::new(unpaired))(
+        ARCHIVED_SCALAR_CONSTRUCTION,
+    ));
+
+    let mut foreign = (*metadata).clone();
+    foreign
+        .functions
+        .get_mut(&Text::from("core.context.provider.Provider.of"))
+        .unwrap()
+        .origin_module_path = Some("other.provider".into());
+    expect_unproved_callback(&check_client(&std::sync::Arc::new(foreign))(
+        ARCHIVED_SCALAR_CONSTRUCTION,
+    ));
 }

@@ -1175,6 +1175,22 @@ impl TypeChecker {
             *properties = Some(known.clone());
         }
         let constructor = self.selected_archived_constructor(scheme, &target);
+        // A replayed constructor can still copy and retire its input on
+        // both return and unwind. Only a concrete scalar makes those steps
+        // closed. Check the enclosure again under this exact instantiation.
+        // Keep walking the argument expression for its own computations.
+        if let Some(value) = constructor.as_deref()
+            && let Type::Function { params, return_type, contexts: None, properties: None,
+                property_requirement: bound, .. } = &mut target
+            && *bound == PropertyRequirement::Unrestricted
+            && let [input] = params.as_slice()
+            && self.concrete_scalar(input).is_some()
+            && let Some((_, [payload])) = self.conversion_nominal_head(return_type)
+            && payload == input
+            && self.record_encloses_parameters(value, params, return_type, span)
+        {
+            *bound = PropertyRequirement::source_callable(false);
+        }
         self.type_registry.register_declared_static_target(span, target, scheme, constructor);
         if self.value_obligation_scope_depth != 0 && self.scalar_transfer_candidate(span) {
             self.source_type_registration.pending_scalar_calls.push(span);
