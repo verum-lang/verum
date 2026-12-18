@@ -3333,14 +3333,9 @@ impl Unifier {
             }
             return Err(TypeError::Mismatch {
                 expected: self.rigid_name(var),
-                // The found side is often the OTHER parameter, and it would
-                // render as `_` through the ordinary path — "expected `A`,
-                // found `_`" hides exactly the fact that makes the code
-                // wrong.
-                actual: match ty {
-                    Type::Var(other) => self.rigid_name(*other),
-                    other => other.diagnostic_text(),
-                },
+                // Preserve parameter names inside references and other
+                // compound types as well as at the root.
+                actual: self.diagnostic_type(ty),
                 span,
             });
             }

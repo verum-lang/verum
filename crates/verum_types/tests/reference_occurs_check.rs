@@ -123,6 +123,10 @@ fn distinct_reference_variables_can_still_acquire_a_concrete_element() {
 }
 
 fn source_errors(source: &str) -> List<Text> {
+    inspect_source(source, |_| {})
+}
+
+fn inspect_source(source: &str, inspect: impl FnOnce(&[&TypeError])) -> List<Text> {
     let module = FastParser::new()
         .parse_module_str(source, FileId::new(17))
         .expect("source grammar");
@@ -141,16 +145,12 @@ fn source_errors(source: &str) -> List<Text> {
         });
     }
     errors.extend(checker.take_deferred_errors());
-    let mut messages: List<Text> = errors
+    let typed: List<_> = errors.iter().chain(checker.diagnostic_sources()).collect();
+    inspect(typed.as_slice());
+    let mut messages: List<Text> = typed
         .iter()
         .map(|error| error.to_diagnostic().message().into())
         .collect();
-    messages.extend(
-        checker
-            .diagnostic_sources()
-            .iter()
-            .map(|error| error.to_diagnostic().message().into()),
-    );
     messages.extend(
         checker
             .diagnostics()
@@ -172,25 +172,88 @@ fn source_shadowing_borrows_the_previous_binding() {
 
 #[test]
 fn a_generic_method_cannot_turn_its_value_parameter_into_a_reference() {
-    let errors = source_errors(
-        r#"
+    let template = r#"
         type Holder<T> is { item: T };
         implement<T> Holder<T> {
             fn accept(&self, value: T) {}
             fn invalid(&self, value: T) { self.accept(&value); }
         }
-    "#,
-    );
-    assert!(
-        errors.iter().any(|message| message.contains("Infinite type:")),
-        "the invalid call must retain its type equation: {errors:?}"
-    );
-    assert!(
-        !errors
-            .iter()
-            .any(|message| message.contains("no method named")),
-        "the declared method is available; its argument is invalid: {errors:?}"
-    );
+    "#;
+    // The implementation parameter is already rigid here. The argument
+    // violates the declared type without creating an inference equation.
+    for (parameter, method) in [("T", "accept"), ("Item", "consume")] {
+        let source = template.replace('T', parameter).replace("accept", method);
+        let call = format!("self.{method}(&value)");
+        let start = source.find(&call).unwrap() + call.find('&').unwrap();
+        let argument = Span::new(
+            start as u32,
+            (start + "&value".len()) as u32,
+            FileId::new(17),
+        );
+        let messages = inspect_source(&source, |errors| {
+            let [error] = errors else {
+                panic!("{source}: {errors:?}");
+            };
+            let TypeError::Mismatch {
+                expected,
+                actual,
+                span,
+            } = error
+            else {
+                panic!("{source}: {error:?}");
+            };
+            assert_eq!(expected.as_str(), parameter);
+            assert_eq!(actual.as_str(), format!("&{parameter}"));
+            assert_eq!(*span, argument);
+            assert_eq!(error.to_diagnostic().code(), Some("E400"));
+        });
+        assert!(
+            messages.iter().all(|msg| msg.as_str()
+                == format!("Type mismatch: expected '{parameter}', found '&{parameter}'")),
+            "{messages:?}"
+        );
+        let owned = source.replace("(&value)", "(value)");
+        let errors = source_errors(&owned);
+        assert!(errors.is_empty(), "{owned}: {errors:?}");
+    }
+}
+
+#[test]
+fn a_reference_names_its_own_parameter_in_a_rigid_mismatch() {
+    let mut unifier = Unifier::new();
+    let expected = TypeVar::fresh();
+    let referent = TypeVar::fresh();
+    unifier.enter_rigid_scope([
+        (expected, "Output".into(), false, None),
+        (referent, "Input".into(), false, None),
+    ]);
+    let previous = unifier.save_substitution();
+    let site = Span::new(12, 18, FileId::new(5));
+    for (tier, prefix) in [
+        (Tier::Managed, "&"),
+        (Tier::Checked, "&checked "),
+        (Tier::Unsafe, "&unsafe "),
+    ] {
+        for mutable in [false, true] {
+            let borrowed = reference(tier, mutable, Type::Var(referent));
+            let error = unifier
+                .unify(&Type::Var(expected), &borrowed, site)
+                .expect_err("rigid parameters cannot be solved as references");
+            let TypeError::Mismatch {
+                expected,
+                actual,
+                span,
+            } = error
+            else {
+                panic!("{error:?}");
+            };
+            let qualifier = if mutable { "mut " } else { "" };
+            assert_eq!(expected.as_str(), "Output");
+            assert_eq!(actual.as_str(), format!("{prefix}{qualifier}Input"));
+            assert_eq!(span, site);
+            assert_eq!(unifier.get_substitution(), &previous);
+        }
+    }
 }
 
 #[test]
