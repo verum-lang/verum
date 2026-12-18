@@ -12,7 +12,8 @@ const POLYMORPHIC: &str = "public fn retain<universe u>(value: Type(u)) -> Type(
 fn scan(source: &str, metadata: &mut CoreMetadata) -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;
     std::fs::write(directory.path().join("universe_fixture.vr"), source)?;
-    super::inject_declared_module_free_fn_keys(metadata, directory.path(), false)
+    let target = super::Session::new(super::CompilerOptions::default()).target_config().clone();
+    super::inject_declared_module_bindings(metadata, directory.path(), &target, false)
 }
 
 fn cached(function: Option<&str>, ty: Option<&str>) -> crate::core_cache::CachedCoreMetadata {
@@ -512,4 +513,117 @@ fn frozen_stdlib_sidecars_pass_source_validation() {
         .expect("explicit freshly baked stdlib archive required"));
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../core");
     super::regenerate_stdlib_sidecars(&archive, &root, true).unwrap();
+}
+
+#[test]
+fn checked_counts_follow_real_io_module_owners_on_each_target() {
+    let directory = tempfile::tempdir().unwrap();
+    let core = directory.path();
+    std::fs::write(
+        core.join("mod.vr"),
+        "module core; public module sys; public module io;",
+    )
+    .unwrap();
+    for (path, source) in [
+        ("sys/mod.vr", include_str!("../../../../core/sys/mod.vr")),
+        (
+            "sys/linux/io.vr",
+            include_str!("../../../../core/sys/linux/io.vr"),
+        ),
+        (
+            "sys/windows/io.vr",
+            include_str!("../../../../core/sys/windows/io.vr"),
+        ),
+        ("io/fs.vr", include_str!("../../../../core/io/fs.vr")),
+    ] {
+        let file = core.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, source).unwrap();
+    }
+    for (triple, epoll, events) in [
+        ("aarch64-apple-darwin", None, None),
+        ("x86_64-unknown-linux-gnu", Some(1), None),
+        ("x86_64-pc-windows-msvc", None, Some(256)),
+    ] {
+        let target = verum_ast::cfg::TargetConfig::for_target(triple);
+        let mut metadata = CoreMetadata::default();
+        super::inject_declared_module_bindings(&mut metadata, core, &target, false).unwrap();
+        let count = |key: &str| {
+            metadata
+                .count_constants
+                .get(&verum_common::Text::from(key))
+                .copied()
+        };
+        assert_eq!(
+            count("core.io.fs.READDIR_BUFFER_SIZE"),
+            Some(4096),
+            "{triple}"
+        );
+        assert_eq!(count("core.sys.linux.io.EPOLL_CTL_ADD"), epoll, "{triple}");
+        assert_eq!(count("core.sys.windows.io.MAX_EVENTS"), events, "{triple}");
+    }
+}
+
+#[test]
+fn checked_counts_and_executable_blocks_agree_when_the_target_changes() {
+    use std::sync::Arc;
+    use verum_vbc::{
+        deserialize::deserialize_module, interpreter::Interpreter, serialize::serialize_module,
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let core = directory.path();
+    let probe = r#"
+        module core.sizes;
+        @cfg(target_os = "linux") const WIDTH: Int = 3;
+        @cfg(target_os = "windows") const WIDTH: Int = 9;
+        const EXTENT: Int = WIDTH + 1;
+        public fn selected() -> Int {
+            @cfg(target_os = "linux") { return 4; }
+            @cfg(target_os = "windows") { return 10; }
+            0
+        }
+    "#;
+    let parsed = Parser::new(probe).parse_module().unwrap();
+    std::fs::write(core.join("sizes.vr"), probe).unwrap();
+    std::fs::write(
+        core.join("windows.vr"),
+        r#"@cfg(target_os = "windows") module core.windows; const SIZE: Int = 17;"#,
+    )
+    .unwrap();
+    std::fs::write(
+        core.join("mod.vr"),
+        r#"module core; @cfg(target_os = "macos") public module excluded;"#,
+    )
+    .unwrap();
+    std::fs::create_dir(core.join("excluded")).unwrap();
+    std::fs::write(core.join("excluded/unreadable.vr"), "fn broken(").unwrap();
+    for (triple, extent, windows) in [
+        ("x86_64-unknown-linux-gnu", 4, None),
+        ("x86_64-pc-windows-msvc", 10, Some(17)),
+    ] {
+        let target = verum_ast::cfg::TargetConfig::for_target(triple);
+        let mut metadata = CoreMetadata::default();
+        super::inject_declared_module_bindings(&mut metadata, core, &target, false).unwrap();
+        let count = |key: &str| {
+            metadata
+                .count_constants
+                .get(&verum_common::Text::from(key))
+                .copied()
+        };
+        assert_eq!(count("core.windows.SIZE"), windows, "{triple}");
+        assert_eq!(count("core.sizes.EXTENT"), Some(extent), "{triple}");
+        let config = CodegenConfig::new("core.sizes")
+            .with_target(target)
+            .with_validation();
+        let compiled = VbcCodegen::with_config(config)
+            .compile_module(&parsed)
+            .unwrap();
+        let module = deserialize_module(&serialize_module(&compiled).unwrap()).unwrap();
+        let entry = module.find_function_by_name("core.sizes.selected").unwrap();
+        let actual = Interpreter::new(Arc::new(module))
+            .execute_function(entry)
+            .unwrap();
+        assert_eq!(actual.try_as_i64(), Some(extent), "{triple}");
+    }
 }

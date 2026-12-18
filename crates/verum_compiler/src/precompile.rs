@@ -389,8 +389,8 @@ pub fn build_core_metadata_for_archive(
         // walk re-registers every public top-level free fn under its
         // file-declared dotted module key, rebuilding the descriptor
         // from the AST so collision-dropped functions are recovered.
-        inject_declared_module_free_fn_keys(&mut metadata, root, verbose)?;
-        scan_count_constants(&mut metadata, root, verbose)?;
+        let target = Session::new(CompilerOptions::default()).target_config().clone();
+        inject_declared_module_bindings(&mut metadata, root, &target, verbose)?;
 
         // **Audit-driven fundamental fix (Task #44)** — capture
         // `extends` clause from every protocol declaration so
@@ -2913,6 +2913,10 @@ fn find_workspace_root(start: &Path) -> Result<PathBuf> {
     }
 }
 
+/// Publish statics, checked array extents and function signatures from
+/// the same target-selected source graph. A declaration in an excluded
+/// directory must never supply an extent to an archived signature.
+///
 /// Register every PUBLIC top-level free function under its
 /// FILE-declared dotted module key
 /// (`core.time.duration_parse.parse`), rebuilding the descriptor
@@ -2932,9 +2936,10 @@ fn find_workspace_root(start: &Path) -> Result<PathBuf> {
 /// degrade to their head name (same contract as the archive's
 /// `__opaque_type_N` precedent).  First-wins: existing keys are
 /// never overwritten.
-fn inject_declared_module_free_fn_keys(
+fn inject_declared_module_bindings(
     metadata: &mut verum_types::core_metadata::CoreMetadata,
     root: &Path,
+    target: &verum_ast::cfg::TargetConfig,
     verbose: bool,
 ) -> Result<()> {
     /// BAKED-DEFAULT-ARG-1: render a default-value expression as
@@ -3138,36 +3143,18 @@ fn inject_declared_module_free_fn_keys(
             }
             let content = std::fs::read_to_string(&path).with_context(|| format!("read signature source {}", path.display()))?;
             let source_module = crate::stdlib_index::file_path_to_module_path(&rel_str);
+            let module = verum_fast_parser::Parser::new(&content)
+                .parse_module()
+                .map_err(|error| anyhow::anyhow!("cannot parse signature source {}: {error:?}", path.display()))?;
             if stem != "mod"
-                && !crate::module_utils::source_module_selection(&content, &source_module, target)
-                    .map_err(|error| anyhow::anyhow!("{error}"))?
+                && !cfg_evaluator.source_module_selection(&module, &source_module)
+                    .map_err(|span| anyhow::anyhow!("invalid @cfg on module declaration in {source_module} at {span:?}"))?
                     .include
             {
                 continue;
             }
-            // Quick filter: no public fn and no public static, nothing to do.
-            //
-            // `public static` was added to the filter, not just to the item
-            // loop below, because the filter is what decides whether the
-            // file is PARSED at all — a file exporting only statics would
-            // never reach the walk (T1088). No such file exists in core/
-            // today (measured: every carrier of a `public static` also has
-            // between 10 and 29 `public fn`), so this half is currently
-            // inert; it is here so the pass does not depend on that
-            // remaining true.
-            //
-            // The filter's other failure — matching `public fn` inside a
-            // string or a comment, and so parsing a file with no public
-            // functions at all — is a defect in the opposite direction and
-            // belongs to the bake-gap audit (T0640), not here.
-            if !content.contains("public ")
-                || (!content.contains("fn ") && !content.contains("static "))
-            {
-                continue;
-            }
-            let mut parser = verum_fast_parser::Parser::new(&content);
-            let module = parser.parse_module().map_err(|error| anyhow::anyhow!("cannot parse signature source {}: {error:?}", path.display()))?;
 
+            publish_count_constants(metadata, &module.items, &source_module, &cfg_evaluator)?;
             for item in &module.items {
                 if !cfg_evaluator.should_include_item(item) {
                     continue;
@@ -3369,22 +3356,22 @@ fn inject_declared_module_free_fn_keys(
     }
 
     let mut injected: usize = 0;
-    let target = Session::new(CompilerOptions::default()).target_config().clone();
     let runtime_gates = crate::module_utils::runtime_gated_modules(root);
     visit_dir(
         root,
         root,
         "",
         crate::module_utils::SourceModuleSelection::unrestricted(),
-        &target,
+        target,
         &runtime_gates,
         metadata,
         &mut injected,
     )?;
     if verbose {
         eprintln!(
-            "verum stdlib precompile: injected {} file-module-qualified free-fn keys",
-            injected
+            "verum stdlib precompile: injected {} file-module-qualified free-fn keys, published {} checked module constants",
+            injected,
+            metadata.count_constants.len()
         );
     }
     Ok(())
@@ -3638,64 +3625,35 @@ mod reexport_tests;
 /// Archived declarations may spell array extents with them, and the archive
 /// does not ship their source. Only constants the checked scalar evaluator
 /// resolves for the bake's target configuration are recorded.
-fn scan_count_constants(
+fn publish_count_constants(
     metadata: &mut verum_types::core_metadata::CoreMetadata,
-    root: &Path,
-    verbose: bool,
+    items: &[verum_ast::Item],
+    owner: &str,
+    cfg: &verum_ast::cfg::CfgEvaluator,
 ) -> Result<()> {
-    let target = Session::new(CompilerOptions::default()).target_config().clone();
-    let cfg = verum_ast::cfg::CfgEvaluator::with_config(target);
-    let mut pending = vec![root.to_path_buf()];
-    let mut published = 0usize;
-    while let Some(dir) = pending.pop() {
-        for entry in std::fs::read_dir(&dir).with_context(|| format!("read constant source directory {}", dir.display()))? {
-            let path = entry?.path();
-            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-            if name.starts_with('.') || name.starts_with('_') || name == "target" {
-                continue;
-            }
-            if path.is_dir() {
-                pending.push(path);
-                continue;
-            }
-            if path.extension().and_then(|s| s.to_str()) != Some("vr") {
-                continue;
-            }
-            let content = std::fs::read_to_string(&path)
-                .with_context(|| format!("read constant source {}", path.display()))?;
-            if !content.contains("const ") {
-                continue;
-            }
-            let Ok(module) = verum_fast_parser::Parser::new(&content).parse_module() else { continue };
-            let Ok(rel) = path.strip_prefix(root) else { continue };
-            let owner = crate::stdlib_index::file_path_to_module_path(&rel.to_string_lossy().replace('\\', "/"));
-            let mut evaluator = verum_types::const_eval::ConstEvaluator::new();
-            evaluator.declare_count_file_selected(&module.items, &owner, &cfg);
-            for item in &module.items {
-                if !cfg.should_include_item(item) {
-                    continue;
-                }
-                let verum_ast::ItemKind::Const(declaration) = &item.kind else { continue };
-                if !declaration.generics.is_empty() {
-                    continue;
-                }
-                let span = declaration.name.span;
-                let leaf = verum_ast::Expr::new(
-                    verum_ast::ExprKind::Path(verum_ast::ty::Path::single(declaration.name.clone())),
-                    span,
-                );
-                if let Ok(value) = evaluator.eval_array_count(&leaf, &owner) {
-                    metadata.count_constants.insert(
-                        verum_common::qualified_name::qualify_module_name(&owner, &declaration.name.name),
-                        value,
-                    );
-                    published += 1;
-                }
-            }
-        }
+    if !items.iter().any(|item| matches!(item.kind, verum_ast::ItemKind::Const(_))) {
+        return Ok(());
     }
-    if verbose {
-        eprintln!("verum stdlib precompile: published {published} checked module constants");
+    let mut evaluator = verum_types::const_eval::ConstEvaluator::new();
+    evaluator.declare_count_file_selected(items, owner, cfg);
+    for item in items {
+        let verum_ast::ItemKind::Const(declaration) = &item.kind else { continue };
+        if !declaration.generics.is_empty() || !cfg.should_include_item(item) {
+            continue;
+        }
+        let leaf = verum_ast::Expr::new(
+            verum_ast::ExprKind::Path(verum_ast::ty::Path::single(declaration.name.clone())),
+            declaration.name.span,
+        );
+        if let Ok(value) = evaluator.eval_array_count(&leaf, owner) {
+            let key = verum_common::qualified_name::qualify_module_name(owner, &declaration.name.name);
+            if let Some(previous) = metadata.count_constants.get(&key)
+                && *previous != value
+            {
+                anyhow::bail!("conflicting checked module constants for {key}: {previous} and {value}");
+            }
+            metadata.count_constants.insert(key, value);
+        }
     }
     Ok(())
 }
