@@ -532,6 +532,10 @@ impl TypeChecker {
                     | Type::Ownership { inner, .. },
                     to,
                 ) => {
+                    if !in_signature && let Some((_, _, tier)) = actual.reference_parts() {
+                        let pointee = self.value_conversion_head(inner, false);
+                        self.checked_integer_read(&pointee, to, tier, span)?;
+                    }
                     self.check_resource_copy(to, span)?;
                     self.check_value_conversion_inner(inner, to, span, visited, in_signature)?;
                 }

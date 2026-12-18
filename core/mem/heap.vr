@@ -77,7 +77,7 @@ mount super.epoch.{GLOBAL_EPOCH};
 
 mount sys.common.{get_thread_id, random_bytes};
 
-mount core.intrinsics.memory.{ptr_read, ptr_write};
+mount core.intrinsics.memory.{ptr_offset_mut, ptr_read, ptr_write};
 mount core.intrinsics.runtime.mem_raw.{memset_addr};
 mount core.intrinsics.atomic.{
     atomic_load_u8, atomic_fetch_add_u8,
@@ -611,6 +611,15 @@ implement LocalHeap {
     /// Fast path allocation for small sizes (~7-15 instructions)
     @inline
     public fn alloc_fast(&mut self, size: Int) -> Maybe<&unsafe Byte> {
+        match self.reserve_fast(size) {
+            Maybe.Some(block) => Maybe.Some(block as &unsafe Byte),
+            Maybe.None => Maybe.None,
+        }
+    }
+
+    // The reservation paths own a fresh block until initialization ends.
+    @inline
+    fn reserve_fast(&mut self, size: Int) -> Maybe<*mut Byte> {
         if size <= 0 || size > (DIRECT_LOOKUP_SIZE - 1) * 8 { return Maybe.None; }
         // Convert to word count
         let wsize = (size + 7) / 8;
@@ -629,7 +638,14 @@ implement LocalHeap {
 
     /// Generic allocation (slow path)
     public fn alloc_generic(&mut self, size: Int) -> Result<&unsafe Byte, HeapError> {
+        let block = self.reserve_generic(size)?;
+        Result.Ok(block as &unsafe Byte)
+    }
+
+    fn reserve_generic(&mut self, size: Int) -> Result<*mut Byte, HeapError> {
         if size <= 0 { return Result.Err(HeapError.InvalidSize { size: size }); }
+        // Reject impossible requests before size_to_bin rounds up to a word.
+        if size > SEGMENT_SIZE - SLICE_SIZE { return Result.Err(HeapError.OutOfMemory); }
         let bin = size_to_bin(size);
 
         if bin >= BIN_HUGE {
@@ -642,7 +658,7 @@ implement LocalHeap {
 
     /// Both lookup paths transfer a newly full page out of its size-class queue.
     @inline
-    fn allocate_from_page(&mut self, address: *mut HeapPageHeader) -> Maybe<&unsafe Byte> {
+    fn allocate_from_page(&mut self, address: *mut HeapPageHeader) -> Maybe<*mut Byte> {
         if let Maybe.Some(block) = unsafe { HeapPageHeader.alloc_block(address) } {
             let size = unsafe { (*address).block_size } as UInt64;
             self.stats.alloc_count = self.stats.alloc_count + 1;
@@ -652,7 +668,7 @@ implement LocalHeap {
             if unsafe { HeapPageHeader.is_full(address) } {
                 self.move_to_full_queue(address);
             }
-            return Maybe.Some(block as &unsafe Byte);
+            return Maybe.Some(block);
         }
         Maybe.None
     }
@@ -660,21 +676,27 @@ implement LocalHeap {
     /// Combined fast + slow path allocation
     @inline
     public fn alloc(&mut self, size: Int) -> Result<&unsafe Byte, HeapError> {
-        // Try fast path first
-        if let Maybe.Some(block) = self.alloc_fast(size) {
-            return Result.Ok(block);
-        }
-
-        // Fall back to generic path
-        self.alloc_generic(size)
+        self.allocate(size, false)
     }
 
     /// Allocate zeroed memory
     @inline
     public fn alloc_zeroed(&mut self, size: Int) -> Result<&unsafe Byte, HeapError> {
-        let ptr = self.alloc(size)?;
-        memset_addr(ptr, 0 as Byte, size);
-        Result.Ok(ptr)
+        self.allocate(size, true)
+    }
+
+    @inline
+    fn allocate(&mut self, size: Int, zeroed: Bool) -> Result<&unsafe Byte, HeapError> {
+        let block = match self.reserve_fast(size) {
+            Maybe.Some(address) => address,
+            Maybe.None => self.reserve_generic(size)?,
+        };
+        // Both paths reserved at least size bytes. Publish a shared
+        // address only after the caller's requested bytes are initialized.
+        if zeroed {
+            unsafe { memset_addr(block as &unsafe mut Byte, 0, size); }
+        }
+        Result.Ok(block as &unsafe Byte)
     }
 
     /// Find a page with free blocks or create a new one
@@ -803,8 +825,7 @@ implement LocalHeap {
 
     /// Reserve a fresh, dedicated segment. An abandoned segment can still hold
     /// live user blocks and cannot back a new huge allocation.
-    fn alloc_huge(&mut self, size: Int) -> Result<&unsafe Byte, HeapError> {
-        if size > SEGMENT_SIZE - SLICE_SIZE { return Result.Err(HeapError.OutOfMemory); }
+    fn alloc_huge(&mut self, size: Int) -> Result<*mut Byte, HeapError> {
         let segment = new_segment(self.thread_id, SEGMENT_HUGE)?;
 
         // Add to segment list
@@ -813,8 +834,9 @@ implement LocalHeap {
         self.segments = mapped;
         self.stats.segments_owned = self.stats.segments_owned + 1;
 
-        // User data starts after segment header
-        let ptr = segment.slice_ptr(1);  // Skip header slice
+        // The entire data area of this fresh, dedicated mapping belongs
+        // to this allocation. The first slice contains its header.
+        let ptr = unsafe { ptr_offset_mut(mapped as *mut Byte, SLICE_SIZE as ISize) };
 
         self.stats.alloc_count = self.stats.alloc_count + 1;
         self.stats.bytes_allocated = self.stats.bytes_allocated + size as UInt64;

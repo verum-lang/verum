@@ -793,3 +793,354 @@ fn earlier_generic_argument_does_not_observe_an_independent_match_subject() {
         }
     }
 }
+
+#[test]
+fn an_inferred_sum_reads_the_borrow_once_before_the_caller_writes_again() {
+    run(r#"
+        type Output is Value(Int) | Empty;
+        fn read(item: Output) -> Int {
+            match item { Output.Value(n) => n, Output.Empty => 0 }
+        }
+        fn take(x: &mut Int) -> Int {
+            let first = Output.Value(x);
+            *x = 42;
+            read(first) + read(Output.Value(x))
+        }
+        fn probe() -> Int { let mut n=31; take(&mut n) }
+    "#);
+}
+
+#[test]
+fn a_match_binding_supplies_the_new_sum_independently_of_its_consumer() {
+    run(r#"
+        type Input is Single(Int) | Absent;
+        type Output is Value(Int) | Empty;
+        fn read(item: Output) -> Int {
+            match item { Output.Value(n) => n, Output.Empty => 0 }
+        }
+        fn take(input: &mut Input) -> Int {
+            match input {
+                Input.Single(x) => {
+                    let first = Output.Value((x));
+                    *x = 42;
+                    read(first) + read(Output.Value(x))
+                }
+                Input.Absent => 0,
+            }
+        }
+        fn probe() -> Int { let mut n=Input.Single(31); take(&mut n) }
+    "#);
+}
+
+#[test]
+fn an_open_sum_parameter_can_itself_be_an_exclusive_reference() {
+    run(r#"
+        type Observation<T> is Loan(T) | Absent;
+        fn update(item: Observation<&mut Int>) -> Int {
+            match item {
+                Observation.Loan(x) => { *x=73; *x },
+                Observation.Absent => 0,
+            }
+        }
+        fn take(x: &mut Int) -> Int {
+            let loan = Observation.Loan(x);
+            update(loan) + 0
+        }
+        fn probe() -> Int { let mut n=31; let _=take(&mut n); n }
+    "#);
+}
+
+#[test]
+fn a_later_consumer_cannot_authorize_a_wrong_or_exclusive_pointee() {
+    for (payload, source, expected) in [
+        ("Int", "Bool", "cannot implicitly store borrowed Bool as Int"),
+        ("Ticket", "Ticket", "exclusive borrowed owner"),
+    ] {
+        let input = format!(r#"
+            type affine Ticket is {{ value: Int }};
+            type Output is Value({payload}) | Empty;
+            fn read(item: Output) -> Int {{ 0 }}
+            fn take(x: &mut {source}) -> Int {{
+                let first = Output.Value(x);
+                read(first) + 1
+            }}
+        "#);
+        for unit in [false, true] {
+            let error = compile(&input, unit).expect_err("invalid borrowed payload");
+            assert!(error.to_string().contains(expected), "unit={unit}: {error}");
+        }
+    }
+}
+
+#[test]
+fn a_widened_borrow_is_loaded_before_the_sum_outlives_the_call() {
+    run(r#"
+        type Output is Value(Int) | Empty;
+        fn take(x: &mut UInt32) -> Output { Output.Value(x) }
+        fn read(item: Output) -> Int {
+            match item { Output.Value(n) => n, Output.Empty => 0 }
+        }
+        fn snapshot(x: &mut UInt32) -> Int {
+            let local = Output.Value(x);
+            read(local) + 0
+        }
+        fn probe() -> Int {
+            let mut n=31_u32;
+            let first=take(&mut n);
+            n=42_u32;
+            read(first) + snapshot(&mut n)
+        }
+    "#);
+}
+
+#[test]
+fn assigning_a_borrow_reads_the_declared_integer_width_and_sign() {
+    run(r#"
+        fn unsigned(x: &mut UInt32) -> Int {
+            let mut saved:Int=0;
+            saved=x;
+            saved
+        }
+        fn signed(x: &mut Int32) -> Int {
+            let mut saved:Int=0;
+            saved=x;
+            saved
+        }
+        fn probe() -> Int {
+            let mut high=4294967295_u32;
+            let mut low= -41_i32;
+            let a=unsigned(&mut high);
+            let b=signed(&mut low);
+            high=42_u32;
+            low=1_i32;
+            if a==4294967295 && b== -41 { 73 } else { 0 }
+        }
+    "#);
+}
+
+#[test]
+fn invalid_borrowed_scalar_stores_fail_even_when_unused() {
+    for (source, target) in [("Bool", "Int"), ("Int", "UInt32"), ("UInt64", "Int")] {
+        for body in [
+            "let first=Output.Value(x);".to_owned(),
+            format!("let mut saved:{target}=0; saved=x;"),
+        ] {
+            let input = format!(
+                "type Output is Value({target}) | Empty; fn take(x:&mut {source}) {{ {body} }}"
+            );
+            for unit in [false, true] {
+                let error = compile(&input, unit).expect_err("invalid borrowed scalar");
+                assert!(error.to_string().contains("cannot implicitly store borrowed"), "{input}: {error}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_typed_local_or_call_takes_a_snapshot_of_a_borrowed_scalar() {
+    for ty in ["Int", "UInt32"] {
+        for body in ["let saved:Int=x; saved", "identity(x)"] {
+            run(&format!(r#"
+                fn identity(n:Int) -> Int {{ n }}
+                fn take(x:&mut {ty}) -> Int {{ {body} }}
+                fn probe() -> Int {{
+                    let mut n:{ty}=31;
+                    let first=take(&mut n);
+                    n=42;
+                    first + take(&mut n)
+                }}
+            "#));
+        }
+    }
+}
+
+#[test]
+fn an_explicit_or_shorthand_scalar_field_owns_its_snapshot() {
+    for ty in ["Int", "UInt32"] {
+        for member in ["value: value", "value"] {
+            run(&format!(r#"
+                type Slot is {{ value:Int }};
+                fn take(value:&mut {ty}) -> Slot {{ Slot {{ {member} }} }}
+                fn read(item:Slot) -> Int {{ item.value }}
+                fn snapshot(value:&mut {ty}) -> Int {{
+                    let local=Slot {{ {member} }};
+                    read(local) + 0
+                }}
+                fn probe() -> Int {{
+                    let mut n:{ty}=31;
+                    let first=take(&mut n);
+                    n=42;
+                    first.value + snapshot(&mut n)
+                }}
+            "#));
+        }
+    }
+}
+
+#[test]
+fn inferred_locals_and_reference_fields_keep_their_original_grant() {
+    run(r#"
+        type Slot<T> is { value:T };
+        fn write(x:&mut Int) {
+            let value=x;
+            let slot=Slot { value };
+            *slot.value=73;
+        }
+        fn probe() -> Int { let mut n=31; write(&mut n); n }
+    "#);
+}
+
+#[test]
+fn mismatched_borrows_are_rejected_at_scalar_destinations() {
+    for body in ["let saved:Int=x;", "let saved=Slot{value:x};", "read(x);"] {
+        let input = format!(
+            "type Slot is {{ value:Int }}; fn read(x:Int) {{}} fn invalid(x:&mut Bool) {{ {body} }}"
+        );
+        for unit in [false, true] {
+            let error = compile(&input, unit).expect_err("incompatible scalar borrow");
+            assert!(error.to_string().contains("cannot implicitly store borrowed Bool as Int"), "{body}: {error}");
+        }
+    }
+}
+
+#[test]
+fn scalar_borrow_conversions_follow_the_full_declared_range() {
+    use verum_vbc::{TypeId, TypeRef};
+    for (source, destination, allowed) in [
+        (TypeId::I32, TypeId::INT, true),
+        (TypeId::U32, TypeId::INT, true),
+        (TypeId::INT, TypeId::U32, false),
+        (TypeId::U64, TypeId::INT, false),
+        (TypeId::BOOL, TypeId::INT, false),
+        (TypeId::I128, TypeId::INT, false),
+        (TypeId::U128, TypeId::INT, false),
+        (TypeId::INT, TypeId::I128, false),
+        (TypeId::U32, TypeId::U128, false),
+        (TypeId::PTR, TypeId::INT, false),
+    ] {
+        assert_eq!(
+            TypeRef::Concrete(source).lossless_integer_read_into(&TypeRef::Concrete(destination)),
+            allowed,
+            "{source:?} -> {destination:?}"
+        );
+    }
+}
+
+#[test]
+fn integer_memory_operands_see_the_address_of_each_unsafe_byte_reference() {
+    use verum_vbc::{Instruction as I, bytecode::decode_instructions};
+    for operation in ["memcpy", "memmove", "memset", "memcmp"] {
+        let permission = if operation == "memcmp" { "" } else { "mut " };
+        let fill = operation == "memset";
+        let caller = |explicit| {
+            let (dst, src) = if explicit {
+                ("dst as Int", "src as Int")
+            } else {
+                ("dst", "src")
+            };
+            let second = if fill { "19" } else { src };
+            format!(
+                r#"@intrinsic("{operation}") fn transfer(a:Int, b:Int, n:Int)->Int {{ a }}
+                unsafe fn caller(dst:&unsafe {permission}Byte, src:&unsafe Byte)->Int {{
+                    transfer({dst}, {second}, 7)
+                }}"#
+            )
+        };
+        let body = |module: &VbcModule| {
+            verum_vbc::validate::validate_module(module).unwrap();
+            let id = module.find_function_by_name("payload.caller").unwrap();
+            let function = module.get_function(id).unwrap();
+            let start = function.bytecode_offset as usize;
+            decode_instructions(&module.bytecode[start..start + function.bytecode_length as usize])
+                .unwrap()
+        };
+        for unit in [false, true] {
+            let expected = body(&compile(&caller(true), unit).unwrap());
+            assert_eq!(
+                expected
+                    .iter()
+                    .filter(|op| matches!(op, I::CvtToI { .. }))
+                    .count(),
+                if fill { 1 } else { 2 }
+            );
+            assert!(expected.iter().any(|op| matches!(op, I::Call { .. })));
+            let module = compile(&caller(false), unit).unwrap();
+            let wire = verum_vbc::serialize::serialize_module(&module).unwrap();
+            let decoded = verum_vbc::deserialize::deserialize_module_validated(&wire).unwrap();
+            for image in [&module, &decoded] {
+                assert_eq!(body(image), expected, "{operation}, unit={unit}");
+            }
+        }
+    }
+}
+
+#[test]
+fn byte_address_access_requires_the_selected_operation_slot_and_permission() {
+    for (attribute, signature, operands, reason) in [
+        (
+            "",
+            "p:&unsafe mut Byte",
+            "p,0,1",
+            "cannot implicitly store borrowed",
+        ),
+        (
+            "memcpy",
+            "p:&unsafe Byte",
+            "p,0,1",
+            "a byte address requires",
+        ),
+        (
+            "memmove",
+            "p:&unsafe mut UInt32",
+            "p,0,1",
+            "a byte address requires",
+        ),
+        ("memset", "p:&mut Byte", "p,0,1", "a byte address requires"),
+        (
+            "memcpy",
+            "p:&unsafe Byte",
+            "0,0,p",
+            "cannot implicitly store borrowed",
+        ),
+        (
+            "memset",
+            "p:&unsafe Byte",
+            "0,p,1",
+            "cannot implicitly store borrowed",
+        ),
+    ] {
+        let annotation = if attribute.is_empty() {
+            "".to_owned()
+        } else {
+            format!(r#"@intrinsic("{attribute}")"#)
+        };
+        let input = format!(
+            "{annotation} fn memcpy_addr(a:Int,b:Int,n:Int)->Int {{ a }}
+                    unsafe fn caller({signature})->Int {{ memcpy_addr({operands}) }}"
+        );
+        for unit in [false, true] {
+            let error = compile(&input, unit).expect_err("invalid byte address or scalar value");
+            assert!(
+                error.to_string().contains(reason),
+                "{input}, unit={unit}: {error}"
+            );
+        }
+    }
+}
+
+#[test]
+fn generic_or_reordered_forwarding_cannot_supply_byte_address_permissions() {
+    for (declaration, call) in [
+        (r#"@intrinsic("memcpy") fn proxy<T>(a:Int,b:Int,n:Int)->Int { a }"#, "proxy<Int>"),
+        (r#"fn proxy(a:Int,b:Int,n:Int)->Int { @intrinsic("memcmp",b,a,n) }"#, "proxy"),
+    ] {
+        let source = |value| format!(
+            "{declaration} unsafe fn caller(p:&unsafe mut Byte)->Int {{ {call}({value},0,1) }}"
+        );
+        for unit in [false, true] {
+            compile(&source("p as Int"), unit).expect("explicit address");
+            let error = compile(&source("p"), unit).expect_err("ordinary integer argument");
+            assert!(error.to_string().contains("cannot implicitly store borrowed"), "{error}");
+        }
+    }
+}

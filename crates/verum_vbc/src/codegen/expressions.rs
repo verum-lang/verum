@@ -4397,7 +4397,7 @@ impl VbcCodegen {
         let inferred_variant = Self::named_place_binding(target)
             .and_then(|name| self.ctx.lookup_var(name))
             .is_some_and(|local| local.inferred_variant);
-        let copied_pointee = self.stored_pointee(destination_declaration.as_ref(), value)
+        let copied_pointee = self.stored_pointee(destination_declaration.as_ref(), value)?
             .filter(|ty| !ty.is_generic()
                 && self.value_resource_discipline(ty) != verum_common::ResourceDiscipline::Unknown);
         let copy_start = self.ctx.instructions.len();
@@ -11300,16 +11300,20 @@ impl VbcCodegen {
         Ok(Some(result))
     }
 
-    /// A reference can supply a value when its retained pointee is exactly the
-    /// selected destination. An unconstrained type parameter can itself hold a reference.
+    /// Decide before emitting the store. An unbound parameter can hold the
+    /// reference itself. A concrete scalar slot cannot hold its address.
     fn stored_pointee(
         &self, destination: Option<&crate::types::TypeRef>, value: &Expr,
-    ) -> Option<crate::types::TypeRef> {
-        let destination = destination?;
-        let crate::types::TypeRef::Reference { inner, .. } = self.projection_operand_declaration(value)? else {
-            return None;
-        };
-        (inner.as_ref() == destination).then(|| destination.clone())
+    ) -> CodegenResult<Option<crate::types::TypeRef>> {
+        use crate::types::TypeRef;
+        let Some(destination) = destination else { return Ok(None); };
+        let Some(source) = self.projection_operand_declaration(value) else { return Ok(None); };
+        if matches!(&source, TypeRef::Reference { inner, .. } if inner.as_ref() == destination)
+            || Self::scalar_read_target(&source, destination, value.span)?.is_some()
+        {
+            return Ok(Some(destination.clone()));
+        }
+        Ok(None)
     }
 
     /// All source constructor routes share the same payload ownership boundary.
@@ -11334,7 +11338,7 @@ impl VbcCodegen {
         &mut self, variant: Reg, field: u32, expr: &Expr, parent: Option<&str>, tag: u32,
         destination: Option<&crate::types::TypeRef>,
     ) -> CodegenResult<()> {
-        let copied_pointee = self.stored_pointee(destination, expr);
+        let copied_pointee = self.stored_pointee(destination, expr)?;
         let start = self.ctx.instructions.len();
         let value = if copied_pointee.is_some() {
             self.compile_unary(UnOp::Deref, expr)?
@@ -27580,11 +27584,16 @@ impl VbcCodegen {
                 self.pop_field_type_context(saved_field_type);
 
                 self.check_field_callable(&field.name, field_type.as_ref(), copy_type.as_ref())?;
-                self.emit_field_refinement_assert(value_reg, &applied_owner, field_idx)?;
+                // The field owns the value before its refinements and cleanup
+                // are selected. Shorthand and explicit initializers share this step.
+                let read = self.receive_scalar_storage(
+                    value_reg, copy_type.as_ref(), field_type.as_ref(), field.span,
+                )?;
+                self.emit_field_refinement_assert(read.unwrap_or(value_reg), &applied_owner, field_idx)?;
 
                 // A source place copies or transfers according to its declaration.
                 // A newly unpacked buffer already owns its numeric elements.
-                let transfer = match &field.value {
+                let transfer = read.is_none() && match &field.value {
                     Some(expr) => self.consumes_named_place(expr, value_reg),
                     None => self.consumes_named_binding(field.name.name.as_str(), value_reg),
                 };
@@ -27592,7 +27601,7 @@ impl VbcCodegen {
                     Some(expr) => self.generic_named_place(expr, value_reg),
                     None => self.generic_named_binding(field.name.name.as_str(), value_reg),
                 };
-                let is_place = unpack.is_none() && !transfer && generic.is_none() && match &field.value {
+                let is_place = read.is_none() && unpack.is_none() && !transfer && generic.is_none() && match &field.value {
                     Some(expr) => self.binds_a_copy_of_a_place(expr, value_reg, copy_type.as_ref())?,
                     // Shorthand (`Point { x, y }`) names its source
                     // without an expression node.
@@ -27602,7 +27611,9 @@ impl VbcCodegen {
                 // An applied type can contain generic arguments and already have
                 // a known consuming discipline. Its one live register supplies
                 // both the field store and the invalidation of the source.
-                let stored = if transfer {
+                let stored = if let Some(value) = read {
+                    value
+                } else if transfer {
                     value_reg
                 } else if let Some(ty) = generic {
                     self.emit_generic_value_handoff(value_reg, ty, true)

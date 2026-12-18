@@ -1793,6 +1793,19 @@ impl Intrinsic {
         })
     }
 
+    /// Access required at a byte address in the integer-address form of
+    /// a bulk memory operation. Lengths and the fill byte remain values.
+    pub fn byte_address_operand(&self, index: usize) -> Option<crate::types::Mutability> {
+        use crate::types::Mutability;
+        use InlineSequenceId::{Memcmp, Memcpy, Memmove, Memset};
+        let CodegenStrategy::InlineSequence(operation) = self.strategy else { return None; };
+        match (operation, index) {
+            (Memcpy | Memmove | Memset, 0) => Some(Mutability::Mutable),
+            (Memcpy | Memmove, 1) | (Memcmp, 0 | 1) => Some(Mutability::Immutable),
+            _ => None,
+        }
+    }
+
     /// Writes the second operand through the writable pointer in the first.
     pub fn is_raw_pointer_store(&self) -> bool {
         matches!(self.strategy,

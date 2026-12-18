@@ -552,6 +552,45 @@ fn the_same_callable_shape_and_leaf_cannot_grant_constructor_authority() {
 }
 
 #[test]
+fn a_scalar_destination_checks_the_borrow_before_any_use() {
+    for body in [
+        "let n:UInt32=x;",
+        "let mut n:UInt32=0; n=x;",
+        "let item=Slot{value:x};",
+        "let item=Choice.Value(x);",
+        "let mut n:Int=31; read(&mut n);",
+    ] {
+        let source = format!(
+            "type Slot is {{ value:UInt32 }};
+             type Choice is Value(UInt32) | Empty;
+             fn read(n:UInt32) {{}}
+             fn probe(x:&mut Int) {{ {body} }}"
+        );
+        inspect(&source, |_, errors| {
+            let span = match errors {
+                [TypeError::Mismatch { span, .. }] => span,
+                [TypeError::OtherWithCodeSpanned { code, span, .. }]
+                    if body.contains("Slot") && code.as_str() == "E400" =>
+                {
+                    span
+                }
+                _ => panic!("{source}: {errors:?}"),
+            };
+            let expected = if body.contains("&mut n") {
+                "&mut n"
+            } else {
+                "x"
+            };
+            assert_eq!(
+                &source[span.start as usize..span.end as usize],
+                expected,
+                "{source}"
+            );
+        });
+    }
+}
+
+#[test]
 fn value_parameters_copy_pointees_without_consuming_the_reference() {
     for reference in ["&mut Int", "&checked mut Int", "Cursor<Int>"] {
         let head = format!(
@@ -573,6 +612,85 @@ fn value_parameters_copy_pointees_without_consuming_the_reference() {
         "fn read(value:Int) {} fn probe(x:&mut Int) {
         let shared=&*x; read(x); *shared; }",
     );
+}
+
+#[test]
+fn a_lossless_word_read_keeps_the_exclusive_handle_live() {
+    for input in ["Int32", "UInt32"] {
+        for tier in ["&mut", "&checked mut"] {
+            accepted(&format!(
+                "type Output is Value(Int) | Empty;
+                 fn read(n:Int) {{}}
+                 fn probe(x:{tier} {input}) {{
+                   read((x)); let first=Output.Value(x); read(x); *x=42;
+                 }}"
+            ));
+        }
+    }
+    conflict(
+        "fn read(n:Int) {} fn probe(x:&mut UInt32) {
+           let live=&mut *x; read(x); *live=1; }",
+        "&mut *x",
+        "read(x)",
+        false,
+    );
+    moved(
+        "fn read(n:Int) {} fn probe(x:&mut UInt32) { let held=x; read(x); }",
+        "x",
+        "held=x",
+        "read(x)",
+    );
+}
+
+#[test]
+fn incompatible_borrowed_words_fail_at_the_first_operand() {
+    for (source, target) in [
+        ("Int", "UInt32"),
+        ("UInt64", "Int"),
+        ("Bool", "Int"),
+        ("Int128", "Int"),
+        ("UInt128", "Int"),
+        ("Int", "Int128"),
+        ("UInt32", "UInt128"),
+    ] {
+        for tier in ["&", "&mut"] {
+            let input =
+                format!("fn read(n:{target}) {{}} fn probe(x:{tier} {source}) {{ read(x); }}");
+            inspect(&input, |_, errors| {
+                let [TypeError::Mismatch { span, .. }] = errors else {
+                    panic!("{input}: {errors:?}")
+                };
+                let at = input.rfind("x)").unwrap() as u32;
+                assert_eq!(*span, Span::new(at, at + 1, FileId::new(1)), "{input}");
+            });
+        }
+    }
+}
+
+#[test]
+fn a_contextual_literal_does_not_narrow_a_borrowed_integer() {
+    let head = "fn read(n:UInt32) {}";
+    accepted(&format!(
+        "{head} fn probe() {{ read(0); read(4294967295); }}"
+    ));
+    let overflow = format!("{head} fn probe() {{ read(4294967296); }}");
+    inspect(&overflow, |_, errors| {
+        let [TypeError::OtherWithCodeSpanned { code, span, .. }] = errors else {
+            panic!("{overflow}: {errors:?}")
+        };
+        assert_eq!(code.as_str(), "E410");
+        assert_eq!(
+            &overflow[span.start as usize..span.end as usize],
+            "4294967296"
+        );
+    });
+    let local = format!("{head} fn probe() {{ let mut n:Int=31; let x=&mut n; read(x); }}");
+    inspect(&local, |_, errors| {
+        let [TypeError::Mismatch { span, .. }] = errors else {
+            panic!("{local}: {errors:?}")
+        };
+        assert_eq!(&local[span.start as usize..span.end as usize], "x");
+    });
 }
 
 #[test]
@@ -967,5 +1085,69 @@ fn transparent_reference_names_preserve_constructor_storage() {
                 rejected_callable(&invalid, path);
             }
         }
+    }
+}
+
+#[test]
+fn bulk_byte_addresses_reborrow_only_the_declared_operation_slots() {
+    for op in ["memcpy", "memmove"] {
+        accepted(&format!(
+            r#"@intrinsic("{op}") fn transfer(a:Int,b:Int,n:Int)->Int {{ a }}
+               unsafe fn probe(dst:&unsafe mut Byte,src:&unsafe Byte)->Int {{
+                   transfer(dst,src,1);
+                   transfer((dst),src,2);
+                   transfer(dst as Int,src as Int,3)
+               }}"#
+        ));
+    }
+    accepted(
+        r#"@intrinsic("memcmp") fn compare(a:Int,b:Int,n:Int)->Int { 0 }
+           unsafe fn probe(p:&unsafe Byte)->Int { compare(p,p,3) }"#,
+    );
+    accepted(
+        r#"@intrinsic("memset") fn fill(a:Int,b:Int,n:Int)->Int { a }
+           unsafe fn probe(p:&unsafe mut Byte)->Int { fill(p,0,3) }"#,
+    );
+    inspect(
+        r#"@intrinsic("memcpy") fn transfer(a:Int,b:Int,n:Int)->Int { a }
+           unsafe fn probe(p:&unsafe mut Byte)->Int { transfer(p,p,3) }"#,
+        |_, errors| {
+            assert!(
+                matches!(errors,[TypeError::BorrowConflict { var,existing_is_mut:true,new_is_mut:false,.. }] if var.as_str()=="p"),
+                "{errors:?}"
+            );
+        },
+    );
+}
+
+#[test]
+fn a_wrong_access_tier_or_scalar_slot_rejects_the_operand_itself() {
+    for (attribute, signature, operands) in [
+        ("", "p:&unsafe mut Byte", "p,0,1"),
+        ("memcpy", "p:&unsafe Byte", "p,0,1"),
+        ("memmove", "p:&unsafe mut UInt32", "p,0,1"),
+        ("memset", "p:&mut Byte", "p,0,1"),
+        ("memcpy", "p:&unsafe Byte", "0,0,p"),
+        ("memset", "p:&unsafe Byte", "0,p,1"),
+    ] {
+        let annotation = if attribute.is_empty() {
+            "".to_owned()
+        } else {
+            format!(r#"@intrinsic("{attribute}")"#)
+        };
+        let source = format!(
+            "{annotation} fn memcpy_addr(a:Int,b:Int,n:Int)->Int {{ a }}
+             unsafe fn probe({signature})->Int {{ memcpy_addr({operands}) }}"
+        );
+        inspect(&source, |_, errors| {
+            let [TypeError::Mismatch { span, .. }] = errors else {
+                panic!("{source}: {errors:?}")
+            };
+            assert_eq!(
+                &source[span.start as usize..span.end as usize],
+                "p",
+                "{source}"
+            );
+        });
     }
 }

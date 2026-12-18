@@ -1374,6 +1374,21 @@ impl VbcCodegen {
                 let name = Self::literal_default_type_name(value?)?;
                 self.semantic_type_in_current_scope(&name)
             });
+        // Snapshot the source before shadowing it. An explicit value annotation
+        // can select a scalar read, while an inferred local keeps the reference.
+        let mut scalar_read = false;
+        if let (Some(annotation), Some(expr), Some(reg)) = (ty, value, init_reg)
+            && matches!(pattern.kind, verum_ast::PatternKind::Ident { by_ref: false, subpattern: None, .. })
+            && matches!(inferred_copy_type, Some(crate::types::TypeRef::Reference { .. }))
+            && let Some(target) = self.source_type_in_current_scope(annotation)
+            && let Some(owned) = self.receive_scalar_storage(
+                reg, inferred_copy_type.as_ref(), Some(&target), expr.span,
+            )?
+        {
+            self.ctx.free_temp(reg);
+            init_reg = Some(owned);
+            scalar_read = true;
+        }
         // Branch and block results acquire their declaration during lowering.
         // Read it before a destructured name can shadow one of their operands.
         let pattern_declaration = if matches!(pattern.kind, verum_ast::PatternKind::Tuple(_)
@@ -1529,7 +1544,10 @@ impl VbcCodegen {
                 ),
                 _ => false,
             });
-            if declared_ref || initialized_from_ref {
+            if scalar_read {
+                self.ctx.reference_bindings.remove(name.name.as_str());
+                self.ctx.reference_bound_vars.remove(name.name.as_str());
+            } else if declared_ref || initialized_from_ref {
                 self.ctx.reference_bindings.insert(name.name.to_string());
             }
         }
@@ -1578,7 +1596,7 @@ impl VbcCodegen {
             } else if let Some(ty) = generic {
                 self.emit_generic_value_handoff(reg, ty, true)
             } else { match value {
-                Some(expr) if !transfer && self.binds_a_copy_of_a_place(expr, reg, inferred_copy_type.as_ref())? => {
+                Some(expr) if !scalar_read && !transfer && self.binds_a_copy_of_a_place(expr, reg, inferred_copy_type.as_ref())? => {
                     self.copy_place_storage(reg, inferred_copy_type.as_ref(), Self::named_place_binding(expr), expr.span)?
                 }
                 _ => reg,

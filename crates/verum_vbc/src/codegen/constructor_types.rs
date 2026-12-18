@@ -786,11 +786,26 @@ impl VbcCodegen {
                 known.then_some(&contextual),
                 depth + 1,
             ).or_else(|| {
+                if !known { return None; }
+                // Contextual lookup checks the whole source for equality. A
+                // field can instead receive one load from a declared
+                // reference. Keep the source witness for the exact pointee
+                // check below, even before the local has any consumers.
+                if (declaration.kind == TypeKind::Sum || matches!(&contextual,
+                    TypeRef::Concrete(id) if id.builtin_value_storage().is_some()))
+                    && !matches!(contextual, TypeRef::Reference { .. })
+                    && let Some(name) = Self::named_place_binding(&value)
+                    && let Some(binding) = self.ctx.lookup_var(name)
+                    && !self.ctx.is_raw_pointer(binding.reg)
+                    && let Some(source @ TypeRef::Reference { .. }) =
+                        self.declared_named_binding_type(name, binding.reg)
+                {
+                    return Some(source);
+                }
                 // An uncompiled closure literal cannot supply bindings for open
                 // owner parameters, but once the field's function signature is
                 // already fully bound we can validate its explicit signature
                 // annotations here and defer body checking to `compile_record`.
-                if !known { return None; }
                 let ExprKind::Closure { async_, params, return_type, .. } =
                     &Self::normalized_place(&value).kind
                 else { return None; };
@@ -831,6 +846,9 @@ impl VbcCodegen {
             // contextual binding a generic field may instead hold the reference itself.
             let actual = match &actual {
                 TypeRef::Reference { inner, .. } if known && inner.as_ref() == &contextual => inner.as_ref(),
+                TypeRef::Reference { inner, tier, .. }
+                    if known && *tier != crate::types::CbgrTier::Tier2
+                        && inner.lossless_integer_read_into(&contextual) => &contextual,
                 _ => &actual,
             };
             if !self.bind_source_declaration(field, self.storage_operand(field, actual), &mut bindings) {

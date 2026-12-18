@@ -184,6 +184,29 @@ impl TypeChecker {
         })
     }
 
+    /// The selected declaration supplies the operation identity. Typed
+    /// reference overloads and ordinary integer functions keep their own
+    /// parameters, even when they share a name with an address operation.
+    pub(super) fn integer_address_operation(
+        &self,
+        span: Span,
+        params: &[Type],
+        output: &Type,
+    ) -> Option<&'static verum_vbc::intrinsics::registry::Intrinsic> {
+        if !matches!(output, Type::Int) || !params.iter().all(|ty| matches!(ty, Type::Int)) {
+            return None;
+        }
+        let (_, declaration) = self.type_registry.callable_declaration(span)?;
+        if declaration.body.is_none() || !declaration.generics.is_empty()
+            || declaration.extern_abi.is_some() || declaration.is_async
+        {
+            return None;
+        }
+        let key = crate::core_pipeline::extract_intrinsic_name(declaration)?;
+        let operation = verum_vbc::intrinsics::lookup_intrinsic(&key)?.intrinsic;
+        (params.len() == usize::from(operation.param_count)).then_some(operation)
+    }
+
     pub(super) fn scalar_transfer_candidate(&self, span: Span) -> bool {
         let Some((_, source)) = self.type_registry.callable_declaration(span) else {
             return false;

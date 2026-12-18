@@ -72,19 +72,45 @@ impl TypeChecker {
         }
     }
 
-    /// An ordinary value parameter may read through a named exclusive
-    /// reference. Reuse the checked conversion only for the exact pointee
-    /// and keep the same resource boundary as an explicit dereference.
-    /// Both argument loans and final consumption need this distinction.
+    /// Only a registered primitive has a scalar identity. Check the entire
+    /// source domain, independently of the last value written to the place.
+    pub(super) fn checked_integer_read(
+        &self, source: &Type, target: &Type, tier: verum_ast::expr::ReferenceKind, span: Span,
+    ) -> Result<bool> {
+        let (Some(from), Some(to)) = (self.concrete_scalar(source), self.concrete_scalar(target))
+            else { return Ok(false); };
+        if !from.base_type_id().is_some_and(|id| id.is_integer())
+            || !to.base_type_id().is_some_and(|id| id.is_integer())
+        {
+            return Ok(false);
+        }
+        if from == to || (tier != verum_ast::expr::ReferenceKind::Unsafe
+            && from.lossless_integer_read_into(&to))
+        {
+            return Ok(true);
+        }
+        Err(TypeError::Mismatch {
+            expected: target.diagnostic_text(),
+            actual: source.diagnostic_text(),
+            span,
+        })
+    }
+
+    /// Both argument loans and final consumption distinguish a value read
+    /// from a transfer. A shared reference still needs the conversion check
+    /// but never gains an exclusive binding through it.
     pub(super) fn reads_named_referent(
         &self, name: &str, parameter: &Type, span: Span,
     ) -> Result<bool> {
-        let Some(binding) = self.affine_tracker.affine_binding_type(name) else {
+        let binding = self.affine_tracker.affine_binding_type(name);
+        let exclusive = binding.is_some_and(|ty| self.is_exclusive_owned_component(ty));
+        let Some(binding) = binding.filter(|_| exclusive).or_else(|| {
+            if !matches!(parameter, Type::Int | Type::Named { .. }) { return None; }
+            let source = &self.ctx.env.lookup(name)?.ty;
+            source.reference_parts().is_some().then_some(source)
+        }) else {
             return Ok(false);
         };
-        if !self.is_exclusive_owned_component(binding) {
-            return Ok(false);
-        }
         let target = self.place_reference_head(parameter, span)?;
         if target.reference_parts().is_some()
             || matches!(target, Type::Ownership { .. } | Type::Pointer { .. } | Type::VolatilePointer { .. })
@@ -93,12 +119,13 @@ impl TypeChecker {
             return Ok(false);
         }
         let mut current = self.place_reference_head(binding, span)?;
-        for _ in 0..64 {
-            let Some((inner, _, _)) = current.reference_parts() else {
+        for depth in 0..64 {
+            let Some((inner, _, tier)) = current.reference_parts() else {
                 return Ok(false);
             };
             current = self.place_reference_head(inner, span)?;
-            if current == target {
+            if current == target || (depth == 0 && self.checked_integer_read(&current, &target, tier, span)?) {
+                if !exclusive { return Ok(false); }
                 self.check_resource_copy(&current, span)?;
                 return Ok(true);
             }

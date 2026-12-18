@@ -1,6 +1,9 @@
 module core.mem.thread_heap_test;
 
-mount core.mem.heap.{LocalHeap, get_heap, get_heap_stats, init_thread_heap};
+mount core.mem.heap.{LocalHeap, get_heap, get_heap_stats, init_thread_heap,
+    HeapError, heap_alloc_zeroed, heap_free_validated};
+mount core.mem.segment.{SEGMENT_SIZE, SLICE_SIZE};
+mount core.intrinsics.runtime.mem_raw.load_byte;
 
 fn current_heap_address() -> Int {
     match unsafe { get_heap() } {
@@ -19,4 +22,66 @@ fn current_thread_heap_has_stable_storage() {
     assert(first == current_heap_address());
     let after = get_heap_stats();
     assert(after.segments_owned == before.segments_owned);
+}
+
+@test
+fn rejected_heap_reservations_leave_the_heap_unchanged() {
+    let before = get_heap_stats();
+    {
+        let heap = match unsafe { get_heap() } {
+            Result.Ok(owner) => owner,
+            Result.Err(_) => panic("thread heap unavailable"),
+        };
+        assert(heap.alloc_fast(0) is Maybe.None);
+        match heap.alloc_zeroed(0) {
+            Result.Err(HeapError.InvalidSize { size }) => assert_eq(size, 0),
+            _ => panic("zero-length request must fail"),
+        }
+        let excessive = SEGMENT_SIZE - SLICE_SIZE + 1;
+        assert(heap.alloc_generic(excessive) is Result.Err(HeapError.OutOfMemory));
+        assert(heap.alloc_zeroed(Int.MAX) is Result.Err(HeapError.OutOfMemory));
+        assert(heap.alloc(Int.MAX) is Result.Err(HeapError.OutOfMemory));
+    }
+    let after = get_heap_stats();
+    assert_eq(after.alloc_count, before.alloc_count);
+    assert_eq(after.live_bytes, before.live_bytes);
+    assert_eq(after.segments_owned, before.segments_owned);
+}
+
+fn require_zeroed(count: Int) -> (&unsafe Byte, UInt32, UInt16) {
+    match heap_alloc_zeroed(count) {
+        Result.Ok(block) => block,
+        Result.Err(_) => panic("zeroed allocation failed"),
+    }
+}
+
+fn all_bytes_zero(address: Int, count: Int) -> Bool {
+    for offset in 0..count {
+        if load_byte(address + offset) != 0 { return false; }
+    }
+    true
+}
+
+@test
+fn zeroed_blocks_preserve_tracking_across_small_and_generic_allocations() {
+    let before = get_heap_stats();
+    // Hold the first allocation while the next uses the same small bin.
+    let (first, first_gen, first_epoch) = require_zeroed(31);
+    let (second, second_gen, second_epoch) = require_zeroed(31);
+    // Above the direct lookup range, the generic path must also clear.
+    let (third, third_gen, third_epoch) = require_zeroed(1041);
+    let initialized = all_bytes_zero(first as Int, 31)
+        && all_bytes_zero(second as Int, 31)
+        && all_bytes_zero(third as Int, 1041);
+    let separate = (first as Int) != (second as Int);
+    let during = get_heap_stats();
+    let released_third = heap_free_validated(third, third_gen, third_epoch).is_ok();
+    let released_second = heap_free_validated(second, second_gen, second_epoch).is_ok();
+    let released_first = heap_free_validated(first, first_gen, first_epoch).is_ok();
+    let after = get_heap_stats();
+    assert(initialized && separate);
+    assert(released_first && released_second && released_third);
+    assert_eq(during.live_count, before.live_count + 3_u64);
+    assert_eq(after.live_count, before.live_count);
+    assert_eq(after.live_bytes, before.live_bytes);
 }

@@ -923,6 +923,16 @@ impl TypeRef {
         Some(min..=max)
     }
 
+    /// Whether a load using this integer declaration can supply every
+    /// possible value to `destination` in the word carrier. Neither an
+    /// observed literal nor the spelling of a nominal type proves that.
+    /// Boxed wide integers and raw addresses have no word witness.
+    pub fn lossless_integer_read_into(&self, destination: &Self) -> bool {
+        let (Some(from), Some(to)) = (self.integer_witness_range(), destination.integer_witness_range())
+            else { return false; };
+        to.contains(from.start()) && to.contains(from.end())
+    }
+
     /// These source types have method catalogues independent of their storage ID.
     pub(crate) fn structural_receiver_kind(&self) -> Option<TypeKind> {
         match self {

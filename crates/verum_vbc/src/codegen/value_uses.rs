@@ -682,19 +682,95 @@ impl super::VbcCodegen {
         Err(super::CodegenError::unsupported_expr("parameter ownership alias depth exceeds the type limit"))
     }
 
+    /// Only concrete scalar declarations authorize a scalar handoff. The
+    /// load uses the source representation, the resulting copy the target.
+    pub(super) fn scalar_read_target<'a>(
+        source: &TypeRef, destination: &'a TypeRef, span: verum_ast::Span,
+    ) -> super::CodegenResult<Option<&'a TypeRef>> {
+        let TypeRef::Reference { inner, tier, .. } = source else { return Ok(None); };
+        let (TypeRef::Concrete(from), TypeRef::Concrete(to)) = (inner.as_ref(), destination)
+            else { return Ok(None); };
+        if from.builtin_value_storage().is_none() || to.builtin_value_storage().is_none() {
+            return Ok(None);
+        }
+        if from == to || (*tier != crate::types::CbgrTier::Tier2 && inner.lossless_integer_read_into(destination)) {
+            return Ok(Some(destination));
+        }
+        Err(super::CodegenError::with_span(super::CodegenErrorKind::TypeInference(format!(
+            "cannot implicitly store borrowed {} as {}",
+            from.well_known_name().unwrap_or("<scalar>"), to.well_known_name().unwrap_or("<scalar>"),
+        )), span))
+    }
+
+    /// A typed local or record field can consume a scalar read. Other
+    /// destinations retain their existing aggregate and loan discipline.
+    pub(super) fn receive_scalar_storage(
+        &mut self, source: Reg, actual: Option<&TypeRef>, destination: Option<&TypeRef>,
+        span: verum_ast::Span,
+    ) -> super::CodegenResult<Option<Reg>> {
+        let (Some(actual), Some(destination)) = (actual, destination) else { return Ok(None); };
+        if self.ctx.is_raw_pointer(source) || Self::scalar_read_target(actual, destination, span)?.is_none() {
+            return Ok(None);
+        }
+        self.receive_borrowed_pointee(source, Some(actual), Some(destination), span)
+    }
+
     /// The argument witness and its emitted loads must agree on the exact
     /// pointee. An unbound formal can itself stand for a reference.
-    pub(super) fn borrowed_pointee_for<'a>(actual: &'a TypeRef, destination: &TypeRef) -> Option<&'a TypeRef> {
+    pub(super) fn borrowed_pointee_for<'a>(actual: &TypeRef, destination: &'a TypeRef) -> Option<&'a TypeRef> {
         if matches!(destination, TypeRef::Reference { .. }) { return None; }
-        let TypeRef::Reference { inner, .. } = actual else { return None; };
+        let TypeRef::Reference { inner, tier, .. } = actual else { return None; };
+        if inner.as_ref() == destination
+            || (*tier != crate::types::CbgrTier::Tier2 && inner.lossless_integer_read_into(destination))
+        {
+            return Some(destination);
+        }
         let mut pointee = inner.as_ref();
         for _ in 0..crate::types::MAX_TYPE_REF_DEPTH {
             match pointee {
                 TypeRef::Reference { inner, .. } => pointee = inner,
-                _ => return (pointee == destination).then_some(pointee),
+                _ => return (pointee == destination).then_some(destination),
             }
         }
         None
+    }
+
+    /// A concrete parameter skips generic argument binding. Check its
+    /// declared access against the evaluated operand before the borrow is
+    /// forwarded unchanged. A shared outer slot cannot authorize a write
+    /// just because its payload is itself an exclusive reference.
+    fn check_reference_argument_access(
+        &self, source: Reg, actual: Option<&TypeRef>, parameter: Option<&TypeRef>,
+        span: verum_ast::Span,
+    ) -> super::CodegenResult<()> {
+        use crate::types::{Mutability, TypeKind};
+        let (Some(actual @ TypeRef::Reference { .. }), Some(parameter)) = (actual, parameter)
+            else { return Ok(()); };
+        if self.ctx.is_raw_pointer(source) { return Ok(()); }
+        // copy_source_type has normalized the actual with the caller's
+        // equalities. The selected parameter has its own declaration scope.
+        let expanded = crate::receiver_methods::pointee(parameter).base_type_id()
+            .and_then(|id| self.type_by_id(id))
+            .filter(|declaration| declaration.kind == TypeKind::Alias)
+            .and_then(|_| self.expand_signature_aliases(parameter));
+        let mut required = expanded.as_ref().unwrap_or(parameter);
+        let mut supplied = actual;
+        while let (
+            TypeRef::Reference { inner: destination, mutability: wanted, .. },
+            TypeRef::Reference { inner: source, mutability: given, .. },
+        ) = (required, supplied) {
+            if *wanted == Mutability::Mutable && *given != Mutability::Mutable {
+                return Err(super::CodegenError::with_span(
+                    super::CodegenErrorKind::InvalidSourceSignature(
+                        "a mutable reference parameter requires a mutable source borrow".into(),
+                    ),
+                    span,
+                ));
+            }
+            required = destination;
+            supplied = source;
+        }
+        Ok(())
     }
 
     /// Evaluate the operand once. Intermediate reference reads remain borrows
@@ -704,9 +780,12 @@ impl super::VbcCodegen {
         span: verum_ast::Span,
     ) -> super::CodegenResult<Option<Reg>> {
         let (Some(actual), Some(destination)) = (actual, destination) else { return Ok(None); };
-        let Some(pointee) = Self::borrowed_pointee_for(actual, destination) else { return Ok(None); };
-        if self.ctx.is_raw_pointer(source)
-            || self.parameter_ownership(Some(destination), None)? != ParameterOwnership::Value {
+        if self.ctx.is_raw_pointer(source) { return Ok(None); }
+        let Some(pointee) = Self::borrowed_pointee_for(actual, destination) else {
+            Self::scalar_read_target(actual, destination, span)?;
+            return Ok(None);
+        };
+        if self.parameter_ownership(Some(destination), None)? != ParameterOwnership::Value {
             return Ok(None);
         }
         let copy = self.borrowed_value_needs_copy(pointee, span)?;
@@ -746,6 +825,45 @@ impl super::VbcCodegen {
             .and_then(|params| params.get(index)).cloned().flatten()
             .or_else(|| self.refined_parameter_carrier(callable, index));
         let destination = instantiated.or_else(|| parameter.as_ref().filter(|ty| !ty.is_generic()));
+        // The source body still owns dispatch. Its integer address slots
+        // observe the Tier-2 address exactly as an explicit cast to Int
+        // would, never the byte stored there. A typed intrinsic overload
+        // retains its reference parameters and ordinary borrow checking.
+        if let Some(TypeRef::Reference { inner, tier, mutability }) = actual
+            && matches!(destination, Some(TypeRef::Concrete(crate::types::TypeId::INT)))
+            && let Some(operation) = callable.intrinsic_name.as_deref()
+                .and_then(crate::intrinsics::lookup_intrinsic)
+            && let Some(access) = operation.intrinsic.byte_address_operand(index)
+            // A wrapper's body may invoke an intrinsic with rearranged
+            // operands. Only its retained, body-free declaration can
+            // assign address permissions to its own parameter positions.
+            && self.declared_callable_descriptors.get(&callable.id)
+                .and_then(|descriptor| descriptor.source_signature.as_ref())
+                .is_some_and(|declaration| declaration.generics.is_empty()
+                    && !declaration.is_async && declaration.extern_abi.is_none()
+                    && self.extract_intrinsic_name(declaration) == callable.intrinsic_name)
+            && callable.param_count == usize::from(operation.intrinsic.param_count)
+            && callable.return_type.as_ref() == destination
+            && self.ctx.semantic_fn_params.get(&callable.id).is_some_and(|params|
+                params.len() == callable.param_count && params.iter().all(|p| p.as_ref() == destination))
+        {
+            use crate::types::{CbgrTier, Mutability, TypeId};
+            if *tier != CbgrTier::Tier2 || **inner != TypeRef::Concrete(TypeId::U8)
+                || (access == Mutability::Mutable && *mutability != Mutability::Mutable)
+            {
+                return Err(super::CodegenError::with_span(
+                    super::CodegenErrorKind::InvalidSourceSignature(
+                        "a byte address requires an unsafe byte reference with sufficient access".into(),
+                    ),
+                    argument.span,
+                ));
+            }
+            let address = self.ctx.alloc_temp();
+            self.ctx.emit(Instruction::CvtToI { dst: address, src: source });
+            self.ctx.free_temp(source);
+            return Ok(address);
+        }
+        self.check_reference_argument_access(source, actual, destination, argument.span)?;
         if let Some(value) = self.receive_borrowed_pointee(source, actual, destination, argument.span)? {
             return Ok(value);
         }
@@ -803,6 +921,7 @@ impl super::VbcCodegen {
         source: Reg,
         actual: Option<&TypeRef>,
     ) -> super::CodegenResult<Reg> {
+        self.check_reference_argument_access(source, actual, parameter, argument.span)?;
         if let Some(value) = self.receive_borrowed_pointee(source, actual, parameter, argument.span)? {
             return Ok(value);
         }

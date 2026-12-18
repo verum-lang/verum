@@ -7975,7 +7975,7 @@ impl TypeChecker {
             _ => None,
         };
         let previous = std::mem::replace(&mut self.source_type_registration.unwind_callback, once);
-        let arguments = self.check_function_call_arguments(expr.span, args, params, &prepared);
+        let arguments = self.check_function_call_arguments(expr.span, args, &mut prepared);
         self.source_type_registration.unwind_callback = previous;
         arguments?;
         self.finish_function_call(expr, prepared)
@@ -7985,12 +7985,12 @@ impl TypeChecker {
         &mut self,
         call: Span,
         args: &List<Expr>,
-        params: &List<Type>,
-        prepared: &PreparedCall,
+        prepared: &mut PreparedCall,
     ) -> Result<()> {
+        let Type::Function { params, return_type, .. } = &mut prepared.callable else { unreachable!() };
+        let addresses = self.integer_address_operation(call, params, return_type);
         self.with_call_argument_context(|checker| {
             if let ([argument], [Type::Var(parameter)]) = (args.as_slice(), params.as_slice())
-                && let Type::Function { return_type, .. } = &prepared.callable
                 && !return_type.free_vars().contains(parameter)
                 && let Some(bounds) = prepared.type_bounds.get(parameter)
                 && let [contract @ Type::Function { .. }] = bounds.as_slice()
@@ -8038,7 +8038,13 @@ impl TypeChecker {
             // call inference, including bound checks. Only its recorded
             // declaration can make a parameter a stored component.
             let constructs = checker.type_registry.constructed_value(call).is_some();
-            for (i, (arg, param_ty)) in args.iter().zip(params.iter()).enumerate() {
+            for (i, (arg, param_ty)) in args.iter().zip(params.iter_mut()).enumerate() {
+                if let Some(access) = addresses.and_then(|operation| operation.byte_address_operand(i)) {
+                    // Only adapt this invocation. The declaration still accepts
+                    // integer addresses and its original body executes unchanged.
+                    checker.check_byte_address_argument(arg, param_ty, access)?;
+                    continue;
+                }
                 let check_ty =
                     checker.specialize_call_parameter(param_ty, i, args, &dep_param_names)?;
                 checker.check_expr(arg, &check_ty)?;
@@ -8051,6 +8057,44 @@ impl TypeChecker {
             }
             Ok(())
         })
+    }
+
+    /// Infer the operand once, then check its address permission before
+    /// any implicit scalar read. Keep the selected loan in the prepared
+    /// call for both overlap checking and affine consumption.
+    fn check_byte_address_argument(
+        &mut self,
+        arg: &Expr,
+        parameter: &mut Type,
+        access: verum_vbc::types::Mutability,
+    ) -> Result<()> {
+        use verum_vbc::{TypeId, TypeRef, types::Mutability};
+        let _depth_guard = self.inc_inference_depth("check_byte_address_argument")?;
+        let result = self.with_expression_value_context(arg, |checker| {
+            checker.with_expression_places(arg, |checker| {
+                let result = checker.synth_expr(arg)?;
+                let actual = checker.place_reference_head(&result.ty, arg.span)?;
+                if let Some((inner, mutable, tier)) = actual.reference_parts() {
+                    let write = access == Mutability::Mutable;
+                    let byte = checker.place_reference_head(inner, arg.span)?;
+                    if tier != verum_ast::expr::ReferenceKind::Unsafe || (write && !mutable)
+                        || checker.concrete_scalar(&byte) != Some(TypeRef::Concrete(TypeId::U8))
+                    {
+                        return Err(TypeError::Mismatch {
+                            expected: Type::unsafe_reference(write, Type::u8_refined(0)).diagnostic_text(),
+                            actual: actual.diagnostic_text(),
+                            span: arg.span,
+                        });
+                    }
+                    *parameter = Type::unsafe_reference(write, inner.clone());
+                }
+                let checked = checker.check_synthesized_value(arg, parameter, result)?;
+                checker.check_owned_place_read(arg, parameter, None)?;
+                Ok(checked)
+            })
+        })?;
+        self.observe_expression_type(arg, &result.ty);
+        Ok(())
     }
 
     fn specialize_call_parameter(
