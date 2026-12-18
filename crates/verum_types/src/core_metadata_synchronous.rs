@@ -16,6 +16,8 @@ use verum_vbc::{
 mod scalar_sum;
 #[path = "core_metadata_never.rs"]
 mod never;
+#[path = "core_metadata_slice.rs"]
+mod slice;
 #[path = "core_metadata_record.rs"]
 mod record;
 #[path = "core_metadata_storage.rs"]
@@ -355,6 +357,7 @@ struct Observed {
     source: FunctionDecl,
     calls: List<(Text, usize)>,
     storage: List<storage::Owner>,
+    projection: Option<verum_common::Heap<slice::Projection>>,
 }
 
 impl ArchiveSynchrony {
@@ -370,6 +373,7 @@ impl ArchiveSynchrony {
             let name = Text::from(name);
             let edges = || {
                 let (signature, body) = executable_body(module, f)?;
+                let projection = slice::selected(module, f, &body).map(verum_common::Heap::new);
                 let mut calls = List::new();
                 let mut storage = List::new();
                 let prefix = record::checked_prefix(module, f, &body)?;
@@ -378,6 +382,12 @@ impl ArchiveSynchrony {
                         let target =
                             direct_target(module, &externals, *func_id, usize::from(args.count))?;
                         calls.push((Text::from(target), usize::from(args.count)));
+                    } else if let Instruction::CallG { func_id, .. } = instruction {
+                        if !projection.as_ref()?.method() {
+                            return None;
+                        }
+                        let target = direct_target(module, &externals, *func_id, 1)?;
+                        calls.push((Text::from(target), 1));
                     } else if !local_instruction(module, instruction)
                         && !local_slice_query(f.register_count, instruction)
                     {
@@ -388,6 +398,7 @@ impl ArchiveSynchrony {
                     source: signature.clone(),
                     calls,
                     storage,
+                    projection,
                 })
             };
             if self.definitions.insert(name.clone(), edges()).is_some() {
@@ -421,6 +432,7 @@ impl ArchiveSynchrony {
                 source,
                 calls,
                 storage,
+                projection,
             }) = entry else {
                 continue;
             };
@@ -430,6 +442,8 @@ impl ArchiveSynchrony {
             if *name != declaration.name
                 || declaration.source_signature.as_ref() != Some(source)
                 || descriptor_site(declaration).is_none_or(|key| conflicts.contains(&key))
+                || projection.as_ref().is_some_and(|proof| proof.method()
+                    && !proof.valid_edge(declaration, calls, &self, metadata))
                 || !storage.iter().all(|owner| owner.verified(metadata))
                 || calls.iter().any(|(target, arity)| {
                     metadata

@@ -10,6 +10,9 @@ fn stored_loans_still_require_a_proved_exchange_for_every_write() {
     verify_archived_iterator(&metadata);
 }
 
+#[path = "fixtures/archive_slice_projection.rs"]
+mod archive_slice_projection;
+
 fn check_client(metadata: &std::sync::Arc<CoreMetadata>) -> impl Fn(&str) -> List<Text> + '_ {
     let mut registry = verum_modules::ModuleRegistry::new();
     for module in project_modules(metadata, None, |_| registry.allocate_id()).unwrap() {
