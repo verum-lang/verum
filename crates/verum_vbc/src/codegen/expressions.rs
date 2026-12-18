@@ -2502,8 +2502,12 @@ impl VbcCodegen {
                     return Ok(Some(dst));
                 }
 
-                // Check if this is a @thread_local static variable
-                if let Some(slot) = self.ctx.is_thread_local(name) {
+                let static_slot = if self.lowering_static_initializer {
+                    self.initializer_static_slot(name)?
+                } else {
+                    self.ctx.is_thread_local(name)
+                };
+                if let Some(slot) = static_slot {
                     let dest = self.ctx.alloc_temp();
                     self.ctx.emit_static_read(dest, slot);
                     return Ok(Some(dest));
@@ -2595,7 +2599,10 @@ impl VbcCodegen {
                         let mut found = None;
                         for prefix in expected_type_prefixes(t) {
                             let qualified = format!("{}.{}", prefix, name);
-                            let r = self.ctx.lookup_function(&qualified).cloned();
+                            let r = self.ctx.lookup_function(&qualified).filter(|info| {
+                                !self.lowering_static_initializer || info.variant_tag.is_some()
+                                    || info.nominal_constructor_type().is_some()
+                            }).cloned();
                             if bare_variant_trace_matches(name.as_str()) {
                                 eprintln!(
                                     "[bare-variant-trace] expected_prefixed qualified={} found={} variant_tag={:?}",
@@ -2650,14 +2657,30 @@ impl VbcCodegen {
                                     .find_map(|mangled| self.ctx.lookup_function(&mangled).cloned())
                             })
                     });
-                let local = self.lexical_constant(name.as_str()).cloned().or(lexical_fnref);
-                let mounted = if local.is_none() { self.mounted_data_value(name)?.cloned() } else { None };
+                let local = self.lexical_constant(name.as_str()).cloned().or(lexical_fnref).or_else(|| {
+                    if !self.lowering_static_initializer { return None; }
+                    let scope = self.ctx.lexical_source_scope().unwrap_or_default();
+                    self.module_constant_bindings.get(&(scope.into(), name.as_str().into()))
+                        .or_else(|| self.ctx.lookup_declared_function(name)).cloned()
+                });
+                let mounted = if local.is_some() {
+                    None
+                } else if let Some(data) = self.mounted_data_value(name)? {
+                    Some(data.clone())
+                } else if self.lowering_static_initializer {
+                    self.source_mounted_value(name).transpose()?.map(|selected| selected.function.clone())
+                } else {
+                    None
+                };
                 if let Some(function) = &mounted
                     && function.nominal_constructor_type().is_some()
                 {
                     return self.compile_nominal_constructor_call(function, &List::new(), &List::new());
                 }
                 let func_info_opt = local.or(mounted).or(expected_prefixed_info).or_else(|| {
+                    // The merged function table is a link index, not evidence
+                    // of a value binding in a static declaration's source.
+                    if self.lowering_static_initializer { return None; }
                     // The usual resolution answers first. Only when its
                     // answer CANNOT be the value being asked for — the
                     // parameter is declared `fn(A) -> R` and the bare
@@ -2693,6 +2716,7 @@ impl VbcCodegen {
                         _ => primary,
                     }
                 }).or_else(|| {
+                    if self.lowering_static_initializer { return None; }
                     let is_const_shaped = !name.is_empty()
                         && name.chars().all(|c| c.is_ascii_uppercase() || c == '_' || c.is_ascii_digit())
                         && name.chars().next().is_some_and(|c| c.is_ascii_uppercase());

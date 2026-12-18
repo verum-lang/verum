@@ -1409,6 +1409,9 @@ pub struct VbcCodegen {
 
     /// Pending @thread_local static initializations.
     pending_tls_inits: Vec<(String, verum_ast::Expr, u16, Option<String>)>,
+    // Deferred static bodies see the declaring unit, never the ambient
+    // bare bindings accumulated while traversing other units.
+    lowering_static_initializer: bool,
     /// A cell keeps its declared ownership and full type application after initialization.
     static_cell_types: std::collections::HashMap<u16, StaticCellType>,
     collecting_declaration_interface: bool,
@@ -2746,6 +2749,7 @@ impl VbcCodegen {
             static_init_functions: Vec::new(),
             // Pending @thread_local static initializations
             pending_tls_inits: Vec::new(),
+            lowering_static_initializer: false,
             static_cell_types: Default::default(),
             collecting_declaration_interface: false,
             declared_callable_descriptors: Map::new(),
@@ -17148,9 +17152,11 @@ impl VbcCodegen {
             self.ctx.current_return_type_full = Some(type_name.clone());
             let result_type = self.semantic_formal_type(ty, &Default::default(), &[]);
             self.ctx.expected_value_type = result_type.clone();
+            let saved_initializer = std::mem::replace(&mut self.lowering_static_initializer, true);
             let initialized = self.compile_expr(&init_expr).and_then(|value| value.map(|reg|
                 self.copy_place_if_needed(&init_expr, reg, result_type.as_ref())
             ).transpose());
+            self.lowering_static_initializer = saved_initializer;
             self.ctx.pop_disambig_context(saved_disambig);
             self.ctx.current_return_type_full = None;
             let initialized = match initialized {

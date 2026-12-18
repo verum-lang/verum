@@ -1480,12 +1480,9 @@ impl VbcCodegen {
         &self, name: &str,
     ) -> Option<super::CodegenResult<SourceValueSelection<'_>>> {
         let owner = self.lexical_type_scope();
-        let binding = match self.companion_value_scope(owner) {
-            Some(scope) => scope.named.get_borrowed(name),
-            None => self.source_type_mounts.get_borrowed(owner)
-                .and_then(|bindings| bindings.get_borrowed(name)),
+        let Some(binding) = self.named_value_binding(owner, name) else {
+            return self.source_glob_value(name, owner);
         };
-        let Some(binding) = binding else { return self.source_glob_value(name, owner); };
         let invalid = |message: String| super::CodegenError::new(
             super::CodegenErrorKind::InvalidSourceMount([message].into_iter().collect()));
         let SourceMountBinding::Targets(targets) = binding else {
@@ -1597,9 +1594,69 @@ impl VbcCodegen {
         results
     }
 
+    fn named_value_binding(&self, owner: &str, name: &str) -> Option<&SourceMountBinding> {
+        match self.companion_value_scope(owner) {
+            Some(scope) => scope.named.get_borrowed(name),
+            None => self.source_type_mounts.get_borrowed(owner)
+                .and_then(|bindings| bindings.get_borrowed(name)),
+        }
+    }
+
+    /// Static cells are not callable descriptors. Identify the declaration
+    /// using the same mount precedence and visibility as other values before
+    /// consulting its storage slot. Never select a dependency by a bare key.
+    pub(super) fn initializer_static_slot(&self, name: &str) -> super::CodegenResult<Option<u16>> {
+        let owner = self.lexical_type_scope();
+        let slots = &self.ctx.thread_local_vars;
+        if let Some(&slot) = slots.get(&crate::module::qualify_module_name(owner, name))
+            && matches!(self.static_cell_types.get(&slot),
+                Some(super::StaticCellType::Source { owner: declared, .. }) if declared == owner)
+        {
+            return Ok(Some(slot));
+        }
+        if self.module_constant_bindings.get(&(owner.into(), name.into())).is_some()
+            || self.ctx.lookup_declared_function(name).is_some()
+        {
+            return Ok(None);
+        }
+        if let Some(binding) = self.named_value_binding(owner, name) {
+            let SourceMountBinding::Targets(targets) = binding else { return Ok(None); };
+            let mut selected = None;
+            for path in targets {
+                let candidates = self.source_export_candidates_in(path, Some(owner), Some(DeclarationNamespace::Value));
+                if candidates.unresolved || candidates.inaccessible { return Ok(None); }
+                for (key, _) in candidates.declarations {
+                    if selected.as_ref().is_some_and(|other| other != &key) {
+                        return Err(super::CodegenError::new(super::CodegenErrorKind::InvalidSourceMount(
+                            vec![format!("ambiguous value binding '{name}' in '{owner}'")])));
+                    }
+                    selected = Some(key);
+                }
+            }
+            if let Some(key) = selected { return Ok(slots.get(&key).copied()); }
+        }
+        if !slots.contains_key(name) { return Ok(None); }
+        Ok(self.source_glob_declaration(name, owner).transpose()?
+            .and_then(|(key, _)| slots.get(&key).copied()))
+    }
+
     fn source_glob_value(
         &self, name: &str, owner: &str,
     ) -> Option<super::CodegenResult<SourceValueSelection<'_>>> {
+        let (key, kinds) = match self.source_glob_declaration(name, owner)? {
+            Ok(found) => found,
+            Err(error) => return Some(Err(error)),
+        };
+        self.source_value_declaration(&key, &kinds).map(Ok).or_else(||
+            kinds.contains(&DeclarationCategory::Callable).then(|| Err(super::CodegenError::new(
+                super::CodegenErrorKind::InvalidSourceMount(vec![
+                    format!("unlinked wildcard value `{name}` in `{owner}`")
+                ])))))
+    }
+
+    fn source_glob_declaration(
+        &self, name: &str, owner: &str,
+    ) -> Option<super::CodegenResult<(String, BTreeSet<DeclarationCategory>)>> {
         let scope = self.companion_value_scope(owner).map(|scope| &scope.exports)
             .or_else(|| self.source_export_scope(owner))?;
         if name.contains('.') || scope.lexical_globs.is_empty()
@@ -1630,9 +1687,8 @@ impl VbcCodegen {
                 return Some(Err(super::CodegenError::new(super::CodegenErrorKind::InvalidSourceMount(
                     vec![format!("ambiguous wildcard value `{name}` in `{owner}`: {names}")]))));
             }
-            if let Some((key, kinds)) = found.first_key_value() {
-                return self.source_value_declaration(key, kinds).map(Ok).or_else(||
-                    kinds.contains(&DeclarationCategory::Callable).then(|| Err(invalid("unlinked"))));
+            if let Some(selected) = found.into_iter().next() {
+                return Some(Ok(selected));
             }
             if inaccessible { return Some(Err(invalid("inaccessible"))); }
         }
