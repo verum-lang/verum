@@ -1,37 +1,41 @@
 //! Conditional arms must not disable source match coverage checking.
+use verum_common::{List, Text};
 use verum_fast_parser::Parser;
 use verum_types::TypeChecker;
 
-fn errors(declarations: &str, parameter: &str, expression: &str, checking: bool) -> Vec<String> {
+fn errors(declarations: &str, parameter: &str, expression: &str, checking: bool) -> List<Text> {
     let function = if checking {
         format!("fn probe({parameter}) -> Int {{{expression}}}")
     } else {
         format!("fn probe({parameter}) {{let result = {expression};}}")
     };
-    let source = format!("{declarations} {function}");
-    let ast = Parser::new(&source).parse_module().expect("source grammar");
     let mut checker = TypeChecker::new();
     checker.register_primitives();
+    check_source(&mut checker, &format!("{declarations} {function}"))
+}
+
+fn check_source(checker: &mut TypeChecker, source: &str) -> List<Text> {
+    let ast = Parser::new(source).parse_module().expect("source grammar");
     let declarations = checker.prepare_module_declarations(&ast);
     assert!(declarations.is_empty(), "{declarations:?}");
-    let mut errors = Vec::new();
+    let mut errors: List<Text> = List::new();
     for item in &ast.items {
         if let Err(error) = checker.check_item(item) {
-            errors.push(format!("{error:?}"));
+            errors.push(Text::from(format!("{error:?}")));
         }
     }
     errors.extend(
         checker
             .take_deferred_errors()
             .into_iter()
-            .map(|error| format!("{error:?}")),
+            .map(|error| Text::from(format!("{error:?}"))),
     );
     errors.extend(
         checker
             .diagnostics()
             .iter()
             .filter(|diagnostic| diagnostic.is_error())
-            .map(|diagnostic| format!("{:?} {}", diagnostic.code(), diagnostic.message())),
+            .map(|diagnostic| Text::from(format!("{:?} {}", diagnostic.code(), diagnostic.message()))),
     );
     let displayed = checker.diagnostics().iter().filter(|d| d.code() == Some("E0601")).count();
     let recovered = checker.diagnostic_sources().iter()
@@ -193,5 +197,95 @@ fn nested_variant_coverage_follows_each_tuple_field() {
                 .any(|e| e.contains("E0601") && e.contains("Yield")),
             "{found:?}"
         );
+    }
+}
+
+#[test]
+fn nominal_products_use_declared_slots_and_rest_width() {
+    let decl = "type Sample<A, B> is (Int, B, Int, A); type Entry<T> is Saved(Sample<T, Char>) | Absent;";
+    for checking in [true, false] {
+        let parameter = "value: Entry<Bool>";
+        let complete = "match value { Saved((_, .., true)) => 1, Saved((_, .., false)) => 2, Absent => 3 }";
+        let found = errors(decl, parameter, complete, checking);
+        assert!(found.is_empty(), "{found:?}");
+        let zero = "match value { Saved((_, _, _, .., true)) => 1, Saved((_, _, _, .., false)) => 2, Absent => 3 }";
+        let found = errors(decl, parameter, zero, checking);
+        assert!(found.is_empty(), "{found:?}");
+        for (expression, missing) in [
+            ("match value { Saved((_, .., true)) => 1, Absent => 2 }", "Saved"),
+            ("match value { Saved((_, .., _)) => 1 }", "Absent"),
+            ("match value { Saved((_, .., true)) => 1, Saved((_, .., false)) if false => 2, Absent => 3 }", "not established"),
+        ] {
+            let found = errors(decl, parameter, expression, checking);
+            assert!(found.iter().any(|e| e.contains("E0601") && e.contains(missing)), "{found:?}");
+        }
+    }
+}
+
+#[test]
+fn borrowed_positional_fields_keep_cross_product_constraints() {
+    let decl = "type Pair is Both(Bool, Bool);";
+    for checking in [true, false] {
+        let parameter = "value: &mut Pair";
+        let complete = "match value { &Pair.Both(true, _) => 1, &Pair.Both(false, _) => 0 }";
+        let found = errors(decl, parameter, complete, checking);
+        assert!(found.is_empty(), "{found:?}");
+        for expression in [
+            "match value { &Pair.Both(true, true) => 1, &Pair.Both(false, false) => 0 }",
+            "match value { &Pair.Both(_, true) => 1 }",
+        ] {
+            let found = errors(decl, parameter, expression, checking);
+            assert!(found.iter().any(|e| e.contains("E0601") && e.contains("Both")), "{found:?}");
+        }
+        let invalid = "match value { &mut Pair.Both(_, _) => 1 }";
+        let found = errors(decl, "value: &Pair", invalid, checking);
+        assert!(found.iter().any(|e| e.contains("shared reference")), "{found:?}");
+    }
+}
+
+#[test]
+fn an_unrelated_tuple_with_the_same_name_cannot_supply_the_layout() {
+    for (owner, arity) in [("alpha", 2), ("beta", 4)] {
+        let mut checker = TypeChecker::new();
+        checker.register_primitives();
+        for (module, source) in [
+            ("alpha", "public type Block<T> is (Int, T);"),
+            ("beta", "public type Block<T> is (Int, Int, Int, T);"),
+        ] {
+            checker.set_current_module_path(module);
+            let found = check_source(&mut checker, source);
+            assert!(found.is_empty(), "{module}: {found:?}");
+        }
+        checker.set_current_module_path("consumer");
+        let prefix = "_, ".repeat(arity - 1);
+        let source = format!("type Packet is Ready({owner}.Block<Bool>) | Empty;
+            fn inspect(value: Packet) -> Int {{
+                match value {{ Ready(({prefix}true)) => 1, Ready(({prefix}false)) => 2, Empty => 0 }}
+            }}");
+        let found = check_source(&mut checker, &source);
+        assert!(found.is_empty(), "{source}: {found:?}");
+    }
+}
+
+#[test]
+fn explicit_reference_patterns_cannot_change_the_owner_or_strengthen_a_loan() {
+    let decl = "type Pair is Both(Int, Int); type Other is Both(Int, Int); type Alias = Pair;";
+    for checking in [true, false] {
+        let allowed = "match value { &Alias.Both(ref mut x, ref mut y) => { *x = 1; *y = 2; *x + *y } }";
+        let found = errors(decl, "value: &mut Pair", allowed, checking);
+        assert!(found.is_empty(), "{found:?}");
+        let generic = "type Duo<T> is Both(T, T); type Wrapped<T> = Duo<T>;";
+        let found = errors(generic, "value: &Duo<Int>", "match value { &Wrapped.Both(_, _) => 1 }", checking);
+        assert!(found.is_empty(), "{found:?}");
+        // The fallback isolates these errors from exhaustiveness checking.
+        for (ty, expression, expected) in [
+            ("value: &Pair", "match value { &Pair.Both(_, ref mut y) => { *y = 2; *y }, _ => 0 }", "shared reference"),
+            ("value: &mut Pair", "match value { &Other.Both(_, _) => 1, _ => 0 }", "does not select"),
+            ("value: &mut Pair", "match value { &Missing.Both(_, _) => 1, _ => 0 }", "Missing"),
+        ] {
+            let found = errors(decl, ty, expression, checking);
+            assert!(found.iter().any(|e| e.contains(expected)), "{expression}: {found:?}");
+            assert!(found.iter().all(|e| !e.contains("E0601")), "{found:?}");
+        }
     }
 }

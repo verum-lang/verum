@@ -646,7 +646,10 @@ impl TypeChecker {
     /// "`Ready(_)` not covered". Recursively expand payloads (bounded depth
     /// guards against recursive types like Tree/List).
     fn expand_scrut_deep(&self, ty: &Type, depth: u8) -> Result<Type> {
-        let expanded = self.expand_generic_to_variant(ty)?;
+        let expanded = match self.declared_tuple_pattern_shape(ty)? {
+            Some(product) => product,
+            None => self.expand_generic_to_variant(ty)?,
+        };
         if depth == 0 {
             return Ok(expanded);
         }
@@ -732,19 +735,21 @@ impl TypeChecker {
         ) {
             return Ok(());
         }
-        let patterns: Vec<_> = arms
-            .iter()
-            .map(|arm| match &arm.guard {
-                Some(guard) => verum_ast::pattern::Pattern::new(
+        let mut patterns = List::new();
+        for arm in arms {
+            let mut pattern = arm.pattern.clone();
+            Self::align_coverage_pattern(&mut pattern, &applied, coverage_carrier)?;
+            if let Some(guard) = &arm.guard {
+                pattern = Pattern::new(
                     verum_ast::pattern::PatternKind::Guard {
-                        pattern: verum_common::Heap::new(arm.pattern.clone()),
+                        pattern: Heap::new(pattern),
                         guard: guard.clone(),
                     },
                     arm.pattern.span,
-                ),
-                None => arm.pattern.clone(),
-            })
-            .collect();
+                );
+            }
+            patterns.push(pattern);
+        }
         let complex = arms
             .iter()
             .any(|arm| Self::pattern_has_complex_forms(&arm.pattern));
@@ -5919,7 +5924,9 @@ impl TypeChecker {
                         }
                     }
 
-                    self.check_match_coverage(&scrut_ty, arms, expr.span)?;
+                    // Coverage projects the reference and its matching pattern
+                    // together. Pass the same original loan as the CHECK walker.
+                    self.check_match_coverage(&binding_ty, arms, expr.span)?;
 
                     self.refinement_evidence = joined_evidence.unwrap_or(pending_evidence);
                     self.borrow_tracker = escaping_loans;

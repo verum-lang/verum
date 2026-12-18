@@ -580,6 +580,111 @@ impl TypeChecker {
         self.resolve_call_output_projections(&subject, &scope).map(Some)
     }
 
+    /// Binding and coverage use the declaring owner's tuple fields and parameter
+    /// order. Never infer field types from the names bound by a pattern.
+    pub(super) fn declared_tuple_pattern_shape(&self, head: &Type) -> Result<Maybe<Type>> {
+        let Some((owner, args)) = self.conversion_nominal_head(head) else { return Ok(None); };
+        self.ctx.lookup_type(&format!("__tuple_fields_{owner}"))
+            .map(|template| self.instantiate_declared_type(&owner, template, args))
+            .transpose()
+    }
+
+    /// Adapt only the coverage copy. Ownership and permission checks still see
+    /// the original places. Each work item follows a child of the source tree.
+    pub(super) fn align_coverage_pattern(
+        pattern: &mut Pattern, subject: &Type, shape: &Type,
+    ) -> Result<()> {
+        use verum_ast::pattern::{PatternKind as P, TuplePattern, VariantPatternData};
+
+        let mut pending = List::from_single((pattern, Some(subject), shape));
+        while let Some((pattern, mut source, shape)) = pending.pop() {
+            // check_match_coverage has projected the subject onto its referent.
+            // Remove only matching, permitted reference layers from this arm.
+            while let P::Reference { mutable, .. } = &pattern.kind
+                && let Some((inner, writable, _)) = source.and_then(Type::reference_parts)
+                && (!*mutable || writable)
+            {
+                let P::Reference { inner: child, .. } = std::mem::replace(&mut pattern.kind, P::Wildcard)
+                    else { unreachable!() };
+                *pattern = *child;
+                source = Some(inner);
+            }
+            match &mut pattern.kind {
+                P::Paren(inner) | P::Guard { pattern: inner, .. }
+                | P::Ident { subpattern: Some(inner), .. } => pending.push((inner, source, shape)),
+                P::Or(parts) | P::And(parts) => {
+                    pending.extend(parts.iter_mut().map(|part| (part, source, shape)));
+                }
+                P::Variant { path, data: Some(VariantPatternData::Tuple(parts)) } => {
+                    let Type::Variant(cases) = shape else { continue; };
+                    let Some(verum_ast::PathSegment::Name(tag)) = path.segments.last() else { continue; };
+                    let Some(payload) = cases.get(&tag.name) else { continue; };
+                    // The matrix has one payload column per non-unit variant.
+                    // Positional fields and a single tuple pattern must agree.
+                    if parts.len() > 1 && matches!(payload, Type::Tuple(fields) if fields.len() == parts.len()) {
+                        let fields = std::mem::take(parts);
+                        parts.push(Pattern::new(P::Tuple(fields), pattern.span));
+                    }
+                    if let [part] = parts.as_mut_slice() {
+                        pending.push((part, None, payload));
+                    }
+                }
+                P::Tuple(parts) => {
+                    let Type::Tuple(fields) = shape else { continue; };
+                    if parts.iter().any(|part| matches!(part.kind, P::Rest)) {
+                        // Use the same field ordinals as binding, even when the
+                        // rest consumes zero fields or more than one field.
+                        let layout = TuplePattern::new(parts).map_err(|span| TypeError::OtherWithCodeSpanned {
+                            code: "E400".into(), msg: "a tuple pattern can have only one rest".into(), span,
+                        })?;
+                        let selected = layout.fields(fields.len()).ok_or_else(|| TypeError::OtherWithCodeSpanned {
+                            code: "E400".into(), msg: "tuple pattern exceeds its declared width".into(), span: pattern.span,
+                        })?;
+                        let mut dense: List<_> = (0..fields.len()).map(|_| Pattern::wildcard(pattern.span)).collect();
+                        for (index, part) in selected { dense[index] = part.clone(); }
+                        *parts = dense;
+                    }
+                    pending.extend(parts.iter_mut().zip(fields).map(|(part, field)| (part, None, field)));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// A shared case label cannot establish nominal equality. Compare the
+    /// declaration keys selected by the ordinary type resolver. Unqualified
+    /// patterns and structural sums continue to use their subject directly.
+    fn check_pattern_case_owner(
+        &mut self, subject: &Type, path: &verum_ast::Path, case: &Text, span: Span,
+    ) -> Result<()> {
+        if path.segments.len() < 2 { return Ok(()); }
+        let Some((name, _)) = self.conversion_nominal_head(pattern_referent(subject)) else { return Ok(()); };
+        let resolve = |checker: &Self, key: &Text| {
+            checker.declared_sum_key(key).or_else(|| {
+                let alias = checker.ctx.resolve_alias(key)?;
+                let (target, _) = checker.conversion_nominal_head(alias)?;
+                checker.declared_sum_key(&target)
+            })
+        };
+        let Some(owner) = resolve(self, &name) else { return Ok(()); };
+        // A recovery arm may select a different member of a union. This
+        // check concerns cases actually declared on the selected subject.
+        if !self.owner_declares_constructor(&owner, case) { return Ok(()); }
+        let mut prefix = path.clone();
+        prefix.segments.pop();
+        let (target, key) = self.resolve_qualified_type_with_parameter_key(&prefix, span)?;
+        // Renamed imports can store their parameter slots under the import
+        // spelling. The resolver retains the declaration in the nominal head.
+        let selected = key.as_ref().and_then(|key| resolve(self, key))
+            .or_else(|| self.conversion_nominal_head(&target).and_then(|(key, _)| resolve(self, &key)));
+        if selected.as_ref() == Some(&owner) { return Ok(()); }
+        Err(TypeError::OtherWithCodeSpanned {
+            code: "E400".into(), span,
+            msg: format!("pattern `{}` does not select the case declared by `{owner}`", self.path_to_string(path)).into(),
+        })
+    }
+
     /// Both pattern passes project the same fields from the selected declaration.
     /// A rest pattern skips the middle of the product without changing the
     /// suffix positions. The caller applies the subject's reference permissions.
@@ -602,13 +707,7 @@ impl TypeChecker {
             }
             _ => {
                 let head = self.record_conversion_head(&resolved);
-                if let Some((owner, args)) = self.conversion_nominal_head(&head)
-                    && let Some(template) = self.ctx.lookup_type(&format!("__tuple_fields_{owner}"))
-                {
-                    self.instantiate_declared_type(&owner, template, args)?
-                } else {
-                    self.normalize_type(&head)
-                }
+                self.declared_tuple_pattern_shape(&head)?.unwrap_or_else(|| self.normalize_type(&head))
             }
         };
         let Type::Tuple(fields) = shape else {
@@ -673,6 +772,7 @@ impl TypeChecker {
             && let Some(verum_ast::PathSegment::Name(tag)) = path.segments.last()
         {
             self.check_sum_case_visibility(&scheme.ty, tag.as_str(), tag.span)?;
+            self.check_pattern_case_owner(&scheme.ty, path, &tag.name, tag.span)?;
         }
 
         match &pattern.kind {
@@ -2542,6 +2642,16 @@ impl TypeChecker {
             }
 
             PatternKind::Reference { mutable, inner } => {
+                // An explicit dereference removes the wrapper for binding. It
+                // cannot give a nested ref mut more authority than this loan.
+                if !*mutable && scheme.ty.reference_parts().is_some_and(|(_, writable, _)| !writable)
+                    && tuple_pattern_borrows_mutably(inner)
+                {
+                    return Err(TypeError::OtherWithCodeSpanned {
+                        code: "E310".into(), span: pattern.span,
+                        msg: "cannot borrow a field through a shared reference as mutable".into(),
+                    });
+                }
                 // Reference pattern: &x or &mut x
                 // Reference patterns: matching "&x" auto-dereferences the reference, binding x to the inner value
                 if let Type::Reference {
