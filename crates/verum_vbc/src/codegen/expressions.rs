@@ -19688,6 +19688,21 @@ impl VbcCodegen {
             Some(ty) => self.proven_iteration_conversion(ty)?,
             None => None,
         };
+        // A nominal-only bootstrap image can use its native storage cursor.
+        // Once the collection declares a conversion, its storage cannot supply
+        // ownership or an Item when that conversion failed to resolve.
+        if converted.is_none()
+            && let Some(TypeRef::Instantiated { base, .. }) = &iterable
+            && self.declared_runtime_carrier(*base).is_some_and(WKT::is_collection)
+            && self.has_iteration_conversion_declaration(*base)?
+        {
+            return Err(CodegenError::with_span(
+                CodegenErrorKind::InvalidSourceSignature(
+                    "owned collection has no proven IntoIterator conversion".into(),
+                ),
+                iter.span,
+            ));
+        }
         let borrowed = iterable.as_ref().and_then(|ty| self.borrowed_sequence_item(ty));
         let bounded_step = if converted.is_none() {
             iterable.as_ref().and_then(|ty| self.bounded_protocol_member(

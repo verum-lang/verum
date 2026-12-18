@@ -147,6 +147,33 @@ impl VbcCodegen {
         Some((method, value))
     }
 
+    /// A declaration of the cursor, element and conversion slot prevents
+    /// storage-only iteration. Only the canonical protocol can authorize
+    /// the call. Other protocols are immaterial regardless of their names.
+    pub(super) fn has_iteration_conversion_declaration(
+        &self, base: TypeId,
+    ) -> super::CodegenResult<bool> {
+        use verum_common::well_known_types::WellKnownProtocol;
+
+        let Some(owner) = self.type_by_id(base) else { return Ok(false); };
+        for row in &owner.protocols {
+            let protocol = TypeId(row.protocol.0);
+            if self.declared_protocol_role(protocol) == Some(WellKnownProtocol::IntoIterator) {
+                return Ok(true);
+            }
+            if self.associated_binding(std::iter::once(row), "IntoIter").is_none()
+                || self.associated_binding(std::iter::once(row), "Item").is_none()
+            {
+                continue;
+            }
+            let slots = self.implementation_member_names(self.type_by_id(protocol), std::iter::empty())?;
+            if slots.iter().any(|name| name.as_str() == "into_iter") {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// An implicit conversion calls the slot of the implementation that proved
     /// the associated cursor type, including its receiver arguments and bounds.
     pub(super) fn proven_iteration_conversion(
