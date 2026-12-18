@@ -132,61 +132,96 @@ def discover_module_dirs():
     return found
 
 
-def load_results(path: Path):
-    """-> (per-module outcome counts, truncation note or None)
+def _unique_fields(pairs):
+    fields = {}
+    for key, value in pairs:
+        if key in fields:
+            raise ValueError(f"duplicate JSON field {key!r}")
+        fields[key] = value
+    return fields
 
-    The stream opens with a `suite` event stating how many tests were
-    SELECTED. Comparing that against the number of `test` events that
-    actually arrived is the only way to tell a completed run from an
-    interrupted one — and an interrupted run looks exactly like a small
-    one: every module it never reached simply has no rows, so a
-    liveness check over it verifies the modules it did reach and says
-    nothing about the rest. That is a false green of the same shape
-    this gate exists to prevent.
 
-    Measured 2026-08-08: the full suite needs hours (individual tests
-    run 15-16s), so an interrupted run is the NORMAL case to guard
-    against, not a rare one — a 50-minute attempt produced an empty
-    file, and a 110-second one produced an empty file too, because the
-    setup phase alone outlasts a guessed timeout.
+def _count(event, key):
+    value = event.get(key)
+    if type(value) is not int or value < 0:
+        raise ValueError(f"invalid {key} count")
+    return value
+
+
+def load_results(path: Path, tier="interpret", expected=None):
+    """Read one CLI run. Keep observed results for diagnostics on incomplete runs.
+
+    The CLI emits a row for every skipped test as well as every selected test.
+    Match the two populations separately and verify the final accounting.
     """
     per = defaultdict(lambda: defaultdict(int))
-    selected = None
-    seen = 0
-    with path.open() as fh:
-        for line in fh:
-            line = line.strip()
-            if not line or not line.startswith("{"):
-                continue
-            try:
-                ev = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if ev.get("event") == "suite":
-                selected = ev.get("selected")
-                continue
-            if ev.get("event") != "test":
-                continue
-            seen += 1
-            name = ev.get("name", "")
-            # name = "<module-path>/<file>::<test>"
-            head = name.split("::", 1)[0]
-            module = head.rsplit("/", 1)[0] if "/" in head else head
-            per[module][ev.get("outcome", "unknown")] += 1
-    truncated = None
-    if selected is None:
-        truncated = (
-            "results carry no `suite` event — cannot tell a complete run "
-            "from an interrupted one (produced by a verum older than the "
-            "2026-08-08 suite-event change, or hand-assembled)"
-        )
-    elif seen < selected:
-        truncated = (
-            f"results are TRUNCATED: the suite selected {selected} tests, "
-            f"{seen} arrived. Modules the run never reached have no rows "
-            f"and would be verified as if they had passed."
-        )
-    return per, truncated
+    seen = set()
+    passed = failed = skipped = 0
+    suite = summary = None
+    number = 0
+    try:
+        with path.open(encoding="utf-8") as stream:
+            for number, line in enumerate(stream, 1):
+                line = line.strip()
+                if not line.startswith("{"):
+                    # A combined log can include human-readable diagnostics.
+                    continue
+                event = json.loads(line, object_pairs_hook=_unique_fields)
+                kind = event.get("event")
+                if summary is not None:
+                    raise ValueError("event after suite summary")
+                if suite is None:
+                    if kind != "suite" or event.get("tier") != tier:
+                        raise ValueError(f"expected a {tier} suite header")
+                    suite = event
+                    selected = _count(suite, "selected")
+                    ignored = _count(suite, "ignored")
+                    if _count(suite, "total") != selected + ignored:
+                        raise ValueError("suite total disagrees with selection")
+                    continue
+                if kind == "summary":
+                    summary = event
+                    continue
+                if kind != "test":
+                    raise ValueError(f"unexpected event {kind!r}")
+                name = event.get("name")
+                if not isinstance(name, str) or not name.strip():
+                    raise ValueError("missing test name")
+                if name in seen:
+                    raise ValueError(f"duplicate test {name!r}")
+                seen.add(name)
+                outcome = event.get("outcome")
+                if outcome in ("ok", "ignored"):
+                    code = event.get("exit_code")
+                    if (code is not None and (type(code) is not int or code != 0)
+                            or event.get("signal") is not None):
+                        raise ValueError(f"{name} reports {outcome} with process failure")
+                    if outcome == "ignored":
+                        skipped += 1
+                    else:
+                        passed += 1
+                elif outcome in ("failed", "compile-error"):
+                    failed += 1
+                else:
+                    raise ValueError(f"unrecognized outcome for {name!r}")
+                head = name.split("::", 1)[0]
+                per[head.rsplit("/", 1)[0]][outcome] += 1
+        if suite is None or summary is None:
+            raise ValueError("missing suite header or final summary")
+        if expected is not None and (len(seen) != len(expected) or seen != set(expected)):
+            raise ValueError("test names disagree with the expected suite")
+        if (passed + failed, skipped) != (selected, ignored):
+            raise ValueError(
+                f"expected {selected} selected and {ignored} ignored tests, "
+                f"received {passed + failed} selected and {skipped} ignored"
+            )
+        for key, actual in (("total", len(seen)), ("passed", passed),
+                            ("failed", failed), ("ignored", skipped)):
+            if _count(summary, key) != actual:
+                raise ValueError(f"summary {key} disagrees with test rows")
+    except (OSError, ValueError) as error:
+        return per, f"invalid test stream at line {number} of {path}: {error}"
+    return per, None
 
 
 def main() -> int:
@@ -293,13 +328,16 @@ def main() -> int:
                 file=sys.stderr,
             )
             return 1
-        per, truncated = load_results(args.results)
-        if truncated:
-            findings.append(f"[liveness] {truncated}")
+        per, error = load_results(args.results)
+        if error:
+            findings.append(f"[liveness] {error}")
         subset = (
             {m.strip() for m in args.modules.split(",")} if args.modules else None
         )
         measured_names = set(per)
+        if subset is not None:
+            for name in sorted(subset - row_names):
+                findings.append(f"L3 requested module has no inventory row: {name!r}")
         for lineno, module, token, green_claim in rows:
             if subset is not None and module not in subset:
                 continue
