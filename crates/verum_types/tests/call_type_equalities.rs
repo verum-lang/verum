@@ -106,12 +106,26 @@ fn metadata(declaration: &str) -> CoreMetadata {
             },
         );
     }
-    let module = parse(declaration);
-    let ItemKind::Function(function) = &module.items[0].kind else {
+    let mut owner_module = parse(&format!("{TYPES} {declaration}"));
+    let mut producer = TypeChecker::with_minimal_context();
+    producer.register_primitives();
+    producer.set_current_module_path(OWNER);
+    let producer_errors = check(&mut producer, &owner_module);
+    assert!(
+        producer_errors.is_empty(),
+        "owner fixture must type-check before publishing its signature: {producer_errors:#?}"
+    );
+    producer.commit_resolved_call_targets(&mut owner_module);
+    let Some(ItemKind::Function(function)) = owner_module
+        .items
+        .iter()
+        .find(|item| matches!(&item.kind, ItemKind::Function(f) if f.name.name.as_str() == "choose"))
+        .map(|item| &item.kind)
+    else {
         panic!("function declaration")
     };
-    // Use the real producer decision. A hand-installed AST would conceal an
-    // archive route that never carries the equality in the first place.
+    // Use the real checked producer decision. A hand-installed AST would conceal an
+    // archive route that never carries the equality or consumed-result evidence.
     let signature = verum_ast::source_signature::source_signature(function, false)
         .unwrap()
         .expect("where equality requires its source signature carrier");
@@ -560,6 +574,29 @@ fn projected_function_equations_keep_the_selected_family_owner() {
         assert!(errors.is_empty(), "eager={eager}: {errors:#?}");
         rejects(&metadata_errors(declaration, invalid, eager));
     }
+}
+
+#[test]
+fn unchecked_projected_signature_without_consumed_result_evidence_is_rejected() {
+    let mut unchecked = metadata(PROJECTED);
+    let raw_module = parse(PROJECTED);
+    let ItemKind::Function(raw_fn) = &raw_module.items[0].kind else {
+        panic!("function declaration")
+    };
+    let raw_sig = verum_ast::source_signature::source_signature(raw_fn, false)
+        .unwrap()
+        .expect("projected where equality still requires a source signature");
+    unchecked
+        .functions
+        .get_mut(&format!("{OWNER}.choose").into())
+        .unwrap()
+        .source_signature = Some(raw_sig);
+    let error = encode_metadata(&unchecked)
+        .expect_err("unchecked consumed-parameter signature must fail metadata encoding");
+    assert!(
+        error.contains("lacks checked consumed-result evidence"),
+        "unexpected metadata validation error: {error}"
+    );
 }
 
 #[test]
