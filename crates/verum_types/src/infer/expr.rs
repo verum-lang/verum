@@ -11749,6 +11749,17 @@ impl TypeChecker {
         // the builtin namespace obtain their result from their declaration.
         let registered = meta_fn::lookup(n);
         if meta_fn::is_builtin_namespace(n) && registered.is_none() {
+            // The type parser preserves the leading @ on alias targets.
+            // Check that same AST authority before the open namespace can
+            // obtain a fresh result from the surrounding value context.
+            let marker = format!("@{n}");
+            if verum_ast::ty::CubicalTypePrimitive::from_marker(&marker).is_some() {
+                return Err(TypeError::OtherWithCodeSpanned {
+                    code: Text::from("E0444"),
+                    msg: format!("`{marker}` is a type marker and cannot construct a value").into(),
+                    span,
+                });
+            }
             return Ok(());
         }
 

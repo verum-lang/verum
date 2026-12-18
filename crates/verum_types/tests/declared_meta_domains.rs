@@ -314,3 +314,60 @@ fn contextual_builtins_retain_only_borrows_that_can_escape_the_caller() {
         );
     }
 }
+
+#[test]
+fn type_markers_cannot_inhabit_a_contextual_value_type() {
+    for marker in ["@builtin_interval", "@builtin_path", "@builtin_glue"] {
+        for suffix in ["", "()", "(42)"] {
+            let source = format!("fn fabricate() -> Int {{ {marker}{suffix} }}");
+            let found = errors(&source);
+            assert!(
+                found.iter().any(|e| e.contains("E0444")
+                    && e.contains(marker)
+                    && e.contains("type marker")),
+                "{source}: {found:?}"
+            );
+        }
+    }
+    // Ordinary functions and other operations in the same namespace remain
+    // usable. The marker check must not be a spelling-prefix test.
+    let found = errors(
+        r#"
+        type I is @builtin_interval;
+        type Line<A>(a: A, b: A) is @builtin_path;
+        fn builtin_glue(x: Int) -> Int { x }
+        fn run(x: Int) -> Int {
+            builtin_glue(@builtin_path_app(@builtin_refl(x), @builtin_interval_rev(@builtin_i1)))
+        }
+        "#,
+    );
+    assert!(found.is_empty(), "{found:?}");
+}
+
+#[test]
+fn a_glue_annotation_never_supplies_a_missing_introduction() {
+    // Typing an elimination of a caller-supplied value is distinct from
+    // proving an introduction. Keep both the indices and carrier identical.
+    let valid = r#"
+        type I is @builtin_interval;
+        type Rel<X,Y> is { forward: fn(X) -> Y, inverse: fn(Y) -> X };
+        type Join<A>(p: I, t: pure fn(I) -> Type, e: fn(j: I) -> Rel<t(j), A>) is @builtin_glue;
+        fn take(i: I, f: pure fn(I) -> Type, eqv: fn(k: I) -> Rel<f(k), Int>,
+                x: Join<Int>(i, f, eqv)) -> Int {
+            let value: Join<Int>(i, f, eqv) = x;
+            @builtin_unglue(value)
+        }
+    "#;
+    let found = errors(valid);
+    assert!(found.is_empty(), "{found:?}");
+    for input in ["@builtin_glue(i, f, eqv)", "@builtin_glue(x)"] {
+        let source = valid.replace("= x;", &format!("= {input};"));
+        let found = errors(&source);
+        assert!(
+            found.iter().any(|e| e.contains("E0444")
+                && e.contains("@builtin_glue")
+                && e.contains("type marker")),
+            "{input}: {found:?}"
+        );
+    }
+}
