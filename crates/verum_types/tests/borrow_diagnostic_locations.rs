@@ -188,3 +188,67 @@ fn an_unknown_borrow_origin_does_not_create_a_navigation_target() {
     );
     assert!(diagnostic.secondary_labels().is_empty());
 }
+
+#[test]
+fn exclusive_method_activation_keeps_the_first_dependent_projection() {
+    let declarations = r#"type Witness<A> is { value:A };
+        type Pack is { carrier:Type, witness:Witness<carrier> };
+        implement Pack {
+            fn swap_in(&mut self, y:&mut Pack) { @intrinsic("swap", self, y); }
+            fn inspect(&self) -> Int { 1 }
+        }"#;
+    let program =
+        |body: &str| format!("{declarations} fn stale(x:Pack, mut y:Pack, z:Pack){{ {body} }}");
+    for receiver in ["x", "(x)"] {
+        let source = program(&format!(
+            "let r=&x; let w=r.witness; x.inspect(); let again=r.witness; {receiver}.swap_in(&mut y);"
+        ));
+        check(&source, |errors| {
+            let [
+                TypeError::DependentReceiverMutation {
+                    receiver,
+                    projection,
+                    mutation,
+                },
+            ] = errors
+            else {
+                panic!("{source}: {errors:?}");
+            };
+            let file = verum_ast::FileId::new(1);
+            let first = source.find("r.witness").unwrap() as u32;
+            let method = source.rfind("swap_in").unwrap() as u32;
+            assert_eq!(receiver.as_str(), "x");
+            assert_eq!(
+                *projection,
+                Span::new(first, first + "r.witness".len() as u32, file)
+            );
+            assert_eq!(
+                *mutation,
+                Span::new(method, method + "swap_in".len() as u32, file)
+            );
+        });
+    }
+
+    // A shared loan alone cannot establish a dependent projection.
+    // Evidence for a different binding must not be attached to this write.
+    for body in [
+        "let r=&x; x.swap_in(&mut y); r.inspect();",
+        "let r=&z; let w=r.witness; let u=&x; x.swap_in(&mut y); u.inspect();",
+        "let r=&x; let w=r.witness; { let x=z; let u=&x; x.swap_in(&mut y); u.inspect(); } r.inspect();",
+    ] {
+        check(&program(body), |errors| {
+            assert!(
+                matches!(errors, [TypeError::BorrowConflict {var, existing_is_mut:false, new_is_mut:true, ..}] if var.as_str()=="x"),
+                "{body}: {errors:?}"
+            );
+        });
+    }
+    for body in [
+        "let r=&x; let w=r.witness; x.inspect(); r.inspect();",
+        "{ let r=&x; r.inspect(); } x.swap_in(&mut y);",
+    ] {
+        check(&program(body), |errors| {
+            assert!(errors.is_empty(), "{body}: {errors:?}")
+        });
+    }
+}

@@ -382,6 +382,21 @@ impl TypeChecker {
         self.check_place_write(place, None, place.span, Some(stored))
     }
 
+    pub(super) fn tracks_record_indices(&self) -> bool {
+        self.ctx.lookup_type("__has_dependent_record_layouts").is_some()
+    }
+
+    /// Both an implicit receiver loan and a written place must report the
+    /// projection that pinned this binding. A refused write cannot retire it.
+    pub(super) fn check_record_index_write(
+        &mut self, name: &Text, invalidate_binding: bool, mutation: Span,
+    ) -> Result<()> {
+        self.ctx.env.check_record_place_write(name, invalidate_binding)
+            .map_err(|projection| TypeError::DependentReceiverMutation {
+                receiver: name.clone(), projection, mutation,
+            })
+    }
+
     fn check_place_write(
         &mut self,
         place: &Expr,
@@ -393,10 +408,7 @@ impl TypeChecker {
             self.check_write_through_reference(ty, true, place.span)?;
             self.check_write_deref_adjustment(ty, place.span)?;
         }
-        let tracks_indices = self
-            .ctx
-            .lookup_type("__has_dependent_record_layouts")
-            .is_some();
+        let tracks_indices = self.tracks_record_indices();
         let mut step = unparen(place);
         let mut target = true;
         let mut projects_through_reference = false;
@@ -466,20 +478,8 @@ impl TypeChecker {
                 true,
                 write_site,
             );
-            if tracks_indices
-                && let Err(origin) = self
-                    .ctx
-                    .env
-                    .check_record_place_write(
-                        &name,
-                        conflict.is_none() && !projects_through_reference,
-                    )
-            {
-                return Err(TypeError::DependentReceiverMutation {
-                    receiver: name,
-                    projection: origin,
-                    mutation: write_site,
-                });
+            if tracks_indices {
+                self.check_record_index_write(&name, conflict.is_none() && !projects_through_reference, write_site)?;
             }
             if let Some(conflict) = conflict {
                 return Err(conflict);

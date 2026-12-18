@@ -8934,7 +8934,9 @@ impl TypeChecker {
     }
 
     /// The selected exclusive receiver can invalidate loans regardless of its spelling.
-    pub(super) fn check_exclusive_method_loans(&mut self, receiver: &Expr, span: Span, direct_receiver: Option<&Type>) -> Result<()> {
+    pub(super) fn check_exclusive_method_loans(
+        &mut self, receiver: &Expr, span: Span, method_site: Span, direct_receiver: Option<&Type>,
+    ) -> Result<()> {
         let Some(owner) = self.extract_receiver_name(receiver) else { return Ok(()); };
         self.borrow_tracker.check_iterator_invalidation(&owner, span)?;
         if self.borrow_tracker.is_captured(&owner) {
@@ -8954,6 +8956,15 @@ impl TypeChecker {
             self.ctx.env.flow_binding(&owner)
         } else { None };
         if let Some(error) = self.borrow_tracker.check_place_borrow(&owner, binding, projection.as_deref(), true, span) {
+            // Activation precedes check_write_access. Keep its diagnostic
+            // priority only for the same lexical place, without committing
+            // a write or evaluating the receiver again.
+            if self.tracks_record_indices()
+                && let Some((root, _)) = self.borrow_place(receiver)
+                && root == owner
+            {
+                self.check_record_index_write(&root, false, method_site)?;
+            }
             return Err(error);
         }
         Ok(())
