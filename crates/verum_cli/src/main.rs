@@ -42,6 +42,10 @@ mod templates;
 mod tier;
 mod ui;
 
+#[cfg(test)]
+#[path = "../tests/fixtures/test_worker_commands.rs"]
+mod test_worker_commands;
+
 use error::{CliError, Result};
 
 #[derive(Parser)]

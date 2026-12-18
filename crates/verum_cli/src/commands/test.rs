@@ -42,6 +42,7 @@ use verum_common::{List, Map, Text};
 use verum_vbc::module::VbcModule;
 
 mod event;
+pub(crate) mod worker;
 
 use event::{
     ProcessDiagnostics, TestEvent, TestResult, process_signal, reported_tests, single_worker_result,
@@ -147,7 +148,7 @@ impl TestFormat {
 /// `--ignored` / `--include-ignored` are SELECTION flags; historically
 /// they stopped at the parent's selection pass and never reached the
 /// child re-invocations (`run_interp_file_subprocess`,
-/// `run_aot_subprocess`), whose own default-mode selection silently
+/// `run_single_subprocess`), whose own default-mode selection silently
 /// re-skipped every `@ignore`'d test — `verum test --ignored` printed
 /// "running N tests" and then reported `0 passed; 0 failed; N ignored`
 /// (and the per-test AOT child matched zero tests and exited 0: a
@@ -199,6 +200,15 @@ impl IgnoreMode {
     }
 }
 
+fn parse_verify(mode: &str) -> Option<VerifyMode> {
+    match mode.to_ascii_lowercase().as_str() {
+        "runtime" => Some(VerifyMode::Runtime),
+        "proof" | "static" => Some(VerifyMode::Proof),
+        "auto" => Some(VerifyMode::Auto),
+        _ => None,
+    }
+}
+
 pub fn execute(opts: TestOptions) -> Result<()> {
     let start = Instant::now();
     // SCRIPT-HOOK-TEST-RUNNER-1: the in-process interpret tier below drives
@@ -240,10 +250,9 @@ pub fn execute(opts: TestOptions) -> Result<()> {
     let mut test_files = find_test_files(&manifest_dir)?;
     // A file worker must apply the original filter, not every test whose
     // name happens to share a prefix. Narrow the existing roster only.
-    if std::env::var_os("VERUM_TEST_INTERP_CHILD").is_some()
-        && let Some(file) = std::env::var_os("VERUM_TEST_INTERP_FILE")
-    {
-        test_files.retain(|path| path.as_os_str() == file);
+    let child = worker::Child::read(|key| std::env::var_os(key));
+    if child.native || child.interp {
+        test_files.retain(|path| child.selects(path));
     }
     if test_files.is_empty() && !matches!(opts.format, TestFormat::Json) {
         if !quiet {
@@ -321,6 +330,13 @@ pub fn execute(opts: TestOptions) -> Result<()> {
     }
 
     // Effective config for a single test-run
+    let workers = worker::Workers::new(
+        &manifest_dir,
+        &opts,
+        crate::feature_overrides::global(),
+        manifest.test.differential,
+    );
+    let verify = opts.verify.as_ref().or(child.verify.as_ref());
     let cfg = TestRunCfg {
         // AOT-BUDGET-1 (META-AOT-PARITY-1 stopgap): every per-test AOT
         // subprocess currently recompiles the mounted stdlib's NATIVE
@@ -332,7 +348,7 @@ pub fn execute(opts: TestOptions) -> Result<()> {
         // binary running in 0.01s). Until AOT-STDLIB-NATIVE-CACHE-1
         // removes the baseline, give AOT runs a 180s floor — explicit
         // manifest values above that still win.
-        timeout_secs: if matches!(opts.tier, Tier::Aot) {
+        timeout_secs: if workers.native {
             manifest.test.timeout_secs.max(180)
         } else {
             manifest.test.timeout_secs
@@ -344,23 +360,12 @@ pub fn execute(opts: TestOptions) -> Result<()> {
         modules: Default::default(),
         case_plan: Arc::new(selected_case_plan(&active)),
         tier: opts.tier,
-        verify_mode_override: opts.verify.as_ref().and_then(|v| {
-            // Map the string-form CLI flag onto the typed enum. We
-            // ignore unrecognised values (return None) instead of
-            // erroring at this layer — keeps the test runner
-            // tolerant of typos in CI invocations and surfaces them
-            // as a default-mode run rather than a hard failure.
-            match v.as_str().to_ascii_lowercase().as_str() {
-                "runtime" => Some(verum_compiler::options::VerifyMode::Runtime),
-                "proof" | "static" => Some(verum_compiler::options::VerifyMode::Proof),
-                "auto" => Some(verum_compiler::options::VerifyMode::Auto),
-                _ => None,
-            }
-        }),
+        verify_mode_override: verify.map(Text::as_str).and_then(parse_verify),
         property_testing: manifest.test.property_testing,
         proptest_cases: manifest.test.proptest_cases,
         differential: manifest.test.differential,
-        fuzzing: manifest.test.fuzzing,
+        // Suite-level orchestration belongs to the parent, once per invocation.
+        fuzzing: manifest.test.fuzzing && !child.native && !child.interp,
         // T0373: `-Z test.property_seed=<hex>` — the replay mechanism
         // the failure report advertises. Validated at the flag
         // (feature_overrides::parse_seed_hex), so an unparseable value
@@ -394,10 +399,11 @@ pub fn execute(opts: TestOptions) -> Result<()> {
     // printed `parallel=true`, which mis-attributed set-only crashes to
     // parallelism during triage (task #40). Computed once: the human
     // banner and the machine `suite` event must report the same number.
-    let effective_threads = if manifest.test.parallel {
+    let worker_tier = if workers.native { Tier::Aot } else { Tier::Interpret };
+    let effective_threads = if manifest.test.parallel && !child.native {
         opts
             .test_threads
-            .unwrap_or_else(|| default_test_threads(opts.tier))
+            .unwrap_or_else(|| default_test_threads(worker_tier))
             .max(1)
     } else {
         1
@@ -489,27 +495,24 @@ pub fn execute(opts: TestOptions) -> Result<()> {
     // `--test-threads 1` skip the pool entirely so the single test
     // executes on the main thread — the same stable configuration as
     // `verum build`.
-    let pool: Option<rayon::ThreadPool> = if manifest.test.parallel {
-        let n = opts
-            .test_threads
-            .unwrap_or_else(|| default_test_threads(opts.tier))
-            .max(1);
-        if n <= 1 {
-            None
-        } else {
-            Some(super::source_worker_pool(Some(n))?)
-        }
+    let pool: Option<rayon::ThreadPool> = if effective_threads > 1 {
+        Some(super::source_worker_pool(Some(effective_threads))?)
     } else {
         None
     };
 
-    let run_one = |t: &Test| (t.name.clone(), run_single_test(t, &test_target_dir, &cfg));
-
-    // GENERATE-NATIVE-WORKER-RACE-1: recursion terminator for the
-    // uniform AOT process-isolation. The parent sets this env in
-    // `run_aot_subprocess`; the child compiles its single test
-    // in-process (main thread, no pool).
-    let aot_child = std::env::var_os("VERUM_TEST_AOT_CHILD").is_some();
+    // GENERATE-NATIVE-WORKER-RACE-1: LLVM's pass registration is
+    // process-global. Whether sequential or parallel, isolate each test
+    // that may drive native codegen, including differential --interp.
+    // Only the native child runs that test in-process on its main thread.
+    let run_one = |t: &&Test| {
+        let result = if workers.native && !child.native {
+            run_single_subprocess(t, &workers)
+        } else {
+            run_single_test(t, &test_target_dir, &cfg)
+        };
+        (t.name.clone(), result)
+    };
 
     // TEST-RUNNER-ISOLATION-1: per-FILE process quarantine for the
     // interp tier (see `run_interp_file_subprocess`).  Applied when
@@ -529,10 +532,8 @@ pub fn execute(opts: TestOptions) -> Result<()> {
     // ONE crashing test (SIGSEGV class T0394) killed the whole run
     // and, json being assembled at end, took every completed
     // result with it (measured: 292s of suite → 0 bytes).
-    let interp_child = std::env::var_os("VERUM_TEST_INTERP_CHILD").is_some();
-    let interp_isolate = opts.tier == Tier::Interpret
-        && !interp_child
-        && !cfg.differential
+    let interp_isolate = !workers.native
+        && !child.interp
         && std::env::var_os("VERUM_TEST_NO_ISOLATE").is_none()
         && {
             let mut files: Vec<&Path> = active.iter().map(|t| t.file.as_path()).collect();
@@ -556,7 +557,7 @@ pub fn execute(opts: TestOptions) -> Result<()> {
         }
         let run_batch = |file: &&Path| -> Vec<(Text, TestResult)> {
             let tests = &by_file[*file];
-            run_interp_file_subprocess(tests, ignore_mode, &opts)
+            run_interp_file_subprocess(tests, &workers)
         };
         let batches: Vec<Vec<(Text, TestResult)>> = match &pool {
             Some(p) => p.install(|| file_order.par_iter().map(run_batch).collect()),
@@ -565,48 +566,8 @@ pub fn execute(opts: TestOptions) -> Result<()> {
         batches.into_iter().flatten().collect()
     } else {
         match &pool {
-        Some(p) => {
-            // Parallel `--aot`: compile + run each test in its OWN process.
-            //
-            // In-process parallel native codegen is NOT safe. LLVM's
-            // per-process global state — lazily `__cxa_guard_acquire`-
-            // registered codegen (MachineFunction) passes, the pass registry,
-            // `cl::opt` globals — is shared across rayon workers, and driving
-            // it from several threads at once SIGSEGVs in
-            // `callDefaultCtor<*Pass>`, aborting the ENTIRE run (defect-class
-            // catalogue §23). Locks and pass-guard warm-ups were insufficient
-            // (the racing workers aren't *in* codegen). The robust fix is
-            // process isolation: re-invoke ourselves as `verum test --aot
-            // --test-threads 1 --exact --filter <name>` per test (see
-            // `run_aot_subprocess`). Each child owns its LLVM state, so the
-            // parent fans them out fully in parallel with zero shared-state
-            // races. The child matches a single test (`active.len() == 1`) and
-            // runs it in-process, terminating the recursion. Interp stays
-            // in-process (no LLVM, no race).
-            if opts.tier == Tier::Aot && !aot_child {
-                p.install(|| {
-                    active
-                        .par_iter()
-                        .map(|t| (t.name.clone(), run_aot_subprocess(t, opts.release)))
-                        .collect()
-                })
-            } else {
-                p.install(|| active.par_iter().map(|t| run_one(t)).collect())
-            }
-        }
-        // No pool (threads=1 or [test].parallel=false): AOT still goes
-        // through per-test subprocesses UNLESS we ARE the subprocess —
-        // GENERATE-NATIVE-WORKER-RACE-1 makes process isolation
-        // uniform (the old `active.len() > 1` gate ran single-test AOT
-        // in-process ON A WORKER, which is exactly the racy shape).
-        // The child (VERUM_TEST_AOT_CHILD=1, threads=1, no pool) runs
-        // its one test in-process on the MAIN thread — the stable
-        // `verum build` configuration — terminating the recursion.
-        None if opts.tier == Tier::Aot && !aot_child => active
-            .iter()
-            .map(|t| (t.name.clone(), run_aot_subprocess(t, opts.release)))
-            .collect(),
-        None => active.iter().map(|t| run_one(t)).collect(),
+            Some(p) => p.install(|| active.par_iter().map(run_one).collect()),
+            None => active.iter().map(run_one).collect(),
         }
     };
 
@@ -1081,12 +1042,7 @@ struct TestRunCfg {
     modules: TestModuleCache,
     case_plan: Arc<CasePlan>,
     tier: Tier,
-    /// Mirror of `TestOptions.verify` — when set, overrides the
-    /// default per-test `verify_mode`. Recognised values: `runtime`
-    /// / `static` / `proof` (case-insensitive). Unrecognised values
-    /// fall back to the default to avoid breaking the test runner
-    /// on a typo. Closes the inert-defense pattern for the CLI
-    /// `--verify <mode>` flag.
+    /// Internal TestOptions override used by native compilation.
     verify_mode_override: Option<verum_compiler::options::VerifyMode>,
     /// Mirror of `[test].property_testing` from the manifest. When
     /// `false`, tests carrying the `@property(...)` attribute are
@@ -1146,7 +1102,7 @@ struct TestFailure {
     error: String,
 }
 
-/// Compile + run ONE AOT test in a separate `verum` process.
+/// Run a native test or a single interpreter crash retry in a separate `verum` process.
 ///
 /// In-process parallel native codegen is not thread-safe — LLVM's
 /// per-process state (lazily `__cxa_guard`-registered codegen passes,
@@ -1159,40 +1115,21 @@ struct TestFailure {
 /// test, so it runs in-process and does NOT recurse. Pass/fail is read
 /// from its named result and process status. The worker reports the test
 /// streams separately from its own compiler diagnostics.
-fn run_aot_subprocess(test: &Test, release: bool) -> TestResult {
+fn run_single_subprocess(test: &Test, workers: &worker::Workers<'_>) -> TestResult {
     let start = Instant::now();
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("verum"));
-    let mut cmd = Command::new(&exe);
-    cmd.arg("test")
-        .arg("--aot")
-        .arg("--test-threads")
-        .arg("1")
-        .arg("--exact")
-        .arg("--filter")
-        .arg(test.name.as_str())
-        .arg("--format")
-        .arg("json");
-    if release {
-        cmd.arg("--release");
-    }
-    // T0365: the parent already SELECTED this test; when it is
-    // `@ignore`'d (an --ignored / --include-ignored run) the child's
-    // own default-mode selection must not re-skip it — pre-fix the
-    // child matched zero tests and exited 0, a silent false PASS.
-    if test.ignored {
-        cmd.arg("--include-ignored");
-    }
-    let out = cmd
-        // GENERATE-NATIVE-WORKER-RACE-1: mark the child so it runs its
-        // single test in-process (main thread) instead of recursing.
-        .env("VERUM_TEST_AOT_CHILD", "1")
+    let out = workers
+        .command(&exe, &test.file, Some(test.name.as_str()))
         .output();
     match out {
         Ok(output) => single_worker_result(test.name.as_str(), output, start.elapsed()),
         Err(e) => TestResult::CompileError {
             process: ProcessDiagnostics::default(),
             duration: start.elapsed(),
-            error: format!("failed to spawn AOT subprocess: {}", e),
+            error: format!(
+                "failed to spawn {} subprocess: {e}",
+                if workers.native { "AOT" } else { "per-test retry" }
+            ),
         },
     }
 }
@@ -1222,38 +1159,11 @@ fn run_aot_subprocess(test: &Test, release: bool) -> TestResult {
 /// single-process topology (useful for in-process debuggers).
 fn run_interp_file_subprocess(
     expected: &[&Test],
-    ignore_mode: IgnoreMode,
-    opts: &TestOptions,
+    workers: &worker::Workers<'_>,
 ) -> Vec<(Text, TestResult)> {
     let start = Instant::now();
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("verum"));
-    let mut cmd = Command::new(&exe);
-    cmd.args(["test", "--interp", "--format", "json"])
-        .env("VERUM_TEST_INTERP_FILE", &expected[0].file);
-    if let Some(filter) = &opts.filter {
-        cmd.arg("--filter").arg(filter.as_str());
-    }
-    if opts.exact {
-        cmd.arg("--exact");
-    }
-    let skip = opts.skip.as_slice();
-    let release = opts.release;
-    // T0365: the child re-applies SELECTION over this file's tests, so
-    // the parent's selection flags must ride along. Without them the
-    // child's default mode silently re-skipped every `@ignore`'d test
-    // the parent selected (`--ignored` → "0 passed; N ignored"), and
-    // ran tests the parent's `--skip` excluded (widening a crash's
-    // blast radius past the user's selection).
-    if release {
-        cmd.arg("--release");
-    }
-    for a in ignore_mode.child_args() {
-        cmd.arg(a);
-    }
-    for p in skip {
-        cmd.arg("--skip").arg(p.as_str());
-    }
-    let out = cmd.env("VERUM_TEST_INTERP_CHILD", "1").output();
+    let out = workers.command(&exe, &expected[0].file, None).output();
     let out = match out {
         Ok(o) => o,
         Err(e) => {
@@ -1348,7 +1258,7 @@ fn run_interp_file_subprocess(
             }
             solo_results.insert(
                 t.name.as_str().to_string(),
-                run_interp_single_subprocess(&exe, t.name.as_str(), ignore_mode, skip, release),
+                run_single_subprocess(t, workers),
             );
         }
     }
@@ -1379,49 +1289,6 @@ fn run_interp_file_subprocess(
             (t.name.clone(), result)
         })
         .collect()
-}
-
-/// T0394 crash-retry leg: run ONE test in its own interp subprocess and
-/// parse its single JSON outcome. Used only when a batch child died —
-/// the per-test process isolates the crash domain, so the crasher fails
-/// with ITS OWN signal and every innocent sibling reports its true
-/// result instead of quarantine collateral.
-fn run_interp_single_subprocess(
-    exe: &Path,
-    name: &str,
-    ignore_mode: IgnoreMode,
-    skip: &[Text],
-    release: bool,
-) -> TestResult {
-    let start = Instant::now();
-    let mut cmd = Command::new(exe);
-    cmd.arg("test")
-        .arg("--interp")
-        .arg("--format")
-        .arg("json")
-        .arg("--exact")
-        .arg("--filter")
-        .arg(name);
-    if release {
-        cmd.arg("--release");
-    }
-    for a in ignore_mode.child_args() {
-        cmd.arg(a);
-    }
-    for p in skip {
-        cmd.arg("--skip").arg(p.as_str());
-    }
-    let out = match cmd.env("VERUM_TEST_INTERP_CHILD", "1").output() {
-        Ok(o) => o,
-        Err(e) => {
-            return TestResult::CompileError {
-                process: ProcessDiagnostics::default(),
-                duration: start.elapsed(),
-                error: format!("failed to spawn per-test retry subprocess: {}", e),
-            };
-        }
-    };
-    single_worker_result(name, out, start.elapsed())
 }
 
 fn run_single_test(test: &Test, target_dir: &Path, cfg: &TestRunCfg) -> TestResult {
@@ -1987,11 +1854,8 @@ fn run_test_aot(test: &Test, target_dir: &Path, cfg: &TestRunCfg) -> TestResult 
     let root_path = test_crate_root_path(&test.file);
     let input = root_path.as_deref().unwrap_or(&test.file).to_path_buf();
 
-    // Wire CLI `--verify` and `--release` into the compilation:
-    //  * `verify_mode_override` overrides the default Runtime mode
-    //  when the user passed `verum test --verify static|proof`.
-    //  * `release = true` lifts the optimization level to 3,
-    //  matching `verum build --release` semantics.
+    // Explicit internal verification requests override Runtime. The
+    // optimization level already includes the user's --release setting.
     let verify_mode = cfg.verify_mode_override.unwrap_or(VerifyMode::Runtime);
     let options = CompilerOptions {
         input,
@@ -3665,19 +3529,6 @@ mod tests {
         assert!(TestFormat::parse("xml").is_err());
     }
 
-    fn parse_verify(s: &str) -> Option<verum_compiler::options::VerifyMode> {
-        // Mirror the parsing logic used at the cfg construction
-        // site (around line ~225). Pinned here so a regression in
-        // that mapping fails this test rather than slipping into
-        // production silently.
-        match s.to_ascii_lowercase().as_str() {
-            "runtime" => Some(verum_compiler::options::VerifyMode::Runtime),
-            "proof" | "static" => Some(verum_compiler::options::VerifyMode::Proof),
-            "auto" => Some(verum_compiler::options::VerifyMode::Auto),
-            _ => None,
-        }
-    }
-
     #[test]
     fn verify_flag_runtime_maps_to_runtime() {
         assert_eq!(
@@ -3692,9 +3543,7 @@ mod tests {
 
     #[test]
     fn verify_flag_static_and_proof_map_to_proof() {
-        // Pin: both `static` and `proof` route to the same VerifyMode
-        // because the documented CLI surface accepts the user-facing
-        // synonym `static` for the SMT-backed proof mode.
+        // Both spellings of the internal proof mode agree.
         assert_eq!(
             parse_verify("proof"),
             Some(verum_compiler::options::VerifyMode::Proof)
@@ -3707,7 +3556,7 @@ mod tests {
 
     #[test]
     fn verify_flag_unknown_value_falls_back_to_default() {
-        // Pin: unrecognised --verify values produce None so the test
+        // Pin: unrecognised TestOptions.verify values produce None so the test
         // runner falls back to the per-test default (Runtime) instead
         // of failing at this layer. Keeps CI tolerant of typos.
         assert_eq!(parse_verify("not-a-mode"), None);
