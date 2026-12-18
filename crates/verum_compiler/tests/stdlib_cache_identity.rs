@@ -126,8 +126,8 @@ fn dereference_copy_semantics_invalidate_the_archive_without_schema_changes() {
     const PATH: &str = "crates/verum_vbc/src/codegen/place_copies.rs";
     const SOURCE: &str = include_str!("../../verum_vbc/src/codegen/place_copies.rs");
     let root = producer_fixture();
-    let with_copy = "TypeRef::Reference { inner, .. } => Some(*inner)";
-    let without_copy = "TypeRef::Reference { .. } => None";
+    let with_copy = "TypeRef::Reference { inner, mutability, .. } => {";
+    let without_copy = "TypeRef::Reference { inner: _, mutability: _, .. } => { return None;";
     assert_eq!(SOURCE.matches(with_copy).count(), 1);
     write(root.path(), PATH, SOURCE.replace(with_copy, without_copy));
     let before = key(root.path(), SCHEMA, CORE).0;
@@ -892,9 +892,12 @@ fn local_dependency_branches_track_additions_resources_and_removal() {
             let workspace = fs::read_to_string(root.path().join("Cargo.toml")).unwrap();
             write(root.path(), "Cargo.toml", format!("{workspace}\nfixture_alias = {{ path = \"crates/helper\", package = \"helper\" }}\n"));
             write(root.path(), manifest_path, format!("{manifest}\n[dependencies]\nfixture_alias.workspace = true\n"));
+        } else if kind == "build-dependencies" {
+            write(root.path(), manifest_path,
+                format!("{manifest}\n[{kind}]\nfixture_alias = {{ path = \"../helper\", package = \"helper\" }}\n"));
         } else {
             write(root.path(), manifest_path,
-                format!("{manifest}\n[{kind}]\nfixture_alias = {{ path = \"../helper\", package = \"helper\", optional = true }}\n"));
+                format!("{manifest}\n[features]\ndefault = [\"fixture_alias\"]\n[{kind}]\nfixture_alias = {{ path = \"../helper\", package = \"helper\", optional = true }}\n"));
         }
         let linked = key(root.path(), SCHEMA, CORE).0;
         assert_ne!(before, linked, "dependency addition: {kind}");
@@ -1059,4 +1062,248 @@ fn parameter_abi_source_changes_invalidate_the_producer() {
         write(root.path(), path, format!("{source}\nconst PRODUCER_IDENTITY_CONTROL: bool = true;\n"));
         assert_ne!(original, key(root.path(), SCHEMA, CORE).0, "actual ABI source not tracked: {path}");
     }
+}
+
+#[test]
+fn crate_tests_benches_examples_docs_and_md_do_not_invalidate_producer() {
+    let root = producer_fixture();
+    let original = key(root.path(), SCHEMA, CORE).0;
+    let non_production = [
+        "crates/verum_types/tests/integration_a.rs",
+        "crates/verum_types/benches/perf.rs",
+        "crates/verum_types/examples/demo.rs",
+        "crates/verum_types/fuzz/fuzz_target.rs",
+        "crates/verum_types/docs/notes.md",
+        "crates/verum_types/README.md",
+        "crates/verum_types/.z3-trace",
+        "crates/verum_types/.DS_Store",
+        "crates/verum_vbc/tests/nested/suite.rs",
+    ];
+    for rel in non_production {
+        write(root.path(), rel, b"// non-production file edit\n");
+    }
+    let (after, deps) = key(root.path(), SCHEMA, CORE);
+    assert_eq!(original, after, "non-production crate files must not invalidate producer");
+    for rel in non_production {
+        assert!(
+            !deps.contains(&root.path().join(rel)),
+            "excluded non-production file was still watched: {rel}"
+        );
+    }
+}
+
+#[test]
+fn disabled_optional_dependencies_do_not_enter_producer_closure() {
+    let root = producer_fixture();
+    fixture_package(root.path(), "opt_only", "crates/opt_only");
+    fixture_lock_edge(root.path(), "verum_types", "opt_only");
+    let manifest_path = "crates/verum_types/Cargo.toml";
+    let base_manifest = fs::read_to_string(root.path().join(manifest_path)).unwrap();
+    write(
+        root.path(),
+        manifest_path,
+        format!("{base_manifest}\n[features]\nopt = [\"dep:opt_only\"]\n[dependencies]\nopt_only = {{ path = \"../opt_only\", optional = true }}\n"),
+    );
+    let (disabled_key, disabled_deps) = key(root.path(), SCHEMA, CORE);
+    assert!(
+        !disabled_deps.iter().any(|p| p.starts_with(root.path().join("crates/opt_only"))),
+        "disabled optional dependency must not be watched"
+    );
+    write(root.path(), "crates/opt_only/src/lib.rs", "pub fn edited() {}\n");
+    assert_eq!(
+        disabled_key,
+        key(root.path(), SCHEMA, CORE).0,
+        "editing disabled optional dep must not invalidate producer"
+    );
+
+    // Enabling the optional feature brings the crate into the producer closure.
+    write(
+        root.path(),
+        manifest_path,
+        format!("{base_manifest}\n[features]\ndefault = [\"opt\"]\nopt = [\"dep:opt_only\"]\n[dependencies]\nopt_only = {{ path = \"../opt_only\", optional = true }}\n"),
+    );
+    let (enabled_key, enabled_deps) = key(root.path(), SCHEMA, CORE);
+    assert_ne!(disabled_key, enabled_key);
+    assert!(
+        enabled_deps.contains(&root.path().join("crates/opt_only/src/lib.rs")),
+        "enabled optional dependency must be watched"
+    );
+    write(root.path(), "crates/opt_only/src/lib.rs", "pub fn edited_again() {}\n");
+    assert_ne!(
+        enabled_key,
+        key(root.path(), SCHEMA, CORE).0,
+        "editing enabled optional dep must invalidate producer"
+    );
+}
+
+#[test]
+fn projected_cargo_manifests_ignore_dev_deps_and_unrelated_lock_entries() {
+    let root = producer_fixture();
+    fixture_package(root.path(), "unrelated_ui", "crates/unrelated_ui");
+    let original = key(root.path(), SCHEMA, CORE).0;
+
+    // Adding [dev-dependencies] and [[test]] to a visited crate must not invalidate.
+    let manifest_path = "crates/verum_types/Cargo.toml";
+    let base_manifest = fs::read_to_string(root.path().join(manifest_path)).unwrap();
+    write(
+        root.path(),
+        manifest_path,
+        format!(
+            "{base_manifest}\n[dev-dependencies]\nunrelated_ui = {{ path = \"../unrelated_ui\" }}\n[[test]]\nname = \"smoke\"\npath = \"tests/smoke.rs\"\n"
+        ),
+    );
+    assert_eq!(
+        original,
+        key(root.path(), SCHEMA, CORE).0,
+        "dev-dependencies and [[test]] must not invalidate projected manifest"
+    );
+
+    // Adding an unused workspace dependency and bumping an unrelated lock package must not invalidate.
+    let ws = fs::read_to_string(root.path().join("Cargo.toml")).unwrap();
+    write(
+        root.path(),
+        "Cargo.toml",
+        format!("{ws}\nunrelated_ui = {{ path = \"crates/unrelated_ui\" }}\n"),
+    );
+    edit_document(root.path(), "Cargo.lock", |lock| {
+        for pkg in lock["package"].as_array_mut().unwrap() {
+            if pkg["name"].as_str() == Some("unrelated_ui") {
+                pkg["version"] = toml::Value::String("9.9.9".to_string());
+            }
+        }
+    });
+    assert_eq!(
+        original,
+        key(root.path(), SCHEMA, CORE).0,
+        "unrelated workspace dependency and unvisited Cargo.lock package must not invalidate producer"
+    );
+
+    // Negative control: changing a visited package's [profile.release] DOES invalidate.
+    let ws2 = fs::read_to_string(root.path().join("Cargo.toml")).unwrap();
+    write(root.path(), "Cargo.toml", format!("{ws2}\n[profile.release]\nopt-level = 2\n"));
+    assert_ne!(
+        original,
+        key(root.path(), SCHEMA, CORE).0,
+        "changing [profile.release] must invalidate producer"
+    );
+}
+
+#[test]
+fn workspace_producer_closure_excludes_cvc5_llvm_and_non_production_trees() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let (_, dependencies) = key(root, SCHEMA, CORE);
+    let file_count = dependencies.iter().filter(|p| p.is_file()).count();
+    eprintln!("real workspace producer closure: {} total paths ({} files)", dependencies.len(), file_count);
+    for forbidden_prefix in [
+        "crates/cvc5-sys",
+        "crates/verum_codegen",
+        "crates/llvm",
+    ] {
+        let prefix = root.join(forbidden_prefix);
+        assert!(
+            !dependencies.iter().any(|p| p.starts_with(&prefix)),
+            "producer closure must not depend on {forbidden_prefix}"
+        );
+    }
+    for path in &dependencies {
+        let Ok(rel) = path.strip_prefix(root) else { continue };
+        let parts: Vec<&str> = rel.components().filter_map(|c| c.as_os_str().to_str()).collect();
+        if parts.len() >= 3 && parts[0] == "crates" {
+            let top = parts[2];
+            assert!(
+                !matches!(top, "tests" | "benches" | "examples" | "fuzz" | "docs"),
+                "non-production crate tree entered producer closure: {}",
+                rel.display()
+            );
+            if parts.len() == 3 {
+                assert!(
+                    !top.to_ascii_lowercase().ends_with(".md"),
+                    "top-level markdown entered producer closure: {}",
+                    rel.display()
+                );
+            }
+        }
+    }
+    assert!(
+        file_count < 2500,
+        "expected slim producer closure (<2500 files, down from 11306), got {file_count}"
+    );
+}
+
+#[test]
+fn static_soundness_gate_no_production_include_or_path_escapes_into_excluded_dirs() {
+    // Verify that no production Rust source file in the producer closure uses a
+    // non-#[cfg(test)] #[path = "..."], include_str!(...), or include_bytes!(...)
+    // reaching into tests/, benches/, examples/, fuzz/, docs/, or *.md.
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let (_, dependencies) = key(root, SCHEMA, CORE);
+    let excluded_segments = ["tests/", "benches/", "examples/", "fuzz/", "docs/"];
+    let mut violations: Vec<String> = Vec::new();
+    for path in &dependencies {
+        if !path.is_file() || path.extension().and_then(|e| e.to_str()) != Some("rs") {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(path) else { continue };
+        let lines: Vec<&str> = text.lines().collect();
+        let mut cfg_test_depth: usize = 0;
+        let mut pending_cfg_test = false;
+        let mut brace_depth: usize = 0;
+        for (idx, raw) in lines.iter().enumerate() {
+            let line = raw.trim();
+            if line.starts_with("//") {
+                continue;
+            }
+            if line.starts_with("#[cfg(") && line.contains("test") {
+                pending_cfg_test = true;
+            }
+            let opens = line.bytes().filter(|&b| b == b'{').count();
+            let closes = line.bytes().filter(|&b| b == b'}').count();
+            if pending_cfg_test && opens > 0 && cfg_test_depth == 0 {
+                cfg_test_depth = brace_depth + 1;
+                pending_cfg_test = false;
+            }
+            let in_test = pending_cfg_test || cfg_test_depth > 0;
+            if !in_test {
+                for marker in ["#[path", "include_str!", "include_bytes!"] {
+                    if let Some(pos) = line.find(marker) {
+                        let rest = &line[pos..];
+                        if let Some(q1) = rest.find('"')
+                            && let Some(q2) = rest[q1 + 1..].find('"')
+                        {
+                            let target = &rest[q1 + 1..q1 + 1 + q2];
+                            let bad_dir = excluded_segments.iter().any(|seg| target.contains(seg));
+                            let bad_md = target.to_ascii_lowercase().ends_with(".md");
+                            if bad_dir || bad_md {
+                                violations.push(format!(
+                                    "{}:{}: non-test `{marker}` references excluded path `{target}`",
+                                    path.strip_prefix(root).unwrap_or(path).display(),
+                                    idx + 1,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            brace_depth = brace_depth.saturating_add(opens).saturating_sub(closes);
+            if cfg_test_depth > 0 && brace_depth < cfg_test_depth {
+                cfg_test_depth = 0;
+            }
+            if pending_cfg_test && line.ends_with(';') {
+                pending_cfg_test = false;
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "production producer sources reference excluded non-production paths:\n{}",
+        violations.join("\n")
+    );
 }

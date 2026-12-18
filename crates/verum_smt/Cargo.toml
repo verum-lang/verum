@@ -22,7 +22,7 @@ cvc5 = []
 # CVC5 FFI bindings - link against real libcvc5 via cvc5-sys feature flags.
 # To enable static linking: cargo build --features cvc5,cvc5-ffi
 # (cvc5-ffi must be paired with cvc5-sys/vendored or cvc5-sys/system)
-cvc5-ffi = ["cvc5"]
+cvc5-ffi = ["cvc5", "dep:cvc5-sys"]
 # Enable distributed cache with S3-compatible storage backend
 # Requires: AWS credentials via environment or config
 distributed-cache = ["tokio", "reqwest", "hmac", "base64"]
@@ -48,7 +48,7 @@ verum_types = { workspace = true }
 verum_protocol_types = { workspace = true }
 z3 = { workspace = true }
 z3-sys = { workspace = true }
-cvc5-sys = { workspace = true }
+cvc5-sys = { workspace = true, optional = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 parking_lot = { workspace = true }

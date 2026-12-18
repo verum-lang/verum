@@ -85,7 +85,14 @@ pub type Cvc5AdvancedResult<T> = Result<T, Cvc5AdvancedError>;
 /// True if CVC5 is linked into this binary and the advanced features API
 /// can be invoked.
 pub fn is_available() -> bool {
-    cvc5_sys::init()
+    #[cfg(feature = "cvc5-ffi")]
+    {
+        cvc5_sys::init()
+    }
+    #[cfg(not(feature = "cvc5-ffi"))]
+    {
+        false
+    }
 }
 
 /// Return the linked CVC5 version string, or `None` if CVC5 is not available.
@@ -93,7 +100,14 @@ pub fn cvc5_version() -> Option<String> {
     if !is_available() {
         return None;
     }
-    Some(cvc5_sys::version())
+    #[cfg(feature = "cvc5-ffi")]
+    {
+        Some(cvc5_sys::version())
+    }
+    #[cfg(not(feature = "cvc5-ffi"))]
+    {
+        None
+    }
 }
 
 /// Check availability or return `NotAvailable` error.
@@ -514,7 +528,10 @@ mod tests {
 
     #[test]
     fn availability_matches_cvc5_sys() {
+        #[cfg(feature = "cvc5-ffi")]
         assert_eq!(is_available(), cvc5_sys::init());
+        #[cfg(not(feature = "cvc5-ffi"))]
+        assert!(!is_available());
     }
 
     #[test]

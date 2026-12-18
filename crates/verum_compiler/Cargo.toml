@@ -25,9 +25,9 @@ verum_diagnostics = { workspace = true }
 verum_smt = { workspace = true }
 verum_verification = { workspace = true }
 verum_modules = { workspace = true }
-verum_codegen = { workspace = true }
-verum_llvm_sys = { workspace = true }
-verum_vbc = { workspace = true, features = ["codegen", "ffi"] }
+verum_codegen = { workspace = true, optional = true }
+verum_llvm_sys = { workspace = true, optional = true }
+verum_vbc = { path = "../verum_vbc", default-features = false, features = ["compression", "table_dispatch", "codegen", "ffi"] }
 verum_error = { workspace = true }
 verum_kernel = { workspace = true }
 
@@ -80,7 +80,8 @@ zstd = "0.13"
 blake3 = { workspace = true }
 
 [features]
-default = ["embed-stdlib-source"]
+default = ["embed-stdlib-source", "aot"]
+aot = ["dep:verum_codegen", "dep:verum_llvm_sys", "verum_vbc/mlir-jit"]
 metal = ["verum_vbc/metal"]
 # #104 — Embed gzipped stdlib `.vr` source in the binary.  Default-on
 # during the migration window so existing dev workflows continue to

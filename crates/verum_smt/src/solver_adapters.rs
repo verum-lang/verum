@@ -157,7 +157,7 @@ where
         }
 
         // Fast path: if CVC5 isn't linked, fail immediately.
-        if !cvc5_sys::init() {
+        if !crate::cvc5_advanced::is_available() {
             return SolverVerdict::Error {
                 message: "CVC5 not linked into binary (cvc5-sys stub mode)".to_string(),
             };
@@ -249,7 +249,7 @@ pub fn make_cvc5_adapter(
     let _ = timeout_ms;
 
     Cvc5Adapter::new(move || {
-        if !cvc5_sys::init() {
+        if !crate::cvc5_advanced::is_available() {
             return Cvc5CheckResult {
                 verdict: SolverVerdict::Error {
                     message: "CVC5 not linked (stub mode)".to_string(),

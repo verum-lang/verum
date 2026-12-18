@@ -355,12 +355,15 @@ impl Default for ProfileManager {
 // =============================================================================
 
 // Re-export linking types from verum_codegen - single source of truth
+#[cfg(feature = "aot")]
 pub use verum_codegen::link::{NoLibcConfig, Platform};
 
 /// Backward-compatible alias for NoLibcConfig
+#[cfg(feature = "aot")]
 pub type LinkingConfig = NoLibcConfig;
 
 /// Extension trait for backward-compatible LinkingConfig methods.
+#[cfg(feature = "aot")]
 pub trait LinkingConfigExt {
     /// Alias for backward compatibility
     fn linux_no_libc() -> NoLibcConfig {
@@ -386,6 +389,7 @@ pub trait LinkingConfigExt {
     fn is_no_libc(&self) -> bool;
 }
 
+#[cfg(feature = "aot")]
 impl LinkingConfigExt for NoLibcConfig {
     fn is_no_libc(&self) -> bool {
         // All our configurations are no-libc by design
@@ -394,6 +398,7 @@ impl LinkingConfigExt for NoLibcConfig {
 }
 
 /// Extension trait for Platform with VBC interpretation support check.
+#[cfg(feature = "aot")]
 pub trait PlatformExt {
     /// Check if platform supports VBC interpretation.
     ///
@@ -404,6 +409,7 @@ pub trait PlatformExt {
     fn supports_vbc_interpretation(&self) -> bool;
 }
 
+#[cfg(feature = "aot")]
 impl PlatformExt for Platform {
     fn supports_vbc_interpretation(&self) -> bool {
         match self {

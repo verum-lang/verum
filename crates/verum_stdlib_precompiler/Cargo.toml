@@ -13,7 +13,7 @@ publish = false
 # recursion.  This crate breaks that cycle.
 
 [dependencies]
-verum_compiler = { workspace = true }
+verum_compiler = { path = "../verum_compiler", default-features = false }
 verum_common = { workspace = true }
 anyhow = { workspace = true }
 tracing = { workspace = true }

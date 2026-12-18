@@ -353,7 +353,7 @@ impl CapabilityRouter {
     pub fn new(config: RouterConfig) -> Self {
         Self {
             config,
-            cvc5_available: cvc5_sys::init(),
+            cvc5_available: crate::cvc5_advanced::is_available(),
         }
     }
 

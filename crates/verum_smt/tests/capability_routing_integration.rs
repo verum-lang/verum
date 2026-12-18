@@ -445,19 +445,19 @@ fn theory_classification_mnemonics() {
 
 #[test]
 fn cvc5_sys_stub_mode_reported_correctly() {
-    // When CVC5 is not linked (cvc5-sys features disabled), init() returns false.
-    let linked = cvc5_sys::init();
-    let version = cvc5_sys::version();
+    // When CVC5 is not linked (cvc5-ffi disabled or cvc5-sys stub mode), is_available() is false.
+    let linked = verum_smt::cvc5_advanced::is_available();
+    let version = verum_smt::cvc5_advanced::cvc5_version();
 
     if linked {
-        assert_ne!(version, "unavailable");
+        assert!(version.is_some());
     } else {
-        assert_eq!(version, "unavailable");
+        assert!(version.is_none());
     }
 }
 
 #[test]
 fn router_detects_cvc5_availability_at_construction() {
     let router = CapabilityRouter::with_defaults();
-    assert_eq!(router.is_cvc5_available(), cvc5_sys::init());
+    assert_eq!(router.is_cvc5_available(), verum_smt::cvc5_advanced::is_available());
 }

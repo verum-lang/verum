@@ -207,13 +207,9 @@ impl CapabilityRegistry {
     pub fn detect() -> Self {
         Self {
             z3_available: true, // Z3 is always bundled in Verum builds.
-            cvc5_available: cvc5_sys::init(),
+            cvc5_available: crate::cvc5_advanced::is_available(),
             z3_version: Some(detect_z3_version()),
-            cvc5_version: if cvc5_sys::init() {
-                Some(cvc5_sys::version())
-            } else {
-                None
-            },
+            cvc5_version: crate::cvc5_advanced::cvc5_version(),
         }
     }
 
@@ -495,7 +491,7 @@ mod tests {
     fn detect_matches_runtime_availability() {
         let registry = CapabilityRegistry::detect();
         assert!(registry.z3_available);
-        assert_eq!(registry.cvc5_available, cvc5_sys::init());
+        assert_eq!(registry.cvc5_available, crate::cvc5_advanced::is_available());
     }
 
     #[test]

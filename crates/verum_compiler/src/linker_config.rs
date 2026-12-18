@@ -67,9 +67,11 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use verum_common::{List, Text};
 
+#[cfg(feature = "aot")]
 use crate::phases::linking::{LTOConfig, LinkingConfig, OutputKind};
 
 // V-LLSI no-libc linking configuration
+#[cfg(feature = "aot")]
 use verum_codegen::link::{NoLibcConfig, Platform};
 
 /// Complete linker configuration from Verum.toml
@@ -287,6 +289,7 @@ impl LinkerTomlConfig {
     }
 
     /// Convert to LinkingConfig for use in the compilation pipeline
+    #[cfg(feature = "aot")]
     pub fn to_linking_config(&self, output_path: PathBuf) -> Result<LinkingConfig> {
         let section = &self.linker;
 
@@ -347,6 +350,7 @@ impl LinkerTomlConfig {
     }
 
     /// Merge base settings with platform-specific settings
+    #[cfg(feature = "aot")]
     fn merge_platform_settings(
         &self,
         section: &LinkerSection,
@@ -416,6 +420,7 @@ impl LinkerTomlConfig {
 // =============================================================================
 
 /// Parse output kind from string
+#[cfg(feature = "aot")]
 fn parse_output_kind(s: &str) -> Result<OutputKind> {
     match s.to_lowercase().as_str() {
         "executable" | "exe" | "bin" => Ok(OutputKind::Executable),
@@ -432,6 +437,7 @@ fn parse_output_kind(s: &str) -> Result<OutputKind> {
 }
 
 /// Parse LTO config from string
+#[cfg(feature = "aot")]
 fn parse_lto_config(s: &str) -> Result<LTOConfig> {
     match s.to_lowercase().as_str() {
         "none" | "off" | "false" | "0" => Ok(LTOConfig::None),
@@ -566,6 +572,7 @@ impl ProjectConfig {
     }
 
     /// Convert to LinkingConfig for a specific profile and output path
+    #[cfg(feature = "aot")]
     pub fn to_linking_config(&self, profile: &str, output_path: PathBuf) -> Result<LinkingConfig> {
         let section = self.linker_config_for_profile(profile);
         let toml_config = LinkerTomlConfig { linker: section };
@@ -766,6 +773,7 @@ libraries = ["kernel32", "user32"]
         assert_eq!(windows.libraries, vec!["kernel32", "user32"]);
     }
 
+    #[cfg(feature = "aot")]
     #[test]
     fn test_to_linking_config() {
         let toml_str = r#"
@@ -818,6 +826,7 @@ debug_info = false
         assert!(release_linker.strip);
     }
 
+    #[cfg(feature = "aot")]
     #[test]
     fn test_shared_library_config() {
         let toml_str = r#"
@@ -838,6 +847,7 @@ exports = ["api_init", "api_process", "api_cleanup"]
         assert!(linking_config.entry_point.is_none()); // No entry point for shared libs
     }
 
+    #[cfg(feature = "aot")]
     #[test]
     fn test_static_library_config() {
         let toml_str = r#"

@@ -277,6 +277,7 @@ pub struct Session {
     /// `None` is the trusted-application path — the AOT lowerer
     /// elides every `PermissionAssert` site (matching the
     /// interpreter's allow-all default when no policy is wired).
+    #[cfg(feature = "aot")]
     aot_permission_policy: Shared<RwLock<Option<verum_codegen::llvm::AotPermissionPolicy>>>,
 
     /// ATS-V Phase 6.5 cross-cog peer registry.  Maps
@@ -350,6 +351,7 @@ impl Session {
             pending_exit_code: Shared::new(RwLock::new(None)),
             runtime_report: Shared::new(RwLock::new(None)),
             script_permission_policy: Shared::new(RwLock::new(None)),
+            #[cfg(feature = "aot")]
             aot_permission_policy: Shared::new(RwLock::new(None)),
             arch_shape_registry: Shared::new(RwLock::new(std::collections::BTreeMap::new())),
             arch_fn_summary_registry: Shared::new(RwLock::new(std::collections::BTreeMap::new())),
@@ -628,6 +630,7 @@ impl Session {
     /// `None` (the default) is the trusted-application path —
     /// `PermissionAssert` opcodes lower to no-ops, matching the
     /// allow-all interpreter default for plain applications.
+    #[cfg(feature = "aot")]
     pub fn set_aot_permission_policy(&self, policy: verum_codegen::llvm::AotPermissionPolicy) {
         *self.aot_permission_policy.write() = Some(policy);
     }
@@ -635,6 +638,7 @@ impl Session {
     /// Borrow the AOT permission policy for the current run, if one
     /// is installed. Cloned out so the caller doesn't hold the lock
     /// while constructing the lowering config.
+    #[cfg(feature = "aot")]
     pub fn aot_permission_policy(&self) -> Option<verum_codegen::llvm::AotPermissionPolicy> {
         self.aot_permission_policy.read().clone()
     }
@@ -1089,6 +1093,7 @@ VERUM_SUPPRESS_RUNTIME_WARNINGS=1 to keep the value with telemetry only."
             pending_exit_code: Shared::new(RwLock::new(None)),
             runtime_report: Shared::new(RwLock::new(None)),
             script_permission_policy: Shared::new(RwLock::new(None)),
+            #[cfg(feature = "aot")]
             aot_permission_policy: Shared::new(RwLock::new(None)),
             arch_shape_registry: Shared::new(RwLock::new(std::collections::BTreeMap::new())),
             arch_fn_summary_registry: Shared::new(RwLock::new(std::collections::BTreeMap::new())),
@@ -1169,6 +1174,7 @@ VERUM_SUPPRESS_RUNTIME_WARNINGS=1 to keep the value with telemetry only."
     }
 
     /// Shared CPU/feature selection for VM queries and native code generation.
+    #[cfg(feature = "aot")]
     pub fn target_settings(&self) -> verum_codegen::llvm::error::Result<verum_codegen::llvm::target_settings::TargetSettings> {
         verum_codegen::llvm::target_settings::TargetSettings::resolve(
             self.options.target_triple.as_deref(), self.options.target_cpu.as_deref(),

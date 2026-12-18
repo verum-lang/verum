@@ -53,6 +53,7 @@ pub mod dependency_analysis;
 pub mod entry_detection;
 pub mod ffi_boundary;
 pub mod lexical_parsing;
+#[cfg(feature = "aot")]
 pub mod linking;
 pub mod macro_expansion;
 pub mod meta_registry_phase;
@@ -87,6 +88,7 @@ pub use verified_contract::{
 pub use mir_lowering::MirModule;
 
 // Re-export linking types
+#[cfg(feature = "aot")]
 pub use linking::{FinalLinker, LTOConfig, LinkingConfig, OutputKind};
 
 // Re-export stdlib types

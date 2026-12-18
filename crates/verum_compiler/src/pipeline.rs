@@ -75,6 +75,7 @@ use crate::staged_pipeline::{StagedConfig, StagedPipeline};
 // crate's `pub(crate)` surface via `super::*`, so private fields
 // of `CompilationPipeline` remain genuinely private — only methods
 // move out of this file, not access boundaries.
+#[cfg(feature = "aot")]
 mod aot_object_cache;
 mod ats_v_phase;
 pub use ats_v_phase::{declared_arch_shape_of_module, infer_summaries_for_query};
@@ -107,6 +108,7 @@ mod impl_axioms;
 mod interpreter;
 mod macros;
 pub use macros::reset_test_isolation;
+#[cfg(feature = "aot")]
 mod llvm_lowering;
 mod loading;
 
@@ -127,7 +129,9 @@ mod project_forward_payload_tests;
 #[cfg(all(test, unix))]
 #[path = "../tests/unit/source_stdlib_io.rs"]
 mod source_stdlib_io_tests;
+#[cfg(feature = "aot")]
 mod mlir;
+#[cfg(feature = "aot")]
 mod native_codegen;
 mod phase0;
 mod phases_orchestration;
@@ -136,6 +140,7 @@ mod profile_boundaries;
 mod refinement_verify;
 mod stdlib_bootstrap;
 mod theorem_proofs;
+#[cfg(feature = "aot")]
 mod tier_constructors;
 pub(crate) mod vbc_codegen;
 

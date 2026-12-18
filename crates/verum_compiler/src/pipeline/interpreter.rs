@@ -125,7 +125,10 @@ impl<'s> CompilationPipeline<'s> {
         crate::api::ensure_scripting_compiler_installed();
         let mut interpreter = VbcInterpreter::try_new(module)?;
         interpreter.state.config.program_arguments = self.program_arguments(args);
-        interpreter.state.config.target_capabilities = Some(std::sync::Arc::new(self.session.target_settings()?.capabilities()?));
+        #[cfg(feature = "aot")]
+        {
+            interpreter.state.config.target_capabilities = Some(std::sync::Arc::new(self.session.target_settings()?.capabilities()?));
+        }
         let rt = &self.session.language_features().runtime;
         interpreter.state.config.async_scheduler = rt.async_scheduler.as_str().to_string();
         interpreter.state.config.async_worker_threads = rt.async_worker_threads;
@@ -555,7 +558,10 @@ impl<'s> CompilationPipeline<'s> {
         // Step 2: Create VBC interpreter with output capture enabled
         let mut interpreter = VbcInterpreter::new(vbc_module);
         interpreter.state.config.program_arguments = self.program_arguments(List::new());
-        interpreter.state.config.target_capabilities = Some(std::sync::Arc::new(self.session.target_settings()?.capabilities()?));
+        #[cfg(feature = "aot")]
+        {
+            interpreter.state.config.target_capabilities = Some(std::sync::Arc::new(self.session.target_settings()?.capabilities()?));
+        }
         interpreter.state.enable_output_capture();
         interpreter.state.config.count_instructions = true;
         interpreter.state.config.max_instructions = 1_000_000_000; // 1B instruction limit for tests (minimax/DP algorithms)
@@ -726,6 +732,7 @@ impl<'s> CompilationPipeline<'s> {
     /// Pipeline: Source → AST → TypedAST → VBC → LLVM IR → Object → Executable
     ///
     /// See the Phase 7 architecture comment above `phase_interpret()` for details.
+    #[cfg(feature = "aot")]
     pub fn run_native_compilation(&mut self) -> Result<PathBuf> {
         let start = Instant::now();
         let _bc_native = verum_error::breadcrumb::enter(
@@ -745,8 +752,14 @@ impl<'s> CompilationPipeline<'s> {
         self.compile_native_unit(module, None, start)
     }
 
+    #[cfg(not(feature = "aot"))]
+    pub fn run_native_compilation(&mut self) -> Result<PathBuf> {
+        anyhow::bail!("AOT compilation requires the `aot` feature of verum_compiler")
+    }
+
     /// Compile an assembled test unit through the normal native gates. File
     /// coordinates identify the entry even when a helper is also called `main`.
+    #[cfg(feature = "aot")]
     pub fn run_native_test_compilation(
         &mut self,
         module: Module,
@@ -756,6 +769,16 @@ impl<'s> CompilationPipeline<'s> {
         self.compile_native_unit(module, Some(entry), Instant::now())
     }
 
+    #[cfg(not(feature = "aot"))]
+    pub fn run_native_test_compilation(
+        &mut self,
+        _module: Module,
+        _entry: verum_ast::Span,
+    ) -> Result<PathBuf> {
+        anyhow::bail!("AOT test compilation requires the `aot` feature of verum_compiler")
+    }
+
+    #[cfg(feature = "aot")]
     fn compile_native_unit(
         &mut self,
         module: Module,

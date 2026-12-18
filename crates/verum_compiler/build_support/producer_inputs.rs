@@ -1,12 +1,16 @@
 //! Portable declared inputs of a Cargo producer, without running Cargo inside
-//! its build script. Local normal/build dependencies include all target and
-//! optional-feature branches; registry/git edges come from the resolved lock.
+//! its build script. Local normal/build dependencies include all target
+//! branches and all features reachable from the producer root; registry/git
+//! edges come from the resolved lock.
 //!
-//! Every local package file is an input, including build scripts and resources.
-//! Additional workspace-relative resources may be declared in a package's
-//! `metadata.verum.producer-inputs` array (relative to that package). This is a
-//! source/configuration identity, not a claim about external tool binaries,
-//! environment overrides or hermetic execution of arbitrary build scripts.
+//! Local production files (sources, build scripts, resources, custom manifest
+//! targets, and `package.metadata.verum.producer-inputs`) are hashed verbatim.
+//! Top-level non-production crate trees (`tests/`, `benches/`, `examples/`,
+//! `fuzz/`, `docs/`, `*.md`, VCS/editor trace files) are excluded and pinned
+//! by a static soundness gate in `stdlib_cache_identity`. Cargo manifests and
+//! `Cargo.lock` are hashed via canonical projections restricted to the visited
+//! producer closure so unrelated workspace members and `[dev-dependencies]`
+//! never force a stdlib re-bake.
 use std::{
     fs, io,
     path::{Component, Path, PathBuf},
@@ -18,6 +22,7 @@ use verum_common::{List, OrderedMap, OrderedSet, Text};
 pub(super) struct Inputs {
     pub files: OrderedSet<PathBuf>,
     pub directories: OrderedSet<PathBuf>,
+    pub projected: OrderedMap<PathBuf, Vec<u8>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -32,10 +37,12 @@ struct LocalPackage {
     manifest: PathBuf,
     value: Value,
     workspace: Value,
+    workspace_manifest: PathBuf,
     workspace_root: PathBuf,
 }
 
 struct LockedPackage {
+    checksum: Option<Text>,
     dependencies: List<Text>,
 }
 
@@ -70,12 +77,218 @@ fn relative(base: &Path, path: &str) -> io::Result<PathBuf> {
     Ok(normalized)
 }
 
+fn is_excluded_crate_root_dir(name: &std::ffi::OsStr) -> bool {
+    matches!(
+        name.to_str(),
+        Some(
+            "tests"
+                | "benches"
+                | "examples"
+                | "fuzz"
+                | "docs"
+                | "target"
+                | ".git"
+                | ".github"
+                | ".verum"
+        )
+    )
+}
+
+fn is_excluded_crate_root_file(name: &std::ffi::OsStr) -> bool {
+    let Some(s) = name.to_str() else {
+        return false;
+    };
+    matches!(s, ".z3-trace" | ".DS_Store")
+        || s.rsplit_once('.')
+            .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("md"))
+}
+
+fn is_ephemeral_nested_entry(name: &std::ffi::OsStr) -> bool {
+    matches!(name.to_str(), Some(".git" | ".z3-trace" | ".DS_Store"))
+}
+
+fn collect_string_array(value: Option<&Value>, label: &str) -> io::Result<List<Text>> {
+    let Some(value) = value else {
+        return Ok(List::new());
+    };
+    let arr = value
+        .as_array()
+        .ok_or_else(|| invalid(format!("{label} must be an array")))?;
+    let mut out = List::with_capacity(arr.len());
+    for item in arr {
+        let s = item
+            .as_str()
+            .ok_or_else(|| invalid(format!("{label} entry must be a string")))?;
+        out.push(Text::from(s));
+    }
+    Ok(out)
+}
+
+fn project_target_table(target: &Value) -> Value {
+    let mut out = toml::map::Map::new();
+    if let Some(table) = target.as_table() {
+        for (cfg_key, cfg_val) in table {
+            if let Some(cfg_tbl) = cfg_val.as_table() {
+                let mut kept = toml::map::Map::new();
+                for kind in ["dependencies", "build-dependencies"] {
+                    if let Some(deps) = cfg_tbl.get(kind) {
+                        kept.insert(kind.to_owned(), deps.clone());
+                    }
+                }
+                if !kept.is_empty() {
+                    out.insert(cfg_key.clone(), Value::Table(kept));
+                }
+            }
+        }
+    }
+    Value::Table(out)
+}
+
+fn project_package_table(package: &Value) -> Value {
+    let mut out = toml::map::Map::new();
+    if let Some(table) = package.as_table() {
+        for (key, value) in table {
+            if matches!(
+                key.as_str(),
+                "description"
+                    | "readme"
+                    | "documentation"
+                    | "homepage"
+                    | "repository"
+                    | "keywords"
+                    | "categories"
+                    | "badges"
+            ) {
+                continue;
+            }
+            if key == "metadata" {
+                if let Some(verum) = value.get("verum") {
+                    let mut meta = toml::map::Map::new();
+                    meta.insert("verum".to_owned(), verum.clone());
+                    out.insert(key.clone(), Value::Table(meta));
+                }
+                continue;
+            }
+            out.insert(key.clone(), value.clone());
+        }
+    }
+    Value::Table(out)
+}
+
+fn project_workspace_table(workspace: &Value, used_deps: Option<&OrderedSet<Text>>) -> Value {
+    let mut out = toml::map::Map::new();
+    if let Some(table) = workspace.as_table() {
+        for key in ["resolver", "package", "lints"] {
+            if let Some(val) = table.get(key) {
+                out.insert(key.to_owned(), val.clone());
+            }
+        }
+        if let Some(deps) = table.get("dependencies").and_then(Value::as_table)
+            && let Some(used) = used_deps
+        {
+            let mut kept = toml::map::Map::new();
+            for alias in used {
+                if let Some(val) = deps.get(alias.as_str()) {
+                    kept.insert(alias.to_string(), val.clone());
+                }
+            }
+            if !kept.is_empty() {
+                out.insert("dependencies".to_owned(), Value::Table(kept));
+            }
+        }
+    }
+    Value::Table(out)
+}
+
+fn project_manifest(
+    value: &Value,
+    include_package: bool,
+    used_workspace_deps: Option<&OrderedSet<Text>>,
+) -> io::Result<Vec<u8>> {
+    let mut root = toml::map::Map::new();
+    if include_package {
+        if let Some(pkg) = value.get("package") {
+            root.insert("package".to_owned(), project_package_table(pkg));
+        }
+        for key in ["lib", "bin", "features", "dependencies", "build-dependencies", "lints"] {
+            if let Some(val) = value.get(key) {
+                root.insert(key.to_owned(), val.clone());
+            }
+        }
+        if let Some(target) = value.get("target") {
+            let projected = project_target_table(target);
+            if !projected.as_table().is_none_or(|t| t.is_empty()) {
+                root.insert("target".to_owned(), projected);
+            }
+        }
+    }
+    if let Some(ws) = value.get("workspace") {
+        root.insert(
+            "workspace".to_owned(),
+            project_workspace_table(ws, used_workspace_deps),
+        );
+    }
+    for key in ["profile", "patch", "replace"] {
+        if let Some(val) = value.get(key) {
+            root.insert(key.to_owned(), val.clone());
+        }
+    }
+    toml::to_string(&Value::Table(root))
+        .map(|s| s.into_bytes())
+        .map_err(|error| invalid(format!("failed to serialize projected manifest: {error}")))
+}
+
+fn project_lock(
+    lock_version: i64,
+    visited: &OrderedSet<PackageId>,
+    locked: &OrderedMap<PackageId, LockedPackage>,
+) -> Vec<u8> {
+    let mut out = String::new();
+    out.push_str(&format!("version = {lock_version}\n"));
+    for id in visited {
+        out.push_str("[[package]]\n");
+        out.push_str(&format!("name = {:?}\n", id.name.as_str()));
+        out.push_str(&format!("version = {:?}\n", id.version.as_str()));
+        if let Some(source) = &id.source {
+            out.push_str(&format!("source = {:?}\n", source.as_str()));
+        }
+        if let Some(entry) = locked.get(id) {
+            if let Some(checksum) = &entry.checksum {
+                out.push_str(&format!("checksum = {:?}\n", checksum.as_str()));
+            }
+            if !entry.dependencies.is_empty() {
+                let mut deps: Vec<&str> = entry.dependencies.iter().map(Text::as_str).collect();
+                deps.sort_unstable();
+                out.push_str("dependencies = [");
+                for (i, dep) in deps.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str(&format!("{dep:?}"));
+                }
+                out.push_str("]\n");
+            }
+        }
+    }
+    out.into_bytes()
+}
+
 struct Graph<'a> {
     root: &'a Path,
     workspace: Value,
+    lock_version: i64,
     locked: OrderedMap<PackageId, LockedPackage>,
     by_name: OrderedMap<Text, List<PackageId>>,
     manifests: OrderedMap<PackageId, LocalPackage>,
+    manifest_docs: OrderedMap<PathBuf, Value>,
+    workspace_manifests: OrderedSet<PathBuf>,
+    used_workspace_deps: OrderedMap<PathBuf, OrderedSet<Text>>,
+    active_features: OrderedMap<PackageId, OrderedSet<Text>>,
+    enabled_optional: OrderedMap<PackageId, OrderedSet<Text>>,
+    dep_features: OrderedMap<PackageId, OrderedMap<Text, OrderedSet<Text>>>,
+    weak_dep_features: OrderedMap<PackageId, OrderedMap<Text, OrderedSet<Text>>>,
+    processed_state: OrderedMap<PackageId, (usize, usize)>,
+    scanned_local_trees: OrderedSet<PackageId>,
     pending: List<PackageId>,
     visited: OrderedSet<PackageId>,
     inputs: Inputs,
@@ -107,16 +320,31 @@ impl Graph<'_> {
         kind.ok_or_else(|| invalid("empty producer input path"))
     }
 
-    fn document(&mut self, path: &Path) -> io::Result<Value> {
+    fn parse_toml_file(&self, path: &Path) -> io::Result<Value> {
         if !self.file_kind(path)?.is_file() {
             return Err(invalid(format!(
                 "expected Cargo input file: {}",
                 path.display()
             )));
         }
-        self.inputs.files.insert(path.to_owned());
         toml::from_str(&fs::read_to_string(self.root.join(path))?)
             .map_err(|error| invalid(format!("invalid {}: {error}", path.display())))
+    }
+
+    fn document(&mut self, path: &Path) -> io::Result<Value> {
+        let value = self.parse_toml_file(path)?;
+        self.inputs.files.insert(path.to_owned());
+        Ok(value)
+    }
+
+    fn manifest_document(&mut self, path: &Path) -> io::Result<Value> {
+        let key = path.to_owned();
+        if let Some(existing) = self.manifest_docs.get(&key) {
+            return Ok(existing.clone());
+        }
+        let value = self.parse_toml_file(path)?;
+        self.manifest_docs.insert(key, value.clone());
+        Ok(value)
     }
 
     fn input_tree(&mut self, path: &Path) -> io::Result<()> {
@@ -140,9 +368,7 @@ impl Graph<'_> {
                 let entry = entry?;
                 let child = directory.join(entry.file_name());
                 let kind = entry.file_type()?;
-                // Cargo's workspace output and VCS metadata are not source
-                // inputs. Other files, including non-Rust resources, are kept.
-                if entry.file_name() == ".git" || child == Path::new("target") {
+                if is_ephemeral_nested_entry(&entry.file_name()) || child == Path::new("target") {
                     continue;
                 }
                 if kind.is_dir() {
@@ -154,6 +380,78 @@ impl Graph<'_> {
                         "unsupported producer input: {}",
                         child.display()
                     )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Walk a local Cargo package directory, excluding top-level non-production
+    /// trees (`tests/`, `benches/`, `examples/`, `fuzz/`, `docs/`, `*.md`,
+    /// `.z3-trace`, `.DS_Store`, `.verum`, `.github`, `.git`, `target`), while
+    /// preserving `src/`, `build.rs`, `build_support/`, sibling data/resource
+    /// directories, and any custom manifest target paths.
+    fn package_tree(&mut self, directory: &Path, manifest: &Value) -> io::Result<()> {
+        let kind = self.file_kind(directory)?;
+        if !kind.is_dir() {
+            return Err(invalid(format!(
+                "expected local package directory: {}",
+                directory.display()
+            )));
+        }
+        if self.inputs.directories.insert(directory.to_owned()) {
+            let manifest_path = directory.join("Cargo.toml");
+            for entry in fs::read_dir(self.root.join(directory))? {
+                let entry = entry?;
+                let name = entry.file_name();
+                let child = directory.join(&name);
+                let kind = entry.file_type()?;
+                if child == manifest_path {
+                    // Manifests are hashed through canonical projection below.
+                    continue;
+                }
+                if kind.is_dir() {
+                    if is_excluded_crate_root_dir(&name) {
+                        continue;
+                    }
+                    self.input_tree(&child)?;
+                } else if kind.is_file() {
+                    if is_excluded_crate_root_file(&name) {
+                        continue;
+                    }
+                    self.inputs.files.insert(child);
+                } else {
+                    if is_excluded_crate_root_dir(&name) || is_excluded_crate_root_file(&name) {
+                        continue;
+                    }
+                    return Err(invalid(format!(
+                        "unsupported producer input: {}",
+                        child.display()
+                    )));
+                }
+            }
+        }
+
+        // Explicitly track any custom manifest target path even if it points
+        // inside a top-level directory excluded by default.
+        if let Some(build) = manifest
+            .get("package")
+            .and_then(|p| p.get("build"))
+            .and_then(Value::as_str)
+        {
+            self.input_tree(&relative(directory, build)?)?;
+        }
+        if let Some(lib_path) = manifest
+            .get("lib")
+            .and_then(|l| l.get("path"))
+            .and_then(Value::as_str)
+        {
+            self.input_tree(&relative(directory, lib_path)?)?;
+        }
+        if let Some(bins) = manifest.get("bin").and_then(Value::as_array) {
+            for bin in bins {
+                if let Some(bin_path) = bin.get("path").and_then(Value::as_str) {
+                    self.input_tree(&relative(directory, bin_path)?)?;
                 }
             }
         }
@@ -197,7 +495,11 @@ impl Graph<'_> {
         }
     }
 
-    fn workspace_for(&mut self, manifest: &Path, value: &Value) -> io::Result<(PathBuf, Value)> {
+    fn workspace_for(
+        &mut self,
+        manifest: &Path,
+        value: &Value,
+    ) -> io::Result<(PathBuf, PathBuf, Value)> {
         let directory = manifest
             .parent()
             .ok_or_else(|| invalid("manifest has no directory"))?;
@@ -210,11 +512,13 @@ impl Graph<'_> {
                 path.as_str()
                     .ok_or_else(|| invalid("invalid package workspace path"))?,
             )?;
-            let workspace = self.document(&path.join("Cargo.toml"))?;
+            let ws_manifest = path.join("Cargo.toml");
+            let workspace = self.manifest_document(&ws_manifest)?;
             if workspace.get("workspace").is_none() {
                 return Err(invalid("declared workspace has no workspace table"));
             }
-            return Ok((path, workspace));
+            self.workspace_manifests.insert(ws_manifest.clone());
+            return Ok((path, ws_manifest, workspace));
         }
         let mut ancestor = Some(directory);
         while let Some(directory) = ancestor {
@@ -225,7 +529,7 @@ impl Graph<'_> {
                 Some(self.workspace.clone())
             } else {
                 match fs::symlink_metadata(self.root.join(&path)) {
-                    Ok(_) => Some(self.document(&path)?),
+                    Ok(_) => Some(self.manifest_document(&path)?),
                     Err(error) if error.kind() == io::ErrorKind::NotFound => None,
                     Err(error) => return Err(error),
                 }
@@ -233,7 +537,8 @@ impl Graph<'_> {
             if let Some(workspace) = candidate
                 && workspace.get("workspace").is_some()
             {
-                return Ok((directory.to_owned(), workspace));
+                self.workspace_manifests.insert(path.clone());
+                return Ok((directory.to_owned(), path, workspace));
             }
             ancestor = directory.parent();
         }
@@ -268,13 +573,29 @@ impl Graph<'_> {
         })
     }
 
+    fn activate_features(
+        &mut self,
+        id: &PackageId,
+        features: impl IntoIterator<Item = Text>,
+    ) {
+        let set = self.active_features.entry(id.clone()).or_default();
+        let before = set.len();
+        for feat in features {
+            set.insert(feat);
+        }
+        if set.len() != before {
+            self.pending.push(id.clone());
+        }
+    }
+
     fn register_local(
         &mut self,
         manifest: PathBuf,
         expected: Option<&PackageId>,
     ) -> io::Result<PackageId> {
-        let value = self.document(&manifest)?;
-        let (workspace_root, workspace) = self.workspace_for(&manifest, &value)?;
+        let value = self.manifest_document(&manifest)?;
+        let (workspace_root, workspace_manifest, workspace) =
+            self.workspace_for(&manifest, &value)?;
         let id = Self::local_identity(&value, &workspace)?;
         if !self.locked.contains_key(&id) || expected.is_some_and(|expected| expected != &id) {
             return Err(invalid(format!(
@@ -293,6 +614,7 @@ impl Graph<'_> {
                     manifest,
                     value,
                     workspace,
+                    workspace_manifest,
                     workspace_root,
                 },
             );
@@ -335,8 +657,8 @@ impl Graph<'_> {
         }
         let mut matching = List::new();
         for path in paths {
-            let value = self.document(&path)?;
-            let (_, workspace) = self.workspace_for(&path, &value)?;
+            let value = self.manifest_document(&path)?;
+            let (_, _, workspace) = self.workspace_for(&path, &value)?;
             if &Self::local_identity(&value, &workspace)? == id {
                 matching.push(path);
             }
@@ -344,6 +666,18 @@ impl Graph<'_> {
         match matching.as_slice() {
             [path] => {
                 self.register_local(path.clone(), Some(id))?;
+                // External crates depend on patched packages without explicit
+                // local feature edges here; conservatively enable `default`
+                // if present so patched crates never under-approximate.
+                if self
+                    .manifests
+                    .get(id)
+                    .and_then(|pkg| pkg.value.get("features"))
+                    .and_then(|f| f.get("default"))
+                    .is_some()
+                {
+                    self.activate_features(id, [Text::from("default")]);
+                }
                 Ok(())
             }
             _ => Err(invalid(format!(
@@ -352,29 +686,118 @@ impl Graph<'_> {
         }
     }
 
+    fn expand_local_features(&mut self, id: &PackageId, value: &Value) -> io::Result<()> {
+        let mut optional_aliases = OrderedSet::<Text>::new();
+        let mut scopes = List::from_iter([value]);
+        if let Some(targets) = value.get("target") {
+            scopes.extend(
+                targets
+                    .as_table()
+                    .ok_or_else(|| invalid("invalid target table"))?
+                    .values(),
+            );
+        }
+        for scope in scopes {
+            for kind in ["dependencies", "build-dependencies"] {
+                let Some(dependencies) = scope.get(kind) else {
+                    continue;
+                };
+                for (alias, declared) in dependencies
+                    .as_table()
+                    .ok_or_else(|| invalid("invalid dependency table"))?
+                {
+                    if declared.get("optional").and_then(Value::as_bool) == Some(true) {
+                        optional_aliases.insert(Text::from(alias.as_str()));
+                    }
+                }
+            }
+        }
+
+        let features_table = value.get("features").and_then(Value::as_table);
+        let mut active = self.active_features.remove(id).unwrap_or_default();
+        let mut enabled_opt = self.enabled_optional.remove(id).unwrap_or_default();
+        let mut dep_feats = self.dep_features.remove(id).unwrap_or_default();
+        let mut weak_dep_feats = self.weak_dep_features.remove(id).unwrap_or_default();
+
+        let mut work: List<Text> = active.iter().cloned().collect();
+        let mut expanded = OrderedSet::<Text>::new();
+        while let Some(feat) = work.pop() {
+            if !expanded.insert(feat.clone()) {
+                continue;
+            }
+            if optional_aliases.contains(&feat) {
+                enabled_opt.insert(feat.clone());
+            }
+            let Some(entries) = features_table.and_then(|t| t.get(feat.as_str())) else {
+                continue;
+            };
+            for spec in collect_string_array(Some(entries), "feature definition")? {
+                let s = spec.as_str();
+                if let Some(dep_alias) = s.strip_prefix("dep:") {
+                    enabled_opt.insert(Text::from(dep_alias));
+                } else if let Some((dep_alias, subfeat)) = s.split_once("?/") {
+                    weak_dep_feats
+                        .entry(Text::from(dep_alias))
+                        .or_default()
+                        .insert(Text::from(subfeat));
+                } else if let Some((dep_alias, subfeat)) = s.split_once('/') {
+                    if optional_aliases.contains(&Text::from(dep_alias)) {
+                        enabled_opt.insert(Text::from(dep_alias));
+                    }
+                    dep_feats
+                        .entry(Text::from(dep_alias))
+                        .or_default()
+                        .insert(Text::from(subfeat));
+                } else {
+                    let next = Text::from(s);
+                    if optional_aliases.contains(&next) {
+                        enabled_opt.insert(next.clone());
+                    }
+                    if active.insert(next.clone()) {
+                        work.push(next);
+                    }
+                }
+            }
+        }
+
+        self.active_features.insert(id.clone(), active);
+        self.enabled_optional.insert(id.clone(), enabled_opt);
+        self.dep_features.insert(id.clone(), dep_feats);
+        self.weak_dep_features.insert(id.clone(), weak_dep_feats);
+        Ok(())
+    }
+
     fn local_dependencies(&mut self, id: &PackageId, package: &LocalPackage) -> io::Result<()> {
         let value = &package.value;
         let directory = package
             .manifest
             .parent()
             .ok_or_else(|| invalid("manifest has no directory"))?;
-        self.input_tree(directory)?;
-        if let Some(resources) = value
-            .get("package")
-            .and_then(|p| p.get("metadata"))
-            .and_then(|m| m.get("verum"))
-            .and_then(|v| v.get("producer-inputs"))
-        {
-            for resource in resources
-                .as_array()
-                .ok_or_else(|| invalid("producer-inputs must be an array"))?
+        if self.scanned_local_trees.insert(id.clone()) {
+            self.package_tree(directory, value)?;
+            if let Some(resources) = value
+                .get("package")
+                .and_then(|p| p.get("metadata"))
+                .and_then(|m| m.get("verum"))
+                .and_then(|v| v.get("producer-inputs"))
             {
-                let resource = resource
-                    .as_str()
-                    .ok_or_else(|| invalid("producer input path must be a string"))?;
-                self.input_tree(&relative(directory, resource)?)?;
+                for resource in resources
+                    .as_array()
+                    .ok_or_else(|| invalid("producer-inputs must be an array"))?
+                {
+                    let resource = resource
+                        .as_str()
+                        .ok_or_else(|| invalid("producer input path must be a string"))?;
+                    self.input_tree(&relative(directory, resource)?)?;
+                }
             }
         }
+
+        self.expand_local_features(id, value)?;
+        let enabled_opt = self.enabled_optional.get(id).cloned().unwrap_or_default();
+        let dep_feats = self.dep_features.get(id).cloned().unwrap_or_default();
+        let weak_dep_feats = self.weak_dep_features.get(id).cloned().unwrap_or_default();
+
         let mut scopes = List::from_iter([value]);
         if let Some(targets) = value.get("target") {
             scopes.extend(
@@ -401,9 +824,18 @@ impl Graph<'_> {
                     .as_table()
                     .ok_or_else(|| invalid("invalid dependency table"))?
                 {
+                    let is_optional =
+                        declared.get("optional").and_then(Value::as_bool) == Some(true);
+                    if is_optional && !enabled_opt.contains(&Text::from(alias.as_str())) {
+                        continue;
+                    }
                     let inherited =
                         declared.get("workspace").and_then(Value::as_bool) == Some(true);
                     let dependency = if inherited {
+                        self.used_workspace_deps
+                            .entry(package.workspace_manifest.clone())
+                            .or_default()
+                            .insert(Text::from(alias.as_str()));
                         package
                             .workspace
                             .get("workspace")
@@ -450,6 +882,62 @@ impl Graph<'_> {
                                 "path dependency {alias} does not match its lock edge"
                             )));
                         }
+                        // Exact Cargo default-features inheritance rule:
+                        // workspace `default-features = true` (or omitted) cannot
+                        // be turned off by member `default-features = false`.
+                        let ws_df = if inherited {
+                            dependency
+                                .get("default-features")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(true)
+                        } else {
+                            true
+                        };
+                        let use_default = if inherited && ws_df {
+                            true
+                        } else {
+                            declared
+                                .get("default-features")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(ws_df)
+                        };
+                        let mut target_feats = OrderedSet::<Text>::new();
+                        if use_default
+                            && self
+                                .manifests
+                                .get(&local)
+                                .and_then(|pkg| pkg.value.get("features"))
+                                .and_then(|f| f.get("default"))
+                                .is_some()
+                        {
+                            target_feats.insert(Text::from("default"));
+                        }
+                        for feat in collect_string_array(
+                            dependency.get("features"),
+                            "workspace dependency features",
+                        )? {
+                            target_feats.insert(feat);
+                        }
+                        if inherited {
+                            for feat in collect_string_array(
+                                declared.get("features"),
+                                "member dependency features",
+                            )? {
+                                target_feats.insert(feat);
+                            }
+                        }
+                        let alias_key = Text::from(alias.as_str());
+                        if let Some(extra) = dep_feats.get(&alias_key) {
+                            for feat in extra {
+                                target_feats.insert(feat.clone());
+                            }
+                        }
+                        if let Some(extra) = weak_dep_feats.get(&alias_key) {
+                            for feat in extra {
+                                target_feats.insert(feat.clone());
+                            }
+                        }
+                        self.activate_features(&local, target_feats);
                     } else {
                         self.pending.extend(edges);
                     }
@@ -464,18 +952,33 @@ pub(super) fn collect(root: &Path, producer: &Path) -> io::Result<Inputs> {
     let mut graph = Graph {
         root,
         workspace: Value::Table(Default::default()),
+        lock_version: 0,
         locked: OrderedMap::new(),
         by_name: OrderedMap::new(),
         manifests: OrderedMap::new(),
+        manifest_docs: OrderedMap::new(),
+        workspace_manifests: OrderedSet::new(),
+        used_workspace_deps: OrderedMap::new(),
+        active_features: OrderedMap::new(),
+        enabled_optional: OrderedMap::new(),
+        dep_features: OrderedMap::new(),
+        weak_dep_features: OrderedMap::new(),
+        processed_state: OrderedMap::new(),
+        scanned_local_trees: OrderedSet::new(),
         pending: List::new(),
         visited: OrderedSet::new(),
         inputs: Inputs::default(),
     };
-    graph.workspace = graph.document(Path::new("Cargo.toml"))?;
-    let lock = graph.document(Path::new("Cargo.lock"))?;
-    if !matches!(lock.get("version").and_then(Value::as_integer), Some(3 | 4)) {
+    graph.workspace = graph.manifest_document(Path::new("Cargo.toml"))?;
+    graph.workspace_manifests.insert(PathBuf::from("Cargo.toml"));
+    let lock = graph.parse_toml_file(Path::new("Cargo.lock"))?;
+    let Some(lock_version) = lock.get("version").and_then(Value::as_integer) else {
+        return Err(invalid("unsupported Cargo.lock format version"));
+    };
+    if !matches!(lock_version, 3 | 4) {
         return Err(invalid("unsupported Cargo.lock format version"));
     }
+    graph.lock_version = lock_version;
     for package in lock
         .get("package")
         .and_then(Value::as_array)
@@ -489,12 +992,14 @@ pub(super) fn collect(root: &Path, producer: &Path) -> io::Result<Inputs> {
                     .ok_or_else(|| invalid("invalid locked source"))
             })
             .transpose()?;
+        let mut checksum_opt = None;
         if let Some(source) = &source {
             if source.starts_with("registry+") {
                 let checksum = string(package, "checksum")?;
                 if checksum.len() != 64 || !checksum.bytes().all(|b| b.is_ascii_hexdigit()) {
                     return Err(invalid("invalid registry source checksum"));
                 }
+                checksum_opt = Some(Text::from(checksum));
             } else if !source.starts_with("git+")
                 || !source
                     .as_str()
@@ -529,7 +1034,13 @@ pub(super) fn collect(root: &Path, producer: &Path) -> io::Result<Inputs> {
             .push(id.clone());
         if graph
             .locked
-            .insert(id.clone(), LockedPackage { dependencies })
+            .insert(
+                id.clone(),
+                LockedPackage {
+                    checksum: checksum_opt,
+                    dependencies,
+                },
+            )
             .is_some()
         {
             return Err(invalid("duplicate Cargo.lock package identity"));
@@ -551,14 +1062,26 @@ pub(super) fn collect(root: &Path, producer: &Path) -> io::Result<Inputs> {
             }
         }
     }
-    graph.register_local(producer.to_owned(), None)?;
+    let root_id = graph.register_local(producer.to_owned(), None)?;
+    if graph
+        .manifests
+        .get(&root_id)
+        .and_then(|pkg| pkg.value.get("features"))
+        .and_then(|f| f.get("default"))
+        .is_some()
+    {
+        graph.activate_features(&root_id, [Text::from("default")]);
+    }
     while let Some(id) = graph.pending.pop() {
-        if !graph.visited.insert(id.clone()) {
-            continue;
-        }
+        let is_new = graph.visited.insert(id.clone());
         if id.source.is_none() {
             if !graph.manifests.contains_key(&id) {
                 graph.register_patch(&id)?;
+            }
+            let feature_count = graph.active_features.get(&id).map_or(0, OrderedSet::len);
+            let opt_count = graph.enabled_optional.get(&id).map_or(0, OrderedSet::len);
+            if !is_new && graph.processed_state.get(&id) == Some(&(feature_count, opt_count)) {
+                continue;
             }
             let package = graph
                 .manifests
@@ -566,7 +1089,13 @@ pub(super) fn collect(root: &Path, producer: &Path) -> io::Result<Inputs> {
                 .expect("registered local package")
                 .clone();
             graph.local_dependencies(&id, &package)?;
+            let post_feat = graph.active_features.get(&id).map_or(0, OrderedSet::len);
+            let post_opt = graph.enabled_optional.get(&id).map_or(0, OrderedSet::len);
+            graph.processed_state.insert(id.clone(), (post_feat, post_opt));
         } else {
+            if !is_new {
+                continue;
+            }
             for edge in &graph
                 .locked
                 .get(&id)
@@ -577,5 +1106,34 @@ pub(super) fn collect(root: &Path, producer: &Path) -> io::Result<Inputs> {
             }
         }
     }
+
+    // Build canonical projections for visited local manifests, workspaces, and Cargo.lock.
+    let visited_local_manifests: OrderedSet<PathBuf> = graph
+        .visited
+        .iter()
+        .filter_map(|id| graph.manifests.get(id).map(|pkg| pkg.manifest.clone()))
+        .collect();
+    let mut all_manifest_paths = visited_local_manifests.clone();
+    for ws in &graph.workspace_manifests {
+        all_manifest_paths.insert(ws.clone());
+    }
+    for path in all_manifest_paths {
+        let value = graph
+            .manifest_docs
+            .get(&path)
+            .expect("registered manifest document");
+        let include_package = visited_local_manifests.contains(&path);
+        let used_ws = graph.used_workspace_deps.get(&path);
+        let bytes = project_manifest(value, include_package, used_ws)?;
+        graph.inputs.files.remove(&path);
+        graph.inputs.projected.insert(path, bytes);
+    }
+    let lock_path = PathBuf::from("Cargo.lock");
+    graph.inputs.files.remove(&lock_path);
+    graph.inputs.projected.insert(
+        lock_path,
+        project_lock(graph.lock_version, &graph.visited, &graph.locked),
+    );
+
     Ok(graph.inputs)
 }
