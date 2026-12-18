@@ -330,6 +330,94 @@ fn foreign_into_iterator_cannot_authorize_owned_collection_iteration() {
 }
 
 #[test]
+fn a_refined_success_needs_an_independent_residual_witness() {
+    use verum_ast::{FileId, ItemKind, decl::ImplKind};
+    let mut units = iterator_units(CursorWitness::Library, "core.base.result");
+    let parse = |source: &str| verum_fast_parser::FastParser::new()
+        .parse_module_str(source, FileId::new(10)).unwrap();
+    *units.last_mut().unwrap() = parse(r#"
+        module sample.consumer;
+        mount core.base.result.Result;
+        mount sample.provider.addresses;
+        fn count(n: Int) -> Result<Int { >= 0 }, Int> {
+            let rows = addresses(n)?;
+            Result.Ok(7)
+        }
+        fn probe() -> Int {
+            if count(-5) is Result.Err(-5) && count(1) is Result.Ok(7) { 73 } else { 0 }
+        }
+    "#);
+    let module = lower_iterator(&units).unwrap();
+    let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+    let decoded = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+    for image in [module, decoded] {
+        let entry = image.find_function_by_name("sample.consumer.probe").unwrap();
+        let mut vm = Interpreter::try_new_validated(Arc::new(image)).unwrap();
+        assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(73));
+    }
+    let mut removed = 0;
+    for unit in &mut units {
+        unit.items.retain(|item| {
+            let ItemKind::Impl(decl) = &item.kind else { return true };
+            let ImplKind::Protocol { protocol, .. } = &decl.kind else { return true };
+            if protocol.to_string() != "FromResidual" { return true; }
+            removed += 1;
+            false
+        });
+    }
+    assert_eq!(removed, 2);
+    let error = lower_iterator(&units).unwrap_err();
+    assert!(error.to_string().contains("no declared FromResidual"), "{error:?}");
+}
+
+#[test]
+fn identical_result_errors_still_require_the_selected_residual_implementation() {
+    use verum_ast::{ItemKind, decl::ImplKind, pretty::format_type, ty::GenericArg};
+
+    for keep_maybe in [false, true] {
+        let mut units = iterator_units(CursorWitness::Library, "core.base.result");
+        let mut removed = 0;
+        for unit in &mut units {
+            unit.items.retain(|item| {
+                let ItemKind::Impl(decl) = &item.kind else { return true };
+                let ImplKind::Protocol { protocol, protocol_args, .. } = &decl.kind else {
+                    return true;
+                };
+                if protocol.to_string() != "FromResidual" {
+                    return true;
+                }
+                let [GenericArg::Type(residual)] = protocol_args.as_slice() else {
+                    panic!("unexpected FromResidual implementation");
+                };
+                if keep_maybe && format_type(residual).starts_with("Maybe<") {
+                    return true;
+                }
+                removed += 1;
+                false
+            });
+        }
+        assert_eq!(removed, if keep_maybe { 1 } else { 2 });
+        let checker = check_iterator_consumer(&units);
+        let errors = checker.diagnostic_sources();
+        let Some(verum_types::TypeError::OtherWithCodeSpanned { code, msg, span }) =
+            errors.first()
+        else {
+            panic!("{errors:?}");
+        };
+        assert_eq!(code, "E405");
+        assert!(msg.contains("core.base.ops.FromResidual"), "{msg}");
+        let error = lower_iterator(&units).err().expect("same error cannot invent FromResidual");
+        assert!(
+            matches!(&error.kind, verum_vbc::codegen::CodegenErrorKind::InvalidSourceSignature(msg)
+                if msg.contains("no declared FromResidual")),
+            "{error:?}"
+        );
+        assert_eq!(error.span, Some(*span));
+    }
+}
+
+
+#[test]
 fn same_named_result_does_not_supply_a_try_carrier() {
     let units = iterator_units(CursorWitness::Library, "sample.types");
     let checker = check_iterator_consumer(&units);

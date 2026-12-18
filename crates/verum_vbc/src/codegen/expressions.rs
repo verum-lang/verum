@@ -28279,6 +28279,18 @@ impl VbcCodegen {
             );
             let target = outer_declared.clone().map(ReturnEvidence::Exact);
             if same_type || inferred_result_residual {
+                // Layout equality can remove an identity call only after its
+                // declaration has been checked. A nominal-only source unit
+                // has no Try/FromResidual pair and keeps structural lowering.
+                if is_result_type && same_type
+                    && let (Some(input), Some(output)) = (residual_input, outer_declared.as_ref())
+                {
+                    if let Some(error) = &projected_failure {
+                        self.verify_projected_result_residual(input, output, error, span)?;
+                    } else {
+                        self.declared_residual_conversion(input, output, span)?;
+                    }
+                }
                 let evidence = if inferred_result_residual || projected_failure.is_some() {
                     Some(ReturnEvidence::application(crate::types::TypeId::RESULT,
                         [None, residual_input.and_then(error_type)].into_iter().collect()))

@@ -46,6 +46,77 @@ impl VbcCodegen {
         output: &TypeRef,
         span: Span,
     ) -> CodegenResult<Option<ResidualConversion>> {
+        let Some((residual, methods)) = self.residual_declarations(input, output, span)? else {
+            return Ok(None);
+        };
+        let selected = self.residual_method(methods.into_iter(), &residual, output, span)?;
+        selected.map(Some).ok_or_else(|| {
+            let source = self
+                .declaration_type_name(&residual, 0)
+                .unwrap_or_else(|| format!("{residual:?}"));
+            let target = self
+                .declaration_type_name(output, 0)
+                .unwrap_or_else(|| format!("{output:?}"));
+            invalid(
+                format!("no declared FromResidual converts {source} into {target}"),
+                span,
+            )
+        })
+    }
+
+    /// A projected error does not tell us the success type. Check that
+    /// the selected declaration works for every success type, without
+    /// fabricating a type argument or emitting a conversion call.
+    pub(super) fn verify_projected_result_residual(
+        &self,
+        input: &TypeRef,
+        output: &TypeRef,
+        error: &TypeRef,
+        span: Span,
+    ) -> CodegenResult<()> {
+        let Some((residual, methods)) = self.residual_declarations(input, output, span)? else {
+            return Ok(());
+        };
+        let mut selected = None;
+        for id in methods {
+            let Some(method) = self.ctx.lookup_function_by_id(id) else { continue };
+            let Some(TypeRef::Function { params, return_type, .. }) = &method.callable_signature else {
+                continue;
+            };
+            let [parameter] = params.as_slice() else { continue };
+            let TypeRef::Instantiated { base, args } = return_type.as_ref() else { continue };
+            if *base != crate::types::TypeId::RESULT { continue; }
+            let [TypeRef::Generic(success), failure] = args.as_slice() else { continue };
+            let Some(descriptor) = self.declared_callable_descriptors.get(&id) else { continue };
+            let Some(binder) = descriptor.type_params.iter().find(|param| param.id == *success) else {
+                continue;
+            };
+            if !binder.bounds.is_empty() || !binder.type_bounds.is_empty() {
+                continue;
+            }
+            let mut bindings = TypeSubstitution::empty();
+            if !self.bind_source_declaration(failure, error, &mut bindings)
+                || !self.bind_source_declaration(parameter, &residual, &mut bindings)
+                || bindings.get(*success).is_some()
+                || method.type_param_ids.iter().any(|p| p != success && bindings.get(*p).is_none())
+            {
+                continue;
+            }
+            if selected.replace(id).is_some_and(|previous| previous != id) {
+                return Err(invalid("multiple FromResidual declarations match the projected error", span));
+            }
+        }
+        selected.map(|_| ()).ok_or_else(|| {
+            invalid("no declared FromResidual preserves this error for an independent success type", span)
+        })
+    }
+
+    fn residual_declarations(
+        &self,
+        input: &TypeRef,
+        output: &TypeRef,
+        span: Span,
+    ) -> CodegenResult<Option<(TypeRef, verum_common::List<FunctionId>)>> {
         let Some(try_id) = self.nominal_type_id("core.base.ops.Try") else {
             return Ok(None);
         };
@@ -95,20 +166,9 @@ impl VbcCodegen {
             .protocols
             .iter()
             .filter(|implementation| implementation.protocol.0 == from_id.0)
-            .filter_map(|implementation| implementation.methods.get(slot).copied().map(FunctionId));
-        let selected = self.residual_method(methods, &residual, output, span)?;
-        selected.map(Some).ok_or_else(|| {
-            let source = self
-                .declaration_type_name(&residual, 0)
-                .unwrap_or_else(|| format!("{residual:?}"));
-            let target = self
-                .declaration_type_name(output, 0)
-                .unwrap_or_else(|| format!("{output:?}"));
-            invalid(
-                format!("no declared FromResidual converts {source} into {target}"),
-                span,
-            )
-        })
+            .filter_map(|implementation| implementation.methods.get(slot).copied().map(FunctionId))
+            .collect();
+        Ok(Some((residual, methods)))
     }
 
     /// Stdlib-free source units may declare the concrete conversion directly.
