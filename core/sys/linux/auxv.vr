@@ -123,9 +123,9 @@ public const AT_SYSINFO_EHDR: UInt64 = 33;
 // Auxiliary Vector Storage
 // =============================================================================
 
-/// Cached pointer to the auxiliary vector
-/// Initialized once at program startup by init_auxv()
-static mut AUXV_PTR: *const AuxvEntry = null;
+/// First tag word of the kernel-provided auxiliary vector. Its entries are
+/// native word pairs, independent of the managed representation of AuxvEntry.
+static mut AUXV_PTR: *const USize = @intrinsic("null_ptr");
 
 // =============================================================================
 // Initialization
@@ -147,27 +147,17 @@ static mut AUXV_PTR: *const AuxvEntry = null;
 /// The argv pointer must be valid and point to the kernel-provided stack.
 public fn init_auxv(argv: *const *const Byte) {
     unsafe {
-        // Start at argv
-        let mut ptr = argv;
-
-        // Skip past argv entries until NULL terminator
-        while !(*ptr).is_null() {
-            ptr = ptr.offset(1);
+        // argv and environ each end with a zero address. Inspect only the
+        // native address words, never the strings they refer to.
+        let mut words = argv as *const USize;
+        while *words != 0 {
+            words = words.offset(1);
         }
-
-        // Skip the NULL terminator of argv
-        ptr = ptr.offset(1);
-
-        // Now we're at environ - skip past environ entries until NULL
-        while !(*ptr).is_null() {
-            ptr = ptr.offset(1);
+        words = words.offset(1);
+        while *words != 0 {
+            words = words.offset(1);
         }
-
-        // Skip the NULL terminator of environ
-        ptr = ptr.offset(1);
-
-        // Now ptr points to the auxiliary vector
-        AUXV_PTR = ptr as *const AuxvEntry;
+        AUXV_PTR = words.offset(1);
     }
 }
 
@@ -197,18 +187,17 @@ public fn init_auxv(argv: *const *const Byte) {
 /// ```
 public fn getauxval(type_: UInt64) -> UInt64 {
     unsafe {
-        if AUXV_PTR.is_null() {
+        let mut entry = AUXV_PTR;
+        if entry.is_null() {
             return 0;
         }
 
-        let mut entry = AUXV_PTR;
-
-        // Walk the auxiliary vector
-        while (*entry).type_ != AT_NULL {
-            if (*entry).type_ == type_ {
-                return (*entry).value;
-            }
-            entry = entry.offset(1);
+        // AT_NULL ends the vector before its payload can be read.
+        loop {
+            let tag = *entry as UInt64;
+            if tag == AT_NULL { break; }
+            if tag == type_ { return *entry.offset(1) as UInt64; }
+            entry = entry.offset(2);
         }
 
         // Type not found
