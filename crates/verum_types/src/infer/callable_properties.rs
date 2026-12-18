@@ -1183,8 +1183,8 @@ impl TypeChecker {
             && let Type::Function { params, return_type, contexts: None, properties: None,
                 property_requirement: bound, .. } = &mut target
             && *bound == PropertyRequirement::Unrestricted
-            && let [input] = params.as_slice()
-            && self.concrete_scalar(input).is_some()
+            && let Some(input) = params.last()
+            && params.iter().all(|ty| self.concrete_scalar(ty).is_some())
             && let Some((_, [payload])) = self.conversion_nominal_head(return_type)
             && payload == input
             && self.record_encloses_parameters(value, params, return_type, span)
@@ -1209,10 +1209,23 @@ impl TypeChecker {
         if !scheme.declared_inherent || scheme.returned_value.is_some() || signature.body.is_some()
             || decl.name != *name || decl.origin_module_path.as_ref().unwrap_or(&decl.module_path) != owner
             || decl.source_signature.as_ref() != Some(&**signature)
-            || params.len() != 1 || contexts.as_ref().is_some_and(|c| !c.is_empty())
+            || !matches!(params.len(), 1 | 2) || params.len() != decl.params.len()
+            || contexts.as_ref().is_some_and(|c| !c.is_empty())
             || args.len() != 1 || decl.parent_type.as_ref() != Some(&parent)
         {
             return None;
+        }
+        // A unary factory can describe a payload even when it is not a
+        // scalar. The additional form is only justified for two concrete
+        // scalar inputs, with an independently identified prefix type.
+        if let [prefix, input] = params.as_slice() {
+            let expected = verum_vbc::TypeId::from_well_known_scalar_name(&decl.params[0].ty)?;
+            if !expected.is_numeric()
+                || self.concrete_scalar(prefix) != Some(verum_vbc::TypeRef::Concrete(expected))
+                || self.concrete_scalar(input).is_none() || input != &args[0]
+            {
+                return None;
+            }
         }
         self.source_type_registration.record_constructors.entry(name.clone())
             .or_insert_with(|| metadata.replay_record_constructor(name).map(Shared::new)).clone()

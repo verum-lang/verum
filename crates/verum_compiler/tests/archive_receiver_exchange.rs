@@ -663,16 +663,21 @@ fn archived_record_constructor_requires_a_paired_verified_body_on_every_path() {
         value_use::ValueUsePlan,
     };
 
-    fn paired<const ALTER: bool>() -> Option<&'static VbcArchive> {
-        static PAIRS: [OnceLock<VbcArchive>; 2] = [const { OnceLock::new() }; 2];
-        Some(PAIRS[usize::from(ALTER)].get_or_init(|| {
+    fn paired<const ALTER: usize>() -> Option<&'static VbcArchive> {
+        static PAIRS: [OnceLock<VbcArchive>; 5] = [const { OnceLock::new() }; 5];
+        Some(PAIRS[ALTER].get_or_init(|| {
             let archive = verum_compiler::embedded_stdlib_vbc::get_runtime_archive().unwrap();
             let mut module = archive.load_module("core.context").unwrap();
-            if ALTER {
-                for name in [
-                    "core.context.provider.Provider.of",
-                    "core.context.provider.Provider.new",
-                ] {
+            if ALTER != 0 {
+                let names: &[&str] = if ALTER == 1 {
+                    &[
+                        "core.context.provider.Provider.of",
+                        "core.context.provider.Provider.new",
+                    ]
+                } else {
+                    &["core.context.provider.ScopedProvider.new"]
+                };
+                for &name in names {
                     let slot = module
                         .functions
                         .iter()
@@ -684,9 +689,44 @@ fn archived_record_constructor_requires_a_paired_verified_body_on_every_path() {
                     let mut ops =
                         bytecode::decode_instructions(&module.bytecode[start..end]).unwrap();
                     bytecode::jump_offsets_to_instr_indices(&mut ops);
-                    // Both mutations keep a loadable module with valid producer seals.
-                    // One loses a field, the other reverses the ownership decision.
-                    if name.ends_with(".of") {
+                    // Reseal each mutation. The body itself must still prove
+                    // the field source, transfer and both retirement paths.
+                    if ALTER == 2 {
+                        let field = ops
+                            .iter_mut()
+                            .find_map(|op| match op {
+                                Instruction::SetF {
+                                    field_idx: 0,
+                                    value,
+                                    ..
+                                } => Some(value),
+                                _ => None,
+                            })
+                            .unwrap();
+                        assert_eq!(field.0, 0);
+                        field.0 = 1;
+                    } else if ALTER == 3 {
+                        let unwind = ops
+                            .iter_mut()
+                            .rev()
+                            .find_map(|op| match op {
+                                Instruction::DropTyped { src, .. } => Some(src),
+                                _ => None,
+                            })
+                            .unwrap();
+                        assert_eq!(unwind.0, 1);
+                        unwind.0 = 0;
+                    } else if ALTER == 4 {
+                        let cleared = ops
+                            .iter_mut()
+                            .find_map(|op| match op {
+                                Instruction::LoadUnit { dst } => Some(dst),
+                                _ => None,
+                            })
+                            .unwrap();
+                        assert_eq!(cleared.0, 1);
+                        cleared.0 = 0;
+                    } else if name.ends_with(".of") {
                         let index = ops
                             .iter_mut()
                             .find_map(|op| match op {
@@ -724,13 +764,16 @@ fn archived_record_constructor_requires_a_paired_verified_body_on_every_path() {
 
     let original = verum_compiler::embedded_stdlib_metadata::get_runtime_metadata().unwrap();
     let mut metadata = Arc::new((*original).clone());
-    for (load, valid) in [
-        (
-            paired::<false> as verum_types::core_metadata::ProjectionArchive,
-            true,
-        ),
-        (paired::<true>, false),
-    ] {
+    for (alter, load) in [
+        paired::<0> as verum_types::core_metadata::ProjectionArchive,
+        paired::<1>,
+        paired::<2>,
+        paired::<3>,
+        paired::<4>,
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let m = Arc::get_mut(&mut metadata).unwrap();
         m.receiver_projection_members = load()
             .unwrap()
@@ -739,6 +782,27 @@ fn archived_record_constructor_requires_a_paired_verified_body_on_every_path() {
             .map(|e| (e.name.as_str().into(), e.content_hash))
             .collect();
         m.bind_runtime_archive(load);
+        let pair = check_client(&metadata)(
+            r#"
+            module consumer;
+            mount core.context.provider.ScopedProvider;
+            fn check() {
+                let action: fn() -> Int = || {
+                    let inner = ScopedProvider.new(62, -77);
+                    73
+                };
+            }
+        "#,
+        );
+        if alter > 1 {
+            assert!(
+                pair.iter().any(|e| e.starts_with("E400 ")),
+                "{alter} {pair:?}"
+            );
+            continue;
+        }
+        assert!(pair.is_empty(), "{alter} {pair:?}");
+        let valid = alter == 0;
         let errors = check_client(&metadata)(ARCHIVED_RECORD_CONSTRUCTION);
         let callback = check_client(&metadata)(ARCHIVED_SCALAR_CONSTRUCTION);
         if valid {

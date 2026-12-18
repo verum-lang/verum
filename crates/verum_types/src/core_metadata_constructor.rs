@@ -1,7 +1,7 @@
 //! An archived declaration alone does not say where a result's loans came
 //! from. Replay the paired executable's construction of a fresh aggregate.
 //! The caller still checks the resulting field graph against its instantiated
-//! types and requires complete, evaluated origins for the argument.
+//! types and requires complete, evaluated origins for each argument.
 use super::*;
 use crate::context::{ReturnedValue, ReturnedValueNode as Node};
 use verum_common::{
@@ -25,7 +25,7 @@ enum Slot {
 fn aggregate(
     module: &VbcModule,
     graph: &mut ReturnedValue,
-    formal: &TypeRef,
+    parameters: &[verum_vbc::module::ParamDescriptor],
     id: TypeId,
     tag: Option<u32>,
     fields: &[Option<usize>],
@@ -81,7 +81,7 @@ fn aggregate(
             // Check the executable field types here, before the source checker
             // independently instantiates this graph in the caller's environment.
             match graph.nodes.get(child)? {
-                Node::Parameter(0) if slot == formal => {}
+                Node::Parameter(index) if slot == &parameters.get(*index)?.type_ref => {}
                 Node::Literal(crate::Type::Bool) if slot == &TypeRef::Concrete(TypeId::BOOL) => {}
                 Node::Record { owner, .. } | Node::Variant { owner, .. } => {
                     let (nested, _) = formals(slot)?;
@@ -109,6 +109,7 @@ fn aggregate(
 fn handoff(
     ops: &[Instruction],
     registers: &[Option<Slot>],
+    input: Reg,
     formal: &TypeRef,
 ) -> Option<(Reg, usize)> {
     use Instruction::*;
@@ -144,13 +145,13 @@ fn handoff(
         },
         Mov {
             dst: moved,
-            src: Reg(0),
+            src: moved_from,
         },
-        LoadUnit { dst: Reg(0) },
+        LoadUnit { dst: cleared },
         Jmp { offset: 2 },
         CloneTyped {
             dst: cloned,
-            src: Reg(0),
+            src: cloned_from,
             type_ref: clone_ty,
         },
         ..,
@@ -160,6 +161,9 @@ fn handoff(
     };
     if formal != type_ref
         || formal != clone_ty
+        || *moved_from != input
+        || *cleared != input
+        || *cloned_from != input
         || moved != cloned
         || *unknown != ResourceDiscipline::Unknown as i64
         || *unrestricted != ResourceDiscipline::Unrestricted as i64
@@ -176,7 +180,7 @@ fn handoff(
         return None;
     }
     for r in [mode, zero, known, one, copy, moved] {
-        if r.0 == 0 || registers.get(usize::from(r.0))?.is_some() {
+        if r.0 <= input.0 || registers.get(usize::from(r.0))?.is_some() {
             return None;
         }
     }
@@ -192,13 +196,16 @@ fn constructor(
     let bytes = code(module, f)?;
     let mut ops = decode_instructions(bytes).ok()?;
     verum_vbc::bytecode::jump_offsets_to_instr_indices(&mut ops);
+    // The final formal is the only input requiring a generic handoff.
+    // A preceding numeric scalar can be stored directly from its argument.
+    let payload = Reg(u16::try_from(f.params.len().checked_sub(1)?).ok()?);
     let plan = f.value_uses.as_ref()?;
     let [usage] = plan.uses.as_slice() else {
         return None;
     };
     if !plan.matches_body(&ops)
         || !plan.matches_signature(f)
-        || usage.operand != Reg(0)
+        || usage.operand != payload
         || usage.declaration_type.as_ref() != Some(formal)
         || usage.event.destination.is_some()
         || usage.event.site != ValueUseSite::Local
@@ -216,14 +223,10 @@ fn constructor(
     let [
         TryBegin { handler_offset },
         body @ ..,
-        DropTyped {
-            src: Reg(0),
-            type_ref: normal,
-        },
         TryEnd,
         Ret { value },
         DropTyped {
-            src: Reg(0),
+            src: retired,
             type_ref: unwind,
         },
         RethrowException,
@@ -231,17 +234,33 @@ fn constructor(
     else {
         return None;
     };
-    if *handler_offset != i32::try_from(ops.len() - 2).ok()? || normal != formal || unwind != formal
+    if *handler_offset != i32::try_from(ops.len() - 2).ok()?
+        || *retired != payload
+        || unwind != formal
     {
         return None;
     }
+    // Normal return retires all arguments in reverse order. Only the
+    // generic payload needs cleanup on unwind. The prefix was checked
+    // against both the source scalar and its trivial executable drop plan.
+    let (body, cleanup) = body.split_at(body.len().checked_sub(f.params.len())?);
+    for (index, (parameter, drop)) in f.params.iter().zip(cleanup.iter().rev()).enumerate() {
+        if !matches!(drop, DropTyped { src, type_ref }
+            if usize::from(src.0) == index && *type_ref == parameter.type_ref)
+        {
+            return None;
+        }
+    }
     let mut graph = ReturnedValue {
-        nodes: List::from_single(Node::Parameter(0)),
+        nodes: (0..f.params.len()).map(Node::Parameter).collect(),
         result: 0,
         locals: List::new(),
         writes: List::new(),
     };
     let mut regs = List::from_iter((0..f.register_count).map(|_| None));
+    for (index, slot) in regs.iter_mut().take(usize::from(payload.0)).enumerate() {
+        *slot = Some(Slot::Complete(index));
+    }
     let mut input = false;
     let mut pc = 0;
     while let Some(op) = body.get(pc) {
@@ -268,7 +287,7 @@ fn constructor(
                 };
                 let id = TypeId(*type_id);
                 let slot = if count == 0 {
-                    Slot::Complete(aggregate(module, &mut graph, formal, id, tag, &[])?)
+                    Slot::Complete(aggregate(module, &mut graph, &f.params, id, tag, &[])?)
                 } else {
                     Slot::Building {
                         id,
@@ -283,14 +302,14 @@ fn constructor(
                 (*dst, Slot::Complete(graph.nodes.len() - 1), 1)
             }
             TypeResource { .. } if !input => {
-                let (dst, size) = handoff(&body[pc..], &regs, formal)?;
+                let (dst, size) = handoff(&body[pc..], &regs, payload, formal)?;
                 // The producer indexes CloneTyped in the whole function,
                 // including the leading TryBegin.
                 if usize::try_from(usage.instruction).ok()? != pc + size {
                     return None;
                 }
                 input = true;
-                (dst, Slot::Complete(0), size)
+                (dst, Slot::Complete(usize::from(payload.0)), size)
             }
             Mov { dst, src } => (*dst, regs.get_mut(usize::from(src.0))?.take()?, 1),
             SetF {
@@ -320,7 +339,7 @@ fn constructor(
                     return None;
                 }
                 let slot = if fields.iter().all(Option::is_some) {
-                    Slot::Complete(aggregate(module, &mut graph, formal, id, tag, &fields)?)
+                    Slot::Complete(aggregate(module, &mut graph, &f.params, id, tag, &fields)?)
                 } else {
                     Slot::Building { id, tag, fields }
                 };
@@ -328,7 +347,7 @@ fn constructor(
             }
             _ => return None,
         };
-        if dst.0 == 0 || regs.get_mut(usize::from(dst.0))?.replace(slot).is_some() {
+        if dst.0 <= payload.0 || regs.get_mut(usize::from(dst.0))?.replace(slot).is_some() {
             return None;
         }
         pc += size;
@@ -360,38 +379,18 @@ fn constructor(
 }
 
 impl CoreMetadata {
-    /// Replay unary static record constructors with a single type binder.
-    /// Either the argument itself or a zero-argument factory producing that
-    /// argument type must be enclosed. The selected signature and executable
-    /// must agree before any result graph can leave this boundary.
+    /// Replay a static record constructor with one type binder. The input
+    /// is the payload, optionally preceded by a direct numeric field, or a
+    /// single zero-argument factory producing that payload. Declaration,
+    /// executable and result graph must agree about all inputs.
     pub(crate) fn replay_record_constructor(&self, name: &Text) -> Option<ReturnedValue> {
         use verum_ast::ty::TypeKind as Syntax;
         let decl = self.functions.get(name)?;
         let parent = decl.parent_type.as_ref()?;
         let sig = decl.source_signature.as_ref()?;
-        let [param] = sig.params.as_slice() else {
+        if !matches!(sig.params.len(), 1 | 2) || sig.params.len() != decl.params.len() {
             return None;
-        };
-        let FunctionParamKind::Regular {
-            pattern,
-            ty,
-            default_value: None,
-        } = &param.kind
-        else {
-            return None;
-        };
-        let verum_ast::PatternKind::Ident {
-            by_ref: false,
-            mutable: false,
-            name: binding,
-            subpattern: None,
-        } = &pattern.kind
-        else {
-            return None;
-        };
-        let [row] = decl.params.as_slice() else {
-            return None;
-        };
+        }
         let [binder] = decl.impl_generic_names.as_slice() else {
             return None;
         };
@@ -404,7 +403,6 @@ impl CoreMetadata {
             .unwrap_or(&decl.module_path);
         if self.version != super::super::CORE_METADATA_VERSION
             || !sig.generics.is_empty()
-            || !param.attributes.is_empty()
             || !matches!(&sig.return_type.as_ref()?.kind,Syntax::Path(path) if matches!(path.segments.as_slice(),[verum_ast::PathSegment::SelfValue]))
             || decl.intrinsic_id.is_some()
             || *name != decl.name
@@ -414,9 +412,6 @@ impl CoreMetadata {
                     && matches!(ty.kind, TypeDescriptorKind::Record { .. })
             })
             || *name != verum_common::qualified_name::qualify_module_name(parent, &sig.name.name)
-            || row.name != binding.name
-            || row.has_default
-            || row.default_literal.is_some()
             || generic.name != *binder
             || generic.pid != Some(0)
             || generic.default.is_some()
@@ -428,28 +423,80 @@ impl CoreMetadata {
         }
         let input = TypeRef::Generic(TypeParamId(0));
         let generic_name = |ty: &verum_ast::ty::Type| matches!(&ty.kind,Syntax::Path(path) if path.as_ident().is_some_and(|id| id.name==*binder));
-        let formal = match &ty.kind {
-            Syntax::Function {
-                is_async: false,
-                params,
-                return_type,
-                calling_convention: None,
-                contexts,
-            } if params.is_empty()
-                && contexts.requirements.is_empty()
-                && generic_name(return_type)
-                && row.ty == "fn() -> __generic_0" =>
+        let mut parameters = List::new();
+        for (index, (param, row)) in sig.params.iter().zip(&decl.params).enumerate() {
+            let FunctionParamKind::Regular {
+                pattern,
+                ty,
+                default_value: None,
+            } = &param.kind
+            else {
+                return None;
+            };
+            let verum_ast::PatternKind::Ident {
+                by_ref: false,
+                mutable: false,
+                name: binding,
+                subpattern: None,
+            } = &pattern.kind
+            else {
+                return None;
+            };
+            if !param.attributes.is_empty()
+                || row.name != binding.name
+                || row.has_default
+                || row.default_literal.is_some()
             {
-                TypeRef::Function {
-                    is_async: false,
-                    params: Default::default(),
-                    return_type: Box::new(input),
-                    contexts: Default::default(),
-                }
+                return None;
             }
-            _ if generic_name(ty) && row.ty == "__generic_0" => input,
-            _ => return None,
-        };
+            let formal = match &ty.kind {
+                Syntax::Int | Syntax::Float | Syntax::Path(_) if index + 1 < sig.params.len() => {
+                    let spelling = match &ty.kind {
+                        Syntax::Int => "Int",
+                        Syntax::Float => "Float",
+                        Syntax::Path(path) => path.as_ident()?.name.as_str(),
+                        _ => unreachable!(),
+                    };
+                    let id = TypeId::from_well_known_scalar_name(spelling)?;
+                    let ty = TypeRef::Concrete(id);
+                    if !id.is_numeric()
+                        || row.ty.as_str() != spelling
+                        || !verum_vbc::drop_plan::has_trivial_cleanup(&ty)
+                    {
+                        return None;
+                    }
+                    ty
+                }
+                Syntax::Function {
+                    is_async: false,
+                    params,
+                    return_type,
+                    calling_convention: None,
+                    contexts,
+                } if sig.params.len() == 1
+                    && params.is_empty()
+                    && contexts.requirements.is_empty()
+                    && generic_name(return_type)
+                    && row.ty == "fn() -> __generic_0" =>
+                {
+                    TypeRef::Function {
+                        is_async: false,
+                        params: Default::default(),
+                        return_type: Box::new(input.clone()),
+                        contexts: Default::default(),
+                    }
+                }
+                _ if index + 1 == sig.params.len()
+                    && generic_name(ty)
+                    && row.ty == "__generic_0" =>
+                {
+                    input.clone()
+                }
+                _ => return None,
+            };
+            parameters.push(formal);
+        }
+        let formal = parameters.last()?;
         if self.functions.iter().any(|(key, other)| {
             key != name
                 && key == &other.name
@@ -472,9 +519,20 @@ impl CoreMetadata {
             .enumerate()
             .filter(|(_, f)| module.get_string(f.name) == Some(name.as_str()));
         let (index, f) = targets.next()?;
-        let [abi] = f.params.as_slice() else {
+        let semantic = f.semantic_params.as_ref()?;
+        if f.params.len() != parameters.len() || semantic.len() != parameters.len() {
             return None;
-        };
+        }
+        for (index, abi) in f.params.iter().enumerate() {
+            if abi.is_mut
+                || abi.default.is_some()
+                || module.get_string(abi.name)? != decl.params[index].name.as_str()
+                || abi.type_ref != parameters[index]
+                || semantic[index].as_ref() != Some(&parameters[index])
+            {
+                return None;
+            }
+        }
         let [symbol] = f.type_params.as_slice() else {
             return None;
         };
@@ -500,19 +558,17 @@ impl CoreMetadata {
             || !symbol.bounds.is_empty()
             || !symbol.type_bounds.is_empty()
             || symbol.default.is_some()
-            || abi.is_mut
-            || abi.default.is_some()
-            || module.get_string(abi.name)? != binding.as_str()
-            || abi.type_ref != formal
-            || !matches!(f.semantic_params.as_ref()?.as_slice(),[Some(p)] if p==&formal)
             || f.source_receiver.as_ref() != Some(&f.return_type)
             || f.parent_type != Some(id)
             || record.id != id
             || record.kind != TypeKind::Record
+            || (parameters.len() == 2
+                && (record.resource_discipline != ResourceDiscipline::Unrestricted
+                    || record.fields.len() != 2))
             || nominal(&module, record)? != *parent
         {
             return None;
         }
-        constructor(&module, f, &formal)
+        constructor(&module, f, formal)
     }
 }

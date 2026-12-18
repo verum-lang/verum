@@ -136,7 +136,19 @@ fn check(metadata: &mut Arc<CoreMetadata>) {
             let action: fn() -> Maybe<Int> = || get_context<Int>(61);
         }
     "#;
-    for source in [read, typed] {
+    // A second record can be constructed inside a synchronous callback.
+    // This does not establish a bound for a nested callback invocation.
+    let nested = r#"
+        mount core.context.provider.ScopedProvider;
+        fn consume() -> Int {
+            let outer = ScopedProvider.new(62, 4242);
+            outer.run(fn() -> Int {
+                let inner = ScopedProvider.new(62, -77);
+                73
+            })
+        }
+    "#;
+    for source in [read, typed, nested] {
         let got = errors(metadata, source);
         assert!(got.is_empty(), "{source}: {got:?}");
     }
@@ -147,6 +159,33 @@ fn check(metadata: &mut Arc<CoreMetadata>) {
             "{source}: {got:?}"
         );
     };
+    reject(metadata, &nested.replace("-77", r#""owned""#));
+    for arguments in ["slot(), -77", "62, slot()"] {
+        reject(
+            metadata,
+            &nested
+                .replace("consume()", "consume(slot: async fn() -> Int)")
+                .replace("62, -77", arguments),
+        );
+    }
+    // Keep the selected source signature intact. Reassigning the first
+    // argument's ABI row cannot borrow the proof for the old input order.
+    let constructor = Text::from("core.context.provider.ScopedProvider.new");
+    let row = &mut Arc::make_mut(metadata)
+        .functions
+        .get_mut(&constructor)
+        .unwrap()
+        .params[0];
+    let saved = std::mem::replace(&mut row.name, "wrong_binding".into());
+    reject(metadata, nested);
+    Arc::make_mut(metadata)
+        .functions
+        .get_mut(&constructor)
+        .unwrap()
+        .params[0]
+        .name = saved;
+    let got = errors(metadata, nested);
+    assert!(got.is_empty(), "{got:?}");
     for ty in ["Float32", "Text"] {
         reject(metadata, &typed.replace("<Int>", &format!("<{ty}>")));
     }
@@ -203,6 +242,7 @@ fn check(metadata: &mut Arc<CoreMetadata>) {
         .unwrap()
         .source_signature = Some(original);
     let loader = Arc::make_mut(metadata).runtime_archive.take().unwrap();
+    reject(metadata, nested);
     reject(metadata, typed);
     Arc::make_mut(metadata).bind_runtime_archive(loader);
     let got = errors(metadata, typed);
@@ -212,6 +252,7 @@ fn check(metadata: &mut Arc<CoreMetadata>) {
     // a different member inventory. The sidecar alone proves no operation.
     let inventory = &mut Arc::make_mut(metadata).receiver_projection_members;
     inventory[0].1 ^= 1;
+    reject(metadata, nested);
     reject(metadata, typed);
     for source in [inferred.as_str(), renamed, pointer] {
         let got = errors(metadata, source);

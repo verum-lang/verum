@@ -5349,7 +5349,13 @@ impl TypeChecker {
                                     checker.record_inherent_method_declaration(&mut func_scheme, func);
                                     // Replay only this exact selected header. A local
                                     // bodyless declaration must not inherit the fact.
-                                    if archived_inherent && func.params.len() == 1 && impl_decl.generics.len() == 1
+                                    // Both `implement<T> Type<T>` and implicit
+                                    // `implement Type<T>` bind one impl type parameter.
+                                    if archived_inherent
+                                        && matches!(func.params.len(), 1 | 2)
+                                        && type_param_names.len() == 1
+                                        && impl_bindings.len() == 1
+                                        && impl_decl.generics.len() <= 1
                                         && func.generics.is_empty() && !impl_decl.is_unsafe && func.body.is_none()
                                         && super::callable_properties::has_explicit_source_semantics(func)
                                         && matches!(&func_scheme.ty, Type::Function { return_type, .. }
