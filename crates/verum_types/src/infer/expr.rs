@@ -1864,10 +1864,7 @@ impl TypeChecker {
                 if field_init.value.is_none() {
                     self.observe_record_shorthand_origins(field_init, expected_field_ty);
                 }
-                if self.is_exclusive_owned_component(&self.unifier.apply(expected_field_ty)) {
-                    self.move_named_handle(value_expr)?;
-                }
-                Ok(())
+                self.transfer_constructor_handle(value_expr, expected_field_ty)
             }
             // Plain type mismatch → field-scoped diagnostic, then keep going so
             // sibling fields are still checked (report ALL bad fields, not just
@@ -7908,7 +7905,7 @@ impl TypeChecker {
             _ => None,
         };
         let previous = std::mem::replace(&mut self.source_type_registration.unwind_callback, once);
-        let arguments = self.check_function_call_arguments(args, params, &prepared);
+        let arguments = self.check_function_call_arguments(expr.span, args, params, &prepared);
         self.source_type_registration.unwind_callback = previous;
         arguments?;
         self.finish_function_call(expr, prepared)
@@ -7916,6 +7913,7 @@ impl TypeChecker {
 
     fn check_function_call_arguments(
         &mut self,
+        call: Span,
         args: &List<Expr>,
         params: &List<Type>,
         prepared: &PreparedCall,
@@ -7966,10 +7964,17 @@ impl TypeChecker {
                 .and_then(|name| checker.function_param_names.get(name).cloned())
                 .unwrap_or_default();
 
+            // A constructor selected from a value scheme follows ordinary
+            // call inference, including bound checks. Only its recorded
+            // declaration can make a parameter a stored component.
+            let constructs = checker.type_registry.constructed_value(call).is_some();
             for (i, (arg, param_ty)) in args.iter().zip(params.iter()).enumerate() {
                 let check_ty =
                     checker.specialize_call_parameter(param_ty, i, args, &dep_param_names)?;
                 checker.check_expr(arg, &check_ty)?;
+                if constructs {
+                    checker.transfer_constructor_handle(arg, &check_ty)?;
+                }
             }
             for arg in args.iter().skip(params.len()) {
                 checker.infer_expr(arg, InferMode::Synth)?;

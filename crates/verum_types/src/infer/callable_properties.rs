@@ -1907,16 +1907,7 @@ impl TypeChecker {
                     (name.name.clone(), self.declared_type(ty).ok()?)
                 }
                 receiver => {
-                    let subject = self.current_self_type.clone()?;
-                    let ty = match receiver {
-                        FunctionParamKind::SelfRef => Type::reference(false, subject),
-                        FunctionParamKind::SelfRefMut => Type::reference(true, subject),
-                        FunctionParamKind::SelfRefChecked => Type::checked_reference(false, subject),
-                        FunctionParamKind::SelfRefCheckedMut => Type::checked_reference(true, subject),
-                        FunctionParamKind::SelfRefUnsafe => Type::unsafe_reference(false, subject),
-                        FunctionParamKind::SelfRefUnsafeMut => Type::unsafe_reference(true, subject),
-                        _ => return None,
-                    };
+                    let ty = Self::declared_receiver_reference(receiver, self.current_self_type.as_ref()?)?;
                     (Text::from("self"), ty)
                 }
             };

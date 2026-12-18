@@ -706,19 +706,20 @@ impl TypeChecker {
                 ExprKind::Tuple(parts) | ExprKind::Array(verum_ast::expr::ArrayExpr::List(parts)) => {
                     pending.extend(parts.iter());
                 }
+                ExprKind::Path(_) => {
+                    if let Some(name) = lexical_place_root(value)
+                        && let Some(loan) = self.take_moved_handle_loan(name, value.span)
+                    {
+                        acquired.push(loan);
+                    }
+                }
                 ExprKind::Record { fields, .. } => {
                     for field in fields {
-                        let (name, site) = if let Some(expr) = &field.value {
-                            let operand = unparen(expr);
-                            let Some(name) = lexical_place_root(operand) else {
-                                pending.push(expr);
-                                continue;
-                            };
-                            (name, operand.span)
-                        } else {
-                            (field.name.name.as_str(), field.name.span)
-                        };
-                        if let Some(loan) = self.take_moved_handle_loan(name, site) {
+                        if let Some(expr) = &field.value {
+                            pending.push(expr);
+                        } else if let Some(loan) = self.take_moved_handle_loan(
+                            &field.name.name, field.name.span,
+                        ) {
                             acquired.push(loan);
                         }
                     }

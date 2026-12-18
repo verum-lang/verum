@@ -9459,6 +9459,23 @@ impl TypeChecker {
         self.ctx.env.insert(name, TypeScheme::mono(func_type));
     }
 
+    /// Resolve a borrowed receiver against its declaration owner. Its
+    /// reference tier and permission must agree in the body and signature.
+    pub(super) fn declared_receiver_reference(
+        kind: &FunctionParamKind, owner: &Type,
+    ) -> Option<Type> {
+        use FunctionParamKind::*;
+        match kind {
+            SelfRef => Some(Type::reference(false, owner.clone())),
+            SelfRefMut => Some(Type::reference(true, owner.clone())),
+            SelfRefChecked => Some(Type::checked_reference(false, owner.clone())),
+            SelfRefCheckedMut => Some(Type::checked_reference(true, owner.clone())),
+            SelfRefUnsafe => Some(Type::unsafe_reference(false, owner.clone())),
+            SelfRefUnsafeMut => Some(Type::unsafe_reference(true, owner.clone())),
+            Regular { .. } | SelfValue | SelfValueMut | SelfOwn | SelfOwnMut => None,
+        }
+    }
+
     pub(super) fn check_function(
         &mut self,
         func: &verum_ast::FunctionDecl,
@@ -10674,38 +10691,8 @@ impl TypeChecker {
 
                     // Bind self parameter using current_self_type
                     if let Maybe::Some(ref self_ty) = self.current_self_type {
-                        // Determine the actual type for self based on the parameter kind
-                        let param_ty = match &param.kind {
-                            FunctionParamKind::SelfValue => self_ty.clone(),
-                            FunctionParamKind::SelfValueMut => self_ty.clone(),
-                            FunctionParamKind::SelfRef => Type::Reference {
-                                inner: Box::new(self_ty.clone()),
-                                mutable: false,
-                            },
-                            FunctionParamKind::SelfRefMut => Type::Reference {
-                                inner: Box::new(self_ty.clone()),
-                                mutable: true,
-                            },
-                            FunctionParamKind::SelfRefChecked => Type::Reference {
-                                inner: Box::new(self_ty.clone()),
-                                mutable: false,
-                            },
-                            FunctionParamKind::SelfRefCheckedMut => Type::Reference {
-                                inner: Box::new(self_ty.clone()),
-                                mutable: true,
-                            },
-                            FunctionParamKind::SelfRefUnsafe => Type::Reference {
-                                inner: Box::new(self_ty.clone()),
-                                mutable: false,
-                            },
-                            FunctionParamKind::SelfRefUnsafeMut => Type::Reference {
-                                inner: Box::new(self_ty.clone()),
-                                mutable: true,
-                            },
-                            FunctionParamKind::SelfOwn => self_ty.clone(),
-                            FunctionParamKind::SelfOwnMut => self_ty.clone(),
-                            _ => unreachable!(),
-                        };
+                        let param_ty = Self::declared_receiver_reference(&param.kind, self_ty)
+                            .unwrap_or_else(|| self_ty.clone());
 
                         // Register self in the environment
                         self.ctx
@@ -10716,7 +10703,9 @@ impl TypeChecker {
                             self.bind_body_term(&"self".into(), owner, i, self_ty.clone());
                         }
                         self.ctx.env.set_binding_loan_region("self", self.borrow_tracker.scope_depth());
-                        if self.type_contains_affine(&param_ty) {
+                        if self.is_exclusive_owned_component(&param_ty)
+                            || self.type_contains_affine(&param_ty)
+                        {
                             self.affine_tracker.bind_container("self", param_ty.clone(), param.span);
                         }
                         self.bind_parameter_origin("self", &param_ty, param.span)?;

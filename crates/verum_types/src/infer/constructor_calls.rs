@@ -145,6 +145,25 @@ impl TypeChecker {
         self.instantiate_value_scheme(&constructor, span)
     }
 
+    /// Records and selected sum constructors store their components by
+    /// value. A callable with the same parameter types can instead reborrow.
+    pub(super) fn transfer_constructor_handle(
+        &mut self, value: &Expr, declared: &Type,
+    ) -> Result<()> {
+        if !self.is_exclusive_owned_component(&self.unifier.apply(declared)) {
+            return Ok(());
+        }
+        // Argument checking temporarily borrows projections. Outside this
+        // context ordinary field access already recorded the partial move.
+        if self.in_call_arg_context
+            && let Some((root, field)) = Self::named_field_place(value)
+            && self.affine_tracker.is_affine_binding(&root)
+        {
+            return self.affine_tracker.use_field_value(&root, &field, value.span);
+        }
+        self.move_named_handle(value)
+    }
+
     pub(super) fn check_constructor_call(
         &mut self,
         args: &[Expr],
@@ -164,15 +183,7 @@ impl TypeChecker {
                     parameter
                 };
                 checker.check_expr(arg, &parameter)?;
-                // A data constructor retains a reference argument by value.
-                // Moving an exclusive field out of an owned record prevents
-                // the same record from returning that capability a second time.
-                if checker.is_exclusive_owned_component(&checker.unifier.apply(&parameter))
-                    && let Some((root, field)) = Self::named_field_place(arg)
-                    && checker.affine_tracker.is_affine_binding(&root)
-                {
-                    checker.affine_tracker.use_field_value(&root, &field, arg.span)?;
-                }
+                checker.transfer_constructor_handle(arg, &parameter)?;
             }
             Ok(())
         })?;
