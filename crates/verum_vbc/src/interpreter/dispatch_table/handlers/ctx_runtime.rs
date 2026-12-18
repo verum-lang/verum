@@ -55,6 +55,14 @@ pub(in super::super) fn ctx_slot_value(stack: &ContextStack, slot: i64) -> Optio
     slot_key(slot).and_then(|key| stack.get(key))
 }
 
+/// Scalar context values use entry presence, independently of the null
+/// convention of raw pointers and legacy numeric writes.
+pub(in super::super) fn ctx_slot_bind(stack: &mut ContextStack, slot: i64, value: Value) -> bool {
+    let Some(key) = slot_key(slot) else { return false };
+    stack.set_slot(key, value, EXPLICIT_LIFETIME_DEPTH);
+    true
+}
+
 /// Slot overwrite: replace the topmost entry for the slot, else push a
 /// new one at `stack_depth`.  Out-of-range slots are silently dropped.
 pub(in super::super) fn ctx_slot_set(

@@ -1710,10 +1710,12 @@ impl Intrinsic {
             CodegenStrategy::MlExtendedOpcode(MlSubOpcode::GradScopeInference) => Some((&[], INT)),
             CodegenStrategy::MlExtendedOpcode(MlSubOpcode::GradScopePop) => Some((&[INT], Scalar(TypeId::UNIT))),
             CodegenStrategy::IntegerConstant(_) => Some((&[], INT)),
-            CodegenStrategy::SystemRegisters(SysSubOpcode::ContextSlotGet | SysSubOpcode::ContextSlotClear) =>
+            CodegenStrategy::SystemRegisters(SysSubOpcode::ContextSlotGet | SysSubOpcode::ContextSlotClear
+                | SysSubOpcode::ContextSlotPresent) =>
                 Some((&[INT], INT)),
             CodegenStrategy::SystemRegisters(
-                SysSubOpcode::ContextSlotSet | SysSubOpcode::IoWaitReadable | SysSubOpcode::IoWaitWritable,
+                SysSubOpcode::ContextSlotSet | SysSubOpcode::ContextSlotBind
+                | SysSubOpcode::IoWaitReadable | SysSubOpcode::IoWaitWritable,
             ) => Some((&[INT, INT], INT)),
             CodegenStrategy::SystemRegisters(SysSubOpcode::ContextSlotGetPointer) => Some((&[INT], RawBytePointer)),
             CodegenStrategy::SystemRegisters(SysSubOpcode::ContextSlotSetPointer) => Some((&[INT, RawBytePointer], INT)),
@@ -1984,6 +1986,8 @@ impl Intrinsic {
                 crate::instruction::SysSubOpcode::EnvironmentBytes
                 | crate::instruction::SysSubOpcode::ContextSlotGet
                 | crate::instruction::SysSubOpcode::ContextSlotSet
+                | crate::instruction::SysSubOpcode::ContextSlotBind
+                | crate::instruction::SysSubOpcode::ContextSlotPresent
                 // The VM checks the pointer carrier and accesses the current
                 // frame. Native lowering shares the numeric slot operations.
                 // Neither accesses the pointee or invokes user code.
@@ -4448,6 +4452,26 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
         strategy: CodegenStrategy::SystemRegisters(crate::instruction::SysSubOpcode::ContextSlotSet),
         mlir_op: None,
         doc: "Set a numeric context slot",
+    },
+    Intrinsic {
+        name: "ctx_slot_present",
+        category: IntrinsicCategory::Context,
+        hints: &[],
+        param_count: 1,
+        return_count: 1,
+        strategy: CodegenStrategy::SystemRegisters(crate::instruction::SysSubOpcode::ContextSlotPresent),
+        mlir_op: None,
+        doc: "Return one for a visible context binding, including a bound zero, and zero otherwise",
+    },
+    Intrinsic {
+        name: "ctx_slot_bind",
+        category: IntrinsicCategory::Context,
+        hints: &[],
+        param_count: 2,
+        return_count: 1,
+        strategy: CodegenStrategy::SystemRegisters(crate::instruction::SysSubOpcode::ContextSlotBind),
+        mlir_op: None,
+        doc: "Install an integer context value, returning zero on success and one for an invalid slot",
     },
     Intrinsic {
         name: "ctx_slot_get_pointer",

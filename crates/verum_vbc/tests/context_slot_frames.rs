@@ -51,6 +51,27 @@ fn numeric_slots_execute_on_2_71_and_require_their_original_minor() {
 }
 
 #[test]
+fn scalar_bind_and_presence_require_the_new_wire_minor_independently() {
+    use verum_vbc::{format::CONTEXT_VALUE_SLOT_VERSION, instruction::{Instruction, SysSubOpcode}};
+    for (old, new) in [(0x36, SysSubOpcode::ContextSlotPresent), (0x37, SysSubOpcode::ContextSlotBind)] {
+        let mut module = fixture::numeric_module();
+        module.header.version_minor = CONTEXT_VALUE_SLOT_VERSION;
+        let instructions = module.functions[0].instructions.as_mut().unwrap();
+        for instruction in instructions.iter_mut() {
+            if let Instruction::SysExtended { sub_op, .. } = instruction
+                && *sub_op == old { *sub_op = new.to_byte(); }
+        }
+        module.bytecode.clear();
+        verum_vbc::bytecode::encode_instructions(instructions, &mut module.bytecode);
+        let mut bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+        verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+        bytes[6..8].copy_from_slice(&(CONTEXT_VALUE_SLOT_VERSION - 1).to_le_bytes());
+        let error = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap_err();
+        assert!(error.to_string().contains("context slots require VBC minor 148"), "{error}");
+    }
+}
+
+#[test]
 fn pointer_operations_each_require_2_72_on_the_wire() {
     use verum_vbc::instruction::Instruction;
     for (old, new) in [(0x36, 0x3b), (0x37, 0x3c)] {

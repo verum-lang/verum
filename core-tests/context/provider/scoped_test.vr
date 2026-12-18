@@ -17,6 +17,23 @@ fn check_parent_integer(slot: Int, expected: Int) {
 }
 
 @test
+fn scoped_zero_shadows_the_parent_and_is_present() {
+    env_ctx_set(63, 4242);
+    let inner = ScopedProvider.new(63, 0);
+    let value: Maybe<Int> = inner.run(fn() -> Maybe<Int> {
+        assert(has_context(63));
+        get_context(63)
+    });
+    match value {
+        Maybe.Some(n) => assert_eq(n, 0),
+        Maybe.None => panic("zero must be present"),
+    }
+    check_parent_integer(63, 4242);
+    env_ctx_end(63);
+    assert(!has_context(63));
+}
+
+@test
 fn scoped_run_and_try_run_restore_inherited_integer() {
     assert(!has_context(61));
     env_ctx_set(61, 4242);

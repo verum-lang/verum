@@ -32983,6 +32983,8 @@ fn lower_sys_extended<'ctx>(
                 SysSubOpcode::ContextSlotGet | SysSubOpcode::ContextSlotGetPointer => "verum_ctx_slot_get",
                 SysSubOpcode::ContextSlotSet | SysSubOpcode::ContextSlotSetPointer => "verum_ctx_slot_set",
                 SysSubOpcode::ContextSlotClear => "verum_ctx_slot_clear",
+                SysSubOpcode::ContextSlotPresent => "verum_ctx_slot_present",
+                SysSubOpcode::ContextSlotBind => "verum_ctx_slot_bind",
                 SysSubOpcode::ContextFramePush => "verum_ctx_frame_push",
                 SysSubOpcode::ContextFramePop => "verum_ctx_frame_pop",
                 _ => unreachable!(),

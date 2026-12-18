@@ -43,7 +43,40 @@ fn attempt_readonly_context_write() -> Int {
     }
 }
 
+@intrinsic("ctx_slot_present")
+fn slot_present(slot: Int) -> Int;
+
+@intrinsic("ctx_slot_bind")
+fn bind_scalar(slot: Int, value: Int) -> Int;
+
+fn zero_is_a_binding() -> Int {
+    if bind_scalar(-1, 1) != 1 || bind_scalar(256, 2) != 1 { return 21; }
+    if slot_present(-1) != 0 || slot_present(256) != 0 { return 22; }
+    let slot = 254 as UInt8;
+    if slot_present(254) != 0 || bind_scalar(254, -73) != 0 { return 23; }
+    let _ = ctx_push_frame();
+    if slot_present(254) != 1 || read_slot(slot) != -73 { return 24; }
+    if bind_scalar(254, 0) != 0 || slot_present(254) != 1 { return 25; }
+    if read_slot(slot) != 0 || ctx_has(slot) { return 26; }
+    let _ = ctx_push_frame();
+    if slot_present(254) != 1 { return 27; }
+    ctx_clear(slot);
+    if slot_present(254) != 0 { return 28; }
+    ctx_pop_frame();
+    if slot_present(254) != 1 || read_slot(slot) != 0 { return 29; }
+    if bind_scalar(254, 42) != 0 || read_slot(slot) != 42 { return 30; }
+    write_slot(slot, 0);
+    if slot_present(254) != 0 { return 31; }
+    ctx_pop_frame();
+    if slot_present(254) != 1 || read_slot(slot) != -73 { return 32; }
+    ctx_clear(slot);
+    if slot_present(254) != 0 { return 33; }
+    73
+}
+
 fn main() -> Int {
+    let checked_slot = zero_is_a_binding();
+    if checked_slot != 73 { return checked_slot; }
     if use_context_pointer() != 41 { return 18; }
     let side = 17 as UInt8;
     let typed = 32 as UInt8;

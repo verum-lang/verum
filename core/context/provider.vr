@@ -14,7 +14,7 @@
 module core.context.provider;
 
 mount super.scope.Scope;
-mount super.super.runtime.ctx_bridge.{env_ctx_get, env_ctx_set};
+mount super.super.runtime.ctx_bridge.env_ctx_get;
 mount core.sys.common.{ctx_push_frame, ctx_pop_frame};
 // The slot bridge carries an Int. Only values with a matching numeric
 // representation can cross this boundary. Object transport needs its own
@@ -152,7 +152,14 @@ implement<T: Clone> Provider<T> {
 /// Lazy context provider — alias for Provider<T> for backwards compatibility.
 public type LazyProvider<T> is Provider<T>;
 
-// env_ctx_set overwrites the visible slot. A separate frame preserves
+// Raw pointer writes clear a null slot. A scalar zero is a live binding.
+@intrinsic("ctx_slot_bind")
+fn bind_context_value(slot: Int, value: Int) -> Int;
+
+@intrinsic("ctx_slot_present")
+fn context_value_present(slot: Int) -> Int;
+
+// Overwrite the visible slot. A separate frame preserves
 // the parent binding, including its carrier and context method table.
 // Install inside the protected block so a failed write also unwinds.
 fn with_scoped_value<R>(slot_id: Int, raw_value: Int, body: fn() -> R) -> R {
@@ -161,7 +168,9 @@ fn with_scoped_value<R>(slot_id: Int, raw_value: Int, body: fn() -> R) -> R {
         Result.Err(_) => panic("context frame limit reached"),
     };
     let result = try {
-        env_ctx_set(slot_id, raw_value);
+        if bind_context_value(slot_id, raw_value) != 0 {
+            panic("context slot out of range");
+        }
         body()
     } recover |failure| {
         ctx_pop_frame();
@@ -231,7 +240,7 @@ implement ScopedProvider<T> {
 /// Returns Maybe.None if the context is not currently provided.
 public fn get_context<T>(slot_id: Int) -> Maybe<T> {
     let raw = env_ctx_get(slot_id);
-    if raw == 0 {
+    if raw == 0 && !has_context(slot_id) {
         Maybe.None
     } else {
         Maybe.Some(transmute<Int, T>(raw))
@@ -240,7 +249,7 @@ public fn get_context<T>(slot_id: Int) -> Maybe<T> {
 
 /// Check if a context is currently provided in the execution environment.
 public fn has_context(slot_id: Int) -> Bool {
-    env_ctx_get(slot_id) != 0
+    context_value_present(slot_id) != 0
 }
 
 /// Scoped context provider — provides a context only within a block.

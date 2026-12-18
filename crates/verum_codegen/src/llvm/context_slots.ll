@@ -208,6 +208,17 @@ empty:
   ret i64 0
 }
 
+define i64 @verum_ctx_slot_present(i64 %slot) {
+  %valid = icmp ult i64 %slot, 256
+  br i1 %valid, label %read, label %empty
+read:
+  %present = call i64 @context.read(i64 %slot, i1 true)
+  ret i64 %present
+empty:
+  ret i64 0
+}
+
+; Raw pointer and legacy numeric callers use zero to clear the slot.
 define i64 @verum_ctx_slot_set(i64 %slot, i64 %value) {
 entry:
   %null = icmp eq i64 %value, 0
@@ -216,8 +227,16 @@ clear:
   call i64 @verum_ctx_slot_clear(i64 %slot)
   ret i64 0
 test_range:
+  call i64 @verum_ctx_slot_bind(i64 %slot, i64 %value)
+  ret i64 0
+}
+
+define i64 @verum_ctx_slot_bind(i64 %slot, i64 %value) {
+entry:
   %valid = icmp ult i64 %slot, 256
-  br i1 %valid, label %local, label %done
+  br i1 %valid, label %local, label %invalid
+invalid:
+  ret i64 1
 local:
   %node = call ptr @context.find(i64 %slot, i1 true)
   %absent = icmp eq ptr %node, null

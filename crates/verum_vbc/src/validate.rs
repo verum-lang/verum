@@ -1297,6 +1297,8 @@ impl<'a> Validator<'a> {
                 let required = match operation {
                     SysSubOpcode::ContextSlotGetPointer | SysSubOpcode::ContextSlotSetPointer =>
                         crate::format::CONTEXT_POINTER_SLOT_VERSION,
+                    SysSubOpcode::ContextSlotPresent | SysSubOpcode::ContextSlotBind =>
+                        crate::format::CONTEXT_VALUE_SLOT_VERSION,
                     _ => crate::format::CONTEXT_SLOT_VERSION,
                 };
                 if self.module.header.version_minor < required {

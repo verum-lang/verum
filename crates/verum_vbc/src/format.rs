@@ -238,7 +238,9 @@ pub const VERSION_MAJOR: u16 = 2;
 /// VBC 2.145 preserves the issuing type of a Shared payload through erasure.
 /// VBC 2.146 registers readable and writable descriptor waits under SysExtended.
 /// VBC 2.147 carries a fixed-width declaration on checked and saturating integer operations.
-pub const VERSION_MINOR: u16 = 147;
+/// VBC 2.148 distinguishes a present context word of zero from a cleared raw pointer.
+pub const VERSION_MINOR: u16 = 148;
+pub const CONTEXT_VALUE_SLOT_VERSION: u16 = 148;
 pub const BOUNDED_INTEGER_VERSION: u16 = 147;
 pub const IO_READINESS_VERSION: u16 = 146;
 pub const SHARED_SLOT_VERSION: u16 = 145;

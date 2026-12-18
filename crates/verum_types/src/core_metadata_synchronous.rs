@@ -523,7 +523,9 @@ fn local_instruction(module: &VbcModule, instruction: &Instruction) -> bool {
             *sub_op == SystemSubOpcode::StructFieldAddr as u8 && operands.len() == 5
         }
         SysExtended { sub_op, operands } => {
-            *sub_op == SysSubOpcode::ContextSlotGetPointer as u8 && operands.len() == 2
+            matches!(SysSubOpcode::from_byte(*sub_op),
+                Some(SysSubOpcode::ContextSlotGetPointer | SysSubOpcode::ContextSlotPresent))
+                && operands.len() == 2
         }
         SyncExtended { sub_op, operands } => {
             *sub_op == SyncSubOpcode::AtomicRmw as u8

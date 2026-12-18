@@ -404,6 +404,7 @@ fn sys_extended_body(
         }
 
         Some(operation @ (SysSubOpcode::ContextSlotGet | SysSubOpcode::ContextSlotSet | SysSubOpcode::ContextSlotClear
+            | SysSubOpcode::ContextSlotPresent | SysSubOpcode::ContextSlotBind
             | SysSubOpcode::ContextSlotGetPointer | SysSubOpcode::ContextSlotSetPointer)) => {
             let dst = read_reg(state)?;
             let slot = read_reg(state)?;
@@ -411,6 +412,20 @@ fn sys_extended_body(
                 expected: "Int", got: "non-Int", operation: "context slot",
             })?;
             let result = match operation {
+                SysSubOpcode::ContextSlotPresent => Value::from_i64(i64::from(
+                    super::ctx_runtime::ctx_slot_value(&state.context_stack, slot).is_some(),
+                )),
+                SysSubOpcode::ContextSlotBind => {
+                    let register = read_reg(state)?;
+                    let value = state.get_reg(register);
+                    if !value.is_int() {
+                        return Err(InterpreterError::TypeMismatch {
+                            expected: "Int", got: "non-Int", operation: "bind scalar context",
+                        });
+                    }
+                    let bound = super::ctx_runtime::ctx_slot_bind(&mut state.context_stack, slot, value);
+                    Value::from_i64(i64::from(!bound))
+                }
                 SysSubOpcode::ContextSlotSet => {
                     let value = read_reg(state)?;
                     let value = state.get_reg(value).try_as_i64().ok_or(InterpreterError::TypeMismatch {

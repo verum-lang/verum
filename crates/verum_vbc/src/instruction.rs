@@ -5433,8 +5433,11 @@ pub enum SysSubOpcode {
     IoWaitReadable = 0x3d,
     /// Wait for a writable descriptor with the same register layout.
     IoWaitWritable = 0x3e,
-    // 0x3D-0x3F  RESERVED for execution environment operations.
-    // 0x40-0xFF  RESERVED.
+    /// Read binding presence independently of the value (dst, slot).
+    ContextSlotPresent = 0x3f,
+    /// Install a scoped integer, including zero (status, slot, value).
+    ContextSlotBind = 0x40,
+    // 0x41-0xFF  RESERVED.
 }
 
 impl SysSubOpcode {
@@ -5468,6 +5471,8 @@ impl SysSubOpcode {
             0x3c => Some(Self::ContextSlotSetPointer),
             0x3d => Some(Self::IoWaitReadable),
             0x3e => Some(Self::IoWaitWritable),
+            0x3f => Some(Self::ContextSlotPresent),
+            0x40 => Some(Self::ContextSlotBind),
             _ => None,
         }
     }
@@ -5475,8 +5480,8 @@ impl SysSubOpcode {
     /// Register count including the destination of a context-store operation.
     pub fn context_register_count(self) -> Option<usize> {
         match self {
-            Self::ContextSlotGet | Self::ContextSlotClear | Self::ContextSlotGetPointer => Some(2),
-            Self::ContextSlotSet | Self::ContextSlotSetPointer => Some(3),
+            Self::ContextSlotGet | Self::ContextSlotClear | Self::ContextSlotGetPointer | Self::ContextSlotPresent => Some(2),
+            Self::ContextSlotSet | Self::ContextSlotSetPointer | Self::ContextSlotBind => Some(3),
             Self::ContextFramePush | Self::ContextFramePop => Some(1),
             _ => None,
         }
@@ -17972,7 +17977,7 @@ mod tests {
         );
         assert_eq!(
             sweep(SysSubOpcode::from_byte, SysSubOpcode::to_byte),
-            27,
+            29,
             "SysSubOpcode variant count drift"
         );
         for (byte, operation) in [
@@ -17989,6 +17994,8 @@ mod tests {
             (0x3c, SysSubOpcode::ContextSlotSetPointer),
             (0x3d, SysSubOpcode::IoWaitReadable),
             (0x3e, SysSubOpcode::IoWaitWritable),
+            (0x3f, SysSubOpcode::ContextSlotPresent),
+            (0x40, SysSubOpcode::ContextSlotBind),
         ] {
             assert_eq!(SysSubOpcode::from_byte(byte), Some(operation));
             assert_eq!(operation.to_byte(), byte);
