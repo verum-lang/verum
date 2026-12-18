@@ -371,3 +371,193 @@ fn a_glue_annotation_never_supplies_a_missing_introduction() {
         );
     }
 }
+
+#[test]
+fn a_contextual_builtin_cannot_introduce_glue_by_type_inference() {
+    let declarations = r#"
+        type I is @builtin_interval;
+        type Rel<X,Y> is {forward:fn(X)->Y, inverse:fn(Y)->X};
+        type Join<B>(face:I,fibre:pure fn(I)->Type,evidence:fn(j:I)->Rel<fibre(j),B>) is @builtin_glue;
+        type Ribbon<B>(start:B,end:B) is @builtin_path;
+        type Lift<T> is T;
+        fn peel<A>(p:I,f:pure fn(I)->Type,r:fn(j:I)->Rel<f(j),A>,v:Join<A>(p,f,r))->A {
+            @builtin_unglue(v)
+        }
+        fn relay<T>(value:T)->T { value }
+    "#;
+    let program = |body: &str, result: &str| {
+        format!(
+        "{declarations}
+        fn choose(i:I,t:pure fn(I)->Type,e:fn(k:I)->Rel<t(k),Int>,x:Join<Int>(i,t,e)) -> {result} {{ {body} }}"
+    )
+    };
+    for (body, result) in [
+        ("INPUT", "Join<Int>(i,t,e)"),
+        ("let v:Join<Int>(i,t,e)=INPUT; @builtin_unglue(v)", "Int"),
+        ("let v=INPUT; peel(i,t,e,v)", "Int"),
+        (
+            "const item:Join<Int>(i,t,e)=INPUT; @builtin_unglue(item)",
+            "Int",
+        ),
+        (
+            "type Local is Join<Int>(i,t,e); let v:Local=INPUT; @builtin_unglue(v)",
+            "Int",
+        ),
+        (
+            "type Envelope is {item:Join<Int>(i,t,e)}; let v=Envelope{item:INPUT}; @builtin_unglue(v.item)",
+            "Int",
+        ),
+        (
+            "type Local is Join<Int>(i,t,e); let v:Local=INPUT; peel(i,t,e,v)",
+            "Int",
+        ),
+        (
+            "let v:Lift<Join<Int>(i,t,e)> = INPUT; @builtin_unglue(v)",
+            "Int",
+        ),
+        ("let indirect=peel; indirect(i,t,e,INPUT)", "Int"),
+        (
+            "let indirect=relay; let v:Join<Int>(i,t,e)=indirect(INPUT); @builtin_unglue(v)",
+            "Int",
+        ),
+        ("let v=relay(INPUT); v", "Join<Int>(i,t,e)"),
+    ] {
+        let valid = program(&body.replace("INPUT", "x"), result);
+        let found = errors(&valid);
+        assert!(found.is_empty(), "{valid}: {found:?}");
+        for argument in ["@builtin_refl(12)", "@builtin_join(12)"] {
+            let invalid = program(&body.replace("INPUT", argument), result);
+            let found = errors(&invalid);
+            assert!(
+                found.iter().any(|e| e.contains("InvalidCubicalDeclaration")
+                    && e.contains("checked Glue witness")),
+                "{invalid}: {found:?}"
+            );
+        }
+    }
+    for (body, result) in [
+        ("@builtin_refl(x)", "Ribbon<Join<Int>(i,t,e)>(x,x)"),
+        ("panic(\"stop\")", "Join<Int>(i,t,e)"),
+        ("let v=relay(x); @builtin_unglue(v)", "Int"),
+    ] {
+        let source = program(body, result);
+        let found = errors(&source);
+        assert!(found.is_empty(), "{source}: {found:?}");
+    }
+}
+
+#[test]
+fn a_contextual_builtin_cannot_supply_glue_inside_a_result() {
+    for (ty, valid, read) in [
+        ("Packet<G>", "Packet {field:x}", "@builtin_unglue(v.field)"),
+        (
+            "Maybe<G>",
+            "Some(x)",
+            "match v { Some(w)=>@builtin_unglue(w), None=>1 }",
+        ),
+        (
+            "Cell<G>",
+            "Cell {unit:1,item:Some(x)}",
+            "match v.item { Some(w)=>@builtin_unglue(w), None=>1 }",
+        ),
+        ("(G,Int)", "(x,1)", "@builtin_unglue(v.0)"),
+        ("&G", "&x", "@builtin_unglue(*v)"),
+        ("[G; 1]", "[x]", "@builtin_unglue(v[0])"),
+        ("Envelope", "Envelope {item:x}", "@builtin_unglue(v.item)"),
+    ] {
+        let ty = ty.replace('G', "Join<Int>(i,t,e)");
+        for term in [valid, "@builtin_refl(12)", "relay(@builtin_join(12))"] {
+            let source = format!(
+                r#"
+                type I is @builtin_interval;
+                type Rel<X,Y> is {{forward:fn(X)->Y, inverse:fn(Y)->X}};
+                type Join<B>(face:I,fibre:pure fn(I)->Type,evidence:fn(j:I)->Rel<fibre(j),B>) is @builtin_glue;
+                type Packet<T> is {{field:T}};
+                type Maybe<T> is None | Some(T);
+                type Cell<T> is {{unit:Int,item:Maybe<T>}};
+                fn relay<T>(x:T)->T {{x}}
+                fn choose(i:I,t:pure fn(I)->Type,e:fn(k:I)->Rel<t(k),Int>,x:Join<Int>(i,t,e)) -> Int {{
+                    type Envelope is {{item:Join<Int>(i,t,e)}};
+                    let v: {ty} = {term};
+                    {read}
+                }}"#
+            );
+            let found = errors(&source);
+            if term == valid {
+                assert!(found.is_empty(), "{source}: {found:?}");
+            } else {
+                assert!(
+                    found.iter().any(|e| e.contains("InvalidCubicalDeclaration")
+                        && e.contains("checked Glue witness")),
+                    "{source}: {found:?}"
+                );
+            }
+        }
+    }
+}
+
+fn checker_with_glue_parameter() -> (TypeChecker, verum_types::Type) {
+    use verum_types::Type;
+
+    let module = Parser::new(r#"
+        type I is @builtin_interval;
+        type Rel<X,Y> is {forward:fn(X)->Y, inverse:fn(Y)->X};
+        type Join<B>(face:I,fibre:pure fn(I)->Type,evidence:fn(j:I)->Rel<fibre(j),B>) is @builtin_glue;
+        fn keep(i:I,t:pure fn(I)->Type,e:fn(k:I)->Rel<t(k),Int>,x:Join<Int>(i,t,e)) -> Join<Int>(i,t,e) {x}
+    "#).parse_module().unwrap();
+    let mut checker = TypeChecker::new();
+    checker.register_primitives();
+    assert!(checker.prepare_module_declarations(&module).is_empty());
+    for item in &module.items {
+        checker.check_item(item).unwrap();
+    }
+    let Type::Function { params, .. } = checker.ctx_env_lookup("keep").unwrap().ty.clone() else {
+        panic!("registered function");
+    };
+    let glue = params.last().unwrap().clone();
+    (checker, glue)
+}
+
+#[test]
+fn a_contextual_builtin_remains_constrained_across_standalone_statements() {
+    use verum_ast::{Ident, Pattern, Stmt, StmtKind};
+    use verum_types::TypeError;
+
+    let (mut checker, glue) = checker_with_glue_parameter();
+    let producer = Parser::new("@builtin_refl(12)").parse_expr().unwrap();
+    let span = producer.span;
+    let statement = Stmt::new(
+        StmtKind::Let {
+            pattern: Pattern::ident(Ident::new("pending", span), false, span),
+            ty: None,
+            value: Some(producer),
+        },
+        span,
+    );
+    checker.check_stmt(&statement).unwrap();
+    let use_site = Parser::new("pending").parse_expr().unwrap();
+    assert!(matches!(
+        checker.check(&use_site, glue),
+        Err(TypeError::InvalidCubicalDeclaration { span: site, message })
+            if site == span && message.contains("checked Glue witness")
+    ));
+}
+
+#[test]
+fn a_contextual_builtin_result_has_a_bounded_traversal() {
+    use verum_types::{Type, TypeError};
+
+    // The visitor's work list handles tuple fields from the end. A small
+    // aggregate reaches its witness and an excessive one must fail closed.
+    for (width, expected) in [(32, "checked Glue witness"), (4097, "type traversal limit")] {
+        let (mut checker, glue) = checker_with_glue_parameter();
+        let produce = Parser::new("@builtin_refl(12)").parse_expr().unwrap();
+        let mut fields = List::from_single(glue);
+        fields.extend((0..width).map(|_| Type::int()));
+        assert!(matches!(
+            checker.check(&produce, Type::Tuple(fields)),
+            Err(TypeError::InvalidCubicalDeclaration { span, message })
+                if span == produce.span && message.contains(expected)
+        ));
+    }
+}

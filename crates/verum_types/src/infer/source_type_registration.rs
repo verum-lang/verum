@@ -62,6 +62,8 @@ pub(super) struct ReceiverResultForwarder {
 pub(crate) struct SourceTypeRegistration {
     /// Selected unary call sites whose result may still be constrained by context.
     pub(super) pending_scalar_calls: List<verum_ast::Span>,
+    /// Open builtin results awaiting the caller's final type constraints.
+    pub(super) pending_contextual_results: List<(crate::ty::TypeVar, verum_ast::Span)>,
     /// Replay each owned slot exchange once per attached immutable archive.
     pub(super) slot_exchanges: std::cell::RefCell<Map<Text, bool>>,
     /// Cache executable replay, never the caller's actual loans or argument types.

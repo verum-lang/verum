@@ -10,6 +10,8 @@ use verum_common::{List, Map, Text, ToText};
 
 #[path = "concrete_callable_inputs.rs"]
 mod concrete_callable_inputs;
+#[path = "contextual_builtins.rs"]
+mod contextual_builtins;
 
 pub(super) struct PendingValueObligation {
     /// Exact fresh slots of this selected declaration instantiation.
@@ -178,12 +180,22 @@ impl TypeChecker {
             .ok_or_else(|| TypeError::Other("value-obligation scope depth exhausted".into()))?;
         let parent = std::mem::take(&mut self.pending_value_obligations);
         let transfers = std::mem::take(&mut self.source_type_registration.pending_scalar_calls);
+        // A named body owns only its own slots. Separate standalone
+        // statements can constrain the same earlier, still-open local.
+        let prior_results = self.source_type_registration.pending_contextual_results.len();
+        let first_result = if force_nested { prior_results } else { 0 };
         self.value_obligation_scope_depth = depth;
         let result = infer(self).and_then(|value| {
             self.discharge_value_obligations()?;
             self.check_scalar_transfers()?;
+            if self.source_type_registration.pending_contextual_results.len() > first_result {
+                self.check_contextual_builtin_results(first_result)?;
+            }
             Ok(value)
         });
+        if force_nested || result.is_err() {
+            self.source_type_registration.pending_contextual_results.truncate(prior_results);
+        }
         self.source_type_registration.pending_scalar_calls = transfers;
         self.pending_value_obligations = parent;
         self.value_obligation_scope_depth = previous_depth;

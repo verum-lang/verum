@@ -12791,7 +12791,9 @@ impl TypeChecker {
                     return Err(TypeError::wrong_arg_count("@builtin_unglue".into(), 1, args.len(), expr.span));
                 };
                 let value = self.synth_expr(argument)?;
-                let domain = self.unifier.apply(&value.ty);
+                // Transparent aliases can name an indexed Glue. Preserve all
+                // three indices and require the same marker after expansion.
+                let domain = self.unifier.normalize_aliases(&self.unifier.apply(&value.ty));
                 if let Some((carrier, _, [_, _, _])) = Self::glue_signature(&domain) {
                     carrier.clone()
                 } else {
@@ -12809,7 +12811,9 @@ impl TypeChecker {
                 for arg in args.iter() {
                     self.synth_expr(arg)?;
                 }
-                Type::Var(TypeVar::fresh())
+                let slot = TypeVar::fresh();
+                self.source_type_registration.pending_contextual_results.push((slot, expr.span));
+                Type::Var(slot)
             }
 
             // Unreachable for an unknown name since T1124.
