@@ -196,8 +196,22 @@ fn test_ssl_request_capability_flags_le() {
 
 @test
 fn test_ssl_request_character_set_byte_8() {
-    let out = ssl_request(0, 0, 0x21);
+    let out = ssl_request(0x12345678, 0x21, 0x01020304);
+    assert_eq(out.len(), 32);
+    assert_eq(out[0], 0x78_u8);
+    assert_eq(out[1], 0x56_u8);
+    assert_eq(out[2], 0x34_u8);
+    assert_eq(out[3], 0x12_u8);
+    assert_eq(out[4], 0x04_u8);
+    assert_eq(out[5], 0x03_u8);
+    assert_eq(out[6], 0x02_u8);
+    assert_eq(out[7], 0x01_u8);
     assert_eq(out[8], 0x21_u8);
+    let mut i = 9;
+    while i < 32 {
+        assert_eq(out[i], 0x00_u8);
+        i = i + 1;
+    }
 }
 
 @test
