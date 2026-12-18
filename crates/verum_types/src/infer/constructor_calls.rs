@@ -153,6 +153,20 @@ impl TypeChecker {
         if !self.is_exclusive_owned_component(&self.unifier.apply(declared)) {
             return Ok(());
         }
+        // A plain call only checked this address for overlap. A constructor
+        // stores the reference and therefore needs a live loan before the
+        // next operand can read or mutate the same place. Record operands
+        // already acquired their loans in ordinary value context.
+        if self.in_call_arg_context {
+            let mut operand = value;
+            while let verum_ast::ExprKind::Paren(expr) = &operand.kind { operand = expr; }
+            if let verum_ast::ExprKind::Unary {
+                op: verum_ast::UnOp::RefMut | verum_ast::UnOp::RefCheckedMut,
+                expr,
+            } = &operand.kind {
+                return self.track_stored_address(expr, operand.span);
+            }
+        }
         // Argument checking temporarily borrows projections. Outside this
         // context ordinary field access already recorded the partial move.
         if self.in_call_arg_context

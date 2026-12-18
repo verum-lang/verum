@@ -256,3 +256,137 @@ fn a_live_reborrow_excludes_a_transfer_on_either_constructor_path() {
         });
     }
 }
+
+fn conflict(source: &str, address: &str, second: &str, write: bool) {
+    inspect(source, |_, errors| {
+        let begin = source.find(address).expect("stored address") as u32;
+        let later = source.rfind(second).expect("second access") as u32;
+        let first = Span::new(begin, begin + address.len() as u32, FileId::new(1));
+        assert!(errors.iter().any(|error| matches!(error,
+            TypeError::BorrowConflict {
+                existing_borrow_span, existing_is_mut:true, new_borrow_span, new_is_mut, ..
+            } if *existing_borrow_span == first && *new_is_mut == write
+                && new_borrow_span.start >= later && new_borrow_span.end <= later+second.len() as u32
+        )), "{source}: {errors:?}");
+    });
+}
+
+#[test]
+fn direct_exclusive_addresses_keep_their_mode_and_acquisition_site() {
+    for (decl, call) in [
+        (ENVELOPE, "Wrap"),
+        (ENVELOPE, "Envelope.Wrap"),
+        ("type Envelope<T> is Wrap(T) | Empty;", "Wrap"),
+        ("mount core.carriers.Envelope;", "Envelope.Wrap"),
+    ] {
+        let head = format!("{decl} fn probe() {{let mut n=1; let item={call}(&mut n);");
+        accepted(&format!("{head} }}"));
+        for (access, write) in [("&n", false), ("&mut n", true)] {
+            conflict(
+                &format!("{head} let other={access}; }}"),
+                "&mut n",
+                access,
+                write,
+            );
+        }
+    }
+    for tier in ["&mut", "&checked mut"] {
+        let head = format!(
+            "type Envelope is Wrap({tier} Int) | Empty;
+            fn probe() {{ let mut n=1; let item=Wrap(({tier} n));"
+        );
+        let consume = "match item { Wrap(slot) => { *slot=2; }, Empty => {}, };";
+        accepted(&format!("{head} {consume} }}"));
+        conflict(
+            &format!("{head} let other=&n; {consume} *other; }}"),
+            &format!("{tier} n"),
+            "&n",
+            false,
+        );
+        conflict(
+            &format!("{head} let other=&mut n; {consume} }}"),
+            &format!("{tier} n"),
+            "&mut n",
+            true,
+        );
+    }
+}
+
+#[test]
+fn a_projection_excludes_its_parent_during_the_next_operand_and_after_construction() {
+    let head = format!(
+        "{ENVELOPE} type Pair is {{left:Int, right:Int}};
+        fn probe() {{let mut p=Pair{{left:1,right:2}}; let item=Wrap(&mut p.left);"
+    );
+    accepted(&format!("{head} let sibling=&mut p.right; *sibling=2; }}"));
+    for access in ["&p", "&p.left", "&mut p", "&mut p.left"] {
+        conflict(
+            &format!("{head} let alias={access}; }}"),
+            "&mut p.left",
+            access,
+            access.starts_with("&mut"),
+        );
+    }
+    let head = "type Pair is Both(&mut Int,Int) | Empty;
+        fn replace(x:&mut Int)->Int { *x=2; 3 }
+        fn probe() { let mut n=1; let mut m=2; let item=Both(&mut n,";
+    accepted(&format!("{head} replace(&mut m)); }}"));
+    conflict(
+        &format!("{head} replace(&mut n)); }}"),
+        "&mut n",
+        "&mut n",
+        true,
+    );
+}
+
+#[test]
+fn assignment_and_immediate_matching_retain_the_original_loan() {
+    let head = format!("{ENVELOPE} fn probe() {{ let mut n=1;");
+    let store = "let mut item:Envelope=Empty; item=Wrap(&mut n);";
+    let consume = "match item { Wrap(slot) => { *slot=2; }, Empty => {}, };";
+    accepted(&format!("{head} {store} {consume} }}"));
+    conflict(
+        &format!("{head} {store} let alias=&n; {consume} }}"),
+        "&mut n",
+        "&n",
+        false,
+    );
+    let arm = format!("{head} match Wrap(&mut n) {{ Wrap(slot) => {{");
+    let tail = "*slot=3; }, Empty=>{}, }; let after=&n; *after; }";
+    accepted(&format!("{arm} {tail}"));
+    conflict(
+        &format!("{arm} let alias=&n; *slot=3; }}, Empty=>{{}}, }}; }}"),
+        "&mut n",
+        "&n",
+        false,
+    );
+}
+
+#[test]
+fn a_scalar_result_releases_argument_temporaries_but_a_stored_owner_keeps_them() {
+    let pre = format!(
+        "{ENVELOPE} fn consume(x:Envelope)->Int {{1}}
+        fn touch(x:&mut Int) {{ *x=3; }} fn probe() {{ let mut n=1;"
+    );
+    for use_site in [
+        "consume(Wrap(&mut n));",
+        "let x=consume(Envelope.Wrap(&mut n));",
+        "let Wrap=touch; Wrap(&mut n); Wrap(&mut n);",
+        "{ let item=Wrap(&mut n); };",
+    ] {
+        accepted(&format!("{pre} {use_site} let after=&n; *after; }}"));
+    }
+    accepted(
+        "type Envelope is Wrap(&Int) | Empty;
+        fn probe(){ let mut n=1; let item=Wrap(&n); let other=&n; *other; }",
+    );
+    let source =
+        format!("{ENVELOPE} fn probe()->Envelope {{ let mut n=1; let item=Wrap(&mut n); item }}");
+    inspect(&source, |_, errors| {
+        let [TypeError::DanglingReference { var, ref_span, .. }] = errors else {
+            panic!("{source}: {errors:?}")
+        };
+        assert_eq!(var.as_str(), "n");
+        assert_eq!(ref_span.start as usize, source.rfind("item").unwrap());
+    });
+}

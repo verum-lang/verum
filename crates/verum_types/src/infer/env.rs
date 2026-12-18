@@ -12333,7 +12333,7 @@ with .to_float() or .to_int() (at {:?})",
                     let origins = tc.aggregate_origins(right, &stored);
                     let carries = tc.carries_stored_loan(&stored);
                     let complete = carries && tc.complete_slot_value_origins(right);
-                    tc.retain_assignment_origins(left, &origins, carries, complete)?;
+                    tc.retain_assignment_origins(left, right, &origins, carries, complete)?;
                     tc.store_lending_callable_fields(left, right);
                     Ok(stored)
                 })?;
@@ -12417,12 +12417,20 @@ with .to_float() or .to_int() (at {:?})",
     ///
     /// Spec: L0-critical/reference_system/access_rules - Reference aliasing
     pub(super) fn track_reference_borrow(&mut self, expr: &Expr, mutable: bool, span: Span) -> Result<()> {
+        self.track_address(expr, mutable, span, self.in_call_arg_context)
+    }
+
+    pub(super) fn track_stored_address(&mut self, expr: &Expr, span: Span) -> Result<()> {
+        self.track_address(expr, true, span, false)
+    }
+
+    fn track_address(&mut self, expr: &Expr, mutable: bool, span: Span, temporary: bool) -> Result<()> {
         let Some((root, projection)) = self.borrow_place(expr) else { return Ok(()) };
         // Call arguments are temporary here. The conflict check must still
         // consider the exact same projections as persistent loans and writes.
         let binding = self.ctx.env.flow_binding(&root);
         let shared_projection = !mutable && self.projected_referent_mode(expr) == Some(false);
-        if (self.in_call_arg_context || shared_projection)
+        if (temporary || shared_projection)
             && let Some(err) = self.borrow_tracker.check_place_borrow(
                 &root, binding, projection.as_deref(), mutable, span,
             )
@@ -12451,7 +12459,7 @@ with .to_float() or .to_int() (at {:?})",
                     }
                     places.push((target, slot, path));
                 }
-                if !self.in_call_arg_context {
+                if !temporary {
                     for (target, slot, path) in places {
                         self.borrow_tracker.borrow_place(target, Some(slot), path.as_deref(), false, span)?;
                     }
@@ -12459,7 +12467,7 @@ with .to_float() or .to_int() (at {:?})",
                 return Ok(());
             }
         }
-        if !self.in_call_arg_context {
+        if !temporary {
             self.borrow_tracker.borrow_place(root, binding, projection.as_deref(), mutable, span)?;
         }
         Ok(())

@@ -296,9 +296,9 @@ impl TypeChecker {
         Ok(result)
     }
 
-    fn with_expression_value_context<T>(
-        &mut self, expr: &Expr, infer: impl FnOnce(&mut Self) -> Result<T>,
-    ) -> Result<T> {
+    fn with_expression_value_context(
+        &mut self, expr: &Expr, infer: impl FnOnce(&mut Self) -> Result<InferResult>,
+    ) -> Result<InferResult> {
         let mut operand = expr;
         while let ExprKind::Paren(inner) = &operand.kind { operand = inner; }
         let previous = self.in_call_arg_context;
@@ -307,7 +307,13 @@ impl TypeChecker {
         {
             self.in_call_arg_context = false;
         }
+        // A nested constructor can lend an argument for the whole call.
+        // End temporary loans when the result cannot carry them. An explicit
+        // store into an outer place has already extended its own region.
+        let call = matches!(expr.kind, ExprKind::Call { .. } | ExprKind::MethodCall { .. });
+        if call { self.borrow_tracker.enter_scope(); }
         let result = infer(self);
+        if call { self.finish_result_borrow_scope(&result); }
         self.in_call_arg_context = previous;
         result
     }

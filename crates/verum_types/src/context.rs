@@ -2413,6 +2413,7 @@ impl TypeEnv {
         name: &str,
         sources: &[crate::ty::RecordReceiver],
         complete: bool,
+        loans: List<LiteralLoan>,
     ) -> bool {
         let mut scope = self;
         loop {
@@ -2420,6 +2421,7 @@ impl TypeEnv {
                 let place = scope.record_places.entry(name.into()).or_default();
                 place.reference = Some(if complete { ReferenceOrigin::OwnedPayload(sources.into()) }
                     else { ReferenceOrigin::Candidates(sources.into()) });
+                place.literal_loans = (!loans.is_empty()).then(|| Shared::new(loans));
                 place.inserted_origins.clear();
                 place.unverified_writes = UnverifiedWrites::default();
                 return true;

@@ -385,7 +385,7 @@ impl TypeChecker {
 
     pub(super) fn retain_assignment_origins(
         &mut self,
-        destination: &Expr,
+        destination: &Expr, value: &Expr,
         origins: &[RecordReceiver],
         carries: bool,
         complete: bool,
@@ -398,12 +398,16 @@ impl TypeChecker {
                 Err(crate::TypeError::UnknownRecordOrigin { span: destination.span })
             };
         };
+        // Resolve the acquisition before moving its region. A dominating
+        // assignment replaces the prior payload and its identity together.
+        let mut loans = List::new();
         if !origins.is_empty() {
+            loans = self.embedded_exclusive_loans(value);
             let region = self.ctx.env.binding_loan_region(&holder.name)
                 .ok_or(crate::TypeError::UnknownRecordOrigin { span: destination.span })?;
             self.retain_origins_in_region(origins, region, destination.span)?;
         }
-        if !self.ctx.env.replace_current_binding_origins(&holder.name, origins, complete) && !origins.is_empty() {
+        if !self.ctx.env.replace_current_binding_origins(&holder.name, origins, complete, loans) && !origins.is_empty() {
             self.ctx.env.assign_reference_origins(&holder.name, origins, complete);
         }
         Ok(())
@@ -468,15 +472,18 @@ impl TypeChecker {
     ) -> crate::Result<super::InferResult> {
         self.borrow_tracker.enter_scope();
         let result = infer(self);
-        if result
-            .as_ref()
-            .is_ok_and(|result| self.carries_stored_loan(&self.unifier.apply(&result.ty)))
+        self.finish_result_borrow_scope(&result);
+        result
+    }
+
+    pub(super) fn finish_result_borrow_scope(&mut self, result: &crate::Result<super::InferResult>) {
+        if self.borrow_tracker.has_current_loans()
+            && result.as_ref().is_ok_and(|result| self.carries_stored_loan(&self.unifier.apply(&result.ty)))
         {
             self.borrow_tracker.exit_scope_retaining_loans();
         } else {
             self.borrow_tracker.exit_scope();
         }
-        result
     }
 
     pub(super) fn reference_mode(
@@ -755,9 +762,15 @@ impl TypeChecker {
         &mut self, subject: &Expr,
     ) -> Option<verum_common::Shared<List<crate::context::LiteralLoan>>> {
         let subject = unparen(subject);
-        let ExprKind::Path(path) = &subject.kind else { return None; };
         if self.deref_adjustments.contains_key(&subject.span) { return None; }
-        self.ctx.env.literal_loans(&path.as_ident()?.name)
+        if let ExprKind::Path(path) = &subject.kind {
+            return self.ctx.env.literal_loans(&path.as_ident()?.name);
+        }
+        // Match can consume a constructor temporary directly. Require the
+        // same declaration and live acquisition evidence as a let binding.
+        self.type_registry.constructed_value(subject.span)?;
+        let loans = self.embedded_exclusive_loans(subject);
+        (!loans.is_empty()).then(|| verum_common::Shared::new(loans))
     }
 
     pub(super) fn bind_aggregate_result(

@@ -484,6 +484,11 @@ impl BorrowTracker {
         }
     }
 
+    pub(crate) fn has_current_loans(&self) -> bool {
+        !self.ref_to_borrow.is_empty()
+            && self.borrows_by_scope.get(&self.scope_depth).is_some_and(|ids| !ids.is_empty())
+    }
+
     pub(crate) fn has_live_loans(&self) -> bool {
         !self.ref_to_borrow.is_empty()
     }
