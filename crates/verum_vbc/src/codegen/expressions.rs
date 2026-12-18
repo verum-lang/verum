@@ -28200,9 +28200,17 @@ impl VbcCodegen {
                 args: vec![crate::types::TypeRef::Concrete(crate::types::TypeId::NEVER), error],
             });
             let residual_input = residual_carrier.as_ref().or(declared.as_ref());
+            // A refinement on the success argument can leave only the nominal
+            // Result carrier. Recover the independent error field on this edge
+            // alone, never a success witness or a complete Result application.
+            let projected_failure = if is_result_type
+                && outer_declared == Some(crate::types::TypeRef::Concrete(crate::types::TypeId::RESULT))
+            {
+                self.current_result_failure_field(success_tag ^ 1)
+            } else { None };
             let result_err_args_agree = match (
                 residual_input.and_then(error_type),
-                outer_declared.as_ref().and_then(error_type),
+                outer_declared.as_ref().and_then(error_type).or_else(|| projected_failure.clone()),
             ) {
                 (Some(inner), Some(outer)) => inner == outer,
                 _ => false,
@@ -28256,7 +28264,7 @@ impl VbcCodegen {
             );
             let target = outer_declared.clone().map(ReturnEvidence::Exact);
             if same_type || inferred_result_residual {
-                let evidence = if inferred_result_residual {
+                let evidence = if inferred_result_residual || projected_failure.is_some() {
                     Some(ReturnEvidence::application(crate::types::TypeId::RESULT,
                         [None, residual_input.and_then(error_type)].into_iter().collect()))
                 } else { target };

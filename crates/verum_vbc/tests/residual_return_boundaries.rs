@@ -922,3 +922,58 @@ fn a_refined_success_cannot_authorize_an_unrelated_error_conversion() {
     "#).expect_err("equal layouts do not establish an error conversion");
     assert!(error.to_string().contains("no declared conversion"), "{error}");
 }
+
+#[test]
+fn outgoing_refined_success_keeps_its_declared_error() {
+    let module = compile_with_try_carriers(r#"
+        module outgoing;
+        mount core.base.result.Result;
+        type Rejected is { code: Int };
+        fn check<E>(ok: Bool, failure: E) -> Result<(), E> {
+            if ok { Result.Ok(()) } else { Result.Err(failure) }
+        }
+        fn count<E>(ok: Bool, failure: E) -> Result<Int { >= 0 }, E> {
+            check<E>(ok, failure)?;
+            Result.Ok(7)
+        }
+        fn probe() -> Int {
+            let accepted = count<Rejected>(true, Rejected { code: 12 });
+            let refused = count<Rejected>(false, Rejected { code: 13 });
+            if accepted is Result.Ok(7) && refused is Result.Err(Rejected { code: 13 }) { 73 } else { 0 }
+        }
+    "#).expect("an error return does not inhabit the successful refinement");
+    let wire = verum_vbc::serialize::serialize_module(&module).unwrap();
+    for image in [
+        module,
+        verum_vbc::deserialize::deserialize_module_validated(&wire).unwrap(),
+    ] {
+        let entry = image.find_function_by_name("outgoing.probe").unwrap();
+        let result = Interpreter::try_new_validated(image.into())
+            .unwrap()
+            .execute_function(entry)
+            .unwrap();
+        assert_eq!(result.try_as_i64(), Some(73));
+    }
+}
+
+#[test]
+fn outgoing_refinement_cannot_change_the_residual_owner() {
+    let error = compile_with_try_carriers(
+        r#"
+        module refused;
+        mount core.base.result.Result;
+        type Rejected is { code: Int };
+        type Other is { code: Int };
+        fn check() -> Result<(), Rejected> { Result.Err(Rejected { code: 13 }) }
+        fn count() -> Result<Int { >= 0 }, Other> {
+            check()?;
+            Result.Ok(7)
+        }
+    "#,
+    )
+    .expect_err("the refined success field cannot authorize a foreign error");
+    assert!(
+        error.to_string().contains("no declared conversion"),
+        "{error}"
+    );
+}

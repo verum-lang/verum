@@ -317,19 +317,42 @@ impl VbcCodegen {
     pub(super) fn selected_call_variant_field(
         &self, producer: &crate::Instruction, owner_id: crate::types::TypeId, tag: u32, field: usize,
     ) -> Option<TypeRef> {
-        use verum_ast::ty::{GenericArg, TypeKind};
-
         let (id, witnesses) = match producer {
             crate::Instruction::Call { func_id, .. } => (*func_id, &[][..]),
             crate::Instruction::CallG { func_id, type_args, .. } => (*func_id, type_args.as_slice()),
             _ => return None,
         };
         let function = self.ctx.lookup_function_by_id(crate::module::FunctionId(id))?;
-        let descriptor = self.declared_callable_descriptors.get(&function.id)?;
-        let signature = descriptor.source_signature.as_ref()?;
-        if signature.is_async || signature.is_generator || function.type_param_ids.len() != witnesses.len() {
+        if function.type_param_ids.len() != witnesses.len() { return None; }
+        let mut call = TypeSubstitution::empty();
+        for (id, witness) in function.type_param_ids.iter().zip(witnesses) {
+            call.bind(*id, witness.clone());
+        }
+        self.declared_return_variant_field(function, Some(&call), owner_id, tag, field)
+    }
+
+    /// Only the current declaration can supply a missing return argument.
+    /// A closure may have the same lexical parent, but is a different callable.
+    pub(super) fn current_result_failure_field(&self, tag: u32) -> Option<TypeRef> {
+        use verum_ast::ty::{GenericArg, TypeKind};
+        let function = self.ctx.functions.get(self.ctx.current_function.as_ref()?)?;
+        if Some(function.id) != self.current_source_callable_parent { return None; }
+        let signature = self.declared_callable_descriptors.get(&function.id)?.source_signature.as_ref()?;
+        let TypeKind::Generic { args, .. } = &signature.return_type.as_ref()?.kind else { return None; };
+        if !matches!(args.first(), Some(GenericArg::Type(ty)) if matches!(ty.kind, TypeKind::Refined { .. })) {
             return None;
         }
+        self.declared_return_variant_field(function, None, crate::types::TypeId::RESULT, tag, 0)
+    }
+
+    fn declared_return_variant_field(
+        &self, function: &FunctionInfo, call: Option<&TypeSubstitution>,
+        owner_id: crate::types::TypeId, tag: u32, field: usize,
+    ) -> Option<TypeRef> {
+        use verum_ast::ty::{GenericArg, TypeKind};
+        let descriptor = self.declared_callable_descriptors.get(&function.id)?;
+        let signature = descriptor.source_signature.as_ref()?;
+        if signature.is_async || signature.is_generator { return None; }
         let TypeKind::Generic { base, args } = &signature.return_type.as_ref()?.kind else { return None; };
         if self.retained_formal_type(function, descriptor, signature, base)?.base_type_id()? != owner_id {
             return None;
@@ -340,17 +363,19 @@ impl VbcCodegen {
         }
         let member = owner.variants.iter().find(|arm| arm.tag == tag)?
             .fields.get(field)?.declaration_type.as_ref()?;
-        let mut call = TypeSubstitution::empty();
-        for (id, witness) in function.type_param_ids.iter().zip(witnesses) {
-            call.bind(*id, witness.clone());
-        }
         let mut fields = TypeSubstitution::empty();
         for (parameter, arg) in owner.type_params.iter().zip(args) {
             if let GenericArg::Type(arg) = arg
                 && let Some(ty) = self.retained_formal_type(function, descriptor, signature, arg)
-                && fully_bound(&ty, &call)
             {
-                fields.bind(parameter.id, call.apply(&ty).ok()?);
+                // At a call, open the callee's binders with its actual witnesses.
+                // Inside its own body these are already the active lexical slots.
+                let argument = match call {
+                    Some(bindings) if fully_bound(&ty, bindings) => bindings.apply(&ty).ok()?,
+                    Some(_) => continue,
+                    None => ty,
+                };
+                fields.bind(parameter.id, argument);
             }
         }
         if !fully_bound(member, &fields) { return None; }
