@@ -5056,6 +5056,17 @@ impl CodegenContext {
         &mut self,
         functions: &std::collections::HashMap<String, FunctionInfo>,
     ) {
+        // In a fresh bootstrap unit every key is vacant. Copy the table
+        // once and build the suffix index in bulk. A sparse source might
+        // retain an arbitrarily large allocation after removals. Reinsert
+        // its live entries instead of copying that unused capacity.
+        if self.functions.is_empty()
+            && !functions.is_empty()
+            && functions.capacity() <= functions.len().saturating_mul(2)
+        {
+            self.functions = FunctionRegistry::from(functions.clone());
+            return;
+        }
         for (name, info) in functions {
             // Don't overwrite if already registered (local definitions take precedence)
             if !self.functions.contains_key(name) {

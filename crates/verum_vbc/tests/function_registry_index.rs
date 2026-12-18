@@ -550,3 +550,42 @@ fn lookup_by_id_uses_the_resolved_name_only_while_it_matches() {
         3
     );
 }
+
+#[test]
+fn imported_aliases_remain_independent_after_reset_and_local_overrides() {
+    let mut source = CodegenContext::new();
+    for (path, id) in [("a.read", 10), ("a::read", 10), ("b.read", 20), ("b.write", 21)] {
+        source.functions.insert(path.into(), info(id, 1));
+    }
+    let snapshot = source.export_functions();
+    assert!(snapshot.capacity() <= 2 * snapshot.len());
+    let mut local = CodegenContext::new();
+    local.import_functions(&snapshot);
+    assert_eq!(local.functions.qualified_suffix_candidates("read"), ["a.read", "a::read", "b.read"]);
+    assert_identity_updates(&mut local.functions, &[10, 20, 21]);
+    local.functions.get_mut("a.read").unwrap().id = FunctionId(33);
+    local.functions.remove("b.read");
+    assert_eq!(local.functions.qualified_suffix_candidates("read"), ["a.read", "a::read"]);
+    local.import_functions(&snapshot);
+    assert_eq!(local.functions["a.read"].id, FunctionId(33));
+    assert_eq!(local.functions["b.read"].id, FunctionId(20));
+    assert_identity_updates(&mut local.functions, &[10, 20, 21, 33]);
+    local.reset();
+    local.import_functions(&snapshot);
+    assert_eq!(local.functions["a.read"].id, FunctionId(10));
+    assert_eq!(local.functions["a::read"].param_count, 1);
+    assert_identity_updates(&mut local.functions, &[10, 20, 21, 33]);
+    assert!(snapshot.values().all(|info| info.param_count == 1));
+}
+
+#[test]
+fn a_sparse_import_does_not_retain_unused_capacity() {
+    let mut snapshot = CodegenContext::new().export_functions();
+    snapshot.reserve(2048);
+    snapshot.insert("a.δ".into(), info(13, 1));
+    let mut local = CodegenContext::new();
+    local.import_functions(&snapshot);
+    assert!(local.functions.capacity() < snapshot.capacity());
+    assert_eq!(local.functions.qualified_suffix_candidates("δ"), ["a.δ"]);
+    assert_identity_updates(&mut local.functions, &[13]);
+}
