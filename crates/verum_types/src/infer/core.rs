@@ -397,6 +397,12 @@ impl crate::TypeRegistry {
     }
 }
 
+#[derive(Clone, Copy)]
+enum InferredSite {
+    FactoryResult,
+    LocalInput,
+}
+
 impl CommitTables<'_> {
     fn stamp_context_provider(&self, site: Span, value: &mut verum_ast::stmt::ProvidedValue) {
         let Some((registry, unifier)) = self.inferred else { return; };
@@ -425,13 +431,21 @@ impl CommitTables<'_> {
         let Type::Named { path, args } = ty else { return None; };
         if args.is_empty() || path.segments.len() < 2 { return None; }
 
+        Self::closed_source_type(ty, value.span, InferredSite::FactoryResult)
+    }
+
+    fn closed_source_type(ty: &Type, span: Span, site: InferredSite) -> Maybe<verum_ast::Type> {
         // The general AST bridge uses an inferred placeholder for unsupported
         // forms. Do not turn such a placeholder into evidence in another phase.
         let mut pending = vec![(ty, 0)];
         while let Some((part, depth)) = pending.pop() {
             if depth >= 32 { return None; }
             let children = match part {
-                Type::Named { path, args } => {
+                // A named input may carry affine fields, linear values or
+                // loans. Knowing its name after inference does not prove
+                // that its uses were checked under those obligations. Only
+                // the already checked factory result can carry that owner.
+                Type::Named { path, args } if matches!(site, InferredSite::FactoryResult) => {
                     if path.segments.len() < 2
                         && !verum_common::well_known_types::type_names::is_primitive_value_type(path.last_segment_name()) {
                         return None;
@@ -445,8 +459,44 @@ impl CommitTables<'_> {
             pending.extend(children.iter().map(|child| (child, depth + 1)));
         }
         let mut declaration = crate::dependent_helpers::convert_internal_to_ast(ty);
-        declaration.span = value.span;
+        declaration.span = span;
         Some(declaration)
+    }
+
+    /// A local initialized by an unannotated closure has no selected callback
+    /// signature in VBC. Publish its checked inputs together, preserving the
+    /// original body's return type and computational properties.
+    fn inferred_local_inputs(&self, mut value: &mut verum_ast::Expr) {
+        use verum_ast::ExprKind;
+        let Some((registry, unifier)) = self.inferred else { return; };
+        let (span, params) = loop {
+            match &mut value.kind {
+                ExprKind::Paren(inner) => value = inner,
+                ExprKind::Closure { params, .. } => break (value.span, params),
+                _ => return,
+            }
+        };
+        if span.start >= span.end || params.iter().all(|p| p.ty.is_some()) {
+            return;
+        }
+        let Some(Type::Function { params: inputs, type_params, .. }) = registry.lookup_expr(span)
+            else { return; };
+        if !type_params.is_empty() || inputs.len() != params.len() {
+            return;
+        }
+        let mut pending = List::new();
+        for (param, input) in params.iter_mut().zip(inputs) {
+            if param.ty.is_some() {
+                continue;
+            }
+            let resolved = unifier.map(|unifier| unifier.apply(input));
+            let Some(ty) = Self::closed_source_type(resolved.as_ref().unwrap_or(input), param.span, InferredSite::LocalInput)
+                else { return; };
+            pending.push((param, ty));
+        }
+        for (param, ty) in pending {
+            param.ty = Some(ty);
+        }
     }
 }
 
@@ -692,6 +742,7 @@ fn commit_resolved_in_stmt(
                     verum_ast::PatternKind::Ident { by_ref: false, subpattern: None, .. })
                 {
                     *ty = table.inferred_application(v);
+                    table.inferred_local_inputs(v);
                 }
                 commit_resolved_in_expr(v, table, false);
             }
