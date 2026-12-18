@@ -556,7 +556,7 @@ impl TypeChecker {
         };
         // Taking a field's address leaves its stored loans intact. The call's
         // result still borrows its receiver, including an indexed receiver.
-        if self.returns_unmodified_receiver_field(span) {
+        if self.preserves_borrowed_receiver_slots(span) {
             return Some(ReceiverLoanWrites::Fields(List::new()));
         }
         let (record, arguments) = self.conversion_nominal_head(&inner)?;

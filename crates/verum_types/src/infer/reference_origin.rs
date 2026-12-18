@@ -4839,6 +4839,16 @@ impl TypeChecker {
         match &value.kind {
             ExprKind::Unary { op: UnOp::Ref | UnOp::RefChecked, expr } => self.interior_storage_of_place(expr),
             ExprKind::Path(_) => self.ctx.env.interior_borrow_storage(lexical_place_root(value)?),
+            ExprKind::Unary { op: UnOp::Deref, expr } => {
+                let call = unparen(expr);
+                let ExprKind::MethodCall { receiver, args, .. } = &call.kind else { return None; };
+                if !args.is_empty() || self.deref_adjustments.contains_key(&receiver.span)
+                    || self.type_registry.explicit_input_target(call.span).is_some()
+                {
+                    return None;
+                }
+                self.shared_reference_slot(call.span, receiver)
+            }
             _ => None,
         }
     }

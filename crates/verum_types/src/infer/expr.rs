@@ -3919,10 +3919,46 @@ impl TypeChecker {
         // the whole remaining reference chain on every step.
         let ty = self.place_reference_head(operand, span)?;
         match &ty {
-            Type::Reference { inner, .. }
-            | Type::CheckedReference { inner, .. }
-            | Type::UnsafeReference { inner, .. }
-            | Type::Ownership { inner, .. }
+            Type::Reference { inner, mutable }
+            | Type::CheckedReference { inner, mutable }
+            | Type::UnsafeReference { inner, mutable } => {
+                // A shared projection can expose a stored reference for reading.
+                // Extracting it into a local must not restore write permission.
+                // Apply the same rule to every step of a dereference chain.
+                if !mutable && self.reference_mode(inner, span)? == Some(true) {
+                    let mut projected = self.unifier.try_apply(inner, span)?;
+                    let mut head = &mut projected;
+                    for _ in 0..64 {
+                        match head {
+                            Type::Reference { mutable, .. }
+                            | Type::CheckedReference { mutable, .. }
+                            | Type::UnsafeReference { mutable, .. } => {
+                                *mutable = false;
+                                return Ok(projected);
+                            }
+                            // Preserve qualifiers on the stored reference and
+                            // the identity of its pointee. Only expand the head.
+                            Type::Refined { base, .. }
+                            | Type::CapabilityRestricted { base, .. } => head = base,
+                            _ => {
+                                let Some((name, args)) = self.conversion_nominal_head(head) else {
+                                    return Err(TypeError::SharedReferenceWrite { span });
+                                };
+                                let Some(target) = self.ctx.type_aliases.get(&name) else {
+                                    return Err(TypeError::SharedReferenceWrite { span });
+                                };
+                                *head = self.substitute_with_params(&name, target, args);
+                            }
+                        }
+                    }
+                    return Err(TypeError::UniverseBinding {
+                        message: "reference permission exceeds the alias resolution limit".into(),
+                        span,
+                    });
+                }
+                Ok((**inner).clone())
+            }
+            Type::Ownership { inner, .. }
             | Type::Pointer { inner, .. }
             | Type::VolatilePointer { inner, .. } => Ok((**inner).clone()),
             Type::Var(var) => {

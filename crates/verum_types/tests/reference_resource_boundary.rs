@@ -1,9 +1,9 @@
 //! Borrowing a resource preserves its ownership and its access restrictions.
 use verum_common::{List, Text};
 use verum_fast_parser::Parser;
-use verum_types::TypeChecker;
+use verum_types::{TypeChecker, TypeError};
 
-fn errors(source: &str) -> List<Text> {
+fn observe<T>(source: &str, check: impl FnOnce(&[&TypeError]) -> T) -> T {
     let module = Parser::new(source).parse_module().expect("grammar");
     let mut checker = TypeChecker::with_minimal_context();
     checker.register_builtins();
@@ -16,11 +16,14 @@ fn errors(source: &str) -> List<Text> {
             .filter_map(|item| checker.check_item(item).err()),
     );
     errors.extend(checker.take_deferred_errors());
-    errors
-        .iter()
-        .chain(checker.diagnostic_sources())
-        .map(|error| error.to_string().into())
-        .collect()
+    let all: List<_> = errors.iter().chain(checker.diagnostic_sources()).collect();
+    check(all.as_slice())
+}
+
+fn errors(source: &str) -> List<Text> {
+    observe(source, |found| {
+        found.iter().map(|error| error.to_string().into()).collect()
+    })
 }
 
 #[test]
@@ -313,4 +316,101 @@ fn indexed_slice_writes_check_the_element_discipline_of_the_selected_receiver() 
         "type Clear is protocol {fn clear(&mut self);}; type Default is protocol {fn default() -> Self;}; implement<T: Default> Clear for [T] {fn clear(&mut self) {self[0] = T.default();}}",
     );
     assert!(erased.iter().any(|error| error.contains("cannot overwrite")), "{erased:?}");
+}
+
+#[test]
+fn a_shared_generic_getter_can_only_lend_the_stored_reference_for_reading() {
+    for (declaration, make, getter) in [
+        ("type Holder<T> is { value: T };
+          implement<T> Holder<T> { fn get(&self) -> &T { &self.value } }",
+         "let holder: Holder<&mut Packet> = Holder { value: &mut owner };", "holder.get()"),
+        ("type Pair<A, B> is { first: A, second: B };
+          implement<A, B> Pair<B, A> { fn get(&self) -> &A { &self.second } }",
+         "let pair: Pair<Int, &mut Packet> = Pair { first: 1, second: &mut owner };", "pair.get()"),
+        ("type Loan is &mut Packet;
+          type Cell<T> is { item: T };
+          implement<T> Cell<T> { fn get(&self) -> &T { &self.item } }",
+         "let cell: Cell<Loan> = Cell { item: &mut owner };", "cell.get()"),
+    ] {
+        for (annotation, action, valid) in [
+            ("", "", true),
+            (": &Packet", "", true),
+            (": &mut Packet", "", false),
+            ("", "copied.value = 9;", false),
+        ] {
+            let source = format!(
+                "module sample;
+                 type Packet is {{ value: Int }};
+                 {declaration}
+                 fn probe() -> Int {{
+                     let mut owner = Packet {{ value: 7 }};
+                     let seen = {{
+                         {make}
+                         let copied{annotation} = *{getter};
+                         {action}
+                         copied.value
+                     }};
+                     owner.value * 10 + seen
+                 }}"
+            );
+            observe(&source, |found| {
+                if valid {
+                    assert!(found.is_empty(), "{source}\n{found:?}");
+                    return;
+                }
+                let site = if action.is_empty() { format!("*{getter}") } else { "copied".into() };
+                let start = if action.is_empty() { source.rfind(&site) } else { source.find(action) }.unwrap();
+                assert!(found.iter().any(|error| {
+                    let span = match error {
+                        TypeError::Mismatch { span, .. } if action.is_empty() => span,
+                        TypeError::SharedReferenceWrite { span } if !action.is_empty() => span,
+                        _ => return false,
+                    };
+                    (span.start as usize, span.end as usize) == (start, start + site.len())
+                }), "{source}\n{found:?}");
+            });
+        }
+    }
+}
+
+#[test]
+fn selected_exclusive_field_getter_lends_the_slot_without_overwriting_it() {
+    for (declaration, make, getter) in [
+        ("type Holder<T> is { value: T };
+          implement<T> Holder<T> { fn get(&mut self) -> &mut T { &mut self.value } }",
+         "let mut holder: Holder<&mut Packet> = Holder { value: &mut owner };", "holder.get()"),
+        ("type Pair<A, B> is { first: A, second: B };
+          implement<A, B> Pair<B, A> { fn get(&mut self) -> &mut A { &mut self.second } }",
+         "let mut pair: Pair<Int, &mut Packet> = Pair { first: 1, second: &mut owner };", "pair.get()"),
+    ] {
+        for (action, valid) in [
+            ("copied.value = 9;", true),
+            ("owner.value = 9;", false),
+            ("let other = &mut owner; other.value = 9;", false),
+        ] {
+            let source = format!(
+                "module sample;
+                 type Packet is {{ value: Int }};
+                 {declaration}
+                 fn probe() -> Int {{
+                     let mut owner = Packet {{ value: 7 }};
+                     let seen = {{
+                         {make}
+                         let copied = &mut **{getter};
+                         {action}
+                         copied.value
+                     }};
+                     owner.value * 10 + seen
+                 }}"
+            );
+            observe(&source, |found| {
+                if valid {
+                    assert!(found.is_empty(), "{source}\n{found:?}");
+                } else {
+                    assert!(found.iter().any(|e| matches!(e, TypeError::BorrowConflict { .. })),
+                        "{source}\n{found:?}");
+                }
+            });
+        }
+    }
 }

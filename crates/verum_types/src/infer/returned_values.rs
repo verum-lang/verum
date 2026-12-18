@@ -17,6 +17,10 @@ const MAX_RETURNED_VALUE_STEPS: usize = 4096;
 #[derive(Clone, Copy, PartialEq)]
 enum ReceiverProjection {
     Address,
+    /// Evidence about a callee's writes only. Borrowing the slot holding
+    /// a reference does not identify the place that reference points to.
+    PreservesSlots,
+    ReferenceSlot,
     RetainedValue,
     StoredLoan,
 }
@@ -1469,7 +1473,7 @@ impl TypeChecker {
             if !body.writes.is_empty() {
                 return None;
             }
-            if projection == ReceiverProjection::Address
+            if matches!(projection, ReceiverProjection::Address | ReceiverProjection::PreservesSlots | ReceiverProjection::ReferenceSlot)
                 && !matches!(
                     checker.place_reference_head(&returned, span).ok()?,
                     Type::Reference { .. }
@@ -1555,7 +1559,7 @@ impl TypeChecker {
                     input,
                     fields: tail,
                     mutable: borrowed,
-                } if projection == ReceiverProjection::Address => {
+                } if matches!(projection, ReceiverProjection::Address | ReceiverProjection::PreservesSlots | ReceiverProjection::ReferenceSlot) => {
                     let Type::Reference {
                         mutable,
                         inner: result,
@@ -1570,7 +1574,13 @@ impl TypeChecker {
                     }
                     let target =
                         checker.borrowed_input_field_type(&receiver, mutable, tail, span)?;
-                    if checker.reference_mode(&target, span).ok()?.is_some() || target != *result {
+                    if target != *result
+                        || match projection {
+                            ReceiverProjection::Address => checker.reference_mode(&target, span).ok()?.is_some(),
+                            ReceiverProjection::ReferenceSlot => mutable || checker.reference_mode(&target, span).ok()? != Some(true),
+                            _ => false,
+                        }
+                    {
                         return None;
                     }
                     fields.extend(tail.iter().cloned());
@@ -1674,11 +1684,35 @@ impl TypeChecker {
         }
     }
 
+    /// The selected body and all its operand nodes must describe a direct
+    /// field borrow. Never pass this proof to the returned-origin analysis.
+    pub(super) fn preserves_borrowed_receiver_slots(&mut self, span: verum_ast::Span) -> bool {
+        self.forwarded_receiver_field(span, ReceiverProjection::PreservesSlots).is_some()
+    }
+
     pub(super) fn returns_unmodified_receiver_field(&mut self, span: verum_ast::Span) -> bool {
         matches!(self.type_registry.lookup_call_target(span),
             Some(Type::Function { params, return_type, .. }) if params.is_empty()
                 && matches!(return_type.as_ref(), Type::Reference { .. }))
             && self.forwarded_receiver_field(span, ReceiverProjection::Address).is_some()
+    }
+
+    /// A reborrow from a stored exclusive reference is bounded by the
+    /// field holding the loan. It is not a new independent borrow of
+    /// the original owner, nor does the slot name identify the referent.
+    pub(super) fn shared_reference_slot(
+        &mut self,
+        span: verum_ast::Span,
+        receiver: &Expr,
+    ) -> Option<RecordReceiver> {
+        let fields = self.forwarded_receiver_field(span, ReceiverProjection::ReferenceSlot)?;
+        if fields.is_empty() { return None; }
+        let declared = self.type_registry.declared_receiver(span)?.clone();
+        let origins = self.closed_call_input_origins(receiver, &declared, CallInputUse::Observed)?;
+        let [origin] = origins.as_slice() else { return None; };
+        let mut slot = origin.clone();
+        slot.fields.extend(fields);
+        self.check_payload_origin_observation(&slot, span).then_some(slot)
     }
 
     pub(super) fn forwarded_receiver_place(
