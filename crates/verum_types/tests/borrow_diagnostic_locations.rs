@@ -30,12 +30,48 @@ fn an_escaping_protocol_result_points_to_the_call_inside_a_nested_record() {
             }
         };
     ";
+    // The default defers its requirement on duplicate until a concrete
+    // implementation is selected. Returning Self alone settles neither case.
+    check(source, |errors| assert!(errors.is_empty(), "{errors:?}"));
+    let provider = "
+        type Reading is { ptr: &Int, marker: Int };
+        implement Sequence for Reading {
+            fn duplicate(&self) -> Self {
+                Reading { ptr: self.ptr, marker: self.marker }
+            }
+        }
+        fn collect(input: &Int) -> Envelope<Reading> {
+            let local = 4;
+            let value = Reading { ptr: input, marker: 1 };
+            value.pair()
+        }
+    ";
+    let safe = format!("{source}{provider}");
+    check(&safe, |errors| assert!(errors.is_empty(), "{errors:?}"));
+
+    // Only the implementation changes. Borrowing the consumed receiver
+    // escapes at the sibling call in the inherited nested result.
+    let lending = safe.replace("ptr: self.ptr", "ptr: &self.marker");
+    check_dangling_call(&lending, "self", "self.duplicate()");
+
+    // Copying an existing reference preserves the original lifetime.
+    let short = safe.replace("ptr: input", "ptr: &local");
+    check_dangling_call(&short, "local", "value.pair()");
+}
+
+fn check_dangling_call(source: &str, owner: &str, call: &str) {
     check(source, |errors| {
-        let error = errors.iter()
-            .find(|error| error.to_string().contains("does not live long enough"))
-            .unwrap_or_else(|| panic!("{errors:?}"));
-        let span = error.span();
-        assert_eq!(&source[span.start as usize..span.end as usize], "self.duplicate()");
+        let [error] = errors else {
+            panic!("{errors:?}")
+        };
+        assert!(
+            matches!(error, TypeError::DanglingReference { var, .. } if var.as_str() == owner),
+            "{error:?}"
+        );
+        assert_eq!(error.to_diagnostic().code(), Some("E312"));
+        let start = source.find(call).expect("call in source") as u32;
+        let expected = Span::new(start, start + call.len() as u32, verum_ast::FileId::new(1));
+        assert_eq!(error.span(), expected);
     });
 }
 
