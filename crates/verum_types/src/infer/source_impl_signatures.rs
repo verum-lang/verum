@@ -631,7 +631,7 @@ impl TypeChecker {
     /// (`core.base.result.Result`, …) when backed by `core_metadata` or
     /// language builtins, without ever stripping qualified paths or collapsing
     /// foreign homonyms.
-    fn canonical_carrier_owner(&self, name: &str) -> Text {
+    pub(super) fn canonical_carrier_owner(&self, name: &str) -> Text {
         if !name.contains('.')
             && let Some(owner) =
                 verum_common::well_known_types::WellKnownType::declaring_source_module(name)

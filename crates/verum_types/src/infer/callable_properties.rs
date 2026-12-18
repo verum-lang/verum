@@ -1174,10 +1174,32 @@ impl TypeChecker {
             *property_requirement = PropertyRequirement::AtMost(known.clone());
             *properties = Some(known.clone());
         }
-        self.type_registry.register_declared_static_target(span, target, scheme);
+        let constructor = self.selected_archived_constructor(scheme, &target);
+        self.type_registry.register_declared_static_target(span, target, scheme, constructor);
         if self.value_obligation_scope_depth != 0 && self.scalar_transfer_candidate(span) {
             self.source_type_registration.pending_scalar_calls.push(span);
         }
+    }
+
+    fn selected_archived_constructor(
+        &mut self, scheme: &crate::TypeScheme, target: &Type,
+    ) -> Option<Shared<crate::context::ReturnedValue>> {
+        let name = scheme.archived_constructor.as_ref()?;
+        let (owner, signature) = scheme.callable_source.as_ref()?;
+        let metadata = self.core_metadata.as_deref()?;
+        let decl = metadata.functions.get(name)?;
+        let Type::Function { params, return_type, contexts, .. } = target else { return None };
+        let (parent, args) = self.conversion_nominal_head(return_type)?;
+        if !scheme.declared_inherent || scheme.returned_value.is_some() || signature.body.is_some()
+            || decl.name != *name || decl.origin_module_path.as_ref().unwrap_or(&decl.module_path) != owner
+            || decl.source_signature.as_ref() != Some(&**signature)
+            || params.len() != 1 || contexts.as_ref().is_some_and(|c| !c.is_empty())
+            || args.len() != 1 || decl.parent_type.as_ref() != Some(&parent)
+        {
+            return None;
+        }
+        self.source_type_registration.record_constructors.entry(name.clone())
+            .or_insert_with(|| metadata.replay_record_constructor(name).map(Shared::new)).clone()
     }
 
     pub(super) fn publish_checked_method_contract(

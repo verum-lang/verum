@@ -558,6 +558,7 @@ impl TypeRegistry {
         span: Span,
         ty: Type,
         scheme: &crate::TypeScheme,
+        archived_constructor: Option<Shared<crate::context::ReturnedValue>>,
     ) {
         // Unknown metadata, host calls, context providers and receiver values
         // cannot prove that the explicitly passed values are the only inputs.
@@ -573,6 +574,7 @@ impl TypeRegistry {
                 && source.extern_abi.is_none()
                 && !source.is_variadic
                 && (source.body.is_some()
+                    || archived_constructor.is_some()
                     || (scheme.declared_inherent && scheme.defined_nullary_factory
                         && source.params.is_empty()
                         && matches!(&ty, Type::Function { params, contexts, .. }
@@ -588,7 +590,8 @@ impl TypeRegistry {
                 _ => None,
             });
         let inputs = if explicit_inputs { StaticInputs::Explicit } else { StaticInputs::Unknown };
-        self.record_call_target(span, ty, Some(scheme), inputs, None, scheme.returned_value.clone(), None, constructed_value, None);
+        let returned = scheme.returned_value.clone().or(archived_constructor);
+        self.record_call_target(span, ty, Some(scheme), inputs, None, returned, None, constructed_value, None);
         self.record_callable_safety(span, scheme);
     }
 

@@ -12,6 +12,8 @@ use verum_vbc::{
     instruction::{CbgrSubOpcode, MemSubOpcode},
 };
 
+#[path = "core_metadata_constructor.rs"]
+mod constructor;
 #[path = "core_metadata_projection.rs"]
 mod projection;
 pub(crate) use projection::FieldAccess;

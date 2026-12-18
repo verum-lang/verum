@@ -2621,7 +2621,18 @@ impl TypeChecker {
                     List::from_iter([(*left, ty.clone()), (*right, ty.clone())])
                 }
                 ReturnedValueNode::Variant { owner, name, fields } => {
-                    if self.conversion_nominal_head(ty)?.0 != *owner { return None; }
+                    let (declared, _) = self.conversion_nominal_head(ty)?;
+                    // The language registrar can represent a standard sum by
+                    // a synthetic one-segment path. VBC retains its full owner.
+                    // A source spelling or a shadowing declaration must never
+                    // acquire that identity by suffix alone.
+                    if declared != *owner && !(matches!(ty, Type::Named { path, .. }
+                        if path.span.is_empty() && path.span.file_id.is_dummy() && path.as_ident().is_some())
+                        && !self.current_module_declared_types.contains(declared.as_str())
+                        && self.canonical_carrier_owner(&declared) == *owner)
+                    {
+                        return None;
+                    }
                     let Type::Variant(variants) = self.expand_generic_to_variant(ty).ok()? else { return None; };
                     let payload = variants.get(name)?;
                     let types = match (fields.len(), payload) {

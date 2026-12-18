@@ -296,6 +296,8 @@ pub struct TypeScheme {
     pub(crate) declared_inherent: bool,
     /// Replayed only for an exact, implemented inherent factory with no inputs.
     pub(crate) defined_nullary_factory: bool,
+    /// Candidate only. A signature without its selected body proves no transfer.
+    pub(crate) archived_constructor: Option<Text>,
     /// True only for `ItemKind::Axiom` logical proof declarations (zero runtime destructor).
     pub(crate) is_logical_axiom: bool,
     /// The lexical protocol implementation that supplied this callable. Its
@@ -789,6 +791,7 @@ impl TypeScheme {
             unsafe_descriptor_name: None,
             declared_inherent: false,
             defined_nullary_factory: false,
+            archived_constructor: None,
             is_logical_axiom: false,
             protocol_implementation: None,
             inherited_scoped_inputs: None,

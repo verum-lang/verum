@@ -421,3 +421,166 @@ fn archived_exchange_requires_owned_input_and_verified_transfer_control_flow() {
         expect_slot_errors(metadata, index != 0);
     }
 }
+
+const ARCHIVED_RECORD_CONSTRUCTION: &str = r#"
+    module consumer;
+    mount core.context.provider.Provider;
+    fn cache() {
+        let mut factory = Provider.new(fn() -> Int { 42 });
+        let mut supplied = Provider.of(7);
+        assert_eq(factory.get(), 42);
+        assert_eq(supplied.get(), 7);
+        factory.reset();
+        supplied.reset();
+        assert(!factory.is_resolved());
+        assert_eq(factory.get(), 42);
+        assert_eq(supplied.get(), 7);
+    }
+"#;
+
+#[test]
+fn archived_record_transfers_retain_the_actual_payload_and_exclusive_loan() {
+    let metadata = verum_compiler::embedded_stdlib_metadata::get_runtime_metadata().unwrap();
+    let check = check_client(&metadata);
+    let errors = check(ARCHIVED_RECORD_CONSTRUCTION);
+    assert!(errors.is_empty(), "{errors:?}");
+    let conflict = check(
+        r#"
+        module consumer;
+        mount core.context.provider.Provider;
+        fn conflict() {
+            let mut p = Provider.of(8);
+            let borrowed: &Int = p.get_ref();
+            p.reset();
+            assert_eq(*borrowed, 8);
+        }
+        "#,
+    );
+    assert!(
+        conflict
+            .iter()
+            .any(|error| error.starts_with("E310") && error.contains("p")),
+        "{conflict:?}"
+    );
+    let absent = check(
+        r#"
+        module consumer;
+        mount core.context.provider.Provider;
+        fn supply(x: Int) -> Provider<Int>;
+        fn opaque() {
+            let mut p = supply(7);
+            p.get();
+            p.reset();
+        }
+        "#,
+    );
+    assert!(
+        absent
+            .iter()
+            .any(|error| error.starts_with("E312") && error.contains("possible write")),
+        "{absent:?}"
+    );
+}
+
+#[test]
+fn archived_record_constructor_requires_a_paired_verified_body_on_every_path() {
+    use std::sync::{Arc, OnceLock};
+    use verum_vbc::{
+        Instruction,
+        archive::{ArchiveBuilder, VbcArchive},
+        bytecode,
+        instruction::CompareOp,
+        value_use::ValueUsePlan,
+    };
+
+    fn paired<const ALTER: bool>() -> Option<&'static VbcArchive> {
+        static PAIRS: [OnceLock<VbcArchive>; 2] = [const { OnceLock::new() }; 2];
+        Some(PAIRS[usize::from(ALTER)].get_or_init(|| {
+            let archive = verum_compiler::embedded_stdlib_vbc::get_runtime_archive().unwrap();
+            let mut module = archive.load_module("core.context").unwrap();
+            if ALTER {
+                for name in [
+                    "core.context.provider.Provider.of",
+                    "core.context.provider.Provider.new",
+                ] {
+                    let slot = module
+                        .functions
+                        .iter()
+                        .position(|f| module.get_string(f.name) == Some(name))
+                        .unwrap();
+                    let f = &mut module.functions[slot];
+                    let start = f.bytecode_offset as usize;
+                    let end = start + f.bytecode_length as usize;
+                    let mut ops =
+                        bytecode::decode_instructions(&module.bytecode[start..end]).unwrap();
+                    bytecode::jump_offsets_to_instr_indices(&mut ops);
+                    // Both mutations keep a loadable module with valid producer seals.
+                    // One loses a field, the other reverses the ownership decision.
+                    if name.ends_with(".of") {
+                        let index = ops
+                            .iter_mut()
+                            .find_map(|op| match op {
+                                Instruction::SetVariantData { field, .. } if *field == 1 => {
+                                    Some(field)
+                                }
+                                _ => None,
+                            })
+                            .unwrap();
+                        *index = 0;
+                    } else {
+                        let cmp = ops
+                            .iter_mut()
+                            .find_map(|op| match op {
+                                Instruction::CmpI { op, .. } if *op == CompareOp::Eq => Some(op),
+                                _ => None,
+                            })
+                            .unwrap();
+                        *cmp = CompareOp::Ne;
+                    }
+                    let receipt = f.value_uses.take().unwrap();
+                    f.value_uses = Some(ValueUsePlan::new(&ops, receipt.uses, f).unwrap());
+                    let mut wire = List::new().into();
+                    bytecode::encode_instructions_with_fixup(&ops, &mut wire);
+                    module.bytecode[start..end].copy_from_slice(&wire);
+                }
+            }
+            let mut builder = ArchiveBuilder::new().with_compression();
+            builder.add_module("core.context", &module, &[]).unwrap();
+            let archive = builder.finish();
+            archive.load_module("core.context").unwrap();
+            archive
+        }))
+    }
+
+    let original = verum_compiler::embedded_stdlib_metadata::get_runtime_metadata().unwrap();
+    let mut metadata = Arc::new((*original).clone());
+    for (load, valid) in [
+        (
+            paired::<false> as verum_types::core_metadata::ProjectionArchive,
+            true,
+        ),
+        (paired::<true>, false),
+    ] {
+        let m = Arc::get_mut(&mut metadata).unwrap();
+        m.receiver_projection_members = load()
+            .unwrap()
+            .index
+            .iter()
+            .map(|e| (e.name.as_str().into(), e.content_hash))
+            .collect();
+        m.bind_runtime_archive(load);
+        let errors = check_client(&metadata)(ARCHIVED_RECORD_CONSTRUCTION);
+        if valid {
+            assert!(errors.is_empty(), "{errors:?}");
+        } else {
+            for name in ["factory", "supplied"] {
+                assert!(
+                    errors.iter().any(|e| e.starts_with("E312")
+                        && e.contains(name)
+                        && e.contains("possible write")),
+                    "{errors:?}"
+                );
+            }
+        }
+    }
+}
