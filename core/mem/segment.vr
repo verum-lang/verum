@@ -973,7 +973,7 @@ fn os_alloc_segment() -> Result<&unsafe Byte, SegmentError> {
         // mmap also returns only page-aligned addresses.
         let oversize = SEGMENT_SIZE * 2;
         let raw = mmap(
-            0 as &unsafe Byte,
+            0,
             oversize,
             PROT_READ | PROT_WRITE,
             MAP_PRIVATE | MAP_ANON,
@@ -981,11 +981,11 @@ fn os_alloc_segment() -> Result<&unsafe Byte, SegmentError> {
             0
         );
 
-        if (raw as Int) == -1 {
+        if raw == -1 {
             return Result.Err(SegmentError.MmapFailed { code: sys.darwin.libsystem.errno() });
         }
 
-        let raw_addr = raw as Int;
+        let raw_addr = raw;
         let aligned_addr = (raw_addr + SEGMENT_ALIGN - 1) & !(SEGMENT_ALIGN - 1);
         let head_trim = aligned_addr - raw_addr;
         let tail_trim = oversize - SEGMENT_SIZE - head_trim;
@@ -994,7 +994,7 @@ fn os_alloc_segment() -> Result<&unsafe Byte, SegmentError> {
             munmap(raw, head_trim);
         }
         if tail_trim > 0 {
-            munmap((aligned_addr + SEGMENT_SIZE) as &unsafe Byte, tail_trim);
+            munmap(aligned_addr + SEGMENT_SIZE, tail_trim);
         }
 
         return Result.Ok(aligned_addr as &unsafe Byte);
@@ -1060,7 +1060,7 @@ fn os_free_segment(ptr: &unsafe Byte) {
     }
 
     @cfg(target_os = "macos") {
-        munmap(ptr, SEGMENT_SIZE);
+        munmap(ptr as Int, SEGMENT_SIZE);
         return;
     }
 
@@ -1083,7 +1083,7 @@ fn purge_memory(ptr: &unsafe Byte, size: Int) {
     }
 
     @cfg(target_os = "macos") {
-        madvise(ptr, size, MADV_FREE);
+        madvise(ptr as Int, size, MADV_FREE);
         return;
     }
 
