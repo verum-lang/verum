@@ -68,11 +68,27 @@ pub(super) struct ArrayReturns<'ctx> {
     pub text: Set<u32>,
 }
 
+/// Direct Text extent queries read the Text header. In mixed bodies
+/// their receiver requires the same storage proof as a dynamic Text Len.
+/// Only an exact instruction can contribute to that proof.
+pub(super) fn text_extent_registers(instruction: &Instruction) -> Maybe<[Reg; 2]> {
+    use verum_vbc::instruction::TextSubOpcode as TextOp;
+    let Instruction::TextExtended { sub_op, operands } = instruction else {
+        return None;
+    };
+    match TextOp::from_byte(*sub_op)? {
+        TextOp::ByteLen | TextOp::IsEmpty | TextOp::Capacity => {
+            super::instruction::exact_operand_registers(operands).ok()
+        }
+        _ => None,
+    }
+}
+
 fn generic_container(instruction: &Instruction) -> Maybe<Reg> {
     match instruction {
         Instruction::GetE { arr, .. } | Instruction::SetE { arr, .. }
         | Instruction::Len { arr, .. } => Some(*arr),
-        _ => None,
+        _ => text_extent_registers(instruction).map(|[_, src]| src),
     }
 }
 

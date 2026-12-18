@@ -329,22 +329,41 @@ fn text_length_across_a_branch_requires_a_selected_text_producer() {
     let body = input.get_function(caller).unwrap().instructions.as_ref().unwrap();
     assert!(body.iter().any(|op| matches!(op, Instruction::MemExtended { sub_op, .. }
         if *sub_op == MemSubOpcode::NewByteArray.to_byte())));
-    let length = body.iter().position(|op| matches!(op, Instruction::Len { type_hint: 5, .. }))
-        .expect("Text length");
+    let (length, dst, arr) = body.iter().enumerate().find_map(|(pc, op)| {
+        let Instruction::TextExtended { sub_op, operands } = op else { return None };
+        if *sub_op != verum_vbc::instruction::TextSubOpcode::ByteLen.to_byte() {
+            return None;
+        }
+        let mut cursor = 0;
+        let dst = verum_vbc::encoding::decode_reg(operands, &mut cursor).unwrap();
+        let arr = verum_vbc::encoding::decode_reg(operands, &mut cursor).unwrap();
+        assert_eq!(cursor, operands.len());
+        Some((pc, dst, arr))
+    }).expect("selected Text byte length");
     assert!(body[..length].iter().any(|op| matches!(op,
         Instruction::JmpIf { .. } | Instruction::JmpNot { .. })));
-    lower(&input).expect("length uses Text on every incoming path");
 
-    // Neither a Text hint nor a matching display name attests a producer.
-    for missing in [true, false] {
-        let mut changed = input.clone();
-        let producer = changed.functions.iter_mut().find(|f| f.id == callee).unwrap();
-        if missing {
-            producer.has_source_body = false;
-        } else {
-            producer.semantic_return = Some(verum_vbc::TypeRef::Concrete(TypeId::INT));
+    // The direct extent and the dynamic length protocol both require
+    // the same selected producer in this mixed array and Text body.
+    let mut dynamic = input.clone();
+    let caller_body = dynamic.functions.iter_mut().find(|f| f.id == caller).unwrap();
+    caller_body.instructions.as_mut().unwrap()[length] = Instruction::Len {
+        dst, arr, type_hint: 5,
+    };
+    for (kind, original) in [("dynamic", dynamic), ("direct", input)] {
+        lower(&original).unwrap_or_else(|e| panic!("{kind} Text length: {e}"));
+        for missing in [true, false] {
+            let mut changed = original.clone();
+            let producer = changed.functions.iter_mut().find(|f| f.id == callee).unwrap();
+            if missing {
+                producer.has_source_body = false;
+            } else {
+                producer.semantic_return = Some(verum_vbc::TypeRef::Concrete(TypeId::INT));
+            }
+            let outcome = lower(&changed);
+            assert!(matches!(outcome, Err(LlvmLoweringError::UnprovenArrayStorage(_))),
+                "{kind}, missing={missing}: {outcome:?}");
         }
-        assert!(matches!(lower(&changed), Err(LlvmLoweringError::UnprovenArrayStorage(_))));
     }
 }
 

@@ -519,6 +519,17 @@ impl InstructionFlow {
             |block, state| {
                 for pc in block {
                     let op = &body[pc];
+                    if let Some([dst, src]) = crate::llvm::array_storage::text_extent_registers(op) {
+                        match state.get(&src) {
+                            Some(SelectedContainer::Text) => {}
+                            Some(_) => {
+                                conflict.get_or_insert((pc, src, "non-Text result used for a Text extent"));
+                            }
+                            None => proven = false,
+                        }
+                        state.remove(&dst);
+                        continue;
+                    }
                     match op {
                         I::Len { arr, .. } | I::GetE { arr, .. } | I::SetE { arr, .. } => {
                             let mut packed = false;
