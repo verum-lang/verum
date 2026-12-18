@@ -31,18 +31,18 @@ module core.context.error;
 /// | E808 | Constructor parameter mismatch |
 public type ContextError is
     /// Context not found in the current environment.
-    NotFound { context_name: Text }
+    NotFound { public context_name: Text }
     /// Context not provided before use.
-    | NotProvided { context_name: Text, function_name: Text }
+    | NotProvided { public context_name: Text, public function_name: Text }
     /// Context type mismatch (provided value doesn't match).
-    | TypeMismatch { context_name: Text, expected: Text, found: Text }
+    | TypeMismatch { public context_name: Text, public expected: Text, public found: Text }
     /// Circular dependency detected in DI graph.
-    | CircularDependency { chain: List<Text> }
+    | CircularDependency { public chain: List<Text> }
     /// Scope violation: long-lived depends on short-lived.
-    | ScopeViolation { dependent: Text, dependency: Text, dependent_scope: Text, dependency_scope: Text };
+    | ScopeViolation { public dependent: Text, public dependency: Text, public dependent_scope: Text, public dependency_scope: Text };
 
 implement ContextError {
-    fn message(&self) -> Text {
+    public fn message(&self) -> Text {
         // Qualify variants (task #17/#39 workaround) — bare-name
         // first-wins routes patterns to the wrong sibling-module
         // variant otherwise.

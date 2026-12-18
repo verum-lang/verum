@@ -170,11 +170,11 @@ implement Display for ContextLogLevel {
 
 /// A structured log record.
 public type ContextLogRecord is {
-    level: ContextLogLevel,
-    message: Text,
-    target: Text,
-    timestamp: SystemTime,
-    fields: List<(Text, Text)>,
+    public level: ContextLogLevel,
+    public message: Text,
+    public target: Text,
+    public timestamp: SystemTime,
+    public fields: List<(Text, Text)>,
 };
 
 /// Logger context for structured logging.
@@ -225,8 +225,8 @@ public context Logger {
 
 /// A row of results from a database query.
 public type QueryRow is {
-    columns: List<Text>,
-    values: List<Maybe<Text>>,
+    public columns: List<Text>,
+    public values: List<Maybe<Text>>,
 };
 
 implement QueryRow {
@@ -234,7 +234,7 @@ implement QueryRow {
     public fn get(&self, column: &Text) -> Maybe<&Text> {
         for i in 0..self.columns.len() {
             if &self.columns[i] == column {
-                return self.values[i].as_ref();
+                return self.get_index(i);
             }
         }
         Maybe.None
@@ -252,8 +252,8 @@ implement QueryRow {
 
 /// Database query result.
 public type QueryResult is {
-    rows: List<QueryRow>,
-    rows_affected: Int,
+    public rows: List<QueryRow>,
+    public rows_affected: Int,
 };
 
 /// Database context for data access.
@@ -300,9 +300,9 @@ public context Database {
 
 /// Authenticated user information.
 public type AuthUser is {
-    id: Text,
-    name: Text,
-    roles: List<Text>,
+    public id: Text,
+    public name: Text,
+    public roles: List<Text>,
 };
 
 implement AuthUser {

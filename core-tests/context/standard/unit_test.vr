@@ -280,13 +280,21 @@ fn test_auth_user_display_contains_name_and_id() {
 // Section 9: QueryRow — get_index
 // =============================================================================
 
-// SIGSEGV: calling archive-loaded `QueryRow.get_index` (returns `Maybe<&Text>`
-// borrowed from `self.values[i].as_ref()`) and consuming the result crashes
-// the compiler during execution-compile. A byte-identical LOCALLY-defined
-// record works (see regression_test.vr repro) — this is the cross-module /
-// archive-loaded method-return-of-ref-ADT path, same family as
-// [[btree_pattern_match_ref_generic_class]] / CLASS-9 / D2 field-layout.
-// Pinned + @ignore'd until the codegen fix lands. audit.md §3.5.
+@test
+fn test_row_name_without_corresponding_value_returns_none() {
+    let row = QueryRow {
+        columns: ["first".clone(), "second".clone()],
+        values: [Maybe.Some("alpha".clone())],
+    };
+    let second = "second".clone();
+    let first = "first".clone();
+    assert(row.get(&second) is Maybe.None);
+    match row.get(&first) {
+        Maybe.Some(value) => assert_eq(*value, "alpha"),
+        Maybe.None => panic("missing first column"),
+    }
+}
+
 @test
 fn test_row_get_index_in_range() {
     let r = QueryRow {
