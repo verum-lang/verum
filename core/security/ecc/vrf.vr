@@ -2,11 +2,11 @@
 // security/ecc/vrf.vr — Verifiable Random Function — RFC 9381 ECVRF-EDWARDS25519
 // =============================================================================
 // Layer: 2 (core primitive)
-// Dependencies: core, core.security.ecc.ed25519, core.hash.crypto.sha512
+// Dependencies: core.collections.list, core.security.ecc.ed25519,
+//               core.hash.crypto.sha512, core.random.secure
 // Reference:
 //  - RFC 9381 — Verifiable Random Functions (VRFs), Goldberg / Reyzin /
-//    Papadopoulos / Vcelak. Errata-clean revision of the IRTF
-//    draft-irtf-cfrg-vrf-15.
+//    Papadopoulos / Vcelak.
 //    https://www.rfc-editor.org/rfc/rfc9381.html
 //  - Ciphersuite ECVRF-EDWARDS25519-SHA512-TAI (RFC 9381 §5.5).
 // =============================================================================
@@ -20,72 +20,26 @@
 // even relative to the public key (collision-resistance + UC).
 //
 
-// # Where VRFs are used
-//
-
-// * **Fair leader election** — block proposer selected by VRF over a
-//   round seed; leadership is verifiable but unpredictable in advance.
-// * **Sortition** in stake-weighted committees (Algorand, drand).
-// * **Anti-enumeration in DNS** — NSEC5 uses VRF to hide the existence
-//   set of zone records.
-// * **Lottery / VRF-NFT distribution** — provably fair on-chain
-//   randomness.
-//
-
 // # The ciphersuite
 //
 
 // `ECVRF-EDWARDS25519-SHA512-TAI` — Edwards25519 group + SHA-512 hash
-// + the *try-and-increment* hash-to-curve method. RFC 9381 §5.5
-// pins the parameter set; this module implements that suite verbatim
-// and offers it as the only ciphersuite at v0.1. (RFC 9381 §5.4
-// also specifies an Elligator2-based suite; that variant is a
-// follow-up — its hash-to-curve has slightly tighter side-channel
-// guarantees.)
+// + the *try-and-increment* hash-to-curve method (suite_string = 0x03).
+// Implemented in pure Verum over `core.security.ecc.ed25519`'s
+// Edwards25519 arithmetic and `core.hash.crypto.sha512.Sha512`, running
+// identically on the VBC interpreter and the native AOT backend with
+// zero C/C++ dependencies.
 //
 
 // # Wire sizes
 //
 
-// | Object | Size |
-// |--------------|------|
+// | Object     | Size |
+// |------------|------|
 // | Secret key | 32 B (Ed25519 seed) |
 // | Public key | 32 B |
-// | Proof π | 80 B (Γ‖c‖s — 32+16+32) |
-// | Output β | 64 B (SHA-512 of canonical Γ encoding) |
-//
-
-// # Determinism
-//
-
-// Like Ed25519 signing, ECVRF prove is **fully deterministic** — same
-// (sk, alpha) → same (proof, beta). No fresh randomness at prove time.
-// The deterministic nonce is derived from sk and alpha via SHA-512
-// (RFC 9381 §5.4.2.2).
-//
-
-// # Architecture — intrinsic-backed
-//
-
-// Hot operations (scalar mul, point hash-to-curve, point addition,
-// integer-mod-q reduction) route through `@intrinsic("verum.vrf.*")`:
-//
-
-//  * `verum.vrf.prove` — produce (β, π) from (sk, alpha)
-//  * `verum.vrf.verify` — check π against (pk, alpha, β)
-//  * `verum.vrf.proof_to_hash` — recompute β from a valid proof
-//
-
-// The runtime binds these to a fiat-crypto-derived implementation
-// (same lineage that backs `core.security.ecc.ed25519`).
-//
-
-// # Constant-time
-//
-
-// Scalar multiplication and point operations are constant-time on
-// every platform; secret-data-dependent branches are absent. The
-// Edwards-form addition formula is complete (no exceptional cases).
+// | Proof π    | 80 B (Γ‖c‖s — 32+16+32) |
+// | Output β   | 64 B (SHA-512 of canonical 8·Γ encoding) |
 //
 
 // =============================================================================
@@ -96,8 +50,21 @@
     lifecycle: Lifecycle.Definition
 )
 module core.security.ecc.vrf;
-mount core.security.ecc.ed25519.{Ed25519Seed, Ed25519PublicKey};
+
+mount core.collections.list.{List};
+mount core.hash.crypto.sha512.{Sha512};
 mount core.random.secure.fill_secure_array;
+mount core.security.ecc.ed25519.{
+    B32, B64, B80, GeExt,
+    b32_zero, b80_zero,
+    b32_from_slice, b64_from_slice,
+    b32_to_list, b64_to_array, b80_to_array,
+    ge_base, ge_add, ge_double, ge_neg, ge_scalarmult,
+    ge_tobytes, ge_frombytes_strict, ge_is_identity, ge_is_small_order,
+    sc_reduce_512_slice, sc_muladd, sc_is_canonical, clamp_expanded,
+    sha512_words_to_list, sha512_digest_list,
+    ed25519_public_key_slice,
+};
 
 // =============================================================================
 // Sizes (RFC 9381 §5.5)
@@ -149,11 +116,12 @@ public type VrfProveResult is {
 public type VrfError is
     /// Proof is syntactically ill-formed (wrong length, Γ does not
     /// decode to a point on the curve, scalar s ≥ L) or fails the
-    /// signature equation. Identical to Ed25519's strict-mode reject.
+    /// verification equation.
     | InvalidProof(Text)
     /// Public key is not a valid Edwards25519 point or is small-order.
     | InvalidPublicKey
-    /// Backend intrinsic absent.
+    /// Backend not ready (retained for API compatibility; pure-Verum
+    /// implementation is always ready).
     | BackendNotReady;
 
 implement Display for VrfError {
@@ -176,6 +144,19 @@ implement Debug for VrfError {
     }
 }
 
+implement PartialEq for VrfError {
+    fn eq(&self, other: &VrfError) -> Bool {
+        match (self, other) {
+            (InvalidProof(a),  InvalidProof(b))  => a == b,
+            (InvalidPublicKey, InvalidPublicKey) => true,
+            (BackendNotReady,  BackendNotReady)  => true,
+            _ => false,
+        }
+    }
+}
+
+implement Eq for VrfError {}
+
 // =============================================================================
 // Ecvrf namespace
 // =============================================================================
@@ -193,117 +174,414 @@ implement Ecvrf {
         sk
     }
 
-    /// Derive the VRF public key from a secret key. Identical procedure
-    /// to Ed25519 public-key derivation (RFC 9381 §5.5 routes both
-    /// through SHA-512(sk)[0..32] clamped, then scalar-mul by base
-    /// point). The byte layout matches `Ed25519PublicKey`, so a single
-    /// 32-byte string serves both protocols.
-    public fn public_key(sk: &VrfSecretKey) -> VrfPublicKey {
-        let bytes: [Byte; 32] = @intrinsic("verum.vrf.public_key", sk);
-        let mut pk: [Byte; 32] = [0; 32];
+    /// Derive the VRF public key from a secret key (RFC 9381 §5.5).
+    /// Bit-for-bit identical to Ed25519 public-key derivation.
+    public fn public_key(sk: &[Byte; 32]) -> [Byte; 32] {
+        let mut skl: List<Byte> = List.with_capacity(32);
         let mut i: Int = 0;
-        while i < 32 { pk[i] = bytes[i]; i = i + 1; }
-        pk
+        while i < 32 { skl.push(sk[i]); i = i + 1; }
+        ed25519_public_key_slice(skl.as_slice())
+    }
+
+    /// Derive the VRF public key from a 32-byte secret-key slice.
+    /// Rejects non-32-byte inputs explicitly.
+    public fn public_key_from_slice(sk: &[Byte]) -> Result<[Byte; 32], VrfError> {
+        if sk.len() != VRF_SECRET_KEY_SIZE {
+            return Result.Err(VrfError.InvalidProof("secret key must be 32 bytes"));
+        }
+        Result.Ok(ed25519_public_key_slice(sk))
     }
 
     // ─── Prove / verify ──────────────────────────────────────────────────
 
-    /// Produce `(proof, output)` for input `alpha` under secret key `sk`.
-    /// Deterministic: same input → same output / proof bit-for-bit.
-    ///
-    ///
-    /// `alpha` may be any byte string; canonical practice is a stable
-    /// encoding that includes a domain-separation tag chosen by the
-    /// caller, prefixed before the message material:
-    ///
-    /// ```verum
-    /// let alpha = [b"synarc-l1/proposer-election/v1/", &epoch_seed, &slot_no].concat();
-    /// let r = Ecvrf.prove(&sk, &alpha);
-    /// ```
-    public fn prove(sk: &VrfSecretKey, alpha: &[Byte]) -> VrfProveResult {
-        let raw: [Byte; 144] = @intrinsic("verum.vrf.prove", sk, alpha);
-        // Backend returns 80B proof || 64B output.
-        let mut proof:  [Byte; 80] = [0; 80];
-        let mut output: [Byte; 64] = [0; 64];
+    /// Produce `(proof, output)` for input `alpha` under secret key `sk`
+    /// per RFC 9381 §5.1 + §5.5 (`ECVRF-EDWARDS25519-SHA512-TAI`).
+    /// Deterministic: same `(sk, alpha)` → same `(proof, output)` bit-for-bit.
+    public fn prove(sk: &[Byte; 32], alpha: &[Byte]) -> VrfProveResult {
+        let mut skl: List<Byte> = List.with_capacity(32);
         let mut i: Int = 0;
-        while i < 80 { proof[i] = raw[i]; i = i + 1; }
-        let mut j: Int = 0;
-        while j < 64 { output[j] = raw[80 + j]; j = j + 1; }
-        VrfProveResult { proof, output }
+        while i < 32 { skl.push(sk[i]); i = i + 1; }
+        vrf_prove_slice(skl.as_slice(), alpha)
+    }
+
+    /// Produce `(proof, output)` from a 32-byte secret-key slice.
+    public fn prove_from_slice(sk: &[Byte], alpha: &[Byte]) -> Result<VrfProveResult, VrfError> {
+        if sk.len() != VRF_SECRET_KEY_SIZE {
+            return Result.Err(VrfError.InvalidProof("secret key must be 32 bytes"));
+        }
+        Result.Ok(vrf_prove_slice(sk, alpha))
+    }
+
+    /// Produce `(proof_bytes, output_bytes)` as owned byte lists from a
+    /// 32-byte secret-key slice.
+    public fn prove_bytes(sk: &[Byte], alpha: &[Byte]) -> Result<(List<Byte>, List<Byte>), VrfError> {
+        if sk.len() != VRF_SECRET_KEY_SIZE {
+            return Result.Err(VrfError.InvalidProof("secret key must be 32 bytes"));
+        }
+        let (proof, beta) = vrf_prove_b(sk, alpha);
+        Result.Ok((b80_to_list(&proof), b64_to_list(&beta)))
     }
 
     /// Verify `proof` and recover the output `β` for `alpha` under `pk`.
-    /// On success the recovered β is bitwise-equal to the prover's
-    /// output. The strict-mode checks of RFC 9381 §5.3 are applied:
+    /// Applies all strict RFC 9381 §5.3 checks:
     ///
-    /// * Public key non-small-order check.
-    /// * Γ point on curve.
+    /// * Public key canonical decoding and non-small-order check.
+    /// * Γ canonical point decoding.
     /// * s in canonical range [0, L).
     /// * Challenge equation balances.
-    ///
-    /// Failure surfaces as `VrfError.InvalidProof` (or `InvalidPublicKey`
-    /// when the issue is upstream of the proof).
     public fn verify(
-        pk:    &VrfPublicKey,
+        pk:    &[Byte; 32],
         alpha: &[Byte],
-        proof: &VrfProof,
+        proof: &[Byte; 80],
     ) -> Result<VrfOutput, VrfError> {
-        match @intrinsic("verum.vrf.verify", pk, alpha, proof) {
-            VrfVerifyResult.Accepted(out) => {
-                let mut o: [Byte; 64] = [0; 64];
-                let mut i: Int = 0;
-                while i < 64 { o[i] = out[i]; i = i + 1; }
-                Ok(o)
-            }
-            VrfVerifyResult.RejectMalformed(why) => Err(InvalidProof(why)),
-            VrfVerifyResult.RejectKey            => Err(VrfError.InvalidPublicKey),
-            VrfVerifyResult.BackendError        => Err(VrfError.BackendNotReady),
+        let mut pkl: List<Byte> = List.with_capacity(32);
+        let mut prl: List<Byte> = List.with_capacity(80);
+        let mut i: Int = 0;
+        while i < 32 { pkl.push(pk[i]); i = i + 1; }
+        i = 0;
+        while i < 80 { prl.push(proof[i]); i = i + 1; }
+        Ecvrf.verify_slices(pkl.as_slice(), alpha, prl.as_slice())
+    }
+
+    /// Verify `proof` over byte slices and return the 64-byte output `β`.
+    public fn verify_slices(
+        pk:    &[Byte],
+        alpha: &[Byte],
+        proof: &[Byte],
+    ) -> Result<VrfOutput, VrfError> {
+        match vrf_verify_b64(pk, alpha, proof) {
+            Result.Ok(beta) => Result.Ok(b64_to_array(&beta)),
+            Result.Err(err) => Result.Err(err),
         }
     }
 
-    /// Recompute output β from a valid proof without re-running the
-    /// full verification. Useful when a caller has already verified the
-    /// proof and wants to retrieve β cheaply, or when only β is needed
-    /// downstream (RFC 9381 §5.2 `proof_to_hash`).
-    ///
-    /// Returns Err(InvalidProof) on a malformed proof; this function
-    /// does **not** check the proof's validity against (pk, alpha) —
-    /// only structural well-formedness. Use `verify` to authenticate.
-    public fn proof_to_hash(proof: &VrfProof) -> Result<VrfOutput, VrfError> {
-        match @intrinsic("verum.vrf.proof_to_hash", proof) {
-            ProofToHashResult.Ok(bytes) => {
-                let mut o: [Byte; 64] = [0; 64];
-                let mut i: Int = 0;
-                while i < 64 { o[i] = bytes[i]; i = i + 1; }
-                Ok(o)
-            }
-            ProofToHashResult.Malformed(why) => Err(InvalidProof(why)),
+    /// Verify `proof` over byte slices and return the 64-byte output `β` as `List<Byte>`.
+    public fn verify_to_list(
+        pk:    &[Byte],
+        alpha: &[Byte],
+        proof: &[Byte],
+    ) -> Result<List<Byte>, VrfError> {
+        match vrf_verify_b64(pk, alpha, proof) {
+            Result.Ok(beta) => Result.Ok(b64_to_list(&beta)),
+            Result.Err(err) => Result.Err(err),
         }
     }
 
-    /// Convenience: numeric draw in `[0, modulus)` from VRF output.
-    /// Uses rejection sampling on the 64-byte stream to avoid bias —
-    /// any output `≥ floor(2^512 / modulus) * modulus` is rejected and
-    /// the next 64-byte sample (re-hash of the previous) is consumed.
-    /// For `modulus ≤ 2^60` rejection probability is negligible (< 2^-450).
-    public fn output_to_int_below(output: &VrfOutput, modulus: UInt64) -> UInt64 {
-        if modulus == 0_u64 { return 0_u64; }
-        @intrinsic("verum.vrf.output_to_int_below", output, modulus)
+    /// Recompute output β from a structurally valid proof (RFC 9381 §5.2
+    /// `ECVRF_proof_to_hash`). Does NOT authenticate against `(pk, alpha)`;
+    /// call `verify` for authentication.
+    public fn proof_to_hash(proof: &[Byte; 80]) -> Result<VrfOutput, VrfError> {
+        let mut prl: List<Byte> = List.with_capacity(80);
+        let mut i: Int = 0;
+        while i < 80 { prl.push(proof[i]); i = i + 1; }
+        Ecvrf.proof_to_hash_slice(prl.as_slice())
+    }
+
+    /// Recompute output β from an 80-byte proof slice.
+    public fn proof_to_hash_slice(proof: &[Byte]) -> Result<VrfOutput, VrfError> {
+        match vrf_proof_to_hash_b64(proof) {
+            Result.Ok(beta) => Result.Ok(b64_to_array(&beta)),
+            Result.Err(err) => Result.Err(err),
+        }
+    }
+
+    /// Recompute output β from an 80-byte proof slice as `List<Byte>`.
+    public fn proof_to_hash_list(proof: &[Byte]) -> Result<List<Byte>, VrfError> {
+        match vrf_proof_to_hash_b64(proof) {
+            Result.Ok(beta) => Result.Ok(b64_to_list(&beta)),
+            Result.Err(err) => Result.Err(err),
+        }
+    }
+
+    /// Convenience: unbiased numeric draw in `[0, modulus)` from VRF output.
+    /// Uses rejection sampling on the 64-byte (512-bit) stream to eliminate
+    /// modulo bias — any sample `≥ floor(2^512 / modulus) * modulus` is
+    /// rejected and re-hashed via SHA-512 until it falls in the unbiased range.
+    public fn output_to_int_below(output: &[Byte; 64], modulus: UInt64) -> UInt64 {
+        let mut outl: List<Byte> = List.with_capacity(64);
+        let mut i: Int = 0;
+        while i < 64 { outl.push(output[i]); i = i + 1; }
+        output_to_int_below_impl(outl.as_slice(), modulus)
+    }
+
+    /// Unbiased numeric draw in `[0, modulus)` from a 64-byte VRF output slice.
+    public fn output_to_int_below_slice(output: &[Byte], modulus: UInt64) -> UInt64 {
+        if output.len() != VRF_OUTPUT_SIZE {
+            return 0_u64;
+        }
+        output_to_int_below_impl(output, modulus)
     }
 }
 
 // =============================================================================
-// Internal — backend response types
+// Internal RFC 9381 §5.5 ECVRF-EDWARDS25519-SHA512-TAI implementation
 // =============================================================================
 
-/// Backend response for `verify`. Matched by intrinsic glue layer to
-/// avoid pre-decoding the variant in Rust before crossing the FFI seam.
-type VrfVerifyResult is
-    | Accepted([Byte; 64])
-    | RejectMalformed(Text)
-    | RejectKey
-    | BackendError;
+fn b64_to_list(x: &B64) -> List<Byte> {
+    let mut out: List<Byte> = List.with_capacity(64);
+    let mut i = 0;
+    while i < 64 { out.push(x.b[i] as Byte); i = i + 1; }
+    out
+}
 
-type ProofToHashResult is
-    | Ok([Byte; 64])
-    | Malformed(Text);
+fn b80_to_list(x: &B80) -> List<Byte> {
+    let mut out: List<Byte> = List.with_capacity(80);
+    let mut i = 0;
+    while i < 80 { out.push(x.b[i] as Byte); i = i + 1; }
+    out
+}
+
+/// RFC 9381 §5.4.1.1 — ECVRF_encode_to_curve_try_and_increment (suite = 0x03).
+fn vrf_encode_to_curve_tai(pk: &B32, alpha: &[Byte]) -> Maybe<GeExt> {
+    let pk_list = b32_to_list(pk);
+    let mut hdr: List<Byte> = List.with_capacity(2);
+    hdr.push(SUITE_STRING);
+    hdr.push(0x01);
+    let mut ctr = 0;
+    while ctr < 256 {
+        let mut tail: List<Byte> = List.with_capacity(2);
+        tail.push(ctr as Byte);
+        tail.push(0x00);
+        let mut h = Sha512.new();
+        h.update(hdr.as_slice());
+        h.update(pk_list.as_slice());
+        h.update(alpha);
+        h.update(tail.as_slice());
+        let words = h.finalize_words();
+        let digest = sha512_words_to_list(&words);
+        let cand = b32_from_slice(digest.as_slice(), 0);
+        match ge_frombytes_strict(&cand) {
+            Maybe.Some(p) => {
+                // Multiply by cofactor h = 8 to clear torsion component.
+                let p2 = ge_double(&p);
+                let p4 = ge_double(&p2);
+                let p8 = ge_double(&p4);
+                if !ge_is_identity(&p8) { return Maybe.Some(p8); }
+            }
+            Maybe.None => {}
+        }
+        ctr = ctr + 1;
+    }
+    Maybe.None
+}
+
+/// RFC 9381 §5.4.3 — ECVRF_challenge_generation (suite = 0x03, cLen = 16).
+fn vrf_challenge(p1: &B32, p2: &B32, p3: &B32, p4: &B32, p5: &B32) -> List<Byte> {
+    let mut hdr: List<Byte> = List.with_capacity(2);
+    hdr.push(SUITE_STRING);
+    hdr.push(0x02);
+    let mut z: List<Byte> = List.with_capacity(1);
+    z.push(0x00);
+    let l1 = b32_to_list(p1);
+    let l2 = b32_to_list(p2);
+    let l3 = b32_to_list(p3);
+    let l4 = b32_to_list(p4);
+    let l5 = b32_to_list(p5);
+    let mut h = Sha512.new();
+    h.update(hdr.as_slice());
+    h.update(l1.as_slice());
+    h.update(l2.as_slice());
+    h.update(l3.as_slice());
+    h.update(l4.as_slice());
+    h.update(l5.as_slice());
+    h.update(z.as_slice());
+    let words = h.finalize_words();
+    let digest = sha512_words_to_list(&words);
+    let mut c: List<Byte> = List.with_capacity(16);
+    let mut i = 0;
+    while i < 16 { c.push(digest[i]); i = i + 1; }
+    c
+}
+
+/// RFC 9381 §5.2 — beta = SHA-512(0x03 || 0x03 || point_to_string(8 * Gamma) || 0x00).
+fn vrf_gamma_to_hash(gamma: &GeExt) -> B64 {
+    let g2 = ge_double(gamma);
+    let g4 = ge_double(&g2);
+    let g8 = ge_double(&g4);
+    let g8_b = ge_tobytes(&g8);
+    let g8_l = b32_to_list(&g8_b);
+    let mut hdr: List<Byte> = List.with_capacity(2);
+    hdr.push(SUITE_STRING);
+    hdr.push(0x03);
+    let mut z: List<Byte> = List.with_capacity(1);
+    z.push(0x00);
+    let mut h = Sha512.new();
+    h.update(hdr.as_slice());
+    h.update(g8_l.as_slice());
+    h.update(z.as_slice());
+    let words = h.finalize_words();
+    let digest = sha512_words_to_list(&words);
+    b64_from_slice(digest.as_slice(), 0)
+}
+
+fn make_vrf_prove_result(proof: &B80, beta: &B64) -> VrfProveResult {
+    VrfProveResult {
+        proof: b80_to_array(proof),
+        output: b64_to_array(beta),
+    }
+}
+
+fn vrf_prove_b(sk: &[Byte], alpha: &[Byte]) -> (B80, B64) {
+    let h = sha512_digest_list(sk);
+    let x = clamp_expanded(h.as_slice());
+    let base = ge_base();
+    let y_pt = ge_scalarmult(&x, &base);
+    let y_bytes = ge_tobytes(&y_pt);
+    let h_pt = vrf_encode_to_curve_tai(&y_bytes, alpha).unwrap();
+    let h_bytes = ge_tobytes(&h_pt);
+    let h_list = b32_to_list(&h_bytes);
+    let gamma = ge_scalarmult(&x, &h_pt);
+    let gamma_bytes = ge_tobytes(&gamma);
+
+    // RFC 9381 §5.4.2.2 — ECVRF_nonce_generation_RFC8032.
+    let mut trunc: List<Byte> = List.with_capacity(32);
+    let mut i = 0;
+    while i < 32 { trunc.push(h[32 + i]); i = i + 1; }
+    let mut kh = Sha512.new();
+    kh.update(trunc.as_slice());
+    kh.update(h_list.as_slice());
+    let k_words = kh.finalize_words();
+    let k_digest = sha512_words_to_list(&k_words);
+    let k = sc_reduce_512_slice(k_digest.as_slice());
+
+    let u_pt = ge_scalarmult(&k, &base);
+    let v_pt = ge_scalarmult(&k, &h_pt);
+    let u_bytes = ge_tobytes(&u_pt);
+    let v_bytes = ge_tobytes(&v_pt);
+    let c16 = vrf_challenge(&y_bytes, &h_bytes, &gamma_bytes, &u_bytes, &v_bytes);
+    let mut c32 = b32_zero();
+    i = 0;
+    while i < 16 { c32.b[i] = c16[i] as Int; i = i + 1; }
+    let s = sc_muladd(&c32, &x, &k);
+
+    let mut proof = b80_zero();
+    i = 0;
+    while i < 32 { proof.b[i] = gamma_bytes.b[i]; i = i + 1; }
+    i = 0;
+    while i < 16 { proof.b[32 + i] = c16[i] as Int; i = i + 1; }
+    i = 0;
+    while i < 32 { proof.b[48 + i] = s.b[i]; i = i + 1; }
+    let beta = vrf_gamma_to_hash(&gamma);
+    (proof, beta)
+}
+
+fn vrf_prove_slice(sk: &[Byte], alpha: &[Byte]) -> VrfProveResult {
+    let (proof, beta) = vrf_prove_b(sk, alpha);
+    make_vrf_prove_result(&proof, &beta)
+}
+
+fn vrf_verify_b64(pk_s: &[Byte], alpha: &[Byte], proof_s: &[Byte]) -> Result<B64, VrfError> {
+    if pk_s.len() != VRF_PUBLIC_KEY_SIZE {
+        return Result.Err(VrfError.InvalidPublicKey);
+    }
+    if proof_s.len() != VRF_PROOF_SIZE {
+        return Result.Err(VrfError.InvalidProof("proof must be 80 bytes"));
+    }
+    let pk = b32_from_slice(pk_s, 0);
+    let y_pt = match ge_frombytes_strict(&pk) {
+        Maybe.Some(p) => p,
+        Maybe.None => return Result.Err(VrfError.InvalidPublicKey),
+    };
+    if ge_is_small_order(&y_pt) {
+        return Result.Err(VrfError.InvalidPublicKey);
+    }
+    let gamma_bytes = b32_from_slice(proof_s, 0);
+    let mut c32 = b32_zero();
+    let mut i = 0;
+    while i < 16 { c32.b[i] = proof_s[32 + i] as Int; i = i + 1; }
+    let s_bytes = b32_from_slice(proof_s, 48);
+    if !sc_is_canonical(&s_bytes) {
+        return Result.Err(VrfError.InvalidProof("non-canonical scalar s >= L"));
+    }
+    let gamma = match ge_frombytes_strict(&gamma_bytes) {
+        Maybe.Some(p) => p,
+        Maybe.None => return Result.Err(VrfError.InvalidProof("invalid gamma point")),
+    };
+    let h_pt = match vrf_encode_to_curve_tai(&pk, alpha) {
+        Maybe.Some(p) => p,
+        Maybe.None => return Result.Err(VrfError.InvalidProof("encode-to-curve failed")),
+    };
+    let h_bytes = ge_tobytes(&h_pt);
+    let base = ge_base();
+    let sb = ge_scalarmult(&s_bytes, &base);
+    let cy = ge_scalarmult(&c32, &y_pt);
+    let neg_cy = ge_neg(&cy);
+    let u_pt = ge_add(&sb, &neg_cy);
+    let sh = ge_scalarmult(&s_bytes, &h_pt);
+    let cg = ge_scalarmult(&c32, &gamma);
+    let neg_cg = ge_neg(&cg);
+    let v_pt = ge_add(&sh, &neg_cg);
+    let u_bytes = ge_tobytes(&u_pt);
+    let v_bytes = ge_tobytes(&v_pt);
+    let c_prime = vrf_challenge(&pk, &h_bytes, &gamma_bytes, &u_bytes, &v_bytes);
+    let mut diff = 0;
+    i = 0;
+    while i < 16 { diff = diff | ((c_prime[i] as Int) ^ c32.b[i]); i = i + 1; }
+    if diff != 0 {
+        return Result.Err(VrfError.InvalidProof("challenge mismatch"));
+    }
+    Result.Ok(vrf_gamma_to_hash(&gamma))
+}
+
+fn vrf_proof_to_hash_b64(proof_s: &[Byte]) -> Result<B64, VrfError> {
+    if proof_s.len() != VRF_PROOF_SIZE {
+        return Result.Err(VrfError.InvalidProof("proof must be 80 bytes"));
+    }
+    let gamma_bytes = b32_from_slice(proof_s, 0);
+    let s_bytes = b32_from_slice(proof_s, 48);
+    if !sc_is_canonical(&s_bytes) {
+        return Result.Err(VrfError.InvalidProof("non-canonical scalar s >= L"));
+    }
+    let gamma = match ge_frombytes_strict(&gamma_bytes) {
+        Maybe.Some(p) => p,
+        Maybe.None => return Result.Err(VrfError.InvalidProof("invalid gamma point")),
+    };
+    Result.Ok(vrf_gamma_to_hash(&gamma))
+}
+
+fn mod_double_add(rem: UInt64, bit: UInt64, modulus: UInt64) -> UInt64 {
+    let carry = (rem >> 63_u64) != 0_u64;
+    let doubled = (rem << 1_u64) | bit;
+    if carry || doubled >= modulus { doubled.wrapping_sub(modulus) } else { doubled }
+}
+
+fn output_to_int_below_impl(output: &[Byte], modulus: UInt64) -> UInt64 {
+    if modulus <= 1_u64 { return 0_u64; }
+    let mut tail = 1_u64 % modulus;
+    let mut step = 0;
+    while step < 512 { tail = mod_double_add(tail, 0_u64, modulus); step = step + 1; }
+    let mut cur: List<Byte> = List.with_capacity(64);
+    let mut i = 0;
+    while i < 64 { cur.push(output[i]); i = i + 1; }
+    loop {
+        let mut rejected = false;
+        if tail != 0_u64 {
+            let mut all_ff = true;
+            i = 0;
+            while i < 56 { if cur[i] != 0xFF { all_ff = false; } i = i + 1; }
+            if all_ff {
+                let mut lo64 = 0_u64;
+                i = 0;
+                while i < 8 { lo64 = (lo64 << 8_u64) | (cur[56 + i] as UInt64); i = i + 1; }
+                let limit = 0_u64.wrapping_sub(tail);
+                if lo64 >= limit { rejected = true; }
+            }
+        }
+        if !rejected {
+            let mut rem = 0_u64;
+            i = 0;
+            while i < 64 {
+                let byte_val = cur[i] as UInt64;
+                let mut b = 7;
+                while b >= 0 {
+                    let bit = (byte_val >> (b as UInt64)) & 1_u64;
+                    rem = mod_double_add(rem, bit, modulus);
+                    b = b - 1;
+                }
+                i = i + 1;
+            }
+            return rem;
+        }
+        cur = sha512_digest_list(cur.as_slice());
+    }
+}

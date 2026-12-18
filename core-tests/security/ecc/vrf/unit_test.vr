@@ -2,51 +2,91 @@
 // core-tests/security/ecc/vrf/unit_test.vr
 // =============================================================================
 //
-// `core/security/ecc/vrf.vr` — VRF (verifiable random function) constants.
+// `core/security/ecc/vrf.vr` — RFC 9381 §5.5 ECVRF-EDWARDS25519-SHA512-TAI
+// constants, Appendix A.3 KATs, proof_to_hash, output_to_int_below, and
+// negative controls.
 // =============================================================================
 
+mount core.collections.list.{List};
 mount core.security.ecc.vrf.{
     VRF_SECRET_KEY_SIZE, VRF_PUBLIC_KEY_SIZE,
     VRF_PROOF_SIZE, VRF_OUTPUT_SIZE,
+    Ecvrf, VrfError, VrfSecretKey, VrfPublicKey,
 };
 mount core.base.maybe.{Maybe, Some, None};
 mount core.base.result.{Result, Ok, Err};
 
+fn hex_nibble(c: Byte) -> Int {
+    let v = c as Int;
+    if v >= 48 && v <= 57 { v - 48 }
+    else if v >= 97 && v <= 102 { v - 87 }
+    else if v >= 65 && v <= 70 { v - 55 }
+    else { panic("bad hex") }
+}
+
+fn hex_to_list(s: &[Byte]) -> List<Byte> {
+    let n = s.len() / 2;
+    let mut out: List<Byte> = List.with_capacity(n);
+    let mut i = 0;
+    while i < n {
+        out.push(((hex_nibble(s[2 * i]) << 4) | hex_nibble(s[2 * i + 1])) as Byte);
+        i = i + 1;
+    }
+    out
+}
+
+fn slice_eq(a: &[Byte], b: &[Byte]) -> Bool {
+    if a.len() != b.len() { return false; }
+    let mut diff: Byte = 0;
+    let mut i = 0;
+    while i < a.len() { diff = diff | (a[i] ^ b[i]); i = i + 1; }
+    diff == 0
+}
+
+fn flip_at(s: &[Byte], idx: Int) -> List<Byte> {
+    let mut out: List<Byte> = List.with_capacity(s.len());
+    let mut i = 0;
+    while i < s.len() { out.push(s[i]); i = i + 1; }
+    out[idx] = out[idx] ^ 1_u8;
+    out
+}
+
+fn replace_proof_s_with_l(proof: &[Byte]) -> List<Byte> {
+    let l_bytes = hex_to_list(b"edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010");
+    let mut out: List<Byte> = List.with_capacity(80);
+    let mut i = 0;
+    while i < 48 { out.push(proof[i]); i = i + 1; }
+    i = 0;
+    while i < 32 { out.push(l_bytes[i]); i = i + 1; }
+    out
+}
+
 // =============================================================================
-// Section 1: VRF canonical sizes (RFC 9381 / Ed25519-based VRF)
+// Section 1: VRF canonical sizes (RFC 9381 §5.5)
 // =============================================================================
 
 @test
 fn test_vrf_secret_key_size_canonical_value() {
-    // Ed25519-based VRF — 32-byte secret key.
     assert_eq(VRF_SECRET_KEY_SIZE, 32);
 }
 
 @test
 fn test_vrf_public_key_size_canonical_value() {
-    // Ed25519-based VRF — 32-byte compressed public point.
     assert_eq(VRF_PUBLIC_KEY_SIZE, 32);
 }
 
 @test
 fn test_vrf_proof_size_canonical_value() {
-    // RFC 9381 §3 — VRF proof is 80 bytes for Ed25519-SHA512-Elligator2.
     assert_eq(VRF_PROOF_SIZE, 80);
 }
 
 @test
 fn test_vrf_output_size_canonical_value() {
-    // RFC 9381 §3 — VRF output is 64 bytes (SHA-512 digest).
     assert_eq(VRF_OUTPUT_SIZE, 64);
 }
 
-// =============================================================================
-// Section 2: Width invariants
-// =============================================================================
-
 @test
 fn test_vrf_secret_key_equals_public_key_width() {
-    // Ed25519: secret + public both 32 bytes.
     assert_eq(VRF_SECRET_KEY_SIZE, VRF_PUBLIC_KEY_SIZE);
 }
 
@@ -57,7 +97,6 @@ fn test_vrf_proof_larger_than_output() {
 
 @test
 fn test_vrf_output_is_twice_secret_key() {
-    // 64 == 2 * 32 — output (SHA-512) is twice the Ed25519 width.
     assert_eq(VRF_OUTPUT_SIZE, VRF_SECRET_KEY_SIZE * 2);
 }
 
@@ -69,4 +108,94 @@ fn test_vrf_constants_positive() {
     assert(VRF_OUTPUT_SIZE > 0);
 }
 
-fn main() {}
+// =============================================================================
+// Section 2: RFC 9381 Appendix A.3 Examples 16 & 17 + Negative Controls
+// =============================================================================
+
+fn vrf_ex16_pk_array() -> [Byte; 32] {
+    let sk1: [Byte; 32] = [
+        0x9d, 0x61, 0xb1, 0x9d, 0xef, 0xfd, 0x5a, 0x60, 0xba, 0x84, 0x4a, 0xf4, 0x92, 0xec, 0x2c, 0xc4,
+        0x44, 0x49, 0xc5, 0x69, 0x7b, 0x32, 0x69, 0x19, 0x70, 0x3b, 0xac, 0x03, 0x1c, 0xae, 0x7f, 0x60,
+    ];
+    Ecvrf.public_key(&sk1)
+}
+
+@test
+fn test_vrf_public_key_derivation_and_invalid_input() {
+    let exp_pk1 = hex_to_list(b"d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a");
+    let pk1 = vrf_ex16_pk_array();
+    assert(slice_eq(&pk1[..], exp_pk1.as_slice()));
+
+    // Negative control: invalid secret key length fails explicitly.
+    assert(Ecvrf.public_key_from_slice(b"short") is Result.Err(VrfError.InvalidProof(_)));
+}
+
+@test
+fn test_vrf_rfc9381_example16_and_example17() {
+    // Example 16: sk1, empty alpha
+    let empty: List<Byte> = List.new();
+    let sk1 = hex_to_list(b"9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60");
+    let pk1 = hex_to_list(b"d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a");
+    let exp_pi1 = hex_to_list(b"8657106690b5526245a92b003bb079ccd1a92130477671f6fc01ad16f26f723f26f8a57ccaed74ee1b190bed1f479d9727d2d0f9b005a6e456a35d4fb0daab1268a1b0db10836d9826a528ca76567805");
+    let exp_beta1 = hex_to_list(b"90cf1df3b703cce59e2a35b925d411164068269d7b2d29f3301c03dd757876ff66b71dda49d2de59d03450451af026798e8f81cd2e333de5cdf4f3e140fdd8ae");
+
+    let (pi1, beta1) = Ecvrf.prove_bytes(sk1.as_slice(), empty.as_slice()).unwrap();
+    assert(slice_eq(pi1.as_slice(), exp_pi1.as_slice()));
+    assert(slice_eq(beta1.as_slice(), exp_beta1.as_slice()));
+
+    let ver1 = Ecvrf.verify_to_list(pk1.as_slice(), empty.as_slice(), pi1.as_slice()).unwrap();
+    assert(slice_eq(ver1.as_slice(), exp_beta1.as_slice()));
+
+    let p2h1 = Ecvrf.proof_to_hash_list(pi1.as_slice()).unwrap();
+    assert(slice_eq(p2h1.as_slice(), exp_beta1.as_slice()));
+
+    // Negative controls on Example 16
+    let bad_pi1 = flip_at(pi1.as_slice(), 40);
+    assert(Ecvrf.verify_to_list(pk1.as_slice(), empty.as_slice(), bad_pi1.as_slice()) is Result.Err(VrfError.InvalidProof(_)));
+    assert(Ecvrf.verify_to_list(pk1.as_slice(), b"other", pi1.as_slice()) is Result.Err(VrfError.InvalidProof(_)));
+    let mal_pi1 = replace_proof_s_with_l(pi1.as_slice());
+    assert(Ecvrf.verify_to_list(pk1.as_slice(), empty.as_slice(), mal_pi1.as_slice()) is Result.Err(VrfError.InvalidProof(_)));
+    assert(Ecvrf.proof_to_hash_list(mal_pi1.as_slice()) is Result.Err(VrfError.InvalidProof(_)));
+    let id_pk = hex_to_list(b"0100000000000000000000000000000000000000000000000000000000000000");
+    assert(Ecvrf.verify_to_list(id_pk.as_slice(), empty.as_slice(), pi1.as_slice()) is Result.Err(VrfError.InvalidPublicKey));
+
+    // Example 17: sk2, alpha = [0x72]
+    let sk2 = hex_to_list(b"4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb");
+    let pk2 = hex_to_list(b"3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c");
+    let mut alpha2: List<Byte> = List.new();
+    alpha2.push(0x72_u8);
+    let exp_pi2 = hex_to_list(b"f3141cd382dc42909d19ec5110469e4feae18300e94f304590abdced48aed5933bf0864a62558b3ed7f2fea45c92a465301b3bbf5e3e54ddf2d935be3b67926da3ef39226bbc355bdc9850112c8f4b02");
+    let exp_beta2 = hex_to_list(b"eb4440665d3891d668e7e0fcaf587f1b4bd7fbfe99d0eb2211ccec90496310eb5e33821bc613efb94db5e5b54c70a848a0bef4553a41befc57663b56373a5031");
+
+    let (pi2, beta2) = Ecvrf.prove_bytes(sk2.as_slice(), alpha2.as_slice()).unwrap();
+    assert(slice_eq(pi2.as_slice(), exp_pi2.as_slice()));
+    assert(slice_eq(beta2.as_slice(), exp_beta2.as_slice()));
+    let ver2 = Ecvrf.verify_to_list(pk2.as_slice(), alpha2.as_slice(), pi2.as_slice()).unwrap();
+    assert(slice_eq(ver2.as_slice(), exp_beta2.as_slice()));
+    // Wrong key fails verification.
+    assert(Ecvrf.verify_to_list(pk1.as_slice(), alpha2.as_slice(), pi2.as_slice()) is Result.Err(VrfError.InvalidProof(_)));
+
+    // Unbiased output_to_int_below including rejection-sampling path.
+    let draw1 = Ecvrf.output_to_int_below_slice(beta1.as_slice(), 1000_u64);
+    assert(draw1 < 1000_u64);
+    assert_eq(Ecvrf.output_to_int_below_slice(beta1.as_slice(), 0_u64), 0_u64);
+    assert_eq(Ecvrf.output_to_int_below_slice(beta1.as_slice(), 1_u64), 0_u64);
+    let mut all_ff: List<Byte> = List.with_capacity(64);
+    let mut i = 0;
+    while i < 64 { all_ff.push(0xFF_u8); i = i + 1; }
+    let draw_rej = Ecvrf.output_to_int_below_slice(all_ff.as_slice(), 3_u64);
+    assert(draw_rej < 3_u64);
+}
+
+fn main() {
+    test_vrf_secret_key_size_canonical_value();
+    test_vrf_public_key_size_canonical_value();
+    test_vrf_proof_size_canonical_value();
+    test_vrf_output_size_canonical_value();
+    test_vrf_secret_key_equals_public_key_width();
+    test_vrf_proof_larger_than_output();
+    test_vrf_output_is_twice_secret_key();
+    test_vrf_constants_positive();
+    test_vrf_public_key_derivation_and_invalid_input();
+    test_vrf_rfc9381_example16_and_example17();
+}
