@@ -388,3 +388,111 @@ fn mapped_segment_header_has_its_declared_alignment() {
         assert_eq!((slices.offset, slices.size), (216, 4096));
     }
 }
+
+#[test]
+fn windows_file_information_uses_dword_fields_and_signed_handles() {
+    use verum_ast::{ItemKind, cfg::TargetConfig};
+    use verum_vbc::{
+        codegen::CodegenConfig,
+        ffi::{CTypeRuntime, Marshaller},
+        module::{CType::*, FfiPlatform},
+    };
+
+    let mut kernel = Parser::new(include_str!("../../../core/sys/windows/kernel32.vr"))
+        .parse_module()
+        .unwrap();
+    kernel.items.retain_mut(|item| match &mut item.kind {
+        ItemKind::Module(module) => module.items.is_none(),
+        ItemKind::Type(decl) => matches!(
+            decl.name.as_str(),
+            "SecurityAttributes" | "WindowsFileInformation" | "FileAttributeTagInfo"
+        ),
+        ItemKind::ExternBlock(block) => {
+            block.functions.retain(|decl| {
+                matches!(
+                    decl.name.as_str(),
+                    "create_file_w_native"
+                        | "close_handle_native"
+                        | "GetLastError"
+                        | "GetFileInformationByHandle"
+                        | "GetFileInformationByHandleEx"
+                )
+            });
+            !block.functions.is_empty()
+        }
+        _ => false,
+    });
+    let target = TargetConfig::for_target("x86_64-pc-windows-msvc");
+    let source = VbcCodegen::with_config(CodegenConfig::new("").with_target(target))
+        .compile_module(&kernel)
+        .unwrap();
+    let wire = verum_vbc::deserialize::deserialize_module_validated(
+        &verum_vbc::serialize::serialize_module(&source).unwrap(),
+    )
+    .unwrap();
+    let fields = [
+        "attributes",
+        "creation_low",
+        "creation_high",
+        "access_low",
+        "access_high",
+        "write_low",
+        "write_high",
+        "volume_serial",
+        "size_high",
+        "size_low",
+        "links",
+        "index_high",
+        "index_low",
+    ];
+    for image in [source, wire] {
+        for (name, result, params) in [
+            (
+                "CreateFileW",
+                Ssize,
+                &[Ptr, U32, U32, StructPtr, U32, U32, Ssize][..],
+            ),
+            ("CloseHandle", I32, &[Ssize][..]),
+            ("GetLastError", U32, &[][..]),
+            ("GetFileInformationByHandle", I32, &[Ssize, StructPtr][..]),
+            (
+                "GetFileInformationByHandleEx",
+                I32,
+                &[Ssize, I32, StructPtr, U32][..],
+            ),
+        ] {
+            let symbol = image
+                .get_ffi_symbol(image.find_ffi_symbol(name).expect(name))
+                .unwrap();
+            let lib = &image.ffi_libraries[usize::try_from(symbol.library_idx).unwrap()];
+            assert_eq!(image.get_string(lib.name), Some("kernel32.dll"));
+            assert_eq!(lib.platform, FfiPlatform::Windows);
+            let sig = &symbol.signature;
+            assert_eq!(sig.return_type, result, "{name}");
+            assert_eq!(sig.param_types.as_slice(), params, "{name}");
+            if name == "CreateFileW" {
+                // INVALID_HANDLE_VALUE must reach the caller even though a VM
+                // pointer cannot represent every machine word.
+                let ffi = Marshaller::new();
+                let ty =
+                    CTypeRuntime::from_ctype_with_layout(sig.return_type, sig.return_layout_idx);
+                assert_eq!(ffi.c_to_value(u64::MAX, ty).unwrap().try_as_i64(), Some(-1));
+                assert!(ffi.c_to_value(u64::MAX, CTypeRuntime::Ptr).is_err());
+            }
+            let (idx, names) = match name {
+                "GetFileInformationByHandle" => (1, &fields[..]),
+                "GetFileInformationByHandleEx" => (2, &["attributes", "tag"][..]),
+                _ => continue,
+            };
+            let layout = &image.ffi_layouts[usize::from(sig.param_layout_indices[idx].unwrap())];
+            assert_eq!(layout.size as usize, 4 * names.len());
+            assert_eq!(layout.align, 4);
+            assert_eq!(layout.fields.len(), names.len());
+            for (slot, (field, expected)) in layout.fields.iter().zip(names).enumerate() {
+                assert_eq!(image.field_id_to_name.get(field.name.0 as usize).map(|name| name.as_str()), Some(*expected));
+                assert_eq!(field.c_type, U32);
+                assert_eq!(field.offset as usize, 4 * slot);
+            }
+        }
+    }
+}

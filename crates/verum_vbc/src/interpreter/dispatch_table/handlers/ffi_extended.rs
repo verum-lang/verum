@@ -185,6 +185,7 @@ fn ffi_symbol_permission_scope(
         | "readlinkat" | "truncate" | "ftruncate" | "truncate64" | "ftruncate64"
         | "CreateFileA" | "CreateFileW" | "DeleteFileA" | "DeleteFileW" | "ReadFile"
         | "WriteFile" | "MoveFileA" | "MoveFileW" | "CreateDirectoryA" | "CreateDirectoryW"
+        | "GetFileInformationByHandle" | "GetFileInformationByHandleEx"
         | "RemoveDirectoryA" | "RemoveDirectoryW" => Some(PermissionScope::FileSystem),
 
         // Network — sockets, DNS, send/recv.

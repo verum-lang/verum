@@ -318,3 +318,82 @@ fn the_selected_target_owns_the_system_calling_convention() {
         }
     }
 }
+
+#[test]
+fn windows_metadata_permissions_follow_the_linked_symbol() {
+    use verum_ast::cfg::TargetConfig;
+    use verum_vbc::interpreter::permission::{PermissionDecision, PermissionScope};
+    use verum_vbc::interpreter::{Interpreter, InterpreterError};
+
+    // The policy must run before library resolution. Use a nonexistent
+    // provider so a broken gate cannot reach an OS operation during a test.
+    for (symbol, params, args) in [
+        (
+            "GetFileInformationByHandle",
+            "file: ISize, data: *mut Byte",
+            "0 as ISize, 0 as *mut Byte",
+        ),
+        (
+            "GetFileInformationByHandleEx",
+            "file: ISize, kind: Int32, data: *mut Byte, size: UInt32",
+            "0 as ISize, 9_i32, 0 as *mut Byte, 0_u32",
+        ),
+    ] {
+        for rename in [false, true] {
+            let (attribute, local) = if rename {
+                (
+                    verum_common::Text::from(format!("@ffi_name(\"{symbol}\")")),
+                    "query",
+                )
+            } else {
+                (verum_common::Text::new(), symbol)
+            };
+            let provider = Parser::new(&format!(
+                r#"module core.metadata_api;
+                   @ffi("metadata_permission_fixture.dll") extern "system" {{
+                       {attribute} public fn {local}({params}) -> Int32;
+                   }}"#
+            ))
+            .parse_module()
+            .unwrap();
+            let caller = Parser::new(&format!(
+                r#"module core.metadata_client;
+                   mount core.metadata_api.{local} as inspect;
+                   public fn probe() -> Int32 {{ unsafe {{ inspect({args}) }} }}"#
+            ))
+            .parse_module()
+            .unwrap();
+            let target = TargetConfig::for_target("x86_64-pc-windows-msvc");
+            let mut cg = VbcCodegen::with_config(CodegenConfig::new("core").with_target(target));
+            let files = [&provider, &caller];
+            cg.collect_unit_declarations(&files).unwrap();
+            cg.resolve_pending_imports();
+            cg.compile_unit_items(&files, ItemFailurePolicy::Strict)
+                .unwrap();
+            let source = cg.finalize_module_from_state().unwrap();
+            let wire = verum_vbc::deserialize::deserialize_module_validated(
+                &serialize_module(&source).unwrap(),
+            )
+            .unwrap();
+            for image in [source, wire] {
+                assert!(image.find_ffi_symbol(symbol).is_some(), "{symbol}");
+                let entry = image
+                    .find_function_by_name("core.metadata_client.probe")
+                    .unwrap();
+                let mut vm = Interpreter::new(std::sync::Arc::new(image));
+                vm.state.set_permission_policy(|scope, target| {
+                    assert_eq!(scope, PermissionScope::FileSystem);
+                    assert_eq!(target, 0);
+                    PermissionDecision::Deny
+                });
+                let denied = vm.execute_function(entry).unwrap_err();
+                assert!(
+                    matches!(&denied, InterpreterError::Panic { message }
+                    if *message == format!("permission denied: FFI call to `{symbol}` requires FileSystem grant")),
+                    "{symbol}, rename={rename}: {denied:?}"
+                );
+                assert_eq!(vm.state.permission_router.stats.policy_invocations, 1);
+            }
+        }
+    }
+}

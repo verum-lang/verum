@@ -28,6 +28,7 @@ mount super.ntstatus.NtStatus;
 mount core.sys.common.{FileDesc, OSError};
 mount core.collections.slice.*;
 mount super.ntdll.{Handle, LargeInteger, IoStatusBlock};
+mount super.ntdll.{FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_SHARE_DELETE};
 
 // Re-export memory protection and allocation constants from ntdll for convenience
 // Tests and user code commonly import these from kernel32 (the higher-level API layer)
@@ -240,6 +241,157 @@ public fn DuplicateHandle(
 // =============================================================================
 // File Operations
 // =============================================================================
+
+/// BY_HANDLE_FILE_INFORMATION contains 13 DWORDs. Keep the FILETIME
+/// halves separate because their alignment is four bytes, not eight.
+@repr(C)
+public(in core) type WindowsFileInformation is {
+    public attributes: UInt32,
+    public creation_low: UInt32,
+    public creation_high: UInt32,
+    public access_low: UInt32,
+    public access_high: UInt32,
+    public write_low: UInt32,
+    public write_high: UInt32,
+    volume_serial: UInt32,
+    public size_high: UInt32,
+    public size_low: UInt32,
+    links: UInt32,
+    index_high: UInt32,
+    index_low: UInt32,
+};
+
+@repr(C)
+type FileAttributeTagInfo is {
+    attributes: UInt32,
+    tag: UInt32,
+};
+
+/// The VM stores an exposed pointer in a narrower payload than a machine
+/// word. Keep the opaque HANDLE bits signed at the ABI boundary so that
+/// INVALID_HANDLE_VALUE survives the return from CreateFileW.
+@ffi("kernel32.dll")
+extern "system" {
+    @ffi_name("CreateFileW")
+    fn create_file_w_native(
+        path: &unsafe UInt16,
+        desired_access: UInt32,
+        share_mode: UInt32,
+        security_attributes: &SecurityAttributes,
+        creation_disposition: UInt32,
+        flags_and_attributes: UInt32,
+        template_file: ISize,
+    ) -> ISize;
+
+    @ffi_name("CloseHandle")
+    fn close_handle_native(handle: ISize) -> Int32;
+
+    fn GetFileInformationByHandle(handle: ISize, output: &mut WindowsFileInformation) -> Int32;
+
+    // Only FileAttributeTagInfo is queried through this binding.
+    fn GetFileInformationByHandleEx(
+        handle: ISize,
+        info_class: Int32,
+        output: &mut FileAttributeTagInfo,
+        size: UInt32,
+    ) -> Int32;
+}
+
+/// The caller owns a packed byte array. The returned byte count includes
+/// the terminating WCHAR. Never expose a prefix of a rejected path.
+fn encode_windows_path(path: &Text, @noescape output: &mut [Byte]) -> Int {
+    let units = path.encode_utf16();
+    if units.is_empty() || units.len() >= output.len() / 2 {
+        return 0;
+    }
+    let mut i = 0;
+    while i < units.len() {
+        let unit = units[i];
+        if unit == 0 { return 0; }
+        output[2 * i] = (unit & 255) as Byte;
+        output[2 * i + 1] = (unit >> 8) as Byte;
+        i = i + 1;
+    }
+    output[2 * i] = 0;
+    output[2 * i + 1] = 0;
+    2 * i + 2
+}
+
+// MS-FSCC, Reparse Tags. Match IO_REPARSE_TAG_SYMLINK and IO_REPARSE_TAG_LX_SYMLINK.
+fn windows_symlink_tag(tag: UInt32) -> Bool {
+    tag == 0xA000000C_u32 || tag == 0xA000001D_u32
+}
+
+fn read_windows_file_information(handle: ISize, follow: Bool) -> Result<(WindowsFileInformation, Bool), OSError> {
+    let mut info = WindowsFileInformation {
+        attributes: 0, creation_low: 0, creation_high: 0, access_low: 0, access_high: 0,
+        write_low: 0, write_high: 0, volume_serial: 0, size_high: 0, size_low: 0,
+        links: 0, index_high: 0, index_low: 0,
+    };
+    if GetFileInformationByHandle(handle, &mut info) == 0 {
+        return Result.Err(OSError.from_code(GetLastError() as Int));
+    }
+    if follow || (info.attributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
+        return Result.Ok((info, false));
+    }
+
+    // Get the tag on the *same handle*. A path can be renamed while open,
+    // and a reparse point can also be a cloud file or a junction.
+    let mut tag = FileAttributeTagInfo { attributes: 0, tag: 0 };
+    if GetFileInformationByHandleEx(handle, 9_i32, &mut tag, FileAttributeTagInfo.size as UInt32) == 0 {
+        return Result.Err(OSError.from_code(GetLastError() as Int));
+    }
+    if (tag.attributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 || tag.tag == 0 {
+        return Result.Err(OSError.from_code(ERROR_INVALID_DATA as Int));
+    }
+    Result.Ok((info, windows_symlink_tag(tag.tag)))
+}
+
+public(in core) fn windows_file_information(path: &Text, follow: Bool) -> Result<(WindowsFileInformation, Bool), OSError> {
+    // UTF-8 byte length bounds the number of UTF-16 code units. Keep
+    // ordinary file names in a MAX_PATH buffer and allow extended paths.
+    let bytes = path.as_bytes().len();
+    if bytes < 260 {
+        let mut small: [Byte; 520] = [0_u8; 520];
+        return query_windows_path(path, follow, &mut small[..]);
+    }
+    if bytes > 3 * 32767 {
+        return Result.Err(OSError.new(ERROR_INVALID_NAME as Int, "Path exceeds the Windows limit"));
+    }
+    let mut long_path: [Byte; 65536] = [0_u8; 65536];
+    query_windows_path(path, follow, &mut long_path[..])
+}
+
+fn query_windows_path(path: &Text, follow: Bool, @noescape packed: &mut [Byte]) -> Result<(WindowsFileInformation, Bool), OSError> {
+    if encode_windows_path(path, packed) == 0 {
+        return Result.Err(OSError.new(ERROR_INVALID_NAME as Int, "Invalid UTF-16 path"));
+    }
+    let flags = if follow { FILE_FLAG_BACKUP_SEMANTICS }
+        else { FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT };
+    let shared = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    let security = SecurityAttributes.default();
+    // SAFETY: the local packed array contains a complete UTF-16LE name
+    // followed by a WCHAR NUL and is live for this synchronous call.
+    let handle = unsafe {
+        create_file_w_native(packed.as_ptr() as &unsafe UInt16,
+            FILE_READ_ATTRIBUTES, shared, &security, OPEN_EXISTING, flags, 0 as ISize)
+    };
+    if handle == -1 {
+        return Result.Err(OSError.from_code(GetLastError() as Int));
+    }
+
+    // Capture the query error before closing. Close exactly once, including
+    // on tag failure, and surface close errors after a successful query.
+    let result = read_windows_file_information(handle, follow);
+    if close_handle_native(handle) == 0 {
+        let code = GetLastError();
+        return match result {
+            Result.Err(error) => Result.Err(error),
+            Result.Ok(_) => Result.Err(OSError.from_code(code as Int)),
+        };
+    }
+    result
+}
 
 /// Create or open a file
 @extern("kernel32.dll")

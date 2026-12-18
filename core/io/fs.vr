@@ -117,11 +117,14 @@ mount sys.common.FileDesc;
 
 @cfg(target_os = "windows")
 mount sys.windows.kernel32.{
-    // Windows uses different APIs for filesystem operations
-    GetFileAttributesW,
+    WindowsFileInformation, windows_file_information, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY,
 };
 @cfg(target_os = "windows")
-mount sys.common.FileDesc;
+mount sys.windows.winerror.{ERROR_INVALID_NAME, ERROR_INVALID_DATA};
+@cfg(target_os = "windows")
+mount sys.windows.time.{FILETIME_UNITS_PER_SEC, WINDOWS_EPOCH_OFFSET};
+@cfg(target_os = "windows")
+mount sys.common.{FileDesc, OSErrorKind};
 
 // =============================================================================
 // File type mode bits (Unix)
@@ -654,6 +657,66 @@ implement Drop for ReadDir {
 // Filesystem Functions
 // =============================================================================
 
+@cfg(target_os = "windows")
+/// FILETIME consists of two DWORDs with 100 ns ticks since 1601-01-01.
+/// Divide before shifting epoch so dates before 1970 keep a positive fraction.
+fn windows_filetime(low: UInt32, high: UInt32) -> (Int, Int) {
+    let ticks = ((high as UInt64) << 32) | (low as UInt64);
+    let seconds = (ticks / FILETIME_UNITS_PER_SEC) as Int;
+    let nanos = ((ticks % FILETIME_UNITS_PER_SEC) * 100_u64) as Int;
+    (seconds - (WINDOWS_EPOCH_OFFSET / FILETIME_UNITS_PER_SEC) as Int, nanos)
+}
+
+@cfg(target_os = "windows")
+fn windows_metadata_raw(@noescape info: &WindowsFileInformation, symlink: Bool) -> IoResult<FsMetadataRaw> {
+    let directory = (info.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    let writable = (info.attributes & FILE_ATTRIBUTE_READONLY) == 0;
+    if !directory && info.size_high > 0x7FFFFFFF_u32 {
+        return Result.Err(StreamError.with_message(IoErrorKind.InvalidData, "File size exceeds Int"));
+    }
+    let size = if directory { 0 } else {
+        ((info.size_high as Int) << 32) | (info.size_low as Int)
+    };
+    let modified = windows_filetime(info.write_low, info.write_high);
+    let accessed = windows_filetime(info.access_low, info.access_high);
+    let created = windows_filetime(info.creation_low, info.creation_high);
+    Result.Ok(FsMetadataRaw {
+        size: size,
+        modified_secs: modified.0, modified_nanos: modified.1,
+        accessed_secs: accessed.0, accessed_nanos: accessed.1,
+        created_secs: created.0, created_nanos: created.1,
+        // The portable is_readonly getter observes just the owner-write bit.
+        mode: if writable { S_IWUSR } else { 0 },
+        is_dir: if directory && !symlink { 1 } else { 0 },
+        is_file: if !directory && !symlink { 1 } else { 0 },
+        is_symlink: if symlink { 1 } else { 0 },
+    })
+}
+
+@cfg(target_os = "windows")
+fn windows_metadata(path: &Path, follow: Bool) -> IoResult<Metadata> {
+    match windows_file_information(path.as_str(), follow) {
+        Result.Ok((info, symlink)) => {
+            let raw = windows_metadata_raw(&info, symlink)?;
+            Result.Ok(Metadata { raw: raw })
+        }
+        Result.Err(error) => {
+            // Win32 GetLastError codes do not belong to the POSIX errno table.
+            let kind = match error.kind() {
+                OSErrorKind.NotFound => IoErrorKind.NotFound,
+                OSErrorKind.PermissionDenied => IoErrorKind.PermissionDenied,
+                OSErrorKind.InvalidInput => IoErrorKind.InvalidInput,
+                OSErrorKind.NotSupported => IoErrorKind.Unsupported,
+                OSErrorKind.TimedOut => IoErrorKind.TimedOut,
+                _ if error.code == ERROR_INVALID_NAME as Int => IoErrorKind.InvalidInput,
+                _ if error.code == ERROR_INVALID_DATA as Int => IoErrorKind.InvalidData,
+                _ => IoErrorKind.Other,
+            };
+            Result.Err(StreamError.with_message(kind, error.to_string()))
+        }
+    }
+}
+
 /// Get metadata for a file || directory.
 ///
 
@@ -666,6 +729,12 @@ implement Drop for ReadDir {
 /// let meta = fs.metadata("/path/to/file")?;
 /// print(f"Size: {meta.len()}");
 /// ```
+@cfg(target_os = "windows")
+public fn metadata(path: &Path) -> IoResult<Metadata> {
+    windows_metadata(path, true)
+}
+
+@cfg(not(target_os = "windows"))
 public fn metadata(path: &Path) -> IoResult<Metadata> {
     let path_str = path.as_str();
     let path_bytes = path_str.as_bytes();
@@ -681,6 +750,12 @@ public fn metadata(path: &Path) -> IoResult<Metadata> {
 }
 
 /// Get metadata for a symbolic link (doesn't follow the link).
+@cfg(target_os = "windows")
+public fn symlink_metadata(path: &Path) -> IoResult<Metadata> {
+    windows_metadata(path, false)
+}
+
+@cfg(not(target_os = "windows"))
 public fn symlink_metadata(path: &Path) -> IoResult<Metadata> {
     let path_str = path.as_str();
     let path_bytes = path_str.as_bytes();
