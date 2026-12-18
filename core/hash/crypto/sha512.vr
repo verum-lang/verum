@@ -110,6 +110,42 @@ public const BLOCK_SIZE: Int = 128;
 public const OUTPUT_SIZE: Int = 64;
 
 // =============================================================================
+// Internal AOT-safe fixed-word buffers
+// =============================================================================
+
+/// 8 × 64-bit SHA-512 chaining state words.
+public(in core) type Sha512Words8 is {
+    public h: [UInt64; 8],
+};
+
+/// 128-byte staging block stored as Int elements so value copies and
+/// streaming updates remain AOT-clean without packed-array copies.
+public(in core.hash.crypto) type Sha512Buf128 is {
+    public b: [Int; 128],
+};
+
+type Sha512Sched80 is {
+    w: [UInt64; 80],
+};
+
+public(in core.hash.crypto) fn sha512_buf_zero() -> Sha512Buf128 {
+    Sha512Buf128 { b: [0; 128] }
+}
+
+fn sha512_sched_zero() -> Sha512Sched80 {
+    Sha512Sched80 { w: [0_u64; 80] }
+}
+
+fn sha512_words_init() -> Sha512Words8 {
+    Sha512Words8 {
+        h: [
+            H_INIT[0], H_INIT[1], H_INIT[2], H_INIT[3],
+            H_INIT[4], H_INIT[5], H_INIT[6], H_INIT[7],
+        ],
+    }
+}
+
+// =============================================================================
 // Sha512 — streaming digest state
 // =============================================================================
 
@@ -117,9 +153,9 @@ public const OUTPUT_SIZE: Int = 64;
 /// `finalize()`. State is consumed on finalize.
 public type Sha512 is {
     /// Current hash values H[0..8], 64-bit words.
-    h: [UInt64; 8],
+    state: Sha512Words8,
     /// Incomplete block buffer (strictly less than BLOCK_SIZE bytes).
-    buf: [Byte; 128],
+    buf: Sha512Buf128,
     /// Valid bytes in `buf`.
     buf_len: Int,
     /// Total bytes processed. SHA-512 encodes the length as a 128-bit
@@ -135,14 +171,11 @@ implement Sha512 {
     @inline
     public fn new() -> Sha512 {
         Sha512 {
-            h: [
-                H_INIT[0], H_INIT[1], H_INIT[2], H_INIT[3],
-                H_INIT[4], H_INIT[5], H_INIT[6], H_INIT[7],
-            ],
-            buf: [0; 128],
+            state: sha512_words_init(),
+            buf: sha512_buf_zero(),
             buf_len: 0,
-            length_lo: 0,
-            length_hi: 0,
+            length_lo: 0_u64,
+            length_hi: 0_u64,
         }
     }
 
@@ -152,7 +185,7 @@ implement Sha512 {
         let data_len = data.len() as UInt64;
         let new_lo = self.length_lo.wrapping_add(data_len);
         if new_lo < self.length_lo {
-            self.length_hi = self.length_hi.wrapping_add(1);
+            self.length_hi = self.length_hi.wrapping_add(1_u64);
         }
         self.length_lo = new_lo;
 
@@ -164,42 +197,33 @@ implement Sha512 {
             let take = if n < need { n } else { need };
             let mut i = 0;
             while i < take {
-                self.buf[self.buf_len + i] = data[i];
+                self.buf.b[self.buf_len + i] = data[i] as Int;
                 i = i + 1;
             }
             self.buf_len = self.buf_len + take;
             offset = offset + take;
             if self.buf_len == BLOCK_SIZE {
-                compress_block(&mut self.h, &self.buf);
+                compress_words_buf(&mut self.state, &self.buf);
                 self.buf_len = 0;
             }
         }
 
-        // Process full blocks without staging through the internal buf.
+        // Process full blocks directly from the input slice with zero temporary
+        // fixed-array allocation inside the loop.
         while offset + BLOCK_SIZE <= n {
-            let mut block: [Byte; 128] = [0; 128];
-            let mut j = 0;
-            while j < BLOCK_SIZE {
-                block[j] = data[offset + j];
-                j = j + 1;
-            }
-            compress_block(&mut self.h, &block);
+            compress_words_slice(&mut self.state, data, offset);
             offset = offset + BLOCK_SIZE;
         }
 
         while offset < n {
-            self.buf[self.buf_len] = data[offset];
+            self.buf.b[self.buf_len] = data[offset] as Int;
             self.buf_len = self.buf_len + 1;
             offset = offset + 1;
         }
     }
 
-    /// Finalise and produce the 64-byte digest. Consumes self.
-    public fn finalize(self) -> [Byte; 64] {
-        let mut h = self.h;
-        let mut buf = self.buf;
-        let mut buf_len = self.buf_len;
-
+    /// Finalise in place and return the 8 big-endian state words.
+    public(in core) fn finalize_words(&mut self) -> Sha512Words8 {
         // Total length in BITS, as 128-bit big-endian.
         // length_bits = length_lo * 8 + length_hi * 2^64 * 8
         let bits_lo = self.length_lo << 3_u64;
@@ -207,41 +231,40 @@ implement Sha512 {
         let bits_hi = (self.length_hi << 3_u64) | carry;
 
         // Append the 0x80 separator.
-        buf[buf_len] = 0x80;
-        buf_len = buf_len + 1;
+        self.buf.b[self.buf_len] = 0x80;
+        self.buf_len = self.buf_len + 1;
 
         // SHA-512 reserves the LAST 16 bytes for the 128-bit length.
-        if buf_len > BLOCK_SIZE - 16 {
-            while buf_len < BLOCK_SIZE { buf[buf_len] = 0; buf_len = buf_len + 1; }
-            compress_block(&mut h, &buf);
-            buf_len = 0;
+        if self.buf_len > BLOCK_SIZE - 16 {
+            while self.buf_len < BLOCK_SIZE {
+                self.buf.b[self.buf_len] = 0;
+                self.buf_len = self.buf_len + 1;
+            }
+            compress_words_buf(&mut self.state, &self.buf);
+            self.buf_len = 0;
         }
-        while buf_len < BLOCK_SIZE - 16 { buf[buf_len] = 0; buf_len = buf_len + 1; }
+        while self.buf_len < BLOCK_SIZE - 16 {
+            self.buf.b[self.buf_len] = 0;
+            self.buf_len = self.buf_len + 1;
+        }
 
         // Length: hi first, then lo — big-endian.
-        let hi_bytes = bits_hi.to_be_bytes();
-        let lo_bytes = bits_lo.to_be_bytes();
         let mut k = 0;
         while k < 8 {
-            buf[BLOCK_SIZE - 16 + k] = hi_bytes[k];
-            buf[BLOCK_SIZE - 8 + k]  = lo_bytes[k];
+            let sh = ((7 - k) * 8) as UInt64;
+            self.buf.b[BLOCK_SIZE - 16 + k] = ((bits_hi >> sh) & 0xFF_u64) as Int;
+            self.buf.b[BLOCK_SIZE - 8 + k]  = ((bits_lo >> sh) & 0xFF_u64) as Int;
             k = k + 1;
         }
-        compress_block(&mut h, &buf);
+        compress_words_buf(&mut self.state, &self.buf);
+        self.state
+    }
 
-        // Serialise H[0..8] as big-endian u64 → 64 bytes.
-        let mut out: [Byte; 64] = [0; 64];
-        let mut i = 0;
-        while i < 8 {
-            let be = h[i].to_be_bytes();
-            let base = i * 8;
-            out[base + 0] = be[0]; out[base + 1] = be[1];
-            out[base + 2] = be[2]; out[base + 3] = be[3];
-            out[base + 4] = be[4]; out[base + 5] = be[5];
-            out[base + 6] = be[6]; out[base + 7] = be[7];
-            i = i + 1;
-        }
-        out
+    /// Finalise and produce the 64-byte digest. Consumes self.
+    public fn finalize(self) -> [Byte; 64] {
+        let mut st = self;
+        let words = st.finalize_words();
+        words_to_bytes64(&words)
     }
 
     /// One-shot helper — hash a slice, get the digest.
@@ -251,6 +274,46 @@ implement Sha512 {
         s.update(data);
         s.finalize()
     }
+}
+
+/// Straight-line serialisation of H[0..8] as big-endian u64 → 64 packed bytes.
+fn words_to_bytes64(w: &Sha512Words8) -> [Byte; 64] {
+    let mut out: [Byte; 64] = [0; 64];
+    let w0 = w.h[0]; let w1 = w.h[1]; let w2 = w.h[2]; let w3 = w.h[3];
+    let w4 = w.h[4]; let w5 = w.h[5]; let w6 = w.h[6]; let w7 = w.h[7];
+    out[0]  = ((w0 >> 56_u64) & 0xFF_u64) as Byte; out[1]  = ((w0 >> 48_u64) & 0xFF_u64) as Byte;
+    out[2]  = ((w0 >> 40_u64) & 0xFF_u64) as Byte; out[3]  = ((w0 >> 32_u64) & 0xFF_u64) as Byte;
+    out[4]  = ((w0 >> 24_u64) & 0xFF_u64) as Byte; out[5]  = ((w0 >> 16_u64) & 0xFF_u64) as Byte;
+    out[6]  = ((w0 >>  8_u64) & 0xFF_u64) as Byte; out[7]  = (w0 & 0xFF_u64) as Byte;
+    out[8]  = ((w1 >> 56_u64) & 0xFF_u64) as Byte; out[9]  = ((w1 >> 48_u64) & 0xFF_u64) as Byte;
+    out[10] = ((w1 >> 40_u64) & 0xFF_u64) as Byte; out[11] = ((w1 >> 32_u64) & 0xFF_u64) as Byte;
+    out[12] = ((w1 >> 24_u64) & 0xFF_u64) as Byte; out[13] = ((w1 >> 16_u64) & 0xFF_u64) as Byte;
+    out[14] = ((w1 >>  8_u64) & 0xFF_u64) as Byte; out[15] = (w1 & 0xFF_u64) as Byte;
+    out[16] = ((w2 >> 56_u64) & 0xFF_u64) as Byte; out[17] = ((w2 >> 48_u64) & 0xFF_u64) as Byte;
+    out[18] = ((w2 >> 40_u64) & 0xFF_u64) as Byte; out[19] = ((w2 >> 32_u64) & 0xFF_u64) as Byte;
+    out[20] = ((w2 >> 24_u64) & 0xFF_u64) as Byte; out[21] = ((w2 >> 16_u64) & 0xFF_u64) as Byte;
+    out[22] = ((w2 >>  8_u64) & 0xFF_u64) as Byte; out[23] = (w2 & 0xFF_u64) as Byte;
+    out[24] = ((w3 >> 56_u64) & 0xFF_u64) as Byte; out[25] = ((w3 >> 48_u64) & 0xFF_u64) as Byte;
+    out[26] = ((w3 >> 40_u64) & 0xFF_u64) as Byte; out[27] = ((w3 >> 32_u64) & 0xFF_u64) as Byte;
+    out[28] = ((w3 >> 24_u64) & 0xFF_u64) as Byte; out[29] = ((w3 >> 16_u64) & 0xFF_u64) as Byte;
+    out[30] = ((w3 >>  8_u64) & 0xFF_u64) as Byte; out[31] = (w3 & 0xFF_u64) as Byte;
+    out[32] = ((w4 >> 56_u64) & 0xFF_u64) as Byte; out[33] = ((w4 >> 48_u64) & 0xFF_u64) as Byte;
+    out[34] = ((w4 >> 40_u64) & 0xFF_u64) as Byte; out[35] = ((w4 >> 32_u64) & 0xFF_u64) as Byte;
+    out[36] = ((w4 >> 24_u64) & 0xFF_u64) as Byte; out[37] = ((w4 >> 16_u64) & 0xFF_u64) as Byte;
+    out[38] = ((w4 >>  8_u64) & 0xFF_u64) as Byte; out[39] = (w4 & 0xFF_u64) as Byte;
+    out[40] = ((w5 >> 56_u64) & 0xFF_u64) as Byte; out[41] = ((w5 >> 48_u64) & 0xFF_u64) as Byte;
+    out[42] = ((w5 >> 40_u64) & 0xFF_u64) as Byte; out[43] = ((w5 >> 32_u64) & 0xFF_u64) as Byte;
+    out[44] = ((w5 >> 24_u64) & 0xFF_u64) as Byte; out[45] = ((w5 >> 16_u64) & 0xFF_u64) as Byte;
+    out[46] = ((w5 >>  8_u64) & 0xFF_u64) as Byte; out[47] = (w5 & 0xFF_u64) as Byte;
+    out[48] = ((w6 >> 56_u64) & 0xFF_u64) as Byte; out[49] = ((w6 >> 48_u64) & 0xFF_u64) as Byte;
+    out[50] = ((w6 >> 40_u64) & 0xFF_u64) as Byte; out[51] = ((w6 >> 32_u64) & 0xFF_u64) as Byte;
+    out[52] = ((w6 >> 24_u64) & 0xFF_u64) as Byte; out[53] = ((w6 >> 16_u64) & 0xFF_u64) as Byte;
+    out[54] = ((w6 >>  8_u64) & 0xFF_u64) as Byte; out[55] = (w6 & 0xFF_u64) as Byte;
+    out[56] = ((w7 >> 56_u64) & 0xFF_u64) as Byte; out[57] = ((w7 >> 48_u64) & 0xFF_u64) as Byte;
+    out[58] = ((w7 >> 40_u64) & 0xFF_u64) as Byte; out[59] = ((w7 >> 32_u64) & 0xFF_u64) as Byte;
+    out[60] = ((w7 >> 24_u64) & 0xFF_u64) as Byte; out[61] = ((w7 >> 16_u64) & 0xFF_u64) as Byte;
+    out[62] = ((w7 >>  8_u64) & 0xFF_u64) as Byte; out[63] = (w7 & 0xFF_u64) as Byte;
+    out
 }
 
 // =============================================================================
@@ -300,20 +363,96 @@ fn small_sigma1(x: UInt64) -> UInt64 {
 // Core compression — FIPS 180-4 §6.4.2
 // =============================================================================
 
+fn compress_words_sched(state: &mut Sha512Words8, sched: &mut Sha512Sched80) {
+    let mut t = 16;
+    while t < 80 {
+        let s1 = small_sigma1(sched.w[t - 2]);
+        let s2 = s1.wrapping_add(sched.w[t - 7]);
+        let s3 = s2.wrapping_add(small_sigma0(sched.w[t - 15]));
+        sched.w[t] = s3.wrapping_add(sched.w[t - 16]);
+        t = t + 1;
+    }
+
+    let mut a = state.h[0];
+    let mut b = state.h[1];
+    let mut c = state.h[2];
+    let mut d = state.h[3];
+    let mut e = state.h[4];
+    let mut f = state.h[5];
+    let mut g = state.h[6];
+    let mut hh = state.h[7];
+
+    t = 0;
+    while t < 80 {
+        let m1 = hh.wrapping_add(big_sigma1(e));
+        let m2 = m1.wrapping_add(ch(e, f, g));
+        let m3 = m2.wrapping_add(K[t]);
+        let t1 = m3.wrapping_add(sched.w[t]);
+        let t2 = big_sigma0(a).wrapping_add(maj(a, b, c));
+        hh = g;
+        g = f;
+        f = e;
+        e = d.wrapping_add(t1);
+        d = c;
+        c = b;
+        b = a;
+        a = t1.wrapping_add(t2);
+        t = t + 1;
+    }
+
+    state.h[0] = state.h[0].wrapping_add(a);
+    state.h[1] = state.h[1].wrapping_add(b);
+    state.h[2] = state.h[2].wrapping_add(c);
+    state.h[3] = state.h[3].wrapping_add(d);
+    state.h[4] = state.h[4].wrapping_add(e);
+    state.h[5] = state.h[5].wrapping_add(f);
+    state.h[6] = state.h[6].wrapping_add(g);
+    state.h[7] = state.h[7].wrapping_add(hh);
+}
+
+public(in core.hash.crypto) fn compress_words_buf(state: &mut Sha512Words8, buf: &Sha512Buf128) {
+    let mut sched = sha512_sched_zero();
+    let mut t = 0;
+    while t < 16 {
+        let base = t * 8;
+        sched.w[t] = ((buf.b[base + 0] as UInt64) << 56_u64)
+                   | ((buf.b[base + 1] as UInt64) << 48_u64)
+                   | ((buf.b[base + 2] as UInt64) << 40_u64)
+                   | ((buf.b[base + 3] as UInt64) << 32_u64)
+                   | ((buf.b[base + 4] as UInt64) << 24_u64)
+                   | ((buf.b[base + 5] as UInt64) << 16_u64)
+                   | ((buf.b[base + 6] as UInt64) <<  8_u64)
+                   | (buf.b[base + 7] as UInt64);
+        t = t + 1;
+    }
+    compress_words_sched(state, &mut sched);
+}
+
+public(in core.hash.crypto) fn compress_words_slice(state: &mut Sha512Words8, data: &[Byte], offset: Int) {
+    let mut sched = sha512_sched_zero();
+    let mut t = 0;
+    while t < 16 {
+        let base = offset + t * 8;
+        sched.w[t] = ((data[base + 0] as UInt64) << 56_u64)
+                   | ((data[base + 1] as UInt64) << 48_u64)
+                   | ((data[base + 2] as UInt64) << 40_u64)
+                   | ((data[base + 3] as UInt64) << 32_u64)
+                   | ((data[base + 4] as UInt64) << 24_u64)
+                   | ((data[base + 5] as UInt64) << 16_u64)
+                   | ((data[base + 6] as UInt64) <<  8_u64)
+                   | (data[base + 7] as UInt64);
+        t = t + 1;
+    }
+    compress_words_sched(state, &mut sched);
+}
+
 /// Merge one 128-byte block into the SHA-512 hash state. Pure,
 /// branch-free over secret data.
 ///
 
 /// Exposed `public` because SHA-384 and SHA-512/256 (FIPS 180-4 §5.3.6)
 /// all share this core compression; they only differ in the initial
-/// H-values and output-truncation rule. Downstream implementations
-/// (`sha384.vr`) call this directly instead of re-deriving it.
-///
-
-/// When built with `@cfg(feature = "crypto-accel")`, this symbol is
-/// substituted at link-time with a hand-written AVX2 / ARMv8 SHA-512
-/// implementation. The reference below remains for correctness
-/// validation (`@test dst property_sha512_reference_matches_accel`).
+/// H-values and output-truncation rule.
 public fn compress_block(h: &mut [UInt64; 8], block: &[Byte; 128]) {
     // Message schedule W[0..80].
     let mut w: [UInt64; 80] = [0; 80];

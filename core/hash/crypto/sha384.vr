@@ -59,7 +59,10 @@
     lifecycle: Lifecycle.Definition
 )
 module core.hash.crypto.sha384;
-mount core.hash.crypto.sha512.{compress_block};
+mount core.hash.crypto.sha512.{
+    Sha512Words8, Sha512Buf128, sha512_buf_zero,
+    compress_words_buf, compress_words_slice,
+};
 // `BLOCK_SIZE` is reached through the MODULE rather than a mount
 // alias: renaming a `const` in a mount group does not resolve
 // (renaming a function or a type does).  Module-qualified access
@@ -85,6 +88,15 @@ public const BLOCK_SIZE: Int = 128;
 /// Output size in bytes — 384 bits.
 public const OUTPUT_SIZE: Int = 48;
 
+fn sha384_words_init() -> Sha512Words8 {
+    Sha512Words8 {
+        h: [
+            H_INIT[0], H_INIT[1], H_INIT[2], H_INIT[3],
+            H_INIT[4], H_INIT[5], H_INIT[6], H_INIT[7],
+        ],
+    }
+}
+
 // =============================================================================
 // Sha384 — streaming digest
 // =============================================================================
@@ -92,8 +104,8 @@ public const OUTPUT_SIZE: Int = 48;
 /// SHA-384 streaming digest state. Identical shape to `Sha512` except
 /// the initial H-values and the output truncation.
 public type Sha384 is {
-    h: [UInt64; 8],
-    buf: [Byte; 128],
+    state: Sha512Words8,
+    buf: Sha512Buf128,
     buf_len: Int,
     length_lo: UInt64,
     length_hi: UInt64,
@@ -104,14 +116,11 @@ implement Sha384 {
     @inline
     public fn new() -> Sha384 {
         Sha384 {
-            h: [
-                H_INIT[0], H_INIT[1], H_INIT[2], H_INIT[3],
-                H_INIT[4], H_INIT[5], H_INIT[6], H_INIT[7],
-            ],
-            buf: [0; 128],
+            state: sha384_words_init(),
+            buf: sha512_buf_zero(),
             buf_len: 0,
-            length_lo: 0,
-            length_hi: 0,
+            length_lo: 0_u64,
+            length_hi: 0_u64,
         }
     }
 
@@ -120,7 +129,7 @@ implement Sha384 {
         let data_len = data.len() as UInt64;
         let new_lo = self.length_lo.wrapping_add(data_len);
         if new_lo < self.length_lo {
-            self.length_hi = self.length_hi.wrapping_add(1);
+            self.length_hi = self.length_hi.wrapping_add(1_u64);
         }
         self.length_lo = new_lo;
 
@@ -132,78 +141,67 @@ implement Sha384 {
             let take = if n < need { n } else { need };
             let mut i = 0;
             while i < take {
-                self.buf[self.buf_len + i] = data[i];
+                self.buf.b[self.buf_len + i] = data[i] as Int;
                 i = i + 1;
             }
             self.buf_len = self.buf_len + take;
             offset = offset + take;
             if self.buf_len == sha512.BLOCK_SIZE {
-                compress_block(&mut self.h, &self.buf);
+                compress_words_buf(&mut self.state, &self.buf);
                 self.buf_len = 0;
             }
         }
 
         while offset + sha512.BLOCK_SIZE <= n {
-            let mut block: [Byte; 128] = [0; 128];
-            let mut j = 0;
-            while j < sha512.BLOCK_SIZE {
-                block[j] = data[offset + j];
-                j = j + 1;
-            }
-            compress_block(&mut self.h, &block);
+            compress_words_slice(&mut self.state, data, offset);
             offset = offset + sha512.BLOCK_SIZE;
         }
 
         while offset < n {
-            self.buf[self.buf_len] = data[offset];
+            self.buf.b[self.buf_len] = data[offset] as Int;
             self.buf_len = self.buf_len + 1;
             offset = offset + 1;
         }
     }
 
-    /// Finalise; output = first 48 bytes of H[] (H[0..6] big-endian).
-    public fn finalize(self) -> [Byte; 48] {
-        let mut h = self.h;
-        let mut buf = self.buf;
-        let mut buf_len = self.buf_len;
-
+    /// Finalise in place and return the 8 state words (first 6 form SHA-384).
+    public(in core) fn finalize_words(&mut self) -> Sha512Words8 {
         let bits_lo = self.length_lo << 3_u64;
         let carry = self.length_lo >> 61_u64;
         let bits_hi = (self.length_hi << 3_u64) | carry;
 
-        buf[buf_len] = 0x80;
-        buf_len = buf_len + 1;
+        self.buf.b[self.buf_len] = 0x80;
+        self.buf_len = self.buf_len + 1;
 
-        if buf_len > sha512.BLOCK_SIZE - 16 {
-            while buf_len < sha512.BLOCK_SIZE { buf[buf_len] = 0; buf_len = buf_len + 1; }
-            compress_block(&mut h, &buf);
-            buf_len = 0;
+        if self.buf_len > sha512.BLOCK_SIZE - 16 {
+            while self.buf_len < sha512.BLOCK_SIZE {
+                self.buf.b[self.buf_len] = 0;
+                self.buf_len = self.buf_len + 1;
+            }
+            compress_words_buf(&mut self.state, &self.buf);
+            self.buf_len = 0;
         }
-        while buf_len < sha512.BLOCK_SIZE - 16 { buf[buf_len] = 0; buf_len = buf_len + 1; }
+        while self.buf_len < sha512.BLOCK_SIZE - 16 {
+            self.buf.b[self.buf_len] = 0;
+            self.buf_len = self.buf_len + 1;
+        }
 
-        let hi_bytes = bits_hi.to_be_bytes();
-        let lo_bytes = bits_lo.to_be_bytes();
         let mut k = 0;
         while k < 8 {
-            buf[sha512.BLOCK_SIZE - 16 + k] = hi_bytes[k];
-            buf[sha512.BLOCK_SIZE - 8 + k]  = lo_bytes[k];
+            let sh = ((7 - k) * 8) as UInt64;
+            self.buf.b[sha512.BLOCK_SIZE - 16 + k] = ((bits_hi >> sh) & 0xFF_u64) as Int;
+            self.buf.b[sha512.BLOCK_SIZE - 8 + k]  = ((bits_lo >> sh) & 0xFF_u64) as Int;
             k = k + 1;
         }
-        compress_block(&mut h, &buf);
+        compress_words_buf(&mut self.state, &self.buf);
+        self.state
+    }
 
-        // Truncate to H[0..6] → 48 bytes.
-        let mut out: [Byte; 48] = [0; 48];
-        let mut i = 0;
-        while i < 6 {
-            let be = h[i].to_be_bytes();
-            let base = i * 8;
-            out[base + 0] = be[0]; out[base + 1] = be[1];
-            out[base + 2] = be[2]; out[base + 3] = be[3];
-            out[base + 4] = be[4]; out[base + 5] = be[5];
-            out[base + 6] = be[6]; out[base + 7] = be[7];
-            i = i + 1;
-        }
-        out
+    /// Finalise; output = first 48 bytes of H[] (H[0..6] big-endian).
+    public fn finalize(self) -> [Byte; 48] {
+        let mut st = self;
+        let words = st.finalize_words();
+        words_to_bytes48(&words)
     }
 
     /// One-shot convenience helper.
@@ -213,6 +211,38 @@ implement Sha384 {
         s.update(data);
         s.finalize()
     }
+}
+
+/// Straight-line serialisation of H[0..6] as big-endian u64 → 48 packed bytes.
+fn words_to_bytes48(w: &Sha512Words8) -> [Byte; 48] {
+    let mut out: [Byte; 48] = [0; 48];
+    let w0 = w.h[0]; let w1 = w.h[1]; let w2 = w.h[2];
+    let w3 = w.h[3]; let w4 = w.h[4]; let w5 = w.h[5];
+    out[0]  = ((w0 >> 56_u64) & 0xFF_u64) as Byte; out[1]  = ((w0 >> 48_u64) & 0xFF_u64) as Byte;
+    out[2]  = ((w0 >> 40_u64) & 0xFF_u64) as Byte; out[3]  = ((w0 >> 32_u64) & 0xFF_u64) as Byte;
+    out[4]  = ((w0 >> 24_u64) & 0xFF_u64) as Byte; out[5]  = ((w0 >> 16_u64) & 0xFF_u64) as Byte;
+    out[6]  = ((w0 >>  8_u64) & 0xFF_u64) as Byte; out[7]  = (w0 & 0xFF_u64) as Byte;
+    out[8]  = ((w1 >> 56_u64) & 0xFF_u64) as Byte; out[9]  = ((w1 >> 48_u64) & 0xFF_u64) as Byte;
+    out[10] = ((w1 >> 40_u64) & 0xFF_u64) as Byte; out[11] = ((w1 >> 32_u64) & 0xFF_u64) as Byte;
+    out[12] = ((w1 >> 24_u64) & 0xFF_u64) as Byte; out[13] = ((w1 >> 16_u64) & 0xFF_u64) as Byte;
+    out[14] = ((w1 >>  8_u64) & 0xFF_u64) as Byte; out[15] = (w1 & 0xFF_u64) as Byte;
+    out[16] = ((w2 >> 56_u64) & 0xFF_u64) as Byte; out[17] = ((w2 >> 48_u64) & 0xFF_u64) as Byte;
+    out[18] = ((w2 >> 40_u64) & 0xFF_u64) as Byte; out[19] = ((w2 >> 32_u64) & 0xFF_u64) as Byte;
+    out[20] = ((w2 >> 24_u64) & 0xFF_u64) as Byte; out[21] = ((w2 >> 16_u64) & 0xFF_u64) as Byte;
+    out[22] = ((w2 >>  8_u64) & 0xFF_u64) as Byte; out[23] = (w2 & 0xFF_u64) as Byte;
+    out[24] = ((w3 >> 56_u64) & 0xFF_u64) as Byte; out[25] = ((w3 >> 48_u64) & 0xFF_u64) as Byte;
+    out[26] = ((w3 >> 40_u64) & 0xFF_u64) as Byte; out[27] = ((w3 >> 32_u64) & 0xFF_u64) as Byte;
+    out[28] = ((w3 >> 24_u64) & 0xFF_u64) as Byte; out[29] = ((w3 >> 16_u64) & 0xFF_u64) as Byte;
+    out[30] = ((w3 >>  8_u64) & 0xFF_u64) as Byte; out[31] = (w3 & 0xFF_u64) as Byte;
+    out[32] = ((w4 >> 56_u64) & 0xFF_u64) as Byte; out[33] = ((w4 >> 48_u64) & 0xFF_u64) as Byte;
+    out[34] = ((w4 >> 40_u64) & 0xFF_u64) as Byte; out[35] = ((w4 >> 32_u64) & 0xFF_u64) as Byte;
+    out[36] = ((w4 >> 24_u64) & 0xFF_u64) as Byte; out[37] = ((w4 >> 16_u64) & 0xFF_u64) as Byte;
+    out[38] = ((w4 >>  8_u64) & 0xFF_u64) as Byte; out[39] = (w4 & 0xFF_u64) as Byte;
+    out[40] = ((w5 >> 56_u64) & 0xFF_u64) as Byte; out[41] = ((w5 >> 48_u64) & 0xFF_u64) as Byte;
+    out[42] = ((w5 >> 40_u64) & 0xFF_u64) as Byte; out[43] = ((w5 >> 32_u64) & 0xFF_u64) as Byte;
+    out[44] = ((w5 >> 24_u64) & 0xFF_u64) as Byte; out[45] = ((w5 >> 16_u64) & 0xFF_u64) as Byte;
+    out[46] = ((w5 >>  8_u64) & 0xFF_u64) as Byte; out[47] = (w5 & 0xFF_u64) as Byte;
+    out
 }
 
 // Free function shorthand for `Sha384.digest(data)`.  Mirrors the

@@ -8,9 +8,40 @@
 //   * BLOCK_SIZE / OUTPUT_SIZE canonical values
 // =============================================================================
 
-mount core.hash.crypto.sha512.{BLOCK_SIZE, OUTPUT_SIZE};
+mount core.collections.list.{List};
+mount core.hash.crypto.sha512.{BLOCK_SIZE, OUTPUT_SIZE, Sha512, digest};
 mount core.base.maybe.{Maybe, Some, None};
 mount core.base.result.{Result, Ok, Err};
+
+fn hex_nibble(c: Byte) -> Int {
+    let v = c as Int;
+    if v >= 48 && v <= 57 { v - 48 }
+    else if v >= 97 && v <= 102 { v - 87 }
+    else if v >= 65 && v <= 70 { v - 55 }
+    else { panic("bad hex") }
+}
+
+fn hex_to_list(s: &[Byte]) -> List<Byte> {
+    let n = s.len() / 2;
+    let mut out: List<Byte> = List.with_capacity(n);
+    let mut i = 0;
+    while i < n {
+        out.push(((hex_nibble(s[2 * i]) << 4) | hex_nibble(s[2 * i + 1])) as Byte);
+        i = i + 1;
+    }
+    out
+}
+
+fn slice_eq(a: &[Byte], b: &[Byte]) -> Bool {
+    if a.len() != b.len() { return false; }
+    let mut diff: Byte = 0;
+    let mut i = 0;
+    while i < a.len() {
+        diff = diff | (a[i] ^ b[i]);
+        i = i + 1;
+    }
+    diff == 0
+}
 
 @test
 fn test_sha512_block_size_canonical_value() {
@@ -47,4 +78,51 @@ fn test_sha512_constants_positive() {
     assert(OUTPUT_SIZE > 0);
 }
 
-fn main() {}
+@test
+fn test_sha512_fips180_4_empty_and_abc() {
+    let empty: List<Byte> = List.new();
+    let d_empty = Sha512.digest(empty.as_slice());
+    let exp_empty = hex_to_list(b"cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e");
+    assert(slice_eq(&d_empty[..], exp_empty.as_slice()));
+
+    let d_abc = digest(b"abc");
+    let exp_abc = hex_to_list(b"ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f");
+    assert(slice_eq(&d_abc[..], exp_abc.as_slice()));
+
+    // Negative control: 1-bit input change must change digest.
+    let d_abd = digest(b"abd");
+    assert(!slice_eq(&d_abd[..], exp_abc.as_slice()));
+}
+
+@test
+fn test_sha512_fips180_4_multiblock_and_streaming() {
+    let msg_nist = b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu";
+    let d_nist = Sha512.digest(msg_nist);
+    let exp_nist = hex_to_list(b"8e959b75dae313da8cf4f72814fc143f8f7779c6eb9f7fa17299aeadb6889018501d289e4900f7e4331b99dec4b5433ac7d329eeb6dd26545e96e55b874be909");
+    assert(slice_eq(&d_nist[..], exp_nist.as_slice()));
+
+    let mut data: List<Byte> = List.with_capacity(160);
+    let mut i = 0;
+    while i < 160 { data.push(i as Byte); i = i + 1; }
+    let exp_160 = hex_to_list(b"e09cbbfd3ddbb24755cbe8e51c8bff1bff36e571ee72e6c99dda6d507afe3c562d437e8612b50859ad5cd608424dbe625e0162e6cb7b838f20e7b2f93f40ed91");
+    let d_one = Sha512.digest(data.as_slice());
+    assert(slice_eq(&d_one[..], exp_160.as_slice()));
+
+    let mut st = Sha512.new();
+    st.update(data.as_slice()[0..17]);
+    st.update(data.as_slice()[17..145]);
+    st.update(data.as_slice()[145..160]);
+    let d_stream = st.finalize();
+    assert(slice_eq(&d_stream[..], exp_160.as_slice()));
+}
+
+fn main() {
+    test_sha512_block_size_canonical_value();
+    test_sha512_output_size_canonical_value();
+    test_sha512_block_is_twice_output();
+    test_sha512_block_is_sixteen_x_uint64();
+    test_sha512_output_is_eight_x_uint64();
+    test_sha512_constants_positive();
+    test_sha512_fips180_4_empty_and_abc();
+    test_sha512_fips180_4_multiblock_and_streaming();
+}

@@ -9,9 +9,40 @@
 //   * BLOCK_SIZE / OUTPUT_SIZE canonical values
 // =============================================================================
 
-mount core.hash.crypto.sha384.{BLOCK_SIZE, OUTPUT_SIZE};
+mount core.collections.list.{List};
+mount core.hash.crypto.sha384.{BLOCK_SIZE, OUTPUT_SIZE, Sha384, digest};
 mount core.base.maybe.{Maybe, Some, None};
 mount core.base.result.{Result, Ok, Err};
+
+fn hex_nibble(c: Byte) -> Int {
+    let v = c as Int;
+    if v >= 48 && v <= 57 { v - 48 }
+    else if v >= 97 && v <= 102 { v - 87 }
+    else if v >= 65 && v <= 70 { v - 55 }
+    else { panic("bad hex") }
+}
+
+fn hex_to_list(s: &[Byte]) -> List<Byte> {
+    let n = s.len() / 2;
+    let mut out: List<Byte> = List.with_capacity(n);
+    let mut i = 0;
+    while i < n {
+        out.push(((hex_nibble(s[2 * i]) << 4) | hex_nibble(s[2 * i + 1])) as Byte);
+        i = i + 1;
+    }
+    out
+}
+
+fn slice_eq(a: &[Byte], b: &[Byte]) -> Bool {
+    if a.len() != b.len() { return false; }
+    let mut diff: Byte = 0;
+    let mut i = 0;
+    while i < a.len() {
+        diff = diff | (a[i] ^ b[i]);
+        i = i + 1;
+    }
+    diff == 0
+}
 
 @test
 fn test_sha384_block_size_canonical_value() {
@@ -48,4 +79,51 @@ fn test_sha384_constants_positive() {
     assert(OUTPUT_SIZE > 0);
 }
 
-fn main() {}
+@test
+fn test_sha384_fips180_4_empty_and_abc() {
+    let empty: List<Byte> = List.new();
+    let d_empty = Sha384.digest(empty.as_slice());
+    let exp_empty = hex_to_list(b"38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b");
+    assert(slice_eq(&d_empty[..], exp_empty.as_slice()));
+
+    let d_abc = digest(b"abc");
+    let exp_abc = hex_to_list(b"cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7");
+    assert(slice_eq(&d_abc[..], exp_abc.as_slice()));
+
+    // Negative control: 1-bit input change must change digest.
+    let d_abd = digest(b"abd");
+    assert(!slice_eq(&d_abd[..], exp_abc.as_slice()));
+}
+
+@test
+fn test_sha384_fips180_4_multiblock_and_streaming() {
+    let msg_nist = b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu";
+    let d_nist = Sha384.digest(msg_nist);
+    let exp_nist = hex_to_list(b"09330c33f71147e83d192fc782cd1b4753111b173b3b05d22fa08086e3b0f712fcc7c71a557e2db966c3e9fa91746039");
+    assert(slice_eq(&d_nist[..], exp_nist.as_slice()));
+
+    let mut data: List<Byte> = List.with_capacity(160);
+    let mut i = 0;
+    while i < 160 { data.push(i as Byte); i = i + 1; }
+    let exp_160 = hex_to_list(b"92e4d41594e15628bef06ca61e644d2a686c113bf8e3f9a8cd2cd8261b11d01b081ef2941d5182e565b70c566d461b23");
+    let d_one = Sha384.digest(data.as_slice());
+    assert(slice_eq(&d_one[..], exp_160.as_slice()));
+
+    let mut st = Sha384.new();
+    st.update(data.as_slice()[0..19]);
+    st.update(data.as_slice()[19..147]);
+    st.update(data.as_slice()[147..160]);
+    let d_stream = st.finalize();
+    assert(slice_eq(&d_stream[..], exp_160.as_slice()));
+}
+
+fn main() {
+    test_sha384_block_size_canonical_value();
+    test_sha384_output_size_canonical_value();
+    test_sha384_block_is_sixteen_x_uint64();
+    test_sha384_output_is_six_x_uint64();
+    test_sha384_block_larger_than_output();
+    test_sha384_constants_positive();
+    test_sha384_fips180_4_empty_and_abc();
+    test_sha384_fips180_4_multiblock_and_streaming();
+}
