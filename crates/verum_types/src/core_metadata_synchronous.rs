@@ -203,8 +203,14 @@ fn executable_body<'a>(
     let body = decode_instructions(module.bytecode.get(start..end)?).ok()?;
     if !matches!(
         body.last(),
-        Some(Instruction::Ret { .. } | Instruction::RethrowException | Instruction::Panic { .. })
-    ) {
+        Some(
+            Instruction::Ret { .. }
+                | Instruction::RetV
+                | Instruction::RethrowException
+                | Instruction::Panic { .. }
+        )
+    ) || !body.iter().all(|op| text::valid_operand_shape(f, signature, op))
+    {
         return None;
     }
 
@@ -537,9 +543,16 @@ fn local_instruction(module: &VbcModule, instruction: &Instruction) -> bool {
             })
         }
         DropTyped { type_ref, .. } => immediate_storage(module, type_ref),
+        // These instructions operate on local storage in both execution
+        // tiers. The enclosing body has checked their operand envelopes.
+        Concat { .. } => true,
+        TextExtended { sub_op, .. } => text::local_query(*sub_op),
         _ => false,
     }
 }
+
+#[path = "core_metadata_text.rs"]
+mod text;
 
 fn immediate_storage(module: &VbcModule, ty: &TypeRef) -> bool {
     if drop_plan::has_trivial_cleanup(ty) {

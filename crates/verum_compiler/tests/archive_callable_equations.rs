@@ -50,6 +50,8 @@ mod implementation_parameter_results;
 
 #[path = "fixtures/archive_synchrony.rs"]
 mod archive_synchrony;
+#[path = "fixtures/archive_text_synchrony.rs"]
+mod archive_text_synchrony;
 
 use verum_ast::Module;
 use verum_common::{List, Shared, Text};
