@@ -59,6 +59,7 @@ mod bootstrap_types;
 mod type_queries;
 mod source_mounts;
 mod mount_filesystem;
+mod mount_traversal;
 pub use source_mounts::SourceExports;
 mod expressions;
 mod array_coercions;
@@ -9405,13 +9406,12 @@ impl VbcCodegen {
         calls: std::collections::BTreeSet<Text>,
     ) -> CodegenResult<()> {
         let mut entries = Vec::new();
-        let mut resolved_files: std::collections::HashSet<String> =
-            std::collections::HashSet::new();
+        let mut resolved_files = Set::<Text>::new();
         for &(module, path) in roots {
             if !self.selected_source_module(module, &self.config.module_name)?
                 || !imported.selected_path(path, &self.cfg_evaluator)? { continue; }
             if let Ok(canonical) = std::fs::canonicalize(path) {
-                resolved_files.insert(canonical.to_string_lossy().to_string());
+                resolved_files.insert(canonical.to_string_lossy().as_ref().into());
             }
             entries.push((module, path));
         }
@@ -9419,7 +9419,7 @@ impl VbcCodegen {
         mount_cost::reset();
         let t0 = std::time::Instant::now();
         for &(module, path) in &entries {
-            self.resolve_mounts_recursive(module, path, core_root, &mut resolved_files, &mut imported)?;
+            self.visit_mounts(module, path, core_root, &mut resolved_files, &mut imported)?;
         }
         // Explicit mounts have precedence. An additional absolute call edge
         // loads its signature without creating new unqualified bindings.
@@ -9433,7 +9433,7 @@ impl VbcCodegen {
                 ) else { continue };
                 for candidate in candidates {
                     let Some(canonical) = imported.filesystem.canonicalize(&candidate) else { continue };
-                    if resolved_files.insert(canonical) {
+                    if resolved_files.insert(canonical.into()) {
                         let file = Text::from(candidate);
                         call_files.insert(file.clone());
                         imported.qualified_sources.push(file);
@@ -9451,7 +9451,7 @@ impl VbcCodegen {
             let mut dependency = imported.parse(file)?;
             if call_files.contains(&path) { scoped.insert(dependency.file_id); }
             imported.retain_owner(file, &dependency);
-            self.resolve_mounts_recursive(&dependency, file, core_root, &mut resolved_files, &mut imported)?;
+            self.visit_mounts(&dependency, file, core_root, &mut resolved_files, &mut imported)?;
             verum_ast::prelude::inject_implicit_prelude_mount(&mut dependency);
             imported.modules.push(dependency);
         }
@@ -9483,239 +9483,6 @@ impl VbcCodegen {
         mount_cost::add_collect(collect.elapsed());
         mount_cost::report(source_path, t0.elapsed());
         result
-    }
-
-    /// Resolve a file or nested inline module using its actual declaration
-    /// owner. A containing file is evidence for an inline path, never a reason
-    /// to traverse the file's parent directory.
-    #[cfg(feature = "codegen")]
-    fn resolve_inline_module_glob(
-        &mut self,
-        module_path: &[String],
-        source_path: &str,
-        core_root: &str,
-        resolved_files: &mut std::collections::HashSet<String>,
-        imported: &mut MountedSourceFiles,
-        consumer: &str,
-    ) -> CodegenResult<()> {
-        let root_owner = imported.root.as_ref().map(|(_, owner)| owner.clone()).unwrap_or_default();
-        let Some((_, candidates)) = Self::module_path_to_source_candidates(
-            module_path, source_path, core_root, &root_owner,
-        ) else { return Ok(()) };
-        let written = module_path.join(".");
-        let target = if root_owner.is_empty() || written == root_owner
-            || written.starts_with(&format!("{root_owner}."))
-        { written } else { format!("{root_owner}.{written}") };
-        for candidate in candidates {
-            if imported.filesystem.canonicalize(&candidate).is_none() {
-                continue;
-            }
-            if !imported.selected_path(&candidate, &self.cfg_evaluator)? { return Ok(()); }
-            let parent_module = imported.parse(&candidate)?;
-            let parent = imported.parent_for(&candidate).unwrap_or_else(|| root_owner.clone());
-            let mut owner = Self::source_file_module_path(
-                &parent, std::path::Path::new(&candidate), &parent_module,
-            );
-            if !self.selected_source_owner(&parent_module, &owner)? { return Ok(()); }
-            if target == owner {
-                // The ordinary file pass already queued this exact module.
-                return Ok(());
-            }
-            let Some(remaining) = target.strip_prefix(&format!("{owner}.")) else { continue };
-            let mut items = parent_module.items.as_slice();
-            for segment in remaining.split('.') {
-                let Some(item) = items.iter().find(|item|
-                    matches!(&item.kind, ItemKind::Module(module) if module.name.name == segment))
-                else { return Ok(()) };
-                if !self.should_compile_item(item) { return Ok(()); }
-                let ItemKind::Module(module) = &item.kind else { unreachable!() };
-                if !module.visibility.resolve_declared_scope(&owner).is_ok_and(|policy|
-                    policy.visible_from(owner.split('.'), consumer.split('.')))
-                {
-                    return Err(CodegenError::with_span(CodegenErrorKind::InvalidSourceMount(vec![
-                        format!("module `{owner}.{segment}` is inaccessible from `{consumer}`"),
-                    ]), item.span));
-                }
-                let Some(children) = &module.items else { return Ok(()) };
-                owner = crate::module::qualify_module_name(&owner, segment);
-                items = children.as_slice();
-            }
-            if !imported.inline_globs.insert(owner.clone().into()) { return Ok(()); }
-            self.source_module_owners.declare(&owner);
-            self.collect_callable_exports(&owner, items);
-            let mounts = items.iter().filter(|item| matches!(&item.kind, ItemKind::Mount(_)))
-                .cloned().collect();
-            let id = imported.register()?;
-            imported.owners.insert(id, owner);
-            let synthetic = verum_ast::Module::new(mounts, id, parent_module.span);
-            self.resolve_mounts_recursive(&synthetic, &candidate, core_root, resolved_files, imported)?;
-            return Ok(());
-        }
-        Ok(())
-    }
-
-    /// Recursively resolves mount declarations to a FIXPOINT.
-    ///
-    /// The `resolved_files` visited set is the ONLY terminator: every
-    /// file is parsed at most once, so the recursion is bounded by the
-    /// number of reachable files and cycles cannot loop. There used to
-    /// be a `MAX_DEPTH = 4` cap here as well — redundant as a cycle
-    /// guard, and wrong as a closure rule: a module's dependency
-    /// surface is defined by what its mounts REACH, not by how many
-    /// hops away it happens to sit. The cap went unnoticed for as long
-    /// as `mount core.*` sat in 1194 files putting everything at depth
-    /// 1; the moment T0828 removed the globs, real chains (list →
-    /// … → executor → waker) crossed four hops, the waker record's
-    /// layout was never registered, and positional field emission on
-    /// `RUNTIME_WAKER_VTABLE` died FIELD-GUESS-HARD-1 — the
-    /// depth-limited-transitive-closure class T0566 already named.
-    fn resolve_mounts_recursive(
-        &mut self,
-        module: &Module,
-        source_path: &str,
-        core_root: &str,
-        resolved_files: &mut std::collections::HashSet<String>,
-        imported: &mut MountedSourceFiles,
-    ) -> CodegenResult<()> {
-
-        let selected = match imported.owners.get(&module.file_id) {
-            Some(owner) => self.selected_source_owner(module, owner)?,
-            None => self.selected_source_module(module, &self.config.module_name)?,
-        };
-        if !selected { return Ok(()); }
-
-        let source_owner = imported.owners.get(&module.file_id).cloned()
-            .or_else(|| imported.parent_for(source_path).map(|parent|
-                Self::source_file_module_path(&parent, std::path::Path::new(source_path), module)))
-            .unwrap_or_else(|| self.source_file_owner(module, &self.config.module_name));
-        let root_owner = imported.root.as_ref().map(|(_, owner)| owner.clone()).unwrap_or_default();
-
-        // Collect all files to parse (avoid borrow issues with recursive calls)
-        let mut to_parse: Vec<String> = Vec::new();
-
-        let t_discover = std::time::Instant::now();
-        // Only an absolute nominal head rooted at the source manifest
-        // names a provider. This edge grants no lexical import.
-        let owner_path = |target: &verum_ast::Type| {
-            use verum_ast::ty::TypeKind;
-            let base = match &target.kind {
-                TypeKind::Generic { base, .. } => &base.kind,
-                kind => kind,
-            };
-            let TypeKind::Path(path) = base else { return None };
-            if root_owner.is_empty() || path.segments.len() < 2
-                || !path.segments.iter().all(|part| matches!(part, PathSegment::Name(_)))
-            { return None; }
-            let written = Self::format_type_path(path);
-            let (owner, _) = written.rsplit_once('.')?;
-            if owner != root_owner && !owner.strip_prefix(root_owner.as_str())
-                .is_some_and(|suffix| suffix.starts_with('.')) { return None; }
-            Some(owner.split('.').map(str::to_owned).collect())
-        };
-        for item in module.items.iter() {
-            // Honour the per-item @cfg gate. A `mount` whose attribute
-            // doesn't match the current TargetConfig must not pull its
-            // file into the build, otherwise platform-cfg type
-            // declarations from the wrong target end up in the unified
-            // type table and the global type-table consistency check
-            // (#170) reports them as collisions with the matching
-            // platform's declarations.
-            if !self.should_compile_item(item) {
-                continue;
-            }
-            let (paths, mount) = match &item.kind {
-                ItemKind::Mount(mount) => (Self::extract_mount_file_paths(&mount.tree, &[]), Some(mount)),
-                ItemKind::Type(decl) => {
-                    let TypeDeclBody::Alias(target) = &decl.body else { continue };
-                    (owner_path(target).into_iter().collect(), None)
-                }
-                ItemKind::Context(decl) => {
-                    // Mirror the ordinary inputs and result consumed by
-                    // protocol_member_signature for each structural method.
-                    let paths = decl.methods.iter()
-                        .filter(|method| self.cfg_evaluator.should_include(&method.attributes))
-                        .flat_map(|method| method.params.iter().filter_map(|p| match &p.kind {
-                            verum_ast::FunctionParamKind::Regular { ty, .. } => Some(ty),
-                            _ => None,
-                        }).chain(method.return_type.iter()))
-                        .filter_map(owner_path)
-                        .collect();
-                    (paths, None)
-                }
-                _ => continue,
-            };
-            for module_path in paths {
-                let selected = self.select_source_mount_path(&module_path.join("."), &source_owner);
-                let module_path = selected.as_str().split('.').filter(|part| !part.is_empty()).map(str::to_owned).collect::<Vec<_>>();
-                let Some((_, file_candidates)) = Self::module_path_to_source_candidates(
-                    &module_path, source_path, core_root, &root_owner,
-                ) else { continue };
-                for candidate in file_candidates {
-                    let canonical = match imported.filesystem.canonicalize(&candidate) {
-                        Some(c) => c,
-                        None => continue, // File doesn't exist
-                    };
-                    if resolved_files.contains(&canonical) {
-                        break; // The selected source stays selected when already loaded.
-                    }
-                    resolved_files.insert(canonical);
-                    if mount.is_some() { to_parse.push(candidate); }
-                    else { imported.qualified_sources.push(candidate.into()); }
-                    break; // Found a valid file, stop trying candidates
-                }
-            }
-            if let Some(mount_decl) = mount {
-                // Only the addressed module's directory authorizes a tree
-                // walk. Parent files are candidates for inline declarations;
-                // their directories are not alternative glob targets.
-                let globs = Self::extract_glob_mount_paths(&mount_decl.tree);
-                for module_path in globs {
-                    let selected = self.select_source_mount_path(&module_path.join("."), &source_owner);
-                    let module_path = selected.as_str().split('.').filter(|part| !part.is_empty()).map(str::to_owned).collect::<Vec<_>>();
-                    let Some((walk_root, _)) = Self::module_path_to_source_candidates(
-                        &module_path, source_path, core_root, &root_owner,
-                    ) else { continue };
-                    if imported.filesystem.canonicalize(&walk_root).is_some() && walk_root.is_dir() {
-                        for vr_file in imported.filesystem.walk_vr_files(&walk_root).iter() {
-                            let canonical = match imported.filesystem.canonicalize(vr_file) {
-                                Some(c) => c,
-                                None => continue,
-                            };
-                            if resolved_files.contains(&canonical) {
-                                continue;
-                            }
-                            resolved_files.insert(canonical);
-                            to_parse.push(vr_file.clone());
-                        }
-                    } else {
-                        self.resolve_inline_module_glob(
-                            &module_path,
-                            source_path,
-                            core_root,
-                            resolved_files,
-                            imported,
-                            &source_owner,
-                        )?;
-                    }
-                }
-            }
-        }
-
-        mount_cost::add_discover(t_discover.elapsed());
-
-        // Parse each reachable module once, including transitive dependencies.
-        for file_path in to_parse {
-            if !imported.selected_path(&file_path, &self.cfg_evaluator)? { continue; }
-            let mut dependency = imported.parse(&file_path)?;
-            imported.retain_owner(&file_path, &dependency);
-            self.resolve_mounts_recursive(
-                &dependency, &file_path, core_root, resolved_files, imported,
-            )?;
-            // Dependency declarations see the same ambient vocabulary as the entry file.
-            verum_ast::prelude::inject_implicit_prelude_mount(&mut dependency);
-            imported.modules.push(dependency);
-        }
-        Ok(())
     }
 
     /// Extracts only the module-path segments of GLOB-form mounts.
@@ -11044,7 +10811,7 @@ impl VbcCodegen {
         //
         // A cog reaches a module by two routes — once as a project source
         // file, once as the target of a `mount` walked by
-        // `resolve_mounts_recursive` — and each route ran the collector,
+        // `visit_mounts` — and each route ran the collector,
         // so one `fn` was registered twice and MINTED A FRESH ID the
         // second time. The qualified-key rule then did exactly what it is
         // written to do: `<module>.<name>` was already held by a local
