@@ -5,6 +5,20 @@ pub fn module() -> verum_vbc::VbcModule {
     compile(include_str!("context_slots.vr"), &[])
 }
 
+#[allow(dead_code)]
+pub fn replaced_provider() -> verum_vbc::VbcModule {
+    let test = include_str!("context_slots.vr").replace(
+        "Maybe.Some(provider) => ctx_set(typed, provider),",
+        "Maybe.Some(_) => {
+            let mut other = Reading { value: 43 };
+            ctx_set(typed, unsafe { &mut other.value as &unsafe Byte });
+            return observe();
+        },",
+    );
+    assert_ne!(test, include_str!("context_slots.vr"));
+    compile(&test, &[])
+}
+
 pub fn forked_module() -> verum_vbc::VbcModule {
     compile(include_str!("context_forked.vr"), &[("async/executor.vr", "with_forked_env")])
 }
@@ -30,10 +44,37 @@ fn compile(program: &str, providers: &[(&str, &str)]) -> verum_vbc::VbcModule {
         .enumerate()
         .map(|(index, (path, names))| selected_stdlib::source_unit(path, names, index))
         .collect();
+    let first = units.last().unwrap().items.len();
     for (index, source) in [include_str!("context_slot_io.vr"), program].into_iter().enumerate() {
         let file = FileId::new((units.len() + index + 1) as u32);
         let test = FastParser::new().parse_module_str(source, file).unwrap();
         units.last_mut().unwrap().items.extend(test.items);
+    }
+    let structural = units.last().unwrap().items.iter().any(|item| {
+        matches!(item.kind, verum_ast::ItemKind::Context(_))
+    });
+    if structural {
+        // Give the checker the selected facade declarations, without
+        // importing the complete prelude of unrelated core modules.
+        use verum_ast::ItemKind;
+        let mut declarations = units.last().unwrap().clone();
+        declarations.items.clear();
+        for source in &units {
+            declarations.items.extend(source.items.iter().filter(|item| {
+                matches!(item.kind, ItemKind::Type(_) | ItemKind::Const(_) | ItemKind::Function(_)
+                    | ItemKind::Context(_) | ItemKind::Impl(_))
+            }).cloned());
+        }
+        let mut checker = verum_types::infer::TypeChecker::new();
+        checker.set_current_module_path("core.sys.common");
+        checker.register_primitives();
+        let errors = checker.prepare_module_declarations(&declarations);
+        assert!(errors.is_empty(), "{errors:?}");
+        let unit = units.last_mut().unwrap();
+        for item in unit.items.iter().skip(first) {
+            checker.check_item(item).unwrap();
+        }
+        checker.commit_resolved_call_targets(unit);
     }
     let sources: verum_common::List<_> = units.iter().collect();
     let mut generator = VbcCodegen::new();

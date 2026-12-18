@@ -1,6 +1,6 @@
 context Counter { fn number() -> Int; }
 type Reading is { value: Int };
-implement Counter for Reading { fn number(&self) -> Int { self.value } }
+implement Reading { fn number(&self) -> Int { self.value } }
 fn observe() -> Int using [Counter] { Counter.number() }
 
 fn use_context_pointer() -> Int {

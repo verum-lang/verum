@@ -118,13 +118,6 @@ impl VbcCodegen {
     ) -> CodegenResult<Instruction> {
         let owner = self.declared_context_owner(name)?;
         let ctx_type = self.intern_string(&owner);
-        let Some(selected) = &value.selected else {
-            return Ok(Instruction::CtxProvide {
-                ctx_type,
-                value: register,
-                body_offset: 0,
-            });
-        };
         let invalid = |reason: &str| {
             CodegenError::with_span(
                 CodegenErrorKind::InvalidSourceSignature(format!(
@@ -133,9 +126,25 @@ impl VbcCodegen {
                 value.span,
             )
         };
-        if selected.context.as_str() != owner
-            || self.structural_context_interface(&owner)?.is_none()
-        {
+        let interface = self.structural_context_interface(&owner)?;
+        let Some(selected) = &value.selected else {
+            // Raw value contexts have no dispatch table. The checker
+            // must resolve every method-bearing structural provider
+            // before we can emit a usable binding, even in an inner scope.
+            if interface
+                .and_then(|id| self.type_by_id(id))
+                .and_then(|descriptor| descriptor.structural_context_methods.as_ref())
+                .is_some_and(|methods| !methods.is_empty())
+            {
+                return Err(invalid("missing checked method selection"));
+            }
+            return Ok(Instruction::CtxProvide {
+                ctx_type,
+                value: register,
+                body_offset: 0,
+            });
+        };
+        if selected.context.as_str() != owner || interface.is_none() {
             return Err(invalid("checked context declaration is missing"));
         }
         let receiver = self

@@ -184,3 +184,36 @@ fn register_bounds_and_operand_count_are_checked_before_execution() {
         assert!(error.to_lowercase().contains(expected), "{error}");
     }
 }
+
+#[test]
+fn unchecked_method_providers_are_rejected_at_provision() {
+    use verum_fast_parser::Parser;
+    use verum_vbc::codegen::VbcCodegen;
+    for binding in [
+        "provide Count = Reading { value: 11 }; 0",
+        "provide Count = Reading { value: 11 } in { 0 }",
+    ] {
+        let source = format!(
+            "context Count {{ fn read() -> Int; }}
+             type Reading is {{ value: Int }};
+             implement Reading {{ fn read(&self) -> Int {{ self.value }} }}
+             fn probe() -> Int {{ {binding} }}"
+        );
+        let ast = Parser::new(&source).parse_module().unwrap();
+        let error = VbcCodegen::new().compile_module(&ast).unwrap_err();
+        assert!(error.to_string().contains("missing checked method selection"), "{error}");
+    }
+}
+
+#[test]
+fn replacing_a_visible_context_pointer_cannot_transfer_its_methods() {
+    let module = fixture::replaced_provider();
+    let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+    let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+    for image in [module, wire] {
+        let entry = image.find_function_by_name("core.sys.common.main").unwrap();
+        let mut vm = verum_vbc::interpreter::Interpreter::try_new_validated(image.into()).unwrap();
+        let error = vm.execute_function(entry).unwrap_err();
+        assert!(error.to_string().contains("lacks its checked method table"), "{error}");
+    }
+}
