@@ -397,8 +397,10 @@ fn nul_terminate(t: &Text) -> List<Byte> {
 // WaitForMultipleObjects across the per-directory event handles.
 
 @cfg(target_os = "windows")
+mount core.sys.windows.ntdll.Handle;
+@cfg(target_os = "windows")
 mount core.sys.windows.kernel32.{
-    Handle, SecurityAttributes, Overlapped,
+    SecurityAttributes, Overlapped,
     CreateFileA, CloseHandle, ReadDirectoryChangesW, GetOverlappedResult,
     WaitForMultipleObjects, GetLastError,
     FILE_FLAG_BACKUP_SEMANTICS,

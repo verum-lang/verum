@@ -209,3 +209,82 @@ fn actual_watcher_source_selects_exactly_one_available_backend() {
         assert_eq!(backends, vec![expected], "{triple}");
     }
 }
+
+#[test]
+fn windows_watch_handle_belongs_to_its_defining_module() {
+    use verum_vbc::types::TypeRef;
+
+    // Retain all fields of the selected watcher record and the real mounts.
+    let nominal = |path: &str, name: &str| {
+        let mut module = parse(path);
+        module.items.retain(|item| match &item.kind {
+            ItemKind::Module(_) => true,
+            ItemKind::Type(ty) => ty.name.as_str() == name,
+            _ => false,
+        });
+        module
+    };
+    let handle = nominal("core/sys/windows/ntdll.vr", "Handle");
+    let list = nominal("core/collections/list.vr", "List");
+    let text = nominal("core/text/text.vr", "Text");
+    let mut kernel32 = parse("core/sys/windows/kernel32.vr");
+    kernel32
+        .items
+        .retain(|item| matches!(item.kind, ItemKind::Module(_) | ItemKind::Mount(_)));
+    let decoy = Parser::new("module fixture.foreign; public type Handle is (Bool);")
+        .parse_module()
+        .unwrap();
+    let collect = |source: &str| {
+        let mut watcher = Parser::new(source).parse_module().unwrap();
+        watcher.items.retain(|item| match &item.kind {
+            ItemKind::Module(_) | ItemKind::Mount(_) => true,
+            ItemKind::Type(ty) => ty.name.as_str() == "RdcwWatch",
+            _ => false,
+        });
+        VbcCodegen::with_config(
+            CodegenConfig::new("core")
+                .with_target(TargetConfig::for_target("x86_64-pc-windows-msvc")),
+        )
+        .collect_owned_declaration_interface(&[
+            ("fixture", &decoy),
+            ("core.sys.windows", &handle),
+            ("core.sys.windows", &kernel32),
+            ("core.collections", &list),
+            ("core.text", &text),
+            ("core.sys", &watcher),
+        ])
+    };
+    let source = include_str!("../../../core/sys/fs_watch.vr");
+    let module = collect(source).unwrap();
+    let wire = verum_vbc::serialize::serialize_module(&module).unwrap();
+    let decoded = verum_vbc::deserialize::deserialize_module(&wire).unwrap();
+    for image in [module, decoded] {
+        let declared = |owner: &str, name: &str| {
+            image
+                .types
+                .iter()
+                .find(|ty| {
+                    ty.origin_module.and_then(|id| image.get_string(id)) == Some(owner)
+                        && image.get_string(ty.name) == Some(name)
+                })
+                .unwrap()
+        };
+        let field = declared("core.sys.fs_watch", "RdcwWatch")
+            .fields
+            .iter()
+            .find(|field| image.get_string(field.name) == Some("handle"))
+            .unwrap();
+        let expected = declared("core.sys.windows.ntdll", "Handle");
+        assert_eq!(field.declaration_type, Some(TypeRef::Concrete(expected.id)));
+        assert_ne!(expected.id, declared("fixture.foreign", "Handle").id);
+    }
+    let private = source.replace(
+        "mount core.sys.windows.ntdll.Handle;",
+        "mount core.sys.windows.kernel32.Handle;",
+    );
+    let error = collect(&private).unwrap_err().to_string();
+    assert!(
+        error.contains("Handle") && error.contains("core.sys.fs_watch"),
+        "{error}"
+    );
+}
