@@ -14,6 +14,8 @@ use verum_vbc::{
 
 #[path = "core_metadata_scalar_sum.rs"]
 mod scalar_sum;
+#[path = "core_metadata_record.rs"]
+mod record;
 
 // The archive's exact-name resolution also handles pre-registered
 // imports. Never apply its suffix fallback to synchrony. A missing,
@@ -348,7 +350,8 @@ impl ArchiveSynchrony {
             let edges = || {
                 let (signature, body) = executable_body(module, f)?;
                 let mut calls = List::new();
-                for instruction in &body {
+                let prefix = record::checked_prefix(module, f, &body)?;
+                for instruction in body.iter().skip(prefix) {
                     if let Instruction::Call { func_id, args, .. } = instruction {
                         let target =
                             direct_target(module, &externals, *func_id, usize::from(args.count))?;
@@ -452,6 +455,9 @@ fn local_instruction(module: &VbcModule, instruction: &Instruction) -> bool {
         | LoadUnit { .. }
         | ChkRef { .. }
         | Deref { .. }
+        // Ref obtains a CBGR ticket or a native address. Dereference,
+        // calls through it and retirement are checked separately.
+        | Ref { .. }
         | GetF { .. }
         | IsVar { .. }
         | Mov { .. }
@@ -546,7 +552,13 @@ fn immediate_storage(module: &VbcModule, ty: &TypeRef) -> bool {
     {
         return true;
     }
-    let Ok(DropPlan::Sum { owner, variants }) = drop_plan::build(module, ty) else {
+    let Ok(plan) = drop_plan::build(module, ty) else {
+        return false;
+    };
+    if matches!(plan, DropPlan::Record { .. }) {
+        return record::local_cleanup(module, ty, &plan);
+    }
+    let DropPlan::Sum { owner, variants } = plan else {
         return false;
     };
     module.get_type(owner).is_some_and(|declaration| {

@@ -432,3 +432,179 @@ fn archived_text_copy_and_literal_do_not_prove_callback_dispatch() {
         }
     }
 }
+
+#[test]
+fn synchronous_record_construction_keeps_borrow_call_and_cleanup_obligations() {
+    use verum_types::core_metadata::ArchiveSynchrony;
+    use verum_vbc::{
+        Instruction, TypeId, TypeRef,
+        bytecode::{decode_instructions, encode_instructions},
+    };
+
+    let provider = r#"
+        module archive.equalities;
+        public type Notice is { message: Text, line: Int };
+        public fn line_of(info: &Notice) -> Int { info.line }
+        public fn inspect(message: Text, line: Int) -> Int {
+            let info = Notice { message: message, line: line };
+            line_of(&info)
+        }
+        public fn dispatch(callback: fn() -> Int) -> Int { callback() }
+    "#;
+    let module = produce(provider, false);
+    let mut metadata = publish(&module).unwrap();
+    let id = module
+        .find_function_by_name("archive.equalities.inspect")
+        .unwrap();
+    let read = module
+        .find_function_by_name("archive.equalities.line_of")
+        .unwrap();
+    let indirect = module
+        .find_function_by_name("archive.equalities.dispatch")
+        .unwrap();
+    let callable = module.get_function(indirect).unwrap().params[0]
+        .type_ref
+        .clone();
+    assert!(matches!(callable, TypeRef::Function { .. }));
+    let site = |id| {
+        let span = module
+            .get_function(id)
+            .unwrap()
+            .source_signature
+            .as_ref()
+            .unwrap()
+            .span;
+        (
+            verum_common::Text::from("archive.equalities"),
+            span.file_id.raw(),
+            span.start,
+            span.end,
+        )
+    };
+    let f = module.get_function(id).unwrap();
+    let code = decode_instructions(
+        &module.bytecode[f.bytecode_offset as usize..][..f.bytecode_length as usize],
+    )
+    .unwrap();
+    let record = code
+        .iter()
+        .find_map(|op| match op {
+            Instruction::New { type_id, .. } => Some(TypeId(*type_id)),
+            _ => None,
+        })
+        .expect("record allocation");
+    let position = |predicate: fn(&Instruction) -> bool| code.iter().position(predicate).unwrap();
+    let copy = position(|op| matches!(op, Instruction::CloneTyped { .. }));
+    let init = position(|op| matches!(op, Instruction::SetF { .. }));
+    let handler = position(|op| matches!(op, Instruction::TryBegin { .. }));
+    let call = position(|op| matches!(op, Instruction::Call { .. }));
+    let cleanup = code
+        .iter()
+        .position(|op| {
+            matches!(
+                op, Instruction::DropTyped { type_ref: TypeRef::Concrete(t), .. } if *t == record
+            )
+        })
+        .expect("record cleanup");
+    assert!(code.iter().any(|op| matches!(op, Instruction::Ref { .. })));
+    for mutation in [
+        "none",
+        "field",
+        "receiver",
+        "size",
+        "opaque_field",
+        "bad_target",
+        "absent_decl",
+        "custom_drop",
+        "unknown_capture",
+        "no_inputs",
+        "interrupted",
+        "stale_copy",
+        "unknown_call",
+        "suspending_call",
+        "indirect",
+    ] {
+        let mut m = module.clone();
+        let mut changed = code.clone();
+        let descriptor = m.types.iter_mut().find(|ty| ty.id == record).unwrap();
+        match mutation {
+            "field" => {
+                let Instruction::SetF { field_idx, .. } = &mut changed[init] else {
+                    unreachable!()
+                };
+                *field_idx = 1;
+            }
+            "receiver" => {
+                let Instruction::SetF { obj, .. } = &mut changed[init] else {
+                    unreachable!()
+                };
+                obj.0 = 0;
+            }
+            "size" => {
+                let alloc = position(|op| matches!(op, Instruction::New { .. }));
+                let Instruction::New { field_count, .. } = &mut changed[alloc] else {
+                    unreachable!()
+                };
+                *field_count += 1;
+            }
+            "opaque_field" => {
+                descriptor.fields[0].type_ref = callable.clone();
+                descriptor.fields[0].declaration_type = Some(callable.clone());
+            }
+            "absent_decl" => descriptor.fields[0].declaration_type = None,
+            "custom_drop" => descriptor.drop_fn = Some(read.0),
+            "unknown_capture" => {
+                let Instruction::DropTyped { type_ref, .. } = &mut changed[cleanup] else {
+                    unreachable!()
+                };
+                *type_ref = callable.clone();
+            }
+            "no_inputs" => m.get_function_mut(id).unwrap().semantic_params = None,
+            "interrupted" | "bad_target" => {
+                let Instruction::TryBegin { handler_offset } = &mut changed[handler] else {
+                    unreachable!()
+                };
+                *handler_offset = if mutation == "interrupted" {
+                    0
+                } else {
+                    i32::MAX
+                };
+            }
+            "stale_copy" => {
+                let Instruction::CloneTyped { src, .. } = &mut changed[copy] else {
+                    unreachable!()
+                };
+                src.0 = 1;
+            }
+            "suspending_call" => m.get_function_mut(read).unwrap().properties |= PropertySet::ASYNC,
+            "unknown_call" | "indirect" => {
+                let Instruction::Call { func_id, .. } = &mut changed[call] else {
+                    unreachable!()
+                };
+                *func_id = if mutation == "indirect" {
+                    indirect.0
+                } else {
+                    u32::MAX
+                };
+            }
+            "none" => {}
+            _ => unreachable!(),
+        }
+        let offset = m.bytecode.len();
+        encode_instructions(&changed, &mut m.bytecode);
+        let length = m.bytecode.len() - offset;
+        let f = m.get_function_mut(id).unwrap();
+        f.bytecode_offset = offset as u32;
+        f.bytecode_length = length as u32;
+        f.instructions = None;
+        let mut graph = ArchiveSynchrony::default();
+        graph.observe(&m);
+        graph.publish(&mut metadata);
+        assert_eq!(
+            metadata.synchronous_bodies.contains_key(&site(id)),
+            mutation == "none",
+            "{mutation}"
+        );
+        assert!(!metadata.synchronous_bodies.contains_key(&site(indirect)));
+    }
+}
