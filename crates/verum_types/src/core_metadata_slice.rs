@@ -189,7 +189,7 @@ pub(super) fn selected(
                 || f.semantic_return != Some(TypeRef::Concrete(TypeId::U64))
                 || module.get_string(f.name)? != format!("{owner}.{}", source.name.name)
                 || *sub_op != CbgrSubOpcode::SliceLen.to_byte()
-                || !super::local_slice_query(f.register_count, query)
+                || !super::local_register_query(f.register_count, query)
                 || src.0 == 0
                 || dst.0 == 0
                 || dst != value

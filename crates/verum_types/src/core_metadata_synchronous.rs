@@ -8,7 +8,7 @@ use verum_vbc::{
     FunctionId, Instruction, TypeRef, VbcModule,
     bytecode::decode_instructions,
     drop_plan::{self, DropPlan},
-    instruction::{AtomicRmwOp, CbgrSubOpcode, SyncSubOpcode, SysSubOpcode, SystemSubOpcode},
+    instruction::{AtomicRmwOp, CbgrSubOpcode, MemSubOpcode, SyncSubOpcode, SysSubOpcode, SystemSubOpcode},
     types::PropertySet,
 };
 
@@ -389,7 +389,7 @@ impl ArchiveSynchrony {
                         let target = direct_target(module, &externals, *func_id, 1)?;
                         calls.push((Text::from(target), 1));
                     } else if !local_instruction(module, instruction)
-                        && !local_slice_query(f.register_count, instruction)
+                        && !local_register_query(f.register_count, instruction)
                     {
                         storage::collect(module, f.register_count, instruction, &mut storage)?;
                     }
@@ -493,19 +493,25 @@ impl ArchiveSynchrony {
     }
 }
 
-/// These operations read the stored slice pointer or length directly in
-/// both execution tiers. Neither can dispatch to a user method. This says
-/// nothing about a following method, foreign call, or payload destructor.
-fn local_slice_query(register_count: u16, instruction: &Instruction) -> bool {
-    let Instruction::CbgrExtended { sub_op, operands } = instruction else {
-        return false;
+/// Both tiers read the two registers locally. A pointer null test never
+/// calls a method on the pointee. Only these exact queries are covered,
+/// independently of subsequent calls, writes and destructor dispatch.
+fn local_register_query(register_count: u16, instruction: &Instruction) -> bool {
+    let operands = match instruction {
+        Instruction::CbgrExtended { sub_op, operands }
+            if matches!(
+                CbgrSubOpcode::from_byte(*sub_op),
+                Some(CbgrSubOpcode::Unslice | CbgrSubOpcode::SliceLen)
+            ) => operands,
+        Instruction::MemExtended { sub_op, operands }
+            if MemSubOpcode::from_byte(*sub_op) == Some(MemSubOpcode::PtrIsNull) => operands,
+        Instruction::SysExtended { sub_op, operands }
+            if matches!(
+                SysSubOpcode::from_byte(*sub_op),
+                Some(SysSubOpcode::ContextSlotGetPointer | SysSubOpcode::ContextSlotPresent)
+            ) => operands,
+        _ => return false,
     };
-    if !matches!(
-        CbgrSubOpcode::from_byte(*sub_op),
-        Some(CbgrSubOpcode::Unslice | CbgrSubOpcode::SliceLen)
-    ) {
-        return false;
-    }
     let mut cursor = 0;
     for _ in 0..2 {
         let start = cursor;
@@ -588,11 +594,6 @@ fn local_instruction(module: &VbcModule, instruction: &Instruction) -> bool {
         ),
         FfiExtended { sub_op, operands } => {
             *sub_op == SystemSubOpcode::StructFieldAddr as u8 && operands.len() == 5
-        }
-        SysExtended { sub_op, operands } => {
-            matches!(SysSubOpcode::from_byte(*sub_op),
-                Some(SysSubOpcode::ContextSlotGetPointer | SysSubOpcode::ContextSlotPresent))
-                && operands.len() == 2
         }
         SyncExtended { sub_op, operands } => {
             *sub_op == SyncSubOpcode::AtomicRmw as u8

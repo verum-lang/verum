@@ -766,3 +766,110 @@ fn transparent_copy_and_structural_sum_cleanup_require_the_declared_owners() {
         );
     }
 }
+
+#[test]
+fn scope_presence_proves_only_the_actual_null_test_and_checked_slot_read() {
+    use verum_types::core_metadata::ArchiveSynchrony;
+    use verum_vbc::{
+        Instruction,
+        bytecode::{decode_instructions, encode_instructions},
+        instruction::{MemSubOpcode, SysSubOpcode},
+    };
+
+    let module = produce(
+        r#"
+        module archive.equalities;
+        @intrinsic("ctx_slot_get_pointer")
+        fn read_slot(slot: Int) -> &unsafe Byte;
+        public fn present(slot: Int) -> Bool {
+            let pointer = read_slot(slot);
+            !pointer.is_null()
+        }
+        public fn initialized() -> Bool { present(12) }
+        "#,
+        false,
+    );
+    let mut metadata = publish(&module).unwrap();
+    let client = r#"
+        module archive.client;
+        mount archive.equalities.initialized;
+        fn observe() -> Bool { initialized() }
+        fn use_scope() { let check: fn() -> Bool = observe; }
+    "#;
+    let id = module
+        .find_function_by_name("archive.equalities.present")
+        .unwrap();
+    let f = module.get_function(id).unwrap();
+    let start = f.bytecode_offset as usize;
+    let ops =
+        decode_instructions(&module.bytecode[start..start + f.bytecode_length as usize]).unwrap();
+    let limit = u8::try_from(f.register_count).unwrap();
+    assert!(limit < 128);
+    let mut check = |ops: &[Instruction], expect_sync: bool| {
+        let mut changed = module.clone();
+        let offset = changed.bytecode.len() as u32;
+        encode_instructions(ops, &mut changed.bytecode);
+        let length = changed.bytecode.len() as u32 - offset;
+        let function = changed.get_function_mut(id).unwrap();
+        function.bytecode_offset = offset;
+        function.bytecode_length = length;
+        function.instructions = None;
+        let mut graph = ArchiveSynchrony::default();
+        graph.observe(&changed);
+        graph.publish(&mut metadata);
+        for eager in [false, true] {
+            let errors = consumer_errors(&metadata, client, eager);
+            if expect_sync {
+                assert!(errors.is_empty(), "{errors:?}");
+            } else {
+                assert!(
+                    errors.iter().any(|error| error.starts_with("E400")),
+                    "{errors:?}"
+                );
+            }
+        }
+    };
+    check(&ops, true);
+    for is_slot in [true, false] {
+        let at = ops
+            .iter()
+            .position(|op| match op {
+                Instruction::SysExtended { sub_op, .. } if is_slot => {
+                    *sub_op == SysSubOpcode::ContextSlotGetPointer as u8
+                }
+                Instruction::MemExtended { sub_op, .. } if !is_slot => {
+                    *sub_op == MemSubOpcode::PtrIsNull as u8
+                }
+                _ => false,
+            })
+            .expect("source must exercise both operations");
+        let mut different = ops.clone();
+        match &mut different[at] {
+            Instruction::SysExtended { sub_op, .. } => {
+                *sub_op = SysSubOpcode::ContextSlotClear as u8
+            }
+            Instruction::MemExtended { sub_op, .. } => *sub_op = MemSubOpcode::DerefRaw as u8,
+            _ => unreachable!(),
+        }
+        check(&different, false);
+        for bytes in [
+            &[0][..],
+            &[0, 0, 0],
+            &[limit, 0],
+            &[0, limit],
+            &[0, 0x80],
+            &[0x80, 0, 0],
+        ] {
+            let mut malformed = ops.clone();
+            match &mut malformed[at] {
+                Instruction::SysExtended { operands, .. }
+                | Instruction::MemExtended { operands, .. } => {
+                    operands.clear();
+                    operands.extend_from_slice(bytes);
+                }
+                _ => unreachable!(),
+            }
+            check(&malformed, false);
+        }
+    }
+}
