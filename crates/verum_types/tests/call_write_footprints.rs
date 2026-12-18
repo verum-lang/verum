@@ -613,15 +613,64 @@ fn a_nominal_value_with_cleanup_is_not_a_primitive_scalar_write() {
         declaration,
         "fn preserve(input:&Int)->Cell { let mut cell=Cell{pointer:input,value:0}; let mut other=Cell{pointer:input,value:0}; {let local=4;let guard=Deferred{target:&mut cell,source:&local};update(&mut other,guard);} cell }",
     );
-    // The guard keeps its exclusive loan of cell through the unknown cleanup
-    // call. Reading cell is rejected at that borrow boundary, before a payload
-    // lifetime could be reused. Do not require the later E312 diagnostic.
+    // The call receives &mut other. The short loan could reach cell
+    // through the owned guard's cleanup even though update writes a scalar.
+    assert_eq!(found.len(), 1, "{found:?}");
     assert!(
-        found
-            .iter()
-            .any(|e| e.contains("cannot borrow `cell`") && e.contains("conflicting borrows")),
+        found[0].contains("`local` does not live long enough"),
         "{found:?}"
     );
+
+    // A second exclusive loan of the actual target is a different error,
+    // even when the source outlives the guard.
+    let conflict = errors(
+        declaration,
+        "fn conflict(input:&Int) { let mut cell=Cell{pointer:input,value:0};
+            let guard=Deferred{target:&mut cell,source:input}; update(&mut cell,guard); }",
+    );
+    assert!(conflict.iter().any(|e| e.contains("cannot borrow `cell`")
+        && e.contains("conflicting borrows")), "{conflict:?}");
+    let valid = errors(
+        declaration,
+        "fn valid(input:&Int) { let mut cell=Cell{pointer:input,value:0};
+            let mut other=Cell{pointer:input,value:0};
+            let guard=Deferred{target:&mut cell,source:input}; update(&mut other,guard); }",
+    );
+    assert!(valid.is_empty(), "{valid:?}");
+}
+
+#[test]
+fn implicit_cleanup_cannot_retain_a_short_field_loan_through_a_sibling() {
+    let layout = "type affine Deferred is {target:&mut Cell,source:&Int};";
+    let declared = format!(
+        "type Drop is protocol {{ fn drop(&mut self); }}; {layout}
+         implement Drop for Deferred {{ fn drop(&mut self) {{self.target.pointer=self.source;}} }}"
+    );
+    let body = "fn preserve(input:&Int)->Cell {
+        let mut cell=Cell{pointer:input,value:0};
+        {let local=4; let guard=Deferred{target:&mut cell,source:&local};}
+        cell
+    }";
+    for source in [body.to_owned(), body.replace("target:&mut cell,source:&local", "source:&local,target:&mut cell")] {
+        let found = errors(&declared, &source);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].contains("`local` does not live long enough"), "{found:?}");
+    }
+    let plain = errors(layout, body);
+    assert!(plain.is_empty(), "{plain:?}");
+    let valid = errors(&declared, &body.replace("source:&local", "source:input"));
+    assert!(valid.is_empty(), "{valid:?}");
+    let scalar = errors(
+        "type Drop is protocol { fn drop(&mut self); };
+         type affine Counter is {target:&mut Int,source:&Int};
+         implement Drop for Counter { fn drop(&mut self) {*self.target=*self.source;} }",
+        "fn valid()->Int {
+            let mut n=4;
+            {let local=2; let guard=Counter{target:&mut n,source:&local};}
+            n
+        }",
+    );
+    assert!(scalar.is_empty(), "{scalar:?}");
 }
 
 #[test]

@@ -113,7 +113,7 @@ impl TypeChecker {
         };
         let evaluate = |checker: &mut Self| checker.with_call_place_types(expr, args, |checker| {
             let result = infer(checker)?;
-            checker.observe_aggregate_result_origins(expr, &result.ty);
+            checker.observe_aggregate_result_origins(expr, &result.ty)?;
             Ok(result)
         });
         // These operations can skip, repeat or defer evaluation of a child.

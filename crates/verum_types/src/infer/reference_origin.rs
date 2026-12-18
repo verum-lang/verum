@@ -1581,10 +1581,12 @@ impl TypeChecker {
 
     /// Aggregate fields are evaluated individually, before later fields can
     /// replace the places from which earlier field values were copied.
-    pub(super) fn observe_aggregate_result_origins(&mut self, value: &Expr, ty: &Type) {
+    pub(super) fn observe_aggregate_result_origins(&mut self, value: &Expr, ty: &Type) -> crate::Result<()> {
         let mut origins = List::new();
-        let mut complete = false;
+        let mut complete;
         let mut field_origins = None;
+        let mut cleanup_targets = List::new();
+        let mut opaque_cleanup = false;
         match &unparen(value).kind {
             ExprKind::Tuple(values) | ExprKind::Array(verum_ast::ArrayExpr::List(values)) => {
                 complete = true;
@@ -1602,6 +1604,13 @@ impl TypeChecker {
                 if !fields.is_empty() && base.is_none() && self.carries_stored_loan(ty) {
                     field_origins = Some(RecordFieldOrigins::new());
                 }
+                // A selected destructor may copy a sibling loan into a
+                // writable referent even without an explicit call. Resolve
+                // destinations by field declaration, never by origin order.
+                let cleanup = self.may_store_writable_reference(ty)
+                    && !self.write_value_has_no_selected_drop(ty, value.span);
+                let declarations = cleanup.then(|| self.extract_record_fields(ty)).transpose()?;
+                opaque_cleanup = cleanup && base.is_some();
                 for field in fields {
                     let retained = if let Some(value) = &field.value {
                         complete &= self.operand_has_complete_payload(value);
@@ -1615,8 +1624,22 @@ impl TypeChecker {
                         known.clone()
                     } else {
                         self.record_evaluated_origins(value.span, None);
-                        return;
+                        return Ok(());
                     };
+                    if let Some(declarations) = &declarations
+                        && let Some(declared) = declarations.get(&field.name.name)
+                        && self.may_store_writable_reference(declared)
+                    {
+                        let head = self.place_reference_head(declared, field.span)?;
+                        if let Some((inner, writable, _)) = head.reference_parts() {
+                            if writable && self.carries_stored_loan(inner) {
+                                opaque_cleanup |= retained.is_empty();
+                                cleanup_targets.extend(retained.iter().cloned());
+                            }
+                        } else {
+                            opaque_cleanup = true;
+                        }
+                    }
                     for origin in &retained {
                         if !origins.contains(origin) { origins.push(origin.clone()); }
                     }
@@ -1630,11 +1653,25 @@ impl TypeChecker {
                     self.collect_evaluated_operand_origins(base, &mut origins);
                 }
             }
-            _ => return,
+            _ => return Ok(()),
         }
         if !self.carries_stored_loan(ty) { origins.clear(); }
         let fields = field_origins.filter(|_| complete && !origins.is_empty());
+        if !opaque_cleanup && complete {
+            for target in &cleanup_targets {
+                let incoming = origins.iter()
+                    .filter(|origin| *origin != target)
+                    .cloned().collect::<List<_>>();
+                self.retain_addressed_store(
+                    Some(List::from_single(target.clone())), None, &incoming, true, value.span,
+                )?;
+            }
+        }
         self.record_payload_fields(value.span, Some(origins), complete, fields);
+        if opaque_cleanup || (!complete && !cleanup_targets.is_empty()) {
+            self.retain_element_cleanup_writes(value, ty)?;
+        }
+        Ok(())
     }
 
     /// Recognize a checked move closure whose entire body reads one immutable
@@ -4315,6 +4352,24 @@ impl TypeChecker {
     /// The caller may lend a closure its mutable slot even when the slot's
     /// declared payload cannot store any loans. Check the original binding,
     /// since a later operand can shadow its name before call checking.
+    /// A record may carry both a writable loan and a shared scalar input.
+    /// The latter remains a source for every possible write, but its own
+    /// referent cannot store any loan. A shadowed name is insufficient.
+    fn shared_scalar_input(&mut self, origin: &RecordReceiver) -> bool {
+        if !origin.fields.is_empty() || !self.ctx.env.is_incoming_referent(origin.binding) {
+            return false;
+        }
+        let Some(name) = self.ctx.env.record_storage_name(origin.binding) else { return false };
+        if self.ctx.env.record_source(&name, false).as_ref() != Some(origin) {
+            return false;
+        }
+        self.ctx.env.lookup(&name).is_some_and(|scheme| {
+            scheme.ty.reference_parts().is_some_and(|(inner, mutable, _)| {
+                !mutable && self.forwarding_scalar(inner)
+            })
+        })
+    }
+
     fn capture_slot_cannot_retain_loan(&mut self, origin: &RecordReceiver) -> bool {
         if !origin.fields.is_empty() { return false; }
         let Some(name) = self.ctx.env.record_storage_name(origin.binding) else { return false };
@@ -4651,6 +4706,7 @@ impl TypeChecker {
                     && matches!(&unparen(argument).kind, ExprKind::Closure { async_: false, contexts, .. } if contexts.is_empty());
                 for origin in origins {
                     if direct_closure && self.capture_slot_cannot_retain_loan(&origin) { continue; }
+                    if writes_through_value && self.shared_scalar_input(&origin) { continue; }
                     let exact = inline.as_ref() == Some(&origin);
                     if exact && let Some(fields) = fields {
                         for field in fields {
