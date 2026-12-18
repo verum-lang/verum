@@ -608,3 +608,161 @@ fn synchronous_record_construction_keeps_borrow_call_and_cleanup_obligations() {
         assert!(!metadata.synchronous_bodies.contains_key(&site(indirect)));
     }
 }
+
+#[test]
+fn transparent_copy_and_structural_sum_cleanup_require_the_declared_owners() {
+    use verum_types::core_metadata::ArchiveSynchrony;
+    use verum_vbc::{
+        Instruction, TypeRef,
+        bytecode::{decode_instructions, encode_instructions},
+    };
+
+    let source = r#"
+        module archive.equalities;
+        public type Handle is (Int);
+        public type Problem is { code: Int, message: Text };
+        public type Reply<T, E> is Value(T) | Rejected(E);
+        public fn take_handle(handle: Handle) -> Int { 73 }
+        public fn inspect(handle: Handle, reply: Reply<Int, Problem>) -> Int {
+            let current: Handle = handle;
+            take_handle(current)
+        }
+        public fn invoke(hook: fn() -> Int) -> Int { hook() }
+    "#;
+    let module = produce(source, false);
+    let mut metadata = publish(&module).unwrap();
+    let id = module
+        .find_function_by_name("archive.equalities.inspect")
+        .unwrap();
+    let take = module
+        .find_function_by_name("archive.equalities.take_handle")
+        .unwrap();
+    let invoke = module
+        .find_function_by_name("archive.equalities.invoke")
+        .unwrap();
+    let callable = module.get_function(invoke).unwrap().params[0]
+        .type_ref
+        .clone();
+    assert!(matches!(callable, TypeRef::Function { .. }));
+    let f = module.get_function(id).unwrap();
+    let span = f.source_signature.as_ref().unwrap().span;
+    let key = (
+        verum_common::Text::from("archive.equalities"),
+        span.file_id.raw(),
+        span.start,
+        span.end,
+    );
+    let code = decode_instructions(
+        &module.bytecode[f.bytecode_offset as usize..][..f.bytecode_length as usize],
+    )
+    .unwrap();
+    let type_id = |name: &str| {
+        module
+            .types
+            .iter()
+            .find(|declaration| module.get_string(declaration.name) == Some(name))
+            .unwrap()
+            .id
+    };
+    let handle = type_id("Handle");
+    let reply = type_id("Reply");
+    let problem = type_id("Problem");
+    assert!(code.iter().any(|op| matches!(op, Instruction::CloneTyped { type_ref: TypeRef::Concrete(id), .. } if *id == handle)), "{code:?}");
+    assert!(code.iter().any(|op| matches!(op, Instruction::DropTyped { type_ref: TypeRef::Concrete(id), .. } if *id == handle)), "{code:?}");
+    let drop = code.iter().position(|op| matches!(op,
+        Instruction::DropTyped { type_ref: TypeRef::Instantiated { base, .. }, .. } if *base == reply
+    )).unwrap_or_else(|| panic!("expected structural cleanup: {code:?}"));
+    let call = code
+        .iter()
+        .position(|op| matches!(op, Instruction::Call { .. }))
+        .unwrap();
+    for mutation in [
+        "none",
+        "foreign_wrapper",
+        "custom_clone",
+        "missing_payload",
+        "unknown_wrapper",
+        "wrong_scalar",
+        "invalid_reg",
+        "foreign_sum",
+        "wrong_binder",
+        "foreign_record",
+        "custom_drop",
+        "absent_field",
+        "callable",
+        "open_type",
+        "async",
+        "unknown_call",
+    ] {
+        let mut m = module.clone();
+        let mut changed = code.clone();
+        let foreign = m.intern_string("another.owner");
+        let index = |id| module.type_index_by_id(id).unwrap();
+        match mutation {
+            "wrong_scalar" => {
+                let payload = &mut m.types[index(handle)].fields[0];
+                payload.type_ref = TypeRef::Concrete(verum_vbc::TypeId::BOOL);
+                payload.declaration_type = Some(payload.type_ref.clone());
+            }
+            "invalid_reg" => {
+                let op = changed.iter_mut().find(|op| matches!(op, Instruction::CloneTyped { type_ref: TypeRef::Concrete(id), .. } if *id == handle)).unwrap();
+                let Instruction::CloneTyped { src, .. } = op else {
+                    unreachable!()
+                };
+                src.0 = f.register_count;
+            }
+            "foreign_wrapper" => m.types[index(handle)].origin_module = Some(foreign),
+            "custom_clone" => m.types[index(handle)].clone_fn = Some(invoke.0),
+            "missing_payload" => m.types[index(handle)].fields[0].declaration_type = None,
+            "unknown_wrapper" => m.types[index(handle)].source_declaration = None,
+            "foreign_sum" => m.types[index(reply)].origin_module = Some(foreign),
+            "wrong_binder" => {
+                let field = &mut m.types[index(reply)].variants[1].fields[0];
+                let binder = module.types[index(reply)].type_params[0].id;
+                field.type_ref = TypeRef::Generic(binder);
+                field.declaration_type = Some(field.type_ref.clone());
+            }
+            "foreign_record" => m.types[index(problem)].origin_module = Some(foreign),
+            "custom_drop" => m.types[index(problem)].drop_fn = Some(invoke.0),
+            "absent_field" => m.types[index(problem)].fields[1].declaration_type = None,
+            "callable" | "open_type" => {
+                let Instruction::DropTyped {
+                    type_ref: TypeRef::Instantiated { args, .. },
+                    ..
+                } = &mut changed[drop]
+                else {
+                    unreachable!()
+                };
+                args[1] = if mutation == "callable" {
+                    callable.clone()
+                } else {
+                    TypeRef::Generic(module.types[index(reply)].type_params[1].id)
+                };
+            }
+            "async" => m.get_function_mut(take).unwrap().properties |= PropertySet::ASYNC,
+            "unknown_call" => {
+                let Instruction::Call { func_id, .. } = &mut changed[call] else {
+                    unreachable!()
+                };
+                *func_id = u32::MAX;
+            }
+            "none" => {}
+            _ => unreachable!(),
+        }
+        let start = m.bytecode.len();
+        encode_instructions(&changed, &mut m.bytecode);
+        let length = m.bytecode.len() - start;
+        let f = m.get_function_mut(id).unwrap();
+        f.bytecode_offset = start as u32;
+        f.bytecode_length = length as u32;
+        f.instructions = None;
+        let mut graph = ArchiveSynchrony::default();
+        graph.observe(&m);
+        graph.publish(&mut metadata);
+        assert_eq!(
+            metadata.synchronous_bodies.contains_key(&key),
+            mutation == "none",
+            "{mutation}"
+        );
+    }
+}

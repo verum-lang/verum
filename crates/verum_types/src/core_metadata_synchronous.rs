@@ -16,6 +16,8 @@ use verum_vbc::{
 mod scalar_sum;
 #[path = "core_metadata_record.rs"]
 mod record;
+#[path = "core_metadata_storage.rs"]
+mod storage;
 
 // The archive's exact-name resolution also handles pre-registered
 // imports. Never apply its suffix fallback to synchrony. A missing,
@@ -339,7 +341,13 @@ impl CoreMetadata {
 /// ambiguous. Cycles without independent evidence remain unproved.
 #[derive(Default)]
 pub struct ArchiveSynchrony {
-    definitions: Map<Text, Option<(FunctionDecl, List<(Text, usize)>)>>,
+    definitions: Map<Text, Option<Observed>>,
+}
+
+struct Observed {
+    source: FunctionDecl,
+    calls: List<(Text, usize)>,
+    storage: List<storage::Owner>,
 }
 
 impl ArchiveSynchrony {
@@ -356,6 +364,7 @@ impl ArchiveSynchrony {
             let edges = || {
                 let (signature, body) = executable_body(module, f)?;
                 let mut calls = List::new();
+                let mut storage = List::new();
                 let prefix = record::checked_prefix(module, f, &body)?;
                 for instruction in body.iter().skip(prefix) {
                     if let Instruction::Call { func_id, args, .. } = instruction {
@@ -363,10 +372,14 @@ impl ArchiveSynchrony {
                             direct_target(module, &externals, *func_id, usize::from(args.count))?;
                         calls.push((Text::from(target), usize::from(args.count)));
                     } else if !local_instruction(module, instruction) {
-                        return None;
+                        storage::collect(module, f.register_count, instruction, &mut storage)?;
                     }
                 }
-                Some((signature.clone(), calls))
+                Some(Observed {
+                    source: signature.clone(),
+                    calls,
+                    storage,
+                })
             };
             if self.definitions.insert(name.clone(), edges()).is_some() {
                 self.definitions.insert(name, None);
@@ -395,7 +408,11 @@ impl ArchiveSynchrony {
             }
         }
         for (name, entry) in &self.definitions {
-            let Some((source, calls)) = entry else {
+            let Some(Observed {
+                source,
+                calls,
+                storage,
+            }) = entry else {
                 continue;
             };
             let Some(declaration) = metadata.synchronous_definition(name) else {
@@ -404,6 +421,7 @@ impl ArchiveSynchrony {
             if *name != declaration.name
                 || declaration.source_signature.as_ref() != Some(source)
                 || descriptor_site(declaration).is_none_or(|key| conflicts.contains(&key))
+                || !storage.iter().all(|owner| owner.verified(metadata))
                 || calls.iter().any(|(target, arity)| {
                     metadata
                         .synchronous_definition(target)
@@ -583,5 +601,15 @@ fn immediate_storage(module: &VbcModule, ty: &TypeRef) -> bool {
             && variants
                 .iter()
                 .all(|(_, fields)| fields.iter().all(|field| matches!(field, DropPlan::Ignore)))
+            // A repeated or missing binder can hide a nontrivial actual
+            // argument behind a superficially empty plan. Require evidence
+            // for the complete instantiation before taking this shortcut.
+            && match ty {
+                TypeRef::Instantiated { args, .. } => args.iter().all(|arg| {
+                    drop_plan::has_trivial_cleanup(arg)
+                        || matches!(drop_plan::build(module, arg), Ok(DropPlan::Ignore))
+                }),
+                _ => true,
+            }
     })
 }
