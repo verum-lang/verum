@@ -1144,6 +1144,17 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
         if let Some(error) = &self.target_error {
             return Err(super::error::LlvmLoweringError::unsupported(error.clone()));
         }
+        // A validated wire module stores bodies as byte ranges. Resolve them
+        // before entry selection, direct-call traversal and closure discovery.
+        // Normal compiler output already has indexed instructions, so it
+        // borrows the input without copying or decoding any functions.
+        let prepared;
+        let vbc_module = if vbc_module.functions.iter().any(needs_wire_body) {
+            prepared = prepare_wire_bodies(vbc_module)?;
+            &prepared
+        } else {
+            vbc_module
+        };
         let entry_index = match vbc_module.entry_main_for(expected) {
             EntryMain::Unique { index } => Some(index),
             verdict if expected.is_some() => {
@@ -5897,3 +5908,35 @@ mod tests {
 #[cfg(test)]
 #[path = "../../tests/llvm/native_call_authority.rs"]
 mod native_call_authority_tests;
+
+fn needs_wire_body(function: &verum_vbc::module::FunctionDescriptor) -> bool {
+    function.bytecode_length != 0 && function.instructions.is_none()
+}
+
+fn prepare_wire_bodies(module: &VbcModule) -> Result<VbcModule> {
+    // Direct users of the lowerer may also supply structurally decoded
+    // modules. Validate executable references and branch boundaries while
+    // the displacements are still in bytes, before changing any LLVM state.
+    verum_vbc::validate::validate_module(module).map_err(|error| {
+        LlvmLoweringError::VerificationFailed(format!("Invalid VBC before native lowering: {error}").into())
+    })?;
+    let mut prepared = module.clone();
+    for function in &mut prepared.functions {
+        if !needs_wire_body(function) {
+            continue;
+        }
+        let bytes = module.bytecode.get(function.bytecode_offset as usize..)
+            .and_then(|tail| tail.get(..function.bytecode_length as usize))
+            .ok_or_else(|| LlvmLoweringError::VerificationFailed(
+                format!("Invalid VBC body range for function {}", function.id.0).into(),
+            ))?;
+        let mut body = verum_vbc::bytecode::decode_instructions(bytes).map_err(|error| {
+            LlvmLoweringError::VerificationFailed(
+                format!("Invalid VBC body for function {}: {error}", function.id.0).into(),
+            )
+        })?;
+        verum_vbc::bytecode::jump_offsets_to_instr_indices(&mut body);
+        function.instructions = Some(body);
+    }
+    Ok(prepared)
+}
