@@ -4342,9 +4342,9 @@ impl VbcCodegen {
             // and AOT skips them with `[lenient] SKIP top-level fn …
             // undefined variable: CONTEXT_SLOT_COUNT`, leading to
             // SIGSEGV at runtime when the dropped helpers are called.
-            ("CONTEXT_SLOT_COUNT", 256),
-            ("MAX_CONTEXT_SLOTS", 256),
-            ("CONTEXT_STACK_DEPTH", 8),
+            ("CONTEXT_SLOT_COUNT", crate::module::CTX_SLOT_COUNT as i64),
+            ("MAX_CONTEXT_SLOTS", crate::module::CTX_SLOT_COUNT as i64),
+            ("CONTEXT_STACK_DEPTH", crate::module::CTX_FRAME_LIMIT as i64),
             // Page allocator / mmap constants
             ("PAGE_SIZE", 4096),
             ("SIZE_CLASS_COUNT", 8),

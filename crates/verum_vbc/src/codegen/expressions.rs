@@ -348,10 +348,8 @@ fn resolve_stdlib_constant_value(name: &str, target_os: &str) -> i64 {
         "ONCE_INIT" => 0,
         "ONCE_RUNNING" => 1,
         "ONCE_DONE" => 2,
-        // Per-thread context slot table (core/sys/common.vr).
-        // Mirrored in `register_stdlib_constants` (codegen/mod.rs).
-        "CONTEXT_SLOT_COUNT" | "MAX_CONTEXT_SLOTS" => 256,
-        "CONTEXT_STACK_DEPTH" => 8,
+        "CONTEXT_SLOT_COUNT" | "MAX_CONTEXT_SLOTS" => crate::module::CTX_SLOT_COUNT as i64,
+        "CONTEXT_STACK_DEPTH" => crate::module::CTX_FRAME_LIMIT as i64,
         // Default: 0 for unknown constants
         _ => 0,
     }

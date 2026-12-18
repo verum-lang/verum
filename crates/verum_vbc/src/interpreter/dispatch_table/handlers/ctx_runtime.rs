@@ -5,10 +5,8 @@
 use super::super::super::state::ContextStack;
 use crate::value::Value;
 
-/// Number of context slots — MUST mirror `CONTEXT_SLOT_COUNT` in
-/// `core/sys/common.vr` (and the codegen constant-table entry
-/// `("CONTEXT_SLOT_COUNT", 256)` in `verum_vbc/src/codegen/mod.rs`).
-pub(in super::super) const CTX_SLOT_COUNT: i64 = 256;
+/// The slot operand is signed. Reject negative indices before narrowing.
+pub(in super::super) const CTX_SLOT_COUNT: i64 = crate::module::CTX_SLOT_COUNT as i64;
 
 /// Stack depth an entry written through the FUNCTION surface is
 /// recorded at (T1467).

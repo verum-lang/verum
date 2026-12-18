@@ -1,6 +1,28 @@
 #[path = "../support/selected_stdlib.rs"]
 mod selected_stdlib;
 
+#[test]
+fn context_limits_match_the_declared_abi() {
+    use verum_vbc::module::{CTX_FRAME_LIMIT, CTX_SLOT_COUNT};
+    let unit = selected_stdlib::source_unit(
+        "sys/common.vr",
+        "MAX_CONTEXT_SLOTS CONTEXT_SLOT_COUNT CONTEXT_STACK_DEPTH",
+        0,
+    );
+    for (name, expected) in [
+        ("MAX_CONTEXT_SLOTS", i64::from(CTX_SLOT_COUNT)),
+        ("CONTEXT_SLOT_COUNT", i64::from(CTX_SLOT_COUNT)),
+        ("CONTEXT_STACK_DEPTH", CTX_FRAME_LIMIT as i64),
+    ] {
+        let value = unit.items.iter().find_map(|item| match &item.kind {
+            verum_ast::ItemKind::Const(decl) if decl.name.as_str() == name =>
+                verum_vbc::codegen::VbcCodegen::extract_const_literal_value(&decl.value),
+            _ => None,
+        });
+        assert_eq!(value, Some(expected), "{name}");
+    }
+}
+
 pub fn module() -> verum_vbc::VbcModule {
     compile(include_str!("context_slots.vr"), &[])
 }
@@ -35,7 +57,7 @@ fn compile(program: &str, providers: &[(&str, &str)]) -> verum_vbc::VbcModule {
         ("base/result.vr", "Result"),
         (
             "sys/common.vr",
-            "SysContextError CONTEXT_STACK_DEPTH ctx_get ctx_set ctx_clear ctx_has ctx_push_frame ctx_pop_frame __ctx_slot_get_pointer __ctx_slot_set_pointer __ctx_slot_clear_raw __ctx_frame_push_raw __ctx_frame_pop_raw",
+            "SysContextError MAX_CONTEXT_SLOTS CONTEXT_SLOT_COUNT CONTEXT_STACK_DEPTH ctx_get ctx_set ctx_clear ctx_has ctx_push_frame ctx_pop_frame __ctx_slot_get_pointer __ctx_slot_set_pointer __ctx_slot_clear_raw __ctx_frame_push_raw __ctx_frame_pop_raw",
         ),
     ];
     let mut units: verum_common::List<_> = providers
