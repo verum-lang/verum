@@ -218,6 +218,185 @@ const SYSCALL_CONSTANTS: &[(&str, i64)] = &[
     ("F_GETFL", 3), ("F_SETFL", 4), ("O_NONBLOCK", 0o4000),
 ];
 
+fn directory_open_image(
+    target: &str,
+    omit_linux_directory: bool,
+    foreign_first: bool,
+) -> Result<verum_vbc::VbcModule, verum_vbc::codegen::CodegenError> {
+    use verum_ast::{
+        ExprKind, FileId, FunctionBody, ItemKind, cfg::TargetConfig, decl::MountTreeKind,
+    };
+    use verum_fast_parser::FastParser;
+    use verum_vbc::codegen::CodegenConfig;
+
+    let parser = FastParser::new();
+    let constants = |source: &str, index: u32, omit: bool| {
+        let mut unit = parser.parse_module_str(source, FileId::new(index)).unwrap();
+        unit.items.retain(|item| match &item.kind {
+            ItemKind::Module(_) => true,
+            ItemKind::Const(c) => {
+                matches!(c.name.as_str(), "O_RDONLY" | "O_NONBLOCK")
+                    || (!omit && c.name.as_str() == "O_DIRECTORY")
+            }
+            _ => false,
+        });
+        unit
+    };
+    let linux = constants(
+        include_str!("../../../core/sys/linux/syscall.vr"),
+        1,
+        omit_linux_directory,
+    );
+    let darwin = constants(
+        include_str!("../../../core/sys/darwin/libsystem.vr"),
+        2,
+        false,
+    );
+    let mut fs = parser
+        .parse_module_str(include_str!("../../../core/io/fs.vr"), FileId::new(3))
+        .unwrap();
+
+    // Execute the exact flags operand of read_dir's open call. No VM file
+    // operation or host open flags participate in this cross-target check.
+    let flags = fs
+        .items
+        .iter()
+        .find_map(|item| {
+            let ItemKind::Function(function) = &item.kind else {
+                return None;
+            };
+            if function.name.as_str() != "read_dir" {
+                return None;
+            }
+            let FunctionBody::Block(block) = function.body.as_ref()? else {
+                return None;
+            };
+            let ExprKind::Match { expr, .. } = &block.expr.as_ref()?.kind else {
+                return None;
+            };
+            let ExprKind::Call { func, args, .. } = &expr.kind else {
+                return None;
+            };
+            if !matches!(&func.kind, ExprKind::Path(path) if path.last_segment_name() == "sys_open")
+            {
+                return None;
+            }
+            args.get(1).cloned()
+        })
+        .expect("read_dir must pass flags to sys_open");
+    fs.items.retain_mut(|item| match &mut item.kind {
+        ItemKind::Module(_) => true,
+        ItemKind::Mount(import) => {
+            let MountTreeKind::Nested { trees, .. } = &mut import.tree.kind else {
+                return false;
+            };
+            trees.retain(|leaf| {
+                matches!(&leaf.kind, MountTreeKind::Path(path)
+                if matches!(path.last_segment_name(), "O_RDONLY" | "O_DIRECTORY"))
+            });
+            !trees.is_empty()
+        }
+        _ => false,
+    });
+    let mut probe = parser
+        .parse_module_str(
+            "fn directory_open_flags() -> Int { O_RDONLY }",
+            FileId::new(4),
+        )
+        .unwrap();
+    let ItemKind::Function(function) = &mut probe.items[0].kind else {
+        unreachable!()
+    };
+    function.body = Some(FunctionBody::Expr(flags));
+    fs.items.extend(probe.items);
+    let files = if foreign_first {
+        [&darwin, &linux, &fs]
+    } else {
+        [&linux, &fs, &darwin]
+    };
+    let config = CodegenConfig::new("core")
+        .with_target(TargetConfig::for_target(target))
+        .with_validation();
+    let mut cg = VbcCodegen::with_config(config);
+    cg.collect_unit_declarations(&files)?;
+    cg.compile_unit_items(&files, ItemFailurePolicy::Strict)?;
+    cg.finalize_module()
+}
+
+#[test]
+fn linux_openat_flags_follow_the_target_uapi_and_declaring_module() {
+    for (target, expected) in [
+        ("x86_64-unknown-linux-gnu", 0x10000),
+        ("aarch64-unknown-linux-gnu", 0x4000),
+    ] {
+        for foreign_first in [true, false] {
+            let module = directory_open_image(target, false, foreign_first).unwrap();
+            let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+            for image in [
+                module,
+                verum_vbc::deserialize::deserialize_module(&bytes).unwrap(),
+            ] {
+                verum_vbc::validate::validate_module(&image).unwrap();
+                let entry = image
+                    .find_function_by_name("core.io.fs.directory_open_flags")
+                    .unwrap();
+                let flags = Interpreter::new(Arc::new(image.clone()))
+                    .execute_function(entry)
+                    .unwrap();
+                assert_eq!(flags.try_as_i64(), Some(expected), "{target}");
+                check_syscall_constants(
+                    image,
+                    "core.sys.linux.syscall",
+                    &[
+                        ("O_RDONLY", 0),
+                        ("O_NONBLOCK", 0x800),
+                        ("O_DIRECTORY", expected),
+                    ],
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_darwin_constant_cannot_supply_linux_directory_flags() {
+    use verum_vbc::codegen::CodegenErrorKind;
+    for (target, omit) in [
+        ("x86_64-unknown-linux-gnu", true),
+        ("aarch64-unknown-linux-gnu", true),
+        ("riscv64-unknown-linux-gnu", false),
+    ] {
+        let err = directory_open_image(target, omit, true)
+            .err()
+            .expect("a missing Linux declaration must block the mounted read");
+        assert!(
+            matches!(&err.kind, CodegenErrorKind::InvalidSourceMount(details)
+            if details.iter().any(|message| message.contains("core.sys.linux.syscall.O_DIRECTORY"))),
+            "{target}: {err}"
+        );
+    }
+}
+
+#[test]
+fn linux_directory_flag_has_no_definition_for_other_systems() {
+    use verum_ast::{
+        ItemKind,
+        cfg::{CfgEvaluator, TargetConfig},
+    };
+    let source = Parser::new(include_str!("../../../core/sys/linux/syscall.vr"))
+        .parse_module()
+        .unwrap();
+    for target in [
+        TargetConfig::macos_aarch64(),
+        TargetConfig::windows_x86_64(),
+    ] {
+        let active = CfgEvaluator::with_config(target);
+        assert!(!source.items.iter().any(|item| matches!(&item.kind,
+            ItemKind::Const(decl) if decl.name.as_str() == "O_DIRECTORY")
+            && active.should_include_item(item)));
+    }
+}
+
 #[test]
 fn syscall_constants_remain_distinct_when_compiled_from_their_declarations() {
     let mut ast = Parser::new(include_str!("../../../core/sys/linux/syscall.vr")).parse_module().unwrap();

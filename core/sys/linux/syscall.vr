@@ -716,6 +716,13 @@ public const O_TRUNC: Int = 0o1000;   // Truncate file
 public const O_APPEND: Int = 0o2000;  // Append mode
 public const O_CLOEXEC: Int = 0o2000000; // Close on exec
 
+// Linux UAPI asm-generic/fcntl.h, overridden by arm64's asm/fcntl.h.
+// Keep the openat flags in the Int domain of open and syscall_raw.
+@cfg(all(target_os = "linux", target_arch = "x86_64"))
+public const O_DIRECTORY: Int = 0o200000;
+@cfg(all(target_os = "linux", target_arch = "aarch64"))
+public const O_DIRECTORY: Int = 0o40000;
+
 /// Seek whence values.
 public const SEEK_SET: Int = 0;  // From beginning
 public const SEEK_CUR: Int = 1;  // From current position
