@@ -55,6 +55,10 @@ fn zero_is_a_binding() -> Int {
     let slot = 254 as UInt8;
     if slot_present(254) != 0 || bind_scalar(254, -73) != 0 { return 23; }
     let _ = ctx_push_frame();
+    write_slot(slot, -77);
+    if read_slot(slot) != -77 { return 34; }
+    ctx_pop_frame();
+    let _ = ctx_push_frame();
     if slot_present(254) != 1 || read_slot(slot) != -73 { return 24; }
     if bind_scalar(254, 0) != 0 || slot_present(254) != 1 { return 25; }
     if read_slot(slot) != 0 || ctx_has(slot) { return 26; }

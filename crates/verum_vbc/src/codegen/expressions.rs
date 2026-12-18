@@ -15267,18 +15267,20 @@ impl VbcCodegen {
         {
             let intrinsic = lookup_intrinsic("ptr_is_null")
                 .or_internal("null-pointer operation is absent from the intrinsic registry")?;
-            let address = self.ctx.alloc_temp();
-            let mut operands = Vec::new();
-            Self::write_reg(&mut operands, address.0);
-            Self::write_reg(&mut operands, receiver_reg.0);
-            self.ctx.emit(Instruction::CbgrExtended {
-                sub_op: crate::instruction::CbgrSubOpcode::ToRawPtr as u8,
-                operands,
-            });
+            let address = if matches!(
+                receiver_result_declaration,
+                Some(crate::types::TypeRef::Reference { tier: CbgrTier::Tier2, .. })
+            ) || (receiver_result_declaration.is_none() && self.ctx.is_raw_pointer(receiver_reg)) {
+                receiver_reg
+            } else {
+                self.emit_reference_address(receiver_reg, None)
+            };
             let result = self.ctx.alloc_temp();
             let stride = self.ptr_intrinsic_byte_stride(intrinsic.intrinsic.name, Some(receiver));
             self.emit_intrinsic_instructions(&intrinsic, &[address], result, stride, None)?;
-            self.ctx.free_temp(address);
+            if address != receiver_reg {
+                self.ctx.free_temp(address);
+            }
             self.ctx.free_temp(receiver_reg);
             return Ok(Some(result));
         }
@@ -28782,6 +28784,27 @@ impl VbcCodegen {
         Ok(dst)
     }
 
+    fn emit_reference_address(&mut self, src: Reg, place: verum_common::Maybe<crate::types::TypeRef>) -> Reg {
+        let dst = self.ctx.alloc_temp();
+        let mut operands = Default::default();
+        Self::write_reg(&mut operands, dst.0);
+        Self::write_reg(&mut operands, src.0);
+        if let Some(place) = place {
+            let storage = self.ctx.alloc_temp();
+            self.ctx.emit(Instruction::TypeLayout {
+                dst: storage, type_ref: place,
+                property: crate::instruction::LayoutProperty::NativeScalarType,
+            });
+            Self::write_reg(&mut operands, storage.0);
+            self.ctx.free_temp(storage);
+        }
+        self.ctx.emit(Instruction::CbgrExtended {
+            sub_op: crate::instruction::CbgrSubOpcode::ToRawPtr as u8,
+            operands,
+        });
+        dst
+    }
+
     fn compile_cast(&mut self, inner: &Expr, ty: &verum_ast::Type) -> CodegenResult<Option<Reg>> {
         use verum_ast::ty::TypeKind;
 
@@ -28828,30 +28851,31 @@ impl VbcCodegen {
         // backends. A passthrough loses the address when native RefField keeps
         // a loaded value alongside its original cell provenance.
         if is_pointer || matches!(ty.kind, TypeKind::UnsafeReference { .. }) {
-            let place = self.declared_expression_result(inner, Some(src_reg), source_start, source_end)
+            use crate::types::{TypeId, TypeRef};
+            let source = self.declared_expression_result(inner, Some(src_reg), source_start, source_end)
                 .or_else(|| self.projection_operand_declaration(inner))
-                .and_then(|ty| match ty {
-                    crate::types::TypeRef::Reference { tier, inner, .. }
-                        if tier != crate::types::CbgrTier::Tier2 => self.expand_declared_alias(*inner),
+                .and_then(|ty| self.expand_declared_alias(ty));
+            // Integers and raw pointers carry all their bits as data. Only
+            // reference producers can own an encoded element width or a
+            // separate field address. Never decode a word by its bits alone.
+            let raw_word = match source.as_ref() {
+                Some(TypeRef::Concrete(id)) => id.is_integer()
+                    && !matches!(*id, TypeId::I128 | TypeId::U128),
+                Some(TypeRef::Reference { tier: CbgrTier::Tier2, .. }) => true,
+                None => self.ctx.is_raw_pointer(src_reg),
+                _ => false,
+            };
+            let dst = if raw_word {
+                let dst = self.ctx.alloc_temp();
+                self.ctx.emit(Instruction::Mov { dst, src: src_reg });
+                dst
+            } else {
+                let place = match source {
+                    Some(TypeRef::Reference { inner, .. }) => Some(*inner),
                     _ => None,
-                });
-            let dst = self.ctx.alloc_temp();
-            let mut operands = Vec::new();
-            Self::write_reg(&mut operands, dst.0);
-            Self::write_reg(&mut operands, src_reg.0);
-            if let Some(place) = place {
-                let storage = self.ctx.alloc_temp();
-                self.ctx.emit(Instruction::TypeLayout {
-                    dst: storage, type_ref: place,
-                    property: crate::instruction::LayoutProperty::NativeScalarType,
-                });
-                Self::write_reg(&mut operands, storage.0);
-                self.ctx.free_temp(storage);
-            }
-            self.ctx.emit(Instruction::CbgrExtended {
-                sub_op: crate::instruction::CbgrSubOpcode::ToRawPtr as u8,
-                operands,
-            });
+                };
+                self.emit_reference_address(src_reg, place)
+            };
             self.ctx.mark_raw_pointer(dst);
             self.ctx.free_temp(src_reg);
             return Ok(Some(dst));

@@ -272,3 +272,34 @@ fn a_local_word_has_an_address_independent_of_its_contents() {
         assert_eq!(vm.execute_function(id).unwrap().try_as_i64(), Some(73));
     }
 }
+
+#[test]
+fn a_raw_word_is_never_a_reference_format() {
+    let source = r#"
+        fn raw(value: Int) -> &unsafe Byte { unsafe { value as &unsafe Byte } }
+        fn check_word(value: Int) -> Bool {
+            let ptr = unsafe { raw(value) as &unsafe Int };
+            if ptr.is_null() { return value == 0; }
+            (ptr as Int) == value
+        }
+        fn probe() -> Int {
+            if !check_word(0) { return 10; }
+            if !check_word(42) { return 11; }
+            if !check_word(-77) { return 12; }
+            73
+        }
+    "#;
+    for image in images(source) {
+        for name in ["raw", "check_word"] {
+            let id = image.find_function_by_name(&format!("slots.{name}")).unwrap();
+            let f = image.get_function(id).unwrap();
+            let start = f.bytecode_offset as usize;
+            let ops = decode_instructions(&image.bytecode[start..start + f.bytecode_length as usize]).unwrap();
+            assert!(!ops.iter().any(|op| matches!(op, Instruction::CbgrExtended { sub_op, .. }
+                if *sub_op == verum_vbc::instruction::CbgrSubOpcode::ToRawPtr as u8)), "{name}: {ops:?}");
+        }
+        let id = image.find_function_by_name("slots.probe").unwrap();
+        let mut vm = Interpreter::try_new_validated(image.into()).unwrap();
+        assert_eq!(vm.execute_function(id).unwrap().try_as_i64(), Some(73));
+    }
+}
