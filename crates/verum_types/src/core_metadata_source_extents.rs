@@ -10,9 +10,14 @@ use verum_ast::{
 };
 use verum_common::Text;
 
-fn source_count(count: &verum_ast::Expr) -> Result<Option<usize>, Text> {
+fn source_count(
+    count: &verum_ast::Expr,
+    scope: Option<&Scope<'_>>,
+) -> Result<Option<usize>, Text> {
     use verum_ast::checked_const::{EvalError, Scalar, evaluate};
-    match evaluate(count, 0, &mut |_, _| Ok::<_, ()>(None)) {
+    match evaluate(count, 0, &mut |leaf, _| {
+        Ok::<_, ()>(scope.and_then(|s| s.module_count(leaf)).map(Scalar::Int))
+    }) {
         Ok(Scalar::Int(n)) => usize::try_from(n)
             .map(Some)
             .map_err(|_| "source array extent must be nonnegative and representable".into()),
@@ -25,6 +30,7 @@ fn source_count(count: &verum_ast::Expr) -> Result<Option<usize>, Text> {
 struct SourceArrays<'a> {
     scope: &'a Scope<'a>,
     error: Option<Text>,
+    unresolved: bool,
 }
 
 impl Visitor for SourceArrays<'_> {
@@ -35,10 +41,15 @@ impl Visitor for SourceArrays<'_> {
         if let TypeKind::Array {
             size: Some(count), ..
         } = &ty.kind
-            && let Err(error) = source_count(count)
         {
-            self.error = Some(error);
-            return;
+            match source_count(count, None) {
+                Ok(Some(_)) => (),
+                Ok(None) => self.unresolved = true,
+                Err(error) => {
+                    self.error = Some(error);
+                    return;
+                }
+            }
         }
         if let TypeKind::Generic { base, args } = &ty.kind
             && let TypeKind::Path(head) = &base.kind
@@ -53,7 +64,10 @@ impl Visitor for SourceArrays<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Scope<'a> {
+    // None keeps descriptor spellings and unproven scopes closed.
+    count_params: Option<&'a [verum_ast::decl::FunctionParam]>,
     metadata: &'a CoreMetadata,
     module: &'a str,
     generics: &'a [verum_ast::ty::GenericParam],
@@ -63,6 +77,7 @@ struct Scope<'a> {
 impl<'a> Scope<'a> {
     fn new(metadata: &'a CoreMetadata, module: &'a str) -> Self {
         Self {
+            count_params: None,
             metadata,
             module,
             generics: &[],
@@ -76,11 +91,77 @@ impl<'a> Scope<'a> {
         where_clause: Option<&'a verum_ast::ty::WhereClause>,
     ) -> Self {
         Self {
+            count_params: self.count_params,
             metadata: self.metadata,
             module: self.module,
             generics,
             where_clause,
         }
+    }
+
+    /// Only functions retain both a concrete ABI and the lexical source
+    /// count. The publisher erases symbolic record field dimensions to
+    /// slices, so a newly asserted fixed dimension there remains unproved.
+    fn has_module_count_scope(
+        &self,
+        descriptor: &FunctionDescriptor,
+        source: &verum_ast::decl::FunctionDecl,
+    ) -> Result<bool, Text> {
+        use verum_ast::decl::{ImplItemKind, ImplKind};
+        let Some(parent) = &descriptor.parent_type else { return Ok(true) };
+        let mut matched = false;
+        for header in self.metadata.inherent_implementations.get(parent).into_iter().flatten() {
+            if header.origin_module() != self.module { continue; }
+            let block = header.declaration()?;
+            if !block.items.iter().any(|item| matches!(
+                &item.kind, ImplItemKind::Function(method) if method == source
+            )) {
+                continue;
+            }
+            // A method can introduce binders absent from the parent type.
+            if matched || !matches!(block.kind, ImplKind::Inherent(_))
+                || !block.generics.is_empty()
+                || block.items.iter().any(|item| matches!(item.kind, ImplItemKind::Const { .. }))
+            {
+                return Ok(false);
+            }
+            matched = true;
+        }
+        Ok(matched)
+    }
+
+    fn module_count(&self, leaf: &verum_ast::Expr) -> Option<i64> {
+        let verum_ast::ExprKind::Path(path) = &leaf.kind else { return None };
+        let name = path.as_ident()?.name.as_str();
+        if self.module.is_empty() || name.is_empty() || name.contains('.') {
+            return None;
+        }
+        if self.count_params?.iter().any(|p| matches!(
+            &p.kind, FunctionParamKind::Regular { pattern, .. } if pattern.binds_name(name)
+        )) {
+            return None;
+        }
+
+        // The bake publishes a checked scalar value and the archive retains
+        // the nullary constant's declaration. Neither a sidecar key alone nor
+        // a same-named function in the aggregate module establishes ownership.
+        let key = verum_common::qualified_name::qualify_module_name(self.module, name);
+        let value = self.metadata.count_constants.get(&key)?;
+        let declaration = self.metadata.functions.get(&key)?;
+        let owner = declaration.origin_module_path.as_ref().unwrap_or(&declaration.module_path);
+        (owner.as_str() == self.module
+            && (declaration.name == key || declaration.name.as_str() == name)
+            && declaration.is_const
+            && declaration.source_signature.is_none()
+            && declaration.return_type == "Int"
+            && declaration.parent_type.is_none()
+            && declaration.generic_params.is_empty()
+            && declaration.impl_generic_names.is_empty()
+            && declaration.params.is_empty()
+            && declaration.contexts.is_empty()
+            && !declaration.is_async && !declaration.is_unsafe
+            && !self.metadata.statics.contains_key(&key))
+            .then_some(*value)
     }
 
     fn callable_bound(&self, name: &str) -> Option<&'a verum_ast::Type> {
@@ -239,13 +320,13 @@ fn compare_inner(
                 size: Some(actual),
             },
         ) => {
-            let actual = source_count(actual)?.ok_or_else(|| {
+            let actual = source_count(actual, None)?.ok_or_else(|| {
                 Text::from("archive array extent is not a concrete checked integer")
             })?;
             let expected = size
                 .as_ref()
                 .ok_or_else(|| Text::from("source array is missing an extent"))?;
-            match source_count(expected)? {
+            match source_count(expected, Some(scope))? {
                 Some(n) if n == actual => *matched += 1,
                 Some(n) => {
                     return Err(format!(
@@ -255,7 +336,7 @@ fn compare_inner(
                 }
                 None => {
                     return Err(
-                        "source array extent cannot establish the archive's fixed dimension".into(),
+                        "source array extent cannot establish the archive's fixed dimension (unresolved array length)".into(),
                     );
                 }
             }
@@ -312,6 +393,13 @@ fn compare_inner(
                 ..
             },
         ) if params.len() == others.len() => {
+            // A rank-2 binder is local to this callable, not the enclosing record.
+            let nested = Scope { count_params: None, ..*scope };
+            let scope = if matches!(source.kind, TypeKind::Rank2Function { .. }) {
+                &nested
+            } else {
+                scope
+            };
             for (item, other) in params.iter().zip(others) {
                 compare_inner(item, other, matched, scope, depth)?;
             }
@@ -484,7 +572,7 @@ pub(super) fn function(
         source,
         descriptor.parent_type.is_some(),
     )?;
-    let scope = Scope::new(
+    let mut scope = Scope::new(
         metadata,
         descriptor
             .origin_module_path
@@ -499,11 +587,18 @@ pub(super) fn function(
     let mut arrays = SourceArrays {
         scope: &scope,
         error: None,
+        unresolved: false,
     };
     arrays.visit_function(source);
     if let Some(err) = arrays.error {
         return Err(err);
     }
+    let needs_counts = arrays.unresolved
+        && source.generics.is_empty()
+        && descriptor.generic_params.is_empty()
+        && descriptor.impl_generic_names.is_empty()
+        && (descriptor.return_type.contains(";")
+            || descriptor.params.iter().any(|p| p.ty.contains(";") || p.declared_ty.contains(";")));
     let needs_receiver = source.params.first().is_some_and(|p| p.is_self())
         && descriptor.params.first().is_some_and(|p| p.ty.contains(";") || p.declared_ty.contains(";"));
     let receiver = if needs_receiver && let Some(parent) = &descriptor.parent_type {
@@ -527,6 +622,9 @@ pub(super) fn function(
         }
         receiver
     } else { None };
+    if needs_counts && scope.has_module_count_scope(descriptor, source)? {
+        scope.count_params = Some(&source.params);
+    }
     callable(
         source,
         &source.params,
@@ -565,7 +663,7 @@ pub(super) fn nominal(descriptor: &TypeDescriptor, metadata: &CoreMetadata) -> R
         source.generics.as_slice(),
         source.generic_where_clause.as_ref(),
     );
-    let mut arrays = SourceArrays { scope, error: None };
+    let mut arrays = SourceArrays { scope, error: None, unresolved: false };
     arrays.visit_type_decl(source);
     if let Some(err) = arrays.error {
         return Err(err);

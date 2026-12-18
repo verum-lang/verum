@@ -2231,6 +2231,197 @@ public fn confirm() -> Int {
     assert!(!bad.is_empty(), "a private stdlib type must stay unnameable outside its module");
 }
 
+fn archived_packet(with_disabled_owner: bool) -> CoreMetadata {
+    use verum_types::core_metadata::{decode_metadata, encode_metadata};
+    let dir = tempfile::tempdir().unwrap();
+    let core = dir.path();
+    std::fs::write(
+        core.join("mod.vr"),
+        "module core; public module impl_telescope;",
+    )
+    .unwrap();
+    let active = r#"
+        module core.impl_telescope;
+        const WIDTH: Int = 3;
+        public type Packet is { public values: [Int; WIDTH] };
+        public fn packet_values(p: Packet) -> [Int; WIDTH] { p.values }
+        implement Packet {
+            public fn values(&self) -> [Int; WIDTH] { self.values }
+        }
+    "#;
+    std::fs::write(core.join("impl_telescope.vr"), active).unwrap();
+    if with_disabled_owner {
+        // Both paths map to one owner. The inactive header cannot change the count.
+        std::fs::create_dir(core.join("impl_telescope")).unwrap();
+        std::fs::write(
+            core.join("impl_telescope/mod.vr"),
+            r#"@cfg(all(target_os = "linux", target_os = "windows"))
+                module core.impl_telescope;
+                const WIDTH: Int = 9;"#,
+        )
+        .unwrap();
+    }
+
+    let mut builder = ArchiveBuilder::new();
+    let module = source_module(active);
+    builder.add_module(OWNER, &module, &[]).unwrap();
+    let mut bytes = List::new();
+    write_archive(&builder.finish(), &mut bytes).unwrap();
+    let archive = read_archive(std::io::Cursor::new(bytes.as_slice())).unwrap();
+    let metadata = verum_compiler::precompile::build_core_metadata_for_archive(
+        &archive,
+        core,
+        blake3::hash(active.as_bytes()),
+        false,
+    )
+    .expect("named fixed array dimensions must be verified before publication");
+    decode_metadata(&encode_metadata(&metadata).unwrap()).unwrap()
+}
+
+#[test]
+fn archived_array_extent_uses_selected_owner_on_the_client() {
+    for disabled in [false, true] {
+        let metadata = archived_packet(disabled);
+        assert_eq!(
+            metadata
+                .count_constants
+                .get(&Text::from("core.impl_telescope.WIDTH")),
+            Some(&3)
+        );
+        for eager in [false, true] {
+            let client = |size| {
+                consumer_errors(
+                    &metadata,
+                    &format!(
+                        "mount core.impl_telescope.Packet; fn take(p: Packet) -> [Int; {size}] {{ p.values() }}"
+                    ),
+                    eager,
+                )
+            };
+            let valid = client(3);
+            assert!(
+                valid.is_empty(),
+                "disabled={disabled}, eager={eager}: {valid:?}"
+            );
+            let wrong = client(9);
+            assert!(
+                !wrong.is_empty(),
+                "wrong array extent accepted (disabled={disabled}, eager={eager})"
+            );
+        }
+    }
+}
+
+#[test]
+fn archived_array_extent_requires_a_checked_value_and_its_own_constant_declaration() {
+    use verum_types::core_metadata::{encode_metadata, validate_archive_array_extents};
+    let original = archived_packet(false);
+    let key = Text::from("core.impl_telescope.WIDTH");
+    let reject = |bad: CoreMetadata| {
+        let error =
+            validate_archive_array_extents(&bad).expect_err("bad named array extent accepted");
+        assert!(error.contains("array extent"), "{error}");
+        assert!(encode_metadata(&bad).is_err());
+    };
+    let mut sibling = original.clone();
+    sibling
+        .count_constants
+        .insert("core.foreign.WIDTH".into(), 9);
+    sibling.count_constants.insert("core.WIDTH".into(), 9);
+    validate_archive_array_extents(&sibling).unwrap();
+
+    let mut wrong = original.clone();
+    wrong.count_constants.insert(key.clone(), 9);
+    reject(wrong);
+    let mut missing = original.clone();
+    missing.count_constants.remove(&key);
+    reject(missing);
+    sibling.count_constants.remove(&key);
+    sibling
+        .count_constants
+        .insert("core.foreign.WIDTH".into(), 3);
+    sibling.count_constants.insert("core.WIDTH".into(), 3);
+    reject(sibling);
+    let mut missing = original.clone();
+    missing.functions.remove(&key);
+    reject(missing);
+    for mutate in [
+        (|f: &mut verum_types::core_metadata::FunctionDescriptor| f.is_const = false) as fn(&mut _),
+        |f| f.origin_module_path = Some("core.foreign".into()),
+        |f| f.name = "core.foreign.WIDTH".into(),
+        |f| f.return_type = "Bool".into(),
+    ] {
+        let mut forged = original.clone();
+        mutate(forged.functions.get_mut(&key).unwrap());
+        reject(forged);
+    }
+}
+
+#[test]
+fn archived_array_extent_checks_arithmetic_and_rejects_shadowed_counts() {
+    use verum_types::core_metadata::validate_archive_array_extents;
+    let original = archived_packet(false);
+    let key = Text::from("core.impl_telescope.packet_values");
+    assert_eq!(
+        original.functions.get(&key).unwrap().return_type.as_str(),
+        "[Int; 3]"
+    );
+    let with_source = |source: &str| {
+        let mut metadata = original.clone();
+        let signature = metadata
+            .functions
+            .get_mut(&key)
+            .unwrap()
+            .source_signature
+            .as_mut()
+            .unwrap();
+        signature.return_type = Some(
+            verum_fast_parser::FastParser::new()
+                .parse_type_str(&format!("[Int; {source}]"), verum_ast::FileId::new(0))
+                .unwrap(),
+        );
+        metadata
+    };
+    validate_archive_array_extents(&with_source("WIDTH * 2 - 3")).unwrap();
+    for count in [
+        "WIDTH + 1",
+        "WIDTH - 4",
+        "WIDTH / (WIDTH - WIDTH)",
+        "WIDTH + 9223372036854775807",
+        "other.WIDTH",
+        "missing()",
+        "WIDTH == 3",
+    ] {
+        assert!(
+            validate_archive_array_extents(&with_source(count)).is_err(),
+            "{count}"
+        );
+    }
+    for shadow in [
+        "public fn packet_values<WIDTH: meta Int>(p: Packet) -> [Int; WIDTH] { p.values }",
+        "public fn packet_values(WIDTH: Packet) -> [Int; WIDTH] { WIDTH.values }",
+    ] {
+        let mut shadowed = original.clone();
+        let signature = shadowed
+            .functions
+            .get_mut(&key)
+            .unwrap()
+            .source_signature
+            .as_mut()
+            .unwrap();
+        let ast = Parser::new(shadow).parse_module().unwrap();
+        let verum_ast::ItemKind::Function(indexed) = &ast.items[0].kind else {
+            panic!("callable")
+        };
+        signature.generics = indexed.generics.clone();
+        signature.params = indexed.params.clone();
+        assert!(
+            validate_archive_array_extents(&shadowed).is_err(),
+            "{shadow}"
+        );
+    }
+}
+
 #[test]
 fn archived_array_extent_named_by_module_constant_resolves_from_published_constants() {
     use verum_compiler::{CompilationPipeline, CompilerOptions, CoreConfig, Session};
