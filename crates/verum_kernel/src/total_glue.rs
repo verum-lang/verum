@@ -7,9 +7,10 @@
 //! can be replayed by the ordinary Pi, Sigma and Path rules.
 //!
 //! Only strict isomorphisms are supported. This does not assign a typing or
-//! reduction rule to arbitrary CoreTerm::Glue, open families or VBC values.
+//! reduction rule to arbitrary CoreTerm::Glue, arbitrary dependent equivalences or VBC values.
 //! GlueCover checks a finite partial system by restriction to each wall
-//! and comparison on all nonempty intersections.
+//! and comparison on all nonempty intersections. Its introductions can be
+//! rechecked after interval substitution or application to a term argument.
 
 use crate::{
     AxiomRegistry, Context, CoreTerm, FaceFormula, KernelError, UniverseLevel, infer, normalize,
@@ -54,6 +55,9 @@ pub enum GlueError {
     /// The expected family, face or maps changed after construction.
     #[error("the Glue indices differ from the introduction")]
     IndexMismatch,
+    /// The target context does not support the proposed substitution.
+    #[error("incompatible lexical or face context for Glue substitution")]
+    ContextMismatch,
     /// An ordinary typing or dimension judgment failed.
     #[error(transparent)]
     Kernel(#[from] KernelError),

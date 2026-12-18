@@ -229,6 +229,16 @@ impl Context {
         Maybe::None
     }
 
+    // Derived rules checking a substitution need the ordered telescope,
+    // including shadowed declarations, and the separate dimension scope.
+    pub(crate) fn term_bindings(&self) -> &[(Text, CoreTerm)] {
+        &self.bindings
+    }
+
+    pub(crate) fn dimension_names(&self) -> &BTreeSet<Text> {
+        &self.dimensions
+    }
+
     /// Number of bindings currently in scope.
     pub fn depth(&self) -> usize {
         self.bindings.len()

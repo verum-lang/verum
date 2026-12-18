@@ -7,6 +7,8 @@ use super::{GlueError, GlueIndex, bounded, path, pi, refl};
 use crate::{AxiomRegistry, Context, CoreTerm, FaceFormula, UniverseLevel, infer, verify_full};
 use verum_common::List;
 
+mod substitution;
+
 /// A single base type over the ambient context, with a finite system of
 /// strictly equivalent fibers. The union of the walls must equal the face
 /// under the current assumptions. Wall order is part of the index.
@@ -27,6 +29,9 @@ pub struct PartialGlue<'a> {
     ctx: &'a Context,
     index: GlueCover<'a>,
     base: CoreTerm,
+    // Retain checked inputs for replay. Never derive them by inspecting
+    // the syntax of a reduced projection.
+    points: List<CoreTerm>,
     projections: List<CoreTerm>,
 }
 
@@ -176,6 +181,7 @@ impl<'a> GlueCover<'a> {
             ctx,
             index: self,
             base: base.clone(),
+            points: points.iter().cloned().collect(),
             projections,
         })
     }
