@@ -4,6 +4,8 @@
 //! constraints hold. Consumers must elaborate it in the declaring module and
 //! instantiate its quantified levels independently at each use.
 
+mod cubical_glue;
+pub use cubical_glue::{CubicalGlueParameters, cubical_glue_parameters};
 mod semantic_identity;
 pub use semantic_identity::semantically_equal_signatures;
 mod scoped_borrows;
@@ -482,11 +484,27 @@ pub fn source_type_declaration(declaration: &crate::TypeDecl) -> Result<Option<c
     Ok(Some(copy_type_declaration(declaration)))
 }
 
+// A primitive or reference cannot denote a free carrier or the interval.
+// A type application or qualified path still needs the owner's namespace.
+fn cannot_be_cubical_variable(ty: &crate::Type) -> bool {
+    use crate::ty::TypeKind;
+    matches!(ty.kind, TypeKind::Bool | TypeKind::Int | TypeKind::Float | TypeKind::Char
+        | TypeKind::Text | TypeKind::Reference { .. } | TypeKind::CheckedReference { .. }
+        | TypeKind::UnsafeReference { .. } | TypeKind::Tuple(_) | TypeKind::Unit | TypeKind::Never)
+}
+
+fn possible_cubical_carrier(ty: &crate::Type, carrier: &crate::Ident) -> bool {
+    if let crate::TypeKind::Path(path) = &ty.kind && path.segments.len() == 1 {
+        return path.as_ident().is_some_and(|id| id.name == carrier.name);
+    }
+    !cannot_be_cubical_variable(ty)
+}
+
 /// Extract the carrier and endpoint domains of the kernel's path constructor.
 /// Direct domains can be checked in a standalone interface. Type applications
 /// require elaboration in the declaring module, where their aliases are known.
 pub fn cubical_path_parameters(declaration: &crate::TypeDecl) -> Result<Option<(&crate::Ident, [&crate::Type; 2])>> {
-    use crate::{FunctionParamKind, TypeDeclBody, ty::{CubicalTypePrimitive, TypeKind}};
+    use crate::{FunctionParamKind, TypeDeclBody, ty::CubicalTypePrimitive};
     let TypeDeclBody::Alias(target) = &declaration.body else { return Ok(None) };
     if CubicalTypePrimitive::of_target(target) != Some(CubicalTypePrimitive::Path) {
         return Ok(None);
@@ -506,17 +524,8 @@ pub fn cubical_path_parameters(declaration: &crate::TypeDecl) -> Result<Option<(
         return Err("a cubical path requires two ordinary endpoint parameters".into());
     };
     for endpoint in [left, right] {
-        match &endpoint.kind {
-            TypeKind::Path(path) if path.as_ident().is_some_and(|id| id.name == carrier.name) => {},
-            TypeKind::Bool | TypeKind::Int | TypeKind::Float | TypeKind::Char | TypeKind::Text
-            | TypeKind::Reference { .. } | TypeKind::CheckedReference { .. }
-            | TypeKind::UnsafeReference { .. } | TypeKind::Tuple(_) | TypeKind::Unit | TypeKind::Never => {
-                return Err("each cubical path endpoint must have its declared carrier type".into());
-            }
-            TypeKind::Path(path) if path.segments.len() == 1 => {
-                return Err("each cubical path endpoint must have its declared carrier type".into());
-            }
-            _ => {},
+        if !possible_cubical_carrier(endpoint, carrier) {
+            return Err("each cubical path endpoint must have its declared carrier type".into());
         }
     }
     Ok(Some((carrier, [left, right])))
@@ -612,6 +621,7 @@ fn validate_type_declaration(
     use crate::decl::{ProtocolItemKind, TypeDeclBody};
     check_type_declaration_size(declaration)?;
     cubical_path_parameters(declaration)?;
+    cubical_glue_parameters(declaration).map_err(|(message, _)| message)?;
     synchronous_cleanup_alias(declaration)?;
     let name = declaration.name.name.as_str();
     if name.is_empty() || name.contains('.') || name.contains("::") {

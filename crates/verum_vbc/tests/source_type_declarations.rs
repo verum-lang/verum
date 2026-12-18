@@ -574,7 +574,7 @@ fn source_producer_retains_ordinary_record_fields_in_the_declaring_type() {
 #[test]
 fn cubical_alias_preserves_the_kernel_marker_without_inventing_storage() {
     for (marker, parameters) in [
-        ("@builtin_glue", "<A>(a: A)"),
+        ("@builtin_glue", "<A>(i:I, f:pure fn(I) -> Type, e:fn(j:I) -> Rel<f(j), A>)"),
         ("@builtin_path", "<Point>(first: Point, last: Point)"),
         ("@builtin_interval", "<A>(a: A)"),
     ] {
@@ -637,6 +637,51 @@ fn real_cubical_glue_interface_keeps_its_dependent_telescope_on_wire() {
         unreachable!()
     };
     assert_eq!(glue.source_declaration.as_ref(), Some(source));
+}
+
+#[test]
+fn a_glue_archive_requires_the_carrier_and_both_lexical_binders() {
+    let source = "public type Join<B>(face:Dim, fibre:pure fn(Dim) -> Type, evidence:fn(j:Dim) -> Rel<fibre(j), B>) is @builtin_glue;";
+    let valid = declaration(source);
+    let bytes = serialize_module(&module(valid.clone())).unwrap();
+    let loaded = deserialize_module(&bytes).unwrap();
+    let retained = loaded.types[0].source_declaration.as_ref().unwrap();
+    assert_eq!(retained, &valid);
+    let parameters = verum_ast::source_signature::cubical_glue_parameters(retained)
+        .unwrap()
+        .unwrap();
+    assert_eq!(parameters.carrier.name.as_str(), "B");
+    assert_eq!(parameters.relation.as_ident().unwrap().name.as_str(), "Rel");
+    assert!(loaded.types[0].alias_storage_target().is_none());
+
+    for invalid in [
+        // This truncated declaration used to be accepted as a Glue fixture.
+        "public type Join<B>(a:B) is @builtin_glue;".into(),
+        source.replace("<B>", "<B,C>"),
+        source.replace("face:Dim", "face:Bool"),
+        source.replace("pure fn", "fn"),
+        source.replace("fn(Dim)", "fn(Dim, Dim)"),
+        source.replace("-> Type", "-> Bool"),
+        source.replace("fn(j:Dim)", "fn(Dim)"),
+        source.replace("fn(j:Dim)", "fn(j:Bool)"),
+        source
+            .replace("j:Dim", "fibre:Dim")
+            .replace("fibre(j)", "fibre(fibre)"),
+        source.replace("fibre(j)", "fibre(face)"),
+        source.replace("fibre(j)", "unrelated(j)"),
+        source.replace("fibre(j), B", "fibre(j), Bool"),
+        source.replace("fibre(j), B", "B, fibre(j)"),
+    ] {
+        let malformed = declaration(&invalid);
+        let producer = serialize_module(&module(malformed.clone()))
+            .unwrap_err()
+            .to_string();
+        let consumer = deserialize_module(&corrupt_carrier(&valid, &malformed))
+            .unwrap_err()
+            .to_string();
+        assert!(producer.contains("@builtin_glue"), "{invalid}: {producer}");
+        assert!(consumer.contains("@builtin_glue"), "{invalid}: {consumer}");
+    }
 }
 
 #[test]

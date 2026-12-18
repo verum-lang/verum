@@ -296,7 +296,6 @@ impl TypeChecker {
     /// renamed aliases. Keep the reserved marker as the head: a source
     /// record called Glue has no authority to introduce this primitive.
     fn declared_alias_target(&mut self, declaration: &TypeDecl, target: &verum_ast::Type) -> Result<Type> {
-        use verum_ast::ty::CubicalTypePrimitive;
         if verum_ast::source_signature::synchronous_cleanup_alias(declaration).map_err(|msg|
             TypeError::OtherWithCodeSpanned { code: "E405".into(), msg, span: declaration.span })?
         {
@@ -314,10 +313,12 @@ impl TypeChecker {
             *property_requirement = PropertyRequirement::OwnedSynchronous;
             return Ok(ty);
         }
-        if CubicalTypePrimitive::of_target(target) != Some(CubicalTypePrimitive::Glue) {
+        let Some(parameters) = verum_ast::source_signature::cubical_glue_parameters(declaration)
+            .map_err(|(message, span)| TypeError::InvalidCubicalDeclaration { message, span })?
+        else {
             return self.declared_type_reference(target);
-        }
-        self.declared_glue_target(declaration, target).map_err(|error| {
+        };
+        self.declared_glue_target(parameters).map_err(|error| {
             if error.is_soundness_critical() {
                 return error;
             }
@@ -328,117 +329,47 @@ impl TypeChecker {
         })
     }
 
-    fn declared_glue_target(&mut self, declaration: &TypeDecl, target: &verum_ast::Type) -> Result<Type> {
-        use verum_ast::ty::{GenericParamKind, TypeKind};
-        let TypeKind::Path(marker) = &target.kind else { unreachable!("cubical marker") };
-        let [carrier] = declaration.generics.as_slice() else {
-            return Err(TypeError::InvalidCubicalDeclaration {
-                message: "@builtin_glue requires one carrier type parameter".into(),
-                span: declaration.span,
-            });
-        };
-        let GenericParamKind::Type { name, .. } = &carrier.kind else {
-            return Err(TypeError::InvalidCubicalDeclaration {
-                message: "@builtin_glue requires a type as its carrier".into(),
-                span: carrier.span,
-            });
-        };
-        let [face, family, equivalence] = declaration.value_params.as_slice() else {
-            return Err(TypeError::InvalidCubicalDeclaration {
-                message: "@builtin_glue requires three value parameters for the face, family and equivalence".into(),
-                span: declaration.span,
-            });
-        };
-        // Check the declaration telescope. Its shape is necessary for Glue,
-        // but cannot certify the equivalence or its coherence.
-        let interval = |checker: &mut Self, ty: &verum_ast::Type| -> Result<()> {
-            let domain = checker.declared_type_reference(ty)?;
-            if !checker.types_equivalent(&domain, &Type::Interval) {
+    fn declared_glue_target(
+        &mut self, parameters: verum_ast::source_signature::CubicalGlueParameters<'_>,
+    ) -> Result<Type> {
+        // Structural archive checks cannot establish the identity of an
+        // interval alias or the owner of the equivalence family.
+        for ty in parameters.intervals {
+            let domain = self.declared_type_reference(ty)?;
+            if !self.types_equivalent(&domain, &Type::Interval) {
                 return Err(TypeError::InvalidCubicalDeclaration {
                     message: "@builtin_glue requires an interval face and interval domains".into(),
                     span: ty.span,
                 });
             }
-            Ok(())
-        };
-        for (index, parameter) in [face, family, equivalence].into_iter().enumerate() {
-            let invalid = || TypeError::InvalidCubicalDeclaration {
-                message: "@builtin_glue requires an interval, a unary type family and a unary equivalence family".into(),
-                span: parameter.span,
-            };
-            let FunctionParamKind::Regular { ty, .. } = &parameter.kind else {
-                return Err(invalid());
-            };
-            if index == 0 {
-                interval(self, ty)?;
-                continue;
-            }
-            let TypeKind::Function { params, return_type, contexts, is_async: false, .. } = ty.kind.callable_form() else {
-                return Err(invalid());
-            };
-            if !contexts.is_empty() { return Err(invalid()) }
-            let [domain] = params.as_slice() else { return Err(invalid()) };
-            let domain = match &domain.kind {
-                TypeKind::CallableInput { domain, .. } => domain.as_ref(),
-                _ => domain,
-            };
-            interval(self, domain)?;
-            if index == 1 && (!matches!(ty.kind, TypeKind::PureCallable(_))
-                || !matches!(return_type.kind, TypeKind::Universe { .. }))
-            {
-                return Err(TypeError::InvalidCubicalDeclaration {
-                    message: "@builtin_glue requires a pure type family".into(),
-                    span: ty.span,
-                });
-            }
-            if index == 2 {
-                use verum_ast::{pattern::PatternKind, ty::GenericArg};
-                let malformed = || TypeError::InvalidCubicalDeclaration {
-                    message: "@builtin_glue requires the equivalence from the indexed family to its carrier".into(),
-                    span: return_type.span,
-                };
-                let FunctionParamKind::Regular { pattern, .. } = &family.kind else { return Err(malformed()) };
-                let PatternKind::Ident { name: family_name, mutable: false, by_ref: false, subpattern: None } = &pattern.kind
-                    else { return Err(malformed()) };
-                let TypeKind::CallableInput { name: point, .. } = &params[0].kind else { return Err(malformed()) };
-                let TypeKind::Generic { base, args } = &return_type.kind else { return Err(malformed()) };
-                let [GenericArg::Type(input), GenericArg::Type(output)] = args.as_slice() else { return Err(malformed()) };
-                // These are lexical binders, not distinguished names. The
-                // inner parameter must not shadow the outer family.
-                let TypeKind::DependentApp { carrier: head, value_args } = &input.kind else { return Err(malformed()) };
-                if family_name.name == point.name
-                    || !matches!(&head.kind, TypeKind::Path(path) if path.as_ident().is_some_and(|id| id.name == family_name.name))
-                    || !matches!(value_args.as_slice(), [Expr { kind: ExprKind::Path(path), .. }]
-                        if path.as_ident().is_some_and(|id| id.name == point.name))
-                {
-                    return Err(malformed());
-                }
-                let destination = self.declared_type_reference(output)?;
-                let Some(carrier) = self.lookup_decl_param(&name.name) else { return Err(malformed()) };
-                if !self.types_equivalent(&destination, carrier) {
-                    return Err(malformed());
-                }
-                // Select the relation in its own declaring namespace. Another
-                // binary type with matching arguments cannot stand in for it.
-                let TypeKind::Path(path) = &base.kind else { return Err(malformed()) };
-                let (relation, key) = self.resolve_qualified_type_with_parameter_key(path, base.span)?;
-                let Some(key) = key else { return Err(malformed()) };
-                let Some((owner, _)) = self.conversion_nominal_head(&relation) else { return Err(malformed()) };
-                if self.recorded_type_arity(&key) != Some(2) {
-                    return Err(malformed());
-                }
-                let relation = Type::TypeConstructor {
-                    name: owner,
-                    arity: 2,
-                    kind: crate::advanced_protocols::Kind::binary_constructor(),
-                };
-                let carrier = Type::Named { path: Path::single(name.clone()), args: List::new() };
-                let mut args = List::from_single(carrier);
-                args.push(relation);
-                return Ok(Type::Named { path: marker.clone(), args });
-            }
         }
-        unreachable!("three Glue parameters checked above")
+        let malformed = || TypeError::InvalidCubicalDeclaration {
+            message: "@builtin_glue requires the equivalence from the indexed family to its carrier".into(),
+            span: parameters.codomain_span,
+        };
+        let destination = self.declared_type_reference(parameters.destination)?;
+        let name = parameters.carrier;
+        let Some(carrier) = self.lookup_decl_param(&name.name) else { return Err(malformed()) };
+        if !self.types_equivalent(&destination, carrier) {
+            return Err(malformed());
+        }
+        let (relation, key) = self.resolve_qualified_type_with_parameter_key(
+            parameters.relation, parameters.relation_span,
+        )?;
+        let Some(key) = key else { return Err(malformed()) };
+        let Some((owner, _)) = self.conversion_nominal_head(&relation) else { return Err(malformed()) };
+        if self.recorded_type_arity(&key) != Some(2) {
+            return Err(malformed());
+        }
+        let relation = Type::TypeConstructor {
+            name: owner,
+            arity: 2,
+            kind: crate::advanced_protocols::Kind::binary_constructor(),
+        };
+        let carrier = Type::Named { path: Path::single(name.clone()), args: List::new() };
+        let mut args = List::from_single(carrier);
+        args.push(relation);
+        Ok(Type::Named { path: parameters.marker.clone(), args })
     }
 
     fn declared_type_reference(&mut self, source: &verum_ast::Type) -> Result<Type> {
