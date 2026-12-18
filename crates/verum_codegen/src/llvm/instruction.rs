@@ -34389,12 +34389,16 @@ fn lower_ffi_extended<'ctx>(
                         && ffi_symbol.ownership == verum_vbc::module::FfiOwnership::Borrow
                         && !ffi_symbol.signature.is_variadic && coerced.is_pointer_value()
                         && (super::target_triple::target_is_x86_64(ctx.get_module()) || super::target_triple::target_is_aarch64(ctx.get_module()))
-                        && foreign_record::supports_layout(layout)
                     {
                         use super::vbc_lowering::instruction_flow::foreign::Storage;
                         let source = ctx.foreign_record_inputs.get(&(ctx.current_vbc_instr_idx(), verum_vbc::Reg(arg_reg))).copied();
                         let pointer = match source {
+                            // A proven null argument has no fields to adapt. Keep the
+                            // fixed-signature, target and borrowed StructPtr checks
+                            // above even when the pointed-to type contains pointers.
                             Some(Storage::Null) => coerced.into_pointer_value().get_type().const_null(),
+                            _ if !foreign_record::supports_layout(layout) => return Err(LlvmLoweringError::unsupported(
+                                "native FFI aggregate requires field adaptation; this layout is supported by the interpreter only")),
                             Some(source @ Storage::Record { .. }) => {
                                 let packed = foreign_record::prepare(ctx, vbc_module, layout_index, layout,
                                     source, coerced.into_pointer_value(), &packed_arguments)?;

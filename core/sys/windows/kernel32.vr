@@ -277,7 +277,7 @@ extern "system" {
         path: &unsafe UInt16,
         desired_access: UInt32,
         share_mode: UInt32,
-        security_attributes: &SecurityAttributes,
+        security_attributes: &unsafe SecurityAttributes,
         creation_disposition: UInt32,
         flags_and_attributes: UInt32,
         template_file: ISize,
@@ -369,12 +369,12 @@ fn query_windows_path(path: &Text, follow: Bool, @noescape packed: &mut [Byte]) 
     let flags = if follow { FILE_FLAG_BACKUP_SEMANTICS }
         else { FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT };
     let shared = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
-    let security = SecurityAttributes.default();
-    // SAFETY: the local packed array contains a complete UTF-16LE name
-    // followed by a WCHAR NUL and is live for this synchronous call.
+    // SAFETY: the packed UTF-16LE name is NUL-terminated and remains
+    // live for this call. NULL requests a non-inheritable handle with
+    // default security attributes. OPEN_EXISTING never creates a file.
     let handle = unsafe {
         create_file_w_native(packed.as_ptr() as &unsafe UInt16,
-            FILE_READ_ATTRIBUTES, shared, &security, OPEN_EXISTING, flags, 0 as ISize)
+            FILE_READ_ATTRIBUTES, shared, 0 as &unsafe SecurityAttributes, OPEN_EXISTING, flags, 0 as ISize)
     };
     if handle == -1 {
         return Result.Err(OSError.from_code(GetLastError() as Int));
