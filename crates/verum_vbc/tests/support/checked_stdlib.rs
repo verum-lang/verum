@@ -32,6 +32,9 @@ pub(super) fn check_pure_declarations_for_target(
         let types: &[&str] = match owner {
             "core.async.task" => &["BlockingJob"],
             "core.async.executor" => &["SetOutput"],
+            "core.base.protocols" => &["Clone"],
+            "core.text.text" => &["Text"],
+            "core.intrinsics.runtime.text" => &[],
             "core.collections.list" => &["List"],
             "core.sys.common" => &["OSError"],
             "core.sys.error" => &["OSErrorKind"],
@@ -40,12 +43,17 @@ pub(super) fn check_pure_declarations_for_target(
         };
         let mut projection = unit.clone();
         projection.items.retain_mut(|item| {
+            if owner == "core.base.protocols" && !matches!(item.kind, ItemKind::Type(_)) {
+                return false;
+            }
             cfg.should_include_item(item)
                 && match &mut item.kind {
                     ItemKind::Const(_) => matches!(owner, "core.sys.darwin.errno" | "core.sys.windows.winerror"),
                     ItemKind::Type(decl) => types.contains(&decl.name.as_str()),
                     ItemKind::Function(f) => {
                         supplies_purity(f)
+                            || (owner == "core.intrinsics.runtime.text"
+                                && f.name.as_str() == "text_copy")
                             || (owner == "core.async.executor"
                                 && f.name.as_str() == "read_blocking_output")
                     }
@@ -57,6 +65,20 @@ pub(super) fn check_pure_declarations_for_target(
                         !decl.items.is_empty()
                     }
                     ItemKind::Mount(m) => {
+                        // Text.from is checked against the imported intrinsic,
+                        // including when reached through Clone for Text.
+                        if owner == "core.text.text" {
+                            if let MountTreeKind::Nested { prefix, trees } = &mut m.tree.kind {
+                                if prefix.last_segment_name() == "text" {
+                                    trees.retain(|child| {
+                                        matches!(&child.kind, MountTreeKind::Path(path)
+                                            if path.last_segment_name() == "text_copy")
+                                    });
+                                    return !trees.is_empty();
+                                }
+                            }
+                            return false;
+                        }
                         owner == "core.sys.error"
                             || (owner == "core.sys.common"
                                 && matches!(&m.tree.kind,
@@ -65,6 +87,18 @@ pub(super) fn check_pure_declarations_for_target(
                     _ => false,
                 }
         });
+        // core.prelude reexports core.base.protocols.*. Import just the
+        // selected header into this partial image, never a synthetic type.
+        if owner == "core.text.text"
+            && verum_ast::prelude::implicit_prelude_path(unit).is_some()
+            && projection.items.iter().any(|item| matches!(&item.kind,
+                ItemKind::Impl(decl) if matches!(&decl.kind, verum_ast::decl::ImplKind::Protocol { protocol, .. } if protocol.to_string() == "Clone")))
+        {
+            let header = verum_fast_parser::FastParser::new()
+                .parse_module_str("mount core.base.protocols.Clone;", unit.file_id)
+                .expect("prelude protocol import");
+            projection.items.extend(header.items);
+        }
         if projection.items.is_empty() {
             continue;
         }

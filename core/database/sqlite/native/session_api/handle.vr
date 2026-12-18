@@ -11,8 +11,9 @@
 )
 module core.database.sqlite.native.session_api.handle;
 
-mount base.{Bool, Maybe, Text};
-mount collections.List;
+mount base.{Bool, Text};
+mount core.base.maybe.Maybe;
+mount core.collections.list.List;
 
 public type SessionHandle is {
     id: Int64,
@@ -53,7 +54,7 @@ implement SessionHandle {
     public fn has_table(&self, table: &Text) -> Bool {
         let mut i: Int = 0;
         while i < self.attached_tables.len() {
-            if self.attached_tables.get(i) == table { return true; }
+            if self.attached_tables[i] == *table { return true; }
             i = i + 1;
         }
         false

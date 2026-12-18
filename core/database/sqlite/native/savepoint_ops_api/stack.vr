@@ -12,7 +12,7 @@
 module core.database.sqlite.native.savepoint_ops_api.stack;
 
 mount base.{Bool, Text};
-mount collections.List;
+mount core.collections.list.List;
 mount core.database.sqlite.native.savepoint_ops_api.op.{
     SavepointOp, SoBegin, SoRelease, SoRollbackTo, target_name,
 };
@@ -49,7 +49,7 @@ implement SavepointStack {
         // SQLite searches top → bottom (latest push first).
         let mut i: Int = self.names.len() - 1;
         while i >= 0 {
-            if self.names.get(i) == name { return i; }
+            if self.names[i] == *name { return i; }
             i = i - 1;
         }
         -1

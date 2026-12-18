@@ -68,10 +68,14 @@ public fn enables_geopoly() -> Text { "ENABLE_GEOPOLY".clone() }
 
 // Decide whether a feature should be available given a list of compile options.
 public fn has_option(name: Text, options: List<Text>) -> Bool {
+    contains_option(&name, &options)
+}
+
+fn contains_option(name: &Text, options: &List<Text>) -> Bool {
     let mut i = 0;
-    let n = options.len() as Int;
+    let n = options.len();
     while i < n {
-        if options.get(i) == name { return true; }
+        if options[i] == *name { return true; }
         i = i + 1;
     }
     false
@@ -102,7 +106,7 @@ public fn resolve(
     omit_flag: Text,
     options: &List<Text>,
 ) -> CompileOptionAvailability {
-    if has_option(omit_flag, options.clone())   { return AvOmitted; }
-    if has_option(enable_flag, options.clone()) { return AvAvailable; }
+    if contains_option(&omit_flag, options)   { return AvOmitted; }
+    if contains_option(&enable_flag, options) { return AvAvailable; }
     AvNotEnabled
 }

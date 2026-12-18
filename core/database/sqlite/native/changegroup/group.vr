@@ -11,8 +11,9 @@
 )
 module core.database.sqlite.native.changegroup.group;
 
-mount base.{Bool, Maybe, Text};
-mount collections.List;
+mount base.{Bool, Text};
+mount core.base.maybe.Maybe;
+mount core.collections.list.List;
 
 public type Changegroup is {
     id: Int64,
@@ -43,7 +44,7 @@ implement Changegroup {
     public fn note_table(&mut self, table: Text) {
         let mut i: Int = 0;
         while i < self.tables.len() {
-            if self.tables.get(i) == &table { return; }
+            if self.tables[i] == table { return; }
             i = i + 1;
         }
         self.tables.push(table);

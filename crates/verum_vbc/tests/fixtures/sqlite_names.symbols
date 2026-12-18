@@ -1,0 +1,12 @@
+mod.vr
+base/mod.vr Text Maybe
+base/protocols.vr Clone PartialEq Integer Index Index#index mount:Maybe
+base/maybe.vr Maybe mount:IntCoercible
+base/coercion.vr IntCoercible
+base/primitives.vr Int.checked_mul Int.MAX mount:checked_mul
+intrinsics/arithmetic.vr checked_mul mount:Maybe mount:Integer
+intrinsics/memory.vr null_ptr_mut list_storage_read list_storage_write list_storage_stride list_storage_resize list_storage_move
+collections/list.vr List List<T>.new List<T>.push List<T>.append_within_capacity List<T>.grow List<T>.next_cap List<T>.resize_buffer List<T>.len List<T>.remove list_max_len Index<Int>@List<T>.index Index@List<T>.index mount:null_ptr_mut mount:list_storage_stride mount:list_storage_read mount:list_storage_write mount:list_storage_move mount:list_storage_resize
+text/text.vr Text Text.from Text.as_bytes Text.len Clone@Text.clone PartialEq@Text.eq mount:text_as_bytes mount:text_byte_len mount:text_copy
+intrinsics/runtime/text.vr text_as_bytes text_byte_len text_copy
+base/iterator.vr OnceIter once range Range Iterator Iterator#next IntoIterator IntoIterator#into_iter Iterator@Range<Int>.next IntoIterator@Range<Int>.into_iter mount:IntCoercible
