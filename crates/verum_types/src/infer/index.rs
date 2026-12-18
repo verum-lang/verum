@@ -68,6 +68,29 @@ impl TypeChecker {
         Ok(Some(IndexResolution { key: key.clone(), output }))
     }
 
+    /// Index and IndexMut may map different keys to the very same slot.
+    /// Only a direct fixed array with a proved, in-bounds integer key
+    /// supplies an element projection. Do not re-infer the key here.
+    pub(super) fn observe_array_element(
+        &mut self, site: Span, owner: &Type, key: &verum_ast::Expr, hops: Option<usize>,
+    ) {
+        let slot = (|| {
+            if hops != Some(0) { return None; }
+            let storage = owner.reference_parts().map_or(owner, |(inner, _, _)| inner);
+            let Type::Array { size: Some(crate::ty::ArrayLength::Known(len)), .. } = storage
+                else { return None; };
+            let key = super::write_places::unparen(key);
+            let offset = match &key.kind {
+                // Lexical shadows must not pick up a global constant.
+                verum_ast::ExprKind::Path(_) => self.checked_integer_in_scope(key).ok()?,
+                // No calls, casts, user operators or overflowing arithmetic.
+                _ => verum_ast::checked_const::evaluate_closed_integer(key).ok()?,
+            };
+            usize::try_from(offset).ok().filter(|offset| *offset < *len)
+        })();
+        self.type_registry.record_array_element(site, slot);
+    }
+
     /// Reads and assignment use the same producer for the key and element type.
     /// Writing through a user-defined dereference also requires its mutable path.
     pub(super) fn place_index_application(

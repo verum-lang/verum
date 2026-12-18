@@ -264,6 +264,117 @@ fn writes_respect_overlapping_field_and_element_loans() {
 }
 
 #[test]
+fn fixed_array_loans_and_writes_share_the_checked_element() {
+    let declarations = "const FIRST:Int=0; const SECOND:Int=1;
+        type Table is { row:[Int;2], spare:Int };";
+    for address in ["&", "&checked ", "&mut ", "&checked mut "] {
+        for (key, write, valid) in [
+            ("0", "t.row[1]=4;", true),
+            ("0", "let w=&mut t.row[1];", true),
+            ("(0)", "t.row[0x1]+=1;", true),
+            ("FIRST", "t.row[SECOND]+=1;", true),
+            ("0+0", "t.row[1]+=1;", true),
+            ("i", "t.spare+=1;", true),
+            ("0", "t.row[0]=4;", false),
+            ("0", "let w=&mut t.row[0];", false),
+            ("0", "t.row[(0)]+=1;", false),
+            ("0", "t.row[0x0]+=1;", false),
+            ("0", "t.row[0_i64]+=1;", false),
+            ("0", "t.row[(0 as Int)]+=1;", false),
+            ("0", "t.row[1-1]+=1;", false),
+            ("0", "t.row[FIRST]+=1;", false),
+            ("0", "t.row[i]+=1;", false),
+            ("i", "t.row[1]+=1;", false),
+            ("0", "t.row=[1,2];", false),
+        ] {
+            let source = format!(
+                "{declarations} fn probe(mut t:Table, i:Int)->Int {{
+                let r={address}t.row[{key}]; {write} *r }}"
+            );
+            let messages = errors(&source);
+            if valid {
+                assert!(messages.is_empty(), "{source}: {messages:?}");
+            } else {
+                assert!(
+                    messages.iter().any(|m| m.contains("borrow")),
+                    "{source}: {messages:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn array_projection_evidence_survives_a_shared_copy_but_never_a_dynamic_key() {
+    for (source, valid) in [
+        (
+            "fn probe(mut xs:[Int;2])->Int { let r=&xs[0]; let alias=r; xs[1]+=1; *alias }",
+            true,
+        ),
+        (
+            "fn probe(mut xs:[Int;2])->Int { let r=&xs[0]; let alias=r; xs[0]+=1; *alias }",
+            false,
+        ),
+        (
+            "const FIRST:Int=0; fn probe(mut xs:[Int;2], FIRST:Int)->Int { let r=&xs[FIRST]; xs[1]+=1; *r }",
+            false,
+        ),
+        (
+            "fn probe(mut xs:&mut [Int])->Int { let r=&xs[0]; xs[1]+=1; *r }",
+            false,
+        ),
+    ] {
+        let messages = errors(source);
+        if valid {
+            assert!(messages.is_empty(), "{source}: {messages:?}");
+        } else {
+            assert!(
+                messages.iter().any(|m| m.contains("borrow")),
+                "{source}: {messages:?}"
+            );
+        }
+    }
+    let head = "type affine Ticket is First | Second; fn next(t:Ticket)->Int { 0 }
+        fn probe(xs:[Int;2],ticket:Ticket)->Int { let r=&xs[next(ticket)];";
+    let ok = errors(&format!("{head} *r }}"));
+    assert!(ok.is_empty(), "{ok:?}");
+    let twice = errors(&format!("{head} next(ticket); *r }}"));
+    assert!(twice.iter().any(|m| m.contains("moved")), "{twice:?}");
+}
+
+#[test]
+fn distinct_keys_do_not_establish_distinct_user_index_places() {
+    let declarations = "type Index<K> is protocol {
+            type Output; fn index(&self,key:K)->&Self.Output;
+        };
+        type IndexMut<K> is protocol extends Index<K> {
+            fn index_mut(&mut self,key:K)->&mut Self.Output;
+        };
+        type Slots is { n:Int };
+        implement Index<Int> for Slots {
+            type Output=Int; fn index(&self,key:Int)->&Int { &self.n }
+        }
+        implement IndexMut<Int> for Slots {
+            fn index_mut(&mut self,key:Int)->&mut Int { &mut self.n }
+        }";
+    let ok = errors(&format!(
+        "{declarations} fn probe(mut xs:Slots)->Int {{ xs[1]+=1; xs[0] }}"
+    ));
+    assert!(ok.is_empty(), "{ok:?}");
+    for key in [0, 1] {
+        let source = format!(
+            "{declarations} fn probe(mut xs:Slots)->Int {{
+            let r=&xs[0]; xs[{key}]+=1; *r }}"
+        );
+        let messages = errors(&source);
+        assert!(
+            messages.iter().any(|m| m.contains("borrow")),
+            "{source}: {messages:?}"
+        );
+    }
+}
+
+#[test]
 fn a_scalar_dereference_can_end_only_its_last_non_escaping_use() {
     for source in [
         "fn change(mut x: Int) -> Int { let r = &x; let a = *r; x = 2; *r }",

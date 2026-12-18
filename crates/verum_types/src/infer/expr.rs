@@ -9814,6 +9814,7 @@ impl TypeChecker {
         // consulted; recording it here is what keeps `guard[i]` from
         // type-checking against `T` while codegen indexes the guard.
         let selected = self.place_index_application(&resolved_main, &index_ty, false, expr.span)?;
+        self.observe_array_element(expr.span, &resolved_main, index, selected.as_ref().map(|(_, hops)| *hops));
         let index_contract = selected.map(|(contract, hops)| {
             self.record_deref_adjustment(arr.span, hops);
             contract

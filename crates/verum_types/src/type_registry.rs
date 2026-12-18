@@ -128,6 +128,9 @@ pub struct TypeRegistry {
     /// A projected assignment is local only when every checked expansion of
     /// that source site selected storage owned by the current value.
     projected_writes: Map<Span, bool>,
+    /// A fixed array element can be separated from its siblings only when
+    /// every checked access at this expansion site agrees on its offset.
+    array_elements: Map<Span, Option<usize>>,
 
     /// Variable types indexed by (span, name)
     ///
@@ -535,6 +538,18 @@ impl TypeRegistry {
 
     pub(crate) fn consumes_receiver(&self, span: Span) -> bool {
         self.consuming_receivers.get(&span) == Some(&true)
+    }
+
+    pub(crate) fn record_array_element(&mut self, span: Span, offset: Option<usize>) {
+        if !span.is_empty() {
+            self.array_elements.entry(span)
+                .and_modify(|known| { if *known != offset { *known = None; } })
+                .or_insert(offset);
+        }
+    }
+
+    pub(crate) fn array_element(&self, span: Span) -> Option<usize> {
+        self.array_elements.get(&span).copied().flatten()
     }
 
     pub fn register_call_target(&mut self, span: Span, ty: Type) {
@@ -998,6 +1013,7 @@ impl TypeRegistry {
         self.context_providers.clear();
         self.consuming_receivers.clear();
         self.projected_writes.clear();
+        self.array_elements.clear();
         self.checked_pure_write_bodies.clear();
         self.var_types.clear();
         self.func_return_types.clear();

@@ -2916,6 +2916,7 @@ impl TypeChecker {
                         self.record_deref_adjustment(arr.span, hops);
                         // Check the index has the appropriate type
                         self.unifier.unify(&key, &resolution.key, index.span)?;
+                        self.observe_array_element(expr.span, &resolved_arr_ty, index, Some(hops));
                         Ok(InferResult::new(resolution.output))
                     }
                     // Carries the span: this was a bare `TypeError::Other`,

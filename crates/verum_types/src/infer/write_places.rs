@@ -559,11 +559,11 @@ impl TypeChecker {
         while let Some((operand, _)) = place_operand(step) {
             match &step.kind {
                 ExprKind::Field { field, .. } => projection.push(field.name.to_string()),
-                ExprKind::Index { index, .. } => {
-                    if let Some(index) = self.try_extract_const_index(index) {
+                ExprKind::Index { .. } => {
+                    if let Some(index) = self.type_registry.array_element(step.span) {
                         projection.push(format!("[{index}]"));
                     } else {
-                        // A dynamic subscript can select any element.
+                        // An unproved subscript can select any element.
                         projection.clear();
                         exact = false;
                     }

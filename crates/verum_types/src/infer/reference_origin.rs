@@ -4859,9 +4859,14 @@ impl TypeChecker {
         let (root, fields) = field_root(place);
         let (storage, element) = match &root.kind {
             ExprKind::Index { expr: owner, index } if !matches!(unparen(index).kind, ExprKind::Range { .. }) => {
-                let (storage, ty) = self.call_input_place(owner)?;
+                let (mut storage, ty) = self.call_input_place(owner)?;
                 let head = self.place_reference_head(&ty, owner.span).ok()?;
                 let container = head.reference_parts().map_or(&head, |(inner, _, _)| inner);
+                // The retained loan must cover the same place as the
+                // acquisition. A dynamic key still borrows the container.
+                if let Some(index) = self.type_registry.array_element(root.span) {
+                    storage.fields.push(format!("[{index}]").into());
+                }
                 (storage, self.inline_sequence_element(container)?)
             }
             ExprKind::Path(_) if !fields.is_empty() => {
