@@ -328,6 +328,18 @@ fn windows_metadata_permissions_follow_the_linked_symbol() {
     // The policy must run before library resolution. Use a nonexistent
     // provider so a broken gate cannot reach an OS operation during a test.
     for (symbol, params, args) in [
+        ("RemoveDirectoryW", "path: *const UInt16", "0 as *const UInt16"),
+        ("DeleteFileW", "path: *const UInt16", "0 as *const UInt16"),
+        (
+            "MoveFileExW",
+            "src: *const UInt16, dst: *const UInt16, flags: UInt32",
+            "0 as *const UInt16, 0 as *const UInt16, 1 as UInt32",
+        ),
+        (
+            "CreateHardLinkW",
+            "dst: *const UInt16, src: *const UInt16, attrs: *const Byte",
+            "0 as *const UInt16, 0 as *const UInt16, 0 as *const Byte",
+        ),
         (
             "CreateDirectoryW",
             "path: *const UInt16, attributes: *const Byte",

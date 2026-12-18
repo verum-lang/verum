@@ -184,7 +184,8 @@ fn ffi_symbol_permission_scope(
         | "fchown" | "fchownat" | "link" | "linkat" | "symlink" | "symlinkat" | "readlink"
         | "readlinkat" | "truncate" | "ftruncate" | "truncate64" | "ftruncate64"
         | "CreateFileA" | "CreateFileW" | "DeleteFileA" | "DeleteFileW" | "ReadFile"
-        | "WriteFile" | "MoveFileA" | "MoveFileW" | "CreateDirectoryA" | "CreateDirectoryW"
+        | "WriteFile" | "MoveFileA" | "MoveFileW" | "MoveFileExW" | "CreateHardLinkW"
+        | "CreateDirectoryA" | "CreateDirectoryW"
         | "GetFileInformationByHandle" | "GetFileInformationByHandleEx"
         | "RemoveDirectoryA" | "RemoveDirectoryW" => Some(PermissionScope::FileSystem),
 

@@ -288,6 +288,11 @@ extern "system" {
 
     fn CreateDirectoryW(path: &unsafe UInt16, security_attributes: &unsafe SecurityAttributes) -> Int32;
 
+    fn RemoveDirectoryW(path: &unsafe UInt16) -> Int32;
+    fn DeleteFileW(path: &unsafe UInt16) -> Int32;
+    fn MoveFileExW(existing: &unsafe UInt16, destination: &unsafe UInt16, flags: UInt32) -> Int32;
+    fn CreateHardLinkW(destination: &unsafe UInt16, existing: &unsafe UInt16, attrs: &unsafe SecurityAttributes) -> Int32;
+
     fn GetFileInformationByHandle(handle: ISize, output: &mut WindowsFileInformation) -> Int32;
 
     // Only FileAttributeTagInfo is queried through this binding.
@@ -322,29 +327,84 @@ fn encode_windows_path(path: &Text, @noescape output: &mut [Byte]) -> Int {
     2 * i + 2
 }
 
-/// Create only the final component and inherit the parent directory ACL.
+type PathAction is CreateDirectory | RemoveDirectory | DeleteFile;
+
 public(in core) fn windows_create_directory(path: &Text) -> Result<(), OSError> {
-    if path.as_bytes().len() < 260 {
-        let mut small: [Byte; 520] = [0_u8; 520];
-        return create_windows_directory_in(path, &mut small[..]);
-    }
-    let mut long_path: [Byte; 65536] = [0_u8; 65536];
-    create_windows_directory_in(path, &mut long_path[..])
+    apply_path_action(path, PathAction.CreateDirectory)
 }
 
-fn create_windows_directory_in(path: &Text, @noescape packed: &mut [Byte]) -> Result<(), OSError> {
+public(in core) fn windows_remove_directory(path: &Text) -> Result<(), OSError> {
+    apply_path_action(path, PathAction.RemoveDirectory)
+}
+
+public(in core) fn windows_delete_file(path: &Text) -> Result<(), OSError> {
+    apply_path_action(path, PathAction.DeleteFile)
+}
+
+fn apply_path_action(path: &Text, action: PathAction) -> Result<(), OSError> {
+    if path.as_bytes().len() < 260 {
+        let mut small: [Byte; 520] = [0_u8; 520];
+        return apply_path_in(path, action, &mut small[..]);
+    }
+    let mut long_path: [Byte; 65536] = [0_u8; 65536];
+    apply_path_in(path, action, &mut long_path[..])
+}
+
+fn apply_path_in(path: &Text, action: PathAction, @noescape packed: &mut [Byte]) -> Result<(), OSError> {
     if encode_windows_path(path, packed) == 0 {
         return Result.Err(OSError.new(ERROR_INVALID_NAME as Int, "Invalid UTF-16 path"));
     }
-    // SAFETY: packed refers to a local byte array containing a complete,
-    // NUL-terminated UTF-16LE path. CreateDirectoryW borrows it for the
-    // call and accepts NULL for the optional SECURITY_ATTRIBUTES.
+    // SAFETY: the packed WCHAR array includes its terminator and stays
+    // live throughout the synchronous call. NULL selects default attributes.
     let status: Int32 = unsafe {
-        CreateDirectoryW(packed.as_ptr() as &unsafe UInt16, 0 as &unsafe SecurityAttributes)
+        match action {
+            PathAction.CreateDirectory => CreateDirectoryW(packed.as_ptr() as &unsafe UInt16, 0 as &unsafe SecurityAttributes),
+            PathAction.RemoveDirectory => RemoveDirectoryW(packed.as_ptr() as &unsafe UInt16),
+            PathAction.DeleteFile => DeleteFileW(packed.as_ptr() as &unsafe UInt16),
+        }
     };
-    if status == 0 {
-        return Result.Err(OSError.from_code(GetLastError() as Int));
+    if status == 0 { return Result.Err(OSError.from_code(GetLastError() as Int)); }
+    Result.Ok(())
+}
+
+type PathPairAction is Rename | HardLink;
+const MOVEFILE_REPLACE_EXISTING: UInt32 = 1;
+
+public(in core) fn windows_rename(src: &Text, dst: &Text) -> Result<(), OSError> {
+    apply_path_pair(src, dst, PathPairAction.Rename)
+}
+
+public(in core) fn windows_hard_link(src: &Text, dst: &Text) -> Result<(), OSError> {
+    apply_path_pair(src, dst, PathPairAction.HardLink)
+}
+
+fn apply_path_pair(src: &Text, dst: &Text, action: PathPairAction) -> Result<(), OSError> {
+    if src.as_bytes().len() < 260 && dst.as_bytes().len() < 260 {
+        let mut first: [Byte; 520] = [0_u8; 520];
+        let mut second: [Byte; 520] = [0_u8; 520];
+        return apply_pair_in(src, dst, action, &mut first[..], &mut second[..]);
     }
+    let mut first_long: [Byte; 65536] = [0_u8; 65536];
+    let mut second_long: [Byte; 65536] = [0_u8; 65536];
+    apply_pair_in(src, dst, action, &mut first_long[..], &mut second_long[..])
+}
+
+fn apply_pair_in(src: &Text, dst: &Text, action: PathPairAction,
+    @noescape first: &mut [Byte], @noescape second: &mut [Byte]) -> Result<(), OSError> {
+    if encode_windows_path(src, first) == 0 || encode_windows_path(dst, second) == 0 {
+        return Result.Err(OSError.new(ERROR_INVALID_NAME as Int, "Invalid UTF-16 path"));
+    }
+    // SAFETY: both WCHAR buffers are complete and live for the call.
+    // CreateHardLinkW takes the new name first. Its reserved argument is NULL.
+    let status: Int32 = unsafe {
+        match action {
+            PathPairAction.Rename => MoveFileExW(first.as_ptr() as &unsafe UInt16,
+                second.as_ptr() as &unsafe UInt16, MOVEFILE_REPLACE_EXISTING),
+            PathPairAction.HardLink => CreateHardLinkW(second.as_ptr() as &unsafe UInt16,
+                first.as_ptr() as &unsafe UInt16, 0 as &unsafe SecurityAttributes),
+        }
+    };
+    if status == 0 { return Result.Err(OSError.from_code(GetLastError() as Int)); }
     Result.Ok(())
 }
 
