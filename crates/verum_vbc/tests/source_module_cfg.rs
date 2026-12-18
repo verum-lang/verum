@@ -430,7 +430,7 @@ fn read_dir_exports_match_the_selected_filesystem_provider() {
     for (triple, expected) in [
         (LINUX, 1),
         (MAC, 1),
-        (WIN, 0),
+        (WIN, 1),
         ("x86_64-unknown-freebsd", 0),
     ] {
         let cfg = CfgEvaluator::with_config(TargetConfig::for_target(triple));

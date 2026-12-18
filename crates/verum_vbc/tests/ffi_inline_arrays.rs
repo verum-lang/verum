@@ -415,6 +415,9 @@ fn windows_file_information_uses_dword_fields_and_signed_handles() {
                         | "close_handle_native"
                         | "GetLastError"
                         | "CreateDirectoryW"
+                        | "FindFirstFileW"
+                        | "FindNextFileW"
+                        | "FindClose"
                         | "RemoveDirectoryW"
                         | "DeleteFileW"
                         | "MoveFileExW"
@@ -460,6 +463,9 @@ fn windows_file_information_uses_dword_fields_and_signed_handles() {
             ("CloseHandle", I32, &[Ssize][..]),
             ("GetLastError", U32, &[][..]),
             ("CreateDirectoryW", I32, &[Ptr, StructPtr][..]),
+            ("FindFirstFileW", Ssize, &[Ptr, Ptr][..]),
+            ("FindNextFileW", I32, &[Ssize, Ptr][..]),
+            ("FindClose", I32, &[Ssize][..]),
             ("RemoveDirectoryW", I32, &[Ptr][..]),
             ("DeleteFileW", I32, &[Ptr][..]),
             ("MoveFileExW", I32, &[Ptr, Ptr, U32][..]),

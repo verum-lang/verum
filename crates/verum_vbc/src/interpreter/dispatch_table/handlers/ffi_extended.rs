@@ -187,7 +187,8 @@ fn ffi_symbol_permission_scope(
         | "WriteFile" | "MoveFileA" | "MoveFileW" | "MoveFileExW" | "CreateHardLinkW"
         | "CreateDirectoryA" | "CreateDirectoryW"
         | "GetFileInformationByHandle" | "GetFileInformationByHandleEx"
-        | "RemoveDirectoryA" | "RemoveDirectoryW" => Some(PermissionScope::FileSystem),
+        | "RemoveDirectoryA" | "RemoveDirectoryW"
+        | "FindFirstFileW" | "FindNextFileW" | "FindClose" => Some(PermissionScope::FileSystem),
 
         // Network — sockets, DNS, send/recv.
         "socket" | "bind" | "listen" | "accept" | "accept4" | "connect" | "shutdown" | "send"

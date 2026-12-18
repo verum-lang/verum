@@ -175,7 +175,7 @@ public mount .fs.create_dir;
 public mount .fs.create_dir_all;
 public mount .fs.remove_dir;
 public mount .fs.remove_dir_all;
-@cfg(any(target_os = "linux", target_os = "macos"))
+@cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))
 public mount .fs.read_dir;
 public mount .fs.remove_file;
 public mount .fs.rename;
@@ -257,6 +257,6 @@ public module prelude {
     public mount super.exists;
     public mount super.is_file;
     public mount super.is_dir;
-    @cfg(any(target_os = "linux", target_os = "macos"))
+    @cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))
     public mount super.read_dir;
 }

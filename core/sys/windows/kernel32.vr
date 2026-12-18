@@ -288,6 +288,9 @@ extern "system" {
 
     fn CreateDirectoryW(path: &unsafe UInt16, security_attributes: &unsafe SecurityAttributes) -> Int32;
 
+    fn FindFirstFileW(pattern: &unsafe UInt16, entry: &unsafe mut Byte) -> ISize;
+    fn FindNextFileW(search: ISize, entry: &unsafe mut Byte) -> Int32;
+    fn FindClose(search: ISize) -> Int32;
     fn RemoveDirectoryW(path: &unsafe UInt16) -> Int32;
     fn DeleteFileW(path: &unsafe UInt16) -> Int32;
     fn MoveFileExW(existing: &unsafe UInt16, destination: &unsafe UInt16, flags: UInt32) -> Int32;
@@ -325,6 +328,72 @@ fn encode_windows_path(path: &Text, @noescape output: &mut [Byte]) -> Int {
     output[2 * i] = 0;
     output[2 * i + 1] = 0;
     2 * i + 2
+}
+
+// WIN32_FIND_DATAW has eleven DWORDs, followed by 260 and 14 WCHARs.
+// The file name occupies bytes [44, 564). The alternate name is separate.
+const FIND_DATA_SIZE: Int = 592;
+const FIND_NAME_OFFSET: Int = 44;
+const FIND_NAME_END: Int = 564;
+
+public(in core) fn windows_find_first(pattern: &Text, @noescape data: &mut [Byte]) -> Result<Int, OSError> {
+    if pattern.as_bytes().len() < 260 {
+        let mut small: [Byte; 520] = [0_u8; 520];
+        return find_first_in(pattern, data, &mut small[..]);
+    }
+    let mut long_path: [Byte; 65536] = [0_u8; 65536];
+    find_first_in(pattern, data, &mut long_path[..])
+}
+
+fn find_first_in(pattern: &Text, @noescape data: &mut [Byte],
+    @noescape packed: &mut [Byte]) -> Result<Int, OSError> {
+    if data.len() < FIND_DATA_SIZE { return Result.Err(OSError.from_code(ERROR_INSUFFICIENT_BUFFER as Int)); }
+    if encode_windows_path(pattern, packed) == 0 {
+        return Result.Err(OSError.from_code(ERROR_INVALID_NAME as Int));
+    }
+    // SAFETY: the pattern is NUL-terminated. The independent output
+    // slice contains space for a complete WIN32_FIND_DATAW.
+    let search = unsafe { FindFirstFileW(packed.as_ptr() as &unsafe UInt16, data.as_mut_ptr()) };
+    if search == -1 { return Result.Err(OSError.from_code(GetLastError() as Int)); }
+    Result.Ok(search as Int)
+}
+
+public(in core) fn windows_find_next(search: Int, @noescape data: &mut [Byte]) -> Result<Bool, OSError> {
+    if data.len() < FIND_DATA_SIZE { return Result.Err(OSError.from_code(ERROR_INSUFFICIENT_BUFFER as Int)); }
+    // SAFETY: ReadDir owns the live search and the output buffer.
+    let status = unsafe { FindNextFileW(search as ISize, data.as_mut_ptr()) };
+    if status != 0 { return Result.Ok(true); }
+    let code = GetLastError();
+    if code == ERROR_NO_MORE_FILES { return Result.Ok(false); }
+    Result.Err(OSError.from_code(code as Int))
+}
+
+public(in core) fn windows_find_close(search: Int) -> Result<(), OSError> {
+    // SAFETY: ReadDir consumes this search exactly once.
+    let status = unsafe { FindClose(search as ISize) };
+    if status == 0 { return Result.Err(OSError.from_code(GetLastError() as Int)); }
+    Result.Ok(())
+}
+
+public(in core) fn windows_find_entry(data: &[Byte]) -> Result<(Text, UInt32), OSError> {
+    if data.len() < FIND_DATA_SIZE { return Result.Err(OSError.from_code(ERROR_INSUFFICIENT_BUFFER as Int)); }
+    let attr = (data[0] as UInt32) | ((data[1] as UInt32) << 8)
+        | ((data[2] as UInt32) << 16) | ((data[3] as UInt32) << 24);
+    let mut units: List<Int> = List.new();
+    let mut i = FIND_NAME_OFFSET;
+    while i < FIND_NAME_END {
+        let unit = (data[i] as Int) | ((data[i + 1] as Int) << 8);
+        if unit == 0 {
+            if units.is_empty() { break; }
+            match Text.from_utf16(&units[..]) {
+                Result.Ok(name) => return Result.Ok((name, attr)),
+                Result.Err(_) => break,
+            }
+        }
+        units.push(unit);
+        i = i + 2;
+    }
+    Result.Err(OSError.from_code(ERROR_INVALID_DATA as Int))
 }
 
 type PathAction is CreateDirectory | RemoveDirectory | DeleteFile;

@@ -119,10 +119,12 @@ mount sys.common.FileDesc;
 mount sys.windows.kernel32.{
     WindowsFileInformation, windows_file_information, windows_create_directory,
     windows_remove_directory, windows_delete_file, windows_rename, windows_hard_link,
+    windows_find_first, windows_find_next, windows_find_entry, windows_find_close,
+    FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY,
 };
 @cfg(target_os = "windows")
-mount sys.windows.winerror.{ERROR_INVALID_NAME, ERROR_INVALID_DATA};
+mount sys.windows.winerror.{ERROR_INVALID_NAME, ERROR_INVALID_DATA, ERROR_FILE_NOT_FOUND};
 @cfg(target_os = "windows")
 mount sys.windows.time.{FILETIME_UNITS_PER_SEC, WINDOWS_EPOCH_OFFSET};
 @cfg(target_os = "windows")
@@ -645,6 +647,72 @@ implement Iterator for ReadDir {
     }
 }
 
+@cfg(target_os = "windows")
+implement ReadDir {
+    fn finish_search(&mut self) -> Result<(), OSError> {
+        if self.finished { return Result.Ok(()); }
+        self.finished = true;
+        windows_find_close(self.fd)
+    }
+}
+
+@cfg(target_os = "windows")
+implement Iterator for ReadDir {
+    type Item = IoResult<DirEntry>;
+
+    fn next(&mut self) -> Maybe<IoResult<DirEntry>> {
+        if self.finished { return Maybe.None; }
+        loop {
+            // FindFirstFileW already wrote the first entry. Advance only
+            // after consuming it, even when it was a dot entry.
+            if self.buffer_pos == 0 {
+                self.buffer_pos = 1;
+            } else {
+                match windows_find_next(self.fd, &mut self.buffer[..]) {
+                    Result.Ok(true) => {},
+                    Result.Ok(false) => {
+                        match self.finish_search() {
+                            Result.Ok(()) => return Maybe.None,
+                            Result.Err(e) => return Maybe.Some(Result.Err(windows_path_error(e))),
+                        }
+                    },
+                    Result.Err(e) => {
+                        let _ = self.finish_search();
+                        return Maybe.Some(Result.Err(windows_path_error(e)));
+                    },
+                }
+            }
+            match windows_find_entry(&self.buffer[..]) {
+                Result.Ok((name, attr)) => {
+                    if name == "." || name == ".." { continue; }
+                    // Never descend into a junction or directory symlink.
+                    let kind = if (attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                        FileType.Symlink
+                    } else if (attr & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                        FileType.Dir
+                    } else { FileType.File };
+                    let mut full_path = self.base_path.clone();
+                    full_path.push_str(&name);
+                    return Maybe.Some(Result.Ok(DirEntry {
+                        path: full_path, file_name: name, file_type: kind,
+                    }));
+                },
+                Result.Err(e) => {
+                    let _ = self.finish_search();
+                    return Maybe.Some(Result.Err(windows_path_error(e)));
+                },
+            }
+        }
+    }
+}
+
+@cfg(target_os = "windows")
+implement Drop for ReadDir {
+    fn drop(&mut self) {
+        let _ = self.finish_search();
+    }
+}
+
 @cfg(target_os = "macos")
 implement Drop for ReadDir {
     fn drop(&mut self) {
@@ -945,6 +1013,31 @@ public fn remove_dir_all(path: &Path) -> IoResult<()> {
 ///  print(entry.file_name());
 /// }
 /// ```
+@cfg(target_os = "windows")
+public fn read_dir(path: &Path) -> IoResult<ReadDir> {
+    if path.as_str().is_empty() {
+        return Result.Err(windows_path_error(OSError.from_code(ERROR_INVALID_NAME as Int)));
+    }
+    let mut pattern = path.to_path_buf();
+    pattern.push_str("*");
+    let mut data: [Byte; READDIR_BUFFER_SIZE] = [0_u8; READDIR_BUFFER_SIZE];
+    let search = match windows_find_first(pattern.as_str(), &mut data[..]) {
+        Result.Ok(handle) => handle,
+        Result.Err(e) => {
+            // Only an existing empty directory may have no matches.
+            if e.code != ERROR_FILE_NOT_FOUND as Int || !is_dir(path) {
+                return Result.Err(windows_path_error(e));
+            }
+            -1
+        },
+    };
+    Result.Ok(ReadDir {
+        fd: search, dir_handle: core.intrinsics.memory.null_ptr_mut(),
+        base_path: path.to_path_buf(), buffer: data,
+        buffer_pos: 0, buffer_len: 0, finished: search == -1,
+    })
+}
+
 @cfg(target_os = "linux")
 public fn read_dir(path: &Path) -> IoResult<ReadDir> {
     let path_str = path.as_str();
