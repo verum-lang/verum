@@ -289,3 +289,60 @@ fn explicit_reference_patterns_cannot_change_the_owner_or_strengthen_a_loan() {
         }
     }
 }
+
+#[test]
+fn module_case_patterns_require_the_exact_declaring_module() {
+    use verum_ast::FileId;
+    use verum_fast_parser::FastParser;
+    use verum_modules::{ModuleId, ModuleInfo, ModulePath, ModuleRegistry, extract_exports_from_module};
+
+    for (prefix, success) in [
+        ("library.events", true),
+        ("library.events.Event", true),
+        ("other.events", false),
+        ("other.events.Event", false),
+        ("missing.events", false),
+    ] {
+        let mut registry = ModuleRegistry::new();
+        let declaration = "public type Event is Begin | Item(Int);";
+        let consumer = format!(
+            "fn read(value: library.events.Event) -> Int {{
+                match value {{ {prefix}.Begin => 0, {prefix}.Item(n) => n }}
+            }}"
+        );
+        for (id, owner, source) in [
+            (0, "library.events", declaration),
+            (1, "other.events", declaration),
+            (2, "caller", consumer.as_str()),
+        ] {
+            let file = FileId::new(id);
+            let ast = FastParser::new().parse_module_str(source, file).unwrap();
+            let path = ModulePath::from_str(owner);
+            let id = ModuleId::new(id);
+            let exports = extract_exports_from_module(&ast, id, &path).unwrap();
+            let mut module = ModuleInfo::new(id, path, ast, file, source.into());
+            module.exports = exports;
+            registry.register(module);
+        }
+        let mut checker = TypeChecker::with_minimal_context();
+        checker.register_primitives();
+        checker.set_current_module_path("caller");
+        let module = registry.get_by_path("caller").unwrap();
+        checker.set_module_registry_direct(registry);
+        let mut body = List::new();
+        let mut found = checker.with_prepared_module(&module.ast, |checker| {
+            body = checker.check_prepared_module_bodies(&module.ast);
+        });
+        found.extend(body);
+        found.extend(checker.take_deferred_errors());
+        let found: List<_> = found.iter().chain(checker.diagnostic_sources()).collect();
+        if success {
+            assert!(found.is_empty(), "{prefix}: {found:?}");
+        } else {
+            assert!(found.iter().any(|error| {
+                matches!(error, verum_types::TypeError::TypeNotFound { .. })
+                    || matches!(error, verum_types::TypeError::OtherWithCodeSpanned { code, .. } if code.as_str() == "E400")
+            }), "{prefix}: {found:?}");
+        }
+    }
+}

@@ -673,7 +673,21 @@ impl TypeChecker {
         if !self.owner_declares_constructor(&owner, case) { return Ok(()); }
         let mut prefix = path.clone();
         prefix.segments.pop();
-        let (target, key) = self.resolve_qualified_type_with_parameter_key(&prefix, span)?;
+        let (target, key) = match self.resolve_qualified_type_with_parameter_key(&prefix, span) {
+            Ok(selected) => selected,
+            // A case may be named as module.Case as well as module.Sum.Case.
+            // Only the exact declaring module of this checked subject can
+            // supply the shorter path. Never recover from a visibility error,
+            // a failure in a nested type, or a resolved but different sum.
+            Err(TypeError::TypeNotFound { name, .. })
+                if owner.rsplit_once('.').is_some_and(|(module, _)| {
+                    let scope = verum_modules::ModulePath::from_str(self.current_module_path.as_str());
+                    let requested = verum_modules::imports::path_to_module_path_resolved(&prefix, &scope);
+                    let requested = requested.to_string();
+                    name.as_str() == requested && requested == module
+                }) => return Ok(()),
+            Err(error) => return Err(error),
+        };
         // Renamed imports can store their parameter slots under the import
         // spelling. The resolver retains the declaration in the nominal head.
         let selected = key.as_ref().and_then(|key| resolve(self, key))
