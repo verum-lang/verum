@@ -9,6 +9,9 @@ use crate::{
 use std::borrow::Cow;
 use verum_ast::{Expr, ExprKind};
 
+#[path = "variant_locals.rs"]
+mod variant_locals;
+
 impl VbcCodegen {
     /// Collect requirements on immutable initializers before they allocate
     /// owned storage. A direct call constrains a named function by its

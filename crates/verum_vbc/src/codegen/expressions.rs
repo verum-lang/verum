@@ -4394,19 +4394,29 @@ impl VbcCodegen {
         // declaration. Reuse ordinary dereference lowering, including its
         // narrow-scalar and reference-tier handling, and evaluate the RHS once.
         let destination_declaration = self.projection_operand_declaration(target);
+        let inferred_variant = Self::named_place_binding(target)
+            .and_then(|name| self.ctx.lookup_var(name))
+            .is_some_and(|local| local.inferred_variant);
         let copied_pointee = self.stored_pointee(destination_declaration.as_ref(), value)
             .filter(|ty| !ty.is_generic()
                 && self.value_resource_discipline(ty) != verum_common::ResourceDiscipline::Unknown);
         let copy_start = self.ctx.instructions.len();
         let value_reg = if copied_pointee.is_some() {
             self.compile_unary(UnOp::Deref, value)?
-        } else if matches!(Self::normalized_place(value).kind, ExprKind::Closure { .. }) {
+        } else if inferred_variant || matches!(Self::normalized_place(value).kind, ExprKind::Closure { .. }) {
             self.compile_call_operand(value, destination_declaration.as_ref())?
         } else {
             self.compile_expr(value)?
         }.or_internal("assignment value has no value")?;
         let copy_type = copied_pointee.clone().or_else(||
             self.copy_source_type(value, value_reg, copy_start, self.ctx.instructions.len()));
+        // A later use may close an empty constructor's type parameters, but
+        // cannot authorize destruction of an unrelated replacement payload.
+        if inferred_variant && (copy_type.is_none() || copy_type != destination_declaration) {
+            return Err(CodegenError::with_span(CodegenErrorKind::TypeInference(
+                "assignment does not establish the inferred variant type".into(),
+            ), value.span));
+        }
         let transfers = copied_pointee.is_none() && self.consumes_named_place(value, value_reg);
         let generic = copied_pointee.is_none().then(|| self.generic_named_place(value, value_reg)).flatten();
         // A source dereference can also undergo an implicit conversion. Make

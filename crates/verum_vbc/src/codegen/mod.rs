@@ -20954,6 +20954,11 @@ impl VbcCodegen {
                 result = Some(reg);
             }
             if self.ctx.registers.scope_declaration_count() > declaration_start {
+                // First resolve any open constructor against this exact binding.
+                // Both replacement and exceptional cleanup need the full type.
+                if !self.ctx.nullary_result_variants.is_empty() {
+                    self.resolve_variant_local(block, index, returned, argument_demands.get(&index))?;
+                }
                 self.install_scalar_capture(stmt, &scalar_captures);
             }
             if local_unwind.is_none() && self.ctx.registers.scope_declaration_count() > declaration_start {

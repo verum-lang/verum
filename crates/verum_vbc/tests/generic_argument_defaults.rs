@@ -292,3 +292,93 @@ fn only_compatible_slice_parameters_accept_a_borrowed_constant() {
         assert!(compile(&rejected).is_err(), "accepted incompatible constant: {call}");
     }
 }
+
+fn variant_local_images(source: &str, expected: i64) {
+    source_and_wire(compile(source).unwrap(), expected);
+    let ast = Parser::new(source).parse_module().unwrap();
+    let mut unit = compiler();
+    unit.collect_unit_declarations(&[&ast]).unwrap();
+    unit.compile_unit_items(&[&ast], ItemFailurePolicy::Strict)
+        .unwrap();
+    source_and_wire(unit.finalize_module_from_state().unwrap(), expected);
+}
+
+#[test]
+fn an_empty_local_has_a_complete_declaration_before_either_branch() {
+    for annotation in ["", ": Maybe<Int>"] {
+        let source = r#"
+            type Maybe<T> is None | Some(T);
+            type StoredAlignment is { align: Maybe<Int> };
+            fn alignment(flag: Bool) -> Maybe<StoredAlignment> {
+                let mut alignANNOTATION = Maybe.None;
+                if flag { align = Maybe.Some(4); }
+                Maybe.Some(StoredAlignment { align })
+            }
+            fn read_alignment(flag: Bool) -> Int {
+                match alignment(flag) {
+                    Maybe.Some(stored) => match stored.align {
+                        Maybe.None => 69,
+                        Maybe.Some(n) => n,
+                    },
+                    Maybe.None => 0,
+                }
+            }
+            fn probe() -> Int { read_alignment(false) + read_alignment(true) }
+        "#
+        .replace("ANNOTATION", annotation);
+        variant_local_images(&source, 73);
+    }
+}
+
+#[test]
+fn later_payload_and_record_uses_resolve_their_own_empty_constructor() {
+    variant_local_images(
+        r#"
+        type Packet<T> is Vacant | Item(T);
+        type Holder is { packet: Packet<Bool> };
+        fn classify(flag: Bool, n: Int) -> Int {
+            let mut slot = Packet.Vacant;
+            if flag { slot = Packet.Item(n); }
+            if !flag {
+                let slot = Packet.Vacant;
+                let other = Holder { packet: slot };
+                assert(other.packet is Packet.Vacant);
+            }
+            match slot { Packet.Item(value) => value, Packet.Vacant => 70 }
+        }
+        fn probe() -> Int { classify(true, 3) + classify(false, 3) }
+    "#,
+        73,
+    );
+}
+
+#[test]
+fn contradictory_or_unconstrained_empty_locals_fail_before_execution() {
+    for body in [
+        "let slot = Packet.Vacant;",
+        "let slot = Packet.Vacant; let pair = Fields { a: slot, b: slot };",
+        "let slot = Packet.Vacant; let holder = Foreign { payload: slot };",
+        "let mut slot = Packet.Vacant; if flag { slot = Packet.Item(3); }
+         else { slot = Packet.Item(false); }",
+        "let mut slot = Packet.Vacant; if flag { slot = Packet.Item(3); }
+         else { slot = Other.Item(3); }",
+        "let mut slot = Packet.Vacant; if flag {
+            let mut slot: Packet<Int> = Packet.Vacant; slot = Packet.Item(4);
+         }",
+    ] {
+        let source = format!(
+            r#"
+            type Packet<T> is Vacant | Item(T);
+            type Other<T> is Vacant | Item(T);
+            type Fields is {{ a: Packet<Int>, b: Packet<Bool> }};
+            type Foreign is {{ payload: Other<Int> }};
+            fn rejected(flag: Bool) -> Int {{ {body} 0 }}
+        "#
+        );
+        let error = compile(&source)
+            .err()
+            .unwrap_or_else(|| panic!("accepted {body}"));
+        assert!(error.to_string().contains("variant"), "{body}: {error}");
+        assert!(error.span.is_some(), "{body}: missing source location");
+    }
+}

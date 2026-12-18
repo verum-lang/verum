@@ -133,6 +133,9 @@ pub struct RegisterInfo {
     /// exclusive paths are sound.
     pub declared_uninit: bool,
 
+    /// A generic sum whose empty initializer acquired its type from later uses.
+    /// Replacements must prove that same application at their own source site.
+    pub(super) inferred_variant: bool,
     /// An unannotated empty List has a nominal owner but no element yet.
     pub(super) pending_list_element: Option<crate::types::TypeId>,
     /// Output witnessed by the spawn that initialized this immutable task binding.
@@ -268,6 +271,7 @@ impl RegisterAllocator {
                     is_mutable: *is_mutable,
                     is_initialized: true,
                     declared_uninit: false,
+                    inferred_variant: false,
                     pending_list_element: None,
                     task_output: None,
                     scope_level: 0,
@@ -330,6 +334,7 @@ impl RegisterAllocator {
                 is_mutable,
                 is_initialized: true,
                 declared_uninit: false,
+                inferred_variant: false,
                 pending_list_element: None,
                 task_output: None,
                 scope_level,
