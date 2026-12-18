@@ -11,6 +11,55 @@ fn scalar_transfer_requires_matching_archive_evidence() {
     check(&mut metadata);
 }
 
+// The source contract for installing a handler is stronger than its
+// non-async function type. Invocation and final capture cleanup both matter,
+// even when the caller installs it through the archived declaration.
+fn check_handler_installation(errors: impl Fn(&str) -> List<Text>) {
+    let accept = |source: &str| {
+        let got = errors(source);
+        assert!(got.is_empty(), "{source}: {got:?}");
+    };
+    let reject = |source: &str| {
+        let got = errors(source);
+        assert!(
+            got.iter().any(|error| error.starts_with("E400 ")
+                && error.contains("synchronous invocation")
+                && error.contains("cleanup of every capture")),
+            "{source}: {got:?}"
+        );
+    };
+    let plain = r#"
+        mount core.sys.init.{SysInitPanicInfo, set_panic_handler};
+        fn plain(event: &SysInitPanicInfo) {}
+        fn install(given: fn(&SysInitPanicInfo)) {
+            unsafe { set_panic_handler(plain); }
+        }
+    "#;
+    accept(plain);
+    reject(&plain.replace("set_panic_handler(plain)", "set_panic_handler(given)"));
+
+    // Keep the callback body and signature identical. Only the cleanup of
+    // its captured ticket changes, and the last owner may be the snapshot.
+    let captured = r#"
+        mount core.sys.init.{SysInitPanicInfo, set_panic_handler};
+        mount core.base.protocols.Drop;
+        type Ticket is { count: Int };
+        async fn later() {}
+        implement Drop for Ticket {
+            fn drop(&mut self) { self.count = self.count + 1; }
+        }
+        fn install() {
+            let ticket = Ticket { count: 1 };
+            let action: fn(&SysInitPanicInfo) = move |event| { let saved = ticket.count; };
+            unsafe { set_panic_handler(action); }
+        }
+    "#;
+    accept(captured);
+    let delayed = captured.replace("self.count = self.count + 1;", "later();");
+    reject(&delayed);
+    accept(&delayed.replace("unsafe { set_panic_handler(action); }", ""));
+}
+
 fn check(metadata: &mut Arc<CoreMetadata>) {
     let mut registry = verum_modules::ModuleRegistry::new();
     for module in project_modules(metadata, None, |_| registry.allocate_id()).unwrap() {
@@ -80,6 +129,7 @@ fn check(metadata: &mut Arc<CoreMetadata>) {
         got.iter().any(|e| e.contains("transmute")),
         "a bare name has no representation authority: {got:?}"
     );
+    check_handler_installation(|source| errors(metadata, source));
     // The public function can run an installed handler. A bare matching
     // name, a detached sidecar or a non-async function type is insufficient.
     let callback = r#"
