@@ -172,30 +172,30 @@ impl VbcMonomorphizationPhase {
 
     /// Monomorphize a VBC module, specializing generic functions with concrete types.
     ///
-    /// This is the public entry point for the AOT compilation path.
-    /// Wraps the internal `process_module()` logic with a `VbcModuleData` wrapper.
+    /// Borrowed callers keep the original module, including its generic flags.
     ///
     /// Returns the monomorphized module on success, or diagnostic errors on failure.
     pub fn monomorphize(&mut self, module: &VbcModule) -> Result<VbcModule, List<Diagnostic>> {
-        self.monomorphize_in(module, DiscoveryScope::Module)
+        self.monomorphize_in(module.clone(), DiscoveryScope::Module)
     }
 
+    /// Native codegen relinquishes its compiled module. Keep an independent
+    /// copy only when another owner still needs the unmodified descriptors.
     pub(crate) fn monomorphize_program(
         &mut self,
-        module: &VbcModule,
+        module: Arc<VbcModule>,
         expected: Option<&str>,
     ) -> Result<VbcModule, List<Diagnostic>> {
-        self.monomorphize_in(module, DiscoveryScope::Program { expected })
+        self.monomorphize_in(Arc::unwrap_or_clone(module), DiscoveryScope::Program { expected })
     }
 
     fn monomorphize_in(
         &mut self,
-        module: &VbcModule,
+        mut module: VbcModule,
         scope: DiscoveryScope<'_>,
     ) -> Result<VbcModule, List<Diagnostic>> {
         // T1526: CallG is itself an instantiation fact. The optional producer
         // seed table may be empty; the graph's emptiness is the fast path.
-        let mut cloned = module.clone();
         // VBC-GENERIC-INSTANTIATION: recover the `is_generic` flag from each
         // descriptor's parameter/return `TypeRef`s.  The codegen never sets
         // `descriptor.is_generic` (it is a dead flag defaulting to false), so
@@ -211,7 +211,8 @@ impl VbcMonomorphizationPhase {
         // this pass, so nothing observes the recovered flag except the AOT
         // monomorphizer.
         let mut recovered = 0usize;
-        for f in cloned.functions.iter_mut() {
+        let mut has_generic = false;
+        for f in &mut module.functions {
             if !f.is_generic
                 && (!f.type_params.is_empty()
                     || f.params.iter().any(|p| p.type_ref.is_generic())
@@ -220,6 +221,7 @@ impl VbcMonomorphizationPhase {
                 f.is_generic = true;
                 recovered += 1;
             }
+            has_generic |= f.is_generic;
         }
         if recovered > 0 {
             tracing::debug!(
@@ -235,33 +237,27 @@ impl VbcMonomorphizationPhase {
         // monomorphization dead for the project's entire history. Warn so it
         // cannot recur unnoticed: any module that links the stdlib has generic
         // functions, so 0 is implausible.
-        let total_generic = cloned.functions.iter().filter(|f| f.is_generic).count();
-        if total_generic == 0 && cloned.functions.len() > 1000 {
+        if !has_generic && module.functions.len() > 1000 {
             tracing::warn!(
                 "VBC monomorphization: 0 generic functions across {} descriptors — the \
                  is_generic recovery has likely REGRESSED (a stdlib-linked module must have \
                  generics). generic-AOT-monomorphization is silently disabled; see the \
                  dead-invariant audit + defect-class consulted-but-never-set.",
-                cloned.functions.len(),
+                module.functions.len(),
             );
         }
         let module_data = VbcModuleData {
-            module: cloned,
-            tier_stats: super::VbcTierStats {
-                tier0_refs: 0,
-                tier1_refs: 0,
-                tier2_refs: 0,
-                promotion_rate: 0.0,
-            },
+            module,
+            tier_stats: super::VbcTierStats::default(),
         };
-        let result = self.process_module(&module_data, scope)?;
+        let result = self.process_module(module_data, scope)?;
         Ok(result.module)
     }
 
     /// Process a single VBC module.
     fn process_module(
         &mut self,
-        module_data: &VbcModuleData,
+        module_data: VbcModuleData,
         scope: DiscoveryScope<'_>,
     ) -> Result<VbcModuleData, List<Diagnostic>> {
         let module = &module_data.module;
@@ -325,7 +321,7 @@ impl VbcMonomorphizationPhase {
                 generic_count,
                 module.specializations.len(),
             );
-            return Ok(module_data.clone());
+            return Ok(module_data);
         }
 
         tracing::debug!(
@@ -354,7 +350,7 @@ impl VbcMonomorphizationPhase {
             phase = phase.with_core(stdlib.clone());
         }
 
-        match phase.execute(module.clone(), &graph) {
+        match phase.execute(module_data.module, &graph) {
             Ok(result) => {
                 // Update metrics from result
                 self.metrics.stdlib_hits = result.metrics.stdlib_hits;
@@ -364,7 +360,7 @@ impl VbcMonomorphizationPhase {
 
                 tracing::info!(
                     "VBC monomorphization: module '{}' - {} generic fns, {} new specs, {} cache hits, {} bytes generated",
-                    module.name,
+                    result.module.name,
                     self.metrics.generic_functions,
                     self.metrics.new_specializations,
                     self.metrics.cache_hits,
@@ -378,7 +374,7 @@ impl VbcMonomorphizationPhase {
 
                 Ok(VbcModuleData {
                     module: result.module,
-                    tier_stats: module_data.tier_stats.clone(),
+                    tier_stats: module_data.tier_stats,
                 })
             }
             Err(e) => {
@@ -440,7 +436,7 @@ impl CompilationPhase for VbcMonomorphizationPhase {
 
         let mut processed_modules = List::new();
 
-        for module_data in vbc_modules.iter() {
+        for module_data in vbc_modules {
             let processed = phase.process_module(module_data, DiscoveryScope::Module)?;
             processed_modules.push(processed);
         }
@@ -515,6 +511,10 @@ impl VbcMonomorphizationPhase {
 // ============================================================================
 // Tests
 // ============================================================================
+
+#[cfg(test)]
+#[path = "../../tests/unit/owned_vbc_monomorphization.rs"]
+mod owned_vbc_monomorphization;
 
 #[cfg(test)]
 mod tests {

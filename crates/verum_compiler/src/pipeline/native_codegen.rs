@@ -190,8 +190,18 @@ impl<'s> CompilationPipeline<'s> {
             } else {
                 mono
             };
+            // T0693: only explicit leniency can use the original module on
+            // failure. Keep it intact in that case. The default strict path
+            // (including VERUM_STRICT_MONO) can transfer ownership outright.
+            let fallback = if verum_common::strictness::is_strict(
+                verum_common::strictness::Site::Mono,
+            ) {
+                None
+            } else {
+                Some(std::sync::Arc::clone(&vbc_module))
+            };
             let mut mono = mono;
-            match mono.monomorphize_program(&vbc_module, entry_name.as_deref()) {
+            match mono.monomorphize_program(vbc_module, entry_name.as_deref()) {
                 Ok(mut mono_module) => {
                     info!(
                         "  Monomorphization complete: {} functions",
@@ -204,7 +214,7 @@ impl<'s> CompilationPipeline<'s> {
                     let _ = mono_module.resolve_external_bands();
                     // T0103 LEG-2b: re-bind any residue to synthesized
                     // intrinsic wrappers (pre-mono wrappers survive the
-                    // clone and re-resolve by exact name; this covers
+                    // merge and re-resolve by exact name; this covers
                     // names the mono reassembly newly orphaned).
                     let _ = mono_module.synthesize_intrinsic_band_wrappers();
                     // T0106: precompute (concrete tid, method) → fid for
@@ -213,25 +223,15 @@ impl<'s> CompilationPipeline<'s> {
                     std::sync::Arc::new(mono_module)
                 }
                 Err(diagnostics) => {
-                    // T0693: strict BY DEFAULT.  Falling back to the
-                    // unspecialised module ships a binary whose generic
-                    // call sites resolve to the erased body — the
-                    // "plausible wrong answer" class.  `--lenient`
-                    // (VERUM_LENIENT=1) restores the old fallback;
-                    // VERUM_STRICT_MONO=1 forces this one site strict
-                    // even under a process-wide lenient, so existing
-                    // A/B recipes keep measuring exactly this site.
-                    if verum_common::strictness::is_strict(
-                        verum_common::strictness::Site::Mono,
-                    ) {
+                    let Some(original) = fallback else {
                         return Err(native_monomorphization_error(&diagnostics));
-                    }
+                    };
                     // Log warnings but fall back to unspecialized module
                     for d in diagnostics.iter() {
                         warn!("Monomorphization warning: {:?}", d);
                     }
                     info!("  Monomorphization skipped (fallback to unspecialized)");
-                    vbc_module
+                    original
                 }
             }
         };
