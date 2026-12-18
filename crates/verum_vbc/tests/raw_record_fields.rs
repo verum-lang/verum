@@ -713,3 +713,47 @@ fn raw_word_access_uses_the_exposed_inline_record_slot() {
     );
     vm.state.cbgr_bridge_extents.remove(&base);
 }
+
+#[test]
+fn an_inline_foreign_record_address_never_becomes_a_boxed_value_slot() {
+    // The alignment of the array and its initially zero first word match
+    // raw, zero-filled segment storage before any entry has been initialized.
+    #[repr(C)]
+    struct Page {
+        guard: u64,
+        rows: [[u8; 8]; 2],
+        tail: u64,
+    }
+    let source = r#"
+        @repr(C, packed) type Row is { state: Byte, count: Byte, padding: [Byte; 6] };
+        @repr(C) type Page is { guard: UInt64, rows: [Row; 2], tail: UInt64 };
+        fn initialize(page: *mut Page) -> Int {
+            unsafe {
+                let row: *mut Row = (&mut (*page).rows) as *mut Row;
+                (*row).state = 2_u8;
+                (*row).count = 73_u8;
+                (*row).count as Int
+            }
+        }
+    "#;
+    let ast = Parser::new(source).parse_module().unwrap();
+    let module = VbcCodegen::new().compile_module(&ast).unwrap();
+    let restored = verum_vbc::deserialize::deserialize_module_validated(
+        &serialize_module(&module).unwrap(),
+    ).unwrap();
+    for image in [module, restored] {
+        let entry = image.find_function_by_name("initialize").unwrap();
+        let mut vm = Interpreter::try_new_validated(image.into()).unwrap();
+        let mut page = Page { guard: 37, rows: [[0; 8], [0xcc; 8]], tail: 41 };
+        let ptr = Value::from_ptr(&raw mut page);
+        for _ in 0..2 {
+            let result = vm.execute_function_with_args(entry, &[ptr]).unwrap();
+            assert_eq!(result.try_as_i64(), Some(73));
+            assert_eq!(page.rows[0], [2, 73, 0, 0, 0, 0, 0, 0]);
+            assert_eq!(page.rows[1], [0xcc; 8]);
+            assert_eq!((page.guard, page.tail), (37, 41));
+        }
+        let error = vm.execute_function_with_args(entry, &[Value::unit()]).unwrap_err();
+        assert!(error.to_string().contains("receiver register"), "{error:?}");
+    }
+}

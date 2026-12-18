@@ -727,7 +727,13 @@ fn ffi_extended_body(
                     }
                 }
             } else {
-                state.cbgr_mutable_ptrs.insert(field_addr as usize);
+                // A foreign address can name an inline array or a packed
+                // record. Even when aligned, its first bytes are not a
+                // boxed Value. Only register actual Verum storage for
+                // implicit reference loads by subsequent projections.
+                if managed_slot || !matches!(storage, FieldAddressStorage::Foreign(_)) {
+                    state.cbgr_mutable_ptrs.insert(field_addr as usize);
+                }
                 state.set_reg(dst, Value::from_ptr(field_addr));
             }
             Ok(DispatchResult::Continue)
