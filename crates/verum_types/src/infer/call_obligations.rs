@@ -184,6 +184,8 @@ impl TypeChecker {
         // statements can constrain the same earlier, still-open local.
         let prior_results = self.source_type_registration.pending_contextual_results.len();
         let first_result = if force_nested { prior_results } else { 0 };
+        let prior_transfers = self.source_type_registration.pending_generic_glue_transfers.len();
+        let first_transfer = if force_nested { prior_transfers } else { 0 };
         self.value_obligation_scope_depth = depth;
         let result = infer(self).and_then(|value| {
             self.discharge_value_obligations()?;
@@ -191,10 +193,14 @@ impl TypeChecker {
             if self.source_type_registration.pending_contextual_results.len() > first_result {
                 self.check_contextual_builtin_results(first_result)?;
             }
+            if self.source_type_registration.pending_generic_glue_transfers.len() > first_transfer {
+                self.check_generic_glue_transfers(first_transfer)?;
+            }
             Ok(value)
         });
         if force_nested || result.is_err() {
             self.source_type_registration.pending_contextual_results.truncate(prior_results);
+            self.source_type_registration.pending_generic_glue_transfers.truncate(prior_transfers);
         }
         self.source_type_registration.pending_scalar_calls = transfers;
         self.pending_value_obligations = parent;
@@ -371,6 +377,7 @@ impl TypeChecker {
         instance: &InstantiatedScheme,
         span: Span,
     ) -> Result<()> {
+        self.record_generic_glue_transfer(instance, span);
         if !instance.type_bounds.is_empty()
             || !instance.protocol_bounds.is_empty()
             || !instance.where_clauses.is_empty()
@@ -501,6 +508,7 @@ impl TypeChecker {
         let instance = scheme
             .try_instantiate()
             .map_err(|message| TypeError::UniverseBinding { message, span })?;
+        self.record_generic_glue_transfer(&instance, span);
         let needs_call_conditions = !instance.where_clauses.is_empty() || !instance.value_parameters.is_empty()
             || !instance.receiver_results.is_empty()
             || !instance.callable_results.is_empty()

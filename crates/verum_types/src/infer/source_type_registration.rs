@@ -58,12 +58,44 @@ pub(super) struct ReceiverResultForwarder {
     pub owned_parameters: verum_common::Set<crate::ty::TypeVar>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PendingContextualResult {
+    pub(super) slot: crate::ty::TypeVar,
+    pub(super) span: verum_ast::Span,
+    pub(super) defer_rigid: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct PendingGenericGlueTransfer {
+    pub(super) source_body_span: Option<verum_ast::Span>,
+    pub(super) untransferred_vars: List<crate::ty::TypeVar>,
+    pub(super) span: verum_ast::Span,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct DeferredForwardGlueTransfer {
+    pub(super) actual_types: List<crate::ty::Type>,
+    pub(super) caller_span: Option<verum_ast::Span>,
+    pub(super) span: verum_ast::Span,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct SourceTypeRegistration {
     /// Selected unary call sites whose result may still be constrained by context.
     pub(super) pending_scalar_calls: List<verum_ast::Span>,
     /// Open builtin results awaiting the caller's final type constraints.
-    pub(super) pending_contextual_results: List<(crate::ty::TypeVar, verum_ast::Span)>,
+    pub(super) pending_contextual_results: List<PendingContextualResult>,
+    /// Generic instantiations whose return type mentions untransferred parameters.
+    pub(super) pending_generic_glue_transfers: List<PendingGenericGlueTransfer>,
+    /// Source function currently being checked for contextual-result propagation.
+    pub(super) current_contextual_owner: Option<verum_ast::Span>,
+    /// Source functions whose checked bodies depend on deferred transport results.
+    pub(super) deferred_transport_spans: verum_common::Set<verum_ast::Span>,
+    /// Source functions whose bodies have already completed contextual checks.
+    pub(super) checked_contextual_bodies: verum_common::Set<verum_ast::Span>,
+    /// Forward calls awaiting the callee's contextual-builtin check.
+    pub(super) deferred_forward_glue_transfers:
+        Map<verum_ast::Span, List<DeferredForwardGlueTransfer>>,
     /// Replay each owned slot exchange once per attached immutable archive.
     pub(super) slot_exchanges: std::cell::RefCell<Map<Text, bool>>,
     /// Cache executable replay, never the caller's actual loans or argument types.

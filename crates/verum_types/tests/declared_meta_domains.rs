@@ -561,3 +561,299 @@ fn a_contextual_builtin_result_has_a_bounded_traversal() {
         ));
     }
 }
+
+#[test]
+fn a_contextual_builtin_cannot_escape_through_a_generic_result_or_transport() {
+    let declarations = r#"
+        type I is @builtin_interval;
+        type HottPath<A>(a: A, b: A) is @builtin_path;
+        type Void is !;
+        type Rel<X, Y> is { forward: fn(X) -> Y, inverse: fn(Y) -> X };
+        type Join<B>(face: I, fibre: pure fn(I) -> Type, evidence: fn(j: I) -> Rel<fibre(j), B>) is @builtin_glue;
+        type Packet<T> is { field: T };
+        type Maybe<T> is None | Some(T);
+    "#;
+
+    // 1. Direct generic forges must be rejected at declaration (including via
+    //    nested containers, callables, references, and renamed aliases).
+    for bad in [
+        "fn forge<T>() -> T { @builtin_refl(12) }",
+        "fn forge<T>() -> T { @builtin_join(12) }",
+        "fn forge<T>() -> Maybe<T> { @builtin_refl(12) }",
+        "fn forge<T>() -> Packet<T> { @builtin_refl(12) }",
+        "fn forge<T>() -> (Int, T) { @builtin_refl(12) }",
+        "fn forge<T>() -> &T { @builtin_refl(12) }",
+        "fn forge<T>() -> fn() -> T { @builtin_join(12) }",
+        "fn forge<T>(x: Int) -> T { @builtin_path_app(@builtin_refl(x), @builtin_i0) }",
+        "fn forge<T>() -> T { let local = @builtin_refl(12); local }",
+        r#"
+            fn forge<T>() -> T { @builtin_refl(12) }
+            fn use_1(i: I, t: pure fn(I) -> Type, e: fn(k: I) -> Rel<t(k), Int>) -> Join<Int>(i, t, e) {
+                let alias = forge;
+                alias<Join<Int>(i, t, e)>()
+            }
+        "#,
+    ] {
+        let source = format!("{declarations}\n{bad}");
+        let found = errors(&source);
+        assert!(
+            found.iter().any(|e| e.contains("InvalidCubicalDeclaration")
+                && e.contains("checked Glue witness")),
+            "{bad}: {found:?}"
+        );
+    }
+
+    // 2. Bad operand shapes on @builtin_hcomp / @builtin_path_app / @builtin_transport.
+    for bad in [
+        "fn bad<T>() -> T { @builtin_hcomp(@builtin_i0, |i: I| 1, 2) }",
+        "fn bad<T>(x: Int) -> T { @builtin_path_app(x, @builtin_i0) }",
+        "fn bad<T>(x: Int) -> T { @builtin_transport(12, x) }",
+    ] {
+        let source = format!("{declarations}\n{bad}");
+        let found = errors(&source);
+        assert!(!found.is_empty(), "accepted {bad}");
+    }
+
+    // 3. @builtin_transport declarations compile for ordinary types, yet still
+    //    reject Glue instantiations across direct calls, local renames,
+    //    transitive wrappers, and forward declarations.
+    let transport_ok = format!(
+        r#"{declarations}
+        fn tr<A, B>(p: HottPath<Type>(A, B), x: A) -> B {{ @builtin_transport(p, x) }}
+        fn ok(p: HottPath<Type>(Int, Bool)) -> Bool {{ tr<Int, Bool>(p, 42) }}
+        "#
+    );
+    assert!(errors(&transport_ok).is_empty(), "{:?}", errors(&transport_ok));
+
+    for bad_transport in [
+        r#"
+            fn tr<A, B>(p: HottPath<Type>(A, B), x: A) -> B { @builtin_transport(p, x) }
+            fn use_1(i: I, t: pure fn(I) -> Type, e: fn(k: I) -> Rel<t(k), Int>, p: HottPath<Type>(Int, Join<Int>(i, t, e))) -> Join<Int>(i, t, e) {
+                tr<Int, Join<Int>(i, t, e)>(p, 42)
+            }
+        "#,
+        r#"
+            fn tr<A, B>(p: HottPath<Type>(A, B), x: A) -> B { @builtin_transport(p, x) }
+            fn use_1(i: I, t: pure fn(I) -> Type, e: fn(k: I) -> Rel<t(k), Int>, p: HottPath<Type>(Int, Join<Int>(i, t, e))) -> Join<Int>(i, t, e) {
+                let renamed = tr;
+                renamed<Int, Join<Int>(i, t, e)>(p, 42)
+            }
+        "#,
+        r#"
+            fn tr<A, B>(p: HottPath<Type>(A, B), x: A) -> B { @builtin_transport(p, x) }
+            fn wrap<U>(p: HottPath<Type>(Int, U), x: Int) -> U { tr(p, x) }
+            fn use_1(i: I, t: pure fn(I) -> Type, e: fn(k: I) -> Rel<t(k), Int>, p: HottPath<Type>(Int, Join<Int>(i, t, e))) -> Join<Int>(i, t, e) {
+                wrap<Join<Int>(i, t, e)>(p, 42)
+            }
+        "#,
+        r#"
+            fn use_1(i: I, t: pure fn(I) -> Type, e: fn(k: I) -> Rel<t(k), Int>, p: HottPath<Type>(Int, Join<Int>(i, t, e))) -> Join<Int>(i, t, e) {
+                forward_tr<Int, Join<Int>(i, t, e)>(p, 42)
+            }
+            fn forward_tr<A, B>(p: HottPath<Type>(A, B), x: A) -> B { @builtin_transport(p, x) }
+        "#,
+    ] {
+        let source = format!("{declarations}\n{bad_transport}");
+        let found = errors(&source);
+        assert!(
+            found.iter().any(|e| e.contains("InvalidCubicalDeclaration")
+                && e.contains("checked Glue witness")),
+            "{bad_transport}: {found:?}"
+        );
+    }
+
+    // 4. Positive controls: parametric identity, lawful uninhabited elimination
+    //    (including forward-declared diverging functions), optional empty sums,
+    //    checked path-forming operations, and checked hcomp / path_app transfers.
+    let valid = format!(
+        r#"{declarations}
+        fn id<T>(x: T) -> T {{ x }}
+        fn absurd<A>(v: Void) -> A {{ v }}
+        fn none_box<T>() -> Maybe<T> {{ Maybe.None }}
+        fn refl<A>(x: A) -> HottPath<A>(x, x) {{ @builtin_refl(x) }}
+        fn sym<A>(a: A, b: A, p: HottPath<A>(a, b)) -> HottPath<A>(b, a) {{ @builtin_sym(p) }}
+        fn hcomp<A>(phi: I, walls: fn(I) -> A, base: A) -> A {{ @builtin_hcomp(phi, walls, base) }}
+        fn connection_and<A>(a: A, b: A, p: Path<A>(a, b), i: I, j: I) -> A {{
+            @builtin_path_app(p, @builtin_interval_meet(i, j))
+        }}
+        fn check_all(
+            i: I,
+            t: pure fn(I) -> Type,
+            e: fn(k: I) -> Rel<t(k), Int>,
+            x: Join<Int>(i, t, e),
+            walls: fn(I) -> Join<Int>(i, t, e),
+            v: Void,
+            p: Path<Join<Int>(i, t, e)>(x, x),
+        ) -> Int {{
+            let a = id(x);
+            let b: Join<Int>(i, t, e) = absurd(v);
+            let c: Join<Int>(i, t, e) = forward_stop();
+            let d: Maybe<Join<Int>(i, t, e)> = none_box();
+            let r: HottPath<Join<Int>(i, t, e)>(x, x) = refl(x);
+            let s: HottPath<Join<Int>(i, t, e)>(x, x) = sym(x, x, r);
+            let h = hcomp(i, walls, a);
+            let k = @builtin_path_app(p, @builtin_interval_meet(i, i));
+            let _ = (b, c, d, s);
+            @builtin_unglue(h) + @builtin_unglue(k)
+        }}
+        fn forward_stop<T>() -> T {{ panic("unreachable") }}
+        "#
+    );
+    let found = errors(&valid);
+    assert!(found.is_empty(), "{found:?}");
+}
+
+#[test]
+fn an_archived_generic_function_without_parameter_transfer_cannot_forged_glue() {
+    use std::sync::Arc;
+    use verum_types::core_metadata::{
+        CoreMetadata, FunctionDescriptor, GenericParam as MetaGenericParam,
+        ParamDescriptor as MetaParamDescriptor,
+    };
+
+    let mut metadata = CoreMetadata::default();
+    let add_fn = |meta: &mut CoreMetadata,
+                  name: &str,
+                  generics: &[&str],
+                  params: &[(&str, &str)],
+                  ret: &str| {
+        let full = Text::from(format!("cubical_archive.{name}"));
+        meta.functions.insert(
+            full,
+            FunctionDescriptor {
+                name: Text::from(name),
+                module_path: Text::from("cubical_archive"),
+                origin_module_path: verum_common::Maybe::None,
+                source_signature: verum_common::Maybe::None,
+                generic_params: generics
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, g)| MetaGenericParam {
+                        name: Text::from(*g),
+                        bounds: List::new(),
+                        type_bounds: List::new(),
+                        default: verum_common::Maybe::None,
+                        pid: verum_common::Maybe::Some(idx as u16),
+                    })
+                    .collect(),
+                params: params
+                    .iter()
+                    .map(|(n, ty)| MetaParamDescriptor {
+                        name: Text::from(*n),
+                        ty: Text::from(*ty),
+                        declared_ty: Text::from(*ty),
+                        has_default: false,
+                        default_literal: verum_common::Maybe::None,
+                    })
+                    .collect(),
+                return_type: Text::from(ret),
+                contexts: List::new(),
+                is_async: false,
+                is_unsafe: false,
+                intrinsic_id: verum_common::Maybe::None,
+                parent_type: verum_common::Maybe::None,
+                impl_generic_names: List::new(),
+                is_const: false,
+                is_public: true,
+                decl_span: verum_common::Maybe::None,
+                explicit_type_param_ids: verum_common::Maybe::None,
+            },
+        );
+    };
+    add_fn(&mut metadata, "archived_forge", &["T"], &[], "__generic_0");
+    add_fn(
+        &mut metadata,
+        "archived_id",
+        &["T"],
+        &[("x", "__generic_0")],
+        "__generic_0",
+    );
+    add_fn(
+        &mut metadata,
+        "archived_absurd",
+        &["A"],
+        &[("v", "Never")],
+        "__generic_0",
+    );
+
+    let run = |body: &str| -> List<Text> {
+        let source = format!(
+            r#"
+            mount cubical_archive.archived_forge;
+            mount cubical_archive.archived_forge as renamed_forge;
+            mount cubical_archive.archived_id;
+            mount cubical_archive.archived_absurd;
+            type I is @builtin_interval;
+            type Void is !;
+            type Rel<X, Y> is {{ forward: fn(X) -> Y, inverse: fn(Y) -> X }};
+            type Join<B>(face: I, fibre: pure fn(I) -> Type, evidence: fn(j: I) -> Rel<fibre(j), B>) is @builtin_glue;
+            {body}
+            "#
+        );
+        let mut registry = verum_modules::ModuleRegistry::new();
+        let id = verum_modules::ModuleId::new(1);
+        let path = verum_modules::ModulePath::from_str("cubical_archive");
+        let empty = Parser::new("").parse_module().unwrap();
+        let mut info = verum_modules::ModuleInfo::new(
+            id,
+            path,
+            empty,
+            verum_ast::FileId::new(1),
+            "".into(),
+        );
+        info.exports = verum_modules::extract_exports_from_module(&info.ast, id, &info.path).unwrap();
+        registry.register(info);
+        let ast = Parser::new(&source).parse_module().expect("source grammar");
+        let mut checker = TypeChecker::new_with_core(Arc::new(metadata.clone()));
+        checker.register_primitives();
+        checker.set_current_module_path("consumer");
+        checker.set_module_registry_direct(registry);
+        checker.register_stdlib_types_for_module(&ast);
+        let mut errs: List<Text> = checker
+            .prepare_module_declarations(&ast)
+            .into_iter()
+            .map(|e| format!("{e:?}").into())
+            .collect();
+        for item in &ast.items {
+            if let Err(e) = checker.check_item(item) {
+                errs.push(format!("{e:?}").into());
+            }
+        }
+        errs.extend(checker.take_deferred_errors().into_iter().map(|e| format!("{e:?}").into()));
+        errs.extend(checker.diagnostic_sources().iter().map(|e| format!("{e:?}").into()));
+        errs
+    };
+
+    // Archived forge (direct, mount-renamed, and local-renamed) must reject Glue.
+    for bad in [
+        r#"fn bad(i: I, t: pure fn(I) -> Type, e: fn(k: I) -> Rel<t(k), Int>) -> Join<Int>(i, t, e) {
+            archived_forge<Join<Int>(i, t, e)>()
+        }"#,
+        r#"fn bad(i: I, t: pure fn(I) -> Type, e: fn(k: I) -> Rel<t(k), Int>) -> Join<Int>(i, t, e) {
+            renamed_forge<Join<Int>(i, t, e)>()
+        }"#,
+        r#"fn bad(i: I, t: pure fn(I) -> Type, e: fn(k: I) -> Rel<t(k), Int>) -> Join<Int>(i, t, e) {
+            let local_alias = archived_forge;
+            local_alias<Join<Int>(i, t, e)>()
+        }"#,
+    ] {
+        let found = run(bad);
+        assert!(
+            found.iter().any(|e| e.contains("InvalidCubicalDeclaration")
+                && e.contains("checked Glue witness")),
+            "{bad}: {found:?}"
+        );
+    }
+
+    // Archived identity and uninhabited elimination remain accepted.
+    let good = r#"
+        fn good(i: I, t: pure fn(I) -> Type, e: fn(k: I) -> Rel<t(k), Int>, x: Join<Int>(i, t, e), v: Void) -> Int {
+            let a = archived_id(x);
+            let b: Join<Int>(i, t, e) = archived_absurd(v);
+            let _ = b;
+            @builtin_unglue(a)
+        }
+    "#;
+    let found = run(good);
+    assert!(found.is_empty(), "{found:?}");
+}

@@ -423,6 +423,8 @@ pub struct InstantiatedScheme {
     /// The permission declared on the selected method's implicit receiver.
     pub(crate) receiver_kind: Option<crate::core_metadata::ReceiverKind>,
     pub fresh_vars: List<TypeVar>,
+    /// Span of the checked source body when this scheme comes from a body-bearing source declaration.
+    pub(crate) source_body_span: Option<Span>,
     pub value_parameters: List<Type>,
     pub implicit_vars: Set<TypeVar>,
     pub type_bounds: Map<TypeVar, List<Type>>,
@@ -756,6 +758,10 @@ impl TypeScheme {
             explicit_method_vars,
             value_parameters,
             fresh_vars,
+            source_body_span: self
+                .callable_source
+                .as_ref()
+                .and_then(|(_, decl)| decl.body.as_ref().map(|_| decl.span)),
             substitution: subst,
         })
     }

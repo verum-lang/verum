@@ -9516,6 +9516,10 @@ impl TypeChecker {
         let equality_depth = self.source_type_registration.type_equalities.len();
         let diagnostics_before = self.diagnostics.len();
         let deferred_before = self.deferred_soundness_errors.len();
+        let previous_contextual_owner = self
+            .source_type_registration
+            .current_contextual_owner
+            .replace(func.span);
         let result = self.with_function_parameter_scope(func, |checker| {
             checker.with_value_obligation_scope(true, |checker| {
                 checker.with_declared_universe_scope("function", &func.name.name, &func.generics, |checker| {
@@ -9578,6 +9582,10 @@ impl TypeChecker {
                 })
             })
         });
+        self.source_type_registration.current_contextual_owner = previous_contextual_owner;
+        if func.body.is_some() {
+            self.finish_contextual_function_body(func.span);
+        }
         self.source_type_registration.catch_unwind_body = previous_catch;
         self.source_type_registration.projection_assumptions.truncate(assumption_depth);
         self.source_type_registration.callable_assumptions.truncate(callable_depth);

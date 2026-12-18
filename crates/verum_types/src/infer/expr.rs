@@ -12805,6 +12805,138 @@ impl TypeChecker {
                 }
             }
 
+            // Homogeneous composition requires a checked base witness of the
+            // result type and compatible walls over the interval.
+            "builtin_hcomp" => {
+                let [phi, walls, base] = args.as_slice() else {
+                    return Err(TypeError::wrong_arg_count(
+                        "@builtin_hcomp".into(),
+                        3,
+                        args.len(),
+                        expr.span,
+                    ));
+                };
+                let phi_ty = self.synth_expr(phi)?.ty;
+                self.unifier.unify(&phi_ty, &Type::Interval, phi.span)?;
+                let base_ty = self.synth_expr(base)?.ty;
+                let walls_ty = self.synth_expr(walls)?.ty;
+                let walls_domain = self
+                    .unifier
+                    .normalize_aliases(&self.unifier.apply(&walls_ty));
+                match walls_domain {
+                    Type::Function {
+                        params,
+                        return_type,
+                        ..
+                    } if params.len() == 1 => {
+                        self.unifier.unify(&params[0], &Type::Interval, walls.span)?;
+                        self.unifier.unify(&return_type, &base_ty, walls.span)?;
+                    }
+                    _ => {
+                        let expected_walls = Type::function_with_requirement(
+                            List::from_single(Type::Interval),
+                            base_ty.clone(),
+                            crate::computational_properties::PropertyRequirement::source_callable(
+                                false,
+                            ),
+                        );
+                        self.unifier
+                            .unify(&walls_ty, &expected_walls, walls.span)?;
+                    }
+                }
+                base_ty
+            }
+
+            // Path application extracts the carrier of a checked path at an
+            // interval point. An open contextual path still discharges through
+            // contextual result checking so it cannot forge Glue or rigid T.
+            "builtin_path_app" => {
+                let [path_arg, point_arg] = args.as_slice() else {
+                    return Err(TypeError::wrong_arg_count(
+                        "@builtin_path_app".into(),
+                        2,
+                        args.len(),
+                        expr.span,
+                    ));
+                };
+                let path_res = self.synth_expr(path_arg)?;
+                let point_res = self.synth_expr(point_arg)?;
+                self.unifier
+                    .unify(&point_res.ty, &Type::Interval, point_arg.span)?;
+                let domain = self
+                    .unifier
+                    .normalize_aliases(&self.unifier.apply(&path_res.ty));
+                match domain {
+                    Type::Eq { ty: space, .. } | Type::PathType { space, .. } => (*space).clone(),
+                    Type::Var(v) if !self.unifier.is_rigid(v) => {
+                        let slot = TypeVar::fresh();
+                        self.source_type_registration
+                            .pending_contextual_results
+                            .push(super::source_type_registration::PendingContextualResult {
+                                slot,
+                                span: expr.span,
+                                defer_rigid: false,
+                            });
+                        Type::Var(slot)
+                    }
+                    other => {
+                        return Err(TypeError::OtherWithCodeSpanned {
+                            code: "E0444".into(),
+                            msg: format!(
+                                "@builtin_path_app requires a cubical Path argument, found {other}"
+                            )
+                            .into(),
+                            span: path_arg.span,
+                        });
+                    }
+                }
+            }
+
+            // Transport moves along a path of types. Until HottPath preserves
+            // its endpoint types directly, keep rigid outputs deferred to each
+            // instantiation site so Glue can never be forged across boundaries.
+            "builtin_transport" => {
+                let [path_arg, value_arg] = args.as_slice() else {
+                    return Err(TypeError::wrong_arg_count(
+                        "@builtin_transport".into(),
+                        2,
+                        args.len(),
+                        expr.span,
+                    ));
+                };
+                let path_res = self.synth_expr(path_arg)?;
+                self.synth_expr(value_arg)?;
+                let domain = self
+                    .unifier
+                    .normalize_aliases(&self.unifier.apply(&path_res.ty));
+                let valid_path = matches!(&domain, Type::Eq { .. } | Type::PathType { .. })
+                    || matches!(
+                        &domain,
+                        Type::Named { path, .. }
+                            if path.as_ident().is_some_and(|id| id.name == "Path")
+                    )
+                    || matches!(&domain, Type::Var(v) if !self.unifier.is_rigid(*v));
+                if !valid_path {
+                    return Err(TypeError::OtherWithCodeSpanned {
+                        code: "E0444".into(),
+                        msg: format!(
+                            "@builtin_transport requires a cubical Path argument, found {domain}"
+                        )
+                        .into(),
+                        span: path_arg.span,
+                    });
+                }
+                let slot = TypeVar::fresh();
+                self.source_type_registration
+                    .pending_contextual_results
+                    .push(super::source_type_registration::PendingContextualResult {
+                        slot,
+                        span: expr.span,
+                        defer_rigid: true,
+                    });
+                Type::Var(slot)
+            }
+
             // The context supplies the result of an open builtin. Its
             // operands must still type-check, including closure bodies.
             n if verum_ast::meta_fn::is_builtin_namespace(n) => {
@@ -12812,7 +12944,13 @@ impl TypeChecker {
                     self.synth_expr(arg)?;
                 }
                 let slot = TypeVar::fresh();
-                self.source_type_registration.pending_contextual_results.push((slot, expr.span));
+                self.source_type_registration
+                    .pending_contextual_results
+                    .push(super::source_type_registration::PendingContextualResult {
+                        slot,
+                        span: expr.span,
+                        defer_rigid: false,
+                    });
                 Type::Var(slot)
             }
 
