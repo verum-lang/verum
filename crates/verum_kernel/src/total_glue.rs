@@ -47,7 +47,7 @@ pub enum GlueError {
     #[error("the current context does not imply the Glue face")]
     PartialFace,
     /// The specialized fiber and base must be small at the same level.
-    #[error("expected Glue carrier and fiber in the same concrete universe")]
+    #[error("expected Glue carrier and fiber at the same closed universe level")]
     Universe,
     /// Restricted input fragment, checked before recursive kernel operations.
     #[error("term outside the bounded Pi/Sigma/Path fragment of strict Glue")]
@@ -90,6 +90,47 @@ pub struct TotalGlue<'a> {
     binder: Text,
 }
 
+const MAX_DEPTH: usize = 16;
+const MAX_NODES: usize = 256;
+
+// Pi and Sigma formation retain the maximum of the component levels.
+// Preserve that syntax for overlap replay. The level order alone cannot
+// prove closure: it is reflexive even on variables, and Prop is a lower
+// bound. Bound both the traversal and the subsequent order judgments.
+fn closed_level(
+    ctx: &Context,
+    ty: &CoreTerm,
+    axioms: &AxiomRegistry,
+) -> Result<UniverseLevel, GlueError> {
+    use UniverseLevel::*;
+    let CoreTerm::Universe(level) = infer(ctx, ty, axioms)? else {
+        return Err(GlueError::Universe);
+    };
+    let mut pending = List::new();
+    pending.push((&level, 0));
+    let mut nodes = 0;
+    while let Some((part, depth)) = pending.pop() {
+        nodes += 1;
+        if depth > MAX_DEPTH || nodes > MAX_NODES {
+            return Err(GlueError::UnsupportedTerm);
+        }
+        match part {
+            Concrete(_) => {}
+            Succ(inner) => pending.push((inner.as_ref(), depth + 1)),
+            Max(a, b) => {
+                pending.push((a.as_ref(), depth + 1));
+                pending.push((b.as_ref(), depth + 1));
+            }
+            Prop | Variable(_) => return Err(GlueError::Universe),
+        }
+    }
+    // In particular, Succ(MAX) cannot be admitted by comparing it to itself.
+    if !crate::infer::level_at_most(&level, &Concrete(u32::MAX)) {
+        return Err(KernelError::UniverseLevelOverflow { level: u32::MAX }.into());
+    }
+    Ok(level)
+}
+
 // Keep the recursive kernel calls and cloning below a small, fixed input
 // depth. Traversal itself must reject arbitrarily deep inputs iteratively.
 fn bounded(term: &CoreTerm) -> Result<(), GlueError> {
@@ -99,7 +140,7 @@ fn bounded(term: &CoreTerm) -> Result<(), GlueError> {
     let mut count = 0;
     while let Some((node, depth)) = pending.pop() {
         count += 1;
-        if depth > 16 || count > 256 {
+        if depth > MAX_DEPTH || count > MAX_NODES {
             return Err(GlueError::UnsupportedTerm);
         }
         let mut push = |child| pending.push((child, depth + 1));
@@ -194,9 +235,10 @@ impl<'a> GlueIndex<'a> {
             bounded(term)?;
         }
         let axioms = AxiomRegistry::new();
-        let level = infer(ctx, a, &axioms)?;
-        if !matches!(level, CoreTerm::Universe(UniverseLevel::Concrete(_)))
-            || infer(ctx, t, &axioms)? != level
+        let carrier = closed_level(ctx, a, &axioms)?;
+        let fiber = closed_level(ctx, t, &axioms)?;
+        if !crate::infer::level_at_most(&carrier, &fiber)
+            || !crate::infer::level_at_most(&fiber, &carrier)
         {
             return Err(GlueError::Universe);
         }

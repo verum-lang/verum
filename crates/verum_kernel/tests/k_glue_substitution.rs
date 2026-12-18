@@ -394,3 +394,134 @@ fn unused_arguments_must_still_typecheck_in_the_exact_prefix() {
         Err(GlueError::UnsupportedTerm)
     ));
 }
+
+#[test]
+fn pi_glue_replays_after_capture_avoiding_instantiation() {
+    let target = context();
+    let a = v("A");
+    let source = target.extend("parameter".into(), a.clone());
+    let function = pi("arg", &a, a.clone());
+    let id = lam("z", &function, v("z"));
+    let face = Face::top();
+    let walls = [wall(&face, &function, &id)];
+    let index = cover(&face, &function, &walls);
+    let base = lam("x", &a, v("parameter"));
+    let open = index
+        .introduce(&source, std::slice::from_ref(&base), &base)
+        .unwrap();
+    let applied = open.instantiate(&target, &v("x"), index).unwrap();
+    let projection = applied.project(index).unwrap();
+    let axioms = AxiomRegistry::new();
+    verify_full(&target, &projection, &function, &axioms).unwrap();
+    assert_eq!(normalize(&app(&projection, v("y"))), v("x"));
+    assert_ne!(normalize(&projection), lam("x", &a, v("x")));
+    assert!(verify_full(&target, &projection, &a, &axioms).is_err());
+}
+
+#[test]
+fn sigma_glue_replays_its_overlapping_walls_at_the_inferred_maximum() {
+    let ctx = context();
+    let face = Face::top();
+    let carrier = CoreTerm::Sigma {
+        binder: "value".into(),
+        fst_ty: Heap::new(u()),
+        snd_ty: Heap::new(v("value")),
+    };
+    let point = CoreTerm::Pair(Heap::new(v("A")), Heap::new(v("x")));
+    let wrong = CoreTerm::Pair(Heap::new(v("A")), Heap::new(v("y")));
+    let id = lam("z", &carrier, v("z"));
+    let wall = wall(&face, &carrier, &id);
+    let walls = [wall, wall];
+    let index = cover(&face, &carrier, &walls);
+    let intro = index
+        .introduce(&ctx, &[point.clone(), point.clone()], &point)
+        .unwrap();
+    let projection = intro.project(index).unwrap();
+    let axioms = AxiomRegistry::new();
+    verify_full(&ctx, &projection, &carrier, &axioms).unwrap();
+    assert_eq!(normalize(&projection), point);
+    let agreement = intro.restrict(&face).unwrap();
+    verify_full(&ctx, &agreement.proof, &agreement.goal, &axioms).unwrap();
+    assert!(matches!(
+        index.introduce(&ctx, &[point.clone(), wrong], &point),
+        Err(GlueError::Kernel(_))
+    ));
+}
+
+#[test]
+fn glue_checks_both_level_orders_before_it_checks_the_maps() {
+    let ctx = context();
+    let face = Face::top();
+    let a = v("A");
+    let low = pi("i", &a, a.clone());
+    let high = pi("i", &a, u());
+    let id = lam("z", &low, v("z"));
+    for (carrier, fiber) in [(&low, &high), (&high, &low)] {
+        let index = GlueIndex {
+            fiber,
+            ..wall(&face, carrier, &id)
+        };
+        assert!(matches!(
+            index.introduce(&ctx, &v("x"), &v("x")),
+            Err(GlueError::Universe)
+        ));
+    }
+    // Type(max(0,0)) and Type(0) are the same level. A map with the
+    // wrong domain still fails the separate ordinary Pi judgment.
+    let bad = GlueIndex {
+        fiber: &a,
+        ..wall(&face, &low, &id)
+    };
+    assert!(matches!(
+        bad.introduce(&ctx, &v("x"), &v("x")),
+        Err(GlueError::Kernel(KernelError::TypeMismatch { .. }))
+    ));
+}
+
+#[test]
+fn glue_never_turns_open_or_overflowing_levels_into_equal_universes() {
+    use UniverseLevel::{Concrete, Max, Prop, Succ, Variable};
+    let a = v("A");
+    let id = lam("z", &a, v("z"));
+    let face = Face::top();
+    let empty = Face::bottom();
+    let check = |level| {
+        let ctx = Context::new()
+            .extend("A".into(), CoreTerm::Universe(level))
+            .extend("x".into(), a.clone());
+        let total = wall(&face, &a, &id)
+            .introduce(&ctx, &v("x"), &v("x"))
+            .map(|_| ());
+        let partial = cover(&empty, &a, &[])
+            .introduce(&ctx, &[], &v("x"))
+            .map(|_| ());
+        [total, partial]
+    };
+    for result in check(Max(
+        Heap::new(Concrete(0)),
+        Heap::new(Succ(Heap::new(Concrete(0)))),
+    )) {
+        result.unwrap();
+    }
+    for invalid in [Variable("u".into()), Prop] {
+        for result in check(Max(Heap::new(Concrete(2)), Heap::new(invalid))) {
+            assert!(matches!(result, Err(GlueError::Universe)));
+        }
+    }
+    for result in check(Succ(Heap::new(Max(
+        Heap::new(Concrete(0)),
+        Heap::new(Concrete(u32::MAX)),
+    )))) {
+        assert!(matches!(
+            result,
+            Err(GlueError::Kernel(KernelError::UniverseLevelOverflow { .. }))
+        ));
+    }
+    let mut deep = Concrete(0);
+    for _ in 0..17 {
+        deep = Succ(Heap::new(deep));
+    }
+    for result in check(deep) {
+        assert!(matches!(result, Err(GlueError::UnsupportedTerm)));
+    }
+}

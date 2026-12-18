@@ -3,8 +3,8 @@
 //! dimension expressions. Walls vary over the cover. All agreements
 //! are judgmental and checked by reflexivity in the restricted context.
 
-use super::{GlueError, GlueIndex, bounded, path, pi, refl};
-use crate::{AxiomRegistry, Context, CoreTerm, FaceFormula, UniverseLevel, infer, verify_full};
+use super::{GlueError, GlueIndex, bounded, closed_level, path, pi, refl};
+use crate::{AxiomRegistry, Context, CoreTerm, FaceFormula, verify_full};
 use verum_common::List;
 
 mod substitution;
@@ -151,10 +151,7 @@ impl<'a> GlueCover<'a> {
         bounded(self.carrier)?;
         bounded(base)?;
         let registry = AxiomRegistry::new();
-        let universe = infer(ctx, self.carrier, &registry)?;
-        if !matches!(universe, CoreTerm::Universe(UniverseLevel::Concrete(_))) {
-            return Err(GlueError::Universe);
-        }
+        let universe = CoreTerm::Universe(closed_level(ctx, self.carrier, &registry)?);
         verify_full(ctx, base, self.carrier, &registry)?;
 
         let mut projections = List::new();
