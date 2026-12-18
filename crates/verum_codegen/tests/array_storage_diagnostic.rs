@@ -1971,3 +1971,35 @@ fn t5511_unknown_system_operands_and_rebinding_cannot_prove_an_object() {
         );
     }
 }
+
+#[test]
+fn t5515_native_list_argument_survives_scalar_system_queries() {
+    use verum_vbc::{Reg, encoding::encode_reg, instruction::SysSubOpcode as Sys};
+
+    let mut module = t5511_list_writer(false);
+    let target = "core.collections.list.write_bytes";
+    let id = module.find_function_by_name(target).unwrap();
+    let fd = &mut module.functions[id.0 as usize];
+    // Keep each result in a fresh register. No jump in the original
+    // body can reach this prefix and relative branch offsets stay valid.
+    let mut prefix = vec![];
+    for op in [
+        Sys::GetPid,
+        Sys::GetTid,
+        Sys::RandomFloat,
+        Sys::ExecutionTier,
+        Sys::IsInterpreted,
+        Sys::ArgumentCount,
+    ] {
+        let mut operands = vec![];
+        encode_reg(Reg(fd.register_count), &mut operands);
+        fd.register_count += 1;
+        prefix.push(Instruction::SysExtended {
+            sub_op: op.to_byte(),
+            operands,
+        });
+    }
+    prefix.append(fd.instructions.as_mut().unwrap());
+    fd.instructions = Some(prefix);
+    assert_list_arguments(&module, target, 0, 1);
+}

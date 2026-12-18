@@ -1685,3 +1685,72 @@ fn t5428_float_conversions_preserve_only_independent_argument_demands() {
     assert_eq!(observe(I::DebugPrint { value: Reg(1) }).as_slice(), [1, 8]);
     assert_eq!(observe(I::DebugPrint { value: Reg(0) }).as_slice(), [9, 0]);
 }
+
+#[test]
+fn t5515_scalar_system_queries_preserve_other_words_and_replace_their_destination() {
+    let ast = verum_fast_parser::Parser::new("fn preserve(value: Int) -> Int { value }")
+        .parse_module()
+        .unwrap();
+    let mut module = verum_vbc::codegen::VbcCodegen::new()
+        .compile_module(&ast)
+        .unwrap();
+    let id = module.find_function_by_name("preserve").unwrap();
+    let calls = Map::from_iter([(id.0, List::new())]);
+    let mut examine = |sub_op, operands: &[u8]| {
+        let fd = module.functions.iter_mut().find(|fd| fd.id == id).unwrap();
+        fd.register_count = 131;
+        fd.instructions = Some(vec![
+            I::SysExtended {
+                sub_op,
+                operands: operands.to_vec(),
+            },
+            I::Ret { value: Reg(0) },
+        ]);
+        Analysis::new(&module, &calls, &Map::new()).body(id)
+    };
+
+    let mut high = vec![];
+    verum_vbc::encoding::encode_reg(Reg(130), &mut high);
+    let mut outside = vec![];
+    verum_vbc::encoding::encode_reg(Reg(131), &mut outside);
+    for op in [
+        Sys::GetPid,
+        Sys::GetTid,
+        Sys::RandomU64,
+        Sys::RandomFloat,
+        Sys::ExecutionTier,
+        Sys::IsInterpreted,
+        Sys::ArgumentCount,
+    ] {
+        let kept = examine(op.to_byte(), &high);
+        // The write barrier forgets storage-derived return facts. It
+        // must still charge the return use to the original parameter.
+        assert_eq!(kept.result, R::Unknown, "{op:?}");
+        assert_eq!(kept.parameter_uses.as_slice(), [4], "{op:?}");
+        assert!(kept.may_write);
+        let replaced = examine(op.to_byte(), &[0]);
+        assert_eq!(replaced.result, R::Value, "{op:?}");
+        assert_eq!(replaced.parameter_uses.as_slice(), [0], "{op:?}");
+
+        for bad in [&[][..], &[0x80], &[1, 0], &outside] {
+            let rejected = examine(op.to_byte(), bad);
+            assert!(rejected.parameter_uses.is_empty(), "{op:?} {bad:?}");
+            assert_eq!(rejected.result, R::Unknown);
+        }
+    }
+    // Destination-only encoding does not imply a scalar, and an input
+    // register must not be mistaken for a second destination.
+    for (op, operands) in [
+        (Sys::EnvironmentBytes.to_byte(), &[1][..]),
+        (Sys::BacktraceFrames.to_byte(), &[1]),
+        (Sys::ContextFramePush.to_byte(), &[1]),
+        (Sys::ContextFramePop.to_byte(), &[1]),
+        (Sys::ArgumentBytes.to_byte(), &[1, 0]),
+        (Sys::GetEntropy.to_byte(), &[1, 0, 0]),
+        (0xff, &[1]),
+    ] {
+        let opaque = examine(op, operands);
+        assert_eq!(opaque.result, R::Unknown);
+        assert_eq!(opaque.parameter_uses.as_slice(), [8]);
+    }
+}

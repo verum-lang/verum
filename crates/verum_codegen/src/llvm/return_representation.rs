@@ -9,7 +9,7 @@ use super::native_call::{
 use verum_common::{Heap, List, Map, OrderedMap, Set};
 use verum_vbc::{
     Instruction as I, Reg,
-    instruction::{MemSubOpcode as Mem, TextCategory, TextSubOpcode},
+    instruction::{MemSubOpcode as Mem, SysSubOpcode as Sys, TextCategory, TextSubOpcode},
     module::{FunctionDescriptor, FunctionId, VbcModule},
     types::{TypeId, TypeRef},
 };
@@ -1030,11 +1030,13 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                 }
                 I::DebugPrint { value } => use_input(*value, 8, &state),
                 I::SysExtended { sub_op, operands }
-                    if *sub_op == verum_vbc::instruction::SysSubOpcode::RandomU64.to_byte() =>
+                    if matches!(Sys::from_byte(*sub_op),
+                        Some(Sys::GetPid | Sys::GetTid | Sys::RandomU64 | Sys::RandomFloat
+                            | Sys::ExecutionTier | Sys::IsInterpreted | Sys::ArgumentCount)) =>
                 {
-                    // The native call has no input words. Its one result
-                    // replaces a register, without consuming a parameter
-                    // or changing the representation of other locals.
+                    // These queries write one scalar and consume no caller words.
+                    // A single destination alone does not prove that contract:
+                    // heap results and changes to context frames stay opaque.
                     let Ok([dst]) = super::instruction::exact_operand_registers(operands) else {
                         return BodyFacts::unknown(instructions.len());
                     };
