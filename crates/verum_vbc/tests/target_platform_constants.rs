@@ -30,6 +30,40 @@ fn platform_constants() -> Module {
     module
 }
 
+fn checked_platform_constants(target: &TargetConfig) -> Module {
+    let mut source = platform_constants();
+    let mut checker = verum_types::TypeChecker::new();
+    checker.set_cfg_target(target.clone());
+    checker.set_current_cog("core");
+    checker.set_current_module_path("core.intrinsics.platform");
+    checker.register_primitives();
+    checker.register_builtins();
+    let mut errors = checker.with_prepared_module(&source, |checker| {
+        let body_errors = checker.check_prepared_module_bodies(&source);
+        assert!(body_errors.is_empty(), "{body_errors:?}");
+    });
+    errors.extend(checker.take_deferred_errors());
+    let diagnostics = checker.diagnostic_sources();
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert!(errors.is_empty(), "{errors:?}");
+    checker.commit_resolved_call_targets(&mut source);
+    source
+}
+
+#[test]
+fn unchecked_platform_queries_cannot_be_serialized() {
+    let module = VbcCodegen::with_config(
+        CodegenConfig::new("core").with_target(TargetConfig::linux_x86_64()),
+    )
+    .compile_module(&platform_constants())
+    .unwrap();
+    let error = serialize_module(&module).expect_err("unchecked meta query");
+    assert!(
+        error.to_string().contains("is_debug lacks checked pure write evidence"),
+        "{error}"
+    );
+}
+
 #[test]
 fn configured_target_constants_survive_vbc_serialization() {
     for (target, os, arch, bits, little) in [
@@ -45,7 +79,7 @@ fn configured_target_constants_survive_vbc_serialization() {
             let mut target = target.clone();
             target.debug_assertions = debug;
             let module = VbcCodegen::with_config(CodegenConfig::new("core").with_target(target.clone()))
-                .compile_module(&platform_constants()).expect("compile target constants");
+                .compile_module(&checked_platform_constants(&target)).expect("compile target constants");
             let restored = deserialize_module(&serialize_module(&module).unwrap()).unwrap();
             for module in [module, restored] {
                 let module = Arc::new(module);

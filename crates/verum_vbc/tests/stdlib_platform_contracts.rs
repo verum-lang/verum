@@ -79,8 +79,7 @@ fn all_platform_wait_methods_match_the_real_io_engine_timeout_type() {
     }
 }
 
-#[test]
-fn actual_engine_duration_construction_and_conversion_execute() {
+fn engine_duration_provider() -> verum_ast::Module {
     let mut provider = parse("core/sys/io_engine.vr");
     // A source API unit: preserve the actual constructor and conversion bodies,
     // without compiling unrelated OS operations or replacing any dependency.
@@ -92,15 +91,56 @@ fn actual_engine_duration_construction_and_conversion_execute() {
             assert_eq!(decl.items.len(),4); true
         }, _=>false,
     });
+    provider
+}
+
+fn duration_image(provider: &verum_ast::Module, config: CodegenConfig) -> verum_vbc::VbcModule {
     let client=Parser::new("module duration_probe; mount core.sys.io_engine.EngineDuration; fn run() -> UInt64 { let a=EngineDuration.from_millis(7_u64); let b=EngineDuration.from_nanos(1000000_u64); a.as_nanos()+b.as_millis() }").parse_module().unwrap();
-    let mut generator = VbcCodegen::with_config(CodegenConfig::new("main").with_validation());
+    let mut generator = VbcCodegen::with_config(config);
     generator
-        .collect_unit_declarations(&[&provider, &client])
+        .collect_unit_declarations(&[provider, &client])
         .unwrap();
     generator
-        .compile_unit_items(&[&provider, &client], ItemFailurePolicy::Strict)
+        .compile_unit_items(&[provider, &client], ItemFailurePolicy::Strict)
         .unwrap();
-    let module = generator.finalize_module_from_state().unwrap();
+    generator.finalize_module_from_state().unwrap()
+}
+
+#[test]
+fn unchecked_duration_methods_cannot_be_serialized() {
+    let module = duration_image(
+        &engine_duration_provider(),
+        CodegenConfig::new("main").with_validation(),
+    );
+    let error = verum_vbc::serialize::serialize_module(&module)
+        .expect_err("unchecked duration conversion");
+    assert!(
+        error.to_string().contains("as_millis lacks checked pure write evidence"),
+        "{error}"
+    );
+}
+
+#[test]
+fn actual_engine_duration_construction_and_conversion_execute() {
+    let config = CodegenConfig::new("main").with_validation();
+    let mut provider = engine_duration_provider();
+    let mut checker = verum_types::TypeChecker::new();
+    checker.set_cfg_target(config.target_config.clone());
+    checker.set_current_cog("core");
+    checker.set_current_module_path("core.sys.io_engine");
+    checker.register_primitives();
+    checker.register_builtins();
+    let mut errors = checker.with_prepared_module(&provider, |checker| {
+        let body_errors = checker.check_prepared_module_bodies(&provider);
+        assert!(body_errors.is_empty(), "{body_errors:?}");
+    });
+    errors.extend(checker.take_deferred_errors());
+    let diagnostics = checker.diagnostic_sources();
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert!(errors.is_empty(), "{errors:?}");
+    checker.commit_resolved_call_targets(&mut provider);
+
+    let module = duration_image(&provider, config);
     let wire = verum_vbc::serialize::serialize_module(&module).unwrap();
     for module in [
         module,
