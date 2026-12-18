@@ -126,7 +126,7 @@ impl VbcCodegen {
                     "no declared protocol method `{method}` for parametric receiver {owner:?}"
                 ))));
             }
-            if let Some(key) = self.structural_receiver_method_key(&owner, method, arity)? {
+            if let Some(key) = self.structural_receiver_method_key(&owner, method, arity, None)? {
                 let function = self.receiver_specialization(&key, Some(&owner), arity, None)?
                     .or_else(|| self.ctx.lookup_qualified_function(&key));
                 return Ok(function.map(|function| DeclaredReceiverMethod::Function(function, owner)));

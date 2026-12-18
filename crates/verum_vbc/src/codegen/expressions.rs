@@ -453,6 +453,13 @@ struct FfiCallbackInfo {
     callback_signature_id: FfiSymbolId,
 }
 
+// An inline storage operation and a checked structural method both
+// retain a declaration. Only the former selects indexed List storage.
+enum RedirectedMethod<'a> {
+    Indexed(&'a (verum_common::Text, verum_ast::Span)),
+    Checked(&'a (verum_common::Text, verum_ast::Span)),
+}
+
 impl VbcCodegen {
     /// Writes a register to bytecode using variable-length encoding.
     /// Registers 0-127 use 1 byte, registers 128+ use 2 bytes.
@@ -12604,7 +12611,9 @@ impl VbcCodegen {
             }
         } else { None };
         let method_ident = verum_ast::Ident::new(method_name, receiver.span);
-        let result = self.compile_method_call_inner(receiver, &method_ident, args, None, type_args, false, indexed_source)?;
+        let redirected = indexed_source.map(RedirectedMethod::Indexed)
+            .or_else(|| checked_source.map(RedirectedMethod::Checked));
+        let result = self.compile_method_call_inner(receiver, &method_ident, args, None, type_args, false, redirected)?;
         Ok(Some(result))
     }
 
@@ -13572,7 +13581,7 @@ impl VbcCodegen {
         resolved_target: Option<&verum_ast::expr::ResolvedCallTarget>,
         type_args: &verum_common::List<verum_ast::ty::GenericArg>,
         receiver_is_borrowed: bool,
-        indexed_source: Option<&(verum_common::Text, verum_ast::Span)>,
+        redirected: Option<RedirectedMethod<'_>>,
     ) -> CodegenResult<Option<Reg>> {
         self.constrain_open_list_receiver(receiver, method.as_str(), args, type_args)?;
         // ──────────────────────────────────────────────────────────
@@ -13696,10 +13705,10 @@ impl VbcCodegen {
             && let Some((element, count)) = declaration.fixed_array_parts()
         {
             let stride = binding_name.and_then(|name| self.ctx.get_typed_array_elem_size(name));
-            let array_method = self.structural_receiver_method_key(&declaration, method.name.as_str(), args.len() + 1)?;
+            let array_method = self.structural_receiver_method_key(&declaration, method.name.as_str(), args.len() + 1, None)?;
             let slice_type = crate::types::TypeRef::Slice(Box::new(element.clone()));
             let slice_method = if array_method.is_none() {
-                self.structural_receiver_method_key(&slice_type, method.name.as_str(), args.len() + 1)?
+                self.structural_receiver_method_key(&slice_type, method.name.as_str(), args.len() + 1, None)?
             } else { None };
             // An already-adjusted array receiver has no packed producer in its
             // temporary binding. Dispatch its exact array implementation once.
@@ -16548,8 +16557,17 @@ impl VbcCodegen {
 
         // Structural dispatch follows the complete source receiver, including
         // fixed-array extent, rather than its legacy display hint.
+        // When two declarations accept the same structural receiver, neither
+        // the receiver nor the argument count can recover the selected body.
+        let (checked_source, indexed_storage) = match redirected {
+            Some(RedirectedMethod::Indexed(source)) => (Some(source), true),
+            Some(RedirectedMethod::Checked(source)) if receiver_result_declaration.as_ref()
+                .is_some_and(|ty| crate::receiver_methods::pointee(ty).structural_receiver_kind().is_some()) =>
+                (Some(source), false),
+            _ => (None, false),
+        };
         let effective_method_name = receiver_result_declaration.as_ref()
-            .map(|receiver| self.structural_receiver_method_key(receiver, method.name.as_str(), args.len() + 1))
+            .map(|receiver| self.structural_receiver_method_key(receiver, method.name.as_str(), args.len() + 1, checked_source))
             .transpose()?.flatten().unwrap_or(effective_method_name);
         // A declared alias can carry arguments that have no parseable display
         // spelling. Select its callable and self witness structurally. A Deref
@@ -16577,7 +16595,7 @@ impl VbcCodegen {
         let specialized = match applied_method {
             Some(function) => Some(function),
             None => self.receiver_specialization(&effective_method_name,
-                receiver_result_declaration.as_ref(), args.len() + 1, indexed_source)?.cloned(),
+                receiver_result_declaration.as_ref(), args.len() + 1, checked_source)?.cloned(),
         };
         let exact_receiver_target = specialized.as_ref().filter(|info| info.has_source_body)
             .map(|info| info.id.0);
@@ -16646,7 +16664,7 @@ impl VbcCodegen {
         // A sibling specialization needs its own body. When method selection
         // instead picks the ordinary List declaration, keep the same indexed
         // storage dispatch it would have used without that sibling.
-        let selected_list_storage = indexed_source.is_some() || exact_receiver_target.is_some()
+        let selected_list_storage = indexed_storage || exact_receiver_target.is_some()
             && receiver_result_declaration.as_ref().map(crate::receiver_methods::pointee)
                 .and_then(|ty| ty.base_type_id()) == Some(crate::types::TypeId::LIST)
             && resolved_method.as_ref().and_then(|method| self.declared_callable_descriptors.get(&method.id))

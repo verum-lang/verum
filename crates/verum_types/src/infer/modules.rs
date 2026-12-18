@@ -18618,6 +18618,9 @@ impl TypeChecker {
                     // methods have the same priority over protocol defaults.
                     Type::Int | Type::Float | Type::Bool | Type::Char | Type::Text =>
                         self.get_type_name(recv_ty),
+                    // A slice has a structural method catalogue. Its own
+                    // declaration takes precedence over a protocol member.
+                    Type::Slice { .. } => self.get_exact_type_name(recv_ty),
                     Type::Generic { name, .. } => Some(name.clone()),
                     Type::Named { path, .. } => Some(self.path_to_string(path)),
                     // A STRUCTURAL variant still has a nominal name, and
@@ -18708,6 +18711,14 @@ impl TypeChecker {
                         });
                     drop(methods_guard);
                     scheme_opt.map(|scheme| -> Result<Option<_>> {
+                        // The same cache also holds protocol-only candidates.
+                        // Leave these to protocol selection and its obligations.
+                        if matches!(recv_ty, Type::Slice { .. })
+                            && !(scheme.declared_inherent && scheme.callable_source.as_ref()
+                                .is_some_and(|(_, declaration)| declaration.is_method() && !declaration.span.is_empty()))
+                        {
+                            return Ok(None);
+                        }
                         if !self.inherent_receiver_allows(&recv_ty, &scheme) {
                             // This declaration only covers its own receiver
                             // domain. A disjoint receiver can have a protocol impl.

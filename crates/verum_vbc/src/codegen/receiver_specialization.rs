@@ -39,6 +39,7 @@ impl VbcCodegen {
         receiver: &TypeRef,
         method: &str,
         arity: usize,
+        checked_source: Option<&(verum_common::Text, verum_ast::Span)>,
     ) -> CodegenResult<Option<String>> {
         let actual = pointee(receiver);
         let Some(kind) = actual.structural_receiver_kind() else { return Ok(None) };
@@ -90,7 +91,7 @@ impl VbcCodegen {
                 }
             }
             for key in candidate_keys {
-                let specialized = self.receiver_specialization(&key, Some(actual), arity, None)?;
+                let specialized = self.receiver_specialization(&key, Some(actual), arity, checked_source)?;
                 let Some(function) = specialized.or_else(|| self.ctx.lookup_qualified_function(&key))
                 else {
                     continue;

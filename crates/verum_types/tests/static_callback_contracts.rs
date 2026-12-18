@@ -89,6 +89,45 @@ fn receiver_selects_its_inherent_method_independently_of_protocol_registration_o
 }
 
 #[test]
+fn a_slice_call_checks_the_exact_inherent_declaration_before_a_protocol() {
+    let inherent = "implement<T> [T] { public fn reading(&self) -> Int { 73 } }";
+    let protocol = "implement<T> Sample for [T] { fn reading(&self) -> Bool { true } }";
+    for implementations in [format!("{inherent} {protocol}"), format!("{protocol} {inherent}")] {
+        let declarations = format!("type Sample is protocol {{ fn reading(&self) -> Bool; }};
+            {implementations}");
+        let correct = errors(&format!("{declarations}
+            fn read()->fn(&[Int])->Int {{ |items| items.reading() }}
+            fn selected<T:Sample>(items:&T)->Bool {{ items.reading() }}"));
+        assert!(correct.is_empty(), "{implementations}: {correct:?}");
+        let wrong = errors(&format!("{declarations}
+            fn wrong(items:&[Int])->Bool {{ items.reading() }}"));
+        assert!(wrong.iter().any(|e| e.contains("Bool") && e.contains("Int")), "{wrong:?}");
+    }
+}
+
+#[test]
+fn a_slice_method_must_prove_its_own_callback_contract() {
+    let consumer = "mount platform.*;
+        fn read()->fn(&[Int])->Int { |items| items.reading() }";
+    for (implementation, other, accepted) in [("73", "later()", true), ("later()", "17", false)] {
+        let inherent = format!("implement<T> [T] {{ public fn reading(&self)->Int {{ {implementation} }} }}");
+        let protocol = format!("implement<T> Sample for [T] {{ fn reading(&self)->Int {{ {other} }} }}");
+        for pair in [format!("{inherent} {protocol}"), format!("{protocol} {inherent}")] {
+            let provider = format!("module platform;
+                public type Sample is protocol {{ fn reading(&self)->Int; }};
+                async fn later()->Int {{ 19 }}
+                {pair}");
+            let found = errors_with_provider(consumer, Some(&provider));
+            if accepted {
+                assert!(found.is_empty(), "{pair}: {found:?}");
+            } else {
+                assert!(found.iter().any(|e| e.contains("excludes {Async}")), "{pair}: {found:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn scalar_receivers_select_their_declared_inherent_method_before_a_protocol_default() {
     let declarations = "type Measure is protocol { fn sample(self, other: Self) -> Bool { true } };
         implement Measure for Int {}
