@@ -6,6 +6,7 @@
 // (RFC 9106, OWASP 2025).
 // =============================================================================
 
+mount core.collections.list.{List};
 mount core.security.kdf.argon2.{
     ARGON2_MIN_SALT_BYTES, ARGON2_MAX_SALT_BYTES,
     ARGON2_MIN_TAG_BYTES, ARGON2_MAX_TAG_BYTES,
@@ -13,9 +14,37 @@ mount core.security.kdf.argon2.{
     ARGON2_OWASP_MIN_TIME, ARGON2_MAX_TIME,
     ARGON2_MIN_PARALLELISM, ARGON2_MAX_PARALLELISM,
     ARGON2_VERSION,
+    Argon2idParams, derive_raw,
 };
+mount core.security.password_hash.{PasswordHashError};
 mount core.base.maybe.{Maybe, Some, None};
 mount core.base.result.{Result, Ok, Err};
+
+fn hex_nibble(c: Byte) -> Int {
+    let v = c as Int;
+    if v >= 48 && v <= 57 { v - 48 }
+    else if v >= 97 && v <= 102 { v - 87 }
+    else if v >= 65 && v <= 70 { v - 55 }
+    else { panic("bad hex") }
+}
+
+fn hex_eq(actual: &[Byte], hex: &[Byte]) -> Bool {
+    if actual.len() * 2 != hex.len() { return false; }
+    let mut i = 0;
+    while i < actual.len() {
+        let expected = ((hex_nibble(hex[2 * i]) << 4) | hex_nibble(hex[2 * i + 1])) as Byte;
+        if actual[i] != expected { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+fn make_filled(n: Int, val: Byte) -> List<Byte> {
+    let mut out: List<Byte> = List.with_capacity(n);
+    let mut i = 0;
+    while i < n { out.push(val); i = i + 1; }
+    out
+}
 
 // =============================================================================
 // Section 1: Salt size bounds
@@ -137,4 +166,72 @@ fn test_argon2_version_is_v1_3() {
     assert_eq(ARGON2_VERSION, 19);
 }
 
-fn main() {}
+// =============================================================================
+// Section 7: RFC 9106 §5.3 + OpenSSL 4.1.1 Argon2id KATs & Negative Controls
+// =============================================================================
+
+@test
+fn test_argon2id_rfc9106_section5_3_official_kat() {
+    let pwd = make_filled(32, 1_u8);
+    let salt = make_filled(16, 2_u8);
+    let secret = make_filled(8, 3_u8);
+    let ad = make_filled(12, 4_u8);
+    let params = Argon2idParams.new(32, 3, 4);
+    let tag = derive_raw(
+        pwd.as_slice(),
+        salt.as_slice(),
+        secret.as_slice(),
+        ad.as_slice(),
+        &params,
+        32,
+    ).unwrap();
+    assert(hex_eq(tag.as_slice(), b"0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659"));
+}
+
+@test
+fn test_argon2id_openssl_crosscheck_and_negative_controls() {
+    let empty: List<Byte> = List.new();
+
+    // OpenSSL 4.1.1 cross-check: m=64, t=2, p=1 (seg_len=16 > 2).
+    let p64 = Argon2idParams.new(64, 2, 1);
+    let tag64 = derive_raw(b"password", b"somesalt12345678", empty.as_slice(), empty.as_slice(), &p64, 32).unwrap();
+    assert(hex_eq(tag64.as_slice(), b"d1dd9f4bfa15a408c1ae553f4c84aa83d73afcdb94a3b5b597e8eb201489b96b"));
+
+    // OpenSSL 4.1.1 cross-check: m=1024, t=2, p=1 (seg_len=256 > 128, multi address block).
+    let p1024 = Argon2idParams.new(1024, 2, 1);
+    let tag1024 = derive_raw(b"password", b"somesalt12345678", empty.as_slice(), empty.as_slice(), &p1024, 32).unwrap();
+    assert(hex_eq(tag1024.as_slice(), b"32c5dab38bfc007bc784bb11b476b39e83d5c2a6d81f008cba65cb333eb5dd77"));
+
+    // Negative control: 1-bit password change alters tag.
+    let tag_diff = derive_raw(b"passwore", b"somesalt12345678", empty.as_slice(), empty.as_slice(), &p64, 32).unwrap();
+    assert(!hex_eq(tag_diff.as_slice(), b"d1dd9f4bfa15a408c1ae553f4c84aa83d73afcdb94a3b5b597e8eb201489b96b"));
+
+    // Negative controls: spec parameter violations fail explicitly.
+    let bad_mem = Argon2idParams.new(7, 1, 1);
+    assert(derive_raw(b"password", b"somesalt12345678", empty.as_slice(), empty.as_slice(), &bad_mem, 32) is Result.Err(PasswordHashError.WeakParameters(_)));
+    let bad_iter = Argon2idParams.new(32, 0, 1);
+    assert(derive_raw(b"password", b"somesalt12345678", empty.as_slice(), empty.as_slice(), &bad_iter, 32) is Result.Err(PasswordHashError.WeakParameters(_)));
+    assert(derive_raw(b"password", b"short77", empty.as_slice(), empty.as_slice(), &p64, 32) is Result.Err(PasswordHashError.WeakParameters(_)));
+    assert(derive_raw(b"password", b"somesalt12345678", empty.as_slice(), empty.as_slice(), &p64, 3) is Result.Err(PasswordHashError.WeakParameters(_)));
+}
+
+fn main() {
+    test_argon2_min_salt_bytes_canonical_value();
+    test_argon2_max_salt_bytes_canonical_value();
+    test_argon2_salt_min_less_than_max();
+    test_argon2_min_tag_bytes_canonical_value();
+    test_argon2_max_tag_bytes_canonical_value();
+    test_argon2_tag_min_less_than_max();
+    test_argon2_owasp_min_memory_kib_canonical_value();
+    test_argon2_max_memory_kib_canonical_value();
+    test_argon2_memory_owasp_lt_max();
+    test_argon2_owasp_min_time_canonical_value();
+    test_argon2_max_time_canonical_value();
+    test_argon2_time_owasp_lt_max();
+    test_argon2_min_parallelism_canonical_value();
+    test_argon2_max_parallelism_canonical_value();
+    test_argon2_parallelism_min_lt_max();
+    test_argon2_version_is_v1_3();
+    test_argon2id_rfc9106_section5_3_official_kat();
+    test_argon2id_openssl_crosscheck_and_negative_controls();
+}

@@ -5,10 +5,11 @@
 // Dependencies: core.collections.list, core.encoding.base64,
 //               core.random.secure, core.security.password_hash.
 //
-// This module validates profiles and PHC parameters and draws salts from
-// core.random.secure. The memory-hard derivation engine is unavailable.
-// Hashing and verification return PasswordHashError.UnsupportedBackend
-// when they reach derivation.
+// Pure-Verum RFC 9106 Argon2id (version 0x13) with RFC 7693 BLAKE2b,
+// variable-length H', BlaMka G/P permutation, hybrid data-independent /
+// data-dependent indexing, OWASP 2024 password-hashing profile floors,
+// and PHC string encoding/verification. Runs identically on the VBC
+// interpreter and the native AOT backend with zero C/C++ dependencies.
 // =============================================================================
 
 @arch_module(
@@ -17,7 +18,7 @@
     lifecycle:  Lifecycle.Definition,
     declarations: ShapeDeclarations {
         purpose: Maybe.Some(Purpose {
-            role: "Argon2id profile validation, salt generation and PHC parsing",
+            role: "Pure-Verum RFC 9106 Argon2id memory-hard KDF, profile validation, salt generation and PHC hashing",
             k_min: CveThresholdK.FullWitness,
             v_min: CveThresholdV.NamedCertification,
             e_min: CveThresholdE.StructurallyReady,
@@ -39,7 +40,7 @@ mount core.security.password_hash.{PasswordHasher, PasswordHashError};
 // Parameter limits (RFC 9106 §3)
 // =============================================================================
 
-/// Minimum salt length accepted by this module.
+/// Minimum salt length accepted by this module for password hashing.
 public const ARGON2_MIN_SALT_BYTES:    Int = 16;
 /// Maximum salt length we accept (256 bytes is more than any
 /// reasonable deployment ever needs; bounds memory).
@@ -51,7 +52,7 @@ public const ARGON2_MAX_SALT_BYTES:    Int = 256;
 public const ARGON2_MIN_TAG_BYTES:     Int = 16;
 public const ARGON2_MAX_TAG_BYTES:     Int = 64;
 
-/// Memory cost lower bound — RFC 9106 §3 mandates ≥ 8*p.  We enforce
+/// Memory cost lower bound — RFC 9106 §3 mandates >= 8*p.  We enforce
 /// the OWASP 2024 floor of 12_288 KiB (12 MiB) for any password
 /// hash, which is far above the spec floor for any realistic p.
 public const ARGON2_OWASP_MIN_MEMORY_KIB: Int = 12_288;
@@ -60,7 +61,7 @@ public const ARGON2_OWASP_MIN_MEMORY_KIB: Int = 12_288;
 public const ARGON2_MAX_MEMORY_KIB:    Int = 4 * 1024 * 1024;
 
 /// Iterations — minimum 1 (spec); OWASP 2024 floor is 2 in
-/// combination with memory ≥ 19 MiB.
+/// combination with memory >= 19 MiB.
 public const ARGON2_OWASP_MIN_TIME:    Int = 2;
 public const ARGON2_MAX_TIME:          Int = 2_147_483_647;
 
@@ -89,15 +90,29 @@ public type Argon2idProfile is
     /// checks as the named profiles.
     | Custom { memory_kib: Int, iterations: Int, parallelism: Int };
 
+implement Argon2idProfile {
+    /// Construct a custom Argon2id profile (validated on `Argon2idHasher.from_profile`).
+    public fn custom(memory_kib: Int, iterations: Int, parallelism: Int) -> Argon2idProfile {
+        Argon2idProfile.Custom { memory_kib, iterations, parallelism }
+    }
+}
+
 @derive(Clone, Copy, Debug, Eq)
 public type Argon2idParams is {
     /// Memory cost in KiB.  RFC 9106 §3 calls this `m`.
-    memory_kib:  Int,
+    public memory_kib:  Int,
     /// Iterations (passes over memory).  RFC 9106 §3 `t`.
-    iterations:  Int,
+    public iterations:  Int,
     /// Parallelism (lanes).  RFC 9106 §3 `p`.
-    parallelism: Int,
+    public parallelism: Int,
 };
+
+implement Argon2idParams {
+    /// Construct explicit Argon2id cost parameters.
+    public fn new(memory_kib: Int, iterations: Int, parallelism: Int) -> Argon2idParams {
+        Argon2idParams { memory_kib, iterations, parallelism }
+    }
+}
 
 public fn params_from_profile(profile: &Argon2idProfile) -> Argon2idParams {
     match profile {
@@ -154,6 +169,50 @@ public fn validate_params(p: &Argon2idParams) -> Result<(), PasswordHashError> {
             f"argon2id: memory {p.memory_kib} < 8*parallelism={8 * p.parallelism}"));
     }
     Result.Ok(())
+}
+
+/// Raw RFC 9106 Argon2id key derivation enforcing RFC 9106 §3 spec bounds
+/// (`m >= 8*p`, `t >= 1`, `1 <= p <= 64`, `8 <= salt.len() <= 256`,
+/// `4 <= tag_len <= 64`) with optional secret key and associated data.
+/// For password storage, prefer `Argon2idHasher`, which enforces OWASP 2024 floors.
+public fn derive_raw(
+    password:        &[Byte],
+    salt:            &[Byte],
+    secret:          &[Byte],
+    associated_data: &[Byte],
+    params:          &Argon2idParams,
+    tag_len:         Int,
+) -> Result<List<Byte>, PasswordHashError> {
+    if params.parallelism < ARGON2_MIN_PARALLELISM || params.parallelism > ARGON2_MAX_PARALLELISM {
+        return Result.Err(PasswordHashError.WeakParameters(
+            f"argon2id: parallelism {params.parallelism} outside [{ARGON2_MIN_PARALLELISM}, {ARGON2_MAX_PARALLELISM}]"));
+    }
+    if params.memory_kib < 8 * params.parallelism || params.memory_kib > ARGON2_MAX_MEMORY_KIB {
+        return Result.Err(PasswordHashError.WeakParameters(
+            f"argon2id: memory {params.memory_kib} KiB outside [{8 * params.parallelism}, {ARGON2_MAX_MEMORY_KIB}]"));
+    }
+    if params.iterations < 1 || params.iterations > ARGON2_MAX_TIME {
+        return Result.Err(PasswordHashError.WeakParameters(
+            f"argon2id: iterations {params.iterations} outside [1, {ARGON2_MAX_TIME}]"));
+    }
+    if salt.len() < 8 || salt.len() > ARGON2_MAX_SALT_BYTES {
+        return Result.Err(PasswordHashError.WeakParameters(
+            f"argon2id: salt {salt.len()} bytes outside [8, {ARGON2_MAX_SALT_BYTES}]"));
+    }
+    if tag_len < 4 || tag_len > ARGON2_MAX_TAG_BYTES {
+        return Result.Err(PasswordHashError.WeakParameters(
+            f"argon2id: tag {tag_len} outside [4, {ARGON2_MAX_TAG_BYTES}]"));
+    }
+    Result.Ok(argon2id_core(
+        password,
+        salt,
+        secret,
+        associated_data,
+        params.memory_kib,
+        params.iterations,
+        params.parallelism,
+        tag_len,
+    ))
 }
 
 // =============================================================================
@@ -234,9 +293,25 @@ fn encode_phc(params: &Argon2idParams, salt: &[Byte], tag: &[Byte]) -> Text {
     f"$argon2id$v={ARGON2_VERSION}$m={params.memory_kib},t={params.iterations},p={params.parallelism}${salt_b64}${tag_b64}"
 }
 
+fn split_ascii_byte(s: &Text, sep: Byte) -> List<Text> {
+    let bytes = s.as_bytes();
+    let mut parts: List<Text> = List.new();
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == sep {
+            parts.push(s.substring(start, i));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    parts.push(s.substring(start, bytes.len()));
+    parts
+}
+
 fn parse_phc(phc: &Text) -> Result<ParsedPhc, PasswordHashError> {
     // Preserve empty segments. Exactly one leading '$' precedes five fields.
-    let parts = phc.split_char('$');
+    let parts = split_ascii_byte(phc, b'$');
     if parts.len() != 6 || !parts[0].is_empty() || parts[1].is_empty() {
         return Result.Err(PasswordHashError.MalformedHash);
     }
@@ -251,7 +326,10 @@ fn parse_phc(phc: &Text) -> Result<ParsedPhc, PasswordHashError> {
     let mut memory_kib: Maybe<Int> = Maybe.None;
     let mut iterations: Maybe<Int> = Maybe.None;
     let mut parallelism: Maybe<Int> = Maybe.None;
-    for kv in parts[3].split_char(',') {
+    let kvs = split_ascii_byte(&parts[3], b',');
+    let mut kv_i = 0;
+    while kv_i < kvs.len() {
+        let kv = &kvs[kv_i];
         let kv_bytes = kv.as_bytes();
         if kv_bytes.len() < 3 || kv_bytes[1] != b'=' {
             return Result.Err(PasswordHashError.MalformedHash);
@@ -267,6 +345,7 @@ fn parse_phc(phc: &Text) -> Result<ParsedPhc, PasswordHashError> {
             "p" if parallelism.is_none() => parallelism = Maybe.Some(value),
             _ => return Result.Err(PasswordHashError.MalformedHash),
         }
+        kv_i = kv_i + 1;
     }
     let params = match (memory_kib, iterations, parallelism) {
         (Maybe.Some(m), Maybe.Some(t), Maybe.Some(p)) =>
@@ -319,8 +398,474 @@ fn ct_eq_bytes(a: &[Byte], b: &[Byte]) -> Bool {
 }
 
 // =============================================================================
-// Derivation remains unavailable until a backend passes known-answer tests.
+// Pure-Verum RFC 9106 Argon2id + RFC 7693 BLAKE2b derivation engine
 // =============================================================================
+
+type Hash8 is { w: [UInt64; 8] };
+type State16 is { w: [UInt64; 16] };
+type Block128 is { w: [UInt64; 128] };
+
+fn blake2b_iv() -> Hash8 {
+    Hash8 { w: [
+        0x6a09e667f3bcc908_u64, 0xbb67ae8584caa73b_u64, 0x3c6ef372fe94f82b_u64, 0xa54ff53a5f1d36f1_u64,
+        0x510e527fade682d1_u64, 0x9b05688c2b3e6c1f_u64, 0x1f83d9abfb41bd6b_u64, 0x5be0cd19137e2179_u64,
+    ] }
+}
+
+const BLAKE2B_SIGMA: [Int; 192] = [
+     0,  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11, 12, 13, 14, 15,
+    14, 10,  4,  8,  9, 15, 13,  6,  1, 12,  0,  2, 11,  7,  5,  3,
+    11,  8, 12,  0,  5,  2, 15, 13, 10, 14,  3,  6,  7,  1,  9,  4,
+     7,  9,  3,  1, 13, 12, 11, 14,  2,  6,  5, 10,  4,  0, 15,  8,
+     9,  0,  5,  7,  2,  4, 10, 15, 14,  1, 11, 12,  6,  8,  3, 13,
+     2, 12,  6, 10,  0, 11,  8,  3,  4, 13,  7,  5, 15, 14,  1,  9,
+    12,  5,  1, 15, 14, 13,  4, 10,  0,  7,  6,  3,  9,  2,  8, 11,
+    13, 11,  7, 14, 12,  1,  3,  9,  5,  0, 15,  4,  8,  6,  2, 10,
+     6, 15, 14,  9, 11,  3,  0,  8, 12,  2, 13,  7,  1,  4, 10,  5,
+    10,  2,  8,  4,  7,  6,  1,  5, 15, 11,  9, 14,  3, 12, 13,  0,
+     0,  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11, 12, 13, 14, 15,
+    14, 10,  4,  8,  9, 15, 13,  6,  1, 12,  0,  2, 11,  7,  5,  3,
+];
+
+@inline
+fn rotr64(x: UInt64, n: UInt64) -> UInt64 {
+    (x >> n) | (x << (64_u64 - n))
+}
+
+@inline
+fn load_le64(buf: &[Byte], off: Int) -> UInt64 {
+    (buf[off] as UInt64)
+        | ((buf[off + 1] as UInt64) << 8_u64)
+        | ((buf[off + 2] as UInt64) << 16_u64)
+        | ((buf[off + 3] as UInt64) << 24_u64)
+        | ((buf[off + 4] as UInt64) << 32_u64)
+        | ((buf[off + 5] as UInt64) << 40_u64)
+        | ((buf[off + 6] as UInt64) << 48_u64)
+        | ((buf[off + 7] as UInt64) << 56_u64)
+}
+
+@inline
+fn load_le64_padded(buf: &[Byte], off: Int, end: Int) -> UInt64 {
+    let mut w = 0_u64;
+    let mut k = 0;
+    while k < 8 {
+        if off + k < end {
+            w = w | ((buf[off + k] as UInt64) << ((k * 8) as UInt64));
+        }
+        k = k + 1;
+    }
+    w
+}
+
+@inline
+fn push_le32(dst: &mut List<Byte>, v: Int) {
+    dst.push((v & 0xFF) as Byte);
+    dst.push(((v >> 8) & 0xFF) as Byte);
+    dst.push(((v >> 16) & 0xFF) as Byte);
+    dst.push(((v >> 24) & 0xFF) as Byte);
+}
+
+@inline
+fn push_le64(dst: &mut List<Byte>, w: UInt64) {
+    dst.push((w & 0xFF_u64) as Byte);
+    dst.push(((w >> 8_u64) & 0xFF_u64) as Byte);
+    dst.push(((w >> 16_u64) & 0xFF_u64) as Byte);
+    dst.push(((w >> 24_u64) & 0xFF_u64) as Byte);
+    dst.push(((w >> 32_u64) & 0xFF_u64) as Byte);
+    dst.push(((w >> 40_u64) & 0xFF_u64) as Byte);
+    dst.push(((w >> 48_u64) & 0xFF_u64) as Byte);
+    dst.push(((w >> 56_u64) & 0xFF_u64) as Byte);
+}
+
+@inline
+fn blake2b_g(v: &mut State16, a: Int, b: Int, c: Int, d: Int, x: UInt64, y: UInt64) {
+    let t1 = v.w[a].wrapping_add(v.w[b]);
+    v.w[a] = t1.wrapping_add(x);
+    v.w[d] = rotr64(v.w[d] ^ v.w[a], 32_u64);
+    v.w[c] = v.w[c].wrapping_add(v.w[d]);
+    v.w[b] = rotr64(v.w[b] ^ v.w[c], 24_u64);
+    let t2 = v.w[a].wrapping_add(v.w[b]);
+    v.w[a] = t2.wrapping_add(y);
+    v.w[d] = rotr64(v.w[d] ^ v.w[a], 16_u64);
+    v.w[c] = v.w[c].wrapping_add(v.w[d]);
+    v.w[b] = rotr64(v.w[b] ^ v.w[c], 63_u64);
+}
+
+fn blake2b_compress_words(h: &mut Hash8, m: &State16, v: &mut State16, t_lo: UInt64, is_last: Bool) {
+    let iv = blake2b_iv();
+    let mut i = 0;
+    while i < 8 {
+        v.w[i] = h.w[i];
+        v.w[8 + i] = iv.w[i];
+        i = i + 1;
+    }
+    v.w[12] = v.w[12] ^ t_lo;
+    if is_last {
+        v.w[14] = v.w[14] ^ 0xFFFFFFFFFFFFFFFF_u64;
+    }
+    let mut r = 0;
+    while r < 12 {
+        let base = r * 16;
+        blake2b_g(v, 0, 4,  8, 12, m.w[BLAKE2B_SIGMA[base +  0]], m.w[BLAKE2B_SIGMA[base +  1]]);
+        blake2b_g(v, 1, 5,  9, 13, m.w[BLAKE2B_SIGMA[base +  2]], m.w[BLAKE2B_SIGMA[base +  3]]);
+        blake2b_g(v, 2, 6, 10, 14, m.w[BLAKE2B_SIGMA[base +  4]], m.w[BLAKE2B_SIGMA[base +  5]]);
+        blake2b_g(v, 3, 7, 11, 15, m.w[BLAKE2B_SIGMA[base +  6]], m.w[BLAKE2B_SIGMA[base +  7]]);
+        blake2b_g(v, 0, 5, 10, 15, m.w[BLAKE2B_SIGMA[base +  8]], m.w[BLAKE2B_SIGMA[base +  9]]);
+        blake2b_g(v, 1, 6, 11, 12, m.w[BLAKE2B_SIGMA[base + 10]], m.w[BLAKE2B_SIGMA[base + 11]]);
+        blake2b_g(v, 2, 7,  8, 13, m.w[BLAKE2B_SIGMA[base + 12]], m.w[BLAKE2B_SIGMA[base + 13]]);
+        blake2b_g(v, 3, 4,  9, 14, m.w[BLAKE2B_SIGMA[base + 14]], m.w[BLAKE2B_SIGMA[base + 15]]);
+        r = r + 1;
+    }
+    i = 0;
+    while i < 8 {
+        h.w[i] = h.w[i] ^ v.w[i] ^ v.w[8 + i];
+        i = i + 1;
+    }
+}
+
+fn blake2b(data: &[Byte], out_len: Int) -> List<Byte> {
+    let mut h = blake2b_iv();
+    h.w[0] = h.w[0] ^ (0x01010000_u64 ^ (out_len as UInt64));
+    let n = data.len();
+    let mut m = State16 { w: [0_u64; 16] };
+    let mut v = State16 { w: [0_u64; 16] };
+    if n == 0 {
+        blake2b_compress_words(&mut h, &m, &mut v, 0_u64, true);
+    } else {
+        let mut off = 0;
+        while off + 128 < n {
+            let mut j = 0;
+            while j < 16 {
+                m.w[j] = load_le64(data, off + j * 8);
+                j = j + 1;
+            }
+            blake2b_compress_words(&mut h, &m, &mut v, (off + 128) as UInt64, false);
+            off = off + 128;
+        }
+        let mut j = 0;
+        while j < 16 {
+            m.w[j] = load_le64_padded(data, off + j * 8, n);
+            j = j + 1;
+        }
+        blake2b_compress_words(&mut h, &m, &mut v, n as UInt64, true);
+    }
+    let mut raw: List<Byte> = List.with_capacity(64);
+    let mut i = 0;
+    while i < 8 { push_le64(&mut raw, h.w[i]); i = i + 1; }
+    let mut out: List<Byte> = List.with_capacity(out_len);
+    i = 0;
+    while i < out_len { out.push(raw[i]); i = i + 1; }
+    out
+}
+
+/// RFC 9106 §3.3 — Variable-length hash function H'.
+fn h_prime(data: &[Byte], out_len: Int) -> List<Byte> {
+    let mut inp: List<Byte> = List.with_capacity(4 + data.len());
+    push_le32(&mut inp, out_len);
+    let mut i = 0;
+    while i < data.len() { inp.push(data[i]); i = i + 1; }
+    if out_len <= 64 {
+        return blake2b(inp.as_slice(), out_len);
+    }
+    let mut out: List<Byte> = List.with_capacity(out_len);
+    let mut v = blake2b(inp.as_slice(), 64);
+    i = 0;
+    while i < 32 { out.push(v[i]); i = i + 1; }
+    let mut rem = out_len - 32;
+    while rem > 64 {
+        v = blake2b(v.as_slice(), 64);
+        i = 0;
+        while i < 32 { out.push(v[i]); i = i + 1; }
+        rem = rem - 32;
+    }
+    let last = blake2b(v.as_slice(), rem);
+    i = 0;
+    while i < rem { out.push(last[i]); i = i + 1; }
+    out
+}
+
+@inline
+fn f_blamka(x: UInt64, y: UInt64) -> UInt64 {
+    let xl = x & 0xFFFFFFFF_u64;
+    let yl = y & 0xFFFFFFFF_u64;
+    let prod = xl.wrapping_mul(yl);
+    let twice = prod.wrapping_add(prod);
+    let s1 = x.wrapping_add(y);
+    s1.wrapping_add(twice)
+}
+
+@inline
+fn argon2_g(v: &mut State16, a: Int, b: Int, c: Int, d: Int) {
+    v.w[a] = f_blamka(v.w[a], v.w[b]);
+    v.w[d] = rotr64(v.w[d] ^ v.w[a], 32_u64);
+    v.w[c] = f_blamka(v.w[c], v.w[d]);
+    v.w[b] = rotr64(v.w[b] ^ v.w[c], 24_u64);
+    v.w[a] = f_blamka(v.w[a], v.w[b]);
+    v.w[d] = rotr64(v.w[d] ^ v.w[a], 16_u64);
+    v.w[c] = f_blamka(v.w[c], v.w[d]);
+    v.w[b] = rotr64(v.w[b] ^ v.w[c], 63_u64);
+}
+
+fn permute_p(s: &mut State16) {
+    argon2_g(s, 0, 4,  8, 12);
+    argon2_g(s, 1, 5,  9, 13);
+    argon2_g(s, 2, 6, 10, 14);
+    argon2_g(s, 3, 7, 11, 15);
+    argon2_g(s, 0, 5, 10, 15);
+    argon2_g(s, 1, 6, 11, 12);
+    argon2_g(s, 2, 7,  8, 13);
+    argon2_g(s, 3, 4,  9, 14);
+}
+
+fn apply_p_rows_cols(z: &mut Block128, s: &mut State16) {
+    let mut row = 0;
+    while row < 8 {
+        let base = row * 16;
+        let mut k = 0;
+        while k < 16 { s.w[k] = z.w[base + k]; k = k + 1; }
+        permute_p(s);
+        k = 0;
+        while k < 16 { z.w[base + k] = s.w[k]; k = k + 1; }
+        row = row + 1;
+    }
+    let mut col = 0;
+    while col < 8 {
+        row = 0;
+        while row < 8 {
+            let base = row * 16 + col * 2;
+            s.w[row * 2] = z.w[base];
+            s.w[row * 2 + 1] = z.w[base + 1];
+            row = row + 1;
+        }
+        permute_p(s);
+        row = 0;
+        while row < 8 {
+            let base = row * 16 + col * 2;
+            z.w[base] = s.w[row * 2];
+            z.w[base + 1] = s.w[row * 2 + 1];
+            row = row + 1;
+        }
+        col = col + 1;
+    }
+}
+
+fn fill_block_slices(
+    mem: &mut List<UInt64>,
+    r: &mut Block128,
+    z: &mut Block128,
+    s: &mut State16,
+    prev_blk: Int,
+    ref_blk: Int,
+    curr_blk: Int,
+    with_xor: Bool,
+) {
+    let pb = prev_blk * 128;
+    let rb = ref_blk * 128;
+    let mut i = 0;
+    while i < 128 {
+        let v = mem[pb + i] ^ mem[rb + i];
+        r.w[i] = v;
+        z.w[i] = v;
+        i = i + 1;
+    }
+    apply_p_rows_cols(z, s);
+    let cb = curr_blk * 128;
+    i = 0;
+    if with_xor {
+        while i < 128 {
+            mem[cb + i] = mem[cb + i] ^ r.w[i] ^ z.w[i];
+            i = i + 1;
+        }
+    } else {
+        while i < 128 {
+            mem[cb + i] = r.w[i] ^ z.w[i];
+            i = i + 1;
+        }
+    }
+}
+
+fn fill_block_zero(src: &Block128, dst: &mut Block128, z: &mut Block128, s: &mut State16) {
+    let mut i = 0;
+    while i < 128 { z.w[i] = src.w[i]; i = i + 1; }
+    apply_p_rows_cols(z, s);
+    i = 0;
+    while i < 128 { dst.w[i] = src.w[i] ^ z.w[i]; i = i + 1; }
+}
+
+fn argon2id_core(
+    password: &[Byte],
+    salt: &[Byte],
+    secret: &[Byte],
+    ad: &[Byte],
+    m_kib: Int,
+    t_cost: Int,
+    p_lanes: Int,
+    tag_len: Int,
+) -> List<Byte> {
+    let mut h0_in: List<Byte> = List.with_capacity(40 + password.len() + salt.len() + secret.len() + ad.len());
+    push_le32(&mut h0_in, p_lanes);
+    push_le32(&mut h0_in, tag_len);
+    push_le32(&mut h0_in, m_kib);
+    push_le32(&mut h0_in, t_cost);
+    push_le32(&mut h0_in, ARGON2_VERSION);
+    push_le32(&mut h0_in, 2); // Argon2id type = 2
+    push_le32(&mut h0_in, password.len());
+    let mut i = 0;
+    while i < password.len() { h0_in.push(password[i]); i = i + 1; }
+    push_le32(&mut h0_in, salt.len());
+    i = 0;
+    while i < salt.len() { h0_in.push(salt[i]); i = i + 1; }
+    push_le32(&mut h0_in, secret.len());
+    i = 0;
+    while i < secret.len() { h0_in.push(secret[i]); i = i + 1; }
+    push_le32(&mut h0_in, ad.len());
+    i = 0;
+    while i < ad.len() { h0_in.push(ad[i]); i = i + 1; }
+
+    let h0 = blake2b(h0_in.as_slice(), 64);
+    let m_prime = 4 * p_lanes * (m_kib / (4 * p_lanes));
+    let q = m_prime / p_lanes;
+    let seg_len = q / 4;
+
+    let total_words = m_prime * 128;
+    let mut mem: List<UInt64> = List.with_capacity(total_words);
+    i = 0;
+    while i < total_words { mem.push(0_u64); i = i + 1; }
+
+    let mut lane = 0;
+    while lane < p_lanes {
+        let mut init_idx = 0;
+        while init_idx < 2 {
+            let mut seed_in: List<Byte> = List.with_capacity(72);
+            i = 0;
+            while i < 64 { seed_in.push(h0[i]); i = i + 1; }
+            push_le32(&mut seed_in, init_idx);
+            push_le32(&mut seed_in, lane);
+            let blk = h_prime(seed_in.as_slice(), 1024);
+            let base = (lane * q + init_idx) * 128;
+            let mut k = 0;
+            while k < 128 {
+                mem[base + k] = load_le64(blk.as_slice(), k * 8);
+                k = k + 1;
+            }
+            init_idx = init_idx + 1;
+        }
+        lane = lane + 1;
+    }
+
+    // Reusable scratch blocks allocated once outside the memory-fill loops.
+    let mut r_blk = Block128 { w: [0_u64; 128] };
+    let mut z_blk = Block128 { w: [0_u64; 128] };
+    let mut s_vec = State16 { w: [0_u64; 16] };
+    let mut addr_blk = Block128 { w: [0_u64; 128] };
+    let mut input_blk = Block128 { w: [0_u64; 128] };
+    let mut tmp_blk = Block128 { w: [0_u64; 128] };
+
+    let mut pass_idx = 0;
+    while pass_idx < t_cost {
+        let mut slice_idx = 0;
+        while slice_idx < 4 {
+            lane = 0;
+            while lane < p_lanes {
+                let data_indep = pass_idx == 0 && slice_idx < 2;
+                let start_idx = if pass_idx == 0 && slice_idx == 0 { 2 } else { 0 };
+                let mut addr_ctr: UInt64 = 0_u64;
+                if data_indep {
+                    i = 0;
+                    while i < 128 { input_blk.w[i] = 0_u64; i = i + 1; }
+                    input_blk.w[0] = pass_idx as UInt64;
+                    input_blk.w[1] = lane as UInt64;
+                    input_blk.w[2] = slice_idx as UInt64;
+                    input_blk.w[3] = m_prime as UInt64;
+                    input_blk.w[4] = t_cost as UInt64;
+                    input_blk.w[5] = 2_u64;
+                    // RFC 9106 §3.4.1.1: pass 0 slice 0 starts at idx=2, so
+                    // counter=1 addresses (indices 0..127) must be populated upfront.
+                    if pass_idx == 0 && slice_idx == 0 && start_idx < seg_len {
+                        addr_ctr = addr_ctr.wrapping_add(1_u64);
+                        input_blk.w[6] = addr_ctr;
+                        fill_block_zero(&input_blk, &mut tmp_blk, &mut z_blk, &mut s_vec);
+                        fill_block_zero(&tmp_blk, &mut addr_blk, &mut z_blk, &mut s_vec);
+                    }
+                }
+                let mut idx = start_idx;
+                while idx < seg_len {
+                    let curr_off = lane * q + slice_idx * seg_len + idx;
+                    let prev_off = if slice_idx == 0 && idx == 0 {
+                        lane * q + q - 1
+                    } else {
+                        curr_off - 1
+                    };
+                    let rand_val = if data_indep {
+                        if (idx & 127) == 0 {
+                            addr_ctr = addr_ctr.wrapping_add(1_u64);
+                            input_blk.w[6] = addr_ctr;
+                            fill_block_zero(&input_blk, &mut tmp_blk, &mut z_blk, &mut s_vec);
+                            fill_block_zero(&tmp_blk, &mut addr_blk, &mut z_blk, &mut s_vec);
+                        }
+                        addr_blk.w[idx & 127]
+                    } else {
+                        mem[prev_off * 128]
+                    };
+                    let j1 = rand_val & 0xFFFFFFFF_u64;
+                    let j2 = (rand_val >> 32_u64) & 0xFFFFFFFF_u64;
+                    let ref_lane = if pass_idx == 0 && slice_idx == 0 {
+                        lane
+                    } else {
+                        (j2 % (p_lanes as UInt64)) as Int
+                    };
+                    let w = if pass_idx == 0 {
+                        if slice_idx == 0 {
+                            idx - 1
+                        } else if ref_lane == lane {
+                            slice_idx * seg_len + idx - 1
+                        } else if idx == 0 {
+                            slice_idx * seg_len - 1
+                        } else {
+                            slice_idx * seg_len
+                        }
+                    } else if ref_lane == lane {
+                        q - seg_len + idx - 1
+                    } else if idx == 0 {
+                        q - seg_len - 1
+                    } else {
+                        q - seg_len
+                    };
+                    let x = j1.wrapping_mul(j1) >> 32_u64;
+                    let y = (w as UInt64).wrapping_mul(x) >> 32_u64;
+                    let zz = w - 1 - (y as Int);
+                    let start_pos = if pass_idx == 0 || slice_idx == 3 {
+                        0
+                    } else {
+                        (slice_idx + 1) * seg_len
+                    };
+                    let ref_idx = (start_pos + zz) % q;
+                    let ref_off = ref_lane * q + ref_idx;
+                    fill_block_slices(&mut mem, &mut r_blk, &mut z_blk, &mut s_vec, prev_off, ref_off, curr_off, pass_idx != 0);
+                    idx = idx + 1;
+                }
+                lane = lane + 1;
+            }
+            slice_idx = slice_idx + 1;
+        }
+        pass_idx = pass_idx + 1;
+    }
+
+    let first_last = (q - 1) * 128;
+    i = 0;
+    while i < 128 { r_blk.w[i] = mem[first_last + i]; i = i + 1; }
+    lane = 1;
+    while lane < p_lanes {
+        let last_off = (lane * q + q - 1) * 128;
+        i = 0;
+        while i < 128 { r_blk.w[i] = r_blk.w[i] ^ mem[last_off + i]; i = i + 1; }
+        lane = lane + 1;
+    }
+    let mut c_bytes: List<Byte> = List.with_capacity(1024);
+    i = 0;
+    while i < 128 { push_le64(&mut c_bytes, r_blk.w[i]); i = i + 1; }
+    h_prime(c_bytes.as_slice(), tag_len)
+}
 
 fn argon2id_derive(
     password: &[Byte],
@@ -332,7 +877,15 @@ fn argon2id_derive(
         return Result.Err(PasswordHashError.WeakParameters(
             f"argon2id: tag {tag_len} outside [{ARGON2_MIN_TAG_BYTES}, {ARGON2_MAX_TAG_BYTES}]"));
     }
-    let _ = (password, salt, params);
-    Result.Err(PasswordHashError.UnsupportedBackend(
-        f"argon2id: no memory-hard backend in this build (requested tag {tag_len} bytes); use Pbkdf2Sha256Hasher"))
+    let empty: List<Byte> = List.new();
+    Result.Ok(argon2id_core(
+        password,
+        salt,
+        empty.as_slice(),
+        empty.as_slice(),
+        params.memory_kib,
+        params.iterations,
+        params.parallelism,
+        tag_len,
+    ))
 }

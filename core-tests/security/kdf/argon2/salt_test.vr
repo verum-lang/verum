@@ -1,18 +1,17 @@
-// Hashing must reach derivation through the ordinary salt provider.
-mount core.collections.list.List;
-mount core.security.kdf.argon2.Argon2idHasher;
-mount core.security.password_hash.{PasswordHasher, PasswordHashError};
+// Hashing draws a fresh salt via core.random.secure and round-trips through PHC verification.
+mount core.security.kdf.argon2.{Argon2idHasher, Argon2idProfile};
+mount core.security.password_hash.{PasswordHasher};
 
 @test
-fn test_argon2id_hash_reports_unavailable_derivation() {
-    let password: List<Byte> = List.new();
-    let hasher = Argon2idHasher.owasp_sensitive();
-    match hasher.hash(password.as_slice()) {
-        Result.Err(PasswordHashError.UnsupportedBackend(_)) => (),
-        _ => panic("unexpected Argon2id hash result"),
-    }
+fn test_argon2id_hash_and_verify_roundtrip() {
+    let hasher = Argon2idHasher.from_profile(Argon2idProfile.custom(12_288, 2, 1)).unwrap();
+    let phc = hasher.hash(b"verum-argon2id-secret").unwrap();
+    assert(phc.starts_with("$argon2id$v=19$m=12288,t=2,p=1$"));
+    assert(hasher.verify(b"verum-argon2id-secret", &phc) is Result.Ok(true));
+    // Negative control: wrong password must not verify.
+    assert(hasher.verify(b"verum-argon2id-secreu", &phc) is Result.Ok(false));
 }
 
 fn main() {
-    test_argon2id_hash_reports_unavailable_derivation();
+    test_argon2id_hash_and_verify_roundtrip();
 }

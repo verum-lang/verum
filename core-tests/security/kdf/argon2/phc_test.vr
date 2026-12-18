@@ -1,4 +1,4 @@
-// Exercise PHC parsing through the public verification method.
+// Exercise PHC parsing and authentic RFC 9106 Argon2id verification through PasswordHasher.
 mount core.collections.list.List;
 mount core.security.kdf.argon2.Argon2idHasher;
 mount core.security.password_hash.{PasswordHasher, PasswordHashError};
@@ -8,7 +8,7 @@ fn verify_failure(input: &Text) -> PasswordHashError {
     let hasher = Argon2idHasher.owasp_sensitive();
     match hasher.verify(password.as_slice(), input) {
         Result.Err(error) => error,
-        _ => panic("verification succeeded without an Argon2id backend"),
+        _ => panic("expected PHC verification failure"),
     }
 }
 
@@ -33,15 +33,11 @@ fn test_argon2id_rejects_malformed_fields() {
 }
 
 @test
-fn test_argon2id_distinguishes_backend_parameters_and_encoding() {
+fn test_argon2id_distinguishes_algorithm_parameters_and_encoding() {
     let b = "AAAAAAAAAAAAAAAAAAAAAA";
-    match verify_failure(&f"$argon2id$v=19$m=19456,t=2,p=1${b}${b}") {
+    match verify_failure(&f"$scrypt$v=19$m=19456,t=2,p=1${b}${b}") {
         PasswordHashError.UnsupportedBackend(_) => (),
-        _ => panic("valid fields did not reach derivation"),
-    }
-    match verify_failure(&f"$argon2id$v=19$p=1,m=19456,t=2${b}${b}") {
-        PasswordHashError.UnsupportedBackend(_) => (),
-        _ => panic("reordered parameters did not reach derivation"),
+        _ => panic("non-argon2id PHC identifier was not rejected as UnsupportedBackend"),
     }
     match verify_failure(&f"$argon2id$v=19$m=1,t=2,p=1${b}${b}") {
         PasswordHashError.WeakParameters(_) => (),
@@ -57,7 +53,21 @@ fn test_argon2id_distinguishes_backend_parameters_and_encoding() {
     }
 }
 
+@test
+fn test_argon2id_verifies_authentic_openssl_phc_vector_and_rejects_wrong_password() {
+    // Independently verified with OpenSSL 4.1.1:
+    // password = "password", salt = "somesalt12345678", m=12288, t=2, p=1, tag_len=32
+    // tag = a6051e063527f4271a228bb518158f80c3af4a53bf858b16f191aa9c75b00ec2
+    let hasher = Argon2idHasher.owasp_sensitive();
+    let canonical = "$argon2id$v=19$m=12288,t=2,p=1$c29tZXNhbHQxMjM0NTY3OA$pgUeBjUn9CcaIou1GBWPgMOvSlO_hYsW8ZGqnHWwDsI";
+    let reordered = "$argon2id$v=19$p=1,m=12288,t=2$c29tZXNhbHQxMjM0NTY3OA$pgUeBjUn9CcaIou1GBWPgMOvSlO_hYsW8ZGqnHWwDsI";
+
+    assert(hasher.verify(b"password", &canonical) is Result.Ok(true));
+    assert(hasher.verify(b"passwore", &reordered) is Result.Ok(false));
+}
+
 fn main() {
     test_argon2id_rejects_malformed_fields();
-    test_argon2id_distinguishes_backend_parameters_and_encoding();
+    test_argon2id_distinguishes_algorithm_parameters_and_encoding();
+    test_argon2id_verifies_authentic_openssl_phc_vector_and_rejects_wrong_password();
 }
