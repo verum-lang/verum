@@ -93,6 +93,40 @@ class ArchiveInspectionTests(unittest.TestCase):
             self.assertIn("zero unavailable operations", result.stdout)
             self.assertIn("separate client tests", result.stdout)
 
+    def test_release_summary_rejects_a_previous_or_absent_archive_even_with_counts(self):
+        tool = CI / "summarize_stdlib_build.py"
+        build = self.cwd / "cargo.log"
+        summary = self.cwd / "summary.md"
+        prefix = "warning: verum_compiler@0.1.0: "
+        counts = (prefix + "Stdlib availability archive=" + "b7" * 32
+                  + " unavailable_operations=0 affected_modules=0\n")
+        end = "    Finished `release` profile [optimized + debuginfo] target(s) in 115m 19s\n"
+        stale = ("verum_stdlib_precompiler exited with exit status: 1. "
+                 "Using STALE stdlib because VERUM_ALLOW_STALE_STDLIB is set.")
+        for warning, reason in (
+            (stale, "previous"),
+            (stale.replace("exited with exit status: 1", "invocation failed: unavailable"), "previous"),
+            ("Source-only stdlib bootstrap: automatic refresh disabled and no matching "
+             "stdlib receipt and checksum", "no embedded archive"),
+            ("core/ directory not found — embedded stdlib disabled", "no embedded archive"),
+        ):
+            with self.subTest(warning=warning):
+                build.write_text(prefix + warning + "\n" + counts + end, encoding="utf-8")
+                summary.write_text("")
+                output = self.command(sys.executable, tool, build, "--check", "--summary", summary)
+                self.assertEqual(output.returncode, 2, output.stdout)
+                self.assertIn("::warning::Unknown", output.stdout)
+                self.assertIn(reason, summary.read_text())
+                self.assertNotIn("zero unavailable operations", summary.read_text())
+
+        # A matching cache hit and unrelated diagnostics do not invalidate a receipt.
+        build.write_text("warning: other@0.1.0: " + stale + "\n" + prefix
+                         + "Stdlib precompile cache HIT (blake3 1234567890abcdef)\n"
+                         + counts + end)
+        okay = self.command(sys.executable, tool, build, "--check")
+        self.assertEqual(okay.returncode, 0, okay.stdout)
+        self.assertIn("zero unavailable operations", okay.stdout)
+
     def test_release_summary_never_turns_missing_or_contradictory_evidence_into_zero(self):
         tool = CI / "summarize_stdlib_build.py"
         build = self.cwd / "cargo.log"

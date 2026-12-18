@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Report the scope of a single successful Cargo release build.
 
-Read only the compiler's receipt-bound summary. This also works on a cache
+Check the compiler's publication mode and receipt-bound summary, including a cache
 hit, where the precompiler's full per-operation report may be absent.
 """
 
@@ -11,7 +11,8 @@ import re
 import sys
 
 
-PREFIX = re.compile(r"^warning: verum_compiler@[\w.+-]+: Stdlib availability\b")
+COMPILER = re.compile(r"^warning: verum_compiler@[\w.+-]+: ")
+PREFIX = re.compile(r"Stdlib availability\b")
 COUNTS = re.compile(
     r" archive=([0-9a-f]{64}) unavailable_operations=(0|[1-9][0-9]{0,19})"
     r" affected_modules=(0|[1-9][0-9]{0,19})"
@@ -24,8 +25,16 @@ def summarize(lines):
     finishes = []
     for line_number, line in enumerate(lines):
         line = line.rstrip("\r\n")
-        if match := PREFIX.match(line):
-            reports.append((line_number, COUNTS.fullmatch(line, match.end())))
+        if compiler := COMPILER.match(line):
+            notice = line[compiler.end():]
+            # An explicit development override can package a verified previous
+            # bake after refresh fails. Its receipt describes different inputs.
+            if "Using STALE stdlib" in notice:
+                return 2, "Unknown. The compiler used a previous stdlib after refresh failed."
+            if notice.startswith(("Source-only stdlib bootstrap:", "core/ directory not found — embedded stdlib disabled")):
+                return 2, "Unknown. The compiler reported no embedded archive for this build."
+            if match := PREFIX.match(notice):
+                reports.append((line_number, COUNTS.fullmatch(notice, match.end())))
         if FINISH.fullmatch(line):
             finishes.append(line_number)
     unknown = "Unknown. Expected a single complete, consistent stdlib report before the release build finished."
