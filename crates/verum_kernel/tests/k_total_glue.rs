@@ -191,6 +191,14 @@ fn expected_types_and_arbitrary_glue_terms_do_not_supply_evidence() {
             fiber: &high,
             ..index
         }
+        .unglue_function(&ctx),
+        Err(GlueError::Universe)
+    ));
+    assert!(matches!(
+        GlueIndex {
+            fiber: &high,
+            ..index
+        }
         .introduce(&ctx, &x, &x),
         Err(GlueError::Universe)
     ));
@@ -205,6 +213,14 @@ fn expected_types_and_arbitrary_glue_terms_do_not_supply_evidence() {
         fiber: Heap::new(a.clone()),
         equiv: Heap::new(id.clone()),
     };
+    assert!(matches!(
+        GlueIndex {
+            fiber: &unverified,
+            ..index
+        }
+        .unglue_function(&ctx),
+        Err(GlueError::UnsupportedTerm)
+    ));
     assert!(matches!(
         index.introduce(&ctx, &unverified, &x),
         Err(GlueError::UnsupportedTerm)
@@ -238,6 +254,13 @@ fn dependent_fiber_and_face_are_both_part_of_the_index() {
     let id_i = lam("z", &ti, var("z"));
     let id_j = lam("z", &tj, var("z"));
     let index = identity(&face, &ti, &id_i);
+    let eliminate = index.unglue_function(&ctx).unwrap();
+    let axioms = AxiomRegistry::new();
+    verify_full(&ctx, &app(&eliminate, t.clone()), &ti, &axioms).unwrap();
+    assert!(matches!(
+        verify_full(&ctx, &app(&eliminate, var("v")), &ti, &axioms),
+        Err(KernelError::TypeMismatch { .. })
+    ));
     assert!(matches!(
         index.introduce(&ctx, &var("v"), &t),
         Err(GlueError::Kernel(KernelError::TypeMismatch { .. }))
@@ -277,5 +300,166 @@ fn reject_deep_terms_before_recursive_typing_or_cloning() {
     // Tear down the adversarial input iteratively, too.
     while let CoreTerm::App(_, arg) = deep {
         deep = *arg;
+    }
+}
+
+#[test]
+fn neutral_unglue_binds_an_arbitrary_point_without_an_ambient_element() {
+    let ctx = Context::new().extend("A".into(), universe(0));
+    let face = FaceFormula::top();
+    let a = var("A");
+    let fiber = app(&lam("U", &universe(0), var("U")), a.clone());
+    let forward = lam("t", &fiber, app(&lam("u", &a, var("u")), var("t")));
+    let inverse = lam("a", &a, var("a"));
+    let index = GlueIndex {
+        face: &face,
+        carrier: &a,
+        fiber: &fiber,
+        forward: &forward,
+        inverse: &inverse,
+    };
+    let term = index.unglue_function(&ctx).unwrap();
+    let goal = CoreTerm::Pi {
+        binder: "argument".into(),
+        domain: Heap::new(fiber.clone()),
+        codomain: Heap::new(a.clone()),
+    };
+    let axioms = AxiomRegistry::new();
+    verify_full(&ctx, &term, &goal, &axioms).unwrap();
+    assert!(verify_full(&ctx, &term, &a, &axioms).is_err());
+    let target = ctx
+        .extend("x".into(), a.clone())
+        .extend("y".into(), a.clone());
+    for name in ["x", "y"] {
+        let projection = app(&term, var(name));
+        verify_full(&target, &projection, &a, &axioms).unwrap();
+        assert_eq!(normalize(&projection), var(name));
+    }
+    let wrong = app(&term, universe(0));
+    assert!(verify_full(&target, &wrong, &a, &axioms).is_err());
+
+    // Independently replay a changed graph with its original boundary.
+    let mut stale = term;
+    let CoreTerm::Lam { body, .. } = &mut stale else {
+        panic!("missing binder")
+    };
+    let CoreTerm::App(_, pair) = &mut **body else {
+        panic!("missing projection")
+    };
+    let CoreTerm::Pair(point, _) = &mut **pair else {
+        panic!("missing graph")
+    };
+    **point = var("y");
+    assert!(verify_full(&target, &stale, &goal, &axioms).is_err());
+}
+
+#[test]
+fn neutral_unglue_checks_the_face_before_admitting_its_fiber() {
+    let a = var("A");
+    let ctx = Context::new().extend("A".into(), universe(0));
+    let face = FaceFormula::at_one("i");
+    let id = lam("x", &a, var("x"));
+    let index = identity(&face, &a, &id);
+    assert!(matches!(
+        index.unglue_function(&ctx),
+        Err(GlueError::Kernel(KernelError::UnboundDimension(_)))
+    ));
+    let open = ctx.extend_dimension("i".into()).unwrap();
+    assert!(matches!(
+        index.unglue_function(&open),
+        Err(GlueError::PartialFace)
+    ));
+    let restricted = open.assume_face(&face).unwrap();
+    index.unglue_function(&restricted).unwrap();
+    let impossible = restricted.assume_face(&FaceFormula::at_zero("i")).unwrap();
+    assert!(matches!(
+        index.unglue_function(&impossible),
+        Err(GlueError::EmptyContext)
+    ));
+}
+
+#[test]
+fn neutral_unglue_rejects_non_inverse_maps_and_unknown_names() {
+    let a = var("A");
+    let ctx = locals().extend("B".into(), universe(0));
+    let face = FaceFormula::top();
+    let id = lam("x", &a, var("x"));
+    let index = identity(&face, &a, &id);
+    let constant = lam("z", &a, var("x"));
+    let unbound = lam("z", &a, var("_kernel_unglue_0"));
+    for bad in [
+        GlueIndex {
+            inverse: &constant,
+            ..index
+        },
+        GlueIndex {
+            forward: &constant,
+            ..index
+        },
+        GlueIndex {
+            fiber: &var("B"),
+            ..index
+        },
+        GlueIndex {
+            carrier: &var("B"),
+            ..index
+        },
+    ] {
+        assert!(matches!(
+            bad.unglue_function(&ctx),
+            Err(GlueError::Kernel(_))
+        ));
+    }
+
+    assert!(matches!(
+        GlueIndex { forward: &unbound, ..index }.unglue_function(&ctx),
+        Err(GlueError::Kernel(KernelError::UnboundVariable(name))) if name.as_str() == "_kernel_unglue_0"
+    ));
+
+    let capture = ctx.extend("_kernel_unglue_0".into(), a.clone());
+    let term = index.unglue_function(&capture).unwrap();
+    let CoreTerm::Lam { binder, .. } = &term else {
+        panic!("missing binder")
+    };
+    assert_ne!(binder.as_str(), "_kernel_unglue_0");
+    assert_eq!(normalize(&app(&term, var("y"))), var("y"));
+}
+
+#[test]
+fn neutral_unglue_bounds_indices_before_freshening_or_cloning() {
+    let ctx = Context::new().extend("A".into(), universe(0));
+    let face = FaceFormula::top();
+    let a = var("A");
+    let id = lam("x", &a, var("x"));
+    let mut deep = a.clone();
+    for _ in 0..4096 {
+        deep = CoreTerm::Fst(Heap::new(deep));
+    }
+    let index = identity(&face, &a, &id);
+    for bad in [
+        GlueIndex {
+            fiber: &deep,
+            ..index
+        },
+        GlueIndex {
+            carrier: &deep,
+            ..index
+        },
+        GlueIndex {
+            forward: &deep,
+            ..index
+        },
+        GlueIndex {
+            inverse: &deep,
+            ..index
+        },
+    ] {
+        assert!(matches!(
+            bad.unglue_function(&ctx),
+            Err(GlueError::UnsupportedTerm)
+        ));
+    }
+    while let CoreTerm::Fst(inner) = deep {
+        deep = *inner;
     }
 }

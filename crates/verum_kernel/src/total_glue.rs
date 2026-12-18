@@ -209,6 +209,37 @@ fn pi(binder: &Text, domain: &CoreTerm, codomain: CoreTerm) -> CoreTerm {
 }
 
 impl<'a> GlueIndex<'a> {
+    /// Derive unglue before a particular element has been supplied.
+    /// Only on an entailed face does the input type reduce to the fiber T.
+    /// Bind a fresh g : T and use its image f(g) as the boundary of its
+    /// checked graph. Replaying the resulting lambda checks T → A without
+    /// requiring an inhabitant of either type in the ambient context.
+    ///
+    /// The returned term is an ordinary function, not evidence of a Glue
+    /// index. It cannot authorize a partial face or a raw Glue argument.
+    pub fn unglue_function(self, ctx: &Context) -> Result<CoreTerm, GlueError> {
+        let terms = [self.carrier, self.fiber, self.forward, self.inverse];
+        // Bound traversal before collecting free names and copying the fiber.
+        for term in terms {
+            bounded(term)?;
+        }
+        let axioms = AxiomRegistry::new();
+        closed_level(ctx, self.fiber, &axioms)?;
+        let binder = crate::infer::fresh_term_name(ctx, "unglue", &terms, &[]);
+        let local = ctx.extend(binder.clone(), self.fiber.clone());
+        let point = CoreTerm::Var(binder.clone());
+        let base = app(self.forward, point.clone());
+
+        // Use the same face, universe, two-sided inverse, coherence and
+        // graph checks as a concrete introduction. In particular, a map
+        // that merely has the correct domain and codomain is insufficient.
+        let graph = self.introduce(&local, &point, &base)?;
+        let term = lam(&binder, self.fiber, graph.unglue(self)?);
+        let goal = pi(&binder, self.fiber, self.carrier.clone());
+        verify_full(ctx, &term, &goal, &axioms)?;
+        Ok(term)
+    }
+
     /// Check the strict equivalence and the graph value (t, refl(a)).
     /// This rule accepts Pi/Sigma/Path syntax with at most 256 nodes and
     /// nesting depth 16 per input. The checking registry is empty.
