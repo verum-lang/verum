@@ -112,12 +112,17 @@ fn resource_images(body: &str) -> Images {
     images(compile_resources(RESOURCE_UNITS, Some(&source)).expect("client and production bodies"))
 }
 
-fn source_and_wire(body: &str) -> Images {
-    let source = format!("module explicit_copy;\n{body}");
-    let parsed = Parser::new(&source).parse_module().expect("fixture grammar");
+const STANDALONE: &str = "module explicit_copy;\n";
+
+fn compile_copy_source(source: &str) -> CodegenResult<VbcModule> {
+    let parsed = Parser::new(source).parse_module().expect("fixture grammar");
     let mut codegen = VbcCodegen::with_config(CodegenConfig::new("explicit_copy"));
     canonical_drop::initialize(&mut codegen);
-    images(codegen.compile_additional_module(&parsed).expect("source codegen"))
+    codegen.compile_additional_module(&parsed)
+}
+
+fn source_and_wire(body: &str) -> Images {
+    images(compile_copy_source(&format!("{STANDALONE}{body}")).expect("source codegen"))
 }
 
 fn is_owner_copy(op: &Instruction) -> bool {
@@ -272,19 +277,81 @@ fn probe() -> Int {
 "#, 99);
 }
 
+// Check the old shared access as a denial at the exact initializer or
+// field receiver. Its exclusive counterpart must still alias the original
+// Packet after the nested borrow ends, in both source and validated wire.
+enum DeniedAccess {
+    Annotation(&'static str),
+    Write,
+}
+
+fn check_alias_pair(
+    declarations: &str,
+    shared: &str,
+    exclusive: &str,
+    denied: DeniedAccess,
+    resources: bool,
+) {
+    let program = |setup: &str| format!(r#"
+{declarations}
+fn probe() -> Int {{
+    let mut owner = Packet {{ value: 7 }};
+    let observed = {{
+        {setup}
+        copied.value = 9;
+        copied.value
+    }};
+    owner.value * 10 + observed
+}}
+"#);
+    let source = program(shared);
+    let (unit, error) = if resources {
+        let unit = format!("{CLIENT}{source}");
+        let error = compile_resources(RESOURCE_UNITS, Some(&unit)).err().expect("shared element");
+        (unit, error)
+    } else {
+        let unit = format!("{STANDALONE}{source}");
+        let error = compile_copy_source(&unit).err().expect("shared source");
+        (unit, error)
+    };
+    let (site, width) = match denied {
+        DeniedAccess::Annotation(initializer) => {
+            assert!(matches!(&error.kind, CodegenErrorKind::InvalidSourceSignature(reason)
+                if reason.contains("mutable reference annotation requires a mutable source borrow")),
+                "{unit}: {error}");
+            (unit.rfind(initializer).unwrap(), initializer.len())
+        }
+        DeniedAccess::Write => {
+            assert!(matches!(&error.kind, CodegenErrorKind::TypeInference(reason)
+                if reason.contains("field `value`") && reason.contains("no declared mutable projection")),
+                "{unit}: {error}");
+            (unit.rfind("copied.value = 9").unwrap(), "copied".len())
+        }
+    };
+    let span = error.span.expect("source of denied access");
+    assert_eq!((span.start as usize, span.end as usize), (site, site + width), "{unit}: {error}");
+
+    let valid = program(exclusive);
+    if resources {
+        check_resource(&valid, 99);
+    } else {
+        check(&valid, 99);
+    }
+}
+
 #[test]
 fn dereferencing_a_reference_to_a_reference_keeps_the_inner_alias() {
-    check(r#"
-type Packet is { value: Int };
-fn probe() -> Int {
-    let mut owner = Packet { value: 7 };
-    let borrowed: &mut Packet = &mut owner;
-    let outer = &borrowed;
-    let copied: &mut Packet = *outer;
-    copied.value = 9;
-    owner.value * 10 + copied.value
-}
-"#, 99);
+    check_alias_pair(
+        r#"type Packet is { value: Int };"#,
+        r#"let borrowed: &mut Packet = &mut owner;
+        let outer = &borrowed;
+        let copied: &mut Packet = *outer;"#,
+        r#"let mut borrowed: &mut Packet = &mut owner;
+        let outer = &mut borrowed;
+        let copied: &mut Packet = *outer;"#,
+        DeniedAccess::Annotation("*outer"),
+        false,
+    );
 }
 
 #[test]
@@ -517,81 +584,84 @@ fn probe() -> Int {
 
 #[test]
 fn inferred_returned_reference_layers_keep_the_alias() {
-    check(r#"
-type Packet is { value: Int };
-fn borrow(value: &mut Packet) -> &mut Packet { value }
-fn probe() -> Int {
-    let mut owner = Packet { value: 7 };
-    let returned = borrow(&mut owner);
-    let outer = &returned;
-    let copied = *outer;
-    copied.value = 9;
-    owner.value * 10 + copied.value
-}
-"#, 99);
+    check_alias_pair(
+        r#"type Packet is { value: Int };
+fn borrow(value: &mut Packet) -> &mut Packet { value }"#,
+        r#"let returned = borrow(&mut owner);
+        let outer = &returned;
+        let copied = *outer;"#,
+        r#"let mut returned = borrow(&mut owner);
+        let outer = &mut returned;
+        let copied = *outer;"#,
+        DeniedAccess::Write,
+        false,
+    );
 }
 
 #[test]
 fn declared_generic_method_reference_result_keeps_the_alias() {
-    check(r#"
-type Packet is { value: Int };
+    check_alias_pair(
+        r#"type Packet is { value: Int };
 type Holder<T> is { value: T };
-implement<T> Holder<T> { fn get(&self) -> &T { &self.value } }
-fn probe() -> Int {
-    let mut owner = Packet { value: 7 };
-    let holder: Holder<&mut Packet> = Holder { value: &mut owner };
-    let copied: &mut Packet = *holder.get();
-    copied.value = 9;
-    owner.value * 10 + copied.value
-}
-"#, 99);
+implement<T> Holder<T> {
+    fn get(&self) -> &T { &self.value }
+    fn get_mut(&mut self) -> &mut T { &mut self.value }
+}"#,
+        r#"let holder: Holder<&mut Packet> = Holder { value: &mut owner };
+        let copied: &mut Packet = *holder.get();"#,
+        r#"let mut holder: Holder<&mut Packet> = Holder { value: &mut owner };
+        let outer = &mut *holder.get_mut();
+        let copied: &mut Packet = *outer;"#,
+        DeniedAccess::Annotation("*holder.get()"),
+        false,
+    );
 }
 
 #[test]
 fn dereferencing_a_borrowed_reference_field_keeps_the_alias() {
-    check(r#"
-type Packet is { value: Int };
-type Holder is { value: &mut Packet };
-fn probe() -> Int {
-    let mut owner = Packet { value: 7 };
-    let holder = Holder { value: &mut owner };
-    let outer = &holder.value;
-    let copied = *outer;
-    copied.value = 9;
-    owner.value * 10 + copied.value
-}
-"#, 99);
+    check_alias_pair(
+        r#"type Packet is { value: Int };
+type Holder is { value: &mut Packet };"#,
+        r#"let holder = Holder { value: &mut owner };
+        let outer = &holder.value;
+        let copied = *outer;"#,
+        r#"let mut holder = Holder { value: &mut owner };
+        let outer = &mut holder.value;
+        let copied = *outer;"#,
+        DeniedAccess::Write,
+        false,
+    );
 }
 
 #[test]
 fn dereferencing_a_borrowed_reference_element_keeps_the_alias() {
-    check_resource(r#"
-type Packet is { value: Int };
-fn probe() -> Int {
-    let mut owner = Packet { value: 7 };
-    let items: List<&mut Packet> = [&mut owner];
-    let outer = &items[0];
-    let copied = *outer;
-    copied.value = 9;
-    owner.value * 10 + copied.value
-}
-"#, 99);
+    check_alias_pair(
+        r#"type Packet is { value: Int };"#,
+        r#"let items: List<&mut Packet> = [&mut owner];
+        let outer = &items[0];
+        let copied = *outer;"#,
+        r#"let mut items: List<&mut Packet> = [&mut owner];
+        let outer = &mut items[0];
+        let copied = *outer;"#,
+        DeniedAccess::Write,
+        true,
+    );
 }
 
 #[test]
 fn generic_function_reference_result_keeps_the_alias() {
-    check(r#"
-type Packet is { value: Int };
-fn identity<T>(value: T) -> T { value }
-fn probe() -> Int {
-    let mut owner = Packet { value: 7 };
-    let returned = identity(&mut owner);
-    let outer = &returned;
-    let copied = *outer;
-    copied.value = 9;
-    owner.value * 10 + copied.value
-}
-"#, 99);
+    check_alias_pair(
+        r#"type Packet is { value: Int };
+fn identity<T>(value: T) -> T { value }"#,
+        r#"let returned = identity(&mut owner);
+        let outer = &returned;
+        let copied = *outer;"#,
+        r#"let mut returned = identity(&mut owner);
+        let outer = &mut returned;
+        let copied = *outer;"#,
+        DeniedAccess::Write,
+        false,
+    );
 }
 
 #[test]
@@ -645,18 +715,21 @@ fn dereference_cannot_copy_an_affine_or_linear_owner() {
 
 #[test]
 fn reordered_impl_reference_result_keeps_its_actual_parameter_layer() {
-    check(r#"
-type Packet is { value: Int };
+    check_alias_pair(
+        r#"type Packet is { value: Int };
 type Pair<A, B> is { first: A, second: B };
-implement<A, B> Pair<B, A> { fn get(&self) -> &A { &self.second } }
-fn probe() -> Int {
-    let mut owner = Packet { value: 7 };
-    let pair: Pair<Packet, &mut Packet> = Pair { first: Packet { value: 1 }, second: &mut owner };
-    let copied = *pair.get();
-    copied.value = 9;
-    owner.value * 10 + copied.value
-}
-"#, 99);
+implement<A, B> Pair<B, A> {
+    fn get(&self) -> &A { &self.second }
+    fn get_mut(&mut self) -> &mut A { &mut self.second }
+}"#,
+        r#"let pair: Pair<Packet, &mut Packet> = Pair { first: Packet { value: 1 }, second: &mut owner };
+        let copied = *pair.get();"#,
+        r#"let mut pair: Pair<Packet, &mut Packet> = Pair { first: Packet { value: 1 }, second: &mut owner };
+        let outer = &mut *pair.get_mut();
+        let copied = *outer;"#,
+        DeniedAccess::Write,
+        false,
+    );
 }
 
 #[test]
@@ -680,20 +753,22 @@ fn mounted_same_leaf_callable_keeps_its_selected_reference_result() {
     const BORROW: &str = "module source { public fn select(value: &mut explicit_copy.Packet) -> &mut explicit_copy.Packet { value } }";
     const OWNED: &str = "module foreign { public fn select(value: &mut explicit_copy.Packet) -> explicit_copy.Packet { explicit_copy.Packet { value: 2 } } }";
     for reverse in [false, true] {
-        let source: Text = format!(r#"
-public type Packet is {{ value: Int }};
+        let declarations = format!(r#"
+public type Packet is {{ public value: Int }};
 {} {}
 mount source.{{select as chosen}};
-fn probe() -> Int {{
-    let mut owner = Packet {{ value: 7 }};
-    let returned = chosen(&mut owner);
-    let outer = &returned;
-    let copied = *outer;
-    copied.value = 9;
-    owner.value * 10 + copied.value
-}}
-"#, if reverse { OWNED } else { BORROW }, if reverse { BORROW } else { OWNED }).into();
-        check(source.as_str(), 99);
+"#, if reverse { OWNED } else { BORROW }, if reverse { BORROW } else { OWNED });
+        check_alias_pair(
+            &declarations,
+            r#"let returned = chosen(&mut owner);
+            let outer = &returned;
+            let copied = *outer;"#,
+            r#"let mut returned = chosen(&mut owner);
+            let outer = &mut returned;
+            let copied = *outer;"#,
+            DeniedAccess::Write,
+            false,
+        );
     }
 }
 
