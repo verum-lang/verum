@@ -384,13 +384,8 @@ public mount tls.{
 // IO Re-exports
 // =============================================================================
 
-public mount io.{
-    // Types
-    IocpDriver,
-    OverlappedEntry,
-
-    // Constants
-};
+public mount core.sys.windows.io.IocpDriver;
+public mount core.sys.windows.kernel32.OverlappedEntry;
 
 // =============================================================================
 // Thread Re-exports
@@ -436,12 +431,12 @@ public mount thread.{
 // Time Re-exports
 // =============================================================================
 
-public mount time.{
+public mount core.sys.windows.time.{
     // Types.  The Stopwatch / PerfCounter / DeadlineTimer types are declared
     // per-platform (`WindowsStopwatch`, …) with no bare cross-platform
     // declaration, so they are re-exported under their concrete names.
-    Duration,
-    Instant,
+    WindowsDuration as Duration,
+    WindowsInstant as Instant,
     WindowsStopwatch,
     WindowsPerfCounter,
     WindowsDeadlineTimer,
