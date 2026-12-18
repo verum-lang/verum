@@ -414,6 +414,7 @@ fn windows_file_information_uses_dword_fields_and_signed_handles() {
                     "create_file_w_native"
                         | "close_handle_native"
                         | "GetLastError"
+                        | "CreateDirectoryW"
                         | "GetFileInformationByHandle"
                         | "GetFileInformationByHandleEx"
                 )
@@ -454,6 +455,7 @@ fn windows_file_information_uses_dword_fields_and_signed_handles() {
             ),
             ("CloseHandle", I32, &[Ssize][..]),
             ("GetLastError", U32, &[][..]),
+            ("CreateDirectoryW", I32, &[Ptr, StructPtr][..]),
             ("GetFileInformationByHandle", I32, &[Ssize, StructPtr][..]),
             (
                 "GetFileInformationByHandleEx",

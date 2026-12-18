@@ -329,6 +329,11 @@ fn windows_metadata_permissions_follow_the_linked_symbol() {
     // provider so a broken gate cannot reach an OS operation during a test.
     for (symbol, params, args) in [
         (
+            "CreateDirectoryW",
+            "path: *const UInt16, attributes: *const Byte",
+            "0 as *const UInt16, 0 as *const Byte",
+        ),
+        (
             "GetFileInformationByHandle",
             "file: ISize, data: *mut Byte",
             "0 as ISize, 0 as *mut Byte",

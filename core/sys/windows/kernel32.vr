@@ -286,6 +286,8 @@ extern "system" {
     @ffi_name("CloseHandle")
     fn close_handle_native(handle: ISize) -> Int32;
 
+    fn CreateDirectoryW(path: &unsafe UInt16, security_attributes: &unsafe SecurityAttributes) -> Int32;
+
     fn GetFileInformationByHandle(handle: ISize, output: &mut WindowsFileInformation) -> Int32;
 
     // Only FileAttributeTagInfo is queried through this binding.
@@ -300,6 +302,9 @@ extern "system" {
 /// The caller owns a packed byte array. The returned byte count includes
 /// the terminating WCHAR. Never expose a prefix of a rejected path.
 fn encode_windows_path(path: &Text, @noescape output: &mut [Byte]) -> Int {
+    // Each UTF-16 code unit accounts for at most three UTF-8 bytes.
+    // Bound allocation before forming the exact sequence of code units.
+    if path.as_bytes().len() > 3 * 32767 { return 0; }
     let units = path.encode_utf16();
     if units.is_empty() || units.len() >= output.len() / 2 {
         return 0;
@@ -315,6 +320,32 @@ fn encode_windows_path(path: &Text, @noescape output: &mut [Byte]) -> Int {
     output[2 * i] = 0;
     output[2 * i + 1] = 0;
     2 * i + 2
+}
+
+/// Create only the final component and inherit the parent directory ACL.
+public(in core) fn windows_create_directory(path: &Text) -> Result<(), OSError> {
+    if path.as_bytes().len() < 260 {
+        let mut small: [Byte; 520] = [0_u8; 520];
+        return create_windows_directory_in(path, &mut small[..]);
+    }
+    let mut long_path: [Byte; 65536] = [0_u8; 65536];
+    create_windows_directory_in(path, &mut long_path[..])
+}
+
+fn create_windows_directory_in(path: &Text, @noescape packed: &mut [Byte]) -> Result<(), OSError> {
+    if encode_windows_path(path, packed) == 0 {
+        return Result.Err(OSError.new(ERROR_INVALID_NAME as Int, "Invalid UTF-16 path"));
+    }
+    // SAFETY: packed refers to a local byte array containing a complete,
+    // NUL-terminated UTF-16LE path. CreateDirectoryW borrows it for the
+    // call and accepts NULL for the optional SECURITY_ATTRIBUTES.
+    let status: Int32 = unsafe {
+        CreateDirectoryW(packed.as_ptr() as &unsafe UInt16, 0 as &unsafe SecurityAttributes)
+    };
+    if status == 0 {
+        return Result.Err(OSError.from_code(GetLastError() as Int));
+    }
+    Result.Ok(())
 }
 
 // MS-FSCC, Reparse Tags. Match IO_REPARSE_TAG_SYMLINK and IO_REPARSE_TAG_LX_SYMLINK.
@@ -350,13 +381,9 @@ fn read_windows_file_information(handle: ISize, follow: Bool) -> Result<(Windows
 public(in core) fn windows_file_information(path: &Text, follow: Bool) -> Result<(WindowsFileInformation, Bool), OSError> {
     // UTF-8 byte length bounds the number of UTF-16 code units. Keep
     // ordinary file names in a MAX_PATH buffer and allow extended paths.
-    let bytes = path.as_bytes().len();
-    if bytes < 260 {
+    if path.as_bytes().len() < 260 {
         let mut small: [Byte; 520] = [0_u8; 520];
         return query_windows_path(path, follow, &mut small[..]);
-    }
-    if bytes > 3 * 32767 {
-        return Result.Err(OSError.new(ERROR_INVALID_NAME as Int, "Path exceeds the Windows limit"));
     }
     let mut long_path: [Byte; 65536] = [0_u8; 65536];
     query_windows_path(path, follow, &mut long_path[..])
