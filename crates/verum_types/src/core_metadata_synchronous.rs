@@ -371,7 +371,9 @@ impl ArchiveSynchrony {
                         let target =
                             direct_target(module, &externals, *func_id, usize::from(args.count))?;
                         calls.push((Text::from(target), usize::from(args.count)));
-                    } else if !local_instruction(module, instruction) {
+                    } else if !local_instruction(module, instruction)
+                        && !local_slice_query(f.register_count, instruction)
+                    {
                         storage::collect(module, f.register_count, instruction, &mut storage)?;
                     }
                 }
@@ -468,6 +470,32 @@ impl ArchiveSynchrony {
             }
         }
     }
+}
+
+/// These operations read the stored slice pointer or length directly in
+/// both execution tiers. Neither can dispatch to a user method. This says
+/// nothing about a following method, foreign call, or payload destructor.
+fn local_slice_query(register_count: u16, instruction: &Instruction) -> bool {
+    let Instruction::CbgrExtended { sub_op, operands } = instruction else {
+        return false;
+    };
+    if !matches!(
+        CbgrSubOpcode::from_byte(*sub_op),
+        Some(CbgrSubOpcode::Unslice | CbgrSubOpcode::SliceLen)
+    ) {
+        return false;
+    }
+    let mut cursor = 0;
+    for _ in 0..2 {
+        let start = cursor;
+        let Ok(reg) = verum_vbc::encoding::decode_reg(operands, &mut cursor) else {
+            return false;
+        };
+        if reg.0 >= register_count || cursor - start != 1 + usize::from(reg.0 >= 128) {
+            return false;
+        }
+    }
+    cursor == operands.len()
 }
 
 fn local_instruction(module: &VbcModule, instruction: &Instruction) -> bool {

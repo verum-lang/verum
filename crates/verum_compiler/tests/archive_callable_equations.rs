@@ -52,6 +52,8 @@ mod implementation_parameter_results;
 mod archive_synchrony;
 #[path = "fixtures/archive_text_synchrony.rs"]
 mod archive_text_synchrony;
+#[path = "fixtures/archive_slice_synchrony.rs"]
+mod archive_slice_synchrony;
 
 use verum_ast::Module;
 use verum_common::{List, Shared, Text};
