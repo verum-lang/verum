@@ -670,9 +670,7 @@ pub enum InlineSequenceId {
     /// `DirectOpcode(LoadI)` strategy had no immediate to load, so it fell
     /// through to `LoadNil`.
     NullPtr,
-    /// ptr_is_null: `ptr == 0`.  The previous `DirectOpcode(EqI)` strategy
-    /// was a binary compare invoked with a single operand (the pointer), so
-    /// it fell through to `LoadNil`; this synthesises the `0` operand.
+    /// ptr_is_null observes the address via MemSubOpcode::PtrIsNull.
     PtrIsNull,
     /// ptr_is_aligned_to: `(ptr & (align - 1)) == 0`.  Width-free — the
     /// generic callers supply T.alignment through the layout witness.

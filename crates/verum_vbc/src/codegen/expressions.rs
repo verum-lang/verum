@@ -34438,7 +34438,22 @@ impl VbcCodegen {
     pub(super) fn emit_declared_reference_load(
         &mut self, dst: Reg, source: Reg, pointee: &crate::types::TypeRef, tier: CbgrTier,
     ) {
-        if let crate::types::TypeRef::Concrete(id) = pointee
+        // A raw slot containing another raw address uses the target
+        // pointer representation. An outer managed borrow still reads a
+        // Value through its original grant, even for a raw pointee.
+        if tier == CbgrTier::Tier2
+            && matches!(pointee, crate::types::TypeRef::Reference { tier: CbgrTier::Tier2, .. })
+        {
+            let mut operands = Default::default();
+            Self::write_reg(&mut operands, dst.0);
+            Self::write_reg(&mut operands, source.0);
+            self.ctx.record_ref_tier(tier);
+            self.ctx.emit(Instruction::MemExtended {
+                sub_op: crate::instruction::MemSubOpcode::DerefRawPtr as u8,
+                operands,
+            });
+            self.ctx.mark_raw_pointer(dst);
+        } else if let crate::types::TypeRef::Concrete(id) = pointee
             && let Some(load) = Self::declared_scalar_load(dst, source, *id, tier == CbgrTier::Tier2)
         {
             self.ctx.emit(load);
@@ -39851,20 +39866,9 @@ impl VbcCodegen {
             InlineSequenceId::NullPtr => {
                 self.ctx.emit(Instruction::LoadI { dst: dest, value: 0 });
             }
-            // ptr_is_null(ptr) — `ptr == 0`.  Synthesise the 0 operand the
-            // binary compare needs (the registry's DirectOpcode(EqI) form was
-            // invoked with only the pointer operand → LoadNil).
             InlineSequenceId::PtrIsNull => {
                 if let Some(&ptr) = args.first() {
-                    let zero = self.ctx.alloc_temp();
-                    self.ctx.emit(Instruction::LoadI { dst: zero, value: 0 });
-                    self.ctx.emit(Instruction::CmpI {
-                        op: CompareOp::Eq,
-                        dst: dest,
-                        a: ptr,
-                        b: zero,
-                    });
-                    self.ctx.free_temp(zero);
+                    self.ctx.emit(crate::intrinsics::expand::pointer_is_null(dest, ptr));
                 } else {
                     self.ctx.emit(Instruction::LoadNil { dst: dest });
                 }

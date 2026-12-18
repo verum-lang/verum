@@ -1154,7 +1154,24 @@ fn mem_extended_body(
             let dst = read_reg(state)?;
             let ptr_reg = read_reg(state)?;
 
-            let ptr_val = state.get_reg(ptr_reg);
+            let slot = state.get_reg(ptr_reg);
+            // A Tier 2 place can still be a live register or projection.
+            // Keep its permissions and read the entire managed Value.
+            let width = std::mem::size_of::<Value>() as u8;
+            if let Some(value) = raw_managed_scalar(state, slot, width, false)? {
+                state.set_reg(dst, value);
+                return Ok(DispatchResult::Continue);
+            }
+            // PtrAddT/PtrSubT carry exposed addresses as integers. Use
+            // the same two raw carriers as scalar loads, never tag bits.
+            let ptr_val = if slot.is_int() {
+                Value::from_exposed_address(slot.as_i128_raw())
+                    .ok_or_else(|| InterpreterError::InvalidOperand {
+                        message: "DerefRawPtr slot address exceeds the VM pointer representation".into(),
+                    })?
+            } else {
+                slot
+            };
             if ptr_val.is_nil() {
                 return Err(InterpreterError::NullPointer);
             }
@@ -1166,16 +1183,25 @@ fn mem_extended_body(
                 });
             }
             let ptr = ptr_val.as_ptr::<*mut u8>();
-            if ptr.is_null() {
-                return Err(InterpreterError::NullPointer);
+            if !ptr.is_aligned() {
+                return Err(InterpreterError::InvalidOperand {
+                    message: "DerefRawPtr requires an aligned pointer slot".into(),
+                });
             }
-
-            // SAFETY: `ptr` is a verified non-null regular pointer produced by
-            // the caller. Aligned reads of a `*mut u8` are sound so long as
-            // the target holds a valid pointer bit-pattern, per the FFI
-            // contract for `DerefRawPtr`.
-            let value_ptr = unsafe { *ptr };
-            state.set_reg(dst, Value::from_ptr(value_ptr));
+            let size = std::mem::size_of::<*mut u8>();
+            if super::cbgr::bridge_extent_room(state, ptr as usize).is_some_and(|room| room < size) {
+                return Err(InterpreterError::InvalidOperand {
+                    message: "DerefRawPtr exceeds its backing storage".into(),
+                });
+            }
+            // SAFETY: the caller supplies one live pointer slot under
+            // the raw read contract. Null and alignment were checked above.
+            let value_ptr = unsafe { ptr.read() };
+            let value = Value::from_exposed_address(value_ptr as u128)
+                .ok_or_else(|| InterpreterError::InvalidOperand {
+                    message: "DerefRawPtr address exceeds the VM pointer representation".into(),
+                })?;
+            state.set_reg(dst, value);
             Ok(DispatchResult::Continue)
         }
 
@@ -1275,8 +1301,29 @@ fn mem_extended_body(
             let dst = read_reg(state)?;
             let ptr_reg = read_reg(state)?;
 
-            let addr = value_as_addr(state.get_reg(ptr_reg));
-            let is_null = addr == 0;
+            let pointer = state.get_reg(ptr_reg);
+            let is_null = if pointer.is_nil() {
+                true
+            } else if pointer.is_int() {
+                pointer.as_i128_raw() == 0
+            } else if pointer.is_regular_ptr()
+                || super::cbgr_helpers::live_register_slot(state, pointer)?.is_some()
+            {
+                // A live borrow names a slot, independent of its contents.
+                false
+            } else if let Some(address) = state.heap.projection_address(pointer)? {
+                address == 0
+            } else if pointer.is_thin_ref() {
+                state.heap.thin_ref(pointer)?.ptr.is_null()
+            } else if pointer.is_fat_ref() {
+                pointer.as_fat_ref().ptr().is_null()
+            } else {
+                return Err(InterpreterError::TypeMismatch {
+                    expected: "raw pointer",
+                    got: "non-pointer",
+                    operation: "PtrIsNull",
+                });
+            };
             state.set_reg(dst, Value::from_bool(is_null));
             Ok(DispatchResult::Continue)
         }

@@ -1405,6 +1405,8 @@ impl<'a> Validator<'a> {
                         }
                         return;
                     }
+                    Some(MemSubOpcode::DerefRawPtr) => Some(("DerefRawPtr", 0, 2)),
+                    Some(MemSubOpcode::PtrIsNull) => Some(("PtrIsNull", 0, 2)),
                     Some(MemSubOpcode::ListStorageEmptyLike) =>
                         Some(("ListStorageEmptyLike", crate::format::LIST_STORAGE_EMPTY_LIKE_VERSION, 2)),
                     Some(MemSubOpcode::DequeStorageResize) =>

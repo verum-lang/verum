@@ -76,6 +76,15 @@ fn extended_operands(dest: Reg, args: &[Reg]) -> Vec<u8> {
     operands
 }
 
+/// Nullity observes the address. General value equality distinguishes
+/// a null pointer from the integer zero and can follow a reference.
+pub(crate) fn pointer_is_null(dest: Reg, pointer: Reg) -> Instruction {
+    Instruction::MemExtended {
+        sub_op: crate::instruction::MemSubOpcode::PtrIsNull.to_byte(),
+        operands: extended_operands(dest, &[pointer]),
+    }
+}
+
 pub(crate) fn sign_extend_integer(value: Reg, bits: u8) -> Instruction {
     let mut operands = extended_operands(value, &[value]);
     operands.extend([bits, 64]);
@@ -732,17 +741,7 @@ fn expand_sequence(
             });
         }
         InlineSequenceId::PtrIsNull if !args.is_empty() => {
-            let zero = e.alloc_temp();
-            e.emit(Instruction::LoadI {
-                dst: zero,
-                value: 0,
-            });
-            e.emit(Instruction::CmpI {
-                op: CompareOp::Eq,
-                dst: dest,
-                a: args[0],
-                b: zero,
-            });
+            e.emit(pointer_is_null(dest, args[0]));
         }
         InlineSequenceId::RotateLeft => {
             arith_extended(e, ArithSubOpcode::RotateLeft, dest, args)
