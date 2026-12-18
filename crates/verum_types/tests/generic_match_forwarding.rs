@@ -1,71 +1,76 @@
 //! Generic payloads stay tied to their declaration when forwarded to a method.
-use verum_ast::ItemKind;
+use verum_ast::{FileId, ItemKind};
 use verum_common::{List, Text};
-use verum_fast_parser::Parser;
-use verum_types::infer::TypeChecker;
+use verum_fast_parser::FastParser;
+use verum_modules::{ModuleInfo, ModulePath, ModuleRegistry, extract_exports_from_module};
+use verum_types::TypeChecker;
+
+const PROTOCOLS: &str = include_str!("../../../core/base/protocols.vr");
+const MEMORY: &str = include_str!("../../../core/base/memory.vr");
 
 fn errors(source: &str) -> List<Text> {
-    let ast = Parser::new(source).parse_module().expect("source grammar");
-    let mut checker = TypeChecker::new();
+    let mut registry = ModuleRegistry::new();
+    for (owner, text) in [
+        ("core.base.protocols", PROTOCOLS),
+        ("core.base.memory", MEMORY),
+        ("consumer", source),
+    ] {
+        let id = registry.allocate_id();
+        let file = FileId::new(id.as_u32());
+        let mut ast = FastParser::new()
+            .parse_module_str(text, file)
+            .expect("source grammar");
+        // Select the production AST declarations with their real file, owner,
+        // visibility, signatures and bodies. No other stdlib modules are loaded.
+        if owner != "consumer" {
+            ast.items.retain(|item| match &item.kind {
+                ItemKind::Type(decl) => decl.name.as_str() == "Drop",
+                ItemKind::Function(decl) => matches!(decl.name.as_str(), "drop" | "replace"),
+                _ => false,
+            });
+        }
+        let path = ModulePath::from_str(owner);
+        let exports = extract_exports_from_module(&ast, id, &path).expect("source exports");
+        let mut module = ModuleInfo::new(id, path, ast, file, text.into());
+        module.exports = exports;
+        registry.register(module);
+    }
+    let consumer = registry.get_by_path("consumer").unwrap();
+    let mut checker = TypeChecker::with_minimal_context();
     checker.register_primitives();
-    for item in &ast.items {
-        if let ItemKind::Type(decl) = &item.kind {
-            checker
-                .register_type_declaration(decl)
-                .expect("type declaration");
-        }
-    }
-    for item in &ast.items {
-        if let ItemKind::Impl(decl) = &item.kind {
-            checker.register_impl_block(decl).expect("impl declaration");
-        }
-        if let ItemKind::Function(function) = &item.kind {
-            checker
-                .register_function_signature(function)
-                .expect("signature");
-        }
-    }
-    let mut errors: List<_> = ast
-        .items
-        .iter()
-        .filter_map(|item| {
-            checker
-                .check_item(item)
-                .err()
-                .map(|e| Text::from(format!("{e:?}")))
-        })
-        .collect();
-    errors.extend(
-        checker
-            .take_deferred_errors()
-            .into_iter()
-            .map(|e| Text::from(format!("{e:?}"))),
-    );
-    errors.extend(
-        checker
-            .diagnostics()
-            .iter()
-            .filter(|d| d.is_error())
-            .map(|e| Text::from(format!("{e:?}"))),
-    );
+    checker.set_current_module_path("consumer");
+    checker.set_module_registry_direct(registry);
+    let mut body = List::new();
+    let mut errors = checker.with_prepared_module(&consumer.ast, |checker| {
+        body = checker.check_prepared_module_bodies(&consumer.ast);
+    });
+    errors.extend(body);
+    errors.extend(checker.take_deferred_errors());
     errors
+        .iter()
+        .chain(checker.diagnostic_sources())
+        .map(|error| format!("{}: {}", error.to_diagnostic().code().unwrap_or(""), error).into())
+        .collect()
 }
 
 const DECLARATIONS: &str = r#"
+mount core.base.protocols.Drop;
+mount core.base.memory.{drop, replace};
+
 type Count is { value: Int };
 type affine Ticket is { count: &mut Count };
 implement Drop for Ticket { fn drop(&mut self) { self.count.value = self.count.value + 1; } }
 type Choice<T> is Held(T) | Empty;
-implement<T> Drop for Choice<T> {
+implement<T: Drop> Drop for Choice<T> {
     fn drop(&mut self) {
         match &mut self { Choice.Held(value) => value.drop(), Choice.Empty => {} }
     }
 }
 type Sink<T> is { slot: &mut Choice<T> };
 implement<T> Sink<T> {
-    fn store(&self, value: T) {
+    fn store(&mut self, value: T) {
         let owned: T = value;
-        *self.slot = Choice.Held(owned);
+        drop(replace(self.slot, Choice.Held(owned)));
     }
 }
 type Lease<T> is { value: Choice<T> };
@@ -78,7 +83,7 @@ fn implementation_parameter_remains_determined_after_match_and_forwarding() {
             let source = format!(
                 r#"{DECLARATIONS}
 implement<T> Lease<T> {{
-    fn release(mut self, sink: &Sink<T>) {{
+    fn release(mut self, sink: &mut Sink<T>) {{
         let value{annotation} = match self.value {{
             {qualifier}Held(value) => value, {qualifier}Empty => return
         }};
@@ -86,12 +91,18 @@ implement<T> Lease<T> {{
         sink.store(value);
     }}
 }}
+// Pass the original two exclusive loans across an ordinary call boundary.
+// Direct mutable borrows in record literals are tracked separately in T5122.
+fn submit(count: &mut Count, slot: &mut Choice<Ticket>) {{
+    let mut sink: Sink<Ticket> = Sink {{ slot: slot }};
+    let lease: Lease<Ticket> = Lease {{ value: Choice.Held(Ticket {{ count: count }}) }};
+    lease.release(&mut sink);
+}}
+
 fn probe() {{
     let mut count = Count {{ value: 0 }};
     let mut slot: Choice<Ticket> = Choice.Empty;
-    let sink: Sink<Ticket> = Sink {{ slot: &mut slot }};
-    let lease: Lease<Ticket> = Lease {{ value: Choice.Held(Ticket {{ count: &mut count }}) }};
-    lease.release(&sink);
+    submit(&mut count, &mut slot);
 }}
 "#
             );
@@ -105,13 +116,21 @@ fn probe() {{
 fn concrete_payload_mismatch_is_rejected() {
     let source = format!(
         r#"{DECLARATIONS}
-fn wrong(value: Choice<Int>, sink: &Sink<Bool>) {{
+fn wrong(value: Choice<Int>, sink: &mut Sink<Bool>) {{
     let payload = match value {{ Choice.Held(payload) => payload, Choice.Empty => return }};
     sink.store(payload);
 }}
 "#
     );
-    assert!(!errors(&source).is_empty(), "incompatible payload accepted");
+    let diagnostics = errors(&source);
+    assert!(
+        diagnostics
+            .iter()
+            .any(|e| e.starts_with("E400:") && e.contains("expected 'Bool', found 'Int'")),
+        "{diagnostics:?}"
+    );
+    let matched = errors(&source.replace("Sink<Bool>", "Sink<Int>"));
+    assert!(matched.is_empty(), "{matched:?}");
 }
 
 #[test]
@@ -124,7 +143,50 @@ fn unresolved() {{ let value = empty(); }}
     );
     let diagnostics = errors(&source);
     assert!(
-        diagnostics.iter().any(|e| e.contains("E404")),
+        diagnostics
+            .iter()
+            .any(|e| e.starts_with("E404:") && e.contains("value")),
         "{diagnostics:?}"
+    );
+    let annotated = errors(&source.replace("let value =", "let value: Choice<Int> ="));
+    assert!(annotated.is_empty(), "{annotated:?}");
+}
+
+#[test]
+fn drop_is_required_at_registration() {
+    let source = DECLARATIONS.replace("mount core.base.protocols.Drop;", "");
+    let diagnostics = errors(&source);
+    assert!(
+        diagnostics
+            .iter()
+            .any(|e| e.contains("E101: type not found: Drop")),
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
+fn unbounded_payload_cannot_call_drop() {
+    let source = DECLARATIONS.replace("implement<T: Drop> Drop", "implement<T> Drop");
+    let diagnostics = errors(&source);
+    assert!(
+        diagnostics
+            .iter()
+            .any(|e| e.contains("method `drop` not found")),
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
+fn simultaneous_arguments_require_distinct_exclusive_loans() {
+    let source = "fn write(a:&mut Int, b:&mut Int) { *a = 1; *b = 2; }
+        fn probe() { let mut x = 0; let mut y = 0; write(&mut x, &mut y); }";
+    let distinct = errors(source);
+    assert!(distinct.is_empty(), "{distinct:?}");
+    let repeated = errors(&source.replace("&mut y", "&mut x"));
+    assert!(
+        repeated
+            .iter()
+            .any(|e| e.starts_with("E310:") && e.contains("conflicting borrows")),
+        "{repeated:?}"
     );
 }
