@@ -398,7 +398,18 @@ impl VbcCodegen {
                     } else { None }
                 });
                 match nested(inner, input)? {
-                    TypeRef::Reference { inner, .. } => Some(*inner),
+                    TypeRef::Reference { inner, mutability, .. } => {
+                        // Loading a reference through a shared slot can only
+                        // reborrow its referent for reading. Keep this fact for
+                        // inferred locals as well as direct call arguments.
+                        if mutability == Mutability::Immutable
+                            && let Some(TypeRef::Reference { inner, mutability: Mutability::Mutable, tier }) =
+                                self.expand_declared_alias((*inner).clone())
+                        {
+                            return Some(TypeRef::Reference { inner, mutability: Mutability::Immutable, tier });
+                        }
+                        Some(*inner)
+                    }
                     owner => self.declared_protocol_member(
                         &owner, verum_common::well_known_types::WellKnownProtocol::Deref, "Target",
                     ),

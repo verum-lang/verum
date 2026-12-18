@@ -567,3 +567,90 @@ fn generic_static_from_slice_binds_borrowed_fixed_array_literals() {
         }
     }
 }
+
+const OPERATIONS: &str = r#"
+    type Operation is Fill { buf: &mut [Byte] } | Inspect { buf: &[Byte] };
+    fn put(buf: &mut [Byte], value: Int) -> Int { buf[0] = value as Byte; buf[0] as Int }
+    fn read(buf: &[Byte]) -> Int { buf[0] as Int }
+    fn queue(op: &mut Operation, tag: Int) -> Int {
+        match op {
+            Operation.Fill { buf } => put(*buf, tag),
+            Operation.Inspect { buf } => read(*buf),
+        }
+    }
+"#;
+
+#[test]
+fn an_exclusive_operation_forwards_its_own_buffer() {
+    run(
+        &format!(
+            r#"{OPERATIONS}
+            fn probe() -> Int {{
+                let mut output = [7_u8, 3_u8];
+                let input = [11_u8, 17_u8];
+                let mut operation = Operation.Fill {{ buf: &mut output[..] }};
+                let mut other = Operation.Inspect {{ buf: &input[..] }};
+                let written = queue(&mut operation, 31);
+                written + queue(&mut other, 0) + (output[0] as Int)
+            }}"#
+        ),
+        73,
+    );
+}
+
+#[test]
+fn a_shared_operation_cannot_write_through_a_nested_buffer() {
+    for unit in [false, true] {
+        for mutation in ["put(*buf, tag)", "{ let alias = *buf; put(alias, tag) }"] {
+            let bad = OPERATIONS
+                .replace("op: &mut Operation", "op: &Operation")
+                .replace("put(*buf, tag)", mutation);
+            let error = compile(&bad, unit)
+                .err()
+                .expect("shared operation must not supply mutable slice access");
+            assert!(
+                error
+                    .to_string()
+                    .contains("a mutable slice parameter requires a mutable source borrow"),
+                "{error}"
+            );
+        }
+    }
+}
+#[test]
+fn mutable_batch_updates_the_original_buffer() {
+    run(
+        &format!(
+            r#"{OPERATIONS}
+        fn submit(ops: &mut [(Operation, Int)]) -> Int {{
+            let tag = ops[0].1;
+            queue(&mut ops[0].0, tag)
+        }}
+        fn probe() -> Int {{
+            let mut output = [7_u8, 3_u8];
+            let mut batch = [(Operation.Fill {{ buf: &mut output[..] }}, 36)];
+            let written = submit(&mut batch);
+            written + (output[0] as Int) + 1
+        }}"#
+        ),
+        73,
+    );
+}
+
+#[test]
+fn a_shared_operation_can_still_observe_its_buffer() {
+    let source = OPERATIONS
+        .replace("op: &mut Operation", "op: &Operation")
+        .replace("put(*buf, tag)", "read(*buf)");
+    run(
+        &format!(
+            r#"{source}
+        fn probe() -> Int {{
+            let mut output = [73_u8, 3_u8];
+            let op = Operation.Fill {{ buf: &mut output[..] }};
+            queue(&op, 0)
+        }}"#
+        ),
+        73,
+    );
+}
