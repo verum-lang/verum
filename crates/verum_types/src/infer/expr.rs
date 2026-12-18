@@ -6402,6 +6402,13 @@ impl TypeChecker {
                     None => Type::Var(TypeVar::fresh()),
                 };
                 checker.bind_parameter_pattern(&param.pattern, &param_ty)?;
+                if param.ty.is_none()
+                    && let Type::Var(variable) = &param_ty
+                    && let verum_ast::PatternKind::Ident { name, by_ref: false, subpattern: None, .. } = &param.pattern.kind
+                    && let Some(id) = checker.borrow_tracker.current_closure_id()
+                {
+                    checker.affine_tracker.bind_inferred_input(&name.name, *variable, param.pattern.span, id, expr.span);
+                }
                 param_types.push(param_ty);
             }
             let ret_ty = if let Some(annotation) = return_type {
@@ -9977,6 +9984,9 @@ impl TypeChecker {
     /// that forms the continuation. Excluded from the CONTINUATION is
     /// right; excluded from the CHECK is the hole.
     pub(crate) fn report_unmet_linear_obligations(&mut self, at: verum_ast::Span) {
+        if let Some(closure) = self.borrow_tracker.current_closure_id() {
+            self.affine_tracker.observe_inferred_exit(closure, at);
+        }
         for err in self.affine_tracker.check_linear_consumed(at) {
             self.push_diagnostic_for(err);
         }
@@ -10550,13 +10560,7 @@ impl TypeChecker {
                     if !borrowed && usage == PlaceUse::Value && !self.in_call_arg_context
                         && let Some((var_name, var_name_str)) = var_name_opt {
                         // Check if this index was already moved
-                        if !self.affine_tracker.can_access_index(&var_name_str, idx) {
-                            return Err(TypeError::MovedValueUsed {
-                                name: format!("{}.{}", var_name_str, idx).to_text(),
-                                moved_at: expr.span,
-                                used_at: expr.span,
-                            });
-                        }
+                        self.affine_tracker.check_index_available(&var_name_str, idx, expr.span)?;
 
                         // Track affine element access (marks index as moved)
                         if self.affine_tracker.is_type_affine(&element_ty)
@@ -10600,14 +10604,7 @@ impl TypeChecker {
                         // Track affine element access for tuple structs
                         if !borrowed && usage == PlaceUse::Value && !self.in_call_arg_context
                         && let Some((var_name, var_name_str)) = var_name_opt {
-                            if !self.affine_tracker.can_access_index(&var_name_str, idx)
-                            {
-                                return Err(TypeError::MovedValueUsed {
-                                    name: format!("{}.{}", var_name_str, idx).to_text(),
-                                    moved_at: expr.span,
-                                    used_at: expr.span,
-                                });
-                            }
+                            self.affine_tracker.check_index_available(&var_name_str, idx, expr.span)?;
                             if self.affine_tracker.is_type_affine(&element_ty)
                                 || self.type_contains_affine(&element_ty)
                             {

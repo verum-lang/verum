@@ -10145,7 +10145,23 @@ impl TypeChecker {
                         }
                     } else { None };
                     let moved = self.destructured_let_origins(pattern, val, &scheme.ty)?;
+                    // A direct transfer can precede the call that determines
+                    // the input type. Resolve the source before installing a
+                    // new lexical binding, including one with the same name.
+                    let transfer = match (&pattern.kind, &scheme.ty) {
+                        (verum_ast::PatternKind::Ident { name, by_ref: false, subpattern: None, .. }, Type::Var(var)) =>
+                            super::write_places::lexical_place_root(val)
+                                .and_then(|root| self.affine_tracker.inferred_origin(root))
+                                .map(|(owner, end)| (&name.name, *var, owner, end)),
+                        _ => None,
+                    };
                     self.bind_pattern_from_value(pattern, scheme.clone(), val)?;
+                    if let Some((name, var, owner, end)) = transfer
+                        && self.borrow_tracker.current_closure_id() == Some(owner)
+                        && self.affine_tracker.get_binding_resource_kind(name).is_none()
+                    {
+                        self.affine_tracker.bind_inferred_input(name, var, pattern.span, owner, end);
+                    }
                     for (name, origin) in moved {
                         self.ctx.env.set_reference_origin(&name, origin);
                     }

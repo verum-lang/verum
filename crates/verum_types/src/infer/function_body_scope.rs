@@ -72,7 +72,11 @@ impl TypeChecker {
             self.pending_protocol_static_calls.len(),
             self.pending_method_overloads.len(),
         );
-        let result = operation(self);
+        self.affine_tracker.begin_inferred_inputs();
+        let result = operation(self).and_then(|value| {
+            self.check_inferred_inputs()?;
+            Ok(value)
+        });
         self.ctx.env.restore_scope_depth(env_depth);
         self.context_checker.exit_function_scope(context_scope);
         self.stage_checker.restore_body_context(stage_scope);
@@ -107,6 +111,29 @@ impl TypeChecker {
             self.pending_method_overloads.truncate(pending.2);
         }
         result
+    }
+
+    /// The same solved declaration must impose the same ownership
+    /// constraints whether it was known at binding time or inferred later.
+    fn check_inferred_inputs(&mut self) -> Result<()> {
+        for input in self.affine_tracker.take_inferred_inputs() {
+            if input.violation.get().is_none() && input.unconsumed.is_none() {
+                continue;
+            }
+            let ty = self.unifier.try_apply(&crate::ty::Type::Var(input.variable), input.site)?;
+            let linear = self.declared_linear_obligation(&ty, input.site)? != Some(false);
+            if let Some(error) = input.violation.into_inner()
+                && (linear || self.type_contains_affine(&ty) || self.affine_tracker.is_type_affine(&ty))
+            {
+                return Err((*error).into());
+            }
+            if linear && let Some(scope_end) = input.unconsumed {
+                return Err(crate::TypeError::LinearNotConsumed {
+                    name: input.name, binding_span: input.site, scope_end,
+                });
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn with_function_parameter_scope<T>(

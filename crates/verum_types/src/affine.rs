@@ -40,6 +40,8 @@
 //! }
 //! ```
 
+mod inferred_inputs;
+
 use crate::TypeError;
 use crate::ty::Type;
 use verum_ast::decl::ResourceModifier;
@@ -143,7 +145,14 @@ pub struct AffineTracker {
     /// One object, one lifetime.
     linear_exempt: Set<Text>,
     /// Outer affine/linear bindings shadowed inside lexical blocks or closures.
-    lexical_shadows: List<Map<Text, AffineBinding>>,
+    lexical_shadows: List<LexicalScope>,
+    inferred_inputs: Maybe<List<inferred_inputs::InferredInput>>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct LexicalScope {
+    hidden: Map<Text, AffineBinding>,
+    inferred: List<usize>,
 }
 
 /// Binding information for an affine or linear value.
@@ -153,6 +162,7 @@ struct AffineBinding {
     ty: Type,
     /// Resource kind (Affine or Linear)
     resource_kind: ResourceKind,
+    inferred_input: Maybe<usize>,
     /// Where this binding was introduced
     binding_span: Span,
     /// Where it was first used (if used)
@@ -231,12 +241,13 @@ impl AffineTracker {
     }
 
     pub(crate) fn enter_lexical_scope(&mut self) {
-        self.lexical_shadows.push(Map::new());
+        self.lexical_shadows.push(LexicalScope::default());
     }
 
     pub(crate) fn exit_lexical_scope(&mut self) {
         if let Some(frame) = self.lexical_shadows.pop() {
-            for (name, previous) in frame {
+            self.finish_bindings(frame.inferred);
+            for (name, previous) in frame.hidden {
                 if self.bindings.get(&name).is_some_and(|binding| {
                     binding.resource_kind == ResourceKind::Linear && !binding.definitely_consumed
                 }) {
@@ -248,10 +259,18 @@ impl AffineTracker {
     }
 
     fn save_lexical_shadow(&mut self, name: &Text, previous: AffineBinding) {
-        if let Some(frame) = self.lexical_shadows.last_mut()
-            && !frame.contains_key(name)
-        {
-            frame.insert(name.clone(), previous);
+        let Some(frame) = self.lexical_shadows.last_mut() else { return; };
+        if let Some(index) = previous.inferred_input && frame.inferred.contains(&index) {
+            // A rebinding in the same frame ends the earlier local. It must
+            // not reappear after leaving that frame.
+            if !previous.definitely_consumed && let Some(inputs) = &mut self.inferred_inputs {
+                let pending = &mut inputs[index];
+                pending.unconsumed.get_or_insert(pending.end);
+            }
+            return;
+        }
+        if !frame.hidden.contains_key(name) {
+            frame.hidden.insert(name.clone(), previous);
         }
     }
 
@@ -267,6 +286,7 @@ impl AffineTracker {
             pre_loop_bindings: Map::new(),
             linear_exempt: Set::new(),
             lexical_shadows: List::new(),
+            inferred_inputs: None,
         }
     }
 
@@ -306,6 +326,7 @@ impl AffineTracker {
             pre_loop_bindings: Map::new(),
             linear_exempt: Set::new(),
             lexical_shadows: List::new(),
+            inferred_inputs: None,
         }
     }
 
@@ -434,6 +455,7 @@ impl AffineTracker {
                     ty,
                     resource_kind,
                     binding_span: span,
+                    inferred_input: None,
                     first_use: None,
                     is_consumed: false,
                     definitely_consumed: false,
@@ -467,6 +489,7 @@ impl AffineTracker {
                     ty,
                     resource_kind,
                     binding_span: span,
+                    inferred_input: None,
                     first_use: None,
                     is_consumed: false,
                     definitely_consumed: false,
@@ -494,6 +517,7 @@ impl AffineTracker {
                 ty,
                 resource_kind: ResourceKind::Affine,
                 binding_span: span,
+                inferred_input: None,
                 first_use: None,
                 is_consumed: false,
                     definitely_consumed: false,
@@ -688,6 +712,11 @@ impl AffineTracker {
     /// Also returns an error if the value is from outer scope and we're in a loop.
     /// Also returns an error if any field has been moved out (partial move).
     pub fn use_value(&mut self, name: &str, span: Span) -> Result<(), TypeError> {
+        let result = self.use_value_now(name, span);
+        self.check_input_use(name, result)
+    }
+
+    fn use_value_now(&mut self, name: &str, span: Span) -> Result<(), TypeError> {
         if crate::env_flag_set!("VERUM_TRACE_AFFINE") {
             eprintln!(
                 "[affine] use '{}' tracked={} consumed={:?}",
@@ -769,6 +798,17 @@ impl AffineTracker {
         traversing: bool,
         span: Span,
     ) -> Result<(), TypeError> {
+        let result = self.check_field_available_now(root, projection, traversing, span);
+        self.check_input_use(root, result)
+    }
+
+    fn check_field_available_now(
+        &self,
+        root: &str,
+        projection: &str,
+        traversing: bool,
+        span: Span,
+    ) -> Result<(), TypeError> {
         let Some(binding) = self.bindings.get(&Text::from(root)) else { return Ok(()) };
         let moved_at = binding.first_use.unwrap_or(binding.binding_span);
         if binding.is_consumed {
@@ -794,6 +834,16 @@ impl AffineTracker {
     /// This is called when accessing `container.field` where `field` is an affine type.
     /// The field is marked as moved, preventing subsequent use of the whole struct.
     pub fn use_field_value(
+        &mut self,
+        var_name: &str,
+        field_name: &str,
+        span: Span,
+    ) -> Result<(), TypeError> {
+        let result = self.use_field_value_now(var_name, field_name, span);
+        self.check_input_use(var_name, result)
+    }
+
+    fn use_field_value_now(
         &mut self,
         var_name: &str,
         field_name: &str,
@@ -893,6 +943,16 @@ impl AffineTracker {
         index: usize,
         span: Span,
     ) -> Result<(), TypeError> {
+        let result = self.use_index_value_now(var_name, index, span);
+        self.check_input_use(var_name, result)
+    }
+
+    fn use_index_value_now(
+        &mut self,
+        var_name: &str,
+        index: usize,
+        span: Span,
+    ) -> Result<(), TypeError> {
         let loop_forbids_move = self.loop_forbids_move(var_name);
         if let Some(binding) = self.bindings.get_mut(&Text::from(var_name)) {
             // Check if the whole tuple has been consumed
@@ -970,6 +1030,11 @@ impl AffineTracker {
     ///
     /// Allowed for immutable borrows that don't move the value.
     pub fn borrow_value(&mut self, name: &str, _span: Span) -> Result<(), TypeError> {
+        let result = self.borrow_value_now(name, _span);
+        self.check_input_use(name, result)
+    }
+
+    fn borrow_value_now(&mut self, name: &str, _span: Span) -> Result<(), TypeError> {
         if crate::env_flag_set!("VERUM_TRACE_AFFINE") {
             eprintln!(
                 "[affine] borrow '{}' tracked={} consumed={:?}",
