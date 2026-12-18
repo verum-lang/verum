@@ -654,3 +654,56 @@ fn a_shared_operation_can_still_observe_its_buffer() {
         73,
     );
 }
+
+#[test]
+fn an_annotation_cannot_grant_write_access_even_without_a_consumer() {
+    let nested = OPERATIONS
+        .replace("op: &mut Operation", "op: &Operation")
+        .replace("put(*buf, tag)", "{ let alias: &mut [Byte] = *buf; 0 }");
+    let annotation = "a mutable reference annotation requires a mutable source borrow";
+    for (source, diagnostic) in [
+        (
+            "fn probe(source: &[Byte]) -> Int { let alias: &mut [Byte] = source; 0 }",
+            "a mutable slice parameter requires a mutable source borrow",
+        ),
+        (
+            "fn probe(source: &Int) -> Int { let alias: &mut Int = source; 0 }",
+            annotation,
+        ),
+        (nested.as_str(), annotation),
+    ] {
+        for unit in [false, true] {
+            let error = compile(source, unit)
+                .err()
+                .expect("the annotation itself must reject a shared source borrow");
+            assert!(
+                error.to_string().contains(diagnostic),
+                "unit={unit}: {source}: {error}",
+            );
+        }
+    }
+}
+
+#[test]
+fn reference_annotations_preserve_exclusive_writes_and_shared_reads() {
+    let source = OPERATIONS
+        .replace(
+            "put(*buf, tag)",
+            "{ let alias: &mut [Byte] = *buf; put(alias, tag) }",
+        )
+        .replace("read(*buf)", "{ let alias: &[Byte] = *buf; read(alias) }");
+    run(
+        &format!(
+            r#"{source}
+            fn probe() -> Int {{
+                let mut output = [7_u8, 3_u8];
+                let input = [11_u8, 17_u8];
+                let mut operation = Operation.Fill {{ buf: &mut output[..] }};
+                let mut other = Operation.Inspect {{ buf: &input[..] }};
+                let written = queue(&mut operation, 31);
+                written + queue(&mut other, 0) + (output[0] as Int)
+            }}"#
+        ),
+        73,
+    );
+}

@@ -1429,6 +1429,36 @@ impl VbcCodegen {
             }
         }
 
+        // Compare the initializer's declaration before the annotation
+        // replaces the local's type. A shared borrow cannot grant write
+        // access, even if the destination is never used.
+        if let (Some(annotation), Some(expr), Some(crate::types::TypeRef::Reference {
+            mutability: crate::types::Mutability::Immutable, ..
+        })) = (ty, value, inferred_copy_type.as_ref())
+        {
+            use verum_ast::ty::TypeKind;
+            let requires_write = match &annotation.kind {
+                TypeKind::Reference { mutable, .. }
+                | TypeKind::CheckedReference { mutable, .. }
+                | TypeKind::UnsafeReference { mutable, .. } => *mutable,
+                _ => matches!(
+                    self.source_type_in_current_scope(annotation)
+                        .and_then(|declared| self.body_declaration_type(&declared)),
+                    Some(crate::types::TypeRef::Reference {
+                        mutability: crate::types::Mutability::Mutable, ..
+                    })
+                ),
+            };
+            if requires_write {
+                return Err(CodegenError::with_span(
+                    super::error::CodegenErrorKind::InvalidSourceSignature(
+                        "a mutable reference annotation requires a mutable source borrow".into(),
+                    ),
+                    expr.span,
+                ));
+            }
+        }
+
         // MUT-LITERAL-OWNED (#17): a MUTABLE binding initialized from a plain
         // string literal must own its text. At AOT `LoadK "lit"` materialises
         // the SHARED RODATA `verum_text_const_*` global `{ptr,len,cap=0}` —
