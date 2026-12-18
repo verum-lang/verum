@@ -505,10 +505,7 @@ fn verify_ed25519_cert(
             if signature.len() != 64 {
                 return Result.Err(ChainError.BadSignature(-1));
             }
-            let mut sig: [Byte; 64] = [0_u8; 64];
-            let mut i: Int = 0;
-            while i < 64 { sig[i] = signature[i]; i = i + 1; }
-            match Ed25519.verify(ed.encoded_key(), message, &sig) {
+            match Ed25519.verify_slices(ed.encoded_slice(), message, signature) {
                 Result.Ok(()) => Result.Ok(()),
                 Result.Err(_) => Result.Err(ChainError.BadSignature(-1)),
             }

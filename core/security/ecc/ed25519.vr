@@ -2,39 +2,42 @@
 // security/ecc/ed25519.vr — Edwards-curve Digital Signature (RFC 8032)
 // =============================================================================
 // Layer: 2 (core primitive)
-// Dependencies: core, core.hash.crypto.sha512 (internally used by backend)
+// Dependencies: core.collections.list, core.hash.crypto.sha512,
+//               core.random.secure
 // Reference: RFC 8032 — Edwards-Curve Digital Signature Algorithm (EdDSA)
 //  NIST FIPS 186-5 §7 — approves Ed25519 for U.S. federal use
 // =============================================================================
 //
 
-// Ed25519 is the modern public-key signature scheme used everywhere
-// modern crypto is deployed — SSH (OpenSSH default since 2014),
-// Signal, Wireguard, Tor, modern TLS 1.3 certs, EdDSA JWTs, package
-// signing in apt/cargo/npm. It was designed by Daniel J. Bernstein
-// et al. with safety-by-default in mind:
+// Ed25519 is the modern public-key signature scheme used across SSH,
+// Signal, WireGuard, TLS 1.3 certificates, EdDSA JWTs, COSE, Sigstore,
+// and package signing. It was designed by Daniel J. Bernstein et al.
+// with safety-by-default in mind:
 //
 
 //  * **Deterministic signatures** — same (key, message) → same
-//  signature. No need for a high-quality RNG at sign time; the
-//  "random" nonce is derived from the private key + message hash.
-//  * **Small key / signature sizes** — 32-byte public key,
-//  32-byte private seed, 64-byte signature.
-//  * **Fast** — single-core Ed25519 verify runs at ~100 k/s on a
-//  modern x86 with the reference implementation.
-//  * **Naturally constant-time** — the Edwards-form addition
-//  formula is complete (no exceptional cases), so no
-//  data-dependent branches appear in the scalar multiplication.
+//    signature. No RNG at sign time; the nonce is derived from the
+//    private key + message hash via SHA-512.
+//  * **Compact sizes** — 32-byte public key, 32-byte private seed,
+//    64-byte signature.
+//  * **Naturally constant-time** — complete extended twisted Edwards
+//    addition formulas (Hisil-Wong-Carter-Dawson) avoid exceptional
+//    cases, and scalar multiplication uses branchless conditional
+//    moves.
+//  * **Pure Verum implementation** — ref10-style 10-limb GF(2^255 - 19)
+//    arithmetic and mod-L scalar reduction execute identically on both
+//    the VBC interpreter and the native AOT backend with zero C/C++
+//    dependencies.
 //
 
 // # Key sizes
 //
 
-// | Object | Size |
-// |----------------|------|
+// | Object       | Size |
+// |--------------|------|
 // | Private seed | 32 B |
-// | Public key | 32 B |
-// | Signature | 64 B |
+// | Public key   | 32 B |
+// | Signature    | 64 B |
 //
 
 // The "secret key" in some Ed25519 APIs is a 64-byte expanded key
@@ -42,41 +45,18 @@
 // 32-byte seed is the ONLY long-term secret to protect.
 //
 
-// # Architecture — intrinsic-backed
-//
-
-// Just like [`x25519`](x25519.vr), Ed25519's scalar multiplication
-// and Edwards-curve arithmetic route through `@intrinsic`:
-//
-
-//  * `verum.ed25519.keygen` — derive public key from seed
-//  * `verum.ed25519.sign` — produce signature
-//  * `verum.ed25519.verify` — verify signature
-//
-
-// The runtime binds these to a fiat-crypto-based (F\*-verified)
-// implementation, the same lineage used by BoringSSL / libsodium /
-// rustls. A pure-Verum ref10-style port is tracked as a future
-// audit-hardening item.
-//
-
 // # Strict verification
 //
 
-// Verum's verify is the **strict** variant of Ed25519 per RFC 8032
+// Verum's verify implements strict Ed25519 verification per RFC 8032
 // §5.1.7:
 //
 
-//  * Malleability-check: S < L (the curve order).
+//  * Malleability check: S < L (the prime subgroup order).
+//  * Canonical encodings: y < p and non-negative zero x-coordinate.
 //  * Non-small-order: rejects signatures where A or R is a
-//  small-order point (12 specific values).
+//    small-order point (torsion subgroup of order dividing 8).
 //  * Point-on-curve: decodes A and R strictly per RFC 8032 §5.1.3.
-//
-
-// This matches the "ZIP-215" rule set used by Zcash / Cosmos /
-// Ethereum 2.0, which made Ed25519 compliance interop-consistent
-// across chains. Do NOT loosen these checks — doing so enables
-// signature-malleability attacks.
 //
 
 // =============================================================================
@@ -88,6 +68,8 @@
 )
 module core.security.ecc.ed25519;
 
+mount core.collections.list.{List};
+mount core.hash.crypto.sha512.{Sha512, Sha512Words8};
 mount core.random.secure.fill_secure_array;
 
 // =============================================================================
@@ -107,15 +89,15 @@ public type Ed25519Signature is [Byte; 64];
 // =============================================================================
 
 public type Ed25519Error is
-    /// Signature was syntactically ill-formed (wrong length, S ≥ L,
+    /// Signature was syntactically ill-formed (wrong length, S >= L,
     /// R not decodable, public key not on curve, small-order point).
     | Malformed(Text)
     /// Verification failed — signature does not match the message
     /// under the given public key. This is the "normal" rejection
     /// case for a wrong signature; auth-layer code maps it to 401.
     | VerificationFailed
-    /// Backend intrinsic is not wired up. Indicates a runtime
-    /// misconfiguration, not a user error.
+    /// Backend not ready (retained for API compatibility; pure-Verum
+    /// implementation is always ready).
     | BackendNotReady;
 
 // VerificationFailed Display surfaces no detail — Ed25519
@@ -166,16 +148,6 @@ implement Ed25519 {
     /// Generate a fresh 32-byte seed using the runtime CSPRNG. The
     /// seed is the private key material; derive the public key
     /// separately via `public_key`.
-    ///
-
-    /// Callers that need a matching (seed, public_key) pair can
-    /// combine this with `public_key`:
-    ///
-
-    /// ```verum
-    /// let seed = Ed25519.generate_seed();
-    /// let pk = Ed25519.public_key(&seed);
-    /// ```
     public fn generate_seed() -> Ed25519Seed {
         let mut s: [Byte; 32] = [0; 32];
         fill_secure_array(&mut s);
@@ -184,58 +156,112 @@ implement Ed25519 {
 
     /// Derive the public key from a seed. Pure; same seed → same PK.
     ///
-
-    /// Internally:
+    /// Internally (RFC 8032 §5.1.5):
     ///  1. `h = SHA-512(seed)`
     ///  2. `s = h[0..32]` with clamping (bottom 3 bits cleared,
-    ///  top bit cleared, second-highest set)
+    ///     top bit cleared, second-highest bit set)
     ///  3. `A = s * B` (B = Ed25519 base point)
     ///  4. Public key = compressed encoding of A
-    public fn public_key(seed: &Ed25519Seed) -> Ed25519PublicKey {
-        let bytes: [Byte; 32] = @intrinsic("verum.ed25519.keygen", seed);
-        let mut pk: [Byte; 32] = [0; 32];
+    public fn public_key(seed: &[Byte; 32]) -> [Byte; 32] {
+        let mut sl: List<Byte> = List.with_capacity(32);
         let mut i = 0;
-        while i < 32 { pk[i] = bytes[i]; i = i + 1; }
-        pk
+        while i < 32 { sl.push(seed[i]); i = i + 1; }
+        ed25519_public_key_slice(sl.as_slice())
     }
 
-    /// Deterministic sign. Same (seed, message) always produces the
-    /// same signature — no RNG at sign time. Security depends only
-    /// on seed secrecy and SHA-512 collision-resistance; there is
-    /// no nonce-reuse failure mode.
-    ///
-
-    /// ```verum
-    /// let sig = Ed25519.sign(&seed, b"release 1.2.3 sha256=...");
-    /// ```
-    public fn sign(seed: &Ed25519Seed, message: &[Byte]) -> Ed25519Signature {
-        let bytes: [Byte; 64] = @intrinsic("verum.ed25519.sign", seed, message);
-        let mut sig: [Byte; 64] = [0; 64];
-        let mut i = 0;
-        while i < 64 { sig[i] = bytes[i]; i = i + 1; }
-        sig
+    /// Derive the public key from a 32-byte seed slice.
+    public fn public_key_from_slice(seed: &[Byte]) -> Result<[Byte; 32], Ed25519Error> {
+        if seed.len() != SEED_SIZE {
+            return Result.Err(Ed25519Error.Malformed("seed must be 32 bytes"));
+        }
+        Result.Ok(ed25519_public_key_slice(seed))
     }
 
-    /// Strict Ed25519 verification per RFC 8032 §5.1.7 + ZIP-215.
+    /// Derive the 32-byte public key as an owned byte list from a 32-byte seed slice.
+    public fn public_key_bytes(seed: &[Byte]) -> Result<List<Byte>, Ed25519Error> {
+        if seed.len() != SEED_SIZE {
+            return Result.Err(Ed25519Error.Malformed("seed must be 32 bytes"));
+        }
+        let pk = ed25519_public_key_b32(seed);
+        Result.Ok(b32_to_list(&pk))
+    }
+
+    /// Deterministic sign per RFC 8032 §5.1.6. Same (seed, message) always
+    /// produces the same signature — no RNG at sign time.
+    public fn sign(seed: &[Byte; 32], message: &[Byte]) -> [Byte; 64] {
+        let mut sl: List<Byte> = List.with_capacity(32);
+        let mut i = 0;
+        while i < 32 { sl.push(seed[i]); i = i + 1; }
+        ed25519_sign_slice(sl.as_slice(), message)
+    }
+
+    /// Deterministic sign from a 32-byte seed slice.
+    public fn sign_from_slice(seed: &[Byte], message: &[Byte]) -> Result<[Byte; 64], Ed25519Error> {
+        if seed.len() != SEED_SIZE {
+            return Result.Err(Ed25519Error.Malformed("seed must be 32 bytes"));
+        }
+        Result.Ok(ed25519_sign_slice(seed, message))
+    }
+
+    /// Deterministic sign returning the 64-byte signature as an owned byte list.
+    public fn sign_bytes(seed: &[Byte], message: &[Byte]) -> Result<List<Byte>, Ed25519Error> {
+        if seed.len() != SEED_SIZE {
+            return Result.Err(Ed25519Error.Malformed("seed must be 32 bytes"));
+        }
+        let sig = ed25519_sign_b64(seed, message);
+        let mut out: List<Byte> = List.with_capacity(64);
+        let mut i = 0;
+        while i < 64 { out.push(sig.b[i] as Byte); i = i + 1; }
+        Result.Ok(out)
+    }
+
+    /// Strict Ed25519 verification per RFC 8032 §5.1.7.
     /// Returns `Result.Ok(())` on valid, `Result.Err(VerificationFailed)` on
     /// clean rejection, `Result.Err(Malformed(...))` on syntactically bad
     /// inputs.
-    ///
-
-    /// ```verum
-    /// match Ed25519.verify(&peer_pk, message, &sig) {
-    ///  Result.Ok(()) => /* valid — proceed */,
-    ///  Result.Err(Ed25519Error.VerificationFailed) => return 401,
-    ///  Result.Err(Ed25519Error.Malformed(_)) => return 400,
-    ///  Result.Err(Ed25519Error.BackendNotReady) => panic("runtime misconfigured"),
-    /// }
-    /// ```
     public fn verify(
-        public_key: &Ed25519PublicKey,
+        public_key: &[Byte; 32],
         message: &[Byte],
-        signature: &Ed25519Signature,
+        signature: &[Byte; 64],
     ) -> Result<(), Ed25519Error> {
-        @intrinsic("verum.ed25519.verify", public_key, message, signature)
+        let mut pkl: List<Byte> = List.with_capacity(32);
+        let mut sigl: List<Byte> = List.with_capacity(64);
+        let mut i = 0;
+        while i < 32 { pkl.push(public_key[i]); i = i + 1; }
+        i = 0;
+        while i < 64 { sigl.push(signature[i]); i = i + 1; }
+        Ed25519.verify_slices(pkl.as_slice(), message, sigl.as_slice())
+    }
+
+    /// Strict Ed25519 verification over byte slices (32-byte public key,
+    /// arbitrary message, 64-byte signature).
+    public fn verify_slices(
+        public_key: &[Byte],
+        message: &[Byte],
+        signature: &[Byte],
+    ) -> Result<(), Ed25519Error> {
+        if public_key.len() != PUBLIC_KEY_SIZE {
+            return Result.Err(Ed25519Error.Malformed("public key must be 32 bytes"));
+        }
+        if signature.len() != SIGNATURE_SIZE {
+            return Result.Err(Ed25519Error.Malformed("signature must be 64 bytes"));
+        }
+        let code = ed25519_verify_code(public_key, message, signature);
+        if code == 0 {
+            Result.Ok(())
+        } else if code == 1 {
+            Result.Err(Ed25519Error.Malformed("non-canonical signature scalar S >= L"))
+        } else if code == 2 {
+            Result.Err(Ed25519Error.Malformed("public key is not a canonical Edwards25519 point"))
+        } else if code == 3 {
+            Result.Err(Ed25519Error.Malformed("small-order public key"))
+        } else if code == 4 {
+            Result.Err(Ed25519Error.Malformed("signature R is not a canonical Edwards25519 point"))
+        } else if code == 5 {
+            Result.Err(Ed25519Error.Malformed("small-order signature R"))
+        } else {
+            Result.Err(Ed25519Error.VerificationFailed)
+        }
     }
 
     /// Re-expand a (seed, public_key) pair into a "full" 64-byte
@@ -257,28 +283,700 @@ implement Ed25519 {
 // =============================================================================
 // Module-level free function exports
 // =============================================================================
-//
-// `Ed25519.sign(...)` / `Ed25519.public_key(...)` / `Ed25519.verify(...)`
-// are the inherent-method API.  These free-function wrappers expose
-// the same surface at the module top level so consumers can write:
-//
-//     mount core.security.ecc.ed25519.{sign as ed25519_sign, public_key};
-//
-// without having to bring `Ed25519` (the unit-marker type) into scope
-// just to call its statics.
 
-public fn sign(seed: &Ed25519Seed, message: &[Byte]) -> Ed25519Signature {
-    Ed25519.sign(seed, message)
+public fn sign(seed: &[Byte; 32], message: &[Byte]) -> [Byte; 64] {
+    let mut sl: List<Byte> = List.with_capacity(32);
+    let mut i = 0;
+    while i < 32 { sl.push(seed[i]); i = i + 1; }
+    ed25519_sign_slice(sl.as_slice(), message)
 }
 
-public fn public_key(seed: &Ed25519Seed) -> Ed25519PublicKey {
-    Ed25519.public_key(seed)
+public fn public_key(seed: &[Byte; 32]) -> [Byte; 32] {
+    let mut sl: List<Byte> = List.with_capacity(32);
+    let mut i = 0;
+    while i < 32 { sl.push(seed[i]); i = i + 1; }
+    ed25519_public_key_slice(sl.as_slice())
 }
 
 public fn verify(
-    pubkey:    &Ed25519PublicKey,
+    pubkey:    &[Byte; 32],
     message:   &[Byte],
-    signature: &Ed25519Signature,
+    signature: &[Byte; 64],
 ) -> Result<(), Ed25519Error> {
-    Ed25519.verify(pubkey, message, signature)
+    let mut pkl: List<Byte> = List.with_capacity(32);
+    let mut sigl: List<Byte> = List.with_capacity(64);
+    let mut i = 0;
+    while i < 32 { pkl.push(pubkey[i]); i = i + 1; }
+    i = 0;
+    while i < 64 { sigl.push(signature[i]); i = i + 1; }
+    Ed25519.verify_slices(pkl.as_slice(), message, sigl.as_slice())
+}
+
+// =============================================================================
+// SHA-512 bridge helpers (shared across core.security.ecc)
+// =============================================================================
+
+public(in core.security.ecc) fn sha512_words_to_list(w: &Sha512Words8) -> List<Byte> {
+    let mut out: List<Byte> = List.with_capacity(64);
+    let mut idx = 0;
+    while idx < 8 {
+        let word = w.h[idx];
+        let mut k = 0;
+        while k < 8 {
+            let sh = ((7 - k) * 8) as UInt64;
+            out.push(((word >> sh) & 0xFF_u64) as Byte);
+            k = k + 1;
+        }
+        idx = idx + 1;
+    }
+    out
+}
+
+public(in core.security.ecc) fn sha512_digest_list(data: &[Byte]) -> List<Byte> {
+    let mut h = Sha512.new();
+    h.update(data);
+    let words = h.finalize_words();
+    sha512_words_to_list(&words)
+}
+
+// =============================================================================
+// Internal Int-backed byte records & straight-line packed edge adapters
+// =============================================================================
+
+public(in core.security.ecc) type Fe is { public l: [Int; 10] };
+public(in core.security.ecc) type GeExt is { public x: Fe, public y: Fe, public z: Fe, public t: Fe };
+public(in core.security.ecc) type B32 is { public b: [Int; 32] };
+public(in core.security.ecc) type B64 is { public b: [Int; 64] };
+public(in core.security.ecc) type B80 is { public b: [Int; 80] };
+
+public(in core.security.ecc) fn b32_zero() -> B32 { B32 { b: [0; 32] } }
+public(in core.security.ecc) fn b64_zero() -> B64 { B64 { b: [0; 64] } }
+public(in core.security.ecc) fn b80_zero() -> B80 { B80 { b: [0; 80] } }
+
+public(in core.security.ecc) fn b32_from_slice(s: &[Byte], off: Int) -> B32 {
+    let mut r = b32_zero();
+    let mut i = 0;
+    while i < 32 { r.b[i] = s[off + i] as Int; i = i + 1; }
+    r
+}
+
+public(in core.security.ecc) fn b64_from_slice(s: &[Byte], off: Int) -> B64 {
+    let mut r = b64_zero();
+    let mut i = 0;
+    while i < 64 { r.b[i] = s[off + i] as Int; i = i + 1; }
+    r
+}
+
+public(in core.security.ecc) fn b80_from_slice(s: &[Byte], off: Int) -> B80 {
+    let mut r = b80_zero();
+    let mut i = 0;
+    while i < 80 { r.b[i] = s[off + i] as Int; i = i + 1; }
+    r
+}
+
+public(in core.security.ecc) fn b32_to_list(x: &B32) -> List<Byte> {
+    let mut out: List<Byte> = List.with_capacity(32);
+    let mut i = 0;
+    while i < 32 { out.push(x.b[i] as Byte); i = i + 1; }
+    out
+}
+
+public(in core.security.ecc) fn b32_to_array(x: &B32) -> [Byte; 32] {
+    let mut out: [Byte; 32] = [0; 32];
+    out[0] = x.b[0] as Byte; out[1] = x.b[1] as Byte; out[2] = x.b[2] as Byte; out[3] = x.b[3] as Byte;
+    out[4] = x.b[4] as Byte; out[5] = x.b[5] as Byte; out[6] = x.b[6] as Byte; out[7] = x.b[7] as Byte;
+    out[8] = x.b[8] as Byte; out[9] = x.b[9] as Byte; out[10] = x.b[10] as Byte; out[11] = x.b[11] as Byte;
+    out[12] = x.b[12] as Byte; out[13] = x.b[13] as Byte; out[14] = x.b[14] as Byte; out[15] = x.b[15] as Byte;
+    out[16] = x.b[16] as Byte; out[17] = x.b[17] as Byte; out[18] = x.b[18] as Byte; out[19] = x.b[19] as Byte;
+    out[20] = x.b[20] as Byte; out[21] = x.b[21] as Byte; out[22] = x.b[22] as Byte; out[23] = x.b[23] as Byte;
+    out[24] = x.b[24] as Byte; out[25] = x.b[25] as Byte; out[26] = x.b[26] as Byte; out[27] = x.b[27] as Byte;
+    out[28] = x.b[28] as Byte; out[29] = x.b[29] as Byte; out[30] = x.b[30] as Byte; out[31] = x.b[31] as Byte;
+    out
+}
+
+public(in core.security.ecc) fn b64_to_array(x: &B64) -> [Byte; 64] {
+    let mut out: [Byte; 64] = [0; 64];
+    out[0] = x.b[0] as Byte; out[1] = x.b[1] as Byte; out[2] = x.b[2] as Byte; out[3] = x.b[3] as Byte;
+    out[4] = x.b[4] as Byte; out[5] = x.b[5] as Byte; out[6] = x.b[6] as Byte; out[7] = x.b[7] as Byte;
+    out[8] = x.b[8] as Byte; out[9] = x.b[9] as Byte; out[10] = x.b[10] as Byte; out[11] = x.b[11] as Byte;
+    out[12] = x.b[12] as Byte; out[13] = x.b[13] as Byte; out[14] = x.b[14] as Byte; out[15] = x.b[15] as Byte;
+    out[16] = x.b[16] as Byte; out[17] = x.b[17] as Byte; out[18] = x.b[18] as Byte; out[19] = x.b[19] as Byte;
+    out[20] = x.b[20] as Byte; out[21] = x.b[21] as Byte; out[22] = x.b[22] as Byte; out[23] = x.b[23] as Byte;
+    out[24] = x.b[24] as Byte; out[25] = x.b[25] as Byte; out[26] = x.b[26] as Byte; out[27] = x.b[27] as Byte;
+    out[28] = x.b[28] as Byte; out[29] = x.b[29] as Byte; out[30] = x.b[30] as Byte; out[31] = x.b[31] as Byte;
+    out[32] = x.b[32] as Byte; out[33] = x.b[33] as Byte; out[34] = x.b[34] as Byte; out[35] = x.b[35] as Byte;
+    out[36] = x.b[36] as Byte; out[37] = x.b[37] as Byte; out[38] = x.b[38] as Byte; out[39] = x.b[39] as Byte;
+    out[40] = x.b[40] as Byte; out[41] = x.b[41] as Byte; out[42] = x.b[42] as Byte; out[43] = x.b[43] as Byte;
+    out[44] = x.b[44] as Byte; out[45] = x.b[45] as Byte; out[46] = x.b[46] as Byte; out[47] = x.b[47] as Byte;
+    out[48] = x.b[48] as Byte; out[49] = x.b[49] as Byte; out[50] = x.b[50] as Byte; out[51] = x.b[51] as Byte;
+    out[52] = x.b[52] as Byte; out[53] = x.b[53] as Byte; out[54] = x.b[54] as Byte; out[55] = x.b[55] as Byte;
+    out[56] = x.b[56] as Byte; out[57] = x.b[57] as Byte; out[58] = x.b[58] as Byte; out[59] = x.b[59] as Byte;
+    out[60] = x.b[60] as Byte; out[61] = x.b[61] as Byte; out[62] = x.b[62] as Byte; out[63] = x.b[63] as Byte;
+    out
+}
+
+public(in core.security.ecc) fn b80_to_array(x: &B80) -> [Byte; 80] {
+    let mut out: [Byte; 80] = [0; 80];
+    out[0] = x.b[0] as Byte; out[1] = x.b[1] as Byte; out[2] = x.b[2] as Byte; out[3] = x.b[3] as Byte;
+    out[4] = x.b[4] as Byte; out[5] = x.b[5] as Byte; out[6] = x.b[6] as Byte; out[7] = x.b[7] as Byte;
+    out[8] = x.b[8] as Byte; out[9] = x.b[9] as Byte; out[10] = x.b[10] as Byte; out[11] = x.b[11] as Byte;
+    out[12] = x.b[12] as Byte; out[13] = x.b[13] as Byte; out[14] = x.b[14] as Byte; out[15] = x.b[15] as Byte;
+    out[16] = x.b[16] as Byte; out[17] = x.b[17] as Byte; out[18] = x.b[18] as Byte; out[19] = x.b[19] as Byte;
+    out[20] = x.b[20] as Byte; out[21] = x.b[21] as Byte; out[22] = x.b[22] as Byte; out[23] = x.b[23] as Byte;
+    out[24] = x.b[24] as Byte; out[25] = x.b[25] as Byte; out[26] = x.b[26] as Byte; out[27] = x.b[27] as Byte;
+    out[28] = x.b[28] as Byte; out[29] = x.b[29] as Byte; out[30] = x.b[30] as Byte; out[31] = x.b[31] as Byte;
+    out[32] = x.b[32] as Byte; out[33] = x.b[33] as Byte; out[34] = x.b[34] as Byte; out[35] = x.b[35] as Byte;
+    out[36] = x.b[36] as Byte; out[37] = x.b[37] as Byte; out[38] = x.b[38] as Byte; out[39] = x.b[39] as Byte;
+    out[40] = x.b[40] as Byte; out[41] = x.b[41] as Byte; out[42] = x.b[42] as Byte; out[43] = x.b[43] as Byte;
+    out[44] = x.b[44] as Byte; out[45] = x.b[45] as Byte; out[46] = x.b[46] as Byte; out[47] = x.b[47] as Byte;
+    out[48] = x.b[48] as Byte; out[49] = x.b[49] as Byte; out[50] = x.b[50] as Byte; out[51] = x.b[51] as Byte;
+    out[52] = x.b[52] as Byte; out[53] = x.b[53] as Byte; out[54] = x.b[54] as Byte; out[55] = x.b[55] as Byte;
+    out[56] = x.b[56] as Byte; out[57] = x.b[57] as Byte; out[58] = x.b[58] as Byte; out[59] = x.b[59] as Byte;
+    out[60] = x.b[60] as Byte; out[61] = x.b[61] as Byte; out[62] = x.b[62] as Byte; out[63] = x.b[63] as Byte;
+    out[64] = x.b[64] as Byte; out[65] = x.b[65] as Byte; out[66] = x.b[66] as Byte; out[67] = x.b[67] as Byte;
+    out[68] = x.b[68] as Byte; out[69] = x.b[69] as Byte; out[70] = x.b[70] as Byte; out[71] = x.b[71] as Byte;
+    out[72] = x.b[72] as Byte; out[73] = x.b[73] as Byte; out[74] = x.b[74] as Byte; out[75] = x.b[75] as Byte;
+    out[76] = x.b[76] as Byte; out[77] = x.b[77] as Byte; out[78] = x.b[78] as Byte; out[79] = x.b[79] as Byte;
+    out
+}
+
+// =============================================================================
+// GF(2^255 - 19) field arithmetic (10-limb signed radix-2^25.5, ref10)
+// =============================================================================
+
+fn fe_zero() -> Fe { Fe { l: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] } }
+fn fe_one() -> Fe { Fe { l: [1, 0, 0, 0, 0, 0, 0, 0, 0, 0] } }
+fn fe_d() -> Fe { Fe { l: [-10913610, 13857413, -15372611, 6949391, 114729, -8787816, -6275908, -3247719, -18696448, -12055116] } }
+fn fe_d2() -> Fe { Fe { l: [-21827239, -5839606, -30745221, 13898782, 229458, 15978800, -12551817, -6495438, 29715968, 9444199] } }
+fn fe_sqrtm1() -> Fe { Fe { l: [-32595792, -7943725, 9377950, 3500415, 12389472, -272473, -25146209, -2005654, 326686, 11406482] } }
+fn fe_bx() -> Fe { Fe { l: [-14297830, -7645148, 16144683, -16471763, 27570974, -2696100, -26142465, 8378389, 20764389, 8758491] } }
+fn fe_by() -> Fe { Fe { l: [-26843541, -6710886, 13421773, -13421773, 26843546, 6710886, -13421773, 13421773, -26843546, -6710886] } }
+fn fe_bt() -> Fe { Fe { l: [28827062, -6116119, -27349572, 244363, 8635006, 11264893, 19351346, 13413597, 16611511, -6414980] } }
+
+fn load3(s: &B32, off: Int) -> Int { s.b[off] | (s.b[off + 1] << 8) | (s.b[off + 2] << 16) }
+fn load4(s: &B32, off: Int) -> Int { s.b[off] | (s.b[off + 1] << 8) | (s.b[off + 2] << 16) | (s.b[off + 3] << 24) }
+
+fn fe_carry(a0: Int, a1: Int, a2: Int, a3: Int, a4: Int, a5: Int, a6: Int, a7: Int, a8: Int, a9: Int) -> Fe {
+    let mut h0 = a0; let mut h1 = a1; let mut h2 = a2; let mut h3 = a3; let mut h4 = a4;
+    let mut h5 = a5; let mut h6 = a6; let mut h7 = a7; let mut h8 = a8; let mut h9 = a9;
+    let c0 = (h0 + 33554432) >> 26; h1 = h1 + c0; h0 = h0 - (c0 << 26);
+    let c4 = (h4 + 33554432) >> 26; h5 = h5 + c4; h4 = h4 - (c4 << 26);
+    let c1 = (h1 + 16777216) >> 25; h2 = h2 + c1; h1 = h1 - (c1 << 25);
+    let c5 = (h5 + 16777216) >> 25; h6 = h6 + c5; h5 = h5 - (c5 << 25);
+    let c2 = (h2 + 33554432) >> 26; h3 = h3 + c2; h2 = h2 - (c2 << 26);
+    let c6 = (h6 + 33554432) >> 26; h7 = h7 + c6; h6 = h6 - (c6 << 26);
+    let c3 = (h3 + 16777216) >> 25; h4 = h4 + c3; h3 = h3 - (c3 << 25);
+    let c7 = (h7 + 16777216) >> 25; h8 = h8 + c7; h7 = h7 - (c7 << 25);
+    let c4b = (h4 + 33554432) >> 26; h5 = h5 + c4b; h4 = h4 - (c4b << 26);
+    let c8 = (h8 + 33554432) >> 26; h9 = h9 + c8; h8 = h8 - (c8 << 26);
+    let c9 = (h9 + 16777216) >> 25; h0 = h0 + c9 * 19; h9 = h9 - (c9 << 25);
+    let c0b = (h0 + 33554432) >> 26; h1 = h1 + c0b; h0 = h0 - (c0b << 26);
+    Fe { l: [h0, h1, h2, h3, h4, h5, h6, h7, h8, h9] }
+}
+
+fn fe_frombytes(s: &B32) -> Fe {
+    let h0 = load4(s, 0);
+    let h1 = load3(s, 4) << 6;
+    let h2 = load3(s, 7) << 5;
+    let h3 = load3(s, 10) << 3;
+    let h4 = load3(s, 13) << 2;
+    let h5 = load4(s, 16);
+    let h6 = load3(s, 20) << 7;
+    let h7 = load3(s, 23) << 5;
+    let h8 = load3(s, 26) << 4;
+    let h9 = (load3(s, 29) & 0x7FFFFF) << 2;
+    fe_carry(h0, h1, h2, h3, h4, h5, h6, h7, h8, h9)
+}
+
+fn fe_add(f: &Fe, g: &Fe) -> Fe {
+    Fe { l: [
+        f.l[0] + g.l[0], f.l[1] + g.l[1], f.l[2] + g.l[2], f.l[3] + g.l[3], f.l[4] + g.l[4],
+        f.l[5] + g.l[5], f.l[6] + g.l[6], f.l[7] + g.l[7], f.l[8] + g.l[8], f.l[9] + g.l[9],
+    ] }
+}
+
+fn fe_sub(f: &Fe, g: &Fe) -> Fe {
+    Fe { l: [
+        f.l[0] - g.l[0], f.l[1] - g.l[1], f.l[2] - g.l[2], f.l[3] - g.l[3], f.l[4] - g.l[4],
+        f.l[5] - g.l[5], f.l[6] - g.l[6], f.l[7] - g.l[7], f.l[8] - g.l[8], f.l[9] - g.l[9],
+    ] }
+}
+
+fn fe_neg(f: &Fe) -> Fe {
+    Fe { l: [
+        0 - f.l[0], 0 - f.l[1], 0 - f.l[2], 0 - f.l[3], 0 - f.l[4],
+        0 - f.l[5], 0 - f.l[6], 0 - f.l[7], 0 - f.l[8], 0 - f.l[9],
+    ] }
+}
+
+fn fe_cmov(f: &Fe, g: &Fe, b: Int) -> Fe {
+    let mask = 0 - b;
+    let inv = !mask;
+    Fe { l: [
+        (f.l[0] & inv) | (g.l[0] & mask), (f.l[1] & inv) | (g.l[1] & mask),
+        (f.l[2] & inv) | (g.l[2] & mask), (f.l[3] & inv) | (g.l[3] & mask),
+        (f.l[4] & inv) | (g.l[4] & mask), (f.l[5] & inv) | (g.l[5] & mask),
+        (f.l[6] & inv) | (g.l[6] & mask), (f.l[7] & inv) | (g.l[7] & mask),
+        (f.l[8] & inv) | (g.l[8] & mask), (f.l[9] & inv) | (g.l[9] & mask),
+    ] }
+}
+
+fn fe_mul(f: &Fe, g: &Fe) -> Fe {
+    let f0 = f.l[0]; let f1 = f.l[1]; let f2 = f.l[2]; let f3 = f.l[3]; let f4 = f.l[4];
+    let f5 = f.l[5]; let f6 = f.l[6]; let f7 = f.l[7]; let f8 = f.l[8]; let f9 = f.l[9];
+    let g0 = g.l[0]; let g1 = g.l[1]; let g2 = g.l[2]; let g3 = g.l[3]; let g4 = g.l[4];
+    let g5 = g.l[5]; let g6 = g.l[6]; let g7 = g.l[7]; let g8 = g.l[8]; let g9 = g.l[9];
+    let g1_19 = 19 * g1; let g2_19 = 19 * g2; let g3_19 = 19 * g3;
+    let g4_19 = 19 * g4; let g5_19 = 19 * g5; let g6_19 = 19 * g6;
+    let g7_19 = 19 * g7; let g8_19 = 19 * g8; let g9_19 = 19 * g9;
+    let f1_2 = 2 * f1; let f3_2 = 2 * f3; let f5_2 = 2 * f5; let f7_2 = 2 * f7; let f9_2 = 2 * f9;
+    let h0 = f0 * g0 + f1_2 * g9_19 + f2 * g8_19 + f3_2 * g7_19 + f4 * g6_19 + f5_2 * g5_19 + f6 * g4_19 + f7_2 * g3_19 + f8 * g2_19 + f9_2 * g1_19;
+    let h1 = f0 * g1 + f1 * g0 + f2 * g9_19 + f3 * g8_19 + f4 * g7_19 + f5 * g6_19 + f6 * g5_19 + f7 * g4_19 + f8 * g3_19 + f9 * g2_19;
+    let h2 = f0 * g2 + f1_2 * g1 + f2 * g0 + f3_2 * g9_19 + f4 * g8_19 + f5_2 * g7_19 + f6 * g6_19 + f7_2 * g5_19 + f8 * g4_19 + f9_2 * g3_19;
+    let h3 = f0 * g3 + f1 * g2 + f2 * g1 + f3 * g0 + f4 * g9_19 + f5 * g8_19 + f6 * g7_19 + f7 * g6_19 + f8 * g5_19 + f9 * g4_19;
+    let h4 = f0 * g4 + f1_2 * g3 + f2 * g2 + f3_2 * g1 + f4 * g0 + f5_2 * g9_19 + f6 * g8_19 + f7_2 * g7_19 + f8 * g6_19 + f9_2 * g5_19;
+    let h5 = f0 * g5 + f1 * g4 + f2 * g3 + f3 * g2 + f4 * g1 + f5 * g0 + f6 * g9_19 + f7 * g8_19 + f8 * g7_19 + f9 * g6_19;
+    let h6 = f0 * g6 + f1_2 * g5 + f2 * g4 + f3_2 * g3 + f4 * g2 + f5_2 * g1 + f6 * g0 + f7_2 * g9_19 + f8 * g8_19 + f9_2 * g7_19;
+    let h7 = f0 * g7 + f1 * g6 + f2 * g5 + f3 * g4 + f4 * g3 + f5 * g2 + f6 * g1 + f7 * g0 + f8 * g9_19 + f9 * g8_19;
+    let h8 = f0 * g8 + f1_2 * g7 + f2 * g6 + f3_2 * g5 + f4 * g4 + f5_2 * g3 + f6 * g2 + f7_2 * g1 + f8 * g0 + f9_2 * g9_19;
+    let h9 = f0 * g9 + f1 * g8 + f2 * g7 + f3 * g6 + f4 * g5 + f5 * g4 + f6 * g3 + f7 * g2 + f8 * g1 + f9 * g0;
+    fe_carry(h0, h1, h2, h3, h4, h5, h6, h7, h8, h9)
+}
+
+fn fe_sq(f: &Fe) -> Fe { fe_mul(f, f) }
+
+fn fe_tobytes(h: &Fe) -> B32 {
+    let mut h0 = h.l[0]; let mut h1 = h.l[1]; let mut h2 = h.l[2]; let mut h3 = h.l[3]; let mut h4 = h.l[4];
+    let mut h5 = h.l[5]; let mut h6 = h.l[6]; let mut h7 = h.l[7]; let mut h8 = h.l[8]; let mut h9 = h.l[9];
+    let mut q = (19 * h9 + 16777216) >> 25;
+    q = (h0 + q) >> 26; q = (h1 + q) >> 25; q = (h2 + q) >> 26; q = (h3 + q) >> 25; q = (h4 + q) >> 26;
+    q = (h5 + q) >> 25; q = (h6 + q) >> 26; q = (h7 + q) >> 25; q = (h8 + q) >> 26; q = (h9 + q) >> 25;
+    h0 = h0 + 19 * q;
+    let c0 = h0 >> 26; h1 = h1 + c0; h0 = h0 - (c0 << 26);
+    let c1 = h1 >> 25; h2 = h2 + c1; h1 = h1 - (c1 << 25);
+    let c2 = h2 >> 26; h3 = h3 + c2; h2 = h2 - (c2 << 26);
+    let c3 = h3 >> 25; h4 = h4 + c3; h3 = h3 - (c3 << 25);
+    let c4 = h4 >> 26; h5 = h5 + c4; h4 = h4 - (c4 << 26);
+    let c5 = h5 >> 25; h6 = h6 + c5; h5 = h5 - (c5 << 25);
+    let c6 = h6 >> 26; h7 = h7 + c6; h6 = h6 - (c6 << 26);
+    let c7 = h7 >> 25; h8 = h8 + c7; h7 = h7 - (c7 << 25);
+    let c8 = h8 >> 26; h9 = h9 + c8; h8 = h8 - (c8 << 26);
+    let c9 = h9 >> 25; h9 = h9 - (c9 << 25);
+    B32 { b: [
+        h0 & 0xFF, (h0 >> 8) & 0xFF, (h0 >> 16) & 0xFF, ((h0 >> 24) | (h1 << 2)) & 0xFF,
+        (h1 >> 6) & 0xFF, (h1 >> 14) & 0xFF, ((h1 >> 22) | (h2 << 3)) & 0xFF, (h2 >> 5) & 0xFF,
+        (h2 >> 13) & 0xFF, ((h2 >> 21) | (h3 << 5)) & 0xFF, (h3 >> 3) & 0xFF, (h3 >> 11) & 0xFF,
+        ((h3 >> 19) | (h4 << 6)) & 0xFF, (h4 >> 2) & 0xFF, (h4 >> 10) & 0xFF, (h4 >> 18) & 0xFF,
+        h5 & 0xFF, (h5 >> 8) & 0xFF, (h5 >> 16) & 0xFF, ((h5 >> 24) | (h6 << 1)) & 0xFF,
+        (h6 >> 7) & 0xFF, (h6 >> 15) & 0xFF, ((h6 >> 23) | (h7 << 3)) & 0xFF, (h7 >> 5) & 0xFF,
+        (h7 >> 13) & 0xFF, ((h7 >> 21) | (h8 << 4)) & 0xFF, (h8 >> 4) & 0xFF, (h8 >> 12) & 0xFF,
+        ((h8 >> 20) | (h9 << 6)) & 0xFF, (h9 >> 2) & 0xFF, (h9 >> 10) & 0xFF, (h9 >> 18) & 0xFF,
+    ] }
+}
+
+fn fe_is_zero(h: &Fe) -> Bool {
+    let bytes = fe_tobytes(h);
+    let mut acc = 0;
+    let mut i = 0;
+    while i < 32 { acc = acc | bytes.b[i]; i = i + 1; }
+    acc == 0
+}
+
+fn fe_sq_n(f: &Fe, n: Int) -> Fe {
+    let mut r = fe_sq(f);
+    let mut i = 1;
+    while i < n { r = fe_sq(&r); i = i + 1; }
+    r
+}
+
+fn fe_invert(z: &Fe) -> Fe {
+    let t0 = fe_sq(z);
+    let t1a = fe_sq_n(&t0, 2);
+    let t1 = fe_mul(z, &t1a);
+    let t0b = fe_mul(&t0, &t1);
+    let t2 = fe_sq(&t0b);
+    let t1b = fe_mul(&t1, &t2);
+    let t2b = fe_sq_n(&t1b, 5);
+    let t1c = fe_mul(&t2b, &t1b);
+    let t2c = fe_sq_n(&t1c, 10);
+    let t2d = fe_mul(&t2c, &t1c);
+    let t3 = fe_sq_n(&t2d, 20);
+    let t2e = fe_mul(&t3, &t2d);
+    let t2f = fe_sq_n(&t2e, 10);
+    let t1d = fe_mul(&t2f, &t1c);
+    let t2g = fe_sq_n(&t1d, 50);
+    let t2h = fe_mul(&t2g, &t1d);
+    let t3b = fe_sq_n(&t2h, 100);
+    let t2i = fe_mul(&t3b, &t2h);
+    let t2j = fe_sq_n(&t2i, 50);
+    let t1e = fe_mul(&t2j, &t1d);
+    let t1f = fe_sq_n(&t1e, 5);
+    fe_mul(&t1f, &t0b)
+}
+
+fn fe_pow22523(z: &Fe) -> Fe {
+    let t0 = fe_sq(z);
+    let t1a = fe_sq_n(&t0, 2);
+    let t1 = fe_mul(z, &t1a);
+    let t0b = fe_mul(&t0, &t1);
+    let t0c = fe_sq(&t0b);
+    let t0d = fe_mul(&t1, &t0c);
+    let t1b = fe_sq_n(&t0d, 5);
+    let t0e = fe_mul(&t1b, &t0d);
+    let t1c = fe_sq_n(&t0e, 10);
+    let t1d = fe_mul(&t1c, &t0e);
+    let t2 = fe_sq_n(&t1d, 20);
+    let t1e = fe_mul(&t2, &t1d);
+    let t1f = fe_sq_n(&t1e, 10);
+    let t0f = fe_mul(&t1f, &t0e);
+    let t1g = fe_sq_n(&t0f, 50);
+    let t1h = fe_mul(&t1g, &t0f);
+    let t2b = fe_sq_n(&t1h, 100);
+    let t1i = fe_mul(&t2b, &t1h);
+    let t1j = fe_sq_n(&t1i, 50);
+    let t0g = fe_mul(&t1j, &t0f);
+    let t0h = fe_sq_n(&t0g, 2);
+    fe_mul(&t0h, z)
+}
+
+// =============================================================================
+// Extended twisted Edwards25519 group operations (RFC 8032 §5.1.4)
+// =============================================================================
+
+public(in core.security.ecc) fn ge_zero() -> GeExt { GeExt { x: fe_zero(), y: fe_one(), z: fe_one(), t: fe_zero() } }
+public(in core.security.ecc) fn ge_base() -> GeExt { GeExt { x: fe_bx(), y: fe_by(), z: fe_one(), t: fe_bt() } }
+
+public(in core.security.ecc) fn ge_add(p: &GeExt, q: &GeExt) -> GeExt {
+    let d2 = fe_d2();
+    let ymx1 = fe_sub(&p.y, &p.x); let ymx2 = fe_sub(&q.y, &q.x);
+    let a = fe_mul(&ymx1, &ymx2);
+    let ypx1 = fe_add(&p.y, &p.x); let ypx2 = fe_add(&q.y, &q.x);
+    let b = fe_mul(&ypx1, &ypx2);
+    let t1d2 = fe_mul(&p.t, &d2);
+    let c = fe_mul(&t1d2, &q.t);
+    let z2_2 = fe_add(&q.z, &q.z);
+    let d = fe_mul(&p.z, &z2_2);
+    let e = fe_sub(&b, &a); let f = fe_sub(&d, &c);
+    let g = fe_add(&d, &c); let h = fe_add(&b, &a);
+    GeExt { x: fe_mul(&e, &f), y: fe_mul(&g, &h), z: fe_mul(&f, &g), t: fe_mul(&e, &h) }
+}
+
+public(in core.security.ecc) fn ge_double(p: &GeExt) -> GeExt {
+    let a = fe_sq(&p.x); let b = fe_sq(&p.y);
+    let c0 = fe_sq(&p.z); let c = fe_add(&c0, &c0);
+    let h = fe_add(&a, &b);
+    let xpy = fe_add(&p.x, &p.y); let xpy2 = fe_sq(&xpy);
+    let e = fe_sub(&h, &xpy2); let g = fe_sub(&a, &b); let f = fe_add(&c, &g);
+    GeExt { x: fe_mul(&e, &f), y: fe_mul(&g, &h), z: fe_mul(&f, &g), t: fe_mul(&e, &h) }
+}
+
+public(in core.security.ecc) fn ge_neg(p: &GeExt) -> GeExt {
+    GeExt { x: fe_neg(&p.x), y: p.y, z: p.z, t: fe_neg(&p.t) }
+}
+
+fn ge_cmov(p: &GeExt, q: &GeExt, b: Int) -> GeExt {
+    GeExt { x: fe_cmov(&p.x, &q.x, b), y: fe_cmov(&p.y, &q.y, b), z: fe_cmov(&p.z, &q.z, b), t: fe_cmov(&p.t, &q.t, b) }
+}
+
+public(in core.security.ecc) fn ge_scalarmult(scalar: &B32, point: &GeExt) -> GeExt {
+    let mut r = ge_zero();
+    let mut bit_idx = 255;
+    while bit_idx >= 0 {
+        r = ge_double(&r);
+        let b = (scalar.b[bit_idx >> 3] >> (bit_idx & 7)) & 1;
+        let sum = ge_add(&r, point);
+        r = ge_cmov(&r, &sum, b);
+        bit_idx = bit_idx - 1;
+    }
+    r
+}
+
+public(in core.security.ecc) fn ge_tobytes(p: &GeExt) -> B32 {
+    let recip = fe_invert(&p.z);
+    let x = fe_mul(&p.x, &recip);
+    let y = fe_mul(&p.y, &recip);
+    let mut s = fe_tobytes(&y);
+    let xb = fe_tobytes(&x);
+    let sign = (xb.b[0] & 1) << 7;
+    s.b[31] = s.b[31] ^ sign;
+    s
+}
+
+const P_BYTES_INT: [Int; 32] = [
+    0xED, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F,
+];
+
+fn y_is_canonical(s: &B32) -> Bool {
+    let mut borrow = 0;
+    let mut i = 0;
+    while i < 32 {
+        let mut bi = s.b[i];
+        if i == 31 { bi = bi & 0x7F; }
+        let diff = bi - P_BYTES_INT[i] - borrow;
+        borrow = (diff >> 8) & 1;
+        i = i + 1;
+    }
+    borrow == 1
+}
+
+public(in core.security.ecc) fn ge_frombytes_strict(s: &B32) -> Maybe<GeExt> {
+    if !y_is_canonical(s) { return Maybe.None; }
+    let sign = (s.b[31] >> 7) & 1;
+    let y = fe_frombytes(s);
+    let y2 = fe_sq(&y);
+    let one = fe_one();
+    let d = fe_d();
+    let u = fe_sub(&y2, &one);
+    let dy2 = fe_mul(&y2, &d);
+    let v = fe_add(&dy2, &one);
+    let v2 = fe_sq(&v);
+    let v3 = fe_mul(&v2, &v);
+    let v6 = fe_sq(&v3);
+    let v7 = fe_mul(&v6, &v);
+    let uv7 = fe_mul(&u, &v7);
+    let pow = fe_pow22523(&uv7);
+    let uv3 = fe_mul(&u, &v3);
+    let mut x = fe_mul(&uv3, &pow);
+    let x2 = fe_sq(&x);
+    let vxx = fe_mul(&x2, &v);
+    let check_sub = fe_sub(&vxx, &u);
+    if !fe_is_zero(&check_sub) {
+        let check_add = fe_add(&vxx, &u);
+        if !fe_is_zero(&check_add) { return Maybe.None; }
+        let sm1 = fe_sqrtm1();
+        x = fe_mul(&x, &sm1);
+    }
+    let xb = fe_tobytes(&x);
+    let mut acc = 0;
+    let mut i = 0;
+    while i < 32 { acc = acc | xb.b[i]; i = i + 1; }
+    if acc == 0 && sign == 1 { return Maybe.None; }
+    if (xb.b[0] & 1) != sign { x = fe_neg(&x); }
+    let t = fe_mul(&x, &y);
+    Maybe.Some(GeExt { x: x, y: y, z: fe_one(), t: t })
+}
+
+public(in core.security.ecc) fn ge_is_identity(p: &GeExt) -> Bool {
+    let ymz = fe_sub(&p.y, &p.z);
+    fe_is_zero(&p.x) && fe_is_zero(&ymz)
+}
+
+public(in core.security.ecc) fn ge_is_small_order(p: &GeExt) -> Bool {
+    let p2 = ge_double(p);
+    let p4 = ge_double(&p2);
+    let p8 = ge_double(&p4);
+    ge_is_identity(&p8)
+}
+
+// =============================================================================
+// Scalar arithmetic mod L = 2^252 + 27742317777372353535851937790883648493
+// =============================================================================
+
+const L_BYTES_INT: [Int; 32] = [
+    237, 211, 245, 92, 26, 99, 18, 88, 214, 156, 247, 162, 222, 249, 222, 20,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16,
+];
+
+const L_WORDS: [Int; 8] = [
+    0x5cf5d3ed, 0x5812631a, 0xa2f79cd6, 0x14def9de,
+    0x00000000, 0x00000000, 0x00000000, 0x10000000,
+];
+
+public(in core.security.ecc) fn sc_is_canonical(s: &B32) -> Bool {
+    let mut borrow = 0;
+    let mut i = 0;
+    while i < 32 {
+        let diff = s.b[i] - L_BYTES_INT[i] - borrow;
+        borrow = (diff >> 8) & 1;
+        i = i + 1;
+    }
+    borrow == 1
+}
+
+type I9 is { v: [Int; 9] };
+type I16 is { v: [Int; 16] };
+type I32 is { v: [Int; 32] };
+
+fn i9_zero() -> I9 { I9 { v: [0; 9] } }
+fn i16_zero() -> I16 { I16 { v: [0; 16] } }
+fn i32_zero() -> I32 { I32 { v: [0; 32] } }
+
+public(in core.security.ecc) fn sc_reduce_512_slice(s64: &[Byte]) -> B32 {
+    let mut r = i9_zero();
+    let mut diff = i9_zero();
+    let mut bit_idx = 511;
+    while bit_idx >= 0 {
+        let bit = ((s64[bit_idx >> 3] as Int) >> (bit_idx & 7)) & 1;
+        let mut carry = bit;
+        let mut i = 0;
+        while i < 9 {
+            let v = (r.v[i] << 1) | carry;
+            r.v[i] = v & 0xFFFFFFFF;
+            carry = v >> 32;
+            i = i + 1;
+        }
+        let mut borrow = 0;
+        i = 0;
+        while i < 8 {
+            let d = r.v[i] - L_WORDS[i] - borrow;
+            diff.v[i] = d & 0xFFFFFFFF;
+            borrow = (d >> 63) & 1;
+            i = i + 1;
+        }
+        let d8 = r.v[8] - borrow;
+        diff.v[8] = d8 & 0xFFFFFFFF;
+        borrow = (d8 >> 63) & 1;
+        let mask = 0 - (1 - borrow);
+        let inv = !mask;
+        i = 0;
+        while i < 9 {
+            r.v[i] = (r.v[i] & inv) | (diff.v[i] & mask);
+            i = i + 1;
+        }
+        bit_idx = bit_idx - 1;
+    }
+    let mut out = b32_zero();
+    let mut i = 0;
+    while i < 8 {
+        let w = r.v[i];
+        out.b[4 * i]     = w & 0xFF;
+        out.b[4 * i + 1] = (w >> 8) & 0xFF;
+        out.b[4 * i + 2] = (w >> 16) & 0xFF;
+        out.b[4 * i + 3] = (w >> 24) & 0xFF;
+        i = i + 1;
+    }
+    out
+}
+
+public(in core.security.ecc) fn sc_muladd(a: &B32, b: &B32, c: &B32) -> B32 {
+    let mut a16 = i16_zero();
+    let mut b16 = i16_zero();
+    let mut prod = i32_zero();
+    let mut i = 0;
+    while i < 16 {
+        a16.v[i] = a.b[2 * i] | (a.b[2 * i + 1] << 8);
+        b16.v[i] = b.b[2 * i] | (b.b[2 * i + 1] << 8);
+        prod.v[i] = c.b[2 * i] | (c.b[2 * i + 1] << 8);
+        i = i + 1;
+    }
+    i = 0;
+    while i < 16 {
+        let ai = a16.v[i];
+        let mut j = 0;
+        while j < 16 { prod.v[i + j] = prod.v[i + j] + ai * b16.v[j]; j = j + 1; }
+        i = i + 1;
+    }
+    let mut s64: List<Byte> = List.with_capacity(64);
+    let mut carry = 0;
+    i = 0;
+    while i < 32 {
+        let v = prod.v[i] + carry;
+        let limb = v & 0xFFFF;
+        carry = v >> 16;
+        s64.push((limb & 0xFF) as Byte);
+        s64.push(((limb >> 8) & 0xFF) as Byte);
+        i = i + 1;
+    }
+    sc_reduce_512_slice(s64.as_slice())
+}
+
+public(in core.security.ecc) fn clamp_expanded(h: &[Byte]) -> B32 {
+    let mut a = b32_from_slice(h, 0);
+    a.b[0] = a.b[0] & 248;
+    a.b[31] = (a.b[31] & 127) | 64;
+    a
+}
+
+// =============================================================================
+// Ed25519 core operations (RFC 8032 §5.1.5 - §5.1.7)
+// =============================================================================
+
+public(in core.security.ecc) fn ed25519_public_key_b32(seed: &[Byte]) -> B32 {
+    let h = sha512_digest_list(seed);
+    let a = clamp_expanded(h.as_slice());
+    let base = ge_base();
+    let pt = ge_scalarmult(&a, &base);
+    ge_tobytes(&pt)
+}
+
+fn ed25519_sign_b64(seed: &[Byte], message: &[Byte]) -> B64 {
+    let h = sha512_digest_list(seed);
+    let a = clamp_expanded(h.as_slice());
+    let base = ge_base();
+    let pk_pt = ge_scalarmult(&a, &base);
+    let pk = ge_tobytes(&pk_pt);
+    let pk_list = b32_to_list(&pk);
+
+    let mut prefix: List<Byte> = List.with_capacity(32);
+    let mut i = 0;
+    while i < 32 { prefix.push(h[32 + i]); i = i + 1; }
+
+    let mut r_hasher = Sha512.new();
+    r_hasher.update(prefix.as_slice());
+    r_hasher.update(message);
+    let r_words = r_hasher.finalize_words();
+    let r_digest = sha512_words_to_list(&r_words);
+    let r = sc_reduce_512_slice(r_digest.as_slice());
+    let r_pt = ge_scalarmult(&r, &base);
+    let r_bytes = ge_tobytes(&r_pt);
+    let r_list = b32_to_list(&r_bytes);
+
+    let mut k_hasher = Sha512.new();
+    k_hasher.update(r_list.as_slice());
+    k_hasher.update(pk_list.as_slice());
+    k_hasher.update(message);
+    let k_words = k_hasher.finalize_words();
+    let k_digest = sha512_words_to_list(&k_words);
+    let k = sc_reduce_512_slice(k_digest.as_slice());
+    let s = sc_muladd(&k, &a, &r);
+
+    let mut sig = b64_zero();
+    i = 0;
+    while i < 32 { sig.b[i] = r_bytes.b[i]; sig.b[32 + i] = s.b[i]; i = i + 1; }
+    sig
+}
+
+public(in core.security.ecc) fn ed25519_public_key_slice(seed: &[Byte]) -> [Byte; 32] {
+    let pk = ed25519_public_key_b32(seed);
+    b32_to_array(&pk)
+}
+
+fn ed25519_sign_slice(seed: &[Byte], message: &[Byte]) -> [Byte; 64] {
+    let sig = ed25519_sign_b64(seed, message);
+    b64_to_array(&sig)
+}
+
+fn ed25519_verify_code(pk_s: &[Byte], message: &[Byte], sig_s: &[Byte]) -> Int {
+    let pk = b32_from_slice(pk_s, 0);
+    let r_bytes = b32_from_slice(sig_s, 0);
+    let s_bytes = b32_from_slice(sig_s, 32);
+    if !sc_is_canonical(&s_bytes) { return 1; }
+    let a_pt = match ge_frombytes_strict(&pk) { Maybe.Some(p) => p, Maybe.None => return 2 };
+    if ge_is_small_order(&a_pt) { return 3; }
+    let r_pt = match ge_frombytes_strict(&r_bytes) { Maybe.Some(p) => p, Maybe.None => return 4 };
+    if ge_is_small_order(&r_pt) { return 5; }
+
+    let r_list = b32_to_list(&r_bytes);
+    let pk_list = b32_to_list(&pk);
+    let mut k_hasher = Sha512.new();
+    k_hasher.update(r_list.as_slice());
+    k_hasher.update(pk_list.as_slice());
+    k_hasher.update(message);
+    let k_words = k_hasher.finalize_words();
+    let k_digest = sha512_words_to_list(&k_words);
+    let k = sc_reduce_512_slice(k_digest.as_slice());
+
+    let base = ge_base();
+    let lhs = ge_scalarmult(&s_bytes, &base);
+    let ka = ge_scalarmult(&k, &a_pt);
+    let rhs = ge_add(&r_pt, &ka);
+    let lhs_b = ge_tobytes(&lhs);
+    let rhs_b = ge_tobytes(&rhs);
+    let mut diff = 0;
+    let mut i = 0;
+    while i < 32 { diff = diff | (lhs_b.b[i] ^ rhs_b.b[i]); i = i + 1; }
+    if diff == 0 { 0 } else { 6 }
 }

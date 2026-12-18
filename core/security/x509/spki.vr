@@ -91,13 +91,17 @@ implement SpkiRsaPublicKey {
 /// coordinate length (32 for P-256, 48 for P-384, 66 for P-521).
 public type EcPublicKeyBytes is { bytes: List<Byte> };
 
-public type Ed25519PublicKeyBytes is { bytes: [Byte; 32] };
+public type Ed25519PublicKeyBytes is {
+    bytes: [Byte; 32],
+    octets: List<Byte>,
+};
 implement EcPublicKeyBytes {
     public(in core.security) fn encoded_point(&self) -> &[Byte] { self.bytes.as_slice() }
 }
 
 implement Ed25519PublicKeyBytes {
     public(in core.security) fn encoded_key(&self) -> &[Byte; 32] { &self.bytes }
+    public(in core.security) fn encoded_slice(&self) -> &[Byte] { self.octets.as_slice() }
 }
 
 public type Ed448PublicKeyBytes   is { bytes: [Byte; 57] };
@@ -187,7 +191,10 @@ fn decode_public_key(alg: &PublicKeyAlg, bytes: &List<Byte>) -> Result<SubjectPu
 
         PublicKeyAlg.Ed25519Key => {
             let arr = copy_fixed_32(bytes)?;
-            Result.Ok(SubjectPublicKey.Ed25519(Ed25519PublicKeyBytes { bytes: arr }))
+            Result.Ok(SubjectPublicKey.Ed25519(Ed25519PublicKeyBytes {
+                bytes: arr,
+                octets: bytes.clone(),
+            }))
         },
         PublicKeyAlg.Ed448Key => {
             let arr = copy_fixed_57(bytes)?;

@@ -2,13 +2,67 @@
 // core-tests/security/ecc/ed25519/unit_test.vr
 // =============================================================================
 //
-// `core/security/ecc/ed25519.vr` — Ed25519 signature scheme
-// (RFC 8032 §5.1).
+// `core/security/ecc/ed25519.vr` — Ed25519 signature scheme (RFC 8032 §5.1, §7.1).
 // =============================================================================
 
-mount core.security.ecc.ed25519.{SEED_SIZE, PUBLIC_KEY_SIZE, SIGNATURE_SIZE};
+mount core.collections.list.{List};
+mount core.security.ecc.ed25519.{
+    SEED_SIZE, PUBLIC_KEY_SIZE, SIGNATURE_SIZE,
+    Ed25519, Ed25519Error, Ed25519Seed, Ed25519PublicKey, Ed25519Signature,
+    public_key, sign,
+};
 mount core.base.maybe.{Maybe, Some, None};
 mount core.base.result.{Result, Ok, Err};
+
+fn hex_nibble(c: Byte) -> Int {
+    let v = c as Int;
+    if v >= 48 && v <= 57 { v - 48 }
+    else if v >= 97 && v <= 102 { v - 87 }
+    else if v >= 65 && v <= 70 { v - 55 }
+    else { panic("bad hex") }
+}
+
+fn hex_to_list(s: &[Byte]) -> List<Byte> {
+    let n = s.len() / 2;
+    let mut out: List<Byte> = List.with_capacity(n);
+    let mut i = 0;
+    while i < n {
+        out.push(((hex_nibble(s[2 * i]) << 4) | hex_nibble(s[2 * i + 1])) as Byte);
+        i = i + 1;
+    }
+    out
+}
+
+fn slice_eq(a: &[Byte], b: &[Byte]) -> Bool {
+    if a.len() != b.len() { return false; }
+    let mut diff: Byte = 0;
+    let mut i = 0;
+    while i < a.len() { diff = diff | (a[i] ^ b[i]); i = i + 1; }
+    diff == 0
+}
+
+fn copy_list(s: &[Byte]) -> List<Byte> {
+    let mut out: List<Byte> = List.with_capacity(s.len());
+    let mut i = 0;
+    while i < s.len() { out.push(s[i]); i = i + 1; }
+    out
+}
+
+fn flip_at(s: &[Byte], idx: Int) -> List<Byte> {
+    let mut out = copy_list(s);
+    out[idx] = out[idx] ^ 1_u8;
+    out
+}
+
+fn replace_s_with_l(sig: &[Byte]) -> List<Byte> {
+    let l_bytes = hex_to_list(b"edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010");
+    let mut out: List<Byte> = List.with_capacity(64);
+    let mut i = 0;
+    while i < 32 { out.push(sig[i]); i = i + 1; }
+    i = 0;
+    while i < 32 { out.push(l_bytes[i]); i = i + 1; }
+    out
+}
 
 // =============================================================================
 // Section 1: Ed25519 canonical sizes
@@ -16,36 +70,26 @@ mount core.base.result.{Result, Ok, Err};
 
 @test
 fn test_ed25519_seed_size_canonical_value() {
-    // RFC 8032 §5.1.5 — 32-byte seed.
     assert_eq(SEED_SIZE, 32);
 }
 
 @test
 fn test_ed25519_public_key_size_canonical_value() {
-    // RFC 8032 §5.1.5 — 32-byte compressed point.
     assert_eq(PUBLIC_KEY_SIZE, 32);
 }
 
 @test
 fn test_ed25519_signature_size_canonical_value() {
-    // RFC 8032 §5.1.6 — signature is (R, s) = 32 + 32 = 64 bytes.
     assert_eq(SIGNATURE_SIZE, 64);
 }
 
-// =============================================================================
-// Section 2: Width invariants
-// =============================================================================
-
 @test
 fn test_ed25519_seed_equals_public_key_width() {
-    // Both 32-byte values — the seed expands into the secret scalar
-    // and the public key is its compressed point.
     assert_eq(SEED_SIZE, PUBLIC_KEY_SIZE);
 }
 
 @test
 fn test_ed25519_signature_is_twice_public_key() {
-    // R || s, each 32 bytes.
     assert_eq(SIGNATURE_SIZE, PUBLIC_KEY_SIZE * 2);
 }
 
@@ -56,4 +100,162 @@ fn test_ed25519_constants_positive() {
     assert(SIGNATURE_SIZE > 0);
 }
 
-fn main() {}
+// =============================================================================
+// Section 2: RFC 8032 §7.1 Known-Answer Tests & Strict Negative Controls
+// =============================================================================
+
+fn tv1_pk_array() -> [Byte; 32] {
+    let seed1: [Byte; 32] = [
+        0x9d, 0x61, 0xb1, 0x9d, 0xef, 0xfd, 0x5a, 0x60, 0xba, 0x84, 0x4a, 0xf4, 0x92, 0xec, 0x2c, 0xc4,
+        0x44, 0x49, 0xc5, 0x69, 0x7b, 0x32, 0x69, 0x19, 0x70, 0x3b, 0xac, 0x03, 0x1c, 0xae, 0x7f, 0x60,
+    ];
+    public_key(&seed1)
+}
+
+fn tv1_sig_array(msg: &[Byte]) -> [Byte; 64] {
+    let seed1: [Byte; 32] = [
+        0x9d, 0x61, 0xb1, 0x9d, 0xef, 0xfd, 0x5a, 0x60, 0xba, 0x84, 0x4a, 0xf4, 0x92, 0xec, 0x2c, 0xc4,
+        0x44, 0x49, 0xc5, 0x69, 0x7b, 0x32, 0x69, 0x19, 0x70, 0x3b, 0xac, 0x03, 0x1c, 0xae, 0x7f, 0x60,
+    ];
+    sign(&seed1, msg)
+}
+
+fn tv1_pk_list() -> List<Byte> {
+    let pk = tv1_pk_array();
+    copy_list(&pk[..])
+}
+
+fn tv1_sig_list(msg: &[Byte]) -> List<Byte> {
+    let sig = tv1_sig_array(msg);
+    copy_list(&sig[..])
+}
+
+@test
+fn test_ed25519_rfc8032_tv1_and_strict_rejections() {
+    let empty: List<Byte> = List.new();
+    let exp_pk1 = hex_to_list(b"d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a");
+    let exp_sig1 = hex_to_list(b"e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b");
+
+    let pk1 = tv1_pk_list();
+    assert(slice_eq(pk1.as_slice(), exp_pk1.as_slice()));
+    let sig1 = tv1_sig_list(empty.as_slice());
+    assert(slice_eq(sig1.as_slice(), exp_sig1.as_slice()));
+    assert(Ed25519.verify_slices(pk1.as_slice(), empty.as_slice(), sig1.as_slice()) is Result.Ok(()));
+
+    // Negative control: flipped signature scalar bit fails verification.
+    let bad_sig = flip_at(sig1.as_slice(), 32);
+    assert(Ed25519.verify_slices(pk1.as_slice(), empty.as_slice(), bad_sig.as_slice()) is Result.Err(Ed25519Error.VerificationFailed));
+
+    // Negative control: altered message fails verification.
+    assert(Ed25519.verify_slices(pk1.as_slice(), b"x", sig1.as_slice()) is Result.Err(Ed25519Error.VerificationFailed));
+
+    // Negative control: malleable signature with S == L is rejected as Malformed.
+    let mal_sig = replace_s_with_l(sig1.as_slice());
+    assert(Ed25519.verify_slices(pk1.as_slice(), empty.as_slice(), mal_sig.as_slice()) is Result.Err(Ed25519Error.Malformed(_)));
+
+    // Negative control: identity / small-order public key is rejected as Malformed.
+    let id_pk = hex_to_list(b"0100000000000000000000000000000000000000000000000000000000000000");
+    assert(Ed25519.verify_slices(id_pk.as_slice(), empty.as_slice(), sig1.as_slice()) is Result.Err(Ed25519Error.Malformed(_)));
+
+    // Negative control: non-canonical y == p public key is rejected as Malformed.
+    let nc_pk = hex_to_list(b"edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f");
+    assert(Ed25519.verify_slices(nc_pk.as_slice(), empty.as_slice(), sig1.as_slice()) is Result.Err(Ed25519Error.Malformed(_)));
+
+    // Negative control: bad input lengths are rejected explicitly.
+    assert(Ed25519.public_key_from_slice(b"short") is Result.Err(Ed25519Error.Malformed(_)));
+    assert(Ed25519.sign_from_slice(b"short", b"msg") is Result.Err(Ed25519Error.Malformed(_)));
+    assert(Ed25519.verify_slices(b"short", empty.as_slice(), sig1.as_slice()) is Result.Err(Ed25519Error.Malformed(_)));
+    assert(Ed25519.verify_slices(pk1.as_slice(), empty.as_slice(), b"short") is Result.Err(Ed25519Error.Malformed(_)));
+}
+
+fn tv2_pk_array() -> [Byte; 32] {
+    let seed2: [Byte; 32] = [
+        0x4c, 0xcd, 0x08, 0x9b, 0x28, 0xff, 0x96, 0xda, 0x9d, 0xb6, 0xc3, 0x46, 0xec, 0x11, 0x4e, 0x0f,
+        0x5b, 0x8a, 0x31, 0x9f, 0x35, 0xab, 0xa6, 0x24, 0xda, 0x8c, 0xf6, 0xed, 0x4f, 0xb8, 0xa6, 0xfb,
+    ];
+    Ed25519.public_key(&seed2)
+}
+
+fn tv2_sig_array(msg: &[Byte]) -> [Byte; 64] {
+    let seed2: [Byte; 32] = [
+        0x4c, 0xcd, 0x08, 0x9b, 0x28, 0xff, 0x96, 0xda, 0x9d, 0xb6, 0xc3, 0x46, 0xec, 0x11, 0x4e, 0x0f,
+        0x5b, 0x8a, 0x31, 0x9f, 0x35, 0xab, 0xa6, 0x24, 0xda, 0x8c, 0xf6, 0xed, 0x4f, 0xb8, 0xa6, 0xfb,
+    ];
+    Ed25519.sign(&seed2, msg)
+}
+
+fn tv3_pk_array() -> [Byte; 32] {
+    let seed3: [Byte; 32] = [
+        0xc5, 0xaa, 0x8d, 0xf4, 0x3f, 0x9f, 0x83, 0x7b, 0xed, 0xb7, 0x44, 0x2f, 0x31, 0xdc, 0xb7, 0xb1,
+        0x66, 0xd3, 0x85, 0x35, 0x07, 0x6f, 0x09, 0x4b, 0x85, 0xce, 0x3a, 0x2e, 0x0b, 0x44, 0x58, 0xf7,
+    ];
+    Ed25519.public_key(&seed3)
+}
+
+fn tv3_sig_array(msg: &[Byte]) -> [Byte; 64] {
+    let seed3: [Byte; 32] = [
+        0xc5, 0xaa, 0x8d, 0xf4, 0x3f, 0x9f, 0x83, 0x7b, 0xed, 0xb7, 0x44, 0x2f, 0x31, 0xdc, 0xb7, 0xb1,
+        0x66, 0xd3, 0x85, 0x35, 0x07, 0x6f, 0x09, 0x4b, 0x85, 0xce, 0x3a, 0x2e, 0x0b, 0x44, 0x58, 0xf7,
+    ];
+    Ed25519.sign(&seed3, msg)
+}
+
+fn tv2_pk_list() -> List<Byte> { let pk = tv2_pk_array(); copy_list(&pk[..]) }
+fn tv2_sig_list(msg: &[Byte]) -> List<Byte> { let sig = tv2_sig_array(msg); copy_list(&sig[..]) }
+fn tv3_pk_list() -> List<Byte> { let pk = tv3_pk_array(); copy_list(&pk[..]) }
+fn tv3_sig_list(msg: &[Byte]) -> List<Byte> { let sig = tv3_sig_array(msg); copy_list(&sig[..]) }
+
+@test
+fn test_ed25519_rfc8032_tv2_and_tv3() {
+    let exp_pk1 = hex_to_list(b"d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a");
+    let exp_pk2 = hex_to_list(b"3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c");
+    let exp_sig2 = hex_to_list(b"92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00");
+    let pk2 = tv2_pk_list();
+    assert(slice_eq(pk2.as_slice(), exp_pk2.as_slice()));
+    let mut msg2: List<Byte> = List.new();
+    msg2.push(0x72_u8);
+    let sig2 = tv2_sig_list(msg2.as_slice());
+    assert(slice_eq(sig2.as_slice(), exp_sig2.as_slice()));
+    assert(Ed25519.verify_slices(pk2.as_slice(), msg2.as_slice(), sig2.as_slice()) is Result.Ok(()));
+    // Wrong public key rejects.
+    assert(Ed25519.verify_slices(exp_pk1.as_slice(), msg2.as_slice(), sig2.as_slice()) is Result.Err(Ed25519Error.VerificationFailed));
+
+    let exp_pk3 = hex_to_list(b"fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025");
+    let exp_sig3 = hex_to_list(b"6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a");
+    let pk3 = tv3_pk_list();
+    assert(slice_eq(pk3.as_slice(), exp_pk3.as_slice()));
+    let mut msg3: List<Byte> = List.new();
+    msg3.push(0xaf_u8);
+    msg3.push(0x82_u8);
+    let sig3 = tv3_sig_list(msg3.as_slice());
+    assert(slice_eq(sig3.as_slice(), exp_sig3.as_slice()));
+    assert(Ed25519.verify_slices(pk3.as_slice(), msg3.as_slice(), sig3.as_slice()) is Result.Ok(()));
+}
+
+@test
+fn test_ed25519_tls_x509_leaf_tbs_authentic_and_altered() {
+    // Exact 229-byte TBSCertificate, 32-byte issuer key, and 64-byte Ed25519
+    // signature from core-tests/security/x509/chain/validation_test.vr (T2977).
+    let tbs = hex_to_list(b"3081e2a003020102020102300506032b6570301a3118301606035504030c0f566572756d205465737420526f6f74301e170d3236313130333231323732385a170d3236313130353231323732385a30183116301406035504030c0d766572756d2e696e76616c6964302a300506032b6570032100837abef723499356c7c5921d7f0e6f7a179356e054669e16617003c3b79c04a6a34f304d300c0603551d130101ff04023000300e0603551d0f0101ff04040302078030130603551d25040c300a06082b0601050507030130180603551d110411300f820d766572756d2e696e76616c6964");
+    let issuer_pk = hex_to_list(b"bd93090cecd4b57cd2074fbf99de7e55e55cab5a5dc7d1402edb9d673441ef1e");
+    let sig = hex_to_list(b"ff37159627bc6e85e39cd2610f5f70986d23668c489310ebc8d9ff526803b69f3c69979fcb49d9599012c8d1aeee8cfdbb86366a222355fdb1eb6c815ffc8600");
+    assert(Ed25519.verify_slices(issuer_pk.as_slice(), tbs.as_slice(), sig.as_slice()) is Result.Ok(()));
+
+    let bad_sig = flip_at(sig.as_slice(), 63);
+    assert(Ed25519.verify_slices(issuer_pk.as_slice(), tbs.as_slice(), bad_sig.as_slice()) is Result.Err(Ed25519Error.VerificationFailed));
+
+    let bad_tbs = flip_at(tbs.as_slice(), 222);
+    assert(Ed25519.verify_slices(issuer_pk.as_slice(), bad_tbs.as_slice(), sig.as_slice()) is Result.Err(Ed25519Error.VerificationFailed));
+}
+
+fn main() {
+    test_ed25519_seed_size_canonical_value();
+    test_ed25519_public_key_size_canonical_value();
+    test_ed25519_signature_size_canonical_value();
+    test_ed25519_seed_equals_public_key_width();
+    test_ed25519_signature_is_twice_public_key();
+    test_ed25519_constants_positive();
+    test_ed25519_rfc8032_tv1_and_strict_rejections();
+    test_ed25519_rfc8032_tv2_and_tv3();
+    test_ed25519_tls_x509_leaf_tbs_authentic_and_altered();
+}

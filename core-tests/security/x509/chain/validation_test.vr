@@ -69,3 +69,36 @@ fn shortened_ed25519_signature_reports_the_leaf_index() {
     let chain: List<X509Certificate> = [shortened];
     assert(validate_chain(&chain, &trust_anchor(), Maybe.None, 1793741248_i64) is Result.Err(ChainError.BadSignature(0)));
 }
+
+@test
+fn authenticated_ed25519_leaf_verifies_and_altered_signature_or_tbs_fails() {
+    let trust = trust_anchor();
+    let leaf = parse_certificate(leaf_der().as_slice()).unwrap();
+    let host = "verum.invalid";
+    let valid_chain: List<X509Certificate> = [leaf];
+    let verified = validate_chain(&valid_chain, &trust, Maybe.Some(&host), 1793741248_i64).unwrap();
+    assert(verified.is_valid());
+
+    // Negative control 1: flip one bit in the 64-byte Ed25519 signature (DER length intact).
+    let mut bad_sig_der = leaf_der();
+    bad_sig_der[306] = bad_sig_der[306] ^ 1_u8;
+    let bad_sig_leaf = parse_certificate(bad_sig_der.as_slice()).unwrap();
+    assert_eq(bad_sig_leaf.signature_bytes().len(), 64);
+    let bad_sig_chain: List<X509Certificate> = [bad_sig_leaf];
+    assert(validate_chain(&bad_sig_chain, &trust, Maybe.Some(&host), 1793741248_i64) is Result.Err(ChainError.BadSignature(0)));
+
+    // Negative control 2: flip one bit in the signed TBSCertificate (end of SAN hostname).
+    let mut bad_tbs_der = leaf_der();
+    bad_tbs_der[226] = bad_tbs_der[226] ^ 1_u8;
+    let bad_tbs_leaf = parse_certificate(bad_tbs_der.as_slice()).unwrap();
+    let bad_tbs_chain: List<X509Certificate> = [bad_tbs_leaf];
+    assert(validate_chain(&bad_tbs_chain, &trust, Maybe.None, 1793741248_i64) is Result.Err(ChainError.BadSignature(0)));
+}
+
+fn main() {
+    trust_store_requires_the_same_subject_and_public_key();
+    empty_path_and_anchor_only_lack_an_end_entity();
+    unknown_issuer_and_leaf_validity_report_distinct_errors();
+    shortened_ed25519_signature_reports_the_leaf_index();
+    authenticated_ed25519_leaf_verifies_and_altered_signature_or_tbs_fails();
+}

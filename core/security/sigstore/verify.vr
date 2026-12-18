@@ -381,9 +381,7 @@ fn verified_signature(
     let valid = match ee.subject_public_key() {
         SubjectPublicKey.Ed25519(ed) => {
             if sig_bytes.len() != 64 { return Result.Err(SigstoreVerifyError.DsseSignatureFailed(DsseVerifyError.InvalidSignature)); }
-            let mut sig64: [Byte; 64] = [0_u8; 64];
-            for i in 0..64 { sig64[i] = sig_bytes[i]; }
-            Ed25519.verify(ed.encoded_key(), pae.as_slice(), &sig64).is_ok()
+            Ed25519.verify_slices(ed.encoded_slice(), pae.as_slice(), sig_bytes.as_slice()).is_ok()
         }
         SubjectPublicKey.EcP256(ec) => {
             let pk = match P256.public_key_from_bytes(ec.encoded_point()) {
