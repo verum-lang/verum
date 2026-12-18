@@ -252,3 +252,23 @@ fn slot_load_requires_exactly_two_valid_registers() {
         ));
     }
 }
+
+#[test]
+fn a_local_word_has_an_address_independent_of_its_contents() {
+    let source = r#"
+        fn probe() -> Int {
+            let zero: USize = 0;
+            let one: USize = 1;
+            let first = unsafe { &zero as *const USize };
+            let second = unsafe { &one as *const USize };
+            if second.is_null() { return 21; }
+            if first.is_null() { return 20; }
+            73
+        }
+    "#;
+    for image in images(source) {
+        let id = image.find_function_by_name("slots.probe").unwrap();
+        let mut vm = Interpreter::try_new_validated(image.into()).unwrap();
+        assert_eq!(vm.execute_function(id).unwrap().try_as_i64(), Some(73));
+    }
+}
