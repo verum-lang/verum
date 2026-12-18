@@ -66,6 +66,8 @@ pub(crate) struct SourceTypeRegistration {
     pub(super) slot_exchanges: std::cell::RefCell<Map<Text, bool>>,
     /// Cache executable replay, never the caller's actual loans or argument types.
     pub(super) record_constructors: Map<Text, Option<Shared<crate::context::ReturnedValue>>>,
+    /// Write-only proof of a selected lender, keyed by its canonical linkage.
+    pub(super) lending_writes: std::cell::RefCell<Map<Text, bool>>,
     pub(super) metadata_members: Option<MetadataMemberQueue>,
     pub(super) prelude: super::source_declarations::SourcePrelude,
     pub(super) evidence_declarations: Option<verum_common::Heap<super::callable_properties::EvidenceDeclarations>>,

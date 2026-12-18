@@ -10,6 +10,49 @@ pub(super) fn invalid((span, message): (Span, Text)) -> TypeError {
 }
 
 impl TypeChecker {
+    /// The selected body may return a loan, so it cannot scope its own
+    /// receiver. Bound only the stores of an argument-free call on an
+    /// ordinary owned place. Unknown pre-call payloads stay unknown.
+    pub(super) fn archived_lending_write(
+        &self, span: Span, place: &verum_ast::Expr, actual: &Type, result: &Type,
+    ) -> Option<()> {
+        let Type::Reference { mutable: false, inner } = result else { return None };
+        if self.source_type_registration.checking_callable_evidence
+            || self.type_registry.bound_member(span).is_some()
+            || !matches!(&place.kind, verum_ast::ExprKind::Path(path) if path.as_ident().is_some())
+            || self.deref_adjustments.contains_key(&place.span)
+            || !matches!(self.type_registry.lookup_call_target(span)?, Type::Function { contexts, params, .. }
+                if params.is_empty() && contexts.as_ref().is_none_or(|c| c.is_empty()))
+        {
+            return None;
+        }
+        let (owner, method) = self.type_registry.callable_declaration(span)?;
+        let receiver = self.unifier.apply(actual);
+        let (parent, [payload]) = self.conversion_nominal_head(&receiver)? else { return None };
+        if method.body.is_some() || !self.protocol_dispatch_type_is_known(&receiver)
+            || self.unifier.apply(self.type_registry.projection_receiver(span)?) != receiver
+            || self.unifier.apply(inner) != *payload
+        {
+            return None;
+        }
+        let meta = self.core_metadata.as_ref()?;
+        let name = verum_common::qualified_name::qualify_module_name(&parent, &method.name.name);
+        let decl = meta.functions.get(&name)?;
+        if meta.version != crate::core_metadata::CORE_METADATA_VERSION
+            || decl.name != name || decl.parent_type.as_ref() != Some(&parent)
+            || decl.source_signature.as_ref() != Some(method)
+            || decl.origin_module_path.as_ref().unwrap_or(&decl.module_path) != owner
+        {
+            return None;
+        }
+        // Reuse only the immutable body proof. The declaration, dispatch,
+        // concrete receiver, actual return and loans are checked at each call.
+        let accepted = *self.source_type_registration.lending_writes.borrow_mut()
+            .entry(name.clone()).or_insert_with(|| meta.replay_lending_write(&name, &parent).is_some());
+        accepted.then_some(())
+    }
+
+
     /// A scoped borrow has a local lifetime. Reading the referent can still
     /// produce values with independent lifetimes.
     pub(super) fn bind_scoped_parameter(&mut self, pattern: &Pattern, span: Span) -> Result<()> {

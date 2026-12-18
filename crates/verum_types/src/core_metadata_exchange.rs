@@ -14,6 +14,8 @@ use verum_vbc::{
 
 #[path = "core_metadata_constructor.rs"]
 mod constructor;
+#[path = "core_metadata_lending.rs"]
+mod lending;
 #[path = "core_metadata_projection.rs"]
 mod projection;
 pub(crate) use projection::FieldAccess;
@@ -283,6 +285,15 @@ enum Value {
 }
 
 fn code<'a>(module: &'a VbcModule, f: &FunctionDescriptor) -> Option<&'a [u8]> {
+    if f.semantic_return.as_ref() != Some(&f.return_type) {
+        return None;
+    }
+    body_bytes(module, f)
+}
+
+// A lending method has a semantic reference result and an erased ABI result.
+// Callers must validate both result descriptors before interpreting these bytes.
+fn body_bytes<'a>(module: &'a VbcModule, f: &FunctionDescriptor) -> Option<&'a [u8]> {
     let signature = f.source_signature.as_ref()?;
     let identity = f.declaration_identity.as_ref()?;
     if !f.has_source_body
@@ -302,7 +313,6 @@ fn code<'a>(module: &'a VbcModule, f: &FunctionDescriptor) -> Option<&'a [u8]> {
         || !ordinary(signature)
         || f.semantic_params.as_ref()?.len() != f.params.len()
         || signature.params.len() != f.params.len()
-        || f.semantic_return.as_ref() != Some(&f.return_type)
     {
         return None;
     }

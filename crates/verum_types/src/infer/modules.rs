@@ -17676,7 +17676,13 @@ impl TypeChecker {
                             let bounded = borrowed_deref_target.is_none()
                                 && parameters.is_some_and(|params| params.len() == args.len())
                                 && (tc.scoped_receiver_has_no_other_loans(span, parameters, &scoped)?
-                                    || tc.scoped_receiver_has_observed_inputs(span, args, parameters.unwrap_or_default(), &scoped)?);
+                                    || tc.scoped_receiver_has_observed_inputs(span, args, parameters.unwrap_or_default(), &scoped)?
+                                    // This only bounds the write. The returned borrow above
+                                    // continues to keep the whole receiver live.
+                                    || args.is_empty() && !scoped.receiver && selected_member.is_none()
+                                        && kind == Some(crate::core_metadata::ReceiverKind::SelfMut)
+                                        && receiver_type.as_ref().is_some_and(|actual|
+                                            tc.archived_lending_write(span, receiver, actual, &result.ty).is_some()));
                             let receiver_writes = borrow.map(|(expr, mutable, ty)| (expr, mutable, ty, fields, bounded));
                             if writes.is_none() && kind == Some(crate::core_metadata::ReceiverKind::SelfMut)
                                 && borrowed_deref_target.is_none()

@@ -422,6 +422,173 @@ fn archived_exchange_requires_owned_input_and_verified_transfer_control_flow() {
     }
 }
 
+const LENDING_RECORD: &str = r#"
+    module consumer;
+    mount core.context.provider.Provider;
+    fn loans() {
+        let mut factory = Provider.new(fn() -> Int { 42 });
+        let mut supplied = Provider.of(7);
+        let first: &Int = factory.get_ref();
+        assert(factory.is_resolved());
+        assert_eq(*first, 42);
+        let second: &Int = supplied.get_ref();
+        assert(supplied.is_resolved());
+        assert_eq(*second, 7);
+    }
+"#;
+
+#[test]
+fn lending_writes_keep_shared_observation_and_conflicts_distinct() {
+    let metadata = verum_compiler::embedded_stdlib_metadata::get_runtime_metadata().unwrap();
+    let check = check_client(&metadata);
+    let errors = check(LENDING_RECORD);
+    assert!(errors.is_empty(), "{errors:?}");
+    for receiver in ["factory", "supplied"] {
+        let conflict = check(&LENDING_RECORD.replace(
+            &format!("assert({receiver}.is_resolved())"),
+            &format!("{receiver}.reset()"),
+        ));
+        assert!(
+            conflict
+                .iter()
+                .any(|e| e.starts_with("E310") && e.contains(receiver)),
+            "{conflict:?}"
+        );
+    }
+    // A bounded update does not turn an unknown pre-call origin into an owned one.
+    let unknown = check(
+        r#"
+        module consumer;
+        mount core.context.provider.Provider;
+        fn make() -> Provider<Int>;
+        fn opaque() {
+            let mut p = make();
+            let r: &Int = p.get_ref();
+            assert(p.is_resolved());
+            assert_eq(*r, 7);
+        }
+    "#,
+    );
+    assert!(
+        unknown
+            .iter()
+            .any(|e| e.starts_with("E312") && e.contains("possible write")),
+        "{unknown:?}"
+    );
+}
+
+#[test]
+fn lending_writes_require_a_scoped_field_call_and_read_only_reborrow() {
+    use std::sync::{Arc, OnceLock};
+    use verum_vbc::{
+        Instruction,
+        archive::{ArchiveBuilder, VbcArchive},
+        bytecode,
+        instruction::CbgrSubOpcode,
+        value_use::ValueUsePlan,
+    };
+    fn fixture<const CHANGE: usize>() -> Option<&'static VbcArchive> {
+        static CASES: [OnceLock<VbcArchive>; 4] = [const { OnceLock::new() }; 4];
+        Some(CASES[CHANGE].get_or_init(|| {
+            let archive = verum_compiler::embedded_stdlib_vbc::get_runtime_archive().unwrap();
+            let mut m = archive.load_module("core.context").unwrap();
+            let key = if CHANGE == 1 {
+                "core.context.provider.ProviderStorage.resolve"
+            } else {
+                "core.context.provider.Provider.get_ref"
+            };
+            let index = m
+                .functions
+                .iter()
+                .position(|f| m.get_string(f.name) == Some(key))
+                .unwrap();
+            let f = &mut m.functions[index];
+            if CHANGE == 1 {
+                f.value_uses.as_mut().unwrap().signature_hash[0] ^= 1;
+            } else if CHANGE != 0 {
+                let start = f.bytecode_offset as usize;
+                let end = start + f.bytecode_length as usize;
+                let mut ops = bytecode::decode_instructions(&m.bytecode[start..end]).unwrap();
+                bytecode::jump_offsets_to_instr_indices(&mut ops);
+                if CHANGE == 2 {
+                    // The witness still names a checked call, but passes the
+                    // whole receiver in place of its one projected field.
+                    let first = ops
+                        .iter_mut()
+                        .find_map(|op| match op {
+                            Instruction::Mov { src, .. } => Some(src),
+                            _ => None,
+                        })
+                        .unwrap();
+                    *first = verum_vbc::Reg(0);
+                } else {
+                    // Change the borrowed capability while keeping a valid plan.
+                    let mask = ops
+                        .iter_mut()
+                        .find_map(|op| match op {
+                            Instruction::CbgrExtended { sub_op, operands }
+                                if *sub_op == CbgrSubOpcode::CapAttenuate as u8 =>
+                            {
+                                Some(operands)
+                            }
+                            _ => None,
+                        })
+                        .unwrap();
+                    let byte = mask.len() - 2;
+                    mask[byte] |= 2;
+                }
+                let receipt = f.value_uses.take().unwrap();
+                f.value_uses = Some(ValueUsePlan::new(&ops, receipt.uses, f).unwrap());
+                let mut wire = List::new().into();
+                bytecode::encode_instructions_with_fixup(&ops, &mut wire);
+                m.bytecode[start..end].copy_from_slice(&wire);
+            }
+            let mut builder = ArchiveBuilder::new().with_compression();
+            builder.add_module("core.context", &m, &[]).unwrap();
+            builder
+                .add_module("core.base", &archive.load_module("core.base").unwrap(), &[])
+                .unwrap();
+            let archive = builder.finish();
+            archive.load_module("core.context").unwrap();
+            archive
+        }))
+    }
+    let original = verum_compiler::embedded_stdlib_metadata::get_runtime_metadata().unwrap();
+    let mut metadata = Arc::new((*original).clone());
+    for (i, load) in [
+        fixture::<0> as verum_types::core_metadata::ProjectionArchive,
+        fixture::<1>,
+        fixture::<2>,
+        fixture::<3>,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let m = Arc::get_mut(&mut metadata).unwrap();
+        m.receiver_projection_members = load()
+            .unwrap()
+            .index
+            .iter()
+            .map(|e| (e.name.as_str().into(), e.content_hash))
+            .collect();
+        m.bind_runtime_archive(load);
+        let check = check_client(&metadata);
+        let errors = check(LENDING_RECORD);
+        if i == 0 {
+            assert!(errors.is_empty(), "{errors:?}");
+        } else {
+            for name in ["factory", "supplied"] {
+                assert!(
+                    errors.iter().any(|e| e.starts_with("E312")
+                        && e.contains(name)
+                        && e.contains("possible write")),
+                    "mutation {i} {errors:?}"
+                );
+            }
+        }
+    }
+}
+
 const ARCHIVED_RECORD_CONSTRUCTION: &str = r#"
     module consumer;
     mount core.context.provider.Provider;
