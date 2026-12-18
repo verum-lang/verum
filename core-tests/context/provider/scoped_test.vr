@@ -64,7 +64,7 @@ fn scoped_failure_unwinds_the_frame_before_rethrow() {
         let caught = try {
             let _ = inner.run(fn() -> Int {
                 let current = env_ctx_get(62);
-                if current == 30 { assert_eq(current, 73); }
+                assert(current != 30);
                 current
             });
             false
