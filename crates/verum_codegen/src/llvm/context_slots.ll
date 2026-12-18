@@ -218,6 +218,38 @@ empty:
   ret i64 0
 }
 
+; Preserve the existing declaration only for an identical visible
+; provider. No method table follows a replacement or a different slot.
+define i64 @verum_ctx_slot_set_pointer(i64 %slot, i64 %value) {
+entry:
+  %valid = icmp ult i64 %slot, 256
+  %nonnull = icmp ne i64 %value, 0
+  %check = and i1 %valid, %nonnull
+  br i1 %check, label %lookup, label %write
+lookup:
+  %node = call ptr @context.find(i64 %slot, i1 false)
+  %missing = icmp eq ptr %node, null
+  br i1 %missing, label %write, label %inspect
+inspect:
+  %t = getelementptr %context.entry, ptr %node, i32 0, i32 3
+  %kind = load i64, ptr %t
+  %lexical = icmp eq i64 %kind, 1
+  %v = getelementptr %context.entry, ptr %node, i32 0, i32 2
+  %visible = load i64, ptr %v
+  %same = icmp eq i64 %visible, %value
+  %m = getelementptr %context.entry, ptr %node, i32 0, i32 4
+  %methods = load ptr, ptr %m
+  %bound = icmp ne ptr %methods, null
+  %live = and i1 %lexical, %bound
+  %unchanged = and i1 %live, %same
+  br i1 %unchanged, label %done, label %write
+write:
+  call i64 @verum_ctx_slot_set(i64 %slot, i64 %value)
+  br label %done
+done:
+  ret i64 0
+}
+
 ; Raw pointer and legacy numeric callers use zero to clear the slot.
 define i64 @verum_ctx_slot_set(i64 %slot, i64 %value) {
 entry:

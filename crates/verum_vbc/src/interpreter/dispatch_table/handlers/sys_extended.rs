@@ -446,8 +446,17 @@ fn sys_extended_body(
                 SysSubOpcode::ContextSlotSetPointer => {
                     let value = read_reg(state)?;
                     let pointer = context_pointer(state.get_reg(value))?;
-                    super::ctx_runtime::ctx_slot_write(&mut state.context_stack, slot, pointer,
-                        super::ctx_runtime::EXPLICIT_LIFETIME_DEPTH);
+                    // Reinstalling the visible provider in the same slot
+                    // is a no-op. A new explicit entry would hide its
+                    // checked method table. Never transplant that table.
+                    let unchanged = (0..super::ctx_runtime::CTX_SLOT_COUNT).contains(&slot)
+                        && !pointer.is_nil()
+                        && pointer.try_as_i64() != Some(0)
+                        && state.context_stack.context_methods(slot as u32, pointer).is_some();
+                    if !unchanged {
+                        super::ctx_runtime::ctx_slot_write(&mut state.context_stack, slot, pointer,
+                            super::ctx_runtime::EXPLICIT_LIFETIME_DEPTH);
+                    }
                     Value::from_i64(0)
                 }
                 SysSubOpcode::ContextSlotGetPointer => {

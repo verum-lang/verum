@@ -32985,7 +32985,8 @@ fn lower_sys_extended<'ctx>(
         Some(operation) if operation.context_register_count().is_some() => {
             let name = match operation {
                 SysSubOpcode::ContextSlotGet | SysSubOpcode::ContextSlotGetPointer => "verum_ctx_slot_get",
-                SysSubOpcode::ContextSlotSet | SysSubOpcode::ContextSlotSetPointer => "verum_ctx_slot_set",
+                SysSubOpcode::ContextSlotSet => "verum_ctx_slot_set",
+                SysSubOpcode::ContextSlotSetPointer => "verum_ctx_slot_set_pointer",
                 SysSubOpcode::ContextSlotClear => "verum_ctx_slot_clear",
                 SysSubOpcode::ContextSlotPresent => "verum_ctx_slot_present",
                 SysSubOpcode::ContextSlotBind => "verum_ctx_slot_bind",
