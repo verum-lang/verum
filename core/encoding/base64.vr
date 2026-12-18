@@ -96,38 +96,31 @@ implement PartialEq for Base64Error {
 
 implement Eq for Base64Error {}
 
-const STD_ALPHABET: [Byte; 64] = [
-    0x41_u8, 0x42_u8, 0x43_u8, 0x44_u8, 0x45_u8, 0x46_u8, 0x47_u8, 0x48_u8,
-    0x49_u8, 0x4A_u8, 0x4B_u8, 0x4C_u8, 0x4D_u8, 0x4E_u8, 0x4F_u8, 0x50_u8,
-    0x51_u8, 0x52_u8, 0x53_u8, 0x54_u8, 0x55_u8, 0x56_u8, 0x57_u8, 0x58_u8,
-    0x59_u8, 0x5A_u8, 0x61_u8, 0x62_u8, 0x63_u8, 0x64_u8, 0x65_u8, 0x66_u8,
-    0x67_u8, 0x68_u8, 0x69_u8, 0x6A_u8, 0x6B_u8, 0x6C_u8, 0x6D_u8, 0x6E_u8,
-    0x6F_u8, 0x70_u8, 0x71_u8, 0x72_u8, 0x73_u8, 0x74_u8, 0x75_u8, 0x76_u8,
-    0x77_u8, 0x78_u8, 0x79_u8, 0x7A_u8, 0x30_u8, 0x31_u8, 0x32_u8, 0x33_u8,
-    0x34_u8, 0x35_u8, 0x36_u8, 0x37_u8, 0x38_u8, 0x39_u8, 0x2B_u8, 0x2F_u8,
-];
-
-const URL_ALPHABET: [Byte; 64] = [
-    0x41_u8, 0x42_u8, 0x43_u8, 0x44_u8, 0x45_u8, 0x46_u8, 0x47_u8, 0x48_u8,
-    0x49_u8, 0x4A_u8, 0x4B_u8, 0x4C_u8, 0x4D_u8, 0x4E_u8, 0x4F_u8, 0x50_u8,
-    0x51_u8, 0x52_u8, 0x53_u8, 0x54_u8, 0x55_u8, 0x56_u8, 0x57_u8, 0x58_u8,
-    0x59_u8, 0x5A_u8, 0x61_u8, 0x62_u8, 0x63_u8, 0x64_u8, 0x65_u8, 0x66_u8,
-    0x67_u8, 0x68_u8, 0x69_u8, 0x6A_u8, 0x6B_u8, 0x6C_u8, 0x6D_u8, 0x6E_u8,
-    0x6F_u8, 0x70_u8, 0x71_u8, 0x72_u8, 0x73_u8, 0x74_u8, 0x75_u8, 0x76_u8,
-    0x77_u8, 0x78_u8, 0x79_u8, 0x7A_u8, 0x30_u8, 0x31_u8, 0x32_u8, 0x33_u8,
-    0x34_u8, 0x35_u8, 0x36_u8, 0x37_u8, 0x38_u8, 0x39_u8, 0x2D_u8, 0x5F_u8,
-];
+@inline(always)
+fn base64_encode_char(idx: Int, url_safe: Bool) -> Byte {
+    if idx < 26 {
+        (0x41 + idx) as Byte
+    } else if idx < 52 {
+        (0x61 + (idx - 26)) as Byte
+    } else if idx < 62 {
+        (0x30 + (idx - 52)) as Byte
+    } else if idx == 62 {
+        if url_safe { 0x2D_u8 } else { 0x2B_u8 }
+    } else {
+        if url_safe { 0x5F_u8 } else { 0x2F_u8 }
+    }
+}
 
 // Standard RFC 4648 encoding with '+', '/', and '=' padding.
 @inline(always)
 public fn encode(input: &[Byte]) -> Text {
-    encode_with(input, &STD_ALPHABET, true)
+    encode_with(input, false, true)
 }
 
 // URL-safe RFC 4648 §5 encoding with '-', '_', no padding.
 @inline(always)
 public fn encode_url(input: &[Byte]) -> Text {
-    encode_with(input, &URL_ALPHABET, false)
+    encode_with(input, true, false)
 }
 
 // Convenience alias clarifying that `encode_url` already omits the
@@ -136,10 +129,10 @@ public fn encode_url(input: &[Byte]) -> Text {
 // the implicit no-pad default of `encode_url`.
 @inline(always)
 public fn encode_url_no_pad(input: &[Byte]) -> Text {
-    encode_with(input, &URL_ALPHABET, false)
+    encode_with(input, true, false)
 }
 
-fn encode_with(input: &[Byte], alpha: &[Byte; 64], pad: Bool) -> Text {
+fn encode_with(input: &[Byte], url_safe: Bool, pad: Bool) -> Text {
     let n = input.len();
     // Output length: ceil(n/3) * 4. Pad-or-not affects the tail
     // bytes but the upper bound is the same. Pre-allocate so the
@@ -151,24 +144,24 @@ fn encode_with(input: &[Byte], alpha: &[Byte; 64], pad: Bool) -> Text {
         let b0 = input[i] as Int;
         let b1 = input[i + 1] as Int;
         let b2 = input[i + 2] as Int;
-        out.push_byte(alpha[(b0 >> 2) & 0x3F]);
-        out.push_byte(alpha[((b0 << 4) | (b1 >> 4)) & 0x3F]);
-        out.push_byte(alpha[((b1 << 2) | (b2 >> 6)) & 0x3F]);
-        out.push_byte(alpha[b2 & 0x3F]);
+        out.push_byte(base64_encode_char((b0 >> 2) & 0x3F, url_safe));
+        out.push_byte(base64_encode_char(((b0 << 4) | (b1 >> 4)) & 0x3F, url_safe));
+        out.push_byte(base64_encode_char(((b1 << 2) | (b2 >> 6)) & 0x3F, url_safe));
+        out.push_byte(base64_encode_char(b2 & 0x3F, url_safe));
         i = i + 3;
     }
     let rem = n - i;
     if rem == 1 {
         let b0 = input[i] as Int;
-        out.push_byte(alpha[(b0 >> 2) & 0x3F]);
-        out.push_byte(alpha[(b0 << 4) & 0x3F]);
+        out.push_byte(base64_encode_char((b0 >> 2) & 0x3F, url_safe));
+        out.push_byte(base64_encode_char((b0 << 4) & 0x3F, url_safe));
         if pad { out.push_byte(0x3D_u8); out.push_byte(0x3D_u8); }
     } else if rem == 2 {
         let b0 = input[i] as Int;
         let b1 = input[i + 1] as Int;
-        out.push_byte(alpha[(b0 >> 2) & 0x3F]);
-        out.push_byte(alpha[((b0 << 4) | (b1 >> 4)) & 0x3F]);
-        out.push_byte(alpha[(b1 << 2) & 0x3F]);
+        out.push_byte(base64_encode_char((b0 >> 2) & 0x3F, url_safe));
+        out.push_byte(base64_encode_char(((b0 << 4) | (b1 >> 4)) & 0x3F, url_safe));
+        out.push_byte(base64_encode_char((b1 << 2) & 0x3F, url_safe));
         if pad { out.push_byte(0x3D_u8); }
     }
     out
