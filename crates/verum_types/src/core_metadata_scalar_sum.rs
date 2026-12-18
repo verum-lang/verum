@@ -289,11 +289,13 @@ impl CoreMetadata {
             let op = decode_instruction(bytes, &mut pc).ok()?;
             code.push((start, pc, op));
         }
-        // Two forward paths. Keep their registers separate through the join;
-        // a value from the other arm cannot initialize a returned payload.
+        // A short-circuit test can skip its right operand and jump directly
+        // to the final test of the same register. Keep those facts apart
+        // until the split into the two constructor paths.
         let mut registers = [Value::Empty; 64];
         registers[0] = Value::Scalar;
         let mut branch = None;
+        let mut short_circuit = None;
         let mut index = 0;
         let mut forked = false;
         let mut read = false;
@@ -312,7 +314,10 @@ impl CoreMetadata {
             let (dst, value) = match op {
                 Mov { dst, src } => {
                     let v = get(*src)?;
-                    if !matches!(v, Value::Scalar | Value::Unit | Value::Populated) {
+                    if !matches!(
+                        v,
+                        Value::Scalar | Value::Test | Value::Unit | Value::Populated
+                    ) {
                         return None;
                     }
                     (*dst, v)
@@ -323,20 +328,41 @@ impl CoreMetadata {
                 {
                     (*dst, Value::Test)
                 }
+                Not { dst, src } if get(*src)? == Value::Test => (*dst, Value::Test),
                 JmpNot { cond, offset } if !forked && get(*cond)? == Value::Test => {
+                    let target = destination(*offset)?;
+                    let mut negative = registers;
+                    if let Some((join, skipped)) = short_circuit.take() {
+                        if join != index - 1 {
+                            return None;
+                        }
+                        // Either test can take the false arm. Only a fact
+                        // established on both paths can justify a later read.
+                        // No constructor or payload can be live before forked.
+                        for (fact, prior) in negative.iter_mut().zip(skipped) {
+                            if *fact != prior {
+                                *fact = Value::Empty;
+                            }
+                        }
+                    } else if matches!(
+                        &code.get(target)?.2,
+                        JmpNot { cond: repeated, .. } if repeated == cond
+                    ) {
+                        short_circuit = Some((target, registers));
+                        continue;
+                    }
                     forked = true;
-                    branch = Some((destination(*offset)?, registers));
+                    branch = Some((target, negative));
                     continue;
                 }
-                Jmp { offset } => {
+                Jmp { offset } if short_circuit.is_none() => {
                     index = destination(*offset)?;
                     continue;
                 }
                 Call { dst, func_id, args }
-                    if !read && !forked && args.count == 1 && get(args.start)? == Value::Scalar =>
+                    if !forked && args.count == 1 && get(args.start)? == Value::Scalar =>
                 {
                     let callee = call_target(self, &module, *func_id)?;
-                    read = true;
                     let owner = callee
                         .origin_module_path
                         .as_ref()
@@ -344,15 +370,27 @@ impl CoreMetadata {
                     if !self.checked_synchronous(owner, callee.source_signature.as_ref()?) {
                         return None;
                     }
-                    let m = self.paired_member(loader, &callee.module_path)?;
-                    let (reader, _) = definition(&m, callee)?;
-                    if !reader.type_params.is_empty()
-                        || reader.params[0].type_ref != input
-                        || reader.return_type != input
-                    {
+                    let external;
+                    let member = if callee.module_path == selected.module_path {
+                        &module
+                    } else {
+                        external = self.paired_member(loader, &callee.module_path)?;
+                        &external
+                    };
+                    let (reader, _) = definition(member, callee)?;
+                    if !reader.type_params.is_empty() || reader.params[0].type_ref != input {
                         return None;
                     }
-                    (*dst, Value::Scalar)
+                    if short_circuit.is_some()
+                        && reader.return_type == TypeRef::Concrete(verum_vbc::TypeId::BOOL)
+                    {
+                        (*dst, Value::Test)
+                    } else if !read && reader.return_type == input {
+                        read = true;
+                        (*dst, Value::Scalar)
+                    } else {
+                        return None;
+                    }
                 }
                 CallG {
                     dst,

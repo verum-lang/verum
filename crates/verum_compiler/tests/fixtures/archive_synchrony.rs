@@ -63,6 +63,175 @@ fn projecting_a_slot_pointer_is_synchronous_but_does_not_authorize_other_operati
 }
 
 #[test]
+fn archived_scalar_sum_checks_both_short_circuit_paths() {
+    use std::sync::OnceLock;
+    use verum_types::core_metadata::{ProjectionArchive, TypeDescriptorKind};
+    use verum_vbc::{
+        Instruction::*,
+        archive::{ArchiveBuilder, VbcArchive},
+        bytecode,
+        value_use::ValueUsePlan,
+    };
+
+    const SOURCE: &str = r#"
+        module archive.equalities;
+        public type Choice<T> is Absent | Present(T);
+        public fn convert<S,D>(v:S) -> D { @intrinsic("transmute", v) }
+        public fn read_slot(n:Int) -> Int { n }
+        public fn occupied(n:Int) -> Bool { n != 0 }
+        public fn fetch<T>(slot:Int) -> Choice<T> {
+            let raw = read_slot(slot);
+            if raw == 0 && !occupied(slot) {
+                Choice.Absent
+            } else {
+                Choice.Present(convert<Int,T>(raw))
+            }
+        }
+    "#;
+    const CLIENT: &str = r#"
+        module archive.client;
+        mount archive.equalities.{Choice, fetch};
+        fn install() { let action: fn() -> Choice<Int> = || fetch<Int>(61); }
+    "#;
+
+    fn loader<const N: usize>() -> Option<&'static VbcArchive> {
+        static FIXTURES: [OnceLock<VbcArchive>; 4] = [const { OnceLock::new() }; 4];
+        Some(FIXTURES[N].get_or_init(|| {
+            let mut module = produce(SOURCE, false);
+            let id = module
+                .find_function_by_name("archive.equalities.fetch")
+                .unwrap();
+            let f = module.get_function(id).unwrap();
+            let start = f.bytecode_offset as usize;
+            let end = start + f.bytecode_length as usize;
+            let mut ops = bytecode::decode_instructions(&module.bytecode[start..end]).unwrap();
+            bytecode::jump_offsets_to_instr_indices(&mut ops);
+            let left = ops
+                .iter()
+                .position(|op| matches!(op, JmpNot { .. }))
+                .unwrap();
+            let right = ops
+                .iter()
+                .rposition(|op| matches!(op, JmpNot { .. }))
+                .unwrap();
+            let JmpNot { cond, offset } = ops[left] else {
+                unreachable!()
+            };
+            assert_eq!(left + offset as usize, right);
+            assert!(matches!(ops[right], JmpNot { cond: c, .. } if c == cond));
+            let test = (left + 1..right)
+                .find(|&i| matches!(ops[i], Call { .. }))
+                .unwrap();
+            let Call { args, .. } = ops[test] else {
+                unreachable!()
+            };
+            match N {
+                0 => {}
+                1 => {
+                    // The predicate argument is initialized only when the
+                    // right operand executes. Its register is in range.
+                    let cast = ops
+                        .iter()
+                        .position(|op| matches!(op, CallG { .. }))
+                        .unwrap();
+                    let Mov { src, .. } = &mut ops[cast - 1] else {
+                        unreachable!()
+                    };
+                    *src = args.start;
+                }
+                2 => {
+                    // An earlier comparison retired this temporary.
+                    let dead = ops[..left]
+                        .iter()
+                        .rev()
+                        .find_map(|op| match op {
+                            DropTyped { src, .. } => Some(*src),
+                            _ => None,
+                        })
+                        .unwrap();
+                    let Call { args, .. } = &mut ops[test] else {
+                        unreachable!()
+                    };
+                    args.start = dead;
+                }
+                3 => {
+                    // Redirect the skip onto the instruction after the join.
+                    let JmpNot { offset, .. } = &mut ops[left] else {
+                        unreachable!()
+                    };
+                    *offset += 1;
+                }
+                _ => unreachable!(),
+            }
+            let f = module.get_function_mut(id).unwrap();
+            f.instructions = None;
+            if let Some(plan) = f.value_uses.take() {
+                f.value_uses = Some(ValueUsePlan::new(&ops, plan.uses, f).unwrap());
+            }
+            let mut bytes = Default::default();
+            bytecode::encode_instructions_with_fixup(&ops, &mut bytes);
+            module.bytecode[start..end].copy_from_slice(&bytes);
+            let mut builder = ArchiveBuilder::new();
+            builder.add_module(super::OWNER, &module, &[]).unwrap();
+            builder.finish()
+        }))
+    }
+
+    let check = |metadata: &super::CoreMetadata, accept: bool| {
+        for eager in [false, true] {
+            let errors = consumer_errors(metadata, CLIENT, eager);
+            if accept {
+                assert!(errors.is_empty(), "eager={eager} {errors:?}");
+            } else {
+                assert!(
+                    errors.iter().any(|e| e.starts_with("E400 ")),
+                    "eager={eager} {errors:?}"
+                );
+            }
+        }
+    };
+    for (index, load) in [
+        loader::<0> as ProjectionArchive,
+        loader::<1>,
+        loader::<2>,
+        loader::<3>,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let archive = load().unwrap();
+        archive.load_module(super::OWNER).expect("loadable member");
+        let mut metadata = super::archive_to_core_metadata(archive).unwrap();
+        metadata.bind_runtime_archive(load);
+        check(&metadata, index == 0);
+        if index != 0 {
+            continue;
+        }
+        let target = super::Text::from("archive.equalities.occupied");
+        let f = metadata.functions.get(&target).unwrap();
+        let span = f.source_signature.as_ref().unwrap().span;
+        let owner = f.origin_module_path.as_ref().unwrap_or(&f.module_path);
+        let site = (owner.clone(), span.file_id.raw(), span.start, span.end);
+        let mut unproved = metadata.clone();
+        unproved.synchronous_bodies.remove(&site).unwrap();
+        check(&unproved, false);
+        let mut method = metadata.clone();
+        method.functions.get_mut(&target).unwrap().parent_type = Some("Choice".into());
+        check(&method, false);
+        let mut moved = metadata.clone();
+        moved.functions.get_mut(&target).unwrap().origin_module_path = Some("archive.other".into());
+        check(&moved, false);
+        let mut opaque = metadata.clone();
+        opaque
+            .types
+            .get_mut(&"archive.equalities.Choice".into())
+            .unwrap()
+            .kind = TypeDescriptorKind::Opaque;
+        check(&opaque, false);
+    }
+}
+
+#[test]
 fn construction_uses_only_proved_synchronous_calls() {
     for interface in [true, false] {
         let metadata = publish(&produce(PROVIDER, interface)).expect("publish");

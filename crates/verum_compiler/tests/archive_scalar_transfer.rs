@@ -156,6 +156,28 @@ fn check(metadata: &mut Arc<CoreMetadata>) {
             .replace("consume()", "consume(slot: async fn() -> Int)")
             .replace("(61)", "(slot())"),
     );
+    // The callback never calls the predicate directly. Its receipt is
+    // nevertheless necessary on the right-hand side of the archived &&.
+    let presence = metadata
+        .functions
+        .get(&Text::from("core.context.provider.has_context"))
+        .unwrap();
+    let span = presence.source_signature.as_ref().unwrap().span;
+    let owner = presence
+        .origin_module_path
+        .as_ref()
+        .unwrap_or(&presence.module_path);
+    let site = (owner.clone(), span.file_id.raw(), span.start, span.end);
+    let proof = Arc::make_mut(metadata)
+        .synchronous_bodies
+        .remove(&site)
+        .expect("the presence query needs an independent synchronous body");
+    reject(metadata, typed);
+    Arc::make_mut(metadata)
+        .synchronous_bodies
+        .insert(site, proof);
+    let got = errors(metadata, typed);
+    assert!(got.is_empty(), "{got:?}");
     let target = Text::from("core.intrinsics.memory.transmute");
     let original = Arc::make_mut(metadata)
         .functions
