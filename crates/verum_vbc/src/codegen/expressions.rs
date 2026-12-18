@@ -15635,7 +15635,26 @@ impl VbcCodegen {
             };
             if builtin {
                 let result = self.ctx.alloc_temp();
-                self.ctx.emit(Instruction::Len { dst: result, arr: receiver_reg, type_hint: hint });
+                // Only the selected declaration can authorize a direct Text
+                // extent. Len may invoke Deref while peeling a wrapper at
+                // runtime, even if its layout hint happens to be Text.
+                let direct_text = receiver_result_declaration.is_some()
+                    && type_args.is_empty()
+                    && size_declaration.as_ref().is_some_and(|ty| {
+                        let carrier = match ty {
+                            TypeRef::Reference { inner, tier: CbgrTier::Tier0 | CbgrTier::Tier1, .. } =>
+                                inner.as_ref(),
+                            other => other,
+                        };
+                        matches!(carrier, TypeRef::Concrete(TypeId::TEXT))
+                    });
+                if direct_text {
+                    let length = lookup_intrinsic("text_byte_len")
+                        .or_internal("Text byte length is absent from the intrinsic registry")?;
+                    self.emit_intrinsic_instructions(&length, &[receiver_reg], result, 1, None)?;
+                } else {
+                    self.ctx.emit(Instruction::Len { dst: result, arr: receiver_reg, type_hint: hint });
+                }
                 self.retire_observed_operand(receiver, receiver_reg, receiver_result_declaration.as_ref());
                 return Ok(Some(result));
             }

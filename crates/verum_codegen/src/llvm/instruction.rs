@@ -24273,7 +24273,11 @@ fn lower_text_extended<'ctx>(
                 return Err(LlvmLoweringError::internal("unexpected trailing operands in Text extent query"));
             }
             let word = ctx.types().i64_type();
-            let text = as_i64(ctx, ctx.get_register(src)?, "text")?;
+            // A borrowed Text can be the descriptor or the slot that
+            // holds it. Select a use-local view, just as for AsBytes.
+            let text = ctx.get_register(src)?;
+            let descriptor = ctx.reference_value_view(src, text)?;
+            let text = as_i64(ctx, descriptor, "text")?;
             let extent = if sub_op == verum_vbc::instruction::TextSubOpcode::Capacity as u8 {
                 super::runtime::TextExtent::Capacity
             } else {

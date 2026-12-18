@@ -1,0 +1,19 @@
+type Entry is { file: Text };
+fn measured(value: Text) -> Int { value.len() }
+fn observed(value: &Text) -> Int { value.len() }
+fn projected(entry: &Entry) -> Int { entry.file.len() }
+fn field(entry: &Entry) -> &Text { &entry.file }
+fn forwarded(entry: &Entry) -> Int { observed(field(entry)) }
+
+fn main() -> Int {
+    if measured("") != 0 { return 11; }
+    if measured("abc") != 3 { return 12; }
+    if observed(&"é中") != 5 { return 13; }
+    let local = "Верум";
+    if observed(&local) != 10 { return 14; }
+    let entry = Entry { file: "Жé中" };
+    if projected(&entry) != 7 { return 15; }
+    if observed(&entry.file) != 7 { return 16; }
+    if forwarded(&entry) != 7 { return 17; }
+    73
+}

@@ -127,3 +127,55 @@ fn a_text_hint_or_an_unproved_operation_is_not_checked_formatting() {
         assert_synchrony(&actual, &changed, false);
     }
 }
+
+#[test]
+fn the_archived_text_projection_uses_byte_length_instead_of_a_layout_hint() {
+    let source = r#"
+        module archive.equalities;
+        @intrinsic("text_byte_len")
+        @inline(always)
+        public fn text_byte_len(text: &Text) -> Int;
+        implement Text {
+            @inline(always)
+            public fn len(&self) -> Int { text_byte_len(self) }
+        }
+        public type Header is { file: Text };
+        public fn report(info: &Header) -> Int { info.file.len() }
+    "#;
+    let module = produce(source, false);
+    let id = module
+        .find_function_by_name("archive.equalities.report")
+        .unwrap();
+    let f = module.get_function(id).unwrap();
+    let start = f.bytecode_offset as usize;
+    let mut ops =
+        decode_instructions(&module.bytecode[start..start + f.bytecode_length as usize]).unwrap();
+    let length = ops
+        .iter_mut()
+        .find(|op| {
+            matches!(op,Instruction::TextExtended{sub_op,..}
+        if *sub_op == TextSubOpcode::ByteLen.to_byte())
+        })
+        .expect("expected a direct text length");
+    assert_synchrony(&module, &module, true);
+    let Instruction::TextExtended { operands, .. } = length else {
+        unreachable!()
+    };
+    let mut cursor = 0;
+    let dst = verum_vbc::encoding::decode_reg(operands, &mut cursor).unwrap();
+    let arr = verum_vbc::encoding::decode_reg(operands, &mut cursor).unwrap();
+    *length = Instruction::Len {
+        dst,
+        arr,
+        type_hint: verum_common::well_known_types::WellKnownType::Text.len_type_hint(),
+    };
+    let mut mutated = module.clone();
+    let offset = mutated.bytecode.len() as u32;
+    encode_instructions(&ops, &mut mutated.bytecode);
+    let len = mutated.bytecode.len() as u32 - offset;
+    let f = mutated.get_function_mut(id).unwrap();
+    f.bytecode_offset = offset;
+    f.bytecode_length = len;
+    verum_vbc::validate::validate_module(&mutated).expect("well-formed dynamic length mutation");
+    assert_synchrony(&module, &mutated, false);
+}

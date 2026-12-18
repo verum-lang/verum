@@ -950,8 +950,12 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
             if matches!(instruction, I::Call { .. } | I::CallM { .. } | I::CallG { .. }) {
                 state.sums.clear();
             }
-            let reads_text_object = matches!(instruction, I::TextExtended { sub_op, .. }
-                if matches!(TextSubOpcode::from_byte(*sub_op), Some(TextSubOpcode::Copy | TextSubOpcode::AsBytes)))
+            let reads_text_extent = matches!(instruction, I::TextExtended { sub_op, .. }
+                if matches!(TextSubOpcode::from_byte(*sub_op),
+                    Some(TextSubOpcode::ByteLen | TextSubOpcode::IsEmpty | TextSubOpcode::Capacity)));
+            let reads_text_object = reads_text_extent
+                || matches!(instruction, I::TextExtended { sub_op, .. }
+                    if matches!(TextSubOpcode::from_byte(*sub_op), Some(TextSubOpcode::Copy | TextSubOpcode::AsBytes)))
                 || matches!(instruction, I::CloneTyped { type_ref: TypeRef::Concrete(TypeId::TEXT), .. });
             let mut use_input = |reg: Reg, demand: u8, state: &State| {
                 if let Some(origins) = state.parameter_origins.get(&reg.0) {
@@ -961,8 +965,8 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                         // It cannot change a read which has already finished.
                         // Do not extend this to forwarding or indirect uses.
                         entry_reads[usize::from(origin)] &= !state.after_write
-                            && demand == 1 && matches!(instruction,
-                                I::GetF { .. } | I::GetE { .. } | I::Len { .. });
+                            && demand == 1 && (reads_text_extent || matches!(instruction,
+                                I::GetF { .. } | I::GetE { .. } | I::Len { .. }));
                     }
                 }
                 // A borrowed pattern binding is a field address on this
