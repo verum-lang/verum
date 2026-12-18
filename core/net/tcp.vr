@@ -902,7 +902,7 @@ implement TcpStream {
     public async fn write_all_bytes(&mut self, bytes: &[Byte]) -> Result<(), IoError> {
         let mut written = 0;
         while written < bytes.len() {
-            let operation = AsyncWriteFut { stream: self, buf: &bytes[written..] };
+            let operation = AsyncWriteFut { stream: &mut *self, buf: &bytes[written..] };
             let count = operation.await?;
             if count == 0 { return Result.Err(IoError.new(IoErrorKind.WriteZero)); }
             written += count;

@@ -129,3 +129,36 @@ fn narrow_casts_load_the_declared_native_width() {
         }
     }
 }
+
+#[test]
+fn retrying_compare_exchange_reborrows_the_original_word() {
+    for (setup, target, result) in [
+        ("", "&mut *ptr", 73),
+        ("let mut copy = *ptr;", "&mut copy", 13),
+    ] {
+        let value = execute(&format!(
+            r#"
+            @intrinsic("atomic_cas_u32")
+            fn atomic_cas_u32(ptr:*mut UInt32, expected:UInt32, desired:UInt32,
+                              success_order:UInt8, failure_order:UInt8) -> (UInt32, Bool);
+            fn store(ptr:&mut UInt32) -> Bool {{
+                {setup}
+                let mut expected = 0_u32;
+                loop {{
+                    let (old, success) = atomic_cas_u32({target}, expected, 73_u32, 4_u8, 0_u8);
+                    if success {{ return expected == 13_u32 && old == expected; }}
+                    if expected != 0_u32 || old != 13_u32 {{ return false; }}
+                    expected = old;
+                }}
+            }}
+            fn main() -> Int {{
+                let mut n = 13_u32;
+                if !store(&mut n) {{ return 0; }}
+                n as Int
+            }}
+            "#
+        ))
+        .unwrap();
+        assert_eq!(value.try_as_i64(), Some(result), "{target}");
+    }
+}

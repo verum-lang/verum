@@ -757,7 +757,7 @@ implement FutexMutex {
 fn atomic_swap_u32_impl(ptr: &mut UInt32, new_val: UInt32, ordering: UInt8) -> UInt32 {
     loop {
         let current = atomic_load_u32(ptr as *const UInt32, ordering);
-        let (old, success) = atomic_cas_u32(ptr, current, new_val, ordering, ORDERING_RELAXED);
+        let (old, success) = atomic_cas_u32(&mut *ptr, current, new_val, ordering, ORDERING_RELAXED);
         if success {
             return old;
         }
