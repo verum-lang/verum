@@ -3,7 +3,7 @@
 //! dimension expressions. Walls vary over the cover. All agreements
 //! are judgmental and checked by reflexivity in the restricted context.
 
-use super::{GlueError, GlueIndex, bounded, closed_level, path, pi, refl};
+use super::{GlueError, GlueIndex, agreement, bounded, closed_level, pi};
 use crate::{AxiomRegistry, Context, CoreTerm, FaceFormula, verify_full};
 use verum_common::{Heap, List, Maybe};
 
@@ -59,18 +59,6 @@ fn small(face: &FaceFormula) -> Result<(), GlueError> {
         return Err(GlueError::CoverLimit);
     }
     Ok(())
-}
-
-fn agreement(
-    ctx: &Context,
-    carrier: &CoreTerm,
-    left: &CoreTerm,
-    right: &CoreTerm,
-) -> Result<(CoreTerm, CoreTerm), GlueError> {
-    let goal = path(carrier, left.clone(), right.clone());
-    let proof = refl(right.clone());
-    verify_full(ctx, &proof, &goal, &AxiomRegistry::new())?;
-    Ok((goal, proof))
 }
 
 // Equality of the projected base alone is insufficient. On an overlap

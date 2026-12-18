@@ -355,6 +355,13 @@ jobs:
         timeout-minutes: 5
         run: cargo test --locked -p verum_kernel --lib --test k_differential_fuzz --test universe_stability_outcomes --test k_refine_depth --test k_refinement_export --test k_exact_universe_levels --test k_meta_certificate_boundary --test k_smt_authority
 
+      - name: Check Glue projection, equivalence fields and substitution
+        timeout-minutes: 5
+        run: >
+          cargo test --locked -p verum_kernel
+          --test k_total_glue --test k_partial_glue
+          --test k_glue_substitution --test k_glue_equivalence
+
       - name: Portable native proof replay and process isolation
         timeout-minutes: 5
         run: cargo test --locked -p verum_proof --features process

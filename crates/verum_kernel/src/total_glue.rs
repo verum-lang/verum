@@ -19,7 +19,9 @@ use crate::{
 use thiserror::Error;
 use verum_common::{Heap, List, Text};
 
+mod equivalence;
 mod partial;
+pub use equivalence::{GlueEquivalence, GlueHalfAdjoint};
 pub use partial::{GlueAgreement, GlueCover, PartialGlue};
 
 /// Failure to derive a strict Glue rule.
@@ -58,6 +60,15 @@ pub enum GlueError {
     /// The target context does not support the proposed substitution.
     #[error("incompatible lexical or face context for Glue substitution")]
     ContextMismatch,
+    /// A field in the specialized equivalence failed its typed equality.
+    #[error("invalid strict Glue equivalence field `{field}`: {source}")]
+    EquivalenceField {
+        /// Path within the source equivalence.
+        field: &'static str,
+        /// Failed ordinary judgment.
+        #[source]
+        source: KernelError,
+    },
     /// An ordinary typing or dimension judgment failed.
     #[error(transparent)]
     Kernel(#[from] KernelError),
@@ -206,6 +217,18 @@ fn pi(binder: &Text, domain: &CoreTerm, codomain: CoreTerm) -> CoreTerm {
         domain: Heap::new(domain.clone()),
         codomain: Heap::new(codomain),
     }
+}
+
+fn agreement(
+    ctx: &Context,
+    carrier: &CoreTerm,
+    left: &CoreTerm,
+    right: &CoreTerm,
+) -> Result<(CoreTerm, CoreTerm), KernelError> {
+    let goal = path(carrier, left.clone(), right.clone());
+    let proof = refl(right.clone());
+    verify_full(ctx, &proof, &goal, &AxiomRegistry::new())?;
+    Ok((goal, proof))
 }
 
 impl<'a> GlueIndex<'a> {
