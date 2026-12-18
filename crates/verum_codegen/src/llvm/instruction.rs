@@ -9783,18 +9783,8 @@ fn lower_instruction_impl<'ctx>(
         Instruction::RandomFloat { dst, low, high } => {
             let low_val = ctx.get_register(low.0)?;
             let high_val = ctx.get_register(high.0)?;
-            let _i64_ty = ctx.types().i64_type();
             let f64_ty = ctx.types().f64_type();
-            let module = ctx.get_module();
-            // Call verum_random_float() to get [0,1), then scale to [low, high)
-            let fn_type = f64_ty.fn_type(&[], false);
-        let rng_fn = super::error::get_or_declare_function(module, "verum_random_float", fn_type);
-            let rnd = ctx
-                .builder()
-                .build_call(rng_fn, &[], "rnd01")
-                .or_llvm_err()?
-                    .basic_value_or("RandomFloat: expected return value")?
-                .into_float_value();
+            let rnd = unit_random_float(ctx)?;
             // Convert low/high to f64 if needed
             let lo_f = match low_val {
                 BasicValueEnum::FloatValue(v) => v,
@@ -32747,6 +32737,33 @@ fn lower_time_extended<'ctx>(
     }
 }
 
+/// A unit interval sample has the same scalar ABI in every VBC family.
+fn unit_random_float<'ctx>(
+    ctx: &FunctionContext<'_, 'ctx>,
+) -> Result<verum_llvm::values::FloatValue<'ctx>> {
+    let signature = ctx.types().f64_type().fn_type(&[], false);
+    let function = super::error::get_or_declare_function(
+        ctx.get_module(), "verum_random_float", signature,
+    );
+    if function.get_type() != signature {
+        return Err(LlvmLoweringError::internal("invalid verum_random_float signature"));
+    }
+    let result = ctx.builder().build_call(function, &[], "random_float")
+        .or_llvm_err()?
+        .basic_value_or("RandomFloat: expected return value")?;
+    Ok(result.into_float_value())
+}
+
+fn lower_unit_random_float<'ctx>(
+    ctx: &mut FunctionContext<'_, 'ctx>,
+    operands: &[u8],
+) -> Result<()> {
+    let [dst] = exact_operand_registers(operands)?;
+    let result = unit_random_float(ctx)?;
+    ctx.set_register(dst.0, result.into());
+    Ok(())
+}
+
 /// Lower `Opcode::SysExtended` — the sys family's honest home (T0852).
 /// These arms lived in `lower_ffi_extended` as SystemSubOpcode squatters.
 fn lower_sys_extended<'ctx>(
@@ -33243,28 +33260,7 @@ fn lower_sys_extended<'ctx>(
             Ok(())
         }
 
-        Some(SysSubOpcode::RandomFloat) => {
-            // Generate random float [0.0, 1.0) via runtime
-            if operands.is_empty() {
-                return Err(LlvmLoweringError::internal(
-                    "RandomFloat: insufficient operands",
-                ));
-            }
-            let dst_reg = op_reg(operands, 0);
-            let module = ctx.get_module();
-            let f64_ty = ctx.types().f64_type();
-            let fn_type = f64_ty.fn_type(&[], false);
-            let rand_fn = module
-                .get_function("verum_random_float")
-                .unwrap_or_else(|| module.add_function("verum_random_float", fn_type, None));
-            let result = ctx
-                .builder()
-                .build_call(rand_fn, &[], "random_float")
-                .or_llvm_err()?
-                    .basic_value_or("RandomFloat: expected return value")?;
-            ctx.set_register(dst_reg, result);
-            Ok(())
-        }
+        Some(SysSubOpcode::RandomFloat) => lower_unit_random_float(ctx, operands),
 
         _ => {
             ctx.emit_unimplemented_sub_op("SysExtended", sub_op);
@@ -39654,6 +39650,12 @@ fn lower_tensor_extended<'ctx>(
 ) -> Result<()> {
     use verum_vbc::instruction::TensorSubOpcode;
 
+    // RANDOM_FLOAT_01 has no shape or dtype operands. Validate its destination
+    // before the legacy empty-operand handling for tensor operations.
+    if sub_op == TensorSubOpcode::RandomFloat01 as u8 {
+        return lower_unit_random_float(ctx, operands);
+    }
+
     if operands.is_empty() {
         return Ok(());
     }
@@ -40278,15 +40280,6 @@ fn lower_tensor_extended<'ctx>(
         }
         Some(TensorSubOpcode::IsTraining) => {
             ctx.set_register(dst_reg, i64_ty.const_zero().into());
-        }
-        Some(TensorSubOpcode::RandomFloat01) => {
-            let result = call_tensor_runtime_i64(
-                ctx,
-                "verum_tensor_rand",
-                &[i64_ty.const_int(1, false), i64_ty.const_int(2, false)],
-                "rng01",
-            )?;
-            ctx.set_register(dst_reg, result.into());
         }
         Some(TensorSubOpcode::MaskedSelect) => {
             let tensor = get_arg(ctx, 0)?;
