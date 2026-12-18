@@ -391,10 +391,21 @@ impl AffineTracker {
 
     /// Check if a variable binding is tracked as affine (at-most-once usage)
     pub fn is_affine_binding(&self, name: &str) -> bool {
-        self.bindings
-            .get(&Text::from(name))
-            .map(|b| b.resource_kind.is_at_most_once())
-            .unwrap_or(false)
+        self.affine_binding_type(name).is_some()
+    }
+
+    pub(crate) fn affine_binding_type(&self, name: &str) -> Maybe<&Type> {
+        self.bindings.get(&Text::from(name))
+            .filter(|binding| binding.resource_kind.is_at_most_once())
+            .map(|binding| &binding.ty)
+    }
+
+    /// A move on only one path precludes later reads, but cannot certify
+    /// that this particular operand received the original loan.
+    pub(crate) fn transferred_at(&self, name: &str, site: Span) -> bool {
+        !site.is_empty() && self.bindings.get(&Text::from(name)).is_some_and(|binding| {
+            binding.definitely_consumed && binding.first_use == Some(site)
+        })
     }
 
     /// Check if a type is affine or linear (at-most-once semantics)

@@ -348,6 +348,26 @@ impl BorrowTracker {
             && self.is_unheld_exclusive_loan(loan.id)).then_some(loan.id)
     }
 
+    /// Remove only the old holder. The active loan, acquisition site,
+    /// projection and lexical region survive the ownership transfer.
+    pub(crate) fn take_held_exclusive_loan(
+        &mut self, holder: &str, target: &Text, slot: u64, field: Maybe<&str>,
+    ) -> Maybe<RefId> {
+        let id = {
+            let mut matches = self.get_held_borrows(holder).filter(|loan| {
+                loan.is_mutable && loan.scope_depth <= self.scope_depth
+                    && loan.target == *target && loan.binding == Some(slot)
+                    && loan.field_path.as_deref() == field
+                    && self.ref_id_to_holder.get(&loan.id).is_some_and(|name| name.as_str() == holder)
+            });
+            let id = matches.next()?.id;
+            if matches.next().is_some() { return None; }
+            id
+        };
+        self.detach_holder(id);
+        Some(id)
+    }
+
     pub(crate) fn is_unheld_exclusive_loan(&self, id: RefId) -> bool {
         self.ref_to_borrow.get(&id).is_some_and(|loan| {
             loan.is_mutable && loan.scope_depth <= self.scope_depth
@@ -1277,6 +1297,11 @@ impl BorrowTracker {
         for loans in self.borrows_by_scope.values_mut() {
             loans.retain(|id| *id != ref_id);
         }
+        self.detach_holder(ref_id);
+        self.last_borrow.retain(|id| *id != ref_id);
+    }
+
+    fn detach_holder(&mut self, ref_id: RefId) {
         if let Some(holder) = self.ref_id_to_holder.remove(&ref_id) {
             if let Some(loans) = self.ref_holders.get_mut(&holder) {
                 loans.retain(|id| *id != ref_id);
@@ -1285,7 +1310,6 @@ impl BorrowTracker {
                 }
             }
         }
-        self.last_borrow.retain(|id| *id != ref_id);
     }
 
     // ==================== Closure Capture Tracking ====================

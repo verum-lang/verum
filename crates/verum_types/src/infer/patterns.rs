@@ -821,7 +821,11 @@ impl TypeChecker {
                             name.name.as_str(), binding_scheme.ty.clone(),
                             crate::affine::ResourceKind::Linear, pattern.span,
                         );
-                    } else if self.type_contains_affine(&scheme.ty) {
+                    } else if self.is_exclusive_owned_component(&scheme.ty)
+                        || self.type_contains_affine(&scheme.ty)
+                    {
+                        // Observing an exclusive handle borrows it. Storing it
+                        // by value consumes the same lexical binding.
                         self.affine_tracker.bind_container(
                             name.name.as_str(),
                             scheme.ty.clone(),

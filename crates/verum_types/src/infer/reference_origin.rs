@@ -666,9 +666,37 @@ impl TypeChecker {
         Ok(moved)
     }
 
-    /// Collect only addresses transferred directly into a constructed value.
-    /// A normal call, a computed result or a previously borrowed handle has
-    /// separate lifetime obligations. None can supply this evidence.
+    /// Retaining a named managed or checked mutable reference transfers
+    /// the handle, not ownership of its referent. A conversion that reads
+    /// through the path is not a transfer of that binding.
+    pub(super) fn move_named_handle(&mut self, value: &Expr) -> crate::Result<()> {
+        let operand = unparen(value);
+        if let Some(name) = lexical_place_root(operand)
+            && !self.deref_adjustments.contains_key(&value.span)
+            && !self.deref_adjustments.contains_key(&operand.span)
+            && let Some(ty) = self.affine_tracker.affine_binding_type(name)
+            && self.is_exclusive_owned_component(ty)
+        {
+            self.check_borrowed_move(&Text::from(name), &ty.clone(), operand.span)?;
+            self.affine_tracker.use_value(name, operand.span)?;
+        }
+        Ok(())
+    }
+
+    fn take_moved_handle_loan(
+        &mut self, name: &str, site: verum_ast::Span,
+    ) -> Option<crate::context::LiteralLoan> {
+        if !self.affine_tracker.transferred_at(name, site) { return None; }
+        let origin = self.ctx.env.record_source(name, true)?;
+        let (target, slot) = self.ctx.env.record_loan_target(origin.binding)?;
+        let field = (!origin.fields.is_empty()).then(|| origin.fields.join("."));
+        let id = self.borrow_tracker.take_held_exclusive_loan(name, &target, slot, field.as_deref())?;
+        Some((origin, id))
+    }
+
+    /// Only a fresh address or a proved transfer from its exact named
+    /// holder can supply an existing loan. Computed results and ordinary
+    /// calls retain their independent lifetime obligations.
     fn embedded_exclusive_loans(&mut self, value: &Expr) -> List<crate::context::LiteralLoan> {
         let mut pending = List::from_single(value);
         let mut acquired = List::new();
@@ -679,7 +707,21 @@ impl TypeChecker {
                     pending.extend(parts.iter());
                 }
                 ExprKind::Record { fields, .. } => {
-                    pending.extend(fields.iter().filter_map(|field| field.value.as_ref()));
+                    for field in fields {
+                        let (name, site) = if let Some(expr) = &field.value {
+                            let operand = unparen(expr);
+                            let Some(name) = lexical_place_root(operand) else {
+                                pending.push(expr);
+                                continue;
+                            };
+                            (name, operand.span)
+                        } else {
+                            (field.name.name.as_str(), field.name.span)
+                        };
+                        if let Some(loan) = self.take_moved_handle_loan(name, site) {
+                            acquired.push(loan);
+                        }
+                    }
                 }
                 ExprKind::Call { args, .. } | ExprKind::MethodCall { args, .. }
                     if self.type_registry.constructed_value(value.span).is_some() =>
@@ -963,6 +1005,12 @@ impl TypeChecker {
         holder: &str,
         shared: bool,
     ) -> crate::Result<Option<ReferenceOrigin>> {
+        if !shared && let Some(name) = lexical_place_root(value) {
+            self.move_named_handle(value)?;
+            if let Some((_, id)) = self.take_moved_handle_loan(name, unparen(value).span) {
+                self.borrow_tracker.register_holder(holder, id);
+            }
+        }
         if let Some(origin) = self.reference_result_origin(value) {
             self.check_temporary_binding(std::slice::from_ref(&origin), value.span)?;
             match &unparen(value).kind {

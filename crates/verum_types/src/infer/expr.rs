@@ -1864,6 +1864,9 @@ impl TypeChecker {
                 if field_init.value.is_none() {
                     self.observe_record_shorthand_origins(field_init, expected_field_ty);
                 }
+                if self.is_exclusive_owned_component(&self.unifier.apply(expected_field_ty)) {
+                    self.move_named_handle(value_expr)?;
+                }
                 Ok(())
             }
             // Plain type mismatch → field-scoped diagnostic, then keep going so
@@ -4226,8 +4229,10 @@ impl TypeChecker {
     }
 
     fn use_affine_path(&mut self, name: &str, span: Span) -> Result<()> {
-        if !self.affine_tracker.is_affine_binding(name) { return Ok(()); }
-        if self.in_call_arg_context {
+        let Some(ty) = self.affine_tracker.affine_binding_type(name) else { return Ok(()); };
+        // Dereferences and ordinary call arguments use the referent.
+        // Only a value transfer consumes the exclusive handle itself.
+        if self.in_call_arg_context || self.is_exclusive_owned_component(ty) {
             self.affine_tracker.borrow_value(name, span)
         } else {
             self.affine_tracker.use_value(name, span)
