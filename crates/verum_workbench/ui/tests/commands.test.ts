@@ -37,7 +37,7 @@ test('remapping persists, disable/reset restores defaults, conflicts fail atomic
 });
 test('invalid preferences and reserved shortcuts cannot replace usable bindings', () => {
   const registry = new CommandRegistry(commands), before = registry.serialize();
-  for (const binding of ['S', 'Shift+Enter', 'Mod+Mod+S', 'Mod+Ctrl+S', 'Mod+Alt+S', 'Ctrl+Alt+S', 'Mod+L', 'Mod+W', 'Mod+Shift+R', 'Alt+F4', 'Alt+Space']) assert.throws(() => parseShortcut(binding));
+  for (const binding of ['S', 'Shift+Enter', 'Mod+Mod+S', 'Mod+Ctrl+S', 'Mod+Alt+S', 'Ctrl+Alt+S', 'Mod+L', 'Mod+W', 'Mod+T', 'Mod+Shift+R', 'Alt+F4', 'Alt+Space']) assert.throws(() => parseShortcut(binding));
   for (const raw of ['null', '[]', '{}', '{"version":1,"bindings":{"unknown":"F1"}}', '{"version":1,"bindings":{"run":false}}', '{"version":1,"bindings":{"run":"Mod+S"}}']) {
     assert.throws(() => registry.restore(raw)); assert.equal(registry.serialize(), before);
   }

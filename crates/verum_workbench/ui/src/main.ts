@@ -3379,7 +3379,7 @@ const commandRegistry = new CommandRegistry([
   command('editor.rename', m('Rename symbol'), 'F2', editorAction(renameSymbol), ['editor'], () => currentPath.endsWith('.vr')),
   command('editor.escapeAnalysis', m('Inspect CBGR escape analysis'), 'Alt+Shift+E', editorAction(inspectCbgrEscapeAnalysis), ['editor'], () => currentPath.endsWith('.vr')),
   command('editor.inferRefinement', m('Infer refinement at cursor'), '', editorAction(inferRefinementAtCursor), ['editor'], () => currentPath.endsWith('.vr')),
-  command('workspace.symbols', m('Go to symbol in workspace'), 'Mod+T', showWorkspaceSymbols),
+  command('workspace.symbols', m('Go to symbol in workspace'), 'Alt+Shift+O', showWorkspaceSymbols),
   command('workspace.grep', m('Search text in workspace'), 'Mod+Shift+F', grepWorkspace),
   command('workspace.mkdir', m('New folder'), '', createFolder),
   command('workspace.rename', m('Rename current file'), '', renameCurrentFile, everywhere, () => savedHash !== null),
