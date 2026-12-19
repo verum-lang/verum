@@ -731,49 +731,59 @@ implement TcpStream {
     }
 }
 
+fn tcp_read_staged(fd: FileDesc, @noescape buf: &mut [Byte], count: Int) -> Result<Int, IoError> {
+    // Logical byte slices may use interpreter Value slots. Receive into
+    // packed storage and copy back only the bytes initialized by the OS.
+    let mut packed: [Byte; 4096] = [0_u8; 4096];
+    @cfg(any(target_os = "linux", target_os = "windows"))
+    let result = recv(fd, &mut packed[..count], MSG_NOSIGNAL);
+    @cfg(target_os = "macos")
+    let result = sys_recv(fd, &mut packed[..count], 0);
+    match result {
+        Result.Ok(n) => {
+            if n < 0 || n > count { return Result.Err(IoError.Other("invalid socket read count")); }
+            let mut index = 0;
+            while index < n { buf[index] = packed[index]; index = index + 1; }
+            Result.Ok(n)
+        },
+        Result.Err(error) => Result.Err(IoError.from_os(error)),
+    }
+}
+
+fn tcp_write_staged(fd: FileDesc, @noescape buf: &[Byte], count: Int) -> Result<Int, IoError> {
+    // The socket ABI consumes contiguous bytes, independent of the
+    // language container's storage. Write permits a bounded short result.
+    let mut packed: [Byte; 4096] = [0_u8; 4096];
+    let mut index = 0;
+    while index < count { packed[index] = buf[index]; index = index + 1; }
+    @cfg(any(target_os = "linux", target_os = "windows"))
+    let result = send(fd, &packed[..count], MSG_NOSIGNAL);
+    @cfg(target_os = "macos")
+    let result = sys_send(fd, &packed[..count], 0);
+    match result {
+        Result.Ok(n) => {
+            if n < 0 || n > count { return Result.Err(IoError.Other("invalid socket write count")); }
+            Result.Ok(n)
+        },
+        Result.Err(error) => Result.Err(IoError.from_os(error)),
+    }
+}
+
 implement Read for TcpStream {
     fn read(&mut self, buf: &mut [Byte]) -> Result<Int, IoError> {
-        if buf.len() == 0 { return Result.Ok(0); }
-        // Logical byte slices may use interpreter Value slots. Receive into
-        // packed storage and copy back only the bytes initialized by the OS.
-        let mut packed: [Byte; 4096] = [0_u8; 4096];
-        let count = if buf.len() < 4096 { buf.len() } else { 4096 };
-        @cfg(any(target_os = "linux", target_os = "windows"))
-        let result = recv(self.fd, &mut packed[..count], MSG_NOSIGNAL);
-        @cfg(target_os = "macos")
-        let result = sys_recv(self.fd, &mut packed[..count], 0);
-        match result {
-            Result.Ok(n) => {
-                if n < 0 || n > count { return Result.Err(IoError.Other("invalid socket read count")); }
-                let mut index = 0;
-                while index < n { buf[index] = packed[index]; index = index + 1; }
-                Result.Ok(n)
-            },
-            Result.Err(error) => Result.Err(IoError.from_os(error)),
-        }
+        let len = buf.len();
+        if len == 0 { return Result.Ok(0); }
+        let count = if len < 4096 { len } else { 4096 };
+        tcp_read_staged(self.fd, buf, count)
     }
 }
 
 implement Write for TcpStream {
     fn write(&mut self, buf: &[Byte]) -> Result<Int, IoError> {
-        if buf.len() == 0 { return Result.Ok(0); }
-        // The socket ABI consumes contiguous bytes, independent of the
-        // language container's storage. Write permits a bounded short result.
-        let mut packed: [Byte; 4096] = [0_u8; 4096];
-        let count = if buf.len() < 4096 { buf.len() } else { 4096 };
-        let mut index = 0;
-        while index < count { packed[index] = buf[index]; index = index + 1; }
-        @cfg(any(target_os = "linux", target_os = "windows"))
-        let result = send(self.fd, &packed[..count], MSG_NOSIGNAL);
-        @cfg(target_os = "macos")
-        let result = sys_send(self.fd, &packed[..count], 0);
-        match result {
-            Result.Ok(n) => {
-                if n < 0 || n > count { return Result.Err(IoError.Other("invalid socket write count")); }
-                Result.Ok(n)
-            },
-            Result.Err(error) => Result.Err(IoError.from_os(error)),
-        }
+        let len = buf.len();
+        if len == 0 { return Result.Ok(0); }
+        let count = if len < 4096 { len } else { 4096 };
+        tcp_write_staged(self.fd, buf, count)
     }
 
     fn flush(&mut self) -> Result<(), IoError> {

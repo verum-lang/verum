@@ -47,6 +47,37 @@ public const DEFAULT_BUF_CAPACITY: Int = 8192;
 /// Minimum buffer capacity
 public const MIN_BUF_CAPACITY: Int = 64;
 
+// Packed byte-staging helpers kept separate from `List<Byte>` methods so every
+// generic container operand inside the loop is a stable slice parameter for
+// Tier-1 AOT storage verification (T5588). Length is passed explicitly so `src`
+// / `dst` are never moved into a `Slice.len` call, and `match` avoids `AS_VAR`.
+fn read_staged_into<R: Read>(inner: &mut R, @noescape dst: &mut [Byte], want: Int) -> IoResult<Int> {
+    let mut stage: [Byte; 8192] = [0_u8; 8192];
+    let limit = if want < 8192 { want } else { 8192 };
+    match inner.read(&mut stage[0..limit]) {
+        Result.Ok(bytes_read) => {
+            let mut i = 0;
+            while i < bytes_read {
+                dst[i] = stage[i];
+                i = i + 1;
+            }
+            Result.Ok(bytes_read)
+        }
+        Result.Err(e) => Result.Err(e),
+    }
+}
+
+fn write_staged_chunk<W: Write>(@noescape inner: &mut W, @noescape src: &[Byte], chunk: Int) -> IoResult<Int> {
+    let mut stage: [Byte; 8192] = [0_u8; 8192];
+    let limit = if chunk < 8192 { chunk } else { 8192 };
+    let mut i = 0;
+    while i < limit {
+        stage[i] = src[i];
+        i = i + 1;
+    }
+    inner.write(&stage[0..limit])
+}
+
 // =============================================================================
 // BufReader - Buffered Reader
 // =============================================================================
@@ -158,14 +189,8 @@ implement<R: Read> BufReader<R> {
             // The staging buffer is fixed-size, so a fill reads at most
             // STAGE_CAPACITY bytes regardless of the requested capacity;
             // callers loop, which they already do.
-            let mut stage: [Byte; 8192] = [0 as Byte; 8192];
             let want = if self.buf.len() < 8192 { self.buf.len() } else { 8192 };
-            let bytes_read = self.inner.read(&mut stage[0..want])?;
-            let mut i = 0;
-            while i < bytes_read {
-                self.buf[i] = stage[i];
-                i = i + 1;
-            }
+            let bytes_read = read_staged_into(&mut self.inner, &mut self.buf[..], want)?;
             self.filled = bytes_read;
             Result.Ok(bytes_read)
         } else {
@@ -507,19 +532,13 @@ implement<W: Write> BufWriter<W> {
         // states it as a rule: a buffer destined for a C `void*` must be
         // a packed `[Byte; N]`, handed over as a subslice.
         //
-        // Fixed-size staging, so a flush writes at most STAGE bytes per
-        // pass and the loop runs again for the rest.
+        // Fixed-size staging via `write_staged_chunk` so packed-array storage
+        // stays separated from `self.buf: List<Byte>` for Tier-1 AOT (T5588).
         let mut written = 0;
         while written < self.buf.len() {
-            let mut stage: [Byte; 8192] = [0 as Byte; 8192];
             let remaining = self.buf.len() - written;
             let chunk = if remaining < 8192 { remaining } else { 8192 };
-            let mut i = 0;
-            while i < chunk {
-                stage[i] = self.buf[written + i];
-                i = i + 1;
-            }
-            match self.inner.write(&stage[0..chunk]) {
+            match write_staged_chunk(&mut self.inner, &self.buf[written..written + chunk], chunk) {
                 Result.Ok(n) => {
                     if n <= 0 || n > chunk {
                         self.discard_written(written);
