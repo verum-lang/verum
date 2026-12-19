@@ -316,7 +316,7 @@ fn serialize_unix_addr(path: &Text, addr: &mut [Byte; 110]) -> Result<Int, UnixE
 
 /// A Unix-domain stream socket (SOCK_STREAM). Byte-stream IPC with
 /// reliable, in-order delivery.
-public type UnixStream is {
+public type affine UnixStream is {
     fd: FileDesc,
     // Peer path captured at connect/accept-time for display/debugging.
     // Maybe.None for socketpair(2)-constructed streams.
@@ -413,21 +413,40 @@ public type ShutdownKind is
 
 implement Read for UnixStream {
     fn read(&mut self, buf: &mut [Byte]) -> Result<Int, IoError> {
+        if buf.len() == 0 { return Result.Ok(0); }
+        let count = if buf.len() < 4096 { buf.len() } else { 4096 };
+        let mut packed: [Byte; 4096] = [0_u8; 4096];
         @cfg(any(target_os = "linux", target_os = "windows"))
-        let r = recv(self.fd, buf, MSG_NOSIGNAL).map_err(|e| IoError.from_os(e));
+        let result = recv(self.fd, &mut packed[..count], MSG_NOSIGNAL);
         @cfg(target_os = "macos")
-        let r = sys_recv(self.fd, buf, 0).map_err(|e| IoError.from_os(e));
-        r
+        let result = sys_recv(self.fd, &mut packed[..count], 0);
+        match result {
+            Result.Ok(n) => {
+                if n < 0 || n > count { return Result.Err(IoError.Other("invalid unix socket read count")); }
+                let mut i = 0;
+                while i < n { buf[i] = packed[i]; i = i + 1; }
+                Result.Ok(n)
+            },
+            Result.Err(e) => Result.Err(IoError.from_os(e)),
+        }
     }
 }
 
 implement Write for UnixStream {
     fn write(&mut self, buf: &[Byte]) -> Result<Int, IoError> {
+        if buf.len() == 0 { return Result.Ok(0); }
+        let count = if buf.len() < 4096 { buf.len() } else { 4096 };
+        let mut packed: [Byte; 4096] = [0_u8; 4096];
+        let mut i = 0;
+        while i < count { packed[i] = buf[i]; i = i + 1; }
         @cfg(any(target_os = "linux", target_os = "windows"))
-        let r = send(self.fd, buf, MSG_NOSIGNAL).map_err(|e| IoError.from_os(e));
+        let result = send(self.fd, &packed[..count], MSG_NOSIGNAL);
         @cfg(target_os = "macos")
-        let r = sys_send(self.fd, buf, 0).map_err(|e| IoError.from_os(e));
-        r
+        let result = sys_send(self.fd, &packed[..count], 0);
+        match result {
+            Result.Ok(n) => Result.Ok(n),
+            Result.Err(e) => Result.Err(IoError.from_os(e)),
+        }
     }
 
     fn flush(&mut self) -> Result<(), IoError> {

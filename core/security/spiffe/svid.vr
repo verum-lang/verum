@@ -79,6 +79,24 @@ public type JwtSvid is {
 }
 
 implement JwtSvid {
+    public fn new(
+        id: SpiffeId,
+        audiences: List<Text>,
+        token: Text,
+        expires_at: Instant,
+        issued_at: Maybe<Instant>,
+        extra_claims: Text,
+    ) -> JwtSvid {
+        JwtSvid {
+            id: id,
+            audiences: audiences,
+            token: token,
+            expires_at: expires_at,
+            issued_at: issued_at,
+            extra_claims: extra_claims,
+        }
+    }
+
     public fn id(&self) -> &SpiffeId { &self.id }
     public fn token(&self) -> &Text { &self.token }
     public fn audiences(&self) -> &List<Text> { &self.audiences }
@@ -201,14 +219,32 @@ implement JwtBundleSet {
 // =============================================================================
 
 public type X509SvidResponse is {
-    svids: List<X509Svid>,
-    bundles: X509BundleSet,
+    public svids: List<X509Svid>,
+    public bundles: X509BundleSet,
+}
+
+implement X509SvidResponse {
+    public fn new(svids: List<X509Svid>, bundles: X509BundleSet) -> X509SvidResponse {
+        X509SvidResponse { svids: svids, bundles: bundles }
+    }
 }
 
 public type JwtSvidResponse is {
-    svids: List<JwtSvid>,
+    public svids: List<JwtSvid>,
+}
+
+implement JwtSvidResponse {
+    public fn new(svids: List<JwtSvid>) -> JwtSvidResponse {
+        JwtSvidResponse { svids: svids }
+    }
 }
 
 public type JwtBundlesResponse is {
-    bundles: JwtBundleSet,
+    public bundles: JwtBundleSet,
+}
+
+implement JwtBundlesResponse {
+    public fn new(bundles: JwtBundleSet) -> JwtBundlesResponse {
+        JwtBundlesResponse { bundles: bundles }
+    }
 }

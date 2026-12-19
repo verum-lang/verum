@@ -112,17 +112,6 @@ verum.quic.stream_read
 verum.quic.stream_reset
 verum.quic.stream_stop_sending
 verum.quic.stream_write
-verum.spiffe.fetch_jwt_svid
-verum.spiffe.fetch_x509_svid
-verum.spiffe.jwt_bundles_stream
-verum.spiffe.jwt_bundles_stream_next
-verum.spiffe.jwt_bundles_stream_poll
-verum.spiffe.validate_jwt_svid
-verum.spiffe.workload_api_close
-verum.spiffe.workload_api_connect
-verum.spiffe.x509_svid_stream
-verum.spiffe.x509_svid_stream_next
-verum.spiffe.x509_svid_stream_poll
 verum.vbc.emit_arith_extended
 verum.vbc.emit_raw
 verum.vbc.emit_tensor_extended

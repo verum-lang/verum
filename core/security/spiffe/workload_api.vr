@@ -1,24 +1,21 @@
 // =============================================================================
-// security/spiffe/workload_api.vr — SPIFFE Workload API client
+// security/spiffe/workload_api.vr — SPIFFE Workload API client (pure Verum)
 // =============================================================================
 // Talks to spire-agent / spire-server over the local Unix-domain socket
 // specified by SPIFFE_ENDPOINT_SOCKET (or the SPIFFE default path).
-// Transport is gRPC over HTTP/2 — we use core.net.http2 + core.protobuf
-// under the hood. Request/response messages follow the SPIFFE Workload
-// API proto3 definitions (SpiffeWorkloadAPI service).
+// Transport is gRPC over HTTP/2 — implemented directly in pure Verum using
+// core.net.unix + core.net.http2 + core.protobuf.wire + core.security.x509.
 //
-
 // Protocol:
-//  UDS path : env SPIFFE_ENDPOINT_SOCKET, or /tmp/spire-agent/public/api.sock
-//  Scheme : gRPC (HTTP/2)
-//  Required : "workload.spiffe.io: true" header on every request
+//   UDS path : env SPIFFE_ENDPOINT_SOCKET, or /tmp/spire-agent/public/api.sock
+//   Scheme   : gRPC (HTTP/2 cleartext over AF_UNIX)
+//   Required : "workload.spiffe.io: true" header on every request
 //
-
 // Methods:
-//  /SpiffeWorkloadAPI/FetchX509SVID — streaming X.509-SVID updates
-//  /SpiffeWorkloadAPI/FetchJWTSVID — unary signed JWT
-//  /SpiffeWorkloadAPI/FetchJWTBundles — streaming JWKS updates
-//  /SpiffeWorkloadAPI/ValidateJWTSVID — unary JWT verification
+//   /SpiffeWorkloadAPI/FetchX509SVID   — server-streaming X.509-SVID updates
+//   /SpiffeWorkloadAPI/FetchJWTSVID    — unary signed JWT
+//   /SpiffeWorkloadAPI/FetchJWTBundles — server-streaming JWKS updates
+//   /SpiffeWorkloadAPI/ValidateJWTSVID — unary JWT verification
 // =============================================================================
 
 @arch_module(
@@ -28,19 +25,43 @@
 )
 module core.security.spiffe.workload_api;
 
-mount core.net.unix.{UnixStream, UnixError};
-mount core.async.cancellation.{CancellationToken, CancellationError};
+mount core.base.env;
+mount core.base.memory.{Shared};
+mount core.collections.list.{List};
+mount core.collections.map.{Map};
+mount core.encoding.base64.{decode_url as b64url_decode};
+mount core.encoding.der.{DerReader};
+mount core.encoding.json.{JsonValue, parse as json_parse, stringify as json_stringify};
+mount core.io.{Read, Write};
+mount core.net.unix.{UnixStream, UnixError, ShutdownKind};
+mount core.net.http2.{
+    PREFACE, FrameHeader, FrameType, FrameFlags, Http2Frame,
+    FRAME_HEADER_SIZE, ErrorCode, HpackEncoder, HpackDecoder, HeaderField,
+};
+mount core.protobuf.wire.{
+    WireType, ProtobufCursor, write_tag, write_string,
+};
+mount core.security.x509.credential.{Certificate, PrivateKey};
+mount core.security.x509.certificate.{parse_certificate};
+mount core.sync.mutex.{Mutex};
+mount core.time.duration.{Duration};
+mount core.time.instant.{Instant};
+mount core.time.system_time.{SystemTime};
+mount core.async.cancellation.{CancellationToken};
 mount core.async.stream.{Stream};
 mount core.async.async_iterator.{AsyncIterator};
 mount core.async.poll.{Poll};
 mount core.async.waker.{Context};
-mount core.base.env;
 mount core.security.spiffe.id.{SpiffeId, SpiffeIdError};
 mount core.security.spiffe.svid.{
     X509Svid, JwtSvid, X509Bundle, JwtBundle,
     X509BundleSet, JwtBundleSet,
     X509SvidResponse, JwtSvidResponse, JwtBundlesResponse,
 };
+
+const SPIFFE_MAX_FRAME_SIZE: Int = 16 * 1024 * 1024;
+const SPIFFE_MAX_GRPC_MSG_SIZE: Int = 32 * 1024 * 1024;
+const SPIFFE_INITIAL_WINDOW_BUMP: UInt32 = 4 * 1024 * 1024;
 
 // =============================================================================
 // Errors
@@ -50,7 +71,7 @@ public type WorkloadApiError is
     | NoEndpointConfigured
     | ConnectFailed(UnixError)
     | HandshakeFailed(Text)
-    | RpcError { code: Int, message: Text }
+    | RpcError { public code: Int, public message: Text }
     | ResponseMalformed(Text)
     | SvidParseError(SpiffeIdError)
     | NoIdentityAvailable
@@ -133,12 +154,988 @@ public fn endpoint_socket() -> Result<Text, WorkloadApiError> {
 }
 
 // =============================================================================
+// Internal HTTP/2 + gRPC over AF_UNIX transport
+// =============================================================================
+
+type H2UdsSession is {
+    stream: UnixStream,
+    hpack_enc: HpackEncoder,
+    hpack_dec: HpackDecoder,
+    next_stream_id: UInt32,
+    closed: Bool,
+};
+
+type GrpcStreamState is {
+    stream_id: UInt32,
+    rx_buf: List<Byte>,
+    end_stream: Bool,
+    grpc_status: Maybe<Int>,
+    grpc_message: Text,
+};
+
+fn unix_write_all(sock: &mut UnixStream, data: &[Byte]) -> Result<(), WorkloadApiError> {
+    let mut off: Int = 0;
+    while off < data.len() {
+        match sock.write(&data[off..data.len()]) {
+            Result.Ok(n) => {
+                if n <= 0 {
+                    return Result.Err(WorkloadApiError.Closed);
+                }
+                off = off + n;
+            },
+            Result.Err(e) => {
+                return Result.Err(WorkloadApiError.HandshakeFailed(f"socket write failed: {e}"));
+            },
+        }
+    }
+    Result.Ok(())
+}
+
+fn unix_read_exact(sock: &mut UnixStream, len: Int) -> Result<List<Byte>, WorkloadApiError> {
+    let mut out: List<Byte> = List.with_capacity(len);
+    let mut chunk: [Byte; 4096] = [0; 4096];
+    while out.len() < len {
+        let rem = len - out.len();
+        let want = if rem < 4096 { rem } else { 4096 };
+        match sock.read(&mut chunk[0..want]) {
+            Result.Ok(n) => {
+                if n <= 0 {
+                    return Result.Err(WorkloadApiError.Closed);
+                }
+                let mut i: Int = 0;
+                while i < n {
+                    out.push(chunk[i]);
+                    i = i + 1;
+                }
+            },
+            Result.Err(e) => {
+                return Result.Err(WorkloadApiError.ResponseMalformed(f"socket read failed: {e}"));
+            },
+        }
+    }
+    Result.Ok(out)
+}
+
+implement H2UdsSession {
+    fn connect(socket_path: &Text) -> Result<H2UdsSession, WorkloadApiError> {
+        let mut sock = match UnixStream.connect(socket_path) {
+            Result.Ok(s) => s,
+            Result.Err(e) => return Result.Err(WorkloadApiError.ConnectFailed(e)),
+        };
+
+        // Send HTTP/2 client connection preface + initial SETTINGS frame.
+        let mut init_bytes: List<Byte> = List.with_capacity(64);
+        let mut p_idx: Int = 0;
+        while p_idx < 24 {
+            init_bytes.push(PREFACE[p_idx]);
+            p_idx = p_idx + 1;
+        }
+        let mut client_settings: List<(UInt16, UInt32)> = List.new();
+        // SETTINGS_ENABLE_PUSH (0x2) = 0, SETTINGS_INITIAL_WINDOW_SIZE (0x4) = 4 MiB
+        client_settings.push((2_u16, 0_u32));
+        client_settings.push((4_u16, SPIFFE_INITIAL_WINDOW_BUMP));
+        let settings_frame = Http2Frame.SettingsFrame {
+            ack: false,
+            params: client_settings,
+        };
+        if let Result.Err(e) = settings_frame.encode(&mut init_bytes) {
+            return Result.Err(WorkloadApiError.HandshakeFailed(f"failed to encode SETTINGS: {e}"));
+        }
+        // Connection-level WINDOW_UPDATE so large SVID chains never block.
+        let wu_frame = Http2Frame.WindowUpdateFrame {
+            stream_id: 0_u32,
+            window_size_increment: SPIFFE_INITIAL_WINDOW_BUMP,
+        };
+        if let Result.Err(e) = wu_frame.encode(&mut init_bytes) {
+            return Result.Err(WorkloadApiError.HandshakeFailed(f"failed to encode WINDOW_UPDATE: {e}"));
+        }
+        unix_write_all(&mut sock, init_bytes.as_slice())?;
+
+        let mut sess = H2UdsSession {
+            stream: sock,
+            hpack_enc: HpackEncoder.new(),
+            hpack_dec: HpackDecoder.new(),
+            next_stream_id: 1_u32,
+            closed: false,
+        };
+
+        // Wait for server's initial SETTINGS frame and acknowledge it.
+        let mut got_server_settings = false;
+        let mut guard_frames: Int = 0;
+        while !got_server_settings && guard_frames < 32 {
+            guard_frames = guard_frames + 1;
+            let frame = sess.read_frame()?;
+            match frame {
+                Http2Frame.SettingsFrame { ack, params: _ } => {
+                    if !ack {
+                        sess.send_settings_ack()?;
+                        got_server_settings = true;
+                    }
+                },
+                Http2Frame.WindowUpdateFrame { stream_id: _, window_size_increment: _ } => {},
+                Http2Frame.PingFrame { ack, opaque_data } => {
+                    if !ack {
+                        sess.send_ping_ack(opaque_data)?;
+                    }
+                },
+                Http2Frame.GoAwayFrame { last_stream_id: _, error_code, debug_data: _ } => {
+                    return Result.Err(WorkloadApiError.HandshakeFailed(
+                        f"server sent GOAWAY during handshake (code {error_code.value()})",
+                    ));
+                },
+                _ => {},
+            }
+        }
+        if !got_server_settings {
+            return Result.Err(WorkloadApiError.HandshakeFailed("missing server SETTINGS frame"));
+        }
+        Result.Ok(sess)
+    }
+
+    fn send_frame(&mut self, frame: &Http2Frame) -> Result<(), WorkloadApiError> {
+        let mut wire: List<Byte> = List.new();
+        if let Result.Err(e) = frame.encode(&mut wire) {
+            return Result.Err(WorkloadApiError.ResponseMalformed(f"HTTP/2 frame encode: {e}"));
+        }
+        unix_write_all(&mut self.stream, wire.as_slice())
+    }
+
+    fn send_settings_ack(&mut self) -> Result<(), WorkloadApiError> {
+        let ack = Http2Frame.SettingsFrame {
+            ack: true,
+            params: List.new(),
+        };
+        self.send_frame(&ack)
+    }
+
+    fn send_ping_ack(&mut self, opaque_data: [UInt8; 8]) -> Result<(), WorkloadApiError> {
+        let pong = Http2Frame.PingFrame {
+            ack: true,
+            opaque_data: opaque_data,
+        };
+        self.send_frame(&pong)
+    }
+
+    fn send_window_update(&mut self, stream_id: UInt32, inc: UInt32) -> Result<(), WorkloadApiError> {
+        if inc == 0_u32 {
+            return Result.Ok(());
+        }
+        let wu = Http2Frame.WindowUpdateFrame {
+            stream_id: stream_id,
+            window_size_increment: inc,
+        };
+        self.send_frame(&wu)
+    }
+
+    fn send_rst_stream(&mut self, stream_id: UInt32, code: ErrorCode) -> Result<(), WorkloadApiError> {
+        let rst = Http2Frame.RstStreamFrame {
+            stream_id: stream_id,
+            error_code: code,
+        };
+        self.send_frame(&rst)
+    }
+
+    fn read_frame(&mut self) -> Result<Http2Frame, WorkloadApiError> {
+        let hdr_bytes = unix_read_exact(&mut self.stream, FRAME_HEADER_SIZE)?;
+        let header = match FrameHeader.decode(hdr_bytes.as_slice()) {
+            Result.Ok(h) => h,
+            Result.Err(e) => {
+                return Result.Err(WorkloadApiError.ResponseMalformed(f"invalid HTTP/2 frame header: {e}"));
+            },
+        };
+        let payload_len = header.payload_length();
+        if payload_len > SPIFFE_MAX_FRAME_SIZE {
+            return Result.Err(WorkloadApiError.ResponseMalformed(
+                f"HTTP/2 frame payload exceeds cap ({payload_len} bytes)",
+            ));
+        }
+        let payload: List<Byte> = if payload_len > 0 {
+            unix_read_exact(&mut self.stream, payload_len)?
+        } else {
+            List.new()
+        };
+        match Http2Frame.decode_payload(&header, payload.as_slice()) {
+            Result.Ok(f) => Result.Ok(f),
+            Result.Err(e) => Result.Err(WorkloadApiError.ResponseMalformed(f"invalid HTTP/2 frame: {e}")),
+        }
+    }
+
+    fn open_grpc_stream(&mut self, path: &Text, req_proto: &[Byte]) -> Result<GrpcStreamState, WorkloadApiError> {
+        if self.closed {
+            return Result.Err(WorkloadApiError.Closed);
+        }
+        let sid = self.next_stream_id;
+        self.next_stream_id = self.next_stream_id + 2_u32;
+
+        let mut headers: List<HeaderField> = List.new();
+        headers.push(HeaderField.new(":method".to_text(), "POST".to_text()));
+        headers.push(HeaderField.new(":scheme".to_text(), "http".to_text()));
+        headers.push(HeaderField.new(":path".to_text(), path.clone()));
+        headers.push(HeaderField.new(":authority".to_text(), "localhost".to_text()));
+        headers.push(HeaderField.new("content-type".to_text(), "application/grpc".to_text()));
+        headers.push(HeaderField.new("te".to_text(), "trailers".to_text()));
+        headers.push(HeaderField.new("workload.spiffe.io".to_text(), "true".to_text()));
+
+        let mut hdr_block: List<Byte> = List.new();
+        self.hpack_enc.encode(&headers, &mut hdr_block);
+
+        let hdr_frame = Http2Frame.HeadersFrame {
+            stream_id: sid,
+            block_fragment: hdr_block,
+            pad_length: 0_u8,
+            priority: Maybe.None,
+            end_stream: false,
+            end_headers: true,
+        };
+        self.send_frame(&hdr_frame)?;
+
+        // Encode length-prefixed gRPC message: 1 byte compressed (0) + 4 byte BE length + payload.
+        let msg_len = req_proto.len();
+        let mut grpc_payload: List<Byte> = List.with_capacity(5 + msg_len);
+        grpc_payload.push(0_u8);
+        grpc_payload.push(((msg_len >> 24) & 0xFF) as Byte);
+        grpc_payload.push(((msg_len >> 16) & 0xFF) as Byte);
+        grpc_payload.push(((msg_len >> 8) & 0xFF) as Byte);
+        grpc_payload.push((msg_len & 0xFF) as Byte);
+        grpc_payload.extend_from_slice(req_proto);
+
+        // Send DATA frame(s) up to 16384 bytes per frame; END_STREAM on final chunk.
+        let chunk_cap: Int = 16384;
+        let mut sent: Int = 0;
+        while sent < grpc_payload.len() {
+            let rem = grpc_payload.len() - sent;
+            let take = if rem > chunk_cap { chunk_cap } else { rem };
+            let mut slice_buf: List<Byte> = List.with_capacity(take);
+            slice_buf.extend_from_slice(&grpc_payload.as_slice()[sent..sent + take]);
+            let is_last = (sent + take) >= grpc_payload.len();
+            let data_frame = Http2Frame.DataFrame {
+                stream_id: sid,
+                data: slice_buf,
+                pad_length: 0_u8,
+                end_stream: is_last,
+            };
+            self.send_frame(&data_frame)?;
+            sent = sent + take;
+        }
+
+        Result.Ok(GrpcStreamState {
+            stream_id: sid,
+            rx_buf: List.new(),
+            end_stream: false,
+            grpc_status: Maybe.None,
+            grpc_message: "".to_text(),
+        })
+    }
+
+    fn apply_headers(
+        &mut self,
+        state: &mut GrpcStreamState,
+        block: &[Byte],
+    ) -> Result<(), WorkloadApiError> {
+        let decoded = match self.hpack_dec.decode(block) {
+            Result.Ok(h) => h,
+            Result.Err(e) => {
+                return Result.Err(WorkloadApiError.ResponseMalformed(f"HPACK decode failed: {e}"));
+            },
+        };
+        let mut i: Int = 0;
+        while i < decoded.len() {
+            let name = decoded[i].name();
+            let value = decoded[i].value();
+            if *name == ":status" && *value != "200" {
+                return Result.Err(WorkloadApiError.RpcError {
+                    code: 13,
+                    message: f"unexpected HTTP/2 status {value}",
+                });
+            }
+            if *name == "grpc-status" {
+                let code = parse_decimal_int(value);
+                state.grpc_status = Maybe.Some(code);
+            } else if *name == "grpc-message" {
+                state.grpc_message = percent_decode(value);
+            }
+            i = i + 1;
+        }
+        Result.Ok(())
+    }
+
+    /// Read the next complete length-prefixed gRPC message on `state`.
+    /// Returns `Ok(Some(proto_bytes))` on a message, `Ok(None)` on clean END_STREAM
+    /// with grpc-status 0, or `Err(RpcError { .. })` on non-zero grpc-status.
+    fn next_grpc_message(
+        &mut self,
+        state: &mut GrpcStreamState,
+    ) -> Result<Maybe<List<Byte>>, WorkloadApiError> {
+        loop {
+            // Check if a complete gRPC message is already buffered.
+            if state.rx_buf.len() >= 5 {
+                let compressed = state.rx_buf[0];
+                if compressed != 0_u8 {
+                    return Result.Err(WorkloadApiError.ResponseMalformed(
+                        "compressed gRPC frames are not supported by SPIFFE Workload API",
+                    ));
+                }
+                let msg_len: Int =
+                    ((state.rx_buf[1] as Int) << 24)
+                    | ((state.rx_buf[2] as Int) << 16)
+                    | ((state.rx_buf[3] as Int) << 8)
+                    | (state.rx_buf[4] as Int);
+                if msg_len < 0 || msg_len > SPIFFE_MAX_GRPC_MSG_SIZE {
+                    return Result.Err(WorkloadApiError.ResponseMalformed(
+                        f"gRPC message length {msg_len} exceeds limit",
+                    ));
+                }
+                if state.rx_buf.len() >= 5 + msg_len {
+                    let mut msg: List<Byte> = List.with_capacity(msg_len);
+                    msg.extend_from_slice(&state.rx_buf.as_slice()[5..5 + msg_len]);
+                    let mut rest: List<Byte> = List.with_capacity(state.rx_buf.len() - (5 + msg_len));
+                    rest.extend_from_slice(&state.rx_buf.as_slice()[5 + msg_len..state.rx_buf.len()]);
+                    state.rx_buf = rest;
+                    return Result.Ok(Maybe.Some(msg));
+                }
+            }
+
+            if state.end_stream {
+                if let Maybe.Some(code) = state.grpc_status {
+                    if code != 0 {
+                        return Result.Err(WorkloadApiError.RpcError {
+                            code: code,
+                            message: state.grpc_message.clone(),
+                        });
+                    }
+                }
+                if !state.rx_buf.is_empty() {
+                    return Result.Err(WorkloadApiError.ResponseMalformed(
+                        "truncated gRPC message before END_STREAM",
+                    ));
+                }
+                return Result.Ok(Maybe.None);
+            }
+
+            let frame = self.read_frame()?;
+            match frame {
+                Http2Frame.SettingsFrame { ack, params: _ } => {
+                    if !ack {
+                        self.send_settings_ack()?;
+                    }
+                },
+                Http2Frame.PingFrame { ack, opaque_data } => {
+                    if !ack {
+                        self.send_ping_ack(opaque_data)?;
+                    }
+                },
+                Http2Frame.WindowUpdateFrame { stream_id: _, window_size_increment: _ } => {},
+                Http2Frame.GoAwayFrame { last_stream_id: _, error_code, debug_data: _ } => {
+                    self.closed = true;
+                    if error_code.value() == 0_u32 {
+                        return Result.Err(WorkloadApiError.Closed);
+                    }
+                    return Result.Err(WorkloadApiError.RpcError {
+                        code: 14,
+                        message: f"peer sent GOAWAY (HTTP/2 code {error_code.value()})",
+                    });
+                },
+                Http2Frame.RstStreamFrame { stream_id, error_code } => {
+                    if stream_id == state.stream_id {
+                        state.end_stream = true;
+                        return Result.Err(WorkloadApiError.RpcError {
+                            code: 13,
+                            message: f"stream reset by peer (HTTP/2 code {error_code.value()})",
+                        });
+                    }
+                },
+                Http2Frame.HeadersFrame {
+                    stream_id,
+                    block_fragment,
+                    pad_length: _,
+                    priority: _,
+                    end_stream,
+                    end_headers,
+                } => {
+                    let mut full_block = block_fragment;
+                    let mut done_headers = end_headers;
+                    while !done_headers {
+                        let cont = self.read_frame()?;
+                        match cont {
+                            Http2Frame.ContinuationFrame {
+                                stream_id: csid,
+                                block_fragment: cfrag,
+                                end_headers: cend,
+                            } => {
+                                if csid != stream_id {
+                                    return Result.Err(WorkloadApiError.ResponseMalformed(
+                                        "CONTINUATION stream mismatch",
+                                    ));
+                                }
+                                full_block.extend_from_slice(cfrag.as_slice());
+                                done_headers = cend;
+                            },
+                            _ => {
+                                return Result.Err(WorkloadApiError.ResponseMalformed(
+                                    "expected CONTINUATION frame",
+                                ));
+                            },
+                        }
+                    }
+                    if stream_id == state.stream_id {
+                        self.apply_headers(state, full_block.as_slice())?;
+                        if end_stream {
+                            state.end_stream = true;
+                        }
+                    } else {
+                        // Still decode to keep HPACK dynamic table synchronized.
+                        let _ = self.hpack_dec.decode(full_block.as_slice());
+                    }
+                },
+                Http2Frame.DataFrame { stream_id, data, pad_length: _, end_stream } => {
+                    let dlen = data.len();
+                    if dlen > 0 {
+                        let inc = dlen as UInt32;
+                        let _ = self.send_window_update(0_u32, inc);
+                        let _ = self.send_window_update(stream_id, inc);
+                    }
+                    if stream_id == state.stream_id {
+                        state.rx_buf.extend_from_slice(data.as_slice());
+                        if end_stream {
+                            state.end_stream = true;
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+
+    fn do_fetch_x509_svid(&mut self) -> Result<X509SvidResponse, WorkloadApiError> {
+        let path: Text = "/SpiffeWorkloadAPI/FetchX509SVID".to_text();
+        let empty_req: List<Byte> = List.new();
+        let mut st = self.open_grpc_stream(&path, empty_req.as_slice())?;
+        let msg_opt = self.next_grpc_message(&mut st)?;
+        if !st.end_stream {
+            let _ = self.send_rst_stream(st.stream_id, ErrorCode.new(ErrorCode.CANCEL));
+        }
+        match msg_opt {
+            Maybe.Some(proto_bytes) => decode_x509_svid_response(proto_bytes.as_slice()),
+            Maybe.None => Result.Err(WorkloadApiError.NoIdentityAvailable),
+        }
+    }
+
+    fn do_fetch_jwt_svid(&mut self, req_bytes: &[Byte]) -> Result<JwtSvidResponse, WorkloadApiError> {
+        let path: Text = "/SpiffeWorkloadAPI/FetchJWTSVID".to_text();
+        let mut st = self.open_grpc_stream(&path, req_bytes)?;
+        let msg_opt = self.next_grpc_message(&mut st)?;
+        self.finish_unary_trailers(&mut st)?;
+        match msg_opt {
+            Maybe.Some(proto_bytes) => decode_jwt_svid_response(proto_bytes.as_slice()),
+            Maybe.None => Result.Err(WorkloadApiError.NoIdentityAvailable),
+        }
+    }
+
+    fn do_validate_jwt_svid(
+        &mut self,
+        req_bytes: &[Byte],
+        audience: &Text,
+        token: &Text,
+    ) -> Result<JwtSvid, WorkloadApiError> {
+        let path: Text = "/SpiffeWorkloadAPI/ValidateJWTSVID".to_text();
+        let mut st = self.open_grpc_stream(&path, req_bytes)?;
+        let msg_opt = self.next_grpc_message(&mut st)?;
+        self.finish_unary_trailers(&mut st)?;
+        match msg_opt {
+            Maybe.Some(proto_bytes) => decode_validate_jwt_response(proto_bytes.as_slice(), audience, token),
+            Maybe.None => Result.Err(WorkloadApiError.ResponseMalformed("empty ValidateJWTSVID response")),
+        }
+    }
+
+    fn finish_unary_trailers(&mut self, state: &mut GrpcStreamState) -> Result<(), WorkloadApiError> {
+        let mut guard: Int = 0;
+        while !state.end_stream && guard < 32 {
+            guard = guard + 1;
+            match self.next_grpc_message(state)? {
+                Maybe.Some(_) => {},
+                Maybe.None => return Result.Ok(()),
+            }
+        }
+        if let Maybe.Some(code) = state.grpc_status {
+            if code != 0 {
+                return Result.Err(WorkloadApiError.RpcError {
+                    code: code,
+                    message: state.grpc_message.clone(),
+                });
+            }
+        }
+        Result.Ok(())
+    }
+
+    fn close_session(&mut self) -> Result<(), WorkloadApiError> {
+        if self.closed {
+            return Result.Ok(());
+        }
+        self.closed = true;
+        let goaway = Http2Frame.GoAwayFrame {
+            last_stream_id: 0_u32,
+            error_code: ErrorCode.new(ErrorCode.NO_ERROR),
+            debug_data: List.new(),
+        };
+        let _ = self.send_frame(&goaway);
+        let _ = self.stream.shutdown(ShutdownKind.Both);
+        Result.Ok(())
+    }
+}
+
+// =============================================================================
+// Helpers — time conversion, decimal parsing, percent-decoding, DER & JWT
+// =============================================================================
+
+fn parse_decimal_int(s: &Text) -> Int {
+    let bytes = s.as_bytes();
+    if bytes.len() == 0 {
+        return 0;
+    }
+    let mut neg = false;
+    let mut i: Int = 0;
+    if bytes[0] == b'-' {
+        neg = true;
+        i = 1;
+    }
+    let mut acc: Int = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b >= b'0' && b <= b'9' {
+            acc = acc * 10 + ((b - b'0') as Int);
+        }
+        i = i + 1;
+    }
+    if neg { -acc } else { acc }
+}
+
+fn hex_nibble(b: Byte) -> Int {
+    if b >= b'0' && b <= b'9' {
+        (b - b'0') as Int
+    } else if b >= b'a' && b <= b'f' {
+        (b - b'a') as Int + 10
+    } else if b >= b'A' && b <= b'F' {
+        (b - b'A') as Int + 10
+    } else {
+        -1
+    }
+}
+
+fn percent_decode(s: &Text) -> Text {
+    let bytes = s.as_bytes();
+    let mut out: List<Byte> = List.with_capacity(bytes.len());
+    let mut i: Int = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = hex_nibble(bytes[i + 1]);
+            let lo = hex_nibble(bytes[i + 2]);
+            if hi >= 0 && lo >= 0 {
+                out.push(((hi << 4) | lo) as Byte);
+                i = i + 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i = i + 1;
+    }
+    Text.from_utf8(out.as_slice()).unwrap_or(s.clone())
+}
+
+fn unix_secs_to_instant(epoch_secs: Int) -> Instant {
+    let now_wall = SystemTime.now().duration_since_epoch().as_secs();
+    let now_inst = Instant.now();
+    if epoch_secs >= now_wall {
+        let delta = epoch_secs - now_wall;
+        now_inst.checked_add(Duration.from_secs(delta)).unwrap_or(now_inst)
+    } else {
+        let delta = now_wall - epoch_secs;
+        now_inst.checked_sub(Duration.from_secs(delta)).unwrap_or(Instant.from_nanos(0))
+    }
+}
+
+/// Split concatenated ASN.1 DER certificates (SPIFFE X509SVID wire format)
+/// into a list of `Certificate` values.
+fn split_concatenated_der_certs(data: &[Byte]) -> Result<List<Certificate>, WorkloadApiError> {
+    let mut certs: List<Certificate> = List.new();
+    let mut off: Int = 0;
+    while off < data.len() {
+        let mut r = DerReader.new(&data[off..data.len()]);
+        let span = match r.peek_element_span() {
+            Result.Ok(s) => s,
+            Result.Err(e) => {
+                return Result.Err(WorkloadApiError.ResponseMalformed(
+                    f"invalid DER certificate at offset {off}: {e}",
+                ));
+            },
+        };
+        let (_, _, _, elem_len) = span;
+        if elem_len <= 0 || off + elem_len > data.len() {
+            return Result.Err(WorkloadApiError.ResponseMalformed(
+                "truncated DER certificate in chain",
+            ));
+        }
+        let mut cert_der: List<Byte> = List.with_capacity(elem_len);
+        cert_der.extend_from_slice(&data[off..off + elem_len]);
+        certs.push(Certificate.from_der(cert_der));
+        off = off + elem_len;
+    }
+    Result.Ok(certs)
+}
+
+fn extract_leaf_expiry(chain: &List<Certificate>) -> Instant {
+    if chain.is_empty() {
+        return Instant.now();
+    }
+    match parse_certificate(chain[0].der_bytes()) {
+        Result.Ok(parsed) => {
+            let (_, not_after_unix) = parsed.validity_unix_bounds();
+            unix_secs_to_instant(not_after_unix as Int)
+        },
+        Result.Err(_) => Instant.now(),
+    }
+}
+
+fn json_number_as_int(val: &JsonValue) -> Maybe<Int> {
+    match val {
+        JsonValue.JsonInt(n) => Maybe.Some(*n),
+        JsonValue.JsonFloat(f) => Maybe.Some(*f as Int),
+        _ => Maybe.None,
+    }
+}
+
+fn parse_jwt_svid_from_token(
+    spiffe_id: SpiffeId,
+    token: Text,
+    fallback_audience: Maybe<&Text>,
+    extra_override: Maybe<Text>,
+) -> Result<JwtSvid, WorkloadApiError> {
+    // Compact JWS has 3 dot-separated base64url segments: header.payload.signature
+    let bytes = token.as_bytes();
+    let mut dot1: Int = -1;
+    let mut dot2: Int = -1;
+    let mut idx: Int = 0;
+    while idx < bytes.len() {
+        if bytes[idx] == b'.' {
+            if dot1 < 0 {
+                dot1 = idx;
+            } else if dot2 < 0 {
+                dot2 = idx;
+                break;
+            }
+        }
+        idx = idx + 1;
+    }
+
+    let mut audiences: List<Text> = List.new();
+    let mut expires_at = Instant.now();
+    let mut issued_at: Maybe<Instant> = Maybe.None;
+    let mut extra_claims_map: Map<Text, JsonValue> = Map.new();
+
+    if dot1 >= 0 && dot2 > dot1 + 1 {
+        let payload_b64 = token.slice(dot1 + 1, dot2);
+        if let Result.Ok(payload_bytes) = b64url_decode(&payload_b64) {
+            if let Result.Ok(payload_str) = Text.from_utf8(payload_bytes.as_slice()) {
+                if let Result.Ok(doc) = json_parse(&payload_str) {
+                    if let JsonValue.JsonObject(obj) = doc {
+                        let keys = obj.keys_list();
+                        let mut k: Int = 0;
+                        while k < keys.len() {
+                            let key = &keys[k];
+                            if let Maybe.Some(v) = obj.get(key) {
+                                if *key == "aud" {
+                                    match v {
+                                        JsonValue.JsonString(s) => audiences.push(s.clone()),
+                                        JsonValue.JsonArray(arr) => {
+                                            let mut a: Int = 0;
+                                            while a < arr.len() {
+                                                if let JsonValue.JsonString(s) = &arr[a] {
+                                                    audiences.push(s.clone());
+                                                }
+                                                a = a + 1;
+                                            }
+                                        },
+                                        _ => {},
+                                    }
+                                } else if *key == "exp" {
+                                    if let Maybe.Some(exp_s) = json_number_as_int(v) {
+                                        expires_at = unix_secs_to_instant(exp_s);
+                                    }
+                                } else if *key == "iat" {
+                                    if let Maybe.Some(iat_s) = json_number_as_int(v) {
+                                        issued_at = Maybe.Some(unix_secs_to_instant(iat_s));
+                                    }
+                                } else if *key != "sub" {
+                                    extra_claims_map.insert(key.clone(), v.clone());
+                                }
+                            }
+                            k = k + 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if audiences.is_empty() {
+        if let Maybe.Some(aud) = fallback_audience {
+            audiences.push(aud.clone());
+        }
+    }
+
+    let extra_claims = match extra_override {
+        Maybe.Some(s) => s,
+        Maybe.None => json_stringify(&JsonValue.JsonObject(extra_claims_map)),
+    };
+
+    Result.Ok(JwtSvid.new(
+        spiffe_id,
+        audiences,
+        token.clone(),
+        expires_at,
+        issued_at,
+        extra_claims,
+    ))
+}
+
+// =============================================================================
+// SPIFFE Workload API Proto3 Codecs
+// =============================================================================
+
+fn decode_x509_svid_msg(
+    bytes: &[Byte],
+    bundles: &mut X509BundleSet,
+) -> Result<X509Svid, WorkloadApiError> {
+    let mut cur = ProtobufCursor.new(bytes);
+    let mut spiffe_id_str: Text = "".to_text();
+    let mut svid_der: List<Byte> = List.new();
+    let mut key_der: List<Byte> = List.new();
+    let mut bundle_der: List<Byte> = List.new();
+
+    while !cur.at_end() {
+        let (field_num, wire_type) = match cur.read_tag() {
+            Result.Ok(t) => t,
+            Result.Err(e) => return Result.Err(WorkloadApiError.ResponseMalformed(f"X509SVID tag: {e}")),
+        };
+        if field_num == 1_u32 && wire_type is WireType.LengthDelim {
+            spiffe_id_str = cur.read_string()
+                .map_err(|e| WorkloadApiError.ResponseMalformed(f"X509SVID.spiffe_id: {e}"))?;
+        } else if field_num == 2_u32 && wire_type is WireType.LengthDelim {
+            svid_der = cur.read_bytes()
+                .map_err(|e| WorkloadApiError.ResponseMalformed(f"X509SVID.x509_svid: {e}"))?;
+        } else if field_num == 3_u32 && wire_type is WireType.LengthDelim {
+            key_der = cur.read_bytes()
+                .map_err(|e| WorkloadApiError.ResponseMalformed(f"X509SVID.x509_svid_key: {e}"))?;
+        } else if field_num == 4_u32 && wire_type is WireType.LengthDelim {
+            bundle_der = cur.read_bytes()
+                .map_err(|e| WorkloadApiError.ResponseMalformed(f"X509SVID.bundle: {e}"))?;
+        } else {
+            cur.skip(wire_type)
+                .map_err(|e| WorkloadApiError.ResponseMalformed(f"X509SVID skip: {e}"))?;
+        }
+    }
+
+    let id = match SpiffeId.parse(&spiffe_id_str) {
+        Result.Ok(parsed) => parsed,
+        Result.Err(e) => return Result.Err(WorkloadApiError.SvidParseError(e)),
+    };
+    let cert_chain = split_concatenated_der_certs(svid_der.as_slice())?;
+    if cert_chain.is_empty() {
+        return Result.Err(WorkloadApiError.ResponseMalformed("X509SVID contains empty cert chain"));
+    }
+    let private_key = match PrivateKey.from_pkcs8_der(key_der) {
+        Result.Ok(pk) => pk,
+        Result.Err(e) => return Result.Err(WorkloadApiError.ResponseMalformed(f"X509SVID key: {e}")),
+    };
+    let expires_at = extract_leaf_expiry(&cert_chain);
+
+    if !bundle_der.is_empty() {
+        let cas = split_concatenated_der_certs(bundle_der.as_slice())?;
+        bundles.insert(X509Bundle.new(id.trust_domain().clone(), cas));
+    }
+
+    Result.Ok(X509Svid.new(id, cert_chain, private_key, expires_at))
+}
+
+fn decode_map_string_bytes_entry(bytes: &[Byte]) -> Result<(Text, List<Byte>), WorkloadApiError> {
+    let mut cur = ProtobufCursor.new(bytes);
+    let mut key: Text = "".to_text();
+    let mut val: List<Byte> = List.new();
+    while !cur.at_end() {
+        let (field_num, wire_type) = cur.read_tag()
+            .map_err(|e| WorkloadApiError.ResponseMalformed(f"map entry tag: {e}"))?;
+        if field_num == 1_u32 && wire_type is WireType.LengthDelim {
+            key = cur.read_string()
+                .map_err(|e| WorkloadApiError.ResponseMalformed(f"map entry key: {e}"))?;
+        } else if field_num == 2_u32 && wire_type is WireType.LengthDelim {
+            val = cur.read_bytes()
+                .map_err(|e| WorkloadApiError.ResponseMalformed(f"map entry value: {e}"))?;
+        } else {
+            cur.skip(wire_type)
+                .map_err(|e| WorkloadApiError.ResponseMalformed(f"map entry skip: {e}"))?;
+        }
+    }
+    Result.Ok((key, val))
+}
+
+fn decode_x509_svid_response(bytes: &[Byte]) -> Result<X509SvidResponse, WorkloadApiError> {
+    let mut cur = ProtobufCursor.new(bytes);
+    let mut svids: List<X509Svid> = List.new();
+    let mut bundles = X509BundleSet.empty();
+
+    while !cur.at_end() {
+        let (field_num, wire_type) = cur.read_tag()
+            .map_err(|e| WorkloadApiError.ResponseMalformed(f"X509SVIDResponse tag: {e}"))?;
+        if field_num == 1_u32 && wire_type is WireType.LengthDelim {
+            let entry_bytes = cur.read_bytes()
+                .map_err(|e| WorkloadApiError.ResponseMalformed(f"X509SVIDResponse.svids: {e}"))?;
+            let svid = decode_x509_svid_msg(entry_bytes.as_slice(), &mut bundles)?;
+            svids.push(svid);
+        } else if field_num == 3_u32 && wire_type is WireType.LengthDelim {
+            let map_bytes = cur.read_bytes()
+                .map_err(|e| WorkloadApiError.ResponseMalformed(f"federated_bundles entry: {e}"))?;
+            let (td, der_bytes) = decode_map_string_bytes_entry(map_bytes.as_slice())?;
+            let cas = split_concatenated_der_certs(der_bytes.as_slice())?;
+            bundles.insert(X509Bundle.new(td, cas));
+        } else {
+            cur.skip(wire_type)
+                .map_err(|e| WorkloadApiError.ResponseMalformed(f"X509SVIDResponse skip: {e}"))?;
+        }
+    }
+
+    if svids.is_empty() {
+        return Result.Err(WorkloadApiError.NoIdentityAvailable);
+    }
+    Result.Ok(X509SvidResponse.new(svids, bundles))
+}
+
+fn encode_jwt_svid_request(audiences: &[Text], subject: Maybe<&SpiffeId>) -> List<Byte> {
+    let mut out: List<Byte> = List.new();
+    let mut i: Int = 0;
+    while i < audiences.len() {
+        write_tag(&mut out, 1_u32, WireType.LengthDelim);
+        write_string(&mut out, &audiences[i]);
+        i = i + 1;
+    }
+    if let Maybe.Some(sid) = subject {
+        let uri = sid.to_uri();
+        write_tag(&mut out, 2_u32, WireType.LengthDelim);
+        write_string(&mut out, &uri);
+    }
+    out
+}
+
+fn decode_jwt_svid_msg(bytes: &[Byte]) -> Result<JwtSvid, WorkloadApiError> {
+    let mut cur = ProtobufCursor.new(bytes);
+    let mut spiffe_id_str: Text = "".to_text();
+    let mut token: Text = "".to_text();
+
+    while !cur.at_end() {
+        let (field_num, wire_type) = cur.read_tag()
+            .map_err(|e| WorkloadApiError.ResponseMalformed(f"JWTSVID tag: {e}"))?;
+        if field_num == 1_u32 && wire_type is WireType.LengthDelim {
+            spiffe_id_str = cur.read_string()
+                .map_err(|e| WorkloadApiError.ResponseMalformed(f"JWTSVID.spiffe_id: {e}"))?;
+        } else if field_num == 2_u32 && wire_type is WireType.LengthDelim {
+            token = cur.read_string()
+                .map_err(|e| WorkloadApiError.ResponseMalformed(f"JWTSVID.svid: {e}"))?;
+        } else {
+            cur.skip(wire_type)
+                .map_err(|e| WorkloadApiError.ResponseMalformed(f"JWTSVID skip: {e}"))?;
+        }
+    }
+
+    let id = match SpiffeId.parse(&spiffe_id_str) {
+        Result.Ok(parsed) => parsed,
+        Result.Err(e) => return Result.Err(WorkloadApiError.SvidParseError(e)),
+    };
+    parse_jwt_svid_from_token(id, token, Maybe.None, Maybe.None)
+}
+
+fn decode_jwt_svid_response(bytes: &[Byte]) -> Result<JwtSvidResponse, WorkloadApiError> {
+    let mut cur = ProtobufCursor.new(bytes);
+    let mut svids: List<JwtSvid> = List.new();
+    while !cur.at_end() {
+        let (field_num, wire_type) = cur.read_tag()
+            .map_err(|e| WorkloadApiError.ResponseMalformed(f"JWTSVIDResponse tag: {e}"))?;
+        if field_num == 1_u32 && wire_type is WireType.LengthDelim {
+            let entry_bytes = cur.read_bytes()
+                .map_err(|e| WorkloadApiError.ResponseMalformed(f"JWTSVIDResponse.svids: {e}"))?;
+            svids.push(decode_jwt_svid_msg(entry_bytes.as_slice())?);
+        } else {
+            cur.skip(wire_type)
+                .map_err(|e| WorkloadApiError.ResponseMalformed(f"JWTSVIDResponse skip: {e}"))?;
+        }
+    }
+    if svids.is_empty() {
+        return Result.Err(WorkloadApiError.NoIdentityAvailable);
+    }
+    Result.Ok(JwtSvidResponse.new(svids))
+}
+
+fn decode_jwt_bundles_response(bytes: &[Byte]) -> Result<JwtBundlesResponse, WorkloadApiError> {
+    let mut cur = ProtobufCursor.new(bytes);
+    let mut bundles = JwtBundleSet.empty();
+    while !cur.at_end() {
+        let (field_num, wire_type) = cur.read_tag()
+            .map_err(|e| WorkloadApiError.ResponseMalformed(f"JWTBundlesResponse tag: {e}"))?;
+        if field_num == 1_u32 && wire_type is WireType.LengthDelim {
+            let map_bytes = cur.read_bytes()
+                .map_err(|e| WorkloadApiError.ResponseMalformed(f"JWTBundlesResponse.bundles: {e}"))?;
+            let (td, jwks_bytes) = decode_map_string_bytes_entry(map_bytes.as_slice())?;
+            let jwks = Text.from_utf8(jwks_bytes.as_slice())
+                .map_err(|_| WorkloadApiError.ResponseMalformed("JWT bundle JWKS is not valid UTF-8"))?;
+            bundles.insert(JwtBundle.new(td, jwks));
+        } else {
+            cur.skip(wire_type)
+                .map_err(|e| WorkloadApiError.ResponseMalformed(f"JWTBundlesResponse skip: {e}"))?;
+        }
+    }
+    Result.Ok(JwtBundlesResponse.new(bundles))
+}
+
+fn encode_validate_jwt_request(audience: &Text, token: &Text) -> List<Byte> {
+    let mut out: List<Byte> = List.new();
+    write_tag(&mut out, 1_u32, WireType.LengthDelim);
+    write_string(&mut out, audience);
+    write_tag(&mut out, 2_u32, WireType.LengthDelim);
+    write_string(&mut out, token);
+    out
+}
+
+fn decode_validate_jwt_response(
+    bytes: &[Byte],
+    audience: &Text,
+    token: &Text,
+) -> Result<JwtSvid, WorkloadApiError> {
+    let mut cur = ProtobufCursor.new(bytes);
+    let mut spiffe_id_str: Text = "".to_text();
+
+    while !cur.at_end() {
+        let (field_num, wire_type) = cur.read_tag()
+            .map_err(|e| WorkloadApiError.ResponseMalformed(f"ValidateJWTSVIDResponse tag: {e}"))?;
+        if field_num == 1_u32 && wire_type is WireType.LengthDelim {
+            spiffe_id_str = cur.read_string()
+                .map_err(|e| WorkloadApiError.ResponseMalformed(f"ValidateJWTSVIDResponse.spiffe_id: {e}"))?;
+        } else {
+            cur.skip(wire_type)
+                .map_err(|e| WorkloadApiError.ResponseMalformed(f"ValidateJWTSVIDResponse skip: {e}"))?;
+        }
+    }
+
+    let id = match SpiffeId.parse(&spiffe_id_str) {
+        Result.Ok(parsed) => parsed,
+        Result.Err(e) => return Result.Err(WorkloadApiError.SvidParseError(e)),
+    };
+    parse_jwt_svid_from_token(id, token.clone(), Maybe.Some(audience), Maybe.None)
+}
+
+// =============================================================================
 // WorkloadApiClient
 // =============================================================================
 
 public type WorkloadApiClient is {
     socket_path: Text,
-    handle: UInt64,
+    session: Shared<Mutex<H2UdsSession>>,
 }
 
 implement WorkloadApiClient {
@@ -149,49 +1146,78 @@ implement WorkloadApiClient {
     }
 
     pub async fn connect_to(socket_path: &Text) -> Result<WorkloadApiClient, WorkloadApiError> {
-        @intrinsic("verum.spiffe.workload_api_connect", socket_path).await
+        if socket_path.is_empty() {
+            return Result.Err(WorkloadApiError.NoEndpointConfigured);
+        }
+        let sess = H2UdsSession.connect(socket_path)?;
+        Result.Ok(WorkloadApiClient {
+            socket_path: socket_path.clone(),
+            session: Shared.new(Mutex.new(sess)),
+        })
     }
 
     public fn socket_path(&self) -> &Text { &self.socket_path }
 
     /// One-shot X.509-SVID fetch. For rotation-aware apps use
     /// `x509_svid_stream` which yields updates on rotation.
-    pub async fn fetch_x509_svid(&self) -> Result<X509SvidResponse, WorkloadApiError> {
-        @intrinsic("verum.spiffe.fetch_x509_svid", self.handle).await
+    public async fn fetch_x509_svid(&self) -> Result<X509SvidResponse, WorkloadApiError> {
+        let mut guard = self.session.lock_recover();
+        guard.do_fetch_x509_svid()
     }
 
     /// Streaming X.509-SVID updates. Yields on every rotation or when
     /// the trust bundle changes. Honour `token` for cancellation.
     public fn x509_svid_stream(&self, token: &CancellationToken) -> X509SvidStream {
-        @intrinsic("verum.spiffe.x509_svid_stream", self.handle, token)
+        X509SvidStream {
+            socket_path: self.socket_path.clone(),
+            token: token.clone(),
+            inner: Shared.new(Mutex.new(StreamInner {
+                session: Maybe.None,
+                grpc_state: Maybe.None,
+                finished: false,
+            })),
+        }
     }
 
     /// Fetch a signed JWT-SVID for the given audiences.
-    pub async fn fetch_jwt_svid(
+    public async fn fetch_jwt_svid(
         &self,
         audiences: &[Text],
         subject: Maybe<&SpiffeId>,
     ) -> Result<JwtSvidResponse, WorkloadApiError> {
-        @intrinsic("verum.spiffe.fetch_jwt_svid", self.handle, audiences, subject).await
+        let req_bytes = encode_jwt_svid_request(audiences, subject);
+        let mut guard = self.session.lock_recover();
+        guard.do_fetch_jwt_svid(req_bytes.as_slice())
     }
 
     /// Stream JWT trust-bundle updates.
     public fn jwt_bundles_stream(&self, token: &CancellationToken) -> JwtBundlesStream {
-        @intrinsic("verum.spiffe.jwt_bundles_stream", self.handle, token)
+        JwtBundlesStream {
+            socket_path: self.socket_path.clone(),
+            token: token.clone(),
+            inner: Shared.new(Mutex.new(StreamInner {
+                session: Maybe.None,
+                grpc_state: Maybe.None,
+                finished: false,
+            })),
+        }
     }
 
     /// Validate a JWT-SVID against the given audience. Returns the
     /// parsed subject on success.
-    pub async fn validate_jwt_svid(
+    public async fn validate_jwt_svid(
         &self,
         audience: &Text,
         token: &Text,
     ) -> Result<JwtSvid, WorkloadApiError> {
-        @intrinsic("verum.spiffe.validate_jwt_svid", self.handle, audience, token).await
+        let req_bytes = encode_validate_jwt_request(audience, token);
+        let mut guard = self.session.lock_recover();
+        guard.do_validate_jwt_svid(req_bytes.as_slice(), audience, token)
     }
 
     pub async fn close(&self) -> Result<(), WorkloadApiError> {
-        @intrinsic("verum.spiffe.workload_api_close", self.handle).await
+        let mut guard = self.session.lock_recover();
+        guard.close_session()
     }
 }
 
@@ -199,15 +1225,114 @@ implement WorkloadApiClient {
 // Streams — X509-SVID + JWT-bundle rotation updates
 // =============================================================================
 
+type StreamInner is {
+    session: Maybe<H2UdsSession>,
+    grpc_state: Maybe<GrpcStreamState>,
+    finished: Bool,
+};
+
+fn pull_next_stream_msg(
+    socket_path: &Text,
+    method_path: &Text,
+    token: &CancellationToken,
+    inner: &Shared<Mutex<StreamInner>>,
+) -> Maybe<Result<List<Byte>, WorkloadApiError>> {
+    let mut guard = inner.lock_recover();
+    if guard.finished {
+        return Maybe.None;
+    }
+    if token.is_cancelled() {
+        guard.finished = true;
+        if let Maybe.Some(mut sess) = guard.session.take() {
+            let _ = sess.close_session();
+        }
+        return Maybe.Some(Result.Err(WorkloadApiError.Cancelled));
+    }
+
+    if guard.session.is_none() {
+        match H2UdsSession.connect(socket_path) {
+            Result.Ok(mut sess) => {
+                let empty_req: List<Byte> = List.new();
+                match sess.open_grpc_stream(method_path, empty_req.as_slice()) {
+                    Result.Ok(st) => {
+                        guard.session = Maybe.Some(sess);
+                        guard.grpc_state = Maybe.Some(st);
+                    },
+                    Result.Err(e) => {
+                        guard.finished = true;
+                        return Maybe.Some(Result.Err(e));
+                    },
+                }
+            },
+            Result.Err(e) => {
+                guard.finished = true;
+                return Maybe.Some(Result.Err(e));
+            },
+        }
+    }
+
+    let mut sess = match guard.session.take() {
+        Maybe.Some(s) => s,
+        Maybe.None => {
+            guard.finished = true;
+            return Maybe.None;
+        },
+    };
+    let mut st = match guard.grpc_state.take() {
+        Maybe.Some(s) => s,
+        Maybe.None => {
+            let _ = sess.close_session();
+            guard.finished = true;
+            return Maybe.None;
+        },
+    };
+
+    let res = sess.next_grpc_message(&mut st);
+    match res {
+        Result.Ok(Maybe.Some(bytes)) => {
+            guard.session = Maybe.Some(sess);
+            guard.grpc_state = Maybe.Some(st);
+            Maybe.Some(Result.Ok(bytes))
+        },
+        Result.Ok(Maybe.None) => {
+            let _ = sess.close_session();
+            guard.finished = true;
+            Maybe.None
+        },
+        Result.Err(e) => {
+            let _ = sess.close_session();
+            guard.finished = true;
+            Maybe.Some(Result.Err(e))
+        },
+    }
+}
+
 public type X509SvidStream is {
-    handle: UInt64,
+    socket_path: Text,
+    token: CancellationToken,
+    inner: Shared<Mutex<StreamInner>>,
+}
+
+implement X509SvidStream {
+    fn pull_one(&mut self) -> Maybe<Result<X509SvidResponse, WorkloadApiError>> {
+        match pull_next_stream_msg(
+            &self.socket_path,
+            &"/SpiffeWorkloadAPI/FetchX509SVID".to_text(),
+            &self.token,
+            &self.inner,
+        ) {
+            Maybe.Some(Result.Ok(bytes)) => Maybe.Some(decode_x509_svid_response(bytes.as_slice())),
+            Maybe.Some(Result.Err(e)) => Maybe.Some(Result.Err(e)),
+            Maybe.None => Maybe.None,
+        }
+    }
 }
 
 implement Stream for X509SvidStream {
     type Item = Result<X509SvidResponse, WorkloadApiError>;
 
-    fn poll_next(&mut self, cx: &mut Context) -> Poll<Maybe<Self.Item>> {
-        @intrinsic("verum.spiffe.x509_svid_stream_poll", self.handle, cx)
+    fn poll_next(&mut self, _cx: &mut Context) -> Poll<Maybe<Self.Item>> {
+        Poll.Ready(self.pull_one())
     }
 }
 
@@ -215,19 +1340,36 @@ implement AsyncIterator for X509SvidStream {
     type Item = Result<X509SvidResponse, WorkloadApiError>;
 
     async fn next(&mut self) -> Maybe<Self.Item> {
-        @intrinsic("verum.spiffe.x509_svid_stream_next", self.handle).await
+        self.pull_one()
     }
 }
 
 public type JwtBundlesStream is {
-    handle: UInt64,
+    socket_path: Text,
+    token: CancellationToken,
+    inner: Shared<Mutex<StreamInner>>,
+}
+
+implement JwtBundlesStream {
+    fn pull_one(&mut self) -> Maybe<Result<JwtBundlesResponse, WorkloadApiError>> {
+        match pull_next_stream_msg(
+            &self.socket_path,
+            &"/SpiffeWorkloadAPI/FetchJWTBundles".to_text(),
+            &self.token,
+            &self.inner,
+        ) {
+            Maybe.Some(Result.Ok(bytes)) => Maybe.Some(decode_jwt_bundles_response(bytes.as_slice())),
+            Maybe.Some(Result.Err(e)) => Maybe.Some(Result.Err(e)),
+            Maybe.None => Maybe.None,
+        }
+    }
 }
 
 implement Stream for JwtBundlesStream {
     type Item = Result<JwtBundlesResponse, WorkloadApiError>;
 
-    fn poll_next(&mut self, cx: &mut Context) -> Poll<Maybe<Self.Item>> {
-        @intrinsic("verum.spiffe.jwt_bundles_stream_poll", self.handle, cx)
+    fn poll_next(&mut self, _cx: &mut Context) -> Poll<Maybe<Self.Item>> {
+        Poll.Ready(self.pull_one())
     }
 }
 
@@ -235,6 +1377,6 @@ implement AsyncIterator for JwtBundlesStream {
     type Item = Result<JwtBundlesResponse, WorkloadApiError>;
 
     async fn next(&mut self) -> Maybe<Self.Item> {
-        @intrinsic("verum.spiffe.jwt_bundles_stream_next", self.handle).await
+        self.pull_one()
     }
 }
