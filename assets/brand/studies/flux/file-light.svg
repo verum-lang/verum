@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="16" height="16" viewBox="0 0 16 16">
+  <title>Verum · Flux</title>
+  <defs>
+    <path id="trace" d="M9.653 5.89 L11.201 2.824 A1.5 1.5 0 0 1 12.54 2 H12.94 A1.68 1.68 0 0 1 14.44 4.437 L10.11 13.011 A1.8 1.8 0 0 1 8.503 14 H7.497 A1.8 1.8 0 0 1 5.89 13.011 L1.56 4.437 A1.68 1.68 0 0 1 3.06 2 H3.46 A1.5 1.5 0 0 1 4.799 2.824 L8 9.163"/>
+  </defs>
+  <use xlink:href="#trace" fill="none" stroke="#293747" stroke-width="1.92" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

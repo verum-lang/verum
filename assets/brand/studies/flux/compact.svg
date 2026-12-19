@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="128" height="128" viewBox="0 0 100 100">
+  <title>Verum · Flux</title>
+  <defs>
+    <path id="ribbon" d="M58.28 40.42 L69.373838 19.341707 A9.1 9.1 0 0 1 77.426594 14.48 L81.24 14.48 A9.1 9.1 0 0 1 89.292756 27.818293 L62.932563 77.902659 A11.6 11.6 0 0 1 52.667512 84.1 L47.332488 84.1 A11.6 11.6 0 0 1 37.067437 77.902659 L10.707244 27.818293 A9.1 9.1 0 0 1 18.76 14.48 L22.573406 14.48 A9.1 9.1 0 0 1 30.626162 19.341707 L50 56.152"/>
+    <linearGradient id="spectrum" gradientUnits="userSpaceOnUse" x1="5" y1="27" x2="95" y2="42">
+      <stop offset="0" stop-color="#038596"/>
+      <stop offset=".25" stop-color="#146e9c"/>
+      <stop offset=".5" stop-color="#3867a8"/>
+      <stop offset=".75" stop-color="#565da5"/>
+      <stop offset="1" stop-color="#74589d"/>
+    </linearGradient>
+  </defs>
+  <use xlink:href="#ribbon" fill="none" stroke="url(#spectrum)" stroke-width="11.25" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
