@@ -176,6 +176,16 @@ pub(super) fn may_take_callable(function: &FunctionDescriptor) -> bool {
     {
         return true;
     }
+    if !function.type_params.is_empty()
+        && body.iter().any(|op| {
+            matches!(
+                op,
+                Instruction::CallClosure { .. } | Instruction::CallClosureTyped { .. }
+            )
+        })
+    {
+        return true;
+    }
     let captures = function.closure_capture_count.unwrap_or(0);
     let env = usize::from(function.closure_capture_count.is_some());
     let mut possible: Set<Reg> = (0..captures).map(Reg).collect();
