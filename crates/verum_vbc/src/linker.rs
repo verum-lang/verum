@@ -58,7 +58,7 @@
 //! interpreter.execute(&final_module);
 //! ```
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::archive::VbcArchive;
 mod ffi;
@@ -184,10 +184,8 @@ impl RemapTable {
     }
 
     fn map_type_id(&self, src: TypeId) -> Result<TypeId, LinkError> {
-        // Built-in IDs (TypeId::UNIT, BOOL, INT, FLOAT, …) are
-        // identity-mapped — they're stable across every VBC module
-        // by the Verum core type contract.
-        if src.is_builtin() {
+        // Built-in, meta, and semantic IDs are stable across every VBC module.
+        if is_reserved_type_id(src) {
             return Ok(src);
         }
         // User-allocated IDs that appear in remap → use the remap.
@@ -284,6 +282,132 @@ impl crate::bytecode_remap::IdRemap for RemapTable {
     }
 }
 
+#[inline]
+fn is_reserved_type_id(id: TypeId) -> bool {
+    id.is_builtin() || id.is_meta_type() || id.is_semantic_type()
+}
+
+/// Canonical identity of a linked `TypeDescriptor` across independently compiled modules.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum CanonicalTypeKey {
+    /// Reserved builtin (`0..19`), meta (`256..=259`), or semantic (`512..=1023`) TypeId.
+    Reserved(u32),
+    /// User-declared type or protocol identified by `(origin, name, is_protocol)`.
+    Named {
+        origin: Option<String>,
+        name: String,
+        is_protocol: bool,
+    },
+}
+
+/// Canonical deduplication key for a defined function carrying a verified
+/// `SourceDefinitionIdentity` (T5599).
+type FunctionDedupKey = (Option<String>, String, u16, [u8; 32], Option<[u8; 32]>);
+
+/// Whether a protocol descriptor is only a lightweight stub (no source
+/// declaration, no variants, no type parameters) rather than a full declaration.
+fn is_protocol_stub(desc: &TypeDescriptor) -> bool {
+    desc.kind == crate::types::TypeKind::Protocol
+        && desc.source_declaration.is_none()
+        && desc.variants.is_empty()
+        && desc.type_params.is_empty()
+}
+
+/// Whether `incoming` carries strictly richer structural declaration evidence
+/// than `existing` (e.g. full protocol declaration upgrading an earlier stub).
+fn should_upgrade_descriptor(existing: &TypeDescriptor, incoming: &TypeDescriptor) -> bool {
+    if existing.kind == crate::types::TypeKind::Protocol
+        && incoming.kind == crate::types::TypeKind::Protocol
+    {
+        if existing.source_declaration.is_none() && incoming.source_declaration.is_some() {
+            return true;
+        }
+        if is_protocol_stub(existing) && !is_protocol_stub(incoming) {
+            return true;
+        }
+        if existing.type_params.len() < incoming.type_params.len()
+            || (existing.variants.is_empty() && !incoming.variants.is_empty())
+        {
+            return true;
+        }
+        return false;
+    }
+    if existing.source_declaration.is_none() && incoming.source_declaration.is_some() {
+        return true;
+    }
+    existing.fields.is_empty()
+        && existing.variants.is_empty()
+        && existing.alias_target.is_none()
+        && (!incoming.fields.is_empty()
+            || !incoming.variants.is_empty()
+            || incoming.alias_target.is_some())
+}
+
+fn merge_protocol_impl_rows(
+    target: &mut TypeDescriptor,
+    drop_fn: Option<u32>,
+    clone_fn: Option<u32>,
+    protocols: &[crate::types::ProtocolImpl],
+    blanket_implementations: &[crate::types::ProtocolImpl],
+    source_inherent_implementations: &[verum_ast::source_implementation::AssociatedImplementationSource],
+) {
+    target.drop_fn = target.drop_fn.or(drop_fn);
+    target.clone_fn = target.clone_fn.or(clone_fn);
+    for imp in protocols {
+        let duplicate = target.protocols.iter().any(|existing| {
+            existing == imp
+                || (existing.protocol == imp.protocol
+                    && existing.application.is_some()
+                    && existing.application == imp.application
+                    && existing.source_implementation == imp.source_implementation)
+        });
+        if !duplicate {
+            target.protocols.push(imp.clone());
+        }
+    }
+    for imp in blanket_implementations {
+        let duplicate = target.blanket_implementations.iter().any(|existing| {
+            existing == imp
+                || (existing.protocol == imp.protocol
+                    && existing.application.is_some()
+                    && existing.application == imp.application
+                    && existing.source_implementation == imp.source_implementation)
+        });
+        if !duplicate {
+            target.blanket_implementations.push(imp.clone());
+        }
+    }
+    for src_impl in source_inherent_implementations {
+        if !target.source_inherent_implementations.contains(src_impl) {
+            target.source_inherent_implementations.push(src_impl.clone());
+        }
+    }
+}
+
+fn qualified_type_name(origin: Option<&str>, name: &str) -> String {
+    match origin {
+        Some(orig) if !orig.is_empty() && !name.is_empty() && !name.contains('.') => {
+            format!("{orig}.{name}")
+        }
+        _ => name.to_string(),
+    }
+}
+
+fn leaf_type_name(name: &str) -> &str {
+    name.rsplit('.').next().unwrap_or(name)
+}
+
+/// Cross-entry archive fallback maps built in Pass 1 (T5599).
+/// Only IDs that resolve unambiguously across the archive enter these maps,
+/// preventing raw local-ID collisions (e.g. two independent modules both
+/// numbering their first local type at `TypeId::FIRST_USER = 19`).
+#[derive(Default)]
+struct ArchiveWideFallback {
+    legacy_function_ids: std::sync::Arc<HashMap<u32, Option<FunctionId>>>,
+    fallback_types: HashMap<u32, Option<TypeId>>,
+    fallback_protocols: HashMap<u32, Option<ProtocolId>>,
+}
+
 /// Linker output assembler. See module-level docs for the API
 /// contract.
 pub struct VbcLinker {
@@ -295,6 +419,17 @@ pub struct VbcLinker {
     /// finalised by `finalize`.
     out: VbcModule,
     external_ids: HashMap<StringId, FunctionId>,
+    /// Next candidate user TypeId (always skips reserved builtin/meta/semantic bands).
+    next_type_id: u32,
+    allocated_type_ids: HashSet<u32>,
+    /// Canonical type/protocol identity → linker output TypeId.
+    canonical_types: HashMap<CanonicalTypeKey, TypeId>,
+    /// Output `TypeId` → slot index in `self.out.types` (O(1) upgrade/merge).
+    type_slot_by_id: HashMap<TypeId, usize>,
+    /// Unambiguous protocol lookup by qualified and leaf name (`None` = ambiguous).
+    protocol_by_name: HashMap<String, Option<TypeId>>,
+    /// Identical defined functions keyed by `(origin, name, SourceDefinitionIdentity)`.
+    dedup_functions: HashMap<FunctionDedupKey, FunctionId>,
 }
 
 impl VbcLinker {
@@ -309,6 +444,12 @@ impl VbcLinker {
             cfg,
             out,
             external_ids: HashMap::new(),
+            next_type_id: TypeId::FIRST_USER,
+            allocated_type_ids: HashSet::new(),
+            canonical_types: HashMap::new(),
+            type_slot_by_id: HashMap::new(),
+            protocol_by_name: HashMap::new(),
+            dedup_functions: HashMap::new(),
         }
     }
 
@@ -363,98 +504,255 @@ impl VbcLinker {
             modules.push(module);
         }
 
-        // Pass 1: pre-allocate output IDs across the union, populate
-        // one shared `RemapTable`.
-        let mut shared = RemapTable::default();
-        self.populate_archive_wide_remap(&modules, &mut shared)?;
+        // Pass 1: pre-allocate canonical output IDs across the archive
+        // (full declarations before stubs) and collect unambiguous fallback maps.
+        let fallback = self.populate_archive_wide_remap(&modules)?;
 
-        // Pass 2: append per-module descriptors + bytecode using the
-        // shared remap.
+        // Pass 2: append per-module descriptors + bytecode using each entry's
+        // own canonical type/protocol remap table.
         for module in modules {
-            self.append_with_shared_remap(module, &shared)?;
+            self.append_with_fallback(module, &fallback)?;
         }
 
         Ok(module_count)
     }
 
-    /// Gather cross-entry type and protocol references before copying any bodies.
+    fn alloc_user_type_id(&mut self) -> TypeId {
+        loop {
+            let candidate = TypeId(self.next_type_id);
+            self.next_type_id = self.next_type_id.saturating_add(1);
+            if !is_reserved_type_id(candidate) && self.allocated_type_ids.insert(candidate.0) {
+                return candidate;
+            }
+        }
+    }
+
+    fn register_protocol_name(&mut self, key: String, id: TypeId) {
+        if key.is_empty() {
+            return;
+        }
+        self.protocol_by_name
+            .entry(key)
+            .and_modify(|slot| {
+                if *slot != Some(id) {
+                    *slot = None;
+                }
+            })
+            .or_insert(Some(id));
+    }
+
+    fn resolve_canonical_type_id(
+        &mut self,
+        src: &VbcModule,
+        desc: &TypeDescriptor,
+    ) -> TypeId {
+        if is_reserved_type_id(desc.id) {
+            self.allocated_type_ids.insert(desc.id.0);
+            self.canonical_types
+                .entry(CanonicalTypeKey::Reserved(desc.id.0))
+                .or_insert(desc.id);
+            return desc.id;
+        }
+
+        let is_protocol = desc.kind == crate::types::TypeKind::Protocol;
+        let name = src.get_string(desc.name).unwrap_or("").to_string();
+        let raw_origin = desc
+            .origin_module
+            .and_then(|sid| src.get_string(sid))
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let qualified = qualified_type_name(raw_origin.as_deref(), &name);
+        let leaf = leaf_type_name(&name).to_string();
+
+        if is_protocol {
+            let exact_key = CanonicalTypeKey::Named {
+                origin: raw_origin.clone(),
+                name: name.clone(),
+                is_protocol: true,
+            };
+            if let Some(&id) = self.canonical_types.get(&exact_key) {
+                return id;
+            }
+            // Match protocol stubs and full declarations across qualified/leaf names
+            // whenever the name resolves uniquely to one canonical protocol ID.
+            let candidate = self
+                .protocol_by_name
+                .get(&qualified)
+                .copied()
+                .flatten()
+                .or_else(|| self.protocol_by_name.get(&name).copied().flatten())
+                .or_else(|| {
+                    if is_protocol_stub(desc) {
+                        self.protocol_by_name.get(&leaf).copied().flatten()
+                    } else {
+                        // Upgrading an earlier origin-less stub registered by leaf name.
+                        self.protocol_by_name
+                            .get(&leaf)
+                            .copied()
+                            .flatten()
+                            .filter(|existing_id| {
+                                self.type_slot_by_id
+                                    .get(existing_id)
+                                    .and_then(|&slot| self.out.types.get(slot))
+                                    .is_some_and(|existing| {
+                                        existing.origin_module.is_none() && is_protocol_stub(existing)
+                                    })
+                            })
+                    }
+                });
+            let out_id = candidate.unwrap_or_else(|| self.alloc_user_type_id());
+            self.canonical_types.insert(exact_key, out_id);
+            self.register_protocol_name(qualified, out_id);
+            self.register_protocol_name(name, out_id);
+            if !leaf.is_empty() {
+                self.register_protocol_name(leaf, out_id);
+            }
+            return out_id;
+        }
+
+        // Non-protocol user type: anchor unnamed-origin local descriptors to their
+        // declaring module name so independent modules with local `TypeId(19)` never collide.
+        let effective_origin = raw_origin.or_else(|| {
+            if name.contains('.') || src.name.is_empty() {
+                None
+            } else {
+                Some(src.name.clone())
+            }
+        });
+        let key = CanonicalTypeKey::Named {
+            origin: effective_origin,
+            name,
+            is_protocol: false,
+        };
+        if let Some(&id) = self.canonical_types.get(&key) {
+            return id;
+        }
+        let out_id = self.alloc_user_type_id();
+        self.canonical_types.insert(key, out_id);
+        out_id
+    }
+
+    fn function_dedup_key(
+        src: &VbcModule,
+        desc: &FunctionDescriptor,
+    ) -> Option<FunctionDedupKey> {
+        let identity = desc.source_definition?;
+        if !desc.has_definition() {
+            return None;
+        }
+        let name = src.get_string(desc.name).unwrap_or("").to_string();
+        if name.is_empty() {
+            return None;
+        }
+        let origin = desc
+            .origin_module
+            .and_then(|sid| src.get_string(sid))
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        Some((
+            origin,
+            name,
+            identity.version,
+            identity.digest,
+            identity.implementation_scope,
+        ))
+    }
+
+    /// Gather cross-entry type, protocol, and legacy function fallbacks before copying any bodies.
     fn populate_archive_wide_remap(
         &mut self,
         modules: &[VbcModule],
-        shared: &mut RemapTable,
-    ) -> Result<(), LinkError> {
+    ) -> Result<ArchiveWideFallback, LinkError> {
+        let mut fallback = ArchiveWideFallback::default();
+
         // Older global-registration archives can reference a sibling by its
         // original ordinal. Only a unique declaration can supply that ordinal.
         let mut global = HashMap::new();
+        let mut simulated_dedup = self.dedup_functions.clone();
         let mut slot = self.out.functions.len();
         for module in modules {
             for function in &module.functions {
-                let target = u32::try_from(slot).map_err(|_| LinkError::DanglingReference {
-                    kind: "function table overflow", source_id: function.id.0,
-                })?;
-                global.entry(function.id.0).and_modify(|candidate| *candidate = None)
-                    .or_insert(Some(FunctionId(target)));
-                slot += 1;
+                let target = if let Some(key) = Self::function_dedup_key(module, function) {
+                    if let Some(&existing) = simulated_dedup.get(&key) {
+                        existing
+                    } else {
+                        let fid = u32::try_from(slot).map(FunctionId).map_err(|_| {
+                            LinkError::DanglingReference {
+                                kind: "function table overflow",
+                                source_id: function.id.0,
+                            }
+                        })?;
+                        simulated_dedup.insert(key, fid);
+                        slot += 1;
+                        fid
+                    }
+                } else {
+                    let fid = u32::try_from(slot).map(FunctionId).map_err(|_| {
+                        LinkError::DanglingReference {
+                            kind: "function table overflow",
+                            source_id: function.id.0,
+                        }
+                    })?;
+                    slot += 1;
+                    fid
+                };
+                global
+                    .entry(function.id.0)
+                    .and_modify(|candidate| {
+                        if *candidate != Some(target) {
+                            *candidate = None;
+                        }
+                    })
+                    .or_insert(Some(target));
             }
         }
-        shared.legacy_function_ids = std::sync::Arc::new(global);
-        // Types and protocols can be referenced across archive entries.
-        for src in modules {
-            for src_desc in &src.types {
-                if shared.type_.contains_key(&src_desc.id.0) {
-                    continue;
-                }
-                let new_id = TypeId(self.next_user_type_id_value(shared));
-                shared.type_.insert(src_desc.id.0, new_id);
-            }
-            for src_desc in &src.types {
-                if src_desc.kind == crate::types::TypeKind::Protocol {
-                    let declared = shared.map_type_id(src_desc.id)?;
-                    shared.protocol.insert(src_desc.id.0, ProtocolId(declared.0));
-                }
-                for proto_impl in src_desc.protocols.iter().chain(&src_desc.blanket_implementations) {
-                    shared
-                        .protocol
-                        .entry(proto_impl.protocol.0)
-                        .or_insert(proto_impl.protocol);
+        fallback.legacy_function_ids = std::sync::Arc::new(global);
+
+        // Pass 1a: allocate canonical IDs for FULL (non-stub) descriptors first
+        // so that protocol stubs in earlier entries resolve to the real declaration.
+        for pass_stubs in [false, true] {
+            for src in modules {
+                for src_desc in &src.types {
+                    if is_protocol_stub(src_desc) != pass_stubs {
+                        continue;
+                    }
+                    let out_id = self.resolve_canonical_type_id(src, src_desc);
+                    fallback
+                        .fallback_types
+                        .entry(src_desc.id.0)
+                        .and_modify(|slot| {
+                            if *slot != Some(out_id) {
+                                *slot = None;
+                            }
+                        })
+                        .or_insert(Some(out_id));
+                    if src_desc.kind == crate::types::TypeKind::Protocol {
+                        let pid = ProtocolId(out_id.0);
+                        fallback
+                            .fallback_protocols
+                            .entry(src_desc.id.0)
+                            .and_modify(|slot| {
+                                if *slot != Some(pid) {
+                                    *slot = None;
+                                }
+                            })
+                            .or_insert(Some(pid));
+                    }
                 }
             }
         }
 
-        // Functions and constants are pooled differently. Archive-
-        // wide bytecode references like `Call { func_id: 372 }`
-        // inside module A point at function 372 *globally across the
-        // archive*, not at module A's local table. So the pool maps
-        // each source FunctionId / ConstId to a linker-allocated ID;
-        // the same source ID coming from different modules of the
-        // same archive collapse to one linker entry.
-        Ok(())
+        Ok(fallback)
     }
 
-    /// Returns the next unused TypeId.0 value larger than every
-    /// linker-side type already allocated and every type already
-    /// reserved in the shared remap.
-    fn next_user_type_id_value(&self, shared: &RemapTable) -> u32 {
-        let from_out = self.out.types.len() as u32 + TypeId::FIRST_USER;
-        let from_shared = shared
-            .type_
-            .values()
-            .map(|t| t.0)
-            .max()
-            .map(|v| v + 1)
-            .unwrap_or(TypeId::FIRST_USER);
-        from_out.max(from_shared)
-    }
-
-    /// Second pass of [`add_archive`]: append a single module's
-    /// descriptors / bodies through the pre-built shared remap.
-    /// Per-module function/constant IDs are still allocated here so
-    /// the linker output's sequential FunctionId space stays
-    /// contiguous in module-emission order.
-    fn append_with_shared_remap(
+    /// Second pass of [`add_archive`] / [`add_user_module`]: build an entry-local
+    /// `RemapTable` (never letting colliding local TypeIds/ProtocolIds across
+    /// entries overwrite each other), merge/upgrade type descriptors, deduplicate
+    /// identical `SourceDefinitionIdentity` functions, and append bodies.
+    fn append_with_fallback(
         &mut self,
         src: VbcModule,
-        shared: &RemapTable,
+        fallback: &ArchiveWideFallback,
     ) -> Result<(), LinkError> {
         // String IDs are byte offsets in this entry's own table. Two entries
         // can use the same offset for entirely different declarations.
@@ -463,22 +761,68 @@ impl VbcLinker {
                 let output = self.out.intern_string(text);
                 (id.0, output)
             }).collect(),
-            type_: shared.type_.clone(),
-            protocol: shared.protocol.clone(),
-
             ..RemapTable::default()
         };
 
+        // Seed unambiguous archive-wide cross-entry IDs first, then overlay
+        // this module's own exact canonical type & protocol IDs so local IDs
+        // ALWAYS resolve to their own declaration even when raw numbers collide.
+        for (&src_id, &maybe_target) in &fallback.fallback_types {
+            if let Some(target) = maybe_target {
+                remap.type_.insert(src_id, target);
+            }
+        }
+        for (&src_id, &maybe_target) in &fallback.fallback_protocols {
+            if let Some(target) = maybe_target {
+                remap.protocol.insert(src_id, target);
+            }
+        }
+        for src_desc in &src.types {
+            let out_id = self.resolve_canonical_type_id(&src, src_desc);
+            remap.type_.insert(src_desc.id.0, out_id);
+            if src_desc.kind == crate::types::TypeKind::Protocol {
+                remap.protocol.insert(src_desc.id.0, ProtocolId(out_id.0));
+            }
+        }
+        for src_desc in &src.types {
+            for proto_impl in src_desc.protocols.iter().chain(&src_desc.blanket_implementations) {
+                let raw_pid = proto_impl.protocol.0;
+                if !remap.protocol.contains_key(&raw_pid)
+                    && let Some(&mapped_tid) = remap.type_.get(&raw_pid)
+                {
+                    remap.protocol.insert(raw_pid, ProtocolId(mapped_tid.0));
+                }
+            }
+        }
+
         remap.ffi = ffi::ForeignTables::new(&self.out, &src)?;
         // Each baked entry numbers its own functions and constants from zero.
-        // A cross-entry call has a carried symbol, not an ordinal in another entry.
-        remap.legacy_function_ids = shared.legacy_function_ids.clone();
+        // Identical `(origin, name, Some(source_definition))` functions reuse
+        // their already-linked output FunctionId instead of emitting a competing duplicate.
+        remap.legacy_function_ids = fallback.legacy_function_ids.clone();
         remap.function.resize(src.functions.len(), FunctionId(u32::MAX));
+        let mut skipped_functions = HashSet::new();
+        let mut next_fn_slot = self.out.functions.len();
         for (slot, function) in src.functions.iter().enumerate() {
-            let target = u32::try_from(self.out.functions.len() + slot)
-                .map(FunctionId).map_err(|_| LinkError::DanglingReference {
-                    kind: "function table overflow", source_id: function.id.0,
-                })?;
+            let dedup_key = Self::function_dedup_key(&src, function);
+            let target = if let Some(ref key) = dedup_key
+                && let Some(&existing) = self.dedup_functions.get(key)
+            {
+                skipped_functions.insert(slot);
+                existing
+            } else {
+                let fid = u32::try_from(next_fn_slot)
+                    .map(FunctionId)
+                    .map_err(|_| LinkError::DanglingReference {
+                        kind: "function table overflow",
+                        source_id: function.id.0,
+                    })?;
+                next_fn_slot += 1;
+                if let Some(key) = dedup_key {
+                    self.dedup_functions.insert(key, fid);
+                }
+                fid
+            };
             let previous = if let Some(local) = remap.function.get_mut(function.id.0 as usize) {
                 (std::mem::replace(local, target).0 != u32::MAX).then_some(())
             } else {
@@ -526,48 +870,77 @@ impl VbcLinker {
             .map(|i| ContextRef(context_base + i))
             .collect();
 
-        // Append type descriptors — only the FIRST sighting across
-        // the archive becomes the canonical descriptor in linker
-        // output. Subsequent module sightings of the same source
-        // TypeId are duplicates and must be skipped to keep the
-        // output type table monotone-allocated.
+        // Append, merge, or upgrade type descriptors in place (never padding
+        // with invalid `TypeDescriptor::default()` and never dropping reserved
+        // builtin/semantic descriptors).
         for src_desc in &src.types {
-            // Only emit the descriptor when its (just-shared-remapped)
-            // linker-side id sits at the next sequential slot in
-            // `out.types`. Otherwise the type was already emitted by
-            // an earlier module sharing the same source TypeId.
-            let mapped_id = remap.map_type_id(src_desc.id)?;
-            let expected_idx = self.out.types.len();
-            if mapped_id.0 as usize >= expected_idx + TypeId::FIRST_USER as usize {
-                let mut new_desc = self.remap_type_descriptor(src_desc, &remap)?;
-                new_desc.id = mapped_id;
-                // Pad with default descriptors if remap allocated a
-                // sparse id (shouldn't happen in v1 but guards the
-                // invariant `out.types[i].id == FIRST_USER + i`).
-                while self.out.types.len() < (mapped_id.0 - TypeId::FIRST_USER) as usize {
-                    self.out.types.push(TypeDescriptor::default());
+            let mut new_desc = self.remap_type_descriptor(src_desc, &remap)?;
+            let mapped_id = new_desc.id;
+            if let Some(&slot) = self.type_slot_by_id.get(&mapped_id) {
+                let existing = &mut self.out.types[slot];
+                if should_upgrade_descriptor(existing, &new_desc) {
+                    let old_drop = existing.drop_fn;
+                    let old_clone = existing.clone_fn;
+                    let old_protocols = std::mem::take(&mut existing.protocols);
+                    let old_blankets = std::mem::take(&mut existing.blanket_implementations);
+                    let old_inherents = std::mem::take(&mut existing.source_inherent_implementations);
+                    merge_protocol_impl_rows(
+                        &mut new_desc,
+                        old_drop,
+                        old_clone,
+                        &old_protocols,
+                        &old_blankets,
+                        &old_inherents,
+                    );
+                    *existing = new_desc;
+                } else {
+                    merge_protocol_impl_rows(
+                        existing,
+                        new_desc.drop_fn,
+                        new_desc.clone_fn,
+                        &new_desc.protocols,
+                        &new_desc.blanket_implementations,
+                        &new_desc.source_inherent_implementations,
+                    );
                 }
+            } else {
+                let slot = self.out.types.len();
                 self.out.types.push(new_desc);
+                self.type_slot_by_id.insert(mapped_id, slot);
+            }
+        }
+
+        // Merge declaration-owned lexical type bindings, preserving explicit
+        // `None` ambiguity markers when two entries disagree.
+        for (owner, bindings) in &src.declaration_type_bindings {
+            let target = self
+                .out
+                .declaration_type_bindings
+                .entry(owner.clone())
+                .or_default();
+            for (local, resolved) in bindings {
+                target
+                    .entry(local.clone())
+                    .and_modify(|existing| {
+                        if *existing != *resolved {
+                            *existing = None;
+                        }
+                    })
+                    .or_insert_with(|| resolved.clone());
             }
         }
 
         // Constants, functions, specializations, multi-variant cfg
-        // tables, source-map, ffi, ctors/dtors — same as the original
-        // single-module path. We delegate to a shared helper to avoid
-        // drift.
-        self.append_module_bodies(&src, &remap)
+        // tables, source-map, ffi, ctors/dtors.
+        self.append_module_bodies(&src, &remap, &skipped_functions)
     }
 
-    /// Body-append helper shared between the archive path
-    /// ([`append_with_shared_remap`]) and the user-module path
-    /// ([`add_user_module`]). Handles constants, functions, source-
-    /// maps, specializations, cfg-keys, multi-variants, ctors/dtors,
-    /// and bytecode. The caller has already populated `remap` and
-    /// extended `out.types` / `out.context_names`.
+    /// Body-append helper shared between the archive path and the user-module path.
     fn append_module_bodies(
         &mut self,
         src: &VbcModule,
         remap: &RemapTable,
+        skipped_functions: &HashSet<usize>,
     ) -> Result<(), LinkError> {
         for (idx, src_const) in src.constants.iter().enumerate() {
             let linker_id = remap.map_const(ConstId(idx as u32))?;
@@ -579,7 +952,17 @@ impl VbcLinker {
         }
 
         let mut per_func_offsets: HashMap<u32, (u32, u32)> = HashMap::new();
-        for src_desc in &src.functions {
+        for (slot, src_desc) in src.functions.iter().enumerate() {
+            if skipped_functions.contains(&slot) {
+                let existing_id = remap.map_function(src_desc.id)?;
+                if let Some(existing) = self.out.functions.get(existing_id.0 as usize) {
+                    per_func_offsets.insert(
+                        src_desc.id.0,
+                        (existing.bytecode_offset, existing.bytecode_length),
+                    );
+                }
+                continue;
+            }
             let linker_id = remap.map_function(src_desc.id)?;
             if linker_id.0 as usize != self.out.functions.len() {
                 return Err(LinkError::DanglingReference { kind: "function allocation order", source_id: src_desc.id.0 });
@@ -718,9 +1101,8 @@ impl VbcLinker {
     /// Internally builds a single-module remap pool and delegates to
     /// the shared body-append helper.
     pub fn add_user_module(&mut self, module: VbcModule) -> Result<(), LinkError> {
-        let mut shared = RemapTable::default();
-        self.populate_archive_wide_remap(std::slice::from_ref(&module), &mut shared)?;
-        self.append_with_shared_remap(module, &shared)?;
+        let fallback = self.populate_archive_wide_remap(std::slice::from_ref(&module))?;
+        self.append_with_fallback(module, &fallback)?;
         Ok(())
     }
 
@@ -746,10 +1128,15 @@ impl VbcLinker {
         out.id = remap.map_type_id(src.id)?;
         out.name = remap.map_string_lenient(src.name);
         out.origin_module = src.origin_module.map(|owner| remap.map_string(owner)).transpose()?;
+        out.alias_target = src
+            .alias_target
+            .as_ref()
+            .map(|ty| self.remap_type_ref(ty, remap))
+            .transpose()?;
         out.alias_target_name = src.alias_target_name.map(|id| remap.map_string_lenient(id));
         // type_params: each carries name (StringId), id (TypeParamId
         // — function-local, not remapped), bounds (ProtocolId), default
-        // (TypeRef).
+        // (TypeRef), and type_bounds (TypeRef).
         for param in out.type_params.iter_mut() {
             param.name = remap.map_string_lenient(param.name);
             for bound in param.bounds.iter_mut() {
@@ -757,6 +1144,9 @@ impl VbcLinker {
             }
             if let Some(def) = &param.default {
                 param.default = Some(self.remap_type_ref(def, remap)?);
+            }
+            for tb in param.type_bounds.iter_mut() {
+                *tb = self.remap_type_ref(tb, remap)?;
             }
         }
         for field in out.fields.iter_mut() {
@@ -772,6 +1162,11 @@ impl VbcLinker {
         }
         for variant in out.variants.iter_mut() {
             variant.name = remap.map_string_lenient(variant.name);
+            variant.payload = variant
+                .payload
+                .as_ref()
+                .map(|ty| self.remap_type_ref(ty, remap))
+                .transpose()?;
             for vf in variant.fields.iter_mut() {
                 vf.name = remap.map_string_lenient(vf.name);
                 vf.type_name = remap.map_string_lenient(vf.type_name);
@@ -980,11 +1375,15 @@ impl VbcLinker {
             if let Some(d) = &tp.default {
                 tp.default = Some(self.remap_type_ref(d, remap)?);
             }
+            for tb in tp.type_bounds.iter_mut() {
+                *tb = self.remap_type_ref(tb, remap)?;
+            }
         }
         for p in out.params.iter_mut() {
             p.name = remap.map_string_lenient(p.name);
             p.type_name = remap.map_string_lenient(p.type_name);
             p.type_ref = self.remap_type_ref(&p.type_ref, remap)?;
+            p.default = p.default.map(|cid| remap.map_const(cid)).transpose()?;
         }
         for hint in out.register_type_hints.iter_mut() {
             hint.type_name = remap.map_string_lenient(hint.type_name);

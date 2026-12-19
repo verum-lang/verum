@@ -641,25 +641,18 @@ impl<'s> CompilationPipeline<'s> {
         }
 
         // Phase 6d: optional linker-merge with the embedded
-        // precompiled stdlib archive. Gated on
-        // `VERUM_LINKER_MERGE=1` for opt-in testing — production
-        // default-on switch follows once we've validated end-to-end
-        // dispatch on a script that exercises the merge boundary.
-        // The linker round-trips deterministically and is verified
-        // by `crates/verum_compiler::embedded_stdlib_vbc::tests::
-        // linker_round_trip_through_embedded_archive`.
+        // precompiled stdlib archive. Gated strictly on
+        // `VERUM_LINKER_MERGE=1` for opt-in testing.
         //
-        // Phase 7 (#precompile-stdlib epic): cross-compile path.
-        // When `--target X` is explicitly set, the embedded archive
-        // already carries per-target variants (cfg_keys +
-        // function_variants), so route through the linker for archive-
-        // wide variant pick instead of the source-driven path. This
-        // is the "no per-target filesystem cache" property — same
-        // embedded archive serves every triple via cfg_key matching.
-        // Auto-trigger when a target triple is set; opt-in
-        // VERUM_LINKER_MERGE=1 still works for host-target testing.
-        let cross_compile = self.session.options().target_triple.is_some();
-        let linker_merge = std::env::var("VERUM_LINKER_MERGE").is_ok() || cross_compile;
+        // Cross-compilation (`--target X`) MUST NOT auto-enable this leg
+        // (T5599): `apply_lazy_with_types` + `apply_lazy_supplemental`
+        // have already lazily merged the needed stdlib bodies into
+        // `vbc_module`, and native LLVM lowering already branches on
+        // `module.get_triple()`. Auto-running `VbcLinker::add_archive` +
+        // `add_user_module` on top of an already-merged `vbc_module`
+        // double-linked stdlib bodies (producing competing definitions
+        // such as `core.base.result.Result.map_err`).
+        let linker_merge = std::env::var("VERUM_LINKER_MERGE").is_ok();
         if linker_merge {
             if let Some(archive) = crate::embedded_stdlib_vbc::get_runtime_archive() {
                 let target_triple = self
