@@ -636,6 +636,15 @@ impl ProjectContext {
             );
             let mut ast = ast.clone();
             ast.items = loader.cfg_evaluator().filter_items(&ast.items);
+            // Match the compiler pipeline's implicit prelude on every project
+            // module so imported sibling function signatures using prelude types
+            // (List, Result, Maybe, Map) resolve cleanly across modules (T5597).
+            if self.library.is_some()
+                && verum_ast::prelude::implicit_prelude_path(&ast)
+                    .is_some_and(|path| registry.get_by_path(path).is_some())
+            {
+                verum_ast::prelude::inject_implicit_prelude_mount(&mut ast);
+            }
             let mut info = ModuleInfo::new(
                 id,
                 source.owner.clone(),
@@ -775,6 +784,12 @@ impl ProjectContext {
                 {
                     for item in &info.ast.items {
                         if let ItemKind::Mount(decl) = &item.kind {
+                            // Keep the synthetic zero-span implicit prelude out
+                            // of source mount badges so it never shadows the
+                            // first written import at byte 0 (T5597).
+                            if item.span.start == 0 && item.span.end == 0 {
+                                continue;
+                            }
                             let import = match imports.resolve_import_in_registry(decl, info.id, &base) {
                                 Ok(import) => import,
                                 Err(error) => {
