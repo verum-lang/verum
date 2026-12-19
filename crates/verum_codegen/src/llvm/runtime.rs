@@ -2314,17 +2314,11 @@ impl<'ctx> RuntimeLowering<'ctx> {
             return Ok(());
         }
 
-        // Delete all existing basic blocks
-        while let Some(bb) = func.get_first_basic_block() {
-            // SAFETY: Deleting an unreachable basic block that was created speculatively; it has no predecessors and no live references
-            unsafe {
-                bb.delete().ok();
-            }
-        }
-        // Synthetic replacement body: no source mapping — detach the
-        // compiled body's subprogram so the verifier's !dbg-on-inlinable-
-        // call rule (which SIGSEGVs opt when violated) no longer applies.
-        func.clear_subprogram();
+        // Safely clear the existing body (severs SSA/block uses and detaches
+        // any subprogram so the verifier's !dbg-on-inlinable-call rule stays valid).
+        let linkage = func.get_linkage();
+        func.delete_body();
+        func.set_linkage(linkage);
 
         let ctx = self.context;
         let i64_type = ctx.i64_type();
@@ -2398,17 +2392,11 @@ impl<'ctx> RuntimeLowering<'ctx> {
             return Ok(());
         }
 
-        // Delete all existing basic blocks
-        while let Some(bb) = func.get_first_basic_block() {
-            // SAFETY: Deleting an unreachable basic block that was created speculatively; it has no predecessors and no live references
-            unsafe {
-                bb.delete().ok();
-            }
-        }
-        // Synthetic replacement body: no source mapping — detach the
-        // compiled body's subprogram so the verifier's !dbg-on-inlinable-
-        // call rule (which SIGSEGVs opt when violated) no longer applies.
-        func.clear_subprogram();
+        // Safely clear the existing body (severs SSA/block uses and detaches
+        // any subprogram so the verifier's !dbg-on-inlinable-call rule stays valid).
+        let linkage = func.get_linkage();
+        func.delete_body();
+        func.set_linkage(linkage);
 
         let ctx = self.context;
         let i64_type = ctx.i64_type();
@@ -2803,17 +2791,11 @@ impl<'ctx> RuntimeLowering<'ctx> {
             return Ok(());
         }
 
-        // Delete all existing basic blocks
-        while let Some(bb) = func.get_first_basic_block() {
-            // SAFETY: Deleting an unreachable basic block that was created speculatively; it has no predecessors and no live references
-            unsafe {
-                bb.delete().ok();
-            }
-        }
-        // Synthetic replacement body: no source mapping — detach the
-        // compiled body's subprogram so the verifier's !dbg-on-inlinable-
-        // call rule (which SIGSEGVs opt when violated) no longer applies.
-        func.clear_subprogram();
+        // Safely clear the existing body (severs SSA/block uses and detaches
+        // any subprogram so the verifier's !dbg-on-inlinable-call rule stays valid).
+        let linkage = func.get_linkage();
+        func.delete_body();
+        func.set_linkage(linkage);
 
         let ctx = self.context;
         let i64_type = ctx.i64_type();
@@ -3171,17 +3153,11 @@ impl<'ctx> RuntimeLowering<'ctx> {
             return Ok(());
         }
 
-        // Delete all existing basic blocks
-        while let Some(bb) = func.get_first_basic_block() {
-            // SAFETY: Deleting an unreachable basic block that was created speculatively; it has no predecessors and no live references
-            unsafe {
-                bb.delete().ok();
-            }
-        }
-        // Synthetic replacement body: no source mapping — detach the
-        // compiled body's subprogram so the verifier's !dbg-on-inlinable-
-        // call rule (which SIGSEGVs opt when violated) no longer applies.
-        func.clear_subprogram();
+        // Safely clear the existing body (severs SSA/block uses and detaches
+        // any subprogram so the verifier's !dbg-on-inlinable-call rule stays valid).
+        let linkage = func.get_linkage();
+        func.delete_body();
+        func.set_linkage(linkage);
 
         let ctx = self.context;
         let i64_type = ctx.i64_type();
@@ -3619,17 +3595,11 @@ impl<'ctx> RuntimeLowering<'ctx> {
             return Ok(());
         }
 
-        // Delete all existing basic blocks
-        while let Some(bb) = func.get_first_basic_block() {
-            // SAFETY: Deleting an unreachable basic block that was created speculatively; it has no predecessors and no live references
-            unsafe {
-                bb.delete().ok();
-            }
-        }
-        // Synthetic replacement body: no source mapping — detach the
-        // compiled body's subprogram so the verifier's !dbg-on-inlinable-
-        // call rule (which SIGSEGVs opt when violated) no longer applies.
-        func.clear_subprogram();
+        // Safely clear the existing body (severs SSA/block uses and detaches
+        // any subprogram so the verifier's !dbg-on-inlinable-call rule stays valid).
+        let linkage = func.get_linkage();
+        func.delete_body();
+        func.set_linkage(linkage);
 
         let ctx = self.context;
         let i64_type = ctx.i64_type();

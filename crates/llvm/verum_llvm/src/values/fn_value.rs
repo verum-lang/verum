@@ -214,6 +214,67 @@ impl<'ctx> FunctionValue<'ctx> {
         LLVMDeleteFunction(self.as_value_ref())
     }
 
+    /// Safely strips all basic blocks and instructions from this function,
+    /// turning it into a valid bodyless external declaration without dangling
+    /// SSA or block use-lists.
+    ///
+    /// Performs a three-phase teardown before erasing blocks:
+    /// 1. Replace every non-void instruction's uses with `poison` so cross-block
+    ///    SSA references are severed regardless of block order.
+    /// 2. Erase every instruction in every block, dropping branch/PHI/call uses.
+    /// 3. Delete the now-empty blocks, clear any attached `DISubprogram`, and
+    ///    reset linkage to `External` (the LLVM verifier rejects bodyless
+    ///    `internal` declarations).
+    pub fn delete_body(self) {
+        use verum_llvm_sys::LLVMTypeKind;
+        use verum_llvm_sys::core::{
+            LLVMGetFirstUse, LLVMGetPoison, LLVMGetTypeKind, LLVMReplaceAllUsesWith, LLVMTypeOf,
+        };
+
+        let blocks = self.get_basic_blocks();
+        if blocks.is_empty() {
+            self.clear_subprogram();
+            self.set_linkage(Linkage::External);
+            return;
+        }
+
+        // Phase A: sever all SSA value uses before erasing any instruction.
+        for bb in &blocks {
+            let mut inst_opt = bb.get_first_instruction();
+            while let Some(inst) = inst_opt {
+                inst_opt = inst.get_next_instruction();
+                let raw = inst.as_value_ref();
+                // SAFETY: `raw` is a live instruction belonging to `bb` inside `self`.
+                unsafe {
+                    let ty = LLVMTypeOf(raw);
+                    if LLVMGetTypeKind(ty) != LLVMTypeKind::LLVMVoidTypeKind
+                        && !LLVMGetFirstUse(raw).is_null()
+                    {
+                        LLVMReplaceAllUsesWith(raw, LLVMGetPoison(ty));
+                    }
+                }
+            }
+        }
+
+        // Phase B: erase all instructions (drops all block/global uses safely).
+        for bb in &blocks {
+            while let Some(inst) = bb.get_last_instruction() {
+                inst.erase_from_basic_block();
+            }
+        }
+
+        // Phase C: delete the now-empty basic blocks.
+        for bb in blocks {
+            // SAFETY: every instruction inside `self` has been erased and all
+            // internal block uses (branches, switches, invokes, PHIs) were dropped.
+            let _ = unsafe { bb.delete() };
+        }
+
+        // Phase D: detach debug metadata and restore valid declaration linkage.
+        self.clear_subprogram();
+        self.set_linkage(Linkage::External);
+    }
+
     pub fn get_type(self) -> FunctionType<'ctx> {
         unsafe {
             FunctionType::new(verum_llvm_sys::core::LLVMGlobalGetValueType(

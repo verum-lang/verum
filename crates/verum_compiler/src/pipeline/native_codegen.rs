@@ -659,34 +659,11 @@ impl<'s> CompilationPipeline<'s> {
         features_str: &str,
         passes: &str,
     ) -> Result<bool> {
-        // Phase 1.75: CBGR escape analysis
-        // Determines which Ref/RefMut instructions can be promoted from Tier 0
-        // (runtime-checked, ~15ns) to Tier 1 (compiler-proven safe, zero overhead).
-        let escape_result = {
-            use verum_vbc::cbgr_analysis::VbcEscapeAnalyzer;
-            let analyzer = VbcEscapeAnalyzer::new();
-            let functions: Vec<verum_vbc::VbcFunction> = vbc_module
-                .functions
-                .iter()
-                .filter_map(|f| {
-                    f.instructions
-                        .as_ref()
-                        .map(|instrs| verum_vbc::VbcFunction::new(f.clone(), instrs.clone()))
-                })
-                .collect();
-            let result = analyzer.analyze(&functions);
-            info!(
-                "  CBGR escape analysis: {} refs analyzed, {} promoted to tier1 ({:.1}%)",
-                result.stats.total_refs,
-                result.stats.promoted_to_tier1,
-                result.stats.promotion_rate()
-            );
-            result
-        };
-
         // Phase 2: Lower VBC to LLVM IR (CPU path)
         // Note: For native compilation, we use the VBC → LLVM IR path (not MLIR).
         // GPU path (VBC → MLIR) should be used via run_mlir_jit/run_mlir_aot for tensor ops.
+        // CBGR escape analysis now runs lazily inside `lower_module_with_entry`
+        // directly over the reachable VBC functions without cloning the full module (T5582).
         info!("  Lowering VBC to LLVM IR");
 
         let llvm_ctx = verum_codegen::llvm::verum_llvm::context::Context::create();
@@ -786,11 +763,6 @@ impl<'s> CompilationPipeline<'s> {
         };
 
         let mut lowering = verum_codegen::llvm::VbcToLlvmLowering::new(&llvm_ctx, lowering_config);
-
-        // Apply CBGR escape analysis results to LLVM lowering.
-        // This enables tier promotion: non-escaping references skip runtime
-        // generation checks (Tier 0 → Tier 1), saving ~15ns per reference.
-        lowering.set_escape_analysis(escape_result);
 
         lowering
             .lower_module_with_entry(vbc_module, entry_name)
@@ -1132,55 +1104,35 @@ impl<'s> CompilationPipeline<'s> {
             // and `llc -O2` on that text BOTH exit 0, while the
             // in-process run_passes SIGSEGVs in instruction-list
             // transfer. The serializer-crash era that shelved this plan
-            // (findings block above) is over — write_ir_to_file works on
-            // every module we produce. Serialize to text, fresh-parse in
-            // the SAME context, swap via replace_module: passes and
-            // emission then run on canonical IR exactly like standalone
-            // opt. Module-level consumers only after this point (passes,
-            // gpu probe, object emission) — cached FunctionValues are
-            // not consulted. VERUM_NO_BITCODE_ROUNDTRIP=1 opts out for
-            // bisection.
+            // (findings block above) is over. Round-trip the module through
+            // in-memory LLVM bitcode (`write_bitcode_to_memory` ->
+            // `parse_bitcode_from_buffer` in the same LLVM context) so passes
+            // and emission run on canonical IR without disk I/O or textual
+            // IR formatting/parsing overhead (T5582 / M3A Win 2).
+            // `finalize_debug_info()` runs first so no temporary MDNodes enter
+            // the bitcode writer, and `replace_module()` tears down the old
+            // `DIBuilder` before dropping the old module.
+            // `VERUM_NO_BITCODE_ROUNDTRIP=1` opts out for bisection.
             if std::env::var_os("VERUM_NO_BITCODE_ROUNDTRIP").is_none() {
-                let rt_path = build_dir.join(format!("{}.roundtrip.ll", module_name));
-                match lowering.write_ir_to_file(&rt_path) {
-                    Ok(()) => {
-                        let parsed = verum_codegen::llvm::verum_llvm::memory_buffer::MemoryBuffer::create_from_file(
-                            &rt_path,
-                        )
-                        .map_err(|e| e.to_string())
-                        .and_then(|buf| {
-                            lowering
-                                .llvm_context()
-                                .create_module_from_ir(buf)
-                                .map_err(|e| e.to_string())
-                        });
-                        match parsed {
-                            Ok(fresh) => {
-                                lowering.replace_module(fresh);
-                                if std::env::var("VERUM_TRACE_PASSES").is_ok() {
-                                    eprintln!(
-                                        "[verum-passes] #98 round-trip installed a fresh-parsed module"
-                                    );
-                                } else {
-                                    let _ = std::fs::remove_file(&rt_path);
-                                }
-                            }
-                            Err(e) => {
-                                // Parse failure means the textual form is
-                                // NOT clean — keep the original module (the
-                                // pre-round-trip behaviour) and leave the
-                                // .ll on disk as the diagnostic artifact.
-                                tracing::warn!(
-                                    "#98 round-trip parse failed (keeping in-memory module, \
-                                     IR at {}): {}",
-                                    rt_path.display(),
-                                    e
-                                );
-                            }
+                lowering.finalize_debug_info();
+                let bc = lowering.module().write_bitcode_to_memory();
+                match verum_codegen::llvm::verum_llvm::module::Module::parse_bitcode_from_buffer(
+                    &bc,
+                    lowering.llvm_context(),
+                ) {
+                    Ok(fresh) => {
+                        lowering.replace_module(fresh);
+                        if std::env::var("VERUM_TRACE_PASSES").is_ok() {
+                            eprintln!(
+                                "[verum-passes] #98 bitcode round-trip installed a fresh-parsed module"
+                            );
                         }
                     }
                     Err(e) => {
-                        tracing::warn!("#98 round-trip IR write failed: {}", e);
+                        tracing::warn!(
+                            "#98 bitcode round-trip parse failed (keeping in-memory module): {}",
+                            e
+                        );
                     }
                 }
             }

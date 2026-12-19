@@ -95,13 +95,9 @@ impl<'ctx> PlatformIR<'ctx> {
     /// Detaching blocks leaves their global operands alive and poisons module
     /// verification even after a replacement body has been emitted.
     fn clear_runtime_body(function: FunctionValue<'ctx>) -> super::error::Result<()> {
-        while let Some(block) = function.get_last_basic_block() {
-            // SAFETY: this emitter replaces the entire body; its old blocks are
-            // not exported as block addresses or retained by another emitter.
-            unsafe { block.delete() }.map_err(|_| {
-                super::error::LlvmLoweringError::Internal("runtime body deletion failed".into())
-            })?;
-        }
+        let linkage = function.get_linkage();
+        function.delete_body();
+        function.set_linkage(linkage);
         Ok(())
     }
 

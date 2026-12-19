@@ -436,3 +436,152 @@ fn a_witnessed_generic_method_retains_its_declaration_before_specialization() {
         assert_eq!(live.called_method_names.contains("fetch"), !exact);
     }
 }
+
+#[test]
+fn t5582_callm_arity_filter_narrows_candidates_and_preserves_defaults_and_free_fns() {
+    use verum_vbc::module::{FunctionDescriptor, FunctionId, ParamDescriptor, VbcModule};
+    use verum_vbc::types::TypeRef;
+
+    let mut module = VbcModule::new("arity_narrow".into());
+    let make_params = |m: &mut VbcModule, n: usize, has_default: bool| -> Vec<ParamDescriptor> {
+        (0..n)
+            .map(|i| ParamDescriptor {
+                name: m.intern_string(&format!("p{i}")),
+                type_ref: TypeRef::Concrete(TypeId::INT),
+                is_mut: false,
+                default: (has_default && i + 1 == n).then_some(verum_vbc::module::ConstId(0)),
+                type_name: verum_vbc::types::StringId::EMPTY,
+            })
+            .collect()
+    };
+    let add_fn = |m: &mut VbcModule, id: u32, name: &str, params: Vec<ParamDescriptor>, instrs: Vec<Instruction>| {
+        let mut f = FunctionDescriptor::new(m.intern_string(name));
+        f.id = FunctionId(id);
+        f.params = params.into();
+        f.instructions = Some(instrs);
+        m.functions.push(f);
+    };
+
+    let push_sym = module.intern_string("push");
+    let main_body = vec![
+        Instruction::CallM {
+            dst: Reg(1),
+            receiver: Reg(0),
+            method_id: push_sym.0,
+            args: RegRange { start: Reg(0), count: 2 },
+        },
+        Instruction::Ret { value: Reg(1) },
+    ];
+    add_fn(&mut module, 0, "main", vec![], main_body);
+
+    let p0 = make_params(&mut module, 0, false);
+    let p2 = make_params(&mut module, 2, false);
+    let p3 = make_params(&mut module, 3, false);
+    let p5 = make_params(&mut module, 5, false);
+    let p5_def = make_params(&mut module, 5, true);
+    let p0_free = make_params(&mut module, 0, false);
+    add_fn(&mut module, 1, "A.push", p0, vec![Instruction::RetV]);
+    add_fn(&mut module, 2, "B.push", p2, vec![Instruction::RetV]);
+    add_fn(&mut module, 3, "C.push", p3, vec![Instruction::RetV]);
+    add_fn(&mut module, 4, "D.push", p5, vec![Instruction::RetV]);
+    add_fn(&mut module, 5, "E.push", p5_def, vec![Instruction::RetV]);
+    add_fn(&mut module, 6, "push", p0_free, vec![Instruction::RetV]);
+
+    let live = reachability::analyze(&module).unwrap();
+    assert!(!live.reachable_ids.contains(&1), "0-param method must be excluded for ac=2");
+    assert!(live.reachable_ids.contains(&2), "pc==ac (2) must be kept");
+    assert!(live.reachable_ids.contains(&3), "pc==ac+1 (3) must be kept");
+    assert!(!live.reachable_ids.contains(&4), "5-param method without defaults must be excluded");
+    assert!(live.reachable_ids.contains(&5), "default-param method must be kept");
+    assert!(live.reachable_ids.contains(&6), "exact dotless free function must be kept");
+}
+
+#[test]
+fn t5582_callm_collect_and_from_iter_keep_next_reachable() {
+    use verum_vbc::module::{FunctionDescriptor, FunctionId, ParamDescriptor, VbcModule};
+    use verum_vbc::types::TypeRef;
+
+    for selector in ["collect", "from_iter"] {
+        let mut module = VbcModule::new("collect_drain".into());
+        let sym = module.intern_string(selector);
+        let mut main_fn = FunctionDescriptor::new(module.intern_string("main"));
+        main_fn.id = FunctionId(0);
+        main_fn.instructions = Some(vec![
+            Instruction::CallM {
+                dst: Reg(1),
+                receiver: Reg(0),
+                method_id: sym.0,
+                args: RegRange { start: Reg(0), count: 0 },
+            },
+            Instruction::Ret { value: Reg(1) },
+        ]);
+        module.functions.push(main_fn);
+
+        let mut next_fn = FunctionDescriptor::new(module.intern_string("Iter.next"));
+        next_fn.id = FunctionId(1);
+        next_fn.params = vec![ParamDescriptor {
+            name: module.intern_string("self"),
+            type_ref: TypeRef::Concrete(TypeId::INT),
+            is_mut: true,
+            default: None,
+            type_name: verum_vbc::types::StringId::EMPTY,
+        }]
+        .into();
+        next_fn.instructions = Some(vec![Instruction::RetV]);
+        module.functions.push(next_fn);
+
+        let live = reachability::analyze(&module).unwrap();
+        assert!(
+            live.reachable_ids.contains(&1),
+            "{selector} must keep 1-param *.next reachable for emit_collect_drain"
+        );
+    }
+}
+
+#[test]
+fn t5582_escape_analyzer_analyze_module_matches_analyze_and_scopes_to_reachable() {
+    use std::collections::HashSet;
+    use verum_vbc::cbgr_analysis::VbcEscapeAnalyzer;
+    use verum_vbc::module::{FunctionDescriptor, FunctionId, VbcFunction, VbcModule};
+
+    let mut module = VbcModule::new("escape_scope".into());
+    let mut f_live = FunctionDescriptor::new(module.intern_string("live"));
+    f_live.id = FunctionId(0);
+    f_live.instructions = Some(vec![
+        Instruction::LoadI { dst: Reg(0), value: 42 },
+        Instruction::Ref { dst: Reg(1), src: Reg(0) },
+        Instruction::Deref { dst: Reg(2), ref_reg: Reg(1) },
+        Instruction::Ret { value: Reg(2) },
+    ]);
+    let mut f_dead = FunctionDescriptor::new(module.intern_string("dead"));
+    f_dead.id = FunctionId(1);
+    f_dead.instructions = Some(vec![
+        Instruction::LoadI { dst: Reg(0), value: 7 },
+        Instruction::Ref { dst: Reg(1), src: Reg(0) },
+        Instruction::Ret { value: Reg(1) },
+    ]);
+    module.functions.push(f_live.clone());
+    module.functions.push(f_dead.clone());
+
+    let analyzer = VbcEscapeAnalyzer::new();
+    let all_funcs = vec![
+        VbcFunction::new(f_live.clone(), f_live.instructions.clone().unwrap()),
+        VbcFunction::new(f_dead.clone(), f_dead.instructions.clone().unwrap()),
+    ];
+    let full = analyzer.analyze(&all_funcs);
+    let full_mod = analyzer.analyze_module(&module, None);
+    assert_eq!(full.decisions, full_mod.decisions);
+    assert_eq!(full_mod.stats.functions_analyzed, 2);
+
+    let reachable: HashSet<u32> = [0u32].into_iter().collect();
+    let scoped = analyzer.analyze_module(&module, Some(&reachable));
+    assert_eq!(scoped.stats.functions_analyzed, 1);
+    assert_eq!(
+        scoped.decisions.get(&(FunctionId(0), 1)),
+        full.decisions.get(&(FunctionId(0), 1))
+    );
+    assert!(
+        scoped.decisions.get(&(FunctionId(1), 1)).is_none(),
+        "unreachable function must not be analyzed"
+    );
+}

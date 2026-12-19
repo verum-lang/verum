@@ -518,3 +518,103 @@ fn project_argument_entry_excludes_program_name_and_dependency_mains() {
         }
     }
 }
+
+#[test]
+fn t5582_single_file_cog_skips_redundant_probe_and_multi_file_aborts_on_sibling_error() {
+    // 1. Single-file cog: has_unchecked_project_modules() is false for BOTH `dir/src` and `dir/src/main.vr`.
+    let single = tempfile::tempdir().unwrap();
+    write(
+        &single.path().join("verum.toml"),
+        "[cog]\nname = \"solo\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+        &single.path().join("src/main.vr"),
+        "fn main() -> Int { 73 }\n",
+    );
+    for input in [single.path().join("src"), single.path().join("src/main.vr")] {
+        let mut session = Session::new(CompilerOptions {
+            input,
+            verify_mode: VerifyMode::Runtime,
+            ..Default::default()
+        });
+        let mut pipeline = CompilationPipeline::new_check(&mut session);
+        assert!(
+            !pipeline.has_unchecked_project_modules().unwrap(),
+            "single-file cog must skip redundant throwaway check_project probe"
+        );
+        pipeline.ensure_project_type_checked().unwrap();
+    }
+
+    // 2. Root `mod.vr` alongside `src/main.vr` MUST still trigger the project probe.
+    let with_root_mod = tempfile::tempdir().unwrap();
+    write(
+        &with_root_mod.path().join("verum.toml"),
+        "[cog]\nname = \"rooted\"\nversion = \"0.1.0\"\n",
+    );
+    write(&with_root_mod.path().join("mod.vr"), "public fn root_val() -> Int { 1 }\n");
+    write(
+        &with_root_mod.path().join("src/main.vr"),
+        "fn main() -> Int { 0 }\n",
+    );
+    {
+        let mut session = Session::new(CompilerOptions {
+            input: with_root_mod.path().join("src/main.vr"),
+            verify_mode: VerifyMode::Runtime,
+            ..Default::default()
+        });
+        let pipeline = CompilationPipeline::new_check(&mut session);
+        assert!(
+            pipeline.has_unchecked_project_modules().unwrap(),
+            "root mod.vr beside src/ must keep project probe enabled"
+        );
+    }
+
+    // 3. Multi-file cog with a type error in sibling `src/helper.vr` MUST trigger
+    // the probe AND return Err immediately via `abort_if_errors()`.
+    let multi = tempfile::tempdir().unwrap();
+    write(
+        &multi.path().join("verum.toml"),
+        "[cog]\nname = \"duo\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+        &multi.path().join("src/main.vr"),
+        "module duo.main;\nfn main() -> Int { 0 }\n",
+    );
+    write(
+        &multi.path().join("src/helper.vr"),
+        "module duo.helper;\npublic fn bad() -> Int { \"not an int\" }\n",
+    );
+    {
+        let mut session = Session::new(CompilerOptions {
+            input: multi.path().join("src/main.vr"),
+            verify_mode: VerifyMode::Runtime,
+            ..Default::default()
+        });
+        let mut pipeline = CompilationPipeline::new_check(&mut session);
+        assert!(pipeline.has_unchecked_project_modules().unwrap());
+        let err = pipeline.ensure_project_type_checked();
+        assert!(
+            err.is_err(),
+            "sibling type error must fail ensure_project_type_checked early via abort_if_errors"
+        );
+        assert!(pipeline.session.has_errors());
+        let formatted = pipeline.session.format_diagnostics();
+        assert!(
+            !formatted.contains("E402"),
+            "sibling error must be a real type mismatch, not missing prelude: {formatted}"
+        );
+        assert!(
+            formatted.contains("E400") || formatted.contains("mismatch") || formatted.contains("Int"),
+            "expected type mismatch diagnostic from helper.vr: {formatted}"
+        );
+    }
+
+    // 4. External source cog dependency MUST still trigger the project probe.
+    let fixture = Fixture::new();
+    let mut session = fixture.session(fixture.dependency.join("src"));
+    let pipeline = CompilationPipeline::new_check(&mut session);
+    assert!(
+        pipeline.has_unchecked_project_modules().unwrap(),
+        "external source cog must keep project probe enabled"
+    );
+}

@@ -53,7 +53,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::instruction::Instruction;
-use crate::module::{FunctionId, VbcFunction};
+use crate::module::{FunctionDescriptor, FunctionId, VbcFunction, VbcModule};
 use crate::types::CbgrTier;
 
 // ============================================================================
@@ -126,7 +126,7 @@ impl VbcEscapeAnalyzer {
             let func_id = func.descriptor.id;
             stats.functions_analyzed += 1;
 
-            let func_decisions = self.analyze_function(func);
+            let func_decisions = self.analyze_body(&func.descriptor, &func.instructions);
 
             for (offset, tier) in func_decisions {
                 stats.total_refs += 1;
@@ -142,14 +142,50 @@ impl VbcEscapeAnalyzer {
         EscapeAnalysisResult { decisions, stats }
     }
 
-    /// Analyze a single function. Returns (instruction_offset, tier) pairs
-    /// for every Ref/RefMut instruction found.
-    fn analyze_function(&self, func: &VbcFunction) -> Vec<(usize, CbgrTier)> {
-        let instrs = &func.instructions;
+    /// Analyze decoded functions directly from `module` without cloning descriptors
+    /// or instruction vectors, optionally scoped to `reachable` function IDs (T5582).
+    pub fn analyze_module(
+        &self,
+        module: &VbcModule,
+        reachable: Option<&HashSet<u32>>,
+    ) -> EscapeAnalysisResult {
+        let mut decisions = HashMap::new();
+        let mut stats = EscapeAnalysisStats::default();
 
+        for func in &module.functions {
+            if reachable.is_some_and(|set| !set.contains(&func.id.0)) {
+                continue;
+            }
+            let Some(instrs) = func.instructions.as_deref() else {
+                continue;
+            };
+            let func_id = func.id;
+            stats.functions_analyzed += 1;
+
+            for (offset, tier) in self.analyze_body(func, instrs) {
+                stats.total_refs += 1;
+                match tier {
+                    CbgrTier::Tier1 => stats.promoted_to_tier1 += 1,
+                    CbgrTier::Tier0 => stats.kept_at_tier0 += 1,
+                    CbgrTier::Tier2 => {}
+                }
+                decisions.insert((func_id, offset), tier);
+            }
+        }
+
+        EscapeAnalysisResult { decisions, stats }
+    }
+
+    /// Analyze a single function body. Returns (instruction_offset, tier) pairs
+    /// for every Ref/RefMut instruction found.
+    fn analyze_body(
+        &self,
+        descriptor: &FunctionDescriptor,
+        instrs: &[Instruction],
+    ) -> Vec<(usize, CbgrTier)> {
         // Phase 1: Identify parameter registers.
         // Registers r0..r(n-1) are function parameters (per VBC calling convention).
-        let param_count = func.descriptor.params.len() as u16;
+        let param_count = descriptor.params.len() as u16;
         let param_regs: HashSet<u16> = (0..param_count).collect();
 
         // Phase 2: Build register provenance map.

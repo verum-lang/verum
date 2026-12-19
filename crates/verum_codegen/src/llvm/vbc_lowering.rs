@@ -1098,6 +1098,15 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
     /// LoopInfoBase::verify SIGBUS during pass execution on
     /// arity-collided modules.
     pub fn replace_module(&mut self, new_module: Module<'ctx>) {
+        // Finalize and drop DIBuilder handles BEFORE dropping the old Module:
+        // DIBuilder holds a raw pointer to the old LLVMModuleRef, so dropping
+        // or calling finalize() after replacement would be a use-after-free.
+        self.finalize_debug_info();
+        self.dibuilder = None;
+        self.di_compile_unit = None;
+        self.di_file = None;
+        self.functions.clear();
+        self.functions_arc = None;
         self.module = new_module;
     }
 
@@ -1167,15 +1176,75 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
         self.native_calls.clear();
         let thread_statics = super::static_initialization::install_declarations(&self.module, vbc_module)?;
         *self.callable_entries.get_mut() = Default::default();
-        if let Some(sites) = verum_vbc::mono::RankedClosureSites::collect(
+        let ranked_sites = verum_vbc::mono::RankedClosureSites::collect(
             vbc_module, verum_vbc::mono::MonoPhaseConfig::default().max_instantiations,
-        ).map_err(|error| super::error::LlvmLoweringError::unsupported(error.to_string()))? {
+        ).map_err(|error| super::error::LlvmLoweringError::unsupported(error.to_string()))?;
+        if let Some(ref sites) = ranked_sites {
             self.callable_entries.get_mut().ranked.extend_from_slice(sites.formations());
         }
+
+        // Phase 0.35 (T5582 / M3A Win 3): hoist reachability ahead of CBGR
+        // escape analysis, callable-registry emission, and Phase-1 function
+        // declarations so dead stdlib bodies (~47.5K functions) are neither
+        // escape-analyzed nor declared in LLVM IR. `FuncNameIndex` below
+        // remains full-module to preserve suffix-unique dispatch soundness.
+        let (reachable_for_lowering, structural_context_targets) = {
+            let mut roots: Vec<u32> = Vec::with_capacity(1 + thread_statics.len());
+            if let Some(index) = entry_index {
+                roots.push(vbc_module.functions[index].id.0);
+            }
+            for id in thread_statics.keys() {
+                roots.push(id.0);
+            }
+            let reach = verum_vbc::reachability::analyze_with_roots_and_sites(
+                vbc_module,
+                &roots,
+                ranked_sites.as_ref(),
+            )
+            .map_err(|error| LlvmLoweringError::internal(format!("VBC reachability: {error}")))?;
+            tracing::debug!(
+                "reachability: {} of {} functions reachable ({} CallM method names)",
+                reach.reachable_ids.len(),
+                vbc_module.functions.len(),
+                reach.called_method_names.len()
+            );
+            super::error::set_reachable_function_names(Some(reach.reachable_names));
+            if verum_vbc::reachability::scope_program_bodies(entry_index.is_some()) {
+                (Some(reach.reachable_ids), Some(reach.structural_context_targets))
+            } else {
+                (None, None)
+            }
+        };
+
         if vbc_module.header.version_minor >= verum_vbc::format::TYPED_CALLABLE_VERSION
-            && vbc_module.functions.iter().filter_map(|function| function.instructions.as_ref())
-                .flatten().any(|op| matches!(op, Instruction::CallClosureTyped { .. } | Instruction::NewClosure { .. })) {
+            && vbc_module
+                .functions
+                .iter()
+                .filter(|function| {
+                    reachable_for_lowering
+                        .as_ref()
+                        .is_none_or(|r| r.contains(&function.id.0))
+                })
+                .filter_map(|function| function.instructions.as_ref())
+                .flatten()
+                .any(|op| matches!(op, Instruction::CallClosureTyped { .. } | Instruction::NewClosure { .. }))
+        {
             self.callable_entries.get_mut().registry = Some(super::callable_registry::Registry::emit(&self.module)?);
+        }
+
+        // Run zero-clone, reachability-scoped CBGR escape analysis when enabled
+        // and no caller-supplied analysis is already installed.
+        if self.config.cbgr_elimination && self.escape_analysis.is_none() {
+            let analyzer = verum_vbc::cbgr_analysis::VbcEscapeAnalyzer::new();
+            let result = analyzer.analyze_module(vbc_module, reachable_for_lowering.as_ref());
+            tracing::info!(
+                "  CBGR escape analysis: {} funcs, {} refs analyzed, {} promoted to tier1 ({:.1}%)",
+                result.stats.functions_analyzed,
+                result.stats.total_refs,
+                result.stats.promoted_to_tier1,
+                result.stats.promotion_rate()
+            );
+            self.set_escape_analysis(result);
         }
         // Phase 0.4: Pre-declare every POSIX syscall under the
         // canonical Verum-ABI signature from the
@@ -1262,8 +1331,8 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             (native_intrinsics, platform)
         };
 
-        // Phase 1: Forward declare all functions
-        self.declare_functions(vbc_module, entry_index)?;
+        // Phase 1: Forward declare reachable functions (or all functions in library / whole-module builds)
+        self.declare_functions(vbc_module, entry_index, reachable_for_lowering.as_ref())?;
         self.array_returns = verum_common::Shared::new(
             super::array_storage::selected_source_returns(vbc_module,
                 |id| self.functions.get(&id).copied()),
@@ -1272,69 +1341,20 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
         // Backend-introduced ABI data is owned even in library/no-main builds.
         super::windows_abi::emit_float_marker(self.context, &self.module)?;
 
-        // Phase 1.5: Build function name index for O(1) lookups
+        // Phase 1.5: Build full-module function name index for O(1) lookups.
+        // MUST remain full-module so suffix-unique dispatch never shrinks a
+        // multi-candidate suffix down to a single reachable candidate.
         self.func_name_index = Some(std::sync::Arc::new(super::context::FuncNameIndex::build(
             vbc_module,
         )));
+        if let Some(targets) = structural_context_targets
+            && let Some(index) = &self.func_name_index
+        {
+            let _ = index.structural_context_targets.set(Ok(targets));
+        }
         self.type_name_index = Some(verum_common::Shared::new(
             super::context::TypeNameIndex::build(vbc_module),
         ));
-
-        // Phase 1.55 (T0103): reachability walk. Tags every
-        // unresolved-call record with whether its enclosing function
-        // can actually execute, so the strict-mono gate errors on
-        // degradations in REACHABLE code instead of counting the
-        // dead carry of unreached baked archive bodies. One
-        // O(total-instructions) pass; cleared at the end of
-        // `lower_module` so a stale set never leaks into another run.
-        //
-        // The same walk also SCOPES THE LOWERING LOOP below (T0682) —
-        // the use this module's own doc-comment listed as "later".
-        // Without it, Phase 2 built LLVM IR for every function with a
-        // body, which for any program mounting `core` is the whole
-        // baked stdlib (~48K functions) in ONE module: a three-line
-        // program measured 1.9 -> 4.1 -> 14.4 GB RSS across five
-        // seconds and was still climbing when the watchdog killed it.
-        // Concurrent compiles (the test runner lowers in-process with
-        // ~16 threads) multiply that peak, which is how single
-        // machines ended up with multi-hundred-GB verum processes.
-        let reachable_for_lowering: Option<std::collections::HashSet<u32>> = {
-            let entry = entry_index.map(|index| vbc_module.functions[index].id.0);
-            let reach = verum_vbc::reachability::analyze_with_roots(vbc_module, entry.as_slice())
-                .map_err(|error| LlvmLoweringError::internal(format!("VBC reachability: {error}")))?;
-            tracing::debug!(
-                "reachability: {} of {} functions reachable ({} CallM method names)",
-                reach.reachable_ids.len(),
-                vbc_module.functions.len(),
-                reach.called_method_names.len()
-            );
-            let ids = reach.reachable_ids.clone();
-            super::error::set_reachable_function_names(Some(reach.reachable_names));
-
-            // Gate, deliberately narrow:
-            //
-            //  * only for PROGRAM builds — `analyze`'s roots are the
-            //    entry function plus ctors/dtors/constant-pool refs/
-            //    mount aliases, so without a `main` the closure would
-            //    be an under-approximation of what a LIBRARY must
-            //    export. No main → lower everything, as before.
-            //  * `VERUM_NO_REACHABILITY_LOWERING=1` restores the
-            //    whole-module behaviour for A/B bisection.
-            //
-            // Declarations (Phase 1) are NOT scoped: a declaration is
-            // one symbol, and keeping them means any edge the walk
-            // missed surfaces as a LOUD undefined symbol at link time
-            // rather than as a miscompile. The walk is conservative by
-            // contract (over-approximates, never under-approximates).
-            if verum_vbc::reachability::scope_program_bodies(entry_index.is_some()) {
-                if let Some(index) = &self.func_name_index {
-                    let _ = index.structural_context_targets.set(Ok(reach.structural_context_targets));
-                }
-                Some(ids)
-            } else {
-                None
-            }
-        };
 
         super::forward_tangents::install(self.context, &self.module, vbc_module,
             |id| reachable_for_lowering.as_ref().is_none_or(|selected| selected.contains(&id)))?;
@@ -2004,6 +2024,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
         &mut self,
         vbc_module: &VbcModule,
         entry_index: Option<usize>,
+        reachable: Option<&std::collections::HashSet<u32>>,
     ) -> Result<()> {
         use verum_vbc::types::TypeId;
         use verum_vbc::types::TypeRef;
@@ -2019,6 +2040,9 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
         let native_symbols: Set<_> = self.module.get_functions().collect();
         let mut pending_source_bodies = Set::new();
         for (func_idx, func_desc) in vbc_module.functions.iter().enumerate() {
+            if reachable.is_some_and(|set| !set.contains(&func_desc.id.0)) {
+                continue;
+            }
             // ABI normalization must never erase a declaration-only telescope
             // into an executable word or pointer. Check both runtime and
             // semantic signatures before projecting them to the native ABI.
@@ -5091,12 +5115,9 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                     // the verifier stays green, the linker resolves)
                     // and swap its invalid body for a diagnosable
                     // `verum_panic + unreachable`.
-                    for bb in f.get_basic_blocks() {
-                        // SAFETY: removing every block of a function we
-                        // exclusively rewrite below; iteration is over a
-                        // pre-collected Vec, not the live list.
-                        let _ = unsafe { bb.delete() };
-                    }
+                    let linkage = f.get_linkage();
+                    f.delete_body();
+                    f.set_linkage(linkage);
                     let entry = self.context.append_basic_block(f, "invalid_body_stub");
                     let builder = self.context.create_builder();
                     builder.position_at_end(entry);
@@ -5328,10 +5349,10 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             if let Some(f) = self.module.get_function(name) {
                 if f.count_basic_blocks() > 0 {
                     tracing::info!("Removing broken @cfg-dispatch function: {}", name);
-                    // SAFETY: Deleting a function with broken CFG from platform-conditional compilation; the function body is malformed and must not reach the LLVM verifier
-                    unsafe {
-                        f.delete();
-                    }
+                    // Convert to a bodyless external declaration instead of
+                    // deleting the FunctionValue while callers or `self.functions`
+                    // still reference it.
+                    f.delete_body();
                 }
             }
         }
@@ -5536,17 +5557,29 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
 /// sites uniformly — eliminating a class of latent SimplifyCFG
 /// SIGBUS bugs at one architectural seam.
 ///
-/// **SSA dominance guarantee**: per LLVM, values defined in a
-/// no-predecessor block can only be referenced from within that
-/// same block, so deleting the entire block (instructions +
-/// terminator) is always safe — there are no cross-block uses
-/// to fix up.
+/// **Reachability & safe teardown**: computes blocks reachable from the entry
+/// block via BFS, excludes any unreachable block still referenced from outside
+/// the dead set (e.g. `BlockAddress` or reachable PHIs), then removes all dead
+/// blocks (including dead chains `dead1 -> dead2` with cross-block SSA uses
+/// and dead cycles `cyc1 <-> cyc2`) using a 3-phase teardown: RAUW non-void
+/// instructions with `poison`, erase all instructions in the dead set, then
+/// delete the now-empty blocks.
 ///
 /// Returns the number of blocks deleted.
 pub fn cleanup_orphan_blocks_in_function<'ctx>(
     llvm_fn: FunctionValue<'ctx>,
     builder: &Builder<'ctx>,
 ) -> usize {
+    use std::collections::{HashMap, HashSet, VecDeque};
+    use verum_llvm::values::AsValueRef;
+    use verum_llvm_sys::LLVMTypeKind;
+    use verum_llvm_sys::core::{
+        LLVMBasicBlockAsValue, LLVMGetFirstUse, LLVMGetInstructionParent, LLVMGetNextUse,
+        LLVMGetNumSuccessors, LLVMGetPoison, LLVMGetSuccessor, LLVMGetTypeKind, LLVMGetUser,
+        LLVMIsAInstruction, LLVMReplaceAllUsesWith, LLVMTypeOf,
+    };
+    use verum_llvm_sys::prelude::LLVMBasicBlockRef;
+
     // First pass: ensure every block has a terminator (verifier requirement).
     let mut bb = llvm_fn.get_first_basic_block();
     while let Some(block) = bb {
@@ -5558,34 +5591,119 @@ pub fn cleanup_orphan_blocks_in_function<'ctx>(
         bb = next;
     }
 
-    // Subsequent passes: delete no-predecessor blocks until fixed point.
-    let entry_block = llvm_fn.get_first_basic_block();
-    let mut total_deleted = 0usize;
-    loop {
-        let mut orphans: Vec<_> = Vec::new();
-        let mut bb = llvm_fn.get_first_basic_block();
-        while let Some(block) = bb {
-            let next = block.get_next_basic_block();
-            if Some(block) != entry_block && block.get_first_use().is_none() {
-                orphans.push(block);
+    let Some(entry_block) = llvm_fn.get_first_basic_block() else {
+        return 0;
+    };
+
+    let all_blocks = llvm_fn.get_basic_blocks();
+    if all_blocks.len() <= 1 {
+        return 0;
+    }
+
+    let by_ref: HashMap<LLVMBasicBlockRef, verum_llvm::basic_block::BasicBlock<'ctx>> = all_blocks
+        .iter()
+        .map(|b| (b.as_mut_ptr(), *b))
+        .collect();
+
+    // BFS from entry_block over CFG successors to find all reachable blocks.
+    let mut reachable: HashSet<LLVMBasicBlockRef> = HashSet::with_capacity(all_blocks.len());
+    let mut queue: VecDeque<LLVMBasicBlockRef> = VecDeque::new();
+    let entry_ref = entry_block.as_mut_ptr();
+    reachable.insert(entry_ref);
+    queue.push_back(entry_ref);
+    while let Some(cur_ref) = queue.pop_front() {
+        let Some(cur_bb) = by_ref.get(&cur_ref) else {
+            continue;
+        };
+        if let Some(term) = cur_bb.get_terminator() {
+            let term_ref = term.as_value_ref();
+            // SAFETY: `term_ref` is a valid terminator instruction in `llvm_fn`.
+            let n_succ = unsafe { LLVMGetNumSuccessors(term_ref) };
+            for i in 0..n_succ {
+                let succ = unsafe { LLVMGetSuccessor(term_ref, i) };
+                if !succ.is_null() && reachable.insert(succ) {
+                    queue.push_back(succ);
+                }
             }
-            bb = next;
         }
-        if orphans.is_empty() {
+    }
+
+    // Dead blocks = unreachable blocks, excluding any block still referenced
+    // from outside the dead set (e.g. BlockAddress constants or a PHI in a
+    // reachable block). Fixed-point prune guarantees safe teardown.
+    let mut dead: HashSet<LLVMBasicBlockRef> = all_blocks
+        .iter()
+        .map(|b| b.as_mut_ptr())
+        .filter(|r| !reachable.contains(r))
+        .collect();
+    if dead.is_empty() {
+        return 0;
+    }
+
+    loop {
+        let mut keep: Vec<LLVMBasicBlockRef> = Vec::new();
+        for &bb_ref in &dead {
+            // SAFETY: `bb_ref` is a live BasicBlock in `llvm_fn`.
+            let mut use_ref = unsafe { LLVMGetFirstUse(LLVMBasicBlockAsValue(bb_ref)) };
+            while !use_ref.is_null() {
+                let user = unsafe { LLVMGetUser(use_ref) };
+                let inside_dead = unsafe {
+                    let as_inst = LLVMIsAInstruction(user);
+                    !as_inst.is_null() && dead.contains(&LLVMGetInstructionParent(as_inst))
+                };
+                if !inside_dead {
+                    keep.push(bb_ref);
+                    break;
+                }
+                use_ref = unsafe { LLVMGetNextUse(use_ref) };
+            }
+        }
+        if keep.is_empty() {
             break;
         }
-        for orphan in &orphans {
-            // SAFETY: no_use → no predecessor → SSA dominance ensures
-            // no instruction outside this block references its
-            // definitions.  `delete()` removes the block + all its
-            // instructions atomically.
+        for bb_ref in keep {
+            dead.remove(&bb_ref);
+        }
+        if dead.is_empty() {
+            return 0;
+        }
+    }
+
+    let dead_blocks: Vec<verum_llvm::basic_block::BasicBlock<'ctx>> = all_blocks
+        .into_iter()
+        .filter(|b| dead.contains(&b.as_mut_ptr()))
+        .collect();
+
+    // Safe 3-phase teardown handles both dead chains (dead1 -> dead2 with
+    // cross-block SSA uses) and dead cycles (cyc1 <-> cyc2) without use-list UB.
+    for bb in &dead_blocks {
+        let mut inst_opt = bb.get_first_instruction();
+        while let Some(inst) = inst_opt {
+            inst_opt = inst.get_next_instruction();
+            let raw = inst.as_value_ref();
+            // SAFETY: `raw` is a live instruction in `bb`.
             unsafe {
-                let _ = orphan.delete();
+                let ty = LLVMTypeOf(raw);
+                if LLVMGetTypeKind(ty) != LLVMTypeKind::LLVMVoidTypeKind
+                    && !LLVMGetFirstUse(raw).is_null()
+                {
+                    LLVMReplaceAllUsesWith(raw, LLVMGetPoison(ty));
+                }
             }
         }
-        total_deleted += orphans.len();
     }
-    total_deleted
+    for bb in &dead_blocks {
+        while let Some(inst) = bb.get_last_instruction() {
+            inst.erase_from_basic_block();
+        }
+    }
+    let deleted = dead_blocks.len();
+    for bb in dead_blocks {
+        // SAFETY: all instructions in `dead_blocks` are erased and no external
+        // uses of any dead block remain.
+        let _ = unsafe { bb.delete() };
+    }
+    deleted
 }
 
 #[cfg(test)]

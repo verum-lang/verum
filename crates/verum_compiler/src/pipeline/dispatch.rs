@@ -66,7 +66,7 @@ impl<'s> CompilationPipeline<'s> {
     /// against its OWN session rather than this one, which is the next
     /// step of T1119, not a smaller version of this one.
     pub(super) fn ensure_project_type_checked(&mut self) -> Result<()> {
-        if !self.input_belongs_to_a_cog() {
+        if !self.has_unchecked_project_modules()? {
             return Ok(());
         }
         // T1119 — THE CHECK RUNS IN A THROWAWAY SESSION, and that is
@@ -105,11 +105,12 @@ impl<'s> CompilationPipeline<'s> {
         }
         let outcome = {
             let mut probe =
-                crate::pipeline::CompilationPipeline::new(&mut probe_session);
+                crate::pipeline::CompilationPipeline::new_check(&mut probe_session);
             probe.check_project()
         };
         self.session.emit_diagnostics(probe_session.diagnostics());
         outcome?;
+        self.session.abort_if_errors()?;
         Ok(())
     }
 

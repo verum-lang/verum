@@ -86,7 +86,17 @@ pub fn analyze(module: &VbcModule) -> VbcResult<Reachability> {
 /// plus the implicit roots (ctors, dtors, constant-pool function refs,
 /// mount aliases).
 pub fn analyze_with_roots(module: &VbcModule, extra_roots: &[u32]) -> VbcResult<Reachability> {
-    analyze_body_roots(module, extra_roots, std::iter::empty())
+    analyze_body_roots_with_sites(module, extra_roots, std::iter::empty(), None)
+}
+
+/// Same as [`analyze_with_roots`], reusing pre-collected [`crate::mono::RankedClosureSites`]
+/// so callers that already scanned the module do not perform a second full-module scan (T5582).
+pub fn analyze_with_roots_and_sites(
+    module: &VbcModule,
+    extra_roots: &[u32],
+    ranked_sites: Option<&crate::mono::RankedClosureSites>,
+) -> VbcResult<Reachability> {
+    analyze_body_roots_with_sites(module, extra_roots, std::iter::empty(), Some(ranked_sites))
 }
 
 /// A specialized body has already been relocated but has no merged function
@@ -95,6 +105,15 @@ pub(crate) fn analyze_body_roots<'a>(
     module: &VbcModule,
     extra_roots: &[u32],
     bodies: impl IntoIterator<Item = &'a [Instruction]>,
+) -> VbcResult<Reachability> {
+    analyze_body_roots_with_sites(module, extra_roots, bodies, None)
+}
+
+fn analyze_body_roots_with_sites<'a>(
+    module: &VbcModule,
+    extra_roots: &[u32],
+    bodies: impl IntoIterator<Item = &'a [Instruction]>,
+    precomputed_sites: Option<Option<&crate::mono::RankedClosureSites>>,
 ) -> VbcResult<Reachability> {
     // Pre-index: id → descriptor position, name → ids, bare method
     // name (last dotted segment) → ids.
@@ -177,14 +196,31 @@ pub(crate) fn analyze_body_roots<'a>(
         None
     };
 
-    // Worklist pass 1: direct edges + method-name collection.
-    let ranked_sites = crate::mono::RankedClosureSites::collect(module, crate::mono::MonoPhaseConfig::default().max_instantiations)
-        .map_err(|err| VbcError::InvalidInstructionEncoding { offset: 0, reason: err.to_string() })?;
+    // Worklist pass 1: direct edges + method-name/arity collection.
+    let owned_ranked_sites = match precomputed_sites {
+        Some(_) => None,
+        None => crate::mono::RankedClosureSites::collect(
+            module,
+            crate::mono::MonoPhaseConfig::default().max_instantiations,
+        )
+        .map_err(|err| VbcError::InvalidInstructionEncoding {
+            offset: 0,
+            reason: err.to_string(),
+        })?,
+    };
+    let ranked_sites: Option<&crate::mono::RankedClosureSites> = match precomputed_sites {
+        Some(provided) => provided,
+        None => owned_ranked_sites.as_ref(),
+    };
     let mut scanned_invocations = verum_common::Set::new();
     let mut scanned_drops = HashSet::new();
     let mut virtual_slots = verum_common::Set::new();
+    let mut called_arities: HashSet<(String, u8)> = HashSet::new();
+    let mut pending_methods: VecDeque<(String, u8)> = VecDeque::new();
     let mut visit_body = |instrs: &[Instruction], function_base: u32, bytecode_offset: usize,
-                          out: &mut Reachability, queue: &mut VecDeque<u32>| -> VbcResult<()> {
+                          out: &mut Reachability, queue: &mut VecDeque<u32>,
+                          called_arities: &mut HashSet<(String, u8)>,
+                          pending_methods: &mut VecDeque<(String, u8)>| -> VbcResult<()> {
         for (index, instr) in instrs.iter().enumerate() {
             if let Some(ty) = crate::drop_plan::destruction_operand(instr)
                 && !scanned_drops.contains(ty)
@@ -272,7 +308,12 @@ pub(crate) fn analyze_body_roots<'a>(
                         }
                     }
                 }
-                Instruction::CallM { method_id, .. } => {
+                Instruction::BinaryG { protocol_id, .. } if *protocol_id > 0 => {
+                    if let Some(id) = resolve(*protocol_id) {
+                        push(id, out, queue);
+                    }
+                }
+                Instruction::CallM { method_id, args, .. } => {
                     let method = crate::types::StringId(*method_id);
                     if let Some(targets) = crate::mono::closed_method_bodies(module, instrs, index) {
                         for id in targets {
@@ -286,6 +327,16 @@ pub(crate) fn analyze_body_roots<'a>(
                         // method segment.
                         let bare = name.rsplit(['.', ':']).next().unwrap_or(name);
                         out.called_method_names.insert(bare.to_string());
+                        if called_arities.insert((bare.to_string(), args.count)) {
+                            pending_methods.push_back((bare.to_string(), args.count));
+                        }
+                        // `emit_collect_drain` invokes `<Iter>.next(&mut self)`
+                        // implicitly when lowering `collect` / `from_iter`.
+                        if (bare == "collect" || bare == "from_iter")
+                            && called_arities.insert(("next".to_string(), 0))
+                        {
+                            pending_methods.push_back(("next".to_string(), 0));
+                        }
                     }
                 }
                 Instruction::FfiExtended { sub_op, operands }
@@ -318,10 +369,14 @@ pub(crate) fn analyze_body_roots<'a>(
     };
 
     for body in bodies {
-        visit_body(body, 0, 0, &mut out, &mut queue)?;
+        visit_body(body, 0, 0, &mut out, &mut queue, &mut called_arities, &mut pending_methods)?;
     }
 
-    let mut visit = |id: u32, out: &mut Reachability, queue: &mut VecDeque<u32>| -> VbcResult<()> {
+    let mut visit = |id: u32,
+                     out: &mut Reachability,
+                     queue: &mut VecDeque<u32>,
+                     called_arities: &mut HashSet<(String, u8)>,
+                     pending_methods: &mut VecDeque<(String, u8)>| -> VbcResult<()> {
         let Some(&pos) = by_id.get(&id) else { return Ok(()) };
         let f = &module.functions[pos];
         if let Some(name) = module.strings.get(f.name) {
@@ -341,11 +396,11 @@ pub(crate) fn analyze_body_roots<'a>(
             decoded = crate::bytecode::decode_instructions(bytes)?;
             decoded.as_slice()
         };
-        visit_body(instrs, f.func_id_base, f.bytecode_offset as usize, out, queue)
+        visit_body(instrs, f.func_id_base, f.bytecode_offset as usize, out, queue, called_arities, pending_methods)
     };
 
     while let Some(id) = queue.pop_front() {
-        visit(id, &mut out, &mut queue)?;
+        visit(id, &mut out, &mut queue, &mut called_arities, &mut pending_methods)?;
     }
 
     // Pass 2: by-name candidate closure for CallM dispatch. Any
@@ -444,27 +499,33 @@ pub(crate) fn analyze_body_roots<'a>(
             }
         }
     }
-    loop {
-        let mut newly: Vec<u32> = Vec::new();
-        for (bare, ids) in &by_bare_name {
-            if out.called_method_names.contains(*bare) {
-                for id in ids {
-                    if !out.reachable_ids.contains(id) {
-                        newly.push(*id);
-                    }
+    // Pass 2: arity-filtered worklist for conservative CallM by-name closure (T5582).
+    // Each `(bare, arg_count)` pair is processed once instead of rescanning all
+    // buckets on every iteration, and retains every candidate matching Strategy 1/2
+    // (`pc == ac || pc == ac + 1`), default-parameter functions, or Strategy 3 exact
+    // dotless free functions.
+    while let Some((bare, ac)) = pending_methods.pop_front() {
+        if let Some(ids) = by_bare_name.get(bare.as_str()) {
+            let ac_usize = ac as usize;
+            for &id in ids {
+                if out.reachable_ids.contains(&id) {
+                    continue;
+                }
+                let Some(&pos) = by_id.get(&id) else { continue };
+                let f = &module.functions[pos];
+                let pc = f.params.len();
+                let exact_free = module.strings.get(f.name) == Some(bare.as_str());
+                let matches_arity = pc == ac_usize
+                    || pc == ac_usize + 1
+                    || exact_free
+                    || f.params.iter().any(|p| p.default.is_some());
+                if matches_arity && out.reachable_ids.insert(id) {
+                    queue.push_back(id);
                 }
             }
         }
-        if newly.is_empty() {
-            break;
-        }
-        for id in newly {
-            if out.reachable_ids.insert(id) {
-                queue.push_back(id);
-            }
-        }
         while let Some(id) = queue.pop_front() {
-            visit(id, &mut out, &mut queue)?;
+            visit(id, &mut out, &mut queue, &mut called_arities, &mut pending_methods)?;
         }
     }
 

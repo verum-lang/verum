@@ -497,6 +497,42 @@ impl<'s> CompilationPipeline<'s> {
         Ok(())
     }
 
+    /// True when the input belongs to a cog that has sibling `.vr` modules, a
+    /// root `mod.vr` beside `src/`, or external source cogs not checked by the
+    /// single-file entry pipeline. Single-file cogs skip the redundant throwaway
+    /// `check_project()` probe because `run` / `run_interpreter` immediately
+    /// parses and type-checks the sole entry file (T5582 / M3A Win 4).
+    pub(super) fn has_unchecked_project_modules(&self) -> Result<bool> {
+        if !self.input_belongs_to_a_cog() {
+            return Ok(false);
+        }
+        if !self.external_cog_sources()?.is_empty() {
+            return Ok(true);
+        }
+        let entry = self
+            .source_entry_path()
+            .ok()
+            .and_then(|p| p.canonicalize().ok());
+        if let Some(ref entry_path) = entry
+            && let Some(immediate_dir) = entry_path.parent()
+            && let Some(manifest_root) = Self::nearest_manifest_root(immediate_dir)
+            && Self::owns_source_dir(manifest_root, immediate_dir)
+        {
+            let source_root = manifest_root.join("src");
+            let root_mod = manifest_root.join("mod.vr");
+            if immediate_dir.starts_with(&source_root) && root_mod.is_file() {
+                return Ok(true);
+            }
+        }
+        let project_files = self.session.discover_project_files()?;
+        let Some(ref entry_path) = entry else {
+            return Ok(true);
+        };
+        Ok(project_files
+            .iter()
+            .any(|p| p.canonicalize().ok().as_ref() != Some(entry_path)))
+    }
+
     pub(super) fn load_project_modules(&mut self) -> Result<()> {
         let input_path = self.source_entry_path()?;
         let immediate_dir = match input_path.parent() {

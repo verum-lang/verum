@@ -92,31 +92,10 @@ impl<'s> CompilationPipeline<'s> {
 
         info!("  Lowering VBC to LLVM IR (opt level: {})", opt_level);
 
-        // Run CBGR escape analysis on decoded VBC functions
-        let escape_result = {
-            use verum_vbc::cbgr_analysis::VbcEscapeAnalyzer;
-            let analyzer = VbcEscapeAnalyzer::new();
-            let functions: Vec<verum_vbc::VbcFunction> = vbc_module
-                .functions
-                .iter()
-                .filter_map(|f| {
-                    f.instructions
-                        .as_ref()
-                        .map(|instrs| verum_vbc::VbcFunction::new(f.clone(), instrs.clone()))
-                })
-                .collect();
-            let result = analyzer.analyze(&functions);
-            info!(
-                "  CBGR escape analysis: {} refs analyzed, {} promoted to tier1 ({:.1}%)",
-                result.stats.total_refs,
-                result.stats.promoted_to_tier1,
-                result.stats.promotion_rate()
-            );
-            result
-        };
-
+        // CBGR escape analysis runs inside `lower_module` scoped to reachable
+        // functions without cloning the full module when `config.cbgr_elimination`
+        // is enabled (T5582).
         let mut lowering = VbcToLlvmLowering::new(llvm_context, config);
-        lowering.set_escape_analysis(escape_result);
         lowering
             .lower_module(vbc_module)
             .map_err(|e| anyhow::anyhow!("VBC → LLVM lowering failed: {}", e))?;
