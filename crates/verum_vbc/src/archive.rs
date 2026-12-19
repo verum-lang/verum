@@ -434,7 +434,7 @@ pub struct ModuleEntry {
 
 /// The index records the low 64 bits of BLAKE3 over the serialized member,
 /// independently of how its bytes are stored in the container.
-fn member_hash(bytes: &[u8]) -> u64 {
+pub fn member_hash(bytes: &[u8]) -> u64 {
     u64::from_le_bytes(blake3::hash(bytes).as_bytes()[..8].try_into().unwrap())
 }
 
@@ -745,6 +745,59 @@ impl ArchiveBuilder {
             dependencies: dep_indices,
         });
         self.archive.module_data.push(stored_data);
+        self.name_to_index.insert(name.to_string(), index);
+
+        Ok(index)
+    }
+
+    /// Adds a module whose serialized archive-member bytes were already hashed
+    /// with [`member_hash`] and compressed with [`compress_data`] at the
+    /// builder's compression level (e.g. in parallel Step-4 workers).
+    ///
+    /// Produces an archive entry bit-for-bit identical to [`Self::add_module_data`].
+    pub fn add_precompressed_module_data(
+        &mut self,
+        name: &str,
+        compressed_data: Vec<u8>,
+        content_hash: u64,
+        dependencies: &[&str],
+    ) -> VbcResult<usize> {
+        if !self.archive.header.flags.contains(ArchiveFlags::COMPRESSED) {
+            return Err(VbcError::ArchiveError(
+                "add_precompressed_module_data requires ArchiveFlags::COMPRESSED".into(),
+            ));
+        }
+        if self.name_to_index.contains_key(name) {
+            return Err(VbcError::ArchiveError(format!(
+                "Duplicate module: {}",
+                name
+            )));
+        }
+
+        let dep_indices: Vec<u32> = dependencies
+            .iter()
+            .map(|dep_name| {
+                self.name_to_index
+                    .get(*dep_name)
+                    .map(|&idx| idx as u32)
+                    .ok_or_else(|| {
+                        VbcError::ArchiveError(format!(
+                            "Unknown dependency: {} (required by {})",
+                            dep_name, name
+                        ))
+                    })
+            })
+            .collect::<VbcResult<Vec<_>>>()?;
+
+        let index = self.archive.index.len();
+        self.archive.index.push(ModuleEntry {
+            name: name.to_string(),
+            data_offset: 0,
+            data_size: compressed_data.len() as u64,
+            content_hash,
+            dependencies: dep_indices,
+        });
+        self.archive.module_data.push(compressed_data);
         self.name_to_index.insert(name.to_string(), index);
 
         Ok(index)

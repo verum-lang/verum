@@ -475,7 +475,15 @@ pub(crate) fn main() {
                 // Bake into THIS build's private staging dir; the publish
                 // below renames the pair into the shared location only on
                 // success (readers never see a torn/partial archive).
+                // Persist per-module `.vbcm` cache outside `staging_dir` so
+                // removing `staging_dir` does not discard the module cache.
                 .env("VERUM_PRECOMPILE_OUT_DIR", &staging_dir)
+                .env(
+                    "VERUM_STDLIB_MODULE_CACHE_DIR",
+                    env::var_os("VERUM_STDLIB_MODULE_CACHE_DIR")
+                        .map(std::path::PathBuf::from)
+                        .unwrap_or_else(|| precompile_dir.join("module-cache")),
+                )
                 .status();
             match status {
                 Ok(status) if status.success() => {

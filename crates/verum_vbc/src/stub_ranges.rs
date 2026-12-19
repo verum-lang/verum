@@ -42,6 +42,23 @@
 /// Width of each stage's sentinel band: 1M slots.
 pub const STUB_RANGE_WIDTH: u32 = 0x10_0000;
 
+/// Per-unit Stage-5 sub-band width for parallel/cached stdlib bootstrap (T5581).
+/// 1024 slots × up to 1024 units fits completely inside `STUB_RANGE_WIDTH`
+/// (1,048,576) with zero overlap across parallel threads or `.vbcm` cache runs.
+pub const STAGE5_UNIT_SLOTS: u32 = 1024;
+
+/// Compute the deterministic Stage-5 sub-band base for stdlib unit `unit_index`.
+#[inline]
+pub fn stage5_unit_base(unit_index: u32) -> u32 {
+    let end_offset = (unit_index as u64 + 1) * (STAGE5_UNIT_SLOTS as u64);
+    assert!(
+        end_offset <= STUB_RANGE_WIDTH as u64,
+        "stage-5 unit index {unit_index} exceeds band capacity ({} units of {STAGE5_UNIT_SLOTS})",
+        STUB_RANGE_WIDTH / STAGE5_UNIT_SLOTS
+    );
+    STAGE5_BASE - unit_index * STAGE5_UNIT_SLOTS
+}
+
 /// Stage-1 base: canonical-type static-method stubs (task #16 stage-1).
 pub const STAGE1_BASE: u32 = u32::MAX - 0x40_0000;
 /// Stage-2 base: stdlib variant-constructor stubs (task #16 stage-2).

@@ -153,7 +153,7 @@ fn forward_result_case(serialized: bool, relative: bool) {
         }
         pipeline
             .compiled_stdlib_modules
-            .insert(name.clone(), compiled);
+            .insert(name.clone(), std::sync::Arc::new(compiled));
     }
 }
 
@@ -280,7 +280,9 @@ fn file_mounted_archive_publication_refuses_an_invalid_dependency_name() {
     module.dependencies.push(verum_vbc::module::ModuleDependency {
         name: verum_vbc::types::StringId(u32::MAX), hash: 0,
     });
-    pipeline.compiled_stdlib_modules.insert("mounted".into(), module);
+    pipeline
+        .compiled_stdlib_modules
+        .insert("mounted".into(), std::sync::Arc::new(module));
     let error = pipeline.build_stdlib_archive(&config).unwrap_err();
     assert!(format!("{error:#}").contains("module mounted has an invalid dependency string index"), "{error:#}");
 }
@@ -344,7 +346,7 @@ fn associated_constant_alias_tracks_the_declaration_before_the_provider_body() {
         let mut codegen =
             VbcCodegen::with_config(verum_vbc::codegen::CodegenConfig::new("core.mem"));
         codegen.set_source_exports(pipeline.global_source_exports.clone());
-        codegen.import_functions(registry);
+        codegen.import_function_registry(registry);
         let consumer = &files[2].1[0];
         let units = [(consumer.owner.as_str(), &consumer.ast)];
         codegen.collect_owned_unit_declarations(&units).unwrap();

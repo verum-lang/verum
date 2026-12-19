@@ -102,6 +102,524 @@ fn declaration_graph_failure(
     (diagnostic, report)
 }
 
+/// Existing short aliases for the prelude. Qualified declarations are
+/// registered independently for every source-owned type.
+fn is_canonical_stdlib_type(name: &str) -> bool {
+    matches!(
+        name,
+        // Text + collection constructors
+        "Text" | "List" | "Map" | "Set" | "Deque" | "BTreeMap" | "BTreeSet"
+        | "BinaryHeap"
+        // Memory wrappers
+        | "Heap" | "Shared" | "Weak" | "Cow" | "Pin"
+        // Concurrency primitives
+        | "Mutex" | "RwLock" | "AtomicInt" | "AtomicBool" | "AtomicU64"
+        | "AtomicI32" | "AtomicU32" | "Channel" | "Semaphore"
+        // Time
+        | "Duration" | "Instant"
+        // Number wrappers
+        | "Maybe" | "Result"
+        // Primitive receivers
+        | "Int" | "Int8" | "Int16" | "Int32" | "Int64" | "Int128"
+        | "UInt8" | "UInt16" | "UInt32" | "UInt64" | "UInt128"
+        | "ISize" | "USize" | "Byte" | "Float" | "Float32"
+        | "Bool" | "Char" | "Ordering"
+    )
+}
+
+/// Immutable, `Send + Sync` declaration snapshot consumed by Step-4 workers.
+///
+/// Built once from all parsed stdlib modules before body compilation starts so
+/// Step-4 workers compile every module independently and deterministically with
+/// zero cross-module mutation.
+struct BootstrapDeclarationSnapshot<'s> {
+    session: &'s Session,
+    meta_registry: Arc<crate::meta::MetaRegistry>,
+    cached_version_stamp: (Option<Text>, Option<u64>),
+    validation_mode: String,
+    base_module_registry: verum_modules::ModuleRegistry,
+    fn_registry: Arc<verum_vbc::codegen::FunctionRegistry>,
+    protocols: std::collections::HashMap<String, verum_vbc::codegen::ProtocolInfo>,
+    type_layouts: std::collections::HashMap<String, Vec<String>>,
+    type_field_names: std::collections::HashMap<(String, String), String>,
+    type_aliases: std::collections::HashMap<String, String>,
+    transparent_newtypes: std::collections::HashSet<String>,
+    blanket_impls: Vec<verum_vbc::codegen::BlanketImpl>,
+    foreign_interfaces: Arc<ForeignInterfaces>,
+    source_exports: Arc<verum_vbc::codegen::SourceExports>,
+    nominal_catalog: verum_vbc::codegen::BootstrapNominalCatalog<Arc<verum_vbc::VbcModule>>,
+}
+
+const _: () = {
+    fn assert_send_sync<T: Send + Sync>() {}
+    let _ = assert_send_sync::<BootstrapDeclarationSnapshot<'static>>;
+};
+
+struct ModuleValidationOutcome {
+    diagnostics: Vec<verum_diagnostics::Diagnostic>,
+    report_line: Option<String>,
+    result: Result<()>,
+}
+
+struct Step4ModuleOutcome {
+    module_name: String,
+    duration: std::time::Duration,
+    cache_hit: bool,
+    validation_diagnostics: Vec<verum_diagnostics::Diagnostic>,
+    validation_report: Option<String>,
+    lazy_layout_lines: Vec<String>,
+    dump_fn_lines: Vec<String>,
+    result: Result<(
+        Option<Arc<verum_vbc::VbcModule>>,
+        super::stdlib_module_cache::PrecompressedArchiveMember,
+        List<UnavailableOperation>,
+    )>,
+}
+
+fn parse_bake_validation_mode() -> Result<String> {
+    match std::env::var("VERUM_BAKE_VALIDATION") {
+        Ok(mode) if matches!(mode.as_str(), "" | "report" | "strict" | "verify") => Ok(mode),
+        Err(std::env::VarError::NotPresent) => Ok(String::new()),
+        other => anyhow::bail!(
+            "invalid VERUM_BAKE_VALIDATION {other:?}: expected report, strict or verify; mandatory stdlib validation cannot be disabled"
+        ),
+    }
+}
+
+/// Worker-safe stdlib module validation returning local diagnostics and
+/// optional report line without touching `Session::error_count` or emitting
+/// directly into the shared `Session`.
+fn validate_core_module_local(
+    session: &Session,
+    meta_registry: &Arc<crate::meta::MetaRegistry>,
+    version_stamp: &(Option<Text>, Option<u64>),
+    mode: &str,
+    module_name: &str,
+    ast_modules: &[(&str, &verum_ast::Module)],
+) -> ModuleValidationOutcome {
+    let strict = mode == "strict";
+    let verify = mode == "verify";
+    let mut contract_failures = 0usize;
+    let mut meta_failures = 0usize;
+    let mut ffi_failures = 0usize;
+    let mut safety_failures = 0usize;
+    let mut strict_findings = 0usize;
+    let mut diagnostics: Vec<verum_diagnostics::Diagnostic> = Vec::new();
+
+    for (source_owner, ast_module) in ast_modules {
+        let (meta_diags, meta_res) = CompilationPipeline::evaluate_module_meta_local(
+            session,
+            meta_registry,
+            version_stamp,
+            ast_module,
+            &verum_common::Text::from(*source_owner),
+        );
+        diagnostics.extend(meta_diags);
+        if let Err(e) = meta_res {
+            meta_failures += 1;
+            tracing::warn!("stdlib meta evaluation: {}", e);
+        }
+
+        diagnostics.extend(CompilationPipeline::validate_context_local(session, ast_module));
+        CompilationPipeline::validate_send_sync_local(ast_module);
+
+        if let Err(e) = CompilationPipeline::validate_ffi_local(ast_module) {
+            ffi_failures += 1;
+            tracing::warn!("stdlib FFI validation: {}", e);
+        }
+
+        let (safety_diags, safety_err_count) =
+            CompilationPipeline::validate_safety_gate_local(session, ast_module);
+        diagnostics.extend(safety_diags);
+        if safety_err_count > 0 {
+            safety_failures += 1;
+            tracing::warn!("stdlib safety gate: {} error(s)", safety_err_count);
+        }
+
+        if strict {
+            let policy = crate::phases::safety_gate::SafetyPolicy {
+                unsafe_allowed: true,
+                ffi: true,
+                ffi_boundary: verum_common::Text::from("strict"),
+                capability_required: true,
+                mls_level: verum_common::Text::from("public"),
+                forbid_stdlib_extern: false,
+            };
+            let strict_diags = crate::phases::safety_gate::check_safety_at(
+                std::slice::from_ref(*ast_module),
+                policy,
+                Some(session),
+            );
+            strict_findings += strict_diags.len();
+            diagnostics.extend(strict_diags);
+        }
+    }
+
+    if verify {
+        let owned: Vec<verum_ast::Module> = ast_modules
+            .iter()
+            .map(|(_, module)| (*module).clone())
+            .collect();
+        let phase = crate::phases::contract_verification::ContractVerificationPhase::new();
+        let input = crate::phases::PhaseInput {
+            data: crate::phases::PhaseData::AstModules(owned.into()),
+            context: crate::phases::PhaseContext {
+                profile: crate::phases::LanguageProfile::Application,
+                target_tier: crate::phases::ExecutionTier::Interpreter,
+                verify_mode: crate::phases::VerifyMode::Proof,
+                opt_level: crate::phases::OptimizationLevel::O0,
+            },
+        };
+        use crate::phases::CompilationPhase;
+        if let Err(diags) = phase.execute(input) {
+            contract_failures += diags.len();
+            diagnostics.extend(diags);
+        }
+    }
+
+    let local_session_errors = diagnostics.iter().filter(|d| d.is_error()).count();
+    let report_line = if mode == "report" || strict || verify {
+        Some(format!(
+            "[bake-validation] module={} files={} ffi_failures={} safety_failures={} \
+             session_errors_added={} strict_findings={} contract_failures={} \
+             meta_failures={}",
+            module_name,
+            ast_modules.len(),
+            ffi_failures,
+            safety_failures,
+            local_session_errors,
+            strict_findings,
+            contract_failures,
+            meta_failures,
+        ))
+    } else {
+        None
+    };
+
+    let result = if local_session_errors == 0
+        && ffi_failures == 0
+        && safety_failures == 0
+        && strict_findings == 0
+        && contract_failures == 0
+        && meta_failures == 0
+    {
+        Ok(())
+    } else {
+        Err(anyhow::anyhow!(
+            "stdlib validation failed in {module_name}: {local_session_errors} diagnostics, {ffi_failures} FFI, {safety_failures} safety, {strict_findings} strict, {contract_failures} contract, {meta_failures} meta failures"
+        ))
+    };
+
+    ModuleValidationOutcome {
+        diagnostics,
+        report_line,
+        result,
+    }
+}
+
+fn import_core_nominal_dependencies_with_registry<M: std::borrow::Borrow<verum_vbc::VbcModule>>(
+    codegen: &mut VbcCodegen,
+    sources: &[(&str, &verum_ast::Module)],
+    catalog: &verum_vbc::codegen::BootstrapNominalCatalog<M>,
+    source_resolver: &verum_types::TypeChecker,
+    source_registry: &verum_modules::ModuleRegistry,
+    export_cache: &std::cell::RefCell<std::collections::HashMap<String, Option<Text>>>,
+) -> Result<()> {
+    codegen
+        .import_owned_bootstrap_nominal_dependencies_with_catalog(sources, catalog, |written| {
+            if let Some(cached) = export_cache.borrow().get(written) {
+                return cached.clone();
+            }
+            let resolved = (|| {
+                let (owner, name) = written.rsplit_once('.')?;
+                let (declaration, declared_owner) = source_resolver.resolve_public_source_type(
+                    owner,
+                    name,
+                    source_registry,
+                )?;
+                let source = source_registry.get_by_path_aliased(&declared_owner)?;
+                let owner = VbcCodegen::resolve_full_module_path(&source.ast, &declared_owner)
+                    .unwrap_or_else(|| declared_owner.to_string());
+                Some(Text::from(verum_vbc::module::qualify_module_name(
+                    &owner,
+                    declaration.name.name.as_str(),
+                )))
+            })();
+            export_cache
+                .borrow_mut()
+                .insert(written.to_owned(), resolved.clone());
+            resolved
+        })
+        .map_err(|error| anyhow::anyhow!("importing nominal dependencies: {error}"))?;
+    Ok(())
+}
+
+/// Compile a single stdlib module against an immutable frozen
+/// [`BootstrapDeclarationSnapshot`] (worker-safe, zero cross-module mutation).
+#[allow(clippy::too_many_arguments)]
+fn compile_core_module_from_snapshot(
+    snapshot: &BootstrapDeclarationSnapshot<'_>,
+    module: &StdlibModule,
+    files: &[OwnedSourceFile],
+    config: &CoreConfig,
+    target: &verum_ast::cfg::TargetConfig,
+    module_idx: usize,
+    snapshot_digest: Option<&blake3::Hash>,
+    dump_fn_filter: Option<&str>,
+    trace_lazy_layout: bool,
+    retain_module: bool,
+    source_resolver: &verum_types::TypeChecker,
+    worker_registry: &verum_modules::ModuleRegistry,
+    export_cache: &std::cell::RefCell<std::collections::HashMap<String, Option<Text>>>,
+) -> Step4ModuleOutcome {
+    use verum_vbc::codegen::{CodegenConfig, ItemFailurePolicy};
+
+    let module_start = std::time::Instant::now();
+    let ast_modules: Vec<(&str, &verum_ast::Module)> = files
+        .iter()
+        .map(|file| (file.owner.as_str(), &file.ast))
+        .collect();
+
+    // Compute per-module `.vbcm` cache key and probe cache before running codegen.
+    let cache_key = if let (Some(cache_dir), Some(digest)) =
+        (config.module_cache_dir.as_deref(), snapshot_digest)
+    {
+        let raw_sources: Vec<Option<verum_common::Shared<verum_ast::SourceFile>>> = files
+            .iter()
+            .map(|f| snapshot.session.get_source(f.ast.file_id))
+            .collect();
+        let key_inputs: Vec<(&str, &Path, &verum_ast::Module, Option<&[u8]>)> = files
+            .iter()
+            .zip(raw_sources.iter())
+            .map(|(f, src)| {
+                (
+                    f.owner.as_str(),
+                    f.path.as_path(),
+                    &f.ast,
+                    src.as_ref().map(|s| s.source.as_bytes()),
+                )
+            })
+            .collect();
+        match super::stdlib_module_cache::compute_module_cache_key(
+            digest,
+            module,
+            &key_inputs,
+            &config.stdlib_path,
+            module_idx,
+        ) {
+            Ok(key) => {
+                if let Some((retained, member, unavailable)) =
+                    super::stdlib_module_cache::load_cached_module(cache_dir, &key, retain_module)
+                {
+                    return Step4ModuleOutcome {
+                        module_name: module.name.clone(),
+                        duration: module_start.elapsed(),
+                        cache_hit: true,
+                        validation_diagnostics: Vec::new(),
+                        validation_report: None,
+                        lazy_layout_lines: Vec::new(),
+                        dump_fn_lines: Vec::new(),
+                        result: Ok((retained, member, unavailable)),
+                    };
+                }
+                Some(key)
+            }
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+
+    let mut validation_diagnostics = Vec::new();
+    let mut validation_report = None;
+    let mut lazy_layout_lines = Vec::new();
+    let mut dump_fn_lines = Vec::new();
+
+    let result = (|| -> Result<(
+        Option<Arc<verum_vbc::VbcModule>>,
+        super::stdlib_module_cache::PrecompressedArchiveMember,
+        List<UnavailableOperation>,
+    )> {
+        let mut codegen_config = CodegenConfig::new(&module.name)
+            .with_optimization_level(config.optimization_level)
+            .with_target(target.clone())
+            .with_stage5_base(verum_vbc::stub_ranges::stage5_unit_base(module_idx as u32));
+        if config.debug_info {
+            codegen_config = codegen_config.with_debug_info();
+        }
+
+        let mut codegen = VbcCodegen::with_config(codegen_config);
+        codegen.set_foreign_interfaces(Arc::clone(&snapshot.foreign_interfaces));
+        codegen.set_source_exports(Arc::clone(&snapshot.source_exports));
+
+        codegen.import_shared_function_registry(Arc::clone(&snapshot.fn_registry));
+        codegen.import_protocol_declarations(&snapshot.protocols);
+        codegen.import_type_layouts(&snapshot.type_layouts);
+        codegen.import_type_field_names(&snapshot.type_field_names);
+        codegen.import_type_aliases(&snapshot.type_aliases);
+        codegen.import_newtype_names(&snapshot.transparent_newtypes);
+        codegen.import_blanket_impls(&snapshot.blanket_impls);
+        codegen.register_stdlib_intrinsics();
+        codegen.register_runtime_io_functions();
+
+        import_core_nominal_dependencies_with_registry(
+            &mut codegen,
+            ast_modules.as_slice(),
+            &snapshot.nominal_catalog,
+            source_resolver,
+            worker_registry,
+            export_cache,
+        )
+        .map_err(|error| anyhow::anyhow!("{}: {error}", module.name))?;
+
+        codegen
+            .collect_owned_unit_declarations(ast_modules.as_slice())
+            .map_err(|e| anyhow::anyhow!("collecting declarations for {}: {}", module.name, e))?;
+
+        let validation = validate_core_module_local(
+            snapshot.session,
+            &snapshot.meta_registry,
+            &snapshot.cached_version_stamp,
+            &snapshot.validation_mode,
+            &module.name,
+            ast_modules.as_slice(),
+        );
+        validation_diagnostics = validation.diagnostics;
+        validation_report = validation.report_line;
+        validation.result?;
+
+        codegen.resolve_pending_imports();
+        codegen
+            .compile_default_methods_with_policy(ItemFailurePolicy::Strict)
+            .map_err(|e| anyhow::anyhow!("compiling default methods for {}: {e}", module.name))?;
+
+        let pre_body_layout_count = codegen.type_layout_count();
+        let pre_body_layouts: Option<std::collections::BTreeMap<String, Vec<String>>> =
+            trace_lazy_layout.then(|| codegen.export_type_layouts().into_iter().collect());
+
+        codegen
+            .compile_owned_unit_items(ast_modules.as_slice(), ItemFailurePolicy::Strict)
+            .map_err(|e| {
+                let location = e
+                    .span
+                    .and_then(|span| {
+                        let file = snapshot.session.get_source(span.file_id)?;
+                        let line = file
+                            .line_starts
+                            .partition_point(|start| *start <= span.start)
+                            .max(1);
+                        let column = span.start - file.line_starts[line - 1] + 1;
+                        Some(format!(" at {}:{line}:{column}", file.name))
+                    })
+                    .unwrap_or_default();
+                anyhow::anyhow!("compiling stdlib bodies for {}: {e}{location}", module.name)
+            })?;
+
+        let merged_vbc = codegen
+            .finalize_module_from_state()
+            .map_err(|e| anyhow::anyhow!("finalize stdlib module {}: {}", module.name, e))?;
+
+        let post_body_layout_count = codegen.type_layout_count();
+        if post_body_layout_count != pre_body_layout_count {
+            lazy_layout_lines.push(format!(
+                "[LAZY-LAYOUT] module={} FREEZE-VIOLATION: type_field_layouts len {} -> {} during body phase (set VERUM_TRACE_LAZY_LAYOUT=1 to name the keys)",
+                module.name, pre_body_layout_count, post_body_layout_count
+            ));
+        }
+        debug_assert_eq!(
+            pre_body_layout_count, post_body_layout_count,
+            "ARCH-P2 freeze contract: type layouts registered during body phase of stdlib module {}",
+            module.name
+        );
+
+        if let Some(pre) = pre_body_layouts {
+            let post: std::collections::BTreeMap<String, Vec<String>> =
+                codegen.export_type_layouts().into_iter().collect();
+            for (k, v) in &post {
+                match pre.get(k) {
+                    None => lazy_layout_lines.push(format!(
+                        "[LAZY-LAYOUT] module={} ADDED-DURING-BODIES {} = [{}]",
+                        module.name,
+                        k,
+                        v.join(",")
+                    )),
+                    Some(old) if old != v => lazy_layout_lines.push(format!(
+                        "[LAZY-LAYOUT] module={} MUTATED-DURING-BODIES {} [{}] -> [{}]",
+                        module.name,
+                        k,
+                        old.join(","),
+                        v.join(",")
+                    )),
+                    _ => {}
+                }
+            }
+            for k in pre.keys() {
+                if !post.contains_key(k) {
+                    lazy_layout_lines.push(format!(
+                        "[LAZY-LAYOUT] module={} REMOVED-DURING-BODIES {}",
+                        module.name, k
+                    ));
+                }
+            }
+            for (k, v) in &post {
+                lazy_layout_lines.push(format!(
+                    "[LAYOUT-SET] {}\t{}\t{}",
+                    module.name,
+                    k,
+                    v.join(",")
+                ));
+            }
+        }
+
+        if let Some(filter) = dump_fn_filter {
+            let dump = verum_vbc::disassemble::disassemble_module(&merged_vbc);
+            let mut printing = false;
+            for line in dump.lines() {
+                let is_fn_header = line.starts_with("; fn ");
+                if is_fn_header {
+                    printing = line.contains(filter);
+                    if printing {
+                        dump_fn_lines.push(format!("[dump-fn] module={}", module.name));
+                    }
+                }
+                if printing {
+                    dump_fn_lines.push(line.to_owned());
+                }
+            }
+        }
+
+        let unavailable = std::mem::take(&mut codegen.ctx_mut().unavailable_operations);
+        drop(codegen);
+
+        let member = if let (Some(cache_dir), Some(key)) =
+            (config.module_cache_dir.as_deref(), cache_key.as_ref())
+        {
+            super::stdlib_module_cache::store_cached_module(
+                cache_dir,
+                key,
+                &merged_vbc,
+                &unavailable,
+            )?
+        } else {
+            super::stdlib_module_cache::pack_archive_member(&merged_vbc)?
+        };
+        let retained = retain_module.then(|| Arc::new(merged_vbc));
+
+        Ok((retained, member, unavailable))
+    })();
+
+    Step4ModuleOutcome {
+        module_name: module.name.clone(),
+        duration: module_start.elapsed(),
+        cache_hit: false,
+        validation_diagnostics,
+        validation_report,
+        lazy_layout_lines,
+        dump_fn_lines,
+        result,
+    }
+}
+
 impl<'s> CompilationPipeline<'s> {
     fn bootstrap_config(&self) -> Result<&CoreConfig> {
         match &self.build_mode {
@@ -311,6 +829,11 @@ impl<'s> CompilationPipeline<'s> {
             self.read_bootstrap_sources(&config, origin, &mut phase)?;
         phase.next("Stdlib source admission");
         self.bootstrap_semantics().admit_selected_sources(&mut selected, self.session)?;
+        tracing::info!(
+            live_mb = verum_common::memory_budget::live_bytes() / (1024 * 1024),
+            peak_mb = verum_common::memory_budget::peak_bytes() / (1024 * 1024),
+            "stdlib bootstrap memory after source admission"
+        );
 
         phase.next("Stdlib materialization");
         let mut selected: verum_common::Map<_, _> = selected.into_iter().map(|(owner, _, ast)| (owner, ast)).collect();
@@ -724,128 +1247,308 @@ one module and therefore never seeded",
             &all_parsed_modules, &config, &target,
         )?;
 
-        // Pre-build one incremental nominal catalog, one read-only source type
-        // resolver, and one export-resolution memo table across all Step-4
-        // modules. Each module is validated and indexed once instead of
-        // O(M²) across the ~590-module bootstrap loop.
-        let mut nominal_catalog =
-            verum_vbc::codegen::BootstrapNominalCatalog::<Arc<verum_vbc::VbcModule>>::new();
-        for iface in &declaration_interfaces {
-            nominal_catalog
-                .add_module_with_has_bytecode(Arc::new(iface.clone()), !iface.bytecode.is_empty())
-                .map_err(|error| anyhow::anyhow!("indexing declaration interface: {error}"))?;
-        }
-        let source_resolver = verum_types::TypeChecker::new();
-        let export_cache: std::cell::RefCell<
-            std::collections::HashMap<String, Option<Text>>,
-        > = std::cell::RefCell::new(std::collections::HashMap::new());
-
-        phase.next("Stdlib body compilation");
+        let validation_mode = parse_bake_validation_mode()?;
         let report_all = std::env::var("VERUM_BAKE_REPORT_ALL")
             .is_ok_and(|value| matches!(value.as_str(), "1" | "true" | "yes"));
-        let mut body_failures: Vec<String> = Vec::new();
-        // Move the global function registry into an `Arc` for O(1) COW sharing
-        // across every Step-4 module; `Arc::make_mut` mutates in place once
-        // each module's codegen drops, avoiding 590x 80K clones and drops.
-        let mut shared_fn_registry =
-            Arc::new(std::mem::take(&mut self.global_function_registry));
-        for (module_name, ast_modules_with_paths) in &all_parsed_modules {
-            let module_start = std::time::Instant::now();
-            let mounted_module = StdlibModule {
-                name: module_name.clone(),
-                source_files: ast_modules_with_paths.iter().map(|file| file.path.clone()).collect(),
-                dependencies: Vec::new(),
-            };
-            let module = modules_to_compile.iter().find(|m| &m.name == module_name)
-                .unwrap_or(&mounted_module);
+        let dump_fn_filter = std::env::var("VERUM_DUMP_FN")
+            .ok()
+            .filter(|filter| !filter.is_empty());
+        let trace_lazy_layout = std::env::var_os("VERUM_TRACE_LAZY_LAYOUT").is_some();
 
+        let mut frozen_fn_registry = std::mem::take(&mut self.global_function_registry);
+        frozen_fn_registry.prepare_shared_base();
+        let base_module_registry = self.session.module_registry().read().clone();
+
+        // Compute the snapshot digest BEFORE moving `declaration_interfaces`
+        // into `nominal_catalog` so we never keep two copies of the whole
+        // declaration-interface `VbcModule` alive in RAM simultaneously.
+        let snapshot_digest = if config.module_cache_dir.is_some()
+            && dump_fn_filter.is_none()
+            && !trace_lazy_layout
+            && validation_mode != "report"
+        {
+            Some(super::stdlib_module_cache::compute_snapshot_digest(
+                &declaration_interfaces,
+                &frozen_fn_registry,
+                &self.global_protocol_registry,
+                &self.global_type_layout_registry,
+                &self.global_type_field_name_registry,
+                &self.global_type_alias_registry,
+                &self.global_transparent_newtypes,
+                &self.global_blanket_impl_registry,
+                &base_module_registry,
+                &config,
+                &target,
+                &validation_mode,
+                self.session.language_features(),
+            )?)
+        } else {
+            None
+        };
+
+        // Move each declaration interface into one frozen nominal catalog
+        // (zero clone), then freeze all global registries into a `Send + Sync`
+        // `BootstrapDeclarationSnapshot` for parallel Step-4 compilation.
+        let mut nominal_catalog =
+            verum_vbc::codegen::BootstrapNominalCatalog::<Arc<verum_vbc::VbcModule>>::new();
+        for iface in declaration_interfaces {
+            let has_bytecode = !iface.bytecode.is_empty();
+            nominal_catalog
+                .add_module_with_has_bytecode(Arc::new(iface), has_bytecode)
+                .map_err(|error| anyhow::anyhow!("indexing declaration interface: {error}"))?;
+        }
+        // `self.modules` holds an extra AST clone not read after Step 2.5.
+        self.modules.clear();
+
+        let snapshot = BootstrapDeclarationSnapshot {
+            session: self.session,
+            meta_registry: Arc::new(self.meta_registry.clone()),
+            cached_version_stamp: self.cached_version_stamp.clone(),
+            validation_mode,
+            base_module_registry,
+            fn_registry: Arc::new(frozen_fn_registry),
+            protocols: std::mem::take(&mut self.global_protocol_registry),
+            type_layouts: std::mem::take(&mut self.global_type_layout_registry),
+            type_field_names: std::mem::take(&mut self.global_type_field_name_registry),
+            type_aliases: std::mem::take(&mut self.global_type_alias_registry),
+            transparent_newtypes: std::mem::take(&mut self.global_transparent_newtypes),
+            blanket_impls: std::mem::take(&mut self.global_blanket_impl_registry),
+            foreign_interfaces: Arc::clone(&self.global_foreign_interfaces),
+            source_exports: Arc::clone(&self.global_source_exports),
+            nominal_catalog,
+        };
+        tracing::info!(
+            live_mb = verum_common::memory_budget::live_bytes() / (1024 * 1024),
+            peak_mb = verum_common::memory_budget::peak_bytes() / (1024 * 1024),
+            "stdlib bootstrap memory before Step 4"
+        );
+
+        phase.next("Stdlib body compilation");
+        let resolved_modules: Vec<StdlibModule> = all_parsed_modules
+            .iter()
+            .map(|(module_name, ast_modules_with_paths)| {
+                modules_to_compile
+                    .iter()
+                    .find(|m| &m.name == module_name)
+                    .cloned()
+                    .unwrap_or_else(|| StdlibModule {
+                        name: module_name.clone(),
+                        source_files: ast_modules_with_paths
+                            .iter()
+                            .map(|file| file.path.clone())
+                            .collect(),
+                        dependencies: Vec::new(),
+                    })
+            })
+            .collect();
+
+        // LPT (longest-processing-time-first) scheduling by total AST span
+        // bytes minimizes tail stragglers across worker threads while keeping
+        // output order strictly deterministic via original index slots.
+        let mut work_order: Vec<(usize, usize)> = all_parsed_modules
+            .iter()
+            .enumerate()
+            .map(|(idx, (_, files))| {
+                let weight: usize = files
+                    .iter()
+                    .map(|f| f.ast.span.end.saturating_sub(f.ast.span.start) as usize)
+                    .sum();
+                (idx, weight)
+            })
+            .collect();
+        work_order.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        let workers = if config.parallel {
+            self.session
+                .options()
+                .num_threads
+                .max(1)
+                .min(work_order.len().max(1))
+        } else {
+            1
+        };
+
+        // Only unit tests inspect `self.compiled_stdlib_modules` directly after
+        // `compile_core`; production bakes stream zstd-compressed archive
+        // members (~70 MB total vs ~16 GB uncompressed modules + bytes).
+        let retain_modules = cfg!(test);
+
+        let raw_outcomes: Vec<(usize, Step4ModuleOutcome)> = if workers <= 1 {
+            let source_resolver = verum_types::TypeChecker::new();
+            let worker_registry = snapshot.base_module_registry.clone();
+            let export_cache: std::cell::RefCell<
+                std::collections::HashMap<String, Option<Text>>,
+            > = std::cell::RefCell::new(std::collections::HashMap::new());
+            (0..all_parsed_modules.len())
+                .map(|orig_idx| {
+                    let (_, files) = &all_parsed_modules[orig_idx];
+                    let outcome = compile_core_module_from_snapshot(
+                        &snapshot,
+                        &resolved_modules[orig_idx],
+                        files.as_slice(),
+                        &config,
+                        &target,
+                        orig_idx,
+                        snapshot_digest.as_ref(),
+                        dump_fn_filter.as_deref(),
+                        trace_lazy_layout,
+                        retain_modules,
+                        &source_resolver,
+                        &worker_registry,
+                        &export_cache,
+                    );
+                    (orig_idx, outcome)
+                })
+                .collect()
+        } else {
+            use rayon::prelude::*;
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(workers)
+                .thread_name(|i| format!("verum-vbc-{i}"))
+                .build()
+                .map_err(|e| anyhow::anyhow!("creating Step-4 rayon pool: {e}"))?;
+            pool.install(|| {
+                work_order
+                    .into_par_iter()
+                    .map_init(
+                        || {
+                            (
+                                verum_types::TypeChecker::new(),
+                                snapshot.base_module_registry.clone(),
+                                std::cell::RefCell::new(std::collections::HashMap::<
+                                    String,
+                                    Option<Text>,
+                                >::new()),
+                            )
+                        },
+                        |(source_resolver, worker_registry, export_cache), (orig_idx, _)| {
+                            let (_, files) = &all_parsed_modules[orig_idx];
+                            let outcome = compile_core_module_from_snapshot(
+                                &snapshot,
+                                &resolved_modules[orig_idx],
+                                files.as_slice(),
+                                &config,
+                                &target,
+                                orig_idx,
+                                snapshot_digest.as_ref(),
+                                dump_fn_filter.as_deref(),
+                                trace_lazy_layout,
+                                retain_modules,
+                                source_resolver,
+                                worker_registry,
+                                export_cache,
+                            );
+                            (orig_idx, outcome)
+                        },
+                    )
+                    .collect()
+            })
+        };
+
+        // Reorder into deterministic `all_parsed_modules` index slots before
+        // replaying diagnostics, reports, metrics, and errors on the main thread.
+        let mut ordered_outcomes: Vec<Option<Step4ModuleOutcome>> =
+            (0..all_parsed_modules.len()).map(|_| None).collect();
+        for (orig_idx, outcome) in raw_outcomes {
+            ordered_outcomes[orig_idx] = Some(outcome);
+        }
+
+        // Restore frozen registries onto `self` and drop the snapshot catalog
+        // before archive compaction so peak RSS stays bounded.
+        let BootstrapDeclarationSnapshot {
+            fn_registry,
+            protocols,
+            type_layouts,
+            type_field_names,
+            type_aliases,
+            transparent_newtypes,
+            blanket_impls,
+            nominal_catalog,
+            ..
+        } = snapshot;
+        self.global_function_registry =
+            Arc::try_unwrap(fn_registry).unwrap_or_else(|arc| (*arc).clone());
+        self.global_protocol_registry = protocols;
+        self.global_type_layout_registry = type_layouts;
+        self.global_type_field_name_registry = type_field_names;
+        self.global_type_alias_registry = type_aliases;
+        self.global_transparent_newtypes = transparent_newtypes;
+        self.global_blanket_impl_registry = blanket_impls;
+        drop(nominal_catalog);
+
+        let mut body_failures: Vec<String> = Vec::new();
+        let mut first_error: Option<anyhow::Error> = None;
+        let mut cache_hits = 0usize;
+        for (orig_idx, slot) in ordered_outcomes.into_iter().enumerate() {
+            let outcome = slot.expect("every module produced an outcome");
             if config.verbose {
                 eprintln!(
-                    "  Compiling module: {} ({} files)",
-                    module.name,
-                    module.source_files.len()
+                    "  Compiled module: {} ({} files, {})",
+                    outcome.module_name,
+                    resolved_modules[orig_idx].source_files.len(),
+                    if outcome.cache_hit { "cache-hit" } else { "compiled" },
                 );
             }
-
-            let ast_modules: Vec<_> = ast_modules_with_paths.iter()
-                .map(|file| (file.owner.as_str(), &file.ast)).collect();
-
-            Arc::make_mut(&mut shared_fn_registry).prepare_shared_base();
-            let (vbc_module, funcs, unavailable) =
-                match self.compile_core_module_from_ast_with_catalog(
-                    module,
-                    ast_modules.as_slice(),
-                    &config,
-                    &target,
-                    &nominal_catalog,
-                    &source_resolver,
-                    &export_cache,
-                    &mut shared_fn_registry,
-                ) {
-                Ok(compiled) => compiled,
+            for diag in outcome.validation_diagnostics {
+                self.session.emit_diagnostic(diag);
+            }
+            if let Some(report) = outcome.validation_report {
+                eprintln!("{report}");
+            }
+            for line in outcome.lazy_layout_lines {
+                eprintln!("{line}");
+            }
+            for line in outcome.dump_fn_lines {
+                eprintln!("{line}");
+            }
+            if outcome.cache_hit {
+                cache_hits += 1;
+            }
+            match outcome.result {
+                Ok((vbc_opt, member, unavailable)) => {
+                    let funcs = member.func_count;
+                    functions_compiled += funcs;
+                    unavailable_operations.extend(unavailable);
+                    module_times.insert(outcome.module_name.clone(), outcome.duration);
+                    self.session
+                        .record_module_metrics(&outcome.module_name, outcome.duration, funcs);
+                    if let Some(vbc_arc) = vbc_opt {
+                        self.compiled_stdlib_modules
+                            .insert(outcome.module_name.clone(), vbc_arc);
+                    }
+                    self.compiled_stdlib_archive_members
+                        .insert(outcome.module_name, member);
+                }
                 Err(error) if report_all => {
                     let message = format!("{error}");
-                    eprintln!("[stdlib-body-error] {}: {}", module.name, message);
+                    eprintln!("[stdlib-body-error] {}: {}", outcome.module_name, message);
                     body_failures.push(message);
-                    continue;
                 }
                 Err(error) => {
-                    self.global_function_registry = Arc::try_unwrap(shared_fn_registry)
-                        .unwrap_or_else(|arc| (*arc).clone());
-                    return Err(error);
-                }
-            };
-            functions_compiled += funcs;
-            unavailable_operations.extend(unavailable);
-
-            // [diag] VERUM_DUMP_FN=<substring>: print the disassembly
-            // of every just-compiled function whose header matches —
-            // the ONLY way to inspect the exact baked bytecode of a
-            // stdlib body (`--emit-vbc` covers user modules only).
-            // First consumer: B1 triage (baked safe_socket writes
-            // field idx 4 into an 8-byte type_id=0 object while the
-            // same source shape compiled user-side runs green).
-            if let Ok(filter) = std::env::var("VERUM_DUMP_FN")
-                && !filter.is_empty()
-            {
-                let dump = verum_vbc::disassemble::disassemble_module(&vbc_module);
-                let mut printing = false;
-                for line in dump.lines() {
-                    // Header shape: `; fn name(...) -> Ret  [id=..]`
-                    let is_fn_header = line.starts_with("; fn ");
-                    if is_fn_header {
-                        printing = line.contains(&filter);
-                        if printing {
-                            eprintln!("[dump-fn] module={}", module.name);
-                        }
-                    }
-                    if printing {
-                        eprintln!("{}", line);
+                    if first_error.is_none() {
+                        first_error = Some(error);
                     }
                 }
             }
-
-            let duration = module_start.elapsed();
-            module_times.insert(module.name.clone(), duration);
-            self.session.record_module_metrics(&module.name, duration, funcs);
-            // Share one `Arc<VbcModule>` between the nominal catalog and
-            // `compiled_stdlib_modules` — zero deep clones of compiled modules.
-            let vbc_arc = Arc::new(vbc_module);
-            nominal_catalog
-                .add_module(Arc::clone(&vbc_arc))
-                .map_err(|error| anyhow::anyhow!("{}: indexing nominal catalog: {error}", module.name))?;
-            self.compiled_stdlib_modules
-                .insert(module.name.clone(), vbc_arc);
         }
-        self.global_function_registry = Arc::try_unwrap(shared_fn_registry)
-            .unwrap_or_else(|arc| (*arc).clone());
-        // Release Step-1..4 working structures before archive compaction & write
-        // so peak RSS drops sharply before zstd page compression starts.
-        drop(nominal_catalog);
-        drop(declaration_interfaces);
+        tracing::info!(
+            cache_hits,
+            total = all_parsed_modules.len(),
+            workers,
+            live_mb = verum_common::memory_budget::live_bytes() / (1024 * 1024),
+            peak_mb = verum_common::memory_budget::peak_bytes() / (1024 * 1024),
+            "stdlib Step 4 body compilation complete"
+        );
+        if config.verbose && snapshot_digest.is_some() {
+            eprintln!(
+                "  Step 4 module cache: {cache_hits}/{} hit(s) ({workers} worker(s))",
+                all_parsed_modules.len()
+            );
+        }
         drop(all_parsed_modules);
-        drop(export_cache);
-        drop(source_resolver);
+        if let Some(error) = first_error {
+            return Err(error);
+        }
         if !body_failures.is_empty() {
             anyhow::bail!(
                 "stdlib body compilation failed in {} module(s):\n{}",
@@ -889,7 +1592,10 @@ one module and therefore never seeded",
         unavailable_operations.dedup();
         Ok(StdlibCompilationResult {
             unavailable_operations,
-            modules_compiled: self.compiled_stdlib_modules.len(),
+            modules_compiled: self
+                .compiled_stdlib_archive_members
+                .len()
+                .max(self.compiled_stdlib_modules.len()),
             functions_compiled,
             total_time,
             profile,
@@ -966,45 +1672,6 @@ one module and therefore never seeded",
         use verum_ast::ItemKind;
         use verum_vbc::codegen::FunctionInfo;
         use verum_vbc::module::FunctionId;
-
-        // Existing short aliases for the prelude. Qualified declarations
-        // are registered independently for every source-owned type.
-        fn is_canonical_stdlib_type(name: &str) -> bool {
-            matches!(
-                name,
-                // Text + collection constructors
-                "Text" | "List" | "Map" | "Set" | "Deque" | "BTreeMap" | "BTreeSet"
-                | "BinaryHeap"
-                // Memory wrappers
-                | "Heap" | "Shared" | "Weak" | "Cow" | "Pin"
-                // Concurrency primitives
-                | "Mutex" | "RwLock" | "AtomicInt" | "AtomicBool" | "AtomicU64"
-                | "AtomicI32" | "AtomicU32" | "Channel" | "Semaphore"
-                // Time
-                | "Duration" | "Instant"
-                // Number wrappers
-                | "Maybe" | "Result"
-                // Primitive receivers (`implement Int` and family in
-                // core/base/primitives.vr + Float32/Ordering). These were
-                // MISSING from the set, so every `x.checked_add(y)` /
-                // `x.cmp(y)` compiled INSIDE the bake (before the base
-                // module's real registration) could not resolve
-                // "Int.checked_add" and its return type: the scrutinee of
-                // `match self.used.checked_add(mask)` derived None, the
-                // match binding went untyped, and the baked body carried a
-                // BARE CallM — which Tier 0 dispatches by NaN-box tag but
-                // AOT cannot dispatch at all (the checked_add
-                // tier-divergence in GenerationalArena.alloc, and the wide
-                // bare-CallM surface across baked bodies). The predicate
-                // recognised `implement Int` (dedicated TypeKind arm
-                // above) and then rejected it HERE — a closed set treated
-                // as complete while a whole family was absent.
-                | "Int" | "Int8" | "Int16" | "Int32" | "Int64" | "Int128"
-                | "UInt8" | "UInt16" | "UInt32" | "UInt64" | "UInt128"
-                | "ISize" | "USize" | "Byte" | "Float" | "Float32"
-                | "Bool" | "Char" | "Ordering"
-            )
-        }
 
         let mut stubs_registered: usize = 0;
         for (_module_name, ast_modules) in all_modules {
@@ -1362,6 +2029,10 @@ one module and therefore never seeded",
             .map(|info| info.id.0)
             .filter(|id| verum_vbc::stub_ranges::in_stage1(*id))
             .min().map_or(verum_vbc::stub_ranges::STAGE1_BASE, |id| id - 1);
+        let mut next_free = self.global_function_registry.values()
+            .map(|info| info.id.0)
+            .filter(|id| verum_vbc::stub_ranges::in_stage3(*id))
+            .min().map_or(verum_vbc::stub_ranges::STAGE3_BASE, |id| id - 1);
         let mut declarations = VbcCodegen::with_config(
             verum_vbc::codegen::CodegenConfig::new("core")
                 .with_optimization_level(config.optimization_level)
@@ -1371,47 +2042,164 @@ one module and therefore never seeded",
             .iter()
             .flat_map(|(_, files)| files.iter().map(|file| (file.owner.as_str(), &file.ast)))
             .collect();
-        let interface = declarations.collect_owned_declaration_interface(&sources)
+        let interface = declarations.collect_owned_declaration_interface_with_blankets(&sources, true)
             .map_err(|error| {
                 let source = error.span.and_then(|span| self.session.get_source(span.file_id));
                 let (diagnostic, failure) = declaration_graph_failure(&sources, error, source.as_deref());
                 self.session.emit_diagnostic(diagnostic);
                 failure
             })?;
-        // All units elaborate against the same selected protocol declarations.
-        // Generic headers and inherited bodies can be used before their owner
-        // reaches the executable compilation pass.
+        // All units elaborate against the same selected protocol declarations,
+        // layouts, field types, aliases, transparent newtypes, and blanket impls.
+        // Exporting all of them here freezes the Step-4 snapshot before any body
+        // compiles so parallel Step-4 workers need zero cross-module mutation.
         self.global_protocol_registry.extend(declarations.export_protocols());
         declarations.export_foreign_interfaces(&interface, &mut foreign);
-        // The declaring compiler selects the method (including protocol
-        // implementations). Consumer-pool signatures come from the interface
-        // importer, never the declaring compiler's numeric type IDs.
+        for (name, layout) in declarations.export_type_layouts() {
+            self.global_type_layout_registry.entry(name).or_insert(layout);
+        }
+        for (key, field_ty) in declarations.export_type_field_names() {
+            self.global_type_field_name_registry.entry(key).or_insert(field_ty);
+        }
+        module_utils::merge_type_aliases(
+            &mut self.global_type_alias_registry,
+            declarations.export_type_aliases(),
+            &self.ambiguous_core_type_names,
+        );
+        for name in declarations.export_newtype_names() {
+            if !self.ambiguous_core_type_names.contains(&name) {
+                self.global_transparent_newtypes.insert(name);
+            }
+        }
+        for blanket in declarations.blanket_impls() {
+            let already_present = self
+                .global_blanket_impl_registry
+                .iter()
+                .any(|existing| existing.same_declaration(blanket));
+            if !already_present {
+                self.global_blanket_impl_registry.push(blanket.clone());
+            }
+        }
+
+        // The declaring compiler selects the method (including protocol and
+        // blanket implementations). Consumer-pool signatures come from the
+        // interface importer, never the declaring compiler's numeric type IDs.
         let exports = declarations.export_function_view();
-        for (name, info) in &exports {
+        let mut sorted_exports: Vec<(&str, &verum_vbc::codegen::FunctionInfo)> =
+            exports.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+        sorted_exports.sort_unstable_by_key(|(k, _)| *k);
+
+        for (name, info) in &sorted_exports {
             if info.foreign_declaration.as_deref().and_then(|key| key.rsplit_once('#'))
-                .is_some_and(|(path, _)| path == name.as_str())
+                .is_some_and(|(path, _)| path == *name)
             {
                 self.global_function_registry.insert(
-                    name.to_string(),
+                    (*name).to_owned(),
                     sanitize_global_function_info(info),
                 );
             }
         }
-        for method in &interface.functions {
-            if method.parent_type.is_none() || !method.has_source_body { continue; }
-            let Some(owner) = method.origin_module.and_then(|id| interface.strings.get(id)) else { continue };
-            let Some(leaf) = interface.strings.get(method.name) else { continue };
+
+        // Enrich Stage-1 & Stage-3 skeleton stubs (and their shared-ID aliases)
+        // with full declaration-derived metadata (`param_names`, `param_type_names`,
+        // `is_generator`, `contexts`, builtin `return_type`/`yield_type`,
+        // `intrinsic_name`, `return_type_name`, `param_closure_return_type_names`,
+        // `is_partial_pattern`) while preserving each stub's Stage-1/Stage-3 ID
+        // and Stage-1 `parent_type_name`.
+        let mut promoted_by_id: std::collections::BTreeMap<
+            u32,
+            (usize, verum_vbc::codegen::FunctionInfo),
+        > = std::collections::BTreeMap::new();
+        for (name, source) in &sorted_exports {
+            if source.id == verum_vbc::module::FunctionId(u32::MAX / 2)
+                || source.variant_tag.is_some()
+                || source.is_const
+                || source.foreign_declaration.is_some()
+            {
+                continue;
+            }
+            if let Some(existing) = self.global_function_registry.get(*name)
+                && !existing.is_const
+                && (verum_vbc::stub_ranges::in_stage1(existing.id.0)
+                    || verum_vbc::stub_ranges::in_stage3(existing.id.0))
+            {
+                let mut enriched = sanitize_global_function_info(source);
+                enriched.id = existing.id;
+                enriched.parent_type_name = enriched
+                    .parent_type_name
+                    .or_else(|| existing.parent_type_name.clone());
+                if enriched.return_type_name.is_none() {
+                    enriched.return_type_name = existing.return_type_name.clone();
+                }
+                let depth = name.matches('.').count();
+                match promoted_by_id.entry(existing.id.0) {
+                    std::collections::btree_map::Entry::Vacant(slot) => {
+                        slot.insert((depth, enriched));
+                    }
+                    std::collections::btree_map::Entry::Occupied(mut slot) => {
+                        if depth > slot.get().0 {
+                            *slot.get_mut() = (depth, enriched);
+                        }
+                    }
+                }
+            }
+        }
+        for binding in self.global_function_registry.values_mut() {
+            if !binding.is_const
+                && let Some((_, enriched)) = promoted_by_id.get(&binding.id.0)
+            {
+                let mut updated = enriched.clone();
+                if updated.parent_type_name.is_none() {
+                    updated.parent_type_name = binding.parent_type_name.clone();
+                }
+                if updated.return_type_name.is_none() {
+                    updated.return_type_name = binding.return_type_name.clone();
+                }
+                *binding = updated;
+            }
+        }
+
+        // Register remaining methods (protocol/blanket/default/intrinsic) and
+        // free functions (inline modules, active patterns) under deterministic
+        // Stage-1 / Stage-3 stub IDs.
+        for func in &interface.functions {
+            if func.is_const { continue; }
+            let Some(owner) = func.origin_module.and_then(|id| interface.strings.get(id)) else { continue };
+            let Some(leaf) = interface.strings.get(func.name) else { continue };
             let key = verum_vbc::module::qualify_module_name(owner, leaf);
             let Some(&source) = exports.get(&Text::from(key.as_str())) else { continue };
-            if !source.has_source_body || self.global_function_registry.contains_key(&key) { continue; }
-            anyhow::ensure!(verum_vbc::stub_ranges::in_stage1(next_method), "forward method ID range exhausted");
-            let mut forward = source.clone();
-            forward.id = verum_vbc::module::FunctionId(next_method);
-            forward.callable_signature = None;
-            forward.return_type = None;
-            forward.yield_type = None;
-            self.global_function_registry.insert(key, forward);
-            next_method -= 1;
+            if source.id == verum_vbc::module::FunctionId(u32::MAX / 2)
+                || source.variant_tag.is_some()
+                || source.is_const
+                || source.foreign_declaration.is_some()
+                || (!source.has_source_body && source.intrinsic_name.is_none())
+                || self.global_function_registry.contains_key(&key)
+            {
+                continue;
+            }
+            if func.parent_type.is_some() {
+                anyhow::ensure!(verum_vbc::stub_ranges::in_stage1(next_method), "forward method ID range exhausted");
+                let mut forward = sanitize_global_function_info(source);
+                forward.id = verum_vbc::module::FunctionId(next_method);
+                next_method -= 1;
+                if let Some((target, _)) = leaf.rsplit_once('.')
+                    && is_canonical_stdlib_type(target)
+                {
+                    if forward.parent_type_name.is_none() {
+                        forward.parent_type_name = Some(target.to_owned());
+                    }
+                    self.global_function_registry
+                        .entry(leaf.to_owned())
+                        .or_insert_with(|| forward.clone());
+                }
+                self.global_function_registry.insert(key, forward);
+            } else {
+                anyhow::ensure!(verum_vbc::stub_ranges::in_stage3(next_free), "forward free-function ID range exhausted");
+                let mut forward = sanitize_global_function_info(source);
+                forward.id = verum_vbc::module::FunctionId(next_free);
+                next_free -= 1;
+                self.global_function_registry.insert(key, forward);
+            }
         }
         for (canonical, declaration) in declarations.declared_variant_constructors() {
             let (owner, variant) = canonical.rsplit_once('.').expect("qualified constructor");
@@ -1479,37 +2267,16 @@ one module and therefore never seeded",
         source_resolver: &verum_types::TypeChecker,
         export_cache: &std::cell::RefCell<std::collections::HashMap<String, Option<Text>>>,
     ) -> Result<()> {
-        // Source exports, including re-export aliases, choose the declaring
-        // descriptor. Archive bundle names are not namespace authority.
         let source_registry = self.session.module_registry();
         let source_registry = source_registry.read();
-        codegen
-            .import_owned_bootstrap_nominal_dependencies_with_catalog(sources, catalog, |written| {
-                if let Some(cached) = export_cache.borrow().get(written) {
-                    return cached.clone();
-                }
-                let resolved = (|| {
-                    let (owner, name) = written.rsplit_once('.')?;
-                    let (declaration, declared_owner) = source_resolver.resolve_public_source_type(
-                        owner,
-                        name,
-                        &source_registry,
-                    )?;
-                    let source = source_registry.get_by_path_aliased(&declared_owner)?;
-                    let owner = VbcCodegen::resolve_full_module_path(&source.ast, &declared_owner)
-                        .unwrap_or_else(|| declared_owner.to_string());
-                    Some(Text::from(verum_vbc::module::qualify_module_name(
-                        &owner,
-                        declaration.name.name.as_str(),
-                    )))
-                })();
-                export_cache
-                    .borrow_mut()
-                    .insert(written.to_owned(), resolved.clone());
-                resolved
-            })
-            .map_err(|error| anyhow::anyhow!("importing nominal dependencies: {error}"))?;
-        Ok(())
+        import_core_nominal_dependencies_with_registry(
+            codegen,
+            sources,
+            catalog,
+            source_resolver,
+            &source_registry,
+            export_cache,
+        )
     }
 
     /// Register every source free function under its declaring source path.
@@ -1629,137 +2396,23 @@ one module and therefore never seeded",
         module_name: &str,
         ast_modules: &[(&str, &verum_ast::Module)],
     ) -> Result<()> {
-        let mode = match std::env::var("VERUM_BAKE_VALIDATION") {
-            Ok(mode) if matches!(mode.as_str(), "" | "report" | "strict" | "verify") => mode,
-            Err(std::env::VarError::NotPresent) => String::new(),
-            other => anyhow::bail!(
-                "invalid VERUM_BAKE_VALIDATION {other:?}: expected report, strict or verify; mandatory stdlib validation cannot be disabled"
-            ),
-        };
-        let strict = mode == "strict";
-        // Contract verification is an explicit additional mode, not evidence
-        // provided by an ordinary successful bytecode build.
-        let verify = mode == "verify";
-        let mut contract_failures = 0usize;
-        let mut meta_failures = 0usize;
-        let mut ffi_failures = 0usize;
-        let mut safety_failures = 0usize;
-        let mut strict_findings = 0usize;
-        // Context and Send/Sync validation report through the session
-        // rather than a return value, so counting only the two Results
-        // would have reported a clean library while saying nothing
-        // about two of the four phases.
-        let errors_before = self.session.error_count();
-        for (source_owner, ast_module) in ast_modules {
-            // Evaluate closed computations in the file's lexical source scope.
-            if let Err(e) = self.phase_meta_evaluation(
-                    ast_module,
-                    &verum_common::Text::from(*source_owner),
-                )
-            {
-                meta_failures += 1;
-                tracing::warn!("stdlib meta evaluation: {}", e);
-            }
-            self.phase_context_validation(ast_module);
-            self.phase_send_sync_validation(ast_module);
-            if let Err(e) = self.phase_ffi_validation(ast_module) {
-                ffi_failures += 1;
-                tracing::warn!("stdlib FFI validation: {}", e);
-            }
-            if let Err(e) = self.phase_safety_gate(ast_module) {
-                safety_failures += 1;
-                tracing::warn!("stdlib safety gate: {}", e);
-            }
-            // Strict mode raises the FFI/capability policy without prohibiting
-            // the library's legitimate unsafe/system boundary implementations.
-            if strict {
-                // The policy asks what is FAIR to ask of a standard
-                // library, not what is strictest. `unsafe`, `extern`
-                // and FFI are the library's JOB — it is the layer that
-                // owns the syscall boundary — so forbidding them would
-                // measure nothing but that fact. What can honestly be
-                // demanded is that those boundaries be DECLARED:
-                // `ffi_boundary = "strict"` rejects FFI carrying no
-                // safety annotation, and `capability_required` asks
-                // every I/O-touching function to say so.
-                let policy = crate::phases::safety_gate::SafetyPolicy {
-                    unsafe_allowed: true,
-                    ffi: true,
-                    ffi_boundary: verum_common::Text::from("strict"),
-                    capability_required: true,
-                    mls_level: verum_common::Text::from("public"),
-                    forbid_stdlib_extern: false,
-                };
-                let diagnostics = crate::phases::safety_gate::check_safety_at(
-                    std::slice::from_ref(*ast_module),
-                    policy,
-                    Some(self.session),
-                );
-                strict_findings += diagnostics.len();
-                for diagnostic in diagnostics {
-                    self.session.emit_diagnostic(diagnostic);
-                }
-            }
-        }
-        // A silent pass and an unrun phase look identical from the
-        // outside, and three defects on this task were found only
-        // because somebody checked which one they had. The report says
-        // how many files were actually walked, so "no findings" can be
-        // told apart from "no phases".
-        if verify {
-            let owned: Vec<verum_ast::Module> =
-                ast_modules.iter().map(|(_, module)| (*module).clone()).collect();
-            let phase = crate::phases::contract_verification::ContractVerificationPhase::new();
-            let input = crate::phases::PhaseInput {
-                data: crate::phases::PhaseData::AstModules(owned.into()),
-                context: crate::phases::PhaseContext {
-                    profile: crate::phases::LanguageProfile::Application,
-                    target_tier: crate::phases::ExecutionTier::Interpreter,
-                    verify_mode: crate::phases::VerifyMode::Proof,
-                    opt_level: crate::phases::OptimizationLevel::O0,
-                },
-            };
-            // The trait is `CompilationPhase`; `Phase` does not exist,
-            // and getting that wrong costs a full rebuild to discover.
-            use crate::phases::CompilationPhase;
-            if let Err(diags) = phase.execute(input) {
-                contract_failures += diags.len();
-                for diagnostic in diags {
-                    self.session.emit_diagnostic(diagnostic);
-                }
-            }
-        }
-
-        if mode == "report" || strict || verify {
-            // The module NAME, because a count without an address is
-            // not actionable: the first contract-verification run
-            // reported five failures and left no way to say which of
-            // 590 modules they were in.
-            eprintln!(
-                "[bake-validation] module={} files={} ffi_failures={} safety_failures={} \
-                 session_errors_added={} strict_findings={} contract_failures={} \
-                 meta_failures={}",
-                module_name,
-                ast_modules.len(),
-                ffi_failures,
-                safety_failures,
-                self.session.error_count().saturating_sub(errors_before),
-                strict_findings,
-                contract_failures,
-                meta_failures,
-            );
-        }
-        let session_errors = self.session.error_count().saturating_sub(errors_before);
-        anyhow::ensure!(
-            session_errors == 0
-                && ffi_failures == 0
-                && safety_failures == 0
-                && strict_findings == 0
-                && contract_failures == 0
-                && meta_failures == 0,
-            "stdlib validation failed in {module_name}: {session_errors} diagnostics, {ffi_failures} FFI, {safety_failures} safety, {strict_findings} strict, {contract_failures} contract, {meta_failures} meta failures"
+        let mode = parse_bake_validation_mode()?;
+        let meta_registry = Arc::new(self.meta_registry.clone());
+        let outcome = validate_core_module_local(
+            self.session,
+            &meta_registry,
+            &self.cached_version_stamp,
+            &mode,
+            module_name,
+            ast_modules,
         );
-        Ok(())
+        for diag in outcome.diagnostics {
+            self.session.emit_diagnostic(diag);
+        }
+        if let Some(report) = outcome.report_line {
+            eprintln!("{report}");
+        }
+        outcome.result
     }
 
     #[allow(dead_code)]
@@ -2180,14 +2833,37 @@ one module and therefore never seeded",
         let discovered: std::collections::HashSet<&str> =
             order.iter().map(|name| name.as_str()).collect();
         let mut mounted: Vec<_> = self
-            .compiled_stdlib_modules
+            .compiled_stdlib_archive_members
             .keys()
+            .chain(self.compiled_stdlib_modules.keys())
             .filter(|name| !discovered.contains(name.as_str()))
             .collect();
         mounted.sort();
+        mounted.dedup();
         order.extend(mounted);
         for name in order {
-            if let Some(module) = self.compiled_stdlib_modules.get(name) {
+            if let Some(member) = self.compiled_stdlib_archive_members.get(name) {
+                let deps: Vec<&str> = if let Some(source) = resolver.get_module(name) {
+                    source.dependencies.iter().map(String::as_str).collect()
+                } else {
+                    member.dependencies.iter().map(String::as_str).collect()
+                };
+
+                builder
+                    .add_precompressed_module_data(
+                        name,
+                        member.compressed_data.clone(),
+                        member.content_hash,
+                        &deps,
+                    )
+                    .map_err(|e| {
+                        anyhow::anyhow!(
+                            "Failed to add precompressed module {} to archive: {}",
+                            name,
+                            e
+                        )
+                    })?;
+            } else if let Some(module) = self.compiled_stdlib_modules.get(name) {
                 let deps: Vec<&str> = if let Some(source) = resolver.get_module(name) {
                     source.dependencies.iter().map(String::as_str).collect()
                 } else {

@@ -168,15 +168,25 @@ impl<'s> CompilationPipeline<'s> {
         Ok(())
     }
 
-    pub(super) fn phase_safety_gate(&self, module: &Module) -> Result<()> {
-        let features = self.session.language_features();
+    pub(super) fn validate_safety_gate_local(
+        session: &crate::Session,
+        module: &Module,
+    ) -> (verum_common::List<verum_diagnostics::Diagnostic>, usize) {
+        let features = session.language_features();
         // The policy owns the permissive fast path. Duplicating only some of
         // its flags here previously bypassed elevated MLS and strict FFI.
         let policy = crate::phases::safety_gate::SafetyPolicy::from_features(&features.safety);
         let diags = crate::phases::safety_gate::check_safety_at(
-            std::slice::from_ref(module), policy, Some(self.session),
+            std::slice::from_ref(module),
+            policy,
+            Some(session),
         );
         let errors = diags.iter().filter(|diagnostic| diagnostic.is_error()).count();
+        (diags, errors)
+    }
+
+    pub(super) fn phase_safety_gate(&self, module: &Module) -> Result<()> {
+        let (diags, errors) = Self::validate_safety_gate_local(self.session, module);
         self.session.emit_diagnostics(diags);
         if errors > 0 {
             // Use the common diagnostic gate so early refusals retain their
@@ -1462,21 +1472,24 @@ impl<'s> CompilationPipeline<'s> {
     /// negative context violations (direct + transitive), and conflicts.
     /// Runs as warnings for now (errors would break existing code that
     /// doesn't yet declare all contexts).
-    pub(super) fn phase_context_validation(&self, module: &Module) {
+    pub(super) fn validate_context_local(
+        session: &crate::Session,
+        module: &Module,
+    ) -> Vec<verum_diagnostics::Diagnostic> {
         use crate::phases::context_validation::ContextValidationPhase;
 
+        let mut emitted = Vec::new();
         // Gate on the unified language-feature flag.
         // `[context] enabled = false` disables the whole DI/context
         // system, so there's nothing to validate.
-        if !self.session.language_features().context_system_on() {
-            return;
+        if !session.language_features().context_system_on() {
+            return emitted;
         }
 
         let t0 = Instant::now();
         // [context].unresolved_policy: "error" (default) → emit
         // errors; "warn" → downgrade to warnings; "allow" → suppress.
-        let policy = self
-            .session
+        let policy = session
             .language_features()
             .context
             .unresolved_policy
@@ -1509,35 +1522,19 @@ impl<'s> CompilationPipeline<'s> {
                         }
                     }
                     _ => {
-                        // "error" (DEFAULT) — a real diagnostic, so it
-                        // counts and the build fails.
-                        //
-                        // This arm used to call `warn!`, character for
-                        // character like the "warn" arm above it. The
-                        // knob documented as defaulting to "error" had
-                        // no effect: all three settings behaved as
-                        // "warn", except "allow" which was silent. A
-                        // violation of `using [!Ctx]` reached the user
-                        // as a tracing line that no diagnostic count
-                        // included, no exit status reflected and no
-                        // test could observe.
-                        //
-                        // Cost of making it real, measured 2026-09-03
-                        // with the control INSIDE the sweep:
-                        //
-                        //     known-bad control   1 violation
-                        //     core/, 300 files    0
-                        //     vcs/specs, 150      0
-                        //
-                        // Nothing in the corpus writes a negative
-                        // context it then violates, so this promotes
-                        // zero existing code from green to red.
                         for e in errors.iter() {
-                            self.session.emit_diagnostic(e.clone());
+                            emitted.push(e.clone());
                         }
                     }
                 }
             }
+        }
+        emitted
+    }
+
+    pub(super) fn phase_context_validation(&self, module: &Module) {
+        for diag in Self::validate_context_local(self.session, module) {
+            self.session.emit_diagnostic(diag);
         }
     }
 
@@ -1545,7 +1542,7 @@ impl<'s> CompilationPipeline<'s> {
     ///
     /// Validates that types crossing thread boundaries (spawn, Channel.send, Shared)
     /// satisfy Send/Sync bounds. Emits warnings (not errors) for now.
-    pub(super) fn phase_send_sync_validation(&self, module: &Module) {
+    pub(super) fn validate_send_sync_local(module: &Module) {
         use crate::phases::send_sync_validation::SendSyncValidationPhase;
 
         let phase = SendSyncValidationPhase::new();
@@ -1557,12 +1554,15 @@ impl<'s> CompilationPipeline<'s> {
         }
     }
 
+    pub(super) fn phase_send_sync_validation(&self, module: &Module) {
+        Self::validate_send_sync_local(module);
+    }
+
     /// Phase 4b: FFI Boundary Validation
     ///
     /// `extern {}` blocks: warn-only (stdlib compatibility).
     /// `ffi {}` blocks: strict errors (user-written contracts must be correct).
-
-    pub(super) fn phase_ffi_validation(&self, module: &Module) -> Result<()> {
+    pub(super) fn validate_ffi_local(module: &Module) -> Result<()> {
         use crate::phases::ffi_boundary::validate_module_ffi;
         let t0 = Instant::now();
         let result = validate_module_ffi(module, false);
@@ -1599,5 +1599,9 @@ impl<'s> CompilationPipeline<'s> {
             return Err(anyhow::anyhow!("{}", msg));
         }
         Ok(())
+    }
+
+    pub(super) fn phase_ffi_validation(&self, module: &Module) -> Result<()> {
+        Self::validate_ffi_local(module)
     }
 }

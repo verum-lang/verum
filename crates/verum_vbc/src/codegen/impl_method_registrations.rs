@@ -390,7 +390,20 @@ impl VbcCodegen {
                 .map(|method| method.id);
         }
         let imported = self.ctx.lookup_function(family)?;
-        if crate::stub_ranges::is_stub_id(imported.id.0) || !in_application(imported.id) {
+        // Reject local or unimported stage stubs so local defaults still
+        // materialize and local protocol slots defer until body compilation,
+        // while admitting foreign imported stage stubs from a frozen
+        // bootstrap snapshot whose descriptor lives outside `unit_module_paths`.
+        let is_local_or_unimported_stub = crate::stub_ranges::is_stub_id(imported.id.0)
+            && !self
+                .declared_callable_descriptors
+                .get(&imported.id)
+                .is_some_and(|desc| {
+                    desc.origin_module
+                        .and_then(|sid| self.ctx.strings.get(sid.0 as usize))
+                        .is_some_and(|owner| !self.unit_module_paths.contains(owner.as_str()))
+                });
+        if is_local_or_unimported_stub || !in_application(imported.id) {
             return None;
         }
         if !matches!(receiver, TypeRef::Instantiated { .. }) {

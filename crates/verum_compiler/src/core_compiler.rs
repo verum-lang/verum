@@ -64,6 +64,10 @@ pub struct CoreConfig {
     pub parallel: bool,
     /// Verbose output
     pub verbose: bool,
+    /// Optional persistent directory for per-module `.vbcm` compilation cache
+    /// entries keyed by compiler producer digest, target, validation mode,
+    /// frozen declaration snapshot digest, and normalized module AST/source.
+    pub module_cache_dir: Option<PathBuf>,
 }
 
 impl Default for CoreConfig {
@@ -76,6 +80,7 @@ impl Default for CoreConfig {
             optimization_level: 2,
             parallel: true,
             verbose: false,
+            module_cache_dir: None,
         }
     }
 }
@@ -104,6 +109,12 @@ impl CoreConfig {
     /// Enables source maps
     pub fn with_source_maps(mut self) -> Self {
         self.source_maps = true;
+        self
+    }
+
+    /// Configures a persistent per-module `.vbcm` cache directory.
+    pub fn with_module_cache_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.module_cache_dir = Some(dir.into());
         self
     }
 }

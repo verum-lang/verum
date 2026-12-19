@@ -7217,7 +7217,7 @@ impl VbcCodegen {
             None
         };
         if let Some(qualified) = stage5_pending {
-            let stub_id = crate::module::FunctionId(crate::stub_ranges::next_stage5_id());
+            let stub_id = crate::module::FunctionId(self.ctx.next_stage5_id());
             // The sibling mint site (`synthesize_qualified_call_stub`)
             // has carried this trace since it was written; this one did
             // not, so a stub minted HERE surfaced at run time as a bare
@@ -18374,7 +18374,7 @@ impl VbcCodegen {
         {
             return existing.clone();
         }
-        let stub_id = crate::module::FunctionId(crate::stub_ranges::next_stage5_id());
+        let stub_id = crate::module::FunctionId(self.ctx.next_stage5_id());
         if std::env::var_os("VERUM_TRACE_QCALL").is_some() {
             eprintln!(
                 "[qcall] stage-5 stub '{}' (arity={}) id={} in {}",

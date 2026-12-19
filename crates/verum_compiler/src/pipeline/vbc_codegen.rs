@@ -354,6 +354,7 @@ impl<'s> CompilationPipeline<'s> {
             // traces regardless — those are interpreter limitations,
             // not codebase defects.
             strict_codegen: self.session.options().lint_config.strict_codegen,
+            stage5_base: None,
         };
 
         let mut codegen = VbcCodegen::with_config(config);

@@ -125,21 +125,31 @@ pub(super) fn finish_protocol_slots(
     target: &mut TypeDescriptor,
     functions: &std::collections::HashMap<u32, u32>,
     external_band: &std::collections::HashMap<u32, u32>,
+    named_external: impl Fn(u32) -> bool,
 ) {
     // Final relocation has no source definitions. Only a named, linkable
-    // external can be displaced here, and only by a complete local row.
+    // external (XMOD band or named stage stub) can be displaced here, and
+    // only by a complete local row.
     prune_superseded_provisional_protocol_rows(
         target,
         |id| *id != u32::MAX && functions.contains_key(id),
         |definition, before, _| {
             !definition.methods.contains(&u32::MAX)
-                && external_band.get(&before)
+                && (external_band
+                    .get(&before)
                     .is_some_and(|id| !crate::stub_ranges::is_remap_poison(*id))
+                    || (crate::stub_ranges::is_stub_id(before) && named_external(before)))
         },
     );
     for row in target.protocols.iter_mut().chain(&mut target.blanket_implementations) {
         for slot in &mut row.methods {
-            if *slot == u32::MAX || crate::stub_ranges::is_stub_id(*slot) {
+            if *slot == u32::MAX {
+                continue;
+            }
+            if crate::stub_ranges::is_stub_id(*slot) {
+                if !named_external(*slot) {
+                    *slot = u32::MAX;
+                }
                 continue;
             }
             if let Some(&id) = functions.get(slot) {
@@ -616,7 +626,7 @@ mod tests {
             row("other", &[20, 101], TypeId::INT),
             row("unlinked", &[101, 999], TypeId::INT),
         ]);
-        finish_protocol_slots(&mut receiver, &local, &external);
+        finish_protocol_slots(&mut receiver, &local, &external, |_| false);
         let result: Vec<_> = receiver.protocols.iter().map(|p| p.methods.as_slice()).collect();
         assert_eq!(
             result,

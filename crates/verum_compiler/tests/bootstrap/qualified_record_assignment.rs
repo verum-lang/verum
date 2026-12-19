@@ -93,7 +93,7 @@ fn archive(reverse: bool) -> VbcArchive {
             .expect("archive publication");
         pipeline
             .compiled_stdlib_modules
-            .insert(owner.as_str().into(), module);
+            .insert(owner.as_str().into(), std::sync::Arc::new(module));
     }
     let mut bytes = List::new();
     verum_vbc::archive::write_archive(&builder.finish(), &mut bytes)

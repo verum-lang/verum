@@ -106,7 +106,7 @@ fn try_bootstrap(files: &[(&str, &str)], root_reexport: bool) -> Result<(VbcModu
         builder.add_module(bundle, &module, &[]).unwrap();
         pipeline
             .compiled_stdlib_modules
-            .insert((*bundle).into(), module.clone());
+            .insert((*bundle).into(), std::sync::Arc::new(module.clone()));
         produced = Some(module);
     }
     let mut bytes = List::new();

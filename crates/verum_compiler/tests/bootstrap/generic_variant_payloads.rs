@@ -90,7 +90,7 @@ fn try_bootstrap(prior: &[(&str, &str)], source: &str) -> Result<(VbcModule, Vbc
         // This is the publication performed by compile_core between units.
         pipeline
             .compiled_stdlib_modules
-            .insert((*owner).into(), module.clone());
+            .insert((*owner).into(), std::sync::Arc::new(module.clone()));
         produced = Some(module);
     }
     let mut bytes = List::new();

@@ -150,14 +150,19 @@ pub fn precompile_stdlib(cfg: &PrecompileConfig) -> Result<StdlibCompilationResu
         inputs.verify_request(request.to_str().context("invalid stdlib bake request encoding")?)?;
     }
     let staged_archive = stage.path().join("runtime.vbca");
-    let core_config = CoreConfig::new(source.clone()).with_output(staged_archive.clone());
-    let core_config = if cfg.verbose {
-        let mut c = core_config;
-        c.verbose = true;
-        c
-    } else {
-        core_config
-    };
+    let mut core_config = CoreConfig::new(source.clone()).with_output(staged_archive.clone());
+    if cfg.verbose {
+        core_config.verbose = true;
+    }
+    let disable_module_cache = std::env::var("VERUM_NO_STDLIB_MODULE_CACHE")
+        .is_ok_and(|value| matches!(value.as_str(), "1" | "true" | "yes"));
+    if !disable_module_cache {
+        let cache_dir = std::env::var_os("VERUM_STDLIB_MODULE_CACHE_DIR")
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| parent.join("module-cache"));
+        core_config = core_config.with_module_cache_dir(cache_dir);
+    }
 
     // Stdlib bootstrap doesn't read any user input; the empty
     // `CompilerOptions` defaults are sufficient.

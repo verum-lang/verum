@@ -52,10 +52,21 @@ impl VbcCodegen {
         &mut self,
         sources: &[(&str, &Module)],
     ) -> CodegenResult<VbcModule> {
+        self.collect_owned_declaration_interface_with_blankets(sources, false)
+    }
+
+    /// Elaborate a whole declaration graph with explicit control over whether
+    /// blanket protocol rows & default-method declarations are materialized
+    /// into the interface (enabled for frozen parallel stdlib bootstrap, T5581).
+    pub fn collect_owned_declaration_interface_with_blankets(
+        &mut self,
+        sources: &[(&str, &Module)],
+        include_blankets: bool,
+    ) -> CodegenResult<VbcModule> {
         self.collecting_declaration_interface = true;
         let collected = self
             .collect_owned_unit_declarations(sources)
-            .and_then(|()| self.register_pending_default_methods(false));
+            .and_then(|()| self.register_pending_default_methods(include_blankets));
         self.collecting_declaration_interface = false;
         collected?;
         let mut module = self.build_module()?;

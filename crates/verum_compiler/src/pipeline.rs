@@ -139,6 +139,7 @@ pub(crate) mod protocol_seed;
 mod profile_boundaries;
 mod refinement_verify;
 mod stdlib_bootstrap;
+mod stdlib_module_cache;
 mod theorem_proofs;
 #[cfg(feature = "aot")]
 mod tier_constructors;
@@ -787,6 +788,13 @@ pub struct CompilationPipeline<'s> {
     /// Only populated in StdlibBootstrap mode.
     compiled_stdlib_modules: std::collections::HashMap<String, std::sync::Arc<verum_vbc::VbcModule>>,
 
+    /// Pre-compressed archive-ready members for compiled stdlib modules
+    /// (zstd-compressed in parallel Step-4 workers so `build_stdlib_archive`
+    /// avoids holding GBs of uncompressed `VbcModule`/bytes in RAM and skips
+    /// redundant serial serialization/compression).
+    compiled_stdlib_archive_members:
+        std::collections::HashMap<String, stdlib_module_cache::PrecompressedArchiveMember>,
+
     /// Warnings collected during stdlib compilation.
     /// Only populated in StdlibBootstrap mode.
     stdlib_warnings: List<verum_diagnostics::Diagnostic>,
@@ -1036,6 +1044,7 @@ impl<'s> CompilationPipeline<'s> {
             global_blanket_impl_registry: Vec::new(),
             global_protocol_registry: std::collections::HashMap::new(),
             compiled_stdlib_modules: std::collections::HashMap::new(),
+            compiled_stdlib_archive_members: std::collections::HashMap::new(),
             stdlib_warnings: List::new(),
             stdlib_errors: List::new(),
             incremental_compiler: incremental,
@@ -1156,6 +1165,7 @@ impl<'s> CompilationPipeline<'s> {
             global_blanket_impl_registry: Vec::new(),
             global_protocol_registry: std::collections::HashMap::new(),
             compiled_stdlib_modules: std::collections::HashMap::new(),
+            compiled_stdlib_archive_members: std::collections::HashMap::new(),
             stdlib_warnings: List::new(),
             stdlib_errors: List::new(),
             incremental_compiler: incremental,
@@ -1281,6 +1291,7 @@ impl<'s> CompilationPipeline<'s> {
     /// mode registries that accumulate across modules.
     pub fn clear_caches(&mut self) {
         self.compiled_stdlib_modules.clear();
+        self.compiled_stdlib_archive_members.clear();
         self.global_function_registry.shrink_to(1000);
         self.global_protocol_registry.shrink_to(100);
     }
@@ -1690,7 +1701,15 @@ impl<'s> CompilationPipeline<'s> {
     /// This phase walks the module AST, finds `meta fn` declarations and `@const` blocks,
     /// lowers them to MetaExpr, and evaluates them using the MetaContext. Errors during
     /// evaluation (e.g., division by zero, missing context) are reported as diagnostics.
-    fn phase_meta_evaluation(&mut self, module: &Module, module_path: &Text) -> Result<()> {
+    /// Worker-safe meta evaluation returning local diagnostics instead of
+    /// mutating `session` directly.
+    pub(super) fn evaluate_module_meta_local(
+        session: &Session,
+        meta_registry: &std::sync::Arc<MetaRegistry>,
+        version_stamp: &(Option<Text>, Option<u64>),
+        module: &Module,
+        module_path: &Text,
+    ) -> (Vec<verum_diagnostics::Diagnostic>, Result<()>) {
         use crate::meta::MetaError;
         use verum_ast::decl::{FunctionBody, ItemKind};
         use verum_ast::expr::ExprKind;
@@ -1698,6 +1717,7 @@ impl<'s> CompilationPipeline<'s> {
         debug!("Running meta evaluation phase");
 
         let mut errors: Vec<(String, MetaError)> = Vec::new();
+        let mut diagnostics: Vec<verum_diagnostics::Diagnostic> = Vec::new();
 
         // Non-function items for the VBC meta engine's synthetic module
         // (ARCH-P4) — see the sibling collection in find_and_eval_const_blocks.
@@ -1710,8 +1730,12 @@ impl<'s> CompilationPipeline<'s> {
 
         // Seed lexical constants for closed meta verification too. This consumes
         // the already materialized source carriers used by all later phases.
-        let mut seeds = crate::meta::const_lowering::ConstLowering::new(self.fresh_meta_ctx_with_version_stamp());
-        seeds.register(module_path, module)?;
+        let mut seeds = crate::meta::const_lowering::ConstLowering::new(
+            Self::fresh_meta_ctx_for_session(session, version_stamp),
+        );
+        if let Err(err) = seeds.register(module_path, module) {
+            return (diagnostics, Err(err.into()));
+        }
         let source_context = seeds.into_context();
 
         // 1. Evaluate meta fn bodies with NO parameters (fully evaluable at compile time)
@@ -1738,8 +1762,9 @@ impl<'s> CompilationPipeline<'s> {
                     Maybe::None => continue, // No body (declaration only)
                 };
 
-                let mut ctx = source_context.clone()
-                    .with_registry(std::sync::Arc::new(self.meta_registry.clone()))
+                let mut ctx = source_context
+                    .clone()
+                    .with_registry(std::sync::Arc::clone(meta_registry))
                     .with_current_module(module_path.clone());
 
                 // Enable contexts from the function's using clause
@@ -1789,28 +1814,63 @@ impl<'s> CompilationPipeline<'s> {
         // Actual entrypoints already supplied materialized ASTs. Standalone
         // validation uses the same lowering contract, not a second evaluator.
         let lowering = crate::meta::const_lowering::ConstLowering::new(
-            self.fresh_meta_ctx_with_version_stamp(),
+            Self::fresh_meta_ctx_for_session(session, version_stamp),
         );
         for error in lowering.validate(module_path, module) {
-            errors.push((format!("@const materialization in {} at {:?}", error.owner, error.span), error.error));
+            errors.push((
+                format!("@const materialization in {} at {:?}", error.owner, error.span),
+                error.error,
+            ));
         }
 
         if !errors.is_empty() {
-            // Emit diagnostics for all meta evaluation errors
             for (context, error) in &errors {
                 let code = error.error_code();
                 let diag = DiagnosticBuilder::error()
                     .message(format!("{}: {} (in {})", code, error, context))
                     .build();
-                self.session.emit_diagnostic(diag);
+                diagnostics.push(diag);
             }
-            return Err(anyhow::anyhow!(
-                "Meta evaluation failed with {} error(s)",
-                errors.len()
-            ));
+            return (
+                diagnostics,
+                Err(anyhow::anyhow!(
+                    "Meta evaluation failed with {} error(s)",
+                    errors.len()
+                )),
+            );
         }
 
-        Ok(())
+        (diagnostics, Ok(()))
+    }
+
+    fn phase_meta_evaluation(&mut self, module: &Module, module_path: &Text) -> Result<()> {
+        let registry = std::sync::Arc::new(self.meta_registry.clone());
+        let (diags, result) = Self::evaluate_module_meta_local(
+            self.session,
+            &registry,
+            &self.cached_version_stamp,
+            module,
+            module_path,
+        );
+        for diag in diags {
+            self.session.emit_diagnostic(diag);
+        }
+        result
+    }
+
+    /// Build a [`MetaContext`] seeded with the session target/syntax sources
+    /// and a cached version stamp (worker-safe `&Session` version).
+    pub(super) fn fresh_meta_ctx_for_session(
+        session: &Session,
+        version_stamp: &(Option<Text>, Option<u64>),
+    ) -> crate::meta::MetaContext {
+        let mut ctx = crate::meta::MetaContext::new();
+        ctx.target_config = session.target_config().clone();
+        ctx.runtime_info.is_debug = ctx.target_config.debug_assertions;
+        ctx.syntax_sources = Some(crate::meta::SyntaxSources::Pipeline(session.syntax_sources()));
+        ctx.project_info.git_revision = version_stamp.0.clone();
+        ctx.project_info.build_time_unix_ms = version_stamp.1;
+        ctx
     }
 
     /// Build a [`MetaContext`] seeded with the pipeline's cached
@@ -1820,13 +1880,7 @@ impl<'s> CompilationPipeline<'s> {
     /// `git_revision` + `build_time_unix_ms` data without
     /// re-invoking `git rev-parse HEAD` on every call.
     fn fresh_meta_ctx_with_version_stamp(&self) -> crate::meta::MetaContext {
-        let mut ctx = crate::meta::MetaContext::new();
-        ctx.target_config = self.session.target_config().clone();
-        ctx.runtime_info.is_debug = ctx.target_config.debug_assertions;
-        ctx.syntax_sources = Some(crate::meta::SyntaxSources::Pipeline(self.session.syntax_sources()));
-        ctx.project_info.git_revision = self.cached_version_stamp.0.clone();
-        ctx.project_info.build_time_unix_ms = self.cached_version_stamp.1;
-        ctx
+        Self::fresh_meta_ctx_for_session(self.session, &self.cached_version_stamp)
     }
 
     /// Unified pre-codegen validation.

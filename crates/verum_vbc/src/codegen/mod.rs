@@ -1517,6 +1517,11 @@ pub struct CodegenConfig {
     /// (eliminate the lenient-SKIP class) — once full-stdlib bug-class
     /// counts hit zero (#176) this flag will flip to `true` by default.
     pub strict_codegen: bool,
+
+    /// Optional deterministic per-unit Stage-5 stub sub-band base (T5581).
+    /// Set by parallel/cached stdlib bootstrap so 1-thread, N-thread, and
+    /// `.vbcm`-cached compiles produce byte-for-byte identical Stage-5 IDs.
+    pub stage5_base: Option<u32>,
 }
 
 impl Default for CodegenConfig {
@@ -1540,6 +1545,7 @@ impl Default for CodegenConfig {
             // Default: lenient — partial/forward-referenced stdlib still builds.
             // CI/release flips this on via with_strict_codegen.
             strict_codegen: false,
+            stage5_base: None,
         }
     }
 }
@@ -1595,6 +1601,12 @@ impl CodegenConfig {
     /// ```
     pub fn with_target(mut self, target: TargetConfig) -> Self {
         self.target_config = target;
+        self
+    }
+
+    /// Configures a deterministic per-unit Stage-5 stub sub-band base (T5581).
+    pub fn with_stage5_base(mut self, base: u32) -> Self {
+        self.stage5_base = Some(base);
         self
     }
 
@@ -2448,6 +2460,9 @@ impl VbcCodegen {
         // emitters (resolve_stdlib_constant_value, errno / socket /
         // file flag dispatch) see the correct target.
         let mut ctx = CodegenContext::new();
+        if let Some(stage5_base) = config.stage5_base {
+            ctx.set_stage5_base(stage5_base);
+        }
         ctx.target_os = config.target_config.target_os.to_string();
         // Same reason, different field: whether this build checks its
         // debug assertions is a property of the BUILD, and the only
@@ -24566,15 +24581,21 @@ impl VbcCodegen {
         for ty in &mut module.types {
             let remap_optional = |id: u32| -> Option<u32> {
                 func_id_remap.get(&id).copied().or_else(|| {
-                    xmod_band
-                        .get(&id)
-                        .copied()
-                        .filter(|mapped| !crate::stub_ranges::is_remap_poison(*mapped))
+                    if is_stage_stub(id) && ext_id_to_name.contains_key(&id) {
+                        Some(id)
+                    } else {
+                        xmod_band
+                            .get(&id)
+                            .copied()
+                            .filter(|mapped| !crate::stub_ranges::is_remap_poison(*mapped))
+                    }
                 })
             };
             ty.drop_fn = ty.drop_fn.and_then(remap_optional);
             ty.clone_fn = ty.clone_fn.and_then(remap_optional);
-            protocol_attachments::finish_protocol_slots(ty, &func_id_remap, &xmod_band);
+            protocol_attachments::finish_protocol_slots(ty, &func_id_remap, &xmod_band, |id| {
+                ext_id_to_name.contains_key(&id)
+            });
         }
 
         if !nameless_externals.is_empty() {
@@ -27712,6 +27733,7 @@ impl crate::bytecode_remap::IdRemap for ArchiveBodyRemap<'_> {
             // last-resort chase instead of freezing into the body and
             // dying as `FunctionNotFound(0x2000_00xx)` at runtime.
             if (crate::stub_ranges::is_name_resolved_stub_id(src.0)
+                || crate::stub_ranges::in_stage1(src.0)
                 || crate::stub_ranges::in_xmod_call_band(src.0))
                 && let Some(fid) = self.qualified_suffix_chase(name)
             {
@@ -27787,6 +27809,7 @@ impl crate::bytecode_remap::IdRemap for ArchiveBodyRemap<'_> {
             // too — same module-anchored spelling construction (see
             // the Tier-0 site above).
             if (crate::stub_ranges::is_name_resolved_stub_id(src.0)
+                || crate::stub_ranges::in_stage1(src.0)
                 || crate::stub_ranges::in_xmod_call_band(src.0))
                 && let Some(fid) = self.qualified_suffix_chase(name)
             {

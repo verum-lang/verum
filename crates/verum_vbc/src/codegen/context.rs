@@ -151,6 +151,13 @@ pub struct CodegenContext {
     /// Label counter for generating unique labels.
     label_counter: u32,
 
+    /// Optional deterministic Stage-5 sub-band base for this unit (T5581).
+    /// When `Some(base)`, Stage-5 stubs allocate downward from `base` using
+    /// `stage5_next` (bounded by `STAGE5_UNIT_SLOTS`) instead of the
+    /// process-global `AtomicU32`, ensuring 1T == NT == cached determinism.
+    stage5_base: Option<u32>,
+    stage5_next: u32,
+
     /// Map from label names to instruction indices.
     labels: HashMap<String, usize>,
 
@@ -1682,6 +1689,30 @@ impl Default for CodegenContext {
 }
 
 impl CodegenContext {
+    /// Sets the deterministic Stage-5 stub sub-band base for this compilation unit (T5581).
+    pub(crate) fn set_stage5_base(&mut self, base: u32) {
+        self.stage5_base = Some(base);
+        self.stage5_next = 0;
+    }
+
+    /// Mint the next Stage-5 stub id — from this unit's deterministic sub-band
+    /// when configured (parallel/cached stdlib bootstrap), or from the
+    /// process-global counter otherwise.
+    pub(crate) fn next_stage5_id(&mut self) -> u32 {
+        if let Some(base) = self.stage5_base {
+            let seq = self.stage5_next;
+            assert!(
+                seq < crate::stub_ranges::STAGE5_UNIT_SLOTS,
+                "per-unit stage-5 stub sub-band exhausted ({seq} >= {})",
+                crate::stub_ranges::STAGE5_UNIT_SLOTS
+            );
+            self.stage5_next = seq + 1;
+            base - seq
+        } else {
+            crate::stub_ranges::next_stage5_id()
+        }
+    }
+
     /// Creates a new codegen context.
     pub fn new() -> Self {
         let mut context = Self {
@@ -1698,6 +1729,8 @@ impl CodegenContext {
             instruction_spans: Vec::new(),
             current_span: verum_common::Span::default(),
             label_counter: 0,
+            stage5_base: None,
+            stage5_next: 0,
             labels: HashMap::new(),
             forward_jumps: HashMap::new(),
             loop_stack: Vec::new(),

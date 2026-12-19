@@ -140,6 +140,16 @@ pub fn deserialize_module_validated(data: &[u8]) -> VbcResult<VbcModule> {
  deserialize_module_validated_with_options(data, &crate::validate::ValidationOptions::strict())
 }
 
+/// Deserialize and validate a single stdlib archive member (such as a `.vbcm`
+/// per-module cache entry), verifying both inner hashes and structural
+/// bytecode invariants under `Unit::ArchiveMember` (which permits unresolved
+/// `ExternalTarget::Imported` cross-module references; T5581).
+pub fn deserialize_archive_member_validated(data: &[u8]) -> VbcResult<VbcModule> {
+ let module = deserialize_with_verified_hashes(data)?;
+ crate::validate::validate_archive_member(&module)?;
+ Ok(module)
+}
+
 /// Structural decode and both inner fingerprints, shared by diagnostic
 /// inspection, archive loading and executable validation.
 pub(crate) fn deserialize_with_verified_hashes(data: &[u8]) -> VbcResult<VbcModule> {
