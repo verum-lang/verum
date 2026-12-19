@@ -1130,10 +1130,11 @@ impl<'s> CompilationPipeline<'s> {
         // worked, not just the evidence that a fix was needed.
         if std::env::var_os("VERUM_PROBE_STDLIB_DECODE_ONLY").is_some() {
             eprintln!(
-                "[stdlib-probe] decode-only stop: {} types, {} functions, {} protocols",
-                metadata.types.len(),
-                metadata.functions.len(),
-                metadata.protocols.len()
+                "[stdlib-probe] decode-only stop: {} types, {} functions, {} protocols, loaded_shards={}",
+                metadata.type_count(),
+                metadata.function_count(),
+                metadata.protocol_count(),
+                metadata.loaded_shard_count()
             );
             std::process::exit(0);
         }
@@ -1142,7 +1143,7 @@ impl<'s> CompilationPipeline<'s> {
         let module_registry = self.session.module_registry();
         let existing_ids: Map<Text, ModuleId> = module_registry.read().all_modules()
             .map(|(id, info)| (info.path.to_string().into(), *id)).collect();
-        let projected = verum_types::module_projection::project_modules(
+        let projected = verum_types::module_projection::project_modules_from_index(
             &metadata,
             projection_scope.as_ref(),
             |path| existing_ids.get(&Text::from(path.to_string())).copied()

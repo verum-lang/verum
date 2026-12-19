@@ -112,7 +112,7 @@ impl<'s> CompilationPipeline<'s> {
             let mut semantic = crate::phases::semantic_analysis::SemanticAnalysisPhase::new()
                 .with_language_features(self.session.language_features()).with_target(target);
             if let Some(metadata) = self.stdlib_metadata.get() {
-                semantic = semantic.with_core_metadata(Arc::clone(metadata));
+                semantic = semantic.with_core_metadata_index(Arc::clone(metadata));
             }
             semantic.admit_selected_sources(&mut selected, self.session)?;
             units = selected;
@@ -404,7 +404,7 @@ impl<'s> CompilationPipeline<'s> {
         // so alias resolution is identical across tiers — see
         // `seed_reexport_type_aliases`.
         if let Some(metadata) = self.stdlib_metadata.get() {
-            seed_reexport_type_aliases(&mut codegen, metadata);
+            seed_reexport_type_aliases_from_index(&mut codegen, metadata);
         }
 
         // Run CBGR tier analysis: escape analysis → tier determination
@@ -1007,6 +1007,70 @@ impl<'s> CompilationPipeline<'s> {
 ///
 /// Called from BOTH `compile_ast_to_vbc` (interpreter/build path) and
 /// source-unit codegen for interpreted tests.
+pub(crate) fn seed_reexport_type_aliases_from_index(
+    codegen: &mut VbcCodegen,
+    metadata: &verum_types::core_metadata_index::CoreMetadataIndex,
+) {
+    if let Some(in_mem) = metadata.as_in_memory() {
+        seed_reexport_type_aliases(codegen, in_mem);
+        return;
+    }
+    let mut reexport_type_aliases: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    for (facade, leaves) in metadata.module_reexports().iter() {
+        for (local_name, true_name, source_module) in leaves.iter() {
+            codegen.retain_nominal_reexport(
+                &format!("{facade}.{local_name}"),
+                &format!("{source_module}.{true_name}"),
+            );
+            if local_name.as_str() == true_name.as_str() {
+                continue;
+            }
+            if !metadata.contains_type(true_name.as_str()) {
+                continue;
+            }
+            let qualified = format!("{}.{}", source_module.as_str(), true_name.as_str());
+            let qualified_stripped = source_module
+                .as_str()
+                .strip_prefix("core.")
+                .map(|stripped| format!("{}.{}", stripped, true_name.as_str()));
+            let is_function = metadata.contains_function(qualified.as_str())
+                || qualified_stripped
+                    .as_ref()
+                    .is_some_and(|k| metadata.contains_function(k.as_str()))
+                || metadata.contains_function(true_name.as_str());
+            if is_function {
+                continue;
+            }
+            reexport_type_aliases
+                .entry(local_name.as_str().to_string())
+                .or_insert_with(|| true_name.as_str().to_string());
+        }
+    }
+    if let Some(summaries) = metadata.alias_summaries() {
+        for summary in summaries {
+            let target_base = summary
+                .target
+                .as_str()
+                .split('<')
+                .next()
+                .unwrap_or(summary.target.as_str())
+                .rsplit('.')
+                .next()
+                .unwrap_or(summary.target.as_str());
+            if target_base.is_empty() || target_base == summary.key.as_str() {
+                continue;
+            }
+            reexport_type_aliases
+                .entry(summary.key.as_str().to_string())
+                .or_insert_with(|| target_base.to_string());
+        }
+    }
+    if !reexport_type_aliases.is_empty() {
+        codegen.import_type_aliases(&reexport_type_aliases);
+    }
+}
+
 pub(crate) fn seed_reexport_type_aliases(
     codegen: &mut VbcCodegen,
     metadata: &verum_types::core_metadata::CoreMetadata,
@@ -1154,7 +1218,7 @@ pub(crate) fn seed_stdlib_blanket_impls(codegen: &mut VbcCodegen) -> verum_vbc::
     if !crate::embedded_stdlib_vbc::has_runtime_archive() {
         return Ok(());
     }
-    let Some(meta) = crate::embedded_stdlib_metadata::get_runtime_metadata() else {
+    let Some(meta) = crate::embedded_stdlib_metadata::get_runtime_metadata_index() else {
         if trace {
             eprintln!("[blankets] seed: NO embedded metadata");
         }
@@ -1163,7 +1227,7 @@ pub(crate) fn seed_stdlib_blanket_impls(codegen: &mut VbcCodegen) -> verum_vbc::
     if trace {
         eprintln!(
             "[blankets] seed: metadata carries {} entr(ies)",
-            meta.blanket_impls.len()
+            meta.blanket_impls().len()
         );
     }
 
@@ -1173,7 +1237,7 @@ pub(crate) fn seed_stdlib_blanket_impls(codegen: &mut VbcCodegen) -> verum_vbc::
     // coordinates of a selected declaration so the VBC importer can compare
     // the complete body-free header (including spans) before accepting bodies.
     let mut files = verum_common::OrderedMap::new();
-    for (base, derived, file) in meta.blanket_impls.iter() {
+    for (base, derived, file) in meta.blanket_impls().iter() {
         let owner = crate::stdlib_index::file_path_to_module_path(file.as_str());
         for name in [base, derived] {
             let Some(id) = codegen.selected_protocol_source_file(&format!("{owner}.{name}")) else {

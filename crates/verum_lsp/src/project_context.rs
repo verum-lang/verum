@@ -755,7 +755,7 @@ impl ProjectContext {
             checker.register_builtins();
             if let Some(library) = &self.library {
                 checker.register_stdlib_types_for_module(&info.ast);
-                for (name, declaration) in &library.metadata().context_decl_nodes {
+                for (name, declaration) in library.index().context_decl_nodes() {
                     control.check()?;
                     checker.register_protocol_as_context(name.clone());
                     checker.register_stdlib_context_full(name.clone(), declaration.clone());

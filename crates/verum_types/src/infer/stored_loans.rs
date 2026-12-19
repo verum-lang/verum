@@ -528,7 +528,7 @@ impl TypeChecker {
                         if declared(&qualified) {
                             name = qualified;
                         } else if let Some(binding) = self.core_metadata.as_ref()
-                            .and_then(|metadata| metadata.declaration_type_bindings.get(module))
+                            .and_then(|metadata| metadata.get_declaration_type_bindings(module.as_str()))
                             .and_then(|bindings| bindings.get(&name))
                         {
                             let Some(target) = binding.as_ref().filter(|target| declared(target)) else {

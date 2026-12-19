@@ -3152,9 +3152,9 @@ impl<'a> ArchiveCtxCache<'a> {
         // names. Idempotent (import_type_aliases is first-wins) and
         // cheap (one pass over metadata.types per compilation).
         if crate::embedded_stdlib_vbc::is_embedded_runtime_archive(archive)
-            && let Some(metadata) = crate::embedded_stdlib_metadata::get_runtime_metadata()
+            && let Some(metadata) = crate::embedded_stdlib_metadata::get_runtime_metadata_index()
         {
-            crate::pipeline::vbc_codegen::seed_reexport_type_aliases(codegen, &metadata);
+            crate::pipeline::vbc_codegen::seed_reexport_type_aliases_from_index(codegen, &metadata);
         }
         let mut harvest = Harvest::default();
         for item in user_module.items.iter() {
@@ -3391,38 +3391,48 @@ impl<'a> ArchiveCtxCache<'a> {
         let mut display_types: HashSet<String> = HashSet::new();
         if !formatted.is_empty()
             && crate::embedded_stdlib_vbc::is_embedded_runtime_archive(archive)
-            && let Some(metadata) = crate::embedded_stdlib_metadata::get_runtime_metadata()
+            && let Some(metadata) = crate::embedded_stdlib_metadata::get_runtime_metadata_index()
         {
-            // Scanned over the metadata rather than over
-            // `reached_qualified`: `a.cmp(b)` enters the closure as the
-            // BARE method seed `cmp`, so `Int.cmp` never appears as a
-            // reached QUALIFIED name — a scan of the reached set finds
-            // nothing (measured: 8 reached names, none of them a `cmp`).
-            for (qualified, desc) in metadata.functions.iter() {
-                let qualified = qualified.as_str();
-                let simple = qualified.rsplit('.').next().unwrap_or(qualified);
-                if !formatted.contains(simple) {
-                    continue;
-                }
-                // The return type is a rendered type EXPRESSION
-                // (`Maybe<Ordering>`, `List<Text>`), so every
-                // capitalised component is a candidate, not just the
-                // head — `Maybe<Ordering>` formats through `Ordering`.
-                for part in desc
-                    .return_type
-                    .as_str()
-                    .split(|c: char| !c.is_alphanumeric() && c != '_')
-                {
-                    if part.len() > 1
-                        && part.starts_with(char::is_uppercase)
-                        && !wanted.contains(part)
-                        && !display_types.contains(part)
-                        && graph.has_symbol(&format!("{}.fmt", part))
-                    {
-                        if trace {
-                            eprintln!("[formatted] {} returns {} (has Display)", qualified, part);
+            if metadata.is_sharded() {
+                for simple in &formatted {
+                    if let Some(heads) = metadata.fn_leaf_display_heads(simple.as_str()) {
+                        for part in heads {
+                            let p = part.as_str();
+                            if !wanted.contains(p)
+                                && !display_types.contains(p)
+                                && graph.has_symbol(&format!("{}.fmt", p))
+                            {
+                                if trace {
+                                    eprintln!("[formatted] {} returns {} (has Display, directory)", simple, p);
+                                }
+                                display_types.insert(p.to_string());
+                            }
                         }
-                        display_types.insert(part.to_string());
+                    }
+                }
+            } else if let Some(in_mem) = metadata.as_in_memory() {
+                for (qualified, desc) in in_mem.functions.iter() {
+                    let qualified = qualified.as_str();
+                    let simple = qualified.rsplit('.').next().unwrap_or(qualified);
+                    if !formatted.contains(simple) {
+                        continue;
+                    }
+                    for part in desc
+                        .return_type
+                        .as_str()
+                        .split(|c: char| !c.is_alphanumeric() && c != '_')
+                    {
+                        if part.len() > 1
+                            && part.starts_with(char::is_uppercase)
+                            && !wanted.contains(part)
+                            && !display_types.contains(part)
+                            && graph.has_symbol(&format!("{}.fmt", part))
+                        {
+                            if trace {
+                                eprintln!("[formatted] {} returns {} (has Display)", qualified, part);
+                            }
+                            display_types.insert(part.to_string());
+                        }
                     }
                 }
             }

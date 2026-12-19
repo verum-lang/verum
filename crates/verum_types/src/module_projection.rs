@@ -8,13 +8,15 @@ use verum_common::{List, Maybe, OrderedMap, Set, Text};
 use verum_modules::{ExportKind, ExportedItem, ModuleError, ModuleInfo, ModulePath, ModuleResult};
 
 #[derive(Clone, PartialEq)]
-struct Declaration {
-    kind: ExportKind,
-    visibility: Visibility,
-    owner: Text,
-    original: Text,
+pub(crate) struct ProjectedDeclaration {
+    pub(crate) kind: ExportKind,
+    pub(crate) visibility: Visibility,
+    pub(crate) owner: Text,
+    pub(crate) original: Text,
 }
-type Surfaces = OrderedMap<Text, OrderedMap<Text, Declaration>>;
+type Declaration = ProjectedDeclaration;
+pub(crate) type ProjectedSurfaces = OrderedMap<Text, OrderedMap<Text, ProjectedDeclaration>>;
+type Surfaces = ProjectedSurfaces;
 
 fn owner<'a>(entry: &'a Text, origin: &'a Maybe<Text>) -> &'a Text {
     origin
@@ -79,7 +81,10 @@ fn visibility(public: bool) -> Visibility {
     }
 }
 
-fn selected_modules(metadata: &CoreMetadata, scope: Option<&Set<Text>>) -> Option<Set<Text>> {
+fn selected_modules_from_reexports(
+    module_reexports: &OrderedMap<Text, List<(Text, Text, Text)>>,
+    scope: Option<&Set<Text>>,
+) -> Option<Set<Text>> {
     let mut selected = scope?.clone();
     // Finite closure: umbrellas and explicit dependencies, never descendants
     // selected by string prefix. No fixed depth cap is necessary.
@@ -91,7 +96,7 @@ fn selected_modules(metadata: &CoreMetadata, scope: Option<&Set<Text>>) -> Optio
                 prefix = &prefix[..cut];
                 selected.insert(prefix.into());
             }
-            if let Some(exports) = metadata.module_reexports.get(&module) {
+            if let Some(exports) = module_reexports.get(&module) {
                 selected.extend(exports.iter().map(|(_, _, source)| source.clone()));
             }
         }
@@ -101,17 +106,11 @@ fn selected_modules(metadata: &CoreMetadata, scope: Option<&Set<Text>>) -> Optio
     }
 }
 
-/// Project metadata into module records shared by compiler and analysis hosts.
-///
-/// `None` selects all modules. A scope includes umbrellas and explicit re-export
-/// dependencies. Allocate a distinct stable ID for each path, reusing existing
-/// registry IDs where present. Callers own insertion, caching and source maps.
-pub fn project_modules(
+pub(crate) fn compute_surfaces(
     metadata: &CoreMetadata,
     scope: Option<&Set<Text>>,
-    mut allocate_id: impl FnMut(&ModulePath) -> verum_modules::ModuleId,
-) -> ModuleResult<List<ModuleInfo>> {
-    let selected = selected_modules(metadata, scope);
+) -> ModuleResult<ProjectedSurfaces> {
+    let selected = selected_modules_from_reexports(&metadata.module_reexports, scope);
     let in_scope =
         |module: &Text| !module.is_empty() && selected.as_ref().is_none_or(|s| s.contains(module));
     let mut surfaces = Surfaces::new();
@@ -300,6 +299,13 @@ pub fn project_modules(
             break;
         }
     }
+    Ok(surfaces)
+}
+
+fn materialize_surfaces(
+    surfaces: ProjectedSurfaces,
+    mut allocate_id: impl FnMut(&ModulePath) -> verum_modules::ModuleId,
+) -> ModuleResult<List<ModuleInfo>> {
     let ids: OrderedMap<_, _> = surfaces
         .keys()
         .map(|module| (module.clone(), allocate_id(&ModulePath::from_str(module))))
@@ -347,4 +353,62 @@ pub fn project_modules(
         modules.push(info);
     }
     Ok(modules)
+}
+
+/// Project metadata into module records shared by compiler and analysis hosts.
+///
+/// `None` selects all modules. A scope includes umbrellas and explicit re-export
+/// dependencies. Allocate a distinct stable ID for each path, reusing existing
+/// registry IDs where present. Callers own insertion, caching and source maps.
+pub fn project_modules(
+    metadata: &CoreMetadata,
+    scope: Option<&Set<Text>>,
+    allocate_id: impl FnMut(&ModulePath) -> verum_modules::ModuleId,
+) -> ModuleResult<List<ModuleInfo>> {
+    let surfaces = compute_surfaces(metadata, scope)?;
+    materialize_surfaces(surfaces, allocate_id)
+}
+
+/// Project module records directly from a sharded [`crate::CoreMetadataIndex`]
+/// without decoding any module AST shards (T5584).
+pub fn project_modules_from_index(
+    index: &crate::core_metadata_index::CoreMetadataIndex,
+    scope: Option<&Set<Text>>,
+    allocate_id: impl FnMut(&ModulePath) -> verum_modules::ModuleId,
+) -> ModuleResult<List<ModuleInfo>> {
+    if let Some(in_mem) = index.as_in_memory() {
+        return project_modules(in_mem, scope, allocate_id);
+    }
+    let dir = index.directory().expect("sharded index has directory");
+    let selected = selected_modules_from_reexports(&dir.module_reexports, scope);
+    let in_scope = |module: &Text| {
+        !module.is_empty() && selected.as_ref().is_none_or(|s| s.contains(module))
+    };
+    let mut surfaces = ProjectedSurfaces::new();
+    for (module, exports) in &dir.module_exports {
+        if !in_scope(module) {
+            continue;
+        }
+        surfaces.entry(module.clone()).or_default();
+        for entry in exports {
+            if !in_scope(&entry.owner) {
+                // Ensure transitive owner module exists in the projected set so
+                // `ids.get(&declaration.owner)` always succeeds.
+                surfaces.entry(entry.owner.clone()).or_default();
+            }
+            surfaces
+                .entry(module.clone())
+                .or_default()
+                .insert(
+                    entry.name.clone(),
+                    ProjectedDeclaration {
+                        kind: entry.kind,
+                        visibility: entry.visibility.clone(),
+                        owner: entry.owner.clone(),
+                        original: entry.original.clone(),
+                    },
+                );
+        }
+    }
+    materialize_surfaces(surfaces, allocate_id)
 }

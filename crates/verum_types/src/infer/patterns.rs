@@ -1467,9 +1467,8 @@ impl TypeChecker {
                             // `m.method()` calls on bound vars.
                             let cloned_args = args.clone();
                             let substituted_variants = if !cloned_args.is_empty() {
-                                let metadata_subst = self.core_metadata().and_then(|md| {
-                                    md.types
-                                        .get(&verum_common::Text::from(named_type_name))
+                                let metadata_subst = self.core_metadata_index().and_then(|md| {
+                                    md.get_type(named_type_name)
                                         .map(|td| {
                                             let mut s: indexmap::IndexMap<
                                                 verum_common::Text,
@@ -2036,11 +2035,8 @@ impl TypeChecker {
                                     // typechecker has at bind time when
                                     // type_params_key isn't populated.
                                     if subst.is_empty() {
-                                        if let Some(metadata) = self.core_metadata() {
-                                            let gname = verum_common::Text::from(
-                                                generic_name.as_str(),
-                                            );
-                                            if let Some(td) = metadata.types.get(&gname) {
+                                        if let Some(metadata) = self.core_metadata_index() {
+                                            if let Some(td) = metadata.get_type(generic_name.as_str()) {
                                                 for (gp, arg) in td
                                                     .generic_params
                                                     .iter()

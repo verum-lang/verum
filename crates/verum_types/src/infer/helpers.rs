@@ -1577,10 +1577,10 @@ pub fn parse_descriptor_type_string(raw: &str) -> Type {
 /// Compact fields carry a structural type spelling and the lexical
 /// bindings of the declaring file. Only that file can select a nominal
 /// array constructor. The caller's imports never establish this identity.
-pub(super) fn parse_metadata_member_type(
+pub(super) fn parse_metadata_member_type<M: crate::core_metadata_index::MetadataLookup>(
     raw: &str,
     declaration: &crate::core_metadata::TypeDescriptor,
-    metadata: Option<&crate::core_metadata::CoreMetadata>,
+    metadata: Option<&M>,
 ) -> Type {
     let Some(metadata) = metadata.filter(|_| raw.contains('<')) else {
         return parse_descriptor_type_string(raw);
@@ -1591,7 +1591,7 @@ pub(super) fn parse_metadata_member_type(
         if head.contains('.') || declaration.generic_params.iter().any(|slot| slot.name.as_str() == head) {
             return None;
         }
-        let target = metadata.declaration_type_bindings.get(owner)?.get(&Text::from(head))?.as_ref()?;
+        let target = metadata.md_declaration_type_bindings(owner.as_str())?.get(&Text::from(head))?.as_ref()?;
         let (module, leaf) = target.rsplit_once('.')?;
         WKT::from_declaration(leaf, module)?.array_construction_element_parameter()?;
         // A same-module declaration shadows mounts. A blocked or missing
@@ -1609,13 +1609,21 @@ pub(super) fn parse_metadata_member_type(
 
 /// Interpret erased ABI spellings in the signature owner's scope. Identical
 /// protocol leaves from different modules must remain distinct under wrappers.
-pub(super) fn parse_function_descriptor_type(
+pub(super) fn parse_function_descriptor_type<M: crate::core_metadata_index::MetadataLookup>(
     raw: &str,
     function: &crate::core_metadata::FunctionDescriptor,
-    metadata: &crate::core_metadata::CoreMetadata,
+    metadata: &M,
 ) -> Type {
     let owner = function.origin_module_path.as_ref().filter(|name| !name.is_empty())
         .unwrap_or(&function.module_path);
+    parse_descriptor_type_in_owner(raw, owner.as_str(), metadata)
+}
+
+pub(super) fn parse_descriptor_type_in_owner<M: crate::core_metadata_index::MetadataLookup>(
+    raw: &str,
+    owner: &str,
+    metadata: &M,
+) -> Type {
     parse_descriptor_type(raw, &|name| {
         let local = verum_common::qualified_name::qualify_module_name(owner, name);
         if TypeChecker::metadata_type_with_declaring_key(metadata, &local)
@@ -1624,7 +1632,7 @@ pub(super) fn parse_function_descriptor_type(
             return local;
         }
         let (head, tail) = name.split_once('.').unwrap_or((name, ""));
-        if let Some(bindings) = metadata.declaration_type_bindings.get(owner)
+        if let Some(bindings) = metadata.md_declaration_type_bindings(owner)
             && let Some(Some(target)) = bindings.get(&Text::from(head))
         {
             return if tail.is_empty() { target.clone() } else { format!("{target}.{tail}").into() };
@@ -1970,11 +1978,20 @@ pub(crate) fn metadata_variant_parameters(
     descriptor: &crate::core_metadata::TypeDescriptor,
 ) -> indexmap::IndexMap<Text, crate::ty::TypeVar> {
     let owner = TypeChecker::metadata_declaring_key(descriptor);
-    let variables = declared_variant_parameters(checker, &owner, descriptor);
+    metadata_variant_parameters_from_parts(checker, name, &owner, &descriptor.generic_params)
+}
+
+pub(crate) fn metadata_variant_parameters_from_parts(
+    checker: &mut TypeChecker,
+    name: &Text,
+    owner: &Text,
+    parameters: &List<crate::core_metadata::GenericParam>,
+) -> indexmap::IndexMap<Text, crate::ty::TypeVar> {
+    let variables = declared_variant_parameters_from_parts(checker, owner, parameters);
     // Construction and mounting can use different lookup spellings. The
     // declaration needs the exact same slots, including unused parameters,
     // even when the variant template is installed only under a short name.
-    if owner != *name && !variables.is_empty() {
+    if owner != name && !variables.is_empty() {
         let key = format!("__type_params_{owner}");
         if checker.ctx.lookup_type(&key).is_none() {
             let parameters = variables.iter()
@@ -1986,12 +2003,11 @@ pub(crate) fn metadata_variant_parameters(
     variables
 }
 
-fn declared_variant_parameters(
+fn declared_variant_parameters_from_parts(
     checker: &TypeChecker,
     name: &Text,
-    descriptor: &crate::core_metadata::TypeDescriptor,
+    parameters: &List<crate::core_metadata::GenericParam>,
 ) -> indexmap::IndexMap<Text, crate::ty::TypeVar> {
-    let parameters = &descriptor.generic_params;
     if let Some(Type::Tuple(slots)) = checker.ctx.lookup_type(&format!("__type_var_order_{name}"))
         && slots.len() == parameters.len()
     {

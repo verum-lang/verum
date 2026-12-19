@@ -27,6 +27,22 @@ impl LibraryMetadata {
         Self::decode_with_archive(bytes, None)
     }
 
+    /// Zero-copy static decode path used by embedded release compilers (`VRMETA2\0`
+    /// opens only the compact directory in <2 ms and decodes 0 module AST shards).
+    pub fn decode_static_with_archive(
+        bytes: &'static [u8],
+        archive: Option<verum_types::core_metadata::ProjectionArchive>,
+    ) -> Result<Arc<Self>> {
+        ensure!(!bytes.is_empty(), "Library metadata is empty");
+        ensure!(
+            bytes.len() as u64 <= ARTIFACT_LIMIT,
+            "Library metadata exceeds size limit"
+        );
+        let index = verum_types::core_metadata_index::CoreMetadataIndex::open_static(bytes)
+            .map_err(|error| anyhow::anyhow!("Invalid or incompatible library metadata: {error}"))?;
+        Self::from_index(Arc::new(index), bytes, archive)
+    }
+
     /// The embedded compiler supplies its immutable VBC archive. A standalone
     /// declaration sidecar does not establish executable receiver evidence.
     pub fn decode_with_archive(
@@ -38,13 +54,22 @@ impl LibraryMetadata {
             bytes.len() as u64 <= ARTIFACT_LIMIT,
             "Library metadata exceeds size limit"
         );
-        let mut core = verum_types::core_metadata::decode_metadata(bytes)
+        let owned: Arc<[u8]> = Arc::from(bytes);
+        let index = verum_types::core_metadata_index::CoreMetadataIndex::open_owned(owned)
             .map_err(|error| anyhow::anyhow!("Invalid or incompatible library metadata: {error}"))?;
+        Self::from_index(Arc::new(index), bytes, archive)
+    }
+
+    fn from_index(
+        index: Arc<verum_types::core_metadata_index::CoreMetadataIndex>,
+        bytes: &[u8],
+        archive: Option<verum_types::core_metadata::ProjectionArchive>,
+    ) -> Result<Arc<Self>> {
         if let Some(loader) = archive {
-            core.bind_runtime_archive(loader);
+            index.bind_runtime_archive(loader);
         }
         let mut registry = verum_modules::ModuleRegistry::new();
-        for module in verum_types::module_projection::project_modules(&core, None, |_| {
+        for module in verum_types::module_projection::project_modules_from_index(&index, None, |_| {
             registry.allocate_id()
         })? {
             if let Some(cog) = module.path.segments().first() {
@@ -52,15 +77,16 @@ impl LibraryMetadata {
             }
             registry.register(module);
         }
-        let core = Arc::new(core);
-        let snapshot = Arc::new(verum_types::CoreMetadataSnapshot::prepare(
-            core.clone(), &verum_types::AnalysisControl::default(),
+        let format_version = index.version();
+        let snapshot = Arc::new(verum_types::CoreMetadataSnapshot::prepare_from_index(
+            index,
+            &verum_types::AnalysisControl::default(),
         )?);
         Ok(Arc::new(Self {
             registry,
             identity: LibraryIdentity {
                 sha256: hex::encode(Sha256::digest(bytes)).into(),
-                format_version: core.version,
+                format_version,
             },
             snapshot,
         }))
@@ -71,6 +97,11 @@ impl LibraryMetadata {
         let mut bytes = Vec::new();
         file.take(ARTIFACT_LIMIT + 1).read_to_end(&mut bytes)?;
         Self::decode(&bytes)
+    }
+
+    #[inline]
+    pub fn index(&self) -> &Arc<verum_types::core_metadata_index::CoreMetadataIndex> {
+        self.snapshot.index()
     }
 
     pub fn metadata(&self) -> &CoreMetadata {

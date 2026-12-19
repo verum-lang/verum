@@ -634,7 +634,7 @@ impl TypeChecker {
                     .or_else(|| {
                         self.ctx
                             .lookup_type(key.as_str())
-                            .and_then(|_| metadata.types.get(key))
+                            .and_then(|_| metadata.get_type(key.as_str()))
                             .filter(|descriptor| descriptor.name == *key)
                     })
             };

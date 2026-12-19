@@ -1267,11 +1267,10 @@ pub struct TypeChecker {
     /// Contains type definitions, protocols, and methods for stdlib types.
     /// Used for type checking user code that uses stdlib types.
     ///
-    /// Held as `Arc<CoreMetadata>` so production callers (which receive
-    /// `Arc<CoreMetadata>` from the pipeline's lazy embedded sidecar)
-    /// can hand it off without paying the 15ms cost of a 3MB deep
-    /// clone.  Reads dereference the `Arc` transparently.
-    core_metadata: Maybe<std::sync::Arc<crate::core_metadata::CoreMetadata>>,
+    /// Held as `Arc<CoreMetadataIndex>` so production callers can attach a
+    /// demand-loaded `VRMETA2\0` archive with zero upfront shard decoding,
+    /// while in-memory test callers wrap `Arc<CoreMetadata>` at zero cost.
+    core_metadata: Maybe<std::sync::Arc<crate::core_metadata_index::CoreMetadataIndex>>,
     /// Raw-name buckets belong to this immutable metadata allocation only.
     metadata_names: std::cell::OnceCell<std::sync::Arc<crate::metadata_snapshot::MetadataNameIndex>>,
     /// Lazy exact-owner buckets for the installed immutable metadata snapshot.

@@ -69,8 +69,12 @@ impl Definition {
         Some(site(&self.owner, self.signature.as_ref()?))
     }
 
-    fn matches_header(&self, meta: &CoreMetadata, parent: Option<&Text>) -> bool {
-        let Some(decl) = meta.functions.get(&self.name) else {
+    fn matches_header<M: crate::core_metadata_index::MetadataLookup>(
+        &self,
+        meta: &M,
+        parent: Option<&Text>,
+    ) -> bool {
+        let Some(decl) = meta.md_function(self.name.as_str()) else {
             return false;
         };
         let Some(signature) = &self.signature else {
@@ -92,7 +96,11 @@ impl Definition {
             && decl.params.len() == signature.params.len()
     }
 
-    fn matches(&self, meta: &CoreMetadata, parent: Option<&Text>) -> bool {
+    fn matches<M: crate::core_metadata_index::MetadataLookup>(
+        &self,
+        meta: &M,
+        parent: Option<&Text>,
+    ) -> bool {
         let Some(signature) = &self.signature else {
             return false;
         };
@@ -132,11 +140,11 @@ impl ReceiverExchange {
         }
     }
 
-    fn declared(&self, meta: &CoreMetadata) -> bool {
-        let Some(parent) = meta.types.get(&self.receiver) else {
+    fn declared<M: crate::core_metadata_index::MetadataLookup>(&self, meta: &M) -> bool {
+        let Some(parent) = meta.md_type(self.receiver.as_str()) else {
             return false;
         };
-        let Some(slot) = meta.types.get(&self.slot) else {
+        let Some(slot) = meta.md_type(self.slot.as_str()) else {
             return false;
         };
         self.method.matches(meta, Some(&self.receiver))
@@ -144,7 +152,7 @@ impl ReceiverExchange {
             && nominal_declaring_key(slot) == self.slot
     }
 
-    fn matches_direct(&self, meta: &CoreMetadata) -> bool {
+    fn matches_direct<M: crate::core_metadata_index::MetadataLookup>(&self, meta: &M) -> bool {
         let Transfer::Direct {
             empty_case,
             replacement,
@@ -152,7 +160,7 @@ impl ReceiverExchange {
         else {
             return false;
         };
-        let Some(slot) = meta.types.get(&self.slot) else {
+        let Some(slot) = meta.md_type(self.slot.as_str()) else {
             return false;
         };
         let TypeDescriptorKind::Variant { cases } = &slot.kind else {
@@ -166,17 +174,17 @@ impl ReceiverExchange {
             && selected.next().is_none()
     }
 
-    fn matches(&self, meta: &CoreMetadata) -> bool {
+    fn matches<M: crate::core_metadata_index::MetadataLookup>(&self, meta: &M) -> bool {
         let Transfer::Field { field, callee } = &self.transfer else {
             return self.matches_direct(meta);
         };
         let Some(key) = callee.key() else {
             return false;
         };
-        let Some(direct) = meta.receiver_exchanges.get(&key) else {
+        let Some(direct) = meta.md_receiver_exchange(&key) else {
             return false;
         };
-        let Some(parent) = meta.types.get(&self.receiver) else {
+        let Some(parent) = meta.md_type(self.receiver.as_str()) else {
             return false;
         };
         let TypeDescriptorKind::Record { fields } = &parent.kind else {
@@ -190,6 +198,28 @@ impl ReceiverExchange {
     }
 }
 
+fn checked_receiver_exchange_impl<'a, M: crate::core_metadata_index::MetadataLookup>(
+    meta: &'a M,
+    owner: &Text,
+    method: &FunctionDecl,
+    parent: &Text,
+    slot: &Text,
+) -> Option<Option<&'a Text>> {
+    let row = meta.md_receiver_exchange(&site(owner, method))?;
+    if &row.receiver != parent
+        || &row.slot != slot
+        || &row.method.owner != owner
+        || row.method.signature.as_ref() != Some(method)
+        || !row.matches(meta)
+    {
+        return None;
+    }
+    Some(match &row.transfer {
+        Transfer::Direct { .. } => None,
+        Transfer::Field { field, .. } => Some(field),
+    })
+}
+
 impl CoreMetadata {
     pub(crate) fn checked_receiver_exchange(
         &self,
@@ -198,19 +228,7 @@ impl CoreMetadata {
         parent: &Text,
         slot: &Text,
     ) -> Option<Option<&Text>> {
-        let row = self.receiver_exchanges.get(&site(owner, method))?;
-        if &row.receiver != parent
-            || &row.slot != slot
-            || &row.method.owner != owner
-            || row.method.signature.as_ref() != Some(method)
-            || !row.matches(self)
-        {
-            return None;
-        }
-        Some(match &row.transfer {
-            Transfer::Direct { .. } => None,
-            Transfer::Field { field, .. } => Some(field),
-        })
+        checked_receiver_exchange_impl(self, owner, method, parent, slot)
     }
 
     pub(super) fn validate_receiver_exchanges(&self) -> Result<(), Text> {
@@ -568,90 +586,89 @@ fn owned_slot_exchange(module: &VbcModule, f: &FunctionDescriptor) -> Option<()>
         .then_some(())
 }
 
-impl CoreMetadata {
-    /// Replay only the definition selected by the mounted declaration. A
-    /// sidecar, including one with a matching signature, grants no authority
-    /// without the paired, validated executable member.
-    pub(crate) fn replay_owned_slot_exchange(&self, name: &Text) -> Option<()> {
-        let decl = self.functions.get(name)?;
-        let signature = decl.source_signature.as_ref()?;
-        let [binder] = signature.generics.as_slice() else {
-            return None;
-        };
-        let verum_ast::ty::GenericParamKind::Type {
-            name: formal,
-            bounds,
-            default: None,
-        } = &binder.kind
-        else {
-            return None;
-        };
-        let [generic] = decl.generic_params.as_slice() else {
-            return None;
-        };
-        let [slot, value] = decl.params.as_slice() else {
-            return None;
-        };
-        if self.version != super::CORE_METADATA_VERSION
-            || binder.is_implicit
-            || !bounds.is_empty()
-            || generic.name != formal.name
-            || generic.pid != Some(0)
-            || !generic.bounds.is_empty()
-            || !generic.type_bounds.is_empty()
-            || generic.default.is_some()
-            || !decl.impl_generic_names.is_empty()
-            || decl.intrinsic_id.is_some()
-            || decl.explicit_type_param_ids.as_deref() != Some(&[Some(0)][..])
-            || slot.ty != "&mut __generic_0"
-            || value.ty != "__generic_0"
-            || decl.return_type != value.ty
-            || slot.declared_ty.as_str().strip_prefix("&mut ") != Some(formal.as_str())
-            || value.declared_ty != formal.name
-            || slot.name == value.name
-        {
-            return None;
-        }
-        // A second canonical symbol may not claim the same source site.
-        let owner = decl
-            .origin_module_path
-            .as_ref()
-            .unwrap_or(&decl.module_path);
-        if self.functions.iter().any(|(key, other)| {
-            key != name
-                && key == &other.name
-                && other
-                    .origin_module_path
-                    .as_ref()
-                    .unwrap_or(&other.module_path)
-                    == owner
-                && other
-                    .source_signature
-                    .as_ref()
-                    .is_some_and(|sig| sig.span == signature.span)
-        }) {
-            return None;
-        }
-        let module = self.paired_member(self.runtime_archive?, &decl.module_path)?;
-        let mut targets = module
-            .functions
-            .iter()
-            .enumerate()
-            .filter(|(_, f)| module.get_string(f.name) == Some(name.as_str()));
-        let (index, f) = targets.next()?;
-        let [param] = f.type_params.as_slice() else {
-            return None;
-        };
-        let [dest, src] = f.params.as_slice() else {
-            return None;
-        };
-        let generic = TypeRef::Generic(TypeParamId(0));
-        // ABI slots erase exclusivity. local_slot_exchange requires the
-        // actual semantic parameter to be a mutable tier-zero reference.
-        let abi_reference = matches!(&dest.type_ref, TypeRef::Reference {inner, tier: CbgrTier::Tier0,..} if inner.as_ref()==&generic);
-        if targets.next().is_some()
-            || f.id.0 as usize != index
-            || !Definition::selected(&module, f)?.matches(self, None)
+fn replay_owned_slot_exchange_impl<M: crate::core_metadata_index::MetadataLookup>(
+    meta: &M,
+    name: &Text,
+) -> Option<()> {
+    let decl = meta.md_function(name.as_str())?;
+    let signature = decl.source_signature.as_ref()?;
+    let [binder] = signature.generics.as_slice() else {
+        return None;
+    };
+    let verum_ast::ty::GenericParamKind::Type {
+        name: formal,
+        bounds,
+        default: None,
+    } = &binder.kind
+    else {
+        return None;
+    };
+    let [generic] = decl.generic_params.as_slice() else {
+        return None;
+    };
+    let [slot, value] = decl.params.as_slice() else {
+        return None;
+    };
+    if meta.md_version() != super::CORE_METADATA_VERSION
+        || binder.is_implicit
+        || !bounds.is_empty()
+        || generic.name != formal.name
+        || generic.pid != Some(0)
+        || !generic.bounds.is_empty()
+        || !generic.type_bounds.is_empty()
+        || generic.default.is_some()
+        || !decl.impl_generic_names.is_empty()
+        || decl.intrinsic_id.is_some()
+        || decl.explicit_type_param_ids.as_deref() != Some(&[Some(0)][..])
+        || slot.ty != "&mut __generic_0"
+        || value.ty != "__generic_0"
+        || decl.return_type != value.ty
+        || slot.declared_ty.as_str().strip_prefix("&mut ") != Some(formal.as_str())
+        || value.declared_ty != formal.name
+        || slot.name == value.name
+    {
+        return None;
+    }
+    // A second canonical symbol may not claim the same source site.
+    let owner = decl
+        .origin_module_path
+        .as_ref()
+        .unwrap_or(&decl.module_path);
+    if meta.md_has_other_function_matching(owner.as_str(), |key, other| {
+        key != name
+            && key == &other.name
+            && other
+                .origin_module_path
+                .as_ref()
+                .unwrap_or(&other.module_path)
+                == owner
+            && other
+                .source_signature
+                .as_ref()
+                .is_some_and(|sig| sig.span == signature.span)
+    }) {
+        return None;
+    }
+    let module = meta.md_paired_member(meta.md_runtime_archive()?, &decl.module_path)?;
+    let mut targets = module
+        .functions
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| module.get_string(f.name) == Some(name.as_str()));
+    let (index, f) = targets.next()?;
+    let [param] = f.type_params.as_slice() else {
+        return None;
+    };
+    let [dest, src] = f.params.as_slice() else {
+        return None;
+    };
+    let generic = TypeRef::Generic(TypeParamId(0));
+    // ABI slots erase exclusivity. local_slot_exchange requires the
+    // actual semantic parameter to be a mutable tier-zero reference.
+    let abi_reference = matches!(&dest.type_ref, TypeRef::Reference {inner, tier: CbgrTier::Tier0,..} if inner.as_ref()==&generic);
+    if targets.next().is_some()
+        || f.id.0 as usize != index
+        || !Definition::selected(&module, f)?.matches(meta, None)
             || module
                 .function_variants
                 .iter()
@@ -700,6 +717,30 @@ impl CoreMetadata {
             }
         }
         owned_slot_exchange(&module, f)
+}
+
+impl CoreMetadata {
+    /// Replay only the definition selected by the mounted declaration. A
+    /// sidecar, including one with a matching signature, grants no authority
+    /// without the paired, validated executable member.
+    pub(crate) fn replay_owned_slot_exchange(&self, name: &Text) -> Option<()> {
+        replay_owned_slot_exchange_impl(self, name)
+    }
+}
+
+impl crate::core_metadata_index::CoreMetadataIndex {
+    pub(crate) fn checked_receiver_exchange(
+        &self,
+        owner: &Text,
+        method: &FunctionDecl,
+        parent: &Text,
+        slot: &Text,
+    ) -> Option<Option<&Text>> {
+        checked_receiver_exchange_impl(self, owner, method, parent, slot)
+    }
+
+    pub(crate) fn replay_owned_slot_exchange(&self, name: &Text) -> Option<()> {
+        replay_owned_slot_exchange_impl(self, name)
     }
 }
 

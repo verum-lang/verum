@@ -1875,16 +1875,42 @@ impl TypeChecker {
             eprintln!("[loadcost]     nwc_minimal_context     {:>8.1} ms", t.elapsed().as_secs_f64() * 1e3);
         }
         let t = std::time::Instant::now();
-        if checker.install_core_metadata(metadata.clone()) {
-            checker.register_coercion_markers_from_metadata(&metadata);
+        let index = std::sync::Arc::new(crate::core_metadata_index::CoreMetadataIndex::from_metadata(metadata));
+        if checker.install_core_metadata_index(index.clone()) {
+            checker.register_coercion_markers_from_index(&index);
         }
         if trace {
-            eprintln!("[loadcost]     nwc_coercion_markers    {:>8.1} ms ({} impls)", t.elapsed().as_secs_f64() * 1e3, metadata.implementations.len());
+            eprintln!("[loadcost]     nwc_coercion_markers    {:>8.1} ms", t.elapsed().as_secs_f64() * 1e3);
         }
         // `<Type>.<method>` static fns are resolved LAZILY at their
         // lookup sites via `lookup_static_or_load_from_metadata` —
         // the eager 30k-scheme scan this constructor used to run
         // cost ~150 ms release / ~420 ms debug per cold start.
+        checker
+    }
+
+    /// Construct a checker backed by a demand-loaded `CoreMetadataIndex` (M4A / T5584).
+    /// Zero module AST shards are decoded during construction.
+    pub fn new_with_core_index(
+        index: std::sync::Arc<crate::core_metadata_index::CoreMetadataIndex>,
+    ) -> Self {
+        let trace = crate::env_flag_set!("VERUM_TRACE_LOADCOST");
+        let t = std::time::Instant::now();
+        let mut checker = Self::with_minimal_context();
+        if trace {
+            eprintln!("[loadcost]     nwc_minimal_context     {:>8.1} ms", t.elapsed().as_secs_f64() * 1e3);
+        }
+        let t = std::time::Instant::now();
+        if checker.install_core_metadata_index(index.clone()) {
+            checker.register_coercion_markers_from_index(&index);
+        }
+        if trace {
+            eprintln!(
+                "[loadcost]     nwc_coercion_markers    {:>8.1} ms (shards={})",
+                t.elapsed().as_secs_f64() * 1e3,
+                index.loaded_shard_count()
+            );
+        }
         checker
     }
 
@@ -1898,18 +1924,47 @@ impl TypeChecker {
     /// Fresh checkers share validated ownership. Replacements must also agree with
     /// every declaration this checker has already admitted.
     pub fn set_core_snapshot(&mut self, snapshot: &crate::CoreMetadataSnapshot) {
-        let metadata = snapshot.metadata();
+        let index = snapshot.index();
         if self.metadata_source_owners.is_empty() {
             self.metadata_source_owners = snapshot.source_owners.clone();
         } else if !std::sync::Arc::ptr_eq(&self.metadata_source_owners, &snapshot.source_owners)
-            && !self.admit_core_metadata(metadata)
+            && !self.admit_core_index(index)
         {
             return;
         }
-        self.attach_core_metadata(metadata.clone(), snapshot.identities.clone());
-        self.register_coercion_markers_from_metadata(metadata);
-        self.metadata_impls_by_owner = Some(snapshot.implementations.clone());
+        self.attach_core_index(index.clone(), snapshot.identities.clone());
+        self.register_coercion_markers_from_index(index);
+        self.metadata_impls_by_owner = snapshot.implementations.clone();
         self.metadata_names = std::cell::OnceCell::from(snapshot.names.clone());
+    }
+
+    fn register_coercion_markers_from_index(
+        &mut self,
+        index: &crate::core_metadata_index::CoreMetadataIndex,
+    ) {
+        if let Some(markers) = index.coercion_markers() {
+            use crate::core_metadata_index::CoercionMarkerKind;
+            for (kind, target) in markers {
+                if target.is_empty() {
+                    continue;
+                }
+                match kind {
+                    CoercionMarkerKind::IntCoercible => self.unifier.register_int_coercible_type(target.clone()),
+                    CoercionMarkerKind::TensorLike => self.unifier.register_tensor_family_type(target.clone()),
+                    CoercionMarkerKind::RangeLike => self.unifier.register_range_like_type(target.clone()),
+                    CoercionMarkerKind::BytewiseFfi => self.unifier.register_bytewise_ffi_type(target.clone()),
+                    CoercionMarkerKind::SizedNumeric => self.unifier.register_sized_numeric_type(target.clone()),
+                    CoercionMarkerKind::ArrayCoercible => {
+                        self.unifier.register_array_coercible_type(target.clone());
+                        crate::subtype::register_global_array_coercible(target.clone());
+                    }
+                }
+            }
+            return;
+        }
+        if let Some(metadata) = index.as_in_memory() {
+            self.register_coercion_markers_from_metadata(metadata);
+        }
     }
 
     /// One-shot scan of `metadata.implementations` that mirrors
@@ -1966,15 +2021,38 @@ impl TypeChecker {
         &mut self,
         metadata: std::sync::Arc<crate::core_metadata::CoreMetadata>,
     ) -> bool {
-        if let Err(message) = crate::core_metadata::validate_archive_array_extents(&metadata) {
-            self.deferred_soundness_errors.push(TypeError::Other(message));
+        self.install_core_metadata_index(std::sync::Arc::new(
+            crate::core_metadata_index::CoreMetadataIndex::from_metadata(metadata),
+        ))
+    }
+
+    fn install_core_metadata_index(
+        &mut self,
+        index: std::sync::Arc<crate::core_metadata_index::CoreMetadataIndex>,
+    ) -> bool {
+        if let Some(in_mem) = index.as_in_memory() {
+            if let Err(message) = crate::core_metadata::validate_archive_array_extents(in_mem) {
+                self.deferred_soundness_errors.push(TypeError::Other(message));
+                return false;
+            }
+            if !self.admit_core_metadata(in_mem) {
+                return false;
+            }
+            let identities = std::sync::Arc::new(crate::metadata_snapshot::nominal_identities(in_mem));
+            self.attach_core_index(index, identities);
+            return true;
+        }
+        if !self.admit_core_index(&index) {
             return false;
         }
-        if !self.admit_core_metadata(&metadata) {
-            return false;
+        let dir = index.directory().expect("sharded CoreMetadataIndex has directory");
+        let mut identities = crate::metadata_snapshot::NominalIdentities::with_capacity(dir.type_directory.len());
+        for entry in &dir.type_directory {
+            if !entry.is_alias {
+                identities.insert(entry.key.clone(), entry.declaring_key.clone());
+            }
         }
-        let identities = std::sync::Arc::new(crate::metadata_snapshot::nominal_identities(&metadata));
-        self.attach_core_metadata(metadata, identities);
+        self.attach_core_index(index, std::sync::Arc::new(identities));
         true
     }
 
@@ -1988,13 +2066,29 @@ impl TypeChecker {
         true
     }
 
-    fn attach_core_metadata(
+    fn admit_core_index(&mut self, index: &crate::core_metadata_index::CoreMetadataIndex) -> bool {
+        if let Some(in_mem) = index.as_in_memory() {
+            return self.admit_core_metadata(in_mem);
+        }
+        let Some(digests) = index.nominal_source_owner_digests() else {
+            return true;
+        };
+        if let Err(message) = std::sync::Arc::make_mut(&mut self.metadata_source_owners).admit_digests(digests) {
+            self.deferred_soundness_errors.push(TypeError::UniverseBinding {
+                message, span: Span::default(),
+            });
+            return false;
+        }
+        true
+    }
+
+    fn attach_core_index(
         &mut self,
-        metadata: std::sync::Arc<crate::core_metadata::CoreMetadata>,
+        index: std::sync::Arc<crate::core_metadata_index::CoreMetadataIndex>,
         identities: std::sync::Arc<crate::metadata_snapshot::NominalIdentities>,
     ) {
         self.install_metadata_nominal_identity(identities);
-        self.core_metadata = Maybe::Some(metadata);
+        self.core_metadata = Maybe::Some(index);
         self.source_type_registration.slot_exchanges.get_mut().clear();
         self.source_type_registration.record_constructors.clear();
         self.source_type_registration.lending_writes.get_mut().clear();
@@ -2018,8 +2112,8 @@ impl TypeChecker {
         }
         let metadata = self.core_metadata.as_ref()
             .expect("metadata lookup requires an installed snapshot");
-        let index = std::sync::Arc::new(crate::metadata_snapshot::MetadataNameIndex::prepare(
-            metadata,
+        let index = std::sync::Arc::new(crate::metadata_snapshot::MetadataNameIndex::from_index(
+            std::sync::Arc::clone(metadata),
             self.analysis_control.as_ref(),
         )?);
         // Cancellation leaves the cell empty. No partial candidate set escapes.
@@ -2063,8 +2157,17 @@ impl TypeChecker {
         &mut self,
         metadata: std::sync::Arc<crate::core_metadata::CoreMetadata>,
     ) {
-        if self.install_core_metadata(metadata.clone()) {
-            self.register_coercion_markers_from_metadata(&metadata);
+        self.set_core_index(std::sync::Arc::new(
+            crate::core_metadata_index::CoreMetadataIndex::from_metadata(metadata),
+        ));
+    }
+
+    pub fn set_core_index(
+        &mut self,
+        index: std::sync::Arc<crate::core_metadata_index::CoreMetadataIndex>,
+    ) {
+        if self.install_core_metadata_index(index.clone()) {
+            self.register_coercion_markers_from_index(&index);
         }
     }
 
@@ -2163,35 +2266,98 @@ impl TypeChecker {
             Maybe::Some(m) => m.clone(),
             Maybe::None => return,
         };
-        self.register_stdlib_constructors_from_metadata(&metadata);
+        self.register_stdlib_constructors_from_index(&metadata);
         // #97 — register stdlib consts (zero-arg fns with is_const=true)
         // as values in the env so user code's bare references
-        // (`let s = SSO_CAPACITY;`) resolve via env.lookup.  Cheap to
-        // do eagerly; ~3000 inserts run in sub-millisecond.
-        self.register_stdlib_consts_from_metadata(&metadata);
-        // Stdlib `<Type>.<method>` static fns resolve LAZILY through
-        // `lookup_static_or_load_from_metadata` at the qualified
-        // lookup sites — the eager 30k-scheme scan that used to run
-        // here (and in new_with_core) cost ~150 ms release per cold
-        // start for schemes a script never touches.
+        // (`let s = SSO_CAPACITY;`) resolve via env.lookup.
+        self.register_stdlib_consts_from_index(&metadata);
 
-        // Unconditionally register every type alias from metadata
-        // into the unifier's alias registry.  Aliases are cheap
-        // (single TypeRef payload + param-name list) and a user
-        // script may reference an alias indirectly through a
-        // function's return type without ever naming the alias
-        // directly — `fs_metadata(p) -> IoResult<Metadata>` returns
-        // IoResult but the user code never writes "IoResult".  The
-        // alias needs to be in the registry by the time pattern
-        // matching expands the type.
-        for (alias_name, td) in metadata.types.iter() {
-            if td.source_declaration.is_some() {
-                if matches!(td.kind, crate::core_metadata::TypeDescriptorKind::Alias { .. }) {
-                    self.register_metadata_source_type(alias_name, td);
+        if let Some(in_mem) = metadata.as_in_memory() {
+            for (alias_name, td) in in_mem.types.iter() {
+                if td.source_declaration.is_some() {
+                    if matches!(td.kind, crate::core_metadata::TypeDescriptorKind::Alias { .. }) {
+                        self.register_metadata_source_type(alias_name, td);
+                    }
+                    continue;
                 }
-                continue;
+                self.register_metadata_alias(alias_name, td);
             }
-            self.register_metadata_alias(alias_name, td);
+        } else if let Some(summaries) = metadata.alias_summaries() {
+            // Register ABI-only aliases from the directory in 0 shards.
+            // Source-declaration aliases are demand-loaded when referenced by
+            // the user module, function return types, or match scrutinees.
+            for summary in summaries {
+                if !summary.has_source_decl {
+                    self.register_metadata_alias_summary(summary, &metadata);
+                }
+            }
+        }
+    }
+
+    /// Register an ABI-only alias directly from a `VRMETA2\0` directory entry
+    /// without decoding any module shard.
+    fn register_metadata_alias_summary(
+        &mut self,
+        summary: &crate::core_metadata_index::DirectoryAliasSummary,
+        index: &crate::core_metadata_index::CoreMetadataIndex,
+    ) {
+        let registration_key = if self.ctx.builtin_type_definition(&summary.key).is_some() {
+            &summary.declaring_key
+        } else {
+            &summary.key
+        };
+        let canonical_key = &summary.declaring_key;
+        let target_ty = parse_descriptor_type_string(summary.target.as_str());
+        let parameters = &summary.generic_param_names;
+        if self.ctx.type_aliases.get(canonical_key) != Some(&target_ty)
+            && (canonical_key.contains(".") || !self.current_module_declared_types.contains(canonical_key.as_str()))
+            && let Some((head, arguments)) = self.conversion_nominal_head(&target_ty)
+            && index.nominal_generic_arity(head.as_str()) == Some(arguments.len())
+            && !target_ty.contains_type(|ty| matches!(ty, Type::Unknown | Type::Var(_) | Type::Placeholder { .. }))
+        {
+            let slots: List<_> = parameters.iter().map(|_| crate::ty::TypeVar::fresh()).collect();
+            let named: indexmap::IndexMap<_, _> = parameters.iter().cloned()
+                .zip(slots.iter().copied().map(Type::Var)).collect();
+            if named.len() == parameters.len()
+                && let Ok(body) = self.substitute_declared_named_slots(&target_ty, &named)
+                && let Ok(alias) = crate::protocol::AssociatedTypeAssignment::family(slots, body)
+            {
+                self.protocol_checker.write().register_type_declaration_kind(
+                    canonical_key.clone(), verum_ast::decl::TypeDeclBodyKind::Alias,
+                    Some(parameters.len()), Some(alias),
+                );
+            }
+        }
+        let mut publish = |alias_key: Text| {
+            self.ctx.define_alias(alias_key.clone(), target_ty.clone());
+            self.unifier
+                .register_type_alias(alias_key.clone(), target_ty.clone());
+            if !parameters.is_empty() {
+                self.unifier
+                    .register_type_alias_params(alias_key, parameters.clone());
+            }
+        };
+        publish(registration_key.clone());
+        if canonical_key != registration_key {
+            publish(canonical_key.clone());
+        }
+    }
+
+    /// Demand-load any unloaded stdlib type aliases mentioned inside `ty`
+    /// (O(1) directory check per named head; 0 shards decoded for non-aliases).
+    pub(super) fn ensure_aliases_in_type_loaded(&mut self, ty: &Type) {
+        let Some(index) = self.core_metadata.clone() else {
+            return;
+        };
+        if !index.is_sharded() {
+            return;
+        }
+        let mut names = Vec::new();
+        Self::push_referenced_type_names(ty, &mut names);
+        for name in names {
+            if !self.ctx.type_aliases.contains_key(&name) && index.is_alias(name.as_str()) {
+                self.ensure_stdlib_type_loaded_transitive(&name);
+            }
         }
     }
 
@@ -2338,14 +2504,13 @@ impl TypeChecker {
     /// Probe only the existing ordered index along the module's ancestors and
     /// its bare lookup alias, so a field lookup does not scan the complete archive.
     /// Every key must still carry the exact requested declaration owner.
-    pub(crate) fn metadata_type_with_declaring_key<'a>(
-        metadata: &'a crate::core_metadata::CoreMetadata,
+    pub(crate) fn metadata_type_with_declaring_key<'a, M: crate::core_metadata_index::MetadataLookup>(
+        metadata: &'a M,
         declaring_key: &Text,
     ) -> Maybe<&'a crate::core_metadata::TypeDescriptor> {
         let exact = |key: &Text| {
             metadata
-                .types
-                .get(key)
+                .md_type(key.as_str())
                 .filter(|descriptor| Self::metadata_declaring_key(descriptor) == *declaring_key)
         };
         if let Some(descriptor) = exact(declaring_key) {
@@ -2566,7 +2731,7 @@ impl TypeChecker {
             && (canonical_key.contains(".") || !self.current_module_declared_types.contains(canonical_key.as_str()))
             && let Some((head, arguments)) = self.conversion_nominal_head(&target_ty)
             && let Some(metadata) = &self.core_metadata
-            && Self::metadata_type_with_declaring_key(metadata, &head)
+            && Self::metadata_type_with_declaring_key(metadata.as_ref(), &head)
                 .is_some_and(|target| target.generic_params.len() == arguments.len())
             && !target_ty.contains_type(|ty| matches!(ty, Type::Unknown | Type::Var(_) | Type::Placeholder { .. }))
         {
@@ -2618,7 +2783,7 @@ impl TypeChecker {
         self.core_metadata
             .as_ref()
             .and_then(|metadata| {
-                Self::metadata_type_with_declaring_key(metadata, &Text::from(owner_key))
+                Self::metadata_type_with_declaring_key(metadata.as_ref(), &Text::from(owner_key))
             })
             .map(|descriptor| descriptor.resource_discipline)
             .unwrap_or(verum_common::ResourceDiscipline::Unknown)
@@ -2639,7 +2804,7 @@ impl TypeChecker {
         // `TypeDescriptor` — fields, variants, spans, texts — once per type in
         // the transitive closure, and `sample` put this function at the top of
         // the profile with its leaves in memmove/malloc.
-        let type_desc = match metadata.types.get(name) {
+        let type_desc = match metadata.get_type(name.as_str()) {
             Some(td) => td,
             None => {
                 if crate::ctor_trace_enabled() {
@@ -2698,18 +2863,9 @@ impl TypeChecker {
                     .is_ok()
         };
         let (descriptor_key, type_desc) = if type_desc.is_public || declared_here {
-            (name, type_desc)
+            (name.clone(), type_desc)
         } else {
-            let suffix = format!(".{}", name.as_str());
-            match metadata
-                .types
-                .iter()
-                .filter(|(k, td)| td.is_public && k.as_str().ends_with(&suffix))
-                // Deterministic across bakes: the map's iteration order is
-                // not, and two public homonyms would otherwise pick a
-                // different winner per run (T0175's discipline).
-                .min_by_key(|(k, _)| k.as_str().to_string())
-            {
+            match metadata.find_public_homonym(name.as_str()) {
                 Some((key, public_td)) => {
                     if crate::ctor_trace_enabled() {
                         eprintln!(
@@ -2733,7 +2889,7 @@ impl TypeChecker {
         self.register_metadata_resource_discipline(type_desc);
         if type_desc.source_declaration.is_some() {
             if self.register_metadata_source_type(name, type_desc).is_some() {
-                self.load_metadata_members(name, descriptor_key, &metadata, pending);
+                self.load_metadata_members(name, &descriptor_key, &metadata, pending);
             }
             return;
         }
@@ -3010,14 +3166,14 @@ impl TypeChecker {
             self.register_stdlib_protocol_for_name(name, &metadata);
         }
 
-        self.load_metadata_members(name, descriptor_key, &metadata, pending);
+        self.load_metadata_members(name, &descriptor_key, &metadata, pending);
     }
 
     fn load_metadata_members(
         &mut self,
         name: &Text,
         descriptor_key: &Text,
-        metadata: &crate::core_metadata::CoreMetadata,
+        metadata: &crate::core_metadata_index::CoreMetadataIndex,
         pending: &mut impl Extend<Text>,
     ) {
         // Tail admissions have no rollback journal. A provisional source
@@ -3037,7 +3193,7 @@ impl TypeChecker {
 
     fn drain_metadata_members(
         &mut self,
-        metadata: &crate::core_metadata::CoreMetadata,
+        metadata: &crate::core_metadata_index::CoreMetadataIndex,
         pending: &mut impl Extend<Text>,
         mut admitted_owners: Set<Text>,
     ) {
@@ -3045,7 +3201,7 @@ impl TypeChecker {
         while let Some(job) = self.source_type_registration.metadata_members.as_mut().and_then(|q| q.pop()) {
             // Preserve the original visibility decision, including a public
             // descriptor reached through a private simple-name collision.
-            let descriptor = metadata.types.get(&job.descriptor_key).expect("scheduled metadata descriptor");
+            let descriptor = metadata.get_type(job.descriptor_key.as_str()).expect("scheduled metadata descriptor");
             self.current_module_path = job.module;
             let errors = self.deferred_soundness_errors.len();
             pending.extend(self.register_inherent_methods_from_metadata(&job.name, descriptor, metadata));
@@ -3184,7 +3340,7 @@ impl TypeChecker {
         if matches!(ty, Type::Variant(_)) {
             // A mount carries the selected sum's identity, not just its payload
             // map. Renames must retain that owner for construction and patterns.
-            let descriptor = self.core_metadata.as_ref()?.types.get(&key)?;
+            let descriptor = self.core_metadata.as_ref()?.get_type(key.as_str())?;
             return Some(Type::Named {
                 path: Self::text_to_path(&Self::metadata_declaring_key(descriptor)),
                 args: List::new(),
@@ -3223,7 +3379,7 @@ impl TypeChecker {
             .reexport_source_module_for(canonical_module, name)
             .unwrap_or_else(|| (name.into(), canonical_module.into()));
         let owning_key: Text = format!("{declared_module}.{declared_name}").into();
-        let desc = Self::metadata_type_with_declaring_key(&metadata, &owning_key)?.clone();
+        let desc = Self::metadata_type_with_declaring_key(metadata.as_ref(), &owning_key)?.clone();
         if require_visible {
             self.check_archived_type_visibility(&desc, &declared_module, &declared_name, Span::dummy()).ok()?;
         }
@@ -3312,7 +3468,7 @@ impl TypeChecker {
         // placeholder or a homonym in the consuming file even when both
         // archive indices name the same declaration.
         if !matches!(desc.kind, crate::core_metadata::TypeDescriptorKind::Alias { .. })
-            && let Some(simple_desc) = metadata.types.get(&name_text)
+            && let Some(simple_desc) = metadata.get_type(name_text.as_str())
             && Self::metadata_declaring_key(simple_desc) == Self::metadata_declaring_key(&desc)
             && std::mem::discriminant(&simple_desc.kind)
                 == std::mem::discriminant(&desc.kind)
@@ -3502,16 +3658,16 @@ impl TypeChecker {
     pub(super) fn register_stdlib_protocol_for_name(
         &mut self,
         name: &Text,
-        metadata: &crate::core_metadata::CoreMetadata,
+        metadata: &crate::core_metadata_index::CoreMetadataIndex,
     ) {
         use crate::protocol::Protocol;
-        if let Some(descriptor) = metadata.types.get(name)
+        if let Some(descriptor) = metadata.get_type(name.as_str())
             && descriptor.source_declaration.is_some()
         {
             self.register_metadata_source_type(name, descriptor);
             return;
         }
-        let protocol_desc = match metadata.protocols.get(name) {
+        let protocol_desc = match metadata.get_protocol(name.as_str()) {
             Some(d) => d,
             None => return,
         };
@@ -3662,11 +3818,10 @@ impl TypeChecker {
     /// identity used by reconstructed nominal receivers.
     fn metadata_impl_target_keys(
         target: &Text,
-        metadata: &crate::core_metadata::CoreMetadata,
+        metadata: &crate::core_metadata_index::CoreMetadataIndex,
     ) -> List<Text> {
         let mut keys = List::from_iter([target.clone()]);
-        if let Some(descriptor) = metadata.types.get(target) {
-            let owner = Self::metadata_declaring_key(descriptor);
+        if let Some(owner) = metadata.nominal_declaring_key_for(target.as_str()) {
             if owner != *target {
                 keys.push(owner);
             }
@@ -3678,7 +3833,7 @@ impl TypeChecker {
         &mut self,
         implementation: crate::protocol::ProtocolImpl,
         target: &Text,
-        metadata: &crate::core_metadata::CoreMetadata,
+        metadata: &crate::core_metadata_index::CoreMetadataIndex,
         position: Option<usize>,
     ) {
         let keys: List<_> = Self::metadata_impl_target_keys(target, metadata)
@@ -3716,14 +3871,13 @@ impl TypeChecker {
     fn register_metadata_source_impl(
         &mut self,
         descriptor: &crate::core_metadata::ImplementationDescriptor,
-        metadata: &crate::core_metadata::CoreMetadata,
+        metadata: &crate::core_metadata_index::CoreMetadataIndex,
     ) -> Result<()> {
         let source = descriptor.source_implementation.as_ref()
             .ok_or_else(|| TypeError::Other("missing source implementation".into()))?;
         let declaration = source.declaration().map_err(TypeError::Other)?;
-        let protocol = metadata.types.get(&descriptor.protocol)
-            .map(Self::metadata_declaring_key)
-            .or_else(|| metadata.protocols.get(&descriptor.protocol).map(|protocol| {
+        let protocol = metadata.nominal_declaring_key_for(descriptor.protocol.as_str())
+            .or_else(|| metadata.get_protocol(descriptor.protocol.as_str()).map(|protocol| {
                 let owner = protocol.origin_module_path.as_ref().filter(|owner| !owner.is_empty())
                     .unwrap_or(&protocol.module_path);
                 verum_common::qualified_name::qualify_module_name(owner, &protocol.name).into()
@@ -3750,7 +3904,7 @@ impl TypeChecker {
             }
             ImplementationReceiver::BorrowedParameter { slot, mutable }
         } else {
-            let descriptor = metadata.types.get(&descriptor.target_type)
+            let descriptor = metadata.get_type(descriptor.target_type.as_str())
                 .ok_or_else(|| TypeError::Other("source implementation has no declared target owner".into()))?;
             self.register_metadata_resource_discipline(descriptor);
             self.register_metadata_type_authority(descriptor);
@@ -3816,7 +3970,8 @@ impl TypeChecker {
                 return Err(TypeError::Other(format!("{diagnostic:?}").into()));
             }
             let complete = checker.metadata_impl_receipts.get(&position).is_some_and(|registered| {
-                Self::metadata_impl_target_keys(implementation.attachment_owner(), &metadata)
+                let idx = checker.core_metadata.as_ref().expect("installed metadata");
+                Self::metadata_impl_target_keys(implementation.attachment_owner(), idx)
                     .iter().all(|key| registered.contains(key))
             });
             if !complete {
@@ -3828,11 +3983,11 @@ impl TypeChecker {
 
     fn require_legacy_monomorphic_implementation(
         descriptor: &crate::core_metadata::ImplementationDescriptor,
-        metadata: &crate::core_metadata::CoreMetadata,
+        metadata: &crate::core_metadata_index::CoreMetadataIndex,
     ) -> Result<()> {
-        if metadata.version >= crate::core_metadata::CORE_METADATA_VERSION
+        if metadata.version() >= crate::core_metadata::CORE_METADATA_VERSION
             || !descriptor.generic_params.is_empty()
-            || metadata.types.get(&descriptor.target_type)
+            || metadata.get_type(descriptor.target_type.as_str())
                 .is_some_and(|target| !target.generic_params.is_empty())
         {
             return Err(TypeError::Other(
@@ -3844,10 +3999,9 @@ impl TypeChecker {
 
     fn metadata_impl_owner(
         name: &Text,
-        metadata: &crate::core_metadata::CoreMetadata,
+        metadata: &crate::core_metadata_index::CoreMetadataIndex,
     ) -> Text {
-        metadata.types.get(name)
-            .map(Self::metadata_declaring_key)
+        metadata.nominal_declaring_key_for(name.as_str())
             .unwrap_or_else(|| name.clone())
     }
 
@@ -3860,24 +4014,36 @@ impl TypeChecker {
             return proto_deps;
         };
         let requested_owner = Self::metadata_impl_owner(type_name, &metadata);
-        if self.metadata_impls_by_owner.is_none() {
-            let index = crate::metadata_snapshot::implementation_index(
-                &metadata,
-                self.analysis_control.as_ref(),
-                &mut self.metrics.metadata_impl_index_entries,
-            );
-            let Ok(index) = index else { return proto_deps; };
-            self.metadata_impls_by_owner = Some(std::sync::Arc::new(index));
-        }
-        let index = self.metadata_impls_by_owner.as_ref().expect("completed metadata index");
-        // Clone only this ordered bucket so registration can borrow self mutably.
-        // Alias spellings share a bucket only when their descriptors prove the
-        // same declaring owner; no simple-name or suffix fallback participates.
-        let candidates = index.get(&requested_owner).cloned().unwrap_or_default();
+        let candidates: Vec<(usize, &crate::core_metadata::ImplementationDescriptor)> =
+            if let Some(in_mem) = metadata.as_in_memory() {
+                if self.metadata_impls_by_owner.is_none() {
+                    let index = crate::metadata_snapshot::implementation_index(
+                        in_mem,
+                        self.analysis_control.as_ref(),
+                        &mut self.metrics.metadata_impl_index_entries,
+                    );
+                    let Ok(index) = index else { return proto_deps; };
+                    self.metadata_impls_by_owner = Some(std::sync::Arc::new(index));
+                }
+                let index = self.metadata_impls_by_owner.as_ref().expect("completed metadata index");
+                index
+                    .get(&requested_owner)
+                    .map(|positions| {
+                        positions
+                            .iter()
+                            .map(|&pos| (pos, &in_mem.implementations[pos]))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                let raw = metadata.implementations_for_owner(requested_owner.as_str());
+                let mut seen = Set::with_capacity(raw.len());
+                raw.into_iter().filter(|(_, imp)| seen.insert(*imp)).collect()
+            };
         // The active outer walk owns this bucket's declaration order. A source
         // header may resolve its own target again; do not publish later siblings
         // ahead of the declaration currently being admitted.
-        if candidates.iter().any(|position| self.metadata_source_impl_loading.contains(position)) {
+        if candidates.iter().any(|(position, _)| self.metadata_source_impl_loading.contains(position)) {
             return proto_deps;
         }
         // Eager loading and bound resolution can enter here outside a member
@@ -3892,7 +4058,7 @@ impl TypeChecker {
             self.source_type_registration.metadata_members = Some(Default::default());
         }
         let errors = self.deferred_soundness_errors.len();
-        for position in candidates {
+        for (position, impl_desc) in candidates {
             if self.check_analysis_control().is_err() {
                 if owns_queue {
                     self.source_type_registration.metadata_members = None;
@@ -3900,7 +4066,6 @@ impl TypeChecker {
                 return proto_deps;
             }
             self.metrics.metadata_impl_candidates += 1;
-            let impl_desc = &metadata.implementations[position];
             if impl_desc.protocol.as_str().is_empty() {
                 continue;
             }
@@ -3928,10 +4093,7 @@ impl TypeChecker {
 
             if impl_desc.source_implementation.is_some() {
                 if self.source_type_registration.depth != 0
-                    && let Some(protocol_key) = metadata
-                        .types
-                        .get(&impl_desc.protocol)
-                        .map(Self::metadata_declaring_key)
+                    && let Some(protocol_key) = metadata.nominal_declaring_key_for(impl_desc.protocol.as_str())
                     && self.types_being_registered.contains(&protocol_key)
                 {
                     self.metadata_source_impl_loading.remove(&position);
@@ -3974,8 +4136,7 @@ impl TypeChecker {
                 continue;
             }
             let assoc_arg_count = metadata
-                .types
-                .get(&impl_desc.target_type)
+                .get_type(impl_desc.target_type.as_str())
                 .map(|td| td.generic_params.len())
                 .unwrap_or(0);
             let ((for_type_registered, associated_types), _assoc_scope): (
@@ -4160,7 +4321,7 @@ impl TypeChecker {
     /// concrete (module_path, simple_name) pair).
     pub fn resolve_metadata_reexport_function(
         &mut self,
-        metadata: &crate::core_metadata::CoreMetadata,
+        metadata: &crate::core_metadata_index::CoreMetadataIndex,
         ast: &verum_ast::Module,
         func_name: &str,
         ast_module_path: &Text,
@@ -4267,7 +4428,7 @@ impl TypeChecker {
             }
             for key in candidates {
                 let key_text: Text = key.into();
-                if let Some(fd) = metadata.functions.get(&key_text) {
+                if let Some(fd) = metadata.get_function(key_text.as_str()) {
                     if fd.source_signature.is_some() {
                         return self.scheme_from_function_descriptor(fd, metadata);
                     }
@@ -4369,11 +4530,13 @@ impl TypeChecker {
                     // appearance order, `__opaque_type_N` existentials marked
                     // implicit; the caller inserts THIS scheme (not
                     // `mono(bare)`).
-                    return Some(crate::infer::helpers::build_metadata_function_scheme(
+                    let scheme = crate::infer::helpers::build_metadata_function_scheme(
                         fn_ty,
                         &scope_vars,
                         &declared_names,
-                    ));
+                    );
+                    self.ensure_aliases_in_type_loaded(&scheme.ty);
+                    return Some(scheme);
                 }
             }
         }
@@ -4462,7 +4625,7 @@ impl TypeChecker {
         &mut self,
         type_name: &Text,
         type_desc: &crate::core_metadata::TypeDescriptor,
-        metadata: &crate::core_metadata::CoreMetadata,
+        metadata: &crate::core_metadata_index::CoreMetadataIndex,
     ) -> Vec<Text> {
         let mut referenced: Vec<Text> = Vec::new();
         if type_desc.methods.is_empty() {
@@ -4484,9 +4647,9 @@ impl TypeChecker {
             // belonging to THIS type.  Fall back to the bare simple
             // name for free functions / single-type methods.
             let qualified: Text = format!("{}.{}", type_name, method_name).into();
-            let fn_desc = match metadata.functions.get(&qualified) {
+            let fn_desc = match metadata.get_function(qualified.as_str()) {
                 Some(d) => d,
-                None => match metadata.functions.get(method_name) {
+                None => match metadata.get_function(method_name.as_str()) {
                     Some(d) => d,
                     None => continue,
                 },
@@ -5480,6 +5643,7 @@ impl TypeChecker {
         // Install its authority before loading anything; existing registrations
         // may outlive earlier snapshots, so receipts are retained separately.
         let installed = self.core_metadata.as_ref()
+            .and_then(|current| current.as_in_memory())
             .is_some_and(|current| std::ptr::eq(current.as_ref(), metadata));
         if !installed && !self.install_core_metadata(std::sync::Arc::new(metadata.clone())) {
             return;
@@ -5671,8 +5835,9 @@ impl TypeChecker {
         // In particular, eager loading must not also reconstruct an implementation
         // from runtime strings after admitting its declaration-owned telescope.
         let mut admitted_owners = verum_common::Set::new();
+        let installed_idx = self.core_metadata.clone().expect("installed metadata");
         for implementation in metadata.implementations.iter() {
-            let owner = Self::metadata_impl_owner(implementation.attachment_owner(), metadata);
+            let owner = Self::metadata_impl_owner(implementation.attachment_owner(), &installed_idx);
             if admitted_owners.insert(owner) {
                 self.register_stdlib_impls_for_target(implementation.attachment_owner());
             }

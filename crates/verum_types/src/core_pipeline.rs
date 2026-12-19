@@ -808,10 +808,23 @@ impl StdlibTypeRegistry {
         // Two-phase to dodge borrow-overlap: collect (simple_name,
         // type_text) pairs first (immutable borrow of type_checker),
         // then iterate the snapshot to register (mutable borrow).
-        let pending_consts: Vec<(Text, Text)> =
-            type_checker
-                .core_metadata()
-                .map(|metadata| {
+        let pending_consts: Vec<(Text, Text)> = type_checker
+            .core_metadata_index()
+            .map(|index| {
+                if let Some(consts) = index.public_consts() {
+                    consts
+                        .iter()
+                        .map(|c| {
+                            let simple_name = c
+                                .qualified_name
+                                .as_str()
+                                .rsplit_once('.')
+                                .map(|(_, s)| s)
+                                .unwrap_or_else(|| c.qualified_name.as_str());
+                            (Text::from(simple_name), c.return_type.clone())
+                        })
+                        .collect()
+                } else if let Some(metadata) = index.as_in_memory() {
                     metadata
                         .functions
                         .iter()
@@ -827,8 +840,11 @@ impl StdlibTypeRegistry {
                             Some((Text::from(simple_name), fd.return_type.clone()))
                         })
                         .collect()
-                })
-                .unwrap_or_default();
+                } else {
+                    Vec::new()
+                }
+            })
+            .unwrap_or_default();
         let mut metadata_consts_registered = 0usize;
         for (simple_name, type_text) in pending_consts {
             if type_checker

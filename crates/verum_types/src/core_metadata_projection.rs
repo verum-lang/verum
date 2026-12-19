@@ -27,6 +27,21 @@ pub struct ReceiverProjection {
     call_slots: List<u32>,
 }
 
+impl ReceiverProjection {
+    #[inline]
+    pub(crate) fn member(&self) -> &Text {
+        &self.member
+    }
+
+    pub(crate) fn bind_paired(
+        &mut self,
+        loader: ProjectionArchive,
+        cell: std::sync::Arc<std::sync::OnceLock<Option<List<ReceiverProjection>>>>,
+    ) {
+        self.admission = Admission::Paired(loader, cell);
+    }
+}
+
 /// A sidecar can identify a candidate, but only its paired archive can
 /// grant permission to use it. Loading a library alone stays conservative.
 /// Keep this work off the startup path and share it by physical member.
@@ -92,23 +107,23 @@ impl CoreMetadata {
         }
         Some(module)
     }
+}
 
-    fn replay_projection_member(
-        &self,
-        loader: ProjectionArchive,
-        member: &Text,
-    ) -> Option<List<ReceiverProjection>> {
-        let module = self.paired_member(loader, member)?;
-        let mut graph = ArchiveExchanges::default();
-        graph.observe(&module);
-        Some(
-            graph
-                .projections
-                .into_iter()
-                .filter(|row| row.definitions().all(|d| !graph.repeated.contains(&d.name)))
-                .collect(),
-        )
-    }
+fn replay_projection_member_lookup<M: crate::core_metadata_index::MetadataLookup>(
+    meta: &M,
+    loader: ProjectionArchive,
+    member: &Text,
+) -> Option<List<ReceiverProjection>> {
+    let module = meta.md_paired_member(loader, member)?;
+    let mut graph = ArchiveExchanges::default();
+    graph.observe(&module);
+    Some(
+        graph
+            .projections
+            .into_iter()
+            .filter(|row| row.definitions().all(|d| !graph.repeated.contains(&d.name)))
+            .collect(),
+    )
 }
 
 fn record_receipt(
@@ -137,7 +152,7 @@ impl ReceiverProjection {
     // The checker substitutes the receiver's actual arguments in the
     // declaration loaded from metadata. A same-named field can select a
     // different generic parameter, even with unchanged access permissions.
-    fn storage_matches(&self, meta: &CoreMetadata) -> bool {
+    fn storage_matches<M: crate::core_metadata_index::MetadataLookup>(&self, meta: &M) -> bool {
         let Admission::FromBody(records) = &self.admission else {
             return false;
         };
@@ -148,21 +163,20 @@ impl ReceiverProjection {
                 let Some((scope, _)) = key.rsplit_once('.') else {
                     return false;
                 };
-                meta.types
-                    .get(key)
+                meta.md_type(key.as_str())
                     .and_then(|d| d.source_declaration.as_ref())
                     == Some(&record.declaration)
-                    && meta.declaration_type_bindings.get(&Text::from(scope))
+                    && meta.md_declaration_type_bindings(scope)
                         == record.bindings.as_ref()
             })
     }
 
-    fn confirmed(&self, meta: &CoreMetadata) -> bool {
+    fn confirmed<M: crate::core_metadata_index::MetadataLookup>(&self, meta: &M) -> bool {
         match &self.admission {
             Admission::Detached => false,
             Admission::FromBody(_) => true,
             Admission::Paired(loader, slot) => slot
-                .get_or_init(|| meta.replay_projection_member(*loader, &self.member))
+                .get_or_init(|| replay_projection_member_lookup(meta, *loader, &self.member))
                 .as_ref()
                 .is_some_and(|rows| {
                     rows.iter().any(|other| {
@@ -185,11 +199,11 @@ impl ReceiverProjection {
         std::iter::once(&self.method).chain(&self.calls)
     }
 
-    pub(super) fn matches(&self, meta: &CoreMetadata) -> bool {
-        let Some(parent) = meta.types.get(&self.receiver) else {
+    pub(super) fn matches<M: crate::core_metadata_index::MetadataLookup>(&self, meta: &M) -> bool {
+        let Some(parent) = meta.md_type(self.receiver.as_str()) else {
             return false;
         };
-        let Some(input) = meta.types.get(&self.input) else {
+        let Some(input) = meta.md_type(self.input.as_str()) else {
             return false;
         };
         let TypeDescriptorKind::Record { fields } = &parent.kind else {
@@ -234,6 +248,23 @@ impl ReceiverProjection {
     }
 }
 
+fn checked_receiver_projection_impl<'a, M: crate::core_metadata_index::MetadataLookup>(
+    meta: &'a M,
+    owner: &Text,
+    method: &FunctionDecl,
+    parent: &Text,
+    input: &Text,
+) -> Option<&'a List<(Text, FieldAccess)>> {
+    let row = meta.md_receiver_projection(&site(owner, method))?;
+    (&row.method.owner == owner
+        && row.method.signature.as_ref() == Some(method)
+        && &row.receiver == parent
+        && &row.input == input
+        && row.matches(meta)
+        && row.confirmed(meta))
+    .then_some(&row.fields)
+}
+
 impl CoreMetadata {
     pub(crate) fn checked_receiver_projection(
         &self,
@@ -242,14 +273,19 @@ impl CoreMetadata {
         parent: &Text,
         input: &Text,
     ) -> Option<&List<(Text, FieldAccess)>> {
-        let row = self.receiver_projections.get(&site(owner, method))?;
-        (&row.method.owner == owner
-            && row.method.signature.as_ref() == Some(method)
-            && &row.receiver == parent
-            && &row.input == input
-            && row.matches(self)
-            && row.confirmed(self))
-        .then_some(&row.fields)
+        checked_receiver_projection_impl(self, owner, method, parent, input)
+    }
+}
+
+impl crate::core_metadata_index::CoreMetadataIndex {
+    pub(crate) fn checked_receiver_projection(
+        &self,
+        owner: &Text,
+        method: &FunctionDecl,
+        parent: &Text,
+        input: &Text,
+    ) -> Option<&List<(Text, FieldAccess)>> {
+        checked_receiver_projection_impl(self, owner, method, parent, input)
     }
 }
 

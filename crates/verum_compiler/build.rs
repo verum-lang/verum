@@ -575,21 +575,50 @@ pub(crate) fn main() {
         inputs.verify_copy(&precompile_archive, &runtime_vbc_path)
     }
     .expect("copied stdlib archive, metadata and symbol graph must match one bake");
-    let (raw_meta_len, zst_meta_len) =
-        compress_metadata_for_embed(&runtime_metadata_path, &runtime_metadata_zst_path);
-    fs::remove_file(&runtime_metadata_path).expect("remove temporary raw metadata copy");
+    let is_sharded_v2 = fs::File::open(&runtime_metadata_path)
+        .ok()
+        .and_then(|mut f| {
+            use std::io::Read;
+            let mut magic = [0u8; 8];
+            f.read_exact(&mut magic).ok()?;
+            Some(&magic == b"VRMETA2\0")
+        })
+        .unwrap_or(false);
+    let (embed_meta_path, embed_meta_len, meta_desc) = if is_sharded_v2 {
+        // VRMETA2\0 is already per-shard zstd-compressed; embed directly so
+        // consumers mmap/slice `.rodata` zero-copy without whole-file zstd.
+        let _ = fs::remove_file(&runtime_metadata_zst_path);
+        let len = artifact_size(&runtime_metadata_path);
+        (
+            &runtime_metadata_path,
+            len,
+            format!("{:.1} MiB (sharded VRMETA2)", len as f64 / (1024.0 * 1024.0)),
+        )
+    } else {
+        let (raw_meta_len, zst_meta_len) =
+            compress_metadata_for_embed(&runtime_metadata_path, &runtime_metadata_zst_path);
+        fs::remove_file(&runtime_metadata_path).expect("remove temporary raw metadata copy");
+        (
+            &runtime_metadata_zst_path,
+            zst_meta_len,
+            format!(
+                "{:.1} MiB (zstd from {:.1} MiB)",
+                zst_meta_len as f64 / (1024.0 * 1024.0),
+                raw_meta_len as f64 / (1024.0 * 1024.0),
+            ),
+        )
+    };
     let vbc_len = artifact_size(&runtime_vbc_path);
     let sym_len = artifact_size(&runtime_symbol_graph_path);
-    assert_embedded_budget(vbc_len, zst_meta_len, sym_len);
+    assert_embedded_budget(vbc_len, embed_meta_len, sym_len);
     println!("{}", availability_warning(&precompile_archive, &verified, summary_published));
     println!("cargo:rustc-env=STDLIB_RUNTIME_VBC_PATH={}", runtime_vbc_path.display());
-    println!("cargo:rustc-env=STDLIB_RUNTIME_CORE_METADATA_PATH={}", runtime_metadata_zst_path.display());
+    println!("cargo:rustc-env=STDLIB_RUNTIME_CORE_METADATA_PATH={}", embed_meta_path.display());
     println!("cargo:rustc-env=STDLIB_SYMBOL_GRAPH_PATH={}", runtime_symbol_graph_path.display());
     println!(
-        "cargo:warning=Embedded precompiled stdlib: vbca={:.1} MiB, core_metadata={:.1} MiB (zstd from {:.1} MiB), symbol_graph={:.1} MiB",
+        "cargo:warning=Embedded precompiled stdlib: vbca={:.1} MiB, core_metadata={}, symbol_graph={:.1} MiB",
         vbc_len as f64 / (1024.0 * 1024.0),
-        zst_meta_len as f64 / (1024.0 * 1024.0),
-        raw_meta_len as f64 / (1024.0 * 1024.0),
+        meta_desc,
         sym_len as f64 / (1024.0 * 1024.0),
     );
 }
@@ -1694,7 +1723,9 @@ pub(crate) const PRECOMPILE_SCHEMA_VERSION: &str =
     // v117: CoreMetadata49 carries archive-bound receiver field projections.
     // v118: CoreMetadata50 deduplicates descriptor tables and encodes source
     // signatures as depth-bounded binary payloads (M2C-5 / T5591).
-    "v118-compact-metadata-v50";
+    // v119: VRMETA2\0 sharded demand-loaded metadata with per-shard zstd +
+    // BLAKE3 integrity and zero-copy `.rodata` embedding (M4A / T5584).
+    "v119-sharded-vrmeta2-v51";
 
 /// T3: blake3 hash of every `core/**/*.vr` file's content, sorted
 /// by relative path, mixed with [`PRECOMPILE_SCHEMA_VERSION`].

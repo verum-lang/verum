@@ -1064,7 +1064,7 @@ impl<'s> CompilationPipeline<'s> {
         // All module checkers inspect the same immutable release metadata.
         // Prepare declaration ownership and lookup indexes once for this check.
         let library = self.stdlib_metadata.get().map(|metadata| {
-            verum_types::CoreMetadataSnapshot::prepare(
+            verum_types::CoreMetadataSnapshot::prepare_from_index(
                 metadata.clone(), &verum_types::AnalysisControl::default(),
             )
         }).transpose()?;
@@ -1498,7 +1498,7 @@ impl<'s> CompilationPipeline<'s> {
             .stdlib_metadata
             .get()
             .map(|metadata| {
-                verum_types::CoreMetadataSnapshot::prepare(
+                verum_types::CoreMetadataSnapshot::prepare_from_index(
                     metadata.clone(),
                     &verum_types::AnalysisControl::default(),
                 )

@@ -68,10 +68,10 @@ fn protocol_name(expr: &verum_ast::Expr) -> Option<String> {
 /// the sidecar is absent, which keeps the old behaviour rather than
 /// silencing a warning on a guess.
 fn blanket_supplies(protocol: &str) -> bool {
-    let Some(meta) = crate::embedded_stdlib_metadata::get_runtime_metadata() else {
+    let Some(meta) = crate::embedded_stdlib_metadata::get_runtime_metadata_index() else {
         return false;
     };
-    meta.blanket_impls
+    meta.blanket_impls()
         .iter()
         .any(|(_, derived, _)| derived.as_str() == protocol)
 }

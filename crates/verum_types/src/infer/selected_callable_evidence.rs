@@ -2469,7 +2469,7 @@ impl TypeChecker {
         graph: &Shared<parking_lot::RwLock<verum_modules::ModuleRegistry>>,
     ) -> Box<TypeChecker> {
         let mut fresh = Box::new(match &self.core_metadata {
-            Some(metadata) => TypeChecker::new_with_core(metadata.clone()),
+            Some(metadata) => TypeChecker::new_with_core_index(metadata.clone()),
             None => TypeChecker::with_minimal_context(),
         });
         fresh.source_type_registration.checking_callable_evidence = true;

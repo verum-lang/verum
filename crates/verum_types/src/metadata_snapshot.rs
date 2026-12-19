@@ -1,6 +1,10 @@
 //! Immutable declaration indexes tied to one exact metadata allocation.
 //! Mutable checker registrations and cancellation state are never shared here.
-use crate::{AnalysisControl, Result, TypeChecker, core_metadata::CoreMetadata};
+use crate::{
+    AnalysisControl, Result, TypeChecker,
+    core_metadata::CoreMetadata,
+    core_metadata_index::CoreMetadataIndex,
+};
 use std::sync::Arc;
 use verum_common::{List, Map, Set, Text};
 
@@ -9,10 +13,10 @@ pub(crate) type ImplementationIndex = Map<Text, List<usize>>;
 pub(crate) type NominalIdentities = Map<Text, Text>;
 
 pub struct CoreMetadataSnapshot {
-    metadata: Arc<CoreMetadata>,
+    index: Arc<CoreMetadataIndex>,
     pub(crate) source_owners: Arc<crate::core_metadata::NominalSourceOwners>,
     pub(crate) identities: Arc<NominalIdentities>,
-    pub(crate) implementations: Arc<ImplementationIndex>,
+    pub(crate) implementations: Option<Arc<ImplementationIndex>>,
     pub(crate) names: Arc<MetadataNameIndex>,
 }
 
@@ -31,16 +35,59 @@ impl CoreMetadataSnapshot {
         let implementations = implementation_index(&metadata, Some(control), &mut 0)?;
         let names = MetadataNameIndex::prepare(&metadata, Some(control))?;
         Ok(Self {
-            metadata,
+            index: Arc::new(CoreMetadataIndex::from_metadata(metadata)),
             source_owners: Arc::new(source_owners),
             identities,
-            implementations: Arc::new(implementations),
+            implementations: Some(Arc::new(implementations)),
             names: Arc::new(names),
         })
     }
 
+    /// Prepare a snapshot directly from a sharded [`CoreMetadataIndex`] without
+    /// decoding any module AST shards (M4A / T5584).
+    pub fn prepare_from_index(
+        index: Arc<CoreMetadataIndex>,
+        control: &AnalysisControl,
+    ) -> Result<Self> {
+        if let Some(in_mem) = index.as_in_memory() {
+            return Self::prepare(Arc::clone(in_mem), control);
+        }
+        control.check()?;
+        let dir = index
+            .directory()
+            .expect("sharded CoreMetadataIndex has directory");
+        let mut source_owners = crate::core_metadata::NominalSourceOwners::default();
+        source_owners
+            .admit_digests(&dir.nominal_source_owner_digests)
+            .map_err(|message| crate::TypeError::UniverseBinding {
+                message,
+                span: Default::default(),
+            })?;
+        let mut identities = NominalIdentities::with_capacity(dir.type_directory.len());
+        for entry in &dir.type_directory {
+            if !entry.is_alias {
+                identities.insert(entry.key.clone(), entry.declaring_key.clone());
+            }
+        }
+        let names = MetadataNameIndex::from_index(Arc::clone(&index), Some(control))?;
+        Ok(Self {
+            index,
+            source_owners: Arc::new(source_owners),
+            identities: Arc::new(identities),
+            implementations: None,
+            names: Arc::new(names),
+        })
+    }
+
+    #[inline]
+    pub fn index(&self) -> &Arc<CoreMetadataIndex> {
+        &self.index
+    }
+
     pub fn metadata(&self) -> &Arc<CoreMetadata> {
-        &self.metadata
+        self.index
+            .materialize_full_ref()
+            .expect("validated CoreMetadataSnapshot must materialize cleanly")
     }
 }
 
@@ -61,6 +108,32 @@ pub(crate) struct MetadataNameIndex {
 }
 
 impl MetadataNameIndex {
+    pub(crate) fn from_index(
+        index: Arc<CoreMetadataIndex>,
+        control: Option<&AnalysisControl>,
+    ) -> Result<Self> {
+        if let Some(in_mem) = index.as_in_memory() {
+            return Self::prepare(in_mem, control);
+        }
+        if let Some(control) = control {
+            control.check()?;
+        }
+        let dir = index.directory().expect("sharded index has directory");
+        let mut functions: Map<Text, List<Text>> = Map::with_capacity(dir.free_fn_by_leaf.len());
+        for (leaf, keys) in &dir.free_fn_by_leaf {
+            functions.insert(leaf.clone(), keys.clone());
+        }
+        let mut types: Map<Text, List<Text>> = Map::new();
+        for entry in &dir.type_directory {
+            if let Some((_, leaf)) = entry.key.as_str().rsplit_once('.') {
+                types
+                    .entry(Text::from(leaf))
+                    .or_default()
+                    .push(entry.key.clone());
+            }
+        }
+        Ok(Self { functions, types })
+    }
     pub(crate) fn prepare(
         metadata: &CoreMetadata,
         control: Option<&AnalysisControl>,

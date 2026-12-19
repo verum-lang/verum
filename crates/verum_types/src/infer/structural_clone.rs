@@ -287,8 +287,8 @@ impl TypeChecker {
                         (key.clone(), layout)
                     } else if let Some(bare_key) = self.core_metadata.as_ref().and_then(|metadata| {
                         let desc = Self::metadata_type_with_declaring_key(metadata, &key)?;
-                        let simple = metadata.types.get(&desc.name)?;
-                        (Self::metadata_declaring_key(simple) == key).then(|| desc.name.clone())
+                        let simple_owner = metadata.nominal_declaring_key_for(desc.name.as_str())?;
+                        (simple_owner == key).then(|| desc.name.clone())
                     }) && let Some(layout) = lookup_layout(&bare_key)
                     {
                         (bare_key, layout)

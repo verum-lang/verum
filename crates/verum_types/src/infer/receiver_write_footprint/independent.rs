@@ -15,8 +15,8 @@ impl TypeChecker {
         if self.source_type_registration.checking_callable_evidence
             || self.type_registry.bound_member(span).is_some()
             || self.core_metadata.as_ref().is_none_or(|m| {
-                m.version != crate::core_metadata::CORE_METADATA_VERSION
-                    || m.receiver_projections.is_empty()
+                m.version() != crate::core_metadata::CORE_METADATA_VERSION
+                    || !m.has_receiver_projections()
             })
             || !matches!(&place.kind, ExprKind::Path(path) if path.as_ident().is_some())
             || self.deref_adjustments.contains_key(&place.span)

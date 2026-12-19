@@ -870,10 +870,10 @@ impl<'s> CompilationPipeline<'s> {
         let mut checker = match self.stdlib_metadata.get() {
             Some(metadata) => {
                 debug!(
-                    "Using stdlib metadata for type checking ({} types)",
-                    metadata.types.len()
+                    "Using stdlib metadata index for type checking ({} types)",
+                    metadata.type_count()
                 );
-                TypeChecker::new_with_core(std::sync::Arc::clone(metadata))
+                TypeChecker::new_with_core_index(std::sync::Arc::clone(metadata))
             }
             None => {
                 // Compiling stdlib itself - use minimal context

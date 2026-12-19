@@ -251,7 +251,7 @@ impl TypeChecker {
             while !prefix.is_empty() {
                 let candidate = Text::from(format!("{prefix}.{}", ident.name));
                 if let Some(desc) = Self::metadata_type_with_declaring_key(metadata, &candidate)
-                    .or_else(|| metadata.types.get(&candidate))
+                    .or_else(|| metadata.get_type(candidate.as_str()))
                 {
                     found = Some(desc);
                     break;
@@ -268,7 +268,7 @@ impl TypeChecker {
                         Self::metadata_type_with_declaring_key(metadata, &q)
                     })
                 })
-                .or_else(|| metadata.types.get(&ident.name))
+                .or_else(|| metadata.get_type(ident.name.as_str()))
         } else {
             Self::metadata_type_with_declaring_key(metadata, &self.path_to_string(path))
         };

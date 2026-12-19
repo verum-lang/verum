@@ -31,8 +31,8 @@ pub struct SemanticAnalysisPhase {
     source_threads: NonZeroUsize,
     target: verum_ast::cfg::TargetConfig,
     module_registry: Option<crate::owned_source_semantics::SourceRegistry>,
-    /// Stdlib metadata for type checking (None = StdlibBootstrap mode)
-    stdlib_metadata: Option<Arc<CoreMetadata>>,
+    /// Stdlib metadata index for type checking (None = StdlibBootstrap mode)
+    stdlib_metadata: Option<Arc<verum_types::core_metadata_index::CoreMetadataIndex>>,
     /// Number of user modules (from the end of the modules list).
     /// Retained for API compatibility; every supplied source body is checked.
     /// None means all modules are treated as user code.
@@ -506,14 +506,13 @@ impl SemanticAnalysisPhase {
         let mut phase_checker = match &self.stdlib_metadata {
             Some(stdlib) => {
                 tracing::info!(
-                    "Semantic analysis with stdlib metadata: {} types, {} protocols, {} functions",
-                    stdlib.types.len(),
-                    stdlib.protocols.len(),
-                    stdlib.functions.len()
+                    "Semantic analysis with stdlib metadata index: {} types, {} protocols, {} functions (loaded_shards={})",
+                    stdlib.type_count(),
+                    stdlib.protocol_count(),
+                    stdlib.function_count(),
+                    stdlib.loaded_shard_count()
                 );
-                // O(1) Arc clone — TypeChecker shares the metadata
-                // by reference rather than deep-copying ~3MB.
-                TypeChecker::new_with_core(std::sync::Arc::clone(stdlib))
+                TypeChecker::new_with_core_index(std::sync::Arc::clone(stdlib))
             }
             None => {
                 // Compiling stdlib itself - use minimal context, types are registered
@@ -597,6 +596,14 @@ impl SemanticAnalysisPhase {
     ///
     /// Uses pre-compiled stdlib types from the provided metadata.
     pub fn with_core(stdlib: Arc<CoreMetadata>) -> Self {
+        Self::with_core_index(Arc::new(
+            verum_types::core_metadata_index::CoreMetadataIndex::from_metadata(stdlib),
+        ))
+    }
+
+    pub fn with_core_index(
+        stdlib: Arc<verum_types::core_metadata_index::CoreMetadataIndex>,
+    ) -> Self {
         Self {
             verified_contracts: None,
             source_owners: Map::new(),
@@ -739,6 +746,17 @@ impl SemanticAnalysisPhase {
 
     /// Set stdlib metadata (builder pattern)
     pub fn with_core_metadata(mut self, stdlib: Arc<CoreMetadata>) -> Self {
+        self.stdlib_metadata = Some(Arc::new(
+            verum_types::core_metadata_index::CoreMetadataIndex::from_metadata(stdlib),
+        ));
+        self
+    }
+
+    /// Set demand-loaded stdlib metadata index (builder pattern)
+    pub fn with_core_metadata_index(
+        mut self,
+        stdlib: Arc<verum_types::core_metadata_index::CoreMetadataIndex>,
+    ) -> Self {
         self.stdlib_metadata = Some(stdlib);
         self
     }

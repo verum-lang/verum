@@ -13,13 +13,13 @@ use verum_vbc::{
 
 // A member hash is necessary but not sufficient. Bind the selected function
 // to the unique declaration and to the executable's own source and use plan.
-fn selected<'a>(
-    meta: &CoreMetadata,
+fn selected<'a, M: crate::core_metadata_index::MetadataLookup>(
+    meta: &M,
     m: &'a VbcModule,
     name: &Text,
     parent: Option<&Text>,
 ) -> Option<&'a FunctionDescriptor> {
-    let decl = meta.functions.get(name)?;
+    let decl = meta.md_function(name.as_str())?;
     let sig = decl.source_signature.as_ref()?;
     let owner = decl
         .origin_module_path
@@ -46,7 +46,7 @@ fn selected<'a>(
         || f.instructions.is_some()
         || f.intrinsic_name.is_some()
         || m.function_variants.iter().any(|v| v.function_id == f.id)
-        || meta.functions.iter().any(|(key, d)| {
+        || meta.md_has_other_function_matching(owner.as_str(), |key, d| {
             key != name
                 && key == &d.name
                 && d.origin_module_path.as_ref().unwrap_or(&d.module_path) == owner
@@ -67,8 +67,8 @@ fn selected<'a>(
 }
 
 // Both the lender and its one scoped operation receive precisely &mut R<T>.
-fn receiver<'a>(
-    meta: &CoreMetadata,
+fn receiver<'a, M: crate::core_metadata_index::MetadataLookup>(
+    meta: &M,
     m: &'a VbcModule,
     name: &Text,
     parent: &Text,
@@ -91,7 +91,7 @@ fn receiver<'a>(
     let [binder] = f.type_params.as_slice() else {
         return None;
     };
-    let decl = meta.functions.get(name)?;
+    let decl = meta.md_function(name.as_str())?;
     let [generic] = decl.impl_generic_names.as_slice() else {
         return None;
     };
@@ -103,7 +103,7 @@ fn receiver<'a>(
         || owner.drop_fn.is_some()
         || !matches!(owner.type_params.as_slice(),[p] if p.id==TypeParamId(0))
         || nominal(m, owner)? != *parent
-        || nominal_declaring_key(meta.types.get(parent)?) != *parent
+        || nominal_declaring_key(meta.md_type(parent.as_str())?) != *parent
         || !f.is_generic
         || binder.id != TypeParamId(0)
         || m.get_string(binder.name)? != generic.as_str()
@@ -149,7 +149,11 @@ fn shared(inner: &TypeRef, ty: &TypeRef) -> bool {
 
 // An external failure arm receives just a literal, never the place. Even
 // there require a selected, context-free, non-capturing Text -> Never body.
-fn failure(meta: &CoreMetadata, m: &VbcModule, id: u32) -> Option<()> {
+fn failure<M: crate::core_metadata_index::MetadataLookup>(
+    meta: &M,
+    m: &VbcModule,
+    id: u32,
+) -> Option<()> {
     let target = m.resolved_function_id(id);
     if target != FunctionId(id)
         || m.get_function(target).is_some()
@@ -165,8 +169,8 @@ fn failure(meta: &CoreMetadata, m: &VbcModule, id: u32) -> Option<()> {
     if names.next().is_some() {
         return None;
     }
-    let decl = meta.functions.get(&name)?;
-    let foreign = meta.paired_member(meta.runtime_archive?, &decl.module_path)?;
+    let decl = meta.md_function(name.as_str())?;
+    let foreign = meta.md_paired_member(meta.md_runtime_archive()?, &decl.module_path)?;
     let f = selected(meta, &foreign, &name, None)?;
     let sig = f.source_signature.as_ref()?;
     code(&foreign, f)?;
@@ -223,13 +227,16 @@ fn field_origin(m: &VbcModule, id: TypeId, tag: u32, index: u32) -> Option<Origi
     }
 }
 
-impl CoreMetadata {
-    pub(crate) fn replay_lending_write(&self, name: &Text, parent: &Text) -> Option<()> {
-        use Instruction::*;
-        use Origin::*;
-        let decl = self.functions.get(name)?;
-        let m = self.paired_member(self.runtime_archive?, &decl.module_path)?;
-        let (f, record) = receiver(self, &m, name, parent, false)?;
+fn replay_lending_write_impl<M: crate::core_metadata_index::MetadataLookup>(
+    meta: &M,
+    name: &Text,
+    parent: &Text,
+) -> Option<()> {
+    use Instruction::*;
+    use Origin::*;
+    let decl = meta.md_function(name.as_str())?;
+    let m = meta.md_paired_member(meta.md_runtime_archive()?, &decl.module_path)?;
+    let (f, record) = receiver(meta, &m, name, parent, false)?;
         let [field] = record.fields.as_slice() else {
             return None;
         };
@@ -297,7 +304,7 @@ impl CoreMetadata {
                         let id = m.resolved_function_id(*func_id);
                         let callee = m.get_function(id)?;
                         let target = Text::from(m.get_string(callee.name)?);
-                        let (selected, ty) = receiver(self, &m, &target, &base, true)?;
+                        let (selected, ty) = receiver(meta, &m, &target, &base, true)?;
                         if id != FunctionId(*func_id)
                             || selected.id != id
                             || ty.id != storage
@@ -369,7 +376,7 @@ impl CoreMetadata {
                         match failed {
                             Some(id) if id != *func_id => return None,
                             None => {
-                                failure(self, &m, *func_id)?;
+                                failure(meta, &m, *func_id)?;
                                 failed = Some(*func_id);
                             }
                             _ => {}
@@ -399,5 +406,16 @@ impl CoreMetadata {
             }
         }
         (returned && reached.len() == ops.len()).then_some(())
+}
+
+impl CoreMetadata {
+    pub(crate) fn replay_lending_write(&self, name: &Text, parent: &Text) -> Option<()> {
+        replay_lending_write_impl(self, name, parent)
+    }
+}
+
+impl crate::core_metadata_index::CoreMetadataIndex {
+    pub(crate) fn replay_lending_write(&self, name: &Text, parent: &Text) -> Option<()> {
+        replay_lending_write_impl(self, name, parent)
     }
 }

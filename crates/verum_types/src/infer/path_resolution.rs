@@ -82,20 +82,30 @@ impl TypeChecker {
         // uses and matched service keys (`__struct_fields_*`) for some
         // of the rest.
         let owner = match &self.core_metadata {
-            Maybe::Some(m) => match m.types.get(&verum_common::Text::from(name)) {
-                Some(td) => {
-                    let declared = match &td.origin_module_path {
-                        Maybe::Some(p) if !p.as_str().is_empty() => p.as_str(),
-                        _ => td.module_path.as_str(),
-                    };
-                    if declared.is_empty() {
+            Maybe::Some(m) => {
+                if let Some(entry) = m.type_dir_entry(name) {
+                    if entry.module_path.is_empty() {
                         "<unknown>".to_string()
                     } else {
-                        declared.to_string()
+                        entry.module_path.to_string()
+                    }
+                } else {
+                    match m.get_type(name) {
+                        Some(td) => {
+                            let declared = match &td.origin_module_path {
+                                Maybe::Some(p) if !p.as_str().is_empty() => p.as_str(),
+                                _ => td.module_path.as_str(),
+                            };
+                            if declared.is_empty() {
+                                "<unknown>".to_string()
+                            } else {
+                                declared.to_string()
+                            }
+                        }
+                        None => "<not-in-metadata>".to_string(),
                     }
                 }
-                None => "<not-in-metadata>".to_string(),
-            },
+            }
             Maybe::None => "<no-metadata>".to_string(),
         };
         eprintln!("[ambient] {}\t{}\t{}", module, name, owner);

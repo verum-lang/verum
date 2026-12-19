@@ -110,7 +110,7 @@ impl TypeChecker {
             } else {
                 if !self.protocol_checker.read().has_protocol(&declaration)
                     && let Some(metadata) = self.core_metadata.clone()
-                    && metadata.protocols.contains_key(&declaration)
+                    && metadata.contains_protocol(declaration.as_str())
                 {
                     self.register_stdlib_protocol_for_name(&declaration, &metadata);
                 }

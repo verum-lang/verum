@@ -184,13 +184,24 @@ impl TypeChecker {
         };
         let index = self.metadata_declaring_modules.get_or_init(|| {
             let mut index: Map<Text, List<Text>> = Map::new();
-            for descriptor in metadata.types.values() {
-                let module = match &descriptor.origin_module_path {
-                    Maybe::Some(origin) if !origin.is_empty() => origin,
-                    _ => &descriptor.module_path,
-                };
-                if !module.is_empty() {
-                    index.entry(descriptor.name.clone()).or_default().push(module.clone());
+            if let Some(dir) = metadata.directory() {
+                for entry in &dir.type_directory {
+                    if !entry.module_path.is_empty() {
+                        index
+                            .entry(entry.name.clone())
+                            .or_default()
+                            .push(entry.module_path.clone());
+                    }
+                }
+            } else if let Some(in_mem) = metadata.as_in_memory() {
+                for descriptor in in_mem.types.values() {
+                    let module = match &descriptor.origin_module_path {
+                        Maybe::Some(origin) if !origin.is_empty() => origin,
+                        _ => &descriptor.module_path,
+                    };
+                    if !module.is_empty() {
+                        index.entry(descriptor.name.clone()).or_default().push(module.clone());
+                    }
                 }
             }
             for modules in index.values_mut() {
@@ -1165,8 +1176,8 @@ impl TypeChecker {
         let stripped = module_path.strip_prefix("core.").unwrap_or(module_path);
         let this_key = format!("{}{}", module_path, suffix);
         let this_key_stripped = format!("{}{}", stripped, suffix);
-        let seen_this_module = md.types.contains_key(&Text::from(this_key))
-            || md.types.contains_key(&Text::from(this_key_stripped));
+        let seen_this_module = md.contains_type(this_key.as_str())
+            || md.contains_type(this_key_stripped.as_str());
         if !seen_this_module {
             return Ok(false);
         }
@@ -1815,33 +1826,7 @@ impl TypeChecker {
             let Maybe::Some(md) = &meta_for_norm else {
                 return false;
             };
-            let probe = |m: &str| -> bool {
-                if m.is_empty() {
-                    return false;
-                }
-                let lo = Text::from(format!("{}.", m).as_str());
-                let hi = Text::from(format!("{}/", m).as_str());
-                // Index aliases do not establish namespace ownership. A
-                // root-stripped key may belong to core.X, but an independent
-                // library's X must never be redirected into core.X.
-                let owns_namespace = |entry: &Text, origin: &Maybe<Text>| {
-                    let owner = origin.as_ref().filter(|owner| !owner.is_empty())
-                        .unwrap_or(entry).as_str();
-                    owner == candidate || owner.strip_prefix(candidate)
-                        .is_some_and(|suffix| suffix.starts_with('.'))
-                };
-                md.functions.range(lo.clone()..hi.clone()).any(|(_, descriptor)|
-                    owns_namespace(&descriptor.module_path, &descriptor.origin_module_path))
-                    || md.types.range(lo..hi).any(|(_, descriptor)|
-                        owns_namespace(&descriptor.module_path, &descriptor.origin_module_path))
-            };
-            // Some stdlib files declare `module sys.mmio;` without the cog
-            // segment, so their descriptors are keyed without `core.` —
-            // the same retry `metadata_own_surface_inner` makes.
-            probe(candidate)
-                || candidate
-                    .strip_prefix("core.")
-                    .is_some_and(|stripped| probe(stripped))
+            md.knows_module_namespace(candidate)
         };
 
         // Unified module path normalization.
@@ -2431,7 +2416,7 @@ impl TypeChecker {
                 && let Maybe::Some(md) = &self.core_metadata.clone()
             {
                 let skey: Text = format!("{}.{}", module_path.as_str(), item_name).into();
-                if let Some(sd) = md.statics.get(&skey) {
+                if let Some(sd) = md.statics().get(&skey) {
                     let ty =
                         crate::infer::helpers::parse_descriptor_type_string(sd.ty.as_str());
                     self.ctx
@@ -3724,7 +3709,7 @@ impl TypeChecker {
                     let mut load_name: String = item_name.to_string();
                     let mut canonical = module_path.as_str().to_string();
                     if let Maybe::Some(md) = &self.core_metadata.clone()
-                        && let Some(leaves) = md.module_reexports.get(module_path)
+                        && let Some(leaves) = md.module_reexports().get(module_path)
                         && let Some((_, true_name, src)) = leaves
                             .iter()
                             .find(|(local, _, _)| local.as_str() == item_name)
@@ -3822,11 +3807,9 @@ impl TypeChecker {
             if m.is_empty() {
                 return false;
             }
-            let lo = Text::from(format!("{}.", m).as_str());
-            let hi = Text::from(format!("{}/", m).as_str());
-            md.module_reexports.contains_key(&Text::from(m))
-                || md.functions.range(lo.clone()..hi.clone()).next().is_some()
-                || md.types.range(lo..hi).next().is_some()
+            md.module_reexports().contains_key(&Text::from(m))
+                || md.has_fn_prefix(m)
+                || md.has_type_prefix(m)
         };
         // MOUNT-GROUP-ITEM-IS-NOT-A-MODULE (T1077).  `probe` asks "does
         // the metadata index hold any key with the prefix `<n>.`" — and
@@ -3848,8 +3831,7 @@ impl TypeChecker {
         // its methods create.  Real submodules are unaffected — they are
         // answered by `registry.get_by_path` above, before probing.
         let names_a_type = |n: &str| -> bool {
-            let t = Text::from(n);
-            md.types.get(&t).is_some() || md.protocols.get(&t).is_some()
+            md.contains_type(n) || md.contains_protocol(n)
         };
         for sp in spellings {
             if names_a_type(sp) || sp.strip_prefix("core.").is_some_and(names_a_type) {
@@ -3894,7 +3876,7 @@ impl TypeChecker {
         let Maybe::Some(metadata) = &self.core_metadata else {
             return None;
         };
-        let reexports = metadata.module_reexports.get(&canonical_key);
+        let reexports = metadata.module_reexports().get(&canonical_key);
         if let Some(leaves) = reexports {
             for (local, _true_name, _src) in leaves.iter() {
                 if seen.insert(local.clone()) {
@@ -4037,14 +4019,24 @@ impl TypeChecker {
             };
             bucket.or_default().insert(leaf);
         };
-        for td in metadata.types.values() {
+        if let Some(own) = metadata.own_surface_types() {
+            let mut index: Map<Text, List<Text>> = Map::with_capacity(own.len());
+            for (module, names) in own {
+                index.insert(module.clone(), names.clone());
+            }
+            return index;
+        }
+        let Some(in_mem) = metadata.as_in_memory() else {
+            return Map::new();
+        };
+        for td in in_mem.types.values() {
             let owner = match &td.origin_module_path {
                 Maybe::Some(om) => om,
                 Maybe::None => &td.module_path,
             };
             push(&mut buckets, owner, &td.name);
         }
-        for pd in metadata.protocols.values() {
+        for pd in in_mem.protocols.values() {
             let owner = match &pd.origin_module_path {
                 Maybe::Some(om) => om,
                 Maybe::None => &pd.module_path,
@@ -4096,17 +4088,25 @@ impl TypeChecker {
         };
         let lo = format!("{}.", module);
         let hi = format!("{}/", module);
-        let lo_key = Text::from(lo.as_str());
-        let hi_key = Text::from(hi.as_str());
-        for (key, fd) in metadata.functions.range(lo_key..hi_key) {
-            if !matches!(fd.parent_type, Maybe::None) {
-                continue;
+        if metadata.is_sharded() {
+            if let Some(leaves) = metadata.own_surface_free_fns(module) {
+                for leaf in leaves {
+                    out.insert(leaf.clone());
+                }
             }
-            let leaf = &key.as_str()[lo.len()..];
-            if leaf.is_empty() || leaf.contains('.') {
-                continue;
+        } else if let Some(in_mem) = metadata.as_in_memory() {
+            let lo_key = Text::from(lo.as_str());
+            let hi_key = Text::from(hi.as_str());
+            for (key, fd) in in_mem.functions.range(lo_key..hi_key) {
+                if !matches!(fd.parent_type, Maybe::None) {
+                    continue;
+                }
+                let leaf = &key.as_str()[lo.len()..];
+                if leaf.is_empty() || leaf.contains('.') {
+                    continue;
+                }
+                out.insert(Text::from(leaf));
             }
-            out.insert(Text::from(leaf));
         }
         // …and the module-level statics, by the same range query over the
         // same key shape (T1088).
@@ -4131,7 +4131,7 @@ impl TypeChecker {
         // `mount a.b.*`.
         let lo_key2 = Text::from(lo.as_str());
         let hi_key2 = Text::from(hi.as_str());
-        for key in metadata.statics.range(lo_key2..hi_key2).map(|(k, _)| k) {
+        for key in metadata.statics().range(lo_key2..hi_key2).map(|(k, _)| k) {
             let leaf = &key.as_str()[lo.len()..];
             if leaf.is_empty() || leaf.contains('.') {
                 continue;
@@ -4157,7 +4157,7 @@ impl TypeChecker {
         let Maybe::Some(metadata) = &self.core_metadata else {
             return;
         };
-        for (name, declaring) in metadata.context_declaring_modules.iter() {
+        for (name, declaring) in metadata.context_declaring_modules().iter() {
             if declaring.as_str() == module {
                 out.insert(name.clone());
             }
@@ -4631,8 +4631,8 @@ impl TypeChecker {
                         // Its sidecar retains the defining context and method signatures.
                         if !source.ast.items.is_empty() { return None; }
                         let metadata = self.core_metadata.as_ref()?;
-                        if metadata.context_declaring_modules.get(name)? != &owner { return None; }
-                        let context = metadata.context_decl_nodes.get(name)?;
+                        if metadata.context_declaring_modules().get(name)? != &owner { return None; }
+                        let context = metadata.context_decl_nodes().get(name)?;
                         (context.name.name == *name && context.visibility == verum_ast::Visibility::Public)
                             .then(|| context.clone())
                     })?;
@@ -7042,8 +7042,7 @@ impl TypeChecker {
         // in core.base.memory).
         let direct_key = format!("{}.{}", module_path, item_name);
         let direct_fd = metadata
-            .functions
-            .get(&Text::from(direct_key.as_str()))
+            .get_function(direct_key.as_str())
             .or_else(|| {
                 // Embedded-stdlib modules are INCONSISTENT about the
                 // leading `core.` segment in their `module ...;` decl:
@@ -7063,7 +7062,7 @@ impl TypeChecker {
                 // lenient `--interp` global fn table masked it.)
                 module_path.strip_prefix("core.").and_then(|stripped| {
                     let alt_key = format!("{}.{}", stripped, item_name);
-                    metadata.functions.get(&Text::from(alt_key.as_str()))
+                    metadata.get_function(alt_key.as_str())
                 })
             });
 
@@ -7073,7 +7072,7 @@ impl TypeChecker {
         let reexport_fd = if direct_fd.is_some() {
             None
         } else {
-            let leaves_opt = metadata.module_reexports.get(&Text::from(module_path));
+            let leaves_opt = metadata.module_reexports().get(&Text::from(module_path));
             // T0244: probe by the item's TRUE declared name, not the
             // (possibly aliased) search key — `metadata.functions` is
             // keyed by what the source module itself calls the item,
@@ -7098,7 +7097,7 @@ impl TypeChecker {
             }
             src_opt.and_then(|(true_name, source_module)| {
                 let qualified = format!("{}.{}", source_module.as_str(), true_name.as_str());
-                let q_hit = metadata.functions.get(&Text::from(qualified.as_str()));
+                let q_hit = metadata.get_function(qualified.as_str());
                 if crate::env_flag_set!("VERUM_TRACE_TASK20") {
                     eprintln!(
                         "[task20] metadata_reexport: qualified='{}' functions_has={}",
@@ -7106,7 +7105,7 @@ impl TypeChecker {
                         q_hit.is_some(),
                     );
                 }
-                q_hit.or_else(|| metadata.functions.get(&Text::from(true_name.as_str())))
+                q_hit.or_else(|| metadata.get_function(true_name.as_str()))
             })
         };
 
@@ -7175,12 +7174,12 @@ impl TypeChecker {
             };
             let hit = candidates
                 .iter()
-                .filter_map(|k| metadata.functions.get(*k))
+                .filter_map(|k| metadata.get_function(k.as_str()))
                 .find(|fd| is_honest(fd))
                 .or_else(|| {
                     candidates
                         .first()
-                        .and_then(|k| metadata.functions.get(*k))
+                        .and_then(|k| metadata.get_function(k.as_str()))
                 });
             if crate::env_flag_set!("VERUM_TRACE_TASK21") {
                 eprintln!(
@@ -7488,7 +7487,7 @@ impl TypeChecker {
         let one_hop = |module: &str, item: &str| -> Option<(Text, Text)> {
             let item_text = Text::from(item);
             metadata
-                .module_reexports
+                .module_reexports()
                 .get(&Text::from(module))
                 .and_then(|leaves| {
                     leaves
@@ -7903,13 +7902,12 @@ impl TypeChecker {
             // mirroring the dual probe in
             // `resolve_value_via_metadata_reexports`.
             let fd_opt = metadata
-                .functions
-                .get(&Text::from(direct_key.as_str()))
+                .get_function(direct_key.as_str())
                 .or_else(|| {
                     current_module_path.as_str().strip_prefix("core.").and_then(
                         |stripped| {
                             let alt = format!("{}.{}", stripped, item_name);
-                            metadata.functions.get(&Text::from(alt.as_str()))
+                            metadata.get_function(alt.as_str())
                         },
                     )
                 });
@@ -9010,7 +9008,7 @@ impl TypeChecker {
         let mut already_bound: std::collections::HashSet<String> =
             std::collections::HashSet::new();
         if let Maybe::Some(metadata) = &self.core_metadata.clone() {
-            if let Some(leaves) = metadata.module_reexports.get(module_path) {
+            if let Some(leaves) = metadata.module_reexports().get(module_path) {
                 for (local_name, true_name, source_module) in leaves.iter() {
                     let local_name = local_name.clone();
                     let true_name = true_name.clone();
@@ -9216,7 +9214,7 @@ impl TypeChecker {
         let known_to_registry = registry.get_by_path(module_path.as_str()).is_some();
         let known_inline = self.inline_modules.contains_key(module_path);
         let known_reexports = matches!(&self.core_metadata, Maybe::Some(m)
-            if m.module_reexports.contains_key(module_path));
+            if m.module_reexports().contains_key(module_path));
         if !known_to_registry
             && !known_inline
             && !known_reexports
@@ -15516,14 +15514,13 @@ impl TypeChecker {
         let Maybe::Some(metadata) = &self.core_metadata else {
             return false;
         };
-        if metadata.types.contains_key(&qualified) {
+        if metadata.contains_type(qualified.as_str()) {
             return true;
         }
         // Declared here under the SIMPLE key: the simple slot is
         // first-wins archive-wide, so it only counts when the
         // descriptor's own `module_path` names this module.
-        let simple: verum_common::Text = type_name.into();
-        if let Some(td) = metadata.types.get(&simple) {
+        if let Some(td) = metadata.get_type(type_name) {
             let owner = td
                 .module_path
                 .as_str()
@@ -15535,7 +15532,7 @@ impl TypeChecker {
         }
         // Re-export surface: `(local_name, true_name, source_module)`.
         if let Some(leaves) =
-            metadata.module_reexports.get(&verum_common::Text::from(canonical))
+            metadata.module_reexports().get(&verum_common::Text::from(canonical))
             && leaves.iter().any(|(local, _original, _src)| local.as_str() == type_name)
         {
             return true;
@@ -15586,11 +15583,10 @@ impl TypeChecker {
         let Maybe::Some(metadata) = &self.core_metadata else {
             return false;
         };
-        if metadata.functions.contains_key(&qualified) {
+        if metadata.contains_function(qualified.as_str()) {
             return true;
         }
-        let simple: verum_common::Text = fn_name.into();
-        if let Some(fd) = metadata.functions.get(&simple) {
+        if let Some(fd) = metadata.get_function(fn_name) {
             let owner = fd
                 .module_path
                 .as_str()
@@ -15601,7 +15597,7 @@ impl TypeChecker {
             }
         }
         if let Some(leaves) =
-            metadata.module_reexports.get(&verum_common::Text::from(canonical))
+            metadata.module_reexports().get(&verum_common::Text::from(canonical))
             && leaves.iter().any(|(local, _original, _src)| local.as_str() == fn_name)
         {
             return true;
@@ -16078,7 +16074,7 @@ impl TypeChecker {
             };
             let baked_type = matches!(
                 &self.core_metadata,
-                Maybe::Some(m) if m.types.contains_key(&Text::from(name))
+                Maybe::Some(m) if m.contains_type(name)
             );
             if genuine_in_ctx || baked_type {
                 if crate::ctor_trace_enabled() {
@@ -16167,7 +16163,7 @@ impl TypeChecker {
             {
                 generics_count = param_record.len();
             } else if let Maybe::Some(metadata) = &self.core_metadata
-                && let Some(td) = metadata.types.get(&parent_name)
+                && let Some(td) = metadata.get_type(parent_name.as_str())
             {
                 generics_count = td.generic_params.len();
             }
@@ -16368,7 +16364,7 @@ impl TypeChecker {
                     }
                 }
             } else if let Maybe::Some(metadata) = &self.core_metadata {
-                if let Some(td) = metadata.types.get(&parent_name) {
+                if let Some(td) = metadata.get_type(parent_name.as_str()) {
                     for (i, gp) in td.generic_params.iter().enumerate() {
                         if let Some(fresh_arg) = fresh_args.get(i) {
                             tv_subst.insert(gp.name.clone(), fresh_arg.clone());
@@ -16941,16 +16937,11 @@ impl TypeChecker {
                     // Half a substitution is worse than none: none is
                     // caught by this fallback, half is not.
                     if subst.len() < args.len() {
-                        if let Some(metadata) = self.core_metadata() {
-                            let gname = verum_common::Text::from(name);
-                            if let Some(td) = metadata.types.get(&gname) {
+                        if let Some(metadata) = self.core_metadata_index() {
+                            if let Some(td) = metadata.get_type(name) {
                                 for (gp, arg) in
                                     td.generic_params.iter().zip(args.iter())
                                 {
-                                    // Do not overwrite what the
-                                    // registered map already decided —
-                                    // it is the more specific source
-                                    // when it has an entry at all.
                                     subst.entry(gp.name.clone()).or_insert(arg.clone());
                                 }
                             }
@@ -24262,8 +24253,8 @@ impl TypeChecker {
     fn name_is_a_type(&self, name: &str) -> bool {
         self.ctx.lookup_type(name).is_some()
             || self
-                .core_metadata()
-                .is_some_and(|m| m.types.contains_key(&verum_common::Text::from(name)))
+                .core_metadata_index()
+                .is_some_and(|m| m.contains_type(name))
     }
 
     fn module_path_is_known(&self, segments: &[&str]) -> bool {
@@ -24309,11 +24300,17 @@ impl TypeChecker {
     /// distinct heads in sort order, never reached `core`, and the probe
     /// it was written for never ran.
     fn metadata_module_roots(&self) -> Vec<String> {
-        let Some(meta) = self.core_metadata() else {
+        let Some(meta) = self.core_metadata_index() else {
+            return Vec::new();
+        };
+        if let Some(roots) = meta.module_roots() {
+            return roots.iter().take(32).map(|r| r.as_str().to_string()).collect();
+        }
+        let Some(in_mem) = meta.as_in_memory() else {
             return Vec::new();
         };
         let mut roots: Vec<String> = Vec::new();
-        for key in meta.functions.keys() {
+        for key in in_mem.functions.keys() {
             let Some((head, _)) = key.as_str().split_once('.') else {
                 continue;
             };
@@ -24323,8 +24320,6 @@ impl TypeChecker {
                 continue;
             }
             roots.push(head.to_string());
-            // Bounded so a pathological archive cannot turn one probe
-            // into a scan of everything.
             if roots.len() >= 32 {
                 break;
             }
@@ -24335,11 +24330,6 @@ impl TypeChecker {
     fn module_prefix_is_known(&self, joined: &str) -> bool {
         let mut rest = joined;
         loop {
-            // An inline module is keyed by its path from the crate root
-            // (`pre_register_module`: `cog.a.b`), and a TOP-LEVEL one is
-            // additionally keyed by its bare name. So `a` is found bare
-            // and `a.b` only under the `cog.` root — probing one
-            // spelling answers NO for every nested module.
             if self
                 .inline_modules
                 .contains_key(&verum_common::Text::from(rest))
@@ -24349,14 +24339,8 @@ impl TypeChecker {
             {
                 return true;
             }
-            if let Some(meta) = self.core_metadata() {
-                let lo = format!("{}.", rest);
-                // The half-open range `["p.", "p/")` is every key that
-                // starts with `p.` — `/` is the byte after `.`.
-                let hi = format!("{}/", rest);
-                let lo_key = verum_common::Text::from(lo.as_str());
-                let hi_key = verum_common::Text::from(hi.as_str());
-                if meta.functions.range(lo_key..hi_key).next().is_some() {
+            if let Some(meta) = self.core_metadata_index() {
+                if meta.has_fn_prefix(rest) {
                     return true;
                 }
             }
@@ -24365,31 +24349,11 @@ impl TypeChecker {
                 _ => break,
             }
         }
-        // …and the MIRROR of the front-strip above: a call may name a
-        // module WITHOUT the root the archive keys it under.
-        // `core/async/intrinsics.vr` calls `sys.linux.tls.ctx_get(0)`
-        // with no `mount`, and the metadata holds that function under
-        // `core.sys.linux.tls.ctx_get`. Stripping the QUERY can never
-        // reach a key that has one segment MORE, so the probe answered
-        // NO for a module that plainly exists — measured as the single
-        // newly-failing file when the unknown-root gate first landed.
-        //
-        // The roots are collected from the metadata rather than named
-        // here: hardcoding `core.` would be one more piece of stdlib
-        // knowledge in the compiler, and the same shape appears for any
-        // library that registers under a root.
-        if let Some(meta) = self.core_metadata() {
+        if let Some(meta) = self.core_metadata_index() {
             let roots = self.metadata_module_roots();
             for root in &roots {
-                let lo = format!("{}.{}.", root, joined);
-                let hi = format!("{}.{}/", root, joined);
-                if meta
-                    .functions
-                    .range(verum_common::Text::from(lo.as_str())
-                        ..verum_common::Text::from(hi.as_str()))
-                    .next()
-                    .is_some()
-                {
+                let prefixed = format!("{}.{}", root, joined);
+                if meta.has_fn_prefix(&prefixed) {
                     return true;
                 }
             }
@@ -24455,7 +24419,7 @@ impl TypeChecker {
                     && (descriptor.name == name || descriptor.name == qualified)
                     && descriptor.parent_type.is_none()
             };
-            let descriptor = if let Some(descriptor) = metadata.functions.get(&qualified) {
+            let descriptor = if let Some(descriptor) = metadata.get_function(qualified.as_str()) {
                 declares(descriptor).then_some(descriptor)?
             } else {
                 // Directory-packed archives may index a file declaration by
@@ -24463,7 +24427,7 @@ impl TypeChecker {
                 // descriptor's complete declaring identity authorizes one.
                 let index = self.metadata_name_index().ok()?;
                 let mut candidates = index.function_keys_ending_with(name.as_str())
-                    .filter_map(|key| metadata.functions.get(key).map(|descriptor| (key, descriptor)))
+                    .filter_map(|key| metadata.get_function(key.as_str()).map(|descriptor| (key, descriptor)))
                     .filter(|(key, descriptor)| declares(descriptor)
                         && **key == verum_common::qualified_name::qualify_module_name(
                             &descriptor.module_path, &descriptor.name));
@@ -24513,7 +24477,7 @@ impl TypeChecker {
                 "[qualpath] segments={:?} base_bound={} meta={}",
                 segments,
                 base_bound,
-                self.core_metadata().is_some()
+                self.core_metadata.is_some()
             );
         }
         if base_bound {
@@ -24607,8 +24571,7 @@ impl TypeChecker {
                     // `core.time.duration_parse.parse`) that are never
                     // eagerly registered in env — resolve them lazily.
                     self.core_metadata.clone().and_then(|meta| {
-                        meta.functions
-                            .get(&verum_common::Text::from(cand.as_str()))
+                        meta.get_function(cand.as_str())
                             .and_then(|fd| self.scheme_from_function_descriptor(fd, &meta))
                     })
                 })
@@ -24636,7 +24599,7 @@ impl TypeChecker {
                     let (module_part, item_part) = cand.as_str().rsplit_once('.')?;
                     let meta = self.core_metadata.clone()?;
                     let leaves = meta
-                        .module_reexports
+                        .module_reexports()
                         .get(&verum_common::Text::from(module_part))?;
                     let (_, true_name, source_module) = leaves
                         .iter()
@@ -24646,8 +24609,7 @@ impl TypeChecker {
                     if crate::env_flag_set!("VERUM_TRACE_QUALPATH") {
                         eprintln!("[qualpath]   reexport {} -> {}", cand, key);
                     }
-                    meta.functions
-                        .get(&key)
+                    meta.get_function(key.as_str())
                         .and_then(|fd| self.scheme_from_function_descriptor(fd, &meta))
                 }));
             if crate::env_flag_set!("VERUM_TRACE_QUALPATH") {
@@ -24775,7 +24737,7 @@ impl TypeChecker {
                 // A private metadata declaration cannot acquire a public
                 // constructor by falling through to a same-leaf inherent bucket.
                 if let Some(metadata) = &self.core_metadata
-                    && let Some(descriptor) = metadata.types.get(&Text::from(type_name))
+                    && let Some(descriptor) = metadata.get_type(type_name)
                 {
                     let owner = descriptor.origin_module_path.as_ref()
                         .filter(|module| !module.is_empty()).unwrap_or(&descriptor.module_path);

@@ -19,7 +19,7 @@ enum ProtocolSource {
 /// the same body-free headers here and when a client mounts these protocols.
 fn archived_headers(
     companion: &Module,
-    metadata: &verum_types::core_metadata::CoreMetadata,
+    metadata: &verum_types::core_metadata_index::CoreMetadataIndex,
 ) -> anyhow::Result<Module> {
     use verum_ast::{ItemKind, TypeDeclBody};
     use verum_common::Text;
@@ -34,8 +34,7 @@ fn archived_headers(
         }
         let key = Text::from(format!("{PROTOCOLS}.{}", source.name.name));
         let declaration = metadata
-            .types
-            .get(&key)
+            .get_type(key.as_str())
             .filter(|ty| {
                 let owner = ty
                     .origin_module_path
@@ -64,34 +63,50 @@ fn archived_headers(
 /// AST here. Executable defaults still come from the complete source module.
 fn companion_templates(
     companion: &Module,
-    metadata: &verum_types::core_metadata::CoreMetadata,
+    metadata: &verum_types::core_metadata_index::CoreMetadataIndex,
 ) -> anyhow::Result<Module> {
     use verum_ast::{ItemKind, decl::ImplKind, source_implementation::blanket_receiver};
     use verum_common::{Map, Text};
 
     // Both inputs are from one verified SDK snapshot. File IDs are local to
     // the two parses, so identify a source range within its declaring module.
-    let mut retained = Map::new();
-    for row in &metadata.implementations {
-        let Some(source) = &row.source_implementation else {
-            continue;
-        };
-        if source.origin_module() != PROTOCOLS || source.blanket_receiver().is_none() {
-            continue;
+    let mut retained: Map<(u32, u32), (Text, Option<(usize, Text)>)> = Map::new();
+    if let Some(blankets) = metadata.protocol_companion_blankets() {
+        for (start, end, proto_name, slot) in blankets {
+            let key = (*start, *end);
+            let head = (proto_name.clone(), slot.clone());
+            if let Some(previous) = retained.insert(key, head.clone()) {
+                anyhow::ensure!(
+                    previous == head,
+                    "ambiguous protocol implementation in {PROTOCOLS}"
+                );
+            }
         }
-        let declaration = source
-            .declaration()
-            .map_err(|error| anyhow::anyhow!("{error}"))?;
-        let ImplKind::Protocol { protocol, .. } = &declaration.kind else {
-            anyhow::bail!("expected an archived protocol implementation in {PROTOCOLS}");
-        };
-        let key = (declaration.span.start, declaration.span.end);
-        let head = (Text::from(protocol.to_string()), source.blanket_receiver());
-        if let Some(previous) = retained.insert(key, head.clone()) {
-            anyhow::ensure!(
-                previous == head,
-                "ambiguous protocol implementation in {PROTOCOLS}"
+    } else if let Some(in_mem) = metadata.as_in_memory() {
+        for row in &in_mem.implementations {
+            let Some(source) = &row.source_implementation else {
+                continue;
+            };
+            if source.origin_module() != PROTOCOLS || source.blanket_receiver().is_none() {
+                continue;
+            }
+            let declaration = source
+                .declaration()
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+            let ImplKind::Protocol { protocol, .. } = &declaration.kind else {
+                anyhow::bail!("expected an archived protocol implementation in {PROTOCOLS}");
+            };
+            let key = (declaration.span.start, declaration.span.end);
+            let head = (
+                Text::from(protocol.to_string()),
+                source.blanket_receiver().map(|(i, n)| (i, Text::from(n))),
             );
+            if let Some(previous) = retained.insert(key, head.clone()) {
+                anyhow::ensure!(
+                    previous == head,
+                    "ambiguous protocol implementation in {PROTOCOLS}"
+                );
+            }
         }
     }
 
@@ -108,8 +123,9 @@ fn companion_templates(
         };
         let key = (declaration.span.start, declaration.span.end);
         if let Some((name, slot)) = retained.get(&key) {
+            let expected_slot = Some((receiver.0, Text::from(receiver.1)));
             anyhow::ensure!(
-                name.as_str() == protocol.to_string() && *slot == Some(receiver),
+                name.as_str() == protocol.to_string() && *slot == expected_slot,
                 "archived protocol head disagrees with {PROTOCOLS} at byte {}",
                 key.0
             );
@@ -372,7 +388,10 @@ mod tests {
         assert!(declared["Hash"].default_methods.contains_key("hash_value"));
         // The bootstrap compiler embeds the source SDK before the first
         // runtime archive exists. That source alone cannot authorize headers.
-        assert!(archived_headers(module, &Default::default()).is_err());
+        let empty_index = verum_types::core_metadata_index::CoreMetadataIndex::from_metadata(
+            Arc::new(Default::default()),
+        );
+        assert!(archived_headers(module, &empty_index).is_err());
         assert_eq!(
             crate::embedded_stdlib_metadata::has_runtime_metadata(),
             crate::embedded_stdlib_vbc::has_runtime_archive()
@@ -380,7 +399,7 @@ mod tests {
         if !crate::embedded_stdlib_vbc::has_runtime_archive() {
             return;
         }
-        let metadata = crate::embedded_stdlib_metadata::get_runtime_metadata()
+        let metadata = crate::embedded_stdlib_metadata::get_runtime_metadata_index()
             .expect("an embedded archive requires its matching declaration metadata");
         let headers = archived_headers(module, &metadata).unwrap();
         let mut projected = verum_types::core_metadata::CoreMetadata::default();

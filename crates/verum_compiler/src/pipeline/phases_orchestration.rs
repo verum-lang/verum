@@ -72,7 +72,7 @@ impl<'s> CompilationPipeline<'s> {
             checker.register_protocol_as_context(name.clone());
         }
         if let Some(metadata) = self.stdlib_metadata.get() {
-            for name in metadata.context_decl_nodes.keys().chain(&metadata.context_declarations) {
+            for name in metadata.context_decl_nodes().keys().chain(metadata.context_declarations()) {
                 checker.register_protocol_as_context(name.clone());
             }
         }
@@ -96,7 +96,7 @@ impl<'s> CompilationPipeline<'s> {
         crate::archive_ctx_loader::loadcost::timed("tc_blanket_impls", || {
             self.seed_typechecker_protocols(checker)
         })?;
-        for (name, decl) in &metadata.context_decl_nodes {
+        for (name, decl) in metadata.context_decl_nodes() {
             checker.register_stdlib_context_full(name.clone(), decl.clone());
         }
         Ok(())
@@ -263,10 +263,11 @@ impl<'s> CompilationPipeline<'s> {
         let mut checker = crate::archive_ctx_loader::loadcost::timed("tc_new_with_core", || match self.stdlib_metadata.get() {
             Some(metadata) => {
                 debug!(
-                    "Phase 3: Using stdlib metadata for type checking ({} types)",
-                    metadata.types.len()
+                    "Phase 3: Using stdlib metadata index for type checking ({} types, loaded_shards={})",
+                    metadata.type_count(),
+                    metadata.loaded_shard_count()
                 );
-                TypeChecker::new_with_core(std::sync::Arc::clone(metadata))
+                TypeChecker::new_with_core_index(std::sync::Arc::clone(metadata))
             }
             None => {
                 // Compiling stdlib itself - use minimal context

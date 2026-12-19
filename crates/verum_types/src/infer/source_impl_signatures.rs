@@ -640,8 +640,8 @@ impl TypeChecker {
             let matches_metadata = self
                 .core_metadata
                 .as_ref()
-                .and_then(|metadata| metadata.types.get(&Text::from(name)))
-                .is_some_and(|desc| Self::metadata_declaring_key(desc) == expected);
+                .and_then(|metadata| metadata.nominal_declaring_key_for(name))
+                .is_some_and(|decl_key| decl_key == expected);
             if matches_metadata || self.ctx.builtin_type_definition(name).is_some() {
                 return expected;
             }

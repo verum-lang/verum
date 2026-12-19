@@ -442,8 +442,8 @@ fn write_core_metadata_alongside_archive(
     verbose: bool,
 ) -> Result<()> {
     let metadata = build_core_metadata_for_archive(archive, root, source_hash, verbose)?;
-    let bytes = crate::embedded_stdlib_metadata::encode_metadata(&metadata)
-        .map_err(|error| anyhow::anyhow!("encode CoreMetadata sidecar: {error}"))?;
+    let bytes = crate::embedded_stdlib_metadata::encode_metadata_v2(&metadata)
+        .map_err(|error| anyhow::anyhow!("encode CoreMetadata VRMETA2 sidecar: {error}"))?;
 
     let sidecar = archive_path.with_extension("core_metadata");
     // Atomic publish — mirrors `verum_vbc::archive::write_archive_to_file`:

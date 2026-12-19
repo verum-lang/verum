@@ -55,7 +55,7 @@ impl TypeChecker {
         }
         self.core_metadata
             .as_ref()
-            .and_then(|metadata| metadata.declaration_type_bindings.get(&owner.into()))
+            .and_then(|metadata| metadata.get_declaration_type_bindings(owner))
             .and_then(|bindings| bindings.get(written))
             .and_then(Option::as_ref)
             .is_some_and(|qualified| qualified == RAW_STORAGE_PROTOCOL)
@@ -142,16 +142,28 @@ impl TypeChecker {
             let Some(metadata) = archived else {
                 return false;
             };
-            let Some(indices) = self
-                .metadata_impls_by_owner
-                .as_ref()
-                .and_then(|index| index.get(key))
-            else {
-                return false;
-            };
-            indices
-                .iter()
-                .filter_map(|index| metadata.implementations.get(*index))
+            let candidate_impls: Vec<&crate::core_metadata::ImplementationDescriptor> =
+                if let Some(in_mem) = metadata.as_in_memory() {
+                    let Some(indices) = self
+                        .metadata_impls_by_owner
+                        .as_ref()
+                        .and_then(|index| index.get(key))
+                    else {
+                        return false;
+                    };
+                    indices
+                        .iter()
+                        .filter_map(|index| in_mem.implementations.get(*index))
+                        .collect()
+                } else {
+                    metadata
+                        .implementations_for_owner(key.as_str())
+                        .into_iter()
+                        .map(|(_, imp)| imp)
+                        .collect()
+                };
+            candidate_impls
+                .into_iter()
                 .filter(|header| {
                     header.protocol == PROTOCOL
                         || self.names_raw_storage(&header.protocol, owner, None)

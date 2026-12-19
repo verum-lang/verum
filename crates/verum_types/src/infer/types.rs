@@ -280,8 +280,7 @@ impl TypeChecker {
                     } else {
                         self.core_metadata
                             .as_ref()
-                            .and_then(|metadata| metadata.types.get(&declaration))
-                            .map(Self::metadata_declaring_key)
+                            .and_then(|metadata| metadata.nominal_declaring_key_for(declaration.as_str()))
                     };
                     let target = owner.as_ref().unwrap_or(&declaration);
                     let segments = target
@@ -1101,8 +1100,7 @@ fn substitute_refinement_binder(
                 return declaration.body.is_variant().then(||
                     Self::source_type_declaration_key(&owner, &declaration.name.name));
             }
-            if let Some(descriptor) = self.core_metadata.as_ref().and_then(|m| m.types.get(key)) {
-                let declared = Self::metadata_declaring_key(descriptor);
+            if let Some(declared) = self.core_metadata.as_ref().and_then(|m| m.nominal_declaring_key_for(key.as_str())) {
                 if self.declared_variant(&declared) {
                     return Some(declared);
                 }
@@ -1499,8 +1497,7 @@ fn substitute_refinement_binder(
                     None
                 } else {
                     self.core_metadata.as_ref()
-                        .and_then(|metadata| metadata.types.get(key))
-                        .map(Self::metadata_declaring_key)
+                        .and_then(|metadata| metadata.nominal_declaring_key_for(key.as_str()))
                 };
                 return Ok(Type::Named {
                     path: Self::text_to_path(owner.as_ref().unwrap_or(key)),

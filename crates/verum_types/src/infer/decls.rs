@@ -4726,8 +4726,7 @@ impl TypeChecker {
                 } else {
                     self.core_metadata
                         .as_ref()
-                        .and_then(|metadata| metadata.types.get(&declaration))
-                        .map(Self::metadata_declaring_key)
+                        .and_then(|metadata| metadata.nominal_declaring_key_for(declaration.as_str()))
                         .unwrap_or(declaration)
                 }
             });
@@ -5370,7 +5369,7 @@ impl TypeChecker {
                                         && matches!(&func_scheme.ty, Type::Function { return_type, .. }
                                             if checker.types_equivalent(return_type, &self_type))
                                         && checker.core_metadata.as_ref().is_some_and(|metadata| {
-                                            metadata.nullary_record_factories.get(&Text::from(qualified_name.as_str())) == Some(&func.span)
+                                            metadata.nullary_record_factories().get(&Text::from(qualified_name.as_str())) == Some(&func.span)
                                                 && metadata.matches_nullary_record_factory(
                                                     &type_name_str, &checker.current_module_path, func,
                                                 )

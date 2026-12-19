@@ -55,7 +55,9 @@ mod source_signature_wire;
 // Schema 49 records receiver field projections passed to closed static calls.
 // Schema 50 deduplicates repeated type/function descriptors and encodes source
 // signatures as depth-bounded binary payloads in non-human-readable sidecars (M2C-5 / T5591).
-pub const CORE_METADATA_VERSION: u32 = 50;
+// Schema 51 encodes AssociatedImplementationSource as canonical depth-bounded
+// binary payloads and publishes VRMETA2 per-module zstd-sharded sidecars (M4A / T5584).
+pub const CORE_METADATA_VERSION: u32 = 51;
 #[path = "core_metadata_scalar.rs"]
 mod scalar;
 #[path = "core_metadata_synchronous.rs"]
@@ -105,7 +107,15 @@ pub fn encode_metadata(metadata: &CoreMetadata) -> Result<Vec<u8>, verum_common:
 
 /// Decode only a framed current-schema sidecar. Legacy/corrupt byte layouts are
 /// never guessed or reinterpreted as erased nominal/existential signatures.
+/// Accepts both `VRMETA2\0` (sharded, materialized on demand) and `VRMETA\0\0` (v1).
 pub fn decode_metadata(bytes: &[u8]) -> Result<CoreMetadata, verum_common::Text> {
+    if bytes.len() >= 8 && &bytes[..8] == crate::core_metadata_index::CORE_METADATA_V2_MAGIC {
+        let index = crate::core_metadata_index::CoreMetadataIndex::open_owned(
+            std::sync::Arc::from(bytes),
+        )?;
+        let materialized = index.materialize_full()?;
+        return Ok(std::sync::Arc::try_unwrap(materialized).unwrap_or_else(|arc| (*arc).clone()));
+    }
     use bincode::Options;
     let payload = metadata_payload(bytes)?;
     let metadata: CoreMetadata = bincode::DefaultOptions::new()
@@ -121,7 +131,7 @@ pub fn decode_metadata(bytes: &[u8]) -> Result<CoreMetadata, verum_common::Text>
     Ok(metadata)
 }
 
-fn validate_metadata_descriptors(metadata: &CoreMetadata) -> Result<(), Text> {
+pub(crate) fn validate_metadata_descriptors(metadata: &CoreMetadata) -> Result<(), Text> {
     // Methods and associated types consume their implementation's binders.
     // Diagnose a missing owner before inspecting any of its members.
     if let Some(implementation) = metadata.implementations.iter()
@@ -337,21 +347,87 @@ struct NominalSourceReceipt {
     bindings: Option<OrderedMap<Text, Option<Text>>>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+enum NominalOwnerEntry {
+    AbiOnly,
+    Semantic(NominalSourceReceipt),
+    SemanticDigest([u8; 32]),
+}
+
+pub(crate) fn compute_nominal_source_digest(
+    declaration: &verum_ast::TypeDecl,
+    bindings: Option<&OrderedMap<Text, Option<Text>>>,
+) -> Result<[u8; 32], Text> {
+    let decl_bytes = verum_ast::bounded_bincode::encode_bounded(
+        declaration,
+        4 * 1024 * 1024,
+        128,
+        "nominal source declaration",
+    )?;
+    let bindings_bytes = bincode::serialize(&bindings)
+        .map_err(|e| Text::from(format!("encode nominal bindings: {e}")))?;
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&(decl_bytes.len() as u64).to_le_bytes());
+    hasher.update(&decl_bytes);
+    hasher.update(&(bindings_bytes.len() as u64).to_le_bytes());
+    hasher.update(&bindings_bytes);
+    Ok(*hasher.finalize().as_bytes())
+}
+
 /// Accepted declaration authority survives metadata snapshot replacement.
 /// A cached type cannot turn a later contradictory declaration into a replay.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct NominalSourceOwners {
-    owners: OrderedMap<Text, Option<NominalSourceReceipt>>,
+    owners: OrderedMap<Text, NominalOwnerEntry>,
 }
 
 impl NominalSourceOwners {
     pub(crate) fn is_empty(&self) -> bool { self.owners.is_empty() }
 
+    /// Validate a sharded index's pre-verified owner digests without decoding
+    /// any AST shards (T5584). Preserves full cross-snapshot conflict refusal.
+    pub(crate) fn admit_digests(
+        &mut self,
+        digests: &OrderedMap<Text, Option<[u8; 32]>>,
+    ) -> Result<(), Text> {
+        let mut incoming: OrderedMap<Text, NominalOwnerEntry> = OrderedMap::new();
+        for (key, digest_opt) in digests {
+            let entry = match digest_opt {
+                Some(d) => NominalOwnerEntry::SemanticDigest(*d),
+                None => NominalOwnerEntry::AbiOnly,
+            };
+            if let Some(previous) = incoming.get(key).or_else(|| self.owners.get(key)) {
+                match (previous, &entry) {
+                    (NominalOwnerEntry::AbiOnly, NominalOwnerEntry::AbiOnly) => {}
+                    (NominalOwnerEntry::SemanticDigest(a), NominalOwnerEntry::SemanticDigest(b))
+                        if a == b => {}
+                    (NominalOwnerEntry::Semantic(prev), NominalOwnerEntry::SemanticDigest(b)) => {
+                        let a = compute_nominal_source_digest(&prev.declaration, prev.bindings.as_ref())?;
+                        if a != *b {
+                            return Err(format!("conflicting semantic type declarations for {key}").into());
+                        }
+                    }
+                    (NominalOwnerEntry::AbiOnly, _) | (_, NominalOwnerEntry::AbiOnly) => {
+                        return Err(format!("semantic and ABI-only declarations disagree for {key}").into());
+                    }
+                    _ => {
+                        return Err(format!("conflicting semantic type declarations for {key}").into());
+                    }
+                }
+            }
+            incoming.entry(key.clone()).or_insert(entry);
+        }
+        for (key, entry) in incoming {
+            self.owners.insert(key, entry);
+        }
+        Ok(())
+    }
+
     /// Validate the whole incoming snapshot before recording any of it.
     /// ABI-only duplicates retain their existing path; a semantic declaration
     /// requires an identical AST and lexical binding environment on every copy.
     pub(crate) fn admit(&mut self, metadata: &CoreMetadata) -> Result<(), Text> {
-        let mut incoming: OrderedMap<Text, Option<NominalSourceReceipt>> = OrderedMap::new();
+        let mut incoming: OrderedMap<Text, NominalOwnerEntry> = OrderedMap::new();
         for descriptor in metadata.types.values() {
             let key = nominal_declaring_key(descriptor);
             // Rendered generic bounds do not retain a declaration-owned
@@ -373,22 +449,33 @@ impl NominalSourceOwners {
                 // descriptors whose name already contains a nested owner.
                 let (owner, _) = key.rsplit_once('.').ok_or_else(|| Text::from(
                     "metadata source type declaration requires its declaring module"))?;
-                Some(NominalSourceReceipt {
+                NominalOwnerEntry::Semantic(NominalSourceReceipt {
                     declaration: declaration.clone(),
                     bindings: metadata.declaration_type_bindings.get(&Text::from(owner)).cloned(),
                 })
             } else {
-                None
+                NominalOwnerEntry::AbiOnly
             };
             if let Some(previous) = incoming.get(&key).or_else(|| self.owners.get(&key)) {
                 match (previous, &receipt) {
-                    (Some(previous), Some(current)) if previous.declaration != current.declaration => {
+                    (NominalOwnerEntry::Semantic(previous), NominalOwnerEntry::Semantic(current))
+                        if previous.declaration != current.declaration =>
+                    {
                         return Err(format!("conflicting semantic type declarations for {key}").into());
                     }
-                    (Some(previous), Some(current)) if previous.bindings != current.bindings => {
+                    (NominalOwnerEntry::Semantic(previous), NominalOwnerEntry::Semantic(current))
+                        if previous.bindings != current.bindings =>
+                    {
                         return Err(format!("conflicting semantic type binding scopes for {key}").into());
                     }
-                    (Some(_), None) | (None, Some(_)) => {
+                    (NominalOwnerEntry::SemanticDigest(a), NominalOwnerEntry::Semantic(current)) => {
+                        let b = compute_nominal_source_digest(&current.declaration, current.bindings.as_ref())?;
+                        if *a != b {
+                            return Err(format!("conflicting semantic type declarations for {key}").into());
+                        }
+                    }
+                    (NominalOwnerEntry::AbiOnly, NominalOwnerEntry::AbiOnly) => {}
+                    (NominalOwnerEntry::AbiOnly, _) | (_, NominalOwnerEntry::AbiOnly) => {
                         return Err(format!("semantic and ABI-only declarations disagree for {key}").into());
                     }
                     _ => {}
@@ -661,12 +748,12 @@ pub struct CoreMetadata {
 
 /// Compact wire deduplication for `OrderedMap<Text, V>` in binary sidecars
 /// (Schema v50 / M2C-5, T5591). Human-readable formats (JSON) emit an ordinary map.
-mod dedup_ordered_map {
+pub(crate) mod dedup_ordered_map {
     use super::{FunctionDescriptor, TypeDescriptor};
     use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
     use verum_common::{List, Map, OrderedMap, Text};
 
-    pub(super) trait DedupBucket: PartialEq + Clone {
+    pub(crate) trait DedupBucket: PartialEq + Clone {
         fn dedup_bucket(&self) -> (&str, &str);
     }
 
@@ -684,7 +771,7 @@ mod dedup_ordered_map {
         }
     }
 
-    pub(super) fn serialize<V: DedupBucket + Serialize + serde::de::DeserializeOwned, S: Serializer>(
+    pub(crate) fn serialize<V: DedupBucket + Serialize + serde::de::DeserializeOwned, S: Serializer>(
         map: &OrderedMap<Text, V>,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
@@ -710,7 +797,7 @@ mod dedup_ordered_map {
         (unique, entries).serialize(serializer)
     }
 
-    pub(super) fn deserialize<'de, V: DedupBucket + Serialize + serde::de::DeserializeOwned, D: Deserializer<'de>>(
+    pub(crate) fn deserialize<'de, V: DedupBucket + Serialize + serde::de::DeserializeOwned, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<OrderedMap<Text, V>, D::Error> {
         if deserializer.is_human_readable() {

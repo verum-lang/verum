@@ -376,7 +376,7 @@ impl TypeChecker {
             let mut ancestor = Some(owner);
             while let Some(candidate) = ancestor {
                 let prefix = format!("{candidate}.");
-                for (key, value) in metadata.count_constants.range(Text::from(prefix.as_str())..) {
+                for (key, value) in metadata.count_constants().range(Text::from(prefix.as_str())..) {
                     let Some(name) = key.as_str().strip_prefix(prefix.as_str()) else { break };
                     if name.contains('.') { continue; }
                     constants.declare_count_value(candidate, name, *value);
@@ -492,7 +492,7 @@ impl TypeChecker {
             return Ok((ty, Some(key)));
         }
         let binding = self.core_metadata.as_ref().and_then(|metadata|
-            metadata.declaration_type_bindings.get(&self.current_module_path)
+            metadata.get_declaration_type_bindings(self.current_module_path.as_str())
                 .and_then(|bindings| bindings.get(&Text::from(head))).cloned());
         if let Some(binding) = binding {
             // Retain an ambiguous or unresolved lexical binding as a refusal.

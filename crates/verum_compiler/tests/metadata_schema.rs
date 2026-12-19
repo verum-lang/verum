@@ -219,3 +219,69 @@ fn sidecar_deduplicates_repeated_function_descriptors_and_rejects_bad_indices() 
     let err = decode_metadata(&forged).unwrap_err();
     assert!(err.contains("index out of bounds"), "{err}");
 }
+
+#[test]
+fn vrmeta2_roundtrip_zero_shard_open_and_tamper_controls() {
+    use std::sync::Arc;
+    use verum_types::core_metadata_index::{
+        CORE_METADATA_V2_MAGIC, CoreMetadataIndex, encode_metadata_v2, read_v2_content_hash,
+    };
+
+    let (mut metadata, _) = universe_metadata();
+    metadata.content_hash = [0xA5; 32];
+    let bytes = encode_metadata_v2(&metadata).unwrap();
+    assert!(bytes.starts_with(CORE_METADATA_V2_MAGIC));
+    assert_eq!(read_v2_content_hash(&bytes), Some([0xA5; 32]));
+
+    // Opening VRMETA2 decodes ONLY the directory and ZERO module AST shards.
+    let index = CoreMetadataIndex::open_owned(Arc::from(bytes.as_slice())).unwrap();
+    assert!(index.is_sharded());
+    assert_eq!(index.loaded_shard_count(), 0);
+    assert_eq!(index.version(), CORE_METADATA_VERSION);
+    assert_eq!(index.content_hash(), [0xA5; 32]);
+    assert_eq!(index.function_count(), metadata.functions.len());
+
+    // Directory-only projection decodes zero shards.
+    let projected = verum_types::module_projection::project_modules_from_index(
+        &index,
+        None,
+        |_| verum_modules::ModuleId::new(1),
+    )
+    .unwrap();
+    assert!(!projected.is_empty());
+    assert_eq!(index.loaded_shard_count(), 0);
+
+    // Demand-loading one function decodes exactly 1 shard.
+    let fn_desc = index.get_function("test.retain").expect("demand-loaded function");
+    assert_eq!(fn_desc.name.as_str(), "retain");
+    assert_eq!(index.loaded_shard_count(), 1);
+
+    // Full materialization & decode_metadata parity.
+    let full = index.materialize_full().unwrap();
+    assert_eq!(full.functions, metadata.functions);
+    assert_eq!(full.types, metadata.types);
+    assert_eq!(full.content_hash, metadata.content_hash);
+    let via_v1_entry = decode_metadata(&bytes).unwrap();
+    assert_eq!(via_v1_entry.functions, metadata.functions);
+
+    // Negative control 1: trailing garbage rejected on open.
+    let mut trailing = bytes.clone();
+    trailing.push(0);
+    let err = CoreMetadataIndex::open_owned(Arc::from(trailing.as_slice())).unwrap_err();
+    assert!(err.contains("trailing"), "{err}");
+
+    // Negative control 2: schema version mismatch rejected on open.
+    let mut wrong_ver = bytes.clone();
+    wrong_ver[8..12].copy_from_slice(&(CORE_METADATA_VERSION - 1).to_le_bytes());
+    let err = CoreMetadataIndex::open_owned(Arc::from(wrong_ver.as_slice())).unwrap_err();
+    assert!(err.contains("unsupported metadata schema"), "{err}");
+
+    // Negative control 3: flipping a bit inside a shard fails BLAKE3 integrity on demand load.
+    let mut tampered = bytes.clone();
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0x01;
+    let tampered_index = CoreMetadataIndex::open_owned(Arc::from(tampered.as_slice())).unwrap();
+    assert_eq!(tampered_index.loaded_shard_count(), 0);
+    let err = tampered_index.materialize_full().unwrap_err();
+    assert!(err.contains("BLAKE3"), "{err}");
+}

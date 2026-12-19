@@ -392,11 +392,11 @@ pub fn run_list(verbose: bool) -> Result<()> {
 /// `~/.verum/sdk-<prefix>/` matches the binary's expected prefix
 /// byte-identically.
 fn embedded_archive_blake3_prefix() -> Option<String> {
-    let metadata = verum_compiler::embedded_stdlib_metadata::get_runtime_metadata()?;
+    let content_hash = verum_compiler::embedded_stdlib_metadata::embedded_content_hash()?;
     // content_hash is `[u8; 32]` — full blake3.  We want the leading
     // hex chars matching `SDK_BLAKE3_PREFIX_LEN`.
     let mut hex = String::with_capacity(64);
-    for byte in metadata.content_hash.iter() {
+    for byte in content_hash.iter() {
         use std::fmt::Write;
         let _ = write!(&mut hex, "{:02x}", byte);
     }

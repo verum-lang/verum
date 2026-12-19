@@ -378,39 +378,37 @@ fn constructor(
     Some(graph)
 }
 
-impl CoreMetadata {
-    /// Replay a static record constructor with one type binder. The input
-    /// is the payload, optionally preceded by a direct numeric field, or a
-    /// single zero-argument factory producing that payload. Declaration,
-    /// executable and result graph must agree about all inputs.
-    pub(crate) fn replay_record_constructor(&self, name: &Text) -> Option<ReturnedValue> {
-        use verum_ast::ty::TypeKind as Syntax;
-        let decl = self.functions.get(name)?;
-        let parent = decl.parent_type.as_ref()?;
-        let sig = decl.source_signature.as_ref()?;
-        if !matches!(sig.params.len(), 1 | 2) || sig.params.len() != decl.params.len() {
-            return None;
-        }
-        let [binder] = decl.impl_generic_names.as_slice() else {
-            return None;
-        };
-        let [generic] = decl.generic_params.as_slice() else {
-            return None;
-        };
-        let owner = decl
-            .origin_module_path
-            .as_ref()
-            .unwrap_or(&decl.module_path);
-        if self.version != super::super::CORE_METADATA_VERSION
-            || !sig.generics.is_empty()
-            || !matches!(&sig.return_type.as_ref()?.kind,Syntax::Path(path) if matches!(path.segments.as_slice(),[verum_ast::PathSegment::SelfValue]))
-            || decl.intrinsic_id.is_some()
-            || *name != decl.name
-            || parent.rsplit_once('.').map(|(module, _)| module) != Some(owner.as_str())
-            || !self.types.get(parent).is_some_and(|ty| {
-                nominal_declaring_key(ty) == *parent
-                    && matches!(ty.kind, TypeDescriptorKind::Record { .. })
-            })
+fn replay_record_constructor_impl<M: crate::core_metadata_index::MetadataLookup>(
+    meta: &M,
+    name: &Text,
+) -> Option<ReturnedValue> {
+    use verum_ast::ty::TypeKind as Syntax;
+    let decl = meta.md_function(name.as_str())?;
+    let parent = decl.parent_type.as_ref()?;
+    let sig = decl.source_signature.as_ref()?;
+    if !matches!(sig.params.len(), 1 | 2) || sig.params.len() != decl.params.len() {
+        return None;
+    }
+    let [binder] = decl.impl_generic_names.as_slice() else {
+        return None;
+    };
+    let [generic] = decl.generic_params.as_slice() else {
+        return None;
+    };
+    let owner = decl
+        .origin_module_path
+        .as_ref()
+        .unwrap_or(&decl.module_path);
+    if meta.md_version() != super::super::CORE_METADATA_VERSION
+        || !sig.generics.is_empty()
+        || !matches!(&sig.return_type.as_ref()?.kind,Syntax::Path(path) if matches!(path.segments.as_slice(),[verum_ast::PathSegment::SelfValue]))
+        || decl.intrinsic_id.is_some()
+        || *name != decl.name
+        || parent.rsplit_once('.').map(|(module, _)| module) != Some(owner.as_str())
+        || !meta.md_type(parent.as_str()).is_some_and(|ty| {
+            nominal_declaring_key(ty) == *parent
+                && matches!(ty.kind, TypeDescriptorKind::Record { .. })
+        })
             || *name != verum_common::qualified_name::qualify_module_name(parent, &sig.name.name)
             || generic.name != *binder
             || generic.pid != Some(0)
@@ -497,7 +495,7 @@ impl CoreMetadata {
             parameters.push(formal);
         }
         let formal = parameters.last()?;
-        if self.functions.iter().any(|(key, other)| {
+        if meta.md_has_other_function_matching(owner.as_str(), |key, other| {
             key != name
                 && key == &other.name
                 && other
@@ -512,7 +510,7 @@ impl CoreMetadata {
         }) {
             return None;
         }
-        let module = self.paired_member(self.runtime_archive?, &decl.module_path)?;
+        let module = meta.md_paired_member(meta.md_runtime_archive()?, &decl.module_path)?;
         let mut targets = module
             .functions
             .iter()
@@ -541,7 +539,7 @@ impl CoreMetadata {
         let identity = f.source_definition.as_ref()?;
         if targets.next().is_some()
             || f.id.0 as usize != index
-            || !Definition::selected(&module, f)?.matches_header(self, Some(parent))
+            || !Definition::selected(&module, f)?.matches_header(meta, Some(parent))
             || !f.owned_value_parameters
             || !f.is_generic
             || f.invocation_type_params != 0
@@ -570,5 +568,20 @@ impl CoreMetadata {
             return None;
         }
         constructor(&module, f, formal)
+}
+
+impl CoreMetadata {
+    /// Replay a static record constructor with one type binder. The input
+    /// is the payload, optionally preceded by a direct numeric field, or a
+    /// single zero-argument factory producing that payload. Declaration,
+    /// executable and result graph must agree about all inputs.
+    pub(crate) fn replay_record_constructor(&self, name: &Text) -> Option<ReturnedValue> {
+        replay_record_constructor_impl(self, name)
+    }
+}
+
+impl crate::core_metadata_index::CoreMetadataIndex {
+    pub(crate) fn replay_record_constructor(&self, name: &Text) -> Option<ReturnedValue> {
+        replay_record_constructor_impl(self, name)
     }
 }

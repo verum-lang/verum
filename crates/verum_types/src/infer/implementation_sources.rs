@@ -380,7 +380,7 @@ impl TypeChecker {
     ) -> Result<()> {
         let metadata = self.core_metadata.clone().ok_or_else(|| TypeError::Other("implementation admission requires an installed metadata snapshot".into()))?;
         let owner = Self::metadata_declaring_key(descriptor);
-        let Some(sources) = metadata.inherent_implementations.get(&owner) else { return Ok(()); };
+        let Some(sources) = metadata.get_inherent_implementations(owner.as_str()) else { return Ok(()); };
         let target = Self::metadata_implementation_target(descriptor);
         for (position, source) in sources.iter().enumerate() {
             let key = (owner.clone(), position);
@@ -394,15 +394,17 @@ impl TypeChecker {
                 let owned = |method: &crate::core_metadata::FunctionDescriptor|
                     Self::metadata_function_owner(method, &metadata)
                         .is_some_and(|target| Self::metadata_declaring_key(target) == owner);
-                let primary = metadata.functions.get(&qualified).or_else(|| metadata.functions.get(&unqualified))
+                let primary = metadata.get_function(qualified.as_str()).or_else(|| metadata.get_function(unqualified.as_str()))
                     .filter(|method| owned(method))
                     .ok_or_else(|| TypeError::Other(format!("inherent declaration has no owned method descriptor: {qualified}").into()))?;
                 if let Some(signature) = &primary.source_signature && signature != function {
                     // The single lookup slot can represent a sibling. Replay
                     // the current header only with its own retained declaration.
-                    let matches = metadata.functions.values().any(|method|
-                        method.source_signature.as_ref() == Some(function) && owned(method)
-                            && method.origin_module_path.as_ref().unwrap_or(&method.module_path).as_str() == source.origin_module());
+                    let matches = metadata.module_functions(source.origin_module()).is_some_and(|fns| {
+                        fns.values().any(|method|
+                            method.source_signature.as_ref() == Some(function) && owned(method)
+                                && method.origin_module_path.as_ref().unwrap_or(&method.module_path).as_str() == source.origin_module())
+                    });
                     if !matches {
                         return Err(TypeError::Other(format!("inherent method declaration disagrees with its signature: {qualified}").into()));
                     }

@@ -512,16 +512,16 @@ impl RunResult {
 /// fall-back used in stdlib-bootstrap mode (no embedded blob exists
 /// yet) and after an explicit `set_stdlib_metadata` call.
 pub(crate) enum StdlibMetadataState {
-    /// Decode lazily on first access from the embedded
-    /// `runtime.core_metadata` sidecar.  Default for `NormalBuild`.
+    /// Open lazily on first access from the embedded `VRMETA2\0` sidecar
+    /// (directory-only, 0 module AST shards decoded). Default for `NormalBuild`.
     LazyEmbedded(
         std::sync::OnceLock<
-            Option<std::sync::Arc<verum_types::core_metadata::CoreMetadata>>,
+            Option<std::sync::Arc<verum_types::core_metadata_index::CoreMetadataIndex>>,
         >,
     ),
-    /// Eagerly held value (or `None` for "no metadata available").
+    /// Eagerly held index (or `None` for "no metadata available").
     /// Used in `StdlibBootstrap` mode and after `set_stdlib_metadata`.
-    Eager(Option<std::sync::Arc<verum_types::core_metadata::CoreMetadata>>),
+    Eager(Option<std::sync::Arc<verum_types::core_metadata_index::CoreMetadataIndex>>),
 }
 
 impl StdlibMetadataState {
@@ -531,20 +531,21 @@ impl StdlibMetadataState {
         matches!(self, Self::LazyEmbedded(_))
     }
 
-    /// Resolve the stored metadata, lazily decoding the embedded
-    /// blob on first call when in `LazyEmbedded` state.
+    /// Resolve the stored metadata index, lazily opening the embedded
+    /// `VRMETA2\0` directory on first call when in `LazyEmbedded` state.
     pub(crate) fn get(
         &self,
-    ) -> Option<&std::sync::Arc<verum_types::core_metadata::CoreMetadata>> {
+    ) -> Option<&std::sync::Arc<verum_types::core_metadata_index::CoreMetadataIndex>> {
         match self {
             Self::LazyEmbedded(cell) => cell
                 .get_or_init(|| {
                     let t = std::time::Instant::now();
-                    let m = crate::embedded_stdlib_metadata::get_runtime_metadata();
+                    let m = crate::embedded_stdlib_metadata::get_runtime_metadata_index();
                     if std::env::var("VERUM_TRACE_PHASES").is_ok() {
                         eprintln!(
-                            "[stdlib_metadata] lazy embedded decode: {:.2}ms",
-                            t.elapsed().as_secs_f64() * 1000.0
+                            "[stdlib_metadata] lazy embedded decode: {:.2}ms (shards={})",
+                            t.elapsed().as_secs_f64() * 1000.0,
+                            m.as_ref().map(|i| i.loaded_shard_count()).unwrap_or(0),
                         );
                     }
                     m
@@ -1224,7 +1225,9 @@ impl<'s> CompilationPipeline<'s> {
             metadata.protocols.len(),
             metadata.functions.len()
         );
-        self.stdlib_metadata = StdlibMetadataState::Eager(Some(metadata));
+        self.stdlib_metadata = StdlibMetadataState::Eager(Some(std::sync::Arc::new(
+            verum_types::core_metadata_index::CoreMetadataIndex::from_metadata(metadata),
+        )));
     }
 
     /// Get a reference to the session (useful for accessing diagnostics after compilation)
@@ -1368,9 +1371,11 @@ impl<'s> CompilationPipeline<'s> {
                         return Ok(());
                     }
                 };
-                self.stdlib_metadata = StdlibMetadataState::Eager(Some(
-                    std::sync::Arc::new(stdlib_meta),
-                ));
+                self.stdlib_metadata = StdlibMetadataState::Eager(Some(std::sync::Arc::new(
+                    verum_types::core_metadata_index::CoreMetadataIndex::from_metadata(
+                        std::sync::Arc::new(stdlib_meta),
+                    ),
+                )));
 
                 let elapsed = start.elapsed();
                 info!(

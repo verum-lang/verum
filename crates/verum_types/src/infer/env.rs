@@ -82,6 +82,133 @@ use verum_common::{Heap, List, Map, Maybe, Set, Shared, Text, ToText};
 use verum_modules::{ModulePath, ModuleRegistry, NameResolver, resolve_import, resolver::NameKind};
 
 impl TypeChecker {
+    pub(super) fn register_stdlib_constructors_from_index(
+        &mut self,
+        index: &crate::core_metadata_index::CoreMetadataIndex,
+    ) {
+        if let Some(in_mem) = index.as_in_memory() {
+            self.register_stdlib_constructors_from_metadata(in_mem);
+            return;
+        }
+        use crate::core_metadata::VariantPayload;
+        use crate::ty::{InductiveConstructor, Type};
+        if let Some(summaries) = index.variant_ctors() {
+            for summary in summaries {
+                let type_name = &summary.type_name;
+                let owner_mod = summary
+                    .origin_module_path
+                    .as_ref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&summary.module_path);
+                let owner = if owner_mod.is_empty() {
+                    type_name.clone()
+                } else {
+                    verum_common::qualified_name::qualify_module_name(owner_mod, type_name)
+                };
+                let mut constructors = verum_common::List::new();
+                let param_to_var = crate::infer::helpers::metadata_variant_parameters_from_parts(
+                    self,
+                    type_name,
+                    &owner,
+                    &summary.generic_params,
+                );
+                let result_type = if summary.generic_params.is_empty() {
+                    Type::Named {
+                        path: Self::text_to_path(type_name),
+                        args: verum_common::List::new(),
+                    }
+                } else {
+                    Type::Generic {
+                        name: type_name.clone(),
+                        args: param_to_var.values().map(|tv| Type::Var(*tv)).collect(),
+                    }
+                };
+                let link_subst: indexmap::IndexMap<verum_common::Text, Type> = param_to_var
+                    .iter()
+                    .map(|(n, tv)| (n.clone(), Type::Var(*tv)))
+                    .collect();
+                for case in summary.cases.iter() {
+                    let result_type = result_type.clone();
+                    let parse = |s: &str| -> Type {
+                        let parsed = crate::infer::helpers::parse_descriptor_type_string(s);
+                        if link_subst.is_empty() {
+                            parsed
+                        } else {
+                            crate::infer::TypeChecker::substitute_named_params_in_type(
+                                &parsed,
+                                &link_subst,
+                            )
+                        }
+                    };
+                    let constructor = match &case.payload {
+                        verum_common::Maybe::None => {
+                            InductiveConstructor::unit(case.name.clone(), result_type)
+                        }
+                        verum_common::Maybe::Some(VariantPayload::Tuple(types)) => {
+                            let args: verum_common::List<Type> =
+                                types.iter().map(|t| parse(t.as_str())).collect();
+                            InductiveConstructor::with_args(case.name.clone(), args, result_type)
+                        }
+                        verum_common::Maybe::Some(VariantPayload::Record(fields)) => {
+                            let args: verum_common::List<Type> =
+                                fields.iter().map(|f| parse(f.ty.as_str())).collect();
+                            let struct_key = format!("__struct_fields_{}", case.name);
+                            let mut field_map = indexmap::IndexMap::new();
+                            for f in fields.iter() {
+                                field_map.insert(
+                                    verum_common::Text::from(f.name.as_str()),
+                                    parse(f.ty.as_str()),
+                                );
+                            }
+                            self.ctx.define_type(
+                                format!("__struct_fields_{}.{}", type_name, case.name),
+                                Type::Record(field_map.clone()),
+                            );
+                            self.ctx.define_type(struct_key, Type::Record(field_map));
+                            InductiveConstructor::with_args(case.name.clone(), args, result_type)
+                        }
+                    };
+                    constructors.push(constructor);
+                }
+                self.ctx.register_inductive_type(type_name.clone(), constructors);
+                if !summary.generic_params.is_empty() {
+                    self.type_generics_count
+                        .insert(type_name.clone(), summary.generic_params.len());
+                    let type_params_key: verum_common::Text =
+                        format!("__type_params_{}", type_name).into();
+                    if self.ctx.lookup_type(type_params_key.as_str()).is_none() {
+                        let mut param_record: indexmap::IndexMap<verum_common::Text, Type> =
+                            indexmap::IndexMap::new();
+                        for (pname, tv) in param_to_var.iter() {
+                            param_record.insert(pname.clone(), Type::Var(*tv));
+                        }
+                        self.ctx
+                            .define_type(type_params_key, Type::Record(param_record));
+                    }
+                }
+                for case in summary.cases.iter() {
+                    let parents = self
+                        .variant_constructor_parents
+                        .entry(case.name.clone())
+                        .or_default();
+                    if !parents.iter().any(|p| p == type_name) {
+                        parents.push(type_name.clone());
+                    }
+                }
+            }
+        }
+        let bool_constructors = verum_common::List::from_iter([
+            InductiveConstructor::unit(verum_common::Text::from("true"), Type::Bool),
+            InductiveConstructor::unit(verum_common::Text::from("false"), Type::Bool),
+        ]);
+        self.ctx.register_inductive_type("Bool", bool_constructors);
+        let unit_constructors = verum_common::List::from_iter([InductiveConstructor::unit(
+            verum_common::Text::from("()"),
+            Type::Unit,
+        )]);
+        self.ctx.register_inductive_type("Unit", unit_constructors);
+    }
+
     pub(super) fn register_stdlib_constructors_from_metadata(
         &mut self,
         metadata: &crate::core_metadata::CoreMetadata,
@@ -333,15 +460,15 @@ impl TypeChecker {
     fn owned_primitive_constant(
         &mut self,
         owner: &crate::core_metadata::TypeDescriptor,
-        metadata: &crate::core_metadata::CoreMetadata,
+        metadata: &crate::core_metadata_index::CoreMetadataIndex,
         member: &str,
         leaf: &str,
     ) -> crate::Result<Option<TypeScheme>> {
-        let Some(sources) = metadata.inherent_implementations.get(&owner.name) else { return Ok(None) };
+        let Some(sources) = metadata.get_inherent_implementations(owner.name.as_str()) else { return Ok(None) };
         let mut found = None;
         for (position, source) in sources.iter().enumerate() {
             let path = verum_common::qualified_name::qualify_module_name(source.origin_module(), member);
-            let Some(fd) = metadata.functions.get(&path) else { continue };
+            let Some(fd) = metadata.get_function(path.as_str()) else { continue };
             let declaration = source.declaration().map_err(TypeError::Other)?;
             for item in &declaration.items {
                 let verum_ast::decl::ImplItemKind::Const { name, ty, .. } = &item.kind else { continue };
@@ -403,9 +530,9 @@ impl TypeChecker {
         if type_part.is_empty() {
             return None;
         }
-        let requested_type = metadata.types.get(&Text::from(head));
+        let requested_type = metadata.get_type(head);
         let is_carrier = requested_type.is_some()
-            || metadata.types.contains_key(&Text::from(type_part))
+            || metadata.contains_type(type_part)
             || verum_common::well_known_types::WellKnownType::from_name(type_part).is_some();
         if !is_carrier {
             return None;
@@ -417,8 +544,8 @@ impl TypeChecker {
         let primitive = requested_type.filter(|owner| !owner_is_qualified
             && owner.name.as_str() == head && Self::global_opaque_owner(owner)
             && Self::metadata_implementation_target(owner).primitive_name().is_some());
-        let Some(fd) = metadata.functions.get(&Text::from(qualified_name))
-            .or_else(|| metadata.functions.get(&bare))
+        let Some(fd) = metadata.get_function(qualified_name)
+            .or_else(|| metadata.get_function(bare.as_str()))
         else {
             return match self.owned_primitive_constant(primitive?, &metadata, qualified_name, method_part) {
                 Ok(scheme) => scheme,
@@ -492,32 +619,39 @@ impl TypeChecker {
         };
         let suffix = format!(".{}", name);
         let mut found: Option<usize> = None;
-        let bare = metadata.functions.get(&verum_common::Text::from(name));
-        let candidates = bare.into_iter().chain(
-            metadata
-                .functions
-                .iter()
-                .filter(|(k, _)| k.as_str().ends_with(suffix.as_str()))
-                .map(|(_, fd)| fd),
-        );
-        for fd in candidates {
-            if !fd.params.iter().any(|p| p.has_default) {
-                continue;
+        if let Some(defaulted) = metadata.defaulted_fns() {
+            for (k, required) in defaulted {
+                if k.as_str() == name || k.as_str().ends_with(suffix.as_str()) {
+                    found = Some(match found {
+                        Some(prev) => prev.min(*required),
+                        None => *required,
+                    });
+                }
             }
-            let required = fd
-                .params
-                .iter()
-                .filter(|p| p.name.as_str() != "self")
-                .take_while(|p| !p.has_default)
-                .count();
-            // Deterministic: OrderedMap iteration; the FIRST defaulted
-            // match wins. Multiple same-named fns with different
-            // default shapes keep the most permissive gate — codegen
-            // still injects per the RESOLVED callee.
-            found = Some(match found {
-                Some(prev) => prev.min(required),
-                None => required,
-            });
+        } else if let Some(in_mem) = metadata.as_in_memory() {
+            let bare = in_mem.functions.get(&verum_common::Text::from(name));
+            let candidates = bare.into_iter().chain(
+                in_mem
+                    .functions
+                    .iter()
+                    .filter(|(k, _)| k.as_str().ends_with(suffix.as_str()))
+                    .map(|(_, fd)| fd),
+            );
+            for fd in candidates {
+                if !fd.params.iter().any(|p| p.has_default) {
+                    continue;
+                }
+                let required = fd
+                    .params
+                    .iter()
+                    .filter(|p| p.name.as_str() != "self")
+                    .take_while(|p| !p.has_default)
+                    .count();
+                found = Some(match found {
+                    Some(prev) => prev.min(required),
+                    None => required,
+                });
+            }
         }
         if let Some(required) = found {
             self.function_required_params
@@ -651,16 +785,16 @@ impl TypeChecker {
     /// a return type need not be the method's owning type.
     pub(super) fn metadata_function_owner<'a>(
         fd: &crate::core_metadata::FunctionDescriptor,
-        metadata: &'a crate::core_metadata::CoreMetadata,
+        metadata: &'a crate::core_metadata_index::CoreMetadataIndex,
     ) -> Option<&'a crate::core_metadata::TypeDescriptor> {
         fd.parent_type.as_ref().and_then(|parent| {
             let module = fd.origin_module_path.as_ref()
                 .filter(|module| !module.is_empty()).unwrap_or(&fd.module_path);
             let key = verum_common::qualified_name::qualify_module_name(module, parent.as_str());
-            metadata.types.get(parent)
+            metadata.get_type(parent.as_str())
                 .filter(|descriptor| Self::metadata_declaring_key(descriptor) == *parent)
-                .or_else(|| metadata.types.get(&key))
-                .or_else(|| metadata.types.get(parent)
+                .or_else(|| metadata.get_type(key.as_str()))
+                .or_else(|| metadata.get_type(parent.as_str())
                     .filter(|descriptor| Self::metadata_declaring_key(descriptor) == key))
         })
     }
@@ -668,7 +802,7 @@ impl TypeChecker {
     pub(super) fn scheme_from_function_descriptor(
         &mut self,
         fd: &crate::core_metadata::FunctionDescriptor,
-        metadata: &crate::core_metadata::CoreMetadata,
+        metadata: &crate::core_metadata_index::CoreMetadataIndex,
     ) -> Option<crate::context::TypeScheme> {
         if let Some(owner) = Self::metadata_function_owner(fd, metadata) {
             let key = Self::metadata_declaring_key(owner);
@@ -684,7 +818,7 @@ impl TypeChecker {
                         Some(&**declaration) == fd.source_signature.as_ref()))
                     .cloned();
             }
-            if metadata.inherent_implementations.contains_key(&key) {
+            if metadata.has_inherent_implementations(key.as_str()) {
                 self.register_inherent_methods_from_metadata(&key, owner, metadata);
                 // The header belongs to the qualified source declaration.
                 // Primitive methods are registered on the language type itself.
@@ -743,7 +877,9 @@ impl TypeChecker {
             }
         }
         let Some(source) = &fd.source_signature else {
-            return Some(Self::legacy_scheme_from_function_descriptor(fd, metadata));
+            let scheme = Self::legacy_scheme_from_function_descriptor(fd, metadata);
+            self.ensure_aliases_in_type_loaded(&scheme.ty);
+            return Some(scheme);
         };
         let failure = |message| crate::TypeError::UniverseBinding { message, span: source.span };
         let result = (|| {
@@ -763,7 +899,10 @@ impl TypeChecker {
             self.scheme_from_source_function(source, owner.as_str())
         })();
         match result {
-            Ok(scheme) => Some(scheme),
+            Ok(scheme) => {
+                self.ensure_aliases_in_type_loaded(&scheme.ty);
+                Some(scheme)
+            }
             Err(error) => {
                 self.deferred_soundness_errors.push(error);
                 None
@@ -838,7 +977,7 @@ impl TypeChecker {
 
     fn legacy_scheme_from_function_descriptor(
         fd: &crate::core_metadata::FunctionDescriptor,
-        metadata: &crate::core_metadata::CoreMetadata,
+        metadata: &crate::core_metadata_index::CoreMetadataIndex,
     ) -> crate::context::TypeScheme {
         let owner = Self::metadata_function_owner(fd, metadata);
         // LITERAL-SIZED-ALIAS-COERCE-1 oracle: dump the RAW descriptor
@@ -1026,6 +1165,45 @@ impl TypeChecker {
     /// and matches the semantics of the source-driven Pass 6 in
     /// `core_pipeline::register_all_global_passes`, where every const
     /// in every loaded source AST is registered up-front.
+    pub(super) fn register_stdlib_consts_from_index(
+        &mut self,
+        index: &crate::core_metadata_index::CoreMetadataIndex,
+    ) {
+        if let Some(in_mem) = index.as_in_memory() {
+            self.register_stdlib_consts_from_metadata(in_mem);
+            return;
+        }
+        let Some(consts) = index.public_consts() else {
+            return;
+        };
+        for c in consts {
+            let owner = c
+                .origin_module_path
+                .as_ref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&c.module_path);
+            let const_type = crate::infer::helpers::parse_descriptor_type_in_owner(
+                c.return_type.as_str(),
+                owner.as_str(),
+                index,
+            );
+            let simple_name = c
+                .qualified_name
+                .as_str()
+                .rsplit_once('.')
+                .map(|(_, s)| s)
+                .unwrap_or_else(|| c.qualified_name.as_str());
+            self.ctx
+                .env
+                .insert_value(simple_name, TypeScheme::mono(const_type.clone()));
+            if c.qualified_name.as_str() != simple_name {
+                self.ctx
+                    .env
+                    .insert_value(c.qualified_name.as_str(), TypeScheme::mono(const_type));
+            }
+        }
+    }
+
     pub(super) fn register_stdlib_consts_from_metadata(
         &mut self,
         metadata: &crate::core_metadata::CoreMetadata,
@@ -1079,12 +1257,23 @@ impl TypeChecker {
     }
 
     /// Get the stdlib metadata (if loaded).
-    /// Stdlib metadata is always loaded for user code compilation.
+    /// For sharded `VRMETA2\0` indexes this materializes once on demand; prefer
+    /// [`core_metadata_index`](Self::core_metadata_index) on hot paths.
     pub fn core_metadata(&self) -> Option<&crate::core_metadata::CoreMetadata> {
-        match &self.core_metadata {
-            Maybe::Some(arc) => Some(arc.as_ref()),
-            Maybe::None => None,
-        }
+        self.core_metadata
+            .as_ref()?
+            .materialize_full_ref()
+            .ok()
+            .map(std::sync::Arc::as_ref)
+    }
+
+    /// Borrow the installed demand-loaded [`CoreMetadataIndex`] without
+    /// materializing unvisited shards.
+    #[inline]
+    pub fn core_metadata_index(
+        &self,
+    ) -> Option<&std::sync::Arc<crate::core_metadata_index::CoreMetadataIndex>> {
+        self.core_metadata.as_ref()
     }
 
     /// Set the stdlib module loader for lazy loading.
@@ -3028,7 +3217,7 @@ impl TypeChecker {
             return false;
         }
         let key = qualify_module_name(owner.as_str(), name.as_str());
-        metadata.functions.get(&key).is_some_and(|descriptor| {
+        metadata.get_function(key.as_str()).is_some_and(|descriptor| {
             let origin = descriptor.origin_module_path.as_ref().unwrap_or(&descriptor.module_path);
             descriptor.is_const
                 && descriptor.parent_type.is_none()
@@ -3545,7 +3734,12 @@ impl TypeChecker {
             if let Some(metadata) = self.core_metadata.clone() {
                 for bound in &bounds {
                     let key = self.path_to_string(&bound.protocol);
-                    if metadata.types.get(&key).is_some_and(|d| d.source_declaration.is_some()) {
+                    let has_source = if let Some(entry) = metadata.type_dir_entry(key.as_str()) {
+                        entry.has_source_decl
+                    } else {
+                        metadata.get_type(key.as_str()).is_some_and(|d| d.source_declaration.is_some())
+                    };
+                    if has_source {
                         self.register_stdlib_protocol_for_name(&key, &metadata);
                     }
                 }
@@ -10808,7 +11002,7 @@ impl TypeChecker {
                 }
             }
         } else if let Some(metadata) = &self.core_metadata
-            && let Some(descriptor) = metadata.types.get(&Text::from(type_name))
+            && let Some(descriptor) = metadata.get_type(type_name)
         {
             // Generic alias descriptors may retain named parameters without
             // a local parameter record. Their exact metadata entry is still

@@ -85,45 +85,57 @@ fn descriptor_site(function: &FunctionDescriptor) -> Option<Site> {
     ))
 }
 
+fn synchronous_definition_lookup<'a, M: crate::core_metadata_index::MetadataLookup>(
+    meta: &'a M,
+    name: &Text,
+) -> Option<&'a FunctionDescriptor> {
+    if let Some(direct) = meta.md_function(name.as_str()) {
+        return (direct.name == *name).then_some(direct);
+    }
+    let (prefix, member) = name.rsplit_once('.')?;
+    let (owner, receiver) = prefix.rsplit_once('.')?;
+    verum_vbc::types::TypeId::from_well_known_scalar_name(receiver)?;
+    let key: Text = format!("{receiver}.{member}").into();
+    let selected = meta.md_function(key.as_str())?;
+    (selected.name == *name
+        && selected.parent_type.as_deref() == Some(receiver)
+        && selected
+            .origin_module_path
+            .as_ref()
+            .unwrap_or(&selected.module_path)
+            .as_str()
+            == owner
+        && selected.source_signature.as_ref()?.name.name == member)
+        .then_some(selected)
+}
+
+pub(super) fn checked_synchronous_lookup<M: crate::core_metadata_index::MetadataLookup>(
+    meta: &M,
+    owner: &Text,
+    source: &FunctionDecl,
+) -> bool {
+    if !eligible(source) {
+        return false;
+    }
+    let key = site(owner, source.span);
+    let Some(body) = meta.md_synchronous_body(&key) else {
+        return false;
+    };
+    body.signature.as_ref() == Some(source)
+        && synchronous_definition_lookup(meta, &body.name).is_some_and(|f| {
+            f.name == body.name
+                && f.source_signature == body.signature
+                && descriptor_site(f).as_ref() == Some(&key)
+        })
+}
+
 impl CoreMetadata {
-    /// A scalar method has a global receiver key in the type table. Its
-    /// executable keeps the declaring module. Accept this one projection only
-    /// when the descriptor independently identifies that exact definition.
     fn synchronous_definition(&self, name: &Text) -> Option<&FunctionDescriptor> {
-        if let Some(direct) = self.functions.get(name) {
-            return (direct.name == *name).then_some(direct);
-        }
-        let (prefix, member) = name.rsplit_once('.')?;
-        let (owner, receiver) = prefix.rsplit_once('.')?;
-        verum_vbc::types::TypeId::from_well_known_scalar_name(receiver)?;
-        let key: Text = format!("{receiver}.{member}").into();
-        let selected = self.functions.get(&key)?;
-        (selected.name == *name
-            && selected.parent_type.as_deref() == Some(receiver)
-            && selected
-                .origin_module_path
-                .as_ref()
-                .unwrap_or(&selected.module_path)
-                .as_str()
-                == owner
-            && selected.source_signature.as_ref()?.name.name == member)
-            .then_some(selected)
+        synchronous_definition_lookup(self, name)
     }
 
     pub(crate) fn checked_synchronous(&self, owner: &Text, source: &FunctionDecl) -> bool {
-        if !eligible(source) {
-            return false;
-        }
-        let key = site(owner, source.span);
-        let Some(body) = self.synchronous_bodies.get(&key) else {
-            return false;
-        };
-        body.signature.as_ref() == Some(source)
-            && self.synchronous_definition(&body.name).is_some_and(|f| {
-                f.name == body.name
-                    && f.source_signature == body.signature
-                    && descriptor_site(f).as_ref() == Some(&key)
-            })
+        checked_synchronous_lookup(self, owner, source)
     }
 
     pub(super) fn validate_synchronous_bodies(&self) -> Result<(), Text> {
@@ -228,64 +240,62 @@ fn executable_body<'a>(
     Some((signature, body.into()))
 }
 
-impl CoreMetadata {
-    /// Explain a failed check only. Do not turn an absent witness or an
-    /// incomplete traversal into a positive fact about any callable.
-    pub(crate) fn unproved_callback_path(
-        &self,
-        owner: &Text,
-        signature: &FunctionDecl,
-    ) -> Option<Text> {
-        let loader = self.runtime_archive?;
-        let name = verum_common::qualified_name::qualify_module_name(owner, &signature.name.name);
-        let selected = self.synchronous_definition(&name)?;
-        if selected.source_signature.as_ref() != Some(signature)
-            || selected
-                .origin_module_path
-                .as_ref()
-                .unwrap_or(&selected.module_path)
-                != owner
-            || selected.parent_type.is_some()
-            || !eligible(signature)
-        {
-            return None;
-        }
+fn unproved_callback_path_impl<M: crate::core_metadata_index::MetadataLookup>(
+    meta: &M,
+    owner: &Text,
+    signature: &FunctionDecl,
+) -> Option<Text> {
+    let loader = meta.md_runtime_archive()?;
+    let name = verum_common::qualified_name::qualify_module_name(owner, &signature.name.name);
+    let selected = synchronous_definition_lookup(meta, &name)?;
+    if selected.source_signature.as_ref() != Some(signature)
+        || selected
+            .origin_module_path
+            .as_ref()
+            .unwrap_or(&selected.module_path)
+            != owner
+        || selected.parent_type.is_some()
+        || !eligible(signature)
+    {
+        return None;
+    }
 
-        // Inspect only the exact, direct dependencies of a rejected call.
-        // Bound the queue, distinct physical members and bytecode per body.
-        let mut members = Map::new();
-        let mut visited = Set::new();
-        let mut queue = List::from_single((name.clone(), name));
-        let mut index = 0;
-        while index < queue.len() {
-            let (key, chain) = queue[index].clone();
-            index += 1;
-            if !visited.insert(key.clone()) {
+    // Inspect only the exact, direct dependencies of a rejected call.
+    // Bound the queue, distinct physical members and bytecode per body.
+    let mut members = Map::new();
+    let mut visited = Set::new();
+    let mut queue = List::from_single((name.clone(), name));
+    let mut index = 0;
+    while index < queue.len() {
+        let (key, chain) = queue[index].clone();
+        index += 1;
+        if !visited.insert(key.clone()) {
+            continue;
+        }
+        let Some(d) = synchronous_definition_lookup(meta, &key) else {
+            continue;
+        };
+        let Some(source) = d.source_signature.as_ref() else {
+            continue;
+        };
+        if !eligible(source)
+            || d.is_async
+            || d.is_const
+            || checked_synchronous_lookup(
+                meta,
+                d.origin_module_path.as_ref().unwrap_or(&d.module_path),
+                source,
+            )
+        {
+            continue;
+        }
+        if !members.contains_key(&d.module_path) {
+            if members.len() >= 4 {
                 continue;
             }
-            let Some(d) = self.synchronous_definition(&key) else {
-                continue;
-            };
-            let Some(source) = d.source_signature.as_ref() else {
-                continue;
-            };
-            if !eligible(source)
-                || d.is_async
-                || d.is_const
-                || self.checked_synchronous(
-                    d.origin_module_path.as_ref().unwrap_or(&d.module_path),
-                    source,
-                )
-            {
-                continue;
-            }
-            if !members.contains_key(&d.module_path) {
-                if members.len() >= 4 {
-                    continue;
-                }
-                let member = self.paired_member(loader, &d.module_path)?;
-                members.insert(d.module_path.clone(), member);
-            }
+            let member = meta.md_paired_member(loader, &d.module_path)?;
+            members.insert(d.module_path.clone(), member);
+        }
             let module = members.get(&d.module_path)?;
             let mut matching = module
                 .functions
@@ -333,8 +343,7 @@ impl CoreMetadata {
                 };
                 let next = Text::from(name);
                 if !visited.contains(&next)
-                    && self
-                        .synchronous_definition(&next)
+                    && synchronous_definition_lookup(meta, &next)
                         .is_some_and(|d| d.params.len() == arity)
                 {
                     queue.push((next, format!("{chain} -> {name}").into()));
@@ -342,6 +351,31 @@ impl CoreMetadata {
             }
         }
         None
+}
+
+impl CoreMetadata {
+    /// Explain a failed check only. Do not turn an absent witness or an
+    /// incomplete traversal into a positive fact about any callable.
+    pub(crate) fn unproved_callback_path(
+        &self,
+        owner: &Text,
+        signature: &FunctionDecl,
+    ) -> Option<Text> {
+        unproved_callback_path_impl(self, owner, signature)
+    }
+}
+
+impl crate::core_metadata_index::CoreMetadataIndex {
+    pub(crate) fn checked_synchronous(&self, owner: &Text, source: &FunctionDecl) -> bool {
+        checked_synchronous_lookup(self, owner, source)
+    }
+
+    pub(crate) fn unproved_callback_path(
+        &self,
+        owner: &Text,
+        signature: &FunctionDecl,
+    ) -> Option<Text> {
+        unproved_callback_path_impl(self, owner, signature)
     }
 }
 

@@ -86,8 +86,8 @@ fn definition<'a>(
     ))
 }
 
-fn call_target<'a>(
-    metadata: &'a CoreMetadata,
+fn call_target<'a, M: crate::core_metadata_index::MetadataLookup>(
+    metadata: &'a M,
     module: &VbcModule,
     id: u32,
 ) -> Option<&'a FunctionDescriptor> {
@@ -111,7 +111,7 @@ fn call_target<'a>(
         }
         module.get_string(f.name)?
     };
-    let selected = metadata.functions.get(&Text::from(target))?;
+    let selected = metadata.md_function(target)?;
     (selected.name.as_str() == target
         && (by_name_edge(id) || selected.module_path.as_str() == module.name.as_str()))
     .then_some(selected)
@@ -225,51 +225,50 @@ fn sum_tags(module: &VbcModule, base: verum_vbc::TypeId, result: &Text) -> Optio
     Some((unit.tag, item.tag))
 }
 
-impl CoreMetadata {
-    pub(crate) fn synchronous_scalar_sum(
-        &self,
-        owner: &Text,
-        source: &FunctionDecl,
-        input: TypeRef,
-        result: &Text,
-        output: TypeRef,
-    ) -> Option<()> {
-        use Instruction::*;
-        if !eligible(source)
-            || source.generics.len() != 1
-            || source.params.len() != 1
-            || !matches!(
-                (&input, &output),
-                (TypeRef::Concrete(_), TypeRef::Concrete(_))
-            )
-            || !drop_plan::has_trivial_cleanup(&input)
-            || !drop_plan::has_trivial_cleanup(&output)
-        {
-            return None;
-        }
-        let (NumericRepresentation::Integer { .. }, _) =
-            scalar_bitcast_with(&input, &output, |_| None).ok()??
-        else {
-            return None;
-        };
-        let name = verum_common::qualified_name::qualify_module_name(owner, &source.name.name);
-        let selected = self.functions.get(&name)?;
-        let declared = self.types.get(result)?;
-        if selected.name != name
-            || selected.source_signature.as_ref() != Some(source)
-            || selected
-                .origin_module_path
-                .as_ref()
-                .unwrap_or(&selected.module_path)
-                != owner
-            || nominal_declaring_key(declared) != *result
-            || !matches!(declared.kind, TypeDescriptorKind::Variant { .. })
-            || declared.generic_params.len() != 1
-        {
-            return None;
-        }
-        let loader = self.runtime_archive?;
-        let module = self.paired_member(loader, &selected.module_path)?;
+fn synchronous_scalar_sum_impl<M: crate::core_metadata_index::MetadataLookup>(
+    meta: &M,
+    owner: &Text,
+    source: &FunctionDecl,
+    input: TypeRef,
+    result: &Text,
+    output: TypeRef,
+) -> Option<()> {
+    use Instruction::*;
+    if !eligible(source)
+        || source.generics.len() != 1
+        || source.params.len() != 1
+        || !matches!(
+            (&input, &output),
+            (TypeRef::Concrete(_), TypeRef::Concrete(_))
+        )
+        || !drop_plan::has_trivial_cleanup(&input)
+        || !drop_plan::has_trivial_cleanup(&output)
+    {
+        return None;
+    }
+    let (NumericRepresentation::Integer { .. }, _) =
+        scalar_bitcast_with(&input, &output, |_| None).ok()??
+    else {
+        return None;
+    };
+    let name = verum_common::qualified_name::qualify_module_name(owner, &source.name.name);
+    let selected = meta.md_function(name.as_str())?;
+    let declared = meta.md_type(result.as_str())?;
+    if selected.name != name
+        || selected.source_signature.as_ref() != Some(source)
+        || selected
+            .origin_module_path
+            .as_ref()
+            .unwrap_or(&selected.module_path)
+            != owner
+        || nominal_declaring_key(declared) != *result
+        || !matches!(declared.kind, TypeDescriptorKind::Variant { .. })
+        || declared.generic_params.len() != 1
+    {
+        return None;
+    }
+    let loader = meta.md_runtime_archive()?;
+    let module = meta.md_paired_member(loader, &selected.module_path)?;
         let (f, bytes) = definition(&module, selected)?;
         let [type_arg] = f.type_params.as_slice() else {
             return None;
@@ -362,19 +361,19 @@ impl CoreMetadata {
                 Call { dst, func_id, args }
                     if !forked && args.count == 1 && get(args.start)? == Value::Scalar =>
                 {
-                    let callee = call_target(self, &module, *func_id)?;
+                    let callee = call_target(meta, &module, *func_id)?;
                     let owner = callee
                         .origin_module_path
                         .as_ref()
                         .unwrap_or(&callee.module_path);
-                    if !self.checked_synchronous(owner, callee.source_signature.as_ref()?) {
+                    if !super::checked_synchronous_lookup(meta, owner, callee.source_signature.as_ref()?) {
                         return None;
                     }
                     let external;
                     let member = if callee.module_path == selected.module_path {
                         &module
                     } else {
-                        external = self.paired_member(loader, &callee.module_path)?;
+                        external = meta.md_paired_member(loader, &callee.module_path)?;
                         &external
                     };
                     let (reader, _) = definition(member, callee)?;
@@ -403,8 +402,8 @@ impl CoreMetadata {
                     && get(args.start)? == Value::Scalar
                     && type_args.as_slice() == [input.clone(), param.clone()] =>
                 {
-                    let callee = call_target(self, &module, *func_id)?;
-                    transfer(&self.paired_member(loader, &callee.module_path)?, callee)?;
+                    let callee = call_target(meta, &module, *func_id)?;
+                    transfer(&meta.md_paired_member(loader, &callee.module_path)?, callee)?;
                     converted = true;
                     (*dst, Value::Payload)
                 }
@@ -458,5 +457,30 @@ impl CoreMetadata {
             }
             registers[usize::from(dst.0)] = value;
         }
+}
+
+impl CoreMetadata {
+    pub(crate) fn synchronous_scalar_sum(
+        &self,
+        owner: &Text,
+        source: &FunctionDecl,
+        input: TypeRef,
+        result: &Text,
+        output: TypeRef,
+    ) -> Option<()> {
+        synchronous_scalar_sum_impl(self, owner, source, input, result, output)
+    }
+}
+
+impl crate::core_metadata_index::CoreMetadataIndex {
+    pub(crate) fn synchronous_scalar_sum(
+        &self,
+        owner: &Text,
+        source: &FunctionDecl,
+        input: TypeRef,
+        result: &Text,
+        output: TypeRef,
+    ) -> Option<()> {
+        synchronous_scalar_sum_impl(self, owner, source, input, result, output)
     }
 }

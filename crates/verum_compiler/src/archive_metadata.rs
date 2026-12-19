@@ -588,10 +588,10 @@ pub fn archive_to_core_metadata(archive: &VbcArchive) -> Result<CoreMetadata, Te
         // from VBCA 1.2. The build verifies both artifacts against one
         // receipt. Replay just those tables, then validate the declarations
         // decoded from this archive.
-        let published = crate::embedded_stdlib_metadata::get_runtime_metadata()
+        let published = crate::embedded_stdlib_metadata::get_runtime_metadata_index()
             .ok_or_else(|| Text::from("embedded archive lacks verified stdlib metadata"))?;
-        meta.module_reexports = published.module_reexports.clone();
-        meta.count_constants = published.count_constants.clone();
+        meta.module_reexports = published.module_reexports().clone();
+        meta.count_constants = published.count_constants().clone();
     }
     validate_core_metadata_implementations(meta)
 }

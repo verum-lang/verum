@@ -5029,8 +5029,9 @@ impl TypeChecker {
         if let Some(owner) = role.canonical_archive_modules().first() {
             let key = Self::source_type_declaration_key(owner, role.as_str());
             let in_source = self.registered_type_declaration(owner, role.as_str()).is_some();
-            let in_archive = self.core_metadata.as_ref().and_then(|metadata| metadata.types.get(&key))
-                .is_some_and(|descriptor| Self::metadata_declaring_key(descriptor) == key);
+            let in_archive = self.core_metadata.as_ref()
+                .and_then(|metadata| metadata.nominal_declaring_key_for(key.as_str()))
+                .is_some_and(|decl_key| decl_key == key);
             if in_source || in_archive {
                 return Ok(InferResult::new(Type::Named { path: Self::text_to_path(&key), args }));
             }
@@ -8522,7 +8523,7 @@ impl TypeChecker {
         // signature or a failed synthetic mount.
         let qualified: Text = segments.join(".").into();
         if let Some(metadata) = self.core_metadata.clone()
-            && let Some(descriptor) = metadata.functions.get(&qualified)
+            && let Some(descriptor) = metadata.get_function(qualified.as_str())
             && descriptor.parent_type.is_none()
         {
             if !descriptor.is_public && descriptor.module_path != self.current_module_path {
@@ -8666,8 +8667,8 @@ impl TypeChecker {
             let public_declaration = self
                 .core_metadata
                 .as_ref()
-                .and_then(|metadata| metadata.types.get(&key))
-                .is_some_and(|descriptor| descriptor.is_public);
+                .and_then(|metadata| metadata.type_is_public(key.as_str()))
+                .unwrap_or(false);
             if !public_declaration {
                 return None;
             }

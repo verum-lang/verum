@@ -1203,7 +1203,7 @@ impl TypeChecker {
         let name = scheme.archived_constructor.as_ref()?;
         let (owner, signature) = scheme.callable_source.as_ref()?;
         let metadata = self.core_metadata.as_deref()?;
-        let decl = metadata.functions.get(name)?;
+        let decl = metadata.get_function(name.as_str())?;
         let Type::Function { params, return_type, contexts, .. } = target else { return None };
         let (parent, args) = self.conversion_nominal_head(return_type)?;
         if !scheme.declared_inherent || scheme.returned_value.is_some() || signature.body.is_some()
@@ -1793,7 +1793,7 @@ impl TypeChecker {
             }
             let meta = self.core_metadata.as_deref()?;
             let name = verum_common::qualified_name::qualify_module_name(owner, &function.name.name);
-            let decl = meta.functions.get(&name)?;
+            let decl = meta.get_function(name.as_str())?;
             if decl.name != name || decl.origin_module_path.as_ref().unwrap_or(&decl.module_path) != owner
                 || decl.source_signature.as_ref() != Some(function) {
                 return None;

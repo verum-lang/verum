@@ -94,14 +94,14 @@ impl TypeChecker {
         let Some((decl_owner, leaf)) = qualified.rsplit_once('.') else { return false };
         let decl_owner_text = Text::from(decl_owner);
         let leaf_text = Text::from(leaf);
-        if let Some(desc) = metadata.types.get(qualified)
+        if let Some(desc) = metadata.get_type(qualified.as_str())
             && Self::metadata_declaring_key(desc) == *qualified
         {
             let is_context_protocol = matches!(
                 desc.source_declaration.as_ref().map(|d| &d.body),
                 Some(verum_ast::TypeDeclBody::Protocol(body)) if body.is_context
             );
-            let is_context_decl = metadata.declared_context_owners.contains(qualified);
+            let is_context_decl = metadata.declared_context_owners().contains(qualified);
             if is_context_protocol || is_context_decl {
                 return self
                     .check_archived_type_visibility(desc, &decl_owner_text, &leaf_text, Span::dummy())
@@ -109,10 +109,10 @@ impl TypeChecker {
             }
         }
         if metadata
-            .context_declaring_modules
+            .context_declaring_modules()
             .get(&leaf_text)
             .is_some_and(|owner| owner.as_str() == decl_owner)
-            && let Some(decl) = metadata.context_decl_nodes.get(&leaf_text)
+            && let Some(decl) = metadata.context_decl_nodes().get(&leaf_text)
         {
             return self
                 .check_declared_member_visibility(
@@ -147,8 +147,7 @@ impl TypeChecker {
             return Some(local);
         }
         if let Some(binding) = metadata
-            .declaration_context_bindings
-            .get(owner)
+            .get_declaration_context_bindings(owner.as_str())
             .and_then(|bindings| bindings.get(name))
         {
             return binding
@@ -156,8 +155,7 @@ impl TypeChecker {
                 .and_then(|target| self.metadata_canonical_context(target));
         }
         if let Some(binding) = metadata
-            .declaration_type_bindings
-            .get(owner)
+            .get_declaration_type_bindings(owner.as_str())
             .and_then(|bindings| bindings.get(name))
         {
             return binding

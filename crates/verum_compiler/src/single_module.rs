@@ -72,8 +72,8 @@ pub(crate) fn compile_unit_with_stdlib(
     // even after the pipeline leg was fixed. The embedded metadata sidecar
     // carries the archive's re-export record (T0244 true-name triples). Runs
     // after the archive apply so a module's own decls still win.
-    if let Some(metadata) = crate::embedded_stdlib_metadata::get_runtime_metadata() {
-        crate::pipeline::vbc_codegen::seed_reexport_type_aliases(&mut codegen, &metadata);
+    if let Some(metadata) = crate::embedded_stdlib_metadata::get_runtime_metadata_index() {
+        crate::pipeline::vbc_codegen::seed_reexport_type_aliases_from_index(&mut codegen, &metadata);
     }
 
     // **Protocol-default-method AST seed** (closes #29 user-side tail).

@@ -17,6 +17,8 @@ debug-output = []
 
 [dependencies]
 bincode = { workspace = true }
+blake3 = { workspace = true }
+zstd = "0.13"
 verum_ast = { workspace = true }
 verum_common = { workspace = true }
 verum_kernel = { workspace = true }
