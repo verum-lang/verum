@@ -368,7 +368,34 @@ impl DocumentState {
         Self::with_source_mode(text, version, file_id, Default::default())
     }
 
-    pub fn with_source_mode(text: String, version: i32, file_id: FileId, source_mode: verum_common::source_mode::SourceMode) -> Self {
+    pub fn with_source_mode(
+        text: String,
+        version: i32,
+        file_id: FileId,
+        source_mode: verum_common::source_mode::SourceMode,
+    ) -> Self {
+        Self::with_source_mode_checked(text, version, file_id, source_mode, true)
+    }
+
+    /// Create a document state that parses and builds its symbol table without
+    /// running the standalone type checker — used when project-level refresh
+    /// runs immediately afterwards (T5584 / M4A Stage 4).
+    pub(crate) fn with_source_mode_parsed_only(
+        text: String,
+        version: i32,
+        file_id: FileId,
+        source_mode: verum_common::source_mode::SourceMode,
+    ) -> Self {
+        Self::with_source_mode_checked(text, version, file_id, source_mode, false)
+    }
+
+    fn with_source_mode_checked(
+        text: String,
+        version: i32,
+        file_id: FileId,
+        source_mode: verum_common::source_mode::SourceMode,
+        run_typecheck: bool,
+    ) -> Self {
         let mut state = Self {
             source_mode,
             analysis_revision: None,
@@ -390,7 +417,7 @@ impl DocumentState {
             last_type_check_us: 0,
             project_check_count: 0,
         };
-        state.reparse();
+        state.reparse_with_check(run_typecheck);
         state
     }
 
@@ -426,6 +453,23 @@ impl DocumentState {
         changes: Vec<TextDocumentContentChangeEvent>,
         version: i32,
     ) -> Result<(), DocumentUpdateError> {
+        self.try_apply_changes_with_check(changes, version, true)
+    }
+
+    pub(crate) fn try_apply_changes_deferred(
+        &mut self,
+        changes: Vec<TextDocumentContentChangeEvent>,
+        version: i32,
+    ) -> Result<(), DocumentUpdateError> {
+        self.try_apply_changes_with_check(changes, version, false)
+    }
+
+    fn try_apply_changes_with_check(
+        &mut self,
+        changes: Vec<TextDocumentContentChangeEvent>,
+        version: i32,
+        run_typecheck: bool,
+    ) -> Result<(), DocumentUpdateError> {
         if version <= self.version {
             return Err(DocumentUpdateError::StaleVersion {
                 current: self.version,
@@ -456,7 +500,7 @@ impl DocumentState {
         }
         self.text = text;
         self.version = version;
-        self.reparse();
+        self.reparse_with_check(run_typecheck);
         Ok(())
     }
 
@@ -467,7 +511,12 @@ impl DocumentState {
     }
 
     /// Reparse the document and update diagnostics
+    #[allow(dead_code)]
     fn reparse(&mut self) {
+        self.reparse_with_check(true);
+    }
+
+    fn reparse_with_check(&mut self, run_typecheck: bool) {
         self.analysis_revision = None;
         self.library_metadata = None;
         self.project_bindings.clear();
@@ -493,10 +542,15 @@ impl DocumentState {
                 // Build symbol table from AST
                 self.build_symbol_table(&module);
 
-                // Perform type checking
-                let type_check_started = std::time::Instant::now();
-                self.run_type_checker(&module);
-                self.last_type_check_us = type_check_started.elapsed().as_micros() as u64;
+                // Perform standalone type checking only when project refresh will
+                // not immediately supersede it (T5584 / M4A Stage 4).
+                if run_typecheck {
+                    let type_check_started = std::time::Instant::now();
+                    self.run_type_checker(&module);
+                    self.last_type_check_us = type_check_started.elapsed().as_micros() as u64;
+                } else {
+                    self.last_type_check_us = 0;
+                }
             }
             Err(parse_errors) => {
                 // Parsing failed
@@ -2564,6 +2618,19 @@ impl DocumentStore {
         file_id
     }
 
+    pub(crate) fn open_with_source_mode_deferred(
+        &self,
+        uri: Url,
+        text: String,
+        version: i32,
+        source_mode: verum_common::source_mode::SourceMode,
+    ) -> FileId {
+        let file_id = self.get_file_id(&uri);
+        let state = DocumentState::with_source_mode_parsed_only(text, version, file_id, source_mode);
+        self.documents.insert(uri, RwLock::new(state));
+        file_id
+    }
+
     /// Close a document
     pub fn close(&self, uri: &Url) {
         self.documents.remove(uri);
@@ -2630,6 +2697,19 @@ impl DocumentStore {
             .get(uri)
             .ok_or(DocumentUpdateError::NotOpen)?;
         entry.write().try_apply_changes(changes, version)
+    }
+
+    pub(crate) fn try_apply_changes_deferred(
+        &self,
+        uri: &Url,
+        changes: Vec<TextDocumentContentChangeEvent>,
+        version: i32,
+    ) -> Result<(), DocumentUpdateError> {
+        let entry = self
+            .documents
+            .get(uri)
+            .ok_or(DocumentUpdateError::NotOpen)?;
+        entry.write().try_apply_changes_deferred(changes, version)
     }
 
     pub fn diagnostic_snapshot(&self, uri: &Url) -> Option<DiagnosticSnapshot> {

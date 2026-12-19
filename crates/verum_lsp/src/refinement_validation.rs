@@ -398,7 +398,7 @@ impl RefinementValidator {
         Self {
             cache: ValidationCache::new(1000, Duration::from_secs(300)),
             config: parking_lot::RwLock::new(ValidatorConfig::default()),
-            smt: crate::smt_worker::SmtWorkerHandle::spawn(),
+            smt: crate::smt_worker::SmtWorkerHandle::lazy(),
         }
     }
 

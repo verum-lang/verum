@@ -727,7 +727,11 @@ impl Backend {
         // restored on return, cancellation, or unwind.
         let src = params.source.expect("transient branch requires source");
         let file_id = self.documents.get_file_id(&uri);
-        let transient = DocumentState::with_source_mode(src, 1, file_id, requested_mode);
+        let transient = if self.uri_in_active_project(&uri) {
+            DocumentState::with_source_mode_parsed_only(src, 1, file_id, requested_mode)
+        } else {
+            DocumentState::with_source_mode(src, 1, file_id, requested_mode)
+        };
         let _restore = TransientDocumentRestoreGuard::install(&self.documents, uri.clone(), transient);
         self.refresh_project_checked()?;
         let snapshot = self

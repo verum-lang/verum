@@ -34,6 +34,7 @@
 //! thread — a single Z3 context is enough for an interactive LSP workload,
 //! and a single worker keeps ordering deterministic.
 
+use std::sync::{Arc, OnceLock};
 use std::sync::mpsc::{self, SyncSender};
 use std::thread;
 use std::time::Duration;
@@ -154,10 +155,24 @@ enum SmtRequest {
 /// rather than growing memory.
 #[derive(Clone)]
 pub struct SmtWorkerHandle {
-    tx: SyncSender<SmtRequest>,
+    tx: Arc<OnceLock<SyncSender<SmtRequest>>>,
 }
 
 impl SmtWorkerHandle {
+    /// Create a lazy worker handle that spawns the background verification
+    /// thread on the first refinement check rather than on server startup
+    /// (T5584 / M4A Stage 3).
+    pub fn lazy() -> Self {
+        Self {
+            tx: Arc::new(OnceLock::new()),
+        }
+    }
+
+    /// True once the background verification worker thread has been spawned.
+    pub fn is_spawned(&self) -> bool {
+        self.tx.get().is_some()
+    }
+
     /// Spawn a dedicated OS thread that owns a `RefinementVerifier` and
     /// services `SmtRequest`s from the returned handle.
     ///
@@ -166,23 +181,31 @@ impl SmtWorkerHandle {
     /// the worker loop itself swallows verifier panics and returns
     /// [`SmtCheckResult::Unknown`] so a bad goal can't topple the server.
     pub fn spawn() -> Self {
-        // Bound of 32: enough to absorb a burst of saves across a
-        // workspace without letting an unresponsive solver queue up
-        // unbounded work.
-        let (tx, rx) = mpsc::sync_channel::<SmtRequest>(32);
-
-        thread::Builder::new()
-            .name("verum-smt-worker".into())
-            .spawn(move || worker_loop(rx))
-            .expect("failed to spawn verum-smt-worker");
-
-        Self { tx }
+        let handle = Self::lazy();
+        let _ = handle.sender();
+        handle
     }
 
-    /// Run an SMT refinement check against the worker.
+    fn sender(&self) -> &SyncSender<SmtRequest> {
+        self.tx.get_or_init(|| {
+            // Bound of 32: enough to absorb a burst of saves across a
+            // workspace without letting an unresponsive verifier queue up
+            // unbounded work.
+            let (tx, rx) = mpsc::sync_channel::<SmtRequest>(32);
+
+            thread::Builder::new()
+                .name("verum-smt-worker".into())
+                .spawn(move || worker_loop(rx))
+                .expect("failed to spawn verum-smt-worker");
+
+            tx
+        })
+    }
+
+    /// Run a refinement verification check against the worker.
     ///
     /// Returns [`SmtCheckResult::Unknown`] when the worker is gone
-    /// (shutdown, panic) — the LSP server stays alive even if SMT dies.
+    /// (shutdown, panic) — the LSP server stays alive even if verification dies.
     pub async fn verify_refinement(
         &self,
         ty: Type,
@@ -196,8 +219,8 @@ impl SmtWorkerHandle {
             mode,
             reply,
         };
-        if self.tx.send(request).is_err() {
-            tracing::warn!("SMT worker disappeared — returning Unknown");
+        if self.sender().send(request).is_err() {
+            tracing::warn!("verification worker disappeared — returning Unknown");
             return SmtCheckResult::Unknown;
         }
         match wait.await {
@@ -295,8 +318,19 @@ mod tests {
     /// block before reading the channel.
     #[test]
     fn spawn_without_requests_is_fine() {
-        let _h = SmtWorkerHandle::spawn();
+        let h = SmtWorkerHandle::spawn();
+        assert!(h.is_spawned());
         // Drop the handle — the channel closes, the worker loop exits.
+    }
+
+    /// Lazy handle creation must not spawn any background thread until a
+    /// verification request is actually issued (T5584 / M4A Stage 3).
+    #[test]
+    fn lazy_handle_defers_thread_spawn() {
+        let h = SmtWorkerHandle::lazy();
+        assert!(!h.is_spawned());
+        let cloned = h.clone();
+        assert!(!cloned.is_spawned());
     }
 
     /// Drift-pin: `SmtCheckResultKind` is the discriminator

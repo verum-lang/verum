@@ -107,8 +107,28 @@ impl Backend {
         self.project.lock().set_analysis_control(control);
     }
 
+    pub(crate) fn uri_in_active_project(&self, uri: &Url) -> bool {
+        let guard = self.project.lock();
+        let Some(root) = guard.root() else {
+            return false;
+        };
+        let Ok(path) = uri.to_file_path() else {
+            return false;
+        };
+        if path.starts_with(root) {
+            return true;
+        }
+        path.canonicalize()
+            .ok()
+            .zip(root.canonicalize().ok())
+            .is_some_and(|(p, r)| p.starts_with(r))
+    }
+
     pub(crate) fn refresh_project(&self) {
-        let _ = self.refresh_project_checked();
+        let result = self.project.lock().refresh(&self.documents);
+        if let Err(error) = result {
+            self.invalidate_project_documents(&error);
+        }
     }
 
     /// Refresh project analysis while preserving the warm `ProjectContext`
@@ -125,32 +145,36 @@ impl Backend {
             {
                 return Err(tower_lsp::jsonrpc::Error::request_cancelled());
             }
-            self.project.lock().invalidate(&error.to_string());
-            let uris = self
-                .documents
-                .flat_collect_from_documents(|uri, _| vec![uri.clone()]);
-            for uri in uris {
-                self.documents.with_document_mut(&uri, |doc| {
-                    doc.analysis_revision = None;
-                    doc.library_metadata = None;
-                    doc.project_bindings.clear();
-                    doc.mount_resolutions.clear();
-                    doc.type_info.clear();
-                    doc.expr_types.clear();
-                    doc.local_bindings.clear();
-                    for symbol in doc.symbols.values_mut() {
-                        symbol.ty = None;
-                    }
-                    doc.diagnostics =
-                        verum_common::List::from_iter([verum_diagnostics::DiagnosticBuilder::new(
-                            verum_diagnostics::Severity::Error,
-                        )
-                        .message(format!("Project analysis unavailable: {error}"))
-                        .build()]);
-                });
-            }
+            self.invalidate_project_documents(&error);
         }
         Ok(())
+    }
+
+    fn invalidate_project_documents(&self, error: &anyhow::Error) {
+        self.project.lock().invalidate(&error.to_string());
+        let uris = self
+            .documents
+            .flat_collect_from_documents(|uri, _| vec![uri.clone()]);
+        for uri in uris {
+            self.documents.with_document_mut(&uri, |doc| {
+                doc.analysis_revision = None;
+                doc.library_metadata = None;
+                doc.project_bindings.clear();
+                doc.mount_resolutions.clear();
+                doc.type_info.clear();
+                doc.expr_types.clear();
+                doc.local_bindings.clear();
+                for symbol in doc.symbols.values_mut() {
+                    symbol.ty = None;
+                }
+                doc.diagnostics =
+                    verum_common::List::from_iter([verum_diagnostics::DiagnosticBuilder::new(
+                        verum_diagnostics::Severity::Error,
+                    )
+                    .message(format!("Project analysis unavailable: {error}"))
+                    .build()]);
+            });
+        }
     }
 
     /// Rebuild the dependency projection under the project gate. Return old
@@ -592,14 +616,26 @@ impl LanguageServer for Backend {
     async fn did_open(&self, params: DidOpenTextDocumentParams) {
         let _project_guard = self.project_gate.lock().await;
         tracing::debug!("Document opened: {}", params.text_document.uri);
+        let in_project = self.uri_in_active_project(&params.text_document.uri);
         let gate = self.document_gate(&params.text_document.uri);
         let guard = gate.lock().await;
-        self.documents.open_with_source_mode(
-            params.text_document.uri.clone(),
-            params.text_document.text,
-            params.text_document.version,
-            verum_common::source_mode::SourceMode::from_language_id(&params.text_document.language_id),
-        );
+        let source_mode =
+            verum_common::source_mode::SourceMode::from_language_id(&params.text_document.language_id);
+        if in_project {
+            self.documents.open_with_source_mode_deferred(
+                params.text_document.uri.clone(),
+                params.text_document.text,
+                params.text_document.version,
+                source_mode,
+            );
+        } else {
+            self.documents.open_with_source_mode(
+                params.text_document.uri.clone(),
+                params.text_document.text,
+                params.text_document.version,
+                source_mode,
+            );
+        }
 
         // Index document in workspace index
         self.index_document_in_workspace(&params.text_document.uri);
@@ -611,13 +647,23 @@ impl LanguageServer for Backend {
     async fn did_change(&self, params: DidChangeTextDocumentParams) {
         let _project_guard = self.project_gate.lock().await;
         tracing::debug!("Document changed: {}", params.text_document.uri);
+        let in_project = self.uri_in_active_project(&params.text_document.uri);
         let gate = self.document_gate(&params.text_document.uri);
         let guard = gate.lock().await;
-        if let Err(error) = self.documents.try_apply_changes(
-            &params.text_document.uri,
-            params.content_changes,
-            params.text_document.version,
-        ) {
+        let apply_result = if in_project {
+            self.documents.try_apply_changes_deferred(
+                &params.text_document.uri,
+                params.content_changes,
+                params.text_document.version,
+            )
+        } else {
+            self.documents.try_apply_changes(
+                &params.text_document.uri,
+                params.content_changes,
+                params.text_document.version,
+            )
+        };
+        if let Err(error) = apply_result {
             tracing::warn!(%error, uri = %params.text_document.uri, "Refused document change");
             return;
         }
