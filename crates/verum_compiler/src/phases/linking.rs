@@ -2024,7 +2024,7 @@ impl FinalLinker {
                     }
                 }
 
-                linker = linker.arg("-z").arg("stacksize=16777216");
+                linker = linker.arg("-z").arg("stack-size=16777216");
 
                 if self.config.strip {
                     linker = linker.arg("-s");

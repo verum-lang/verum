@@ -1792,128 +1792,38 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
         }
 
         // Phase 3.7: Set internal linkage on all defined functions except
-        // verum_main — Internal DECLARATIONS (no body) are invalid LLVM IR,
-        // so only functions with bodies are demoted below. Only verum_main
-        // needs External linkage (called by the C runtime entry point). All
-        // other functions are module-internal and can be removed by
-        // GlobalDCE if unreferenced.
+        // entry/ABI roots — Internal DECLARATIONS (no body) are invalid LLVM
+        // IR, so only functions with bodies are demoted below. All runtime
+        // helpers live inside this single module (no external C .o exists),
+        // so executable builds (`entry_index.is_some()`) demote unused runtime
+        // helpers to Internal so `globaldce` strips them before `default<O2>`
+        // and prevents dead platform helpers from retaining undefined symbols
+        // on freestanding cross-links.
         {
+            let is_executable = entry_index.is_some();
             let mut func = self.module.get_first_function();
             while let Some(f) = func {
                 let next = f.get_next_function();
                 let name = f.get_name().to_string_lossy();
-                // Set Internal linkage for globaldce, except:
-                // - verum_main/main: entry points
-                // - Functions called from C .o: need External linkage for linker
-                let keep_external = name == "verum_main" || name == "main"
-                    || name == "_start" || name == "mainCRTStartup"
-                    || name == "memset" || name == "memcpy" || name == "memmove"
-                    || name == "verum_process_wait"
-                    || name == "verum_fd_read_all"
-                    || name == "verum_fd_close"
-                    || name == "verum_file_open"
-                    || name == "verum_file_close"
-                    || name == "verum_file_exists"
-                    || name == "verum_file_delete"
-                    || name == "verum_file_read_text"
-                    || name == "verum_file_write_text"
-                    || name == "verum_file_read_all"
-                    || name == "verum_file_write_all"
-                    || name == "verum_file_append_all"
-                    || name == "verum_tcp_connect"
-                    || name == "verum_tcp_listen"
-                    || name == "verum_tcp_accept"
-                    || name == "verum_tcp_send_text"
-                    || name == "verum_tcp_recv_text"
-                    || name == "verum_tcp_close"
-                    || name == "verum_udp_bind"
-                    || name == "verum_udp_send_text"
-                    || name == "verum_udp_recv_text"
-                    || name == "verum_udp_close"
-                    || name == "verum_time_monotonic_nanos"
-                    || name == "verum_time_sleep_nanos"
-                    || name == "verum_sleep_ms"
-                    || name == "verum_time_now_ms"
-                    || name == "verum_alloc"
-                    || name == "verum_alloc_zeroed"
-                    || name == "verum_dealloc"
-                    || name == "verum_os_alloc"
-                    || name == "verum_os_free"
-                    || name == "verum_os_write"
-                    || name == "verum_os_exit"
-                    // verum_store_args, get_argc, get_argv, runtime_init/cleanup,
-                    // push/pop_stack_frame: LLVM IR versions in platform_ir.rs are authoritative
-                    || name == "verum_socket_set_nonblocking"
-                    || name == "verum_socket_set_blocking"
-                    || name == "verum_socket_set_reuseaddr"
-                    || name == "verum_socket_set_nodelay"
-                    || name == "verum_socket_set_keepalive"
-                    || name == "verum_socket_get_error"
-                    || name == "verum_socket_connect_nonblocking"
-                    || name == "verum_socket_accept_nonblocking"
-                    || name == "verum_ctx_get"
-                    || name == "verum_ctx_provide"
-                    || name == "verum_ctx_end"
-                    || name == "verum_chan_new"
-                    || name == "verum_chan_send"
-                    || name == "verum_chan_recv"
-                    || name == "verum_chan_try_send"
-                    || name == "verum_chan_try_recv"
-                    || name == "verum_chan_close"
-                    || name == "verum_chan_len"
-                    || name == "verum_nursery_new"
-                    || name == "verum_nursery_spawn"
-                    || name == "verum_nursery_await_all"
-                    || name == "verum_nursery_set_timeout"
-                    || name == "verum_nursery_set_max_tasks"
-                    || name == "verum_nursery_set_error_behavior"
-                    || name == "verum_nursery_cancel"
-                    || name == "verum_nursery_get_error"
-                    || name == "verum_waitgroup_new"
-                    || name == "verum_waitgroup_add"
-                    || name == "verum_waitgroup_done"
-                    || name == "verum_waitgroup_wait"
-                    || name == "verum_waitgroup_destroy"
-                    || name == "verum_select_channels"
-                    || name == "verum_io_engine_new"
-                    || name == "verum_io_submit"
-                    || name == "verum_io_poll"
-                    || name == "verum_io_remove"
-                    || name == "verum_io_modify"
-                    || name == "verum_io_engine_destroy"
-                    || name == "verum_io_engine_fd"
-                    || name == "verum_io_submit_both"
-                    || name == "verum_pool_create"
-                    || name == "verum_pool_submit"
-                    || name == "verum_pool_await"
-                    || name == "verum_pool_destroy"
-                    || name == "verum_pool_global"
-                    || name == "verum_pool_global_submit"
-                    || name == "verum_pool_dispatch"
-                    || name == "verum_pool_global_dispatch"
-                    || name == "verum_pool_global_dispatch_async"
-                    || name == "verum_pool_poll_workers"
-                    || name == "verum_async_accept"
-                    || name == "verum_async_read"
-                    || name == "verum_async_write"
-                    || name == "verum_gen_create"
-                    || name == "verum_gen_next"
-                    || name == "verum_gen_has_next"
-                    || name == "verum_gen_next_maybe"
-                    || name == "verum_gen_close"
-                    || name == "verum_cbgr_check"
-                    || name == "verum_cbgr_check_write"
-                    || name == "verum_cbgr_check_fat"
-                    || name == "verum_cbgr_epoch_begin"
-                    || name == "verum_thread_entry_darwin"
-                    || name == "gen_thread_entry"
-                    || name == "verum_spawn_trampoline"
-                    || name == "verum_futex_wait"
-                    || name == "verum_futex_wake"
-                    || name == "verum_process_spawn"
-                    || name == "verum_process_run"
-                    || name == "verum_process_spawn_cmd"
-                    || name == "verum_process_exec";
+                let is_entry_root = name == "verum_main"
+                    || name == "main"
+                    || name == "_start"
+                    || name == "mainCRTStartup"
+                    || name == "memset"
+                    || name == "memcpy"
+                    || name == "memmove"
+                    || name == "verum_os_exit";
+                let keep_external = if is_executable {
+                    is_entry_root
+                } else {
+                    is_entry_root
+                        || name == "verum_alloc"
+                        || name == "verum_alloc_zeroed"
+                        || name == "verum_dealloc"
+                        || name == "verum_os_alloc"
+                        || name == "verum_os_free"
+                        || name == "verum_os_write"
+                };
                 if f.count_basic_blocks() > 0 && !keep_external {
                     f.set_linkage(Linkage::Internal);
                 }
