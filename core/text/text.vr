@@ -1338,25 +1338,55 @@ implement Text {
     /// that let the wrong value through.  Architectural rule pinned:
     /// when the separator is a Char, route through this overload.
     public fn split_char(&self, sep: Char) -> List<Text> {
-        let mut buf = [0_u8; 4];
-        let n = sep.encode_utf8(&mut buf);
         let mut res = List.new();
         let bytes = self.as_bytes();
         let blen = bytes.len();
+        let cp = sep as Int;
 
-        if n == 0 {
+        if cp < 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) {
             res.push(self.clone());
             return res;
+        }
+
+        let mut n = 1;
+        let mut b0: Byte = 0 as Byte;
+        let mut b1: Byte = 0 as Byte;
+        let mut b2: Byte = 0 as Byte;
+        let mut b3: Byte = 0 as Byte;
+
+        if cp < 0x80 {
+            n = 1;
+            b0 = cp as Byte;
+        } else if cp < 0x800 {
+            n = 2;
+            b0 = (0xC0 | (cp >> 6)) as Byte;
+            b1 = (0x80 | (cp & 0x3F)) as Byte;
+        } else if cp < 0x10000 {
+            n = 3;
+            b0 = (0xE0 | (cp >> 12)) as Byte;
+            b1 = (0x80 | ((cp >> 6) & 0x3F)) as Byte;
+            b2 = (0x80 | (cp & 0x3F)) as Byte;
+        } else {
+            n = 4;
+            b0 = (0xF0 | (cp >> 18)) as Byte;
+            b1 = (0x80 | ((cp >> 12) & 0x3F)) as Byte;
+            b2 = (0x80 | ((cp >> 6) & 0x3F)) as Byte;
+            b3 = (0x80 | (cp & 0x3F)) as Byte;
         }
 
         let mut start = 0;
         let mut i = 0;
         while i + n <= blen {
-            let mut j = 0;
-            while j < n && bytes[i + j] == buf[j] {
-                j = j + 1;
-            }
-            if j == n {
+            let matched = if n == 1 {
+                bytes[i] == b0
+            } else if n == 2 {
+                bytes[i] == b0 && bytes[i + 1] == b1
+            } else if n == 3 {
+                bytes[i] == b0 && bytes[i + 1] == b1 && bytes[i + 2] == b2
+            } else {
+                bytes[i] == b0 && bytes[i + 1] == b1 && bytes[i + 2] == b2 && bytes[i + 3] == b3
+            };
+            if matched {
                 res.push(self.slice(start, i));
                 start = i + n;
                 i = start;
