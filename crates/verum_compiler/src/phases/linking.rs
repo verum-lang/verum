@@ -50,11 +50,12 @@
 //! applies LTO optimization, produces final executable binary.
 
 use anyhow::{Context, Result, bail};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 use std::time::Instant;
 use tracing::{debug, info, warn};
-use verum_common::{List, Map, Text};
+use verum_common::{List, Map, Set, Text};
 
 use super::phase0_stdlib::StdlibArtifacts;
 use super::{CompilationPhase, ExecutionTier, PhaseData, PhaseInput, PhaseMetrics, PhaseOutput};
@@ -144,7 +145,11 @@ pub enum LTOConfig {
 
 impl Default for LTOConfig {
     fn default() -> Self {
-        LTOConfig::Thin
+        // Single-module LLVM IR already runs `globaldce,default<O2>` in
+        // `lower_optimize_and_emit_object`; shelling out to `llvm-link`+`opt`+`llc`
+        // by default is redundant. Pass `--lto` or `[linker] lto = "thin"|"full"`
+        // to explicitly engage cross-module bitcode LTO.
+        LTOConfig::None
     }
 }
 
@@ -211,8 +216,8 @@ impl Default for LinkingConfig {
     fn default() -> Self {
         Self {
             output_kind: OutputKind::Executable,
-            lto: LTOConfig::Thin,
-            use_llvm_linker: cfg!(target_os = "linux"), // lld works best on Linux
+            lto: LTOConfig::None,
+            use_llvm_linker: std::env::var_os("VERUM_USE_SYSTEM_LINKER").is_none(),
             pic: true,
             strip: false,
             extra_flags: List::new(),
@@ -1517,9 +1522,23 @@ impl FinalLinker {
         })
     }
 
-    /// Direct system linking without LTO
+    /// Direct linking without LTO: prefers in-process embedded LLD (zero
+    /// subprocess forks, cross-links ELF/Mach-O/COFF/Wasm from any host),
+    /// falling back to the system compiler driver when `use_llvm_linker` is
+    /// disabled (`VERUM_USE_SYSTEM_LINKER=1` or `[linker] use_lld = false`)
+    /// or when the target LLD flavor is not embedded.
     fn system_link_direct(&mut self, object_files: &[ObjectFile]) -> Result<Binary> {
         let start = Instant::now();
+
+        let allow_lld =
+            self.config.use_llvm_linker && std::env::var_os("VERUM_USE_SYSTEM_LINKER").is_none();
+        if allow_lld {
+            let triple = self.resolved_target_triple();
+            let flavor = Self::flavor_for_target(&triple, self.config.no_libc_config.as_ref());
+            if verum_llvm_sys::lld::has_embedded_lld(flavor) {
+                return self.link_in_process_lld(object_files, flavor, &triple, start);
+            }
+        }
 
         // V-LLSI: Check if we're using no-libc linking
         let use_no_libc = self.config.no_libc_config.is_some();
@@ -1532,18 +1551,9 @@ impl FinalLinker {
 
         let mut cmd = Command::new("cc");
 
-        // Honour `LinkingConfig.use_llvm_linker` in the
-        // executable / static-archive linking path. Pre-fix the
-        // field was only consulted by `system_link_dynamic` (the
-        // shared-library path at line ~963), so a manifest setting
-        // like `[linker] use_lld = true` had no effect on
-        // executables — `system_link_direct` always invoked
-        // whatever linker `cc` defaults to. Pass `-fuse-ld=lld`
-        // when the flag is set; the cc driver forwards it to the
-        // underlying linker selection. Fail-soft: if lld isn't
-        // installed, cc will error out with its own diagnostic
-        // and the user sees the gap directly.
-        if self.config.use_llvm_linker {
+        // Honour `LinkingConfig.use_llvm_linker` on the cc fallback path when
+        // the caller didn't explicitly opt out via `VERUM_USE_SYSTEM_LINKER`.
+        if allow_lld {
             cmd.arg("-fuse-ld=lld");
         }
 
@@ -1700,6 +1710,462 @@ impl FinalLinker {
             "V-LLSI linking complete: {} ({} bytes)",
             binary.path.display(),
             binary.size
+        );
+
+        Ok(binary)
+    }
+
+    /// Resolve the effective target triple string (configured target or host default).
+    fn resolved_target_triple(&self) -> String {
+        if let Some(ref triple) = self.config.target_triple {
+            return triple.as_str().to_string();
+        }
+        verum_codegen::llvm::verum_llvm::targets::TargetMachine::get_default_triple()
+            .as_str()
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    /// Select the embedded LLD flavor from the target triple (never host `#[cfg]`).
+    fn flavor_for_target(
+        triple: &str,
+        no_libc: Option<&NoLibcConfig>,
+    ) -> verum_llvm_sys::lld::LinkerFlavor {
+        use verum_codegen::llvm::target_triple::{triple_str_is_darwin, triple_str_is_windows};
+        use verum_llvm_sys::lld::LinkerFlavor;
+
+        if triple.contains("wasm") {
+            LinkerFlavor::Wasm
+        } else if triple_str_is_darwin(triple) {
+            LinkerFlavor::MachO
+        } else if triple_str_is_windows(triple) {
+            LinkerFlavor::Coff
+        } else if let Some(cfg) = no_libc {
+            match cfg.platform {
+                Platform::MacOS => LinkerFlavor::MachO,
+                Platform::Windows => LinkerFlavor::Coff,
+                Platform::WasmWasi | Platform::WasmEmbedded => LinkerFlavor::Wasm,
+                Platform::Linux | Platform::FreeBSD | Platform::Embedded => LinkerFlavor::Elf,
+            }
+        } else {
+            LinkerFlavor::Elf
+        }
+    }
+
+    /// Cached macOS SDK root discovery (checks `SDKROOT`, CommandLineTools,
+    /// Xcode.app, and falls back once to `xcrun --show-sdk-path`).
+    fn detect_macos_sdk_path() -> Option<PathBuf> {
+        static SDK_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+        SDK_PATH
+            .get_or_init(|| {
+                if let Some(env_sdk) = std::env::var_os("SDKROOT") {
+                    let p = PathBuf::from(env_sdk);
+                    if p.exists() {
+                        return Some(p);
+                    }
+                }
+                for candidate in [
+                    "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk",
+                    "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk",
+                ] {
+                    let p = PathBuf::from(candidate);
+                    if p.exists() {
+                        return Some(p);
+                    }
+                }
+                if let Ok(out) = Command::new("xcrun")
+                    .args(["--sdk", "macosx", "--show-sdk-path"])
+                    .output()
+                {
+                    if out.status.success() {
+                        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                        if !s.is_empty() {
+                            let p = PathBuf::from(s);
+                            if p.exists() {
+                                return Some(p);
+                            }
+                        }
+                    }
+                }
+                None
+            })
+            .clone()
+    }
+
+    /// Cached macOS SDK version parsed from `SDKSettings.json` or `SDKSettings.plist`.
+    fn detect_macos_sdk_version(sdk_path: &Path) -> String {
+        static SDK_VER: OnceLock<String> = OnceLock::new();
+        SDK_VER
+            .get_or_init(|| {
+                if let Ok(json_text) = std::fs::read_to_string(sdk_path.join("SDKSettings.json")) {
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&json_text) {
+                        if let Some(ver) = val.get("Version").and_then(|v| v.as_str()) {
+                            if !ver.is_empty() {
+                                return ver.to_string();
+                            }
+                        }
+                    }
+                }
+                if let Ok(plist_text) = std::fs::read_to_string(sdk_path.join("SDKSettings.plist"))
+                {
+                    if let Some(key_pos) = plist_text.find("<key>Version</key>") {
+                        let rest = &plist_text[key_pos + "<key>Version</key>".len()..];
+                        if let Some(start) = rest.find("<string>") {
+                            let after = &rest[start + "<string>".len()..];
+                            if let Some(end) = after.find("</string>") {
+                                let ver = after[..end].trim();
+                                if !ver.is_empty() {
+                                    return ver.to_string();
+                                }
+                            }
+                        }
+                    }
+                }
+                "15.0".to_string()
+            })
+            .clone()
+    }
+
+    /// Returns `true` for compiler-driver flags that raw LLD rejects.
+    fn is_driver_only_flag(flag: &str) -> bool {
+        matches!(
+            flag,
+            "-nostdlib" | "-nostartfiles" | "-nodefaultlibs" | "-fPIC" | "-fpic" | "-g" | "-ffreestanding"
+        ) || flag.starts_with("-fuse-ld=")
+            || flag.starts_with("--target=")
+    }
+
+    /// Link directly in-process via embedded LLVM LLD (`ld64.lld` / `ld.lld` /
+    /// `lld-link` / `wasm-ld`) without spawning `cc`, `ld`, or `codesign`.
+    fn link_in_process_lld(
+        &mut self,
+        object_files: &[ObjectFile],
+        flavor: verum_llvm_sys::lld::LinkerFlavor,
+        triple: &str,
+        start: Instant,
+    ) -> Result<Binary> {
+        use verum_llvm_sys::lld::{Linker, LinkerFlavor};
+
+        info!(
+            "In-process LLD linking ({}, target={})",
+            flavor.program_name(),
+            triple
+        );
+
+        let mut linker = Linker::new(flavor);
+
+        match flavor {
+            LinkerFlavor::MachO => {
+                let arch = if triple.contains("aarch64") || triple.contains("arm64") {
+                    "arm64"
+                } else {
+                    "x86_64"
+                };
+                let sdk_path = Self::detect_macos_sdk_path().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "macOS SDK not found for ld64.lld linking (set SDKROOT or install Xcode Command Line Tools)"
+                    )
+                })?;
+                let sdk_ver = Self::detect_macos_sdk_version(&sdk_path);
+                let min_ver = std::env::var("MACOSX_DEPLOYMENT_TARGET").unwrap_or_else(|_| {
+                    if arch == "arm64" {
+                        "11.0".to_string()
+                    } else {
+                        "10.15".to_string()
+                    }
+                });
+
+                linker = linker
+                    .arg("-arch")
+                    .arg(arch)
+                    .arg("-platform_version")
+                    .arg("macos")
+                    .arg(&min_ver)
+                    .arg(&sdk_ver)
+                    .arg("-syslibroot")
+                    .arg(sdk_path.to_string_lossy())
+                    .arg("-dead_strip")
+                    .arg("-undefined")
+                    .arg("dynamic_lookup")
+                    .arg("-stack_size")
+                    .arg("0x1000000");
+
+                if arch == "arm64" {
+                    linker = linker.arg("-adhoc_codesign");
+                }
+
+                // Mach-O entry point: omit `-e` for default `main`; custom
+                // entry symbols require the leading `_` Mach-O prefix.
+                let custom_entry = self
+                    .config
+                    .no_libc_config
+                    .as_ref()
+                    .map(|c| c.entry_point.as_str())
+                    .or_else(|| self.config.entry_point.as_deref())
+                    .unwrap_or("main");
+                if !custom_entry.is_empty() && custom_entry != "main" && custom_entry != "_main" {
+                    let sym = if custom_entry.starts_with('_') {
+                        custom_entry.to_string()
+                    } else {
+                        format!("_{custom_entry}")
+                    };
+                    linker = linker.arg("-e").arg(sym);
+                }
+
+                if self.config.strip {
+                    linker = linker.arg("-S").arg("-x");
+                } else if self.config.strip_debug_only {
+                    linker = linker.arg("-S");
+                }
+
+                for obj in object_files {
+                    linker = linker.add_object(&obj.path);
+                }
+                if let Some(ref artifacts) = self.stdlib_artifacts {
+                    if artifacts.static_library.exists() {
+                        linker = linker.add_static_lib(&artifacts.static_library);
+                    }
+                }
+                for path in &self.config.library_paths {
+                    linker = linker.add_library_path(path);
+                }
+
+                // Deduplicate libraries so `-lSystem` is emitted once while
+                // still honouring `needs_metal` (`objc`) and user FFI libs.
+                let mut seen_libs: Set<Text> = Set::new();
+                let push_macho_lib =
+                    |mut l: Linker, raw: &str, seen: &mut Set<Text>| -> Linker {
+                        let norm = raw.strip_prefix("-l").unwrap_or(raw);
+                        if matches!(norm, "kernel32" | "ntdll") {
+                            return l;
+                        }
+                        if seen.insert(Text::from(norm)) {
+                            if raw.starts_with('-') || raw.starts_with('/') {
+                                l = l.arg(raw);
+                            } else {
+                                l = l.arg(format!("-l{norm}"));
+                            }
+                        }
+                        l
+                    };
+                if let Some(ref no_libc) = self.config.no_libc_config {
+                    for lib in &no_libc.libraries {
+                        linker = push_macho_lib(linker, lib.as_str(), &mut seen_libs);
+                    }
+                }
+                for lib in &self.config.libraries {
+                    linker = push_macho_lib(linker, lib.as_str(), &mut seen_libs);
+                }
+                if let Some(ref no_libc) = self.config.no_libc_config {
+                    if let Some(ref archive) = no_libc.builtins_archive {
+                        linker = linker.add_static_lib(archive);
+                    }
+                }
+                for flag in &self.config.extra_flags {
+                    if !Self::is_driver_only_flag(flag.as_str()) {
+                        linker = linker.arg(flag.as_str());
+                    }
+                }
+                linker = linker.arg("-o").arg(self.config.output_path.to_string_lossy());
+            }
+
+            LinkerFlavor::Elf => {
+                // Collect effective libraries, ignoring host-default macOS/Windows
+                // leaks when cross-compiling from a non-Linux host.
+                let mut elf_libs: List<Text> = List::new();
+                let mut seen_libs: Set<Text> = Set::new();
+                if let Some(ref no_libc) = self.config.no_libc_config {
+                    for lib in &no_libc.libraries {
+                        let norm = lib.strip_prefix("-l").unwrap_or(lib.as_str());
+                        if seen_libs.insert(Text::from(norm)) {
+                            elf_libs.push(Text::from(lib.as_str()));
+                        }
+                    }
+                    for lib in &self.config.libraries {
+                        let norm = lib.as_str().strip_prefix("-l").unwrap_or(lib.as_str());
+                        if matches!(norm, "System" | "kernel32" | "ntdll") {
+                            continue;
+                        }
+                        if seen_libs.insert(Text::from(norm)) {
+                            elf_libs.push(lib.clone());
+                        }
+                    }
+                } else {
+                    for lib in &self.config.libraries {
+                        if seen_libs.insert(lib.clone()) {
+                            elf_libs.push(lib.clone());
+                        }
+                    }
+                }
+
+                // Pure no-libc Linux binaries have zero dynamic libraries: emit
+                // `-static` so the ELF carries zero `PT_INTERP` and zero libc.
+                if self.config.static_link
+                    || (self.config.no_libc_config.is_some() && elf_libs.is_empty())
+                {
+                    linker = linker.arg("-static");
+                }
+
+                if let Some(ref no_libc) = self.config.no_libc_config {
+                    for flag in no_libc.linker_flags() {
+                        if !Self::is_driver_only_flag(flag) {
+                            linker = linker.arg(flag);
+                        }
+                    }
+                    if !no_libc.entry_point.is_empty() {
+                        linker = linker.arg("-e").arg(&no_libc.entry_point);
+                    }
+                } else {
+                    linker = linker.arg("--gc-sections");
+                    if let Some(ref entry) = self.config.entry_point {
+                        if !entry.is_empty() && entry.as_str() != "main" {
+                            linker = linker.arg("-e").arg(entry.as_str());
+                        }
+                    }
+                }
+
+                linker = linker.arg("-z").arg("stacksize=16777216");
+
+                if self.config.strip {
+                    linker = linker.arg("-s");
+                } else if self.config.strip_debug_only {
+                    linker = linker.arg("--strip-debug");
+                }
+
+                for obj in object_files {
+                    linker = linker.add_object(&obj.path);
+                }
+                if let Some(ref artifacts) = self.stdlib_artifacts {
+                    if artifacts.static_library.exists() {
+                        linker = linker.add_static_lib(&artifacts.static_library);
+                    }
+                }
+                for path in &self.config.library_paths {
+                    linker = linker.add_library_path(path);
+                }
+                for lib in &elf_libs {
+                    if lib.as_str().starts_with('-') || lib.as_str().starts_with('/') {
+                        linker = linker.arg(lib.as_str());
+                    } else {
+                        linker = linker.arg(format!("-l{}", lib.as_str()));
+                    }
+                }
+                if let Some(ref no_libc) = self.config.no_libc_config {
+                    if let Some(ref archive) = no_libc.builtins_archive {
+                        linker = linker.add_static_lib(archive);
+                    }
+                }
+                for flag in &self.config.extra_flags {
+                    if !Self::is_driver_only_flag(flag.as_str()) {
+                        linker = linker.arg(flag.as_str());
+                    }
+                }
+                linker = linker.arg("-o").arg(self.config.output_path.to_string_lossy());
+            }
+
+            LinkerFlavor::Coff => {
+                if let Some(ref no_libc) = self.config.no_libc_config {
+                    for flag in no_libc.linker_flags() {
+                        linker = linker.arg(flag);
+                    }
+                } else {
+                    linker = linker.arg("/OPT:REF").arg("/OPT:ICF");
+                    if let Some(ref entry) = self.config.entry_point {
+                        if !entry.is_empty() {
+                            linker = linker.arg(format!("/ENTRY:{}", entry.as_str()));
+                        }
+                    }
+                }
+                if self.config.strip || self.config.strip_debug_only {
+                    linker = linker.arg("/DEBUG:NONE");
+                }
+                for obj in object_files {
+                    linker = linker.add_object(&obj.path);
+                }
+                if let Some(ref artifacts) = self.stdlib_artifacts {
+                    if artifacts.static_library.exists() {
+                        linker = linker.add_static_lib(&artifacts.static_library);
+                    }
+                }
+                for path in &self.config.library_paths {
+                    linker = linker.add_library_path(path);
+                }
+                let mut seen_libs: Set<Text> = Set::new();
+                let push_coff_lib =
+                    |mut l: Linker, raw: &str, seen: &mut Set<Text>| -> Linker {
+                        if raw == "System" {
+                            return l;
+                        }
+                        let with_ext = if raw.ends_with(".lib") || raw.ends_with(".dll") {
+                            raw.to_string()
+                        } else {
+                            format!("{raw}.lib")
+                        };
+                        if seen.insert(Text::from(with_ext.as_str())) {
+                            l = l.arg(with_ext);
+                        }
+                        l
+                    };
+                if let Some(ref no_libc) = self.config.no_libc_config {
+                    for lib in &no_libc.libraries {
+                        linker = push_coff_lib(linker, lib.as_str(), &mut seen_libs);
+                    }
+                }
+                for lib in &self.config.libraries {
+                    linker = push_coff_lib(linker, lib.as_str(), &mut seen_libs);
+                }
+                if let Some(ref no_libc) = self.config.no_libc_config {
+                    if let Some(ref archive) = no_libc.builtins_archive {
+                        linker = linker.add_static_lib(archive);
+                    }
+                }
+                for flag in &self.config.extra_flags {
+                    linker = linker.arg(flag.as_str());
+                }
+                linker = linker.arg(format!("/OUT:{}", self.config.output_path.display()));
+            }
+
+            LinkerFlavor::Wasm => {
+                if let Some(ref no_libc) = self.config.no_libc_config {
+                    for flag in no_libc.linker_flags() {
+                        linker = linker.arg(flag);
+                    }
+                }
+                for obj in object_files {
+                    linker = linker.add_object(&obj.path);
+                }
+                if let Some(ref artifacts) = self.stdlib_artifacts {
+                    if artifacts.static_library.exists() {
+                        linker = linker.add_static_lib(&artifacts.static_library);
+                    }
+                }
+                for flag in &self.config.extra_flags {
+                    if !Self::is_driver_only_flag(flag.as_str()) {
+                        linker = linker.arg(flag.as_str());
+                    }
+                }
+                linker = linker.arg("-o").arg(self.config.output_path.to_string_lossy());
+            }
+        }
+
+        let link_out = linker
+            .link_in_process()
+            .map_err(|e| anyhow::anyhow!("In-process LLD ({}) linking failed: {}", flavor.program_name(), e))?;
+        if !link_out.stderr.is_empty() {
+            debug!("LLD stderr: {}", link_out.stderr);
+        }
+
+        let elapsed = start.elapsed();
+        self.stats.system_link_time_ms = elapsed.as_millis() as u64;
+
+        let binary = Binary::from_path(&self.config.output_path)?;
+        self.stats.binary_size = binary.size;
+
+        info!(
+            "In-process LLD linking complete: {} ({} bytes, {}ms)",
+            binary.path.display(),
+            binary.size,
+            elapsed.as_millis()
         );
 
         Ok(binary)

@@ -10616,6 +10616,16 @@ impl<'ctx> RuntimeLowering<'ctx> {
             .or_internal("memset wrapper missing param 2")?
             .into_int_value();
 
+        if super::target_triple::target_is_linux(module) {
+            if let Some(memset_fn) = module.get_function("memset") {
+                builder
+                    .build_call(memset_fn, &[dst.into(), val_i32.into(), size.into()], "")
+                    .or_llvm_err()?;
+                builder.build_return(Some(&dst)).or_llvm_err()?;
+                return Ok(wrapper);
+            }
+        }
+
         let val_i8 = builder
             .build_int_truncate(val_i32, i8_type, "val_i8")
             .or_llvm_err()?;

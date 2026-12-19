@@ -87,7 +87,7 @@ fn test_output_kind_library_prefix() {
 #[test]
 fn test_lto_config_default() {
     let lto: LTOConfig = Default::default();
-    assert_eq!(lto, LTOConfig::Thin);
+    assert_eq!(lto, LTOConfig::None);
 }
 
 #[test]
@@ -110,7 +110,7 @@ fn test_linking_config_default() {
     let config = LinkingConfig::default();
 
     assert_eq!(config.output_kind, OutputKind::Executable);
-    assert_eq!(config.lto, LTOConfig::Thin);
+    assert_eq!(config.lto, LTOConfig::None);
     assert!(config.pic);
     assert!(!config.strip);
     assert_eq!(config.output_path, PathBuf::from("a.out"));

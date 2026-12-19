@@ -1806,6 +1806,8 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                 // - verum_main/main: entry points
                 // - Functions called from C .o: need External linkage for linker
                 let keep_external = name == "verum_main" || name == "main"
+                    || name == "_start" || name == "mainCRTStartup"
+                    || name == "memset" || name == "memcpy" || name == "memmove"
                     || name == "verum_process_wait"
                     || name == "verum_fd_read_all"
                     || name == "verum_fd_close"
@@ -2040,7 +2042,9 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
         let native_symbols: Set<_> = self.module.get_functions().collect();
         let mut pending_source_bodies = Set::new();
         for (func_idx, func_desc) in vbc_module.functions.iter().enumerate() {
-            if reachable.is_some_and(|set| !set.contains(&func_desc.id.0)) {
+            if !func_desc.requires_intrinsic_implementation()
+                && reachable.is_some_and(|set| !set.contains(&func_desc.id.0))
+            {
                 continue;
             }
             // ABI normalization must never erase a declaration-only telescope

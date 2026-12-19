@@ -60,14 +60,12 @@ fn main() {
     println!("cargo:include={}", include_dir.display());
     println!("cargo:root={}", llvm_dir.display());
 
-    // Link LLVM libraries
-    link_llvm_libraries(&llvm_dir, &llvm_config);
-
     // Compile C wrappers (target initialization macros)
     compile_target_wrappers(&include_dir);
     compile_cpp_binding("wrappers/subtarget.cpp", &include_dir, "verum_subtarget_binding");
 
-    // Compile LLD C++ wrapper if feature enabled and LLD headers available
+    // Compile LLD C++ wrapper BEFORE linking LLD and LLVM static libraries so
+    // single-pass linkers (GNU ld on Linux) resolve wrapper -> lld* -> LLVM*.
     #[cfg(feature = "lld")]
     {
         let lld_header = llvm_dir.join("include/lld/Common/Driver.h");
@@ -81,6 +79,10 @@ fn main() {
             println!("cargo:warning=To enable LLD, build LLVM from source: cd llvm && ./build.sh");
         }
     }
+
+    // Link LLD (before LLVM so static dependencies resolve in dependency order)
+    // and LLVM libraries
+    link_llvm_libraries(&llvm_dir, &llvm_config);
 
     // Link system libraries
     link_system_libraries();
@@ -277,21 +279,21 @@ fn link_llvm_libraries(llvm_dir: &Path, llvm_config: &Path) {
         println!("cargo:rustc-link-lib=static=LTO");
     }
 
-    // Link LLD libraries if feature enabled
+    // Link LLD libraries before LLVM libraries in reverse dependency order
+    // (lldMinGW -> lld{ELF,MachO,COFF,Wasm} -> lldCommon -> LLVM*) so GNU ld
+    // resolves every symbol in a single pass.
     #[cfg(feature = "lld")]
     {
-        // LLD libraries in dependency order
         let lld_libs = [
-            "lldCommon",
+            "lldMinGW",
             "lldELF",
             "lldMachO",
             "lldCOFF",
             "lldWasm",
-            "lldMinGW",
+            "lldCommon",
         ];
 
         for lib in lld_libs {
-            // Check both Unix (lib*.a) and Windows (*.lib) naming
             let unix_path = lib_dir.join(format!("lib{}.a", lib));
             let win_path = lib_dir.join(format!("{}.lib", lib));
             if unix_path.exists() || win_path.exists() {
@@ -409,14 +411,64 @@ fn compile_lld_wrapper(llvm_dir: &Path) {
     }
 
     let include_dir = llvm_dir.join("include");
+    let lib_dir = llvm_dir.join("lib");
+    let has_lib = |lib: &str| {
+        lib_dir.join(format!("lib{}.a", lib)).exists()
+            || lib_dir.join(format!("{}.lib", lib)).exists()
+    };
 
-    compile_cpp_binding(&wrapper_path, &include_dir, "verum_lld_wrapper");
+    let has_common = has_lib("lldCommon");
+    let has_elf = has_lib("lldELF");
+    let has_macho = has_lib("lldMachO");
+    let has_coff = has_lib("lldCOFF");
+    let has_wasm = has_lib("lldWasm");
+    if !has_common || (!has_elf && !has_macho && !has_coff && !has_wasm) {
+        println!(
+            "cargo:warning=LLD static libraries not found in {}, skipping embedded LLD",
+            lib_dir.display()
+        );
+        return;
+    }
+
+    let mut defines: Vec<&str> = Vec::new();
+    println!("cargo:rustc-cfg=verum_lld_embedded");
+    if has_elf {
+        defines.push("LLD_HAS_ELF");
+        println!("cargo:rustc-cfg=verum_lld_has_elf");
+    }
+    if has_macho {
+        defines.push("LLD_HAS_MACHO");
+        println!("cargo:rustc-cfg=verum_lld_has_macho");
+    }
+    if has_coff {
+        defines.push("LLD_HAS_COFF");
+        println!("cargo:rustc-cfg=verum_lld_has_coff");
+    }
+    if has_wasm {
+        defines.push("LLD_HAS_WASM");
+        println!("cargo:rustc-cfg=verum_lld_has_wasm");
+    }
+
+    compile_cpp_binding_with_defines(&wrapper_path, &include_dir, "verum_lld_wrapper", &defines);
 }
 
 /// LLVM/LLD compiler-host bindings only; these never implement Verum operations.
 fn compile_cpp_binding(source: impl AsRef<Path>, include_dir: &Path, name: &str) {
+    compile_cpp_binding_with_defines(source, include_dir, name, &[]);
+}
+
+/// LLVM/LLD compiler-host bindings only; these never implement Verum operations.
+fn compile_cpp_binding_with_defines(
+    source: impl AsRef<Path>,
+    include_dir: &Path,
+    name: &str,
+    defines: &[&str],
+) {
     let mut build = cc::Build::new();
     build.cpp(true).file(source).include(include_dir);
+    for def in defines {
+        build.define(def, None);
+    }
 
     // Platform-specific C++ flags
     #[cfg(target_os = "windows")]

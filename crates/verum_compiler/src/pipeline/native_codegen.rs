@@ -609,10 +609,10 @@ impl<'s> CompilationPipeline<'s> {
             // Programs with no `@device(GPU)` and no tensor ops
             // above the GPU threshold get a leaner binary
             // (libSystem-only `LC_LOAD_DYLIB` table).
-            linker_config.extra_flags.push("-framework Metal".into());
-            linker_config
-                .extra_flags
-                .push("-framework Foundation".into());
+            linker_config.extra_flags.push("-framework".into());
+            linker_config.extra_flags.push("Metal".into());
+            linker_config.extra_flags.push("-framework".into());
+            linker_config.extra_flags.push("Foundation".into());
             linker_config.libraries.push("objc".into());
         }
 
@@ -1673,8 +1673,10 @@ impl<'s> CompilationPipeline<'s> {
             link_config.strip
         );
 
-        if link_config.use_llvm_linker {
-            // Use FinalLinker with LLD for AOT compilation.  Metal
+        let use_lld = link_config.use_llvm_linker
+            && std::env::var_os("VERUM_USE_SYSTEM_LINKER").is_none();
+        if use_lld {
+            // Use FinalLinker with in-process LLD for AOT compilation. Metal
             // framework links flow through `link_config.extra_flags`
             // (gated upstream by the same `needs_metal` probe), so
             // the LLD path doesn't need an explicit `needs_metal`

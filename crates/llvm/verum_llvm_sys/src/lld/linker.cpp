@@ -1,19 +1,24 @@
-// verum_lld - C++ wrapper for LLD linker
+// verum_lld - C++ compiler-host wrapper for LLVM's in-process LLD linker.
 //
-// This file provides a C-compatible interface to LLD's linking functionality.
-// It uses LLVM's CrashRecoveryContext for safe error handling.
+// Compiler-host binding only; never implements any Verum runtime operation.
+// Uses lld::lldMain (which handles CrashRecoveryContext and
+// CommonLinkerContext cleanup) serialized behind a process-wide mutex because
+// LLD stores active linker context in process-global state.
 
 #include "lld/Common/Driver.h"
-#include "lld/Common/CommonLinkerContext.h"
-#include "llvm/Support/CrashRecoveryContext.h"
+#include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/Config/llvm-config.h"
 #include "llvm/Support/raw_ostream.h"
-#include "llvm/ADT/SmallString.h"
 
+#include <cstdlib>
 #include <cstring>
-#include <vector>
+#include <mutex>
+#include <string>
 
-// Register all LLD drivers we support
+#ifdef LLD_HAS_ELF
 LLD_HAS_DRIVER(elf)
+#endif
 
 #ifdef LLD_HAS_MACHO
 LLD_HAS_DRIVER(macho)
@@ -27,68 +32,9 @@ LLD_HAS_DRIVER(coff)
 LLD_HAS_DRIVER(wasm)
 #endif
 
-// Output buffer for capturing stdout/stderr
-struct OutputBuffer {
-    char* data;
-    size_t size;
-    size_t capacity;
-};
+static std::mutex g_lld_mutex;
 
-static void init_buffer(OutputBuffer* buf, size_t initial_capacity = 4096) {
-    buf->data = (char*)malloc(initial_capacity);
-    buf->size = 0;
-    buf->capacity = initial_capacity;
-    if (buf->data) {
-        buf->data[0] = '\0';
-    }
-}
-
-static void append_buffer(OutputBuffer* buf, const char* data, size_t len) {
-    if (!buf->data) return;
-
-    if (buf->size + len + 1 > buf->capacity) {
-        size_t new_capacity = (buf->capacity * 2 > buf->size + len + 1)
-            ? buf->capacity * 2
-            : buf->size + len + 1 + 4096;
-        char* new_data = (char*)realloc(buf->data, new_capacity);
-        if (!new_data) return;
-        buf->data = new_data;
-        buf->capacity = new_capacity;
-    }
-
-    memcpy(buf->data + buf->size, data, len);
-    buf->size += len;
-    buf->data[buf->size] = '\0';
-}
-
-static void free_buffer(OutputBuffer* buf) {
-    if (buf->data) {
-        free(buf->data);
-        buf->data = nullptr;
-    }
-    buf->size = 0;
-    buf->capacity = 0;
-}
-
-// Custom raw_ostream that captures output to a buffer
-class BufferOstream : public llvm::raw_ostream {
-public:
-    OutputBuffer* buffer;
-
-    BufferOstream(OutputBuffer* buf) : buffer(buf) {
-        SetUnbuffered();
-    }
-
-    void write_impl(const char* ptr, size_t size) override {
-        append_buffer(buffer, ptr, size);
-    }
-
-    uint64_t current_pos() const override {
-        return buffer ? buffer->size : 0;
-    }
-};
-
-// Link result structure
+// Link result structure shared with Rust FFI (#[repr(C)]).
 struct LinkResult {
     bool success;
     char* stdout_data;
@@ -97,242 +43,110 @@ struct LinkResult {
     size_t stderr_size;
 };
 
+static char* copy_c_buffer(const std::string& src, size_t* out_size) {
+    char* buf = static_cast<char*>(std::malloc(src.size() + 1));
+    if (!buf) {
+        *out_size = 0;
+        return nullptr;
+    }
+    if (!src.empty()) {
+        std::memcpy(buf, src.data(), src.size());
+    }
+    buf[src.size()] = '\0';
+    *out_size = src.size();
+    return buf;
+}
+
+static bool run_lld_locked(
+    const char** argv,
+    size_t argc,
+    lld::Flavor flavor,
+    lld::Driver driver,
+    LinkResult* result
+) {
+    if (!result) return false;
+    result->success = false;
+    result->stdout_data = nullptr;
+    result->stdout_size = 0;
+    result->stderr_data = nullptr;
+    result->stderr_size = 0;
+
+    if (!argv || argc == 0) {
+        std::string err = "LLD called with empty argv\n";
+        result->stderr_data = copy_c_buffer(err, &result->stderr_size);
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lock(g_lld_mutex);
+
+    llvm::SmallVector<const char*, 64> args(argv, argv + argc);
+    std::string out_str;
+    std::string err_str;
+    llvm::raw_string_ostream out_os(out_str);
+    llvm::raw_string_ostream err_os(err_str);
+
+    lld::DriverDef drivers[] = {{flavor, driver}};
+    lld::Result res = lld::lldMain(args, out_os, err_os, drivers);
+    out_os.flush();
+    err_os.flush();
+
+    if (!res.canRunAgain) {
+        if (!err_str.empty() && err_str.back() != '\n') {
+            err_str.push_back('\n');
+        }
+        err_str.append("LLD reported non-reentrant state after link\n");
+    }
+
+    bool ok = (res.retCode == 0) && res.canRunAgain;
+    result->success = ok;
+    result->stdout_data = copy_c_buffer(out_str, &result->stdout_size);
+    result->stderr_data = copy_c_buffer(err_str, &result->stderr_size);
+    return ok;
+}
+
 extern "C" {
 
-// Initialize LLD (call once at startup)
-void verum_lld_init() {
-    // Nothing needed for now, but reserved for future initialization
-}
+void verum_lld_init() {}
 
-// Free link result
 void verum_lld_free_result(LinkResult* result) {
-    if (result) {
-        // Create temporary OutputBuffer structs to use free_buffer
-        OutputBuffer stdout_buf = {result->stdout_data, result->stdout_size, result->stdout_size};
-        OutputBuffer stderr_buf = {result->stderr_data, result->stderr_size, result->stderr_size};
-        free_buffer(&stdout_buf);
-        free_buffer(&stderr_buf);
+    if (!result) return;
+    if (result->stdout_data) {
+        std::free(result->stdout_data);
         result->stdout_data = nullptr;
+    }
+    if (result->stderr_data) {
+        std::free(result->stderr_data);
         result->stderr_data = nullptr;
-        result->stdout_size = 0;
-        result->stderr_size = 0;
     }
+    result->stdout_size = 0;
+    result->stderr_size = 0;
 }
 
-// Link ELF binary
-//
-// Arguments:
-//   argv: Array of command-line arguments (like ld.lld)
-//   argc: Number of arguments
-//   result: Output structure for result and captured output
-//
-// Returns: true on success, false on failure
+#ifdef LLD_HAS_ELF
 bool verum_lld_link_elf(const char** argv, size_t argc, LinkResult* result) {
-    if (!result) return false;
-
-    // Initialize buffers
-    OutputBuffer stdout_buf, stderr_buf;
-    init_buffer(&stdout_buf);
-    init_buffer(&stderr_buf);
-
-    BufferOstream stdout_stream(&stdout_buf);
-    BufferOstream stderr_stream(&stderr_buf);
-
-    bool success = false;
-    bool canRunAgain = false;
-
-    // Run LLD in crash recovery context
-    {
-        llvm::ArrayRef<const char*> args(argv, argc);
-        llvm::CrashRecoveryContext crc;
-
-        if (!crc.RunSafely([&]() {
-            canRunAgain = lld::elf::link(args, stdout_stream, stderr_stream,
-                                          /*exitEarly=*/false, /*disableOutput=*/false);
-        })) {
-            // Crash occurred
-            append_buffer(&stderr_buf, "LLD crashed during linking\n", 28);
-            success = false;
-        } else {
-            success = canRunAgain;
-        }
-    }
-
-    // Cleanup linker context
-    {
-        llvm::CrashRecoveryContext crc;
-        crc.RunSafely([&]() {
-            lld::CommonLinkerContext::destroy();
-        });
-    }
-
-    // Transfer ownership to result
-    result->success = success;
-    result->stdout_data = stdout_buf.data;
-    result->stdout_size = stdout_buf.size;
-    result->stderr_data = stderr_buf.data;
-    result->stderr_size = stderr_buf.size;
-
-    // Don't free buffers - ownership transferred to result
-    stdout_buf.data = nullptr;
-    stderr_buf.data = nullptr;
-
-    return success;
+    return run_lld_locked(argv, argc, lld::Gnu, &lld::elf::link, result);
 }
+#endif
 
 #ifdef LLD_HAS_MACHO
-// Link Mach-O binary (macOS)
 bool verum_lld_link_macho(const char** argv, size_t argc, LinkResult* result) {
-    if (!result) return false;
-
-    OutputBuffer stdout_buf, stderr_buf;
-    init_buffer(&stdout_buf);
-    init_buffer(&stderr_buf);
-
-    BufferOstream stdout_stream(&stdout_buf);
-    BufferOstream stderr_stream(&stderr_buf);
-
-    bool success = false;
-    bool canRunAgain = false;
-
-    {
-        llvm::ArrayRef<const char*> args(argv, argc);
-        llvm::CrashRecoveryContext crc;
-
-        if (!crc.RunSafely([&]() {
-            canRunAgain = lld::macho::link(args, stdout_stream, stderr_stream,
-                                            false, false);
-        })) {
-            append_buffer(&stderr_buf, "LLD crashed during Mach-O linking\n", 35);
-            success = false;
-        } else {
-            success = canRunAgain;
-        }
-    }
-
-    {
-        llvm::CrashRecoveryContext crc;
-        crc.RunSafely([&]() {
-            lld::CommonLinkerContext::destroy();
-        });
-    }
-
-    result->success = success;
-    result->stdout_data = stdout_buf.data;
-    result->stdout_size = stdout_buf.size;
-    result->stderr_data = stderr_buf.data;
-    result->stderr_size = stderr_buf.size;
-
-    stdout_buf.data = nullptr;
-    stderr_buf.data = nullptr;
-
-    return success;
+    return run_lld_locked(argv, argc, lld::Darwin, &lld::macho::link, result);
 }
 #endif
 
 #ifdef LLD_HAS_COFF
-// Link COFF/PE binary (Windows)
 bool verum_lld_link_coff(const char** argv, size_t argc, LinkResult* result) {
-    if (!result) return false;
-
-    OutputBuffer stdout_buf, stderr_buf;
-    init_buffer(&stdout_buf);
-    init_buffer(&stderr_buf);
-
-    BufferOstream stdout_stream(&stdout_buf);
-    BufferOstream stderr_stream(&stderr_buf);
-
-    bool success = false;
-    bool canRunAgain = false;
-
-    {
-        llvm::ArrayRef<const char*> args(argv, argc);
-        llvm::CrashRecoveryContext crc;
-
-        if (!crc.RunSafely([&]() {
-            canRunAgain = lld::coff::link(args, stdout_stream, stderr_stream,
-                                           false, false);
-        })) {
-            append_buffer(&stderr_buf, "LLD crashed during COFF linking\n", 33);
-            success = false;
-        } else {
-            success = canRunAgain;
-        }
-    }
-
-    {
-        llvm::CrashRecoveryContext crc;
-        crc.RunSafely([&]() {
-            lld::CommonLinkerContext::destroy();
-        });
-    }
-
-    result->success = success;
-    result->stdout_data = stdout_buf.data;
-    result->stdout_size = stdout_buf.size;
-    result->stderr_data = stderr_buf.data;
-    result->stderr_size = stderr_buf.size;
-
-    stdout_buf.data = nullptr;
-    stderr_buf.data = nullptr;
-
-    return success;
+    return run_lld_locked(argv, argc, lld::WinLink, &lld::coff::link, result);
 }
 #endif
 
 #ifdef LLD_HAS_WASM
-// Link WebAssembly module
 bool verum_lld_link_wasm(const char** argv, size_t argc, LinkResult* result) {
-    if (!result) return false;
-
-    OutputBuffer stdout_buf, stderr_buf;
-    init_buffer(&stdout_buf);
-    init_buffer(&stderr_buf);
-
-    BufferOstream stdout_stream(&stdout_buf);
-    BufferOstream stderr_stream(&stderr_buf);
-
-    bool success = false;
-    bool canRunAgain = false;
-
-    {
-        llvm::ArrayRef<const char*> args(argv, argc);
-        llvm::CrashRecoveryContext crc;
-
-        if (!crc.RunSafely([&]() {
-            canRunAgain = lld::wasm::link(args, stdout_stream, stderr_stream,
-                                           false, false);
-        })) {
-            append_buffer(&stderr_buf, "LLD crashed during WASM linking\n", 33);
-            success = false;
-        } else {
-            success = canRunAgain;
-        }
-    }
-
-    {
-        llvm::CrashRecoveryContext crc;
-        crc.RunSafely([&]() {
-            lld::CommonLinkerContext::destroy();
-        });
-    }
-
-    result->success = success;
-    result->stdout_data = stdout_buf.data;
-    result->stdout_size = stdout_buf.size;
-    result->stderr_data = stderr_buf.data;
-    result->stderr_size = stderr_buf.size;
-
-    stdout_buf.data = nullptr;
-    stderr_buf.data = nullptr;
-
-    return success;
+    return run_lld_locked(argv, argc, lld::Wasm, &lld::wasm::link, result);
 }
 #endif
 
-// Get LLD version string
 const char* verum_lld_version() {
-    // Use LLVM version since LLD_VERSION_STRING is not always available
     return LLVM_VERSION_STRING;
 }
 

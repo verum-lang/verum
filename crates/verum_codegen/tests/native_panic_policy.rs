@@ -246,7 +246,7 @@ fn runtime_unwind_throws_an_owned_message_packet_while_abort_terminates() {
                     ir.contains("@verum_exception_raise(i64 %panic_packet, i8 2)"),
                     "{ir}"
                 );
-                assert!(!ir.contains("@_exit("), "{ir}");
+                assert!(!ir.contains("@_exit(") && !ir.contains("@verum_os_exit("), "{ir}");
                 assert!(!ir.contains("@verum_exception_throw(i64 0)"), "{ir}");
                 let discard = module.get_function("verum_exception_discard").unwrap().print_to_string().to_string();
                 assert!(discard.contains("@verum_text_free") && discard.contains("@verum_dealloc"), "{discard}");
@@ -254,7 +254,10 @@ fn runtime_unwind_throws_an_owned_message_packet_while_abort_terminates() {
                 assert!(rethrow.contains("@verum_exception_raise(i64 %value, i8 %origin)"), "{rethrow}");
             }
             PanicStrategy::Abort => {
-                assert!(ir.contains("@_exit(i32 1)"), "{ir}");
+                assert!(
+                    ir.contains("@_exit(i32 1)") || ir.contains("@verum_os_exit(i32 1)"),
+                    "{ir}"
+                );
                 assert!(!ir.contains("@verum_exception_throw"), "{ir}");
                 assert!(!ir.contains("@verum_exception_raise"), "{ir}");
             }

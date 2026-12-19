@@ -183,11 +183,11 @@ fn default_output() -> String {
 }
 
 fn default_lto() -> String {
-    "thin".to_string()
+    "none".to_string()
 }
 
 fn default_use_lld() -> bool {
-    cfg!(target_os = "linux")
+    true
 }
 
 fn default_pic() -> bool {
@@ -611,7 +611,7 @@ fn merge_linker_sections(base: &LinkerSection, profile: &LinkerSection) -> Linke
     LinkerSection {
         output,
         lto,
-        use_lld: profile.use_lld || base.use_lld,
+        use_lld: profile.use_lld && base.use_lld,
         pic: profile.pic || base.pic,
         strip: profile.strip || base.strip,
         debug_info: profile.debug_info && base.debug_info,
@@ -676,7 +676,8 @@ mod tests {
     fn test_default_config() {
         let config = LinkerTomlConfig::default();
         assert_eq!(config.linker.output, "executable");
-        assert_eq!(config.linker.lto, "thin");
+        assert_eq!(config.linker.lto, "none");
+        assert!(config.linker.use_lld);
         assert!(config.linker.pic);
         assert!(!config.linker.strip);
         assert!(config.linker.debug_info);

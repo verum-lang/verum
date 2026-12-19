@@ -55,4 +55,11 @@ tempfile = "3.14"
 
 [lints.rust]
 # These cfg conditions are set by build.rs or are for documentation
-unexpected_cfgs = { level = "allow", check-cfg = ['cfg(LLVM_SYS_NOT_FOUND)'] }
+unexpected_cfgs = { level = "allow", check-cfg = [
+    'cfg(LLVM_SYS_NOT_FOUND)',
+    'cfg(verum_lld_embedded)',
+    'cfg(verum_lld_has_elf)',
+    'cfg(verum_lld_has_macho)',
+    'cfg(verum_lld_has_coff)',
+    'cfg(verum_lld_has_wasm)',
+] }

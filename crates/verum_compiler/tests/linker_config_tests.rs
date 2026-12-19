@@ -268,7 +268,8 @@ fn test_default_config() {
     let linking_config = config.to_linking_config(PathBuf::from("a.out")).unwrap();
 
     assert_eq!(linking_config.output_kind, OutputKind::Executable);
-    assert_eq!(linking_config.lto, LTOConfig::Thin);
+    assert_eq!(linking_config.lto, LTOConfig::None);
+    assert!(linking_config.use_llvm_linker);
     assert!(linking_config.pic);
     assert!(!linking_config.strip);
     assert!(linking_config.debug_info);

@@ -22,6 +22,13 @@ pub fn check(
         "x86_64" => format!("callq {entry}\nmovl %eax, %edi\ncallq verum_os_exit"),
         other => panic!("unsupported test architecture {other}"),
     };
+    if let Some(existing_start) = module.get_function("_start") {
+        // SAFETY: `_start` is unreferenced inside the module; this harness
+        // supplies its own entry trampoline invoking the selected test symbol.
+        unsafe {
+            existing_start.delete();
+        }
+    }
     module.set_inline_assembly(&format!(".text\n.globl _start\n_start:\n{start}\n"));
     module.verify().expect("verified module before linking");
     // A standalone process exports no callable API; the assembly entry is

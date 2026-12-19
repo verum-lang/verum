@@ -1,10 +1,12 @@
 //! verum_lld - Linker Bindings for Verum Compiler
 //!
 //! This crate provides linker functionality for the Verum compiler.
-//! It supports two modes:
+//! It supports three modes:
 //!
-//! 1. **embedded-lld**: Uses LLVM's LLD linker directly (requires LLD dev headers)
-//! 2. **system-linker**: Uses the system's linker (cc/ld) - default
+//! 1. **embedded-lld** (default when LLD headers/archives are available at build time):
+//!    Calls LLVM's in-process LLD linker directly via `lld::lldMain` (no subprocess fork).
+//! 2. **lld-subprocess**: Invokes external `ld.lld` / `ld64.lld` / `lld-link` / `wasm-ld`.
+//! 3. **system-linker**: Uses the system's compiler driver (`cc`/`clang`).
 //!
 //! # Installation of LLD Development Headers
 //!
@@ -49,10 +51,111 @@
 //!  .link();
 //! ```
 
+use std::ffi::{CStr, CString, c_char};
 use std::path::Path;
 use std::process::Command;
 use thiserror::Error;
 use tracing::debug;
+
+#[cfg(verum_lld_embedded)]
+mod ffi {
+    use std::ffi::c_char;
+
+    #[repr(C)]
+    pub(super) struct LinkResult {
+        pub success: bool,
+        pub stdout_data: *mut c_char,
+        pub stdout_size: usize,
+        pub stderr_data: *mut c_char,
+        pub stderr_size: usize,
+    }
+
+    unsafe extern "C" {
+        pub(super) fn verum_lld_init();
+        pub(super) fn verum_lld_free_result(result: *mut LinkResult);
+        pub(super) fn verum_lld_version() -> *const c_char;
+
+        #[cfg(verum_lld_has_elf)]
+        pub(super) fn verum_lld_link_elf(
+            argv: *const *const c_char,
+            argc: usize,
+            result: *mut LinkResult,
+        ) -> bool;
+
+        #[cfg(verum_lld_has_macho)]
+        pub(super) fn verum_lld_link_macho(
+            argv: *const *const c_char,
+            argc: usize,
+            result: *mut LinkResult,
+        ) -> bool;
+
+        #[cfg(verum_lld_has_coff)]
+        pub(super) fn verum_lld_link_coff(
+            argv: *const *const c_char,
+            argc: usize,
+            result: *mut LinkResult,
+        ) -> bool;
+
+        #[cfg(verum_lld_has_wasm)]
+        pub(super) fn verum_lld_link_wasm(
+            argv: *const *const c_char,
+            argc: usize,
+            result: *mut LinkResult,
+        ) -> bool;
+    }
+}
+
+/// Returns `true` when the in-process embedded LLD driver for `flavor` was
+/// compiled and linked into this binary by `build.rs`.
+pub fn has_embedded_lld(flavor: LinkerFlavor) -> bool {
+    #[cfg(not(verum_lld_embedded))]
+    {
+        let _ = flavor;
+        false
+    }
+    #[cfg(verum_lld_embedded)]
+    {
+        match flavor {
+            LinkerFlavor::Elf => cfg!(verum_lld_has_elf),
+            LinkerFlavor::MachO => cfg!(verum_lld_has_macho),
+            LinkerFlavor::Coff => cfg!(verum_lld_has_coff),
+            LinkerFlavor::Wasm => cfg!(verum_lld_has_wasm),
+        }
+    }
+}
+
+/// Normalize arguments for direct in-process LLD invocation.
+///
+/// Unwraps compiler-driver `-Wl,a,b` wrappers into separate raw linker flags
+/// and splits single-token `"-framework Name"` arguments on Mach-O so both
+/// builder helpers and raw user flags reach LLD cleanly.
+pub fn normalize_lld_args(flavor: LinkerFlavor, raw_args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(raw_args.len() + 2);
+    for arg in raw_args {
+        if flavor != LinkerFlavor::Coff {
+            if let Some(rest) = arg.strip_prefix("-Wl,") {
+                for part in rest.split(',') {
+                    if !part.is_empty() {
+                        out.push(part.to_string());
+                    }
+                }
+                continue;
+            }
+        }
+        if flavor == LinkerFlavor::MachO {
+            if let Some(framework) = arg.strip_prefix("-framework ") {
+                let fw = framework.trim();
+                if !fw.is_empty() {
+                    out.push("-framework".to_string());
+                    out.push(fw.to_string());
+                    continue;
+                }
+            }
+        }
+        out.push(arg.clone());
+    }
+    out
+}
 
 /// Linker errors
 #[derive(Debug, Error)]
@@ -116,6 +219,16 @@ impl LinkerFlavor {
     /// Check if this flavor is supported
     pub fn is_supported(&self) -> bool {
         true // System linker supports all formats
+    }
+
+    /// Canonical `argv[0]` driver name expected by `lld::lldMain`.
+    pub fn program_name(&self) -> &'static str {
+        match self {
+            LinkerFlavor::Elf => "ld.lld",
+            LinkerFlavor::MachO => "ld64.lld",
+            LinkerFlavor::Coff => "lld-link",
+            LinkerFlavor::Wasm => "wasm-ld",
+        }
     }
 }
 
@@ -318,7 +431,12 @@ impl Linker {
         self.arg("-v")
     }
 
-    /// Perform the link operation
+    /// Perform the link operation.
+    ///
+    /// Uses in-process embedded LLD when compiled in (unless the crate was
+    /// explicitly configured with `lld-subprocess` or `system-linker`),
+    /// falling back to the system linker when the requested flavor is not
+    /// embedded.
     pub fn link(self) -> LinkerResult<LinkOutput> {
         #[cfg(feature = "lld-subprocess")]
         {
@@ -330,7 +448,123 @@ impl Linker {
         }
         #[cfg(all(not(feature = "lld-subprocess"), not(feature = "system-linker")))]
         {
-            self.link_with_system_linker()
+            if has_embedded_lld(self.flavor) {
+                self.link_with_embedded_lld()
+            } else {
+                self.link_with_system_linker()
+            }
+        }
+    }
+
+    /// Explicitly invoke the in-process embedded LLD linker without falling
+    /// back to a subprocess.
+    pub fn link_in_process(self) -> LinkerResult<LinkOutput> {
+        self.link_with_embedded_lld()
+    }
+
+    /// Link directly in-process via LLVM's `lld::lldMain`.
+    fn link_with_embedded_lld(self) -> LinkerResult<LinkOutput> {
+        #[cfg(not(verum_lld_embedded))]
+        {
+            Err(LinkerError::UnsupportedFlavor(self.flavor))
+        }
+        #[cfg(verum_lld_embedded)]
+        {
+            let normalized = normalize_lld_args(self.flavor, &self.args);
+            debug!(
+                "Using embedded in-process LLD ({}): {:?}",
+                self.flavor.program_name(),
+                normalized
+            );
+
+            let mut c_args: Vec<CString> = Vec::with_capacity(normalized.len() + 1);
+            c_args.push(CString::new(self.flavor.program_name()).map_err(|e| {
+                LinkerError::Internal(format!("invalid LLD program name: {e}"))
+            })?);
+            for arg in &normalized {
+                c_args.push(CString::new(arg.as_str()).map_err(|_| {
+                    LinkerError::InvalidPath(format!(
+                        "linker argument contains interior NUL byte: {arg:?}"
+                    ))
+                })?);
+            }
+            let ptrs: Vec<*const c_char> = c_args.iter().map(|s| s.as_ptr()).collect();
+
+            let mut raw = ffi::LinkResult {
+                success: false,
+                stdout_data: std::ptr::null_mut(),
+                stdout_size: 0,
+                stderr_data: std::ptr::null_mut(),
+                stderr_size: 0,
+            };
+
+            struct FreeGuard(*mut ffi::LinkResult);
+            impl Drop for FreeGuard {
+                fn drop(&mut self) {
+                    // SAFETY: `self.0` points to the stack-local `LinkResult` whose
+                    // buffers were allocated by `std::malloc` inside `linker.cpp`
+                    // (or are null); `verum_lld_free_result` frees non-null buffers
+                    // and resets them to null.
+                    unsafe { ffi::verum_lld_free_result(self.0) };
+                }
+            }
+            let _guard = FreeGuard(&mut raw);
+
+            // SAFETY: `ptrs` holds valid NUL-terminated C strings for the entire
+            // duration of the FFI call (backed by `c_args`), `raw` is a valid
+            // mutable pointer, and `linker.cpp` serializes `lld::lldMain` under a
+            // process-wide `std::mutex`.
+            let ok = match self.flavor {
+                #[cfg(verum_lld_has_elf)]
+                LinkerFlavor::Elf => unsafe {
+                    ffi::verum_lld_link_elf(ptrs.as_ptr(), ptrs.len(), &mut raw)
+                },
+                #[cfg(verum_lld_has_macho)]
+                LinkerFlavor::MachO => unsafe {
+                    ffi::verum_lld_link_macho(ptrs.as_ptr(), ptrs.len(), &mut raw)
+                },
+                #[cfg(verum_lld_has_coff)]
+                LinkerFlavor::Coff => unsafe {
+                    ffi::verum_lld_link_coff(ptrs.as_ptr(), ptrs.len(), &mut raw)
+                },
+                #[cfg(verum_lld_has_wasm)]
+                LinkerFlavor::Wasm => unsafe {
+                    ffi::verum_lld_link_wasm(ptrs.as_ptr(), ptrs.len(), &mut raw)
+                },
+                #[allow(unreachable_patterns)]
+                unsupported => return Err(LinkerError::UnsupportedFlavor(unsupported)),
+            };
+
+            // SAFETY: `linker.cpp` initializes `{stdout,stderr}_data` with at least
+            // `{stdout,stderr}_size` bytes whenever the pointer is non-null.
+            let stdout = if !raw.stdout_data.is_null() && raw.stdout_size > 0 {
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(raw.stdout_data as *const u8, raw.stdout_size)
+                };
+                String::from_utf8_lossy(bytes).into_owned()
+            } else {
+                String::new()
+            };
+            let stderr = if !raw.stderr_data.is_null() && raw.stderr_size > 0 {
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(raw.stderr_data as *const u8, raw.stderr_size)
+                };
+                String::from_utf8_lossy(bytes).into_owned()
+            } else {
+                String::new()
+            };
+
+            if !ok || !raw.success {
+                return Err(LinkerError::LinkFailed {
+                    message: if stderr.is_empty() { stdout } else { stderr },
+                });
+            }
+
+            Ok(LinkOutput {
+                success: true,
+                stdout,
+                stderr,
+            })
         }
     }
 
@@ -482,12 +716,32 @@ impl Linker {
 
 /// Initialize the linker subsystem
 pub fn init() {
-    // Nothing to do for system linker
+    #[cfg(verum_lld_embedded)]
+    // SAFETY: `verum_lld_init` is a stateless C ABI entry point in `linker.cpp`.
+    unsafe {
+        ffi::verum_lld_init();
+    }
 }
 
 /// Get linker version
 pub fn version() -> &'static str {
-    "system"
+    #[cfg(verum_lld_embedded)]
+    {
+        // SAFETY: `verum_lld_version` returns a pointer to the static
+        // `LLVM_VERSION_STRING` literal with `'static` lifetime.
+        unsafe {
+            let ptr = ffi::verum_lld_version();
+            if ptr.is_null() {
+                "embedded-lld"
+            } else {
+                CStr::from_ptr(ptr).to_str().unwrap_or("embedded-lld")
+            }
+        }
+    }
+    #[cfg(not(verum_lld_embedded))]
+    {
+        "system"
+    }
 }
 
 /// Convenience function to link executable
@@ -552,5 +806,50 @@ mod tests {
             .output("test");
 
         assert!(!linker.args.is_empty());
+    }
+
+    #[test]
+    fn test_normalize_lld_args_unwraps_wl_and_frameworks() {
+        let raw = vec![
+            "-Wl,-dead_strip".to_string(),
+            "-Wl,-undefined,dynamic_lookup".to_string(),
+            "-framework Metal".to_string(),
+            "/path with spaces/foo.o".to_string(),
+        ];
+        let normalized = normalize_lld_args(LinkerFlavor::MachO, &raw);
+        assert_eq!(
+            normalized,
+            vec![
+                "-dead_strip",
+                "-undefined",
+                "dynamic_lookup",
+                "-framework",
+                "Metal",
+                "/path with spaces/foo.o",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_embedded_lld_rejects_interior_nul_without_panicking() {
+        if has_embedded_lld(LinkerFlavor::Elf) {
+            let err = Linker::new(LinkerFlavor::Elf)
+                .arg("bad\0arg")
+                .link_in_process()
+                .unwrap_err();
+            assert!(matches!(err, LinkerError::InvalidPath(_)));
+        }
+    }
+
+    #[cfg(verum_lld_embedded)]
+    #[test]
+    fn test_embedded_lld_flavors_and_version_available() {
+        init();
+        let ver = version();
+        assert!(!ver.is_empty() && ver != "system", "version was {ver:?}");
+        assert!(has_embedded_lld(LinkerFlavor::Elf));
+        assert!(has_embedded_lld(LinkerFlavor::MachO));
+        assert!(has_embedded_lld(LinkerFlavor::Coff));
+        assert!(has_embedded_lld(LinkerFlavor::Wasm));
     }
 }

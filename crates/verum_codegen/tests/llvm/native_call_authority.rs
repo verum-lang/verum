@@ -559,7 +559,7 @@ fn preexisting_native_declarations_are_not_source_forward_stubs() {
                 builder.build_return(Some(&ty.const_int(19, false))).unwrap();
             }
             assert_eq!(vbc.entry_main(), verum_vbc::module::EntryMain::None);
-            lower.declare_functions(&vbc, None).unwrap();
+            lower.declare_functions(&vbc, None, None).unwrap();
             let selected = lower.functions.get(&id(&vbc, "choose")).unwrap();
             assert_eq!(selected.count_params(), 1);
             let primary = lower.module().get_function("choose").unwrap();
@@ -600,7 +600,7 @@ fn unused_in_pass_source_forward_stubs_are_replaced_without_dangling_ids() {
         &context,
         LoweringConfig::debug("source-forward-arity").with_debug_info(false),
     );
-    lower.declare_functions(&vbc, None).unwrap();
+    lower.declare_functions(&vbc, None, None).unwrap();
     let selected = lower.functions.get(&selected_id).unwrap();
     assert_eq!(selected.count_params(), 1);
     assert_eq!(*selected, lower.module().get_function("choose").unwrap());
@@ -629,7 +629,7 @@ fn archived_pending_body_reserves_its_symbol_before_decoding() {
     let mut lower = VbcToLlvmLowering::new(&context,
         LoweringConfig::debug("archived-arity").with_debug_info(false));
     assert_eq!(vbc.entry_main(), verum_vbc::module::EntryMain::None);
-    lower.declare_functions(&vbc, None).unwrap();
+    lower.declare_functions(&vbc, None, None).unwrap();
     assert_eq!(lower.functions.get(&one).unwrap().count_params(), 1);
     assert_eq!(lower.functions.get(&two).unwrap().count_params(), 2);
     assert_ne!(lower.functions.get(&one), lower.functions.get(&two));
