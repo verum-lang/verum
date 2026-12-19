@@ -85,17 +85,65 @@ fn standalone_server_analyzes_without_cargos_stack_environment() {
 
     // Verify the executable serves the rebuilt UI, rather than an older bundle.
     for (path, expected) in [
-        ("/app.js", include_str!("../ui/dist/app.js")),
-        ("/app.css", include_str!("../ui/dist/app.css")),
+        ("/", include_bytes!("../ui/dist/index.html").as_slice()),
+        ("/app.js", include_bytes!("../ui/dist/app.js").as_slice()),
+        ("/app.css", include_bytes!("../ui/dist/app.css").as_slice()),
+        (
+            "/licenses.txt",
+            include_bytes!("../ui/dist/licenses.txt").as_slice(),
+        ),
+        (
+            "/fonts/GolosText.woff2",
+            include_bytes!("../ui/fonts/GolosText.woff2").as_slice(),
+        ),
+        (
+            "/fonts/Manrope.woff2",
+            include_bytes!("../ui/fonts/Manrope.woff2").as_slice(),
+        ),
+        (
+            "/fonts/JetBrainsMono-Regular.woff2",
+            include_bytes!("../ui/fonts/JetBrainsMono-Regular.woff2").as_slice(),
+        ),
     ] {
         let mut stream = TcpStream::connect(host).unwrap();
-        stream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
-        write!(stream, "GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").unwrap();
-        let mut response = String::new();
-        stream.read_to_string(&mut response).unwrap();
-        let (header, content) = response.split_once("\r\n\r\n").unwrap();
-        assert_eq!(header.split_whitespace().nth(1), Some("200"));
-        assert_eq!(content, expected, "packaged asset {path}");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        write!(
+            stream,
+            "GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut header = verum_common::Text::new();
+        for line in reader.by_ref().lines() {
+            let line = line.unwrap();
+            if line.is_empty() {
+                break;
+            }
+            header.push_str(&line);
+            header.push('\n');
+        }
+        assert_eq!(
+            header.as_str().split_whitespace().nth(1),
+            Some("200"),
+            "{path}"
+        );
+        if path.ends_with(".woff2") {
+            assert!(
+                header
+                    .to_ascii_lowercase()
+                    .contains("content-type: font/woff2"),
+                "{path}"
+            );
+        }
+        assert!(
+            reader
+                .bytes()
+                .map(Result::unwrap)
+                .eq(expected.iter().copied()),
+            "packaged asset {path}"
+        );
     }
 
     let mut previous_revision = body["result"]["result"]["project_revision"].clone();
@@ -238,7 +286,7 @@ fn standalone_server_analyzes_without_cargos_stack_environment() {
         "public type Witness<A> is { public value: A };\n",
         "public type Pack is { public carrier: Type, public witness: Witness<carrier> };\n",
         "implement Pack {\n",
-        "    fn replace(&mut self, y: Pack) { *self = y; }\n",
+        "    fn replace(&mut self, y: Pack) -> Pack { @intrinsic(\"replace\", self, y) }\n",
         "    fn inspect(&self, y: Pack) {}\n",
         "}\n",
         "fn forward<T>(s: &T) -> &T { s }\n",
@@ -249,6 +297,28 @@ fn standalone_server_analyzes_without_cargos_stack_environment() {
         "    Pack { carrier: x.carrier, witness: w }\n",
         "}\n",
     );
+    // Distinguish discarding the old existential witness in the method
+    // from invalidating a projected witness at its call site.
+    let overwrite = source
+        .replace(
+            r#"-> Pack { @intrinsic("replace", self, y) }"#,
+            "{ *self = y; }",
+        )
+        .replace("x.replace(y)", "x.inspect(y)");
+    let (status, rejected) = post(host, Some(token), &request(&overwrite));
+    assert_eq!(status, 200);
+    let invalid = &rejected["result"]["result"];
+    assert_eq!(invalid["parsed"], true, "{rejected}");
+    assert!(
+        invalid["diagnostics"].as_array().unwrap().iter().any(|d| {
+            d["severity"] == 1
+                && d["code"] == "E310"
+                && d["range"]["start"]["line"] == 3
+                && d["message"].as_str().is_some_and(|m| m.contains("cannot overwrite"))
+        }),
+        "missing rejection of implicit witness disposal: {invalid}"
+    );
+
     let (status, stale) = post(host, Some(token), &request(source));
     assert_eq!(status, 200);
     let snapshot = &stale["result"]["result"];

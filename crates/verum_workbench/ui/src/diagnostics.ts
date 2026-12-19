@@ -224,7 +224,7 @@ export function moduleDiagnosticFilters(controls: HTMLElement, status: HTMLEleme
     status.hidden = false;
     status.classList.toggle('sr-only', visible.length !== 0);
     setText(status, total === 0 ? m('No module diagnostics') : visible.length === 0 ? m('No matching findings')
-      : m('{shown} of {total} diagnostics', { shown: visible.length, total }));
+      : total === 1 ? m('1 diagnostic') : m('{shown} of {total} diagnostics', { shown: visible.length, total }));
     changed(filter.count(visible.length, total), local);
   }
 

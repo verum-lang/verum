@@ -1,11 +1,18 @@
 import { m, setText, t, type Content } from './i18n.ts';
-import type { ExecutionPlan, RunPermissions } from './model.ts';
+import type { ExecutionPlan, Receipt, RunPermissions } from './model.ts';
 import { sourceHash } from './source.ts';
 
 const operations = { run: 'Execution', check: 'Module check', proof: 'Proof check', test: 'Test suite' } as const;
 const permissions = { source: 'Source / CLI defaults', 'deny-all': 'Deny all grants', 'allow-all': 'Allow all grants' } as const;
 export const operationLabel = (kind: ExecutionPlan['kind']) => m(operations[kind]);
 export const permissionLabel = (policy?: RunPermissions | null) => m(policy ? permissions[policy] : 'Not recorded');
+
+// The CLI writes its launch status to stderr. Fold only the lone status
+// line on success. Keep diagnostics, program output and live streams visible.
+export function onlyLaunchStatus(receipt: Pick<Receipt, 'kind' | 'status' | 'stderr'>): boolean {
+  return receipt.kind === 'run' && receipt.status === 'succeeded' &&
+    /^[ \t]*Running [^\r\n]+ \((?:interpreter|cached VBC|aot)\)(?:\r?\n)?$/.test(receipt.stderr);
+}
 
 export type ExecutionPreview = { plan: ExecutionPlan; source: string };
 

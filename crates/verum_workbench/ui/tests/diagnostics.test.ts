@@ -281,6 +281,8 @@ test('reanalysis retains filters and distinguishes no matches from no diagnostic
   const f = fixture();
   initializeLanguage();
   setLocale('en');
+  f.show([f.row({ range, message: 'info' })]);
+  assert.equal(f.status.textContent, '1 diagnostic');
   f.level(4);
   f.filters.invalidate();
   f.show([f.row({ range, message: 'info' }), f.row({ range, severity: 4, message: 'hint' })]);

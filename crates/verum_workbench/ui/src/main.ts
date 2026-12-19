@@ -13,7 +13,7 @@ import { proofSourceRange } from './proof';
 import { ProofTargets, declarationProfile, type ProofProfile } from './proof-targets';
 import { sourceHash as sha256, sourceRevision } from './source';
 import { runtimeView } from './runtime-view';
-import { executionPreviewView, operationLabel, permissionLabel, type ExecutionPreview } from './execution-view';
+import { executionPreviewView, onlyLaunchStatus, operationLabel, permissionLabel, type ExecutionPreview } from './execution-view';
 import { makeEditor, type EditorSnapshot, type InlayHintBadge } from './editor';
 import { StudioEventStream, type StudioPushEvent } from './events';
 import { TabManager } from './tabs';
@@ -32,7 +32,7 @@ import {
 } from './debug-view';
 import { renderMarkdown } from './hover-content';
 import { NavigationHistory, NavigationRequests, type SourceBookmark } from './navigation';
-import { CommandRegistry, type CommandContext, type StudioCommand } from './commands';
+import { CommandRegistry, isControlKey, type CommandContext, type StudioCommand } from './commands';
 import { installCommands } from './command-surface';
 import { dialogPresenter } from './dialog';
 import { installPanels } from './panels';
@@ -719,15 +719,17 @@ const RESULT_TABS: readonly { id: ResultTab; tabId: string; panelId: string }[] 
   { id: 'inspect', tabId: 'inspect-tab', panelId: 'inspect-panel' },
   { id: 'search', tabId: 'search-tab', panelId: 'search-panel' },
 ];
-let activeResultTab: ResultTab = 'operations';
 function showResultTab(tab: ResultTab) {
-  activeResultTab = tab;
+  const focused = document.activeElement;
+  const moveFocus = RESULT_TABS.some(entry => entry.id !== tab &&
+    (focused === $(entry.tabId) || $(entry.panelId).contains(focused)));
   for (const entry of RESULT_TABS) {
     const selected = entry.id === tab;
     $(entry.panelId).hidden = !selected;
     $(entry.tabId).setAttribute('aria-selected', String(selected));
     $(entry.tabId).tabIndex = selected ? 0 : -1;
   }
+  panels.revealResultTab(moveFocus);
   renderResultSummary();
   if (tab === 'inspect') void refreshInspectPanels().catch(fail);
 }
@@ -737,7 +739,7 @@ function resultView(diagnostics: boolean) {
 for (const entry of RESULT_TABS) {
   bind(entry.tabId, () => showResultTab(entry.id));
   $(entry.tabId).addEventListener('keydown', event => {
-    if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+    if (!isControlKey(event) || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
     event.preventDefault();
     const index = RESULT_TABS.findIndex(item => item.id === entry.id);
     const nextIndex = event.key === 'Home'
@@ -747,7 +749,6 @@ for (const entry of RESULT_TABS) {
         : (index + (event.key === 'ArrowRight' ? 1 : -1) + RESULT_TABS.length) % RESULT_TABS.length;
     const next = RESULT_TABS[nextIndex];
     showResultTab(next.id);
-    $(next.tabId).focus();
   });
 }
 const lintScope = $<HTMLSelectElement>('diagnostics-scope');
@@ -1006,7 +1007,7 @@ function renderAnalysis(snapshot: Analysis) {
   const current = () => currentAnalysis === snapshot && sameRevision(revision, languageRevision());
   const dependencyDiagnostics = snapshot.dependency_diagnostics ?? [];
   const count = snapshot.diagnostics.length + dependencyDiagnostics.length;
-  setText($('language-status'), count ? m('{count} diagnostics', { count }) : m('No module diagnostics'));
+  setText($('language-status'), count === 1 ? m('1 diagnostic') : count ? m('{count} diagnostics', { count }) : m('No module diagnostics'));
   const scope = $('analysis-scope'), label = analysisScopeLabel(snapshot.analysis_scope);
   if (snapshot.library_metadata && snapshot.analysis_scope === 'project-sources-with-library-metadata') {
     const { sha256, format_version } = snapshot.library_metadata;
@@ -1514,7 +1515,15 @@ function renderResults() {
       const stream = node('details'); stream.dataset.key = 'raw-proof'; const summary = node('summary', '', m('Raw checker output')); summary.dataset.focusKey = 'raw-proof'; stream.append(summary, node('pre', '', receipt.stdout)); detail.append(stream);
     } else appendStream(detail, m('Standard output'), receipt, 'stdout');
   }
-  if (receipt.stderr) appendStream(detail, m('Diagnostics / standard error'), receipt, 'stderr');
+  if (onlyLaunchStatus(receipt)) {
+    const launch = node('details'); launch.dataset.key = 'launch-status';
+    const summary = node('summary', '', m('Launch details'));
+    summary.dataset.focusKey = 'launch-status';
+    launch.append(summary, node('pre', '', receipt.stderr));
+    detail.append(launch);
+  } else if (receipt.stderr) {
+    appendStream(detail, m('Diagnostics / standard error'), receipt, 'stderr');
+  }
   if (!receipt.stdout && !receipt.stderr) detail.append(node('p', 'muted', receipt.status === 'running' ? m('Waiting for process output…') : m('The process produced no text output.')));
   const runtime = runtimeView(receipt,
     event => relativeVerumPath(receipt.path) !== null && runtimeSourceLine(receipt, event) !== null,
@@ -3361,7 +3370,7 @@ const commandRegistry = new CommandRegistry([
   command('view.results', m('Toggle results'), 'Mod+J', () => panels.toggle('results'), everywhere, undefined, '[data-toggle-panel="results"]'),
   command('focus.editor', m('Focus editor'), 'Alt+1', () => { setPane('editor'); sourceView(); editor.view.focus(); }),
   command('focus.agent', m('Focus collaborator'), 'Alt+2', () => { setPane('agent'); $(input('agent-input').disabled ? 'agent-connect' : 'agent-input').focus(); }),
-  command('focus.results', m('Focus results'), 'Alt+3', () => { setPane('results'); $( $('diagnostics-panel').hidden ? 'operations-tab' : 'diagnostics-tab').focus(); }),
+  command('focus.results', m('Focus results'), 'Alt+3', () => { setPane('results'); panels.revealResultTab(true); }),
   command('editor.nextDiagnostic', m('Next diagnostic'), 'F8', editorAction(() => navigateEditor(editor.actions.nextDiagnostic)), ['editor'], editor.hasDiagnostics),
   command('editor.previousDiagnostic', m('Previous diagnostic'), 'Shift+F8', editorAction(() => navigateEditor(editor.actions.previousDiagnostic)), ['editor'], editor.hasDiagnostics),
   command('editor.definition', m('Go to definition'), 'F12', editorAction(editor.definition), ['editor'], () => currentPath.endsWith('.vr')),

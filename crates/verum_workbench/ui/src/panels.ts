@@ -1,5 +1,6 @@
-import { clamp, layoutLimits, readLayout, resolveLayout, type Panel, type Pane } from './layout';
-import { m, setAttribute } from './i18n';
+import { clamp, layoutLimits, readLayout, resolveLayout, type Panel, type Pane } from './layout.ts';
+import { m, setAttribute } from './i18n.ts';
+import { isControlKey } from './commands.ts';
 
 export function installPanels(measureEditor: () => void) {
   const element = (id: string) => document.getElementById(id)!;
@@ -16,14 +17,35 @@ export function installPanels(measureEditor: () => void) {
     const id = active?.closest('.pane')?.id ?? (active?.matches('.divider') ? active.id : undefined);
     return id ? id.replace(/-(pane|divider)$/, '') as Pane : undefined;
   };
+  function revealResultTab(focus = false) {
+    if (element('results-body').hidden || (resolved.mobile && app.dataset.pane !== 'results')) return;
+    const tab = element('results-pane').querySelector<HTMLElement>('.result-tabs [role="tab"][aria-selected="true"]');
+    if (focus) tab?.focus({ preventScroll: true });
+    tab?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }
+  function syncToggles(panel: Panel, expanded: boolean) {
+    const labels = { files: ['Expand explorer', 'Collapse explorer'], agent: ['Expand collaborator', 'Collapse collaborator'], results: ['Expand results', 'Collapse results'] } as const;
+    const label = m(labels[panel][expanded ? 1 : 0]);
+    for (const toggle of document.querySelectorAll<HTMLElement>(`[data-toggle-panel="${panel}"]`)) {
+      toggle.setAttribute('aria-controls', `${panel}-body`);
+      toggle.setAttribute('aria-expanded', String(expanded));
+      setAttribute(toggle, 'aria-label', label); setAttribute(toggle, 'data-tooltip', label);
+    }
+  }
   function selectMobile(pane: Pane) {
     app.dataset.pane = pane;
     document.querySelectorAll<HTMLButtonElement>('.mobile-nav button').forEach(button => {
       if (button.dataset.pane === pane) button.setAttribute('aria-current', 'page'); else button.removeAttribute('aria-current');
     });
+    if (resolved.mobile) {
+      for (const panel of ['files', 'agent', 'results'] as const) syncToggles(panel, panel === pane);
+    }
   }
   function render() {
     const focused = focusedPane();
+    // Hiding a focused rail can synchronously return focus to the document body.
+    const onRail = document.activeElement?.matches('.rail-restore');
+    const onDesktopControl = onRail || document.activeElement?.matches('.divider,.panel-toggle');
     const next = resolveLayout(preferences, workspace.clientWidth, workspace.clientHeight);
     const enteringMobile = next.mobile && !resolved.mobile;
     if (enteringMobile && focused) selectMobile(focused);
@@ -39,12 +61,7 @@ export function installPanels(measureEditor: () => void) {
       element(`${panel}-pane`).dataset.collapsed = String(collapsed);
       element(`${panel}-body`).hidden = collapsed;
       if (panel !== 'results') element(`${panel}-rail`).hidden = !collapsed;
-      for (const toggle of document.querySelectorAll<HTMLElement>(`[data-toggle-panel="${panel}"]`)) {
-        const labels = { files: ['Expand explorer', 'Collapse explorer'], agent: ['Expand collaborator', 'Collapse collaborator'], results: ['Expand results', 'Collapse results'] } as const;
-        const label = m(labels[panel][collapsed ? 0 : 1]);
-        toggle.setAttribute('aria-expanded', String(!collapsed));
-        setAttribute(toggle, 'aria-label', label); setAttribute(toggle, 'data-tooltip', label);
-      }
+      syncToggles(panel, next.mobile ? app.dataset.pane === panel : !collapsed);
       const separator = element(`${panel}-divider`);
       separator.setAttribute('aria-valuemin', String(collapsed ? layoutLimits.rail : layoutLimits[panel].min));
       separator.setAttribute('aria-valuemax', String(Math.max(next.sizes[panel], layoutLimits[panel].min, next.maximum[panel])));
@@ -54,12 +71,13 @@ export function installPanels(measureEditor: () => void) {
       separator.tabIndex = disabled ? -1 : 0;
       if (collapsed && focused === panel) {
         element(panel === 'results' ? 'toggle-results' : `${panel}-restore`).focus();
-      } else if (!next.mobile && !collapsed && focused === panel && document.activeElement?.matches('.rail-restore')) {
+      } else if (!next.mobile && !collapsed && focused === panel && onRail) {
         element(`toggle-${panel}`).focus();
       }
     }
     if (resultsOnly && focused === 'editor') element('results-pane').focus();
-    if (enteringMobile && focused && document.activeElement?.matches('.divider,.panel-toggle,.rail-restore')) element(`${focused}-pane`).focus();
+    if (enteringMobile && focused && onDesktopControl) element(`${focused}-pane`).focus();
+    revealResultTab();
     measureEditor();
   }
   function show(pane: Pane) {
@@ -74,6 +92,7 @@ export function installPanels(measureEditor: () => void) {
       focusResults = false; render();
     }
     if (resolved.mobile && focused !== pane && !document.activeElement?.matches('.mobile-nav button')) element(`${pane}-pane`).focus();
+    if (resolved.mobile && pane === 'results') revealResultTab();
     measureEditor();
   }
   function toggle(panel: Panel) {
@@ -82,8 +101,6 @@ export function installPanels(measureEditor: () => void) {
     if (panel !== 'results' && !preferences.collapsed[panel]) preferences.priority = panel;
     if (panel === 'results') focusResults = !preferences.collapsed.results;
     save(); render();
-    // Expanding replaces the rail that owned focus; hand focus to its matching control.
-    if (!resolved.collapsed[panel]) element(`toggle-${panel}`).focus();
   }
   document.querySelectorAll<HTMLElement>('[data-toggle-panel]').forEach(button => button.addEventListener('click', () => toggle(button.dataset.togglePanel as Panel)));
   document.querySelectorAll<HTMLButtonElement>('.mobile-nav button').forEach(button => button.addEventListener('click', () => show(button.dataset.pane as Pane)));
@@ -104,10 +121,11 @@ export function installPanels(measureEditor: () => void) {
       save(); render();
     };
     separator.addEventListener('keydown', event => {
+      if (!isControlKey(event) || separator.getAttribute('aria-disabled') === 'true') return;
       const delta = event.key === (vertical ? 'ArrowUp' : 'ArrowLeft') ? -16 : event.key === (vertical ? 'ArrowDown' : 'ArrowRight') ? 16 : 0;
       if (delta) { event.preventDefault(); resize(actualSize() + delta * sign); }
       if (event.key === 'Home' || event.key === 'End') { event.preventDefault(); resize(event.key === 'Home' ? layoutLimits[panel].min : resolved.maximum[panel]); }
-      if (event.key === 'Enter') { event.preventDefault(); toggle(panel); }
+      if (event.key === 'Enter') { event.preventDefault(); if (!event.repeat) toggle(panel); }
     });
     separator.addEventListener('pointerdown', event => {
       if (event.button !== 0 || resolved.collapsed[panel]) return;
@@ -130,5 +148,5 @@ export function installPanels(measureEditor: () => void) {
   }
   new ResizeObserver(render).observe(workspace);
   render();
-  return { show, toggle };
+  return { show, toggle, revealResultTab };
 }

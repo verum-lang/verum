@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parseHTML } from 'linkedom';
-import { executionPreviewView } from '../src/execution-view.ts';
+import { executionPreviewView, onlyLaunchStatus } from '../src/execution-view.ts';
 import type { ExecutionPlan } from '../src/model.ts';
 import { sourceHash } from '../src/source.ts';
 
@@ -43,5 +43,19 @@ test('an incomplete plan or a different source cannot produce an approvable prev
   for (const difference of [{ source_mode: null }, { permissions: null }, { runtime_diagnostics: null },
     { executable: '' }, { kind: 'proof' as const, proof_profile: null }]) {
     await assert.rejects(executionPreviewView({ plan: { ...plan, ...difference }, source }), /incomplete execution plan/);
+  }
+});
+
+test('only a completed run with a lone launch line can fold its raw stderr', () => {
+  const run = { kind: 'run', status: 'succeeded', stderr: '     Running ./my script.vr (interpreter)\n' } as const;
+  assert.ok(onlyLaunchStatus(run));
+  assert.ok(onlyLaunchStatus({ ...run, stderr: 'Running main.vr (cached VBC)\r\n' }));
+  assert.ok(onlyLaunchStatus({ ...run, stderr: 'Running main.vr (aot)' }));
+  for (const status of ['running', 'failed', 'cancelled', 'inconclusive'] as const) {
+    assert.equal(onlyLaunchStatus({ ...run, status }), false);
+  }
+  assert.equal(onlyLaunchStatus({ ...run, kind: 'check' }), false);
+  for (const stderr of ['', 'notice', run.stderr + 'warning: unused', 'error\n' + run.stderr, run.stderr.repeat(2)]) {
+    assert.equal(onlyLaunchStatus({ ...run, stderr }), false);
   }
 });

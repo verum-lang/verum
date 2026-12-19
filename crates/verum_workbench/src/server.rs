@@ -162,10 +162,15 @@ async fn handle(
             "text/plain; charset=utf-8",
             include_bytes!("../ui/dist/licenses.txt"),
         ),
-        (&hyper::Method::GET, "/fonts/InterVariable.woff2") => (
+        (&hyper::Method::GET, "/fonts/GolosText.woff2") => (
             StatusCode::OK,
             "font/woff2",
-            include_bytes!("../ui/fonts/InterVariable.woff2"),
+            include_bytes!("../ui/fonts/GolosText.woff2"),
+        ),
+        (&hyper::Method::GET, "/fonts/Manrope.woff2") => (
+            StatusCode::OK,
+            "font/woff2",
+            include_bytes!("../ui/fonts/Manrope.woff2"),
         ),
         (&hyper::Method::GET, "/fonts/JetBrainsMono-Regular.woff2") => (
             StatusCode::OK,

@@ -1,4 +1,4 @@
-import { glyphs } from './icons-data';
+import { glyphs } from './icons-data.ts';
 export type IconName = keyof typeof glyphs;
 const ns = 'http://www.w3.org/2000/svg';
 export function icon(name: IconName, className = ''): SVGSVGElement {

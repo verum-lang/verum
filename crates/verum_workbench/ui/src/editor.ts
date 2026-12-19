@@ -290,18 +290,18 @@ function editorTheme(dark: boolean) {
   return [EditorView.theme({
     '&': { color: 'var(--text)', backgroundColor: 'var(--editor)' },
     '.cm-cursor': { borderLeftColor: 'var(--accent)' },
-    '.cm-activeLine, .cm-activeLineGutter': { backgroundColor: dark ? '#ffffff04' : '#37654b04' },
-    '&.cm-focused .cm-selectionBackground, .cm-selectionBackground, ::selection': { backgroundColor: dark ? '#49735180' : '#bcd8b885' },
+    '.cm-activeLine, .cm-activeLineGutter': { backgroundColor: 'var(--line)' },
+    '&.cm-focused .cm-selectionBackground, .cm-selectionBackground, ::selection': { backgroundColor: 'var(--selection)' },
     '.cm-tooltip': { backgroundColor: 'var(--surface)', borderColor: 'var(--border)', color: 'var(--text)' },
     '.cm-panels': { backgroundColor: 'var(--surface)', color: 'var(--text)' },
     '.cm-searchMatch': { backgroundColor: dark ? '#8a722d88' : '#f7d77777' },
   }, { dark }), syntaxHighlighting(HighlightStyle.define([
-    { tag: tags.keyword, color: dark ? '#d1b1e8' : '#78538f' },
-    { tag: [tags.string, tags.special(tags.string)], color: dark ? '#c2d897' : '#687a2c' },
-    { tag: tags.comment, color: dark ? '#809384' : '#89968c', fontStyle: 'italic' },
-    { tag: [tags.number, tags.bool], color: dark ? '#e6ba86' : '#a46330' },
-    { tag: tags.typeName, color: dark ? '#9ccac4' : '#387575' },
-    { tag: [tags.meta, tags.operator], color: dark ? '#b2c5b2' : '#536c58' },
+    { tag: tags.keyword, color: 'var(--syntax-keyword)' },
+    { tag: [tags.string, tags.special(tags.string)], color: 'var(--syntax-string)' },
+    { tag: tags.comment, color: 'var(--syntax-comment)', fontStyle: 'italic' },
+    { tag: [tags.number, tags.bool], color: 'var(--syntax-number)' },
+    { tag: tags.typeName, color: 'var(--syntax-type)' },
+    { tag: [tags.meta, tags.operator], color: 'var(--syntax-operator)' },
   ]))];
 }
 

@@ -1,6 +1,6 @@
 // node e2e/diagnostics.mjs /path/to/verum /path/to/chrome-headless-shell [--local-ui]
 // Default exercises the installed CLI's embedded UI. --local-ui serves only
-// index.html, app.js and app.css from dist against the same live Studio host.
+// the local distribution and its fonts against the same live Studio host.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
@@ -33,13 +33,29 @@ async function useLocalAssets({rpc, sessionId, events}, origin) {
   for (const [path, name] of [['/', 'index.html'], ['/app.js', 'app.js'], ['/app.css', 'app.css']]) {
     assets.set(origin + path, await readFile(new URL('../dist/' + name, import.meta.url), 'base64'));
   }
+  // The installed CLI may predate a font change. Serve these local files at
+  // request time. Keep checking the live host for the three bundle routes.
+  const fonts = new Map();
+  for (const name of ['GolosText.woff2', 'Manrope.woff2', 'JetBrainsMono-Regular.woff2']) {
+    fonts.set(origin + '/fonts/' + name, await readFile(new URL('../fonts/' + name, import.meta.url), 'base64'));
+  }
   events.set('Fetch.requestPaused', async ({requestId, request, responseStatusCode}) => {
+    if (fonts.has(request.url)) {
+      assert.equal(request.method, 'GET');
+      return rpc('Fetch.fulfillRequest', {
+        requestId, responseCode: 200, body: fonts.get(request.url),
+        responseHeaders: [{name: 'Content-Type', value: 'font/woff2'}],
+      }, sessionId);
+    }
     const body = assets.get(request.url);
     assert.ok(body && request.method === 'GET', 'unexpected asset request ' + request.url);
     assert.equal(responseStatusCode, 200, 'the packaged server must provide ' + request.url);
     await rpc('Fetch.fulfillRequest', {requestId, responseCode: responseStatusCode, body}, sessionId);
   });
-  await rpc('Fetch.enable', {patterns: [...assets.keys()].map(urlPattern => ({urlPattern, requestStage:'Response'}))}, sessionId);
+  await rpc('Fetch.enable', {patterns: [
+    ...[...assets.keys()].map(urlPattern => ({urlPattern, requestStage:'Response'})),
+    ...[...fonts.keys()].map(urlPattern => ({urlPattern, requestStage:'Request'})),
+  ]}, sessionId);
 }
 
 try {
@@ -100,10 +116,29 @@ try {
   ].join('\n')}, sessionId);
   await rpc('Page.navigate', {url:url.href}, sessionId);
   await wait("document.querySelector('.cm-content') && window.byId && !byId('app').inert");
+  await wait(`['Manrope', 'Golos Text', 'JetBrains Mono'].every(name =>
+    Array.from(document.fonts).some(face => face.family.replaceAll('"', '') === name && face.status === 'loaded'))`);
   await wait("analyses.some(item => item.path === 'experiment.vr') && findings().length > 0", 60000);
   const first = await evaluate("analyses.find(item => item.path === 'experiment.vr')");
   assert.equal(first.source, source);
   assert.ok(first.snapshot.project_revision);
+  const resize = width => rpc('Emulation.setDeviceMetricsOverride',
+    {width, height: 900, deviceScaleFactor: 1, mobile: false}, sessionId);
+  const visibleSource = "Array.from(editor().querySelectorAll('.cm-line'), line => line.textContent)";
+  const beforeWrap = await evaluate(visibleSource);
+  const cursor = await evaluate("byId('cursor-position').textContent");
+  await resize(320);
+  await wait("byId('app').dataset.layout === 'mobile'");
+  await evaluate("document.querySelector('.mobile-nav [data-pane=editor]').click()");
+  await wait("editor().offsetWidth > 0 && getComputedStyle(editor()).whiteSpace === 'break-spaces'");
+  await wait("document.querySelector('.cm-scroller').scrollWidth <= document.querySelector('.cm-scroller').clientWidth + 1");
+  assert.deepEqual(await evaluate(visibleSource), beforeWrap);
+  assert.equal(await evaluate("byId('cursor-position').textContent"), cursor);
+  assert.equal(await evaluate("byId('dirty-marker').hidden"), true);
+  await resize(1440);
+  await wait("byId('app').dataset.layout === 'desktop' && getComputedStyle(editor()).whiteSpace === 'pre'");
+  assert.deepEqual(await evaluate(visibleSource), beforeWrap);
+  assert.equal(await evaluate("byId('cursor-position').textContent"), cursor);
   const describe = d => [d.code, d.range.start.line + 1, d.message.split('\n')[0]];
   console.log('Initial diagnostics', first.snapshot.diagnostics.map(describe),
     first.snapshot.dependency_diagnostics.map(item => describe(item.diagnostic)));

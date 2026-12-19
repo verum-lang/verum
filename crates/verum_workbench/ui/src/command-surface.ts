@@ -1,12 +1,18 @@
-import { CommandRegistry, ShortcutError, displayShortcut, shortcutAttribute, isControlKey, type CommandContext, type StudioCommand } from './commands';
-import { icon } from './icons';
-import { m, setText, setAttribute, type Content } from './i18n';
+import { CommandRegistry, ShortcutError, displayShortcut, shortcutAttribute, isControlKey, type CommandContext, type StudioCommand } from './commands.ts';
+import { icon } from './icons.ts';
+import { m, setText, setAttribute, type Content } from './i18n.ts';
 
 /** Palette, preferences, toolbar hints and keyboard dispatch share one command registry. */
 export function installCommands(registry: CommandRegistry, failure: (error: unknown) => void, announce: (message: Content) => void) {
   const mac = /Mac|iPhone|iPad/.test(navigator.platform), storageKey = 'verum.studio.shortcuts.v1';
   const modal = document.createElement('dialog'); modal.id = 'commands-dialog'; modal.setAttribute('aria-labelledby', 'commands-title');
   document.body.append(modal);
+  // A native search field can consume Escape to clear its text before the dialog closes.
+  modal.addEventListener('keydown', event => {
+    if (event.key !== 'Escape' || !isControlKey(event)) return;
+    event.preventDefault(); event.stopPropagation();
+    if (!event.repeat) modal.close();
+  });
   function element<K extends keyof HTMLElementTagNameMap>(tag: K, className: string, text: Content = '') {
     const result = document.createElement(tag); result.className = className; setText(result, text); return result;
   }
@@ -51,6 +57,7 @@ export function installCommands(registry: CommandRegistry, failure: (error: unkn
     const heading = element('div', 'settings-heading'), name = element('h2', '', title); name.id = 'commands-title';
     heading.append(name, action(m('Close'), () => modal.close(), 'close')); modal.append(heading);
     const search = element('input', 'command-search'); search.type = 'search'; search.autocomplete = 'off'; search.spellcheck = false;
+    search.autofocus = true;
     setAttribute(search, 'aria-label', m('Search commands')); setAttribute(search, 'placeholder', m('Search commands'));
     modal.append(search); return search;
   }
@@ -61,12 +68,18 @@ export function installCommands(registry: CommandRegistry, failure: (error: unkn
     const list = element('div', 'command-list'); list.id = 'command-options'; list.setAttribute('role', 'listbox'); setAttribute(list, 'aria-label', m('Commands'));
     search.setAttribute('role', 'combobox'); search.setAttribute('aria-controls', list.id); search.setAttribute('aria-expanded', 'true'); search.setAttribute('aria-autocomplete', 'list');
     const hint = element('p', 'command-hint', m('↑ ↓ to navigate · Enter to run · Esc to close'));
+    hint.id = 'command-hint'; search.setAttribute('aria-describedby', hint.id);
     const status = element('div', 'sr-only'); status.setAttribute('role', 'status'); modal.append(list, hint, status);
     let filtered: StudioCommand[] = [], selected = -1;
-    function select(index: number) {
-      selected = index;
-      for (const [position, row] of Array.from(list.children).entries()) row.setAttribute('aria-selected', String(position === index));
-      const row = list.children[index];
+    function move(direction: 1 | -1) {
+      const previous = selected < 0 && direction < 0 ? 0 : selected;
+      selected = -1;
+      for (let step = 1; step <= filtered.length; step++) {
+        const index = (previous + direction * step + filtered.length) % filtered.length;
+        if (filtered[index].enabled()) { selected = index; break; }
+      }
+      for (const [position, row] of Array.from(list.children).entries()) row.setAttribute('aria-selected', String(position === selected));
+      const row = list.children[selected];
       if (row) { search.setAttribute('aria-activedescendant', row.id); row.scrollIntoView({ block: 'nearest' }); }
       else search.removeAttribute('aria-activedescendant');
     }
@@ -77,23 +90,26 @@ export function installCommands(registry: CommandRegistry, failure: (error: unkn
       queueMicrotask(() => execute(command));
     }
     function render() {
-      filtered = registry.commands.filter(command => matches(command, search.value)); list.replaceChildren();
+      filtered = registry.commands.filter(command => command.id !== 'command-palette' && matches(command, search.value));
+      list.replaceChildren();
       filtered.forEach((command, index) => {
         const row = element('div', 'command-option'); row.id = `command-option-${index}`; row.setAttribute('role', 'option');
         row.setAttribute('aria-disabled', String(!command.enabled()));
-        row.append(element('span', '', command.label()), element('kbd', '', displayShortcut(registry.shortcut(command), mac)));
+        row.append(element('span', '', command.label()));
+        const shortcut = registry.shortcut(command);
+        if (shortcut) row.append(element('kbd', '', displayShortcut(shortcut, mac)));
         row.addEventListener('pointerdown', event => event.preventDefault());
         row.addEventListener('click', () => choose(command)); list.append(row);
       });
       setText(status, m('{count} commands', { count: filtered.length }));
-      select(filtered.length ? 0 : -1);
+      selected = -1; move(1);
       if (!filtered.length) list.append(element('p', 'empty-note', m('No matching commands')));
     }
     search.addEventListener('input', render);
     search.addEventListener('keydown', event => {
       if (!isControlKey(event)) return;
       if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-        event.preventDefault(); if (filtered.length) select((selected + (event.key === 'ArrowDown' ? 1 : -1) + filtered.length) % filtered.length);
+        event.preventDefault(); move(event.key === 'ArrowDown' ? 1 : -1);
       } else if (event.key === 'Enter') { event.preventDefault(); if (!event.repeat && filtered[selected]) choose(filtered[selected]); }
     });
     render(); modal.showModal(); search.focus();
