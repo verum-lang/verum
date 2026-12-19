@@ -539,19 +539,19 @@ implement Text {
 
     /// Length in bytes.
     @inline(always)
-    public fn len(&self) -> Int {
+    public pure fn len(&self) -> Int {
         text_byte_len(self)
     }
 
     /// Check if empty.
     @inline(always)
-    public fn is_empty(&self) -> Bool {
+    public pure fn is_empty(&self) -> Bool {
         text_byte_len(self) == 0
     }
 
     /// Byte capacity of the current storage. Fixed text reports its length.
     @inline(always)
-    public fn capacity(&self) -> Int {
+    public pure fn capacity(&self) -> Int {
         text_capacity(self)
     }
 
@@ -562,7 +562,7 @@ implement Text {
     /// Since Text IS the string type in Verum, this simply returns &self.
     /// Provided for API compatibility with code that expects an `as_str()` method.
     @inline(always)
-    public fn as_str(&self) -> &Text {
+    public pure fn as_str(&self) -> &Text {
         self
     }
 
@@ -595,7 +595,7 @@ implement Text {
     /// the underlying Text was constructed (`Text.new()`, literal,
     /// `from_utf8_unchecked`, `from_char`, ...).
     @inline(always)
-    public fn as_bytes(&self) -> &[Byte] {
+    public pure fn as_bytes(&self) -> &[Byte] {
         text_as_bytes(self)
     }
 
@@ -678,7 +678,7 @@ implement Text {
 
     /// Get byte at index.
     @inline(always)
-    public fn byte_at(&self, idx: Int) -> Maybe<Byte> {
+    public pure fn byte_at(&self, idx: Int) -> Maybe<Byte> {
         let bytes = self.as_bytes();
         if idx >= 0 && idx < bytes.len() {
             Maybe.Some(bytes[idx])
@@ -814,7 +814,7 @@ implement Text {
     // =========================================================================
 
     /// Check if starts with prefix.
-    public fn starts_with(&self, prefix: &Text) -> Bool {
+    public pure fn starts_with(&self, prefix: &Text) -> Bool {
         let self_bytes = self.as_bytes();
         let prefix_bytes = prefix.as_bytes();
         let plen = prefix_bytes.len();
@@ -834,7 +834,7 @@ implement Text {
     }
 
     /// Check if ends with suffix.
-    public fn ends_with(&self, suffix: &Text) -> Bool {
+    public pure fn ends_with(&self, suffix: &Text) -> Bool {
         let self_bytes = self.as_bytes();
         let suffix_bytes = suffix.as_bytes();
         let slen = suffix_bytes.len();

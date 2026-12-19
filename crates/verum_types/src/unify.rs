@@ -574,13 +574,30 @@ impl Unifier {
                 Some(t) => t,
                 None => return if step { Some(current.to_string()) } else { None },
             };
-            let head = match target {
-                Type::Named { path, .. } => path.segments.last().and_then(|seg| {
-                    match seg {
-                        verum_ast::ty::PathSegment::Name(ident) => Some(ident.name.as_str()),
-                        _ => None,
+            let head: Option<Text> = match target {
+                Type::Named { path, .. } => {
+                    if path.segments.len() > 1
+                        && path
+                            .segments
+                            .iter()
+                            .all(|seg| matches!(seg, verum_ast::ty::PathSegment::Name(_)))
+                    {
+                        let joined: Vec<&str> = path
+                            .segments
+                            .iter()
+                            .filter_map(|seg| match seg {
+                                verum_ast::ty::PathSegment::Name(ident) => Some(ident.name.as_str()),
+                                _ => None,
+                            })
+                            .collect();
+                        Some(Text::from(joined.join(".")))
+                    } else {
+                        path.segments.last().and_then(|seg| match seg {
+                            verum_ast::ty::PathSegment::Name(ident) => Some(ident.name.clone()),
+                            _ => None,
+                        })
                     }
-                }),
+                }
                 // `parse_descriptor_type_string` produces `Type::Generic`
                 // for any alias target with type arguments (`Bytes = List<Byte>`
                 // → `Generic { name: "List", args: [Byte] }`). Without this
@@ -592,12 +609,12 @@ impl Unifier {
                 // (whose `ArrayCoercible` impl is registered) — surfaced
                 // as `expected 'List<Byte>', found '[Byte; 3]'` across
                 // base/mod + base/primitives + base/protocols clusters.
-                Type::Generic { name, .. } => Some(name.as_str()),
+                Type::Generic { name, .. } => Some(name.clone()),
                 _ => None,
             };
             match head {
-                Some(h) if h != current.as_str() => {
-                    current = Text::from(h);
+                Some(h) if h.as_str() != current.as_str() => {
+                    current = h;
                     step = true;
                 }
                 _ => return if step { Some(current.to_string()) } else { None },

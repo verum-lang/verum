@@ -253,7 +253,7 @@ implement<T> List<T> {
 
     // Allocated capacity.
     @inline(always)
-    public fn capacity(&self) -> Int {
+    public pure fn capacity(&self) -> Int {
         self.cap
     }
 
@@ -307,7 +307,7 @@ implement<T> List<T> {
 
     // Get element by index (returns copy of element value).
     @inline(always)
-    public fn get(&self, idx: Int) -> Maybe<T> {
+    public pure fn get(&self, idx: Int) -> Maybe<T> {
         if idx >= 0 && idx < self.len {
             Maybe.Some(self[idx])
         } else {
@@ -344,13 +344,13 @@ implement<T> List<T> {
 
     // First element.
     @inline(always)
-    public fn first(&self) -> Maybe<T> {
+    public pure fn first(&self) -> Maybe<T> {
         self.get(0)
     }
 
     // Last element.
     @inline(always)
-    public fn last(&self) -> Maybe<T> {
+    public pure fn last(&self) -> Maybe<T> {
         if self.len > 0 {
             self.get(self.len - 1)
         } else {

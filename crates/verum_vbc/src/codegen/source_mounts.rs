@@ -660,7 +660,89 @@ impl VbcCodegen {
 
     /// Archive readers receive the declaration's selected type environment,
     /// not import syntax that would need a different module graph to resolve.
+    /// Inline child modules (e.g. `core.base.iterator.Transducer`) inherit
+    /// enclosing-module type declarations and mounts along `lexical_type_parent`
+    /// without shadowing their own declarations or mounts (T5600).
     pub(super) fn declaration_source_type_bindings(
+        &self,
+        owner: &str,
+    ) -> Option<verum_common::OrderedMap<Text, Option<Text>>> {
+        let own = self.declaration_source_type_bindings_single(owner);
+        let first_parent = self.lexical_type_parent(owner).flatten();
+        if own.is_none() && first_parent.is_none() {
+            return None;
+        }
+        let mut bindings = own.unwrap_or_default();
+        if let Some(parent_start) = first_parent {
+            let mut visited = HashSet::new();
+            visited.insert(owner.to_string());
+            let mut shadowed: HashSet<String> = HashSet::new();
+            if let Some(exports) = self.source_export_scope(owner) {
+                for (name, decls) in &exports.declarations {
+                    if decls
+                        .iter()
+                        .any(|d| d.category.namespace() == DeclarationNamespace::Type)
+                    {
+                        shadowed.insert(name.clone());
+                    }
+                }
+            }
+            let mut current = Some(parent_start);
+            let mut depth = 0usize;
+            while let Some(parent) = current {
+                depth += 1;
+                if depth > 64 || !visited.insert(parent.to_string()) {
+                    break;
+                }
+                if let Some(parent_exports) = self.source_export_scope(parent) {
+                    for (name, decls) in &parent_exports.declarations {
+                        let key = Text::from(name.as_str());
+                        if bindings.contains_key(&key)
+                            || shadowed.contains(name.as_str())
+                            || self.type_name_to_id.contains_key(&format!("{owner}.{name}"))
+                        {
+                            continue;
+                        }
+                        let type_count = decls
+                            .iter()
+                            .filter(|d| d.category.namespace() == DeclarationNamespace::Type)
+                            .count();
+                        if type_count == 1 {
+                            bindings.insert(key, Some(format!("{parent}.{name}").into()));
+                        } else if type_count > 1 {
+                            bindings.insert(key, None);
+                        }
+                    }
+                }
+                if let Some(parent_bindings) = self.declaration_source_type_bindings_single(parent)
+                {
+                    for (name, target) in parent_bindings {
+                        if bindings.contains_key(&name)
+                            || shadowed.contains(name.as_str())
+                            || self.type_name_to_id.contains_key(&format!("{owner}.{name}"))
+                        {
+                            continue;
+                        }
+                        bindings.insert(name, target);
+                    }
+                }
+                if let Some(parent_exports) = self.source_export_scope(parent) {
+                    for (name, decls) in &parent_exports.declarations {
+                        if decls
+                            .iter()
+                            .any(|d| d.category.namespace() == DeclarationNamespace::Type)
+                        {
+                            shadowed.insert(name.clone());
+                        }
+                    }
+                }
+                current = self.lexical_type_parent(parent).flatten();
+            }
+        }
+        Some(bindings)
+    }
+
+    fn declaration_source_type_bindings_single(
         &self,
         owner: &str,
     ) -> Option<verum_common::OrderedMap<Text, Option<Text>>> {

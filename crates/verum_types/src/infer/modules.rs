@@ -18110,9 +18110,11 @@ impl TypeChecker {
         // CBGR implementation: epoch-based generation tracking, acquire-release memory ordering, lock-free ABA-protected maps, ThinRef 16 bytes, FatRef 24 bytes — #auto-dereference
         let recv_ty_derefed = Self::auto_deref_for_method_call(recv_ty_raw);
 
-        // Use the same transparent-alias substitution as unification. This
-        // retains qualified declaration owners and instantiated arguments
-        // through alias chains without expanding nominal records structurally.
+        // Use the same transparent-alias substitution as unification. Demand-load
+        // any unloaded stdlib alias head before normalizing so sharded `VRMETA2\0`
+        // aliases (e.g. `IoResult<File>`) expand to their canonical declaring owner
+        // (`core.base.result.Result`) before method lookup (T5601).
+        self.ensure_aliases_in_type_loaded(&recv_ty_derefed);
         let recv_ty = self.unifier.normalize_aliases(&recv_ty_derefed);
         if recv_ty != recv_ty_derefed {
             self.load_source_receiver_methods(&recv_ty_derefed)?;
@@ -18697,12 +18699,13 @@ impl TypeChecker {
                 // short-circuits on `ctx.lookup_type(name).is_some()`,
                 // and `register_inherent_methods_from_metadata` skips
                 // method names already populated.
-                {
-                    let mut pending_dep_load: Vec<verum_common::Text> = Vec::new();
-                    self.ensure_stdlib_type_loaded(&type_name_text, &mut pending_dep_load);
-                    while let Some(dep) = pending_dep_load.pop() {
-                        self.ensure_stdlib_type_loaded(&dep, &mut pending_dep_load);
-                    }
+                self.ensure_stdlib_type_loaded_transitive(&type_name_text);
+                let aliased_head = self
+                    .unifier
+                    .resolve_aliased_head_text(type_name_text.as_str());
+                if let Some(ref resolved) = aliased_head {
+                    let resolved_text = verum_common::Text::from(resolved.as_str());
+                    self.ensure_stdlib_type_loaded_transitive(&resolved_text);
                 }
                 let early_method_info = {
                     let methods_guard = self.inherent_methods.read();
@@ -18718,15 +18721,13 @@ impl TypeChecker {
                         .get(&type_name_text)
                         .and_then(|methods| methods.get(&method_name_text).cloned())
                         .or_else(|| {
-                            self.unifier
-                                .resolve_aliased_head_text(type_name_text.as_str())
-                                .and_then(|resolved| {
-                                    let resolved_text =
-                                        verum_common::Text::from(resolved.as_str());
-                                    methods_guard.get(&resolved_text).and_then(|methods| {
-                                        methods.get(&method_name_text).cloned()
-                                    })
+                            aliased_head.as_ref().and_then(|resolved| {
+                                let resolved_text =
+                                    verum_common::Text::from(resolved.as_str());
+                                methods_guard.get(&resolved_text).and_then(|methods| {
+                                    methods.get(&method_name_text).cloned()
                                 })
+                            })
                         });
                     drop(methods_guard);
                     scheme_opt.map(|scheme| -> Result<Option<_>> {

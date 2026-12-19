@@ -2294,6 +2294,109 @@ impl TypeChecker {
         }
     }
 
+    /// Rewrite bare 1-segment nominal heads in metadata alias targets (e.g.
+    /// `"Result"` -> `"core.base.result.Result"`, `"IoError"` -> `"core.io.protocols.IoError"`)
+    /// so alias expansion and inherent-method lookup land directly on the
+    /// canonical declaring key under both in-memory and sharded `VRMETA2\0`
+    /// metadata (T5601). Generic alias parameters in `params` are never rewritten.
+    fn canonicalize_metadata_alias_target(
+        ty: Type,
+        params: &List<Text>,
+        index: &crate::core_metadata_index::CoreMetadataIndex,
+    ) -> Type {
+        fn canonical_path_for(
+            name: &str,
+            span: Span,
+            params: &List<Text>,
+            index: &crate::core_metadata_index::CoreMetadataIndex,
+        ) -> Option<Text> {
+            if name.contains('.') || params.iter().any(|p| p.as_str() == name) {
+                return None;
+            }
+            let _ = span;
+            let canonical = index.nominal_declaring_key_for(name)?;
+            (canonical.as_str() != name && canonical.contains(".")).then_some(canonical)
+        }
+        fn make_qualified_path(canonical: &str, span: Span) -> verum_ast::ty::Path {
+            let segments: List<verum_ast::ty::PathSegment> = canonical
+                .split('.')
+                .map(|seg| {
+                    verum_ast::ty::PathSegment::Name(verum_ast::ty::Ident::new(seg, span))
+                })
+                .collect();
+            verum_ast::ty::Path::new(segments, span)
+        }
+        match ty {
+            Type::Named { path, args } => {
+                let args: List<Type> = args
+                    .into_iter()
+                    .map(|a| Self::canonicalize_metadata_alias_target(a, params, index))
+                    .collect();
+                let path = if path.segments.len() == 1
+                    && let verum_ast::ty::PathSegment::Name(ref ident) = path.segments[0]
+                    && let Some(canonical) =
+                        canonical_path_for(ident.name.as_str(), ident.span, params, index)
+                {
+                    make_qualified_path(canonical.as_str(), path.span)
+                } else {
+                    path
+                };
+                Type::Named { path, args }
+            }
+            Type::Generic { name, args } => {
+                let args: List<Type> = args
+                    .into_iter()
+                    .map(|a| Self::canonicalize_metadata_alias_target(a, params, index))
+                    .collect();
+                let name = canonical_path_for(name.as_str(), Span::dummy(), params, index)
+                    .unwrap_or(name);
+                Type::Generic { name, args }
+            }
+            Type::Reference { mutable, inner } => Type::Reference {
+                mutable,
+                inner: Box::new(Self::canonicalize_metadata_alias_target(
+                    *inner, params, index,
+                )),
+            },
+            Type::CheckedReference { mutable, inner } => Type::CheckedReference {
+                mutable,
+                inner: Box::new(Self::canonicalize_metadata_alias_target(
+                    *inner, params, index,
+                )),
+            },
+            Type::UnsafeReference { mutable, inner } => Type::UnsafeReference {
+                mutable,
+                inner: Box::new(Self::canonicalize_metadata_alias_target(
+                    *inner, params, index,
+                )),
+            },
+            Type::Ownership { mutable, inner } => Type::Ownership {
+                mutable,
+                inner: Box::new(Self::canonicalize_metadata_alias_target(
+                    *inner, params, index,
+                )),
+            },
+            Type::Tuple(elems) => Type::Tuple(
+                elems
+                    .into_iter()
+                    .map(|e| Self::canonicalize_metadata_alias_target(e, params, index))
+                    .collect(),
+            ),
+            Type::Array { element, size } => Type::Array {
+                element: Box::new(Self::canonicalize_metadata_alias_target(
+                    *element, params, index,
+                )),
+                size,
+            },
+            Type::Slice { element } => Type::Slice {
+                element: Box::new(Self::canonicalize_metadata_alias_target(
+                    *element, params, index,
+                )),
+            },
+            other => other,
+        }
+    }
+
     /// Register an ABI-only alias directly from a `VRMETA2\0` directory entry
     /// without decoding any module shard.
     fn register_metadata_alias_summary(
@@ -2307,8 +2410,12 @@ impl TypeChecker {
             &summary.key
         };
         let canonical_key = &summary.declaring_key;
-        let target_ty = parse_descriptor_type_string(summary.target.as_str());
         let parameters = &summary.generic_param_names;
+        let target_ty = Self::canonicalize_metadata_alias_target(
+            parse_descriptor_type_string(summary.target.as_str()),
+            parameters,
+            index,
+        );
         if self.ctx.type_aliases.get(canonical_key) != Some(&target_ty)
             && (canonical_key.contains(".") || !self.current_module_declared_types.contains(canonical_key.as_str()))
             && let Some((head, arguments)) = self.conversion_nominal_head(&target_ty)
@@ -2349,9 +2456,6 @@ impl TypeChecker {
         let Some(index) = self.core_metadata.clone() else {
             return;
         };
-        if !index.is_sharded() {
-            return;
-        }
         let mut names = Vec::new();
         Self::push_referenced_type_names(ty, &mut names);
         for name in names {
@@ -2710,18 +2814,22 @@ impl TypeChecker {
         let declaring_key = self.metadata_registration_key(key, descriptor);
         let registration_key = declaring_key.as_ref().unwrap_or(key);
         let canonical_key = Self::metadata_declaring_key(descriptor);
-        let target_ty = parse_descriptor_type_string(target.as_str());
+        let parameters: List<Text> = descriptor
+            .generic_params
+            .iter()
+            .map(|parameter| parameter.name.clone())
+            .collect();
+        let parsed_target = parse_descriptor_type_string(target.as_str());
+        let target_ty = match self.core_metadata.as_deref() {
+            Some(index) => Self::canonicalize_metadata_alias_target(parsed_target, &parameters, index),
+            None => parsed_target,
+        };
         if crate::env_flag_set!("VERUM_TRACE_ALIAS") {
             eprintln!(
                 "[alias-trace] lazy register alias '{}' -> '{}' (parsed: {:?})",
                 registration_key, target, target_ty
             );
         }
-        let parameters: List<Text> = descriptor
-            .generic_params
-            .iter()
-            .map(|parameter| parameter.name.clone())
-            .collect();
         // A type-only archive alias has no source registration transaction.
         // Give protocol selection the same ordered substitution as unification
         // before it indexes implementations by receiver head. Only an exact
@@ -2891,6 +2999,19 @@ impl TypeChecker {
             if self.register_metadata_source_type(name, type_desc).is_some() {
                 self.load_metadata_members(name, &descriptor_key, &metadata, pending);
             }
+            if let crate::core_metadata::TypeDescriptorKind::Alias { target } = &type_desc.kind {
+                let params: List<Text> = type_desc
+                    .generic_params
+                    .iter()
+                    .map(|p| p.name.clone())
+                    .collect();
+                let target_ty = Self::canonicalize_metadata_alias_target(
+                    parse_descriptor_type_string(target.as_str()),
+                    &params,
+                    metadata.as_ref(),
+                );
+                Self::push_referenced_type_names(&target_ty, pending);
+            }
             return;
         }
         self.register_metadata_record_shape(type_desc);
@@ -2898,7 +3019,16 @@ impl TypeChecker {
         // A registered alias does not prove its target was loaded: eager
         // registration and lazy dependency loading are separate operations.
         if let crate::core_metadata::TypeDescriptorKind::Alias { target } = &type_desc.kind {
-            let target = parse_descriptor_type_string(target.as_str());
+            let params: List<Text> = type_desc
+                .generic_params
+                .iter()
+                .map(|p| p.name.clone())
+                .collect();
+            let target = Self::canonicalize_metadata_alias_target(
+                parse_descriptor_type_string(target.as_str()),
+                &params,
+                metadata.as_ref(),
+            );
             Self::push_referenced_type_names(&target, pending);
         }
         if crate::ctor_trace_enabled() {
@@ -3000,7 +3130,17 @@ impl TypeChecker {
             // `IoResult<Text>`) failed `Pattern expects a variant
             // type, but scrutinee has type IoResult<...>`.
             if let Some(target) = self.register_metadata_alias(name, type_desc) {
-                pending.push(target);
+                let params: List<Text> = type_desc
+                    .generic_params
+                    .iter()
+                    .map(|p| p.name.clone())
+                    .collect();
+                let target_ty = Self::canonicalize_metadata_alias_target(
+                    parse_descriptor_type_string(target.as_str()),
+                    &params,
+                    metadata.as_ref(),
+                );
+                Self::push_referenced_type_names(&target_ty, pending);
             }
 
             // Variant signatures — same logic as the eager loader, gated
@@ -4551,6 +4691,21 @@ impl TypeChecker {
             Type::Float => out.push(Text::from("Float")),
             Type::Bool => out.push(Text::from("Bool")),
             Type::Named { path, args } => {
+                if path.segments.len() > 1 {
+                    let mut parts = Vec::with_capacity(path.segments.len());
+                    let mut all_names = true;
+                    for seg in &path.segments {
+                        if let verum_ast::ty::PathSegment::Name(id) = seg {
+                            parts.push(id.name.as_str());
+                        } else {
+                            all_names = false;
+                            break;
+                        }
+                    }
+                    if all_names {
+                        out.push(Text::from(parts.join(".")));
+                    }
+                }
                 if let Some(seg) = path.segments.last() {
                     if let verum_ast::ty::PathSegment::Name(id) = seg {
                         out.push(Text::from(id.name.as_str()));

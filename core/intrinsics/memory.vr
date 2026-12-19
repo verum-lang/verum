@@ -287,7 +287,7 @@ public unsafe fn slice_from_raw_parts_mut<T>(ptr: *mut T, len: USize) -> &mut [T
 }
 
 /// Get length of slice
-public fn slice_len<T>(slice: &[T]) -> USize { @intrinsic("slice_len", slice) }
+public pure fn slice_len<T>(slice: &[T]) -> USize { @intrinsic("slice_len", slice) }
 
 /// Get raw pointer to slice data
 public fn slice_as_ptr<T>(slice: &[T]) -> *const T { @intrinsic("slice_as_ptr", slice) }

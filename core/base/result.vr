@@ -36,7 +36,7 @@ implement<T, E> Result<T, E> {
 
     /// Returns true if this is Ok.
     @inline(always)
-    public fn is_ok(&self) -> Bool {
+    public pure fn is_ok(&self) -> Bool {
         match self {
             Ok(_) => true,
             Err(_) => false,
@@ -45,7 +45,7 @@ implement<T, E> Result<T, E> {
 
     /// Returns true if this is Err.
     @inline(always)
-    public fn is_err(&self) -> Bool {
+    public pure fn is_err(&self) -> Bool {
         match self {
             Ok(_) => false,
             Err(_) => true,
@@ -1021,7 +1021,7 @@ implement<E> Cause<E> {
     }
 
     /// Check if this cause is empty.
-    public fn is_empty(&self) -> Bool {
+    public pure fn is_empty(&self) -> Bool {
         match self {
             Empty => true,
             _ => false,

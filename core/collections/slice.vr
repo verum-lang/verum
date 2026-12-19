@@ -62,13 +62,13 @@ implement<T> [T] {
 
     /// Length of the slice.
     @inline(always)
-    public fn len(&self) -> Int {
+    public pure fn len(&self) -> Int {
         slice_len(self) as Int
     }
 
     /// Check if slice is empty.
     @inline(always)
-    public fn is_empty(&self) -> Bool {
+    public pure fn is_empty(&self) -> Bool {
         self.len() == 0
     }
 
@@ -84,7 +84,7 @@ implement<T> [T] {
 
     /// Get element by index.
     @inline(always)
-    public fn get(&self, idx: Int) -> Maybe<&T> {
+    public pure fn get(&self, idx: Int) -> Maybe<&T> {
         if idx >= 0 && idx < self.len() {
             Maybe.Some(&self[idx])
         } else {
@@ -102,13 +102,13 @@ implement<T> [T] {
 
     /// Get first element.
     @inline(always)
-    public fn first(&self) -> Maybe<&T> {
+    public pure fn first(&self) -> Maybe<&T> {
         if self.is_empty() { Maybe.None } else { Maybe.Some(&self[0]) }
     }
 
     /// Get last element.
     @inline(always)
-    public fn last(&self) -> Maybe<&T> {
+    public pure fn last(&self) -> Maybe<&T> {
         if self.is_empty() { Maybe.None } else { Maybe.Some(&self[self.len() - 1]) }
     }
 
