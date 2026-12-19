@@ -126,6 +126,33 @@ pub(super) fn call_method(state: &mut InterpreterState) -> InterpreterResult<Dis
         (!witnesses.is_empty()).then(|| witnesses.into_iter().collect()))
 }
 
+/// Enforce negative context exclusion (`using [!Context]`): panic iff the
+/// excluded context is currently provided on the task-local context stack.
+pub(super) fn check_negative(state: &mut InterpreterState) -> InterpreterResult<DispatchResult> {
+    let ctx_type = read_varint(state)? as u32;
+    let func_name_id = read_varint(state)? as u32;
+    let slot = state.ctx_dense_slot(ctx_type);
+    if state.context_stack.get(slot).is_some() {
+        let ctx_name = state
+            .module
+            .strings
+            .get(crate::types::StringId(ctx_type))
+            .unwrap_or("unknown");
+        let fn_name = state
+            .module
+            .strings
+            .get(crate::types::StringId(func_name_id))
+            .unwrap_or("unknown");
+        return Err(InterpreterError::Panic {
+            message: format!(
+                "Negative context violation: context '{}' is present but excluded via using [!{}] in function '{}'",
+                ctx_name, ctx_name, fn_name
+            ),
+        });
+    }
+    Ok(DispatchResult::Continue)
+}
+
 /// End the innermost lexical context.
 pub(in super::super) fn handle_ctx_pop(
     state: &mut InterpreterState,

@@ -481,6 +481,7 @@ pub(in super::super) fn handle_extended(
         }
         Some(ExtendedSubOpcode::ProvideContextMethods) => super::context::provide_methods(state),
         Some(ExtendedSubOpcode::CallContextMethod) => super::context::call_method(state),
+        Some(ExtendedSubOpcode::CtxCheckNegative) => super::context::check_negative(state),
         Some(ExtendedSubOpcode::BoundedInteger) => bounded_integer(state),
         Some(ExtendedSubOpcode::Exp10) => floating_operation(state, false),
         Some(ExtendedSubOpcode::RemQuo) => floating_operation(state, true),

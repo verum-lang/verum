@@ -10273,6 +10273,8 @@ pub enum ExtendedSubOpcode {    /// Reserved no-op — forward-compat anchor. Al
     BoundedInteger = 0x69,
     /// Write a Text string to stderr: `[0x1F][0x6a][reg:text]`.
     WriteStderr = 0x6a,
+    /// Enforce negative context exclusion (`using [!Context]`): `[0x1F][0x6b][ctx_type:varint][func_name:varint]`.
+    CtxCheckNegative = 0x6b,
 
     /// Discard the pending exception according to its issuer and write Unit to dst.
     DiscardException = 0x13,
@@ -10418,6 +10420,7 @@ impl ExtendedSubOpcode {
             0x64 => Some(Self::PrefetchRead),
             0x65 => Some(Self::PrefetchWrite),
             0x6a => Some(Self::WriteStderr),
+            0x6b => Some(Self::CtxCheckNegative),
 
             _ => None,
         }
@@ -10463,6 +10466,7 @@ impl ExtendedSubOpcode {
             Self::SetFieldNamed => "EXT_SET_FIELD_NAMED",
             Self::ProcessExit => "EXT_PROCESS_EXIT",
             Self::WriteStderr => "EXT_WRITE_STDERR",
+            Self::CtxCheckNegative => "EXT_CTX_CHECK_NEGATIVE",
             Self::Trap => "EXT_TRAP",
             Self::DebugTrap => "EXT_DEBUGTRAP",
             Self::Assume => "EXT_ASSUME",

@@ -96,3 +96,91 @@ fn a_repeated_set_at_one_depth_must_not_grow_the_store() {
     assert_eq!(stack.len(), 1, "repeated set at one depth must not accumulate");
     assert_eq!(stack.get(LOGGER).map(|v| v.as_i64()), Some(63));
 }
+
+#[test]
+fn t5595_ctx_check_negative_roundtrips_preserves_r0_and_enforces_exclusion() {
+    use std::sync::Arc;
+    use verum_vbc::bytecode::{decode_instruction, encode_instruction};
+    use verum_vbc::instruction::{Instruction, Reg};
+    use verum_vbc::interpreter::Interpreter;
+    use verum_vbc::module::{FunctionDescriptor, FunctionId, VbcModule};
+
+    let mut module = VbcModule::new("t5595_ctx_neg".to_string());
+    let ctx_name_id = module.intern_string("CatalogWrite");
+    let fn_name_id = module.intern_string("readonly_query");
+
+    // 1. Wire roundtrip MUST preserve Instruction::CtxCheckNegative (never CtxGet r0).
+    let check_instr = Instruction::CtxCheckNegative {
+        ctx_type: ctx_name_id.0,
+        func_name: fn_name_id.0,
+    };
+    let mut bytes = Vec::new();
+    encode_instruction(&check_instr, &mut bytes);
+    let mut offset = 0usize;
+    let decoded = decode_instruction(&bytes, &mut offset).expect("decode CtxCheckNegative");
+    assert_eq!(offset, bytes.len());
+    assert_eq!(decoded, check_instr);
+
+    // 2. Absent excluded context: succeeds AND preserves r0 = 42 (not clobbered!).
+    let body = vec![
+        Instruction::LoadI { dst: Reg(0), value: 42 },
+        check_instr.clone(),
+        Instruction::Ret { value: Reg(0) },
+    ];
+    let mut bytecode = Vec::new();
+    for instr in &body {
+        encode_instruction(instr, &mut bytecode);
+    }
+    let mut desc = FunctionDescriptor::new(fn_name_id);
+    desc.id = FunctionId(0);
+    desc.register_count = 4;
+    desc.bytecode_offset = 0;
+    desc.bytecode_length = bytecode.len() as u32;
+    module.bytecode = bytecode;
+    module.functions.push(desc);
+
+    let mut interp = Interpreter::new(Arc::new(module.clone()));
+    let value = interp
+        .execute_function(FunctionId(0))
+        .expect("absent excluded context must succeed");
+    assert_eq!(value.as_i64(), 42, "CtxCheckNegative must not clobber r0");
+
+    // 3. Present excluded context: MUST panic with negative context violation.
+    let mut viol_module = VbcModule::new("t5595_ctx_neg_viol".to_string());
+    let v_ctx = viol_module.intern_string("CatalogWrite");
+    let v_fn = viol_module.intern_string("readonly_query");
+    let viol_body = vec![
+        Instruction::LoadI { dst: Reg(1), value: 99 },
+        Instruction::CtxProvide {
+            ctx_type: v_ctx.0,
+            value: Reg(1),
+            body_offset: 0,
+        },
+        Instruction::CtxCheckNegative {
+            ctx_type: v_ctx.0,
+            func_name: v_fn.0,
+        },
+        Instruction::RetV,
+    ];
+    let mut viol_bc = Vec::new();
+    for instr in &viol_body {
+        encode_instruction(instr, &mut viol_bc);
+    }
+    let mut vdesc = FunctionDescriptor::new(v_fn);
+    vdesc.id = FunctionId(0);
+    vdesc.register_count = 4;
+    vdesc.bytecode_offset = 0;
+    vdesc.bytecode_length = viol_bc.len() as u32;
+    viol_module.bytecode = viol_bc;
+    viol_module.functions.push(vdesc);
+
+    let mut viol_interp = Interpreter::new(Arc::new(viol_module));
+    let err = viol_interp
+        .execute_function(FunctionId(0))
+        .expect_err("present excluded context must panic");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("Negative context violation") && msg.contains("CatalogWrite"),
+        "expected negative context violation error, got: {msg}"
+    );
+}

@@ -30429,8 +30429,12 @@ fn lower_extended<'ctx>(
             }
             lower_exception_disposition(ctx, dst)
         }
-        Some(ExtendedSubOpcode::ProvideContextMethods | ExtendedSubOpcode::CallContextMethod) => Err(LlvmLoweringError::unsupported(
-            "structural contexts require their canonical decoded instruction",
+        Some(
+            ExtendedSubOpcode::ProvideContextMethods
+            | ExtendedSubOpcode::CallContextMethod
+            | ExtendedSubOpcode::CtxCheckNegative,
+        ) => Err(LlvmLoweringError::unsupported(
+            "structural and negative contexts require their canonical decoded instruction",
         )),
         Some(ExtendedSubOpcode::BindMethodReceiver | ExtendedSubOpcode::BindProtocolReceiver) => Err(LlvmLoweringError::unsupported(
             "BindMethodReceiver requires the canonical decoded instruction",

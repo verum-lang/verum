@@ -2433,21 +2433,15 @@ pub fn encode_instruction(instr: &Instruction, output: &mut Vec<u8>) -> usize {
 
         Instruction::CtxCheckNegative {
             ctx_type,
-            func_name: _,
+            func_name,
         } => {
-            // Negative context enforcement: emit CtxGet to a scratch register.
-            // If the context IS present (non-nil), the program should panic.
-            // In the bytecode interpreter path, negative contexts are enforced
-            // at compile time by context_validation.rs. At the bytecode level,
-            // we emit a no-op. The AOT path handles this via LLVM IR (see
-            // verum_codegen::llvm::instruction.rs).
-            //
-
-            // We still emit a CtxGet so the bytecode remains well-formed,
-            // using register 0 as a throwaway destination.
-            output.push(Opcode::CtxGet.to_byte());
-            encode_reg(Reg(0), output);
+            // Negative context enforcement (`using [!Context]`): encode as a
+            // dedicated ExtendedSubOpcode so neither interpreter nor AOT sees
+            // a positive `CtxGet` (which panics on absent contexts and clobbers r0).
+            output.push(Opcode::Extended.to_byte());
+            output.push(ExtendedSubOpcode::CtxCheckNegative.to_byte());
             encode_varint(*ctx_type as u64, output);
+            encode_varint(*func_name as u64, output);
         }
 
         // ====================================================================
@@ -5631,6 +5625,13 @@ pub fn decode_instruction(data: &[u8], offset: &mut usize) -> VbcResult<Instruct
                         ctx_type: u32::try_from(decode_varint(data, offset)?).map_err(|_| bad())?,
                         member: u16::try_from(decode_varint(data, offset)?).map_err(|_| bad())?,
                         args: decode_reg_range(data, offset)?,
+                    })
+                }
+                Some(ExtendedSubOpcode::CtxCheckNegative) => {
+                    let bad = || VbcError::Deserialization("negative context operand exceeds its wire bound".into());
+                    Ok(Instruction::CtxCheckNegative {
+                        ctx_type: u32::try_from(decode_varint(data, offset)?).map_err(|_| bad())?,
+                        func_name: u32::try_from(decode_varint(data, offset)?).map_err(|_| bad())?,
                     })
                 }
                 Some(ExtendedSubOpcode::BindProtocolReceiver) => Ok(Instruction::BindProtocolReceiver {
