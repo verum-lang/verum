@@ -7,5 +7,5 @@
     <text x="68" y="396" font-size="30" fill="#a8b8cd">verifiable systems.</text>
     <text x="68" y="556" font-size="20" fill="#6f849f">verum-lang.org</text>
   </g>
-  <image x="636" y="64" width="500" height="500" xlink:href="verum-emblem.png"/>
+  <image x="636" y="64" width="500" height="500" xlink:href="verum-emblem.svg"/>
 </svg>

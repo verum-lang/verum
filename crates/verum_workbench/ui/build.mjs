@@ -1,5 +1,5 @@
 import { build } from 'esbuild';
-import { readFile, writeFile, mkdir, copyFile, readdir } from 'node:fs/promises';
+import { readFile, writeFile, mkdir, readdir } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 
 await mkdir('dist', { recursive: true });
@@ -9,9 +9,16 @@ const result = await build({
   legalComments: 'eof', charset: 'utf8',
   external: ['/fonts/*'],
 });
-const brand = await readFile(new URL('../../../assets/brand/exports/verum-emblem-128.png', import.meta.url));
-const brandUri = `data:image/png;base64,${brand.toString('base64')}`;
-await writeFile('dist/index.html', (await readFile('index.html', 'utf8')).replaceAll('__VERUM_BRAND_URI__', brandUri));
+async function emblemUri(size) {
+  const asset = new URL(`../../../assets/brand/exports/verum-emblem-${size}.png`, import.meta.url);
+  return `data:image/png;base64,${await readFile(asset, 'base64')}`;
+}
+const [template, brandUri, faviconUri] = await Promise.all([
+  readFile('index.html', 'utf8'), emblemUri(128), emblemUri(32),
+]);
+await writeFile('dist/index.html', template
+  .replaceAll('__VERUM_BRAND_URI__', brandUri)
+  .replaceAll('__VERUM_FAVICON_URI__', faviconUri));
 // Ship the licenses of every dependency actually included in the offline bundle.
 const packages = new Map();
 for (const input of Object.keys(result.metafile.inputs)) {

@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="assets/brand/exports/verum-emblem-256.png" alt="Verum" width="128" height="128" />
+<img src="assets/brand/verum-emblem.svg" alt="Verum" width="128" height="128" />
 
 # Verum
 
