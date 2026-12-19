@@ -125,6 +125,14 @@ pub fn target_is_x86_64(module: &Module<'_>) -> bool {
     verum_vbc::target::is_x86_64_target(&t)
 }
 
+/// Returns `true` when native futex IR emission is implemented for the module's
+/// target triple (Darwin `__ulock_wait`/`__ulock_wake` or Linux x86_64/aarch64
+/// direct `SYS_futex` syscalls).
+pub fn target_supports_native_futex(module: &Module<'_>) -> bool {
+    target_is_darwin(module)
+        || (target_is_linux(module) && (target_is_x86_64(module) || target_is_aarch64(module)))
+}
+
 // ---------------------------------------------------------------------------
 // String-form variants (for callers that have the raw triple string —
 // e.g. linker config that runs without an LLVM Module in scope).

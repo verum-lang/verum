@@ -13668,6 +13668,12 @@ fn lower_call<'ctx>(
     if func_name == "verum_futex_wait" || func_name == "verum_futex_wake" {
         let i64_type = ctx.types().i64_type();
         let module = ctx.get_module();
+        if !super::target_triple::target_supports_native_futex(module) {
+            return Err(LlvmLoweringError::unsupported(format!(
+                "native futex `{func_name}` is unsupported on target `{}`",
+                module.get_triple()
+            )));
+        }
 
         if func_name == "verum_futex_wait" {
             // verum_futex_wait(addr: *mut i32, expected: i32, timeout_ns: i64) -> i32
@@ -33363,6 +33369,12 @@ fn lower_sync_extended<'ctx>(
 
             let i64_type = ctx.types().i64_type();
             let module = ctx.get_module();
+            if !super::target_triple::target_supports_native_futex(module) {
+                return Err(LlvmLoweringError::unsupported(format!(
+                    "native futex_wait is unsupported on target `{}`",
+                    module.get_triple()
+                )));
+            }
             let fn_type =
                 i64_type.fn_type(&[i64_type.into(), i64_type.into(), i64_type.into()], false);
             let wait_fn = module
@@ -33400,6 +33412,12 @@ fn lower_sync_extended<'ctx>(
 
             let i64_type = ctx.types().i64_type();
             let module = ctx.get_module();
+            if !super::target_triple::target_supports_native_futex(module) {
+                return Err(LlvmLoweringError::unsupported(format!(
+                    "native futex_wake is unsupported on target `{}`",
+                    module.get_triple()
+                )));
+            }
             let fn_type = i64_type.fn_type(&[i64_type.into(), i64_type.into()], false);
             let wake_fn = module
                 .get_function("verum_futex_wake")

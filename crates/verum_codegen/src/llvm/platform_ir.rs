@@ -14717,228 +14717,487 @@ impl<'ctx> PlatformIR<'ctx> {
     ///
     /// verum_futex_wait(addr: i64, expected: i64, timeout_ns: i64) -> i64
     /// verum_futex_wake(addr: i64, count: i64) -> i64
+    ///
+    /// Target-owned futex emission (T2264):
+    /// - Darwin (`target_is_darwin`): libSystem `__ulock_wait`/`__ulock_wake`
+    ///   with `ULF_NO_ERRNO`, ceil-microsecond positive timeout rounding, and
+    ///   canonical `-11` (`-EAGAIN`) / `-110` (`-ETIMEDOUT`) normalization.
+    /// - Linux x86_64/aarch64 (`target_is_linux`): direct `SYS_FUTEX` syscall
+    ///   (`FUTEX_WAIT_PRIVATE` = 128, `FUTEX_WAKE_PRIVATE` = 129), zero libc /
+    ///   zero Darwin `__ulock_*` declarations.
+    /// - Unsupported targets: explicit runtime failure trap with zero Darwin
+    ///   declarations (compile-time futex lowering sites also refuse early).
     fn emit_futex_ir(&self, module: &Module<'ctx>) -> super::error::Result<()> {
         let ctx = self.context;
         let i64_type = ctx.i64_type();
+        let i32_type = ctx.i32_type();
         let ptr_type = ctx.ptr_type(AddressSpace::default());
         let builder = ctx.create_builder();
 
-        // Match VBC FFI declaration from core/sys/darwin/libsystem.vr:
-        // __ulock_wait(operation: UInt32, addr: &Byte, value: UInt64, timeout_us: UInt32) -> Int
-        let i32_type = ctx.i32_type();
-        let ulock_wait_ty = i64_type.fn_type(
-            &[
-                i32_type.into(),
-                ptr_type.into(),
-                i64_type.into(),
-                i32_type.into(),
-            ],
-            false,
-        );
-        let ulock_wait_fn = self.get_or_declare_fn(module, "__ulock_wait", ulock_wait_ty);
+        let wait_fn_ty =
+            i64_type.fn_type(&[i64_type.into(), i64_type.into(), i64_type.into()], false);
+        let wake_fn_ty = i64_type.fn_type(&[i64_type.into(), i64_type.into()], false);
 
-        // __ulock_wake(operation: UInt32, addr: &Byte, wake_value: UInt64) -> Int
-        let ulock_wake_ty =
-            i64_type.fn_type(&[i32_type.into(), ptr_type.into(), i64_type.into()], false);
-        let ulock_wake_fn = self.get_or_declare_fn(module, "__ulock_wake", ulock_wake_ty);
+        if target_is_darwin(module) {
+            // Match VBC FFI declaration from core/sys/darwin/libsystem.vr:
+            // __ulock_wait(operation: UInt32, addr: &Byte, value: UInt64, timeout_us: UInt32) -> Int
+            let ulock_wait_ty = i64_type.fn_type(
+                &[
+                    i32_type.into(),
+                    ptr_type.into(),
+                    i64_type.into(),
+                    i32_type.into(),
+                ],
+                false,
+            );
+            let ulock_wait_fn = self.get_or_declare_fn(module, "__ulock_wait", ulock_wait_ty);
 
-        // UL_COMPARE_AND_WAIT = 1 (i32)
-        let ul_compare_and_wait = i32_type.const_int(1, false);
-        // ULF_WAKE_ALL = 0x100 (i32)
-        let ulf_wake_all = i32_type.const_int(0x100, false);
+            // __ulock_wake(operation: UInt32, addr: &Byte, wake_value: UInt64) -> Int
+            let ulock_wake_ty =
+                i64_type.fn_type(&[i32_type.into(), ptr_type.into(), i64_type.into()], false);
+            let ulock_wake_fn = self.get_or_declare_fn(module, "__ulock_wake", ulock_wake_ty);
 
-        // verum_futex_wait(addr: i64, expected: i64, timeout_ns: i64) -> i64
-        {
-            let fn_type =
-                i64_type.fn_type(&[i64_type.into(), i64_type.into(), i64_type.into()], false);
-            let func = self.get_or_declare_fn(module, "verum_futex_wait", fn_type);
-            if func.count_basic_blocks() > 0 { /* already emitted */
-            } else {
-                let entry = ctx.append_basic_block(func, "entry");
-                let has_timeout = ctx.append_basic_block(func, "has_timeout");
-                let no_timeout = ctx.append_basic_block(func, "no_timeout");
-                let do_call = ctx.append_basic_block(func, "do_call");
+            // UL_COMPARE_AND_WAIT (1) | ULF_NO_ERRNO (0x0100_0000)
+            let ul_wait_op = i32_type.const_int(0x0100_0001, false);
+            // UL_COMPARE_AND_WAIT | ULF_NO_ERRNO | ULF_WAKE_ALL (0x100)
+            let ul_wake_all_op = i32_type.const_int(0x0100_0101, false);
 
-                builder.position_at_end(entry);
-                let addr_i64 = func
-                    .get_nth_param(0)
-                    .or_internal("missing param 0")?
-                    .into_int_value();
-                let expected = func
-                    .get_nth_param(1)
-                    .or_internal("missing param 1")?
-                    .into_int_value();
-                let timeout_ns = func
-                    .get_nth_param(2)
-                    .or_internal("missing param 2")?
-                    .into_int_value();
+            // verum_futex_wait(addr: i64, expected: i64, timeout_ns: i64) -> i64
+            {
+                let func = self.get_or_declare_fn(module, "verum_futex_wait", wait_fn_ty);
+                if func.count_basic_blocks() == 0 {
+                    let entry = ctx.append_basic_block(func, "entry");
+                    let mismatch_bb = ctx.append_basic_block(func, "mismatch");
+                    let check_to_bb = ctx.append_basic_block(func, "check_to");
+                    let has_timeout = ctx.append_basic_block(func, "has_timeout");
+                    let no_timeout = ctx.append_basic_block(func, "no_timeout");
+                    let do_call = ctx.append_basic_block(func, "do_call");
 
-                // Convert addr to ptr
-                let addr_ptr = builder
-                    .build_int_to_ptr(addr_i64, ptr_type, "addr_ptr")
-                    .or_llvm_err()?;
+                    builder.position_at_end(entry);
+                    let addr_i64 = func
+                        .get_nth_param(0)
+                        .or_internal("missing param 0")?
+                        .into_int_value();
+                    let expected = func
+                        .get_nth_param(1)
+                        .or_internal("missing param 1")?
+                        .into_int_value();
+                    let timeout_ns = func
+                        .get_nth_param(2)
+                        .or_internal("missing param 2")?
+                        .into_int_value();
 
-                // Value-mismatch pre-check — mirror the interpreter's
-                // explicit EAGAIN contract (handlers/ffi_extended.rs: a
-                // `*addr != expected` mismatch returns -EAGAIN = -11).
-                // macOS `__ulock_wait` returns 0 (not an error) on mismatch,
-                // so without this pre-check the two tiers diverge on the
-                // sign of the return.  Compare the 32-bit cell against the
-                // (truncated) expected; on mismatch return -11 immediately.
-                let mismatch_bb = ctx.append_basic_block(func, "mismatch");
-                let check_to_bb = ctx.append_basic_block(func, "check_to");
-                let cur = builder
-                    .build_load(i32_type, addr_ptr, "cur")
-                    .or_llvm_err()?
-                    .into_int_value();
-                let expected_i32 = builder
-                    .build_int_truncate(expected, i32_type, "expected32")
-                    .or_llvm_err()?;
-                let matches = builder
-                    .build_int_compare(IntPredicate::EQ, cur, expected_i32, "val_match")
-                    .or_llvm_err()?;
-                builder
-                    .build_conditional_branch(matches, check_to_bb, mismatch_bb)
-                    .or_llvm_err()?;
-                builder.position_at_end(mismatch_bb);
-                builder
-                    .build_return(Some(&i64_type.const_int((-11i64) as u64, true)))
-                    .or_llvm_err()?;
-                builder.position_at_end(check_to_bb);
+                    let addr_ptr = builder
+                        .build_int_to_ptr(addr_i64, ptr_type, "addr_ptr")
+                        .or_llvm_err()?;
 
-                // Check if timeout_ns > 0
-                let has_to = builder
-                    .build_int_compare(
-                        IntPredicate::SGT,
-                        timeout_ns,
-                        i64_type.const_zero(),
-                        "has_to",
-                    )
-                    .or_llvm_err()?;
-                builder
-                    .build_conditional_branch(has_to, has_timeout, no_timeout)
-                    .or_llvm_err()?;
+                    // Value-mismatch pre-check mirroring the interpreter's -EAGAIN (-11).
+                    let cur = builder
+                        .build_load(i32_type, addr_ptr, "cur")
+                        .or_llvm_err()?
+                        .into_int_value();
+                    let expected_i32 = builder
+                        .build_int_truncate(expected, i32_type, "expected32")
+                        .or_llvm_err()?;
+                    let matches = builder
+                        .build_int_compare(IntPredicate::EQ, cur, expected_i32, "val_match")
+                        .or_llvm_err()?;
+                    builder
+                        .build_conditional_branch(matches, check_to_bb, mismatch_bb)
+                        .or_llvm_err()?;
 
-                // has_timeout: convert ns to microseconds
-                builder.position_at_end(has_timeout);
-                let timeout_us = builder
-                    .build_int_unsigned_div(
-                        timeout_ns,
-                        i64_type.const_int(1000, false),
-                        "timeout_us",
-                    )
-                    .or_llvm_err()?;
-                builder.build_unconditional_branch(do_call).or_llvm_err()?;
+                    builder.position_at_end(mismatch_bb);
+                    builder
+                        .build_return(Some(&i64_type.const_int((-11i64) as u64, true)))
+                        .or_llvm_err()?;
 
-                // no_timeout: use 0 (infinite wait)
-                builder.position_at_end(no_timeout);
-                let zero_timeout = i64_type.const_zero();
-                builder.build_unconditional_branch(do_call).or_llvm_err()?;
+                    builder.position_at_end(check_to_bb);
+                    let has_to = builder
+                        .build_int_compare(
+                            IntPredicate::SGT,
+                            timeout_ns,
+                            i64_type.const_zero(),
+                            "has_to",
+                        )
+                        .or_llvm_err()?;
+                    builder
+                        .build_conditional_branch(has_to, has_timeout, no_timeout)
+                        .or_llvm_err()?;
 
-                // do_call: phi for timeout, truncate to i32, call __ulock_wait
-                builder.position_at_end(do_call);
-                let to_phi = builder.build_phi(i64_type, "to").or_llvm_err()?;
-                to_phi.add_incoming(&[(&timeout_us, has_timeout), (&zero_timeout, no_timeout)]);
-                let to_val = to_phi.as_basic_value().into_int_value();
-                let to_i32 = builder
-                    .build_int_truncate(to_val, i32_type, "to32")
-                    .or_llvm_err()?;
+                    // has_timeout: ceil(timeout_ns / 1000), clamped to [1, u32::MAX]
+                    // so positive sub-microsecond timeouts never collapse to 0 (infinite).
+                    builder.position_at_end(has_timeout);
+                    let max_ns_for_u32_us =
+                        i64_type.const_int((u32::MAX as u64) * 1000, false);
+                    let too_large = builder
+                        .build_int_compare(
+                            IntPredicate::UGE,
+                            timeout_ns,
+                            max_ns_for_u32_us,
+                            "to_overflow",
+                        )
+                        .or_llvm_err()?;
+                    let rounded_ns = builder
+                        .build_int_add(timeout_ns, i64_type.const_int(999, false), "rounded_ns")
+                        .or_llvm_err()?;
+                    let ceil_us = builder
+                        .build_int_unsigned_div(
+                            rounded_ns,
+                            i64_type.const_int(1000, false),
+                            "ceil_us",
+                        )
+                        .or_llvm_err()?;
+                    let timeout_us = builder
+                        .build_select(
+                            too_large,
+                            i64_type.const_int(u32::MAX as u64, false),
+                            ceil_us,
+                            "timeout_us",
+                        )
+                        .or_llvm_err()?
+                        .into_int_value();
+                    builder.build_unconditional_branch(do_call).or_llvm_err()?;
 
-                let ret = builder
-                    .build_call(
-                        ulock_wait_fn,
-                        &[
-                            ul_compare_and_wait.into(),
-                            addr_ptr.into(),
-                            expected.into(),
-                            to_i32.into(),
-                        ],
-                        "ret",
-                    )
-                    .or_llvm_err()?
-            .basic_value_or("expected basic value")?
-                    .into_int_value();
+                    // no_timeout: 0 means wait indefinitely in __ulock_wait.
+                    builder.position_at_end(no_timeout);
+                    let zero_timeout = i64_type.const_zero();
+                    builder.build_unconditional_branch(do_call).or_llvm_err()?;
 
-                // Return 0 on success (ret >= 0), -1 on error
-                let ok = builder
-                    .build_int_compare(IntPredicate::SGE, ret, i64_type.const_zero(), "ok")
-                    .or_llvm_err()?;
-                let result = builder
-                    .build_select(
-                        ok,
-                        i64_type.const_zero(),
-                        i64_type.const_all_ones(),
-                        "result",
-                    )
-                    .or_llvm_err()?;
-                builder.build_return(Some(&result)).or_llvm_err()?;
+                    builder.position_at_end(do_call);
+                    let to_phi = builder.build_phi(i64_type, "to").or_llvm_err()?;
+                    to_phi.add_incoming(&[(&timeout_us, has_timeout), (&zero_timeout, no_timeout)]);
+                    let to_val = to_phi.as_basic_value().into_int_value();
+                    let to_i32 = builder
+                        .build_int_truncate(to_val, i32_type, "to32")
+                        .or_llvm_err()?;
+
+                    let expected_u32_zext = builder
+                        .build_and(
+                            expected,
+                            i64_type.const_int(0xFFFF_FFFF, false),
+                            "expected_u32",
+                        )
+                        .or_llvm_err()?;
+                    let raw_ret = builder
+                        .build_call(
+                            ulock_wait_fn,
+                            &[
+                                ul_wait_op.into(),
+                                addr_ptr.into(),
+                                expected_u32_zext.into(),
+                                to_i32.into(),
+                            ],
+                            "ret",
+                        )
+                        .or_llvm_err()?
+                        .basic_value_or("expected basic value")?
+                        .into_int_value();
+
+                    // __ulock_wait returns C `int` (-errno with ULF_NO_ERRNO).
+                    // Sign-extend from i32 so negative returns stay negative on arm64/x86_64.
+                    let ret_i32 = builder
+                        .build_int_truncate(raw_ret, i32_type, "ret32")
+                        .or_llvm_err()?;
+                    let ret = builder
+                        .build_int_s_extend(ret_i32, i64_type, "ret64")
+                        .or_llvm_err()?;
+
+                    // Canonicalize Darwin -ETIMEDOUT (-60) -> -110 and -EAGAIN (-35) -> -11.
+                    let ok = builder
+                        .build_int_compare(IntPredicate::SGE, ret, i64_type.const_zero(), "ok")
+                        .or_llvm_err()?;
+                    let is_etimedout = builder
+                        .build_int_compare(
+                            IntPredicate::EQ,
+                            ret,
+                            i64_type.const_int((-60i64) as u64, true),
+                            "is_etimedout",
+                        )
+                        .or_llvm_err()?;
+                    let is_eagain = builder
+                        .build_int_compare(
+                            IntPredicate::EQ,
+                            ret,
+                            i64_type.const_int((-35i64) as u64, true),
+                            "is_eagain",
+                        )
+                        .or_llvm_err()?;
+                    let mapped_eagain = builder
+                        .build_select(
+                            is_eagain,
+                            i64_type.const_int((-11i64) as u64, true),
+                            ret,
+                            "mapped_eagain",
+                        )
+                        .or_llvm_err()?
+                        .into_int_value();
+                    let mapped_err = builder
+                        .build_select(
+                            is_etimedout,
+                            i64_type.const_int((-110i64) as u64, true),
+                            mapped_eagain,
+                            "mapped_err",
+                        )
+                        .or_llvm_err()?
+                        .into_int_value();
+                    let result = builder
+                        .build_select(ok, i64_type.const_zero(), mapped_err, "result")
+                        .or_llvm_err()?;
+                    builder.build_return(Some(&result)).or_llvm_err()?;
+                }
             }
-        }
 
-        // verum_futex_wake(addr: i64, count: i64) -> i64
+            // verum_futex_wake(addr: i64, count: i64) -> i64
+            {
+                let func = self.get_or_declare_fn(module, "verum_futex_wake", wake_fn_ty);
+                if func.count_basic_blocks() == 0 {
+                    let entry = ctx.append_basic_block(func, "entry");
+                    let noop_bb = ctx.append_basic_block(func, "noop");
+                    let wake_bb = ctx.append_basic_block(func, "wake");
+
+                    builder.position_at_end(entry);
+                    let addr_i64 = func
+                        .get_nth_param(0)
+                        .or_internal("missing param 0")?
+                        .into_int_value();
+                    let count = func
+                        .get_nth_param(1)
+                        .or_internal("missing param 1")?
+                        .into_int_value();
+
+                    let has_count = builder
+                        .build_int_compare(
+                            IntPredicate::SGT,
+                            count,
+                            i64_type.const_zero(),
+                            "has_count",
+                        )
+                        .or_llvm_err()?;
+                    builder
+                        .build_conditional_branch(has_count, wake_bb, noop_bb)
+                        .or_llvm_err()?;
+
+                    builder.position_at_end(noop_bb);
+                    builder
+                        .build_return(Some(&i64_type.const_zero()))
+                        .or_llvm_err()?;
+
+                    builder.position_at_end(wake_bb);
+                    let addr_ptr = builder
+                        .build_int_to_ptr(addr_i64, ptr_type, "addr_ptr")
+                        .or_llvm_err()?;
+                    let is_all = builder
+                        .build_int_compare(
+                            IntPredicate::SGT,
+                            count,
+                            i64_type.const_int(1, false),
+                            "is_all",
+                        )
+                        .or_llvm_err()?;
+                    let flag = builder
+                        .build_select(is_all, ul_wake_all_op, ul_wait_op, "flag")
+                        .or_llvm_err()?;
+
+                    builder
+                        .build_call(
+                            ulock_wake_fn,
+                            &[flag.into(), addr_ptr.into(), i64_type.const_zero().into()],
+                            "",
+                        )
+                        .or_llvm_err()?;
+
+                    builder
+                        .build_return(Some(&i64_type.const_zero()))
+                        .or_llvm_err()?;
+                }
+            }
+        } else if target_is_linux(module)
+            && (super::target_triple::target_is_x86_64(module) || target_is_aarch64(module))
         {
-            let fn_type = i64_type.fn_type(&[i64_type.into(), i64_type.into()], false);
-            let func = self.get_or_declare_fn(module, "verum_futex_wake", fn_type);
-            if func.count_basic_blocks() > 0 { /* already emitted */
-            } else {
-                let entry = ctx.append_basic_block(func, "entry");
-                let wake_all = ctx.append_basic_block(func, "wake_all");
-                let wake_one = ctx.append_basic_block(func, "wake_one");
-                let do_wake = ctx.append_basic_block(func, "do_wake");
+            // Linux direct syscall path: SYS_futex (x86_64 = 202, aarch64 = 98).
+            // FUTEX_WAIT_PRIVATE = 128, FUTEX_WAKE_PRIVATE = 129.
+            const FUTEX_WAIT_PRIVATE: u64 = 128;
+            const FUTEX_WAKE_PRIVATE: u64 = 129;
 
-                builder.position_at_end(entry);
-                let addr_i64 = func
-                    .get_nth_param(0)
-                    .or_internal("missing param 0")?
-                    .into_int_value();
-                let count = func
-                    .get_nth_param(1)
-                    .or_internal("missing param 1")?
-                    .into_int_value();
+            // verum_futex_wait(addr: i64, expected: i64, timeout_ns: i64) -> i64
+            {
+                let func = self.get_or_declare_fn(module, "verum_futex_wait", wait_fn_ty);
+                if func.count_basic_blocks() == 0 {
+                    let entry = ctx.append_basic_block(func, "entry");
+                    let has_timeout = ctx.append_basic_block(func, "has_timeout");
+                    let no_timeout = ctx.append_basic_block(func, "no_timeout");
+                    let do_call = ctx.append_basic_block(func, "do_call");
 
-                // Convert addr to ptr
-                let addr_ptr = builder
-                    .build_int_to_ptr(addr_i64, ptr_type, "addr_ptr")
-                    .or_llvm_err()?;
+                    builder.position_at_end(entry);
+                    let addr_i64 = func
+                        .get_nth_param(0)
+                        .or_internal("missing param 0")?
+                        .into_int_value();
+                    let expected = func
+                        .get_nth_param(1)
+                        .or_internal("missing param 1")?
+                        .into_int_value();
+                    let timeout_ns = func
+                        .get_nth_param(2)
+                        .or_internal("missing param 2")?
+                        .into_int_value();
 
-                // If count > 1, use ULF_WAKE_ALL | UL_COMPARE_AND_WAIT (0x101)
-                let is_all = builder
-                    .build_int_compare(
-                        IntPredicate::SGT,
-                        count,
-                        i64_type.const_int(1, false),
-                        "is_all",
-                    )
-                    .or_llvm_err()?;
-                builder
-                    .build_conditional_branch(is_all, wake_all, wake_one)
-                    .or_llvm_err()?;
+                    // Allocate `struct timespec { tv_sec: i64, tv_nsec: i64 }` in entry block.
+                    let ts_ty = i64_type.array_type(2);
+                    let ts_alloca = builder.build_alloca(ts_ty, "timespec").or_llvm_err()?;
 
-                builder.position_at_end(wake_all);
-                let flag_all = builder
-                    .build_or(ulf_wake_all, ul_compare_and_wait, "flag_all")
-                    .or_llvm_err()?;
-                builder.build_unconditional_branch(do_wake).or_llvm_err()?;
+                    let has_to = builder
+                        .build_int_compare(
+                            IntPredicate::SGT,
+                            timeout_ns,
+                            i64_type.const_zero(),
+                            "has_to",
+                        )
+                        .or_llvm_err()?;
+                    builder
+                        .build_conditional_branch(has_to, has_timeout, no_timeout)
+                        .or_llvm_err()?;
 
-                builder.position_at_end(wake_one);
-                builder.build_unconditional_branch(do_wake).or_llvm_err()?;
+                    builder.position_at_end(has_timeout);
+                    let billion = i64_type.const_int(1_000_000_000, false);
+                    let tv_sec = builder
+                        .build_int_signed_div(timeout_ns, billion, "tv_sec")
+                        .or_llvm_err()?;
+                    let tv_nsec = builder
+                        .build_int_signed_rem(timeout_ns, billion, "tv_nsec")
+                        .or_llvm_err()?;
+                    let zero_idx = i64_type.const_zero();
+                    let one_idx = i64_type.const_int(1, false);
+                    // SAFETY: `ts_alloca` is a 2-element `[2 x i64]` stack slot.
+                    let sec_ptr = unsafe {
+                        builder
+                            .build_in_bounds_gep(ts_ty, ts_alloca, &[zero_idx, zero_idx], "sec_ptr")
+                            .or_llvm_err()?
+                    };
+                    let nsec_ptr = unsafe {
+                        builder
+                            .build_in_bounds_gep(ts_ty, ts_alloca, &[zero_idx, one_idx], "nsec_ptr")
+                            .or_llvm_err()?
+                    };
+                    builder.build_store(sec_ptr, tv_sec).or_llvm_err()?;
+                    builder.build_store(nsec_ptr, tv_nsec).or_llvm_err()?;
+                    let ts_ptr_i64 = builder
+                        .build_ptr_to_int(ts_alloca, i64_type, "ts_ptr")
+                        .or_llvm_err()?;
+                    builder.build_unconditional_branch(do_call).or_llvm_err()?;
 
-                builder.position_at_end(do_wake);
-                let flag_phi = builder.build_phi(i32_type, "flag").or_llvm_err()?;
-                flag_phi.add_incoming(&[(&flag_all, wake_all), (&ul_compare_and_wait, wake_one)]);
-                let flag = flag_phi.as_basic_value().into_int_value();
+                    builder.position_at_end(no_timeout);
+                    let null_ts = i64_type.const_zero();
+                    builder.build_unconditional_branch(do_call).or_llvm_err()?;
 
-                builder
-                    .build_call(
-                        ulock_wake_fn,
-                        &[flag.into(), addr_ptr.into(), i64_type.const_zero().into()],
-                        "",
-                    )
-                    .or_llvm_err()?;
+                    builder.position_at_end(do_call);
+                    let ts_phi = builder.build_phi(i64_type, "ts_arg").or_llvm_err()?;
+                    ts_phi.add_incoming(&[(&ts_ptr_i64, has_timeout), (&null_ts, no_timeout)]);
+                    let ts_arg = ts_phi.as_basic_value().into_int_value();
+                    let expected_u32 = builder
+                        .build_and(
+                            expected,
+                            i64_type.const_int(0xFFFF_FFFF, false),
+                            "expected_u32",
+                        )
+                        .or_llvm_err()?;
+                    let ret = super::syscall_registry::emit_named_linux_syscall(
+                        &builder,
+                        ctx,
+                        module,
+                        "SYS_FUTEX",
+                        &[
+                            addr_i64,
+                            i64_type.const_int(FUTEX_WAIT_PRIVATE, false),
+                            expected_u32,
+                            ts_arg,
+                            i64_type.const_zero(),
+                            i64_type.const_zero(),
+                        ],
+                    )?;
+                    builder.build_return(Some(&ret)).or_llvm_err()?;
+                }
+            }
 
-                builder
-                    .build_return(Some(&i64_type.const_zero()))
-                    .or_llvm_err()?;
+            // verum_futex_wake(addr: i64, count: i64) -> i64
+            {
+                let func = self.get_or_declare_fn(module, "verum_futex_wake", wake_fn_ty);
+                if func.count_basic_blocks() == 0 {
+                    let entry = ctx.append_basic_block(func, "entry");
+                    let noop_bb = ctx.append_basic_block(func, "noop");
+                    let wake_bb = ctx.append_basic_block(func, "wake");
+
+                    builder.position_at_end(entry);
+                    let addr_i64 = func
+                        .get_nth_param(0)
+                        .or_internal("missing param 0")?
+                        .into_int_value();
+                    let count = func
+                        .get_nth_param(1)
+                        .or_internal("missing param 1")?
+                        .into_int_value();
+
+                    let has_count = builder
+                        .build_int_compare(
+                            IntPredicate::SGT,
+                            count,
+                            i64_type.const_zero(),
+                            "has_count",
+                        )
+                        .or_llvm_err()?;
+                    builder
+                        .build_conditional_branch(has_count, wake_bb, noop_bb)
+                        .or_llvm_err()?;
+
+                    builder.position_at_end(noop_bb);
+                    builder
+                        .build_return(Some(&i64_type.const_zero()))
+                        .or_llvm_err()?;
+
+                    builder.position_at_end(wake_bb);
+                    let max_i32 = i64_type.const_int(i32::MAX as u64, false);
+                    let over_max = builder
+                        .build_int_compare(IntPredicate::SGT, count, max_i32, "over_max")
+                        .or_llvm_err()?;
+                    let clamped = builder
+                        .build_select(over_max, max_i32, count, "clamped_count")
+                        .or_llvm_err()?
+                        .into_int_value();
+                    let ret = super::syscall_registry::emit_named_linux_syscall(
+                        &builder,
+                        ctx,
+                        module,
+                        "SYS_FUTEX",
+                        &[
+                            addr_i64,
+                            i64_type.const_int(FUTEX_WAKE_PRIVATE, false),
+                            clamped,
+                            i64_type.const_zero(),
+                            i64_type.const_zero(),
+                            i64_type.const_zero(),
+                        ],
+                    )?;
+                    builder.build_return(Some(&ret)).or_llvm_err()?;
+                }
+            }
+        } else {
+            // Unsupported target: never declare Darwin __ulock_* symbols.
+            // Emit explicit failure traps so non-futex programs still lower;
+            // futex call/instruction lowering sites also refuse at compile time.
+            for (name, fn_ty) in [
+                ("verum_futex_wait", wait_fn_ty),
+                ("verum_futex_wake", wake_fn_ty),
+            ] {
+                let func = self.get_or_declare_fn(module, name, fn_ty);
+                if func.count_basic_blocks() == 0 {
+                    let entry = ctx.append_basic_block(func, "entry");
+                    builder.position_at_end(entry);
+                    self.emit_runtime_failure(
+                        module,
+                        &builder,
+                        "native futex is unsupported on this target",
+                    )?;
+                }
             }
         }
         Ok(())

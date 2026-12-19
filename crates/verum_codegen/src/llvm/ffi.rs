@@ -1038,10 +1038,10 @@ impl<'ctx> FfiLowering<'ctx> {
         } else if target_is_freebsd(module) {
             TargetPlatform::FreeBSD
         } else {
-            // Default fallback for unrecognised triples — use the host
-            // platform as a reasonable best-effort.  Production builds
-            // should always set an explicit `--target T`.
-            TargetPlatform::current()
+            // Never fall back to the compile host's OS when targeting an
+            // unrecognized triple; TargetPlatform::Unknown uses a target-only
+            // neutral symbol instead of leaking host `#[cfg(target_os)]`.
+            TargetPlatform::Unknown
         };
         self.get_or_declare_errno_location_for_target(module, target)
     }
