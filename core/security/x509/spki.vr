@@ -139,6 +139,30 @@ implement Spki {
             _ => Maybe.None,
         }
     }
+
+    /// Transfer the SEC 1 encoded point bytes of a NIST P-256 EC public key.
+    public(in core) fn into_p256_point(self) -> Maybe<List<Byte>> {
+        let Spki { public_key, .. } = self;
+        match public_key {
+            SubjectPublicKey.EcP256(parts) => {
+                let EcPublicKeyBytes { bytes } = parts;
+                Maybe.Some(bytes)
+            }
+            _ => Maybe.None,
+        }
+    }
+
+    /// Transfer the 32-byte raw public key of an Ed25519 key.
+    public(in core) fn into_ed25519_bytes(self) -> Maybe<List<Byte>> {
+        let Spki { public_key, .. } = self;
+        match public_key {
+            SubjectPublicKey.Ed25519(parts) => {
+                let Ed25519PublicKeyBytes { octets, .. } = parts;
+                Maybe.Some(octets)
+            }
+            _ => Maybe.None,
+        }
+    }
 }
 
 // =============================================================================

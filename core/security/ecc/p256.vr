@@ -2,95 +2,12 @@
 // security/ecc/p256.vr — NIST P-256 (secp256r1) — ECDSA + ECDHE
 // =============================================================================
 // Layer: 2 (core primitive)
-// Dependencies: core, core.hash.crypto.sha256 (internal)
+// Dependencies: core, core.collections.list, core.hash.crypto.sha256
 // Reference: NIST FIPS 186-5 §6 — Digital Signature Standard (ECDSA)
 //  NIST SP 800-186 §3.2.1 — P-256 parameters (aka secp256r1)
-//  SECG SEC 2 v2.0 — the curve was first standardised here
-//  RFC 6979 — deterministic ECDSA (§3)
-// =============================================================================
-//
-
-// NIST P-256 (also known as secp256r1 / prime256v1) is the "safe
-// classical" elliptic curve for:
-//
-
-//  * **Legacy certificate chains** — most public-CA X.509 certs use
-//  ECDSA-P256 (or ECDSA-P384 for higher-security) — we ship P-256
-//  here, leaving P-384 as a future extension.
-//  * **TLS 1.3 fallback key_share** when the peer does not advertise
-//  X25519.
-//  * **FIPS-mandated deployments** — U.S. federal environments that
-//  require FIPS 140-2 / 140-3 validated crypto prefer NIST-curves
-//  over Bernstein's Curve25519.
-//  * **JWT with ES256** — one of the most common JWT signature
-//  algorithms for public-key JWTs.
-//
-
-// # Why Curve25519 + P-256, not just one?
-//
-
-// They have different failure modes:
-//
-
-// | | Curve25519 | P-256 |
-// |---|---|---|
-// | Designer | DJB (2006) | NIST (1999, NSA-assisted parameters) |
-// | Addition formula | Complete, naturally constant-time | Incomplete, requires careful constant-time impl |
-// | Invalid-curve attacks | Structurally impossible | Possible if peer PK not validated |
-// | FIPS approval | Ed25519 approved in FIPS 186-5 (2023) | Approved since FIPS 186-2 (2000) |
-// | Performance (software) | ~2× faster | Slower, PCLMULQDQ-accelerated variants narrow the gap |
-//
-
-// Modern protocol recommendation: **prefer X25519/Ed25519 when you
-// have the choice**; fall back to P-256 for interop with legacy
-// clients or FIPS-mandated deployments.
-//
-
-// # Sizes (FIPS 186-5 §6)
-//
-
-// | Object | Size | Encoding |
-// |--------------|------|-----------|
-// | Private key | 32 B | big-endian scalar in [1, n-1] |
-// | Public key | 65 B (uncompressed) / 33 B (compressed) | SEC 1 §2.3.3 |
-// | Shared secret (ECDH) | 32 B | x-coordinate big-endian |
-// | Signature | 64 B (r || s) fixed-width OR DER-encoded variable |
-//
-
-// Our API uses **raw fixed-width 64-byte** signatures (`r || s`) by
-// default — the TLS 1.3 / JWT convention. For DER-encoded signatures
-// (X.509 certs, some legacy JSON), use `signature_to_der` / `_from_der`.
-//
-
-// # Strict verification
-//
-
-// Verify rejects:
-//
-
-//  * r or s ≤ 0 or ≥ n (curve order) — signature malleability fix.
-//  * Public key not on curve (SEC 1 §3.2.2.1 point-on-curve check).
-//  * Public key = ∞ (identity).
-//
-
-// These checks match FIPS 186-5 §6.4.2 "Full Public Key Validation".
-//
-
-// # Intrinsic-backed
-//
-
-// Point operations route through `@intrinsic`:
-//
-
-//  * `verum.p256.ecdh`
-//  * `verum.p256.ecdsa_sign` (RFC 6979 deterministic)
-//  * `verum.p256.ecdsa_sign_random` (random k)
-//  * `verum.p256.ecdsa_verify`
-//
-
-// Private scalar generation uses OS entropy. Point operations require separate VBC primitives.
-//
-
+//  SECG SEC 2 v2.0 / SEC 1 v2.0 — curve & point encoding
+//  RFC 6979 — deterministic ECDSA (§3.2 HMAC-SHA-256 DRBG)
+//  Renes-Costello-Batina (ePrint 2015/1060) — complete projective addition (a = -3)
 // =============================================================================
 
 @arch_module(
@@ -100,6 +17,9 @@
 )
 module core.security.ecc.p256;
 
+mount core.collections.list.{List};
+mount core.hash.crypto.sha256.{H_INIT, K};
+mount core.random.secure.fill_secure;
 mount core.security.ecc.{sample_scalar_le, scalar_below_order_le};
 
 // =============================================================================
@@ -191,10 +111,1190 @@ implement PartialEq for P256Error {
 implement Eq for P256Error {}
 
 // =============================================================================
-// P-256 namespace
+// Internal AOT-safe byte buffers & 8x32-bit UInt64 CIOS Montgomery arithmetic
 // =============================================================================
 
-public type P256 is ();
+type P256B32 is { b: [Int; 32] };
+type P256B64 is { b: [Int; 64] };
+type U256 is { w: [UInt64; 8] };
+type Work10 is { w: [UInt64; 10] };
+type P256Proj is { x: U256, y: U256, z: U256 };
+type Sha256H8 is { h: [UInt32; 8] };
+type Sha256W64 is { w: [UInt32; 64] };
+
+fn p256_b32_zero() -> P256B32 { P256B32 { b: [0; 32] } }
+fn p256_b64_zero() -> P256B64 { P256B64 { b: [0; 64] } }
+
+fn p256_b32_from_slice(src: &[Byte]) -> P256B32 {
+    let mut out = p256_b32_zero();
+    let mut i = 0;
+    while i < 32 {
+        out.b[i] = src[i] as Int;
+        i = i + 1;
+    }
+    out
+}
+
+fn p256_b64_from_slice(src: &[Byte]) -> P256B64 {
+    let mut out = p256_b64_zero();
+    let mut i = 0;
+    while i < 64 {
+        out.b[i] = src[i] as Int;
+        i = i + 1;
+    }
+    out
+}
+
+fn p256_b32_to_array(src: &P256B32) -> [Byte; 32] {
+    [
+        src.b[0] as Byte,  src.b[1] as Byte,  src.b[2] as Byte,  src.b[3] as Byte,
+        src.b[4] as Byte,  src.b[5] as Byte,  src.b[6] as Byte,  src.b[7] as Byte,
+        src.b[8] as Byte,  src.b[9] as Byte,  src.b[10] as Byte, src.b[11] as Byte,
+        src.b[12] as Byte, src.b[13] as Byte, src.b[14] as Byte, src.b[15] as Byte,
+        src.b[16] as Byte, src.b[17] as Byte, src.b[18] as Byte, src.b[19] as Byte,
+        src.b[20] as Byte, src.b[21] as Byte, src.b[22] as Byte, src.b[23] as Byte,
+        src.b[24] as Byte, src.b[25] as Byte, src.b[26] as Byte, src.b[27] as Byte,
+        src.b[28] as Byte, src.b[29] as Byte, src.b[30] as Byte, src.b[31] as Byte,
+    ]
+}
+
+fn p256_b64_to_array(src: &P256B64) -> [Byte; 64] {
+    [
+        src.b[0] as Byte,  src.b[1] as Byte,  src.b[2] as Byte,  src.b[3] as Byte,
+        src.b[4] as Byte,  src.b[5] as Byte,  src.b[6] as Byte,  src.b[7] as Byte,
+        src.b[8] as Byte,  src.b[9] as Byte,  src.b[10] as Byte, src.b[11] as Byte,
+        src.b[12] as Byte, src.b[13] as Byte, src.b[14] as Byte, src.b[15] as Byte,
+        src.b[16] as Byte, src.b[17] as Byte, src.b[18] as Byte, src.b[19] as Byte,
+        src.b[20] as Byte, src.b[21] as Byte, src.b[22] as Byte, src.b[23] as Byte,
+        src.b[24] as Byte, src.b[25] as Byte, src.b[26] as Byte, src.b[27] as Byte,
+        src.b[28] as Byte, src.b[29] as Byte, src.b[30] as Byte, src.b[31] as Byte,
+        src.b[32] as Byte, src.b[33] as Byte, src.b[34] as Byte, src.b[35] as Byte,
+        src.b[36] as Byte, src.b[37] as Byte, src.b[38] as Byte, src.b[39] as Byte,
+        src.b[40] as Byte, src.b[41] as Byte, src.b[42] as Byte, src.b[43] as Byte,
+        src.b[44] as Byte, src.b[45] as Byte, src.b[46] as Byte, src.b[47] as Byte,
+        src.b[48] as Byte, src.b[49] as Byte, src.b[50] as Byte, src.b[51] as Byte,
+        src.b[52] as Byte, src.b[53] as Byte, src.b[54] as Byte, src.b[55] as Byte,
+        src.b[56] as Byte, src.b[57] as Byte, src.b[58] as Byte, src.b[59] as Byte,
+        src.b[60] as Byte, src.b[61] as Byte, src.b[62] as Byte, src.b[63] as Byte,
+    ]
+}
+
+fn p256_b32_to_list(src: &P256B32) -> List<Byte> {
+    let mut out = List.with_capacity(32);
+    let mut i = 0;
+    while i < 32 {
+        out.push(src.b[i] as Byte);
+        i = i + 1;
+    }
+    out
+}
+
+fn p256_b64_to_list(src: &P256B64) -> List<Byte> {
+    let mut out = List.with_capacity(64);
+    let mut i = 0;
+    while i < 64 {
+        out.push(src.b[i] as Byte);
+        i = i + 1;
+    }
+    out
+}
+
+// -----------------------------------------------------------------------------
+// AOT-safe SHA-256 & HMAC-SHA-256 (FIPS 180-4 / RFC 2104) over Int buffers
+// -----------------------------------------------------------------------------
+
+fn sha256_compress(st: &mut Sha256H8, blk: &P256B64) {
+    let mut w = Sha256W64 { w: [0_u32; 64] };
+    let mut i = 0;
+    while i < 16 {
+        let j = i * 4;
+        w.w[i] = ((blk.b[j] as UInt32) << 24_u32)
+            | ((blk.b[j + 1] as UInt32) << 16_u32)
+            | ((blk.b[j + 2] as UInt32) << 8_u32)
+            | (blk.b[j + 3] as UInt32);
+        i = i + 1;
+    }
+    i = 16;
+    while i < 64 {
+        let s0 = w.w[i - 15].rotate_right(7_u32)
+            ^ w.w[i - 15].rotate_right(18_u32)
+            ^ (w.w[i - 15] >> 3_u32);
+        let s1 = w.w[i - 2].rotate_right(17_u32)
+            ^ w.w[i - 2].rotate_right(19_u32)
+            ^ (w.w[i - 2] >> 10_u32);
+        w.w[i] = w.w[i - 16]
+            .wrapping_add(s0)
+            .wrapping_add(w.w[i - 7])
+            .wrapping_add(s1);
+        i = i + 1;
+    }
+
+    let mut a = st.h[0];
+    let mut b = st.h[1];
+    let mut c = st.h[2];
+    let mut d = st.h[3];
+    let mut e = st.h[4];
+    let mut f = st.h[5];
+    let mut g = st.h[6];
+    let mut h = st.h[7];
+
+    let mut r = 0;
+    while r < 64 {
+        let s1 = e.rotate_right(6_u32) ^ e.rotate_right(11_u32) ^ e.rotate_right(25_u32);
+        let ch = (e & f) ^ ((!e) & g);
+        let temp1 = h
+            .wrapping_add(s1)
+            .wrapping_add(ch)
+            .wrapping_add(K[r])
+            .wrapping_add(w.w[r]);
+        let s0 = a.rotate_right(2_u32) ^ a.rotate_right(13_u32) ^ a.rotate_right(22_u32);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let temp2 = s0.wrapping_add(maj);
+
+        h = g;
+        g = f;
+        f = e;
+        e = d.wrapping_add(temp1);
+        d = c;
+        c = b;
+        b = a;
+        a = temp1.wrapping_add(temp2);
+        r = r + 1;
+    }
+
+    st.h[0] = st.h[0].wrapping_add(a);
+    st.h[1] = st.h[1].wrapping_add(b);
+    st.h[2] = st.h[2].wrapping_add(c);
+    st.h[3] = st.h[3].wrapping_add(d);
+    st.h[4] = st.h[4].wrapping_add(e);
+    st.h[5] = st.h[5].wrapping_add(f);
+    st.h[6] = st.h[6].wrapping_add(g);
+    st.h[7] = st.h[7].wrapping_add(h);
+}
+
+fn sha256_finish_to_b32(st: &Sha256H8) -> P256B32 {
+    let mut out = p256_b32_zero();
+    let mut i = 0;
+    while i < 8 {
+        let v = st.h[i];
+        out.b[i * 4 + 0] = ((v >> 24_u32) & 0xFF_u32) as Int;
+        out.b[i * 4 + 1] = ((v >> 16_u32) & 0xFF_u32) as Int;
+        out.b[i * 4 + 2] = ((v >> 8_u32) & 0xFF_u32) as Int;
+        out.b[i * 4 + 3] = (v & 0xFF_u32) as Int;
+        i = i + 1;
+    }
+    out
+}
+
+fn p256_sha256_slice(data: &[Byte]) -> P256B32 {
+    let mut st = Sha256H8 {
+        h: [
+            H_INIT[0], H_INIT[1], H_INIT[2], H_INIT[3],
+            H_INIT[4], H_INIT[5], H_INIT[6], H_INIT[7],
+        ],
+    };
+    let n = data.len();
+    let mut blk = p256_b64_zero();
+    let mut pos = 0;
+    while pos + 64 <= n {
+        let mut i = 0;
+        while i < 64 {
+            blk.b[i] = data[pos + i] as Int;
+            i = i + 1;
+        }
+        sha256_compress(&mut st, &blk);
+        pos = pos + 64;
+    }
+    let mut rem = 0;
+    while pos < n {
+        blk.b[rem] = data[pos] as Int;
+        rem = rem + 1;
+        pos = pos + 1;
+    }
+    blk.b[rem] = 0x80;
+    rem = rem + 1;
+    if rem > 56 {
+        while rem < 64 {
+            blk.b[rem] = 0;
+            rem = rem + 1;
+        }
+        sha256_compress(&mut st, &blk);
+        rem = 0;
+    }
+    while rem < 56 {
+        blk.b[rem] = 0;
+        rem = rem + 1;
+    }
+    let total_bits: UInt64 = (n as UInt64) * 8_u64;
+    blk.b[56] = ((total_bits >> 56_u64) & 0xFF_u64) as Int;
+    blk.b[57] = ((total_bits >> 48_u64) & 0xFF_u64) as Int;
+    blk.b[58] = ((total_bits >> 40_u64) & 0xFF_u64) as Int;
+    blk.b[59] = ((total_bits >> 32_u64) & 0xFF_u64) as Int;
+    blk.b[60] = ((total_bits >> 24_u64) & 0xFF_u64) as Int;
+    blk.b[61] = ((total_bits >> 16_u64) & 0xFF_u64) as Int;
+    blk.b[62] = ((total_bits >> 8_u64) & 0xFF_u64) as Int;
+    blk.b[63] = (total_bits & 0xFF_u64) as Int;
+    sha256_compress(&mut st, &blk);
+    sha256_finish_to_b32(&st)
+}
+
+fn p256_hmac_sha256(key: &P256B32, msg: &List<Byte>) -> P256B32 {
+    // Key is always 32 bytes (<= 64-byte SHA-256 block size).
+    let mut inner_data = List.with_capacity(64 + msg.len());
+    let mut i = 0;
+    while i < 32 {
+        inner_data.push((key.b[i] ^ 0x36) as Byte);
+        i = i + 1;
+    }
+    while i < 64 {
+        inner_data.push(0x36 as Byte);
+        i = i + 1;
+    }
+    let mlen = msg.len();
+    let mut j = 0;
+    while j < mlen {
+        inner_data.push(msg[j]);
+        j = j + 1;
+    }
+    let inner_hash = p256_sha256_slice(inner_data.as_slice());
+
+    let mut outer_data = List.with_capacity(96);
+    i = 0;
+    while i < 32 {
+        outer_data.push((key.b[i] ^ 0x5C) as Byte);
+        i = i + 1;
+    }
+    while i < 64 {
+        outer_data.push(0x5C as Byte);
+        i = i + 1;
+    }
+    i = 0;
+    while i < 32 {
+        outer_data.push(inner_hash.b[i] as Byte);
+        i = i + 1;
+    }
+    p256_sha256_slice(outer_data.as_slice())
+}
+
+// -----------------------------------------------------------------------------
+// 256-bit unsigned limb helpers (8 x 32-bit limbs stored in UInt64, little-endian)
+// -----------------------------------------------------------------------------
+
+fn u256_zero() -> U256 { U256 { w: [0_u64; 8] } }
+
+fn u256_one_raw() -> U256 {
+    U256 { w: [1_u64, 0_u64, 0_u64, 0_u64, 0_u64, 0_u64, 0_u64, 0_u64] }
+}
+
+// P-256 prime p = 2^256 - 2^224 + 2^192 + 2^96 - 1
+fn p256_mod_p() -> U256 {
+    U256 {
+        w: [
+            0xFFFFFFFF_u64, 0xFFFFFFFF_u64, 0xFFFFFFFF_u64, 0x00000000_u64,
+            0x00000000_u64, 0x00000000_u64, 0x00000001_u64, 0xFFFFFFFF_u64,
+        ],
+    }
+}
+
+// R mod p = 2^256 mod p
+fn p256_fp_r() -> U256 {
+    U256 {
+        w: [
+            0x00000001_u64, 0x00000000_u64, 0x00000000_u64, 0xFFFFFFFF_u64,
+            0xFFFFFFFF_u64, 0xFFFFFFFF_u64, 0xFFFFFFFE_u64, 0x00000000_u64,
+        ],
+    }
+}
+
+// R^2 mod p = 2^512 mod p
+fn p256_fp_r2() -> U256 {
+    U256 {
+        w: [
+            0x00000003_u64, 0x00000000_u64, 0xFFFFFFFF_u64, 0xFFFFFFFB_u64,
+            0xFFFFFFFE_u64, 0xFFFFFFFF_u64, 0xFFFFFFFD_u64, 0x00000004_u64,
+        ],
+    }
+}
+
+// -p^{-1} mod 2^32 = 1
+const P_M0_INV_NEG: UInt64 = 0x00000001_u64;
+
+// Subgroup order n = 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551
+fn p256_mod_n() -> U256 {
+    U256 {
+        w: [
+            0xFC632551_u64, 0xF3B9CAC2_u64, 0xA7179E84_u64, 0xBCE6FAAD_u64,
+            0xFFFFFFFF_u64, 0xFFFFFFFF_u64, 0x00000000_u64, 0xFFFFFFFF_u64,
+        ],
+    }
+}
+
+// R mod n = 2^256 mod n
+fn p256_fn_r() -> U256 {
+    U256 {
+        w: [
+            0x039CDAAF_u64, 0x0C46353D_u64, 0x58E8617B_u64, 0x43190552_u64,
+            0x00000000_u64, 0x00000000_u64, 0xFFFFFFFF_u64, 0x00000000_u64,
+        ],
+    }
+}
+
+// R^2 mod n = 2^512 mod n
+fn p256_fn_r2() -> U256 {
+    U256 {
+        w: [
+            0xBE79EEA2_u64, 0x83244C95_u64, 0x49BD6FA6_u64, 0x4699799C_u64,
+            0x2B6BEC59_u64, 0x2845B239_u64, 0xF3D95620_u64, 0x66E12D94_u64,
+        ],
+    }
+}
+
+// -n^{-1} mod 2^32
+const N_M0_INV_NEG: UInt64 = 0xEE00BC4F_u64;
+
+// Curve parameter b and generator (Gx, Gy) in Montgomery form mod p
+fn p256_b_mont() -> U256 {
+    U256 {
+        w: [
+            0x29C4BDDF_u64, 0xD89CDF62_u64, 0x78843090_u64, 0xACF005CD_u64,
+            0xF7212ED6_u64, 0xE5A220AB_u64, 0x04874834_u64, 0xDC30061D_u64,
+        ],
+    }
+}
+
+fn p256_gx_mont() -> U256 {
+    U256 {
+        w: [
+            0x18A9143C_u64, 0x79E730D4_u64, 0x5FEDB601_u64, 0x75BA95FC_u64,
+            0x77622510_u64, 0x79FB732B_u64, 0xA53755C6_u64, 0x18905F76_u64,
+        ],
+    }
+}
+
+fn p256_gy_mont() -> U256 {
+    U256 {
+        w: [
+            0xCE95560A_u64, 0xDDF25357_u64, 0xBA19E45C_u64, 0x8B4AB8E4_u64,
+            0xDD21F325_u64, 0xD2E88688_u64, 0x25885D85_u64, 0x8571FF18_u64,
+        ],
+    }
+}
+
+fn u256_from_be_b32(src: &P256B32) -> U256 {
+    let mut out = u256_zero();
+    let mut i = 0;
+    while i < 8 {
+        let base = (7 - i) * 4;
+        out.w[i] = ((src.b[base] as UInt64) << 24_u64)
+            | ((src.b[base + 1] as UInt64) << 16_u64)
+            | ((src.b[base + 2] as UInt64) << 8_u64)
+            | (src.b[base + 3] as UInt64);
+        i = i + 1;
+    }
+    out
+}
+
+fn u256_to_be_b32(src: &U256) -> P256B32 {
+    let mut out = p256_b32_zero();
+    let mut i = 0;
+    while i < 8 {
+        let base = (7 - i) * 4;
+        let v = src.w[i];
+        out.b[base]     = ((v >> 24_u64) & 0xFF_u64) as Int;
+        out.b[base + 1] = ((v >> 16_u64) & 0xFF_u64) as Int;
+        out.b[base + 2] = ((v >> 8_u64) & 0xFF_u64) as Int;
+        out.b[base + 3] = (v & 0xFF_u64) as Int;
+        i = i + 1;
+    }
+    out
+}
+
+fn u256_is_zero(a: &U256) -> Bool {
+    let acc = a.w[0] | a.w[1] | a.w[2] | a.w[3] | a.w[4] | a.w[5] | a.w[6] | a.w[7];
+    acc == 0_u64
+}
+
+fn u256_eq(a: &U256, b: &U256) -> Bool {
+    let diff = (a.w[0] ^ b.w[0])
+        | (a.w[1] ^ b.w[1])
+        | (a.w[2] ^ b.w[2])
+        | (a.w[3] ^ b.w[3])
+        | (a.w[4] ^ b.w[4])
+        | (a.w[5] ^ b.w[5])
+        | (a.w[6] ^ b.w[6])
+        | (a.w[7] ^ b.w[7]);
+    diff == 0_u64
+}
+
+// Constant-time select: returns `b` if `choice != 0`, else `a`.
+fn u256_select(a: &U256, b: &U256, choice: Int) -> U256 {
+    let mask = if choice != 0 { 0xFFFFFFFFFFFFFFFF_u64 } else { 0_u64 };
+    let mut out = u256_zero();
+    let mut i = 0;
+    while i < 8 {
+        out.w[i] = a.w[i] ^ (mask & (a.w[i] ^ b.w[i]));
+        i = i + 1;
+    }
+    out
+}
+
+// Returns `(a - b mod 2^256, borrow in {0, 1})`.
+fn u256_sub_borrow(a: &U256, b: &U256) -> (U256, Int) {
+    let mut out = u256_zero();
+    let mut borrow: Int = 0;
+    let mut i = 0;
+    while i < 8 {
+        let diff = (a.w[i] as Int) - (b.w[i] as Int) - borrow;
+        out.w[i] = (diff & 0xFFFFFFFF) as UInt64;
+        borrow = (diff >> 63) & 1;
+        i = i + 1;
+    }
+    (out, borrow)
+}
+
+// Returns `(a + b mod 2^256, carry in {0, 1})`.
+fn u256_add_carry(a: &U256, b: &U256) -> (U256, Int) {
+    let mut out = u256_zero();
+    let mut carry: UInt64 = 0_u64;
+    let mut i = 0;
+    while i < 8 {
+        let s = a.w[i] + b.w[i] + carry;
+        out.w[i] = s & 0xFFFFFFFF_u64;
+        carry = s >> 32_u64;
+        i = i + 1;
+    }
+    (out, carry as Int)
+}
+
+// Returns true iff `a < m` (constant-time via borrow).
+fn u256_lt(a: &U256, m: &U256) -> Bool {
+    let (_, borrow) = u256_sub_borrow(a, m);
+    borrow == 1
+}
+
+fn mod_add(a: &U256, b: &U256, m: &U256) -> U256 {
+    let (s, carry) = u256_add_carry(a, b);
+    let (d, borrow) = u256_sub_borrow(&s, m);
+    let use_d = if carry != 0 || borrow == 0 { 1 } else { 0 };
+    u256_select(&s, &d, use_d)
+}
+
+fn mod_sub(a: &U256, b: &U256, m: &U256) -> U256 {
+    let (d, borrow) = u256_sub_borrow(a, b);
+    let (s, _) = u256_add_carry(&d, m);
+    u256_select(&d, &s, borrow)
+}
+
+// Unified 8x32-bit CIOS Montgomery multiplication: returns `a * b * R^{-1} mod m`.
+// Bound: (2^32 - 1)^2 + 2*(2^32 - 1) == 2^64 - 1 (exact zero overflow in UInt64).
+fn mont_mul(a: &U256, b: &U256, m: &U256, m0: UInt64) -> U256 {
+    let mut t = Work10 { w: [0_u64; 10] };
+    let mut i = 0;
+    while i < 8 {
+        let mut carry: UInt64 = 0_u64;
+        let ai = a.w[i];
+        let mut j = 0;
+        while j < 8 {
+            let prod = t.w[j].wrapping_add(ai.wrapping_mul(b.w[j])).wrapping_add(carry);
+            t.w[j] = prod & 0xFFFFFFFF_u64;
+            carry = prod >> 32_u64;
+            j = j + 1;
+        }
+        let s1 = t.w[8].wrapping_add(carry);
+        t.w[8] = s1 & 0xFFFFFFFF_u64;
+        t.w[9] = s1 >> 32_u64;
+
+        let u = t.w[0].wrapping_mul(m0) & 0xFFFFFFFF_u64;
+        let p0 = t.w[0].wrapping_add(u.wrapping_mul(m.w[0]));
+        carry = p0 >> 32_u64;
+        j = 1;
+        while j < 8 {
+            let prod = t.w[j].wrapping_add(u.wrapping_mul(m.w[j])).wrapping_add(carry);
+            t.w[j - 1] = prod & 0xFFFFFFFF_u64;
+            carry = prod >> 32_u64;
+            j = j + 1;
+        }
+        let s2 = t.w[8].wrapping_add(carry);
+        t.w[7] = s2 & 0xFFFFFFFF_u64;
+        t.w[8] = t.w[9].wrapping_add(s2 >> 32_u64);
+        t.w[9] = 0_u64;
+        i = i + 1;
+    }
+
+    let res = U256 {
+        w: [t.w[0], t.w[1], t.w[2], t.w[3], t.w[4], t.w[5], t.w[6], t.w[7]],
+    };
+    let (d, borrow) = u256_sub_borrow(&res, m);
+    let use_d = if t.w[8] != 0_u64 || borrow == 0 { 1 } else { 0 };
+    u256_select(&res, &d, use_d)
+}
+
+// -----------------------------------------------------------------------------
+// Prime field GF(p) in Montgomery form
+// -----------------------------------------------------------------------------
+
+fn fp_add(a: &U256, b: &U256) -> U256 { let p = p256_mod_p(); mod_add(a, b, &p) }
+fn fp_sub(a: &U256, b: &U256) -> U256 { let p = p256_mod_p(); mod_sub(a, b, &p) }
+fn fp_mul(a: &U256, b: &U256) -> U256 { let p = p256_mod_p(); mont_mul(a, b, &p, P_M0_INV_NEG) }
+fn fp_sq(a: &U256) -> U256 { fp_mul(a, a) }
+fn fp_to_mont(a: &U256) -> U256 { let r2 = p256_fp_r2(); fp_mul(a, &r2) }
+fn fp_from_mont(a: &U256) -> U256 { let one = u256_one_raw(); fp_mul(a, &one) }
+
+fn fp_sqn(a: &U256, count: Int) -> U256 {
+    let mut x = *a;
+    let mut i = 0;
+    while i < count {
+        x = fp_sq(&x);
+        i = i + 1;
+    }
+    x
+}
+
+// Fermat inversion in GF(p): a^(p-2), 255 squarings + 11 muls.
+// p - 2 bit runs: 1^32, 0^31, 1^1, 0^96, 1^94, 0^1, 1^1.
+fn fp_inv(a: &U256) -> U256 {
+    let t2 = fp_mul(&fp_sq(a), a);
+    let t4 = fp_mul(&fp_sqn(&t2, 2), &t2);
+    let t8 = fp_mul(&fp_sqn(&t4, 4), &t4);
+    let t16 = fp_mul(&fp_sqn(&t8, 8), &t8);
+    let t32 = fp_mul(&fp_sqn(&t16, 16), &t16);
+
+    let mut e = fp_mul(&fp_sqn(&t32, 32), a);
+    e = fp_mul(&fp_sqn(&e, 128), &t32);
+    e = fp_mul(&fp_sqn(&e, 32), &t32);
+    e = fp_mul(&fp_sqn(&e, 16), &t16);
+    e = fp_mul(&fp_sqn(&e, 8), &t8);
+    e = fp_mul(&fp_sqn(&e, 4), &t4);
+    e = fp_mul(&fp_sqn(&e, 2), &t2);
+    fp_mul(&fp_sqn(&e, 2), a)
+}
+
+// Square root in GF(p) (p == 3 mod 4): a^((p+1)/4), 253 squarings + 8 muls.
+// (p + 1) / 4 bit runs: 1^32, 0^31, 1^1, 0^95, 1^1, 0^94.
+fn fp_sqrt(a: &U256) -> U256 {
+    let t2 = fp_mul(&fp_sq(a), a);
+    let t4 = fp_mul(&fp_sqn(&t2, 2), &t2);
+    let t8 = fp_mul(&fp_sqn(&t4, 4), &t4);
+    let t16 = fp_mul(&fp_sqn(&t8, 8), &t8);
+    let t32 = fp_mul(&fp_sqn(&t16, 16), &t16);
+
+    let mut e = fp_mul(&fp_sqn(&t32, 32), a);
+    e = fp_mul(&fp_sqn(&e, 96), a);
+    fp_sqn(&e, 94)
+}
+
+// -----------------------------------------------------------------------------
+// Scalar field GF(n) in Montgomery form
+// -----------------------------------------------------------------------------
+
+fn fn_add(a: &U256, b: &U256) -> U256 { let n = p256_mod_n(); mod_add(a, b, &n) }
+fn fn_mul(a: &U256, b: &U256) -> U256 { let n = p256_mod_n(); mont_mul(a, b, &n, N_M0_INV_NEG) }
+fn fn_sq(a: &U256) -> U256 { fn_mul(a, a) }
+fn fn_to_mont(a: &U256) -> U256 { let r2 = p256_fn_r2(); fn_mul(a, &r2) }
+fn fn_from_mont(a: &U256) -> U256 { let one = u256_one_raw(); fn_mul(a, &one) }
+
+// Reduce an arbitrary 256-bit unsigned value mod n (since 2^256 < 2*n, at most one subtraction).
+fn fn_reduce_u256(a: &U256) -> U256 {
+    let n = p256_mod_n();
+    let (d, borrow) = u256_sub_borrow(a, &n);
+    u256_select(&d, a, borrow)
+}
+
+// Modular inverse in GF(n) via Fermat's little theorem: a^(n - 2) mod n (Montgomery form).
+fn fn_inv(a: &U256) -> U256 {
+    let exp = U256 {
+        w: [
+            0xFC63254F_u64, 0xF3B9CAC2_u64, 0xA7179E84_u64, 0xBCE6FAAD_u64,
+            0xFFFFFFFF_u64, 0xFFFFFFFF_u64, 0x00000000_u64, 0xFFFFFFFF_u64,
+        ],
+    };
+    let mut acc = p256_fn_r();
+    let mut bit = 255;
+    while bit >= 0 {
+        acc = fn_sq(&acc);
+        let word_idx = bit >> 5;
+        let bit_idx = (bit & 31) as UInt64;
+        if ((exp.w[word_idx] >> bit_idx) & 1_u64) != 0_u64 {
+            acc = fn_mul(&acc, a);
+        }
+        bit = bit - 1;
+    }
+    acc
+}
+
+// -----------------------------------------------------------------------------
+// Complete projective curve arithmetic (Renes-Costello-Batina 2015, a = -3)
+// -----------------------------------------------------------------------------
+
+fn pt_identity() -> P256Proj {
+    P256Proj { x: u256_zero(), y: p256_fp_r(), z: u256_zero() }
+}
+
+fn pt_generator() -> P256Proj {
+    P256Proj { x: p256_gx_mont(), y: p256_gy_mont(), z: p256_fp_r() }
+}
+
+fn pt_select(a: &P256Proj, b: &P256Proj, choice: Int) -> P256Proj {
+    P256Proj {
+        x: u256_select(&a.x, &b.x, choice),
+        y: u256_select(&a.y, &b.y, choice),
+        z: u256_select(&a.z, &b.z, choice),
+    }
+}
+
+// Algorithm 4 (Renes-Costello-Batina 2015): complete projective addition for a = -3.
+fn pt_add(p1: &P256Proj, p2: &P256Proj) -> P256Proj {
+    let bm = p256_b_mont();
+    let mut t0 = fp_mul(&p1.x, &p2.x);
+    let mut t1 = fp_mul(&p1.y, &p2.y);
+    let mut t2 = fp_mul(&p1.z, &p2.z);
+    let mut t3 = fp_add(&p1.x, &p1.y);
+    let mut t4 = fp_add(&p2.x, &p2.y);
+    t3 = fp_mul(&t3, &t4);
+    t4 = fp_add(&t0, &t1);
+    t3 = fp_sub(&t3, &t4);
+    t4 = fp_add(&p1.y, &p1.z);
+    let mut rx = fp_add(&p2.y, &p2.z);
+    t4 = fp_mul(&t4, &rx);
+    rx = fp_add(&t1, &t2);
+    t4 = fp_sub(&t4, &rx);
+    rx = fp_add(&p1.x, &p1.z);
+    let mut ry = fp_add(&p2.x, &p2.z);
+    rx = fp_mul(&rx, &ry);
+    ry = fp_add(&t0, &t2);
+    ry = fp_sub(&rx, &ry);
+    let mut rz = fp_mul(&bm, &t2);
+    rx = fp_sub(&ry, &rz);
+    rz = fp_add(&rx, &rx);
+    rx = fp_add(&rx, &rz);
+    rz = fp_sub(&t1, &rx);
+    rx = fp_add(&t1, &rx);
+    ry = fp_mul(&bm, &ry);
+    t1 = fp_add(&t2, &t2);
+    t2 = fp_add(&t1, &t2);
+    ry = fp_sub(&ry, &t2);
+    ry = fp_sub(&ry, &t0);
+    t1 = fp_add(&ry, &ry);
+    ry = fp_add(&t1, &ry);
+    t1 = fp_add(&t0, &t0);
+    t0 = fp_add(&t1, &t0);
+    t0 = fp_sub(&t0, &t2);
+    t1 = fp_mul(&t4, &ry);
+    t2 = fp_mul(&t0, &ry);
+    ry = fp_mul(&rx, &rz);
+    ry = fp_add(&ry, &t2);
+    rx = fp_mul(&t3, &rx);
+    rx = fp_sub(&rx, &t1);
+    rz = fp_mul(&t4, &rz);
+    t1 = fp_mul(&t3, &t0);
+    rz = fp_add(&rz, &t1);
+    P256Proj { x: rx, y: ry, z: rz }
+}
+
+// Algorithm 6 (Renes-Costello-Batina 2015): complete projective doubling for a = -3.
+fn pt_double(p1: &P256Proj) -> P256Proj {
+    let bm = p256_b_mont();
+    let mut t0 = fp_sq(&p1.x);
+    let t1 = fp_sq(&p1.y);
+    let mut t2 = fp_sq(&p1.z);
+    let mut t3 = fp_mul(&p1.x, &p1.y);
+    t3 = fp_add(&t3, &t3);
+    let mut rz = fp_mul(&p1.x, &p1.z);
+    rz = fp_add(&rz, &rz);
+    let mut ry = fp_mul(&bm, &t2);
+    ry = fp_sub(&ry, &rz);
+    let mut rx = fp_add(&ry, &ry);
+    ry = fp_add(&rx, &ry);
+    rx = fp_sub(&t1, &ry);
+    ry = fp_add(&t1, &ry);
+    ry = fp_mul(&rx, &ry);
+    rx = fp_mul(&rx, &t3);
+    t3 = fp_add(&t2, &t2);
+    t2 = fp_add(&t2, &t3);
+    rz = fp_mul(&bm, &rz);
+    rz = fp_sub(&rz, &t2);
+    rz = fp_sub(&rz, &t0);
+    t3 = fp_add(&rz, &rz);
+    rz = fp_add(&rz, &t3);
+    t3 = fp_add(&t0, &t0);
+    t0 = fp_add(&t3, &t0);
+    t0 = fp_sub(&t0, &t2);
+    t0 = fp_mul(&t0, &rz);
+    ry = fp_add(&ry, &t0);
+    t0 = fp_mul(&p1.y, &p1.z);
+    t0 = fp_add(&t0, &t0);
+    rz = fp_mul(&t0, &rz);
+    rx = fp_sub(&rx, &rz);
+    rz = fp_mul(&t0, &t1);
+    rz = fp_add(&rz, &rz);
+    rz = fp_add(&rz, &rz);
+    P256Proj { x: rx, y: ry, z: rz }
+}
+
+// Constant-time scalar multiplication (branchless double-and-add).
+fn pt_scalar_mul(scalar: &U256, base: &P256Proj) -> P256Proj {
+    let mut acc = pt_identity();
+    let mut bit = 255;
+    while bit >= 0 {
+        acc = pt_double(&acc);
+        let sum = pt_add(&acc, base);
+        let word_idx = bit >> 5;
+        let bit_idx = (bit & 31) as UInt64;
+        let bit_set = ((scalar.w[word_idx] >> bit_idx) & 1_u64) as Int;
+        acc = pt_select(&acc, &sum, bit_set);
+        bit = bit - 1;
+    }
+    acc
+}
+
+// Shamir's trick for public ECDSA verification: u1 * G + u2 * Q.
+fn pt_double_scalar_mul(u1: &U256, u2: &U256, q: &P256Proj) -> P256Proj {
+    let g = pt_generator();
+    let gq = pt_add(&g, q);
+    let mut acc = pt_identity();
+    let mut bit = 255;
+    while bit >= 0 {
+        acc = pt_double(&acc);
+        let word_idx = bit >> 5;
+        let bit_idx = (bit & 31) as UInt64;
+        let b1 = ((u1.w[word_idx] >> bit_idx) & 1_u64) as Int;
+        let b2 = ((u2.w[word_idx] >> bit_idx) & 1_u64) as Int;
+        let sel = (b1 << 1) | b2;
+        if sel == 1 {
+            acc = pt_add(&acc, q);
+        } else if sel == 2 {
+            acc = pt_add(&acc, &g);
+        } else if sel == 3 {
+            acc = pt_add(&acc, &gq);
+        }
+        bit = bit - 1;
+    }
+    acc
+}
+
+// -----------------------------------------------------------------------------
+// Validation & SEC 1 point encode/decode
+// -----------------------------------------------------------------------------
+
+fn validate_private_scalar(sk_b32: &P256B32) -> Result<U256, P256Error> {
+    let scalar = u256_from_be_b32(sk_b32);
+    let n = p256_mod_n();
+    if u256_is_zero(&scalar) || !u256_lt(&scalar, &n) {
+        return Result.Err(P256Error.InvalidPrivateKey("scalar out of range"));
+    }
+    Result.Ok(scalar)
+}
+
+fn pt_encode_uncompressed(p: &P256Proj) -> Result<List<Byte>, P256Error> {
+    if u256_is_zero(&p.z) {
+        return Result.Err(P256Error.InvalidPublicKey("point at infinity"));
+    }
+    let zi = fp_inv(&p.z);
+    let ax = fp_from_mont(&fp_mul(&p.x, &zi));
+    let ay = fp_from_mont(&fp_mul(&p.y, &zi));
+    let xb = u256_to_be_b32(&ax);
+    let yb = u256_to_be_b32(&ay);
+    let mut out = List.with_capacity(65);
+    out.push(0x04 as Byte);
+    let mut i = 0;
+    while i < 32 {
+        out.push(xb.b[i] as Byte);
+        i = i + 1;
+    }
+    i = 0;
+    while i < 32 {
+        out.push(yb.b[i] as Byte);
+        i = i + 1;
+    }
+    Result.Ok(out)
+}
+
+fn decode_sec1_point(raw: &[Byte]) -> Result<P256Proj, P256Error> {
+    let rlen = raw.len();
+    if rlen == 0 {
+        return Result.Err(P256Error.InvalidPublicKey("empty public key"));
+    }
+    let prefix = raw[0] as Int;
+    let p_mod = p256_mod_p();
+    let bm = p256_b_mont();
+
+    if prefix == 0x04 {
+        if rlen != 65 {
+            return Result.Err(P256Error.InvalidPublicKey("uncompressed key must be 65 bytes"));
+        }
+        let mut xb = p256_b32_zero();
+        let mut yb = p256_b32_zero();
+        let mut i = 0;
+        while i < 32 {
+            xb.b[i] = raw[1 + i] as Int;
+            yb.b[i] = raw[33 + i] as Int;
+            i = i + 1;
+        }
+        let x = u256_from_be_b32(&xb);
+        let y = u256_from_be_b32(&yb);
+        if !u256_lt(&x, &p_mod) || !u256_lt(&y, &p_mod) {
+            return Result.Err(P256Error.InvalidPublicKey("coordinate out of field range"));
+        }
+        let xm = fp_to_mont(&x);
+        let ym = fp_to_mont(&y);
+        // Check y^2 == x^3 - 3x + b (mod p)
+        let lhs = fp_sq(&ym);
+        let x2 = fp_sq(&xm);
+        let x3 = fp_mul(&x2, &xm);
+        let three_x = fp_add(&fp_add(&xm, &xm), &xm);
+        let rhs = fp_add(&fp_sub(&x3, &three_x), &bm);
+        if !u256_eq(&lhs, &rhs) {
+            return Result.Err(P256Error.InvalidPublicKey("point not on P-256 curve"));
+        }
+        Result.Ok(P256Proj { x: xm, y: ym, z: p256_fp_r() })
+    } else if prefix == 0x02 || prefix == 0x03 {
+        if rlen != 33 {
+            return Result.Err(P256Error.InvalidPublicKey("compressed key must be 33 bytes"));
+        }
+        let mut xb = p256_b32_zero();
+        let mut i = 0;
+        while i < 32 {
+            xb.b[i] = raw[1 + i] as Int;
+            i = i + 1;
+        }
+        let x = u256_from_be_b32(&xb);
+        if !u256_lt(&x, &p_mod) {
+            return Result.Err(P256Error.InvalidPublicKey("x-coordinate out of field range"));
+        }
+        let xm = fp_to_mont(&x);
+        let x2 = fp_sq(&xm);
+        let x3 = fp_mul(&x2, &xm);
+        let three_x = fp_add(&fp_add(&xm, &xm), &xm);
+        let rhs = fp_add(&fp_sub(&x3, &three_x), &bm);
+        let y0m = fp_sqrt(&rhs);
+        if !u256_eq(&fp_sq(&y0m), &rhs) {
+            return Result.Err(P256Error.InvalidPublicKey("compressed x-coordinate not on curve"));
+        }
+        let y0_raw = fp_from_mont(&y0m);
+        let want_odd = prefix & 1;
+        let is_odd = (y0_raw.w[0] & 1_u64) as Int;
+        let zero = u256_zero();
+        let neg_y0m = fp_sub(&zero, &y0m);
+        let ym = u256_select(&y0m, &neg_y0m, if want_odd != is_odd { 1 } else { 0 });
+        Result.Ok(P256Proj { x: xm, y: ym, z: p256_fp_r() })
+    } else {
+        Result.Err(P256Error.InvalidPublicKey("unsupported SEC 1 point prefix"))
+    }
+}
+
+// -----------------------------------------------------------------------------
+// ECDSA sign (RFC 6979 §3.2 + random k) & strict verify
+// -----------------------------------------------------------------------------
+
+fn ecdsa_sign_with_k(sk: &U256, h1_int: &U256, k: &U256) -> Maybe<P256B64> {
+    let g = pt_generator();
+    let r_pt = pt_scalar_mul(k, &g);
+    if u256_is_zero(&r_pt.z) {
+        return Maybe.None;
+    }
+    let zi = fp_inv(&r_pt.z);
+    let rx_raw = fp_from_mont(&fp_mul(&r_pt.x, &zi));
+    let r = fn_reduce_u256(&rx_raw);
+    if u256_is_zero(&r) {
+        return Maybe.None;
+    }
+
+    let k_m = fn_to_mont(k);
+    let k_inv_m = fn_inv(&k_m);
+    let r_m = fn_to_mont(&r);
+    let sk_m = fn_to_mont(sk);
+    let h1_m = fn_to_mont(h1_int);
+    let rhs_m = fn_add(&h1_m, &fn_mul(&r_m, &sk_m));
+    let s_m = fn_mul(&k_inv_m, &rhs_m);
+    let s = fn_from_mont(&s_m);
+    if u256_is_zero(&s) {
+        return Maybe.None;
+    }
+
+    let rb = u256_to_be_b32(&r);
+    let sb = u256_to_be_b32(&s);
+    let mut out = p256_b64_zero();
+    let mut i = 0;
+    while i < 32 {
+        out.b[i] = rb.b[i];
+        out.b[32 + i] = sb.b[i];
+        i = i + 1;
+    }
+    Maybe.Some(out)
+}
+
+fn ecdsa_sign_rfc6979_b32(sk_b32: &P256B32, digest_b32: &P256B32) -> Result<P256B64, P256Error> {
+    let sk = validate_private_scalar(sk_b32)?;
+    let n_mod = p256_mod_n();
+    let h1_raw = u256_from_be_b32(digest_b32);
+    let h1_int = fn_reduce_u256(&h1_raw);
+    let h1_oct = u256_to_be_b32(&h1_int);
+
+    // RFC 6979 §3.2 steps b..g
+    let mut v = p256_b32_zero();
+    let mut i = 0;
+    while i < 32 {
+        v.b[i] = 0x01;
+        i = i + 1;
+    }
+    let mut k_hmac = p256_b32_zero();
+
+    // K = HMAC(K, V || 0x00 || x || h1)
+    let mut buf = List.with_capacity(97);
+    i = 0;
+    while i < 32 { buf.push(v.b[i] as Byte); i = i + 1; }
+    buf.push(0x00 as Byte);
+    i = 0;
+    while i < 32 { buf.push(sk_b32.b[i] as Byte); i = i + 1; }
+    i = 0;
+    while i < 32 { buf.push(h1_oct.b[i] as Byte); i = i + 1; }
+    k_hmac = p256_hmac_sha256(&k_hmac, &buf);
+
+    // V = HMAC(K, V)
+    let mut v_list = p256_b32_to_list(&v);
+    v = p256_hmac_sha256(&k_hmac, &v_list);
+
+    // K = HMAC(K, V || 0x01 || x || h1)
+    let mut buf2 = List.with_capacity(97);
+    i = 0;
+    while i < 32 { buf2.push(v.b[i] as Byte); i = i + 1; }
+    buf2.push(0x01 as Byte);
+    i = 0;
+    while i < 32 { buf2.push(sk_b32.b[i] as Byte); i = i + 1; }
+    i = 0;
+    while i < 32 { buf2.push(h1_oct.b[i] as Byte); i = i + 1; }
+    k_hmac = p256_hmac_sha256(&k_hmac, &buf2);
+
+    // V = HMAC(K, V)
+    v_list = p256_b32_to_list(&v);
+    v = p256_hmac_sha256(&k_hmac, &v_list);
+
+    // Step h: deterministic candidate loop (bounded for safety)
+    let mut attempt = 0;
+    while attempt < 1024 {
+        v_list = p256_b32_to_list(&v);
+        v = p256_hmac_sha256(&k_hmac, &v_list);
+        let k_cand = u256_from_be_b32(&v);
+        if !u256_is_zero(&k_cand) && u256_lt(&k_cand, &n_mod) {
+            if let Maybe.Some(sig) = ecdsa_sign_with_k(&sk, &h1_int, &k_cand) {
+                return Result.Ok(sig);
+            }
+        }
+        let mut retry = List.with_capacity(33);
+        i = 0;
+        while i < 32 { retry.push(v.b[i] as Byte); i = i + 1; }
+        retry.push(0x00 as Byte);
+        k_hmac = p256_hmac_sha256(&k_hmac, &retry);
+        v_list = p256_b32_to_list(&v);
+        v = p256_hmac_sha256(&k_hmac, &v_list);
+        attempt = attempt + 1;
+    }
+    Result.Err(P256Error.InvalidSignature("RFC 6979 nonce generation exhausted"))
+}
+
+fn p256_sample_random_be_b32() -> P256B32 {
+    let mut raw: List<Byte> = List.with_capacity(32);
+    let mut i = 0;
+    while i < 32 {
+        raw.push(0 as Byte);
+        i = i + 1;
+    }
+    loop {
+        fill_secure(&mut raw);
+        let cand = p256_b32_from_slice(raw.as_slice());
+        if validate_private_scalar(&cand).is_ok() {
+            return cand;
+        }
+    }
+}
+
+fn ecdsa_sign_random_b32(sk_b32: &P256B32, digest_b32: &P256B32) -> Result<P256B64, P256Error> {
+    let sk = validate_private_scalar(sk_b32)?;
+    let h1_raw = u256_from_be_b32(digest_b32);
+    let h1_int = fn_reduce_u256(&h1_raw);
+
+    let mut attempt = 0;
+    while attempt < 1024 {
+        let k_be = p256_sample_random_be_b32();
+        let k_cand = u256_from_be_b32(&k_be);
+        if let Maybe.Some(sig) = ecdsa_sign_with_k(&sk, &h1_int, &k_cand) {
+            return Result.Ok(sig);
+        }
+        attempt = attempt + 1;
+    }
+    Result.Err(P256Error.InvalidSignature("random nonce generation exhausted"))
+}
+
+fn ecdsa_verify_b32(
+    pk: &P256PublicKey,
+    digest_b32: &P256B32,
+    sig_b64: &P256B64,
+) -> Result<(), P256Error> {
+    let q = decode_sec1_point(pk.bytes.as_slice())?;
+    let n_mod = p256_mod_n();
+
+    let mut rb = p256_b32_zero();
+    let mut sb = p256_b32_zero();
+    let mut i = 0;
+    while i < 32 {
+        rb.b[i] = sig_b64.b[i];
+        sb.b[i] = sig_b64.b[32 + i];
+        i = i + 1;
+    }
+    let r = u256_from_be_b32(&rb);
+    let s = u256_from_be_b32(&sb);
+    if u256_is_zero(&r) || !u256_lt(&r, &n_mod) || u256_is_zero(&s) || !u256_lt(&s, &n_mod) {
+        return Result.Err(P256Error.InvalidSignature("r or s out of range [1, n-1]"));
+    }
+
+    let z_int = fn_reduce_u256(&u256_from_be_b32(digest_b32));
+    let s_m = fn_to_mont(&s);
+    let w_m = fn_inv(&s_m);
+    let z_m = fn_to_mont(&z_int);
+    let r_m = fn_to_mont(&r);
+    let u1 = fn_from_mont(&fn_mul(&z_m, &w_m));
+    let u2 = fn_from_mont(&fn_mul(&r_m, &w_m));
+
+    let pt = pt_double_scalar_mul(&u1, &u2, &q);
+    if u256_is_zero(&pt.z) {
+        return Result.Err(P256Error.VerificationFailed);
+    }
+    let zi = fp_inv(&pt.z);
+    let px_raw = fp_from_mont(&fp_mul(&pt.x, &zi));
+    let v = fn_reduce_u256(&px_raw);
+    if u256_eq(&v, &r) {
+        Result.Ok(())
+    } else {
+        Result.Err(P256Error.VerificationFailed)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Strict ASN.1 DER ECDSA-Sig-Value (RFC 3279 §2.2.3)
+// -----------------------------------------------------------------------------
+
+fn encode_der_uint32_be(src: &P256B32, out: &mut List<Byte>) {
+    let mut first = 0;
+    while first < 31 && src.b[first] == 0 {
+        first = first + 1;
+    }
+    let need_pad = (src.b[first] & 0x80) != 0;
+    let body_len = (32 - first) + (if need_pad { 1 } else { 0 });
+    out.push(0x02 as Byte);
+    out.push(body_len as Byte);
+    if need_pad {
+        out.push(0x00 as Byte);
+    }
+    let mut i = first;
+    while i < 32 {
+        out.push(src.b[i] as Byte);
+        i = i + 1;
+    }
+}
+
+fn signature_b64_to_der(sig_b64: &P256B64) -> List<Byte> {
+    let mut rb = p256_b32_zero();
+    let mut sb = p256_b32_zero();
+    let mut i = 0;
+    while i < 32 {
+        rb.b[i] = sig_b64.b[i];
+        sb.b[i] = sig_b64.b[32 + i];
+        i = i + 1;
+    }
+    let mut inner = List.with_capacity(70);
+    encode_der_uint32_be(&rb, &mut inner);
+    encode_der_uint32_be(&sb, &mut inner);
+    let mut out = List.with_capacity(2 + inner.len());
+    out.push(0x30 as Byte);
+    out.push(inner.len() as Byte);
+    i = 0;
+    let ilen = inner.len();
+    while i < ilen {
+        out.push(inner[i]);
+        i = i + 1;
+    }
+    out
+}
+
+fn decode_der_uint32_be(der: &[Byte], pos: Int, end: Int) -> Result<(P256B32, Int), P256Error> {
+    if pos + 2 > end {
+        return Result.Err(P256Error.DerDecodeError("truncated INTEGER header"));
+    }
+    if (der[pos] as Int) != 0x02 {
+        return Result.Err(P256Error.DerDecodeError("expected INTEGER tag 0x02"));
+    }
+    let ilen = der[pos + 1] as Int;
+    if ilen == 0 || (ilen & 0x80) != 0 {
+        return Result.Err(P256Error.DerDecodeError("invalid or non-minimal INTEGER length"));
+    }
+    let val_start = pos + 2;
+    let val_end = val_start + ilen;
+    if val_end > end {
+        return Result.Err(P256Error.DerDecodeError("INTEGER length exceeds SEQUENCE"));
+    }
+    let first_byte = der[val_start] as Int;
+    if (first_byte & 0x80) != 0 {
+        return Result.Err(P256Error.DerDecodeError("negative INTEGER in ECDSA signature"));
+    }
+    if ilen > 1 && first_byte == 0x00 && ((der[val_start + 1] as Int) & 0x80) == 0 {
+        return Result.Err(P256Error.DerDecodeError("redundant leading zero in INTEGER"));
+    }
+    let mag_start = if first_byte == 0x00 && ilen > 1 { val_start + 1 } else { val_start };
+    let mag_len = val_end - mag_start;
+    if mag_len > 32 {
+        return Result.Err(P256Error.DerDecodeError("INTEGER exceeds 32 bytes"));
+    }
+    let mut out = p256_b32_zero();
+    let pad = 32 - mag_len;
+    let mut i = 0;
+    while i < mag_len {
+        out.b[pad + i] = der[mag_start + i] as Int;
+        i = i + 1;
+    }
+    Result.Ok((out, val_end))
+}
+
+fn signature_from_der_b64(der: &[Byte]) -> Result<P256B64, P256Error> {
+    let dlen = der.len();
+    if dlen < 8 {
+        return Result.Err(P256Error.DerDecodeError("DER signature too short"));
+    }
+    if (der[0] as Int) != 0x30 {
+        return Result.Err(P256Error.DerDecodeError("expected SEQUENCE tag 0x30"));
+    }
+    let seq_len = der[1] as Int;
+    if (seq_len & 0x80) != 0 {
+        return Result.Err(P256Error.DerDecodeError("non-minimal or indefinite SEQUENCE length"));
+    }
+    if 2 + seq_len != dlen {
+        return Result.Err(P256Error.DerDecodeError("SEQUENCE length mismatch or trailing bytes"));
+    }
+    let (rb, next_pos) = decode_der_uint32_be(der, 2, dlen)?;
+    let (sb, final_pos) = decode_der_uint32_be(der, next_pos, dlen)?;
+    if final_pos != dlen {
+        return Result.Err(P256Error.DerDecodeError("trailing elements inside SEQUENCE"));
+    }
+
+    let n_mod = p256_mod_n();
+    let r = u256_from_be_b32(&rb);
+    let s = u256_from_be_b32(&sb);
+    if u256_is_zero(&r) || !u256_lt(&r, &n_mod) || u256_is_zero(&s) || !u256_lt(&s, &n_mod) {
+        return Result.Err(P256Error.InvalidSignature("DER r or s out of range [1, n-1]"));
+    }
+
+    let mut out = p256_b64_zero();
+    let mut i = 0;
+    while i < 32 {
+        out.b[i] = rb.b[i];
+        out.b[32 + i] = sb.b[i];
+        i = i + 1;
+    }
+    Result.Ok(out)
+}
+
+// =============================================================================
+// P-256 namespace
+// =============================================================================
 
 // Subgroup order from RFC 5903 §3.2, in the sampler's little-endian order.
 const GROUP_ORDER_LE: [Byte; 32] = [
@@ -203,6 +1303,48 @@ const GROUP_ORDER_LE: [Byte; 32] = [
     0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
     0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff,
 ];
+
+fn p256_ecdh_array_from_slice(sk: &[Byte], peer_pk: &P256PublicKey) -> Result<[Byte; 32], P256Error> {
+    let sk_b32 = p256_b32_from_slice(sk);
+    let scalar = validate_private_scalar(&sk_b32)?;
+    let peer_pt = decode_sec1_point(peer_pk.bytes.as_slice())?;
+    let shared_pt = pt_scalar_mul(&scalar, &peer_pt);
+    if u256_is_zero(&shared_pt.z) {
+        return Result.Err(P256Error.InvalidPublicKey("ECDH yielded point at infinity"));
+    }
+    let zi = fp_inv(&shared_pt.z);
+    let ax = fp_from_mont(&fp_mul(&shared_pt.x, &zi));
+    let xb = u256_to_be_b32(&ax);
+    Result.Ok(p256_b32_to_array(&xb))
+}
+
+fn p256_sign_array_from_slice(sk: &[Byte], message: &[Byte]) -> Result<[Byte; 64], P256Error> {
+    let sk_b32 = p256_b32_from_slice(sk);
+    let digest_b32 = p256_sha256_slice(message);
+    let sig_b64 = ecdsa_sign_rfc6979_b32(&sk_b32, &digest_b32)?;
+    Result.Ok(p256_b64_to_array(&sig_b64))
+}
+
+fn p256_sign_prehashed_array_from_slices(sk: &[Byte], digest: &[Byte]) -> Result<[Byte; 64], P256Error> {
+    let sk_b32 = p256_b32_from_slice(sk);
+    let digest_b32 = p256_b32_from_slice(digest);
+    let sig_b64 = ecdsa_sign_rfc6979_b32(&sk_b32, &digest_b32)?;
+    Result.Ok(p256_b64_to_array(&sig_b64))
+}
+
+fn p256_sign_random_array_from_slice(sk: &[Byte], message: &[Byte]) -> Result<[Byte; 64], P256Error> {
+    let sk_b32 = p256_b32_from_slice(sk);
+    let digest_b32 = p256_sha256_slice(message);
+    let sig_b64 = ecdsa_sign_random_b32(&sk_b32, &digest_b32)?;
+    Result.Ok(p256_b64_to_array(&sig_b64))
+}
+
+fn p256_signature_to_der_from_slice(sig: &[Byte]) -> List<Byte> {
+    let sig_b64 = p256_b64_from_slice(sig);
+    signature_b64_to_der(&sig_b64)
+}
+
+public type P256 is ();
 
 implement P256 {
     // -----------------------------------------------------------------
@@ -219,8 +1361,25 @@ implement P256 {
 
     /// Derive the public key (uncompressed, 65 bytes) from a private
     /// key scalar.
-    public fn public_key(sk: &P256PrivateKey) -> Result<P256PublicKey, P256Error> {
-        @intrinsic("verum.p256.public_key", sk)
+    public fn public_key(sk: &[Byte; 32]) -> Result<P256PublicKey, P256Error> {
+        let mut sl: List<Byte> = List.with_capacity(32);
+        let mut i = 0;
+        while i < 32 { sl.push(sk[i]); i = i + 1; }
+        P256.public_key_from_sk_slice(sl.as_slice())
+    }
+
+    /// Derive the public key (uncompressed, 65 bytes) from a 32-byte
+    /// big-endian private scalar slice.
+    public fn public_key_from_sk_slice(sk: &[Byte]) -> Result<P256PublicKey, P256Error> {
+        if sk.len() != 32 {
+            return Result.Err(P256Error.InvalidPrivateKey("private key must be 32 bytes"));
+        }
+        let sk_b32 = p256_b32_from_slice(sk);
+        let scalar = validate_private_scalar(&sk_b32)?;
+        let g = pt_generator();
+        let pt = pt_scalar_mul(&scalar, &g);
+        let bytes = pt_encode_uncompressed(&pt)?;
+        Result.Ok(P256PublicKey { bytes })
     }
 
     /// Accept a big-endian 32-byte scalar. Validates that the
@@ -249,7 +1408,15 @@ implement P256 {
     /// Accept a SEC 1-encoded public-key blob (33 or 65 bytes).
     /// Validates the point is on-curve and non-identity.
     public fn public_key_from_bytes(raw: &[Byte]) -> Result<P256PublicKey, P256Error> {
-        @intrinsic("verum.p256.public_key_from_bytes", raw)
+        let _ = decode_sec1_point(raw)?;
+        let mut bytes = List.with_capacity(raw.len());
+        let mut i = 0;
+        let rlen = raw.len();
+        while i < rlen {
+            bytes.push(raw[i]);
+            i = i + 1;
+        }
+        Result.Ok(P256PublicKey { bytes })
     }
 
     // -----------------------------------------------------------------
@@ -260,16 +1427,35 @@ implement P256 {
     /// private key + peer's public key. Returns the 32-byte
     /// x-coordinate in big-endian form (FIPS 186-5 §6.1.3 + §5.7.1.2
     /// of SP 800-56A).
-    ///
-
-    /// Like [`x25519.diffie_hellman`](x25519.vr), the caller MUST
-    /// run this through HKDF before using as a key. Never use the
-    /// raw x-coordinate directly.
     public fn ecdh(
-        sk: &P256PrivateKey,
+        sk: &[Byte; 32],
         peer_pk: &P256PublicKey,
-    ) -> Result<P256SharedSecret, P256Error> {
-        @intrinsic("verum.p256.ecdh", sk, peer_pk)
+    ) -> Result<[Byte; 32], P256Error> {
+        let mut sl: List<Byte> = List.with_capacity(32);
+        let mut i = 0;
+        while i < 32 { sl.push(sk[i]); i = i + 1; }
+        p256_ecdh_array_from_slice(sl.as_slice(), peer_pk)
+    }
+
+    /// Slice-based P-256 ECDHE returning the 32-byte big-endian shared secret.
+    public fn ecdh_slices(
+        sk: &[Byte],
+        peer_pk: &P256PublicKey,
+    ) -> Result<List<Byte>, P256Error> {
+        if sk.len() != 32 {
+            return Result.Err(P256Error.InvalidPrivateKey("private key must be 32 bytes"));
+        }
+        let sk_b32 = p256_b32_from_slice(sk);
+        let scalar = validate_private_scalar(&sk_b32)?;
+        let peer_pt = decode_sec1_point(peer_pk.bytes.as_slice())?;
+        let shared_pt = pt_scalar_mul(&scalar, &peer_pt);
+        if u256_is_zero(&shared_pt.z) {
+            return Result.Err(P256Error.InvalidPublicKey("ECDH yielded point at infinity"));
+        }
+        let zi = fp_inv(&shared_pt.z);
+        let ax = fp_from_mont(&fp_mul(&shared_pt.x, &zi));
+        let xb = u256_to_be_b32(&ax);
+        Result.Ok(p256_b32_to_list(&xb))
     }
 
     // -----------------------------------------------------------------
@@ -277,66 +1463,146 @@ implement P256 {
     // -----------------------------------------------------------------
 
     /// Deterministic ECDSA-P256 signature per RFC 6979 — nonce k is
-    /// derived from HMAC-SHA-256 over the private key + message
-    /// hash, eliminating the need for a high-quality RNG at sign
-    /// time. Preferred over the random variant for most use cases.
-    ///
-
-    /// `message` is NOT pre-hashed — this function internally
-    /// computes SHA-256(message). If your protocol requires a
-    /// different hash, use `sign_prehashed` instead.
+    /// derived from HMAC-SHA-256 over the private key + message hash.
     public fn sign(
-        sk: &P256PrivateKey,
+        sk: &[Byte; 32],
         message: &[Byte],
-    ) -> Result<P256Signature, P256Error> {
-        @intrinsic("verum.p256.ecdsa_sign_rfc6979", sk, message)
+    ) -> Result<[Byte; 64], P256Error> {
+        let mut sl: List<Byte> = List.with_capacity(32);
+        let mut i = 0;
+        while i < 32 { sl.push(sk[i]); i = i + 1; }
+        p256_sign_array_from_slice(sl.as_slice(), message)
     }
 
-    /// Sign a pre-computed 32-byte hash (e.g. SHA-384 truncated, or
-    /// SHA-256 you already computed). Hash-algorithm agility —
-    /// caller decides the digest.
+    /// Slice-based deterministic ECDSA-P256 signature (RFC 6979).
+    public fn sign_slices(
+        sk: &[Byte],
+        message: &[Byte],
+    ) -> Result<List<Byte>, P256Error> {
+        if sk.len() != 32 {
+            return Result.Err(P256Error.InvalidPrivateKey("private key must be 32 bytes"));
+        }
+        let sk_b32 = p256_b32_from_slice(sk);
+        let digest_b32 = p256_sha256_slice(message);
+        let sig_b64 = ecdsa_sign_rfc6979_b32(&sk_b32, &digest_b32)?;
+        Result.Ok(p256_b64_to_list(&sig_b64))
+    }
+
+    /// Sign a pre-computed 32-byte hash (deterministic RFC 6979).
     public fn sign_prehashed(
-        sk: &P256PrivateKey,
+        sk: &[Byte; 32],
         digest: &[Byte; 32],
-    ) -> Result<P256Signature, P256Error> {
-        @intrinsic("verum.p256.ecdsa_sign_prehashed", sk, digest)
+    ) -> Result<[Byte; 64], P256Error> {
+        let mut skl: List<Byte> = List.with_capacity(32);
+        let mut dl: List<Byte> = List.with_capacity(32);
+        let mut i = 0;
+        while i < 32 { skl.push(sk[i]); i = i + 1; }
+        i = 0;
+        while i < 32 { dl.push(digest[i]); i = i + 1; }
+        p256_sign_prehashed_array_from_slices(skl.as_slice(), dl.as_slice())
     }
 
-    /// Non-deterministic sign — draws a fresh random k per
-    /// signature. Needed for some FIPS-validated deployments that
-    /// require NIST SP 800-90A RBG-sourced nonces. Most callers
-    /// want `sign` (deterministic) instead.
+    /// Slice-based prehashed RFC 6979 sign.
+    public fn sign_prehashed_slices(
+        sk: &[Byte],
+        digest: &[Byte],
+    ) -> Result<List<Byte>, P256Error> {
+        if sk.len() != 32 {
+            return Result.Err(P256Error.InvalidPrivateKey("private key must be 32 bytes"));
+        }
+        if digest.len() != 32 {
+            return Result.Err(P256Error.InvalidSignature("digest must be 32 bytes"));
+        }
+        let sk_b32 = p256_b32_from_slice(sk);
+        let digest_b32 = p256_b32_from_slice(digest);
+        let sig_b64 = ecdsa_sign_rfc6979_b32(&sk_b32, &digest_b32)?;
+        Result.Ok(p256_b64_to_list(&sig_b64))
+    }
+
+    /// Non-deterministic sign — draws a fresh random k per signature.
     public fn sign_random(
-        sk: &P256PrivateKey,
+        sk: &[Byte; 32],
         message: &[Byte],
-    ) -> Result<P256Signature, P256Error> {
-        @intrinsic("verum.p256.ecdsa_sign_random", sk, message)
+    ) -> Result<[Byte; 64], P256Error> {
+        let mut sl: List<Byte> = List.with_capacity(32);
+        let mut i = 0;
+        while i < 32 { sl.push(sk[i]); i = i + 1; }
+        p256_sign_random_array_from_slice(sl.as_slice(), message)
     }
 
-    /// Verify an ECDSA-P256 signature over `message`. Returns
-    /// `Result.Ok(())` on valid, `Result.Err(VerificationFailed)` on clean
-    /// reject, `Result.Err(InvalidSignature)` on malformed input
-    /// (r, s out of range).
-    ///
+    /// Slice-based non-deterministic sign.
+    public fn sign_random_slices(
+        sk: &[Byte],
+        message: &[Byte],
+    ) -> Result<List<Byte>, P256Error> {
+        if sk.len() != 32 {
+            return Result.Err(P256Error.InvalidPrivateKey("private key must be 32 bytes"));
+        }
+        let sk_b32 = p256_b32_from_slice(sk);
+        let digest_b32 = p256_sha256_slice(message);
+        let sig_b64 = ecdsa_sign_random_b32(&sk_b32, &digest_b32)?;
+        Result.Ok(p256_b64_to_list(&sig_b64))
+    }
 
+    /// Verify an ECDSA-P256 signature over `message`.
     /// Strict validation per FIPS 186-5 §6.4.2:
-    ///  * r, s ∈ [1, n-1]
+    ///  * r, s in [1, n-1]
     ///  * public key on curve, non-identity
     public fn verify(
         pk: &P256PublicKey,
         message: &[Byte],
-        signature: &P256Signature,
+        signature: &[Byte; 64],
     ) -> Result<(), P256Error> {
-        @intrinsic("verum.p256.ecdsa_verify", pk, message, signature)
+        let mut sigl: List<Byte> = List.with_capacity(64);
+        let mut i = 0;
+        while i < 64 { sigl.push(signature[i]); i = i + 1; }
+        P256.verify_slices(pk, message, sigl.as_slice())
     }
 
-    /// Verify against a pre-computed digest.
+    /// Slice-based ECDSA-P256 verification over `message`.
+    public fn verify_slices(
+        pk: &P256PublicKey,
+        message: &[Byte],
+        signature: &[Byte],
+    ) -> Result<(), P256Error> {
+        if signature.len() != 64 {
+            return Result.Err(P256Error.InvalidSignature("signature must be 64 bytes"));
+        }
+        let digest_b32 = p256_sha256_slice(message);
+        let sig_b64 = p256_b64_from_slice(signature);
+        ecdsa_verify_b32(pk, &digest_b32, &sig_b64)
+    }
+
+    /// Verify against a pre-computed 32-byte digest.
     public fn verify_prehashed(
         pk: &P256PublicKey,
         digest: &[Byte; 32],
-        signature: &P256Signature,
+        signature: &[Byte; 64],
     ) -> Result<(), P256Error> {
-        @intrinsic("verum.p256.ecdsa_verify_prehashed", pk, digest, signature)
+        let mut dl: List<Byte> = List.with_capacity(32);
+        let mut sigl: List<Byte> = List.with_capacity(64);
+        let mut i = 0;
+        while i < 32 { dl.push(digest[i]); i = i + 1; }
+        i = 0;
+        while i < 64 { sigl.push(signature[i]); i = i + 1; }
+        P256.verify_prehashed_slices(pk, dl.as_slice(), sigl.as_slice())
+    }
+
+    /// Slice-based verification against a pre-computed 32-byte digest.
+    public fn verify_prehashed_slices(
+        pk: &P256PublicKey,
+        digest: &[Byte],
+        signature: &[Byte],
+    ) -> Result<(), P256Error> {
+        if digest.len() != 32 {
+            return Result.Err(P256Error.InvalidSignature("digest must be 32 bytes"));
+        }
+        if signature.len() != 64 {
+            return Result.Err(P256Error.InvalidSignature("signature must be 64 bytes"));
+        }
+        let digest_b32 = p256_b32_from_slice(digest);
+        let sig_b64 = p256_b64_from_slice(signature);
+        ecdsa_verify_b32(pk, &digest_b32, &sig_b64)
     }
 
     // -----------------------------------------------------------------
@@ -344,15 +1610,33 @@ implement P256 {
     // -----------------------------------------------------------------
 
     /// Encode a fixed-width signature as an ASN.1 DER SEQUENCE of
-    /// two INTEGERs (`ECDSA-Sig-Value` per RFC 3279 §2.2.3). Used
-    /// in X.509 cert signatures and some legacy JSON protocols.
-    public fn signature_to_der(sig: &P256Signature) -> List<Byte> {
-        @intrinsic("verum.p256.signature_to_der", sig)
+    /// two INTEGERs (`ECDSA-Sig-Value` per RFC 3279 §2.2.3).
+    public fn signature_to_der(sig: &[Byte; 64]) -> List<Byte> {
+        let mut sigl: List<Byte> = List.with_capacity(64);
+        let mut i = 0;
+        while i < 64 { sigl.push(sig[i]); i = i + 1; }
+        p256_signature_to_der_from_slice(sigl.as_slice())
+    }
+
+    /// Slice-based DER encoding of a 64-byte raw `r || s` signature.
+    public fn signature_to_der_slice(sig: &[Byte]) -> Result<List<Byte>, P256Error> {
+        if sig.len() != 64 {
+            return Result.Err(P256Error.InvalidSignature("signature must be 64 bytes"));
+        }
+        let sig_b64 = p256_b64_from_slice(sig);
+        Result.Ok(signature_b64_to_der(&sig_b64))
     }
 
     /// Decode a DER-encoded `ECDSA-Sig-Value` into the fixed-width
     /// form. Fails on non-canonical encodings or out-of-range r/s.
     public fn signature_from_der(der: &[Byte]) -> Result<P256Signature, P256Error> {
-        @intrinsic("verum.p256.signature_from_der", der)
+        let sig_b64 = signature_from_der_b64(der)?;
+        Result.Ok(p256_b64_to_array(&sig_b64))
+    }
+
+    /// Decode a DER-encoded `ECDSA-Sig-Value` into a 64-byte `List<Byte>`.
+    public fn signature_from_der_bytes(der: &[Byte]) -> Result<List<Byte>, P256Error> {
+        let sig_b64 = signature_from_der_b64(der)?;
+        Result.Ok(p256_b64_to_list(&sig_b64))
     }
 }

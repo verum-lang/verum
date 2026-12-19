@@ -62,6 +62,8 @@ mount core.security.x509.spki.parse_spki;
 mount time.rfc3339.{Rfc3339Time};
 mount time.system_time.{epoch_seconds};
 mount core.hash.crypto.sha256.{Sha256};
+mount core.security.ecc.ed25519.{Ed25519};
+mount core.security.ecc.p256.{P256};
 mount core.security.sig.rsa.{
     RsaPublicKey as RsaVerifyKey, RsaHash,
     verify_pkcs1_v15_prehashed, verify_pss_prehashed,
@@ -167,8 +169,8 @@ public fn verify_one_signature(
     let sig_bytes = hex_decode(&sig.sig)
         .map_err(|e| MalformedSignature(f"hex decode: {e}"))?;
     match (&key.keytype, &key.scheme) {
-        (TufKeyType.Ed25519Key, TufKeyScheme.Ed25519Scheme) => Result.Err(UnavailableVerifier("ed25519".to_text())),
-        (TufKeyType.EcdsaP256Key, TufKeyScheme.EcdsaSha2NistP256) => Result.Err(UnavailableVerifier("ecdsa-sha2-nistp256".to_text())),
+        (TufKeyType.Ed25519Key, TufKeyScheme.Ed25519Scheme) => verify_ed25519_sig(payload, &sig_bytes, key),
+        (TufKeyType.EcdsaP256Key, TufKeyScheme.EcdsaSha2NistP256) => verify_ecdsa_p256_sig(payload, &sig_bytes, key),
         (TufKeyType.RsaKey, TufKeyScheme.RsaPkcs1V15Sha256) => verify_rsa_pkcs1_sig(payload, &sig_bytes, key),
         (TufKeyType.RsaKey, TufKeyScheme.RsassaPssSha256) => verify_rsa_pss_sig(payload, &sig_bytes, key),
         (_, TufKeyScheme.Other(s)) => Result.Err(UnsupportedScheme(s.clone())),
@@ -179,6 +181,80 @@ public fn verify_one_signature(
 // =============================================================================
 // Per-scheme verifiers
 // =============================================================================
+
+fn verify_ed25519_sig(
+    payload: &List<Byte>,
+    sig_bytes: &List<Byte>,
+    key: &TufKey,
+) -> Result<(), RoleVerifyError> {
+    let pub_text = extract_keyval_public(key)?;
+    let pk_bytes = if pub_text.starts_with("-----BEGIN ") {
+        let block = decode_pem(&pub_text)
+            .map_err(|_| MalformedKey("invalid Ed25519 public key PEM".to_text()))?;
+        if block.label != "PUBLIC KEY" {
+            return Result.Err(MalformedKey("expected PUBLIC KEY".to_text()));
+        }
+        let mut reader = DerReader.new(block.contents.as_slice());
+        let spki = parse_spki(&mut reader)
+            .map_err(|_| MalformedKey("invalid Ed25519 subject public key".to_text()))?;
+        reader
+            .expect_end()
+            .map_err(|_| MalformedKey("trailing data after subject public key".to_text()))?;
+        match spki.into_ed25519_bytes() {
+            Maybe.Some(b) => b,
+            Maybe.None => return Result.Err(MalformedKey("expected an Ed25519 public key".to_text())),
+        }
+    } else {
+        hex_decode(&pub_text)
+            .map_err(|e| MalformedKey(f"Ed25519 public key hex decode: {e}"))?
+    };
+    if pk_bytes.len() != 32 {
+        return Result.Err(MalformedKey("Ed25519 public key must be 32 bytes".to_text()));
+    }
+    if sig_bytes.len() != 64 {
+        return Result.Err(MalformedSignature("Ed25519 signature must be 64 bytes".to_text()));
+    }
+    match Ed25519.verify_slices(pk_bytes.as_slice(), payload.as_slice(), sig_bytes.as_slice()) {
+        Result.Ok(()) => Result.Ok(()),
+        Result.Err(_) => Result.Err(MalformedSignature("ed25519: verification failed".to_text())),
+    }
+}
+
+fn verify_ecdsa_p256_sig(
+    payload: &List<Byte>,
+    sig_bytes: &List<Byte>,
+    key: &TufKey,
+) -> Result<(), RoleVerifyError> {
+    let pub_text = extract_keyval_public(key)?;
+    let pk_bytes = if pub_text.starts_with("-----BEGIN ") {
+        let block = decode_pem(&pub_text)
+            .map_err(|_| MalformedKey("invalid P-256 public key PEM".to_text()))?;
+        if block.label != "PUBLIC KEY" {
+            return Result.Err(MalformedKey("expected PUBLIC KEY".to_text()));
+        }
+        let mut reader = DerReader.new(block.contents.as_slice());
+        let spki = parse_spki(&mut reader)
+            .map_err(|_| MalformedKey("invalid P-256 subject public key".to_text()))?;
+        reader
+            .expect_end()
+            .map_err(|_| MalformedKey("trailing data after subject public key".to_text()))?;
+        match spki.into_p256_point() {
+            Maybe.Some(b) => b,
+            Maybe.None => return Result.Err(MalformedKey("expected an ECDSA P-256 public key".to_text())),
+        }
+    } else {
+        hex_decode(&pub_text)
+            .map_err(|e| MalformedKey(f"P-256 public key hex decode: {e}"))?
+    };
+    let pk = P256.public_key_from_bytes(pk_bytes.as_slice())
+        .map_err(|e| MalformedKey(f"invalid P-256 public key: {e}"))?;
+    let raw_sig = P256.signature_from_der_bytes(sig_bytes.as_slice())
+        .map_err(|e| MalformedSignature(f"P-256 DER decode: {e}"))?;
+    match P256.verify_slices(&pk, payload.as_slice(), raw_sig.as_slice()) {
+        Result.Ok(()) => Result.Ok(()),
+        Result.Err(_) => Result.Err(MalformedSignature("ecdsa-p256: verification failed".to_text())),
+    }
+}
 
 fn verify_rsa_pkcs1_sig(
     payload: &List<Byte>,

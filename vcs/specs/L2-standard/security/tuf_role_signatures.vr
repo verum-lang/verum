@@ -99,20 +99,20 @@ fn probe_eda() -> Int {
     let msg = payload();
     let signer = eda_key();
     let signature = eda_sig();
-    match verify_one_signature(&msg, &signature, &signer) {
-        Result.Err(RoleVerifyError.UnavailableVerifier(_)) => 1,
-        _ => -1,
-    }
+    if verify_one_signature(&msg, &signature, &signer).is_err() { return -1; }
+    let changed: List<Byte> = [1_u8, 2_u8];
+    if verify_one_signature(&changed, &signature, &signer).is_ok() { return -2; }
+    1
 }
 
 fn probe_ec() -> Int {
     let msg = payload();
     let signer = ec_key();
     let signature = ec_sig();
-    match verify_one_signature(&msg, &signature, &signer) {
-        Result.Err(RoleVerifyError.UnavailableVerifier(_)) => 1,
-        _ => -1,
-    }
+    if verify_one_signature(&msg, &signature, &signer).is_err() { return -1; }
+    let changed: List<Byte> = [1_u8, 2_u8];
+    if verify_one_signature(&changed, &signature, &signer).is_ok() { return -2; }
+    1
 }
 
 fn probe_scheme() -> Int {

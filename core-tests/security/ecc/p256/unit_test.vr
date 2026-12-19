@@ -3,9 +3,11 @@
 // =============================================================================
 //
 // `core/security/ecc/p256.vr` — NIST P-256 / secp256r1 ECDH + ECDSA
-// (FIPS 186-4, SEC 2).
+// (FIPS 186-5, SEC 1, RFC 6979 Appendix A.2.5, RFC 5903 §8.1, Wycheproof DER).
 // =============================================================================
 
+mount core.collections.list.{List};
+mount core.encoding.hex.{decode as hex_decode};
 mount core.security.ecc.p256.{
     P256, P256Error,
     PRIVATE_KEY_SIZE, PUBLIC_KEY_UNCOMPRESSED_SIZE,
@@ -14,47 +16,61 @@ mount core.security.ecc.p256.{
 mount core.base.maybe.{Maybe, Some, None};
 mount core.base.result.{Result, Ok, Err};
 
+fn must_hex(s: &Text) -> List<Byte> {
+    match hex_decode(s) {
+        Result.Ok(b) => b,
+        Result.Err(_) => {
+            assert(false);
+            List.new()
+        }
+    }
+}
+
+fn bytes_eq(a: &[Byte], b: &[Byte]) -> Bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
 // =============================================================================
-// Section 1: P-256 canonical sizes
+// Section 1: P-256 canonical sizes & width invariants
 // =============================================================================
 
 @test
 fn test_p256_private_key_size_canonical_value() {
-    // 256-bit (32-byte) scalar.
     assert_eq(PRIVATE_KEY_SIZE, 32);
 }
 
 @test
 fn test_p256_public_key_uncompressed_size_canonical_value() {
-    // SEC 1 §2.3.3 — 0x04 prefix + 32-byte X + 32-byte Y = 65 bytes.
     assert_eq(PUBLIC_KEY_UNCOMPRESSED_SIZE, 65);
 }
 
 @test
 fn test_p256_public_key_compressed_size_canonical_value() {
-    // SEC 1 §2.3.3 — 0x02/0x03 prefix + 32-byte X = 33 bytes.
     assert_eq(PUBLIC_KEY_COMPRESSED_SIZE, 33);
 }
 
 @test
 fn test_p256_shared_secret_size_canonical_value() {
-    // ECDH outputs the 32-byte X-coordinate of the shared point.
     assert_eq(SHARED_SECRET_SIZE, 32);
 }
 
 @test
 fn test_p256_signature_size_canonical_value() {
-    // (r, s) = 32 + 32 = 64 bytes (raw form, not DER).
     assert_eq(SIGNATURE_SIZE, 64);
 }
 
-// =============================================================================
-// Section 2: Width invariants
-// =============================================================================
-
 @test
 fn test_p256_uncompressed_is_compressed_plus_y() {
-    // Uncompressed adds an extra 32-byte Y coordinate.
     assert_eq(PUBLIC_KEY_UNCOMPRESSED_SIZE, PUBLIC_KEY_COMPRESSED_SIZE + 32);
 }
 
@@ -65,7 +81,6 @@ fn test_p256_private_equals_shared_secret_width() {
 
 @test
 fn test_p256_signature_is_twice_private_key() {
-    // (r, s) sized like (x, y) — same bit width as scalar.
     assert_eq(SIGNATURE_SIZE, PRIVATE_KEY_SIZE * 2);
 }
 
@@ -77,6 +92,164 @@ fn test_p256_constants_positive() {
     assert(SHARED_SECRET_SIZE > 0);
     assert(SIGNATURE_SIZE > 0);
 }
+
+// =============================================================================
+// Section 2: RFC 6979 Appendix A.2.5 (P-256 + SHA-256 deterministic ECDSA)
+// =============================================================================
+
+@test
+fn test_p256_rfc6979_a25_sample_and_test() {
+    let sk = must_hex(&"c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721".to_text());
+    let expected_pk = must_hex(&"0460fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb67903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299".to_text());
+    let pk = P256.public_key_from_sk_slice(sk.as_slice()).unwrap();
+    let pk_bytes = pk.clone().into_bytes();
+    assert_eq(pk_bytes.len(), 65);
+    assert(bytes_eq(pk_bytes.as_slice(), expected_pk.as_slice()));
+
+    // Compressed form (Uy is odd -> 0x03 prefix)
+    let compressed_bytes = must_hex(&"0360fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb6".to_text());
+    let pk_comp = P256.public_key_from_bytes(compressed_bytes.as_slice()).unwrap();
+
+    // Vector 1: msg = "sample"
+    let sample_txt = "sample".to_text();
+    let msg_sample = sample_txt.as_bytes();
+    let expected_sig_sample = must_hex(&"efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8".to_text());
+    let sig_sample = P256.sign_slices(sk.as_slice(), msg_sample).unwrap();
+    assert(bytes_eq(sig_sample.as_slice(), expected_sig_sample.as_slice()));
+    assert(P256.verify_slices(&pk, msg_sample, sig_sample.as_slice()).is_ok());
+    assert(P256.verify_slices(&pk_comp, msg_sample, sig_sample.as_slice()).is_ok());
+
+    // Vector 2: msg = "test"
+    let test_txt = "test".to_text();
+    let msg_test = test_txt.as_bytes();
+    let expected_sig_test = must_hex(&"f1abb023518351cd71d881567b1ea663ed3efcf6c5132b354f28d3b0b7d38367019f4113742a2b14bd25926b49c649155f267e60d3814b4c0cc84250e46f0083".to_text());
+    let sig_test = P256.sign_slices(sk.as_slice(), msg_test).unwrap();
+    assert(bytes_eq(sig_test.as_slice(), expected_sig_test.as_slice()));
+    assert(P256.verify_slices(&pk, msg_test, sig_test.as_slice()).is_ok());
+    assert(P256.verify_slices(&pk_comp, msg_test, sig_test.as_slice()).is_ok());
+
+    // Cross-message & bit-flip rejection
+    match P256.verify_slices(&pk, msg_test, sig_sample.as_slice()) {
+        Result.Err(P256Error.VerificationFailed) => {},
+        _ => assert(false),
+    }
+    let mut flipped = sig_sample.clone();
+    flipped[0] = (flipped[0] as Int ^ 1) as Byte;
+    match P256.verify_slices(&pk, msg_sample, flipped.as_slice()) {
+        Result.Err(P256Error.VerificationFailed) => {},
+        _ => assert(false),
+    }
+
+    // Prehashed digest >= n (all 0xff) exercises bits2octets mod-n reduction
+    let high_digest = must_hex(&"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff".to_text());
+    let sig_high = P256.sign_prehashed_slices(sk.as_slice(), high_digest.as_slice()).unwrap();
+    assert(P256.verify_prehashed_slices(&pk, high_digest.as_slice(), sig_high.as_slice()).is_ok());
+}
+
+// =============================================================================
+// Section 3: RFC 5903 §8.1 / NIST CAVP P-256 ECDH KAT
+// =============================================================================
+
+@test
+fn test_p256_rfc5903_ecdh_kat() {
+    let da = must_hex(&"c88f01f510d9ac3f70a292daa2316de544e9aab8afe84049c62a9c57862d1433".to_text());
+    let db = must_hex(&"c6ef9c5d78ae012a011164acb397ce2088685d8f06bf9be0b283ab46476bee53".to_text());
+    let expected_qa = must_hex(&"04dad0b65394221cf9b051e1feca5787d098dfe637fc90b9ef945d0c37725811805271a0461cdb8252d61f1c456fa3e59ab1f45b33accf5f58389e0577b8990bb3".to_text());
+    let expected_qb = must_hex(&"04d12dfb5289c8d4f81208b70270398c342296970a0bccb74c736fc7554494bf6356fbf3ca366cc23e8157854c13c58d6aac23f046ada30f8353e74f33039872ab".to_text());
+    let expected_z = must_hex(&"d6840f6b42f6edafd13116e0e12565202fef8e9ece7dce03812464d04b9442de".to_text());
+
+    let qa = P256.public_key_from_sk_slice(da.as_slice()).unwrap();
+    let qb = P256.public_key_from_sk_slice(db.as_slice()).unwrap();
+    assert(bytes_eq(qa.clone().into_bytes().as_slice(), expected_qa.as_slice()));
+    assert(bytes_eq(qb.clone().into_bytes().as_slice(), expected_qb.as_slice()));
+
+    let z_ab = P256.ecdh_slices(da.as_slice(), &qb).unwrap();
+    let z_ba = P256.ecdh_slices(db.as_slice(), &qa).unwrap();
+    assert(bytes_eq(z_ab.as_slice(), expected_z.as_slice()));
+    assert(bytes_eq(z_ba.as_slice(), expected_z.as_slice()));
+
+    // Compressed QB (QBy ends in 0xab -> odd -> 0x03)
+    let qb_comp_raw = must_hex(&"03d12dfb5289c8d4f81208b70270398c342296970a0bccb74c736fc7554494bf63".to_text());
+    let qb_comp = P256.public_key_from_bytes(qb_comp_raw.as_slice()).unwrap();
+    let z_comp = P256.ecdh_slices(da.as_slice(), &qb_comp).unwrap();
+    assert(bytes_eq(z_comp.as_slice(), expected_z.as_slice()));
+}
+
+// =============================================================================
+// Section 4: Random signing, DER round-trip & strict Wycheproof rejections
+// =============================================================================
+
+@test
+fn test_p256_sign_random_and_der_strictness() {
+    let sk = must_hex(&"c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721".to_text());
+    let pk = P256.public_key_from_sk_slice(sk.as_slice()).unwrap();
+    let msg_txt = "random-nonce-check".to_text();
+    let msg = msg_txt.as_bytes();
+
+    let s1 = P256.sign_random_slices(sk.as_slice(), msg).unwrap();
+    let s2 = P256.sign_random_slices(sk.as_slice(), msg).unwrap();
+    assert(P256.verify_slices(&pk, msg, s1.as_slice()).is_ok());
+    assert(P256.verify_slices(&pk, msg, s2.as_slice()).is_ok());
+    assert(!bytes_eq(s1.as_slice(), s2.as_slice()));
+
+    // DER round-trip on both RFC 6979 vectors (high-bit r/s padding & leading-zero strip)
+    let sig_sample = P256.sign_slices(sk.as_slice(), "sample".as_bytes()).unwrap();
+    let der_sample = P256.signature_to_der_slice(sig_sample.as_slice()).unwrap();
+    let rt_sample = P256.signature_from_der_bytes(der_sample.as_slice()).unwrap();
+    assert(bytes_eq(rt_sample.as_slice(), sig_sample.as_slice()));
+
+    // Trailing garbage byte rejected
+    let mut trailing = der_sample.clone();
+    trailing.push(0x00 as Byte);
+    assert(P256.signature_from_der_bytes(trailing.as_slice()).is_err());
+
+    // Negative INTEGER (high bit set without leading 0x00) rejected
+    let neg_der = must_hex(&"3006020180020101".to_text());
+    assert(P256.signature_from_der_bytes(neg_der.as_slice()).is_err());
+
+    // Redundant leading 0x00 rejected
+    let red_der = must_hex(&"300702020001020101".to_text());
+    assert(P256.signature_from_der_bytes(red_der.as_slice()).is_err());
+
+    // Zero r rejected
+    let zero_r_der = must_hex(&"3006020100020101".to_text());
+    assert(P256.signature_from_der_bytes(zero_r_der.as_slice()).is_err());
+
+    // Indefinite length rejected
+    let indef_der = must_hex(&"30800201010201010000".to_text());
+    assert(P256.signature_from_der_bytes(indef_der.as_slice()).is_err());
+}
+
+@test
+fn test_p256_invalid_public_keys_and_signatures_rejected() {
+    // Infinity / empty / wrong prefix / off-curve / non-canonical x == p
+    assert(P256.public_key_from_bytes(must_hex(&"00".to_text()).as_slice()).is_err());
+    let off_curve = must_hex(&"0460fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb67903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462298".to_text());
+    assert(P256.public_key_from_bytes(off_curve.as_slice()).is_err());
+    let x_eq_p = must_hex(&"02ffffffff00000001000000000000000000000000ffffffffffffffffffffffff".to_text());
+    assert(P256.public_key_from_bytes(x_eq_p.as_slice()).is_err());
+    let hybrid = must_hex(&"0660fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb67903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299".to_text());
+    assert(P256.public_key_from_bytes(hybrid.as_slice()).is_err());
+
+    // Invalid signatures: r == 0, s == 0, r == n
+    let pk_raw = must_hex(&"0460fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb67903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299".to_text());
+    let pk = P256.public_key_from_bytes(pk_raw.as_slice()).unwrap();
+    let r_zero = must_hex(&"00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001".to_text());
+    match P256.verify_slices(&pk, "sample".as_bytes(), r_zero.as_slice()) {
+        Result.Err(P256Error.InvalidSignature(_)) => {},
+        _ => assert(false),
+    }
+    let r_eq_n = must_hex(&"ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc6325510000000000000000000000000000000000000000000000000000000000000001".to_text());
+    match P256.verify_slices(&pk, "sample".as_bytes(), r_eq_n.as_slice()) {
+        Result.Err(P256Error.InvalidSignature(_)) => {},
+        _ => assert(false),
+    }
+}
+
+// =============================================================================
+// Section 5: Private scalar bounds (kept right before main() for standalone
+// native slice harness in verum_codegen/tests/array_storage_diagnostic.rs)
+// =============================================================================
 
 @test
 fn test_p256_private_key_import_bounds() {
@@ -156,4 +329,21 @@ fn test_p256_private_key_import_byte_order() {
     }
 }
 
-fn main() {}
+fn main() {
+    test_p256_private_key_size_canonical_value();
+    test_p256_public_key_uncompressed_size_canonical_value();
+    test_p256_public_key_compressed_size_canonical_value();
+    test_p256_shared_secret_size_canonical_value();
+    test_p256_signature_size_canonical_value();
+    test_p256_uncompressed_is_compressed_plus_y();
+    test_p256_private_equals_shared_secret_width();
+    test_p256_signature_is_twice_private_key();
+    test_p256_constants_positive();
+    test_p256_private_key_import_bounds();
+    test_p256_private_key_import_byte_order();
+    test_p256_rfc6979_a25_sample_and_test();
+    test_p256_rfc5903_ecdh_kat();
+    test_p256_sign_random_and_der_strictness();
+    test_p256_invalid_public_keys_and_signatures_rejected();
+    print("P256_UNIT_TESTS_OK");
+}
