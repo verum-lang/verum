@@ -91,37 +91,37 @@ const HASH_SIZE: Int = 32;
 /// A leaf in the transparency log. Opaque bytes; the application gives
 /// these meaning (e.g., for sumdb: "PACKAGE@VERSION SHA256:HEX").
 public type LogLeaf is {
-    bytes: List<Byte>,
+    public bytes: List<Byte>,
 };
 
 /// Signed Tree Head — the log operator's commitment to a particular
 /// (tree_size, root_hash) at `timestamp_ms`, signed Ed25519.
 public type SignedTreeHead is {
     /// Number of leaves in the tree.
-    tree_size: Int,
+    public tree_size: Int,
     /// Merkle root hash (32 bytes).
-    root_hash: List<Byte>,
+    public root_hash: List<Byte>,
     /// Wall-clock timestamp at signing (milliseconds since Unix epoch).
-    timestamp_ms: Int,
+    public timestamp_ms: Int,
     /// Ed25519 signature over the canonical message
     /// (`canonical_sth_message(tree_size, root_hash, timestamp_ms)`).
-    signature: Ed25519Signature,
+    public signature: Ed25519Signature,
     /// Public key of the log operator (32 bytes).
-    operator_pubkey: Ed25519PublicKey,
+    public operator_pubkey: Ed25519PublicKey,
 };
 
 /// Tile address: (level, index). Level 0 is leaves; level L combines
 /// pairs at level L-1.
 public type TileCoord is {
-    level: Int,
-    index: Int,
+    public level: Int,
+    public index: Int,
 };
 
 /// Tile contents — an ordered list of node hashes.
 public type Tile is {
-    coord: TileCoord,
+    public coord: TileCoord,
     /// Up to TILE_SIZE 32-byte hashes.
-    hashes: List<List<Byte>>,
+    public hashes: List<List<Byte>>,
 };
 
 // =============================================================================
