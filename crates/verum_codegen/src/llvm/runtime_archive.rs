@@ -46,7 +46,7 @@ use super::tensor_ir::TensorIR;
 use super::vbc_lowering::{PanicStrategy, declare_posix_functions_on, sweep_module_orphan_blocks_on};
 
 /// Bump whenever the cached runtime artifact layout or export contract changes.
-const RUNTIME_ARCHIVE_FORMAT_VERSION: u32 = 1;
+const RUNTIME_ARCHIVE_FORMAT_VERSION: u32 = 3;
 
 /// Paths to a validated set of pre-compiled modular runtime artifacts.
 #[derive(Debug, Clone)]
@@ -287,7 +287,19 @@ fn promote_runtime_exports(module: &Module<'_>, is_core: bool) {
         let next = f.get_next_function();
         if f.count_basic_blocks() > 0 {
             let name = f.get_name().to_string_lossy().into_owned();
-            if is_core
+            if matches!(
+                name.as_str(),
+                // Module-private atomic ownership helpers emitted locally by
+                // `RetainedCounters` in both `rt_tensor.o` and user objects.
+                // Must stay `Internal` and never enter `decls.bc`.
+                "verum_retain_u32_checked"
+                    | "verum_release_local_retain_u32"
+                    | "verum_release_owner_u32"
+                    | "verum_retain_units_u32_checked"
+                    | "verum_release_local_units_u32"
+            ) {
+                // Keep Linkage::Internal.
+            } else if is_core
                 && matches!(
                     name.as_str(),
                     "verum_tls_slot_address"
@@ -303,6 +315,7 @@ fn promote_runtime_exports(module: &Module<'_>, is_core: bool) {
                 || name.starts_with("__verum_")
                 || name.starts_with("vbc_")
                 || name.starts_with("cbgr_")
+                || (is_core && name == super::heap_slot_registry::NAME)
             {
                 f.set_linkage(Linkage::External);
             }

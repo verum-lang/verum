@@ -127,11 +127,29 @@ fn prebuilt_runtime_builds_caches_and_lowers_user_module_without_inline_runtime(
         .expect("lowered user module against decls.bc must pass LLVM verification");
 
     let module = lowering.module();
+    // Module-private RetainedCounters helpers must NOT leak out of rt_tensor.o into decls.bc.
+    for private_counter in [
+        "verum_retain_u32_checked",
+        "verum_release_local_retain_u32",
+        "verum_release_owner_u32",
+        "verum_retain_units_u32_checked",
+        "verum_release_local_units_u32",
+    ] {
+        assert!(
+            module.get_function(private_counter).is_none(),
+            "module-private retained counter {private_counter} must not enter decls.bc"
+        );
+    }
+    let counters = verum_codegen::llvm::retained_counter::RetainedCounters::new(module);
+    counters
+        .get()
+        .expect("user module seeded by decls.bc must emit local RetainedCounters without collision");
     for expected in [
         "verum_runtime_init",
         "verum_alloc",
         "verum_text_concat",
         "verum_metal_ensure_init",
+        "verum.heap.slot.transition",
     ] {
         let decl = module
             .get_function(expected)
