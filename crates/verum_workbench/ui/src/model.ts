@@ -118,8 +118,11 @@ export function approvalKind(method: string, hostKind: unknown): ReviewKind {
   return 'unsupported';
 }
 
-export function approvalReply(method: string, approved: boolean): Record<string, unknown> {
-  return method === 'item/tool/call' ? { approved } : { decision: approved ? 'accept' : 'decline' };
+export function approvalReply(method: string, approved: boolean, gateOverride = false): Record<string, unknown> {
+  if (method === 'item/tool/call') {
+    return approved && gateOverride ? { approved, gateOverride: true } : { approved };
+  }
+  return { decision: approved ? 'accept' : 'decline' };
 }
 
 export function parseArguments(value: unknown): Record<string, unknown> {

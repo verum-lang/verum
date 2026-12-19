@@ -21,11 +21,13 @@ import { computeLineDiff, renderUnifiedDiff } from './diff';
 import {
   buildCbgrGutterBadges,
   buildCbgrPromotionEdits,
+  selectRefinementPosition,
   toggleBreakpointLine,
   type BreakpointInfo,
   type CbgrHeatmapReport,
   type DebugSnapshot,
   type ProofInfoviewReport,
+  type ValidateRefinementReply,
 } from './debug-view';
 import { renderMarkdown } from './hover-content';
 import { NavigationHistory, NavigationRequests, type SourceBookmark } from './navigation';
@@ -2026,7 +2028,7 @@ async function showApproval(c: Conversation, reviewId: string, method: string, p
     actions.querySelectorAll('button').forEach(button => { button.disabled = true; });
     setText(status, approved ? m('Approved · waiting for the tool result…') : m('Declining request…'));
     let result: unknown;
-    try { result = await api('agent.respond', { connectionId:connection, reviewId, threadId:owner, result:approvalReply(method, approved) }); }
+    try { result = await api('agent.respond', { connectionId:connection, reviewId, threadId:owner, result:approvalReply(method, approved, gateOverride) }); }
     catch (error) {
       responding = false;
       if (pending()) {
@@ -2823,33 +2825,79 @@ function renderInspectPanels(proof: ProofInfoviewReport, cbgr: CbgrHeatmapReport
         });
         head.append(proveBtn);
       }
-      if (item.obligations.length > 0) {
+      const validationBox = document.createElement('div');
+      validationBox.className = 'inspect-validation-box';
+      if (item.obligations.length > 0 || (item.refinement_sites && item.refinement_sites.length > 0)) {
         const valBtn = document.createElement('button');
         valBtn.type = 'button';
         valBtn.className = 'quiet-button';
         valBtn.textContent = t(m('Validate refinement'));
         valBtn.addEventListener('click', () => {
           const rev = languageRevision();
-          const line = Math.max(0, item.line - 1);
-          void languageRequest<{ status?: string; valid?: boolean; message?: string }>(
+          const pos = selectRefinementPosition(item);
+          void languageRequest<ValidateRefinementReply>(
             rev,
             'verum/validateRefinement',
-            { uri: rev.path, position: { line, character: 0 } },
+            { uri: rev.path, position: pos },
           ).then(reply => {
             const res = reply.result;
             const status = res?.status ?? (res?.valid === true ? 'valid' : res?.valid === false ? 'invalid' : 'checked');
-            notice(m('Refinement validated at line {line}: {status}', { line: item.line, status }));
+            const timing = typeof res?.performance_ms === 'number' ? ` (${res.performance_ms}ms)` : '';
+            validationBox.replaceChildren();
+            const summaryRow = document.createElement('div');
+            summaryRow.className = 'inspect-obligation';
+            summaryRow.textContent = `${t(m('Refinement'))}: ${status}${timing}`;
+            validationBox.append(summaryRow);
+            for (const diag of res?.diagnostics ?? []) {
+              const dRow = document.createElement('p');
+              dRow.className = 'muted';
+              dRow.textContent = diag.message;
+              validationBox.append(dRow);
+              const ce = diag.counterexample;
+              if (ce) {
+                const ceRow = document.createElement('div');
+                ceRow.className = 'inspect-obligation';
+                ceRow.textContent = `${t(m('Counterexample'))}: ${ce.variable} = ${ce.value} · ${ce.constraint} (${ce.violation_reason})`;
+                validationBox.append(ceRow);
+                for (const step of ce.trace ?? []) {
+                  const tBtn = document.createElement('button');
+                  tBtn.type = 'button';
+                  tBtn.className = 'quiet-button';
+                  tBtn.textContent = `Ln ${step.line}: ${step.operation} = ${step.value} (${step.explanation})`;
+                  tBtn.addEventListener('click', () => jumpToSourceLine(step.line));
+                  validationBox.append(tBtn);
+                }
+              }
+            }
+            notice(m('Refinement validated at line {line}: {status}', { line: pos.line + 1, status }));
           }).catch(fail);
         });
         head.append(valBtn);
       }
       card.append(head);
+      if (item.cursor_goal) {
+        const goalBox = document.createElement('div');
+        goalBox.className = 'inspect-obligation';
+        const hypText = item.cursor_goal.hypotheses.length
+          ? `${item.cursor_goal.hypotheses.join(', ')} ⊢ `
+          : '⊢ ';
+        goalBox.textContent = `${hypText}${item.cursor_goal.goal}`;
+        card.append(goalBox);
+      }
+      if (item.dependencies && item.dependencies.length > 0) {
+        const depRow = document.createElement('p');
+        depRow.className = 'muted';
+        const depList = item.dependencies.map(d => `${d.name} (${d.kind})`).join(', ');
+        depRow.textContent = `${item.uses_axiom ? '⚠ ' : ''}${t(m('Depends on'))}: ${depList}`;
+        card.append(depRow);
+      }
       for (const ob of item.obligations) {
         const row = document.createElement('div');
         row.className = 'inspect-obligation';
         row.textContent = `${ob.kind} (Ln ${ob.line}): ${ob.text}`;
         card.append(row);
       }
+      card.append(validationBox);
       for (const finding of item.findings) {
         const frow = document.createElement('p');
         frow.className = 'muted';

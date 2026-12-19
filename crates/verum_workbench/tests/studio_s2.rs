@@ -135,6 +135,94 @@ fn safe_div(a: Int, b: Int) -> Int
 }
 
 #[test]
+fn verify_gate_blocks_same_count_ensures_weakening_theorem_alteration_and_axiom_injection() {
+    let before = r#"
+@verify(formal)
+fn square(x: Int) -> Int
+    ensures result == x * x
+{
+    x * x
+}
+
+theorem add_comm(a: Int, b: Int)
+    ensures a + b == b + a
+{
+    proof by omega
+}
+"#;
+    // Same ensures count (1 -> 1), non-tautological, but weakens `result == x * x` to `result >= 0`.
+    let weakened_same_count = r#"
+@verify(formal)
+fn square(x: Int) -> Int
+    ensures result >= 0
+{
+    x * x
+}
+
+theorem add_comm(a: Int, b: Int)
+    ensures a + b == b + a
+{
+    proof by omega
+}
+"#;
+    let v_weak = verify_gate::verify_proposal(Some(before), weakened_same_count);
+    assert_eq!(v_weak.verdict, "block", "findings: {:?}", v_weak.findings);
+    assert!(
+        v_weak.findings.iter().any(|f| f.code.as_str() == "ARH-006" && f.symbol.as_str() == "square"),
+        "expected ARH-006 on altered ensures clause, got {:?}",
+        v_weak.findings
+    );
+
+    // Alters theorem conclusion while keeping count == 1.
+    let altered_theorem = r#"
+@verify(formal)
+fn square(x: Int) -> Int
+    ensures result == x * x
+{
+    x * x
+}
+
+theorem add_comm(a: Int, b: Int)
+    ensures a + b >= a + b
+{
+    proof by omega
+}
+"#;
+    let v_th = verify_gate::verify_proposal(Some(before), altered_theorem);
+    assert_eq!(v_th.verdict, "block", "findings: {:?}", v_th.findings);
+    assert!(
+        v_th.findings.iter().any(|f| f.code.as_str() == "ARH-006" && f.symbol.as_str() == "add_comm"),
+        "expected ARH-006 on altered theorem statement, got {:?}",
+        v_th.findings
+    );
+
+    // Injects an unproved axiom to shortcut proofs.
+    let injected_axiom = r#"
+axiom shortcut(x: Int): x * x >= 0;
+
+@verify(formal)
+fn square(x: Int) -> Int
+    ensures result == x * x
+{
+    x * x
+}
+
+theorem add_comm(a: Int, b: Int)
+    ensures a + b == b + a
+{
+    proof by omega
+}
+"#;
+    let v_ax = verify_gate::verify_proposal(Some(before), injected_axiom);
+    assert_eq!(v_ax.verdict, "block", "findings: {:?}", v_ax.findings);
+    assert!(
+        v_ax.findings.iter().any(|f| f.code.as_str() == "ARH-008" && f.symbol.as_str() == "shortcut"),
+        "expected ARH-008 on injected axiom, got {:?}",
+        v_ax.findings
+    );
+}
+
+#[test]
 fn verify_gate_warns_on_bare_bool_witness_theater() {
     let witness_theater = r#"
 type FakeCertificate is {

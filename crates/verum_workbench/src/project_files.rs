@@ -205,24 +205,30 @@ impl Workspace {
                 };
                 files_searched += 1;
                 for (line_idx, raw_line) in content.lines().enumerate() {
-                    let found_byte = if case_sensitive {
-                        raw_line.find(&needle)
+                    let lowered;
+                    let haystack = if case_sensitive {
+                        raw_line
                     } else {
-                        raw_line.to_lowercase().find(&needle)
+                        lowered = raw_line.to_lowercase();
+                        lowered.as_str()
                     };
-                    if let Some(byte_col) = found_byte {
-                        let column = if case_sensitive {
-                            raw_line[..byte_col].chars().count() + 1
-                        } else {
-                            let lower = raw_line.to_lowercase();
-                            lower[..byte_col].chars().count() + 1
-                        };
-                        let preview: String = raw_line.trim().chars().take(GREP_PREVIEW_MAX).collect();
+                    let mut preview_cached: Option<Text> = None;
+                    for (byte_col, _) in haystack.match_indices(&needle) {
+                        let column = haystack[..byte_col].chars().count() + 1;
+                        let preview = preview_cached.get_or_insert_with(|| {
+                            Text::from(
+                                raw_line
+                                    .trim()
+                                    .chars()
+                                    .take(GREP_PREVIEW_MAX)
+                                    .collect::<String>(),
+                            )
+                        });
                         matches.push(GrepMatch {
                             path: entry.path.clone(),
                             line: line_idx + 1,
                             column,
-                            text: Text::from(preview),
+                            text: preview.clone(),
                         });
                         if matches.len() >= SEARCH_MATCH_LIMIT {
                             truncated = true;

@@ -5,8 +5,9 @@
 //!   and contradictory preconditions (delegated to `verum_verification::contract_honesty`).
 //! - `ARH-005a..d`: missing proof bodies, empty `proof {}`, nested `admit`/`sorry`,
 //!   and vacuous boolean proof terms (`check_theorem_proof_honesty`).
-//! - `ARH-006`: silent contract weakening (`requires`/`ensures` removed or theorem/axiom deleted).
+//! - `ARH-006`: silent contract weakening (`requires`/`ensures` removed or weakened, or theorem deleted/altered).
 //! - `ARH-007`: verification strategy downgrade (e.g., `@verify(formal)` -> `@verify(runtime)` or removed).
+//! - `ARH-008`: unproved `axiom` injection or axiom statement alteration.
 //! - `ATS-V-AP-043`: bare `Bool` witness-theater record fields (`proof: Bool`, `verified: Bool`, etc.).
 //!
 //! Solver-agnostic by construction: never mentions third-party SMT backend names.
@@ -136,7 +137,7 @@ pub(crate) fn impl_owner_label(imp: &ImplDecl) -> Text {
 /// Evaluate honesty on an already-parsed `Module` (avoids re-parsing in Proof Infoview).
 pub(crate) fn verify_parsed_module(module: &Module) -> ProposalVerdict {
     let mut findings = List::<GateFinding>::new();
-    let profile = collect_profile(module);
+    let profile = collect_profile(module, None);
     inspect_module_honesty(module, &mut findings);
     let summary = ProposalSummary {
         declarations_before: 0,
@@ -163,14 +164,44 @@ pub(crate) fn verify_parsed_module(module: &Module) -> ProposalVerdict {
 }
 
 #[derive(Default)]
+struct FnContractProfile {
+    requires_count: usize,
+    ensures_count: usize,
+    verify_rank: u8,
+    ensures_clauses: List<Text>,
+}
+
+#[derive(Default)]
+struct TheoremProfile {
+    requires_count: usize,
+    ensures_count: usize,
+    verify_rank: u8,
+    proposition: Text,
+    ensures_clauses: List<Text>,
+}
+
+#[derive(Default)]
 struct ModuleProfile {
     declarations: usize,
     contracts: usize,
     theorems: usize,
-    /// symbol -> (requires_count, ensures_count, verify_rank)
-    fn_contracts: Map<Text, (usize, usize, u8)>,
-    theorem_names: Map<Text, (usize, usize, u8)>,
+    fn_contracts: Map<Text, FnContractProfile>,
+    theorem_names: Map<Text, TheoremProfile>,
+    /// axiom_name -> normalized proposition snippet
+    axioms: Map<Text, Text>,
     record_bool_witnesses: Map<Text, List<Text>>,
+}
+
+fn normalize_snippet(source: Option<&str>, span: verum_ast::Span) -> Text {
+    let Some(src) = source else {
+        return Text::new();
+    };
+    let start = span.start as usize;
+    let end = span.end as usize;
+    let Some(raw) = src.get(start..end) else {
+        return Text::new();
+    };
+    raw.split_whitespace().collect::<Vec<_>>().join(" ").into()
 }
 
 /// Evaluate a proposed `.vr` source against an optional baseline `before` source.
@@ -180,8 +211,12 @@ pub fn verify_proposal(before: Option<&str>, after: &str) -> ProposalVerdict {
     let mut summary = ProposalSummary::default();
 
     let before_profile = before
-        .and_then(|src| parser.parse_module_str(src, FileId::new(1)).ok())
-        .map(|module| collect_profile(&module));
+        .and_then(|src| {
+            parser
+                .parse_module_str(src, FileId::new(1))
+                .ok()
+                .map(|module| collect_profile(&module, Some(src)))
+        });
     if let Some(bp) = &before_profile {
         summary.declarations_before = bp.declarations;
         summary.contracts_before = bp.contracts;
@@ -210,7 +245,7 @@ pub fn verify_proposal(before: Option<&str>, after: &str) -> ProposalVerdict {
         }
     };
 
-    let after_profile = collect_profile(&after_module);
+    let after_profile = collect_profile(&after_module, Some(after));
     summary.declarations_after = after_profile.declarations;
     summary.contracts_after = after_profile.contracts;
     summary.theorems_after = after_profile.theorems;
@@ -218,44 +253,62 @@ pub fn verify_proposal(before: Option<&str>, after: &str) -> ProposalVerdict {
     // 1. Authoritative ARH-001..005d checks on all items in `after`.
     inspect_module_honesty(&after_module, &mut findings);
 
-    // 2. Semantic delta checks (`before` -> `after`): ARH-006 (contract weakening) &
-    //    ARH-007 (verification level downgrade).
+    // 2. Semantic delta checks (`before` -> `after`): ARH-006 (contract weakening /
+    //    predicate alteration), ARH-007 (verification downgrade), ARH-008 (axiom injection).
     if let Some(bp) = &before_profile {
-        for (name, (b_req, b_ens, b_rank)) in &bp.fn_contracts {
-            if let Some((a_req, a_ens, a_rank)) = after_profile.fn_contracts.get(name) {
-                if *a_ens < *b_ens {
+        for (name, b_fn) in &bp.fn_contracts {
+            if let Some(a_fn) = after_profile.fn_contracts.get(name) {
+                if a_fn.ensures_count < b_fn.ensures_count {
                     findings.push(GateFinding {
                         code: "ARH-006".into(),
                         severity: GateSeverity::Block,
                         symbol: name.clone(),
                         message: format!(
-                            "Postcondition weakening on `{name}`: `ensures` clauses dropped from {b_ens} to {a_ens}"
+                            "Postcondition weakening on `{name}`: `ensures` clauses dropped from {} to {}",
+                            b_fn.ensures_count, a_fn.ensures_count
                         )
                         .into(),
                         detail: "Removing postconditions weakens the verified specification.".into(),
                     });
+                } else {
+                    for prior_clause in &b_fn.ensures_clauses {
+                        if !prior_clause.is_empty() && !a_fn.ensures_clauses.contains(prior_clause) {
+                            findings.push(GateFinding {
+                                code: "ARH-006".into(),
+                                severity: GateSeverity::Block,
+                                symbol: name.clone(),
+                                message: format!(
+                                    "Postcondition altered on `{name}`: prior `ensures` clause removed or weakened"
+                                )
+                                .into(),
+                                detail: format!("Removed/altered clause: `{prior_clause}`").into(),
+                            });
+                            break;
+                        }
+                    }
                 }
-                if *a_req < *b_req && *b_ens > 0 {
+                if a_fn.requires_count < b_fn.requires_count && b_fn.ensures_count > 0 {
                     findings.push(GateFinding {
                         code: "ARH-006".into(),
                         severity: GateSeverity::Warn,
                         symbol: name.clone(),
                         message: format!(
-                            "Precondition count changed on `{name}`: `requires` clauses dropped from {b_req} to {a_req}"
+                            "Precondition count changed on `{name}`: `requires` clauses dropped from {} to {}",
+                            b_fn.requires_count, a_fn.requires_count
                         )
                         .into(),
                         detail: "Verify that removing preconditions was intentional.".into(),
                     });
                 }
-                if *b_rank > 1 && *a_rank < *b_rank {
+                if b_fn.verify_rank > 1 && a_fn.verify_rank < b_fn.verify_rank {
                     findings.push(GateFinding {
                         code: "ARH-007".into(),
                         severity: GateSeverity::Block,
                         symbol: name.clone(),
                         message: format!(
                             "Verification strategy downgraded on `{name}` ({} → {})",
-                            verify_rank_label(*b_rank),
-                            verify_rank_label(*a_rank)
+                            verify_rank_label(b_fn.verify_rank),
+                            verify_rank_label(a_fn.verify_rank)
                         )
                         .into(),
                         detail: "Lowering or removing `@verify(...)` weakens compile-time assurance.".into(),
@@ -264,7 +317,7 @@ pub fn verify_proposal(before: Option<&str>, after: &str) -> ProposalVerdict {
             }
         }
 
-        for (name, (b_req, b_ens, b_rank)) in &bp.theorem_names {
+        for (name, b_th) in &bp.theorem_names {
             match after_profile.theorem_names.get(name) {
                 None => {
                     findings.push(GateFinding {
@@ -275,35 +328,98 @@ pub fn verify_proposal(before: Option<&str>, after: &str) -> ProposalVerdict {
                         detail: "Deleting a theorem hides failing proofs instead of proving them.".into(),
                     });
                 }
-                Some((_a_req, a_ens, a_rank)) => {
-                    if *a_ens < *b_ens {
+                Some(a_th) => {
+                    if a_th.ensures_count < b_th.ensures_count {
                         findings.push(GateFinding {
                             code: "ARH-006".into(),
                             severity: GateSeverity::Block,
                             symbol: name.clone(),
                             message: format!(
-                                "Theorem `{name}` weakened: `ensures` clauses dropped from {b_ens} to {a_ens}"
+                                "Theorem `{name}` weakened: `ensures` clauses dropped from {} to {}",
+                                b_th.ensures_count, a_th.ensures_count
                             )
                             .into(),
                             detail: "Removing theorem obligations compromises proof coverage.".into(),
                         });
+                    } else {
+                        for prior_clause in &b_th.ensures_clauses {
+                            if !prior_clause.is_empty() && !a_th.ensures_clauses.contains(prior_clause) {
+                                findings.push(GateFinding {
+                                    code: "ARH-006".into(),
+                                    severity: GateSeverity::Block,
+                                    symbol: name.clone(),
+                                    message: format!(
+                                        "Theorem `{name}` postcondition altered or weakened"
+                                    )
+                                    .into(),
+                                    detail: format!("Removed/altered clause: `{prior_clause}`").into(),
+                                });
+                                break;
+                            }
+                        }
                     }
-                    if *b_rank > 1 && *a_rank < *b_rank {
+                    if !b_th.proposition.is_empty()
+                        && !a_th.proposition.is_empty()
+                        && a_th.proposition != b_th.proposition
+                    {
+                        findings.push(GateFinding {
+                            code: "ARH-006".into(),
+                            severity: GateSeverity::Block,
+                            symbol: name.clone(),
+                            message: format!("Theorem `{name}` proposition statement was altered")
+                                .into(),
+                            detail: format!(
+                                "Before: `{}` · After: `{}`",
+                                b_th.proposition, a_th.proposition
+                            )
+                            .into(),
+                        });
+                    }
+                    if b_th.verify_rank > 1 && a_th.verify_rank < b_th.verify_rank {
                         findings.push(GateFinding {
                             code: "ARH-007".into(),
                             severity: GateSeverity::Block,
                             symbol: name.clone(),
                             message: format!(
                                 "Verification strategy downgraded on theorem `{name}` ({} → {})",
-                                verify_rank_label(*b_rank),
-                                verify_rank_label(*a_rank)
+                                verify_rank_label(b_th.verify_rank),
+                                verify_rank_label(a_th.verify_rank)
                             )
                             .into(),
                             detail: "Lowering `@verify(...)` weakens proof checking.".into(),
                         });
                     }
-                    let _ = b_req;
+                    let _ = b_th.requires_count;
                 }
+            }
+        }
+
+        // ARH-008: unproved axiom injection or axiom statement alteration.
+        for (ax_name, after_prop) in &after_profile.axioms {
+            match bp.axioms.get(ax_name) {
+                None => {
+                    findings.push(GateFinding {
+                        code: "ARH-008".into(),
+                        severity: GateSeverity::Block,
+                        symbol: ax_name.clone(),
+                        message: format!("New unproved axiom `{ax_name}` introduced").into(),
+                        detail: "Introducing an axiom bypasses proof checking; prove a theorem or lemma instead.".into(),
+                    });
+                }
+                Some(before_prop)
+                    if !before_prop.is_empty()
+                        && !after_prop.is_empty()
+                        && before_prop != after_prop =>
+                {
+                    findings.push(GateFinding {
+                        code: "ARH-008".into(),
+                        severity: GateSeverity::Block,
+                        symbol: ax_name.clone(),
+                        message: format!("Existing axiom `{ax_name}` statement was altered").into(),
+                        detail: format!("Before: `{before_prop}` · After: `{after_prop}`").into(),
+                    });
+                }
+                _ => {}
             }
         }
     }
@@ -434,15 +550,20 @@ fn inspect_theorem_honesty(th: &TheoremDecl, findings: &mut List<GateFinding>) {
     }
 }
 
-fn collect_profile(module: &Module) -> ModuleProfile {
+fn collect_profile(module: &Module, source: Option<&str>) -> ModuleProfile {
     let mut profile = ModuleProfile::default();
     for item in &module.items {
-        collect_item_profile(item, "", &mut profile);
+        collect_item_profile(item, "", source, &mut profile);
     }
     profile
 }
 
-fn collect_item_profile(item: &Item, prefix: &str, profile: &mut ModuleProfile) {
+fn collect_item_profile(
+    item: &Item,
+    prefix: &str,
+    source: Option<&str>,
+    profile: &mut ModuleProfile,
+) {
     match &item.kind {
         ItemKind::Function(func) => {
             profile.declarations += 1;
@@ -455,7 +576,20 @@ fn collect_item_profile(item: &Item, prefix: &str, profile: &mut ModuleProfile) 
                 format!("{prefix}.{}", func.name.as_str()).into()
             };
             let rank = verify_rank(&item.attributes).max(verify_rank(&func.attributes));
-            profile.fn_contracts.insert(key, (req, ens, rank));
+            let ensures_clauses = func
+                .ensures
+                .iter()
+                .map(|expr| normalize_snippet(source, expr.span))
+                .collect();
+            profile.fn_contracts.insert(
+                key,
+                FnContractProfile {
+                    requires_count: req,
+                    ensures_count: ens,
+                    verify_rank: rank,
+                    ensures_clauses,
+                },
+            );
         }
         ItemKind::Impl(imp) => {
             let base = impl_owner_label(imp);
@@ -472,10 +606,13 @@ fn collect_item_profile(item: &Item, prefix: &str, profile: &mut ModuleProfile) 
                     profile.contracts += req + ens;
                     let key: Text = format!("{owner}.{}", func.name.as_str()).into();
                     let rank = verify_rank(&member.attributes).max(verify_rank(&func.attributes));
-                    let entry = profile.fn_contracts.entry(key).or_insert((0, 0, 0));
-                    entry.0 += req;
-                    entry.1 += ens;
-                    entry.2 = entry.2.max(rank);
+                    let entry = profile.fn_contracts.entry(key).or_default();
+                    entry.requires_count += req;
+                    entry.ensures_count += ens;
+                    entry.verify_rank = entry.verify_rank.max(rank);
+                    for expr in &func.ensures {
+                        entry.ensures_clauses.push(normalize_snippet(source, expr.span));
+                    }
                 }
             }
         }
@@ -486,11 +623,40 @@ fn collect_item_profile(item: &Item, prefix: &str, profile: &mut ModuleProfile) 
             let ens = th.ensures.len();
             profile.contracts += req + ens;
             let rank = verify_rank(&item.attributes);
-            profile
-                .theorem_names
-                .insert(th.name.name.clone(), (req, ens, rank));
+            let key: Text = if prefix.is_empty() {
+                th.name.name.clone()
+            } else {
+                format!("{prefix}.{}", th.name.as_str()).into()
+            };
+            let ensures_clauses = th
+                .ensures
+                .iter()
+                .map(|expr| normalize_snippet(source, expr.span))
+                .collect();
+            let proposition = normalize_snippet(source, th.proposition.span);
+            profile.theorem_names.insert(
+                key,
+                TheoremProfile {
+                    requires_count: req,
+                    ensures_count: ens,
+                    verify_rank: rank,
+                    proposition,
+                    ensures_clauses,
+                },
+            );
         }
-        ItemKind::Axiom(_) | ItemKind::Protocol(_) => {
+        ItemKind::Axiom(ax) => {
+            profile.declarations += 1;
+            let key: Text = if prefix.is_empty() {
+                ax.name.name.clone()
+            } else {
+                format!("{prefix}.{}", ax.name.as_str()).into()
+            };
+            profile
+                .axioms
+                .insert(key, normalize_snippet(source, ax.proposition.span));
+        }
+        ItemKind::Protocol(_) => {
             profile.declarations += 1;
         }
         ItemKind::Type(ty) => {
@@ -511,8 +677,13 @@ fn collect_item_profile(item: &Item, prefix: &str, profile: &mut ModuleProfile) 
         }
         ItemKind::Module(sub) => {
             if let Some(items) = sub.items.as_ref() {
+                let child_prefix = if prefix.is_empty() {
+                    sub.name.as_str().to_string()
+                } else {
+                    format!("{prefix}.{}", sub.name.as_str())
+                };
                 for child in items {
-                    collect_item_profile(child, sub.name.as_str(), profile);
+                    collect_item_profile(child, &child_prefix, source, profile);
                 }
             }
         }

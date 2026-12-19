@@ -439,3 +439,66 @@ fn stash(x: &Int, out: &mut List<&Int>) {
         assert!(!lower.contains("z3") && !lower.contains("cvc5"), "solver leak: {lower}");
     }
 }
+
+#[test]
+fn proof_infoview_exposes_cursor_goal_refinement_sites_and_axiom_dependencies() {
+    let source = r#"
+axiom base_nonneg(x: Int): x * x >= 0;
+
+theorem sq_nonneg(x: Int)
+    requires x >= 0
+    ensures x * x >= 0
+{
+    proof {
+        have h1: x >= 0 by assumption;
+        show x * x >= 0 by base_nonneg
+    }
+}
+
+fn safe_div(a: Int, b: Int{!= 0}) -> Int {
+    a / b
+}
+"#;
+    let report = verum_workbench::inspect::proof_infoview(source, Some(10));
+    assert!(report.parsed);
+    let th = report
+        .items
+        .iter()
+        .find(|i| i.name.as_str() == "sq_nonneg")
+        .expect("sq_nonneg theorem");
+    assert!(th.active);
+    let cg = th.cursor_goal.as_ref().expect("cursor_goal");
+    assert!(
+        cg.hypotheses.iter().any(|h| h.as_str().contains("requires x >= 0")),
+        "expected requires hypothesis, got {:?}",
+        cg.hypotheses
+    );
+    assert!(
+        cg.hypotheses.iter().any(|h| h.as_str().contains("have h1")),
+        "expected preceding have hypothesis, got {:?}",
+        cg.hypotheses
+    );
+    assert!(th.uses_axiom, "expected axiom dependency flag");
+    assert!(
+        th.dependencies
+            .iter()
+            .any(|d| d.name.as_str() == "base_nonneg" && d.kind == "axiom"),
+        "expected base_nonneg axiom dependency, got {:?}",
+        th.dependencies
+    );
+
+    let div = report
+        .items
+        .iter()
+        .find(|i| i.name.as_str() == "safe_div")
+        .expect("safe_div refined fn");
+    assert_eq!(div.refinement_sites.len(), 1);
+    assert!(
+        div.refinement_sites[0].character > 0,
+        "expected non-zero refinement column, got {:?}",
+        div.refinement_sites[0]
+    );
+
+    let serialized = serde_json::to_string(&report).unwrap().to_lowercase();
+    assert!(!serialized.contains("z3") && !serialized.contains("cvc5"));
+}

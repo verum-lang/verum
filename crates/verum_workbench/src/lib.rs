@@ -274,6 +274,7 @@ impl Studio {
     async fn respond(&self, provider:&codex::Codex, params: Value) -> Result<Value> {
         let thread = params["threadId"].as_str();
         let approved = params["result"]["approved"].as_bool() == Some(true);
+        let gate_override = params["result"]["gateOverride"].as_bool() == Some(true);
         let (request, role, scope) = {
             let mut events = provider.events.lock().await;
             let (request, scope) = events.take_review(field(&params, "reviewId")?, thread)?;
@@ -300,9 +301,52 @@ impl Studio {
         } else if role.and_then(|role| role.review_kind(request["params"]["tool"].as_str()?)).is_none() {
             Err(anyhow::anyhow!("This conversation is not authorized to invoke the requested tool"))
         } else {
-            match &scope {
-                Some(scope) => self.tool_owned(&request["params"], Some(scope)).await,
-                None => Err(anyhow::anyhow!("Agent operation has no live turn owner")),
+            let gate_block = if request["params"]["tool"].as_str() == Some("verum_propose")
+                && !gate_override
+            {
+                if let Ok((_, args)) = agent_tools::operation(&request["params"])
+                    && let (Some(path), Some(after)) =
+                        (args["path"].as_str(), args["source"].as_str())
+                    && path.ends_with(".vr")
+                {
+                    let before = self
+                        .workspace
+                        .lock()
+                        .await
+                        .read(path)
+                        .ok()
+                        .and_then(|val| val["source"].as_str().map(str::to_owned));
+                    let verdict = verify_gate::verify_proposal(before.as_deref(), after);
+                    if verdict.verdict == "block" {
+                        let codes: Vec<&str> = verdict
+                            .findings
+                            .iter()
+                            .filter(|f| f.severity == verify_gate::GateSeverity::Block)
+                            .map(|f| f.code.as_str())
+                            .collect();
+                        Some(format!(
+                            "Verification gate blocked `{path}` ({}). Pass gateOverride: true after explicit review to override.",
+                            codes.join(", ")
+                        ))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(reason) = gate_block {
+                if let Some(scope) = &scope {
+                    scope.record_action("verum_propose", Step::RefusedBeforeDispatch);
+                }
+                Err(anyhow::anyhow!(reason))
+            } else {
+                match &scope {
+                    Some(scope) => self.tool_owned(&request["params"], Some(scope)).await,
+                    None => Err(anyhow::anyhow!("Agent operation has no live turn owner")),
+                }
             }
         };
         let (success, tool_result) = result.unwrap_or_else(|error| (false, json!({"error":error.to_string()})));
@@ -794,6 +838,18 @@ impl Studio {
             "verum/validateRefinement" => json!({
                 "position": params["position"],
                 "mode": params.get("mode").cloned().unwrap_or(Value::Null),
+            }),
+            "verum/inferRefinement" => json!({
+                "position": params["position"],
+            }),
+            "callHierarchy/incomingCalls"
+            | "callHierarchy/outgoingCalls"
+            | "typeHierarchy/supertypes"
+            | "typeHierarchy/subtypes" => json!({
+                "item": params["item"],
+            }),
+            "workspace/symbol" => json!({
+                "query": params.get("query").and_then(Value::as_str).unwrap_or(""),
             }),
             "verum/promoteToChecked" => json!({
                 "range": params["range"],

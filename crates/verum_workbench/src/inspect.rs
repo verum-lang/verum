@@ -641,6 +641,26 @@ pub struct ProofObligation {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct RefinementSite {
+    pub line: u32,
+    /// 0-based column offset suitable for LSP `Position.character`.
+    pub character: u32,
+    pub label: Text,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CursorGoalView {
+    pub hypotheses: List<Text>,
+    pub goal: Text,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct TheoremDependency {
+    pub name: Text,
+    pub kind: &'static str,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct ProofItemView {
     pub name: Text,
     pub kind: &'static str,
@@ -655,6 +675,14 @@ pub struct ProofItemView {
     pub proof_profile: Option<&'static str>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verification_status: Option<&'static str>,
+    #[serde(default, skip_serializing_if = "List::is_empty")]
+    pub refinement_sites: List<RefinementSite>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_goal: Option<CursorGoalView>,
+    #[serde(default, skip_serializing_if = "List::is_empty")]
+    pub dependencies: List<TheoremDependency>,
+    #[serde(default)]
+    pub uses_axiom: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -699,6 +727,8 @@ pub fn proof_infoview_with_receipts(
 
     let line_starts = compute_line_starts(source);
     let verdict = verify_parsed_module(&module);
+    let mut decl_kinds = Map::<Text, &'static str>::new();
+    collect_proof_decl_kinds(&module.items, &mut decl_kinds);
 
     let mut items = List::<ProofItemView>::new();
     let mut summary = ProofInfoviewSummary::default();
@@ -711,6 +741,7 @@ pub fn proof_infoview_with_receipts(
         cursor_line,
         &verdict.findings,
         receipt_statuses,
+        &decl_kinds,
         &mut items,
         &mut summary,
     );
@@ -733,6 +764,147 @@ pub fn proof_infoview_with_receipts(
     }
 }
 
+fn collect_proof_decl_kinds(
+    ast_items: &[verum_ast::Item],
+    out: &mut Map<Text, &'static str>,
+) {
+    for item in ast_items {
+        match &item.kind {
+            ItemKind::Theorem(th) => {
+                out.insert(th.name.name.clone(), "theorem");
+            }
+            ItemKind::Lemma(th) => {
+                out.insert(th.name.name.clone(), "lemma");
+            }
+            ItemKind::Corollary(th) => {
+                out.insert(th.name.name.clone(), "corollary");
+            }
+            ItemKind::Axiom(ax) => {
+                out.insert(ax.name.name.clone(), "axiom");
+            }
+            ItemKind::Module(sub) => {
+                if let Some(sub_items) = sub.items.as_ref() {
+                    collect_proof_decl_kinds(sub_items, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_refinement_sites(
+    params: &[verum_ast::FunctionParam],
+    return_type: Option<&verum_ast::Type>,
+    source: &str,
+    line_starts: &[usize],
+) -> List<RefinementSite> {
+    let mut sites = List::new();
+    for param in params {
+        if let verum_ast::FunctionParamKind::Regular { ty, .. } = &param.kind
+            && matches!(&ty.kind, TypeKind::Refined { .. })
+        {
+            let (line, col) = offset_to_line_col(line_starts, ty.span.start as usize);
+            sites.push(RefinementSite {
+                line,
+                character: col.saturating_sub(1),
+                label: snippet_for_span(source, ty.span.start, ty.span.end),
+            });
+        }
+    }
+    if let Some(ret_ty) = return_type
+        && matches!(&ret_ty.kind, TypeKind::Refined { .. })
+    {
+        let (line, col) = offset_to_line_col(line_starts, ret_ty.span.start as usize);
+        sites.push(RefinementSite {
+            line,
+            character: col.saturating_sub(1),
+            label: snippet_for_span(source, ret_ty.span.start, ret_ty.span.end),
+        });
+    }
+    sites
+}
+
+fn extract_dependencies(
+    self_name: &str,
+    source: &str,
+    span_start: u32,
+    span_end: u32,
+    decl_kinds: &Map<Text, &'static str>,
+) -> (List<TheoremDependency>, bool) {
+    let s = (span_start as usize).min(source.len());
+    let e = (span_end as usize).min(source.len()).max(s);
+    let body = source.get(s..e).unwrap_or("");
+    let mut seen = Set::<Text>::new();
+    let mut deps = List::new();
+    let mut uses_axiom = false;
+    let bytes = body.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let ident = &body[start..i];
+            if ident != self_name
+                && let Some(&kind) = decl_kinds.get(&Text::from(ident))
+                && seen.insert(Text::from(ident))
+            {
+                if kind == "axiom" {
+                    uses_axiom = true;
+                }
+                deps.push(TheoremDependency {
+                    name: Text::from(ident),
+                    kind,
+                });
+            }
+        } else {
+            i += 1;
+        }
+    }
+    (deps, uses_axiom)
+}
+
+fn build_cursor_goal(
+    params: &[verum_ast::FunctionParam],
+    obligations: &List<ProofObligation>,
+    source: &str,
+    cursor_line: u32,
+) -> Option<CursorGoalView> {
+    let mut hypotheses = List::<Text>::new();
+    for param in params {
+        let snippet = snippet_for_span(source, param.span.start, param.span.end);
+        if !snippet.is_empty() {
+            hypotheses.push(snippet);
+        }
+    }
+    let mut active_goal: Option<Text> = None;
+    let mut default_goal: Option<Text> = None;
+    for ob in obligations {
+        match ob.kind {
+            "requires" => hypotheses.push(Text::from(format!("requires {}", ob.text))),
+            "have" | "let" | "obtain" if ob.line <= cursor_line => {
+                hypotheses.push(ob.text.clone());
+            }
+            "show" | "suffices" if ob.line <= cursor_line => {
+                active_goal = Some(ob.text.clone());
+            }
+            "ensures" | "goal" => {
+                if default_goal.is_none() {
+                    default_goal = Some(ob.text.clone());
+                } else if let Some(prev) = &mut default_goal {
+                    *prev = Text::from(format!("{prev} ∧ {}", ob.text));
+                }
+            }
+            _ => {}
+        }
+    }
+    let goal = active_goal.or(default_goal)?;
+    Some(CursorGoalView { hypotheses, goal })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_proof_items(
     ast_items: &[verum_ast::Item],
@@ -742,6 +914,7 @@ fn collect_proof_items(
     cursor_line: Option<u32>,
     all_findings: &List<GateFinding>,
     receipt_statuses: &Map<Text, &'static str>,
+    decl_kinds: &Map<Text, &'static str>,
     items: &mut List<ProofItemView>,
     summary: &mut ProofInfoviewSummary,
 ) {
@@ -760,6 +933,7 @@ fn collect_proof_items(
                     cursor_line,
                     all_findings,
                     receipt_statuses,
+                    decl_kinds,
                 ));
             }
             ItemKind::Lemma(th) => {
@@ -772,6 +946,7 @@ fn collect_proof_items(
                     cursor_line,
                     all_findings,
                     receipt_statuses,
+                    decl_kinds,
                 ));
             }
             ItemKind::Corollary(th) => {
@@ -784,6 +959,7 @@ fn collect_proof_items(
                     cursor_line,
                     all_findings,
                     receipt_statuses,
+                    decl_kinds,
                 ));
             }
             ItemKind::Axiom(ax) => {
@@ -811,6 +987,10 @@ fn collect_proof_items(
                     findings,
                     proof_profile: None,
                     verification_status: None,
+                    refinement_sites: List::new(),
+                    cursor_goal: None,
+                    dependencies: List::new(),
+                    uses_axiom: false,
                 });
             }
             ItemKind::Function(func) => {
@@ -875,6 +1055,7 @@ fn collect_proof_items(
                         cursor_line,
                         all_findings,
                         receipt_statuses,
+                        decl_kinds,
                         items,
                         summary,
                     );
@@ -885,6 +1066,7 @@ fn collect_proof_items(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_theorem_view(
     th: &TheoremDecl,
     kind: &'static str,
@@ -893,6 +1075,7 @@ fn build_theorem_view(
     cursor_line: Option<u32>,
     all_findings: &List<GateFinding>,
     receipt_statuses: &Map<Text, &'static str>,
+    decl_kinds: &Map<Text, &'static str>,
 ) -> ProofItemView {
     let (line, _) = offset_to_line_col(line_starts, th.span.start as usize);
     let (end_line, _) = offset_to_line_col(line_starts, th.span.end as usize);
@@ -937,13 +1120,32 @@ fn build_theorem_view(
         .get(&th.name.name)
         .copied()
         .or(Some("unchecked"));
+    let active = cursor_line.is_some_and(|c| c >= line && c <= end_line);
+    let refinement_sites = collect_refinement_sites(
+        th.params.as_slice(),
+        th.return_type.as_ref(),
+        source,
+        line_starts,
+    );
+    let cursor_goal = if active {
+        cursor_line.and_then(|c| build_cursor_goal(th.params.as_slice(), &obligations, source, c))
+    } else {
+        None
+    };
+    let (dependencies, uses_axiom) = extract_dependencies(
+        th.name.as_str(),
+        source,
+        th.span.start,
+        th.span.end,
+        decl_kinds,
+    );
 
     ProofItemView {
         name: th.name.name.clone(),
         kind,
         line,
         end_line,
-        active: cursor_line.is_some_and(|c| c >= line && c <= end_line),
+        active,
         verify_mode,
         proof_mode,
         obligations,
@@ -951,6 +1153,10 @@ fn build_theorem_view(
         findings,
         proof_profile: Some("verum-source-pi-id/1"),
         verification_status,
+        refinement_sites,
+        cursor_goal,
+        dependencies,
+        uses_axiom,
     }
 }
 
@@ -1005,8 +1211,14 @@ fn build_contract_fn_view(
             text: snippet_for_span(source, ens.span.start, ens.span.end),
         });
     }
+    let refinement_sites = collect_refinement_sites(
+        func.params.as_slice(),
+        func.return_type.as_ref(),
+        source,
+        line_starts,
+    );
     let verify_mode = extract_verify_mode(&func.attributes);
-    if obligations.is_empty() && verify_mode.as_str() == "default" {
+    if obligations.is_empty() && refinement_sites.is_empty() && verify_mode.as_str() == "default" {
         return None;
     }
 
@@ -1022,13 +1234,19 @@ fn build_contract_fn_view(
             .copied()
             .unwrap_or("unchecked")
     });
+    let active = cursor_line.is_some_and(|c| c >= line && c <= end_line);
+    let cursor_goal = if active {
+        cursor_line.and_then(|c| build_cursor_goal(func.params.as_slice(), &obligations, source, c))
+    } else {
+        None
+    };
 
     Some(ProofItemView {
         name: symbol,
         kind: "contract_fn",
         line,
         end_line,
-        active: cursor_line.is_some_and(|c| c >= line && c <= end_line),
+        active,
         verify_mode,
         proof_mode: None,
         obligations,
@@ -1036,6 +1254,10 @@ fn build_contract_fn_view(
         findings,
         proof_profile: has_ensures.then_some("verum-source-finite/1"),
         verification_status,
+        refinement_sites,
+        cursor_goal,
+        dependencies: List::new(),
+        uses_axiom: false,
     })
 }
 

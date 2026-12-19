@@ -855,6 +855,9 @@ export const translations = {
   'Unchecked': 'Не проверено',
   'Validate refinement': 'Проверить уточнение',
   'Refinement validated at line {line}: {status}': 'Проверка уточнения на строке {line}: {status}',
+  'Refinement': 'Уточнение',
+  'Counterexample': 'Контрпример',
+  'Depends on': 'Зависит от',
 } as const;
 
 export type Message = keyof typeof translations;

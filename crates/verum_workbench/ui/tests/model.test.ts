@@ -102,6 +102,8 @@ test('the review UI uses only the host classification of a dynamic tool call', (
   assert.equal(approvalKind('item/commandExecution/requestApproval', 'execution'), 'unsupported');
   assert.equal(approvalKind('item/fileChange/requestApproval', 'source'), 'unsupported');
   assert.deepEqual(approvalReply('item/tool/call', true), { approved: true });
+  assert.deepEqual(approvalReply('item/tool/call', true, true), { approved: true, gateOverride: true });
+  assert.deepEqual(approvalReply('item/tool/call', false, true), { approved: false });
   assert.deepEqual(approvalReply('item/tool/call', false), { approved: false });
   assert.deepEqual(approvalReply('item/commandExecution/requestApproval', false), { decision: 'decline' });
 });

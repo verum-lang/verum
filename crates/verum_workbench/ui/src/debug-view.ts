@@ -101,6 +101,50 @@ export type ProofGateFinding = {
   detail: string;
 };
 
+export type RefinementSite = {
+  line: number;
+  character: number;
+  label: string;
+};
+
+export type CursorGoalView = {
+  hypotheses: string[];
+  goal: string;
+};
+
+export type TheoremDependency = {
+  name: string;
+  kind: string;
+};
+
+export type RefinementTraceStep = {
+  line: number;
+  operation: string;
+  value: string;
+  explanation: string;
+};
+
+export type RefinementCounterexample = {
+  variable: string;
+  value: string;
+  type?: string;
+  constraint: string;
+  violation_reason: string;
+  trace?: RefinementTraceStep[];
+};
+
+export type RefinementDiagnosticView = {
+  message: string;
+  counterexample?: RefinementCounterexample | null;
+};
+
+export type ValidateRefinementReply = {
+  status?: string;
+  valid?: boolean;
+  diagnostics?: RefinementDiagnosticView[];
+  performance_ms?: number;
+};
+
 export type ProofItemView = {
   name: string;
   kind: string;
@@ -114,7 +158,19 @@ export type ProofItemView = {
   findings: ProofGateFinding[];
   proof_profile: 'verum-source-pi-id/1' | 'verum-source-finite/1' | null;
   verification_status?: 'verified' | 'rejected' | 'inconclusive' | 'unchecked';
+  refinement_sites?: RefinementSite[];
+  cursor_goal?: CursorGoalView | null;
+  dependencies?: TheoremDependency[];
+  uses_axiom?: boolean;
 };
+
+export function selectRefinementPosition(item: ProofItemView): { line: number; character: number } {
+  const site = item.refinement_sites?.[0];
+  if (site) {
+    return { line: Math.max(0, site.line - 1), character: Math.max(0, site.character) };
+  }
+  return { line: Math.max(0, item.line - 1), character: 0 };
+}
 
 export type ProofInfoviewSummary = {
   theorems: number;

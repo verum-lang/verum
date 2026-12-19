@@ -33,8 +33,18 @@ pub(super) const STUDIO_LSP_METHODS: &[&str] = &[
     "textDocument/semanticTokens/full",
     "textDocument/inlayHint",
     "textDocument/foldingRange",
+    "textDocument/implementation",
+    "textDocument/typeDefinition",
+    "textDocument/prepareCallHierarchy",
+    "callHierarchy/incomingCalls",
+    "callHierarchy/outgoingCalls",
+    "textDocument/prepareTypeHierarchy",
+    "typeHierarchy/supertypes",
+    "typeHierarchy/subtypes",
+    "workspace/symbol",
     "verum/getEscapeAnalysis",
     "verum/validateRefinement",
+    "verum/inferRefinement",
     "verum/promoteToChecked",
     "verum/getProfile",
 ];
@@ -400,6 +410,39 @@ impl Session {
                 rpc_params["mode"] = mode.clone();
             }
             self.rpc("verum/validateRefinement", rpc_params, true).await?
+        } else if command.method == "verum/inferRefinement" {
+            let position: tower_lsp::lsp_types::Position =
+                serde_json::from_value(command.argument["position"].clone())
+                    .context("Expected LSP position for inferRefinement")?;
+            ensure!(
+                verum_common::span_utils::lsp::lsp_position_to_offset(position, &command.source)
+                    .is_some(),
+                "Position outside source"
+            );
+            self.rpc(
+                "verum/inferRefinement",
+                json!({"text_document":{"uri":uri},"position":position}),
+                true,
+            )
+            .await?
+        } else if matches!(
+            command.method.as_str(),
+            "callHierarchy/incomingCalls"
+                | "callHierarchy/outgoingCalls"
+                | "typeHierarchy/supertypes"
+                | "typeHierarchy/subtypes"
+        ) {
+            let item = command.argument["item"].clone();
+            ensure!(item.is_object(), "Expected hierarchy item");
+            self.rpc(&command.method, json!({"item": item}), true).await?
+        } else if command.method == "workspace/symbol" {
+            let query = command.argument["query"]
+                .as_str()
+                .unwrap_or("")
+                .to_string();
+            ensure!(query.len() <= 256, "Workspace symbol query exceeds limit");
+            self.rpc("workspace/symbol", json!({"query": query}), true)
+                .await?
         } else if command.method == "verum/promoteToChecked" {
             let range: tower_lsp::lsp_types::Range =
                 serde_json::from_value(command.argument["range"].clone())

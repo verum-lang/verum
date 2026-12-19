@@ -4,9 +4,11 @@ import {
   buildCbgrGutterBadges,
   buildCbgrPromotionEdits,
   byteOffsetToUtf16,
+  selectRefinementPosition,
   toggleBreakpointLine,
   type CbgrHeatmapReport,
   type CbgrRefEntry,
+  type ProofItemView,
 } from '../src/debug-view.ts';
 import { decodePushEvent, parseSseChunks } from '../src/events.ts';
 
@@ -92,4 +94,23 @@ test('decodePushEvent decodes debug_updated SSE frames', () => {
   const { frames } = parseSseChunks(raw);
   assert.equal(frames.length, 1);
   assert.deepEqual(decodePushEvent(frames[0]), { kind: 'debug_updated', seq: 7, status: 'stopped' });
+});
+
+test('selectRefinementPosition prefers exact refinement site over column 0 header', () => {
+  const base: ProofItemView = {
+    name: 'div_safe',
+    kind: 'contract_fn',
+    line: 5,
+    end_line: 8,
+    active: true,
+    verify_mode: 'formal',
+    proof_mode: null,
+    obligations: [],
+    honesty_status: 'sound',
+    findings: [],
+    proof_profile: 'verum-source-finite/1',
+    refinement_sites: [{ line: 5, character: 21, label: 'Int{!= 0}' }],
+  };
+  assert.deepEqual(selectRefinementPosition(base), { line: 4, character: 21 });
+  assert.deepEqual(selectRefinementPosition({ ...base, refinement_sites: [] }), { line: 4, character: 0 });
 });
