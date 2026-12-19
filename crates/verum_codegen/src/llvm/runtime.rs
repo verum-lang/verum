@@ -10400,11 +10400,11 @@ impl<'ctx> RuntimeLowering<'ctx> {
         // A forward declaration reserves identity, not a completed body. Early
         // CBGR/List helpers can declare this symbol before an allocation site.
 
-        // Underlying allocator: `verum_os_alloc(size) -> ptr` from
-        // `platform_ir.rs::emit_verum_os_alloc`. That helper does
-        // the per-platform dispatch (mmap / VirtualAlloc) under the
-        // libc-free architectural rule.
-        let os_alloc_fn = super::error::get_or_declare_function(module, "verum_os_alloc", malloc_fn_type);
+        // Underlying allocator: `verum_alloc(size) -> ptr` from
+        // `platform_ir.rs::emit_allocator` (2 MiB bump arena + 9-class
+        // freelist paired with `verum_dealloc`, delegating arena refills and
+        // >4 KiB requests to `verum_os_alloc`). Libc-free (T5587).
+        let alloc_fn = super::error::get_or_declare_function(module, "verum_alloc", malloc_fn_type);
 
         // OOM abort path: route through verum_os_exit (libc-free) —
         // emit_verum_os_exit lowers to ExitProcess on Windows,
@@ -10415,7 +10415,7 @@ impl<'ctx> RuntimeLowering<'ctx> {
         let exit_fn = super::error::get_or_declare_function(module, "verum_os_exit", fn_type);
 
         // Wrapper: ptr verum_checked_malloc(i64 size) {
-        //  ptr p = verum_os_alloc(size);
+        //  ptr p = verum_alloc(size);
         //  if (p == null) verum_os_exit(1);
         //  return p;
         // }
@@ -10428,9 +10428,9 @@ impl<'ctx> RuntimeLowering<'ctx> {
 
         let size_param = wrapper.get_nth_param(0).unwrap().into_int_value();
         let raw_ptr = tmp_builder
-            .build_call(os_alloc_fn, &[size_param.into()], "raw")
+            .build_call(alloc_fn, &[size_param.into()], "raw")
             .or_llvm_err()?
-            .basic_value_or("verum_os_alloc should return ptr")?
+            .basic_value_or("verum_alloc should return ptr")?
             .into_pointer_value();
 
         let is_null = tmp_builder
@@ -15689,7 +15689,7 @@ impl<'ctx> RuntimeLowering<'ctx> {
         let alloc_fn = self.get_or_declare_fn(
             module,
             if fallible {
-                "verum_os_alloc"
+                "verum_alloc"
             } else {
                 "verum_checked_malloc"
             },

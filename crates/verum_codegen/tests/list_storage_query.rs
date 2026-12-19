@@ -38,6 +38,8 @@ extern "C" fn abort(_code: i32) {
     std::process::abort();
 }
 const BOUNDARIES: &[(&str, &str)] = &[
+    ("verum_alloc", "declare ptr @verum_alloc(i64)\n"),
+    ("verum_dealloc", "declare void @verum_dealloc(ptr, i64)\n"),
     ("verum_os_alloc", "declare ptr @verum_os_alloc(i64)\n"),
     ("verum_os_free", "declare void @verum_os_free(ptr, i64)\n"),
     ("verum_os_exit", "declare void @verum_os_exit(i32)\n"),
@@ -138,6 +140,8 @@ fn with_methods(
         .create_jit_execution_engine(OptimizationLevel::None)
         .expect("JIT");
     for (name, addr) in [
+        ("verum_alloc", allocate as *const () as usize),
+        ("verum_dealloc", release as *const () as usize),
         ("verum_os_alloc", allocate as *const () as usize),
         ("verum_os_free", release as *const () as usize),
         ("verum_os_exit", abort as *const () as usize),

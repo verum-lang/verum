@@ -419,8 +419,8 @@ fn native_typed_text_copy_releases_its_os_descriptor_and_cbgr_bytes() {
                 (native.release)(copy);
                 assert_eq!(native.counts(), [before[0] + 1, before[1] + 1, before[2]]);
                 (native.destroy)(copy);
-                assert_eq!(native.counts(), [before[0] + 1, before[1] + 1, before[2] + 1]);
-                assert_eq!((native.last(7), native.last(8)), (copy, DESCRIPTOR_BYTES));
+                assert_eq!(native.counts(), [before[0] + 1, before[1] + 2, before[2]]);
+                assert_eq!((native.last(4), native.last(5)), (copy, DESCRIPTOR_BYTES));
             }
         }
     });
@@ -460,10 +460,10 @@ fn native_text_replacement_transfers_bytes_and_preserves_descriptor_domains() {
             (native.replace)(target, source);
             assert_eq!(*(target as *const u64), bytes);
             assert_eq!(std::slice::from_raw_parts(pooled as *const u8, 6), b"pooled");
-            assert_eq!(native.counts(), [before[0], before[1], before[2] + 1]);
-            assert_eq!((native.last(7), native.last(8)), (source, DESCRIPTOR_BYTES));
+            assert_eq!(native.counts(), [before[0], before[1] + 1, before[2]]);
+            assert_eq!((native.last(4), native.last(5)), (source, DESCRIPTOR_BYTES));
             (native.destroy)(target);
-            assert_eq!(native.counts(), [before[0] + 1, before[1] + 2, before[2] + 1]);
+            assert_eq!(native.counts(), [before[0] + 1, before[1] + 3, before[2]]);
 
             let literal = (native.literal)();
             let target = (native.duplicate)(literal);
@@ -479,7 +479,7 @@ fn native_text_replacement_transfers_bytes_and_preserves_descriptor_domains() {
             assert_eq!(*fresh, 73);
             assert_eq!(native.counts(), [before[0] + 1, before[1] + 2, before[2]]);
             (native.destroy)(target);
-            assert_eq!(native.counts(), [before[0] + 2, before[1] + 3, before[2] + 1]);
+            assert_eq!(native.counts(), [before[0] + 2, before[1] + 4, before[2]]);
         }
     });
 }
@@ -501,7 +501,7 @@ fn native_replace_returns_the_displaced_text_and_transfers_capacity() {
             assert_eq!(std::slice::from_raw_parts(old as *const u64, 3), &[pooled, 6, 0]);
             assert_eq!(*(target as *const u64), data);
             (native.destroy)(old);
-            assert_eq!(native.counts(), [before[0], before[1], before[2] + 1]);
+            assert_eq!(native.counts(), [before[0], before[1] + 1, before[2]]);
             assert_eq!(std::slice::from_raw_parts(data as *const u8, 6), b"pooled");
 
             // Multiple grow steps must update the original descriptor and

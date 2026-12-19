@@ -108,12 +108,13 @@ fn reachable_ir(module: &Module, root: &str) -> Text {
         }
     }
     text.push_str(
-        "declare ptr @verum_cbgr_allocate(i64)\ndeclare ptr @verum_checked_malloc(i64)\ndeclare void @verum_os_free(ptr, i64)\n",
+        "declare ptr @verum_cbgr_allocate(i64)\ndeclare ptr @verum_checked_malloc(i64)\ndeclare void @verum_dealloc(ptr, i64)\ndeclare void @verum_os_free(ptr, i64)\n",
     );
     let mut pending: List<Text> = [Text::from(root)].into_iter().collect();
     let mut seen: Set<Text> = [
         Text::from("verum_cbgr_allocate"),
         Text::from("verum_checked_malloc"),
+        Text::from("verum_dealloc"),
         Text::from("verum_os_free"),
     ]
     .into_iter()
@@ -223,10 +224,12 @@ fn native_case_with_ir(
                 allocate as *const () as usize,
             );
         }
-        engine.add_global_mapping(
-            &executable.get_function("verum_os_free").unwrap(),
-            release as *const () as usize,
-        );
+        for name in ["verum_dealloc", "verum_os_free"] {
+            engine.add_global_mapping(
+                &executable.get_function(name).unwrap(),
+                release as *const () as usize,
+            );
+        }
         RELEASES.set(0);
         check(&engine);
         ALLOCATIONS.with(|allocations| allocations.borrow_mut().clear());

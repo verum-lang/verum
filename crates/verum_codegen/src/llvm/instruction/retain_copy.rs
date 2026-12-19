@@ -61,7 +61,7 @@ pub(super) fn prepare_wrapper<'ctx>(
     let size = i64_type.const_int(bytes, false);
     let allocate = super::super::error::get_or_declare_function(
         module,
-        "verum_os_alloc",
+        "verum_alloc",
         ptr_type.fn_type(&[i64_type.into()], false),
     );
     let output = builder
@@ -294,7 +294,7 @@ pub(super) fn lower<'ctx>(
     b.position_at_end(failed);
     let release = super::super::error::get_or_declare_function(
         ctx.get_module(),
-        "verum_os_free",
+        "verum_dealloc",
         c.void_type().fn_type(
             &[c.ptr_type(Default::default()).into(), i64_type.into()],
             false,

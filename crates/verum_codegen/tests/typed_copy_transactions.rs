@@ -226,7 +226,7 @@ fn with_native_options(
         ("verum_typed_value_copy", "checked_copy"),
         ("verum_cbgr_allocate_aligned", "allocate"),
         ("verum_cbgr_deallocate", "deallocate"),
-        ("verum_os_free", "release_object"),
+        ("verum_dealloc", "release_object"),
     ] {
         publish_wrapper(&context, native, private, name);
     }

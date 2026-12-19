@@ -61,7 +61,7 @@ fn source_pipeline_completes_runtime_bodies_before_static_initializers_run() {
             .expect("runtime exit");
         let malloc_ir = malloc.print_to_string();
         assert!(
-            malloc_ir.to_str().unwrap().contains("@verum_os_alloc"),
+            malloc_ir.to_str().unwrap().contains("@verum_alloc"),
             "{malloc_ir}"
         );
         let exit_ir = exit.print_to_string();
@@ -283,7 +283,7 @@ fn completed_exit_helper_terminates_instead_of_returning() {
             .create_jit_execution_engine(OptimizationLevel::None)
             .unwrap();
         engine.add_global_mapping(
-            &module.get_function("verum_os_alloc").unwrap(),
+            &module.get_function("verum_alloc").unwrap(),
             os_allocate as *const () as usize,
         );
         engine.add_global_mapping(

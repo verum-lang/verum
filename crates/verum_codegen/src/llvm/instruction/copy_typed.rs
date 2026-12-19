@@ -168,7 +168,7 @@ impl<'a, 'ctx> Emitter<'a, 'ctx> {
     fn malloc(&self, size: IntValue<'ctx>) -> Result<PointerValue<'ctx>> {
         let f = super::super::error::get_or_declare_function(
             self.module,
-            "verum_os_alloc",
+            "verum_alloc",
             self.context
                 .ptr_type(Default::default())
                 .fn_type(&[self.context.i64_type().into()], false),
@@ -191,7 +191,7 @@ impl<'a, 'ctx> Emitter<'a, 'ctx> {
     fn release(&self, value: PointerValue<'ctx>, size: IntValue<'ctx>) -> Result<()> {
         let f = super::super::error::get_or_declare_function(
             self.module,
-            "verum_os_free",
+            "verum_dealloc",
             self.context.void_type().fn_type(
                 &[value.get_type().into(), self.context.i64_type().into()],
                 false,
@@ -1774,7 +1774,7 @@ impl<'a, 'ctx> Emitter<'a, 'ctx> {
             "copy_text_range_valid")?;
 
         let output = self.flat(self.integer(text_storage::DESCRIPTOR_SIZE))?;
-        text_storage::stamp(self.context, &self.builder, output, Receipt::OsCbgr)?;
+        text_storage::stamp(self.context, &self.builder, output, Receipt::ArenaCbgr)?;
         self.store(output, TEXT_PTR_OFFSET, self.integer(0))?;
         self.store(output, TEXT_LEN_OFFSET, len)?;
         self.store(output, TEXT_CAP_OFFSET, capacity)?;

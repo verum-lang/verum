@@ -249,7 +249,7 @@ fn runtime_unwind_throws_an_owned_message_packet_while_abort_terminates() {
                 assert!(!ir.contains("@_exit("), "{ir}");
                 assert!(!ir.contains("@verum_exception_throw(i64 0)"), "{ir}");
                 let discard = module.get_function("verum_exception_discard").unwrap().print_to_string().to_string();
-                assert!(discard.contains("@verum_text_free") && discard.contains("@verum_os_free"), "{discard}");
+                assert!(discard.contains("@verum_text_free") && discard.contains("@verum_dealloc"), "{discard}");
                 let rethrow = module.get_function("verum_exception_rethrow").unwrap().print_to_string().to_string();
                 assert!(rethrow.contains("@verum_exception_raise(i64 %value, i8 %origin)"), "{rethrow}");
             }

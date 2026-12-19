@@ -987,6 +987,7 @@ impl<'ctx> PlatformIR<'ctx> {
         let try_freelist = ctx.append_basic_block(alloc_fn, "try_freelist");
         let freelist_hit = ctx.append_basic_block(alloc_fn, "freelist_hit");
         let try_bump = ctx.append_basic_block(alloc_fn, "try_bump");
+        let check_space = ctx.append_basic_block(alloc_fn, "check_space");
         let bump_ok = ctx.append_basic_block(alloc_fn, "bump_ok");
         let need_new_arena = ctx.append_basic_block(alloc_fn, "need_new_arena");
         let new_arena_ok = ctx.append_basic_block(alloc_fn, "new_arena_ok");
@@ -1012,6 +1013,15 @@ impl<'ctx> PlatformIR<'ctx> {
         // Bypass arena entirely: large allocations get their own
         // mmap, so verum_dealloc(ptr, size) can munmap them later.
         builder.position_at_end(large_path);
+        let max_large_size = i64_type.const_int(u64::MAX - 4095, false);
+        let large_overflow = builder
+            .build_int_compare(IntPredicate::UGT, size_param, max_large_size, "large_ovf")
+            .or_llvm_err()?;
+        let large_alloc = ctx.append_basic_block(alloc_fn, "large_alloc");
+        builder
+            .build_conditional_branch(large_overflow, large_fail, large_alloc)
+            .or_llvm_err()?;
+        builder.position_at_end(large_alloc);
         let page_align_minus_one = i64_type.const_int(4095, false);
         let neg_page_align = i64_type.const_int(!4095u64, false);
         let large_plus_page = builder
@@ -1057,10 +1067,19 @@ impl<'ctx> PlatformIR<'ctx> {
 
         // ---- small_path: compute size class ----
         builder.position_at_end(small_path);
-        // size_minus_one = size - 1; ctlz(0) = 64 (is_zero_undef=false)
+        // Clamp size == 0 to 1 so `size - 1` never underflows to u64::MAX
+        // (which would yield class = 60 and index OOB into __verum_freelist_heads[9]).
         let one_i64 = i64_type.const_int(1, false);
+        let size_is_zero = builder
+            .build_int_compare(IntPredicate::EQ, size_param, i64_type.const_zero(), "size_is_zero")
+            .or_llvm_err()?;
+        let clamped_size = builder
+            .build_select(size_is_zero, one_i64, size_param, "clamped_size")
+            .or_llvm_err()?
+            .into_int_value();
+        // size_minus_one = clamped_size - 1; ctlz(0) = 64 (is_zero_undef=false)
         let size_minus_one = builder
-            .build_int_sub(size_param, one_i64, "size_minus_one")
+            .build_int_sub(clamped_size, one_i64, "size_minus_one")
             .or_llvm_err()?;
         let ctlz_call = builder
             .build_call(
@@ -1164,62 +1183,66 @@ impl<'ctx> PlatformIR<'ctx> {
             .or_llvm_err()?
             .into_pointer_value();
         builder.build_store(head_slot, next_node).or_llvm_err()?;
-        builder.build_store(lock_ptr, zero_i32).or_llvm_err()?;
+        let unlock = builder.build_store(lock_ptr, zero_i32).or_llvm_err()?;
+        let _ = unlock.set_alignment(4);
+        let _ = unlock.set_atomic_ordering(verum_llvm::AtomicOrdering::Release);
         builder
             .build_memset(head_node, 1, i8_type.const_zero(), final_size)
             .or_llvm_err()?;
         builder.build_return(Some(&head_node)).or_llvm_err()?;
 
-        // ---- try_bump: bump-arena fast path ----
+        // ---- try_bump: check arena initialized (non-null) before arithmetic/GEP ----
+        // Never emit an `inbounds` GEP on a possibly-null or potentially-OOB
+        // pointer: LLVM produces `poison` for null/OOB `inbounds` GEPs, which
+        // turns `and`/`br` into UB under -O2 and lets LLVM fold away null/bounds checks.
         builder.position_at_end(try_bump);
         let cur_ptr = builder
             .build_load(ptr_type, arena_ptr_global.as_pointer_value(), "cur_ptr")
             .or_llvm_err()?
             .into_pointer_value();
+        let cur_i64 = builder
+            .build_ptr_to_int(cur_ptr, i64_type, "cur_i64")
+            .or_llvm_err()?;
+        let ptr_not_null = builder
+            .build_int_compare(IntPredicate::NE, cur_i64, i64_type.const_zero(), "not_null")
+            .or_llvm_err()?;
+        builder
+            .build_conditional_branch(ptr_not_null, check_space, need_new_arena)
+            .or_llvm_err()?;
+
+        // ---- check_space: cur_ptr != null and cur_ptr <= cur_end; check remaining bytes ----
+        builder.position_at_end(check_space);
         let cur_end = builder
             .build_load(ptr_type, arena_end.as_pointer_value(), "cur_end")
             .or_llvm_err()?
             .into_pointer_value();
+        let end_i64 = builder
+            .build_ptr_to_int(cur_end, i64_type, "end_i64")
+            .or_llvm_err()?;
+        let avail = builder
+            .build_int_sub(end_i64, cur_i64, "avail")
+            .or_llvm_err()?;
+        let fits = builder
+            .build_int_compare(IntPredicate::UGE, avail, final_size, "fits")
+            .or_llvm_err()?;
+        builder
+            .build_conditional_branch(fits, bump_ok, need_new_arena)
+            .or_llvm_err()?;
 
-        // SAFETY: in-bounds GEP to advance bump pointer by final_size; cur_ptr is within arena, new_ptr bounds-checked below
+        // ---- bump_ok: advance arena_ptr (proven in-bounds), release lock, memset, return ----
+        builder.position_at_end(bump_ok);
+        // SAFETY: cur_ptr is non-null (try_bump) and end_i64 - cur_i64 >= final_size (check_space).
         let new_ptr = unsafe {
             builder
                 .build_in_bounds_gep(i8_type, cur_ptr, &[final_size], "new_ptr")
                 .or_llvm_err()?
         };
-
-        let ptr_not_null = builder
-            .build_int_compare(
-                IntPredicate::NE,
-                builder
-                    .build_ptr_to_int(cur_ptr, i64_type, "cur_i64")
-                    .or_llvm_err()?,
-                i64_type.const_zero(),
-                "not_null",
-            )
-            .or_llvm_err()?;
-        let new_ptr_i64 = builder
-            .build_ptr_to_int(new_ptr, i64_type, "new_i64")
-            .or_llvm_err()?;
-        let end_i64 = builder
-            .build_ptr_to_int(cur_end, i64_type, "end_i64")
-            .or_llvm_err()?;
-        let fits = builder
-            .build_int_compare(IntPredicate::ULE, new_ptr_i64, end_i64, "fits")
-            .or_llvm_err()?;
-        let can_bump = builder
-            .build_and(ptr_not_null, fits, "can_bump")
-            .or_llvm_err()?;
-        builder
-            .build_conditional_branch(can_bump, bump_ok, need_new_arena)
-            .or_llvm_err()?;
-
-        // ---- bump_ok: update arena_ptr, release lock, memset, return ----
-        builder.position_at_end(bump_ok);
         builder
             .build_store(arena_ptr_global.as_pointer_value(), new_ptr)
             .or_llvm_err()?;
-        builder.build_store(lock_ptr, zero_i32).or_llvm_err()?;
+        let unlock = builder.build_store(lock_ptr, zero_i32).or_llvm_err()?;
+        let _ = unlock.set_alignment(4);
+        let _ = unlock.set_atomic_ordering(verum_llvm::AtomicOrdering::Release);
         builder
             .build_memset(cur_ptr, 1, i8_type.const_zero(), final_size)
             .or_llvm_err()?;
@@ -1274,7 +1297,9 @@ impl<'ctx> PlatformIR<'ctx> {
 
         // ---- alloc_fail: release lock, return null ----
         builder.position_at_end(alloc_fail);
-        builder.build_store(lock_ptr, zero_i32).or_llvm_err()?;
+        let unlock = builder.build_store(lock_ptr, zero_i32).or_llvm_err()?;
+        let _ = unlock.set_alignment(4);
+        let _ = unlock.set_atomic_ordering(verum_llvm::AtomicOrdering::Release);
         builder
             .build_return(Some(&ptr_type.const_null()))
             .or_llvm_err()?;
@@ -1355,6 +1380,15 @@ impl<'ctx> PlatformIR<'ctx> {
         // they passed to verum_alloc; we round it up to the page
         // boundary the same way.
         builder.position_at_end(d_large);
+        let d_max_large = i64_type.const_int(u64::MAX - 4095, false);
+        let d_large_ovf = builder
+            .build_int_compare(IntPredicate::UGT, dealloc_size_param, d_max_large, "d_large_ovf")
+            .or_llvm_err()?;
+        let d_large_free = ctx.append_basic_block(dealloc_fn, "d_large_free");
+        builder
+            .build_conditional_branch(d_large_ovf, d_done, d_large_free)
+            .or_llvm_err()?;
+        builder.position_at_end(d_large_free);
         let d_page_minus_one = i64_type.const_int(4095, false);
         let d_neg_page = i64_type.const_int(!4095u64, false);
         let d_plus_page = builder
@@ -1381,8 +1415,15 @@ impl<'ctx> PlatformIR<'ctx> {
 
         // ---- d_small: compute class index ----
         builder.position_at_end(d_small);
+        let d_size_is_zero = builder
+            .build_int_compare(IntPredicate::EQ, dealloc_size_param, i64_type.const_zero(), "d_size_zero")
+            .or_llvm_err()?;
+        let d_clamped_size = builder
+            .build_select(d_size_is_zero, one_i64, dealloc_size_param, "d_clamped_size")
+            .or_llvm_err()?
+            .into_int_value();
         let d_size_minus_one = builder
-            .build_int_sub(dealloc_size_param, one_i64, "d_size_m1")
+            .build_int_sub(d_clamped_size, one_i64, "d_size_m1")
             .or_llvm_err()?;
         let d_ctlz = builder
             .build_call(
@@ -1454,7 +1495,9 @@ impl<'ctx> PlatformIR<'ctx> {
             .build_store(d_head_slot, dealloc_ptr_param)
             .or_llvm_err()?;
         // Release lock
-        builder.build_store(lock_ptr, zero_i32).or_llvm_err()?;
+        let d_unlock = builder.build_store(lock_ptr, zero_i32).or_llvm_err()?;
+        let _ = d_unlock.set_alignment(4);
+        let _ = d_unlock.set_atomic_ordering(verum_llvm::AtomicOrdering::Release);
         builder.build_unconditional_branch(d_done).or_llvm_err()?;
 
         // ---- d_done: return ----

@@ -32,7 +32,8 @@ fn slot<'ctx>(context: &'ctx Context, builder: &Builder<'ctx>,
         .or_llvm_err() }
 }
 
-/// Issue only after a successful verum_os_alloc of this exact extent. Producers
+/// Issue only after a successful `verum_alloc` / `verum_checked_malloc` of
+/// this exact extent (paired with `verum_dealloc` in [`release_os`]). Producers
 /// bound the extent before allocation. Copying a source header is not issuance.
 pub(super) fn stamp_os<'ctx>(context: &'ctx Context, builder: &Builder<'ctx>,
     pointer: PointerValue<'ctx>, bytes: IntValue<'ctx>) -> Result<()> {
@@ -96,7 +97,10 @@ pub(super) fn consume<'ctx>(context: &'ctx Context, builder: &Builder<'ctx>,
 pub(super) fn release_os<'ctx>(context: &'ctx Context, builder: &Builder<'ctx>,
     module: &Module<'ctx>, pointer: PointerValue<'ctx>, bytes: u64) -> Result<()> {
     check_extent(bytes)?;
-    let release = get_or_declare_function(module, "verum_os_free",
+    // Paired with verum_alloc / verum_checked_malloc (T5587): small blocks
+    // return to the 9-class freelist, large (>4 KiB) blocks delegate to
+    // verum_os_free inside verum_dealloc. Never munmap a 2 MiB arena sub-slice.
+    let release = get_or_declare_function(module, "verum_dealloc",
         context.void_type().fn_type(&[pointer.get_type().into(), context.i64_type().into()], false));
     builder.build_call(release, &[pointer.into(), context.i64_type().const_int(bytes, false).into()], "")
         .or_llvm_err()?;
