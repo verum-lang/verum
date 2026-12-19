@@ -1086,7 +1086,12 @@ impl LanguageServer for Backend {
         let actions = self
             .documents
             .with_document(&uri, |doc| {
-                code_actions::code_actions(doc, range, context, &uri)
+                let mut actions = code_actions::code_actions(doc, range, context, &uri);
+                let cbgr_actions = self
+                    .cbgr_hints
+                    .provide_code_actions_for_doc(doc, &uri, range);
+                actions.extend(cbgr_actions);
+                actions
             })
             .unwrap_or_default();
 

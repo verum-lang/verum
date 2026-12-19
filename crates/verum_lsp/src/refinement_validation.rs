@@ -661,63 +661,104 @@ impl RefinementValidator {
         source: &str,
         offset: u32,
     ) -> Option<RefinementContext> {
-        use verum_ast::FunctionParamKind;
+        use verum_ast::decl::ImplItemKind;
 
         for item in &module.items {
-            if let ItemKind::Function(func) = &item.kind {
-                // Check if offset is within function span
-                if func.span.start <= offset && offset <= func.span.end {
-                    // Check function parameters for refinement types
-                    for param in &func.params {
-                        if let FunctionParamKind::Regular { ty, pattern, .. } = &param.kind {
-                            if ty.span.start <= offset && offset <= ty.span.end {
-                                if matches!(&ty.kind, TypeKind::Refined { .. }) {
-                                    let var_name = extract_pattern_name(pattern);
-                                    return Some(RefinementContext {
-                                        ty: ty.clone(),
-                                        var_name,
-                                        context_expr: None,
-                                        function_name: func.name.as_str().to_string(),
-                                        location: RefinementLocation::Parameter,
-                                    });
-                                }
-                            }
-                        }
+            match &item.kind {
+                ItemKind::Function(func) => {
+                    if let Some(ctx) = self.find_refinement_in_function(func, source, offset) {
+                        return Some(ctx);
                     }
-
-                    // Check return type
-                    if let Maybe::Some(ret_ty) = &func.return_type {
-                        if ret_ty.span.start <= offset && offset <= ret_ty.span.end {
-                            if matches!(&ret_ty.kind, TypeKind::Refined { .. }) {
-                                return Some(RefinementContext {
-                                    ty: ret_ty.clone(),
-                                    var_name: Text::from("result"),
-                                    context_expr: None,
-                                    function_name: func.name.as_str().to_string(),
-                                    location: RefinementLocation::ReturnType,
-                                });
-                            }
-                        }
-                    }
-
-                    // Check expressions in function body for refinement violations
-                    if let Maybe::Some(body) = &func.body {
-                        if let verum_ast::decl::FunctionBody::Block(block) = body {
-                            if let Some(expr_ctx) = self.find_refinement_in_block(
-                                &block.stmts,
-                                source,
-                                offset,
-                                func.name.as_str(),
-                            ) {
-                                return Some(expr_ctx);
+                }
+                ItemKind::Impl(imp) => {
+                    if imp.span.start <= offset && offset <= imp.span.end {
+                        for member in &imp.items {
+                            if let ImplItemKind::Function(func) = &member.kind
+                                && let Some(ctx) =
+                                    self.find_refinement_in_function(func, source, offset)
+                            {
+                                return Some(ctx);
                             }
                         }
                     }
                 }
+                _ => {}
             }
         }
 
         None
+    }
+
+    fn find_refinement_in_function(
+        &self,
+        func: &verum_ast::decl::FunctionDecl,
+        source: &str,
+        offset: u32,
+    ) -> Option<RefinementContext> {
+        use verum_ast::FunctionParamKind;
+
+        if !(func.span.start <= offset && offset <= func.span.end) {
+            return None;
+        }
+
+        let mut first_in_signature: Option<RefinementContext> = None;
+
+        // Check function parameters for refinement types
+        for param in &func.params {
+            if let FunctionParamKind::Regular { ty, pattern, .. } = &param.kind
+                && matches!(&ty.kind, TypeKind::Refined { .. })
+            {
+                let ctx = RefinementContext {
+                    ty: ty.clone(),
+                    var_name: extract_pattern_name(pattern),
+                    context_expr: None,
+                    function_name: func.name.as_str().to_string(),
+                    location: RefinementLocation::Parameter,
+                };
+                if ty.span.start <= offset && offset <= ty.span.end {
+                    return Some(ctx);
+                }
+                if first_in_signature.is_none() {
+                    first_in_signature = Some(ctx);
+                }
+            }
+        }
+
+        // Check return type
+        if let Maybe::Some(ret_ty) = &func.return_type
+            && matches!(&ret_ty.kind, TypeKind::Refined { .. })
+        {
+            let ctx = RefinementContext {
+                ty: ret_ty.clone(),
+                var_name: Text::from("result"),
+                context_expr: None,
+                function_name: func.name.as_str().to_string(),
+                location: RefinementLocation::ReturnType,
+            };
+            if ret_ty.span.start <= offset && offset <= ret_ty.span.end {
+                return Some(ctx);
+            }
+            if first_in_signature.is_none() {
+                first_in_signature = Some(ctx);
+            }
+        }
+
+        // Check expressions in function body for refinement violations
+        if let Maybe::Some(body) = &func.body
+            && let verum_ast::decl::FunctionBody::Block(block) = body
+            && let Some(expr_ctx) = self.find_refinement_in_block(
+                &block.stmts,
+                source,
+                offset,
+                func.name.as_str(),
+            )
+        {
+            return Some(expr_ctx);
+        }
+
+        // When invoked from the function header line (e.g. column 0 / Studio Proof Infoview
+        // "Validate refinement" button), validate the first refined type in the signature.
+        first_in_signature
     }
 
     /// Find refinement context in a block of statements

@@ -9,7 +9,7 @@ use verum_ast::{FileId, ItemKind, Module};
 use verum_common::{List, Map, Set, Text};
 use verum_common::source_mode::SourceMode;
 use verum_modules::{
-    ExportTable, ImportResolver, ModuleId, ModuleInfo, ModuleLoader, ModulePath, ModuleRegistry,
+    ImportResolver, ModuleId, ModuleInfo, ModuleLoader, ModulePath, ModuleRegistry,
     SharedModuleRegistry, extract_exports_from_module, resolve_glob_reexports,
     resolve_specific_reexport_kinds,
 };
@@ -174,8 +174,7 @@ pub struct ProjectContext {
     disk_cache: Map<PathBuf, CachedDiskFile>,
     disk_read_count: u64,
     pub identities: List<SourceIdentity>,
-    exports: Map<ModuleId, ExportTable>,
-    module_paths: Map<ModuleId, ModulePath>,
+    registry: Option<std::sync::Arc<ModuleRegistry>>,
     cfg: verum_ast::cfg::CfgEvaluator,
     topology: Option<ImportTopology>,
     pub issues: List<Text>,
@@ -212,8 +211,7 @@ impl ProjectContext {
         self.library_roots.clear();
         self.revision = Text::new();
         self.topology = None;
-        self.exports.clear();
-        self.module_paths.clear();
+        self.registry = None;
         self.analyses.clear();
         self.disk_cache.clear();
         if let Some(roots) = options
@@ -231,8 +229,7 @@ impl ProjectContext {
     pub fn invalidate(&mut self, reason: &str) {
         self.revision = Text::new();
         self.topology = None;
-        self.exports.clear();
-        self.module_paths.clear();
+        self.registry = None;
         self.analyses.clear();
         self.disk_cache.clear();
         self.identities.clear();
@@ -258,12 +255,15 @@ impl ProjectContext {
                     });
                     continue;
                 };
-                let Some(id) = source.module_id.filter(|id| self.module_paths.contains_key(id)) else {
+                let Some(id) = source.module_id.filter(|id| {
+                    self.registry.as_ref().is_some_and(|reg| reg.get(*id).is_some())
+                }) else {
                     graph.uninspected_sources.push(UninspectedSource {
                         origin: origin.clone(), reason: UninspectedReason::ModuleUnavailable,
                     });
                     continue;
                 };
+                let base_registry = self.registry.as_ref().expect("registry checked above");
                 graph.inspected_modules += 1;
                 let mut resolver = ImportResolver::new();
                 for item in &ast.items {
@@ -277,7 +277,7 @@ impl ProjectContext {
                         location: Location::new(origin.uri.clone(), ast_span_to_range(&item.span, &source.text)),
                         source: source.text.get(span).context("Import span outside captured source")?.into(),
                     };
-                    let import = match resolver.resolve_import(decl, id, &self.exports, &self.module_paths) {
+                    let import = match resolver.resolve_import_in_registry(decl, id, base_registry) {
                         Ok(import) => import,
                         Err(error) => {
                             graph.failures.push(ImportFailure { site, reason: error.to_string().into() });
@@ -286,12 +286,13 @@ impl ProjectContext {
                     };
                     let mut providers = std::collections::BTreeMap::<Text, Vec<Text>>::new();
                     for binding in import.items {
-                        let provider = self.module_paths.get(&binding.source_module)
+                        let provider_info = base_registry
+                            .get(binding.source_module)
                             .context("Resolved binding has no registered module")?;
                         if origin.version.is_none() {
                             graph.closed_imports.insert((binding.source_module, binding.original_name));
                         }
-                        providers.entry(provider.to_string().into()).or_default().push(binding.name);
+                        providers.entry(provider_info.path.to_string().into()).or_default().push(binding.name);
                     }
                     for (provider, mut names) in providers {
                         names.sort();
@@ -655,14 +656,6 @@ impl ProjectContext {
         if let Err(error) = resolve_specific_reexport_kinds(&mut registry) {
             issues.push(error.to_string().into());
         }
-        let exports = registry
-            .all_modules()
-            .map(|(id, info)| (*id, info.exports.clone()))
-            .collect();
-        let module_paths = registry
-            .all_modules()
-            .map(|(id, info)| (*id, info.path.clone()))
-            .collect();
         let base = std::sync::Arc::new(registry);
         let diagnostic_sources: crate::diagnostics::DiagnosticSources = verum_common::Shared::new(
             sources.values().map(|source| {
@@ -782,7 +775,7 @@ impl ProjectContext {
                 {
                     for item in &info.ast.items {
                         if let ItemKind::Mount(decl) = &item.kind {
-                            let import = match imports.resolve_import(decl, info.id, &exports, &module_paths) {
+                            let import = match imports.resolve_import_in_registry(decl, info.id, &base) {
                                 Ok(import) => import,
                                 Err(error) => {
                                     doc.mount_resolutions.insert(item.span.start, MountResolution::Unresolved {
@@ -798,8 +791,7 @@ impl ProjectContext {
                                 let definition = definition_location(
                                     &registry,
                                     &module_sources,
-                                    &exports,
-                                    &module_paths,
+                                    &base,
                                     binding.source_module,
                                     binding.original_name,
                                 );
@@ -818,9 +810,9 @@ impl ProjectContext {
                                 doc.project_bindings.push(ProjectBinding {
                                     name: binding.name,
                                     type_display,
-                                    source_module: module_paths
-                                        .get(&binding.source_module)
-                                        .map(|path| path.to_string().into())
+                                    source_module: base
+                                        .get(binding.source_module)
+                                        .map(|info| info.path.to_string().into())
                                         .unwrap_or_default(),
                                     definition,
                                 });
@@ -854,8 +846,7 @@ impl ProjectContext {
         self.configuration = configuration;
         self.sources = sources;
         self.cfg = loader.cfg_evaluator().clone();
-        self.exports = exports;
-        self.module_paths = module_paths;
+        self.registry = Some(base);
         self.topology = None;
         self.issues = issues;
         self.revision = revision;
@@ -988,8 +979,7 @@ pub(crate) fn declaration_name(item: &verum_ast::Item) -> Option<&verum_ast::Ide
 fn definition_location(
     registry: &SharedModuleRegistry,
     sources: &Map<ModuleId, Source>,
-    exports: &Map<ModuleId, ExportTable>,
-    paths: &Map<ModuleId, ModulePath>,
+    base: &ModuleRegistry,
     mut module: ModuleId,
     mut name: Text,
 ) -> Option<Location> {
@@ -1015,7 +1005,7 @@ fn definition_location(
                 return None;
             }
             resolver
-                .resolve_import(decl, module, exports, paths)
+                .resolve_import_in_registry(decl, module, base)
                 .ok()?
                 .items
                 .into_iter()

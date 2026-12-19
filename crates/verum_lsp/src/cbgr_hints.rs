@@ -43,9 +43,13 @@ use tower_lsp::lsp_types::{
     CodeAction, CodeActionKind, CodeActionOrCommand, CodeActionParams, InlayHint, InlayHintKind,
     InlayHintLabel, Position, Range, TextEdit, Url, WorkspaceEdit,
 };
+use verum_ast::decl::{FunctionBody, FunctionDecl, ImplItemKind, ItemKind};
+use verum_ast::expr::{BinOp, Expr, ExprKind, UnOp};
+use verum_ast::pattern::PatternKind;
+use verum_ast::stmt::StmtKind;
 use verum_cbgr::analysis::{EscapeAnalyzer, EscapeResult, RefId};
 use verum_cbgr::tier_types::{ReferenceTier, Tier0Reason};
-use verum_common::{List, Map, Maybe};
+use verum_common::{List, Map, Maybe, Set, Text};
 
 use crate::document::DocumentState;
 
@@ -128,7 +132,7 @@ impl CbgrHintProvider {
             .into_iter()
             .find(|r| self.position_in_range(&position, &r.range))?;
 
-        let escape = self.analyze_reference(document, hit.ref_id);
+        let escape = self.analyze_reference(document, &hit);
 
         Some(RefAnalysis {
             range: hit.range,
@@ -235,7 +239,7 @@ impl CbgrHintProvider {
             }
 
             // Get or create escape analysis
-            let escape_result = self.analyze_reference(document, ref_info.ref_id);
+            let escape_result = self.analyze_reference(document, &ref_info);
 
             // Generate appropriate hint
             let hint = match escape_result {
@@ -253,6 +257,44 @@ impl CbgrHintProvider {
         }
 
         hints
+    }
+
+    /// Provide code actions for CBGR optimization using a live parsed document.
+    ///
+    /// Called by `Backend::code_action` so cursoring on a Tier 0 value borrow
+    /// surfaces sound `&checked` promotion and escape-analysis actions.
+    pub fn provide_code_actions_for_doc(
+        &self,
+        document: &DocumentState,
+        uri: &Url,
+        range: Range,
+    ) -> List<CodeActionOrCommand> {
+        let mut actions = List::new();
+        let line_range = Range::new(
+            Position::new(range.start.line, 0),
+            Position::new(range.end.line + 1, 0),
+        );
+        let refs = self.find_references_in_range(document, line_range);
+        let hit = refs.into_iter().find(|r| {
+            matches!(r.tier, ReferenceTier::Tier0 { .. })
+                && matches!(r.context, RefContext::ValueExpression)
+                && (self.position_in_range(&range.start, &r.range)
+                    || self.position_in_range(&range.end, &r.range)
+                    || (r.range.start >= range.start && r.range.end <= range.end))
+        });
+
+        if let Some(ref_info) = hit {
+            let escape_result = self.analyze_reference(document, &ref_info);
+            if escape_result == EscapeResult::DoesNotEscape {
+                actions.push(self.create_promotion_action(uri, ref_info.clone()));
+            }
+            actions.push(self.create_analysis_action(uri, ref_info.clone(), escape_result));
+            if escape_result != EscapeResult::DoesNotEscape {
+                actions.push(self.create_explanation_action(ref_info, escape_result));
+            }
+        }
+
+        actions
     }
 
     /// Provide code actions for CBGR optimization
@@ -366,6 +408,7 @@ impl CbgrHintProvider {
 
                 refs.push(ReferenceInfo {
                     ref_id: RefId(ref_counter),
+                    byte_offset: ref_start,
                     position: pos,
                     range: Range::new(pos, Position::new(line, col + ref_text.len() as u32)),
                     text: ref_text.to_string(),
@@ -399,26 +442,31 @@ impl CbgrHintProvider {
                 || (pos.line == range.end.line && pos.character <= range.end.character))
     }
 
-    /// Analyze a reference for escape behavior
+    /// Analyze a reference for escape behavior using bounded AST traversal.
     ///
-    /// Performs lightweight escape analysis to determine if a reference
-    /// can be promoted to &checked T (zero-cost).
-    fn analyze_reference(&self, document: &DocumentState, _ref_id: RefId) -> EscapeResult {
-        // For a full implementation, we would:
-        // 1. Find the reference declaration by ref_id
-        // 2. Track all uses of the reference
-        // 3. Check if it escapes (returned, stored in heap, etc.)
-        //
+    /// Performs sound, conservative intraprocedural escape analysis on the
+    /// parsed AST to determine whether a Tier 0 value borrow can safely be
+    /// promoted to `&checked T` (0ns). Unparsed files, async functions,
+    /// module-level items, or overly complex bodies conservatively refuse
+    /// promotion instead of emitting unsound `&checked` suggestions.
+    fn analyze_reference(&self, document: &DocumentState, ref_info: &ReferenceInfo) -> EscapeResult {
+        let Some(module) = document.module.as_ref() else {
+            return EscapeResult::ExceedsStackBounds;
+        };
 
-        // For now, use simple heuristics based on document symbols
-        let _symbols = &document.symbols;
+        let Some(func) = find_enclosing_function(module, ref_info.byte_offset) else {
+            return EscapeResult::ExceedsStackBounds;
+        };
 
-        // Default to DoesNotEscape for local references
-        // A more sophisticated analysis would check:
-        // - Is the reference returned from the function?
-        // - Is the reference stored in a field or collection?
-        // - Does the reference outlive its scope?
-        EscapeResult::DoesNotEscape
+        if func.is_async {
+            return EscapeResult::ExceedsStackBounds;
+        }
+
+        let Some(body) = func.body.as_ref() else {
+            return EscapeResult::ExceedsStackBounds;
+        };
+
+        analyze_borrow_escape_in_body(body, ref_info.byte_offset)
     }
 
     /// Get cached escape result
@@ -436,8 +484,9 @@ impl CbgrHintProvider {
                 EscapeResult::DoesNotEscape
             }
         } else {
-            // No cache - return conservative result
-            EscapeResult::DoesNotEscape
+            // No cached analysis — fail conservatively so we never suggest
+            // promoting an unanalyzed reference.
+            EscapeResult::ExceedsStackBounds
         }
     }
 
@@ -601,6 +650,8 @@ impl Default for CbgrHintProvider {
 struct ReferenceInfo {
     /// Reference ID
     ref_id: RefId,
+    /// Byte offset of the `&` sigil in the document
+    byte_offset: usize,
     /// Position of the `&` sigil in the document
     position: Position,
     /// Range covering the reference sigil (`&`, `&mut`, `&checked`, ...)
@@ -779,6 +830,585 @@ fn classify_by_enclosing_bracket(bytes: &[u8], start: usize) -> RefContext {
 }
 
 // =============================================================================
+// Bounded AST Escape Analysis
+// =============================================================================
+
+const MAX_ESCAPE_AST_NODES: usize = 4096;
+
+#[derive(Debug, Clone, Copy, Default)]
+struct EscapeCtx {
+    in_return: bool,
+    in_spawn: bool,
+    in_closure: bool,
+    in_async_block: bool,
+    in_heap_or_record: bool,
+}
+
+impl EscapeCtx {
+    fn escape_result(self) -> EscapeResult {
+        if self.in_spawn {
+            EscapeResult::EscapesViaThread
+        } else if self.in_closure {
+            EscapeResult::EscapesViaClosure
+        } else if self.in_async_block {
+            EscapeResult::ExceedsStackBounds
+        } else if self.in_return {
+            EscapeResult::EscapesViaReturn
+        } else if self.in_heap_or_record {
+            EscapeResult::EscapesViaHeap
+        } else {
+            EscapeResult::DoesNotEscape
+        }
+    }
+
+    fn non_return(self) -> Self {
+        Self {
+            in_return: false,
+            ..self
+        }
+    }
+}
+
+fn find_enclosing_function<'a>(
+    module: &'a verum_ast::Module,
+    byte_offset: usize,
+) -> Option<&'a FunctionDecl> {
+    for item in &module.items {
+        let start = item.span.start as usize;
+        let end = item.span.end as usize;
+        if byte_offset < start || byte_offset >= end {
+            continue;
+        }
+        match &item.kind {
+            ItemKind::Function(func) => return Some(func),
+            ItemKind::Impl(imp) => {
+                for sub in &imp.items {
+                    if let ImplItemKind::Function(func) = &sub.kind {
+                        let fs = func.span.start as usize;
+                        let fe = func.span.end as usize;
+                        if byte_offset >= fs && byte_offset < fe {
+                            return Some(func);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn is_heap_storage_call(func_expr: &Expr) -> bool {
+    match &func_expr.kind {
+        ExprKind::Path(path) => path.segments.iter().any(|seg| {
+            matches!(
+                seg,
+                verum_ast::ty::PathSegment::Name(id)
+                    if matches!(id.name.as_str(), "Heap" | "Shared" | "Box" | "Arc")
+            )
+        }),
+        ExprKind::Field { expr, field } => {
+            matches!(
+                field.name.as_str(),
+                "new" | "push" | "insert" | "set" | "store" | "send"
+            ) && is_heap_storage_call(expr)
+        }
+        _ => false,
+    }
+}
+
+fn is_heap_storage_method(method: &str) -> bool {
+    matches!(
+        method,
+        "new" | "push" | "insert" | "set" | "store" | "send" | "put" | "append" | "extend"
+    )
+}
+
+fn pattern_simple_ident(pattern: &verum_ast::pattern::Pattern) -> Option<Text> {
+    match &pattern.kind {
+        PatternKind::Ident { name, .. } => Some(name.name.clone()),
+        _ => None,
+    }
+}
+
+fn expr_simple_ident(expr: &Expr) -> Option<&str> {
+    match &expr.kind {
+        ExprKind::Path(path) => path.as_ident().map(|id| id.name.as_str()),
+        _ => None,
+    }
+}
+
+enum EscapeWork<'a> {
+    Block(&'a verum_ast::expr::Block, EscapeCtx),
+    Expr(&'a Expr, EscapeCtx, Option<Text>),
+}
+
+fn push_block_work<'a>(
+    queue: &mut Vec<EscapeWork<'a>>,
+    block: &'a verum_ast::expr::Block,
+    ctx: EscapeCtx,
+) {
+    let stmt_ctx = ctx.non_return();
+    for stmt in &block.stmts {
+        match &stmt.kind {
+            StmtKind::Let { pattern, value, .. } => {
+                if let Maybe::Some(rhs) = value {
+                    queue.push(EscapeWork::Expr(rhs, stmt_ctx, pattern_simple_ident(pattern)));
+                }
+            }
+            StmtKind::LetElse {
+                pattern,
+                value,
+                else_block,
+                ..
+            } => {
+                queue.push(EscapeWork::Expr(
+                    value,
+                    stmt_ctx,
+                    pattern_simple_ident(pattern),
+                ));
+                queue.push(EscapeWork::Block(else_block, stmt_ctx));
+            }
+            StmtKind::Expr { expr, .. } => {
+                queue.push(EscapeWork::Expr(expr, stmt_ctx, None));
+            }
+            StmtKind::Defer(expr) | StmtKind::Errdefer(expr) => {
+                queue.push(EscapeWork::Expr(
+                    expr,
+                    EscapeCtx {
+                        in_closure: true,
+                        ..stmt_ctx
+                    },
+                    None,
+                ));
+            }
+            StmtKind::Provide { value, .. } => {
+                queue.push(EscapeWork::Expr(
+                    value,
+                    EscapeCtx {
+                        in_heap_or_record: true,
+                        ..stmt_ctx
+                    },
+                    None,
+                ));
+            }
+            _ => {}
+        }
+    }
+    if let Maybe::Some(tail) = &block.expr {
+        queue.push(EscapeWork::Expr(tail, ctx, None));
+    }
+}
+
+fn push_expr_children<'a>(queue: &mut Vec<EscapeWork<'a>>, expr: &'a Expr, ctx: EscapeCtx) {
+    let non_ret = ctx.non_return();
+    match &expr.kind {
+        ExprKind::Unary { expr: inner, .. }
+        | ExprKind::Try(inner)
+        | ExprKind::TryBlock(inner)
+        | ExprKind::Cast { expr: inner, .. }
+        | ExprKind::Field { expr: inner, .. }
+        | ExprKind::OptionalChain { expr: inner, .. }
+        | ExprKind::TupleIndex { expr: inner, .. }
+        | ExprKind::Await(inner)
+        | ExprKind::NamedArg { value: inner, .. }
+        | ExprKind::Throw(inner)
+        | ExprKind::Yield(inner) => {
+            let child_ctx = if matches!(expr.kind, ExprKind::Throw(_) | ExprKind::Yield(_)) {
+                EscapeCtx {
+                    in_return: true,
+                    ..ctx
+                }
+            } else {
+                non_ret
+            };
+            queue.push(EscapeWork::Expr(inner, child_ctx, None));
+        }
+        ExprKind::Return(Maybe::Some(inner)) => {
+            queue.push(EscapeWork::Expr(
+                inner,
+                EscapeCtx {
+                    in_return: true,
+                    ..ctx
+                },
+                None,
+            ));
+        }
+        ExprKind::Spawn { expr: inner, .. } => {
+            queue.push(EscapeWork::Expr(
+                inner,
+                EscapeCtx {
+                    in_spawn: true,
+                    ..non_ret
+                },
+                None,
+            ));
+        }
+        ExprKind::Closure { body, .. } => {
+            queue.push(EscapeWork::Expr(
+                body,
+                EscapeCtx {
+                    in_closure: true,
+                    ..non_ret
+                },
+                None,
+            ));
+        }
+        ExprKind::Async(block) => {
+            queue.push(EscapeWork::Block(
+                block,
+                EscapeCtx {
+                    in_async_block: true,
+                    ..non_ret
+                },
+            ));
+        }
+        ExprKind::Block(block) => {
+            queue.push(EscapeWork::Block(block, ctx));
+        }
+        ExprKind::If {
+            condition,
+            then_branch,
+            else_branch,
+        } => {
+            for cond in &condition.conditions {
+                match cond {
+                    verum_ast::expr::ConditionKind::Expr(e) => {
+                        queue.push(EscapeWork::Expr(e, non_ret, None));
+                    }
+                    verum_ast::expr::ConditionKind::Let { value, .. } => {
+                        queue.push(EscapeWork::Expr(value, non_ret, None));
+                    }
+                }
+            }
+            queue.push(EscapeWork::Block(then_branch, ctx));
+            if let Maybe::Some(eb) = else_branch {
+                queue.push(EscapeWork::Expr(eb, ctx, None));
+            }
+        }
+        ExprKind::Match { expr: scrutinee, arms } => {
+            queue.push(EscapeWork::Expr(scrutinee, non_ret, None));
+            for arm in arms {
+                if let Maybe::Some(guard) = &arm.guard {
+                    queue.push(EscapeWork::Expr(guard, non_ret, None));
+                }
+                queue.push(EscapeWork::Expr(&arm.body, ctx, None));
+            }
+        }
+        ExprKind::Loop { body, .. } => {
+            queue.push(EscapeWork::Block(body, non_ret));
+        }
+        ExprKind::While {
+            condition, body, ..
+        } => {
+            queue.push(EscapeWork::Expr(condition, non_ret, None));
+            queue.push(EscapeWork::Block(body, non_ret));
+        }
+        ExprKind::For { iter, body, .. } => {
+            queue.push(EscapeWork::Expr(iter, non_ret, None));
+            queue.push(EscapeWork::Block(body, non_ret));
+        }
+        ExprKind::ForAwait {
+            async_iterable,
+            body,
+            ..
+        } => {
+            queue.push(EscapeWork::Expr(async_iterable, non_ret, None));
+            queue.push(EscapeWork::Block(body, non_ret));
+        }
+        ExprKind::Binary { op, left, right } => {
+            let rhs_ctx = if matches!(op, BinOp::Assign)
+                && matches!(
+                    left.kind,
+                    ExprKind::Field { .. }
+                        | ExprKind::Index { .. }
+                        | ExprKind::Unary {
+                            op: UnOp::Deref,
+                            ..
+                        }
+                ) {
+                EscapeCtx {
+                    in_heap_or_record: true,
+                    ..non_ret
+                }
+            } else {
+                non_ret
+            };
+            queue.push(EscapeWork::Expr(left, non_ret, None));
+            queue.push(EscapeWork::Expr(right, rhs_ctx, None));
+        }
+        ExprKind::Call { func, args, .. } => {
+            let arg_ctx = if is_heap_storage_call(func) {
+                EscapeCtx {
+                    in_heap_or_record: true,
+                    ..non_ret
+                }
+            } else {
+                non_ret
+            };
+            queue.push(EscapeWork::Expr(func, non_ret, None));
+            for arg in args {
+                queue.push(EscapeWork::Expr(arg, arg_ctx, None));
+            }
+        }
+        ExprKind::MethodCall {
+            receiver,
+            method,
+            args,
+            ..
+        } => {
+            let arg_ctx = if is_heap_storage_method(method.name.as_str()) {
+                EscapeCtx {
+                    in_heap_or_record: true,
+                    ..non_ret
+                }
+            } else {
+                non_ret
+            };
+            queue.push(EscapeWork::Expr(receiver, non_ret, None));
+            for arg in args {
+                queue.push(EscapeWork::Expr(arg, arg_ctx, None));
+            }
+        }
+        ExprKind::Record { fields, base, .. } => {
+            let field_ctx = EscapeCtx {
+                in_heap_or_record: true,
+                ..non_ret
+            };
+            for field in fields {
+                if let Maybe::Some(val) = &field.value {
+                    queue.push(EscapeWork::Expr(val, field_ctx, None));
+                }
+            }
+            if let Maybe::Some(b) = base {
+                queue.push(EscapeWork::Expr(b, field_ctx, None));
+            }
+        }
+        ExprKind::Tuple(elems) => {
+            // Tuples preserve return context (e.g. `return (&x, 1)` escapes via return).
+            for elem in elems {
+                queue.push(EscapeWork::Expr(elem, ctx, None));
+            }
+        }
+        ExprKind::Array(arr) => {
+            let elem_ctx = EscapeCtx {
+                in_heap_or_record: true,
+                ..non_ret
+            };
+            match arr {
+                verum_ast::expr::ArrayExpr::List(elems) => {
+                    for elem in elems {
+                        queue.push(EscapeWork::Expr(elem, elem_ctx, None));
+                    }
+                }
+                verum_ast::expr::ArrayExpr::Repeat { value, count } => {
+                    queue.push(EscapeWork::Expr(value, elem_ctx, None));
+                    queue.push(EscapeWork::Expr(count, non_ret, None));
+                }
+            }
+        }
+        ExprKind::MapLiteral { entries } => {
+            let entry_ctx = EscapeCtx {
+                in_heap_or_record: true,
+                ..non_ret
+            };
+            for (k, v) in entries {
+                queue.push(EscapeWork::Expr(k, entry_ctx, None));
+                queue.push(EscapeWork::Expr(v, entry_ctx, None));
+            }
+        }
+        ExprKind::SetLiteral { elements } => {
+            let elem_ctx = EscapeCtx {
+                in_heap_or_record: true,
+                ..non_ret
+            };
+            for elem in elements {
+                queue.push(EscapeWork::Expr(elem, elem_ctx, None));
+            }
+        }
+        ExprKind::Index { expr: base, index } => {
+            queue.push(EscapeWork::Expr(base, non_ret, None));
+            queue.push(EscapeWork::Expr(index, non_ret, None));
+        }
+        ExprKind::Pipeline { left, right } | ExprKind::NullCoalesce { left, right } => {
+            queue.push(EscapeWork::Expr(left, ctx, None));
+            queue.push(EscapeWork::Expr(right, ctx, None));
+        }
+        ExprKind::TryRecover {
+            try_block, recover, ..
+        } => {
+            queue.push(EscapeWork::Expr(try_block, ctx, None));
+            match recover {
+                verum_ast::expr::RecoverBody::MatchArms { arms, .. } => {
+                    for arm in arms {
+                        queue.push(EscapeWork::Expr(&arm.body, ctx, None));
+                    }
+                }
+                verum_ast::expr::RecoverBody::Closure { body, .. } => {
+                    queue.push(EscapeWork::Expr(body, ctx, None));
+                }
+            }
+        }
+        ExprKind::TryFinally {
+            try_block,
+            finally_block,
+        } => {
+            queue.push(EscapeWork::Expr(try_block, ctx, None));
+            queue.push(EscapeWork::Expr(finally_block, non_ret, None));
+        }
+        ExprKind::TryRecoverFinally {
+            try_block,
+            recover,
+            finally_block,
+        } => {
+            queue.push(EscapeWork::Expr(try_block, ctx, None));
+            match recover {
+                verum_ast::expr::RecoverBody::MatchArms { arms, .. } => {
+                    for arm in arms {
+                        queue.push(EscapeWork::Expr(&arm.body, ctx, None));
+                    }
+                }
+                verum_ast::expr::RecoverBody::Closure { body, .. } => {
+                    queue.push(EscapeWork::Expr(body, ctx, None));
+                }
+            }
+            queue.push(EscapeWork::Expr(finally_block, non_ret, None));
+        }
+        _ => {}
+    }
+}
+
+fn seed_body_queue<'a>(body: &'a FunctionBody) -> Vec<EscapeWork<'a>> {
+    let root_ctx = EscapeCtx {
+        in_return: true,
+        ..EscapeCtx::default()
+    };
+    let mut queue = Vec::new();
+    match body {
+        FunctionBody::Expr(expr) => queue.push(EscapeWork::Expr(expr, root_ctx, None)),
+        FunctionBody::Block(block) => queue.push(EscapeWork::Block(block, root_ctx)),
+    }
+    queue
+}
+
+fn analyze_borrow_escape_in_body(body: &FunctionBody, byte_offset: usize) -> EscapeResult {
+    // Pass 1: locate the exact Tier 0 borrow expression at `byte_offset`,
+    // check its direct syntactic escape context, and capture any `let` binding.
+    let mut queue = seed_body_queue(body);
+    let mut visited = 0usize;
+    let mut found_direct: Option<(EscapeResult, Option<Text>)> = None;
+
+    while let Some(item) = queue.pop() {
+        visited += 1;
+        if visited > MAX_ESCAPE_AST_NODES {
+            return EscapeResult::ExceedsStackBounds;
+        }
+        match item {
+            EscapeWork::Block(block, ctx) => push_block_work(&mut queue, block, ctx),
+            EscapeWork::Expr(expr, ctx, bound_ident) => {
+                if matches!(
+                    expr.kind,
+                    ExprKind::Unary {
+                        op: UnOp::Ref | UnOp::RefMut,
+                        ..
+                    }
+                ) && (expr.span.start as usize) <= byte_offset
+                    && byte_offset < (expr.span.end as usize)
+                {
+                    let direct = ctx.escape_result();
+                    found_direct = Some((direct, bound_ident));
+                    break;
+                }
+                push_expr_children(&mut queue, expr, ctx);
+            }
+        }
+    }
+
+    let Some((direct_result, bound_ident)) = found_direct else {
+        // Sigil was not a Tier 0 value borrow expression in the AST (e.g. bitwise `&`
+        // or unparsed fragment): conservatively refuse promotion.
+        return EscapeResult::ExceedsStackBounds;
+    };
+
+    if direct_result != EscapeResult::DoesNotEscape {
+        return direct_result;
+    }
+
+    // Pass 2: if bound to a local variable (`let r = &x;`), track aliases and
+    // verify no use of `r` escapes via return, thread spawn, closure, or heap.
+    let Some(root_name) = bound_ident else {
+        return EscapeResult::DoesNotEscape;
+    };
+
+    let mut tracked: Set<Text> = Set::new();
+    tracked.insert(root_name);
+
+    // Bounded fixpoint (up to 4 alias hops) to pick up `let r2 = r;` chains.
+    for _ in 0..4 {
+        let before = tracked.len();
+        let mut q = seed_body_queue(body);
+        let mut seen = 0usize;
+        while let Some(item) = q.pop() {
+            seen += 1;
+            if seen > MAX_ESCAPE_AST_NODES {
+                return EscapeResult::ExceedsStackBounds;
+            }
+            match item {
+                EscapeWork::Block(block, ctx) => push_block_work(&mut q, block, ctx),
+                EscapeWork::Expr(expr, ctx, bound) => {
+                    if let Some(alias) = bound {
+                        if let Some(src) = expr_simple_ident(expr) {
+                            if tracked.contains(&Text::from(src)) {
+                                tracked.insert(alias);
+                            }
+                        }
+                    }
+                    push_expr_children(&mut q, expr, ctx);
+                }
+            }
+        }
+        if tracked.len() == before {
+            break;
+        }
+    }
+
+    let mut use_queue = seed_body_queue(body);
+    let mut use_visited = 0usize;
+    while let Some(item) = use_queue.pop() {
+        use_visited += 1;
+        if use_visited > MAX_ESCAPE_AST_NODES {
+            return EscapeResult::ExceedsStackBounds;
+        }
+        match item {
+            EscapeWork::Block(block, ctx) => push_block_work(&mut use_queue, block, ctx),
+            EscapeWork::Expr(expr, ctx, _) => {
+                if let Some(ident) = expr_simple_ident(expr) {
+                    if tracked.contains(&Text::from(ident)) {
+                        let res = ctx.escape_result();
+                        if res != EscapeResult::DoesNotEscape {
+                            return res;
+                        }
+                    }
+                }
+                // Check shorthand record field init `{ r }` where `field.value` is None.
+                if let ExprKind::Record { fields, .. } = &expr.kind {
+                    for field in fields {
+                        if matches!(field.value, Maybe::None)
+                            && tracked.contains(&field.name.name)
+                        {
+                            return EscapeResult::EscapesViaHeap;
+                        }
+                    }
+                }
+                push_expr_children(&mut use_queue, expr, ctx);
+            }
+        }
+    }
+
+    EscapeResult::DoesNotEscape
+}
+
+// =============================================================================
 // Tests
 // =============================================================================
 
@@ -838,6 +1468,7 @@ mod tests {
     fn tier0_ref_info() -> ReferenceInfo {
         ReferenceInfo {
             ref_id: RefId(0),
+            byte_offset: 0,
             position: verum_pos_to_lsp(5, 10),
             range: verum_range_to_lsp(5, 10, 5, 11),
             text: "&".to_string(),
@@ -936,5 +1567,81 @@ mod tests {
         let md = provider.format_hover_markdown(&analysis);
         assert!(md.contains("Tier 2"));
         assert!(md.contains("Unsafe"));
+    }
+
+    #[test]
+    fn sound_escape_analysis_promotes_local_and_blocks_escapes() {
+        let provider = CbgrHintProvider::new();
+        let file_id = verum_ast::FileId::new(1);
+
+        // 1. Local non-escaping borrow -> DoesNotEscape (promotable)
+        let local_src = "fn local_ok() -> Int {\n    let x = 42;\n    let r = &x;\n    *r\n}\n";
+        let local_doc = DocumentState::new(local_src.to_string(), 1, file_id);
+        let pos = Position::new(2, 12);
+        let analysis = provider.analyze_at_position(&local_doc, pos).expect("borrow found");
+        assert_eq!(analysis.escape, EscapeResult::DoesNotEscape);
+        assert!(analysis.is_promotable());
+
+        // 2. Returned borrow -> EscapesViaReturn (NOT promotable)
+        let ret_src = "fn returns_ref(x: Int) -> &Int {\n    let r = &x;\n    r\n}\n";
+        let ret_doc = DocumentState::new(ret_src.to_string(), 1, file_id);
+        let ret_analysis = provider
+            .analyze_at_position(&ret_doc, Position::new(1, 12))
+            .expect("borrow found");
+        assert_eq!(ret_analysis.escape, EscapeResult::EscapesViaReturn);
+        assert!(!ret_analysis.is_promotable());
+
+        // 3. Closure capture -> EscapesViaClosure (NOT promotable)
+        let clos_src = "fn captures_ref() {\n    let x = 1;\n    let r = &x;\n    let c = || *r;\n}\n";
+        let clos_doc = DocumentState::new(clos_src.to_string(), 1, file_id);
+        let clos_analysis = provider
+            .analyze_at_position(&clos_doc, Position::new(2, 12))
+            .expect("borrow found");
+        assert_eq!(clos_analysis.escape, EscapeResult::EscapesViaClosure);
+        assert!(!clos_analysis.is_promotable());
+
+        // 4. Heap storage -> EscapesViaHeap (NOT promotable)
+        let heap_src = "fn stores_heap() {\n    let x = 1;\n    let r = &x;\n    let h = Heap.new(r);\n}\n";
+        let heap_doc = DocumentState::new(heap_src.to_string(), 1, file_id);
+        let heap_analysis = provider
+            .analyze_at_position(&heap_doc, Position::new(2, 12))
+            .expect("borrow found");
+        assert_eq!(heap_analysis.escape, EscapeResult::EscapesViaHeap);
+        assert!(!heap_analysis.is_promotable());
+
+        // 5. Async function -> ExceedsStackBounds (NOT promotable)
+        let async_src = "async fn in_async() {\n    let x = 1;\n    let r = &x;\n    let _ = *r;\n}\n";
+        let async_doc = DocumentState::new(async_src.to_string(), 1, file_id);
+        let async_analysis = provider
+            .analyze_at_position(&async_doc, Position::new(2, 12))
+            .expect("borrow found");
+        assert_eq!(async_analysis.escape, EscapeResult::ExceedsStackBounds);
+        assert!(!async_analysis.is_promotable());
+
+        // 6. Code actions: local offers Promote; escaping omits Promote and offers Explain
+        let uri = Url::parse("file:///tmp/cbgr_test.vr").unwrap();
+        let local_actions = provider.provide_code_actions_for_doc(
+            &local_doc,
+            &uri,
+            Range::new(Position::new(2, 12), Position::new(2, 13)),
+        );
+        assert!(local_actions.iter().any(|a| matches!(
+            a,
+            CodeActionOrCommand::CodeAction(ca) if ca.title.contains("Promote to &checked T")
+        )));
+
+        let ret_actions = provider.provide_code_actions_for_doc(
+            &ret_doc,
+            &uri,
+            Range::new(Position::new(1, 12), Position::new(1, 13)),
+        );
+        assert!(!ret_actions.iter().any(|a| matches!(
+            a,
+            CodeActionOrCommand::CodeAction(ca) if ca.title.contains("Promote to &checked T")
+        )));
+        assert!(ret_actions.iter().any(|a| matches!(
+            a,
+            CodeActionOrCommand::CodeAction(ca) if ca.title.contains("Explain why not promoted")
+        )));
     }
 }
