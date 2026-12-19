@@ -724,6 +724,35 @@ dialog:has(.change-review) h2 { font-size: 15px; overflow-wrap: anywhere; }
   background: var(--editor);
 }
 .verify-gate-code { font-family: var(--mono); font-weight: 600; margin-right: 6px; }
+.verify-gate-override {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--muted);
+  cursor: pointer;
+}
+.cm-inlay-hint {
+  font-family: var(--mono);
+  font-size: 0.85em;
+  color: var(--muted);
+  background: var(--hover);
+  border-radius: 3px;
+  padding: 0 4px;
+  user-select: none;
+}
+.cm-signature-tooltip {
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--ink);
+  font-family: var(--mono);
+  font-size: 12px;
+  max-width: 520px;
+  white-space: pre-wrap;
+}
 .unified-diff {
   border: 1px solid var(--border);
   border-radius: 6px;

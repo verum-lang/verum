@@ -228,3 +228,214 @@ theorem refl_int(x: Int): x == x {
     assert!(!serialized.contains("z3"), "solver leak: {serialized}");
     assert!(!serialized.contains("cvc5"), "solver leak: {serialized}");
 }
+
+#[tokio::test]
+async fn t5585_in_process_check_snapshot_succeeds_fails_and_preserves_open_buffer() {
+    let dir = tempfile::tempdir().unwrap();
+    let valid_src = "fn main() -> Int { 42 }\n";
+    let broken_src = "fn main() -> Int { missing_symbol_xyz }\n";
+    std::fs::write(dir.path().join("check.vr"), valid_src).unwrap();
+    // Default `verum` executable name routes OperationKind::Check to warm
+    // in-process `verum/checkSnapshot` instead of spawning a cold subprocess.
+    let studio = open_studio(dir.path());
+
+    // 1. Open/warm the document with valid_src via language.request first.
+    let analysis = studio
+        .call(
+            "language.request",
+            json!({ "path": "check.vr", "source": valid_src, "method": "analyze" }),
+        )
+        .await
+        .expect("warm analyze");
+    let open_hash = analysis["source_hash"].as_str().unwrap().to_owned();
+
+    // 2. Run in-process check on valid_src.
+    let started = studio
+        .call(
+            "operation.start",
+            json!({ "kind": "check", "path": "check.vr", "source": valid_src }),
+        )
+        .await
+        .expect("start valid check");
+    let id = started["id"].as_str().unwrap().to_owned();
+    let receipt = loop {
+        let r = studio
+            .call("operation.read", json!({ "id": id }))
+            .await
+            .expect("read valid check receipt");
+        if r["status"] != "running" {
+            break r;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    };
+    assert_eq!(receipt["status"], "succeeded", "receipt: {receipt:?}");
+    assert_eq!(receipt["exit_code"], 0);
+    assert!(receipt["check_snapshot"].is_null(), "in-process check must not create sibling tempfile");
+    assert!(receipt["evidence_path"].as_str().is_some());
+    assert!(
+        std::path::Path::new(receipt["evidence_path"].as_str().unwrap())
+            .join("receipt.json")
+            .exists(),
+        "in-process receipt.json must be persisted for Jobs::restore()"
+    );
+
+    // 3. Run in-process transient check on broken_src without clobbering the warm open buffer.
+    let started_bad = studio
+        .call(
+            "operation.start",
+            json!({ "kind": "check", "path": "check.vr", "source": broken_src }),
+        )
+        .await
+        .expect("start failing check");
+    let bad_id = started_bad["id"].as_str().unwrap().to_owned();
+    let bad_receipt = loop {
+        let r = studio
+            .call("operation.read", json!({ "id": bad_id }))
+            .await
+            .expect("read failing check receipt");
+        if r["status"] != "running" {
+            break r;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    };
+    assert_eq!(bad_receipt["status"], "failed", "receipt: {bad_receipt:?}");
+    assert_eq!(bad_receipt["exit_code"], 1);
+    let stderr = bad_receipt["stderr"].as_str().unwrap_or("");
+    assert!(
+        stderr.contains("-->") && stderr.contains("check.vr:"),
+        "stderr must include clickable source span for Studio UI: {stderr}"
+    );
+    let lower = bad_receipt.to_string().to_lowercase();
+    assert!(!lower.contains("z3") && !lower.contains("cvc5"), "solver leak: {lower}");
+
+    // 4. Confirm the previously warm open editor buffer was NOT overwritten by the transient check.
+    let after_analysis = studio
+        .call(
+            "language.request",
+            json!({ "path": "check.vr", "source": valid_src, "method": "analyze" }),
+        )
+        .await
+        .expect("re-analyze open buffer");
+    assert_eq!(after_analysis["source_hash"], open_hash);
+    assert!(
+        after_analysis["result"]["diagnostics"]
+            .as_array()
+            .is_some_and(|d| d.is_empty()),
+        "open buffer diagnostics must stay clean after transient check: {after_analysis:?}"
+    );
+}
+
+#[tokio::test]
+async fn t5592_impl_honesty_cbgr_escape_negative_controls_and_semantic_proposal_gate() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = r#"module gate_controls;
+
+type Foo is { v: Int };
+type Bar is { v: Int };
+
+implement Foo {
+    fn bad(x: Int) -> Int
+        ensures true
+    {
+        x
+    }
+    fn len(&self) -> Int
+        ensures result >= 0
+    {
+        self.v
+    }
+}
+
+implement Bar {
+    fn len(&self) -> Int
+        ensures result >= 0
+    {
+        self.v
+    }
+}
+
+fn stash(x: &Int, out: &mut List<&Int>) {
+    out.push(x);
+}
+"#;
+    std::fs::write(dir.path().join("controls.vr"), src).unwrap();
+    let studio = open_studio(dir.path());
+
+    // 1. Impl method `Foo.bad` with `ensures true` MUST be blocked in BOTH proposal.verify AND proof_infoview.
+    let infoview = studio
+        .call("inspect.proof_infoview", json!({ "path": "controls.vr" }))
+        .await
+        .expect("proof infoview");
+    let items = infoview["items"].as_array().unwrap();
+    let foo_bad = items
+        .iter()
+        .find(|i| i["name"] == "Foo.bad")
+        .expect("qualified Foo.bad item must exist");
+    assert_eq!(
+        foo_bad["honesty_status"], "blocked",
+        "implement method with `ensures true` must never report sound: {foo_bad:?}"
+    );
+    assert!(
+        items.iter().any(|i| i["name"] == "Foo.len")
+            && items.iter().any(|i| i["name"] == "Bar.len"),
+        "Foo.len and Bar.len must remain distinct: {items:?}"
+    );
+
+    // 2. CBGR escape negative control: `stash(x: &Int, out: &mut List<&Int>) { out.push(x); }`
+    // MUST NOT mark `x` as promotable.
+    let cbgr = studio
+        .call("inspect.cbgr_heatmap", json!({ "path": "controls.vr" }))
+        .await
+        .expect("cbgr heatmap");
+    let stash_refs: Vec<_> = cbgr["refs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["function"] == "stash")
+        .collect();
+    assert!(!stash_refs.is_empty(), "expected stash ref entries");
+    let first_param = stash_refs[0];
+    assert_eq!(
+        first_param["promotable"], false,
+        "reference passed into out.push(x) must NOT be falsely marked promotable: {first_param:?}"
+    );
+
+    // 3. Semantic proposal.verify catches hallucinated symbol via warm checkSnapshot delta.
+    let proposed = "module gate_controls;\nfn main() -> Int { nonexistent_hallucinated_api(1) }\n";
+    let verdict = studio
+        .call(
+            "proposal.verify",
+            json!({ "path": "controls.vr", "before": "module gate_controls;\nfn main() -> Int { 1 }\n", "source": proposed }),
+        )
+        .await
+        .expect("proposal verify");
+    let tc = &verdict["type_check"];
+    assert_eq!(tc["ok"], false, "hallucinated API must fail proposal type_check: {verdict:?}");
+    assert!(
+        tc["errors_after"].as_u64().unwrap_or(0) > 0
+            && !tc["new_diagnostics"].as_array().unwrap().is_empty(),
+        "new_diagnostics must report the hallucinated API: {verdict:?}"
+    );
+
+    // 4. Zero solver leaks across all Studio responses & new agent tool catalog.
+    let catalog = verum_workbench::agent_tools::catalog();
+    let names: Vec<_> = catalog
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    for expected in [
+        "verum_grep",
+        "verum_cbgr",
+        "verum_proof_view",
+        "verum_verify_proposal",
+        "verum_explain",
+    ] {
+        assert!(names.contains(&expected), "missing Verum agent tool {expected}");
+    }
+    for payload in [&infoview, &cbgr, &verdict, &catalog] {
+        let lower = payload.to_string().to_lowercase();
+        assert!(!lower.contains("z3") && !lower.contains("cvc5"), "solver leak: {lower}");
+    }
+}

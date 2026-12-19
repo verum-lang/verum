@@ -56,6 +56,16 @@ pub struct Job {
     /// has been updated and persisted (eliminates sleep-loop polling).
     done: watch::Sender<bool>,
 }
+/// Returns `true` when `path` names the default Verum CLI executable (`verum`
+/// or `verum.exe`). Custom wrapper scripts and test fixtures (e.g.
+/// `/usr/bin/false`, `/usr/bin/true`, `fixture`) return `false` and continue
+/// to run via the subprocess path so test contracts remain intact (T5585).
+pub(crate) fn is_default_verum_executable(path: &std::path::Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name == "verum" || name.eq_ignore_ascii_case("verum.exe"))
+}
+
 pub struct Jobs {
     pub jobs: List<Job>,
     pub verum: PathBuf,
@@ -137,12 +147,32 @@ impl Jobs {
         ExecutionPlan::parse(params, &self.verum, &self.proof)
     }
     pub fn start(&mut self, params: &Value, source_path: PathBuf) -> Result<Value> {
-        self.start_inner(params, source_path, None)
+        self.start_inner(params, source_path, None, None)
     }
-    pub(crate) fn start_owned(&mut self, params: &Value, source_path: PathBuf, owner: &crate::agent_runtime::Scope) -> Result<Value> {
-        owner.admit(|| self.start_inner(params, source_path, Some(owner.clone())))
+    pub fn start_with_language(
+        &mut self,
+        params: &Value,
+        source_path: PathBuf,
+        language: Option<crate::language::Language>,
+    ) -> Result<Value> {
+        self.start_inner(params, source_path, None, language)
     }
-    fn start_inner(&mut self, params: &Value, source_path: PathBuf, owner: Option<crate::agent_runtime::Scope>) -> Result<Value> {
+    pub(crate) fn start_owned_with_language(
+        &mut self,
+        params: &Value,
+        source_path: PathBuf,
+        owner: &crate::agent_runtime::Scope,
+        language: Option<crate::language::Language>,
+    ) -> Result<Value> {
+        owner.admit(|| self.start_inner(params, source_path, Some(owner.clone()), language))
+    }
+    fn start_inner(
+        &mut self,
+        params: &Value,
+        source_path: PathBuf,
+        owner: Option<crate::agent_runtime::Scope>,
+        language: Option<crate::language::Language>,
+    ) -> Result<Value> {
         let agent = owner.as_ref().map(crate::agent_runtime::Scope::review_origin).transpose()?;
         let plan = self.plan(params)?;
         let source = params["source"].as_str().context("Expected source")?;
@@ -158,6 +188,64 @@ impl Jobs {
         let id: Text = uuid::Uuid::new_v4().to_string().into();
         let evidence_path = private_dir(&self.root, &[".verum-studio", "runs", &id])?;
         std::fs::write(evidence_path.join("source.vr"), source)?;
+        if plan.kind == OperationKind::Check && is_default_verum_executable(&plan.executable)
+            && let Some(language) = language
+        {
+            let source_text = Text::from(source);
+            let source_mode = plan.source_mode.unwrap_or_default();
+            let receipt = Arc::new(Mutex::new(Receipt {
+                id: id.clone(),
+                agent,
+                plan,
+                status: "running".into(),
+                stdout: Text::new(),
+                stderr: Text::new(),
+                check_snapshot: None,
+                exit_code: None,
+                elapsed_ms: 0,
+                proof: None,
+                runtime: None,
+                runtime_error: None,
+                evidence_path,
+                started_unix_ms: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)?
+                    .as_millis() as u64,
+                termination: Text::new(),
+                version: 0,
+            }));
+            let (cancel, receiver) = watch::channel(false);
+            let (done, _) = watch::channel(false);
+            let done_signal = done.clone();
+            let events = self.events.clone();
+            if let Some(hub) = &events {
+                hub.emit_operation_updated(&id, "running");
+            }
+            self.jobs.push(Job {
+                receipt: receipt.clone(),
+                cancel,
+                done,
+            });
+            tokio::spawn(async move {
+                let _finish_guard = FinishSignal(done_signal);
+                {
+                    let record = receipt.lock().await;
+                    let _ = persist(&record);
+                }
+                execute_in_process_check(
+                    language,
+                    source_path,
+                    source_text,
+                    source_mode,
+                    receipt,
+                    receiver,
+                    owner,
+                    Duration::from_millis(timeout),
+                    events,
+                )
+                .await;
+            });
+            return Ok(json!({"id":id}));
+        }
         let mut command = Command::new(&plan.executable);
         command
             .current_dir(&self.root)
@@ -358,6 +446,116 @@ async fn capture(
     }
     Ok(())
 }
+fn truncate_output_to_budget(input: &str) -> Text {
+    if input.len() <= OUTPUT_LIMIT {
+        return Text::from(input);
+    }
+    let mut end = OUTPUT_LIMIT;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    Text::from(&input[..end])
+}
+
+async fn execute_in_process_check(
+    language: crate::language::Language,
+    source_path: PathBuf,
+    source_text: Text,
+    source_mode: verum_common::source_mode::SourceMode,
+    receipt: Arc<Mutex<Receipt>>,
+    mut cancel: watch::Receiver<bool>,
+    owner: Option<crate::agent_runtime::Scope>,
+    timeout: Duration,
+    events: Option<Arc<crate::events::EventHub>>,
+) {
+    let started = Instant::now();
+    let owner_ended = async {
+        match &owner {
+            Some(owner) => owner.cancelled().await,
+            None => std::future::pending().await,
+        }
+    };
+    let (state, exit, stdout, stderr, reason) = tokio::select! {
+        biased;
+        reason = owner_ended => (
+            "cancelled",
+            None,
+            Text::new(),
+            Text::new(),
+            Text::from(reason.reason()),
+        ),
+        _ = cancel.changed() => (
+            "cancelled",
+            None,
+            Text::new(),
+            Text::new(),
+            Text::from("Cancelled by user"),
+        ),
+        result = language.check_snapshot(source_path, source_text, source_mode, timeout) => match result {
+            Ok(snapshot) => {
+                let ok = snapshot["ok"].as_bool().unwrap_or(false);
+                let error_count = snapshot["error_count"].as_u64().unwrap_or(0);
+                let warning_count = snapshot["warning_count"].as_u64().unwrap_or(0);
+                let out = truncate_output_to_budget(snapshot["stdout"].as_str().unwrap_or(""));
+                let err = truncate_output_to_budget(snapshot["stderr"].as_str().unwrap_or(""));
+                if ok {
+                    (
+                        "succeeded",
+                        Some(0),
+                        out,
+                        err,
+                        Text::from(format!(
+                            "Checked in-process (0 errors, {warning_count} warnings)"
+                        )),
+                    )
+                } else {
+                    (
+                        "failed",
+                        Some(1),
+                        out,
+                        err,
+                        Text::from(format!(
+                            "Check failed in-process ({error_count} errors, {warning_count} warnings)"
+                        )),
+                    )
+                }
+            }
+            Err(error) => {
+                let msg = error.to_string();
+                let (st, reason) = if msg.contains("timed out") {
+                    ("exhausted", Text::from("Wall-time budget exceeded"))
+                } else {
+                    ("inconclusive", Text::from(msg.clone()))
+                };
+                (st, None, Text::new(), truncate_output_to_budget(&msg), reason)
+            }
+        },
+        _ = tokio::time::sleep(timeout) => (
+            "exhausted",
+            None,
+            Text::new(),
+            Text::new(),
+            Text::from("Wall-time budget exceeded"),
+        ),
+    };
+    let mut record = receipt.lock().await;
+    record.status = state.into();
+    record.exit_code = exit;
+    record.stdout = stdout;
+    record.stderr = stderr;
+    record.elapsed_ms = started.elapsed().as_millis() as u64;
+    record.termination = reason;
+    record.version += 1;
+    if let Err(error) = persist(&record) {
+        record
+            .stderr
+            .push_str(&format!("\nCould not retain receipt: {error}"));
+    }
+    if let Some(hub) = &events {
+        hub.emit_operation_updated(&record.id, &record.status);
+    }
+}
+
 async fn execute(
     mut child: tokio::process::Child,
     input: Option<List<u8>>,

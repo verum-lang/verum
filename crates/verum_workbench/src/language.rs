@@ -58,6 +58,7 @@ impl Drop for CancelOnDrop {
     }
 }
 
+#[derive(Clone)]
 pub struct Language {
     requests: mpsc::Sender<Command>,
 }
@@ -119,18 +120,52 @@ impl Language {
         &self, path: PathBuf, source: Text, method: &str, argument: Value, source_mode: SourceMode,
     ) -> Result<Value> {
         ensure!(
-            source.len() <= crate::workspace::SOURCE_LIMIT,
-            "Source exceeds editor limit"
-        );
-        ensure!(
             DOCUMENT_QUERIES.contains(&method)
                 || STUDIO_LSP_METHODS.contains(&method)
                 || matches!(method, "project" | "evidence" | "textDocument/formatting"),
             "Unsupported language operation"
         );
-        let control = verum_lsp::AnalysisControl::with_deadline(
-            std::time::Instant::now() + verum_lsp::ANALYSIS_TIMEOUT,
+        self.request_inner(
+            path,
+            source,
+            method,
+            argument,
+            source_mode,
+            verum_lsp::ANALYSIS_TIMEOUT,
+        )
+        .await
+    }
+
+    /// Execute an in-process type/parse check against the warm embedded
+    /// language service (`verum/checkSnapshot`, T5585). Never exposed through
+    /// the public `language.request` allowlist; invoked by `Jobs` for
+    /// `OperationKind::Check` and by semantic proposal verification.
+    pub async fn check_snapshot(
+        &self,
+        path: PathBuf,
+        source: Text,
+        source_mode: SourceMode,
+        timeout: std::time::Duration,
+    ) -> Result<Value> {
+        self.request_inner(path, source, "check", Value::Null, source_mode, timeout)
+            .await
+    }
+
+    async fn request_inner(
+        &self,
+        path: PathBuf,
+        source: Text,
+        method: &str,
+        argument: Value,
+        source_mode: SourceMode,
+        timeout: std::time::Duration,
+    ) -> Result<Value> {
+        ensure!(
+            source.len() <= crate::workspace::SOURCE_LIMIT,
+            "Source exceeds editor limit"
         );
+        let control =
+            verum_lsp::AnalysisControl::with_deadline(std::time::Instant::now() + timeout);
         let _cancel_on_drop = CancelOnDrop(control.clone());
         let (reply, response) = oneshot::channel();
         self.requests
@@ -148,7 +183,7 @@ impl Language {
                     "Language service busy or unavailable; retry after the current analysis"
                 )
             })?;
-        tokio::time::timeout(verum_lsp::ANALYSIS_TIMEOUT, response)
+        tokio::time::timeout(timeout, response)
             .await
             .context("Language analysis timed out")?
             .context("Language worker stopped")?
@@ -257,6 +292,26 @@ impl Session {
         let mut previous = self.documents.get(&key).cloned();
         if command.method == "evidence" {
             return self.evidence(command, &uri, &hash, previous).await;
+        }
+        if command.method == "check" {
+            let params = match previous {
+                Some((old_hash, version, old_mode))
+                    if old_hash == hash && old_mode == command.source_mode =>
+                {
+                    json!({
+                        "textDocument": { "uri": uri },
+                        "version": version,
+                    })
+                }
+                _ => json!({
+                    "textDocument": { "uri": uri },
+                    "source": command.source,
+                    "sourceMode": command.source_mode,
+                }),
+            };
+            let result = self.rpc("verum/checkSnapshot", params, true).await?;
+            command.control.check()?;
+            return Ok(result);
         }
         if previous.as_ref().is_some_and(|entry| entry.2 != command.source_mode) {
             self.rpc("textDocument/didClose", json!({"textDocument":{"uri":uri}}), false).await?;

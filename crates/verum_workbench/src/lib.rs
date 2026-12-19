@@ -489,17 +489,98 @@ impl Studio {
                     .get("before")
                     .and_then(Value::as_str)
                     .map(str::to_owned);
-                let before = match explicit_before {
-                    Some(text) => Some(text),
-                    None => self
-                        .workspace
-                        .lock()
-                        .await
-                        .read(path)
-                        .ok()
-                        .and_then(|val| val["source"].as_str().map(str::to_owned)),
+                let (full_path, before) = {
+                    let ws = self.workspace.lock().await;
+                    let resolved = ws.path(path)?;
+                    let prev = match explicit_before {
+                        Some(text) => Some(text),
+                        None => ws
+                            .read(path)
+                            .ok()
+                            .and_then(|val| val["source"].as_str().map(str::to_owned)),
+                    };
+                    (resolved, prev)
                 };
-                let verdict = verify_gate::verify_proposal(before.as_deref(), after);
+                let mut verdict = verify_gate::verify_proposal(before.as_deref(), after);
+                if path.ends_with(".vr") {
+                    let check_budget = std::time::Duration::from_secs(5);
+                    if let Ok(after_snap) = self
+                        .language
+                        .check_snapshot(
+                            full_path.clone(),
+                            Text::from(after),
+                            verum_common::source_mode::SourceMode::Source,
+                            check_budget,
+                        )
+                        .await
+                    {
+                        let errors_after =
+                            after_snap["error_count"].as_u64().unwrap_or(0) as usize;
+                        let ok = after_snap["ok"].as_bool().unwrap_or(false);
+                        let elapsed_ms = after_snap["elapsed_ms"].as_u64().unwrap_or(0);
+                        let (errors_before, before_msgs) = if let Some(ref prev_src) = before {
+                            match self
+                                .language
+                                .check_snapshot(
+                                    full_path,
+                                    Text::from(prev_src.as_str()),
+                                    verum_common::source_mode::SourceMode::Source,
+                                    check_budget,
+                                )
+                                .await
+                            {
+                                Ok(prev_snap) => {
+                                    let count =
+                                        prev_snap["error_count"].as_u64().unwrap_or(0) as usize;
+                                    let msgs: verum_common::Set<Text> = prev_snap["diagnostics"]
+                                        .as_array()
+                                        .into_iter()
+                                        .flatten()
+                                        .filter_map(|d| d["message"].as_str().map(Text::from))
+                                        .collect();
+                                    (count, msgs)
+                                }
+                                Err(_) => (0, verum_common::Set::new()),
+                            }
+                        } else {
+                            (0, verum_common::Set::new())
+                        };
+                        let mut new_diagnostics = List::new();
+                        if let Some(diags) = after_snap["diagnostics"].as_array() {
+                            for d in diags {
+                                if d["severity"].as_u64() != Some(1) {
+                                    continue;
+                                }
+                                let msg = d["message"].as_str().unwrap_or("");
+                                if before_msgs.contains(&Text::from(msg)) {
+                                    continue;
+                                }
+                                let line = d["range"]["start"]["line"].as_u64().unwrap_or(0) as u32
+                                    + 1;
+                                let column =
+                                    d["range"]["start"]["character"].as_u64().unwrap_or(0) as u32
+                                        + 1;
+                                let code = d["code"]
+                                    .as_str()
+                                    .map(Text::from)
+                                    .or_else(|| d["code"].as_i64().map(|n| Text::from(n.to_string())));
+                                new_diagnostics.push(verify_gate::ProposalTypeDiagnostic {
+                                    line,
+                                    column,
+                                    code,
+                                    message: Text::from(msg),
+                                });
+                            }
+                        }
+                        verdict.type_check = Some(verify_gate::ProposalTypeCheckDelta {
+                            ok,
+                            errors_before,
+                            errors_after,
+                            elapsed_ms,
+                            new_diagnostics,
+                        });
+                    }
+                }
                 Ok(serde_json::to_value(verdict)?)
             }
             "checkpoint.create" => {
@@ -572,9 +653,11 @@ impl Studio {
                     running < 2,
                     "Two operations are already running; wait or cancel one"
                 );
+                let language = jobs::is_default_verum_executable(&self.config.verum)
+                    .then(|| self.language.clone());
                 match owner {
-                    Some(owner) => jobs.start_owned(&params, path, owner),
-                    None => jobs.start(&params, path),
+                    Some(owner) => jobs.start_owned_with_language(&params, path, owner, language),
+                    None => jobs.start_with_language(&params, path, language),
                 }
             }
             "operation.read" => {
@@ -667,7 +750,29 @@ impl Studio {
                     .get("line")
                     .and_then(Value::as_u64)
                     .and_then(|n| u32::try_from(n).ok());
-                let report = inspect::proof_infoview(source.as_str(), cursor_line);
+                let source_hash = workspace::digest(source.as_bytes());
+                let receipt_statuses = {
+                    let jobs = self.jobs.lock().await;
+                    let mut statuses = verum_common::Map::<Text, &'static str>::new();
+                    for job in &jobs.jobs {
+                        let r = job.receipt.lock().await;
+                        if r.plan.kind == execution::OperationKind::Proof
+                            && r.plan.source_hash.eq_ignore_ascii_case(source_hash.as_str())
+                            && let Some(decl) = r.plan.declaration.as_ref()
+                        {
+                            let mapped = match r.status.as_str() {
+                                "succeeded" => "verified",
+                                "failed" => "rejected",
+                                "inconclusive" | "unsupported" => "inconclusive",
+                                _ => continue,
+                            };
+                            statuses.insert(decl.clone(), mapped);
+                        }
+                    }
+                    statuses
+                };
+                let report =
+                    inspect::proof_infoview_with_receipts(source.as_str(), cursor_line, &receipt_statuses);
                 Ok(serde_json::to_value(report)?)
             }
             _ => bail!("Unknown Studio method"),

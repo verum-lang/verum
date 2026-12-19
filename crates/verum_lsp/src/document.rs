@@ -2569,6 +2569,24 @@ impl DocumentStore {
         self.documents.remove(uri);
     }
 
+    /// Atomically replace or remove a document entry, returning the previous
+    /// `DocumentState` if one was present. Used by transient `verum/checkSnapshot`
+    /// overlays so unopened files or alternate drafts never clobber an open
+    /// editor buffer's state.
+    pub(crate) fn swap_document(
+        &self,
+        uri: Url,
+        state: Option<DocumentState>,
+    ) -> Option<DocumentState> {
+        match state {
+            Some(next) => self
+                .documents
+                .insert(uri, RwLock::new(next))
+                .map(RwLock::into_inner),
+            None => self.documents.remove(&uri).map(|(_, lock)| lock.into_inner()),
+        }
+    }
+
     /// Update a document with new text
     pub fn update(&self, uri: &Url, text: String, version: i32) {
         if let Some(entry) = self.documents.get(uri) {

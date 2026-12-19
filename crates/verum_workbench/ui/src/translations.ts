@@ -845,6 +845,16 @@ export const translations = {
   'Jump to line {line}': 'Перейти к строке {line}',
   'Theorems: {theorems} · Axioms: {axioms} · Contracts: {contracts} · Refs: {refs} ({promotable} promotable)': 'Теорем: {theorems} · Аксиом: {axioms} · Контрактов: {contracts} · Ссылок: {refs} (к повышению: {promotable})',
   'CBGR runtime · checks: {checks} · Tier 0: {t0} · Tier 1: {t1} · Tier 2: {t2} · violations: {violations}': 'CBGR в рантайме · проверок: {checks} · Tier 0: {t0} · Tier 1: {t1} · Tier 2: {t2} · нарушений: {violations}',
+  'Type check: PASS ({ms} ms)': 'Проверка типов: ПРОЙДЕНО ({ms} мс)',
+  'Type check: {errors} error(s) ({delta} new, {ms} ms)': 'Проверка типов: ошибок {errors} (новых: {delta}, {ms} мс)',
+  'Verification gate unavailable: {error}': 'Шлюз верификации недоступен: {error}',
+  'Override verification gate and accept anyway': 'Принять правку вопреки блокировке верификации',
+  'Verified': 'Доказано',
+  'Rejected': 'Отклонено',
+  'Inconclusive': 'Неопределённо',
+  'Unchecked': 'Не проверено',
+  'Validate refinement': 'Проверить уточнение',
+  'Refinement validated at line {line}: {status}': 'Проверка уточнения на строке {line}: {status}',
 } as const;
 
 export type Message = keyof typeof translations;

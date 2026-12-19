@@ -275,7 +275,11 @@ impl LspConfig {
                 self.verification_engine = engine;
             }
         }
-        if let Some(v) = opts.get("smtTimeout").and_then(|v| v.as_u64()) {
+        if let Some(v) = opts
+            .get("verificationTimeout")
+            .or_else(|| opts.get("smtTimeout"))
+            .and_then(|v| v.as_u64())
+        {
             self.smt_timeout = Duration::from_millis(v);
         }
 

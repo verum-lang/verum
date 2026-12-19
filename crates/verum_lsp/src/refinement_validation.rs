@@ -2249,7 +2249,7 @@ impl SmtRefinementChecker {
             }) => Ok(SmtCheckResult::Unknown),
             Err(VerificationError::Timeout { .. }) => Ok(SmtCheckResult::Unknown),
             Err(VerificationError::Unknown(_)) => Ok(SmtCheckResult::Unknown),
-            Err(e) => Err(format!("SMT error: {}", e)),
+            Err(e) => Err(sanitize_verification_engine_error(&e)),
         }
     }
 }
@@ -2257,6 +2257,25 @@ impl SmtRefinementChecker {
 impl Default for SmtRefinementChecker {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Format verification engine errors without exposing internal backend details
+/// through LSP/Studio responses (T5592).
+fn sanitize_verification_engine_error(err: &VerificationError) -> String {
+    match err {
+        VerificationError::Translation(_) => {
+            "Verification engine error: could not translate refinement predicate".to_string()
+        }
+        VerificationError::SolverError(_) => {
+            "Verification engine error: verification check failed".to_string()
+        }
+        VerificationError::Timeout { .. } => {
+            "Verification engine error: verification timed out".to_string()
+        }
+        VerificationError::Unknown(_) | VerificationError::CannotProve { .. } => {
+            "Verification engine error: could not complete refinement check".to_string()
+        }
     }
 }
 
@@ -2907,7 +2926,7 @@ impl SmtRefinementChecker {
             }) => Ok(SmtCheckResult::Unknown),
             Err(VerificationError::Timeout { .. }) => Ok(SmtCheckResult::Unknown),
             Err(VerificationError::Unknown(_)) => Ok(SmtCheckResult::Unknown),
-            Err(e) => Err(format!("SMT error: {}", e)),
+            Err(e) => Err(sanitize_verification_engine_error(&e)),
         }
     }
 }

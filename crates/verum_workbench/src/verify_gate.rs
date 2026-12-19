@@ -15,7 +15,7 @@ use serde::Serialize;
 use verum_ast::{
     FileId, Item, ItemKind, Module,
     attr::Attribute,
-    decl::{FunctionDecl, ImplItemKind, TheoremDecl, TypeDeclBody},
+    decl::{FunctionDecl, ImplDecl, ImplItemKind, ImplKind, TheoremDecl, TypeDeclBody},
     expr::ExprKind,
     ty::{PathSegment, Type, TypeKind},
 };
@@ -54,10 +54,112 @@ pub struct ProposalSummary {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct ProposalTypeDiagnostic {
+    pub line: u32,
+    pub column: u32,
+    pub code: Option<Text>,
+    pub message: Text,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ProposalTypeCheckDelta {
+    pub ok: bool,
+    pub errors_before: usize,
+    pub errors_after: usize,
+    pub elapsed_ms: u64,
+    pub new_diagnostics: List<ProposalTypeDiagnostic>,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct ProposalVerdict {
     pub verdict: &'static str,
     pub findings: List<GateFinding>,
     pub summary: ProposalSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub type_check: Option<ProposalTypeCheckDelta>,
+}
+
+/// Extract a stable, human-readable owner qualifier for an `implement` block
+/// (e.g. `Foo` or `Display for Foo`) so sibling impl methods never collide and
+/// Proof Infoview matches findings deterministically (T5592).
+pub(crate) fn impl_owner_label(imp: &ImplDecl) -> Text {
+    fn type_label(ty: &Type) -> String {
+        match &ty.kind {
+            TypeKind::Path(path) => path
+                .segments
+                .iter()
+                .filter_map(|seg| match seg {
+                    PathSegment::Name(ident) => Some(ident.name.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("."),
+            TypeKind::Generic { base, .. } => type_label(base),
+            TypeKind::Reference { inner, .. }
+            | TypeKind::CheckedReference { inner, .. }
+            | TypeKind::UnsafeReference { inner, .. } => type_label(inner),
+            _ => String::new(),
+        }
+    }
+    match &imp.kind {
+        ImplKind::Inherent(ty) => {
+            let label = type_label(ty);
+            if label.is_empty() {
+                format!("impl@{}", imp.span.start).into()
+            } else {
+                label.into()
+            }
+        }
+        ImplKind::Protocol {
+            protocol, for_type, ..
+        } => {
+            let proto = protocol
+                .segments
+                .iter()
+                .filter_map(|seg| match seg {
+                    PathSegment::Name(ident) => Some(ident.name.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join(".");
+            let target = type_label(for_type);
+            match (proto.is_empty(), target.is_empty()) {
+                (false, false) => format!("{proto} for {target}").into(),
+                (true, false) => target.into(),
+                (false, true) => proto.into(),
+                (true, true) => format!("impl@{}", imp.span.start).into(),
+            }
+        }
+    }
+}
+
+/// Evaluate honesty on an already-parsed `Module` (avoids re-parsing in Proof Infoview).
+pub(crate) fn verify_parsed_module(module: &Module) -> ProposalVerdict {
+    let mut findings = List::<GateFinding>::new();
+    let profile = collect_profile(module);
+    inspect_module_honesty(module, &mut findings);
+    let summary = ProposalSummary {
+        declarations_before: 0,
+        declarations_after: profile.declarations,
+        contracts_before: 0,
+        contracts_after: profile.contracts,
+        theorems_before: 0,
+        theorems_after: profile.theorems,
+        parse_errors: 0,
+    };
+    let verdict = if findings.iter().any(|f| f.severity == GateSeverity::Block) {
+        "block"
+    } else if !findings.is_empty() {
+        "warn"
+    } else {
+        "pass"
+    };
+    ProposalVerdict {
+        verdict,
+        findings,
+        summary,
+        type_check: None,
+    }
 }
 
 #[derive(Default)]
@@ -103,6 +205,7 @@ pub fn verify_proposal(before: Option<&str>, after: &str) -> ProposalVerdict {
                 verdict: "block",
                 findings,
                 summary,
+                type_check: None,
             };
         }
     };
@@ -239,6 +342,7 @@ pub fn verify_proposal(before: Option<&str>, after: &str) -> ProposalVerdict {
         verdict,
         findings,
         summary,
+        type_check: None,
     }
 }
 
@@ -252,7 +356,12 @@ fn inspect_item_honesty(item: &Item, prefix: &str, findings: &mut List<GateFindi
     match &item.kind {
         ItemKind::Function(func) => inspect_function_honesty(func, prefix, findings),
         ItemKind::Impl(imp) => {
-            let owner = format!("impl@{}", imp.span.start);
+            let base = impl_owner_label(imp);
+            let owner = if prefix.is_empty() {
+                base.to_string()
+            } else {
+                format!("{prefix}.{base}")
+            };
             for member in &imp.items {
                 if let ImplItemKind::Function(func) = &member.kind {
                     inspect_function_honesty(func, &owner, findings);
@@ -349,13 +458,19 @@ fn collect_item_profile(item: &Item, prefix: &str, profile: &mut ModuleProfile) 
             profile.fn_contracts.insert(key, (req, ens, rank));
         }
         ItemKind::Impl(imp) => {
+            let base = impl_owner_label(imp);
+            let owner = if prefix.is_empty() {
+                base.to_string()
+            } else {
+                format!("{prefix}.{base}")
+            };
             for member in &imp.items {
                 if let ImplItemKind::Function(func) = &member.kind {
                     profile.declarations += 1;
                     let req = func.requires.len();
                     let ens = func.ensures.len();
                     profile.contracts += req + ens;
-                    let key: Text = format!("method::{}", func.name.as_str()).into();
+                    let key: Text = format!("{owner}.{}", func.name.as_str()).into();
                     let rank = verify_rank(&member.attributes).max(verify_rank(&func.attributes));
                     let entry = profile.fn_contracts.entry(key).or_insert((0, 0, 0));
                     entry.0 += req;

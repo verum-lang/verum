@@ -20,6 +20,11 @@ enum Route {
     Analyze,
     Lint,
     Format,
+    Grep,
+    CbgrHeatmap,
+    ProofInfoview,
+    VerifyProposal,
+    ExplainDiagnostic,
     Start(&'static str),
 }
 
@@ -55,7 +60,12 @@ impl Tool {
             | Route::Changes
             | Route::Analyze
             | Route::Lint
-            | Route::Format => "read",
+            | Route::Format
+            | Route::Grep
+            | Route::CbgrHeatmap
+            | Route::ProofInfoview
+            | Route::VerifyProposal
+            | Route::ExplainDiagnostic => "read",
         }
     }
 }
@@ -174,6 +184,11 @@ pub(super) fn operation(params: &Value) -> Result<(&'static str, Value)> {
             }
             "language.request"
         }
+        Route::Grep => "workspace.grep",
+        Route::CbgrHeatmap => "inspect.cbgr_heatmap",
+        Route::ProofInfoview => "inspect.proof_infoview",
+        Route::VerifyProposal => "proposal.verify",
+        Route::ExplainDiagnostic => "diagnostic.explain",
         Route::Start(kind) => {
             args["kind"] = json!(kind);
             "operation.start"
@@ -278,7 +293,7 @@ fn define_tools() -> Vec<Tool> {
         ),
         (
             "verum_check", Route::Start("check"),
-            "Type-check exact Verum source after user approval",
+            "Type-check exact Verum source after user approval using the warm language service",
             json!({"path":{"type":"string"},"source":source,"timeout_ms":timeout}),
             json!(["path", "source"]),
         ),
@@ -287,6 +302,36 @@ fn define_tools() -> Vec<Tool> {
             "Check a logical theorem or finite source function contract using the selected proof_profile; not native implementation correspondence",
             json!({"path":{"type":"string"},"source":source,"declaration":{"type":"string"},"timeout_ms":timeout,"proof_profile":proof_profile}),
             json!(["path", "source", "declaration"]),
+        ),
+        (
+            "verum_grep", Route::Grep,
+            "Search literal text across workspace source files with line-bounded matches",
+            json!({"query":{"type":"string"},"max_matches":{"type":"integer","minimum":1,"maximum":500}}),
+            json!(["query"]),
+        ),
+        (
+            "verum_cbgr", Route::CbgrHeatmap,
+            "Inspect CBGR reference tiers (&T, &checked T, &unsafe T) and safe promotion candidates for a Verum source",
+            json!({"path":{"type":"string"},"source":source}),
+            json!(["path"]),
+        ),
+        (
+            "verum_proof_view", Route::ProofInfoview,
+            "Inspect theorem/contract obligations, verification status, and honesty findings for a Verum source",
+            json!({"path":{"type":"string"},"source":source,"line":{"type":"integer","minimum":1}}),
+            json!(["path"]),
+        ),
+        (
+            "verum_verify_proposal", Route::VerifyProposal,
+            "Run the Anti-Reward-Hacking honesty gate and warm type-check delta on a proposed Verum source edit before proposing it",
+            json!({"path":{"type":"string"},"source":source,"before":{"type":"string"}}),
+            json!(["path", "source"]),
+        ),
+        (
+            "verum_explain", Route::ExplainDiagnostic,
+            "Look up detailed compiler error code documentation and remediation guidance",
+            json!({"code":{"type":"string"}}),
+            json!(["code"]),
         ),
     ].into_iter().map(|(name, route, description, mut properties, required)| {
         if matches!(&route, Route::Analyze | Route::Format | Route::Evidence | Route::Plan | Route::Start("run" | "check")) {

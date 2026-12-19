@@ -496,6 +496,44 @@ export function documentEditChanges(revision: DocumentRevision, root: string, ed
   return textEditChanges(revision.source, edits);
 }
 
+export type WorkspaceFileEdits = {
+  path: string;
+  edits: Array<{ range: Range; newText: string }>;
+};
+
+/**
+ * Validate a multi-file LSP `WorkspaceEdit` (`changes` map) against the
+ * workspace root. Returns null if any URI escapes the workspace root, carries
+ * query/fragment suffixes, uses unsupported resource operations, or contains
+ * malformed TextEdit ranges.
+ */
+export function workspaceEditChanges(root: string, edit: unknown): WorkspaceFileEdits[] | null {
+  if (!edit || typeof edit !== 'object' || !('changes' in edit) ||
+      'documentChanges' in edit || 'changeAnnotations' in edit) return null;
+  const { changes } = edit as { changes: unknown };
+  if (!changes || typeof changes !== 'object' || Array.isArray(changes)) return null;
+  const isPos = (value: unknown): value is Position =>
+    !!value && typeof value === 'object'
+    && typeof (value as { line?: unknown }).line === 'number'
+    && typeof (value as { character?: unknown }).character === 'number';
+  const out: WorkspaceFileEdits[] = [];
+  for (const [uri, rawEdits] of Object.entries(changes)) {
+    if (!uri.startsWith('file://') || /[?#]/.test(uri)) return null;
+    const path = workspaceFilePath(uri, root);
+    if (!path || !Array.isArray(rawEdits)) return null;
+    const edits: Array<{ range: Range; newText: string }> = [];
+    for (const item of rawEdits) {
+      if (!item || typeof item !== 'object' || 'annotationId' in item) return null;
+      const e = item as { range?: { start?: unknown; end?: unknown }; newText?: unknown };
+      if (typeof e.newText !== 'string' || !e.range || !isPos(e.range.start) || !isPos(e.range.end)) return null;
+      edits.push({ range: { start: e.range.start, end: e.range.end }, newText: e.newText });
+    }
+    out.push({ path, edits });
+  }
+  out.sort((a, b) => a.path.localeCompare(b.path));
+  return out;
+}
+
 // Only a live, single-file code action can open the review. The stored
 // suggestion identifies the edit the user chose; it is never applied directly.
 export function currentSuggestedAction(revision: DocumentRevision, root: string,

@@ -20,6 +20,39 @@ pub struct SnapshotParams {
     pub version: i32,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckSnapshotParams {
+    pub text_document: TextDocumentIdentifier,
+    #[serde(default)]
+    pub version: Option<i32>,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub source_mode: Option<verum_common::source_mode::SourceMode>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CheckSnapshot {
+    pub schema: &'static str,
+    pub uri: Url,
+    pub version: i32,
+    pub source_hash: Text,
+    pub source_mode: verum_common::source_mode::SourceMode,
+    pub parsed: bool,
+    pub ok: bool,
+    pub error_count: usize,
+    pub warning_count: usize,
+    pub elapsed_ms: u64,
+    pub project_revision: Option<Text>,
+    pub library_metadata: Option<crate::library_metadata::LibraryIdentity>,
+    pub analysis_scope: &'static str,
+    pub stdout: Text,
+    pub stderr: Text,
+    pub diagnostics: List<Diagnostic>,
+    pub dependency_diagnostics: List<crate::diagnostics::DependencyDiagnostic>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct Declaration {
     pub id: Text,
@@ -492,7 +525,222 @@ fn document_evidence(
     }))
 }
 
+fn display_path_for_uri(uri: &Url) -> String {
+    uri.to_file_path()
+        .ok()
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|| uri.to_string())
+}
+
+fn remap_span_file(
+    raw: &str,
+    default_path: &str,
+    uri_to_path: &verum_common::Map<Text, Text>,
+) -> verum_common::Text {
+    if raw.is_empty() {
+        return verum_common::Text::from(default_path);
+    }
+    if let Some(mapped) = uri_to_path.get_borrowed(raw) {
+        return mapped.clone();
+    }
+    if raw.starts_with("file://")
+        && let Ok(parsed) = Url::parse(raw)
+        && let Ok(path) = parsed.to_file_path()
+    {
+        return verum_common::Text::from(path.to_string_lossy().as_ref());
+    }
+    verum_common::Text::from(raw)
+}
+
+fn remap_diagnostic_for_render(
+    diag: &verum_diagnostics::Diagnostic,
+    default_path: &str,
+    uri_to_path: &verum_common::Map<Text, Text>,
+) -> verum_diagnostics::Diagnostic {
+    let mut builder = verum_diagnostics::DiagnosticBuilder::new(diag.severity())
+        .message(diag.message());
+    if let Some(code) = diag.code() {
+        builder = builder.code(code);
+    }
+    for label in diag.primary_labels() {
+        let mut span = label.span.clone();
+        span.file = remap_span_file(span.file.as_str(), default_path, uri_to_path);
+        builder = builder.span_label(span, label.message.clone());
+    }
+    for label in diag.secondary_labels() {
+        let mut span = label.span.clone();
+        span.file = remap_span_file(span.file.as_str(), default_path, uri_to_path);
+        builder = builder.secondary_span(span, label.message.clone());
+    }
+    for note in diag.notes() {
+        builder = builder.add_note(note.message.clone());
+    }
+    for help in diag.helps() {
+        builder = builder.help(help.message.clone());
+    }
+    for child in diag.children() {
+        builder = builder.child(remap_diagnostic_for_render(child, default_path, uri_to_path));
+    }
+    if let Some(url) = diag.doc_url() {
+        builder = builder.doc_url(url);
+    }
+    for fix in diag.suggested_fixes() {
+        builder = builder.suggested_fix(fix.clone());
+    }
+    builder.build()
+}
+
+fn render_check_stderr(uri: &Url, doc: &DocumentState) -> Text {
+    if doc.diagnostics.is_empty() {
+        return Text::new();
+    }
+    let primary_path = display_path_for_uri(uri);
+    let mut uri_to_path: verum_common::Map<Text, Text> = verum_common::Map::new();
+    uri_to_path.insert(Text::from(uri.as_str()), Text::from(primary_path.as_str()));
+    let mut emitter = verum_diagnostics::Emitter::new(verum_diagnostics::EmitterConfig::no_color());
+    emitter.set_source_snapshot(&primary_path, verum_common::Maybe::Some(doc.text.as_str()));
+    for source in doc.diagnostic_sources.values() {
+        let fs_path = display_path_for_uri(&source.uri);
+        uri_to_path.insert(Text::from(source.uri.as_str()), Text::from(fs_path.as_str()));
+        emitter.set_source_snapshot(&fs_path, verum_common::Maybe::Some(source.text.as_str()));
+    }
+    let mut rendered: Vec<u8> = Vec::new();
+    for diag in &doc.diagnostics {
+        let remapped = remap_diagnostic_for_render(diag, &primary_path, &uri_to_path);
+        let _ = emitter.emit(&remapped, &mut rendered);
+    }
+    Text::from(String::from_utf8_lossy(&rendered).into_owned())
+}
+
+impl CheckSnapshot {
+    fn from_document(uri: &Url, doc: &DocumentState, elapsed: std::time::Duration) -> Self {
+        let error_count = doc.diagnostics.iter().filter(|d| d.is_error()).count();
+        let warning_count = doc.diagnostics.iter().filter(|d| d.is_warning()).count();
+        let parsed = doc.module.is_some();
+        let ok = parsed && error_count == 0;
+        let elapsed_ms = elapsed.as_millis() as u64;
+        let display_path = display_path_for_uri(uri);
+        let stdout = if ok {
+            Text::from(format!(
+                "Checking {display_path}\n  ✓ checking {display_path} in {elapsed_ms}ms ({warning_count} warnings)\n"
+            ))
+        } else {
+            Text::new()
+        };
+        let stderr = render_check_stderr(uri, doc);
+        let (diagnostics, dependency_diagnostics) = project_diagnostics(
+            &doc.diagnostics,
+            &doc.text,
+            uri,
+            &doc.diagnostic_sources,
+        );
+        Self {
+            schema: "verum-check-snapshot/1",
+            uri: uri.clone(),
+            version: doc.version,
+            source_hash: hex::encode(Sha256::digest(doc.text.as_bytes())).into(),
+            source_mode: doc.source_mode,
+            parsed,
+            ok,
+            error_count,
+            warning_count,
+            elapsed_ms,
+            project_revision: doc.analysis_revision.clone(),
+            library_metadata: doc.library_metadata.clone(),
+            analysis_scope: analysis_scope(doc),
+            stdout,
+            stderr,
+            diagnostics,
+            dependency_diagnostics,
+        }
+    }
+}
+
+struct TransientDocumentRestoreGuard<'a> {
+    documents: &'a crate::document::DocumentStore,
+    uri: Option<Url>,
+    previous: Option<DocumentState>,
+}
+
+impl<'a> TransientDocumentRestoreGuard<'a> {
+    fn install(
+        documents: &'a crate::document::DocumentStore,
+        uri: Url,
+        transient: DocumentState,
+    ) -> Self {
+        let previous = documents.swap_document(uri.clone(), Some(transient));
+        Self {
+            documents,
+            uri: Some(uri),
+            previous,
+        }
+    }
+}
+
+impl Drop for TransientDocumentRestoreGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(uri) = self.uri.take() {
+            let _ = self.documents.swap_document(uri, self.previous.take());
+        }
+    }
+}
+
 impl Backend {
+    pub async fn handle_check_snapshot(
+        &self,
+        params: CheckSnapshotParams,
+    ) -> jsonrpc::Result<serde_json::Value> {
+        let _guard = self.project_gate.lock().await;
+        let started = std::time::Instant::now();
+        let uri = params.text_document.uri;
+        let requested_mode = params.source_mode.unwrap_or_default();
+
+        // Warm fast-path: reuse the already-open document buffer without
+        // re-parsing when no alternate source was supplied or the supplied
+        // text + mode already match the open buffer.
+        let use_warm_open = match &params.source {
+            None => true,
+            Some(src) => self
+                .documents
+                .with_document(&uri, |doc| doc.text == *src && doc.source_mode == requested_mode)
+                .unwrap_or(false),
+        };
+
+        if use_warm_open {
+            self.refresh_project_checked()?;
+            return self
+                .documents
+                .with_document(&uri, |doc| {
+                    if let Some(expected_version) = params.version
+                        && doc.version != expected_version
+                    {
+                        return Err(jsonrpc::Error::content_modified());
+                    }
+                    serde_json::to_value(CheckSnapshot::from_document(&uri, doc, started.elapsed()))
+                        .map_err(|_| jsonrpc::Error::internal_error())
+                })
+                .unwrap_or_else(|| Err(jsonrpc::Error::invalid_params("Document is not open")));
+        }
+
+        // Transient overlay path: check an unopened file or alternate draft
+        // (e.g. agent proposal) while guaranteeing the previous open buffer is
+        // restored on return, cancellation, or unwind.
+        let src = params.source.expect("transient branch requires source");
+        let file_id = self.documents.get_file_id(&uri);
+        let transient = DocumentState::with_source_mode(src, 1, file_id, requested_mode);
+        let _restore = TransientDocumentRestoreGuard::install(&self.documents, uri.clone(), transient);
+        self.refresh_project_checked()?;
+        let snapshot = self
+            .documents
+            .with_document(&uri, |doc| {
+                serde_json::to_value(CheckSnapshot::from_document(&uri, doc, started.elapsed()))
+                    .map_err(|_| jsonrpc::Error::internal_error())
+            })
+            .unwrap_or_else(|| Err(jsonrpc::Error::internal_error()));
+        drop(_restore);
+        snapshot
+    }
+
     pub async fn handle_document_evidence(
         &self,
         params: EvidenceParams,

@@ -108,8 +108,23 @@ impl Backend {
     }
 
     pub(crate) fn refresh_project(&self) {
+        let _ = self.refresh_project_checked();
+    }
+
+    /// Refresh project analysis while preserving the warm `ProjectContext`
+    /// cache and open-document diagnostics when a request is cancelled by its
+    /// `AnalysisControl` deadline or caller drop (T5585).
+    pub(crate) fn refresh_project_checked(
+        &self,
+    ) -> std::result::Result<(), tower_lsp::jsonrpc::Error> {
         let result = self.project.lock().refresh(&self.documents);
         if let Err(error) = result {
+            if error
+                .downcast_ref::<verum_types::TypeError>()
+                .is_some_and(|e| matches!(e, verum_types::TypeError::AnalysisCancelled))
+            {
+                return Err(tower_lsp::jsonrpc::Error::request_cancelled());
+            }
             self.project.lock().invalidate(&error.to_string());
             let uris = self
                 .documents
@@ -135,6 +150,7 @@ impl Backend {
                 });
             }
         }
+        Ok(())
     }
 
     /// Rebuild the dependency projection under the project gate. Return old
@@ -1822,6 +1838,7 @@ impl LanguageServer for Backend {
             ),
             ("lsp.validationMode", "validationMode"),
             ("lsp.verificationEngine", "verificationEngine"),
+            ("lsp.verificationTimeout", "verificationTimeout"),
             ("lsp.smtTimeout", "smtTimeout"),
             ("lsp.showCounterexamples", "showCounterexamples"),
             ("lsp.maxCounterexampleTraces", "maxCounterexampleTraces"),

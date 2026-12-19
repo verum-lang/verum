@@ -1,10 +1,10 @@
 import { EditorState, Compartment, StateEffect, StateField, RangeSet } from '@codemirror/state';
-import { EditorView, Decoration, type DecorationSet, gutter, GutterMarker, keymap, lineNumbers, highlightActiveLine, highlightActiveLineGutter, drawSelection, rectangularSelection, hoverTooltip, activateHover, closeHoverTooltips, hasHoverTooltips } from '@codemirror/view';
+import { EditorView, Decoration, WidgetType, type DecorationSet, gutter, GutterMarker, keymap, lineNumbers, highlightActiveLine, highlightActiveLineGutter, drawSelection, rectangularSelection, hoverTooltip, activateHover, closeHoverTooltips, hasHoverTooltips, showTooltip, type Tooltip } from '@codemirror/view';
 import { diagnosticCount, forEachDiagnostic, lintGutter, nextDiagnostic, previousDiagnostic, setDiagnostics, setDiagnosticsEffect } from '@codemirror/lint';
 import { defaultKeymap, history, historyKeymap, undo, redo, toggleComment, isolateHistory } from '@codemirror/commands';
 import { searchKeymap, highlightSelectionMatches, searchPanelOpen, closeSearchPanel, openSearchPanel, gotoLine, SearchQuery, getSearchQuery, setSearchQuery } from '@codemirror/search';
 import { autocompletion, completionKeymap, snippet, startCompletion } from '@codemirror/autocomplete';
-import { StreamLanguage, syntaxHighlighting, HighlightStyle, bracketMatching, indentOnInput } from '@codemirror/language';
+import { StreamLanguage, syntaxHighlighting, HighlightStyle, bracketMatching, indentOnInput, foldGutter, foldKeymap, foldService } from '@codemirror/language';
 import { tags } from '@lezer/highlight';
 import { translations } from './translations.ts';
 import { currentLocale, m, t } from './i18n.ts';
@@ -16,6 +16,104 @@ import type { CbgrGutterBadge } from './debug-view.ts';
 const setBreakpointsEffect = StateEffect.define<number[]>();
 const setDebugLineEffect = StateEffect.define<number | null>();
 const setCbgrBadgesEffect = StateEffect.define<CbgrGutterBadge[]>();
+const setInlayHintsEffect = StateEffect.define<InlayHintBadge[]>();
+const setSignatureTooltipEffect = StateEffect.define<Tooltip | null>();
+
+export type InlayHintBadge = {
+  offset: number;
+  label: string;
+  paddingLeft?: boolean;
+  paddingRight?: boolean;
+  tooltip?: string;
+};
+
+class InlayHintWidget extends WidgetType {
+  readonly hint: InlayHintBadge;
+  constructor(hint: InlayHintBadge) {
+    super();
+    this.hint = hint;
+  }
+  override eq(other: WidgetType): boolean {
+    return other instanceof InlayHintWidget
+      && other.hint.label === this.hint.label
+      && other.hint.tooltip === this.hint.tooltip
+      && other.hint.paddingLeft === this.hint.paddingLeft
+      && other.hint.paddingRight === this.hint.paddingRight;
+  }
+  override toDOM(): HTMLElement {
+    const span = document.createElement('span');
+    span.className = 'cm-inlay-hint';
+    if (this.hint.paddingLeft) span.style.marginLeft = '4px';
+    if (this.hint.paddingRight) span.style.marginRight = '4px';
+    span.textContent = this.hint.label;
+    if (this.hint.tooltip) span.title = this.hint.tooltip;
+    return span;
+  }
+}
+
+const inlayHintField = StateField.define<DecorationSet>({
+  create: () => Decoration.none,
+  update(decos, tr) {
+    let next = decos.map(tr.changes);
+    for (const effect of tr.effects) {
+      if (effect.is(setInlayHintsEffect)) {
+        const len = tr.state.doc.length;
+        const widgets = effect.value
+          .filter(h => Number.isInteger(h.offset) && h.offset >= 0 && h.offset <= len && h.label.length > 0)
+          .sort((a, b) => a.offset - b.offset)
+          .map(h => Decoration.widget({ widget: new InlayHintWidget(h), side: 1 }).range(h.offset));
+        next = Decoration.set(widgets, true);
+      }
+    }
+    return next;
+  },
+  provide: field => EditorView.decorations.from(field),
+});
+
+const signatureTooltipField = StateField.define<Tooltip | null>({
+  create: () => null,
+  update(current, tr) {
+    for (const effect of tr.effects) {
+      if (effect.is(setSignatureTooltipEffect)) return effect.value;
+    }
+    if (tr.docChanged) return null;
+    return current;
+  },
+  provide: field => showTooltip.from(field),
+});
+
+// Structural brace-block folding for Verum declarations (`fn`, `type`, `implement`, `proof`, `match`).
+const verumFoldService = foldService.of((state, lineStart, lineEnd) => {
+  const text = state.doc.sliceString(lineStart, lineEnd);
+  const openIdx = text.lastIndexOf('{');
+  if (openIdx === -1) return null;
+  if (text.indexOf('}', openIdx + 1) !== -1) return null;
+  const from = lineStart + openIdx + 1;
+  let depth = 1;
+  const maxPos = Math.min(state.doc.length, from + 32768);
+  const tail = state.doc.sliceString(from, maxPos);
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < tail.length; i++) {
+    const ch = tail[i];
+    if (inString) {
+      if (escaped) { escaped = false; continue; }
+      if (ch === '\\') { escaped = true; continue; }
+      if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') { inString = true; continue; }
+    if (ch === '{') depth++;
+    else if (ch === '}') {
+      depth--;
+      if (depth === 0) {
+        const to = from + i;
+        return to > lineEnd ? { from, to } : null;
+      }
+    }
+  }
+  return null;
+});
 
 class BreakpointMarker extends GutterMarker {
   override toDOM() {
@@ -303,8 +401,8 @@ export function makeEditor(parent: HTMLElement, source: string, onChange: (sourc
     markers: v => v.state.field(cbgrGutterField),
   });
   const stateFor = (source: string) => EditorState.create({ doc: source, extensions: [
-      breakpointField, cbgrGutterField, debugLineField, bpGutter, cbgrGutter,
-      lineNumbers(), lintGutter(), highlightActiveLineGutter(), history(), drawSelection(), rectangularSelection(),
+      breakpointField, cbgrGutterField, debugLineField, inlayHintField, signatureTooltipField, bpGutter, cbgrGutter,
+      lineNumbers(), foldGutter(), verumFoldService, lintGutter(), highlightActiveLineGutter(), history(), drawSelection(), rectangularSelection(),
       highlightActiveLine(), highlightSelectionMatches(), bracketMatching(), indentOnInput(), syntax.of(verumEnabled ? verum : []),
       autocompletion({ defaultKeymap: false, override: [async context => {
         const word = context.matchBefore(/[\p{L}_][\p{L}\p{N}_]*/u);
@@ -328,11 +426,15 @@ export function makeEditor(parent: HTMLElement, source: string, onChange: (sourc
         } catch { return null; }
       }] }),
       keymap.of([{ key: 'Escape', run: editor => {
+        if (editor.state.field(signatureTooltipField)) {
+          editor.dispatch({ effects: setSignatureTooltipEffect.of(null) });
+          return true;
+        }
         if (!hasHoverTooltips(editor.state) && !pendingHovers) return false;
         hoverGeneration++;
         editor.dispatch({ effects: closeHoverTooltips });
         return true;
-      } }, ...editingKeys]),
+      } }, ...foldKeymap, ...editingKeys]),
       languageHover,
       EditorState.tabSize.of(4),
       language.of(editorLanguage(verumEnabled)),
@@ -374,6 +476,43 @@ export function makeEditor(parent: HTMLElement, source: string, onChange: (sourc
     },
     setCbgrBadges(badges: CbgrGutterBadge[]) {
       view.dispatch({ effects: setCbgrBadgesEffect.of(badges) });
+    },
+    setInlayHints(hints: InlayHintBadge[]) {
+      view.dispatch({ effects: setInlayHintsEffect.of(hints) });
+    },
+    async refreshSignatureHelp() {
+      if (!hooks || !verumEnabled) return;
+      const revision = hooks.revision();
+      const head = view.state.selection.main.head;
+      try {
+        const reply = await languageRequest<{
+          signatures?: Array<{ label: string; documentation?: string | { value: string }; parameters?: Array<{ label: string | [number, number] }> }>;
+          activeSignature?: number;
+          activeParameter?: number;
+        } | null>(revision, 'textDocument/signatureHelp', positionAt(revision.source, head));
+        if (!sameRevision(revision, hooks.revision())) return;
+        const sigs = reply.result?.signatures;
+        if (!sigs || !sigs.length) {
+          view.dispatch({ effects: setSignatureTooltipEffect.of(null) });
+          return;
+        }
+        const active = sigs[reply.result?.activeSignature ?? 0] ?? sigs[0];
+        const tip: Tooltip = {
+          pos: head,
+          above: true,
+          create: () => {
+            const dom = document.createElement('div');
+            dom.className = 'cm-signature-tooltip';
+            const label = document.createElement('code');
+            label.textContent = active.label;
+            dom.append(label);
+            return { dom };
+          },
+        };
+        view.dispatch({ effects: setSignatureTooltipEffect.of(tip) });
+      } catch {
+        view.dispatch({ effects: setSignatureTooltipEffect.of(null) });
+      }
     },
     document(path: string) { verumEnabled = path.endsWith('.vr'); view.dispatch({ effects: [syntax.reconfigure(verumEnabled ? verum : []), language.reconfigure(editorLanguage(verumEnabled))] }); },
     definition,

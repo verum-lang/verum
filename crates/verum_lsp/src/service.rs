@@ -86,5 +86,9 @@ pub fn service_with_library(
             "verum/projectSnapshot",
             boxed_handler!(handle_project_snapshot, serde_json::Value),
         )
+        .custom_method(
+            "verum/checkSnapshot",
+            boxed_handler!(handle_check_snapshot, crate::project::CheckSnapshotParams),
+        )
         .finish()
 }

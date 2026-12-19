@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { diagnosticsAt, documentEditChanges, type Diagnostic } from '../src/language.ts';
+import { diagnosticsAt, documentEditChanges, workspaceEditChanges, type Diagnostic } from '../src/language.ts';
 
 const range = (line: number, start: number, end: number) => ({
   start: { line, character: start }, end: { line, character: end },
@@ -46,4 +46,20 @@ test('the diagnostic context follows the selection even for repeated messages an
   assert.deepEqual(diagnosticsAt(messages, range(1, 5, 5)), []);
   assert.deepEqual(diagnosticsAt(messages, { start: { line: 1, character: 2 }, end: { line: 2, character: 0 } }),
     messages.slice(0, 3));
+});
+
+test('workspaceEditChanges validates multi-file rename edits and rejects escapes', () => {
+  const valid = workspaceEditChanges('/project', {
+    changes: { [other]: [last], [local]: [first] },
+  });
+  assert.deepEqual(valid, [
+    { path: 'other.vr', edits: [last] },
+    { path: 'src/счёт 1.vr', edits: [first] },
+  ]);
+  assert.equal(workspaceEditChanges('/project', {
+    changes: { [local]: [first], 'file:///outside/x.vr': [last] },
+  }), null);
+  assert.equal(workspaceEditChanges('/project', {
+    changes: { [local + '?v=2']: [first] },
+  }), null);
 });

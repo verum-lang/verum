@@ -14,7 +14,8 @@
 //!
 //! 100% solver-agnostic: third-party SMT engine names never appear anywhere.
 
-use crate::verify_gate::{GateFinding, GateSeverity, verify_proposal};
+use crate::verify_gate::{GateFinding, GateSeverity, impl_owner_label, verify_parsed_module};
+use verum_common::Map;
 use serde::Serialize;
 use verum_ast::{
     FileId, ItemKind, Module,
@@ -175,13 +176,24 @@ fn collect_function_refs(
             break;
         }
         match &param.kind {
-            FunctionParamKind::Regular { ty, .. } => {
+            FunctionParamKind::Regular { pattern, ty, .. } => {
+                let param_name = extract_param_ident_name(pattern);
+                let param_escapes = param_name.as_deref().is_some_and(|name| {
+                    func.body
+                        .as_ref()
+                        .is_some_and(|body| param_escapes_function_body(body, name))
+                });
                 let (promotable, reason) = if func.is_async {
                     (false, "Async function parameter crosses suspension boundary")
                 } else if returns_reference {
                     (false, "Function returns a reference — borrow may escape to caller")
                 } else if body_escapes {
                     (false, "Function spawns tasks or captures closures — conservative Tier 0")
+                } else if param_escapes {
+                    (
+                        false,
+                        "Reference parameter is stored or passed to another call — verify escape safety before promotion",
+                    )
                 } else {
                     (
                         true,
@@ -390,7 +402,7 @@ fn push_sigil_entry(
         (_, true) => "&unsafe mut",
     };
     let (tier_label, deref_cost_ns) = match tier {
-        0 => ("Tier 0 · CBGR (~15ns)", 15),
+        0 => ("Tier 0 · CBGR (1.2–1.7ns, ≤15ns target)", 15),
         1 => ("Tier 1 · Checked (0ns)", 0),
         _ => ("Tier 2 · Unsafe (0ns)", 0),
     };
@@ -492,6 +504,131 @@ fn expr_has_escape_hazard(expr: &Expr, depth: usize) -> bool {
     }
 }
 
+fn extract_param_ident_name(pattern: &verum_ast::pattern::Pattern) -> Option<Text> {
+    match &pattern.kind {
+        verum_ast::pattern::PatternKind::Ident { name, .. } => Some(name.name.clone()),
+        _ => None,
+    }
+}
+
+fn expr_mentions_ident(expr: &Expr, target: &str, depth: usize) -> bool {
+    if depth >= 32 {
+        return true;
+    }
+    match &expr.kind {
+        ExprKind::Path(path) => path
+            .segments
+            .last()
+            .is_some_and(|seg| matches!(seg, verum_ast::ty::PathSegment::Name(id) if id.name.as_str() == target)),
+        ExprKind::Unary { expr: inner, .. } => expr_mentions_ident(inner, target, depth + 1),
+        ExprKind::Binary { left, right, .. } => {
+            expr_mentions_ident(left, target, depth + 1)
+                || expr_mentions_ident(right, target, depth + 1)
+        }
+        ExprKind::Field { expr: inner, .. } => expr_mentions_ident(inner, target, depth + 1),
+        ExprKind::Tuple(elems) => elems.iter().any(|e| expr_mentions_ident(e, target, depth + 1)),
+        ExprKind::Array(verum_ast::expr::ArrayExpr::List(elems)) => {
+            elems.iter().any(|e| expr_mentions_ident(e, target, depth + 1))
+        }
+        ExprKind::Record { fields, .. } => fields
+            .iter()
+            .any(|f| f.value.as_ref().is_some_and(|v| expr_mentions_ident(v, target, depth + 1))),
+        _ => false,
+    }
+}
+
+fn param_escapes_function_body(body: &verum_ast::decl::FunctionBody, param: &str) -> bool {
+    match body {
+        verum_ast::decl::FunctionBody::Expr(expr) => expr_escapes_param(expr, param, 0),
+        verum_ast::decl::FunctionBody::Block(block) => {
+            block.stmts.iter().any(|s| match &s.kind {
+                StmtKind::Expr { expr, .. } => expr_escapes_param(expr, param, 0),
+                StmtKind::Let { value, .. } => {
+                    value.as_ref().is_some_and(|e| expr_escapes_param(e, param, 0))
+                }
+                _ => false,
+            }) || block
+                .expr
+                .as_ref()
+                .is_some_and(|e| expr_escapes_param(e, param, 0))
+        }
+    }
+}
+
+fn expr_escapes_param(expr: &Expr, param: &str, depth: usize) -> bool {
+    if depth >= 32 {
+        return true;
+    }
+    match &expr.kind {
+        // Storing `param` via assignment (`container[i] = param`, `slot.f = param`, `*dst = param`)
+        ExprKind::Binary {
+            op: verum_ast::expr::BinOp::Assign,
+            right,
+            ..
+        } => expr_mentions_ident(right, param, depth + 1) || expr_escapes_param(right, param, depth + 1),
+        // Passing `param` as an argument to another function or method (`out.push(x)`, `store(x)`)
+        ExprKind::Call { args, .. } => args
+            .iter()
+            .any(|a| expr_mentions_ident(a, param, depth + 1) || expr_escapes_param(a, param, depth + 1)),
+        ExprKind::MethodCall { receiver, args, .. } => {
+            expr_escapes_param(receiver, param, depth + 1)
+                || args.iter().any(|a| {
+                    expr_mentions_ident(a, param, depth + 1) || expr_escapes_param(a, param, depth + 1)
+                })
+        }
+        ExprKind::Record { fields, .. } => fields.iter().any(|f| {
+            f.value.as_ref().is_some_and(|v| {
+                expr_mentions_ident(v, param, depth + 1) || expr_escapes_param(v, param, depth + 1)
+            })
+        }),
+        ExprKind::Block(block) => {
+            block.stmts.iter().any(|s| match &s.kind {
+                StmtKind::Expr { expr, .. } => expr_escapes_param(expr, param, depth + 1),
+                StmtKind::Let { value, .. } => value
+                    .as_ref()
+                    .is_some_and(|e| expr_escapes_param(e, param, depth + 1)),
+                _ => false,
+            }) || block
+                .expr
+                .as_ref()
+                .is_some_and(|e| expr_escapes_param(e, param, depth + 1))
+        }
+        ExprKind::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            then_branch.stmts.iter().any(|s| match &s.kind {
+                StmtKind::Expr { expr, .. } => expr_escapes_param(expr, param, depth + 1),
+                StmtKind::Let { value, .. } => value
+                    .as_ref()
+                    .is_some_and(|e| expr_escapes_param(e, param, depth + 1)),
+                _ => false,
+            }) || then_branch
+                .expr
+                .as_ref()
+                .is_some_and(|e| expr_escapes_param(e, param, depth + 1))
+                || else_branch
+                    .as_ref()
+                    .is_some_and(|e| expr_escapes_param(e, param, depth + 1))
+        }
+        ExprKind::Loop { body, .. } | ExprKind::While { body, .. } | ExprKind::For { body, .. } => {
+            body.stmts.iter().any(|s| match &s.kind {
+                StmtKind::Expr { expr, .. } => expr_escapes_param(expr, param, depth + 1),
+                StmtKind::Let { value, .. } => value
+                    .as_ref()
+                    .is_some_and(|e| expr_escapes_param(e, param, depth + 1)),
+                _ => false,
+            }) || body
+                .expr
+                .as_ref()
+                .is_some_and(|e| expr_escapes_param(e, param, depth + 1))
+        }
+        ExprKind::Return(Some(inner)) => expr_escapes_param(inner, param, depth + 1),
+        _ => false,
+    }
+}
+
 // ============================================================================
 // Live Proof Infoview (100% Solver-Agnostic)
 // ============================================================================
@@ -516,6 +653,8 @@ pub struct ProofItemView {
     pub honesty_status: &'static str,
     pub findings: List<GateFinding>,
     pub proof_profile: Option<&'static str>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_status: Option<&'static str>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -537,6 +676,17 @@ pub struct ProofInfoviewReport {
 }
 
 pub fn proof_infoview(source: &str, cursor_line: Option<u32>) -> ProofInfoviewReport {
+    proof_infoview_with_receipts(source, cursor_line, &Map::new())
+}
+
+/// Build the Proof Infoview report in a single parse pass, joining any
+/// retained proof receipt statuses (`declaration -> "verified"|"rejected"|"inconclusive"`)
+/// for the exact `source_hash` (T5592).
+pub fn proof_infoview_with_receipts(
+    source: &str,
+    cursor_line: Option<u32>,
+    receipt_statuses: &Map<Text, &'static str>,
+) -> ProofInfoviewReport {
     let parser = VerumParser::new();
     let Ok(module) = parser.parse_module_str(source, FileId::new(1)) else {
         return ProofInfoviewReport {
@@ -548,105 +698,22 @@ pub fn proof_infoview(source: &str, cursor_line: Option<u32>) -> ProofInfoviewRe
     };
 
     let line_starts = compute_line_starts(source);
-    let verdict = verify_proposal(None, source);
+    let verdict = verify_parsed_module(&module);
 
     let mut items = List::<ProofItemView>::new();
     let mut summary = ProofInfoviewSummary::default();
 
-    for item in &module.items {
-        if items.len() >= MAX_ITEMS {
-            break;
-        }
-        match &item.kind {
-            ItemKind::Theorem(th) => {
-                summary.theorems += 1;
-                items.push(build_theorem_view(
-                    th,
-                    "theorem",
-                    source,
-                    &line_starts,
-                    cursor_line,
-                    &verdict.findings,
-                ));
-            }
-            ItemKind::Lemma(th) => {
-                summary.theorems += 1;
-                items.push(build_theorem_view(
-                    th,
-                    "lemma",
-                    source,
-                    &line_starts,
-                    cursor_line,
-                    &verdict.findings,
-                ));
-            }
-            ItemKind::Corollary(th) => {
-                summary.theorems += 1;
-                items.push(build_theorem_view(
-                    th,
-                    "corollary",
-                    source,
-                    &line_starts,
-                    cursor_line,
-                    &verdict.findings,
-                ));
-            }
-            ItemKind::Axiom(ax) => {
-                summary.axioms += 1;
-                let (line, _) = offset_to_line_col(&line_starts, ax.span.start as usize);
-                let (end_line, _) = offset_to_line_col(&line_starts, ax.span.end as usize);
-                let mut obligations = List::new();
-                obligations.push(ProofObligation {
-                    kind: "axiom",
-                    line,
-                    text: snippet_for_span(source, ax.proposition.span.start, ax.proposition.span.end),
-                });
-                let findings = findings_for_symbol(&verdict.findings, ax.name.name.as_str());
-                let honesty_status = honesty_status_for(&findings);
-                items.push(ProofItemView {
-                    name: ax.name.name.clone(),
-                    kind: "axiom",
-                    line,
-                    end_line,
-                    active: cursor_line.is_some_and(|c| c >= line && c <= end_line),
-                    verify_mode: Text::from("assumed"),
-                    proof_mode: None,
-                    obligations,
-                    honesty_status,
-                    findings,
-                    proof_profile: None,
-                });
-            }
-            ItemKind::Function(func) => {
-                if let Some(view) =
-                    build_contract_fn_view(func, source, &line_starts, cursor_line, &verdict.findings)
-                {
-                    summary.contract_fns += 1;
-                    items.push(view);
-                }
-            }
-            ItemKind::Impl(imp) => {
-                for sub in &imp.items {
-                    if items.len() >= MAX_ITEMS {
-                        break;
-                    }
-                    if let ImplItemKind::Function(func) = &sub.kind
-                        && let Some(view) = build_contract_fn_view(
-                            func,
-                            source,
-                            &line_starts,
-                            cursor_line,
-                            &verdict.findings,
-                        )
-                    {
-                        summary.contract_fns += 1;
-                        items.push(view);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
+    collect_proof_items(
+        &module.items,
+        "",
+        source,
+        &line_starts,
+        cursor_line,
+        &verdict.findings,
+        receipt_statuses,
+        &mut items,
+        &mut summary,
+    );
 
     for item in &items {
         summary.total_obligations += item.obligations.len();
@@ -666,6 +733,158 @@ pub fn proof_infoview(source: &str, cursor_line: Option<u32>) -> ProofInfoviewRe
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn collect_proof_items(
+    ast_items: &[verum_ast::Item],
+    prefix: &str,
+    source: &str,
+    line_starts: &[usize],
+    cursor_line: Option<u32>,
+    all_findings: &List<GateFinding>,
+    receipt_statuses: &Map<Text, &'static str>,
+    items: &mut List<ProofItemView>,
+    summary: &mut ProofInfoviewSummary,
+) {
+    for item in ast_items {
+        if items.len() >= MAX_ITEMS {
+            break;
+        }
+        match &item.kind {
+            ItemKind::Theorem(th) => {
+                summary.theorems += 1;
+                items.push(build_theorem_view(
+                    th,
+                    "theorem",
+                    source,
+                    line_starts,
+                    cursor_line,
+                    all_findings,
+                    receipt_statuses,
+                ));
+            }
+            ItemKind::Lemma(th) => {
+                summary.theorems += 1;
+                items.push(build_theorem_view(
+                    th,
+                    "lemma",
+                    source,
+                    line_starts,
+                    cursor_line,
+                    all_findings,
+                    receipt_statuses,
+                ));
+            }
+            ItemKind::Corollary(th) => {
+                summary.theorems += 1;
+                items.push(build_theorem_view(
+                    th,
+                    "corollary",
+                    source,
+                    line_starts,
+                    cursor_line,
+                    all_findings,
+                    receipt_statuses,
+                ));
+            }
+            ItemKind::Axiom(ax) => {
+                summary.axioms += 1;
+                let (line, _) = offset_to_line_col(line_starts, ax.span.start as usize);
+                let (end_line, _) = offset_to_line_col(line_starts, ax.span.end as usize);
+                let mut obligations = List::new();
+                obligations.push(ProofObligation {
+                    kind: "axiom",
+                    line,
+                    text: snippet_for_span(source, ax.proposition.span.start, ax.proposition.span.end),
+                });
+                let findings = findings_for_symbol(all_findings, ax.name.name.as_str());
+                let honesty_status = honesty_status_for(&findings);
+                items.push(ProofItemView {
+                    name: ax.name.name.clone(),
+                    kind: "axiom",
+                    line,
+                    end_line,
+                    active: cursor_line.is_some_and(|c| c >= line && c <= end_line),
+                    verify_mode: Text::from("assumed"),
+                    proof_mode: None,
+                    obligations,
+                    honesty_status,
+                    findings,
+                    proof_profile: None,
+                    verification_status: None,
+                });
+            }
+            ItemKind::Function(func) => {
+                let symbol = if prefix.is_empty() {
+                    func.name.name.clone()
+                } else {
+                    Text::from(format!("{prefix}.{}", func.name.as_str()))
+                };
+                if let Some(view) = build_contract_fn_view(
+                    func,
+                    symbol,
+                    source,
+                    line_starts,
+                    cursor_line,
+                    all_findings,
+                    receipt_statuses,
+                ) {
+                    summary.contract_fns += 1;
+                    items.push(view);
+                }
+            }
+            ItemKind::Impl(imp) => {
+                let base = impl_owner_label(imp);
+                let owner = if prefix.is_empty() {
+                    base.to_string()
+                } else {
+                    format!("{prefix}.{base}")
+                };
+                for sub in &imp.items {
+                    if items.len() >= MAX_ITEMS {
+                        break;
+                    }
+                    if let ImplItemKind::Function(func) = &sub.kind {
+                        let symbol = Text::from(format!("{owner}.{}", func.name.as_str()));
+                        if let Some(view) = build_contract_fn_view(
+                            func,
+                            symbol,
+                            source,
+                            line_starts,
+                            cursor_line,
+                            all_findings,
+                            receipt_statuses,
+                        ) {
+                            summary.contract_fns += 1;
+                            items.push(view);
+                        }
+                    }
+                }
+            }
+            ItemKind::Module(sub) => {
+                if let Some(sub_items) = sub.items.as_ref() {
+                    let sub_prefix = if prefix.is_empty() {
+                        sub.name.as_str().to_owned()
+                    } else {
+                        format!("{prefix}.{}", sub.name.as_str())
+                    };
+                    collect_proof_items(
+                        sub_items,
+                        &sub_prefix,
+                        source,
+                        line_starts,
+                        cursor_line,
+                        all_findings,
+                        receipt_statuses,
+                        items,
+                        summary,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn build_theorem_view(
     th: &TheoremDecl,
     kind: &'static str,
@@ -673,6 +892,7 @@ fn build_theorem_view(
     line_starts: &[usize],
     cursor_line: Option<u32>,
     all_findings: &List<GateFinding>,
+    receipt_statuses: &Map<Text, &'static str>,
 ) -> ProofItemView {
     let (line, _) = offset_to_line_col(line_starts, th.span.start as usize);
     let (end_line, _) = offset_to_line_col(line_starts, th.span.end as usize);
@@ -713,6 +933,10 @@ fn build_theorem_view(
     let findings = findings_for_symbol(all_findings, th.name.name.as_str());
     let honesty_status = honesty_status_for(&findings);
     let verify_mode = extract_verify_mode(&th.attributes);
+    let verification_status = receipt_statuses
+        .get(&th.name.name)
+        .copied()
+        .or(Some("unchecked"));
 
     ProofItemView {
         name: th.name.name.clone(),
@@ -726,6 +950,7 @@ fn build_theorem_view(
         honesty_status,
         findings,
         proof_profile: Some("verum-source-pi-id/1"),
+        verification_status,
     }
 }
 
@@ -756,10 +981,12 @@ fn collect_proof_step(
 
 fn build_contract_fn_view(
     func: &FunctionDecl,
+    symbol: Text,
     source: &str,
     line_starts: &[usize],
     cursor_line: Option<u32>,
     all_findings: &List<GateFinding>,
+    receipt_statuses: &Map<Text, &'static str>,
 ) -> Option<ProofItemView> {
     let mut obligations = List::<ProofObligation>::new();
     for req in &func.requires {
@@ -785,12 +1012,19 @@ fn build_contract_fn_view(
 
     let (line, _) = offset_to_line_col(line_starts, func.span.start as usize);
     let (end_line, _) = offset_to_line_col(line_starts, func.span.end as usize);
-    let findings = findings_for_symbol(all_findings, func.name.name.as_str());
+    let findings = findings_for_symbol(all_findings, symbol.as_str());
     let honesty_status = honesty_status_for(&findings);
     let has_ensures = !func.ensures.is_empty();
+    let verification_status = has_ensures.then(|| {
+        receipt_statuses
+            .get(&symbol)
+            .or_else(|| receipt_statuses.get(&func.name.name))
+            .copied()
+            .unwrap_or("unchecked")
+    });
 
     Some(ProofItemView {
-        name: func.name.name.clone(),
+        name: symbol,
         kind: "contract_fn",
         line,
         end_line,
@@ -801,6 +1035,7 @@ fn build_contract_fn_view(
         honesty_status,
         findings,
         proof_profile: has_ensures.then_some("verum-source-finite/1"),
+        verification_status,
     })
 }
 

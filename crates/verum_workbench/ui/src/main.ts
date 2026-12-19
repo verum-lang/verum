@@ -14,7 +14,7 @@ import { ProofTargets, declarationProfile, type ProofProfile } from './proof-tar
 import { sourceHash as sha256, sourceRevision } from './source';
 import { runtimeView } from './runtime-view';
 import { executionPreviewView, operationLabel, permissionLabel, type ExecutionPreview } from './execution-view';
-import { makeEditor, type EditorSnapshot } from './editor';
+import { makeEditor, type EditorSnapshot, type InlayHintBadge } from './editor';
 import { StudioEventStream, type StudioPushEvent } from './events';
 import { TabManager } from './tabs';
 import { computeLineDiff, renderUnifiedDiff } from './diff';
@@ -40,7 +40,7 @@ import { moduleNeighborhood, importDependencyPath, type ProjectAnalysis, type Im
 import { topologyCoverage } from './topology-coverage';
 import { fileName, parentPath, type GitChange } from './project-tree';
 import type { Pane } from './layout';
-import { analysisScopeLabel, languageRequest, positionAt, sameRevision, type DocumentRevision, type Analysis, type ArchitectureAnnotation, type SourceLocation, type Range } from './language';
+import { analysisScopeLabel, languageRequest, offsetAt, positionAt, sameRevision, type DocumentRevision, type Analysis, type ArchitectureAnnotation, type SourceLocation, type Range } from './language';
 import { initializeLanguage, setLocale, currentLocale, m, t, setText, setAttribute, type Content, type Locale } from './i18n';
 import { api, initialToken, invalidateSession, isConnected, connectSession, onSessionChange, openEventStream } from './api';
 import { SessionAccessError, SessionChangedError } from './session';
@@ -135,6 +135,13 @@ const editor = makeEditor($('editor'), STARTER, (source, mapPosition) => {
   cursorLine = line;
   setText($('cursor-position'), m('Ln {line}, Col {column}', { line, column }));
   if (!$('inspect-panel').hidden) scheduleInspectRefresh(180);
+  if (isConnected() && currentPath.endsWith('.vr')) {
+    const head = editor.selection().head;
+    const prev = head > 0 ? editor.source().charAt(head - 1) : '';
+    if (prev === '(' || prev === ',') {
+      void editor.refreshSignatureHelp();
+    }
+  }
 });
 const panels = installPanels(() => editor.view.requestMeasure());
 explorer = installExplorer({ open: async path => { await openFile(path); }, review: reviewChanges, failure: fail, listed: (root, entries, directory) => {
@@ -879,6 +886,7 @@ function scheduleAnalysis() {
   $('analysis-scope').replaceChildren();
   if (!currentPath.endsWith('.vr')) {
     analysisPending = false;
+    editor.setInlayHints([]);
     setText($('language-status'), m('Plain text · no Verum analysis'));
     updateFindingCount('0');
     $('diagnostics-list').replaceChildren(node('p', 'muted', m('Plain text · no Verum analysis')));
@@ -904,6 +912,7 @@ async function analyzeSource() {
         next.project_revision !== currentAnalysis.project_revision ||
         next.source_hash !== currentAnalysis.source_hash || next.analysis_scope !== currentAnalysis.analysis_scope ||
         next.library_metadata?.sha256 !== currentAnalysis.library_metadata?.sha256) renderAnalysis(next);
+    void refreshInlayHints(revision, generation);
   } catch (error) {
     if (generation === analysisGeneration && sameRevision(revision, languageRevision())) {
       currentAnalysis = null; moduleFilters.invalidate(); editor.clearDiagnostics();
@@ -916,6 +925,40 @@ async function analyzeSource() {
       setText($('proof-target-status'), message);
     }
   } finally { analysisBusy = false; if (analysisPending) analysisTimer = window.setTimeout(analyzeSource, 100); }
+}
+async function refreshInlayHints(revision: DocumentRevision, generation: number) {
+  if (!isConnected() || !revision.path.endsWith('.vr')) return;
+  const lineCount = revision.source.split('\n').length;
+  try {
+    const reply = await languageRequest<Array<{
+      position: { line: number; character: number };
+      label: string | Array<{ value: string }>;
+      paddingLeft?: boolean;
+      paddingRight?: boolean;
+      tooltip?: string | { value: string };
+    }> | null>(revision, 'textDocument/inlayHint', {
+      range: { start: { line: 0, character: 0 }, end: { line: Math.max(0, lineCount), character: 0 } },
+    });
+    if (generation !== analysisGeneration || !sameRevision(revision, languageRevision())) return;
+    const raw = Array.isArray(reply.result) ? reply.result : [];
+    const badges: InlayHintBadge[] = [];
+    for (const item of raw.slice(0, 256)) {
+      const offset = offsetAt(revision.source, item.position);
+      if (offset === null) continue;
+      const label = typeof item.label === 'string'
+        ? item.label
+        : Array.isArray(item.label)
+          ? item.label.map(part => part.value).join('')
+          : '';
+      const tooltip = typeof item.tooltip === 'string' ? item.tooltip : item.tooltip?.value;
+      if (label) {
+        badges.push({ offset, label, paddingLeft: item.paddingLeft, paddingRight: item.paddingRight, tooltip });
+      }
+    }
+    editor.setInlayHints(badges);
+  } catch {
+    // Inlay hints are best-effort; never interrupt active diagnostics.
+  }
 }
 type EvidencePacket = {
   schema: string; path: string;
@@ -1918,6 +1961,8 @@ async function showApproval(c: Conversation, reviewId: string, method: string, p
   } else {
     content.append(node('p', '', kind === 'unsupported' ? m('This request is outside the Verum tool boundary. Decline it to let the agent continue.') : `${String(params.tool || method)}${typeof args.path === 'string' ? ` · ${args.path}` : ''}`));
   }
+  let gateBlocked = false;
+  let gateOverride = false;
   if (kind === 'source') {
     let beforeText = '';
     let before: Content = m('(A new file is proposed; the server will check that it does not already exist.)');
@@ -1935,7 +1980,15 @@ async function showApproval(c: Conversation, reviewId: string, method: string, p
           before: args.expected_hash === null ? undefined : beforeText,
         });
         content.append(renderVerdictCard(verdict));
-      } catch { /* fallback to diff view */ }
+        const newTypeErrors = verdict.type_check
+          ? !verdict.type_check.ok && verdict.type_check.errors_after > verdict.type_check.errors_before
+          : false;
+        if (verdict.verdict === 'block' || newTypeErrors) {
+          gateBlocked = true;
+        }
+      } catch (error) {
+        content.append(node('p', 'preview-error', m('Verification gate unavailable: {error}', { error: errorText(error) })));
+      }
       const diff = computeLineDiff(beforeText, args.source);
       content.append(node('span', 'approval-source-label', m('Unified diff (+{added} / −{removed})', { added: diff.added, removed: diff.removed })));
       content.append(renderUnifiedDiff(diff, document));
@@ -2006,6 +2059,18 @@ async function showApproval(c: Conversation, reviewId: string, method: string, p
     } catch (error) { status.append(node('p', '', m('Refresh unavailable: {error}', { error: errorText(error) }))); }
   }
   const approve = button(kind === 'source' ? m('Accept edit') : kind === 'read' ? readAction : kind === 'handoff' ? m('Send to inbox') : m('Approve operation'), () => respond(true), 'button primary');
+  if (gateBlocked) {
+    approve.disabled = true;
+    const overrideWrap = node('label', 'verify-gate-override');
+    const checkbox = document.createElement('input');
+    checkbox.type = 'checkbox';
+    checkbox.addEventListener('change', () => {
+      gateOverride = checkbox.checked;
+      approve.disabled = !gateOverride;
+    });
+    overrideWrap.append(checkbox, node('span', '', m('Override verification gate and accept anyway')));
+    content.append(overrideWrap);
+  }
   actions.append(button(m('Decline'), () => respond(false)));
   if (reviewAvailable) actions.append(approve);
   if (!current()) return;
@@ -2351,10 +2416,18 @@ async function commitStagedChanges() {
   await refreshFiles();
   announce(m('Committed staged changes.'));
 }
+type ProposalTypeCheckDelta = {
+  ok: boolean;
+  errors_before: number;
+  errors_after: number;
+  elapsed_ms: number;
+  new_diagnostics: Array<{ line: number; column: number; code: string | null; message: string }>;
+};
 type ProposalVerdict = {
   verdict: 'pass' | 'warn' | 'block';
   findings: Array<{ code: string; severity: 'block' | 'warn'; symbol: string; message: string; detail: string }>;
   summary: { declarations_before: number; declarations_after: number; contracts_before: number; contracts_after: number; theorems_before: number; theorems_after: number; parse_errors: number };
+  type_check?: ProposalTypeCheckDelta;
 };
 function renderVerdictCard(verdict: ProposalVerdict): HTMLElement {
   const card = node('div', `verify-gate verify-gate-${verdict.verdict}`);
@@ -2370,6 +2443,19 @@ function renderVerdictCard(verdict: ProposalVerdict): HTMLElement {
     tbefore: verdict.summary.theorems_before,
     tafter: verdict.summary.theorems_after,
   })));
+  if (verdict.type_check) {
+    const tc = verdict.type_check;
+    const delta = Math.max(0, tc.errors_after - tc.errors_before);
+    card.append(node('p', tc.ok ? 'muted' : 'preview-error', tc.ok
+      ? m('Type check: PASS ({ms} ms)', { ms: tc.elapsed_ms })
+      : m('Type check: {errors} error(s) ({delta} new, {ms} ms)', { errors: tc.errors_after, delta, ms: tc.elapsed_ms })));
+    for (const d of tc.new_diagnostics.slice(0, 8)) {
+      const row = node('div', 'verify-gate-finding');
+      const code = d.code ? `[${d.code}] ` : '';
+      row.textContent = `Ln ${d.line}:${d.column} ${code}${d.message}`;
+      card.append(row);
+    }
+  }
   if (verdict.findings.length === 0) {
     card.append(node('p', 'muted', m('No anti-reward-hacking violations found.')));
   } else {
@@ -2629,6 +2715,14 @@ async function refreshInspectPanels() {
   const seq = ++inspectRequestSeq;
   const revision = documentRevision();
   const source = editor.source();
+  const panelVisible = !$('inspect-panel').hidden;
+  if (!panelVisible) {
+    const cbgr = await api<CbgrHeatmapReport>('inspect.cbgr_heatmap', { path: revision.path, source });
+    if (seq !== inspectRequestSeq || !sameDocumentRevision(revision, documentRevision())) return;
+    latestCbgrReport = cbgr;
+    editor.setCbgrBadges(buildCbgrGutterBadges(cbgr));
+    return;
+  }
   const [cbgr, proof] = await Promise.all([
     api<CbgrHeatmapReport>('inspect.cbgr_heatmap', { path: revision.path, source }),
     api<ProofInfoviewReport>('inspect.proof_infoview', { path: revision.path, source, line: cursorLine }),
@@ -2702,6 +2796,20 @@ function renderInspectPanels(proof: ProofInfoviewReport, cbgr: CbgrHeatmapReport
       modeBadge.className = 'badge';
       modeBadge.textContent = item.proof_mode ? `${item.verify_mode} · ${item.proof_mode}` : item.verify_mode;
       head.append(titleBtn, honesty, modeBadge);
+      if (item.verification_status) {
+        const vBadge = document.createElement('span');
+        vBadge.className = `honesty-pill ${item.verification_status === 'verified' ? 'sound' : item.verification_status === 'rejected' ? 'blocked' : 'warn'}`;
+        vBadge.textContent = t(
+          item.verification_status === 'verified'
+            ? m('Verified')
+            : item.verification_status === 'rejected'
+              ? m('Rejected')
+              : item.verification_status === 'inconclusive'
+                ? m('Inconclusive')
+                : m('Unchecked'),
+        );
+        head.append(vBadge);
+      }
       if (item.proof_profile) {
         const proveBtn = document.createElement('button');
         proveBtn.type = 'button';
@@ -2714,6 +2822,26 @@ function renderInspectPanels(proof: ProofInfoviewReport, cbgr: CbgrHeatmapReport
           void startOperation('proof').catch(fail);
         });
         head.append(proveBtn);
+      }
+      if (item.obligations.length > 0) {
+        const valBtn = document.createElement('button');
+        valBtn.type = 'button';
+        valBtn.className = 'quiet-button';
+        valBtn.textContent = t(m('Validate refinement'));
+        valBtn.addEventListener('click', () => {
+          const rev = languageRevision();
+          const line = Math.max(0, item.line - 1);
+          void languageRequest<{ status?: string; valid?: boolean; message?: string }>(
+            rev,
+            'verum/validateRefinement',
+            { uri: rev.path, position: { line, character: 0 } },
+          ).then(reply => {
+            const res = reply.result;
+            const status = res?.status ?? (res?.valid === true ? 'valid' : res?.valid === false ? 'invalid' : 'checked');
+            notice(m('Refinement validated at line {line}: {status}', { line: item.line, status }));
+          }).catch(fail);
+        });
+        head.append(valBtn);
       }
       card.append(head);
       for (const ob of item.obligations) {
