@@ -746,6 +746,7 @@ impl VbcLinker {
         out.id = remap.map_type_id(src.id)?;
         out.name = remap.map_string_lenient(src.name);
         out.origin_module = src.origin_module.map(|owner| remap.map_string(owner)).transpose()?;
+        out.alias_target_name = src.alias_target_name.map(|id| remap.map_string_lenient(id));
         // type_params: each carries name (StringId), id (TypeParamId
         // — function-local, not remapped), bounds (ProtocolId), default
         // (TypeRef).
@@ -760,6 +761,9 @@ impl VbcLinker {
         }
         for field in out.fields.iter_mut() {
             field.name = remap.map_string_lenient(field.name);
+            field.type_name = remap.map_string_lenient(field.type_name);
+            field.refinement_src = remap.map_string_lenient(field.refinement_src);
+            field.refinement_binding = remap.map_string_lenient(field.refinement_binding);
             field.declared_visibility = field.declared_visibility.and_then(|policy| {
                 policy.remap_scope(|scope| remap.string.get(&scope.0).copied())
             });
@@ -770,6 +774,9 @@ impl VbcLinker {
             variant.name = remap.map_string_lenient(variant.name);
             for vf in variant.fields.iter_mut() {
                 vf.name = remap.map_string_lenient(vf.name);
+                vf.type_name = remap.map_string_lenient(vf.type_name);
+                vf.refinement_src = remap.map_string_lenient(vf.refinement_src);
+                vf.refinement_binding = remap.map_string_lenient(vf.refinement_binding);
                 vf.declared_visibility = vf.declared_visibility.and_then(|policy| {
                     policy.remap_scope(|scope| remap.string.get(&scope.0).copied())
                 });
@@ -948,12 +955,16 @@ impl VbcLinker {
     ) -> Result<FunctionDescriptor, LinkError> {
         let mut out = src.clone();
         // The linker has not published a receipt relocation map. Never carry
-        // old semantic IDs/anchors as evidence for a rewritten body.
+        // old semantic IDs/anchors or pre-link unremapped instructions as
+        // evidence for a rewritten body (T5594).
         out.value_uses = None;
+        out.instructions = None;
 
         out.id = remap.map_function(src.id)?;
         out.name = remap.map_string_lenient(src.name);
         out.origin_module = src.origin_module.map(|owner| remap.map_string(owner)).transpose()?;
+        out.intrinsic_name = src.intrinsic_name.map(|id| remap.map_string(id)).transpose()?;
+        out.return_type_name = src.return_type_name.map(|id| remap.map_string_lenient(id));
         if let Some(identity) = out.declaration_identity.as_mut() {
             identity.source_name = remap.map_string(identity.source_name)?;
             identity.lexical_parent = identity.lexical_parent.map(|parent| remap.map_function(parent)).transpose()?;
@@ -972,7 +983,14 @@ impl VbcLinker {
         }
         for p in out.params.iter_mut() {
             p.name = remap.map_string_lenient(p.name);
+            p.type_name = remap.map_string_lenient(p.type_name);
             p.type_ref = self.remap_type_ref(&p.type_ref, remap)?;
+        }
+        for hint in out.register_type_hints.iter_mut() {
+            hint.type_name = remap.map_string_lenient(hint.type_name);
+        }
+        for dv in out.debug_variables.iter_mut() {
+            dv.name = remap.map_string_lenient(dv.name);
         }
         out.semantic_params = src.semantic_parameter_types().map(|params| params.iter()
             .map(|ty| ty.as_ref().map(|ty| self.remap_type_ref(ty, remap)).transpose())

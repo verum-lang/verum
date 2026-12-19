@@ -223,3 +223,73 @@ fn a_self_referential_layout_terminates() {
         "the cycle must resolve to the entry reserved for it"
     );
 }
+
+/// T5594 — importing an FFI struct layout whose `name` sits at a large byte
+/// offset in the archive's string table must re-intern the string into the
+/// consumer's dense string table so neither `build_module` nor `VbcLinker`
+/// observes a dangling archive `StringId`.
+#[test]
+fn t5594_imported_ffi_layout_name_reinterns_and_links_cleanly() {
+    let mut arch = VbcModule::new("large_archive".to_string());
+    // Push >16 KB of padding strings so the layout name's byte offset is far
+    // larger than the consumer module's string table length.
+    for i in 0..400 {
+        arch.intern_string(&format!("archive_padding_entry_{i:04}_xxxxxxxxxxxxxxxxxxxxxxxxxxxx"));
+    }
+    let layout_name_id = arch.intern_string("DarwinStat");
+    assert!(
+        layout_name_id.0 > 10_000,
+        "layout name must have a large archive byte offset, got {}",
+        layout_name_id.0
+    );
+    let field_name = arch.intern_string("st_size");
+    arch.ffi_layouts.push(FfiStructLayout {
+        name: layout_name_id,
+        size: 8,
+        align: 8,
+        fields: vec![FfiStructField {
+            name: field_name,
+            c_type: CType::I64,
+            offset: 0,
+            size: 8,
+            align: 8,
+            nested_layout: None,
+        }],
+        verum_type: Some(verum_vbc::types::TypeId(verum_vbc::types::TypeId::FIRST_USER + 7)),
+    });
+
+    let mut cg = VbcCodegen::with_config(CodegenConfig::new("consumer_t5594"));
+    let idx = cg
+        .import_archive_ffi_layout(&arch, 0)
+        .expect("archive layout must import cleanly");
+    let user_mod = cg
+        .finalize_module()
+        .expect("consumer module build must remap imported FFI layout name");
+
+    let imported = &user_mod.ffi_layouts[idx as usize];
+    assert_eq!(
+        user_mod.get_string(imported.name),
+        Some("DarwinStat"),
+        "finalized consumer layout must resolve its exact name"
+    );
+    assert_eq!(
+        imported.verum_type, None,
+        "unmapped archive user TypeId must be cleared on import"
+    );
+
+    let mut linker = verum_vbc::linker::VbcLinker::new("x86_64-unknown-linux-gnu");
+    linker
+        .add_user_module(user_mod)
+        .expect("VbcLinker::add_user_module must not fail with dangling string reference");
+    let merged = linker.finalize();
+    assert_eq!(
+        merged.get_string(merged.ffi_layouts[idx as usize].name),
+        Some("DarwinStat")
+    );
+    for func in &merged.functions {
+        assert!(
+            func.instructions.is_none(),
+            "linked function descriptors must drop pre-link instructions"
+        );
+    }
+}

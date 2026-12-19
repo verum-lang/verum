@@ -24991,6 +24991,14 @@ impl VbcCodegen {
             let mut entry = layout.clone();
             if let Some(mapped) = string_id_map.get(entry.name.0 as usize) {
                 entry.name = *mapped;
+            } else if entry.name == crate::types::StringId::EMPTY && self.ctx.strings.is_empty() {
+                entry.name = module.intern_string("");
+            } else {
+                return Err(CodegenError::internal(format!(
+                    "FFI layout name StringId({}) out of range for codegen string table (len {})",
+                    entry.name.0,
+                    string_id_map.len()
+                )));
             }
             module.ffi_layouts.push(entry);
         }
@@ -27343,6 +27351,7 @@ impl VbcCodegen {
         imported.name = StringId(0); // Filled from the symbol's link name at finalization.
         imported.library_idx = new_library_idx;
         imported.signature = signature;
+        imported.wrapper_fn = None; // Archive FunctionId is not remapped here.
         if !sym_name.is_empty()
             && let Some(&id) = self.ffi_function_map.get(&sym_name)
             && self.ffi_symbol_link_names.get(&id.0) == Some(&sym_name)
@@ -27425,6 +27434,23 @@ impl VbcCodegen {
             .ffi_layouts
             .get(archive_layout_idx as usize)?
             .clone();
+
+        // Re-intern the layout name from the archive's byte-offset StringTable
+        // into this codegen's dense string table so `build_module` and
+        // `VbcLinker` never see a dangling archive byte offset (T5594).
+        let layout_name = archive_module
+            .strings
+            .get(layout.name)
+            .unwrap_or("")
+            .to_string();
+        layout.name = crate::types::StringId(self.intern_string(&layout_name));
+        // Clear non-builtin `verum_type` so unmapped archive user TypeIds
+        // never leak into the consumer module (builtin TypeIds like ARRAY stay valid).
+        if let Some(verum_ty) = layout.verum_type
+            && verum_ty.0 >= crate::types::TypeId::FIRST_USER
+        {
+            layout.verum_type = None;
+        }
 
         // Reserve the consumer-side slot first, so a nested chain that
         // comes back here resolves instead of recursing.
