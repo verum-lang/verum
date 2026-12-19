@@ -2,7 +2,7 @@ import { m, setText, t, type Content } from './i18n.ts';
 import type { ExecutionPlan, RunPermissions } from './model.ts';
 import { sourceHash } from './source.ts';
 
-const operations = { run: 'Execution', check: 'Module check', proof: 'Proof check' } as const;
+const operations = { run: 'Execution', check: 'Module check', proof: 'Proof check', test: 'Test suite' } as const;
 const permissions = { source: 'Source / CLI defaults', 'deny-all': 'Deny all grants', 'allow-all': 'Allow all grants' } as const;
 export const operationLabel = (kind: ExecutionPlan['kind']) => m(operations[kind]);
 export const permissionLabel = (policy?: RunPermissions | null) => m(policy ? permissions[policy] : 'Not recorded');
@@ -40,6 +40,9 @@ export async function executionPreviewView(preview: ExecutionPreview) {
     if (typeof plan.declaration !== 'string' || !plan.declaration || typeof plan.proof_profile !== 'string' || !plan.proof_profile) throw incomplete();
     field(m('Proof declaration'), plan.declaration);
     field(m('Proof profile'), plan.proof_profile);
+  }
+  if (plan.kind === 'test' && plan.test_filter) {
+    field(m('Test filter'), plan.test_filter);
   }
   field(m('Executable'), plan.executable);
   field(m('Source SHA-256'), plan.source_hash);

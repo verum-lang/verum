@@ -107,9 +107,36 @@ export type RefinementSite = {
   label: string;
 };
 
+export type TacticSuggestionView = {
+  snippet: string;
+  rationale: string;
+  score: number;
+  category: string;
+};
+
 export type CursorGoalView = {
   hypotheses: string[];
   goal: string;
+  suggested_tactics?: TacticSuggestionView[];
+};
+
+export type TacticTryStep = {
+  tactic: string;
+  status: 'accepted' | 'rejected' | 'undone' | 'redone' | 'noop' | 'error';
+  message: string;
+  remaining_goals: number;
+  complete: boolean;
+};
+
+export type TacticTryReport = {
+  theorem: string;
+  parsed: boolean;
+  complete: boolean;
+  remaining_goals: number;
+  focused_goal?: string | null;
+  steps: TacticTryStep[];
+  proof_tree_dot?: string | null;
+  suggested_next?: TacticSuggestionView[];
 };
 
 export type TheoremDependency = {
@@ -162,6 +189,8 @@ export type ProofItemView = {
   cursor_goal?: CursorGoalView | null;
   dependencies?: TheoremDependency[];
   uses_axiom?: boolean;
+  transitive_axioms?: string[];
+  has_unproved_dep?: boolean;
 };
 
 export function selectRefinementPosition(item: ProofItemView): { line: number; character: number } {

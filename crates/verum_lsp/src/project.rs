@@ -110,6 +110,18 @@ pub struct MountSnapshot {
     pub declaration: Requirement,
     pub resolution: Option<crate::project_context::MountResolution>,
 }
+/// A lexical `provide Context = value` or `provide Context = value in { ... }` site
+/// extracted for Context/DI topology visualization in Verum Studio (T5603).
+#[derive(Debug, Clone, Serialize)]
+pub struct ContextProvideSite {
+    pub context: Text,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<Text>,
+    pub enclosing: Text,
+    pub scoped: bool,
+    pub source: Text,
+    pub range: Range,
+}
 #[derive(Debug, Serialize)]
 pub struct DocumentSnapshot {
     pub source_mode: verum_common::source_mode::SourceMode,
@@ -126,6 +138,8 @@ pub struct DocumentSnapshot {
     pub dependency_diagnostics: List<crate::diagnostics::DependencyDiagnostic>,
     pub declarations: List<Declaration>,
     pub mounts: List<MountSnapshot>,
+    #[serde(default, skip_serializing_if = "List::is_empty")]
+    pub provides: List<ContextProvideSite>,
     /// None means parsing is unavailable; an empty list means no root attribute.
     pub architecture: Option<List<ArchitectureAnnotation>>,
 }
@@ -412,12 +426,201 @@ fn project_declaration(
     }
 }
 
+fn collect_context_provides(doc: &DocumentState, module: &verum_ast::Module) -> List<ContextProvideSite> {
+    use verum_ast::{
+        decl::{FunctionBody, ImplItemKind},
+        expr::Block,
+        stmt::StmtKind,
+    };
+
+    const MAX_PROVIDES: usize = 256;
+    const MAX_WORK: usize = 8192;
+
+    enum Work<'a> {
+        Items(&'a [verum_ast::Item], Text),
+        Block(&'a Block, Text),
+        Expr(&'a verum_ast::Expr, Text),
+    }
+
+    let mut out = List::new();
+    let mut stack = List::new();
+    stack.push(Work::Items(&module.items, Text::new()));
+    let mut steps = 0usize;
+
+    while let Some(node) = stack.pop() {
+        if out.len() >= MAX_PROVIDES || steps >= MAX_WORK {
+            break;
+        }
+        steps += 1;
+        match node {
+            Work::Items(items, prefix) => {
+                for item in items.iter().rev() {
+                    match &item.kind {
+                        ItemKind::Function(func) => {
+                            let label: Text = if prefix.is_empty() {
+                                func.name.name.clone()
+                            } else {
+                                format!("{prefix}.{}", func.name.name).into()
+                            };
+                            if let Some(body) = func.body.as_ref() {
+                                match body {
+                                    FunctionBody::Block(block) => stack.push(Work::Block(block, label)),
+                                    FunctionBody::Expr(expr) => stack.push(Work::Expr(expr, label)),
+                                }
+                            }
+                        }
+                        ItemKind::Impl(imp) => {
+                            for sub in imp.items.iter().rev() {
+                                if let ImplItemKind::Function(func) = &sub.kind
+                                    && let Some(body) = func.body.as_ref()
+                                {
+                                    let label: Text = if prefix.is_empty() {
+                                        func.name.name.clone()
+                                    } else {
+                                        format!("{prefix}.{}", func.name.name).into()
+                                    };
+                                    match body {
+                                        FunctionBody::Block(block) => stack.push(Work::Block(block, label)),
+                                        FunctionBody::Expr(expr) => stack.push(Work::Expr(expr, label)),
+                                    }
+                                }
+                            }
+                        }
+                        ItemKind::Module(sub) => {
+                            if let Some(sub_items) = sub.items.as_ref() {
+                                let next_prefix: Text = if prefix.is_empty() {
+                                    sub.name.name.clone()
+                                } else {
+                                    format!("{prefix}.{}", sub.name.name).into()
+                                };
+                                stack.push(Work::Items(sub_items, next_prefix));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Work::Block(block, enclosing) => {
+                if let Some(expr) = block.expr.as_ref() {
+                    stack.push(Work::Expr(expr, enclosing.clone()));
+                }
+                for stmt in block.stmts.iter().rev() {
+                    match &stmt.kind {
+                        StmtKind::Provide { context, alias, value } => {
+                            if out.len() < MAX_PROVIDES {
+                                out.push(ContextProvideSite {
+                                    context: context.clone(),
+                                    alias: alias.as_ref().cloned(),
+                                    enclosing: enclosing.clone(),
+                                    scoped: false,
+                                    source: doc
+                                        .text
+                                        .get(stmt.span.start as usize..stmt.span.end as usize)
+                                        .unwrap_or("")
+                                        .lines()
+                                        .next()
+                                        .unwrap_or("")
+                                        .trim()
+                                        .into(),
+                                    range: ast_span_to_range(&stmt.span, &doc.text),
+                                });
+                            }
+                            stack.push(Work::Expr(value, enclosing.clone()));
+                        }
+                        StmtKind::ProvideScope { context, alias, value, block: scoped_expr } => {
+                            if out.len() < MAX_PROVIDES {
+                                out.push(ContextProvideSite {
+                                    context: context.clone(),
+                                    alias: alias.as_ref().cloned(),
+                                    enclosing: enclosing.clone(),
+                                    scoped: true,
+                                    source: doc
+                                        .text
+                                        .get(stmt.span.start as usize..stmt.span.end as usize)
+                                        .unwrap_or("")
+                                        .lines()
+                                        .next()
+                                        .unwrap_or("")
+                                        .trim()
+                                        .into(),
+                                    range: ast_span_to_range(&stmt.span, &doc.text),
+                                });
+                            }
+                            stack.push(Work::Expr(scoped_expr, enclosing.clone()));
+                            stack.push(Work::Expr(value, enclosing.clone()));
+                        }
+                        StmtKind::Expr { expr, .. } => {
+                            stack.push(Work::Expr(expr, enclosing.clone()));
+                        }
+                        StmtKind::Let { value: Some(expr), .. } => {
+                            stack.push(Work::Expr(expr, enclosing.clone()));
+                        }
+                        StmtKind::LetElse { value, else_block, .. } => {
+                            stack.push(Work::Block(else_block, enclosing.clone()));
+                            stack.push(Work::Expr(value, enclosing.clone()));
+                        }
+                        StmtKind::Defer(expr) | StmtKind::Errdefer(expr) => {
+                            stack.push(Work::Expr(expr, enclosing.clone()));
+                        }
+                        StmtKind::Item(nested) => {
+                            stack.push(Work::Items(std::slice::from_ref(nested), enclosing.clone()));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Work::Expr(expr, enclosing) => match &expr.kind {
+                ExprKind::Block(block)
+                | ExprKind::Async(block)
+                | ExprKind::Unsafe(block)
+                | ExprKind::Meta(block) => {
+                    stack.push(Work::Block(block, enclosing));
+                }
+                ExprKind::Try(inner) => {
+                    stack.push(Work::Expr(inner, enclosing));
+                }
+                ExprKind::If { then_branch, else_branch, .. } => {
+                    if let Some(el) = else_branch.as_ref() {
+                        stack.push(Work::Expr(el, enclosing.clone()));
+                    }
+                    stack.push(Work::Block(then_branch, enclosing));
+                }
+                ExprKind::Match { expr: scrut, arms } => {
+                    for arm in arms.iter().rev() {
+                        stack.push(Work::Expr(&arm.body, enclosing.clone()));
+                    }
+                    stack.push(Work::Expr(scrut, enclosing));
+                }
+                ExprKind::Loop { body, .. }
+                | ExprKind::While { body, .. }
+                | ExprKind::For { body, .. }
+                | ExprKind::ForAwait { body, .. } => {
+                    stack.push(Work::Block(body, enclosing));
+                }
+                ExprKind::Closure { body, .. } => {
+                    stack.push(Work::Expr(body, enclosing));
+                }
+                ExprKind::Spawn { expr: inner, .. } | ExprKind::Paren(inner) | ExprKind::Await(inner) => {
+                    stack.push(Work::Expr(inner, enclosing));
+                }
+                ExprKind::Nursery { body, .. } => {
+                    stack.push(Work::Block(body, enclosing));
+                }
+                _ => {}
+            },
+        }
+    }
+    out
+}
+
 impl DocumentSnapshot {
     pub fn from_document(uri: &Url, doc: &DocumentState) -> Self {
         let mut declarations = List::new();
         let mut mounts = List::new();
+        let mut provides = List::new();
         let semantic_fields_available = !doc.diagnostics.iter().any(|d| d.is_error());
         if let Some(module) = &doc.module {
+            provides = collect_context_provides(doc, module);
             for item in &module.items {
                 if let Some(heading) = declaration_heading(item) {
                     declarations.push(project_declaration(
@@ -457,6 +660,7 @@ impl DocumentSnapshot {
             dependency_diagnostics,
             declarations,
             mounts,
+            provides,
             architecture: doc.module.as_ref().map(|module| architecture_annotations(doc, &module.attributes)),
         }
     }

@@ -2014,6 +2014,116 @@ a {
 .tier-pill.t1, .honesty-pill.sound { color: var(--success); background: var(--success-bg); }
 .tier-pill.t2, .honesty-pill.blocked { color: var(--danger); background: var(--danger-bg); }
 .honesty-pill.warn { color: var(--warning); background: var(--warning-bg); }
+.search-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+.search-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.search-toolbar input {
+  flex: 1 1 180px;
+  min-width: 120px;
+}
+.search-toggle[aria-pressed=true] {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  border-color: var(--accent);
+}
+.search-results {
+  flex: 1;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.search-result-row {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  width: 100%;
+  text-align: left;
+  padding: 5px 8px;
+  border-radius: 4px;
+  border: 1px solid var(--subtle-border);
+  background: var(--editor);
+}
+.search-result-row:hover { background: var(--hover); }
+.search-result-text {
+  font-family: var(--font-code);
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+}
+.tactic-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.tactic-pill {
+  font-family: var(--font-code);
+  font-size: 10px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--accent-text);
+  cursor: pointer;
+}
+.tactic-pill:hover {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+.tactic-repl-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 2px;
+}
+.tactic-repl-input {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--font-code);
+  font-size: 11px;
+  padding: 3px 6px;
+}
+.test-summary-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  margin: 8px 0;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--editor);
+}
+.test-case-row {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 11px;
+  padding: 3px 0;
+  border-top: 1px solid var(--subtle-border);
+}
+.context-di-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 4px 0;
+  border-top: 1px solid var(--subtle-border);
+}
 @media (max-width: 720px) {
   .debug-grid, .inspect-grid { grid-template-columns: minmax(0, 1fr); }
 }

@@ -52,6 +52,8 @@ pub struct ProposalSummary {
     pub theorems_before: usize,
     pub theorems_after: usize,
     pub parse_errors: usize,
+    #[serde(default)]
+    pub proof_regression: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -139,7 +141,7 @@ pub(crate) fn verify_parsed_module(module: &Module) -> ProposalVerdict {
     let mut findings = List::<GateFinding>::new();
     let profile = collect_profile(module, None);
     inspect_module_honesty(module, &mut findings);
-    let summary = ProposalSummary {
+    let mut summary = ProposalSummary {
         declarations_before: 0,
         declarations_after: profile.declarations,
         contracts_before: 0,
@@ -147,7 +149,18 @@ pub(crate) fn verify_parsed_module(module: &Module) -> ProposalVerdict {
         theorems_before: 0,
         theorems_after: profile.theorems,
         parse_errors: 0,
+        proof_regression: false,
     };
+    summary.proof_regression = summary.theorems_after < summary.theorems_before
+        || summary.contracts_after < summary.contracts_before
+        || findings.iter().any(|f| {
+            f.severity == GateSeverity::Block
+                && matches!(
+                    f.code.as_str(),
+                    "ARH-005" | "ARH-005a" | "ARH-005b" | "ARH-005c" | "ARH-005d" | "ARH-006" | "ARH-007" | "ARH-008"
+                )
+        });
+
     let verdict = if findings.iter().any(|f| f.severity == GateSeverity::Block) {
         "block"
     } else if !findings.is_empty() {
@@ -445,6 +458,16 @@ pub fn verify_proposal(before: Option<&str>, after: &str) -> ProposalVerdict {
             }
         }
     }
+
+    summary.proof_regression = summary.theorems_after < summary.theorems_before
+        || summary.contracts_after < summary.contracts_before
+        || findings.iter().any(|f| {
+            f.severity == GateSeverity::Block
+                && matches!(
+                    f.code.as_str(),
+                    "ARH-005" | "ARH-005a" | "ARH-005b" | "ARH-005c" | "ARH-005d" | "ARH-006" | "ARH-007" | "ARH-008"
+                )
+        });
 
     let verdict = if findings.iter().any(|f| f.severity == GateSeverity::Block) {
         "block"

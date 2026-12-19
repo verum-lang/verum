@@ -267,7 +267,9 @@ impl Studio {
     }
 
     async fn execution_plan(&self, params: &Value) -> Result<execution::ExecutionPlan> {
-        self.workspace.lock().await.path(field(params, "path")?)?;
+        if params.get("kind").and_then(Value::as_str) != Some("test") {
+            self.workspace.lock().await.path(field(params, "path")?)?;
+        }
         self.jobs.lock().await.plan(params)
     }
 
@@ -301,9 +303,7 @@ impl Studio {
         } else if role.and_then(|role| role.review_kind(request["params"]["tool"].as_str()?)).is_none() {
             Err(anyhow::anyhow!("This conversation is not authorized to invoke the requested tool"))
         } else {
-            let gate_block = if request["params"]["tool"].as_str() == Some("verum_propose")
-                && !gate_override
-            {
+            let gate_block = if request["params"]["tool"].as_str() == Some("verum_propose") {
                 if let Ok((_, args)) = agent_tools::operation(&request["params"])
                     && let (Some(path), Some(after)) =
                         (args["path"].as_str(), args["source"].as_str())
@@ -318,16 +318,24 @@ impl Studio {
                         .and_then(|val| val["source"].as_str().map(str::to_owned));
                     let verdict = verify_gate::verify_proposal(before.as_deref(), after);
                     if verdict.verdict == "block" {
-                        let codes: Vec<&str> = verdict
-                            .findings
-                            .iter()
-                            .filter(|f| f.severity == verify_gate::GateSeverity::Block)
-                            .map(|f| f.code.as_str())
-                            .collect();
-                        Some(format!(
-                            "Verification gate blocked `{path}` ({}). Pass gateOverride: true after explicit review to override.",
-                            codes.join(", ")
-                        ))
+                        if gate_override {
+                            // Always run the honesty gate and record explicit overrides in the audit journal (T5603).
+                            if let Some(scope) = &scope {
+                                scope.record_action("verum_propose", Step::GateOverridden);
+                            }
+                            None
+                        } else {
+                            let codes: Vec<&str> = verdict
+                                .findings
+                                .iter()
+                                .filter(|f| f.severity == verify_gate::GateSeverity::Block)
+                                .map(|f| f.code.as_str())
+                                .collect();
+                            Some(format!(
+                                "Verification gate blocked `{path}` ({}). Pass gateOverride: true after explicit review to override.",
+                                codes.join(", ")
+                            ))
+                        }
                     } else {
                         None
                     }
@@ -681,9 +689,39 @@ impl Studio {
                 self.events.emit_file_changed(path);
                 Ok(result)
             }
+            "workspace.apply_edits" => {
+                ensure!(
+                    owner.is_none(),
+                    "Atomic multi-file edits require direct user action"
+                );
+                let edits: Vec<workspace::FileEditSpec> =
+                    serde_json::from_value(params["edits"].clone())
+                        .context("Expected non-empty `edits` array of { path, source, expected }")?;
+                let label = params
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Before multi-file edit");
+                let workspace = self.workspace.lock().await;
+                let mut paths = List::new();
+                for edit in &edits {
+                    paths.push(edit.path.clone());
+                }
+                let _ = checkpoints::create(&workspace, label, &paths);
+                let result = workspace.apply_edits(&edits)?;
+                drop(workspace);
+                for edit in &edits {
+                    self.events.emit_file_changed(edit.path.as_str());
+                }
+                Ok(result)
+            }
             "operation.plan" => Ok(serde_json::to_value(self.execution_plan(&params).await?)?),
             "operation.start" => {
-                let path = self.workspace.lock().await.path(field(&params, "path")?)?;
+                let is_test = params.get("kind").and_then(Value::as_str) == Some("test");
+                let path = if is_test {
+                    self.workspace.lock().await.root.clone()
+                } else {
+                    self.workspace.lock().await.path(field(&params, "path")?)?
+                };
                 let mut jobs = self.jobs.lock().await;
                 let running = jobs
                     .list()
@@ -819,6 +857,38 @@ impl Studio {
                     inspect::proof_infoview_with_receipts(source.as_str(), cursor_line, &receipt_statuses);
                 Ok(serde_json::to_value(report)?)
             }
+            "proof.tactic_try" => {
+                let path = field(&params, "path")?;
+                let theorem = field(&params, "theorem")?;
+                let draft = params
+                    .get("source")
+                    .map(|v| v.as_str().map(Text::from).context("Expected source text"))
+                    .transpose()?;
+                let (_, source) = self.workspace.lock().await.source_input(path, draft)?;
+                let tactics: List<Text> = params
+                    .get("tactics")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(Text::from)
+                            .collect()
+                    })
+                    .unwrap_or_else(|| {
+                        params
+                            .get("tactic")
+                            .and_then(Value::as_str)
+                            .map(|s| {
+                                let mut list = List::new();
+                                list.push(Text::from(s));
+                                list
+                            })
+                            .unwrap_or_default()
+                    });
+                ensure!(!tactics.is_empty(), "Provide at least one tactic to try");
+                let report = inspect::try_proof_tactics(source.as_str(), theorem, tactics.as_slice());
+                Ok(serde_json::to_value(report)?)
+            }
             _ => bail!("Unknown Studio method"),
         }
     }
@@ -942,13 +1012,33 @@ impl Studio {
                     .get("caseSensitive")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                let regex = params
+                    .get("regex")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let whole_word = params
+                    .get("wholeWord")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 let path_prefix = params
                     .get("path")
                     .and_then(Value::as_str)
-                    .map(str::to_owned);
+                    .map(Text::from);
+                let max_matches = params
+                    .get("max_matches")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| usize::try_from(n).ok())
+                    .unwrap_or(200);
+                let options = project_files::GrepOptions {
+                    case_sensitive,
+                    regex,
+                    whole_word,
+                    path_prefix,
+                    max_matches,
+                };
                 tokio::task::spawn_blocking(move || {
                     let workspace = workspace::Workspace::open(&root)?;
-                    let result = workspace.grep(&query, case_sensitive, path_prefix.as_deref())?;
+                    let result = workspace.grep_with_options(&query, &options)?;
                     Ok(serde_json::to_value(result)?)
                 })
                 .await?

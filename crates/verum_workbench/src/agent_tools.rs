@@ -282,7 +282,7 @@ fn define_tools() -> Vec<Tool> {
         (
             "verum_plan", Route::Plan,
             "Inspect the exact execution contract without launching a process or writing run evidence. Run permission overrides apply only to scripts.",
-            json!({"kind":{"type":"string","enum":["run","check","proof"]},"path":{"type":"string"},"source":source,"permissions":permissions,"runtime_diagnostics":runtime_diagnostics,"timeout_ms":timeout,"declaration":{"type":"string"},"proof_profile":proof_profile}),
+            json!({"kind":{"type":"string","enum":["run","check","proof","test"]},"path":{"type":"string"},"source":source,"permissions":permissions,"runtime_diagnostics":runtime_diagnostics,"timeout_ms":timeout,"declaration":{"type":"string"},"proof_profile":proof_profile,"filter":{"type":"string"}}),
             json!(["kind", "path", "source"]),
         ),
         (
@@ -304,9 +304,15 @@ fn define_tools() -> Vec<Tool> {
             json!(["path", "source", "declaration"]),
         ),
         (
+            "verum_test", Route::Start("test"),
+            "Run Verum workspace tests via the interpreter after user approval with optional name filter",
+            json!({"path":{"type":"string"},"filter":{"type":"string"},"timeout_ms":timeout}),
+            json!([]),
+        ),
+        (
             "verum_grep", Route::Grep,
-            "Search literal text across workspace source files with line-bounded matches",
-            json!({"query":{"type":"string"},"max_matches":{"type":"integer","minimum":1,"maximum":500}}),
+            "Search literal or regex text across workspace source files with line-bounded matches",
+            json!({"query":{"type":"string"},"caseSensitive":{"type":"boolean"},"regex":{"type":"boolean"},"wholeWord":{"type":"boolean"},"path":{"type":"string"},"max_matches":{"type":"integer","minimum":1,"maximum":500}}),
             json!(["query"]),
         ),
         (

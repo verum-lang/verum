@@ -8,8 +8,31 @@ use verum_common::{List, Text};
 const DIRECTORY_LIMIT: usize = 10_000;
 const SEARCH_VISIT_LIMIT: usize = 50_000;
 const SEARCH_MATCH_LIMIT: usize = 200;
+const GREP_MAX_MATCHES_CAP: usize = 500;
 const GREP_FILE_LIMIT: usize = 2_000;
 const GREP_PREVIEW_MAX: usize = 240;
+const GREP_REGEX_SIZE_LIMIT: usize = 2 * 1024 * 1024;
+
+#[derive(Clone, Debug)]
+pub struct GrepOptions {
+    pub case_sensitive: bool,
+    pub regex: bool,
+    pub whole_word: bool,
+    pub path_prefix: Option<Text>,
+    pub max_matches: usize,
+}
+
+impl Default for GrepOptions {
+    fn default() -> Self {
+        Self {
+            case_sensitive: false,
+            regex: false,
+            whole_word: false,
+            path_prefix: None,
+            max_matches: SEARCH_MATCH_LIMIT,
+        }
+    }
+}
 
 #[derive(Clone, Serialize)]
 pub struct GrepMatch {
@@ -143,31 +166,54 @@ impl Workspace {
         })
     }
 
-    /// Bounded workspace literal full-text search (skips binary, hidden, and oversized files).
+    /// Bounded workspace full-text search (skips binary, hidden, and oversized files).
     pub fn grep(
         &self,
         query: &str,
         case_sensitive: bool,
         path_prefix: Option<&str>,
     ) -> Result<GrepResult> {
+        self.grep_with_options(
+            query,
+            &GrepOptions {
+                case_sensitive,
+                path_prefix: path_prefix.map(Text::from),
+                ..GrepOptions::default()
+            },
+        )
+    }
+
+    /// Bounded workspace literal/regex/whole-word full-text search with ReDoS size limits (T5603).
+    pub fn grep_with_options(&self, query: &str, options: &GrepOptions) -> Result<GrepResult> {
         let trimmed = query.trim();
         ensure!(
             !trimmed.is_empty() && trimmed.len() <= 256,
             "Content search needs 1..256 characters"
         );
-        if let Some(prefix) = path_prefix {
+        if let Some(prefix) = options.path_prefix.as_deref() {
             ensure!(
                 prefix.is_empty() || exposed(prefix),
                 "Path filter must stay inside exposed workspace paths"
             );
         }
-        let needle = if case_sensitive {
+        let max_matches = options.max_matches.clamp(1, GREP_MAX_MATCHES_CAP);
+        let core_pat = if options.regex {
             trimmed.to_owned()
         } else {
-            trimmed.to_lowercase()
+            regex::escape(trimmed)
         };
+        let pattern = if options.whole_word {
+            format!(r"\b(?:{core_pat})\b")
+        } else {
+            core_pat
+        };
+        let re = regex::RegexBuilder::new(&pattern)
+            .case_insensitive(!options.case_sensitive)
+            .size_limit(GREP_REGEX_SIZE_LIMIT)
+            .build()
+            .context("Invalid search pattern")?;
         let mut pending = List::new();
-        pending.push(Text::from(path_prefix.unwrap_or("")));
+        pending.push(Text::from(options.path_prefix.as_deref().unwrap_or("")));
         let mut matches = List::new();
         let mut visited = 0usize;
         let mut files_searched = 0usize;
@@ -205,16 +251,9 @@ impl Workspace {
                 };
                 files_searched += 1;
                 for (line_idx, raw_line) in content.lines().enumerate() {
-                    let lowered;
-                    let haystack = if case_sensitive {
-                        raw_line
-                    } else {
-                        lowered = raw_line.to_lowercase();
-                        lowered.as_str()
-                    };
                     let mut preview_cached: Option<Text> = None;
-                    for (byte_col, _) in haystack.match_indices(&needle) {
-                        let column = haystack[..byte_col].chars().count() + 1;
+                    for m in re.find_iter(raw_line) {
+                        let column = raw_line[..m.start()].chars().count() + 1;
                         let preview = preview_cached.get_or_insert_with(|| {
                             Text::from(
                                 raw_line
@@ -230,7 +269,7 @@ impl Workspace {
                             column,
                             text: preview.clone(),
                         });
-                        if matches.len() >= SEARCH_MATCH_LIMIT {
+                        if matches.len() >= max_matches {
                             truncated = true;
                             break 'walk;
                         }

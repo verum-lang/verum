@@ -14,6 +14,7 @@ pub enum OperationKind {
     Run,
     Check,
     Proof,
+    Test,
 }
 
 /// The CLI owns permission parsing and enforcement. These are its override
@@ -55,20 +56,30 @@ pub struct ExecutionPlan {
     pub declaration: Option<Text>,
     #[serde(default)]
     pub proof_profile: Option<SourceProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_filter: Option<Text>,
 }
 
 impl ExecutionPlan {
     pub fn parse(params: &Value, verum: &Path, proof: &Path) -> Result<Self> {
         let kind: OperationKind = serde_json::from_value(params["kind"].clone())
-            .context("Expected operation kind: run, check or proof")?;
-        let source = params["source"].as_str().context("Expected source")?;
+            .context("Expected operation kind: run, check, proof or test")?;
+        let source = if kind == OperationKind::Test {
+            params.get("source").and_then(Value::as_str).unwrap_or("")
+        } else {
+            params["source"].as_str().context("Expected source")?
+        };
         let source_mode: SourceMode = params.get("source_mode")
             .map(|value| serde_json::from_value(value.clone())).transpose()?
             .unwrap_or_default();
         ensure!(kind != OperationKind::Proof || source_mode == SourceMode::Source,
             "Source proof replay requires source-declared parsing mode");
         ensure!(source.len() <= SOURCE_LIMIT, "Source exceeds limit");
-        let path = params["path"].as_str().context("Expected source path")?;
+        let path = if kind == OperationKind::Test {
+            params.get("path").and_then(Value::as_str).unwrap_or(".")
+        } else {
+            params["path"].as_str().context("Expected source path")?
+        };
         let timeout_ms = match params.get("timeout_ms") {
             None => 60_000,
             Some(value) => value.as_u64().context("Timeout must be an integer")?,
@@ -125,6 +136,25 @@ impl ExecutionPlan {
                 "Runtime diagnostics apply only to interpreter runs");
             None
         };
+        let test_filter = if kind == OperationKind::Test {
+            params
+                .get("filter")
+                .or_else(|| params.get("test_filter"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| {
+                    ensure!(s.len() <= 256, "Test filter exceeds 256 characters");
+                    Ok::<_, anyhow::Error>(Text::from(s))
+                })
+                .transpose()?
+        } else {
+            ensure!(
+                params.get("filter").is_none() && params.get("test_filter").is_none(),
+                "Test filter applies only to test runs"
+            );
+            None
+        };
         Ok(Self {
             source_mode: Some(source_mode),
             kind,
@@ -141,6 +171,7 @@ impl ExecutionPlan {
             runtime_diagnostics,
             declaration,
             proof_profile,
+            test_filter,
         })
     }
 }

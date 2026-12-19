@@ -424,7 +424,7 @@ impl SuggestionEngine for DefaultSuggestionEngine {
         //  lemma-matches + shape-aware suggestions; always available).
         suggestions.push(TacticSuggestion {
             snippet: Text::from("apply auto;"),
-            rationale: Text::from("portfolio SMT + tactic-registry auto-search (verify=formal)"),
+            rationale: Text::from("automated formal verification + tactic-registry search (verify=formal)"),
             score: 0.20,
             category: SuggestionCategory::TacticInvocation,
         });

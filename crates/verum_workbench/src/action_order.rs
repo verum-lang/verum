@@ -11,6 +11,7 @@ const RETAINED_STEPS: usize = 128;
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Step {
     Approved,
+    GateOverridden,
     Declined,
     RefusedBeforeDispatch,
     Dispatched,
@@ -88,6 +89,7 @@ pub(crate) struct Check {
     failed: usize,
     declined: usize,
     refused_before_dispatch: usize,
+    gate_overrides: usize,
     unbound_receipts: usize,
     violation: Option<Violation>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -132,6 +134,7 @@ impl Window {
             failed: 0,
             declined: 0,
             refused_before_dispatch: 0,
+            gate_overrides: 0,
             unbound_receipts: 0,
             violation: None,
         };
@@ -153,6 +156,11 @@ impl Window {
                                 (prior.step, event.step),
                                 (
                                     Step::Approved,
+                                    Step::GateOverridden
+                                        | Step::Dispatched
+                                        | Step::RefusedBeforeDispatch
+                                ) | (
+                                    Step::GateOverridden,
                                     Step::Dispatched | Step::RefusedBeforeDispatch
                                 ) | (
                                     Step::Dispatched,
@@ -179,6 +187,7 @@ impl Window {
                 Step::Failed => check.failed += 1,
                 Step::Declined => check.declined += 1,
                 Step::RefusedBeforeDispatch => check.refused_before_dispatch += 1,
+                Step::GateOverridden => check.gate_overrides += 1,
                 Step::ReceiptOriginMissing | Step::ReceiptUnavailable => {
                     check.unbound_receipts += 1
                 }
@@ -187,7 +196,12 @@ impl Window {
         }
         check.unfinished = last
             .values()
-            .filter(|event| matches!(event.step, Step::Approved | Step::Dispatched))
+            .filter(|event| {
+                matches!(
+                    event.step,
+                    Step::Approved | Step::GateOverridden | Step::Dispatched
+                )
+            })
             .count();
         check.status = if check.violation.is_some() {
             Status::Violated

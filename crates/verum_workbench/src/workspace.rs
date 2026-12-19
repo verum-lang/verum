@@ -9,6 +9,13 @@ use std::{
 use verum_common::Text;
 
 pub const SOURCE_LIMIT: usize = 512 * 1024;
+#[derive(Clone, Debug, serde::Deserialize)]
+pub struct FileEditSpec {
+    pub path: Text,
+    pub source: Text,
+    #[serde(default)]
+    pub expected: Option<Text>,
+}
 pub fn digest(bytes: &[u8]) -> Text {
     hex::encode(Sha256::digest(bytes)).into()
 }
@@ -170,6 +177,76 @@ impl Workspace {
             temp.persist(&path)?;
         }
         Ok(json!({"path":relative,"source":source,"hash":digest(source.as_bytes())}))
+    }
+    /// Atomically apply compare-and-swap edits across multiple `.vr` files
+    /// (e.g. multi-file `F2` rename). Pre-validates every file's path, size,
+    /// binary guard, and disk SHA-256 BEFORE mutating disk, and automatically
+    /// rolls back any written file if a later write fails (T5603).
+    pub fn apply_edits(&self, edits: &[FileEditSpec]) -> Result<Value> {
+        ensure!(!edits.is_empty(), "Provide at least one file edit");
+        ensure!(edits.len() <= 64, "Atomic multi-file edit is bounded to 64 files");
+        let mut seen = verum_common::Set::<Text>::new();
+        let mut originals = verum_common::List::<(PathBuf, Option<Vec<u8>>)>::new();
+        for edit in edits {
+            ensure!(
+                seen.insert(edit.path.clone()),
+                "Duplicate path in atomic edit batch: {}",
+                edit.path
+            );
+            ensure!(edit.source.len() <= SOURCE_LIMIT, "Source exceeds editor limit");
+            ensure!(
+                !edit.source.contains("\0"),
+                "Binary files cannot be edited as text"
+            );
+            let abs = self.path(edit.path.as_str())?;
+            let existing = match std::fs::File::open(&abs) {
+                Ok(file) => {
+                    let mut bytes = vec![];
+                    file.take(SOURCE_LIMIT as u64 + 1).read_to_end(&mut bytes)?;
+                    ensure!(bytes.len() <= SOURCE_LIMIT, "Source exceeds editor limit");
+                    Some(bytes)
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e.into()),
+            };
+            let actual_hash = existing.as_deref().map(digest);
+            ensure!(
+                actual_hash.as_deref() == edit.expected.as_deref(),
+                "File changed on disk before atomic apply: {}",
+                edit.path
+            );
+            originals.push((abs, existing));
+        }
+
+        let mut applied = Vec::with_capacity(edits.len());
+        for (idx, edit) in edits.iter().enumerate() {
+            match self.write_document(
+                edit.path.as_str(),
+                edit.source.as_str(),
+                edit.expected.as_deref(),
+            ) {
+                Ok(entry) => applied.push(entry),
+                Err(err) => {
+                    // Roll back every file already written in reverse order.
+                    for prev_idx in (0..idx).rev() {
+                        let (ref abs, ref orig) = originals[prev_idx];
+                        match orig {
+                            Some(bytes) => {
+                                let _ = std::fs::write(abs, bytes);
+                            }
+                            None => {
+                                let _ = std::fs::remove_file(abs);
+                            }
+                        }
+                    }
+                    return Err(err.context(format!(
+                        "Atomic multi-file edit failed on `{}` and rolled back {idx} file(s)",
+                        edit.path
+                    )));
+                }
+            }
+        }
+        Ok(json!({ "files": applied, "count": applied.len() }))
     }
     pub fn list(&self) -> Result<Value> {
         self.source_page(None, Self::MAX_SOURCE_PAGE)

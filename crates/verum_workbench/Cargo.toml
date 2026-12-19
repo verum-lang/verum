@@ -16,6 +16,7 @@ verum_lsp.workspace = true
 verum_source_proof = { path = "../verum_source_proof" }
 verum_vbc = { workspace = true, features = ["codegen"] }
 verum_verification.workspace = true
+regex.workspace = true
 futures.workspace = true
 tower = { version = "0.4", features = ["util"] }
 tower-lsp = "0.20"

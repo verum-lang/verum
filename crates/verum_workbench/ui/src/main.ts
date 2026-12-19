@@ -8,7 +8,7 @@ import './style.css';
 import { runtimeSourceLine, runtimeSourceRange } from './runtime';
 import { diagnosticCopyButton, diagnosticFilterControls, diagnosticLevels, diagnosticPosition, diagnosticRow, moduleDiagnosticFilters, visibleDiagnosticActions } from './diagnostics';
 import { lintCoverage, lintLevel, lintMessage, lintPage, lintReports, lintRow, type LintFile, type LintFinding, type LintReport } from './lint';
-import { currentSuggestedAction, type CodeActionItem, type SuggestedEdit, diagnosticsAt, documentEditChanges, diagnosticCodeButton, stderrDiagnosticLinks, stderrSourceRange, diagnosticContext, formatRelatedLocation, renderDiagnosticExplanation, textEditChanges, type DiagnosticExplanation } from './language';
+import { currentSuggestedAction, type CodeActionItem, type SuggestedEdit, diagnosticsAt, documentEditChanges, workspaceEditChanges, diagnosticCodeButton, stderrDiagnosticLinks, stderrSourceRange, diagnosticContext, formatRelatedLocation, renderDiagnosticExplanation, textEditChanges, type DiagnosticExplanation } from './language';
 import { proofSourceRange } from './proof';
 import { ProofTargets, declarationProfile, type ProofProfile } from './proof-targets';
 import { sourceHash as sha256, sourceRevision } from './source';
@@ -27,6 +27,7 @@ import {
   type CbgrHeatmapReport,
   type DebugSnapshot,
   type ProofInfoviewReport,
+  type TacticTryReport,
   type ValidateRefinementReply,
 } from './debug-view';
 import { renderMarkdown } from './hover-content';
@@ -176,6 +177,7 @@ function updateDocumentState() {
   updateNavigation();
   const verum = currentPath.endsWith('.vr');
   for (const id of ['run', 'debug-run', 'check', 'prove']) $<HTMLButtonElement>(id).disabled = !verum || starting;
+  $<HTMLButtonElement>('run-tests').disabled = starting;
   for (const id of ['run-settings', 'architecture-toggle', 'start-debugger', 'dbg-start']) $<HTMLButtonElement>(id).disabled = !verum;
   setText($('document-kind'), verum ? 'vr' : '·');
   setText($('document-language'), verum ? sourceMode() === 'script' ? m('Verum script') : 'Verum' : m('Plain text'));
@@ -709,12 +711,13 @@ window.addEventListener('focus', event => {
   leftWindow = false;
   if (isConnected() && currentPath.endsWith('.vr') && !analysisBusy && !analysisPending) void analyzeSource();
 });
-type ResultTab = 'operations' | 'diagnostics' | 'debug' | 'inspect';
+type ResultTab = 'operations' | 'diagnostics' | 'debug' | 'inspect' | 'search';
 const RESULT_TABS: readonly { id: ResultTab; tabId: string; panelId: string }[] = [
   { id: 'operations', tabId: 'operations-tab', panelId: 'operations-panel' },
   { id: 'diagnostics', tabId: 'diagnostics-tab', panelId: 'diagnostics-panel' },
   { id: 'debug', tabId: 'debug-tab', panelId: 'debug-panel' },
   { id: 'inspect', tabId: 'inspect-tab', panelId: 'inspect-panel' },
+  { id: 'search', tabId: 'search-tab', panelId: 'search-panel' },
 ];
 let activeResultTab: ResultTab = 'operations';
 function showResultTab(tab: ResultTab) {
@@ -1138,6 +1141,52 @@ function renderAnalysis(snapshot: Analysis) {
     }));
     structure.append(card);
   }
+  const provides = snapshot.provides ?? [];
+  const consumerMap = new Map<string, Array<{ declaration: string; range: Range }>>();
+  for (const decl of snapshot.declarations) {
+    for (const req of decl.requirements) {
+      const ctxName = req.source.replace(/^using\s*\[?/, '').replace(/\]$/, '').trim();
+      for (const token of ctxName.split(',').map(s => s.trim().replace(/^!/, '').split(/\s+as\s+/)[0].trim()).filter(Boolean)) {
+        const list = consumerMap.get(token) ?? [];
+        list.push({ declaration: decl.name, range: req.range });
+        consumerMap.set(token, list);
+      }
+    }
+  }
+  if (provides.length > 0 || consumerMap.size > 0) {
+    const diSection = node('section', 'declaration-card context-di-section');
+    diSection.append(node('h3', '', m('Context injection (provide → using)')));
+    const providedNames = new Set(provides.map(p => p.context));
+    if (provides.length > 0) {
+      diSection.append(node('p', 'muted', m('Provided contexts')));
+      for (const site of provides) {
+        const row = node('div', 'context-di-row');
+        const label = site.alias ? `${site.context} as ${site.alias}` : site.context;
+        row.append(
+          button(label, () => reveal(site.range), 'declaration-name'),
+          node('span', 'badge', m(site.scoped ? 'Scoped provide' : 'Block provide')),
+          node('span', 'muted', m('in {enclosing}', { enclosing: site.enclosing })),
+        );
+        diSection.append(row);
+      }
+    }
+    if (consumerMap.size > 0) {
+      diSection.append(node('p', 'muted', m('Consumed contexts')));
+      for (const [ctx, consumers] of [...consumerMap.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+        const row = node('div', 'context-di-row');
+        const local = providedNames.has(ctx);
+        row.append(
+          node('code', '', ctx),
+          node('span', `badge${local ? ' succeeded' : ''}`, m(local ? 'Provided locally' : 'Required from caller')),
+        );
+        for (const consumer of consumers) {
+          row.append(button(consumer.declaration, () => reveal(consumer.range), 'quiet-button'));
+        }
+        diSection.append(row);
+      }
+    }
+    structure.append(diSection);
+  }
   if (snapshot.bindings?.length) {
     structure.append(node('h3', '', m('Resolved imports')));
     for (const binding of snapshot.bindings) {
@@ -1210,9 +1259,9 @@ document.addEventListener('keydown', event => {
 });
 window.addEventListener('beforeunload', event => { if (dirty()) { event.preventDefault(); event.returnValue = ''; } });
 
-function operationRequest(kind: Receipt['kind'], diagnostics = input('runtime-diagnostics').checked) {
-  if (!currentPath.endsWith('.vr')) throw new Error(t(m('Select a Verum source file to run, check or prove.')));
-  const source = editor.source(), path = currentPath;
+function operationRequest(kind: Receipt['kind'], diagnostics = input('runtime-diagnostics').checked, testFilter?: string) {
+  if (kind !== 'test' && !currentPath.endsWith('.vr')) throw new Error(t(m('Select a Verum source file to run, check or prove.')));
+  const source = kind === 'test' ? '' : editor.source(), path = kind === 'test' ? '.' : currentPath;
   const seconds = Number(input('timeout').value);
   if (!Number.isFinite(seconds) || seconds < 1 || seconds > 300) throw new Error(t(m('Choose a time budget between 1 and 300 seconds.')));
   const target = proofTargets.request(languageRevision());
@@ -1223,7 +1272,13 @@ function operationRequest(kind: Receipt['kind'], diagnostics = input('runtime-di
   }
   const permissions = $<HTMLSelectElement>('run-permissions').value as RunPermissions;
   if (kind === 'proof' && sourceMode() === 'script') throw new Error(t(m('Proof replay requires source-declared parsing.')));
-  return { kind, source, path, source_mode: sourceMode(), ...(kind === 'proof' && target ? { declaration: target.declaration, proof_profile: target.profile } : {}), ...(kind === 'run' ? { permissions, runtime_diagnostics: diagnostics } : {}), timeout_ms: Math.round(seconds * 1000) };
+  return {
+    kind, source, path, source_mode: kind === 'test' ? 'source' as SourceMode : sourceMode(),
+    ...(kind === 'proof' && target ? { declaration: target.declaration, proof_profile: target.profile } : {}),
+    ...(kind === 'run' ? { permissions, runtime_diagnostics: diagnostics } : {}),
+    ...(kind === 'test' && testFilter ? { test_filter: testFilter } : {}),
+    timeout_ms: Math.round(seconds * 1000),
+  };
 }
 function selectSourceMode(mode: SourceMode) {
   sourceModes.set(currentPath, mode);
@@ -1241,10 +1296,10 @@ bind('preview-run', async () => {
   $('execution-plan-content').textContent = pretty(plan); $('execution-plan').hidden = false;
   announce(m('Run plan ready; no process started.'));
 });
-async function startOperation(kind: Receipt['kind'], diagnostics?: boolean) {
+async function startOperation(kind: Receipt['kind'], diagnostics?: boolean, testFilter?: string) {
   if (starting) return;
-  const request = operationRequest(kind, diagnostics);
-  starting = true; ['run', 'check', 'prove'].forEach(id => { $<HTMLButtonElement>(id).disabled = true; });
+  const request = operationRequest(kind, diagnostics, testFilter);
+  starting = true; ['run', 'check', 'prove', 'run-tests'].forEach(id => { $<HTMLButtonElement>(id).disabled = true; });
   try {
     const plan = await api<ExecutionPlan>('operation.plan', request);
     if (plan.source_mode !== request.source_mode) throw new Error(t(m('This Studio host did not preserve the requested source mode.')));
@@ -1253,7 +1308,7 @@ async function startOperation(kind: Receipt['kind'], diagnostics?: boolean) {
     selectReceipt(result.id); await refreshOperations(); resultView(false); setPane('results'); announce(m('{kind} started for {path}', { kind: operationLabel(kind), path: request.path }));
   } finally { starting = false; updateDocumentState(); }
 }
-bind('run', () => startOperation('run')); bind('check', () => startOperation('check')); bind('prove', () => startOperation('proof'));
+bind('run', () => startOperation('run')); bind('check', () => startOperation('check')); bind('prove', () => startOperation('proof')); bind('run-tests', () => startOperation('test'));
 let operationsBusy = false;
 async function refreshOperations() {
   if (operationsBusy) return; operationsBusy = true;
@@ -1371,7 +1426,9 @@ function renderResults() {
   const restoreFocus = restoreFocusAfterRender(detail);
   detail.replaceChildren(); detail.dataset.receipt = receipt.id;
   const heading = node('div', 'result-heading'); heading.append(node('strong', '', operationLabel(receipt.kind)), node('span', `badge ${receipt.status}`, m(receipt.status)));
-  if (isStale(receipt, currentPath, currentHash, sourceMode())) {
+  if (receipt.kind === 'test') {
+    heading.append(node('span', 'badge', m('Project test suite')));
+  } else if (isStale(receipt, currentPath, currentHash, sourceMode())) {
     const badge = node('span', 'badge stale', currentHash === null && currentPath === receipt.path ? m('Checking revision') : m('Different revision'));
     setAttribute(badge, 'title', m('This result does not describe the current editor source.')); heading.append(badge);
   } else heading.append(node('span', 'badge', m('Current source')));
@@ -1424,6 +1481,34 @@ function renderResults() {
     proof.append(node('p', '', m('This judgment applies to the selected declaration, proof scope and source revision. Native implementation correspondence is separate.'))); detail.append(proof);
     if (receipt.proof !== undefined && receipt.proof !== null) appendDetails(detail, m('Full checker report'), receipt.proof, 'proof');
   } else if (receipt.kind === 'run') context.append(node('p', 'muted', m('Observed execution for this source revision; not a proof of all behaviors.')));
+  if (receipt.kind === 'test' && receipt.test_summary) {
+    const ts = receipt.test_summary;
+    const summaryCard = node('div', 'test-summary-card');
+    const pills = node('div', 'inspect-card-head');
+    pills.append(
+      node('span', 'badge succeeded', m('Passed: {count}', { count: ts.passed })),
+      node('span', `badge${ts.failed > 0 ? ' failed' : ''}`, m('Failed: {count}', { count: ts.failed })),
+      node('span', 'badge', m('Skipped: {count}', { count: ts.skipped })),
+      node('span', 'muted', m('Total: {count}', { count: ts.total })),
+    );
+    summaryCard.append(pills);
+    for (const tc of ts.cases ?? []) {
+      const row = node('div', 'test-case-row');
+      const statusCls = tc.status === 'passed' || tc.status === 'pass' || tc.status === 'ok'
+        ? 'succeeded'
+        : tc.status === 'failed' || tc.status === 'fail'
+          ? 'failed'
+          : '';
+      row.append(
+        node('span', `badge ${statusCls}`, tc.status),
+        node('code', '', tc.name),
+      );
+      if (typeof tc.duration_ms === 'number') row.append(node('span', 'muted', `${tc.duration_ms}ms`));
+      if (tc.message) row.append(node('span', 'muted', tc.message));
+      summaryCard.append(row);
+    }
+    detail.append(summaryCard);
+  }
   if (receipt.stdout) {
     if (receipt.kind === 'proof' && receipt.proof) {
       const stream = node('details'); stream.dataset.key = 'raw-proof'; const summary = node('summary', '', m('Raw checker output')); summary.dataset.focusKey = 'raw-proof'; stream.append(summary, node('pre', '', receipt.stdout)); detail.append(stream);
@@ -2313,8 +2398,140 @@ async function renameSymbol() {
   const reply = await languageRequest<unknown>(revision, 'textDocument/rename', { position: pos, newName });
   await session.checkResponse(reply.source_hash);
   if (reply.result == null) { announce(m('No editable occurrences found in current file.')); return; }
-  const applied = await session.apply(reply.result, m('Rename symbol'), m('New name · {name}', { name: newName }), 'input.rename');
-  if (applied) announce(m('Renamed {count} occurrences to {name}.', { count: applied, name: newName }));
+  const workspaceEdits = workspaceEditChanges(session.root, reply.result);
+  if (!workspaceEdits || !workspaceEdits.length) {
+    announce(m('No editable occurrences found in current file.'));
+    return;
+  }
+  if (workspaceEdits.length === 1 && workspaceEdits[0].path === revision.path) {
+    const applied = await session.apply(reply.result, m('Rename symbol'), m('New name · {name}', { name: newName }), 'input.rename');
+    if (applied) announce(m('Renamed {count} occurrences to {name}.', { count: applied, name: newName }));
+    return;
+  }
+  if (dirty() && workspaceEdits.some(entry => entry.path === currentPath)) {
+    notice(m('Save current changes before applying a multi-file rename.'));
+    return;
+  }
+  const batch: Array<{ path: string; source: string; expected: string }> = [];
+  const preview = node('div', 'lint-preview');
+  let totalEdits = 0;
+  for (const entry of workspaceEdits) {
+    const disk = await api<SourceFile>('document.read', { path: entry.path });
+    const changes = textEditChanges(disk.source, entry.edits);
+    if (!changes?.length) {
+      notice(m('Invalid or stale rename edits for {path}.', { path: entry.path }));
+      return;
+    }
+    let next = disk.source;
+    for (let i = changes.length - 1; i >= 0; i--) {
+      const ch = changes[i];
+      next = next.slice(0, ch.from) + ch.insert + next.slice(ch.to);
+    }
+    totalEdits += changes.length;
+    batch.push({ path: entry.path, source: next, expected: disk.hash });
+    const heading = node('p', '', `${entry.path} (${changes.length})`);
+    const diff = computeLineDiff(disk.source, next);
+    preview.append(heading, renderUnifiedDiff(diff, document));
+  }
+  preview.prepend(node('p', 'muted', m('Rename to {name}: {count} occurrences across {files} files', {
+    name: newName,
+    count: totalEdits,
+    files: batch.length,
+  })));
+  const confirm = await dialog(m('Multi-file rename'), preview, [
+    { value: 'cancel', label: m('Cancel') },
+    { value: 'apply', label: m('Apply across {files} files', { files: batch.length }), primary: true },
+  ]);
+  if (confirm !== 'apply') return;
+  const resp = await api<{ files: SourceFile[]; count: number }>('workspace.apply_edits', {
+    edits: batch,
+    label: `Rename symbol → ${newName}`,
+  });
+  const touched = batch.map(item => item.path);
+  invalidateSavedLint(touched);
+  for (const updated of resp.files ?? []) {
+    if (updated.path === currentPath) {
+      loadDocument(updated.path, updated.source, updated.hash);
+    } else {
+      const tab = tabs.get(updated.path);
+      if (tab) {
+        tab.snapshot = null;
+        tabs.markSaved(updated.path, updated.source, updated.hash);
+      }
+    }
+  }
+  await refreshFiles();
+  announce(m('Renamed {count} occurrences across {files} files to {name}.', {
+    count: totalEdits,
+    files: batch.length,
+    name: newName,
+  }));
+}
+async function inferRefinementAtCursor() {
+  if (!currentPath.endsWith('.vr')) return;
+  const revision = languageRevision();
+  const pos = positionAt(revision.source, editor.selection().head);
+  const reply = await languageRequest<{ refinement?: string; predicate?: string; message?: string } | null>(revision, 'verum/inferRefinement', { position: pos });
+  const box = node('div', 'studio-picker');
+  const payload = reply.result;
+  const text = payload?.refinement ?? payload?.predicate ?? payload?.message ?? pretty(payload ?? {});
+  box.append(node('pre', 'inspect-obligation', text));
+  await dialog(m('Inferred refinement'), box, [{ value: 'close', label: m('Done'), primary: true }]);
+}
+async function showWorkspaceSymbols() {
+  const box = node('div', 'studio-picker');
+  const queryInput = document.createElement('input');
+  queryInput.type = 'search';
+  queryInput.placeholder = t(m('Filter symbols…'));
+  queryInput.autocomplete = 'off';
+  const list = node('div', 'studio-picker-list');
+  let chosen: SourceLocation | null = null;
+  type WsSymbol = { name: string; containerName?: string; location?: SourceLocation };
+  async function search(q: string) {
+    const rev = languageRevision();
+    const reply = await languageRequest<WsSymbol[] | null>(rev, 'workspace/symbol', { query: q });
+    const items = Array.isArray(reply.result) ? reply.result : [];
+    list.replaceChildren();
+    if (!items.length) {
+      list.append(node('p', 'muted', m('No workspace symbols found.')));
+      return;
+    }
+    const root = $('workspace-root').dataset.root || '';
+    for (const sym of items.slice(0, 100)) {
+      if (!sym.location) continue;
+      const row = document.createElement('button');
+      row.type = 'button'; row.className = 'studio-picker-item';
+      const title = document.createElement('span');
+      title.textContent = sym.containerName ? `${sym.containerName} · ${sym.name}` : sym.name;
+      const rel = workspaceFilePath(sym.location.uri, root) ?? sym.location.uri;
+      const meta = document.createElement('span');
+      meta.className = 'studio-picker-meta';
+      meta.textContent = `${rel}:${sym.location.range.start.line + 1}`;
+      row.append(title, meta);
+      row.addEventListener('click', () => { chosen = sym.location!; $<HTMLDialogElement>('dialog').close('go'); });
+      list.append(row);
+    }
+  }
+  let timer = 0;
+  queryInput.addEventListener('input', () => {
+    window.clearTimeout(timer);
+    timer = window.setTimeout(() => { void search(queryInput.value.trim()).catch(fail); }, 120);
+  });
+  void search('').catch(fail);
+  box.append(queryInput, list);
+  const res = await dialog(m('Go to symbol in workspace'), box, [{ value: 'cancel', label: m('Close') }]);
+  if (res === 'go' && chosen) await navigateDefinition(chosen);
+}
+async function runFilteredTests() {
+  const box = node('div');
+  const label = node('label', '', m('Test filter'));
+  const field = document.createElement('input');
+  field.placeholder = 'test_name';
+  field.autocomplete = 'off';
+  field.spellcheck = false;
+  label.append(field); box.append(label);
+  if (await dialog(m('Run filtered tests…'), box, [{ value: 'cancel', label: m('Cancel') }, { value: 'run', label: m('Run test suite'), primary: true }]) !== 'run') return;
+  await startOperation('test', false, field.value.trim() || undefined);
 }
 async function inspectCbgrEscapeAnalysis() {
   if (!currentPath.endsWith('.vr')) return;
@@ -2325,45 +2542,90 @@ async function inspectCbgrEscapeAnalysis() {
   box.append(renderMarkdown(reply.result?.markdown || 'No CBGR reference at cursor.', document, 'agent-markdown'));
   await dialog(m('CBGR escape analysis'), box, [{ value: 'close', label: m('Done'), primary: true }]);
 }
+type GrepResp = { matches: Array<{ path: string; line: number; column: number; text: string }>; files_searched: number; truncated: boolean };
+function searchToggleActive(id: string) {
+  return $(id).getAttribute('aria-pressed') === 'true';
+}
+async function runWorkspaceSearch() {
+  if (!isConnected()) return;
+  const q = input('search-query').value.trim();
+  const results = $('search-results');
+  if (!q) {
+    setText($('search-count'), '0');
+    setText($('search-status'), m('Enter a query and press Search.'));
+    results.replaceChildren();
+    return;
+  }
+  const caseSensitive = searchToggleActive('search-case');
+  const regex = searchToggleActive('search-regex');
+  const wholeWord = searchToggleActive('search-word');
+  const pathFilter = input('search-path').value.trim();
+  setText($('search-status'), m('Searching…'));
+  const resp = await api<GrepResp>('workspace.grep', {
+    query: q,
+    caseSensitive,
+    regex,
+    wholeWord,
+    ...(pathFilter ? { path: pathFilter } : {}),
+    max_matches: 250,
+  });
+  setText($('search-count'), String(resp.matches.length));
+  setText($('search-status'), m('{count} matches across {files} files{trunc}', {
+    count: resp.matches.length,
+    files: resp.files_searched,
+    trunc: resp.truncated ? ' (truncated)' : '',
+  }));
+  results.replaceChildren();
+  if (!resp.matches.length) {
+    results.append(node('p', 'muted', m('No matches found.')));
+    return;
+  }
+  for (const match of resp.matches) {
+    const item = document.createElement('button');
+    item.type = 'button';
+    item.className = 'search-result-row';
+    const meta = node('span', 'studio-picker-meta', `${match.path}:${match.line}:${match.column}`);
+    const preview = node('code', 'search-result-text', match.text);
+    item.append(meta, preview);
+    item.addEventListener('click', () => {
+      void openFile(match.path).then(opened => {
+        if (!opened) return;
+        const line = Math.max(0, match.line - 1);
+        const col = Math.max(0, match.column - 1);
+        showRange({ start: { line, character: col }, end: { line, character: col } });
+      }).catch(fail);
+    });
+    results.append(item);
+  }
+}
+for (const toggleId of ['search-case', 'search-regex', 'search-word']) {
+  bind(toggleId, () => {
+    const next = !searchToggleActive(toggleId);
+    $(toggleId).setAttribute('aria-pressed', String(next));
+    if (input('search-query').value.trim()) void runWorkspaceSearch().catch(fail);
+  });
+}
+bind('search-run', runWorkspaceSearch);
+input('search-query').addEventListener('keydown', event => {
+  if (event.key === 'Enter') { event.preventDefault(); void runWorkspaceSearch().catch(fail); }
+});
+input('search-path').addEventListener('keydown', event => {
+  if (event.key === 'Enter') { event.preventDefault(); void runWorkspaceSearch().catch(fail); }
+});
 async function grepWorkspace() {
-  const box = node('div', 'studio-picker');
-  const row = node('div', 'button-row');
-  const queryInput = document.createElement('input');
-  queryInput.type = 'search'; queryInput.placeholder = t(m('Search text across workspace…')); queryInput.autocomplete = 'off'; queryInput.style.flex = '1';
-  const runBtn = button(m('Search'), () => void execute(), 'button primary');
-  row.append(queryInput, runBtn);
-  const status = node('p', 'muted', m('Type a query and press Search.'));
-  const list = node('div', 'studio-picker-list');
-  const picked: { value: { path: string; line: number; column: number } | null } = { value: null };
-  type GrepResp = { matches: Array<{ path: string; line: number; column: number; text: string }>; files_searched: number; truncated: boolean };
-  async function execute() {
-    const q = queryInput.value.trim();
-    if (!q) return;
-    setText(status, m('Searching…'));
-    const resp = await api<GrepResp>('workspace.grep', { query: q, caseSensitive: false });
-    setText(status, m('{count} matches across {files} files{trunc}', { count: resp.matches.length, files: resp.files_searched, trunc: resp.truncated ? ' (truncated)' : '' }));
-    list.replaceChildren();
-    for (const match of resp.matches) {
-      const item = document.createElement('button');
-      item.type = 'button'; item.className = 'studio-picker-item';
-      const preview = document.createElement('span'); preview.className = 'studio-picker-preview'; preview.textContent = match.text;
-      const meta = document.createElement('span'); meta.className = 'studio-picker-meta'; meta.textContent = `${match.path}:${match.line}:${match.column}`;
-      item.append(preview, meta);
-      item.addEventListener('click', () => { picked.value = match; $<HTMLDialogElement>('dialog').close('jump'); });
-      list.append(item);
+  showResultTab('search');
+  setPane('results');
+  const sel = editor.selection();
+  const from = Math.min(sel.anchor, sel.head), to = Math.max(sel.anchor, sel.head);
+  if (to > from) {
+    const selectedText = editor.source().slice(from, to);
+    if (!selectedText.includes('\n') && selectedText.trim().length > 0 && selectedText.length <= 120) {
+      input('search-query').value = selectedText.trim();
+      void runWorkspaceSearch().catch(fail);
     }
   }
-  queryInput.addEventListener('keydown', event => { if (event.key === 'Enter') { event.preventDefault(); void execute().catch(fail); } });
-  box.append(row, status, list);
-  const res = await dialog(m('Search in workspace'), box, [{ value: 'cancel', label: m('Close') }]);
-  const chosen = picked.value;
-  if (res === 'jump' && chosen) {
-    if (await openFile(chosen.path)) {
-      const line = Math.max(0, chosen.line - 1);
-      const col = Math.max(0, chosen.column - 1);
-      showRange({ start: { line, character: col }, end: { line, character: col } });
-    }
-  }
+  input('search-query').focus();
+  input('search-query').select();
 }
 async function createFolder() {
   const box = node('div');
@@ -2697,6 +2959,14 @@ bind('dbg-stop', () => void stopDebugger().catch(fail));
 let latestCbgrReport: CbgrHeatmapReport | null = null;
 let latestProofReport: ProofInfoviewReport | null = null;
 let inspectRequestSeq = 0;
+let cbgrGutterEnabled = localStorage.getItem('verum.studio.cbgrGutter') !== 'false';
+const cbgrGutterSetting = input('setting-cbgr-gutter');
+cbgrGutterSetting.checked = cbgrGutterEnabled;
+cbgrGutterSetting.addEventListener('change', () => {
+  cbgrGutterEnabled = cbgrGutterSetting.checked;
+  localStorage.setItem('verum.studio.cbgrGutter', cbgrGutterEnabled ? 'true' : 'false');
+  editor.setCbgrBadges(cbgrGutterEnabled && latestCbgrReport ? buildCbgrGutterBadges(latestCbgrReport) : []);
+});
 
 function scheduleInspectRefresh(delayMs = 350) {
   window.clearTimeout(inspectTimer);
@@ -2722,7 +2992,7 @@ async function refreshInspectPanels() {
     const cbgr = await api<CbgrHeatmapReport>('inspect.cbgr_heatmap', { path: revision.path, source });
     if (seq !== inspectRequestSeq || !sameDocumentRevision(revision, documentRevision())) return;
     latestCbgrReport = cbgr;
-    editor.setCbgrBadges(buildCbgrGutterBadges(cbgr));
+    editor.setCbgrBadges(cbgrGutterEnabled ? buildCbgrGutterBadges(cbgr) : []);
     return;
   }
   const [cbgr, proof] = await Promise.all([
@@ -2732,7 +3002,7 @@ async function refreshInspectPanels() {
   if (seq !== inspectRequestSeq || !sameDocumentRevision(revision, documentRevision())) return;
   latestCbgrReport = cbgr;
   latestProofReport = proof;
-  editor.setCbgrBadges(buildCbgrGutterBadges(cbgr));
+  editor.setCbgrBadges(cbgrGutterEnabled ? buildCbgrGutterBadges(cbgr) : []);
   renderInspectPanels(proof, cbgr);
 }
 
@@ -2874,7 +3144,22 @@ function renderInspectPanels(proof: ProofInfoviewReport, cbgr: CbgrHeatmapReport
         });
         head.append(valBtn);
       }
+      if (item.transitive_axioms && item.transitive_axioms.length > 0) {
+        const axBadge = document.createElement('span');
+        axBadge.className = 'honesty-pill warn';
+        axBadge.textContent = `⚠ ${t(m('Axioms: {axioms}', { axioms: item.transitive_axioms.join(', ') }))}`;
+        head.append(axBadge);
+      }
+      if (item.has_unproved_dep) {
+        const unpBadge = document.createElement('span');
+        unpBadge.className = 'honesty-pill warn';
+        unpBadge.textContent = `⚠ ${t(m('Unproved dependency'))}`;
+        head.append(unpBadge);
+      }
       card.append(head);
+      const isTheoremLike = item.kind === 'theorem' || item.kind === 'lemma' || item.kind === 'corollary';
+      let tacticInput: HTMLInputElement | null = null;
+      let runTacticTry: (() => Promise<void>) | null = null;
       if (item.cursor_goal) {
         const goalBox = document.createElement('div');
         goalBox.className = 'inspect-obligation';
@@ -2883,6 +3168,102 @@ function renderInspectPanels(proof: ProofInfoviewReport, cbgr: CbgrHeatmapReport
           : '⊢ ';
         goalBox.textContent = `${hypText}${item.cursor_goal.goal}`;
         card.append(goalBox);
+        if (item.cursor_goal.suggested_tactics && item.cursor_goal.suggested_tactics.length > 0) {
+          const pills = document.createElement('div');
+          pills.className = 'tactic-pills';
+          for (const sug of item.cursor_goal.suggested_tactics) {
+            const pill = document.createElement('button');
+            pill.type = 'button';
+            pill.className = 'tactic-pill';
+            pill.textContent = sug.snippet;
+            pill.title = `${sug.rationale} (${Math.round(sug.score * 100)}%)`;
+            pill.addEventListener('click', () => {
+              if (tacticInput) {
+                tacticInput.value = sug.snippet;
+                if (runTacticTry) void runTacticTry().catch(fail);
+              }
+            });
+            pills.append(pill);
+          }
+          card.append(pills);
+        }
+      }
+      if (isTheoremLike) {
+        const replRow = document.createElement('div');
+        replRow.className = 'tactic-repl-row';
+        tacticInput = document.createElement('input');
+        tacticInput.type = 'text';
+        tacticInput.className = 'tactic-repl-input';
+        tacticInput.placeholder = t(m('Try tactic (e.g. auto, ring, lia)…'));
+        tacticInput.autocomplete = 'off';
+        tacticInput.spellcheck = false;
+        const replOut = document.createElement('div');
+        replOut.className = 'inspect-validation-box';
+        runTacticTry = async () => {
+          const raw = tacticInput!.value.trim();
+          if (!raw) return;
+          const tactics = raw.split(';').map(s => s.trim()).filter(Boolean);
+          const report = await api<TacticTryReport>('proof.tactic_try', {
+            path: currentPath,
+            source: editor.source(),
+            theorem: item.name,
+            tactics,
+          });
+          replOut.replaceChildren();
+          const summary = document.createElement('div');
+          summary.className = 'inspect-obligation';
+          summary.textContent = report.complete
+            ? t(m('Proof goal closed'))
+            : t(m('{count} remaining goal(s)', { count: report.remaining_goals }));
+          replOut.append(summary);
+          for (const st of report.steps) {
+            const stepRow = document.createElement('p');
+            stepRow.className = 'muted';
+            stepRow.textContent = `[${st.status}] ${st.tactic}: ${st.message}`;
+            replOut.append(stepRow);
+          }
+          if (report.suggested_next && report.suggested_next.length > 0 && !report.complete) {
+            const nextPills = document.createElement('div');
+            nextPills.className = 'tactic-pills';
+            for (const nextSug of report.suggested_next) {
+              const p = document.createElement('button');
+              p.type = 'button';
+              p.className = 'tactic-pill';
+              p.textContent = nextSug.snippet;
+              p.title = nextSug.rationale;
+              p.addEventListener('click', () => {
+                tacticInput!.value = `${raw}; ${nextSug.snippet}`;
+                void runTacticTry!().catch(fail);
+              });
+              nextPills.append(p);
+            }
+            replOut.append(nextPills);
+          }
+        };
+        const tryBtn = document.createElement('button');
+        tryBtn.type = 'button';
+        tryBtn.className = 'quiet-button';
+        tryBtn.textContent = t(m('Try'));
+        tryBtn.addEventListener('click', () => { void runTacticTry!().catch(fail); });
+        const insertBtn = document.createElement('button');
+        insertBtn.type = 'button';
+        insertBtn.className = 'quiet-button';
+        insertBtn.textContent = t(m('Insert'));
+        insertBtn.addEventListener('click', () => {
+          const text = tacticInput!.value.trim();
+          if (!text) return;
+          const sel = editor.selection();
+          const from = Math.min(sel.anchor, sel.head);
+          const to = Math.max(sel.anchor, sel.head);
+          editor.applyEdits([{ from, to, insert: text }], 'input.tactic_insert');
+          announce(m('Inserted tactic: {tactic}', { tactic: text }));
+          scheduleInspectRefresh(80);
+        });
+        tacticInput.addEventListener('keydown', ev => {
+          if (ev.key === 'Enter') { ev.preventDefault(); void runTacticTry!().catch(fail); }
+        });
+        replRow.append(tacticInput, tryBtn, insertBtn);
+        card.append(replRow, replOut);
       }
       if (item.dependencies && item.dependencies.length > 0) {
         const depRow = document.createElement('p');
@@ -2962,6 +3343,8 @@ const commandRegistry = new CommandRegistry([
   control('reload-source', m('Review the saved file before reloading')), control('refresh-files', m('Refresh files')),
   control('run', m('Run source'), 'Mod+Enter', ['editor']), control('check', m('Check source'), 'Mod+Shift+Enter', ['editor']),
   control('prove', m('Check a declaration'), 'Alt+Shift+Enter', ['editor']),
+  control('run-tests', m('Run test suite'), 'Alt+Shift+T'),
+  command('test.filtered', m('Run filtered tests…'), '', runFilteredTests, everywhere, () => !starting),
   command('run.cbgr', m('Run with runtime diagnostics'), '', () => startOperation('run', true), ['editor'], () => currentPath.endsWith('.vr') && !starting),
   command('source.mode.source', m('Use source-declared parsing'), '', () => selectSourceMode('source'), ['editor'], () => currentPath.endsWith('.vr')),
   command('source.mode.script', m('Use script entry parsing'), '', () => selectSourceMode('script'), ['editor'], () => currentPath.endsWith('.vr')),
@@ -2995,6 +3378,8 @@ const commandRegistry = new CommandRegistry([
   command('editor.references', m('Find all references'), 'Shift+F12', editorAction(showReferences), ['editor'], () => currentPath.endsWith('.vr')),
   command('editor.rename', m('Rename symbol'), 'F2', editorAction(renameSymbol), ['editor'], () => currentPath.endsWith('.vr')),
   command('editor.escapeAnalysis', m('Inspect CBGR escape analysis'), 'Alt+Shift+E', editorAction(inspectCbgrEscapeAnalysis), ['editor'], () => currentPath.endsWith('.vr')),
+  command('editor.inferRefinement', m('Infer refinement at cursor'), '', editorAction(inferRefinementAtCursor), ['editor'], () => currentPath.endsWith('.vr')),
+  command('workspace.symbols', m('Go to symbol in workspace'), 'Mod+T', showWorkspaceSymbols),
   command('workspace.grep', m('Search text in workspace'), 'Mod+Shift+F', grepWorkspace),
   command('workspace.mkdir', m('New folder'), '', createFolder),
   command('workspace.rename', m('Rename current file'), '', renameCurrentFile, everywhere, () => savedHash !== null),
@@ -3003,7 +3388,7 @@ const commandRegistry = new CommandRegistry([
   command('tabs.next', m('Next editor tab'), 'F6', () => { const next = tabs.cycle(1); if (next) void openFile(next).catch(fail); }),
   command('tabs.previous', m('Previous editor tab'), 'Shift+F6', () => { const prev = tabs.cycle(-1); if (prev) void openFile(prev).catch(fail); }),
   command('tabs.close', m('Close current tab'), 'Alt+Shift+W', () => closeTab(currentPath)),
-  command('verify.honesty', m('Verify current file honesty (ARH-001..007)'), 'Alt+Shift+V', verifyCurrentFileHonesty, ['editor'], () => currentPath.endsWith('.vr')),
+  command('verify.honesty', m('Verify current file honesty (ARH-001..008)'), 'Alt+Shift+V', verifyCurrentFileHonesty, ['editor'], () => currentPath.endsWith('.vr')),
   command('checkpoint.create', m('Checkpoints: Save snapshot'), '', createManualCheckpoint),
   command('checkpoint.restore', m('Checkpoints: Restore snapshot'), '', restoreCheckpointDialog),
   command('debug.start', m('Debug: Start VBC debugger'), 'F5', () => { if (debugSnapshot?.status === 'stopped') void stepDebugger('continue').catch(fail); else void startDebugger().catch(fail); }, everywhere, () => currentPath.endsWith('.vr')),

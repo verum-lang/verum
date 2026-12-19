@@ -4,23 +4,39 @@ export type SourceMode = 'source' | 'script';
 export type ProofProfile = 'verum-source-pi-id/1' | 'verum-source-finite/1';
 type AgentTurn = { connection: string; conversation: string; turn: string };
 export type AgentReview = AgentTurn & { review_id: string };
+export type TestCaseOutcome = {
+  name: string;
+  status: string;
+  duration_ms?: number | null;
+  message?: string | null;
+};
+export type TestRunSummary = {
+  passed: number;
+  failed: number;
+  skipped: number;
+  total: number;
+  cases?: TestCaseOutcome[];
+};
 export type ExecutionPlan = {
   source_mode?: SourceMode | null;
-  kind: 'run' | 'check' | 'proof'; path: string; source_hash: string;
+  kind: 'run' | 'check' | 'proof' | 'test'; path: string; source_hash: string;
   executable: string; timeout_ms: number; permissions: RunPermissions | null; runtime_diagnostics?: boolean | null; declaration: string | null;
   proof_profile?: ProofProfile | null;
+  test_filter?: string | null;
 };
 export type Receipt = {
   agent?: (AgentTurn & { review_id?: string | null }) | null;
   source_mode?: SourceMode | null;
-  id: string; kind: 'run' | 'check' | 'proof'; path: string; source_hash: string;
+  id: string; kind: 'run' | 'check' | 'proof' | 'test'; path: string; source_hash: string;
   status: 'running' | 'succeeded' | 'failed' | 'cancelled' | 'exhausted' | 'inconclusive' | 'unsupported';
   stdout: string; stderr: string; exit_code: number | null; elapsed_ms: number; proof?: unknown;
+  test_summary?: TestRunSummary | null;
   timeout_ms?: number; evidence_path?: string; version?: number; check_snapshot?: string;
   started_unix_ms?: number; termination?: string;
   runtime_diagnostics?: boolean | null; runtime?: RuntimeReport | null; runtime_error?: string | null;
   permissions?: RunPermissions | null; declaration?: string | null;
   proof_profile?: ProofProfile | null;
+  test_filter?: string | null;
 };
 
 export const STARTER = '#!/usr/bin/env verum\nlet answer = 6 * 7;\nprint(answer);\n';

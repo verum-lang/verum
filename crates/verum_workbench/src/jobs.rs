@@ -24,6 +24,26 @@ const OUTPUT_LIMIT: usize = 256 * 1024;
 // Includes the structured proof and escaped raw worker output in a receipt.
 const RECEIPT_LIMIT: u64 = 4 * WORKER_LIMITS.process.output_bytes;
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TestCaseOutcome {
+    pub name: Text,
+    pub status: Text,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<Text>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct TestRunSummary {
+    pub passed: usize,
+    pub failed: usize,
+    pub skipped: usize,
+    pub total: usize,
+    #[serde(default, skip_serializing_if = "List::is_empty")]
+    pub cases: List<TestCaseOutcome>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Receipt {
     pub id: Text,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -39,6 +59,8 @@ pub struct Receipt {
     pub exit_code: Option<i32>,
     pub elapsed_ms: u64,
     pub proof: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_summary: Option<TestRunSummary>,
     #[serde(default)]
     pub runtime: Option<RuntimeReport>,
     #[serde(default)]
@@ -175,7 +197,11 @@ impl Jobs {
     ) -> Result<Value> {
         let agent = owner.as_ref().map(crate::agent_runtime::Scope::review_origin).transpose()?;
         let plan = self.plan(params)?;
-        let source = params["source"].as_str().context("Expected source")?;
+        let source = if plan.kind == OperationKind::Test {
+            params.get("source").and_then(Value::as_str).unwrap_or("")
+        } else {
+            params["source"].as_str().context("Expected source")?
+        };
         let timeout = plan.timeout_ms;
         if self.jobs.len() == 128 {
             let index = self
@@ -204,6 +230,7 @@ impl Jobs {
                 exit_code: None,
                 elapsed_ms: 0,
                 proof: None,
+                test_summary: None,
                 runtime: None,
                 runtime_error: None,
                 evidence_path,
@@ -282,6 +309,12 @@ impl Jobs {
             command.arg("--stdin-filepath").arg(&source_path).arg("-");
             command.arg("--stdin-mode").arg(plan.source_mode.unwrap_or_default().as_str());
             (Some(source.as_bytes().iter().copied().collect()), None)
+        } else if plan.kind == OperationKind::Test {
+            command.args(["test", "--interp", "--format", "json"]);
+            if let Some(filter) = plan.test_filter.as_deref() {
+                command.arg("--filter").arg(filter);
+            }
+            (None, None)
         } else {
             let mut snapshot = tempfile::Builder::new()
                 .prefix(".verum-workbench-")
@@ -310,6 +343,7 @@ impl Jobs {
             exit_code: None,
             elapsed_ms: 0,
             proof: None,
+            test_summary: None,
             runtime: None,
             runtime_error: None,
             evidence_path,
@@ -546,6 +580,9 @@ async fn execute_in_process_check(
     record.elapsed_ms = started.elapsed().as_millis() as u64;
     record.termination = reason;
     record.version += 1;
+    if record.plan.kind == OperationKind::Test {
+        record.test_summary = parse_test_run_summary(record.stdout.as_str());
+    }
     if let Err(error) = persist(&record) {
         record
             .stderr
@@ -642,6 +679,9 @@ async fn execute(
             }
         }
     }
+    if record.plan.kind == OperationKind::Test {
+        record.test_summary = parse_test_run_summary(record.stdout.as_str());
+    }
     if let Err(error) = persist(&record) {
         record
             .stderr
@@ -651,6 +691,108 @@ async fn execute(
         hub.emit_operation_updated(&record.id, &record.status);
     }
 }
+fn parse_test_run_summary(stdout: &str) -> Option<TestRunSummary> {
+    let mut summary = TestRunSummary::default();
+    let mut parsed_any = false;
+
+    // 1. Try single JSON object or NDJSON lines emitted by `verum test --format json`.
+    let try_value = |val: &Value, summary: &mut TestRunSummary| -> bool {
+        let mut matched = false;
+        if let Some(tests) = val.get("tests").and_then(Value::as_array) {
+            for entry in tests.iter().take(256) {
+                let name = entry
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unnamed");
+                let status = entry
+                    .get("status")
+                    .or_else(|| entry.get("outcome"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                match status {
+                    "passed" | "ok" | "pass" => summary.passed += 1,
+                    "failed" | "fail" | "error" => summary.failed += 1,
+                    "skipped" | "ignored" | "skip" => summary.skipped += 1,
+                    _ => {}
+                }
+                summary.cases.push(TestCaseOutcome {
+                    name: name.into(),
+                    status: status.into(),
+                    duration_ms: entry.get("duration_ms").and_then(Value::as_u64),
+                    message: entry
+                        .get("message")
+                        .or_else(|| entry.get("error"))
+                        .and_then(Value::as_str)
+                        .map(Text::from),
+                });
+            }
+            matched = true;
+        } else if let Some(kind) = val.get("type").or_else(|| val.get("event")).and_then(Value::as_str) {
+            if matches!(kind, "test" | "case" | "result")
+                && let Some(name) = val.get("name").and_then(Value::as_str)
+            {
+                let status = val
+                    .get("status")
+                    .or_else(|| val.get("outcome"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                match status {
+                    "passed" | "ok" | "pass" => summary.passed += 1,
+                    "failed" | "fail" | "error" => summary.failed += 1,
+                    "skipped" | "ignored" | "skip" => summary.skipped += 1,
+                    _ => {}
+                }
+                if summary.cases.len() < 256 {
+                    summary.cases.push(TestCaseOutcome {
+                        name: name.into(),
+                        status: status.into(),
+                        duration_ms: val.get("duration_ms").and_then(Value::as_u64),
+                        message: val
+                            .get("message")
+                            .or_else(|| val.get("error"))
+                            .and_then(Value::as_str)
+                            .map(Text::from),
+                    });
+                }
+                matched = true;
+            }
+        }
+        if let Some(s) = val.get("summary").and_then(Value::as_object) {
+            if let Some(p) = s.get("passed").and_then(Value::as_u64) {
+                summary.passed = p as usize;
+                matched = true;
+            }
+            if let Some(f) = s.get("failed").and_then(Value::as_u64) {
+                summary.failed = f as usize;
+                matched = true;
+            }
+            if let Some(sk) = s.get("skipped").or_else(|| s.get("ignored")).and_then(Value::as_u64) {
+                summary.skipped = sk as usize;
+                matched = true;
+            }
+        }
+        matched
+    };
+
+    if let Ok(val) = serde_json::from_str::<Value>(stdout.trim()) {
+        parsed_any |= try_value(&val, &mut summary);
+    } else {
+        for line in stdout.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('{') && trimmed.ends_with('}')
+                && let Ok(val) = serde_json::from_str::<Value>(trimmed)
+            {
+                parsed_any |= try_value(&val, &mut summary);
+            }
+        }
+    }
+    if !parsed_any {
+        return None;
+    }
+    summary.total = summary.passed + summary.failed + summary.skipped;
+    Some(summary)
+}
+
 fn load_runtime_report(receipt: &mut Receipt) {
     receipt.runtime = None;
     receipt.runtime_error = None;

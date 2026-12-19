@@ -111,46 +111,60 @@ fn collect_module_refs(
     line_starts: &[usize],
     out: &mut List<CbgrRefEntry>,
 ) {
-    for item in &module.items {
-        if out.len() >= MAX_REFS {
+    let mut items_stack = List::<&[verum_ast::Item]>::new();
+    items_stack.push(module.items.as_slice());
+    let mut visited_modules = 0usize;
+    while let Some(items) = items_stack.pop() {
+        if out.len() >= MAX_REFS || visited_modules >= 64 {
             break;
         }
-        match &item.kind {
-            ItemKind::Function(func) => {
-                collect_function_refs(func, func.name.name.as_str(), source, line_starts, out);
+        visited_modules += 1;
+        for item in items {
+            if out.len() >= MAX_REFS {
+                break;
             }
-            ItemKind::Impl(imp) => {
-                for sub in &imp.items {
-                    if out.len() >= MAX_REFS {
-                        break;
-                    }
-                    if let ImplItemKind::Function(func) = &sub.kind {
-                        collect_function_refs(
-                            func,
-                            func.name.name.as_str(),
-                            source,
-                            line_starts,
-                            out,
-                        );
+            match &item.kind {
+                ItemKind::Function(func) => {
+                    collect_function_refs(func, func.name.name.as_str(), source, line_starts, out);
+                }
+                ItemKind::Impl(imp) => {
+                    for sub in &imp.items {
+                        if out.len() >= MAX_REFS {
+                            break;
+                        }
+                        if let ImplItemKind::Function(func) = &sub.kind {
+                            collect_function_refs(
+                                func,
+                                func.name.name.as_str(),
+                                source,
+                                line_starts,
+                                out,
+                            );
+                        }
                     }
                 }
-            }
-            ItemKind::Type(ty_decl) => {
-                if let verum_ast::decl::TypeDeclBody::Record(fields) = &ty_decl.body {
-                    for field in fields {
-                        collect_type_refs(
-                            &field.ty,
-                            ty_decl.name.name.as_str(),
-                            false,
-                            "Stored inside a record field — may outlive caller stack frame",
-                            source,
-                            line_starts,
-                            out,
-                        );
+                ItemKind::Type(ty_decl) => {
+                    if let verum_ast::decl::TypeDeclBody::Record(fields) = &ty_decl.body {
+                        for field in fields {
+                            collect_type_refs(
+                                &field.ty,
+                                ty_decl.name.name.as_str(),
+                                false,
+                                "Stored inside a record field — may outlive caller stack frame",
+                                source,
+                                line_starts,
+                                out,
+                            );
+                        }
                     }
                 }
+                ItemKind::Module(sub) => {
+                    if let Maybe::Some(sub_items) = &sub.items {
+                        items_stack.push(sub_items.as_slice());
+                    }
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
 }
@@ -270,6 +284,146 @@ fn collect_function_refs(
             line_starts,
             out,
         );
+    }
+
+    if let Maybe::Some(body) = &func.body {
+        collect_body_local_refs(body, fn_name, source, line_starts, out);
+    }
+}
+
+/// Bounded iterative walk of a function body (including `match` arms, nested
+/// blocks, and local `let` type annotations) to surface body-local reference
+/// types in the CBGR heatmap without deep recursion (T5603).
+fn collect_body_local_refs(
+    body: &verum_ast::decl::FunctionBody,
+    fn_name: &str,
+    source: &str,
+    line_starts: &[usize],
+    out: &mut List<CbgrRefEntry>,
+) {
+    enum Work<'a> {
+        Block(&'a verum_ast::expr::Block),
+        Expr(&'a Expr),
+    }
+
+    let mut stack = List::new();
+    match body {
+        verum_ast::decl::FunctionBody::Block(block) => stack.push(Work::Block(block)),
+        verum_ast::decl::FunctionBody::Expr(expr) => stack.push(Work::Expr(expr)),
+    }
+    let mut visited = 0usize;
+    while let Some(node) = stack.pop() {
+        if out.len() >= MAX_REFS || visited >= 4096 {
+            break;
+        }
+        visited += 1;
+        match node {
+            Work::Block(block) => {
+                if let Maybe::Some(tail) = &block.expr {
+                    stack.push(Work::Expr(tail));
+                }
+                for stmt in block.stmts.iter().rev() {
+                    match &stmt.kind {
+                        StmtKind::Let { ty, value, .. } => {
+                            if let Maybe::Some(declared_ty) = ty {
+                                collect_type_refs(
+                                    declared_ty,
+                                    fn_name,
+                                    false,
+                                    "Local reference binding inside function body",
+                                    source,
+                                    line_starts,
+                                    out,
+                                );
+                            }
+                            if let Maybe::Some(init) = value {
+                                stack.push(Work::Expr(init));
+                            }
+                        }
+                        StmtKind::LetElse { ty, value, else_block, .. } => {
+                            if let Maybe::Some(declared_ty) = ty {
+                                collect_type_refs(
+                                    declared_ty,
+                                    fn_name,
+                                    false,
+                                    "Local reference binding inside function body",
+                                    source,
+                                    line_starts,
+                                    out,
+                                );
+                            }
+                            stack.push(Work::Block(else_block));
+                            stack.push(Work::Expr(value));
+                        }
+                        StmtKind::Expr { expr, .. } => stack.push(Work::Expr(expr)),
+                        StmtKind::Defer(expr) | StmtKind::Errdefer(expr) => stack.push(Work::Expr(expr)),
+                        StmtKind::ProvideScope { value, block: scoped, .. } => {
+                            stack.push(Work::Expr(scoped));
+                            stack.push(Work::Expr(value));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Work::Expr(expr) => match &expr.kind {
+                ExprKind::Block(b)
+                | ExprKind::Async(b)
+                | ExprKind::Unsafe(b)
+                | ExprKind::Meta(b)
+                | ExprKind::Loop { body: b, .. }
+                | ExprKind::While { body: b, .. }
+                | ExprKind::For { body: b, .. }
+                | ExprKind::ForAwait { body: b, .. }
+                | ExprKind::Nursery { body: b, .. } => stack.push(Work::Block(b)),
+                ExprKind::Try(inner) => stack.push(Work::Expr(inner)),
+                ExprKind::If { then_branch, else_branch, .. } => {
+                    if let Maybe::Some(el) = else_branch {
+                        stack.push(Work::Expr(el));
+                    }
+                    stack.push(Work::Block(then_branch));
+                }
+                ExprKind::Match { expr: scrut, arms } => {
+                    for arm in arms.iter().rev() {
+                        stack.push(Work::Expr(&arm.body));
+                        if let Maybe::Some(guard) = &arm.guard {
+                            stack.push(Work::Expr(guard));
+                        }
+                    }
+                    stack.push(Work::Expr(scrut));
+                }
+                ExprKind::Closure { params, return_type, body, .. } => {
+                    for p in params {
+                        if let Maybe::Some(ty) = &p.ty {
+                            collect_type_refs(
+                                ty,
+                                fn_name,
+                                false,
+                                "Closure parameter reference inside function body",
+                                source,
+                                line_starts,
+                                out,
+                            );
+                        }
+                    }
+                    if let Maybe::Some(ret) = return_type {
+                        collect_type_refs(
+                            ret,
+                            fn_name,
+                            false,
+                            "Closure return reference inside function body",
+                            source,
+                            line_starts,
+                            out,
+                        );
+                    }
+                    stack.push(Work::Expr(body));
+                }
+                ExprKind::Paren(inner) | ExprKind::Await(inner) | ExprKind::Spawn { expr: inner, .. } => {
+                    stack.push(Work::Expr(inner));
+                }
+                _ => {}
+            },
+        }
     }
 }
 
@@ -649,9 +803,19 @@ pub struct RefinementSite {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct TacticSuggestionView {
+    pub snippet: Text,
+    pub rationale: Text,
+    pub score: f64,
+    pub category: &'static str,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct CursorGoalView {
     pub hypotheses: List<Text>,
     pub goal: Text,
+    #[serde(default, skip_serializing_if = "List::is_empty")]
+    pub suggested_tactics: List<TacticSuggestionView>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -683,6 +847,385 @@ pub struct ProofItemView {
     pub dependencies: List<TheoremDependency>,
     #[serde(default)]
     pub uses_axiom: bool,
+    #[serde(default, skip_serializing_if = "List::is_empty")]
+    pub transitive_axioms: List<Text>,
+    #[serde(default)]
+    pub has_unproved_dep: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct TacticTryStep {
+    pub tactic: Text,
+    pub status: &'static str,
+    pub message: Text,
+    pub remaining_goals: usize,
+    pub complete: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct TacticTryReport {
+    pub theorem: Text,
+    pub parsed: bool,
+    pub complete: bool,
+    pub remaining_goals: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focused_goal: Option<Text>,
+    pub steps: List<TacticTryStep>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof_tree_dot: Option<Text>,
+    #[serde(default, skip_serializing_if = "List::is_empty")]
+    pub suggested_next: List<TacticSuggestionView>,
+}
+
+/// Ensure internal verification-engine vocabulary never leaks into user-facing Studio strings.
+fn sanitize_user_facing_rationale(raw: &str) -> Text {
+    let cleaned = raw
+        .replace("portfolio SMT + ", "automated ")
+        .replace("SMT solver", "formal verifier")
+        .replace("smt solver", "formal verifier")
+        .replace("SMT", "formal verifier");
+    Text::from(cleaned)
+}
+
+fn is_internal_tactic_token(tactic: &str) -> bool {
+    let trimmed = tactic.trim().trim_end_matches(';').trim();
+    let lower = trimmed.to_ascii_lowercase();
+    lower == "smt" || lower == "apply smt" || lower.starts_with("smt ")
+}
+
+fn collect_lemma_summaries(
+    ast_items: &[verum_ast::Item],
+    source: &str,
+    out: &mut Vec<verum_verification::proof_drafting::LemmaSummary>,
+) {
+    for item in ast_items {
+        if out.len() >= MAX_ITEMS {
+            break;
+        }
+        match &item.kind {
+            ItemKind::Theorem(th) | ItemKind::Lemma(th) | ItemKind::Corollary(th) => {
+                let sig = snippet_for_span(source, th.proposition.span.start, th.proposition.span.end);
+                out.push(verum_verification::proof_drafting::LemmaSummary {
+                    name: th.name.name.clone(),
+                    signature: sig,
+                    lineage: Text::from("local"),
+                });
+            }
+            ItemKind::Axiom(ax) => {
+                let sig = snippet_for_span(source, ax.proposition.span.start, ax.proposition.span.end);
+                out.push(verum_verification::proof_drafting::LemmaSummary {
+                    name: ax.name.name.clone(),
+                    signature: sig,
+                    lineage: Text::from("axiom"),
+                });
+            }
+            ItemKind::Module(sub) => {
+                if let Some(sub_items) = sub.items.as_ref() {
+                    collect_lemma_summaries(sub_items, source, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn suggest_tactics_for_goal(
+    theorem_name: &str,
+    goal: &str,
+    hypotheses: &List<Text>,
+    lemmas: &[verum_verification::proof_drafting::LemmaSummary],
+) -> List<TacticSuggestionView> {
+    use verum_verification::proof_drafting::{
+        DefaultSuggestionEngine, HypothesisSummary, ProofGoalSummary, ProofStateView,
+        SuggestionEngine,
+    };
+    let hyps: Vec<HypothesisSummary> = hypotheses
+        .iter()
+        .enumerate()
+        .map(|(idx, raw)| {
+            if let Some((name, ty)) = raw.as_str().split_once(':') {
+                HypothesisSummary {
+                    name: Text::from(name.trim()),
+                    ty: Text::from(ty.trim()),
+                }
+            } else {
+                HypothesisSummary {
+                    name: Text::from(format!("h{idx}")),
+                    ty: raw.clone(),
+                }
+            }
+        })
+        .collect();
+    let view = ProofStateView {
+        theorem_name: Text::from(theorem_name),
+        goals: vec![ProofGoalSummary {
+            goal_id: 0,
+            proposition: Text::from(goal),
+            hypotheses: hyps,
+            is_focused: true,
+        }],
+        available_lemmas: lemmas.to_vec(),
+        history: Vec::new(),
+    };
+    let engine = DefaultSuggestionEngine::new();
+    let mut out = List::new();
+    for s in engine.suggest(&view, 6) {
+        if is_internal_tactic_token(s.snippet.as_str()) {
+            continue;
+        }
+        out.push(TacticSuggestionView {
+            snippet: s.snippet,
+            rationale: sanitize_user_facing_rationale(s.rationale.as_str()),
+            score: s.score,
+            category: s.category.as_str(),
+        });
+        if out.len() >= 5 {
+            break;
+        }
+    }
+    out
+}
+
+/// Interactive tactic REPL trial backed by `DefaultReplSession` (T5603).
+/// Steps a bounded sequence of tactics against the target theorem/contract goal
+/// and returns remaining subgoals, proof-tree DOT, and sanitized next suggestions.
+pub fn try_proof_tactics(source: &str, theorem_name: &str, tactics: &[Text]) -> TacticTryReport {
+    use verum_verification::proof_repl::{DefaultReplSession, ReplCommand, ReplResponse, ReplSession};
+
+    let parser = VerumParser::new();
+    let Ok(module) = parser.parse_module_str(source, FileId::new(1)) else {
+        return TacticTryReport {
+            theorem: Text::from(theorem_name),
+            parsed: false,
+            complete: false,
+            remaining_goals: 0,
+            focused_goal: None,
+            steps: List::new(),
+            proof_tree_dot: None,
+            suggested_next: List::new(),
+        };
+    };
+
+    let mut lemmas = Vec::new();
+    collect_lemma_summaries(&module.items, source, &mut lemmas);
+
+    let mut target_goal: Option<Text> = None;
+    let mut work = List::<(&[verum_ast::Item], Text)>::new();
+    work.push((module.items.as_slice(), Text::new()));
+    while let Some((items, prefix)) = work.pop() {
+        for item in items {
+            match &item.kind {
+                ItemKind::Theorem(th) | ItemKind::Lemma(th) | ItemKind::Corollary(th) => {
+                    let qualified = if prefix.is_empty() {
+                        th.name.name.clone()
+                    } else {
+                        Text::from(format!("{prefix}.{}", th.name.name))
+                    };
+                    if th.name.name.as_str() == theorem_name || qualified.as_str() == theorem_name {
+                        let text = if let Some(ens) = th.ensures.first() {
+                            snippet_for_span(source, ens.span.start, ens.span.end)
+                        } else {
+                            snippet_for_span(source, th.proposition.span.start, th.proposition.span.end)
+                        };
+                        target_goal = Some(text);
+                        break;
+                    }
+                }
+                ItemKind::Function(func) => {
+                    let qualified = if prefix.is_empty() {
+                        func.name.name.clone()
+                    } else {
+                        Text::from(format!("{prefix}.{}", func.name.name))
+                    };
+                    if (func.name.name.as_str() == theorem_name || qualified.as_str() == theorem_name)
+                        && let Some(ens) = func.ensures.first()
+                    {
+                        target_goal = Some(snippet_for_span(source, ens.span.start, ens.span.end));
+                        break;
+                    }
+                }
+                ItemKind::Module(sub) => {
+                    if let Maybe::Some(sub_items) = &sub.items {
+                        let next_prefix = if prefix.is_empty() {
+                            sub.name.name.clone()
+                        } else {
+                            Text::from(format!("{prefix}.{}", sub.name.name))
+                        };
+                        work.push((sub_items.as_slice(), next_prefix));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if target_goal.is_some() {
+            break;
+        }
+    }
+
+    let Some(goal_prop) = target_goal else {
+        let mut steps = List::new();
+        steps.push(TacticTryStep {
+            tactic: Text::new(),
+            status: "error",
+            message: Text::from(format!("Declaration `{theorem_name}` not found or has no proof goal")),
+            remaining_goals: 0,
+            complete: false,
+        });
+        return TacticTryReport {
+            theorem: Text::from(theorem_name),
+            parsed: true,
+            complete: false,
+            remaining_goals: 0,
+            focused_goal: None,
+            steps,
+            proof_tree_dot: None,
+            suggested_next: List::new(),
+        };
+    };
+
+    let mut session = DefaultReplSession::new(theorem_name, goal_prop, lemmas);
+    let mut steps = List::new();
+    for raw_tactic in tactics.iter().take(32) {
+        let trimmed = raw_tactic.as_str().trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if is_internal_tactic_token(trimmed) {
+            let snap = session.snapshot();
+            steps.push(TacticTryStep {
+                tactic: Text::from(trimmed),
+                status: "rejected",
+                message: Text::from("Use a semantic tactic such as `auto`, `lia`, `ring`, `simp`, or `decide`"),
+                remaining_goals: snap.goals.len(),
+                complete: snap.goals.is_empty(),
+            });
+            continue;
+        }
+        let resp = if trimmed.eq_ignore_ascii_case("undo") {
+            session.step(ReplCommand::Undo)
+        } else if trimmed.eq_ignore_ascii_case("redo") {
+            session.step(ReplCommand::Redo)
+        } else {
+            let normalized = trimmed
+                .strip_prefix("apply ")
+                .unwrap_or(trimmed)
+                .trim_end_matches(';')
+                .trim();
+            session.step(ReplCommand::Apply {
+                tactic: Text::from(normalized),
+            })
+        };
+        let step_view = match resp {
+            ReplResponse::Accepted { tactic, snapshot, .. } => TacticTryStep {
+                tactic,
+                status: "accepted",
+                message: if snapshot.goals.is_empty() {
+                    Text::from("Goal closed")
+                } else {
+                    Text::from(format!("{} subgoal(s) remaining", snapshot.goals.len()))
+                },
+                remaining_goals: snapshot.goals.len(),
+                complete: snapshot.goals.is_empty(),
+            },
+            ReplResponse::Rejected { tactic, reason, snapshot } => TacticTryStep {
+                tactic,
+                status: "rejected",
+                message: sanitize_user_facing_rationale(reason.as_str()),
+                remaining_goals: snapshot.goals.len(),
+                complete: snapshot.goals.is_empty(),
+            },
+            ReplResponse::Undone { popped, snapshot } => TacticTryStep {
+                tactic: popped,
+                status: "undone",
+                message: Text::from("Undid previous tactic step"),
+                remaining_goals: snapshot.goals.len(),
+                complete: snapshot.goals.is_empty(),
+            },
+            ReplResponse::Redone { reapplied, snapshot } => TacticTryStep {
+                tactic: reapplied,
+                status: "redone",
+                message: Text::from("Reapplied tactic step"),
+                remaining_goals: snapshot.goals.len(),
+                complete: snapshot.goals.is_empty(),
+            },
+            ReplResponse::NoOp { reason } => {
+                let snap = session.snapshot();
+                TacticTryStep {
+                    tactic: Text::from(trimmed),
+                    status: "noop",
+                    message: sanitize_user_facing_rationale(reason.as_str()),
+                    remaining_goals: snap.goals.len(),
+                    complete: snap.goals.is_empty(),
+                }
+            }
+            ReplResponse::Error { message } => {
+                let snap = session.snapshot();
+                TacticTryStep {
+                    tactic: Text::from(trimmed),
+                    status: "error",
+                    message: sanitize_user_facing_rationale(message.as_str()),
+                    remaining_goals: snap.goals.len(),
+                    complete: snap.goals.is_empty(),
+                }
+            }
+            ReplResponse::Status { snapshot } => TacticTryStep {
+                tactic: Text::from(trimmed),
+                status: "status",
+                message: Text::from(format!("{} open goal(s)", snapshot.goals.len())),
+                remaining_goals: snapshot.goals.len(),
+                complete: snapshot.goals.is_empty(),
+            },
+            ReplResponse::Hints { .. } | ReplResponse::Tree { .. } => {
+                let snap = session.snapshot();
+                TacticTryStep {
+                    tactic: Text::from(trimmed),
+                    status: "ok",
+                    message: Text::new(),
+                    remaining_goals: snap.goals.len(),
+                    complete: snap.goals.is_empty(),
+                }
+            }
+        };
+        steps.push(step_view);
+    }
+
+    let final_snap = session.snapshot();
+    let complete = final_snap.goals.is_empty();
+    let focused_goal = (!complete && !final_snap.focused_proposition.is_empty())
+        .then(|| final_snap.focused_proposition.clone());
+    let mut suggested_next = List::new();
+    if !complete
+        && let ReplResponse::Hints { suggestions } = session.step(ReplCommand::Hint { max: 5 })
+    {
+        for h in suggestions {
+            if is_internal_tactic_token(h.snippet.as_str()) {
+                continue;
+            }
+            let cat: &'static str = match h.category.as_str() {
+                "lemma" | "LemmaApplication" => "lemma",
+                "navigation" | "StateNavigation" => "navigation",
+                "rewriting" | "Rewriting" => "rewriting",
+                _ => "tactic",
+            };
+            suggested_next.push(TacticSuggestionView {
+                snippet: h.snippet,
+                rationale: sanitize_user_facing_rationale(h.rationale.as_str()),
+                score: h.score,
+                category: cat,
+            });
+        }
+    }
+    let dot = session.proof_tree().to_dot();
+    TacticTryReport {
+        theorem: Text::from(theorem_name),
+        parsed: true,
+        complete,
+        remaining_goals: final_snap.goals.len(),
+        focused_goal,
+        steps,
+        proof_tree_dot: (!dot.is_empty()).then_some(dot),
+        suggested_next,
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -729,6 +1272,8 @@ pub fn proof_infoview_with_receipts(
     let verdict = verify_parsed_module(&module);
     let mut decl_kinds = Map::<Text, &'static str>::new();
     collect_proof_decl_kinds(&module.items, &mut decl_kinds);
+    let mut lemmas = Vec::new();
+    collect_lemma_summaries(&module.items, source, &mut lemmas);
 
     let mut items = List::<ProofItemView>::new();
     let mut summary = ProofInfoviewSummary::default();
@@ -742,9 +1287,12 @@ pub fn proof_infoview_with_receipts(
         &verdict.findings,
         receipt_statuses,
         &decl_kinds,
+        &lemmas,
         &mut items,
         &mut summary,
     );
+
+    populate_transitive_footprints(&mut items);
 
     for item in &items {
         summary.total_obligations += item.obligations.len();
@@ -867,11 +1415,76 @@ fn extract_dependencies(
     (deps, uses_axiom)
 }
 
+fn populate_transitive_footprints(items: &mut List<ProofItemView>) {
+    let mut by_name = Map::<Text, usize>::new();
+    for (idx, item) in items.iter().enumerate() {
+        by_name.insert(item.name.clone(), idx);
+        if let Some((_, leaf)) = item.name.as_str().rsplit_once('.') {
+            by_name.entry(Text::from(leaf)).or_insert(idx);
+        }
+    }
+    let snapshot_deps: Vec<Vec<(Text, &'static str)>> = items
+        .iter()
+        .map(|it| it.dependencies.iter().map(|d| (d.name.clone(), d.kind)).collect())
+        .collect();
+    let snapshot_meta: Vec<(&'static str, Option<&'static str>, &'static str)> = items
+        .iter()
+        .map(|it| (it.kind, it.verification_status, it.honesty_status))
+        .collect();
+
+    for i in 0..items.len() {
+        let mut queue = std::collections::VecDeque::<Text>::new();
+        let mut visited = Set::<Text>::new();
+        let mut axioms = std::collections::BTreeSet::<Text>::new();
+        let mut has_unproved_dep = false;
+
+        for (dep_name, dep_kind) in &snapshot_deps[i] {
+            if visited.insert(dep_name.clone()) {
+                if *dep_kind == "axiom" {
+                    axioms.insert(dep_name.clone());
+                }
+                queue.push_back(dep_name.clone());
+            }
+        }
+        let mut steps = 0usize;
+        while let Some(name) = queue.pop_front() {
+            steps += 1;
+            if steps > 256 {
+                break;
+            }
+            if let Some(&dep_idx) = by_name.get(&name) {
+                let (kind, ver_status, honesty) = snapshot_meta[dep_idx];
+                if kind == "axiom" {
+                    axioms.insert(items[dep_idx].name.clone());
+                } else if ver_status != Some("verified") || honesty == "blocked" {
+                    has_unproved_dep = true;
+                }
+                for (next_name, next_kind) in &snapshot_deps[dep_idx] {
+                    if visited.insert(next_name.clone()) {
+                        if *next_kind == "axiom" {
+                            axioms.insert(next_name.clone());
+                        }
+                        queue.push_back(next_name.clone());
+                    }
+                }
+            }
+        }
+        let item = &mut items[i];
+        item.transitive_axioms = axioms.into_iter().collect();
+        if !item.transitive_axioms.is_empty() {
+            item.uses_axiom = true;
+        }
+        item.has_unproved_dep = has_unproved_dep;
+    }
+}
+
 fn build_cursor_goal(
+    theorem_name: &str,
     params: &[verum_ast::FunctionParam],
     obligations: &List<ProofObligation>,
     source: &str,
     cursor_line: u32,
+    lemmas: &[verum_verification::proof_drafting::LemmaSummary],
 ) -> Option<CursorGoalView> {
     let mut hypotheses = List::<Text>::new();
     for param in params {
@@ -902,7 +1515,13 @@ fn build_cursor_goal(
         }
     }
     let goal = active_goal.or(default_goal)?;
-    Some(CursorGoalView { hypotheses, goal })
+    let suggested_tactics =
+        suggest_tactics_for_goal(theorem_name, goal.as_str(), &hypotheses, lemmas);
+    Some(CursorGoalView {
+        hypotheses,
+        goal,
+        suggested_tactics,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -915,6 +1534,7 @@ fn collect_proof_items(
     all_findings: &List<GateFinding>,
     receipt_statuses: &Map<Text, &'static str>,
     decl_kinds: &Map<Text, &'static str>,
+    lemmas: &[verum_verification::proof_drafting::LemmaSummary],
     items: &mut List<ProofItemView>,
     summary: &mut ProofInfoviewSummary,
 ) {
@@ -934,6 +1554,7 @@ fn collect_proof_items(
                     all_findings,
                     receipt_statuses,
                     decl_kinds,
+                    lemmas,
                 ));
             }
             ItemKind::Lemma(th) => {
@@ -947,6 +1568,7 @@ fn collect_proof_items(
                     all_findings,
                     receipt_statuses,
                     decl_kinds,
+                    lemmas,
                 ));
             }
             ItemKind::Corollary(th) => {
@@ -960,6 +1582,7 @@ fn collect_proof_items(
                     all_findings,
                     receipt_statuses,
                     decl_kinds,
+                    lemmas,
                 ));
             }
             ItemKind::Axiom(ax) => {
@@ -991,6 +1614,8 @@ fn collect_proof_items(
                     cursor_goal: None,
                     dependencies: List::new(),
                     uses_axiom: false,
+                    transitive_axioms: List::new(),
+                    has_unproved_dep: false,
                 });
             }
             ItemKind::Function(func) => {
@@ -1007,6 +1632,8 @@ fn collect_proof_items(
                     cursor_line,
                     all_findings,
                     receipt_statuses,
+                    decl_kinds,
+                    lemmas,
                 ) {
                     summary.contract_fns += 1;
                     items.push(view);
@@ -1033,6 +1660,8 @@ fn collect_proof_items(
                             cursor_line,
                             all_findings,
                             receipt_statuses,
+                            decl_kinds,
+                            lemmas,
                         ) {
                             summary.contract_fns += 1;
                             items.push(view);
@@ -1056,6 +1685,7 @@ fn collect_proof_items(
                         all_findings,
                         receipt_statuses,
                         decl_kinds,
+                        lemmas,
                         items,
                         summary,
                     );
@@ -1076,6 +1706,7 @@ fn build_theorem_view(
     all_findings: &List<GateFinding>,
     receipt_statuses: &Map<Text, &'static str>,
     decl_kinds: &Map<Text, &'static str>,
+    lemmas: &[verum_verification::proof_drafting::LemmaSummary],
 ) -> ProofItemView {
     let (line, _) = offset_to_line_col(line_starts, th.span.start as usize);
     let (end_line, _) = offset_to_line_col(line_starts, th.span.end as usize);
@@ -1128,7 +1759,16 @@ fn build_theorem_view(
         line_starts,
     );
     let cursor_goal = if active {
-        cursor_line.and_then(|c| build_cursor_goal(th.params.as_slice(), &obligations, source, c))
+        cursor_line.and_then(|c| {
+            build_cursor_goal(
+                th.name.as_str(),
+                th.params.as_slice(),
+                &obligations,
+                source,
+                c,
+                lemmas,
+            )
+        })
     } else {
         None
     };
@@ -1157,6 +1797,8 @@ fn build_theorem_view(
         cursor_goal,
         dependencies,
         uses_axiom,
+        transitive_axioms: List::new(),
+        has_unproved_dep: false,
     }
 }
 
@@ -1185,6 +1827,7 @@ fn collect_proof_step(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_contract_fn_view(
     func: &FunctionDecl,
     symbol: Text,
@@ -1193,6 +1836,8 @@ fn build_contract_fn_view(
     cursor_line: Option<u32>,
     all_findings: &List<GateFinding>,
     receipt_statuses: &Map<Text, &'static str>,
+    decl_kinds: &Map<Text, &'static str>,
+    lemmas: &[verum_verification::proof_drafting::LemmaSummary],
 ) -> Option<ProofItemView> {
     let mut obligations = List::<ProofObligation>::new();
     for req in &func.requires {
@@ -1236,10 +1881,26 @@ fn build_contract_fn_view(
     });
     let active = cursor_line.is_some_and(|c| c >= line && c <= end_line);
     let cursor_goal = if active {
-        cursor_line.and_then(|c| build_cursor_goal(func.params.as_slice(), &obligations, source, c))
+        cursor_line.and_then(|c| {
+            build_cursor_goal(
+                symbol.as_str(),
+                func.params.as_slice(),
+                &obligations,
+                source,
+                c,
+                lemmas,
+            )
+        })
     } else {
         None
     };
+    let (dependencies, uses_axiom) = extract_dependencies(
+        symbol.as_str(),
+        source,
+        func.span.start,
+        func.span.end,
+        decl_kinds,
+    );
 
     Some(ProofItemView {
         name: symbol,
@@ -1256,8 +1917,10 @@ fn build_contract_fn_view(
         verification_status,
         refinement_sites,
         cursor_goal,
-        dependencies: List::new(),
-        uses_axiom: false,
+        dependencies,
+        uses_axiom,
+        transitive_axioms: List::new(),
+        has_unproved_dep: false,
     })
 }
 
