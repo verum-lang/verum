@@ -144,6 +144,9 @@ pub mod ffi;
 // Runtime collection/iterator helpers
 pub mod runtime;
 
+// Pre-compiled modular AOT runtime object cache (T5583 / M3B-2)
+pub mod runtime_archive;
+
 // Platform-native LLVM IR generation (replaces C runtime)
 pub mod platform_ir;
 

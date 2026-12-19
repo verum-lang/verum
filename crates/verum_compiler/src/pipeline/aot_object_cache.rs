@@ -86,7 +86,9 @@ use verum_common::Text;
 /// degraded-call warning instead of serving a wrong binary in silence.
 /// v4: native and script caches share content-based compiler identity.
 /// v5 (T5296): key only the embedded stdlib, with no SDK source walk.
-const CACHE_FORMAT_VERSION: u32 = 5;
+/// v6 (T5583 / M3B-2): sidecar carries `needs_tensor=` alongside `needs_metal=`
+/// for modular prebuilt runtime linking.
+const CACHE_FORMAT_VERSION: u32 = 6;
 
 /// LRU caps — enforced on insert, oldest-mtime first.
 const MAX_ENTRIES: usize = 50;
@@ -120,9 +122,12 @@ pub(super) struct AotObjectCache {
 /// Payload recovered on a cache hit — the lowering-derived facts the
 /// post-object pipeline still needs.
 pub(super) struct CacheHit {
-    /// Post-globaldce `verum_metal_ensure_init` body probe (#100) —
-    /// drives the Metal/Foundation/objc framework link decision.
+    /// Post-globaldce Metal GPU-usage probe (#100) — drives the
+    /// Metal/Foundation/objc framework and `rt_metal.o` link decision.
     pub needs_metal: bool,
+    /// Post-globaldce tensor runtime usage probe (T5583 / M3B-2) —
+    /// drives linking the isolated `rt_tensor.o` runtime object.
+    pub needs_tensor: bool,
 }
 
 // The degraded-call counts (T1157) are NOT carried on `CacheHit`. They
@@ -235,7 +240,7 @@ impl AotObjectCache {
                 return None;
             }
         };
-        let (needs_metal, unresolved) = match parse_meta(&meta) {
+        let (needs_metal, needs_tensor, unresolved) = match parse_meta(&meta) {
             Some(facts) => facts,
             None => {
                 if trace_enabled() {
@@ -283,15 +288,18 @@ impl AotObjectCache {
                 )
             );
         }
-        Some(CacheHit { needs_metal })
+        Some(CacheHit {
+            needs_metal,
+            needs_tensor,
+        })
     }
 
     /// Insert the freshly-emitted object + sidecar meta under this
     /// key, then run LRU eviction.  Best-effort: failures are logged
     /// and swallowed.
-    pub(super) fn store(&self, obj_path: &Path, needs_metal: bool) {
+    pub(super) fn store(&self, obj_path: &Path, needs_metal: bool, needs_tensor: bool) {
         let t0 = Instant::now();
-        if let Err(e) = self.store_inner(obj_path, needs_metal) {
+        if let Err(e) = self.store_inner(obj_path, needs_metal, needs_tensor) {
             debug!("aot-object-cache: store failed (non-fatal): {}", e);
             if trace_enabled() {
                 eprintln!(
@@ -311,7 +319,12 @@ impl AotObjectCache {
         self.evict();
     }
 
-    fn store_inner(&self, obj_path: &Path, needs_metal: bool) -> std::io::Result<()> {
+    fn store_inner(
+        &self,
+        obj_path: &Path,
+        needs_metal: bool,
+        needs_tensor: bool,
+    ) -> std::io::Result<()> {
         std::fs::create_dir_all(&self.dir)?;
         let pid = std::process::id();
         // Object first, meta LAST — readers require the meta file,
@@ -332,9 +345,10 @@ impl AotObjectCache {
         std::fs::write(
             &meta_tmp,
             format!(
-                "version={}\nneeds_metal={}\nunresolved={}\nunresolved_reachable={}\n",
+                "version={}\nneeds_metal={}\nneeds_tensor={}\nunresolved={}\nunresolved_reachable={}\n",
                 CACHE_FORMAT_VERSION,
                 if needs_metal { 1 } else { 0 },
+                if needs_tensor { 1 } else { 0 },
                 unres_total,
                 unres_reachable
             ),
@@ -440,9 +454,10 @@ mod identity_tests;
 
 /// Parse the sidecar meta.  `None` on version mismatch or missing
 /// fields (treated as a miss by the caller).
-fn parse_meta(meta: &str) -> Option<(bool, (usize, usize))> {
+fn parse_meta(meta: &str) -> Option<(bool, bool, (usize, usize))> {
     let mut version_ok = false;
     let mut needs_metal = None;
+    let mut needs_tensor = None;
     // Absent counts parse as (0, 0) rather than failing the whole meta:
     // a v3 entry always writes them, and treating a missing pair as a
     // MISS would be indistinguishable from a version bump.
@@ -457,6 +472,12 @@ fn parse_meta(meta: &str) -> Option<(bool, (usize, usize))> {
                 "1" => Some(true),
                 _ => None,
             };
+        } else if let Some(v) = line.strip_prefix("needs_tensor=") {
+            needs_tensor = match v.trim() {
+                "0" => Some(false),
+                "1" => Some(true),
+                _ => None,
+            };
         } else if let Some(v) = line.strip_prefix("unresolved=") {
             total = v.trim().parse().unwrap_or(0);
         } else if let Some(v) = line.strip_prefix("unresolved_reachable=") {
@@ -464,7 +485,10 @@ fn parse_meta(meta: &str) -> Option<(bool, (usize, usize))> {
         }
     }
     if version_ok {
-        needs_metal.map(|nm| (nm, (total, reachable)))
+        match (needs_metal, needs_tensor) {
+            (Some(nm), Some(nt)) => Some((nm, nt, (total, reachable))),
+            _ => None,
+        }
     } else {
         None
     }

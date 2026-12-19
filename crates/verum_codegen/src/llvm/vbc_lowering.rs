@@ -283,6 +283,12 @@ pub struct LoweringConfig {
     /// construction is rejected, every downstream nursery operation
     /// becomes unreachable since they all consume a nursery handle.
     pub nurseries_enabled: bool,
+    /// Optional path to a pre-compiled declaration-only runtime bitcode module
+    /// (`decls.bc`, T5583 / M3B-2). When `Some`, VBC lowering loads external
+    /// runtime declarations in ~1-2 ms instead of re-emitting ~43K LOC of
+    /// inline runtime IR, and the caller links the prebuilt `rt_core.o` (+
+    /// optional `rt_tensor.o` / `rt_metal.o`).
+    pub external_runtime_decls_bc: Option<std::path::PathBuf>,
 }
 
 impl Default for LoweringConfig {
@@ -308,6 +314,7 @@ impl Default for LoweringConfig {
             futures_enabled: true,
             shape_manifest_json: Text::new(),
             nurseries_enabled: true,
+            external_runtime_decls_bc: None,
         }
     }
 }
@@ -438,6 +445,13 @@ impl LoweringConfig {
     /// codegen time. Threaded from `pipeline/native_codegen.rs`.
     pub fn with_nurseries_enabled(mut self, enabled: bool) -> Self {
         self.nurseries_enabled = enabled;
+        self
+    }
+
+    /// Use a pre-compiled declaration-only runtime bitcode header (`decls.bc`)
+    /// so user AOT objects skip re-emitting inline runtime IR (T5583 / M3B-2).
+    pub fn with_external_runtime_decls_bc(mut self, path: impl Into<std::path::PathBuf>) -> Self {
+        self.external_runtime_decls_bc = Some(path.into());
         self
     }
 
@@ -1257,26 +1271,51 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
         // signature. Fixes the AOT "callee returns void" class of
         // defects on `listen` / `socket` / `accept` / friends that
         // previously gated every `Heap.new`-touching AOT test.
-        super::syscall_registry::predeclare_all(&self.module, self.context)?;
+        let (native_intrinsics, platform) = if let Some(ref decls_path) =
+            self.config.external_runtime_decls_bc
+        {
+            // T5583 / M3B-2 fast AOT path: load declaration-only runtime
+            // prototypes (`decls.bc`, ~1-2 ms) instead of re-emitting ~43K LOC
+            // of inline runtime IR; the prebuilt `rt_core.o` (+ optional
+            // `rt_tensor.o`/`rt_metal.o`) supplies the compiled bodies at link.
+            let decls_mod =
+                Module::parse_bitcode_from_path(decls_path, self.context).map_err(|e| {
+                    LlvmLoweringError::internal(format!(
+                        "load prebuilt runtime decls {}: {e}",
+                        decls_path.display()
+                    ))
+                })?;
+            super::runtime_archive::copy_decls_between(self.context, &decls_mod, &self.module);
+            super::syscall_registry::predeclare_all(&self.module, self.context)?;
+            self.declare_posix_functions();
 
-        // Phase 0.5: Emit LLVM IR helper functions (replaces C runtime stubs)
-        super::runtime::define_text_ir_helpers(self.context, &self.module)?;
-        super::runtime::define_list_ir_helpers(self.context, &self.module)?;
-        super::runtime::define_map_set_ir_helpers(self.context, &self.module)?;
+            let platform = super::platform_ir::PlatformIR::with_panic_strategy(
+                self.context,
+                self.config.panic_strategy,
+            )
+            .with_runtime_bridge(self.config.runtime_bridge);
+            platform.emit_runtime_bridge_globals_external(&self.module)?;
+            if !thread_statics.is_empty() {
+                platform.emit_tls_overrides(&self.module)?;
+            }
+            let native_intrinsics = platform.register_external_native_intrinsics(&self.module)?;
+            (native_intrinsics, platform)
+        } else {
+            super::syscall_registry::predeclare_all(&self.module, self.context)?;
 
-        // Phase 0.6: Declare POSIX/libc functions used by compiled stdlib (.vr) modules.
-        // Without these, compiled Mutex.vr/Condvar.vr/Thread.vr functions that call
-        // pthread_create/pthread_mutex_lock/etc. become invalid and get stripped.
-        self.declare_posix_functions();
+            // Phase 0.5: Emit LLVM IR helper functions (replaces C runtime stubs)
+            super::runtime::define_text_ir_helpers(self.context, &self.module)?;
+            super::runtime::define_list_ir_helpers(self.context, &self.module)?;
+            super::runtime::define_map_set_ir_helpers(self.context, &self.module)?;
 
-        // Establish the complete native runtime before declaring source bodies.
-        // Both eager and previously late runtime emitters own their ABI symbols;
-        // source declarations with the same spelling retain a distinct identity.
-        let (native_intrinsics, platform) = {
-            // VERUM_AOT_TRACE_RUNTIME=1 prints which top-level
-            // runtime-emit phase is running so signature-mismatch
-            // panics deep inside one of them can be pinpointed by
-            // reading the abort tail.
+            // Phase 0.6: Declare POSIX/libc functions used by compiled stdlib (.vr) modules.
+            // Without these, compiled Mutex.vr/Condvar.vr/Thread.vr functions that call
+            // pthread_create/pthread_mutex_lock/etc. become invalid and get stripped.
+            self.declare_posix_functions();
+
+            // Establish the complete native runtime before declaring source bodies.
+            // Both eager and previously late runtime emitters own their ABI symbols;
+            // source declarations with the same spelling retain a distinct identity.
             let trace = std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some();
 
             let runtime = super::runtime::RuntimeLowering::new(self.context);
@@ -1294,12 +1333,6 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             if trace {
                 eprintln!("[aot-runtime-stage] emit_platform_functions");
             }
-            // Thread `[runtime].panic` from the manifest through to
-            // the platform-IR emitter — it drives the body shape of
-            // `verum_panic` (Unwind: route through
-            // verum_exception_throw; Abort: stderr + _exit(1)).
-            // Pre-fix this constructor used `PlatformIR::new` which
-            // hard-coded the abort body, ignoring the manifest setting.
             let platform = super::platform_ir::PlatformIR::with_panic_strategy(
                 self.context,
                 self.config.panic_strategy,
@@ -1801,6 +1834,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
         // on freestanding cross-links.
         {
             let is_executable = entry_index.is_some();
+            let has_external_runtime = self.config.external_runtime_decls_bc.is_some();
             let mut func = self.module.get_first_function();
             while let Some(f) = func {
                 let next = f.get_next_function();
@@ -1812,7 +1846,12 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                     || name == "memset"
                     || name == "memcpy"
                     || name == "memmove"
-                    || name == "verum_os_exit";
+                    || name == "verum_os_exit"
+                    || (has_external_runtime
+                        && matches!(
+                            name.as_ref(),
+                            "verum_tls_slot_address" | "verum_tls_get" | "verum_tls_set"
+                        ));
                 let keep_external = if is_executable {
                     is_entry_root
                 } else {
@@ -5099,149 +5138,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
     /// pthread functions directly. These must be declared in the LLVM module
     /// before VBC lowering (Phase 2) so the calls resolve correctly.
     fn declare_posix_functions(&self) {
-        let ctx = self.context;
-        let i32_type = ctx.i32_type();
-        let i64_type = ctx.i64_type();
-        let ptr_type = ctx.ptr_type(AddressSpace::default());
-
-        // Helper: declare function if not already present
-        macro_rules! declare_fn {
-            ($name:expr, $ret:expr, $params:expr, $variadic:expr) => {
-                if self.module.get_function($name).is_none() {
-                    let fn_type = $ret.fn_type($params, $variadic);
-                    self.module.add_function($name, fn_type, None);
-                }
-            };
-        }
-
-        // pthread mutex functions (used by Mutex.vr)
-        declare_fn!(
-            "pthread_mutex_init",
-            i32_type,
-            &[ptr_type.into(), ptr_type.into()],
-            false
-        );
-        declare_fn!("pthread_mutex_lock", i32_type, &[ptr_type.into()], false);
-        declare_fn!("pthread_mutex_trylock", i32_type, &[ptr_type.into()], false);
-        declare_fn!("pthread_mutex_unlock", i32_type, &[ptr_type.into()], false);
-        declare_fn!("pthread_mutex_destroy", i32_type, &[ptr_type.into()], false);
-
-        // pthread condition variable functions (used by Condvar.vr)
-        declare_fn!(
-            "pthread_cond_init",
-            i32_type,
-            &[ptr_type.into(), ptr_type.into()],
-            false
-        );
-        declare_fn!(
-            "pthread_cond_wait",
-            i32_type,
-            &[ptr_type.into(), ptr_type.into()],
-            false
-        );
-        declare_fn!(
-            "pthread_cond_timedwait",
-            i32_type,
-            &[ptr_type.into(), ptr_type.into(), ptr_type.into()],
-            false
-        );
-        declare_fn!("pthread_cond_signal", i32_type, &[ptr_type.into()], false);
-        declare_fn!(
-            "pthread_cond_broadcast",
-            i32_type,
-            &[ptr_type.into()],
-            false
-        );
-        declare_fn!("pthread_cond_destroy", i32_type, &[ptr_type.into()], false);
-
-        // pthread thread functions — POSIX int returns (i32), matching the
-        // FFI declarations in core/sys/darwin/libsystem.vr and the
-        // canonicalized platform_ir.rs sites (#46).
-        declare_fn!(
-            "pthread_create",
-            i32_type,
-            &[
-                ptr_type.into(),
-                ptr_type.into(),
-                ptr_type.into(),
-                ptr_type.into()
-            ],
-            false
-        );
-        // POSIX: int pthread_join / pthread_detach — i32 returns,
-        // pthread_t is a pointer on darwin. Must match the FFI
-        // declarations in core/sys/darwin/libsystem.vr or the two
-        // paths collide at the LLVM module level (#46).
-        declare_fn!(
-            "pthread_join",
-            i32_type,
-            &[ptr_type.into(), ptr_type.into()],
-            false
-        );
-        declare_fn!("pthread_detach", i32_type, &[ptr_type.into()], false);
-
-        // pthread rwlock functions (used by RwLock.vr)
-        declare_fn!(
-            "pthread_rwlock_init",
-            i32_type,
-            &[ptr_type.into(), ptr_type.into()],
-            false
-        );
-        declare_fn!("pthread_rwlock_rdlock", i32_type, &[ptr_type.into()], false);
-        declare_fn!("pthread_rwlock_wrlock", i32_type, &[ptr_type.into()], false);
-        declare_fn!("pthread_rwlock_unlock", i32_type, &[ptr_type.into()], false);
-        declare_fn!(
-            "pthread_rwlock_destroy",
-            i32_type,
-            &[ptr_type.into()],
-            false
-        );
-
-        // pthread once functions (used by Once.vr)
-        declare_fn!(
-            "pthread_once",
-            i32_type,
-            &[ptr_type.into(), ptr_type.into()],
-            false
-        );
-
-        // pthread TLS / semaphore / process-management symbols moved
-        // to the canonical `syscall_registry::POSIX_SYSCALLS` registry
-        // (`predeclare_all` runs in Phase 0.4 — before this Phase 0.6
-        // declaration pass).  Pre-fix this site re-declared them with
-        // the C `int`-everywhere (i32) ABI, conflicting with the
-        // `platform_ir.rs::get_or_declare_fn` declarations using the
-        // Verum-canonical i64-everywhere ABI.  The loser's
-        // FunctionValue was returned to wrappers like
-        // `call_native_i64`, producing wrong-arity / "callee returns
-        // void" errors thousands of instructions later.
-        //
-        // Single source of truth: `verum_codegen/llvm/syscall_registry.rs`.
-        // To add a new POSIX symbol, extend `POSIX_SYSCALLS` there —
-        // the predeclare pass guarantees the canonical signature
-        // lands first, and every subsequent `get_function(name)` lookup
-        // in this module returns the canonical FunctionValue.
-
-        // Memory functions
-        declare_fn!(
-            "memset",
-            ptr_type,
-            &[ptr_type.into(), i32_type.into(), i64_type.into()],
-            false
-        );
-        declare_fn!(
-            "memcpy",
-            ptr_type,
-            &[ptr_type.into(), ptr_type.into(), i64_type.into()],
-            false
-        );
-        declare_fn!(
-            "memmove",
-            ptr_type,
-            &[ptr_type.into(), ptr_type.into(), i64_type.into()],
-            false
-        );
-        declare_fn!("free", ctx.void_type(), &[ptr_type.into()], false);
+        declare_posix_functions_on(self.context, &self.module);
     }
 
     /// Remove compiled stdlib functions that use @cfg(target_os=...) dispatch.
@@ -5435,26 +5332,156 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
     /// when it tries to merge a no-predecessor block with its
     /// (non-existent) predecessor.
     pub fn sweep_module_orphan_blocks(&self) -> usize {
-        let builder = self.context.create_builder();
-        let mut total = 0usize;
-        let mut func = self.module.get_first_function();
-        while let Some(f) = func {
-            let next = f.get_next_function();
-            if f.count_basic_blocks() > 0 {
-                let deleted = cleanup_orphan_blocks_in_function(f, &builder);
-                if deleted > 0 && std::env::var_os("VERUM_TRACE_PASSES").is_some() {
-                    let fn_name = f.get_name().to_string_lossy().to_string();
-                    eprintln!(
-                        "[orphan-cleanup-module] {} : deleted {} unreachable blocks",
-                        fn_name, deleted,
-                    );
-                }
-                total += deleted;
-            }
-            func = next;
-        }
-        total
+        sweep_module_orphan_blocks_on(self.context, &self.module)
     }
+}
+
+/// Declare POSIX/libc functions used by compiled stdlib modules on `module`.
+pub(super) fn declare_posix_functions_on<'ctx>(ctx: &'ctx Context, module: &Module<'ctx>) {
+    let i32_type = ctx.i32_type();
+    let i64_type = ctx.i64_type();
+    let ptr_type = ctx.ptr_type(AddressSpace::default());
+
+    macro_rules! declare_fn {
+        ($name:expr, $ret:expr, $params:expr, $variadic:expr) => {
+            if module.get_function($name).is_none() {
+                let fn_type = $ret.fn_type($params, $variadic);
+                module.add_function($name, fn_type, None);
+            }
+        };
+    }
+
+    // pthread mutex functions (used by Mutex.vr)
+    declare_fn!(
+        "pthread_mutex_init",
+        i32_type,
+        &[ptr_type.into(), ptr_type.into()],
+        false
+    );
+    declare_fn!("pthread_mutex_lock", i32_type, &[ptr_type.into()], false);
+    declare_fn!("pthread_mutex_trylock", i32_type, &[ptr_type.into()], false);
+    declare_fn!("pthread_mutex_unlock", i32_type, &[ptr_type.into()], false);
+    declare_fn!("pthread_mutex_destroy", i32_type, &[ptr_type.into()], false);
+
+    // pthread condition variable functions (used by Condvar.vr)
+    declare_fn!(
+        "pthread_cond_init",
+        i32_type,
+        &[ptr_type.into(), ptr_type.into()],
+        false
+    );
+    declare_fn!(
+        "pthread_cond_wait",
+        i32_type,
+        &[ptr_type.into(), ptr_type.into()],
+        false
+    );
+    declare_fn!(
+        "pthread_cond_timedwait",
+        i32_type,
+        &[ptr_type.into(), ptr_type.into(), ptr_type.into()],
+        false
+    );
+    declare_fn!("pthread_cond_signal", i32_type, &[ptr_type.into()], false);
+    declare_fn!(
+        "pthread_cond_broadcast",
+        i32_type,
+        &[ptr_type.into()],
+        false
+    );
+    declare_fn!("pthread_cond_destroy", i32_type, &[ptr_type.into()], false);
+
+    // pthread thread functions
+    declare_fn!(
+        "pthread_create",
+        i32_type,
+        &[
+            ptr_type.into(),
+            ptr_type.into(),
+            ptr_type.into(),
+            ptr_type.into()
+        ],
+        false
+    );
+    declare_fn!(
+        "pthread_join",
+        i32_type,
+        &[ptr_type.into(), ptr_type.into()],
+        false
+    );
+    declare_fn!("pthread_detach", i32_type, &[ptr_type.into()], false);
+
+    // pthread rwlock functions (used by RwLock.vr)
+    declare_fn!(
+        "pthread_rwlock_init",
+        i32_type,
+        &[ptr_type.into(), ptr_type.into()],
+        false
+    );
+    declare_fn!("pthread_rwlock_rdlock", i32_type, &[ptr_type.into()], false);
+    declare_fn!("pthread_rwlock_wrlock", i32_type, &[ptr_type.into()], false);
+    declare_fn!("pthread_rwlock_unlock", i32_type, &[ptr_type.into()], false);
+    declare_fn!(
+        "pthread_rwlock_destroy",
+        i32_type,
+        &[ptr_type.into()],
+        false
+    );
+
+    // pthread once functions (used by Once.vr)
+    declare_fn!(
+        "pthread_once",
+        i32_type,
+        &[ptr_type.into(), ptr_type.into()],
+        false
+    );
+
+    // Memory functions
+    declare_fn!(
+        "memset",
+        ptr_type,
+        &[ptr_type.into(), i32_type.into(), i64_type.into()],
+        false
+    );
+    declare_fn!(
+        "memcpy",
+        ptr_type,
+        &[ptr_type.into(), ptr_type.into(), i64_type.into()],
+        false
+    );
+    declare_fn!(
+        "memmove",
+        ptr_type,
+        &[ptr_type.into(), ptr_type.into(), i64_type.into()],
+        false
+    );
+    declare_fn!("free", ctx.void_type(), &[ptr_type.into()], false);
+}
+
+/// Module-wide unreachable-block sweep on any LLVM module.
+pub(super) fn sweep_module_orphan_blocks_on<'ctx>(
+    ctx: &'ctx Context,
+    module: &Module<'ctx>,
+) -> usize {
+    let builder = ctx.create_builder();
+    let mut total = 0usize;
+    let mut func = module.get_first_function();
+    while let Some(f) = func {
+        let next = f.get_next_function();
+        if f.count_basic_blocks() > 0 {
+            let deleted = cleanup_orphan_blocks_in_function(f, &builder);
+            if deleted > 0 && std::env::var_os("VERUM_TRACE_PASSES").is_some() {
+                let fn_name = f.get_name().to_string_lossy().to_string();
+                eprintln!(
+                    "[orphan-cleanup-module] {} : deleted {} unreachable blocks",
+                    fn_name, deleted,
+                );
+            }
+            total += deleted;
+        }
+        func = next;
+    }
+    total
 }
 
 /// Cleanup unreachable basic blocks in a single LLVM function.

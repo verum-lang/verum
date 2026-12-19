@@ -396,6 +396,51 @@ impl<'s> CompilationPipeline<'s> {
             target_settings.triple.as_str(), target_settings.cpu.as_str(), target_settings.features.as_str(),
         );
 
+        let prebuilt_runtime = if self.session.options().emit_mode == crate::options::EmitMode::Binary
+            && !self.session.options().lto
+            && !self.session.options().emit_ir
+            && std::env::var_os("VERUM_NO_RUNTIME_ARCHIVE").is_none()
+            && std::env::var_os("VERUM_DUMP_IR").is_none()
+            && std::env::var_os("VERUM_DUMP_PRE_PASS").is_none()
+        {
+            match crate::cache_identity::executable() {
+                Ok(compiler_hash) => {
+                    let compiler_id = compiler_hash.to_hex().to_string();
+                    let panic_strategy = verum_codegen::llvm::PanicStrategy::from_manifest_text(
+                        self.session
+                            .options()
+                            .language_features
+                            .runtime
+                            .panic
+                            .as_str(),
+                    );
+                    let runtime_cache_dir = target_dir.join("runtime-cache");
+                    let spec = verum_codegen::llvm::runtime_archive::RuntimeArtifactSpec {
+                        cache_dir: &runtime_cache_dir,
+                        compiler_id: &compiler_id,
+                        target_triple: triple_str,
+                        target_cpu: cpu_str,
+                        target_features: features_str,
+                        opt_level,
+                        panic_strategy,
+                    };
+                    Some(
+                        verum_codegen::llvm::runtime_archive::ensure_prebuilt_runtime(&spec)
+                            .map_err(|e| anyhow::anyhow!("Failed to prepare prebuilt runtime: {e}"))?,
+                    )
+                }
+                Err(error) => {
+                    debug!(
+                        %error,
+                        "prebuilt runtime cache disabled: executable identity unavailable"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         // Fingerprint of every out-of-module input the LLVM leg
         // reads: lowering-config knobs (the
         // same session fields `lower_optimize_and_emit_object`
@@ -409,7 +454,7 @@ impl<'s> CompilationPipeline<'s> {
                 "module={module}|opt={opt}|dbg={dbg}|cov={cov}|panic={panic}|\
                  tco={tco}|vect={vect}|inline={inline}|futures={fut}|nurseries={nur}|\
                  awt={awt}|tss={tss}|mono_cache={mc}|perm={perm:?}|triple={triple}|\
-                 cpu={cpu}|features={features}|passes={passes}|orphan_sweep={osweep}",
+                 cpu={cpu}|features={features}|passes={passes}|orphan_sweep={osweep}|ext_rt={ext_rt}",
                 module = module_name,
                 opt = opt_level,
                 dbg = self.session.options().debug_info,
@@ -429,6 +474,7 @@ impl<'s> CompilationPipeline<'s> {
                 features = features_str,
                 passes = passes,
                 osweep = std::env::var_os("VERUM_SKIP_ORPHAN_SWEEP").is_some(),
+                ext_rt = prebuilt_runtime.is_some(),
             );
             if super::aot_object_cache::bypassed(
                 self.session.options().lto,
@@ -459,13 +505,13 @@ impl<'s> CompilationPipeline<'s> {
             }
         };
 
-        let needs_metal = match object_cache
+        let (needs_metal, needs_tensor) = match object_cache
             .as_ref()
             .and_then(|cache| cache.try_fetch(&obj_path))
         {
-            Some(hit) => hit.needs_metal,
+            Some(hit) => (hit.needs_metal, hit.needs_tensor),
             None => {
-                let needs_metal = self.lower_optimize_and_emit_object(
+                let (needs_metal, needs_tensor) = self.lower_optimize_and_emit_object(
                     &vbc_module,
                     entry_name.as_deref(),
                     module_name,
@@ -474,11 +520,12 @@ impl<'s> CompilationPipeline<'s> {
                     cpu_str,
                     features_str,
                     &passes,
+                    prebuilt_runtime.as_ref().map(|rt| rt.decls_bc.as_path()),
                 )?;
                 if let Some(cache) = object_cache.as_ref() {
-                    cache.store(&obj_path, needs_metal);
+                    cache.store(&obj_path, needs_metal, needs_tensor);
                 }
-                needs_metal
+                (needs_metal, needs_tensor)
             }
         };
 
@@ -619,6 +666,17 @@ impl<'s> CompilationPipeline<'s> {
         // Link object files into executable in target/<profile>/
         info!("  Linking executable");
         let mut link_objects = vec![obj_path.clone()];
+        if let Some(ref rt) = prebuilt_runtime {
+            link_objects.push(rt.core_obj.clone());
+            if needs_tensor {
+                link_objects.push(rt.tensor_obj.clone());
+                info!("  Including tensor runtime in link");
+            }
+            if needs_metal {
+                link_objects.push(rt.metal_obj.clone());
+                info!("  Including Metal GPU runtime in link");
+            }
+        }
         if let Some(ref metal) = metal_obj {
             link_objects.push(metal.clone());
             info!("  Including Metal GPU runtime in link");
@@ -658,7 +716,8 @@ impl<'s> CompilationPipeline<'s> {
         cpu_str: &str,
         features_str: &str,
         passes: &str,
-    ) -> Result<bool> {
+        external_runtime_decls_bc: Option<&Path>,
+    ) -> Result<(bool, bool)> {
         // Phase 2: Lower VBC to LLVM IR (CPU path)
         // Note: For native compilation, we use the VBC → LLVM IR path (not MLIR).
         // GPU path (VBC → MLIR) should be used via run_mlir_jit/run_mlir_aot for tensor ops.
@@ -746,6 +805,9 @@ impl<'s> CompilationPipeline<'s> {
             .with_shape_manifest(self.session.arch_shape_manifest_json());
         lowering_config.target_cpu = cpu_str.into();
         lowering_config.target_features = features_str.into();
+        if let Some(decls_bc) = external_runtime_decls_bc {
+            lowering_config = lowering_config.with_external_runtime_decls_bc(decls_bc);
+        }
 
         // Cross-compilation: the module's own triple is what every
         // per-platform decision in verum_codegen reads back through
@@ -1263,19 +1325,36 @@ impl<'s> CompilationPipeline<'s> {
         // even when `nm <bin>` showed zero Metal symbols.  That's
         // pure dead weight in the binary's `LC_LOAD_DYLIB` table.
         //
-        // Detection probe: `verum_metal_ensure_init` is the entry
-        // point that every Metal-using path eventually calls
-        // (`metal_ir.rs::emit_ensure_init`).  If it has a body, GPU
-        // is used; if globaldce stripped it, GPU is unused.
-        let needs_metal = lowering
-            .module()
-            .get_function("verum_metal_ensure_init")
-            .map(|f| f.count_basic_blocks() > 0)
-            .unwrap_or(false);
+        // Detection probes (inline + external-runtime modes): a symbol is live
+        // if it either retained a body after globaldce or still has at least
+        // one IR use as an external declaration referencing `rt_metal.o` /
+        // `rt_tensor.o` (T5583 / M3B-2).
+        let mut needs_metal = false;
+        let mut needs_tensor = false;
+        {
+            use verum_codegen::llvm::verum_llvm::values::BasicValue;
+            let mut probe_fn = lowering.module().get_first_function();
+            while let Some(f) = probe_fn {
+                let name = f.get_name().to_string_lossy();
+                let is_used = f.count_basic_blocks() > 0
+                    || f.as_global_value()
+                        .as_pointer_value()
+                        .get_first_use()
+                        .is_some();
+                if is_used {
+                    if name == "verum_metal_ensure_init" || name.starts_with("verum_metal_") {
+                        needs_metal = true;
+                    } else if name.starts_with("verum_tensor_") {
+                        needs_tensor = true;
+                    }
+                }
+                probe_fn = f.get_next_function();
+            }
+        }
         if std::env::var("VERUM_TRACE_PASSES").is_ok() {
             eprintln!(
-                "[verum-passes] gpu-usage probe: verum_metal_ensure_init has body = {}",
-                needs_metal,
+                "[verum-passes] modular runtime probes: needs_metal = {}, needs_tensor = {}",
+                needs_metal, needs_tensor,
             );
         }
 
@@ -1330,7 +1409,7 @@ impl<'s> CompilationPipeline<'s> {
             debug!("  Wrote LLVM bitcode for LTO: {}", bc_path.display());
         }
 
-        Ok(needs_metal)
+        Ok((needs_metal, needs_tensor))
     }
 
     /// Get the project root directory

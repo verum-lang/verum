@@ -46,6 +46,42 @@ impl<'ctx> NativeIntrinsicImplementations<'ctx> {
         Ok(())
     }
 
+    /// Register an external runtime declaration whose body is compiled into
+    /// the prebuilt modular runtime object (`rt_core.o`) linked into the
+    /// executable (T5583 / M3B-2). Enforces the same ABI and single-owner
+    /// invariants as [`Self::register`].
+    pub(crate) fn register_external_declaration(
+        &mut self,
+        intrinsic: &Intrinsic,
+        function: FunctionValue<'ctx>,
+        expected_abi: FunctionType<'ctx>,
+    ) -> Result<()> {
+        if function.get_type() != expected_abi {
+            return Err(LlvmLoweringError::TypeLowering(
+                format!(
+                    "External native intrinsic '{}' does not match its emitter-owned ABI",
+                    intrinsic.name,
+                )
+                .into(),
+            ));
+        }
+        if self
+            .implementations
+            .get(&intrinsic.name)
+            .is_some_and(|prior| *prior != function)
+        {
+            return Err(LlvmLoweringError::TypeLowering(
+                format!(
+                    "Native intrinsic '{}' has multiple implementation owners",
+                    intrinsic.name,
+                )
+                .into(),
+            ));
+        }
+        self.implementations.insert(intrinsic.name, function);
+        Ok(())
+    }
+
     pub(crate) fn get(&self, identity: &str) -> Option<FunctionValue<'ctx>> {
         let canonical = verum_vbc::intrinsics::lookup_intrinsic(identity)?;
         self.implementations.get(&canonical.intrinsic.name).copied()

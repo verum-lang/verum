@@ -2458,6 +2458,174 @@ impl<'ctx> PlatformIR<'ctx> {
         Ok(())
     }
 
+    /// Emit strong `External` definitions for the manifest-driven runtime-bridge
+    /// globals in the user object so they override the `WeakAny` defaults in
+    /// the prebuilt runtime object (`rt_core.o`) (T5583 / M3B-2).
+    pub(crate) fn emit_runtime_bridge_globals_external(
+        &self,
+        module: &Module<'ctx>,
+    ) -> super::error::Result<()> {
+        let i64_type = self.context.i64_type();
+        for (name, value) in [
+            (
+                "__verum_runtime_async_worker_threads",
+                self.runtime_bridge.async_worker_threads as u64,
+            ),
+            (
+                "__verum_runtime_task_stack_size",
+                self.runtime_bridge.task_stack_size,
+            ),
+        ] {
+            let g = module
+                .get_global(name)
+                .unwrap_or_else(|| module.add_global(i64_type, None, name));
+            g.set_initializer(&i64_type.const_int(value, false));
+            g.set_linkage(verum_llvm::module::Linkage::External);
+        }
+        Ok(())
+    }
+
+    /// Emit strong TLS override bodies in the user object when the program
+    /// declares `@thread_local static` variables so
+    /// `static_initialization::emit` can prepend its `declared` switch block
+    /// onto `verum_tls_slot_address` (and narrow-scalar TLS switches onto
+    /// `verum_tls_get` / `verum_tls_set`), overriding `rt_core.o`'s `WeakAny`
+    /// defaults (T5583 / M3B-2).
+    pub(crate) fn emit_tls_overrides(
+        &self,
+        module: &Module<'ctx>,
+    ) -> super::error::Result<()> {
+        let ctx = self.context;
+        let i64_type = ctx.i64_type();
+        let void_type = ctx.void_type();
+        let ptr_type = ctx.ptr_type(AddressSpace::default());
+        let base_fn = self.get_or_declare_fn(
+            module,
+            "verum_tls_slot_base",
+            ptr_type.fn_type(&[], false),
+        );
+        let addr_fn = self.emit_tls_slot_address(module, base_fn)?;
+        addr_fn.set_linkage(verum_llvm::module::Linkage::External);
+
+        if module.get_global_metadata_size("verum.static.narrow.tls") != 0 {
+            let get_fn = self.get_or_declare_fn(
+                module,
+                "verum_tls_get",
+                i64_type.fn_type(&[i64_type.into()], false),
+            );
+            if get_fn.count_basic_blocks() == 0 {
+                let builder = ctx.create_builder();
+                builder.position_at_end(ctx.append_basic_block(get_fn, "entry"));
+                let slot = get_fn.get_first_param().or_internal("missing TLS slot")?;
+                let address = builder
+                    .build_call(addr_fn, &[slot.into()], "cell")
+                    .or_llvm_err()?
+                    .basic_value_or("missing TLS address")?
+                    .into_pointer_value();
+                super::static_scalar::tls_operation(
+                    ctx,
+                    module,
+                    &builder,
+                    get_fn,
+                    slot.into_int_value(),
+                    address,
+                    None,
+                )?;
+            }
+            get_fn.set_linkage(verum_llvm::module::Linkage::External);
+
+            let set_fn = self.get_or_declare_fn(
+                module,
+                "verum_tls_set",
+                void_type.fn_type(&[i64_type.into(), i64_type.into()], false),
+            );
+            if set_fn.count_basic_blocks() == 0 {
+                let builder = ctx.create_builder();
+                builder.position_at_end(ctx.append_basic_block(set_fn, "entry"));
+                let slot = set_fn.get_first_param().or_internal("missing TLS slot")?;
+                let value = set_fn.get_nth_param(1).or_internal("missing TLS value")?;
+                let address = builder
+                    .build_call(addr_fn, &[slot.into()], "cell")
+                    .or_llvm_err()?
+                    .basic_value_or("missing TLS address")?
+                    .into_pointer_value();
+                super::static_scalar::tls_operation(
+                    ctx,
+                    module,
+                    &builder,
+                    set_fn,
+                    slot.into_int_value(),
+                    address,
+                    Some(value.into_int_value()),
+                )?;
+            }
+            set_fn.set_linkage(verum_llvm::module::Linkage::External);
+        }
+        Ok(())
+    }
+
+    /// Register emitter-owned native intrinsics against external declarations
+    /// loaded from the prebuilt runtime declarations module (`decls.bc`),
+    /// matching [`Self::emit_platform_functions_with_intrinsics`] (T5583 / M3B-2).
+    pub(crate) fn register_external_native_intrinsics(
+        &self,
+        module: &Module<'ctx>,
+    ) -> super::error::Result<super::native_intrinsic::NativeIntrinsicImplementations<'ctx>> {
+        let mut intrinsics = super::native_intrinsic::NativeIntrinsicImplementations::default();
+        let word = self.context.i64_type();
+        let logical = self.context.bool_type();
+
+        if target_is_darwin(module) || target_is_linux(module) || target_is_windows(module) {
+            let abi = word.fn_type(&[], false);
+            let func = self.get_or_declare_fn(module, "verum_num_cpus", abi);
+            let entry = verum_vbc::intrinsics::lookup_intrinsic("num_cpus")
+                .or_internal("num_cpus intrinsic registration is missing")?
+                .intrinsic;
+            intrinsics.register_external_declaration(entry, func, abi)?;
+        }
+
+        {
+            use verum_vbc::intrinsics::registry::CALLABLE_ENVIRONMENT_QUERY;
+            let abi = logical.fn_type(&[word.into()], false);
+            let query = self.get_or_declare_fn(module, "verum_callable_is_environment_free", abi);
+            let entry = verum_vbc::intrinsics::lookup_intrinsic(CALLABLE_ENVIRONMENT_QUERY)
+                .or_internal("missing callable environment query")?
+                .intrinsic;
+            intrinsics.register_external_declaration(entry, query, abi)?;
+        }
+
+        {
+            let poll = verum_vbc::intrinsics::lookup_intrinsic("pool_poll_workers")
+                .or_internal("missing worker poll intrinsic")?
+                .intrinsic;
+            let poll_abi = self.context.void_type().fn_type(&[], false);
+            let poll_fn = self.get_or_declare_fn(module, "verum_pool_poll_workers", poll_abi);
+            intrinsics.register_external_declaration(poll, poll_fn, poll_abi)?;
+        }
+
+        if target_is_darwin(module) {
+            for op in verum_vbc::intrinsics::registry::PoolOperation::ALL {
+                if op == verum_vbc::intrinsics::registry::PoolOperation::PollWorkers {
+                    continue;
+                }
+                let entry = verum_vbc::intrinsics::lookup_intrinsic(op.name())
+                    .or_internal("missing registered pool operation")?
+                    .intrinsic;
+                let symbol = format!("verum_{}", entry.name);
+                let params = vec![word.into(); usize::from(entry.param_count)];
+                let abi = if entry.return_count == 0 {
+                    self.context.void_type().fn_type(&params, false)
+                } else {
+                    word.fn_type(&params, false)
+                };
+                let func = self.get_or_declare_fn(module, &symbol, abi);
+                intrinsics.register_external_declaration(entry, func, abi)?;
+            }
+        }
+
+        Ok(intrinsics)
+    }
+
     /// Emit the manifest-driven runtime-bridge getter functions
     /// (#261). One getter per global, each loading the i64 value.
     /// Marked `Internal` linkage + the load is from a
