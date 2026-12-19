@@ -152,31 +152,26 @@ impl<'s> CompilationPipeline<'s> {
             let dependency_path = ModulePath::from_str(owner.as_str());
             let dependency_id = ModuleId::new(ext_module_counter);
             ext_module_counter += 1;
+            let is_local_cog = !crate_name.is_empty()
+                && dependency_path.segments().first() == Some(&crate_name);
             self.register_module_coherence_items(
                 &mut checker,
                 dependency,
                 &dependency_path,
                 dependency_id,
+                is_local_cog,
             );
         }
 
         // ───────────────────────────────────────────────────────────
         // Register user module types, protocols, and impl blocks.
         // ───────────────────────────────────────────────────────────
-
-        // Register local types (defined in this module).
-        for item in &module.items {
-            if let verum_ast::ItemKind::Type(type_decl) = &item.kind {
-                let type_name = Text::from(type_decl.name.as_str());
-                checker.register_local_type(type_name, current_module_path.clone());
-            }
-        }
-
         self.register_module_coherence_items(
             &mut checker,
             module,
             &current_module_path,
             current_module_id,
+            true,
         );
 
         // Run all coherence checks (orphan rules, overlap,
@@ -218,12 +213,17 @@ impl<'s> CompilationPipeline<'s> {
         module: &Module,
         mod_path: &ModulePath,
         mod_id: ModuleId,
+        is_local_cog: bool,
     ) {
         use verum_ast::decl::ImplKind;
 
         for item in &module.items {
             match &item.kind {
                 verum_ast::ItemKind::Type(type_decl) => {
+                    if is_local_cog {
+                        let type_name = Text::from(type_decl.name.as_str());
+                        checker.register_local_type(type_name, mod_path.clone());
+                    }
                     if matches!(&type_decl.body, verum_ast::decl::TypeDeclBody::Protocol(_)) {
                         let protocol_name = Text::from(type_decl.name.as_str());
                         checker.register_local_protocol(protocol_name, mod_path.clone());
