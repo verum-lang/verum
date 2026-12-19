@@ -896,7 +896,7 @@ function scheduleAnalysis() {
   updateFindingCount('…');
   $('diagnostics-list').replaceChildren(node('p', 'muted', m('Waiting for current source analysis…')));
   $('architecture-content').replaceChildren(node('p', 'muted', m('Waiting for current source analysis…')));
-  analysisPending = true; analysisTimer = window.setTimeout(analyzeSource, 350);
+  analysisPending = true; analysisTimer = window.setTimeout(analyzeSource, 100);
 }
 async function analyzeSource() {
   if (analysisBusy || !isConnected()) return;
@@ -924,7 +924,7 @@ async function analyzeSource() {
       $('architecture-content').replaceChildren(node('p', 'muted', message));
       setText($('proof-target-status'), message);
     }
-  } finally { analysisBusy = false; if (analysisPending) analysisTimer = window.setTimeout(analyzeSource, 100); }
+  } finally { analysisBusy = false; if (analysisPending) analysisTimer = window.setTimeout(analyzeSource, 50); }
 }
 async function refreshInlayHints(revision: DocumentRevision, generation: number) {
   if (!isConnected() || !revision.path.endsWith('.vr')) return;
