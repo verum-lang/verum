@@ -1225,7 +1225,22 @@ fn resolve_glob_reexports_one_pass(
     let mut glob_reexports: verum_common::List<(crate::path::ModuleId, Text)> =
         verum_common::List::new();
 
-    for (_id, module_info_shared) in module_registry.all_modules() {
+    // Immutable parent entries (e.g. projected stdlib in LSP/Studio) carry
+    // complete exports and empty ASTs, so scanning only local overlay modules
+    // skips 587+ no-op iterations on every keystroke (T5584).
+    let modules_to_scan: Vec<Shared<crate::ModuleInfo>> = if module_registry.has_immutable_parent()
+    {
+        module_registry
+            .all_local_modules()
+            .map(|(_, m)| m.clone())
+            .collect()
+    } else {
+        module_registry
+            .all_modules()
+            .map(|(_, m)| m.clone())
+            .collect()
+    };
+    for module_info_shared in &modules_to_scan {
         // Deref Shared to get ModuleInfo
         let module_info: &crate::ModuleInfo = module_info_shared;
         for item in &module_info.ast.items {
@@ -1408,8 +1423,21 @@ pub fn resolve_specific_reexport_kinds(
         crate::path::ModuleId,
     )> = verum_common::List::new();
 
-    // First pass: collect all specific item re-exports and their correct kinds
-    for (_id, module_info_shared) in module_registry.all_modules() {
+    // First pass: collect all specific item re-exports and their correct kinds.
+    // Skip immutable parent base-layer modules whose exports are already final.
+    let modules_to_scan: Vec<Shared<crate::ModuleInfo>> = if module_registry.has_immutable_parent()
+    {
+        module_registry
+            .all_local_modules()
+            .map(|(_, m)| m.clone())
+            .collect()
+    } else {
+        module_registry
+            .all_modules()
+            .map(|(_, m)| m.clone())
+            .collect()
+    };
+    for module_info_shared in &modules_to_scan {
         let module_info: &crate::ModuleInfo = module_info_shared;
         let current_module_path = &module_info.path;
 

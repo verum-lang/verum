@@ -500,6 +500,156 @@ impl RegistryData {
     }
 }
 
+/// Borrowed view over a local overlay and optional immutable parent layer.
+/// Used by both [`ModuleRegistry`] lookups and [`observations`] validation so
+/// overlay semantics have one authoritative implementation.
+#[derive(Clone, Copy)]
+pub(crate) struct LayeredData<'a> {
+    pub(crate) local: &'a RegistryData,
+    pub(crate) parent: Option<&'a RegistryData>,
+}
+
+impl<'a> LayeredData<'a> {
+    #[inline]
+    pub(crate) fn same_backing(self, other: Self) -> bool {
+        let same_parent = match (self.parent, other.parent) {
+            (None, None) => true,
+            (Some(a), Some(b)) => std::ptr::eq(a, b),
+            _ => false,
+        };
+        std::ptr::eq(self.local, other.local) && same_parent
+    }
+
+    #[inline]
+    pub(crate) fn cog_name(self) -> Option<&'a str> {
+        self.local
+            .cog_name
+            .as_deref()
+            .or_else(|| self.parent.and_then(|p| p.cog_name.as_deref()))
+    }
+
+    #[inline]
+    pub(crate) fn get_by_id_ref(self, id: ModuleId) -> Option<&'a Shared<ModuleInfo>> {
+        self.local
+            .modules
+            .get(&id)
+            .or_else(|| self.parent.and_then(|p| p.modules.get(&id)))
+    }
+
+    #[inline]
+    pub(crate) fn lookup_by_id(self, id: ModuleId) -> Maybe<Shared<ModuleInfo>> {
+        self.get_by_id_ref(id).cloned()
+    }
+
+    pub(crate) fn resolve_path_id(self, path: &str) -> Result<Option<ModuleId>, ()> {
+        let Some(parent) = self.parent else {
+            return self.local.resolve_path_id(path);
+        };
+        let cog = self.cog_name();
+        let qualified = path::qualified_module_key(path, cog, |first| {
+            self.local.external_cogs.contains_borrowed(first)
+                || parent.external_cogs.contains_borrowed(first)
+        });
+        let lookup_id = |key: &str| {
+            self.local
+                .path_to_id
+                .get_borrowed(key)
+                .or_else(|| parent.path_to_id.get_borrowed(key))
+                .copied()
+        };
+        let exact = lookup_id(path);
+        if qualified.as_ref() == path {
+            return Ok(exact);
+        }
+        let relative = lookup_id(qualified.as_ref());
+        match (exact, relative) {
+            (Some(left), Some(right)) if left != right => Err(()),
+            (Some(id), _) | (_, Some(id)) => Ok(Some(id)),
+            _ => Ok(None),
+        }
+    }
+
+    pub(crate) fn lookup_by_path(self, path: &str) -> Maybe<Shared<ModuleInfo>> {
+        self.resolve_path_id(path)
+            .ok()
+            .flatten()
+            .and_then(|id| self.lookup_by_id(id))
+    }
+
+    pub(crate) fn lookup_by_path_aliased(self, path: &str) -> Maybe<Shared<ModuleInfo>> {
+        match self.resolve_path_id(path) {
+            Ok(Some(id)) => self.lookup_by_id(id),
+            Ok(None) => self
+                .local
+                .path_aliases
+                .get_borrowed(path)
+                .or_else(|| self.parent.and_then(|p| p.path_aliases.get_borrowed(path)))
+                .and_then(|canonical| self.lookup_by_path(canonical.as_str())),
+            Err(()) => Maybe::None,
+        }
+    }
+
+    pub(crate) fn module_count(self) -> usize {
+        let mut count = self.local.modules.len();
+        if let Some(parent) = self.parent {
+            count += parent
+                .modules
+                .keys()
+                .filter(|id| !self.local.modules.contains_key(id))
+                .count();
+        }
+        count
+    }
+
+    pub(crate) fn is_empty(self) -> bool {
+        self.local.modules.is_empty()
+            && self.parent.is_none_or(|parent| parent.modules.is_empty())
+    }
+
+    pub(crate) fn iter_modules(self) -> impl Iterator<Item = (&'a ModuleId, &'a Shared<ModuleInfo>)> {
+        let local = &self.local.modules;
+        local.iter().chain(
+            self.parent
+                .into_iter()
+                .flat_map(move |p| p.modules.iter().filter(move |(id, _)| !local.contains_key(id))),
+        )
+    }
+
+    pub(crate) fn same_alias_table(self, other: Self) -> bool {
+        if self.parent.is_none() && other.parent.is_none() {
+            return self.local.path_aliases == other.local.path_aliases;
+        }
+        fn lookup<'x>(view: LayeredData<'x>, k: &Text) -> Option<&'x Text> {
+            view.local
+                .path_aliases
+                .get(k)
+                .or_else(|| view.parent.and_then(|p| p.path_aliases.get(k)))
+        }
+        let keys_self = self.local.path_aliases.keys().chain(
+            self.parent
+                .into_iter()
+                .flat_map(|p| p.path_aliases.keys()),
+        );
+        for k in keys_self {
+            if lookup(self, k) != lookup(other, k) {
+                return false;
+            }
+        }
+        let keys_other = other.local.path_aliases.keys().chain(
+            other
+                .parent
+                .into_iter()
+                .flat_map(|p| p.path_aliases.keys()),
+        );
+        for k in keys_other {
+            if lookup(self, k) != lookup(other, k) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 /// Central storage for loaded modules, with constant-time immutable snapshots.
 ///
 /// Clones share declarations until a write; their monotone ID allocator remains
@@ -507,6 +657,10 @@ impl RegistryData {
 #[derive(Debug, Clone)]
 pub struct ModuleRegistry {
     data: Shared<RegistryData>,
+    /// Optional immutable base layer (e.g. frozen stdlib registry in LSP/Studio,
+    /// T5584). User module writes land in `data` without triggering a COW copy
+    /// of hundreds of stdlib modules on every keystroke.
+    parent: Option<Shared<RegistryData>>,
     next_id: Shared<std::sync::atomic::AtomicU32>,
     observations: Option<std::sync::Arc<observations::Recorder>>,
     frozen: bool,
@@ -516,7 +670,13 @@ impl ModuleRegistry {
     /// A prepared analysis may issue further reads only against the same
     /// declarations and the same active dependency recorder.
     pub fn shares_read_context(&self, other: &Self) -> bool {
+        let same_parent = match (&self.parent, &other.parent) {
+            (None, None) => true,
+            (Some(a), Some(b)) => std::ptr::eq(&**a, &**b),
+            _ => false,
+        };
         std::ptr::eq(&*self.data, &*other.data)
+            && same_parent
             && match (&self.observations, &other.observations) {
                 (None, None) => true,
                 (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
@@ -527,10 +687,91 @@ impl ModuleRegistry {
     pub fn new() -> Self {
         Self {
             data: Shared::new(RegistryData::default()),
+            parent: None,
             next_id: Shared::new(std::sync::atomic::AtomicU32::new(0)),
             observations: None,
             frozen: false,
         }
+    }
+
+    /// Create an empty mutable overlay backed by `parent` as an immutable base
+    /// layer in O(1) without cloning `parent`'s modules or export tables (T5584).
+    pub fn with_immutable_parent(parent: &Self) -> Self {
+        if parent.parent.is_some() {
+            // Keep overlay depth <= 1 by flattening nested overlays.
+            let mut flat = parent.deep_clone();
+            flat.flatten_parent_into_local();
+            return Self::with_immutable_parent(&flat);
+        }
+        let max_id = parent
+            .data
+            .modules
+            .keys()
+            .map(|id| id.as_u32())
+            .max()
+            .unwrap_or(0);
+        Self {
+            data: Shared::new(RegistryData::default()),
+            parent: Some(parent.data.clone()),
+            next_id: Shared::new(std::sync::atomic::AtomicU32::new(max_id + 1)),
+            observations: None,
+            frozen: false,
+        }
+    }
+
+    /// True when this registry overlays an immutable parent base layer.
+    #[inline]
+    pub fn has_immutable_parent(&self) -> bool {
+        self.parent.is_some()
+    }
+
+    fn flatten_parent_into_local(&mut self) {
+        let Some(parent) = self.parent.take() else {
+            return;
+        };
+        let local_modules = self.data.modules.clone();
+        let local_paths = self.data.path_to_id.clone();
+        let local_aliases = self.data.path_aliases.clone();
+        let local_cog = self.data.cog_name.clone();
+        let local_ext = self.data.external_cogs.clone();
+        let data = self.data_mut();
+        *data = (*parent).clone();
+        for (id, info) in local_modules {
+            data.modules.insert(id, info);
+        }
+        for (path, id) in local_paths {
+            data.path_to_id.insert(path, id);
+        }
+        for (alias, target) in local_aliases {
+            data.path_aliases.insert(alias, target);
+        }
+        if local_cog.is_some() {
+            data.cog_name = local_cog;
+        }
+        for ext in local_ext {
+            data.external_cogs.insert(ext);
+        }
+        data.generation = data.generation.wrapping_add(1);
+    }
+
+    #[inline]
+    pub(crate) fn layered(&self) -> LayeredData<'_> {
+        LayeredData {
+            local: &*self.data,
+            parent: self.parent.as_deref(),
+        }
+    }
+
+    fn lookup_module_by_id_raw(&self, id: ModuleId) -> Maybe<Shared<ModuleInfo>> {
+        self.layered().lookup_by_id(id)
+    }
+
+    fn lookup_by_path_raw(&self, path: &str) -> Maybe<Shared<ModuleInfo>> {
+        self.layered().lookup_by_path(path)
+    }
+
+    fn lookup_by_path_aliased_raw(&self, path: &str) -> Maybe<Shared<ModuleInfo>> {
+        self.layered().lookup_by_path_aliased(path)
     }
 
     /// Mark this snapshot as immutable for batch read-only analysis (T5591).
@@ -608,7 +849,10 @@ impl ModuleRegistry {
     /// Current cog name, if set.
     pub fn cog_name(&self) -> Option<&str> {
         self.observe(|reads| reads.cog_name = true);
-        self.data.cog_name.as_deref()
+        self.data
+            .cog_name
+            .as_deref()
+            .or_else(|| self.parent.as_deref().and_then(|p| p.cog_name.as_deref()))
     }
 
     /// Mark a dependency namespace as absolute, rather than cog-relative.
@@ -653,14 +897,22 @@ impl ModuleRegistry {
     pub fn register(&mut self, module: ModuleInfo) -> ModuleId {
         self.reserve_id(module.id);
         let path_key = Text::from(module.path.to_string());
-        if let Some(&existing_id) = self.data.path_to_id.get(&path_key) {
-            let placeholder = self.data.modules.get(&existing_id).is_some_and(|existing| {
+        let existing_id = self
+            .data
+            .path_to_id
+            .get(&path_key)
+            .or_else(|| self.parent.as_deref().and_then(|p| p.path_to_id.get(&path_key)))
+            .copied();
+        if let Some(existing_id) = existing_id {
+            let placeholder = self.lookup_module_by_id_raw(existing_id).is_some_and(|existing| {
                 existing.exports.all_exports().count() == 0 && existing.imports.is_empty()
             });
             if placeholder {
                 let mut completed = module;
                 completed.id = existing_id;
-                self.data_mut().modules.insert(existing_id, Shared::new(completed));
+                let data = self.data_mut();
+                data.modules.insert(existing_id, Shared::new(completed));
+                data.path_to_id.insert(path_key, existing_id);
             } else {
                 // Preserve first-registration-wins and the observation of an
                 // attempted write without copying an unchanged generation.
@@ -678,7 +930,7 @@ impl ModuleRegistry {
     /// Get a module by ID
     pub fn get(&self, id: ModuleId) -> Maybe<Shared<ModuleInfo>> {
         self.observe(|reads| { reads.ids.insert(id); });
-        self.data.modules.get(&id).cloned()
+        self.lookup_module_by_id_raw(id)
     }
 
     /// Resolve an exact or cog-relative request without changing ownership.
@@ -686,7 +938,7 @@ impl ModuleRegistry {
     /// must qualify it. Namespace and shorthand aliases are explicit policy.
     pub fn get_by_path(&self, path: &str) -> Maybe<Shared<ModuleInfo>> {
         self.observe(|reads| { reads.paths.insert(path.into()); });
-        self.data.lookup_by_path(path)
+        self.lookup_by_path_raw(path)
     }
 
     /// Alias-aware variant of [`Self::get_by_path`]. Probes the direct
@@ -701,7 +953,7 @@ impl ModuleRegistry {
     /// pipeline at startup, queried by every consumer.
     pub fn get_by_path_aliased(&self, path: &str) -> Maybe<Shared<ModuleInfo>> {
         self.observe(|reads| { reads.aliases.insert(path.into()); });
-        self.data.lookup_by_path_aliased(path)
+        self.lookup_by_path_aliased_raw(path)
     }
 
     /// Lexical enclosure exists only for a body declared inside the same file.
@@ -721,10 +973,22 @@ impl ModuleRegistry {
         is_inline.then_some(parent)
     }
 
-    /// Get all modules
-    pub fn all_modules(&self) -> impl Iterator<Item = (&ModuleId, &Shared<ModuleInfo>)> {
+    /// Iterate only the local mutable overlay modules (skipping the immutable
+    /// parent base layer when present, T5584).
+    pub fn all_local_modules(&self) -> impl Iterator<Item = (&ModuleId, &Shared<ModuleInfo>)> {
         self.observe(|reads| reads.all = true);
         self.data.modules.iter()
+    }
+
+    /// Get all modules (local overlay plus non-shadowed immutable parent entries).
+    pub fn all_modules(&self) -> impl Iterator<Item = (&ModuleId, &Shared<ModuleInfo>)> {
+        self.observe(|reads| reads.all = true);
+        let local = &self.data.modules;
+        local.iter().chain(
+            self.parent
+                .iter()
+                .flat_map(move |parent| parent.modules.iter().filter(move |(id, _)| !local.contains_key(id))),
+        )
     }
 
     /// Update a module's exports by adding items from another export table.
@@ -742,9 +1006,9 @@ impl ModuleRegistry {
         source_exports: &exports::ExportTable,
     ) -> usize {
         let mut newly_added = 0usize;
-        if let Some(existing) = self.data.modules.get(&target_id) {
+        if let Some(existing) = self.lookup_module_by_id_raw(target_id) {
             // Clone the existing ModuleInfo
-            let mut updated = (**existing).clone();
+            let mut updated = (*existing).clone();
             let pre_len = updated.exports.len();
 
             // Re-export the complete declaration payload. Reconstructing a
@@ -773,6 +1037,7 @@ impl ModuleRegistry {
 
     /// Clear all modules
     pub fn clear(&mut self) {
+        self.parent = None;
         let data = self.data_mut();
         data.modules.clear();
         data.path_to_id.clear();
@@ -795,6 +1060,7 @@ impl ModuleRegistry {
     /// passes (which see fewer exports → fewer name candidates →
     /// faster resolution).
     pub fn retain_paths(&mut self, keep: &std::collections::HashSet<String>) -> (usize, usize) {
+        self.flatten_parent_into_local();
         let data = self.data_mut();
         let pre_len = data.modules.len();
         let surviving_ids: Set<ModuleId> = data.path_to_id.iter()
@@ -809,13 +1075,25 @@ impl ModuleRegistry {
     /// Get the number of registered modules
     pub fn len(&self) -> usize {
         self.observe(|reads| reads.length = true);
-        self.data.modules.len()
+        let mut count = self.data.modules.len();
+        if let Some(parent) = &self.parent {
+            count += parent
+                .modules
+                .keys()
+                .filter(|id| !self.data.modules.contains_key(id))
+                .count();
+        }
+        count
     }
 
     /// Check if the registry is empty
     pub fn is_empty(&self) -> bool {
         self.observe(|reads| reads.empty = true);
         self.data.modules.is_empty()
+            && self
+                .parent
+                .as_deref()
+                .is_none_or(|parent| parent.modules.is_empty())
     }
 }
 
@@ -938,9 +1216,16 @@ impl ModuleRegistry {
     /// independent-analysis contract. Declaration indexes remain shared until
     /// either registry is mutated; allocation alone never changes a declaration.
     pub fn deep_clone(&self) -> Self {
-        let max_id = self.data.modules.keys().map(|id| id.as_u32()).max().unwrap_or(0);
+        let local_max = self.data.modules.keys().map(|id| id.as_u32()).max().unwrap_or(0);
+        let parent_max = self
+            .parent
+            .as_deref()
+            .and_then(|p| p.modules.keys().map(|id| id.as_u32()).max())
+            .unwrap_or(0);
+        let max_id = local_max.max(parent_max);
         Self {
             data: self.data.clone(),
+            parent: self.parent.clone(),
             next_id: Shared::new(std::sync::atomic::AtomicU32::new(max_id + 1)),
             observations: self.observations.clone(),
             frozen: false,

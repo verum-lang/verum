@@ -356,7 +356,7 @@ impl SemanticAnalysisPhase {
         {
             let mut forked = TypeChecker::fork_from_prelude_seed(seed);
             forked.set_smt_backend(Box::new(
-                verum_smt::refinement_backend::RefinementZ3Backend::new(),
+                verum_smt::refinement_backend::LazyRefinementZ3Backend::new(),
             ));
             return forked;
         }
@@ -528,10 +528,10 @@ impl SemanticAnalysisPhase {
         // but register_builtins() is idempotent and ensures core intrinsics are available.
         phase_checker.register_builtins();
 
-        // Post-cycle-break (2026-04-24): install SMT backend here — the
-        // verum_types `RefinementChecker` no longer constructs one itself.
+        // Post-cycle-break (2026-04-24): install lazy SMT backend here — defers
+        // solver construction until a refinement VC actually reaches SMT (T5584).
         phase_checker.set_smt_backend(Box::new(
-            verum_smt::refinement_backend::RefinementZ3Backend::new(),
+            verum_smt::refinement_backend::LazyRefinementZ3Backend::new(),
         ));
 
         // Apply ALL session-level feature gates to the type checker.

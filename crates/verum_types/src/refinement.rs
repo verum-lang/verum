@@ -1176,9 +1176,9 @@ pub struct RefinementChecker {
     error_gen: RefinementErrorGenerator,
     /// SMT backend (optional)
     smt_backend: Maybe<Arc<RwLock<Box<dyn SmtBackend>>>>,
-    /// Verification condition cache
+    /// Verification condition cache (lazily allocated on first refinement write, T5584).
     /// Key: hash of (predicate, value), Value: VerificationResult
-    cache: Arc<RwLock<Map<u64, VerificationResult>>>,
+    cache: std::sync::OnceLock<Arc<RwLock<Map<u64, VerificationResult>>>>,
     /// Dependent type checker (optional, for v2.0+ features)
     /// Dependent types (future v2.0+): Pi types, Sigma types, equality types, universe hierarchy, dependent pattern matching, termination checking — Dependent Types Extension
     pub(crate) dependent_checker:
@@ -1206,7 +1206,7 @@ impl RefinementChecker {
             stats: Arc::new(RwLock::new(VerificationStats::default())),
             error_gen: RefinementErrorGenerator::new(),
             smt_backend: Maybe::None,
-            cache: Arc::new(RwLock::new(Map::new())),
+            cache: std::sync::OnceLock::new(),
             dependent_checker: Maybe::None,
         }
     }
@@ -1303,10 +1303,10 @@ impl RefinementChecker {
         // Check cache
         if self.config.enable_cache {
             let cache_key = self.compute_cache_key(&vc);
-            let cache_result = match self.cache.read() {
+            let cache_result = self.cache.get().and_then(|cache| match cache.read() {
                 Ok(cache) => cache.get(&cache_key).cloned(),
                 Err(poisoned) => poisoned.into_inner().get(&cache_key).cloned(),
-            };
+            });
             if let Some(cached_result) = cache_result {
                 match self.stats.write() {
                     Ok(mut stats) => {
@@ -1336,7 +1336,10 @@ impl RefinementChecker {
         // Update cache
         if self.config.enable_cache {
             let cache_key = self.compute_cache_key(&vc);
-            let cache_write_result = self.cache.write();
+            let cache_lock = self
+                .cache
+                .get_or_init(|| Arc::new(RwLock::new(Map::new())));
+            let cache_write_result = cache_lock.write();
             let mut cache = match cache_write_result {
                 Ok(cache) => cache,
                 Err(poisoned) => poisoned.into_inner(),
@@ -2327,9 +2330,11 @@ impl RefinementChecker {
     /// Removes all cached verification results.
     /// Handles lock poisoning gracefully by recovering and clearing.
     pub fn clear_cache(&mut self) {
-        match self.cache.write() {
-            Ok(mut cache) => cache.clear(),
-            Err(poisoned) => poisoned.into_inner().clear(),
+        if let Some(cache) = self.cache.get() {
+            match cache.write() {
+                Ok(mut cache) => cache.clear(),
+                Err(poisoned) => poisoned.into_inner().clear(),
+            }
         }
     }
 
@@ -2549,10 +2554,10 @@ impl RefinementChecker {
         // Check cache (with assumptions included in key)
         if self.config.enable_cache {
             let cache_key = self.compute_cache_key(&vc);
-            let cache_result = match self.cache.read() {
+            let cache_result = self.cache.get().and_then(|cache| match cache.read() {
                 Ok(cache) => cache.get(&cache_key).cloned(),
                 Err(poisoned) => poisoned.into_inner().get(&cache_key).cloned(),
-            };
+            });
             if let Some(cached_result) = cache_result {
                 match self.stats.write() {
                     Ok(mut stats) => {
@@ -2581,7 +2586,10 @@ impl RefinementChecker {
         // Update cache
         if self.config.enable_cache {
             let cache_key = self.compute_cache_key(&vc);
-            let cache_write_result = self.cache.write();
+            let cache_lock = self
+                .cache
+                .get_or_init(|| Arc::new(RwLock::new(Map::new())));
+            let cache_write_result = cache_lock.write();
             let mut cache = match cache_write_result {
                 Ok(cache) => cache,
                 Err(poisoned) => poisoned.into_inner(),

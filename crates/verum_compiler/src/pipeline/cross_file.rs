@@ -157,7 +157,7 @@ impl<'s> CompilationPipeline<'s> {
         // builds use the same root as the eager loader. Only a checker with
         // no metadata needs to discover a workspace source tree.
         let stdlib_root = self.stdlib_source_root().or_else(|| {
-            if self.stdlib_metadata.get().is_some() {
+            if self.stdlib_metadata.is_some() {
                 return None;
             }
             let workspace = self.find_workspace_root().ok()?;
@@ -888,9 +888,9 @@ impl<'s> CompilationPipeline<'s> {
         // but register_builtins() is idempotent and ensures core intrinsics are available.
         checker.register_builtins();
 
-        // Post-cycle-break (2026-04-24): install the SMT backend by hand.
+        // Post-cycle-break (2026-04-24): install lazy SMT backend (T5584).
         checker.set_smt_backend(Box::new(
-            verum_smt::refinement_backend::RefinementZ3Backend::new(),
+            verum_smt::refinement_backend::LazyRefinementZ3Backend::new(),
         ));
 
         // Enable orphan-rule checking: without a current cog name,

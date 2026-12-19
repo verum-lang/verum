@@ -1,6 +1,6 @@
 //! Exact module reads, including failed lookups, for incremental consumers.
 //! Observations bind to their original registry, not to a caller-supplied key.
-use crate::{ModuleId, ModuleInfo, ModuleRegistry, RegistryData};
+use crate::{LayeredData, ModuleId, ModuleInfo, ModuleRegistry, RegistryData};
 use parking_lot::Mutex;
 use std::sync::Arc;
 use verum_common::{Set, Shared, Text};
@@ -34,6 +34,7 @@ pub struct ModuleObservations {
 #[derive(Debug)]
 pub struct ModuleDependencies {
     before: Shared<RegistryData>,
+    before_parent: Option<Shared<RegistryData>>,
     reads: Reads,
     frozen: bool,
 }
@@ -100,10 +101,10 @@ impl ModuleObservations {
 
     pub fn unchanged(&self, current: &ModuleRegistry) -> bool {
         let Some(recorder) = &self.recorder else {
-            return std::ptr::eq(&*self.before.data, &*current.data);
+            return self.before.layered().same_backing(current.layered());
         };
         let reads = recorder.reads.lock();
-        reads.check(&self.before.data, current).is_ok()
+        reads.check(self.before.layered(), current.layered()).is_ok()
     }
 
     /// Seal this operation's reads. Subsequent uses of retained registry
@@ -112,6 +113,7 @@ impl ModuleObservations {
         let Some(recorder) = self.recorder else {
             return ModuleDependencies {
                 before: self.before.data.clone(),
+                before_parent: self.before.parent.clone(),
                 reads: Reads::default(),
                 frozen: true,
             };
@@ -122,6 +124,7 @@ impl ModuleObservations {
         };
         ModuleDependencies {
             before: self.before.data.clone(),
+            before_parent: self.before.parent.clone(),
             reads,
             frozen: false,
         }
@@ -149,13 +152,18 @@ impl ModuleDependencies {
 
     /// Validate the sealed reads and identify a changed input on refusal.
     pub fn check(&self, current: &ModuleRegistry) -> Result<(), Text> {
+        let before = LayeredData {
+            local: &*self.before,
+            parent: self.before_parent.as_deref(),
+        };
+        let current_view = current.layered();
         if self.frozen {
-            if std::ptr::eq(&*self.before, &*current.data) {
+            if before.same_backing(current_view) {
                 return Ok(());
             }
             return Err("the frozen module registry snapshot was replaced".into());
         }
-        self.reads.check(&self.before, current)
+        self.reads.check(before, current_view)
     }
 
     /// Reusing an earlier result must expose its dependencies to the caller,
@@ -185,43 +193,51 @@ impl Reads {
         self.cog_name |= source.cog_name;
     }
 
-    fn check(&self, before: &RegistryData, current: &ModuleRegistry) -> Result<(), Text> {
+    fn check(&self, before: LayeredData<'_>, current: LayeredData<'_>) -> Result<(), Text> {
         if self.mutated {
             return Err("the observed module registry was modified during registration".into());
         }
-        if std::ptr::eq(before, &*current.data) {
+        if before.same_backing(current) {
             return Ok(());
         }
         // Inspect the backing data directly. An observation can itself be
         // under validation, so going through registry getters would record
         // new reads and could lock the same recorder twice.
-        let current = &*current.data;
-        if self.cog_name && before.cog_name != current.cog_name {
+        if self.cog_name && before.cog_name() != current.cog_name() {
             return Err("the cog name changed".into());
         }
-        if self.alias_table && before.path_aliases != current.path_aliases {
+        if self.alias_table && !before.same_alias_table(current) {
             return Err("the module alias table changed".into());
         }
-        if self.all && before.modules != current.modules {
-            return Err("the observed module catalog changed".into());
+        if self.all {
+            let same_catalog = if before.parent.is_none() && current.parent.is_none() {
+                before.local.modules == current.local.modules
+            } else {
+                before.module_count() == current.module_count()
+                    && before
+                        .iter_modules()
+                        .all(|(id, info)| same_module(Some(info), current.get_by_id_ref(*id)))
+            };
+            if !same_catalog {
+                return Err("the observed module catalog changed".into());
+            }
         }
-        if self.length && before.modules.len() != current.modules.len() {
+        if self.length && before.module_count() != current.module_count() {
             return Err("the number of registered modules changed".into());
         }
-        if self.empty && before.modules.is_empty() != current.modules.is_empty() {
+        if self.empty && before.is_empty() != current.is_empty() {
             return Err("the module registry changed between empty and nonempty".into());
         }
         // Choose a deterministic witness even when several reads changed.
         if let Some(id) = self
             .ids
             .iter()
-            .filter(|id| !same_module(before.modules.get(*id), current.modules.get(*id)))
+            .filter(|id| !same_module(before.get_by_id_ref(**id), current.get_by_id_ref(**id)))
             .min()
         {
             let module = before
-                .modules
-                .get(id)
-                .or_else(|| current.modules.get(id))
+                .get_by_id_ref(*id)
+                .or_else(|| current.get_by_id_ref(*id))
                 .expect("one side of a changed module ID is present");
             return Err(format!("the registry entry for module `{}` changed", module.path).into());
         }

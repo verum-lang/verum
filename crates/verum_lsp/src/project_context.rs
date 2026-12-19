@@ -592,7 +592,7 @@ impl ProjectContext {
         let mut registry = self
             .library
             .as_ref()
-            .map(|library| library.registry.deep_clone())
+            .map(|library| ModuleRegistry::with_immutable_parent(&library.registry))
             .unwrap_or_else(ModuleRegistry::new);
         registry.set_cog_name(cog.as_str());
         for (prefix, _) in &roots {

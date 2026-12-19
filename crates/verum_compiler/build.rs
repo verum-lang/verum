@@ -460,6 +460,10 @@ pub(crate) fn main() {
                 .env(availability::REQUEST, "1")
                 .env("VERUM_NO_AUTO_PRECOMPILE", "1") // prevent recursion
                 .env("CARGO_TARGET_DIR", &nested_target) // belt-and-braces
+                // Fast bootstrap build: avoid single-unit codegen and multi-GB
+                // dsymutil pauses on the throwaway precompiler executable (T5584).
+                .env("CARGO_PROFILE_RELEASE_DEBUG", "0")
+                .env("CARGO_PROFILE_RELEASE_CODEGEN_UNITS", "16")
                 // LINT-POLICY ISOLATION: the OUTER build's RUSTFLAGS
                 // (CI exports `-D warnings`) must not leak into this
                 // nested compile — the bake's job is to produce the

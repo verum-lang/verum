@@ -2,12 +2,13 @@
 //! Equality and hashing use its canonical encoding; no unhashable AST field is
 //! omitted from identity. Decoding remains typed and validated before replay.
 use crate::decl::{ImplDecl, ImplItemKind, ImplKind};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, ser::{Error as _, SerializeStruct}};
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, OnceLock};
 use verum_common::{List, Map, Text};
 
 const MAX_BYTES: usize = 1024 * 1024;
+const MAX_DEPTH: usize = 128;
 
 /// A structural product has no nominal declaration. Its method catalogue
 /// groups headers by arity; the header still selects the complete receiver.
@@ -58,24 +59,21 @@ pub fn product_method_arity(name: &str) -> Option<usize> {
     (arity >= 2).then_some(arity)
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone)]
 pub struct AssociatedImplementationSource {
     /// The empty path is the explicitly selected anonymous source root. This
     /// required field is distinct from absent declaration ownership on the wire.
     origin_module: Text,
-    declaration: Text,
+    /// Canonical depth-bounded bincode encoding of the validated `ImplDecl`
+    /// (Schema v51 / M4A, T5584). Human-readable formats still emit/accept JSON.
+    declaration: Arc<[u8]>,
     /// Rebuilt from the validated source on every decode.
-    #[serde(skip)]
     uniform_head: Option<UniformImplementation>,
-    #[serde(skip)]
     open_receiver: Option<(usize, Text)>,
-    #[serde(skip)]
     blanket_receiver: Option<(usize, Text)>,
-    #[serde(skip)]
     borrowed_receiver: Option<(usize, bool, Text)>,
     /// Shared parsed AST cache populated lazily (or on construction) so clones
-    /// across modules never re-run `serde_json::from_str` for the same impl.
-    #[serde(skip)]
+    /// across modules never re-decode the same implementation.
     parsed: Arc<OnceLock<Arc<ImplDecl>>>,
 }
 
@@ -83,7 +81,7 @@ impl std::fmt::Debug for AssociatedImplementationSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AssociatedImplementationSource")
             .field("origin_module", &self.origin_module)
-            .field("declaration", &self.declaration)
+            .field("declaration_bytes", &self.declaration.len())
             .field("uniform_head", &self.uniform_head)
             .field("open_receiver", &self.open_receiver)
             .field("blanket_receiver", &self.blanket_receiver)
@@ -160,7 +158,7 @@ pub fn json_nesting_depth_within(bytes: &[u8], max_depth: usize) -> bool {
     true
 }
 
-fn parse(payload: &str) -> Result<ImplDecl, Text> {
+fn parse_json(payload: &str) -> Result<ImplDecl, Text> {
     if payload.len() > MAX_BYTES {
         return Err("associated implementation source exceeds its byte budget".into());
     }
@@ -168,6 +166,27 @@ fn parse(payload: &str) -> Result<ImplDecl, Text> {
     let declaration: ImplDecl = serde_json::from_str(payload).map_err(|error| {
         Text::from(format!("invalid associated implementation source: {error}"))
     })?;
+    crate::source_signature::validate_source_associated_implementation(&declaration)?;
+    Ok(declaration)
+}
+
+fn encode_binary(declaration: &ImplDecl) -> Result<Arc<[u8]>, Text> {
+    let bytes = crate::bounded_bincode::encode_bounded(
+        declaration,
+        MAX_BYTES,
+        MAX_DEPTH,
+        "associated implementation source",
+    )?;
+    Ok(Arc::from(bytes))
+}
+
+fn decode_binary(payload: &[u8]) -> Result<ImplDecl, Text> {
+    let declaration: ImplDecl = crate::bounded_bincode::decode_bounded(
+        payload,
+        MAX_BYTES,
+        MAX_DEPTH,
+        "associated implementation source",
+    )?;
     crate::source_signature::validate_source_associated_implementation(&declaration)?;
     Ok(declaration)
 }
@@ -295,7 +314,7 @@ impl AssociatedImplementationSource {
     fn from_parts(
         origin_module: Text,
         declaration: &ImplDecl,
-        payload: String,
+        payload: Arc<[u8]>,
         cached_ast: Option<ImplDecl>,
     ) -> Self {
         let parsed = Arc::new(OnceLock::new());
@@ -304,7 +323,7 @@ impl AssociatedImplementationSource {
         }
         Self {
             origin_module,
-            declaration: payload.into(),
+            declaration: payload,
             uniform_head: Self::uniform_head(declaration),
             open_receiver: unconstrained_receiver(declaration).map(|(index, name)| (index, name.into())),
             blanket_receiver: blanket_receiver(declaration).map(|(index, name)| (index, name.into())),
@@ -316,14 +335,7 @@ impl AssociatedImplementationSource {
     fn from_retained(origin_module: Text, declaration: &ImplDecl) -> Result<Self, Text> {
         Self::validate_origin(&origin_module)?;
         crate::source_signature::validate_source_associated_implementation(declaration)?;
-        let payload =
-            serde_json::to_string(declaration).map_err(|error| Text::from(error.to_string()))?;
-        if payload.len() > MAX_BYTES {
-            return Err("associated implementation source exceeds its byte budget".into());
-        }
-        if !json_nesting_depth_within(payload.as_bytes(), 128) {
-            return Err("invalid associated implementation source: recursion limit exceeded".into());
-        }
+        let payload = encode_binary(declaration)?;
         Ok(Self::from_parts(origin_module, declaration, payload, Some(declaration.clone())))
     }
 
@@ -348,23 +360,23 @@ impl AssociatedImplementationSource {
         self.origin_module.as_str()
     }
 
-    /// Borrow the validated `ImplDecl` AST, parsing and caching it at most once
+    /// Borrow the validated `ImplDecl` AST, decoding and caching it at most once
     /// across all clones of this source authority.
     pub fn declaration_ref(&self) -> Result<&ImplDecl, Text> {
         if let Some(cached) = self.parsed.get() {
             return Ok(cached.as_ref());
         }
-        let parsed = Arc::new(parse(self.declaration.as_str())?);
+        let parsed = Arc::new(decode_binary(&self.declaration)?);
         let _ = self.parsed.set(parsed);
         Ok(self.parsed.get().expect("initialized above").as_ref())
     }
 
-    /// Share the validated `ImplDecl` AST via `Arc`, parsing at most once.
+    /// Share the validated `ImplDecl` AST via `Arc`, decoding at most once.
     pub fn declaration_arc(&self) -> Result<Arc<ImplDecl>, Text> {
         if let Some(cached) = self.parsed.get() {
             return Ok(Arc::clone(cached));
         }
-        let parsed = Arc::new(parse(self.declaration.as_str())?);
+        let parsed = Arc::new(decode_binary(&self.declaration)?);
         let _ = self.parsed.set(Arc::clone(&parsed));
         Ok(self.parsed.get().map(Arc::clone).unwrap_or(parsed))
     }
@@ -444,29 +456,66 @@ impl AssociatedImplementationSource {
     }
 }
 
+impl Serialize for AssociatedImplementationSource {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if serializer.is_human_readable() {
+            let decl = self.declaration_ref().map_err(S::Error::custom)?;
+            let json = serde_json::to_string(decl).map_err(S::Error::custom)?;
+            if json.len() > MAX_BYTES {
+                return Err(S::Error::custom(
+                    "associated implementation source exceeds its byte budget",
+                ));
+            }
+            if !json_nesting_depth_within(json.as_bytes(), MAX_DEPTH) {
+                return Err(S::Error::custom(
+                    "invalid associated implementation source: recursion limit exceeded",
+                ));
+            }
+            let mut st = serializer.serialize_struct("AssociatedImplementationSource", 2)?;
+            st.serialize_field("origin_module", &self.origin_module)?;
+            st.serialize_field("declaration", &json)?;
+            return st.end();
+        }
+        let mut st = serializer.serialize_struct("AssociatedImplementationSource", 2)?;
+        st.serialize_field("origin_module", &self.origin_module)?;
+        st.serialize_field("declaration", self.declaration.as_ref())?;
+        st.end()
+    }
+}
+
 impl<'de> Deserialize<'de> for AssociatedImplementationSource {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        struct Payload {
-            origin_module: Text,
-            declaration: Text,
+        if deserializer.is_human_readable() {
+            #[derive(Deserialize)]
+            struct JsonPayload {
+                origin_module: Text,
+                declaration: Text,
+            }
+            let JsonPayload {
+                origin_module,
+                declaration,
+            } = JsonPayload::deserialize(deserializer)?;
+            Self::validate_origin(&origin_module).map_err(serde::de::Error::custom)?;
+            let parsed = parse_json(declaration.as_str()).map_err(serde::de::Error::custom)?;
+            // Canonical binary encoding normalizes any whitespace/key-order
+            // differences without re-serializing or re-parsing JSON.
+            let canonical = encode_binary(&parsed).map_err(serde::de::Error::custom)?;
+            return Ok(Self::from_parts(origin_module, &parsed, canonical, None));
         }
-        let Payload {
+
+        #[derive(Deserialize)]
+        struct BinPayload {
+            origin_module: Text,
+            declaration: Vec<u8>,
+        }
+        let BinPayload {
             origin_module,
             declaration,
-        } = Payload::deserialize(deserializer)?;
+        } = BinPayload::deserialize(deserializer)?;
         Self::validate_origin(&origin_module).map_err(serde::de::Error::custom)?;
-        let parsed = parse(declaration.as_str()).map_err(serde::de::Error::custom)?;
-        // Normalize the encoding, retaining every typed field. Whitespace or key
-        // ordering must not manufacture a distinct implementation identity.
-        let payload = serde_json::to_string(&parsed).map_err(serde::de::Error::custom)?;
-        if payload != declaration.as_str() {
-            // Re-validate only when normalization changed the encoded bytes
-            // (e.g. non-canonical whitespace/key order on the wire).
-            parse(&payload).map_err(serde::de::Error::custom)?;
-        }
+        let parsed = decode_binary(&declaration).map_err(serde::de::Error::custom)?;
         // Leave the AST cache lazy on decode so uninspected archive entries do
         // not retain AST memory unless queried.
-        Ok(Self::from_parts(origin_module, &parsed, payload, None))
+        Ok(Self::from_parts(origin_module, &parsed, Arc::from(declaration), None))
     }
 }

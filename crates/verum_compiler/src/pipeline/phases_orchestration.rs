@@ -292,7 +292,7 @@ impl<'s> CompilationPipeline<'s> {
         // `verum_smt` so refinement subsumption keeps working.
         crate::archive_ctx_loader::loadcost::timed("tc_smt_backend", || {
             checker.set_smt_backend(Box::new(
-                verum_smt::refinement_backend::RefinementZ3Backend::new(),
+                verum_smt::refinement_backend::LazyRefinementZ3Backend::new(),
             ))
         });
 

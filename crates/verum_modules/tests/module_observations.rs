@@ -242,3 +242,51 @@ fn t5591_frozen_snapshot_elides_recorder_and_refuses_replaced_generation() {
         );
     }
 }
+
+#[test]
+fn t5584_immutable_parent_overlay_isolates_writes_and_preserves_observations() {
+    let mut base = ModuleRegistry::new();
+    base.register(module(10, "core.base", "public fn base_fn() -> Int { 1 }"));
+    base.register_path_alias("std.base", "core.base");
+
+    let mut overlay = ModuleRegistry::with_immutable_parent(&base);
+    assert!(overlay.has_immutable_parent());
+    assert_eq!(overlay.len(), 1);
+    assert_eq!(overlay.all_local_modules().count(), 0);
+    assert!(overlay.get_by_path("core.base").is_some());
+    assert!(overlay.get_by_path_aliased("std.base").is_some());
+
+    // Local writes land only in the overlay without cloning or mutating parent.
+    let local_id = overlay.allocate_id();
+    assert!(local_id.as_u32() > 10);
+    overlay.register(module(local_id.as_u32(), "app.main", "public fn main() {}"));
+    assert_eq!(base.len(), 1);
+    assert_eq!(overlay.len(), 2);
+    assert_eq!(overlay.all_local_modules().count(), 1);
+    assert_eq!(overlay.all_modules().count(), 2);
+
+    // Observations against an overlay track both parent and local reads cleanly.
+    let overlay_arc = Arc::new(overlay);
+    let (observed, reads) = overlay_arc.observe_reads();
+    assert!(observed.get_by_path("core.base").is_some());
+    assert!(observed.get_by_path("app.main").is_some());
+    assert!(observed.get_by_path("missing").is_none());
+
+    let mut unrelated = overlay_arc.deep_clone();
+    unrelated.register(module(local_id.as_u32() + 1, "app.other", ""));
+    assert!(reads.unchanged(&unrelated));
+
+    let mut changed_missing = unrelated.deep_clone();
+    changed_missing.register(module(local_id.as_u32() + 2, "missing", ""));
+    assert!(!reads.unchanged(&changed_missing));
+
+    // Frozen snapshot on an overlay rejects dropping the parent layer.
+    let mut frozen_overlay = overlay_arc.deep_clone();
+    frozen_overlay.freeze();
+    let (_, frozen_reads) = frozen_overlay.observe_snapshot();
+    let deps = frozen_reads.finish();
+    assert!(deps.unchanged(&frozen_overlay));
+    let mut cleared = frozen_overlay.clone();
+    cleared.clear();
+    assert!(!deps.unchanged(&cleared));
+}
