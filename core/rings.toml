@@ -453,4 +453,5 @@ modules = [
     "security.tuf",
     "security.oidc",
     "security.transparency_log",
+    "security.secrets",
 ]

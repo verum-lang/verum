@@ -713,6 +713,11 @@ implement Response {
         Response { status: code, ..self }
     }
 
+    /// Builder: replace the HTTP version, returning a new Response.
+    public fn with_version(self, version: Version) -> Response {
+        Response { version: version, ..self }
+    }
+
     /// Builder: replace the body, returning a new Response.
     public fn body(self, body: List<Byte>) -> Response {
         Response { body: body, ..self }
@@ -1382,6 +1387,13 @@ implement ClientConfig {
     public fn with_user_agent(self, ua: Text) -> ClientConfig {
         ClientConfig { user_agent: ua, ..self }
     }
+
+    public(in core.net) fn timeout_ms(&self) -> Int { self.timeout_ms }
+    public(in core.net) fn connect_timeout_ms(&self) -> Int { self.connect_timeout_ms }
+    public(in core.net) fn max_redirects(&self) -> Int { self.max_redirects }
+    public(in core.net) fn follow_redirects(&self) -> Bool { self.follow_redirects }
+    public(in core.net) fn default_headers(&self) -> &Headers { &self.default_headers }
+    public(in core.net) fn user_agent(&self) -> &Text { &self.user_agent }
 }
 
 implement Clone for ClientConfig {

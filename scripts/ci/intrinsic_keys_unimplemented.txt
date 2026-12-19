@@ -17,12 +17,6 @@
 # against a socket `connect`, `verum.libm_deterministic.sin` against the
 # platform `sin` whose whole point is that it is NOT reproducible.  A
 # reroute there would trade an honest abort for a silently wrong answer.
-verum.aws.secretsmanager_close
-verum.aws.secretsmanager_connect
-verum.aws.secretsmanager_delete
-verum.aws.secretsmanager_get
-verum.aws.secretsmanager_list
-verum.aws.secretsmanager_put
 verum.bpf.attach_cgroup
 verum.bpf.attach_kprobe
 verum.bpf.attach_tc
@@ -88,12 +82,6 @@ verum.crypto.stark_air_digest
 verum.crypto.stark_prove
 verum.crypto.stark_verify
 verum.crypto.stark_verify_batch
-verum.gcp.secret_manager_access
-verum.gcp.secret_manager_add
-verum.gcp.secret_manager_close
-verum.gcp.secret_manager_connect
-verum.gcp.secret_manager_delete
-verum.gcp.secret_manager_list
 verum.h3.client_close
 verum.h3.client_connect
 verum.h3.client_request
@@ -155,15 +143,6 @@ verum.spiffe.workload_api_connect
 verum.spiffe.x509_svid_stream
 verum.spiffe.x509_svid_stream_next
 verum.spiffe.x509_svid_stream_poll
-verum.vault.close
-verum.vault.connect
-verum.vault.kv_delete
-verum.vault.kv_list
-verum.vault.kv_read
-verum.vault.kv_write
-verum.vault.renew_token
-verum.vault.transit_decrypt
-verum.vault.transit_encrypt
 verum.vbc.emit_arith_extended
 verum.vbc.emit_raw
 verum.vbc.emit_tensor_extended

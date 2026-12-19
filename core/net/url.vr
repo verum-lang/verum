@@ -151,6 +151,12 @@ implement Url {
     /// Host from the parsed authority, excluding the user information and port.
     public fn host(&self) -> Maybe<&Text> { self.host.as_ref() }
 
+    /// Path component of the parsed URL (empty string if omitted).
+    public fn path(&self) -> &Text { &self.path }
+
+    /// Query component without the leading `'?'`, if present.
+    public fn query(&self) -> Maybe<&Text> { self.query.as_ref() }
+
     // Parse a URL string into its components.
     //
 

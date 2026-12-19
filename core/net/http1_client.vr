@@ -1,0 +1,616 @@
+// =============================================================================
+// net/http1_client.vr — Pure-Verum HTTP/1.1 client over TcpStream + TlsStream
+// =============================================================================
+// Layer: 5 (Network)
+// Dependencies: core.net.{http, http_parser, url, tcp, tls}
+// Reference: RFC 9110 (HTTP Semantics), RFC 9112 (HTTP/1.1)
+// =============================================================================
+
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LFnd,
+    lifecycle: Lifecycle.Definition
+)
+module core.net.http1_client;
+
+mount core.collections.list.{List};
+mount core.io.{IoError, IoErrorKind};
+mount core.net.tcp.{TcpStream};
+mount core.net.tls.{TlsConfig, TlsStream, LegacyTlsError};
+mount core.net.url.{Url};
+mount core.net.http.{
+    Method, StatusCode, Version, Headers, Request, Response,
+    HttpClient, HttpError, ClientConfig,
+};
+mount core.net.http_parser.{
+    HttpParser, ParseProgress, ChunkedDecoder, ChunkProgress,
+};
+
+const HTTP1_MAX_BODY_BYTES: Int = 32 * 1024 * 1024;
+const HTTP1_MAX_HEADER_BYTES: Int = 128 * 1024;
+
+// =============================================================================
+// Http1Client
+// =============================================================================
+
+/// Pure-Verum HTTP/1.1 client supporting plain TCP (`http://`) and
+/// pure-Verum TLS 1.3 (`https://`), Content-Length and chunked transfer
+/// coding, 1xx interim responses, timeouts, and configurable redirects.
+public type Http1Client is {
+    config: ClientConfig,
+    tls_config: TlsConfig,
+};
+
+implement Http1Client {
+    /// Create a default HTTP/1.1 client using system root certificates.
+    public fn new() -> Http1Client {
+        Http1Client {
+            config: ClientConfig.new(),
+            tls_config: TlsConfig.client().with_alpn(["http/1.1".to_text()]),
+        }
+    }
+
+    /// Create an HTTP/1.1 client with custom `ClientConfig`.
+    public fn with_config(config: ClientConfig) -> Http1Client {
+        Http1Client {
+            config: config,
+            tls_config: TlsConfig.client().with_alpn(["http/1.1".to_text()]),
+        }
+    }
+
+    /// Replace the TLS configuration used for `https://` requests.
+    public fn with_tls_config(mut self, tls_config: TlsConfig) -> Http1Client {
+        self.tls_config = tls_config;
+        self
+    }
+
+    /// Convenience GET helper.
+    public async fn get(&self, url: Text) -> Result<Response, HttpError> {
+        self.send(Request.get(url)).await
+    }
+
+    /// Convenience POST helper.
+    public async fn post(&self, url: Text, body: List<Byte>) -> Result<Response, HttpError> {
+        self.send(Request.post(url).body_bytes(body)).await
+    }
+
+    /// Send an HTTP/1.1 request, following redirects when enabled in `config`.
+    public async fn send_request(&self, request: Request) -> Result<Response, HttpError> {
+        let (mut method, mut url_str, version, mut headers, mut body) = request.into_parts();
+        let max_hops = if self.config.follow_redirects() {
+            let m = self.config.max_redirects();
+            if m < 0 { 0 } else { m }
+        } else {
+            0
+        };
+        let mut hops: Int = 0;
+        loop {
+            let target = parse_http1_target(&url_str)?;
+            let resp = self.send_single(&target, method, version, &headers, &body).await?;
+            let code = resp.status_code().code();
+            let is_redirect = code == 301 || code == 302 || code == 303 || code == 307 || code == 308;
+            if !is_redirect || !self.config.follow_redirects() {
+                return Result.Ok(resp);
+            }
+            let location = match resp.headers().get(&"location") {
+                Maybe.Some(loc) => loc.clone(),
+                Maybe.None => return Result.Ok(resp),
+            };
+            if hops >= max_hops {
+                return Result.Err(HttpError.TooManyRedirects);
+            }
+            hops = hops + 1;
+            let next_url = resolve_redirect_url(&target, &location)?;
+            let next_target = parse_http1_target(&next_url)?;
+            // Strip sensitive auth/cookie headers across origins.
+            if next_target.scheme != target.scheme
+                || next_target.host != target.host
+                || next_target.port != target.port
+            {
+                headers.remove(&"authorization");
+                headers.remove(&"x-vault-token");
+                headers.remove(&"cookie");
+            }
+            if code == 303 || ((code == 301 || code == 302) && method == Method.Post) {
+                method = Method.Get;
+                body = Maybe.None;
+                headers.remove(&"content-length");
+                headers.remove(&"content-type");
+            }
+            url_str = next_url;
+        }
+    }
+
+    async fn send_single(
+        &self,
+        target: &Http1Target,
+        method: Method,
+        _version: Version,
+        headers: &Headers,
+        body: &Maybe<List<Byte>>,
+    ) -> Result<Response, HttpError> {
+        let mut conn = dial_http1_conn(target, &self.config, &self.tls_config).await?;
+        let wire_req = encode_http1_request(target, method, headers, body, &self.config)?;
+        conn.write_all(wire_req.as_slice()).await?;
+
+        let mut buf: List<Byte> = List.with_capacity(8192);
+        let mut read_scratch: [Byte; 8192] = [0_u8; 8192];
+
+        // Parse status line + headers, skipping 1xx interim responses (RFC 9110 §15.2).
+        let mut status = StatusCode.ok();
+        let mut resp_version = Version.Http11;
+        let mut resp_headers = Headers.new();
+        let mut content_length: Maybe<Int> = Maybe.None;
+        let mut is_chunked = false;
+        let mut body_start: Int = 0;
+
+        let mut interim_count: Int = 0;
+        loop {
+            let mut parser = HttpParser.response();
+            let done_info = loop {
+                match parser.feed(buf.as_slice()) {
+                    ParseProgress.Done { consumed, body_len, body_start: bs } => {
+                        break (consumed, body_len, bs);
+                    },
+                    ParseProgress.NeedMore => {
+                        if buf.len() >= HTTP1_MAX_HEADER_BYTES {
+                            return Result.Err(HttpError.InvalidResponse("response headers exceed 128 KiB"));
+                        }
+                        let n = conn.read_into(&mut read_scratch[..]).await?;
+                        if n == 0 {
+                            return Result.Err(HttpError.InvalidResponse("unexpected EOF while reading HTTP response headers"));
+                        }
+                        let mut i: Int = 0;
+                        while i < n { buf.push(read_scratch[i]); i = i + 1; }
+                    },
+                    ParseProgress.Error(e) => {
+                        return Result.Err(HttpError.InvalidResponse(f"HTTP response parse error: {e}"));
+                    },
+                }
+            };
+            let (_consumed, body_len, bs) = done_info;
+            status = match parser.status() {
+                Maybe.Some(st) => st,
+                Maybe.None => return Result.Err(HttpError.InvalidResponse("missing HTTP status code")),
+            };
+            resp_version = parser.version();
+            let parsed_hdrs = parser.headers();
+            resp_headers = Headers.with_capacity(parsed_hdrs.len());
+            let mut hi: Int = 0;
+            while hi < parsed_hdrs.len() {
+                let hv = &parsed_hdrs[hi];
+                let k = Text.from_utf8_lossy(hv.key(buf.as_slice()));
+                let v = Text.from_utf8_lossy(hv.value(buf.as_slice()));
+                resp_headers.append(&k, &v);
+                hi = hi + 1;
+            }
+            content_length = body_len;
+            is_chunked = parser.is_chunked();
+            body_start = bs;
+
+            // Skip 1xx interim responses (except 101 Switching Protocols).
+            if status.is_informational() && status.code() != 101 {
+                interim_count = interim_count + 1;
+                if interim_count > 8 {
+                    return Result.Err(HttpError.InvalidResponse("too many 1xx interim responses"));
+                }
+                shift_left_bytes(&mut buf, body_start);
+                continue;
+            }
+            break;
+        }
+
+        // Remove header prefix from `buf`; remainder is initial body bytes.
+        shift_left_bytes(&mut buf, body_start);
+
+        let no_body = method == Method.Head
+            || status.is_informational()
+            || status.code() == 204
+            || status.code() == 304;
+
+        let mut resp_body: List<Byte> = List.new();
+        if !no_body {
+            if is_chunked {
+                resp_body = read_chunked_body(&mut conn, &mut buf, &mut read_scratch[..]).await?;
+            } else {
+                match content_length {
+                    Maybe.Some(expected) => {
+                        if expected < 0 || expected > HTTP1_MAX_BODY_BYTES {
+                            return Result.Err(HttpError.BodyTooLarge);
+                        }
+                        resp_body = read_fixed_body(&mut conn, &mut buf, expected, &mut read_scratch[..]).await?;
+                    },
+                    Maybe.None => {
+                        resp_body = read_eof_body(&mut conn, &mut buf, &mut read_scratch[..]).await?;
+                    },
+                }
+            }
+        }
+
+        conn.shutdown_best_effort().await;
+
+        Result.Ok(
+            Response.new(status)
+                .with_version(resp_version)
+                .with_headers(resp_headers)
+                .body(resp_body)
+        )
+    }
+}
+
+implement HttpClient for Http1Client {
+    async fn send(&self, request: Request) -> Result<Response, HttpError> {
+        self.send_request(request).await
+    }
+}
+
+// =============================================================================
+// Internal URL target & transport wrapper
+// =============================================================================
+
+type Http1Target is {
+    scheme: Text,
+    host: Text,
+    port: Int,
+    request_target: Text,
+    host_header: Text,
+    is_https: Bool,
+};
+
+fn parse_http1_target(raw_url: &Text) -> Result<Http1Target, HttpError> {
+    let parsed = Url.parse(raw_url)
+        .map_err(|e| HttpError.InvalidUrl(f"{e}"))?;
+    let scheme = parsed.scheme().clone();
+    let is_https = if scheme == "https" {
+        true
+    } else if scheme == "http" {
+        false
+    } else {
+        return Result.Err(HttpError.InvalidUrl(f"unsupported HTTP scheme: {scheme}"));
+    };
+    let host = match parsed.host() {
+        Maybe.Some(h) if !h.is_empty() => h.clone(),
+        _ => return Result.Err(HttpError.InvalidUrl("missing host in URL")),
+    };
+    let default_port = if is_https { 443 } else { 80 };
+    let port = match parsed.port() {
+        Maybe.Some(p) => {
+            if p <= 0 || p > 65535 {
+                return Result.Err(HttpError.InvalidUrl(f"invalid port: {p}"));
+            }
+            p
+        },
+        Maybe.None => default_port,
+    };
+    let raw_path = parsed.path();
+    let path_part = if raw_path.is_empty() { "/".to_text() } else { raw_path.clone() };
+    let request_target = match parsed.query() {
+        Maybe.Some(q) => f"{path_part}?{q}",
+        Maybe.None => path_part,
+    };
+    let host_for_hdr = if host.contains(":") && !host.starts_with("[") {
+        f"[{host}]"
+    } else {
+        host.clone()
+    };
+    let host_header = if port == default_port {
+        host_for_hdr
+    } else {
+        f"{host_for_hdr}:{port}"
+    };
+    Result.Ok(Http1Target {
+        scheme: scheme,
+        host: host,
+        port: port,
+        request_target: request_target,
+        host_header: host_header,
+        is_https: is_https,
+    })
+}
+
+fn resolve_redirect_url(base: &Http1Target, location: &Text) -> Result<Text, HttpError> {
+    if location.starts_with("http://") || location.starts_with("https://") {
+        return Result.Ok(location.clone());
+    }
+    if location.starts_with("//") {
+        return Result.Ok(f"{base.scheme}:{location}");
+    }
+    if location.starts_with("/") {
+        return Result.Ok(f"{base.scheme}://{base.host_header}{location}");
+    }
+    Result.Ok(f"{base.scheme}://{base.host_header}/{location}")
+}
+
+type Http1Conn is
+    | Http1Plain(TcpStream)
+    | Http1Tls(TlsStream);
+
+implement Http1Conn {
+    async fn write_all(&mut self, data: &[Byte]) -> Result<(), HttpError> {
+        match self {
+            Http1Conn.Http1Plain(tcp) => {
+                let mut off: Int = 0;
+                while off < data.len() {
+                    match tcp.send_bytes(&data[off..]) {
+                        Result.Ok(n) => {
+                            if n <= 0 {
+                                return Result.Err(HttpError.IoFailure("TCP send returned 0 bytes"));
+                            }
+                            off = off + n;
+                        },
+                        Result.Err(e) => {
+                            if e.kind() == IoErrorKind.Interrupted { continue; }
+                            if e.kind() == IoErrorKind.TimedOut { return Result.Err(HttpError.Timeout); }
+                            return Result.Err(HttpError.IoFailure(f"{e}"));
+                        },
+                    }
+                }
+                Result.Ok(())
+            },
+            Http1Conn.Http1Tls(tls) => {
+                tls.write_all(data).await
+                    .map_err(|e| HttpError.TlsError(f"{e}"))
+            },
+        }
+    }
+
+    async fn read_into(&mut self, buf: &mut [Byte]) -> Result<Int, HttpError> {
+        match self {
+            Http1Conn.Http1Plain(tcp) => {
+                loop {
+                    match tcp.recv_bytes(buf) {
+                        Result.Ok(n) => return Result.Ok(n),
+                        Result.Err(e) => {
+                            if e.kind() == IoErrorKind.Interrupted { continue; }
+                            if e.kind() == IoErrorKind.TimedOut { return Result.Err(HttpError.Timeout); }
+                            return Result.Err(HttpError.IoFailure(f"{e}"));
+                        },
+                    }
+                }
+            },
+            Http1Conn.Http1Tls(tls) => {
+                match tls.read_into(buf) {
+                    Result.Ok(n) => Result.Ok(n),
+                    Result.Err(LegacyTlsError.IoFailure(msg)) => {
+                        if msg.contains("unexpected EOF without close_notify") {
+                            // Some HTTP/1.1 servers close TCP after Content-Length/EOF without close_notify.
+                            Result.Ok(0)
+                        } else {
+                            Result.Err(HttpError.TlsError(msg))
+                        }
+                    },
+                    Result.Err(e) => Result.Err(HttpError.TlsError(f"{e}")),
+                }
+            },
+        }
+    }
+
+    async fn shutdown_best_effort(&mut self) {
+        if let Http1Conn.Http1Tls(tls) = self {
+            let _ = tls.shutdown().await;
+        }
+    }
+}
+
+async fn dial_http1_conn(
+    target: &Http1Target,
+    config: &ClientConfig,
+    tls_config: &TlsConfig,
+) -> Result<Http1Conn, HttpError> {
+    let dial_host = if target.host.starts_with("[") && target.host.ends_with("]") && target.host.len() >= 2 {
+        target.host.slice(1, target.host.len() - 1)
+    } else {
+        target.host.clone()
+    };
+    let tcp = TcpStream.connect((&dial_host, target.port))
+        .map_err(|e| HttpError.ConnectionFailed(f"connect {dial_host}:{target.port} failed: {e}"))?;
+    let timeout_ms = config.timeout_ms();
+    if timeout_ms > 0 {
+        let _ = tcp.set_read_timeout(Maybe.Some(timeout_ms));
+    }
+    if target.is_https {
+        let tls = TlsStream.connect(tcp, &dial_host, tls_config).await
+            .map_err(|e| HttpError.TlsError(f"{e}"))?;
+        Result.Ok(Http1Conn.Http1Tls(tls))
+    } else {
+        Result.Ok(Http1Conn.Http1Plain(tcp))
+    }
+}
+
+// =============================================================================
+// Wire encoding & body readers
+// =============================================================================
+
+fn sanitize_header_token(s: &Text) -> Result<(), HttpError> {
+    let bytes = s.as_bytes();
+    let mut i: Int = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == 0x0D_u8 || b == 0x0A_u8 || b == 0x00_u8 {
+            return Result.Err(HttpError.InvalidUrl("CRLF/NUL injection rejected in HTTP header"));
+        }
+        i = i + 1;
+    }
+    Result.Ok(())
+}
+
+fn encode_http1_request(
+    target: &Http1Target,
+    method: Method,
+    headers: &Headers,
+    body: &Maybe<List<Byte>>,
+    config: &ClientConfig,
+) -> Result<List<Byte>, HttpError> {
+    sanitize_header_token(&target.request_target)?;
+    sanitize_header_token(&target.host_header)?;
+    let body_len = match body {
+        Maybe.Some(b) => b.len(),
+        Maybe.None => 0,
+    };
+    if body_len > HTTP1_MAX_BODY_BYTES {
+        return Result.Err(HttpError.BodyTooLarge);
+    }
+
+    let mut out: List<Byte> = List.with_capacity(256 + body_len);
+    let start_line = f"{method.as_str()} {target.request_target} HTTP/1.1\r\n";
+    out.extend_from_slice(start_line.as_bytes());
+
+    let mut has_host = false;
+    let mut has_user_agent = false;
+    let mut has_content_length = false;
+    let mut has_connection = false;
+
+    for (k, v) in headers.iter() {
+        sanitize_header_token(k)?;
+        sanitize_header_token(v)?;
+        if k.eq_ignore_case(&"host") { has_host = true; }
+        else if k.eq_ignore_case(&"user-agent") { has_user_agent = true; }
+        else if k.eq_ignore_case(&"content-length") { has_content_length = true; }
+        else if k.eq_ignore_case(&"connection") { has_connection = true; }
+    }
+
+    if !has_host {
+        let hline = f"Host: {target.host_header}\r\n";
+        out.extend_from_slice(hline.as_bytes());
+    }
+    if !has_user_agent && !config.user_agent().is_empty() {
+        sanitize_header_token(config.user_agent())?;
+        let ua_line = f"User-Agent: {config.user_agent()}\r\n";
+        out.extend_from_slice(ua_line.as_bytes());
+    }
+    if !has_connection {
+        out.extend_from_slice(b"Connection: close\r\n");
+    }
+    // Emit default headers not overridden by request headers.
+    for (dk, dv) in config.default_headers().iter() {
+        if !headers.contains(dk)
+            && !dk.eq_ignore_case(&"host")
+            && !dk.eq_ignore_case(&"content-length")
+            && !dk.eq_ignore_case(&"connection")
+        {
+            sanitize_header_token(dk)?;
+            sanitize_header_token(dv)?;
+            let line = f"{dk}: {dv}\r\n";
+            out.extend_from_slice(line.as_bytes());
+        }
+    }
+    // Emit request headers.
+    for (k, v) in headers.iter() {
+        let line = f"{k}: {v}\r\n";
+        out.extend_from_slice(line.as_bytes());
+    }
+    if !has_content_length && (body_len > 0 || method.has_body()) {
+        let cl_line = f"Content-Length: {body_len}\r\n";
+        out.extend_from_slice(cl_line.as_bytes());
+    }
+    out.extend_from_slice(b"\r\n");
+    if let Maybe.Some(b) = body {
+        out.extend_from_slice(b.as_slice());
+    }
+    Result.Ok(out)
+}
+
+fn shift_left_bytes(buf: &mut List<Byte>, consumed: Int) {
+    if consumed <= 0 { return; }
+    if consumed >= buf.len() {
+        buf.clear();
+        return;
+    }
+    let rem = buf.len() - consumed;
+    let mut next: List<Byte> = List.with_capacity(rem);
+    let mut i: Int = consumed;
+    while i < buf.len() {
+        next.push(buf[i]);
+        i = i + 1;
+    }
+    *buf = next;
+}
+
+async fn read_fixed_body(
+    conn: &mut Http1Conn,
+    buf: &mut List<Byte>,
+    expected: Int,
+    scratch: &mut [Byte],
+) -> Result<List<Byte>, HttpError> {
+    let mut out: List<Byte> = List.with_capacity(expected);
+    let initial = if buf.len() < expected { buf.len() } else { expected };
+    let mut i: Int = 0;
+    while i < initial { out.push(buf[i]); i = i + 1; }
+    while out.len() < expected {
+        let rem = expected - out.len();
+        let cap = if rem < scratch.len() { rem } else { scratch.len() };
+        let n = conn.read_into(&mut scratch[..cap]).await?;
+        if n == 0 {
+            return Result.Err(HttpError.InvalidResponse(
+                f"truncated HTTP body: got {out.len()} of {expected} bytes"
+            ));
+        }
+        let mut j: Int = 0;
+        while j < n { out.push(scratch[j]); j = j + 1; }
+    }
+    Result.Ok(out)
+}
+
+async fn read_eof_body(
+    conn: &mut Http1Conn,
+    buf: &mut List<Byte>,
+    scratch: &mut [Byte],
+) -> Result<List<Byte>, HttpError> {
+    let mut out: List<Byte> = List.with_capacity(buf.len());
+    out.extend_from_slice(buf.as_slice());
+    if out.len() > HTTP1_MAX_BODY_BYTES {
+        return Result.Err(HttpError.BodyTooLarge);
+    }
+    loop {
+        let n = conn.read_into(scratch).await?;
+        if n == 0 {
+            break;
+        }
+        if out.len() + n > HTTP1_MAX_BODY_BYTES {
+            return Result.Err(HttpError.BodyTooLarge);
+        }
+        let mut i: Int = 0;
+        while i < n { out.push(scratch[i]); i = i + 1; }
+    }
+    Result.Ok(out)
+}
+
+async fn read_chunked_body(
+    conn: &mut Http1Conn,
+    buf: &mut List<Byte>,
+    scratch: &mut [Byte],
+) -> Result<List<Byte>, HttpError> {
+    let mut dec = ChunkedDecoder.new();
+    let mut out: List<Byte> = List.new();
+    loop {
+        match dec.feed(buf.as_slice()) {
+            ChunkProgress.ChunkOutput { consumed: _, data_start, data_len } => {
+                if out.len() + data_len > HTTP1_MAX_BODY_BYTES {
+                    return Result.Err(HttpError.BodyTooLarge);
+                }
+                let mut i: Int = 0;
+                while i < data_len {
+                    out.push(buf[data_start + i]);
+                    i = i + 1;
+                }
+            },
+            ChunkProgress.ChunkEnd { consumed: _ } => {
+                return Result.Ok(out);
+            },
+            ChunkProgress.ChunkNeedMore => {
+                let n = conn.read_into(scratch).await?;
+                if n == 0 {
+                    return Result.Err(HttpError.InvalidResponse("unexpected EOF inside chunked HTTP body"));
+                }
+                if buf.len() + n > HTTP1_MAX_BODY_BYTES + 65536 {
+                    return Result.Err(HttpError.BodyTooLarge);
+                }
+                let mut i: Int = 0;
+                while i < n { buf.push(scratch[i]); i = i + 1; }
+            },
+            ChunkProgress.ChunkErr(e) => {
+                return Result.Err(HttpError.InvalidResponse(f"chunked decode error: {e}"));
+            },
+        }
+    }
+}

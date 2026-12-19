@@ -466,20 +466,20 @@ implement HttpParser {
     }
 
     fn parse_status_line(&mut self, line: &[Byte]) -> Result<(), HttpParseError> {
-        // HTTP/x.y SP code SP reason
+        // RFC 9112 §4: HTTP-version SP status-code [ SP [ reason-phrase ] ]
         let sp1 = find_byte(line, SP).ok_or(HttpParseError.BadRequestLine("status SP1"))?;
         let version_slice = &line[..sp1];
         let rest = &line[sp1 + 1..];
-        let sp2 = find_byte(rest, SP).ok_or(HttpParseError.BadRequestLine("status SP2"))?;
-        let code_slice = &rest[..sp2];
-        let reason_slice = &rest[sp2 + 1..];
+        let (code_slice, reason_off, reason_len) = match find_byte(rest, SP) {
+            Maybe.Some(sp2) => (&rest[..sp2], sp1 + 1 + sp2 + 1, rest.len() - (sp2 + 1)),
+            Maybe.None => (rest, line.len(), 0),
+        };
 
         self.version = parse_version(version_slice)?;
         let code = parse_status_code(code_slice)?;
         self.status = Maybe.Some(code);
-        let reason_off_in_line = sp1 + 1 + sp2 + 1;
-        self.reason_start = self.pos + reason_off_in_line;
-        self.reason_len = reason_slice.len();
+        self.reason_start = self.pos + reason_off;
+        self.reason_len = reason_len;
         Result.Ok(())
     }
 }
@@ -834,11 +834,16 @@ implement ChunkedDecoder {
                         );
                     }
                     let line = &remaining[..lf - 1];
-                    // chunk-ext starts at ';'; strip it for size parsing.
-                    let size_slice = match find_byte(line, 0x3B /* ';' */) {
+                    // chunk-ext starts at ';'; strip it and trailing BWS (SP/HT) per RFC 9112 §7.1.1.
+                    let raw_size_slice = match find_byte(line, 0x3B /* ';' */) {
                         Maybe.Some(i) => &line[..i],
                         Maybe.None => line,
                     };
+                    let mut size_end = raw_size_slice.len();
+                    while size_end > 0 && (raw_size_slice[size_end - 1] == SP || raw_size_slice[size_end - 1] == HT) {
+                        size_end = size_end - 1;
+                    }
+                    let size_slice = &raw_size_slice[..size_end];
                     let size = match parse_hex_u32(size_slice) {
                         Maybe.Some(n) => n as Int,
                         Maybe.None => return ChunkProgress.ChunkErr(
