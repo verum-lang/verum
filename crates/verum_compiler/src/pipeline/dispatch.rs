@@ -207,7 +207,10 @@ impl<'s> CompilationPipeline<'s> {
         // first rather than to write a second traversal — a second one
         // would drift from this one exactly the way the drivers already
         // have.
-        self.ensure_project_type_checked()?;
+        // T1119 / T5583 (M3B-1): sibling modules are now discovered, scoped,
+        // and checked in-pass inside `compile_native_unit` via
+        // `check_loaded_project_siblings` without spawning a second throwaway
+        // `check_project` session.
         let path = self.run_native_compilation()?;
         Ok(RunResult::Built(path))
     }
@@ -613,7 +616,10 @@ impl<'s> CompilationPipeline<'s> {
         // defective one: a correct cog must still print 42. Counting
         // errors on the broken cog went green for the wrong reason
         // twice.
-        self.ensure_project_type_checked()?;
+        // T1119 / T5583 (M3B-1): sibling project and external-cog modules are
+        // loaded once below, unioned into the stdlib reachability scope, and
+        // checked in-pass via `check_loaded_project_siblings` without mutating
+        // `self.modules` or VBC symbol tables.
 
         // STDLIB-LOAD-COST-1 — source first, stdlib second.  See
         // `run_check_only` for the measurement; the ordering is what makes
@@ -625,41 +631,29 @@ impl<'s> CompilationPipeline<'s> {
         let mut module = self.phase_parse(file_id)?;
         if trace { eprintln!("[run_interpreter] phase_parse: {:.2}ms", t.elapsed().as_secs_f64() * 1000.0); }
 
-        // Lazy-stdlib scope (#281, parity with run_native_compilation):
-        // never materialise stdlib modules outside the user's mount tree.
-        // Without this, `verum run script.vr` walks every loaded stdlib AST
-        // through type-check + codegen + monomorphization and each cold
-        // script run pays the full ~83 K-function cost — even for a
-        // `--help` print.  This used to be a prune AFTER the load; the
-        // closure is now computed before it, so the modules are not built
-        // in the first place.  `clear_non_compilable_stdlib_modules` still
-        // runs: it also drops non-stdlib entries the closure has no say
-        // over, and it is idempotent when the scope already excluded them.
-        // Honours the same `VERUM_FULL_STDLIB=1` opt-out used elsewhere
-        // (full-corpus tooling: `verum audit --framework-axioms` etc.).
-        let reachable = if std::env::var("VERUM_FULL_STDLIB").is_ok() {
-            None
-        } else {
-            crate::stdlib_reachability::compute_reachable_stdlib_modules(&module)
-        };
-
-        // Load stdlib modules (enables std.* imports)
-        let t = std::time::Instant::now();
-        self.load_stdlib_modules_scoped(reachable.as_ref())?;
-        if trace {
-            eprintln!("[run_interpreter] load_stdlib_modules: {:.2}ms", t.elapsed().as_secs_f64() * 1000.0);
-        }
-
-        // Load sibling project modules (enables cross-file mount imports)
+        // Load sibling project and external-cog modules BEFORE computing the
+        // stdlib reachability closure so stdlib mounts used only in siblings
+        // are included in one scoped load (T5583 / M3B-1).
         let t = std::time::Instant::now();
         self.load_project_modules()?;
         if trace { eprintln!("[run_interpreter] load_project_modules: {:.2}ms", t.elapsed().as_secs_f64() * 1000.0); }
         let t = std::time::Instant::now();
-        // Load externally-registered cogs (script-mode `dependencies`,
-        // verum-add deps, etc.) using the same module-registration
-        // machinery so cross-cog `mount foo.bar` resolves transparently.
         self.load_external_cog_modules()?;
         if trace { eprintln!("[run_interpreter] load_external_cog_modules: {:.2}ms", t.elapsed().as_secs_f64() * 1000.0); }
+
+        // Lazy-stdlib scope (#281, parity with run_native_compilation):
+        // union entry + sibling mount closures, then project stdlib once.
+        let reachable = self.compute_reachable_stdlib_for_entry_and_siblings(&module);
+
+        // Load stdlib modules (enables std.* imports)
+        let t = std::time::Instant::now();
+        self.load_stdlib_modules_scoped(reachable.as_ref())?;
+        if !self.project_modules.is_empty() {
+            self.resolve_loaded_reexports();
+        }
+        if trace {
+            eprintln!("[run_interpreter] load_stdlib_modules: {:.2}ms", t.elapsed().as_secs_f64() * 1000.0);
+        }
 
         // NO MACRO EXPANSION HERE, and the reason is a measurement rather
         // than an omission (T0732, 2026-09-03).
@@ -694,10 +688,6 @@ impl<'s> CompilationPipeline<'s> {
         // codegen answer `nil`. What has not changed is this path: macro
         // EXPANSION is still unimplemented everywhere, which is why the
         // refusal says so rather than pretending the call works.
-        if std::env::var("VERUM_FULL_STDLIB").is_err() {
-            self.clear_non_compilable_stdlib_modules(Some(&module));
-        }
-
         // Safety-feature gates (unsafe, @ffi, etc.) ALWAYS run —
         // independent of verify_mode. Without this, `--verify runtime`
         // silently bypassed the user's `[safety]` configuration.
@@ -709,7 +699,10 @@ impl<'s> CompilationPipeline<'s> {
         // Runtime mode skips static analysis for faster iteration
         if self.session.options().verify_mode != VerifyMode::Runtime {
             let t = std::time::Instant::now();
-            self.phase_type_check(&module)?;
+            let entry_tc = self.phase_type_check(&module);
+            let sibling_tc = self.check_loaded_project_siblings(&module);
+            entry_tc?;
+            sibling_tc?;
             // #91/#95 — apply the typechecker's resolution side-table
             // to the AST so the VBC compile_method_call fast path
             // can pick up `Expr::resolved_call_target` directly.
@@ -732,6 +725,12 @@ impl<'s> CompilationPipeline<'s> {
             // CBGR analysis
             self.phase_cbgr_analysis(&module)?;
             if trace { eprintln!("[run_interpreter] phase_cbgr_analysis: {:.2}ms", t.elapsed().as_secs_f64() * 1000.0); }
+        } else {
+            self.check_loaded_project_siblings(&module)?;
+        }
+
+        if std::env::var("VERUM_FULL_STDLIB").is_err() {
+            self.clear_non_compilable_stdlib_modules(Some(&module));
         }
 
         self.diagnostic_gate()?;

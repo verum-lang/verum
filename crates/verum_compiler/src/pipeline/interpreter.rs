@@ -792,14 +792,24 @@ impl<'s> CompilationPipeline<'s> {
         // the point: a stdlib that is scoped on one path and total on
         // another is a difference in which modules EXIST, and that shows up
         // as "builds but does not run" rather than as a clean error.
+        // Phase 0.3: Load sibling project and external-cog modules BEFORE
+        // stdlib projection so one union reachability closure covers mounts in
+        // both entry and siblings (T5583 / M3B-1).
+        let _bc_proj = verum_error::breadcrumb::enter("compiler.phase.project_modules", "");
+        let t0 = Instant::now();
+        self.load_project_modules()?;
+        self.load_external_cog_modules()?;
+        self.session
+            .record_phase_metrics("Project Modules", t0.elapsed(), 0);
+        drop(_bc_proj);
+
         let _bc_stdlib = verum_error::breadcrumb::enter("compiler.phase.stdlib_loading", "");
         let t0 = Instant::now();
-        let reachable = if std::env::var("VERUM_FULL_STDLIB").is_ok() {
-            None
-        } else {
-            crate::stdlib_reachability::compute_reachable_stdlib_modules(&module)
-        };
+        let reachable = self.compute_reachable_stdlib_for_entry_and_siblings(&module);
         self.load_stdlib_modules_scoped(reachable.as_ref())?;
+        if !self.project_modules.is_empty() {
+            self.resolve_loaded_reexports();
+        }
         let stdlib_time = t0.elapsed();
         self.session
             .record_phase_metrics("Stdlib Loading", stdlib_time, 0);
@@ -818,15 +828,6 @@ impl<'s> CompilationPipeline<'s> {
             let r = self.phase_ats_v(&module);
             self.session.collect_phase_error("ats_v", r)?;
         }
-
-        // Phase 0.5: Load sibling project modules (enables cross-file mount imports)
-        let _bc_proj = verum_error::breadcrumb::enter("compiler.phase.project_modules", "");
-        let t0 = Instant::now();
-        self.load_project_modules()?;
-        self.load_external_cog_modules()?;
-        self.session
-            .record_phase_metrics("Project Modules", t0.elapsed(), 0);
-        drop(_bc_proj);
 
         // Phase 2.5: Scan for @device(gpu) annotations to auto-enable GPU compilation.
         // Gated on [codegen].mlir_gpu: when false, GPU annotations are
@@ -850,7 +851,10 @@ impl<'s> CompilationPipeline<'s> {
         // Phase 3: Type check (uses self.modules for stdlib type/method registration)
         let _bc_tc = verum_error::breadcrumb::enter("compiler.phase.type_check", "");
         let t0 = Instant::now();
-        self.phase_type_check(&module)?;
+        let entry_tc = self.phase_type_check(&module);
+        let sibling_tc = self.check_loaded_project_siblings(&module);
+        entry_tc?;
+        sibling_tc?;
         self.session
             .record_phase_metrics("Type Checking", t0.elapsed(), 0);
         drop(_bc_tc);

@@ -834,19 +834,48 @@ impl<'s> CompilationPipeline<'s> {
                         module_path_str.as_str(),
                         e
                     );
+                    let diag = verum_diagnostics::DiagnosticBuilder::error()
+                        .message(format!("Parse error: {}", e))
+                        .build();
+                    self.session.emit_diagnostic(diag);
                 }
             }
         }
 
         // Resolve re-exports within project modules
-        {
-            let module_registry = self.session.module_registry();
-            let mut guard = module_registry.write();
-            let _ = resolve_specific_reexport_kinds(&mut guard);
-            let _ = resolve_glob_reexports(&mut guard);
-        }
+        self.resolve_loaded_reexports();
 
         Ok(())
+    }
+
+    /// Re-run re-export resolution across the loaded module registry so
+    /// project / external-cog `public mount core.*` items resolve once
+    /// scoped stdlib modules are projected into the registry (T5583 / M3B-1).
+    pub(super) fn resolve_loaded_reexports(&self) {
+        let module_registry = self.session.module_registry();
+        let mut guard = module_registry.write();
+        let _ = resolve_specific_reexport_kinds(&mut guard);
+        let _ = resolve_glob_reexports(&mut guard);
+    }
+
+    /// Compute one union stdlib reachability scope across the entry module
+    /// and every loaded project / external-cog sibling (T5583 / M3B-1).
+    /// Returns `None` when `VERUM_FULL_STDLIB` is set or any module's closure
+    /// is unavailable so the loader safely widens rather than narrows.
+    pub(super) fn compute_reachable_stdlib_for_entry_and_siblings(
+        &self,
+        entry: &Module,
+    ) -> Option<std::collections::HashSet<String>> {
+        if std::env::var("VERUM_FULL_STDLIB").is_ok() {
+            return None;
+        }
+        let mut union = crate::stdlib_reachability::compute_reachable_stdlib_modules(entry)?;
+        for sibling in self.project_modules.values() {
+            let sibling_set =
+                crate::stdlib_reachability::compute_reachable_stdlib_modules(sibling)?;
+            union.extend(sibling_set);
+        }
+        Some(union)
     }
 
     /// Recursively discover all `.vr` files under `dir`, skipping hidden

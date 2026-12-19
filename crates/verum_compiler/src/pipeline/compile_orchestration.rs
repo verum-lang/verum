@@ -1447,6 +1447,287 @@ impl<'s> CompilationPipeline<'s> {
 
         Ok(result)
     }
+
+    /// Single-pass sibling typecheck for `run` / `run_interpreter` (T5583 / M3B-1).
+    ///
+    /// Replaces the duplicate throwaway `ensure_project_type_checked()` pre-pass
+    /// (which re-discovered, re-parsed, re-projected stdlib, and re-checked every
+    /// file including the entry module). Reads the already-parsed ASTs in
+    /// `self.project_modules` and the already-populated `self.session.module_registry()`
+    /// WITHOUT mutating `self.modules`, `self.project_modules`, the module registry,
+    /// or any VBC function table — preserving T1119 soundness and preventing the
+    /// cross-module sentinel `FunctionId` collision.
+    ///
+    /// Note: intentionally NOT named `phase_*` (see
+    /// `scripts/ci/check_entry_points_agree_on_their_phases.py`).
+    pub(super) fn check_loaded_project_siblings(&mut self, entry: &Module) -> Result<()> {
+        if self.project_modules.is_empty() {
+            return Ok(());
+        }
+
+        let mut siblings: Vec<(Text, Arc<Module>)> = self
+            .project_modules
+            .iter()
+            .filter(|(_, m)| m.file_id != entry.file_id)
+            .map(|(k, v)| (k.clone(), Arc::clone(v)))
+            .collect();
+        if siblings.is_empty() {
+            return Ok(());
+        }
+        siblings.sort_by(|(a, _), (b, _)| a.as_str().cmp(b.as_str()));
+
+        // Collect cross-file context declarations visible across entry and siblings
+        // without mutating `self.collected_contexts`.
+        let mut extra_contexts: Vec<Text> = Vec::new();
+        for item in entry
+            .items
+            .iter()
+            .chain(siblings.iter().flat_map(|(_, m)| m.items.iter()))
+        {
+            match &item.kind {
+                ItemKind::Context(ctx) => extra_contexts.push(Text::from(ctx.name.name.as_str())),
+                ItemKind::ContextGroup(grp) => {
+                    extra_contexts.push(Text::from(grp.name.name.as_str()))
+                }
+                _ => {}
+            }
+        }
+
+        let shared_inherent_methods = Shared::new(parking_lot::RwLock::new(Map::new()));
+        let library = self
+            .stdlib_metadata
+            .get()
+            .map(|metadata| {
+                verum_types::CoreMetadataSnapshot::prepare(
+                    metadata.clone(),
+                    &verum_types::AnalysisControl::default(),
+                )
+            })
+            .transpose()?;
+
+        let mut stdlib_entries: Vec<(Text, Arc<Module>)> = self
+            .modules
+            .iter()
+            .filter(|(path, _)| !self.project_modules.contains_key(*path))
+            .map(|(k, v)| (k.clone(), Arc::clone(v)))
+            .collect();
+        stdlib_entries.sort_by(|(a, _), (b, _)| {
+            let depth_a = a.as_str().matches('.').count();
+            let depth_b = b.as_str().matches('.').count();
+            depth_a
+                .cmp(&depth_b)
+                .then_with(|| a.as_str().cmp(b.as_str()))
+        });
+
+        let mut first_err: Option<anyhow::Error> = None;
+        for (path, module) in &siblings {
+            if let Err(err) = self.on_module_parsed(module)
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+            if let Err(err) = self.phase_safety_gate(module)
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+            self.phase_context_validation(module);
+
+            let mut checker = TypeChecker::with_shared_methods(shared_inherent_methods.clone());
+            let registry = self.configure_checker_inputs(&mut checker);
+            for ctx_name in &extra_contexts {
+                checker.register_protocol_as_context(ctx_name.clone());
+            }
+            checker.register_builtins();
+            if !path.as_str().is_empty() {
+                checker.set_current_module_path(path.as_str());
+            }
+            if let Some(library) = &library {
+                checker.set_core_snapshot(library);
+            }
+            let has_proof_items = module.items.iter().any(|item| {
+                matches!(
+                    &item.kind,
+                    verum_ast::ItemKind::Theorem(_)
+                        | verum_ast::ItemKind::Lemma(_)
+                        | verum_ast::ItemKind::Corollary(_)
+                        | verum_ast::ItemKind::Axiom(_)
+                        | verum_ast::ItemKind::Tactic(_)
+                )
+            });
+            if has_proof_items {
+                checker.enable_dependent_types();
+                checker.set_dependent_checker(Box::new(
+                    verum_smt::dependent_backend::SmtDependentTypeChecker::new(),
+                ));
+            }
+            self.register_checker_declarations(&mut checker, module)?;
+
+            fn process_sibling_imports(
+                checker: &mut TypeChecker,
+                items: &[verum_ast::Item],
+                current_module_path: &str,
+                registry: &verum_common::Shared<
+                    parking_lot::RwLock<verum_modules::ModuleRegistry>,
+                >,
+                session: &crate::session::Session,
+            ) {
+                for item in items {
+                    match &item.kind {
+                        verum_ast::ItemKind::Mount(import) => {
+                            let registry_snapshot = registry.read().clone();
+                            if let Err(type_error) = checker.process_import(
+                                import,
+                                current_module_path,
+                                &registry_snapshot,
+                            ) {
+                                let diag = type_error_to_diagnostic(&type_error, Some(session));
+                                session.emit_diagnostic(diag);
+                            }
+                        }
+                        verum_ast::ItemKind::Module(m) => {
+                            if let verum_common::Maybe::Some(inner_items) = &m.items {
+                                process_sibling_imports(
+                                    checker,
+                                    inner_items.as_slice(),
+                                    current_module_path,
+                                    registry,
+                                    session,
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            process_sibling_imports(
+                &mut checker,
+                module.items.as_slice(),
+                path.as_str(),
+                &registry,
+                self.session,
+            );
+            checker.prepare_checked_count_file(module);
+            for item in &module.items {
+                if let verum_ast::ItemKind::Module(module_decl) = &item.kind {
+                    checker.pre_register_module_public(module_decl, "cog");
+                }
+            }
+
+            let saved_module_path = checker.current_module_path().clone();
+            if !stdlib_entries.is_empty() {
+                if self.stdlib_metadata.is_none() {
+                    checker.prepare_source_library_types(&stdlib_entries);
+                    for (module_path, stdlib_mod) in &stdlib_entries {
+                        checker.set_current_module_path(module_path.clone());
+                        checker.set_alias_scope_from_items(&stdlib_mod.items);
+                        for item in &stdlib_mod.items {
+                            if let verum_ast::ItemKind::Function(func) = &item.kind
+                                && !checker.is_function_preregistered(func.name.name.as_str())
+                            {
+                                let _ = checker.register_function_signature(func);
+                            }
+                        }
+                    }
+                    for (module_path, stdlib_mod) in &stdlib_entries {
+                        checker.set_current_module_path(module_path.clone());
+                        checker.set_alias_scope_from_items(&stdlib_mod.items);
+                        for item in &stdlib_mod.items {
+                            if let verum_ast::ItemKind::Protocol(protocol_decl) = &item.kind {
+                                let _ = checker.register_protocol(protocol_decl);
+                            }
+                        }
+                    }
+                }
+                checker.prepare_source_library_implementations(&stdlib_entries);
+            }
+            checker.set_current_module_path(saved_module_path);
+            checker.set_user_code_phase();
+
+            let mut declaration_errors = List::new();
+            checker.register_all_type_names(&module.items);
+            checker.set_alias_scope_from_items(&module.items);
+            for item in &module.items {
+                if let verum_ast::ItemKind::Type(type_decl) = &item.kind
+                    && let Err(e) = checker.register_type_declaration(type_decl)
+                {
+                    let diag = type_error_to_diagnostic(&e, Some(self.session));
+                    self.session.emit_diagnostic(diag);
+                    declaration_errors.push(e);
+                }
+            }
+            for item in &module.items {
+                if let verum_ast::ItemKind::Protocol(protocol_decl) = &item.kind
+                    && let Err(e) = checker.register_protocol(protocol_decl)
+                {
+                    let diag = type_error_to_diagnostic(&e, Some(self.session));
+                    self.session.emit_diagnostic(diag);
+                    declaration_errors.push(e);
+                }
+            }
+            for item in &module.items {
+                if let verum_ast::ItemKind::Impl(impl_decl) = &item.kind
+                    && let Err(e) = checker.register_impl_block(impl_decl)
+                {
+                    let diag = type_error_to_diagnostic(&e, Some(self.session));
+                    self.session.emit_diagnostic(diag);
+                    declaration_errors.push(e);
+                }
+            }
+            let signature_errors = checker.register_module_functions(module);
+            for error in &signature_errors {
+                let diag = type_error_to_diagnostic(error, Some(self.session));
+                self.session.emit_diagnostic(diag);
+            }
+            declaration_errors.extend(signature_errors);
+            for item in &module.items {
+                if let verum_ast::ItemKind::ExternBlock(extern_block) = &item.kind {
+                    for func in &extern_block.functions {
+                        if let Err(e) = checker.register_function_signature(func) {
+                            let diag = type_error_to_diagnostic(&e, Some(self.session));
+                            self.session.emit_diagnostic(diag);
+                            declaration_errors.push(e);
+                        }
+                    }
+                }
+            }
+            checker.pre_register_module_storage(module);
+
+            let has_test_annotation = module
+                .items
+                .iter()
+                .any(|item| item.attributes.iter().any(|attr| attr.is_named("test")))
+                || module
+                    .items
+                    .first()
+                    .and_then(|item| self.session.get_source(item.span.file_id))
+                    .map(|sf| {
+                        sf.source.as_str().lines().take(10).any(|line| {
+                            let trimmed = line.trim();
+                            trimmed.starts_with("// @test:") || trimmed.starts_with("// @test ")
+                        })
+                    })
+                    .unwrap_or(false);
+            if has_test_annotation {
+                checker.context_resolver_mut().set_lenient_contexts(true);
+            }
+
+            for item in &module.items {
+                if let Some(type_error) = checker.body_diagnostic(item, &declaration_errors) {
+                    let diag = type_error_to_diagnostic(&type_error, Some(self.session));
+                    self.session.emit_diagnostic(diag);
+                }
+            }
+            self.emit_checker_diagnostics(&mut checker);
+            self.emit_deferred_type_errors(&mut checker);
+        }
+
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        self.session.abort_if_errors()?;
+        Ok(())
+    }
 }
 
 /// T0827 — the mount-closure prescan: fast-parse each user file and
