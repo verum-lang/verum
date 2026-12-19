@@ -17,17 +17,6 @@
 # against a socket `connect`, `verum.libm_deterministic.sin` against the
 # platform `sin` whose whole point is that it is NOT reproducible.  A
 # reroute there would trade an honest abort for a silently wrong answer.
-verum.bpf.attach_cgroup
-verum.bpf.attach_kprobe
-verum.bpf.attach_tc
-verum.bpf.attach_tracepoint
-verum.bpf.attach_xdp
-verum.bpf.create_map
-verum.bpf.load_program
-verum.bpf.map_delete
-verum.bpf.map_iterate
-verum.bpf.map_lookup
-verum.bpf.map_update
 verum.crypto.bls12_381_aggregate_pks
 verum.crypto.bls12_381_aggregate_sigs
 verum.crypto.bls12_381_aggregate_verify

@@ -1,10 +1,8 @@
 // =============================================================================
-// sys/linux/bpf/map.vr — eBPF map primitives
+// sys/linux/bpf/map.vr — eBPF map primitives (Pure Verum over SYS_BPF)
 // =============================================================================
-// The userspace half of the producer/consumer contract with eBPF
-// programs. Maps are shared key/value stores indexed by type — Hash,
-// Array, Ringbuffer, LPM_TRIE (longest-prefix-match, handy for
-// IP/CIDR lookups), and more.
+// Direct Linux `bpf(2)` syscall implementation (zero libc, zero C shims).
+// Supports x86_64 and aarch64 64-bit little-endian Linux UAPI `<linux/bpf.h>`.
 // =============================================================================
 
 @arch_module(
@@ -14,13 +12,18 @@
 )
 module core.sys.linux.bpf.map;
 
+mount core.collections.list.{List};
+mount core.intrinsics.runtime.mem_raw.{load_byte, store_byte};
 mount core.sys.common.{FileDesc};
 mount core.sys.linux.bpf.error.{BpfError};
+@cfg(target_os = "linux")
+mount core.sys.linux.syscall.{syscall_raw, SYS_BPF, SYS_MMAP, SYS_MUNMAP};
 
 // =============================================================================
 // Map type (matches `enum bpf_map_type`)
 // =============================================================================
 
+@derive(Copy, Clone)
 public type MapType is
     | Hash
     | Array
@@ -58,22 +61,168 @@ public type MapType is
 // =============================================================================
 
 public type MapConfig is {
-    map_type: MapType,
-    key_size: UInt32,
-    value_size: UInt32,
-    max_entries: UInt32,
-    name: Text,
+    public map_type: MapType,
+    public key_size: UInt32,
+    public value_size: UInt32,
+    public max_entries: UInt32,
+    public name: Text,
     /// Flags — BPF_F_NO_PREALLOC / BPF_F_RDONLY_PROG / BPF_F_MMAPABLE /
     /// BPF_F_INNER_MAP etc. Pass 0 for defaults.
-    flags: UInt32,
+    public flags: UInt32,
 }
 
 public type MapDescriptor is {
-    fd: FileDesc,
-    map_type: MapType,
-    key_size: UInt32,
-    value_size: UInt32,
-    max_entries: UInt32,
+    public fd: FileDesc,
+    public map_type: MapType,
+    public key_size: UInt32,
+    public value_size: UInt32,
+    public max_entries: UInt32,
+}
+
+// =============================================================================
+// Linux UAPI constants (<uapi/linux/bpf.h>)
+// =============================================================================
+
+const BPF_CMD_MAP_CREATE: Int       = 0;
+const BPF_CMD_MAP_LOOKUP_ELEM: Int  = 1;
+const BPF_CMD_MAP_UPDATE_ELEM: Int  = 2;
+const BPF_CMD_MAP_DELETE_ELEM: Int  = 3;
+const BPF_CMD_MAP_GET_NEXT_KEY: Int = 4;
+
+const BPF_MAP_ATTR_SIZE: Int    = 128;
+const BPF_MAP_STACK_LIMIT: Int  = 4096;
+const BPF_MMAP_PROT_RW: Int     = 3;     // PROT_READ | PROT_WRITE
+const BPF_MMAP_PRIV_ANON: Int   = 0x22;  // MAP_PRIVATE | MAP_ANONYMOUS
+
+fn bpf_map_type_u32(mt: &MapType) -> UInt32 {
+    match mt {
+        MapType.Hash                => 1_u32,
+        MapType.Array               => 2_u32,
+        MapType.ProgArray           => 3_u32,
+        MapType.PerfEventArray      => 4_u32,
+        MapType.PercpuHash          => 5_u32,
+        MapType.PercpuArray         => 6_u32,
+        MapType.StackTrace          => 7_u32,
+        MapType.CgroupArray         => 8_u32,
+        MapType.LruHash             => 9_u32,
+        MapType.LruPercpuHash       => 10_u32,
+        MapType.LpmTrie             => 11_u32,
+        MapType.ArrayOfMaps         => 12_u32,
+        MapType.HashOfMaps          => 13_u32,
+        MapType.Devmap              => 14_u32,
+        MapType.Sockmap             => 15_u32,
+        MapType.Cpumap              => 16_u32,
+        MapType.Xskmap              => 17_u32,
+        MapType.Sockhash            => 18_u32,
+        MapType.CgroupStorage       => 19_u32,
+        MapType.Reuseport_sockarray => 20_u32,
+        MapType.PercpuCgroupStorage => 21_u32,
+        MapType.Queue               => 22_u32,
+        MapType.Stack               => 23_u32,
+        MapType.SkStorage           => 24_u32,
+        MapType.DevmapHash          => 25_u32,
+        MapType.StructOpsMap        => 26_u32,
+        MapType.RingBuf             => 27_u32,
+        MapType.InodeStorage        => 28_u32,
+        MapType.TaskStorage         => 29_u32,
+        MapType.BloomFilter         => 30_u32,
+    }
+}
+
+fn bpf_map_put_u32_le(buf: &mut [Byte], off: Int, val: UInt32) {
+    buf[off]     = (val & 0xFF_u32) as Byte;
+    buf[off + 1] = ((val >> 8_u32) & 0xFF_u32) as Byte;
+    buf[off + 2] = ((val >> 16_u32) & 0xFF_u32) as Byte;
+    buf[off + 3] = ((val >> 24_u32) & 0xFF_u32) as Byte;
+}
+
+fn bpf_map_put_u64_le(buf: &mut [Byte], off: Int, val: UInt64) {
+    bpf_map_put_u32_le(buf, off, (val & 0xFFFFFFFF_u64) as UInt32);
+    bpf_map_put_u32_le(buf, off + 4, ((val >> 32_u64) & 0xFFFFFFFF_u64) as UInt32);
+}
+
+fn bpf_map_copy_name16(buf: &mut [Byte], off: Int, name: &Text) {
+    let raw = name.as_bytes();
+    let cap = if raw.len() < 15 { raw.len() } else { 15 };
+    let mut i: Int = 0;
+    while i < cap {
+        buf[off + i] = raw[i];
+        i = i + 1;
+    }
+    buf[off + cap] = 0_u8;
+}
+
+@cfg(target_os = "linux")
+fn bpf_map_syscall(cmd: Int, attr: &mut [Byte], size: Int) -> Int {
+    // SAFETY: `attr` is a contiguous packed `[Byte; 128]` stack buffer;
+    // `attr.as_mut_ptr()` yields its flat byte address for `SYS_BPF`.
+    unsafe { syscall_raw(SYS_BPF, cmd, attr.as_mut_ptr() as Int, size, 0, 0, 0) }
+}
+
+@cfg(not(target_os = "linux"))
+fn bpf_map_syscall(_cmd: Int, _attr: &mut [Byte], _size: Int) -> Int {
+    -38
+}
+
+@cfg(target_os = "linux")
+fn bpf_map_alloc_packed(size: Int) -> Result<Int, BpfError> {
+    let len = if size <= 0 { 1 } else { size };
+    let ptr = unsafe {
+        syscall_raw(SYS_MMAP, 0, len, BPF_MMAP_PROT_RW, BPF_MMAP_PRIV_ANON, -1, 0)
+    };
+    if ptr < 0 && ptr > -4096 {
+        return Result.Err(BpfError.OsError { errno: -ptr });
+    }
+    Result.Ok(ptr)
+}
+
+@cfg(target_os = "linux")
+fn bpf_map_free_packed(ptr: Int, size: Int) {
+    let len = if size <= 0 { 1 } else { size };
+    unsafe { let _ = syscall_raw(SYS_MUNMAP, ptr, len, 0, 0, 0, 0); }
+}
+
+@cfg(not(target_os = "linux"))
+fn bpf_map_alloc_packed(_size: Int) -> Result<Int, BpfError> {
+    Result.Err(BpfError.FeatureNotSupported("eBPF requires Linux"))
+}
+
+@cfg(not(target_os = "linux"))
+fn bpf_map_free_packed(_ptr: Int, _size: Int) {}
+
+fn bpf_map_write_packed(dst_addr: Int, src: &[Byte]) {
+    let mut i: Int = 0;
+    while i < src.len() {
+        let _ = store_byte(dst_addr + i, src[i] as Int);
+        i = i + 1;
+    }
+}
+
+fn bpf_map_read_into_slice(src_addr: Int, dst: &mut [Byte]) {
+    let mut i: Int = 0;
+    while i < dst.len() {
+        dst[i] = load_byte(src_addr + i) as Byte;
+        i = i + 1;
+    }
+}
+
+fn bpf_map_read_to_list(src_addr: Int, len: Int) -> List<Byte> {
+    let mut out: List<Byte> = List.with_capacity(len);
+    let mut i: Int = 0;
+    while i < len {
+        out.push(load_byte(src_addr + i) as Byte);
+        i = i + 1;
+    }
+    out
+}
+
+fn bpf_map_errno(rc: Int) -> BpfError {
+    let err = -rc;
+    if err == 2 { return BpfError.NotFound; }
+    if err == 38 || err == 95 {
+        return BpfError.FeatureNotSupported("kernel does not support this BPF map operation");
+    }
+    BpfError.OsError { errno: err }
 }
 
 // =============================================================================
@@ -81,17 +230,93 @@ public type MapDescriptor is {
 // =============================================================================
 
 public fn create_map(config: &MapConfig) -> Result<MapDescriptor, BpfError> {
-    @intrinsic("verum.bpf.create_map", config)
+    if config.max_entries == 0_u32 {
+        return Result.Err(BpfError.SizeMismatch { expected: 1, actual: 0 });
+    }
+    @cfg(not(target_os = "linux"))
+    {
+        return Result.Err(BpfError.FeatureNotSupported("eBPF requires Linux"));
+    }
+
+    let mut attr: [Byte; 128] = [0_u8; 128];
+    bpf_map_put_u32_le(&mut attr[..], 0, bpf_map_type_u32(&config.map_type));
+    bpf_map_put_u32_le(&mut attr[..], 4, config.key_size);
+    bpf_map_put_u32_le(&mut attr[..], 8, config.value_size);
+    bpf_map_put_u32_le(&mut attr[..], 12, config.max_entries);
+    bpf_map_put_u32_le(&mut attr[..], 16, config.flags);
+    bpf_map_copy_name16(&mut attr[..], 28, &config.name);
+
+    let fd = bpf_map_syscall(BPF_CMD_MAP_CREATE, &mut attr[..], BPF_MAP_ATTR_SIZE);
+    if fd < 0 {
+        return Result.Err(bpf_map_errno(fd));
+    }
+    Result.Ok(MapDescriptor {
+        fd: FileDesc.from_raw(fd),
+        map_type: config.map_type,
+        key_size: config.key_size,
+        value_size: config.value_size,
+        max_entries: config.max_entries,
+    })
 }
 
-/// Look up `key` in the map. `value_out.len()` must equal
-/// `map.value_size`.
+/// Look up `key` in the map. `value_out.len()` must equal `map.value_size`.
 public fn map_lookup(
     map: &MapDescriptor,
     key: &[Byte],
     value_out: &mut [Byte],
 ) -> Result<Bool, BpfError> {
-    @intrinsic("verum.bpf.map_lookup", map, key, value_out)
+    let ksz = map.key_size as Int;
+    let vsz = map.value_size as Int;
+    if key.len() != ksz {
+        return Result.Err(BpfError.SizeMismatch { expected: ksz, actual: key.len() });
+    }
+    if value_out.len() != vsz {
+        return Result.Err(BpfError.SizeMismatch { expected: vsz, actual: value_out.len() });
+    }
+    @cfg(not(target_os = "linux"))
+    {
+        return Result.Err(BpfError.FeatureNotSupported("eBPF requires Linux"));
+    }
+
+    let mut attr: [Byte; 128] = [0_u8; 128];
+    bpf_map_put_u32_le(&mut attr[..], 0, map.fd.as_raw() as UInt32);
+
+    if ksz <= BPF_MAP_STACK_LIMIT && vsz <= BPF_MAP_STACK_LIMIT {
+        let mut kbuf: [Byte; 4096] = [0_u8; 4096];
+        let mut vbuf: [Byte; 4096] = [0_u8; 4096];
+        let mut i: Int = 0;
+        while i < ksz { kbuf[i] = key[i]; i = i + 1; }
+        bpf_map_put_u64_le(&mut attr[..], 8, ((&mut kbuf[..]).as_mut_ptr() as Int) as UInt64);
+        bpf_map_put_u64_le(&mut attr[..], 16, ((&mut vbuf[..]).as_mut_ptr() as Int) as UInt64);
+        let rc = bpf_map_syscall(BPF_CMD_MAP_LOOKUP_ELEM, &mut attr[..], 32);
+        if rc < 0 {
+            if -rc == 2 { return Result.Ok(false); }
+            return Result.Err(bpf_map_errno(rc));
+        }
+        let mut j: Int = 0;
+        while j < vsz { value_out[j] = vbuf[j]; j = j + 1; }
+        return Result.Ok(true);
+    }
+
+    let kptr = bpf_map_alloc_packed(ksz)?;
+    let vptr = match bpf_map_alloc_packed(vsz) {
+        Result.Ok(p) => p,
+        Result.Err(e) => { bpf_map_free_packed(kptr, ksz); return Result.Err(e); },
+    };
+    bpf_map_write_packed(kptr, key);
+    bpf_map_put_u64_le(&mut attr[..], 8, kptr as UInt64);
+    bpf_map_put_u64_le(&mut attr[..], 16, vptr as UInt64);
+    let rc = bpf_map_syscall(BPF_CMD_MAP_LOOKUP_ELEM, &mut attr[..], 32);
+    if rc >= 0 {
+        bpf_map_read_into_slice(vptr, value_out);
+    }
+    bpf_map_free_packed(kptr, ksz);
+    bpf_map_free_packed(vptr, vsz);
+    if rc < 0 {
+        if -rc == 2 { return Result.Ok(false); }
+        return Result.Err(bpf_map_errno(rc));
+    }
+    Result.Ok(true)
 }
 
 /// Insert or replace a (key, value). `flags` is one of:
@@ -104,16 +329,129 @@ public fn map_update(
     value: &[Byte],
     flags: UInt64,
 ) -> Result<(), BpfError> {
-    @intrinsic("verum.bpf.map_update", map, key, value, flags)
+    let ksz = map.key_size as Int;
+    let vsz = map.value_size as Int;
+    if key.len() != ksz {
+        return Result.Err(BpfError.SizeMismatch { expected: ksz, actual: key.len() });
+    }
+    if value.len() != vsz {
+        return Result.Err(BpfError.SizeMismatch { expected: vsz, actual: value.len() });
+    }
+    @cfg(not(target_os = "linux"))
+    {
+        return Result.Err(BpfError.FeatureNotSupported("eBPF requires Linux"));
+    }
+
+    let mut attr: [Byte; 128] = [0_u8; 128];
+    bpf_map_put_u32_le(&mut attr[..], 0, map.fd.as_raw() as UInt32);
+    bpf_map_put_u64_le(&mut attr[..], 24, flags);
+
+    if ksz <= BPF_MAP_STACK_LIMIT && vsz <= BPF_MAP_STACK_LIMIT {
+        let mut kbuf: [Byte; 4096] = [0_u8; 4096];
+        let mut vbuf: [Byte; 4096] = [0_u8; 4096];
+        let mut i: Int = 0;
+        while i < ksz { kbuf[i] = key[i]; i = i + 1; }
+        let mut j: Int = 0;
+        while j < vsz { vbuf[j] = value[j]; j = j + 1; }
+        bpf_map_put_u64_le(&mut attr[..], 8, ((&mut kbuf[..]).as_mut_ptr() as Int) as UInt64);
+        bpf_map_put_u64_le(&mut attr[..], 16, ((&mut vbuf[..]).as_mut_ptr() as Int) as UInt64);
+        let rc = bpf_map_syscall(BPF_CMD_MAP_UPDATE_ELEM, &mut attr[..], 32);
+        if rc < 0 { return Result.Err(bpf_map_errno(rc)); }
+        return Result.Ok(());
+    }
+
+    let kptr = bpf_map_alloc_packed(ksz)?;
+    let vptr = match bpf_map_alloc_packed(vsz) {
+        Result.Ok(p) => p,
+        Result.Err(e) => { bpf_map_free_packed(kptr, ksz); return Result.Err(e); },
+    };
+    bpf_map_write_packed(kptr, key);
+    bpf_map_write_packed(vptr, value);
+    bpf_map_put_u64_le(&mut attr[..], 8, kptr as UInt64);
+    bpf_map_put_u64_le(&mut attr[..], 16, vptr as UInt64);
+    let rc = bpf_map_syscall(BPF_CMD_MAP_UPDATE_ELEM, &mut attr[..], 32);
+    bpf_map_free_packed(kptr, ksz);
+    bpf_map_free_packed(vptr, vsz);
+    if rc < 0 { return Result.Err(bpf_map_errno(rc)); }
+    Result.Ok(())
 }
 
 public fn map_delete(map: &MapDescriptor, key: &[Byte]) -> Result<(), BpfError> {
-    @intrinsic("verum.bpf.map_delete", map, key)
+    let ksz = map.key_size as Int;
+    if key.len() != ksz {
+        return Result.Err(BpfError.SizeMismatch { expected: ksz, actual: key.len() });
+    }
+    @cfg(not(target_os = "linux"))
+    {
+        return Result.Err(BpfError.FeatureNotSupported("eBPF requires Linux"));
+    }
+
+    let mut attr: [Byte; 128] = [0_u8; 128];
+    bpf_map_put_u32_le(&mut attr[..], 0, map.fd.as_raw() as UInt32);
+
+    if ksz <= BPF_MAP_STACK_LIMIT {
+        let mut kbuf: [Byte; 4096] = [0_u8; 4096];
+        let mut i: Int = 0;
+        while i < ksz { kbuf[i] = key[i]; i = i + 1; }
+        bpf_map_put_u64_le(&mut attr[..], 8, ((&mut kbuf[..]).as_mut_ptr() as Int) as UInt64);
+        let rc = bpf_map_syscall(BPF_CMD_MAP_DELETE_ELEM, &mut attr[..], 32);
+        if rc < 0 { return Result.Err(bpf_map_errno(rc)); }
+        return Result.Ok(());
+    }
+
+    let kptr = bpf_map_alloc_packed(ksz)?;
+    bpf_map_write_packed(kptr, key);
+    bpf_map_put_u64_le(&mut attr[..], 8, kptr as UInt64);
+    let rc = bpf_map_syscall(BPF_CMD_MAP_DELETE_ELEM, &mut attr[..], 32);
+    bpf_map_free_packed(kptr, ksz);
+    if rc < 0 { return Result.Err(bpf_map_errno(rc)); }
+    Result.Ok(())
 }
 
-/// Iterate keys. Returns a snapshot of all keys at call time (may be
-/// stale by the time the caller finishes). For concurrent maps prefer
-/// the batch APIs in newer kernels.
+/// Iterate keys via `BPF_MAP_GET_NEXT_KEY` (bounded to avoid infinite loops under churn).
 public fn map_iterate(map: &MapDescriptor) -> Result<List<List<Byte>>, BpfError> {
-    @intrinsic("verum.bpf.map_iterate", map)
+    @cfg(not(target_os = "linux"))
+    {
+        return Result.Err(BpfError.FeatureNotSupported("eBPF requires Linux"));
+    }
+    let ksz = map.key_size as Int;
+    if ksz <= 0 {
+        return Result.Ok(List.new());
+    }
+    let cur_ptr = bpf_map_alloc_packed(ksz)?;
+    let nxt_ptr = match bpf_map_alloc_packed(ksz) {
+        Result.Ok(p) => p,
+        Result.Err(e) => { bpf_map_free_packed(cur_ptr, ksz); return Result.Err(e); },
+    };
+
+    let mut keys: List<List<Byte>> = List.new();
+    let mut has_prev = false;
+    let max_iters = (map.max_entries as Int) * 2 + 16;
+    let mut step: Int = 0;
+    while step < max_iters {
+        let mut attr: [Byte; 128] = [0_u8; 128];
+        bpf_map_put_u32_le(&mut attr[..], 0, map.fd.as_raw() as UInt32);
+        bpf_map_put_u64_le(&mut attr[..], 8, if has_prev { cur_ptr as UInt64 } else { 0_u64 });
+        bpf_map_put_u64_le(&mut attr[..], 16, nxt_ptr as UInt64);
+        let rc = bpf_map_syscall(BPF_CMD_MAP_GET_NEXT_KEY, &mut attr[..], 32);
+        if rc < 0 {
+            bpf_map_free_packed(cur_ptr, ksz);
+            bpf_map_free_packed(nxt_ptr, ksz);
+            if -rc == 2 { return Result.Ok(keys); }
+            return Result.Err(bpf_map_errno(rc));
+        }
+        let item = bpf_map_read_to_list(nxt_ptr, ksz);
+        let mut i: Int = 0;
+        while i < ksz {
+            let b = load_byte(nxt_ptr + i);
+            let _ = store_byte(cur_ptr + i, b);
+            i = i + 1;
+        }
+        keys.push(item);
+        has_prev = true;
+        step = step + 1;
+    }
+    bpf_map_free_packed(cur_ptr, ksz);
+    bpf_map_free_packed(nxt_ptr, ksz);
+    Result.Ok(keys)
 }

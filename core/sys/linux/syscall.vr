@@ -115,7 +115,7 @@ public mount sys.linux.arch.{
     SYS_TIMERFD_CREATE, SYS_TIMERFD_SETTIME, SYS_TIMERFD_GETTIME,
 
     // Control / misc
-    SYS_PRCTL, SYS_GETRANDOM, SYS_SET_TID_ADDRESS, SYS_BPF,
+    SYS_PRCTL, SYS_GETRANDOM, SYS_SET_TID_ADDRESS, SYS_BPF, SYS_PERF_EVENT_OPEN,
 };
 
 // =============================================================================

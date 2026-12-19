@@ -744,3 +744,8 @@ public const SYS_SET_TID_ADDRESS: Int = 96;
 public const SYS_BPF: Int = 321;
 @cfg(target_arch = "aarch64")
 public const SYS_BPF: Int = 280;
+
+@cfg(target_arch = "x86_64")
+public const SYS_PERF_EVENT_OPEN: Int = 298;
+@cfg(target_arch = "aarch64")
+public const SYS_PERF_EVENT_OPEN: Int = 241;

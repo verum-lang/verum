@@ -1,5 +1,8 @@
 // =============================================================================
-// sys/linux/bpf/program.vr — Program load + attach
+// sys/linux/bpf/program.vr — Program load + attach (Pure Verum over SYS_BPF)
+// =============================================================================
+// Direct Linux `bpf(2)`, `perf_event_open(2)`, and `ioctl(2)` implementation
+// (zero libc, zero C shims; x86_64 & aarch64 UAPI `<linux/bpf.h>`).
 // =============================================================================
 
 @arch_module(
@@ -9,13 +12,22 @@
 )
 module core.sys.linux.bpf.program;
 
+mount core.collections.list.{List};
+mount core.intrinsics.runtime.mem_raw.{load_byte, store_byte};
 mount core.sys.common.{FileDesc};
 mount core.sys.linux.bpf.error.{BpfError};
+@cfg(target_os = "linux")
+mount core.sys.linux.syscall.{
+    syscall_raw, SYS_BPF, SYS_PERF_EVENT_OPEN, SYS_IOCTL,
+    SYS_OPENAT, SYS_READ, SYS_CLOSE, SYS_MMAP, SYS_MUNMAP,
+    O_RDONLY, O_CLOEXEC, AT_FDCWD,
+};
 
 // =============================================================================
 // Program type (matches `enum bpf_prog_type` in <linux/bpf.h>)
 // =============================================================================
 
+@derive(Copy, Clone)
 public type ProgramType is
     | Unspec
     | SocketFilter
@@ -54,6 +66,7 @@ public type ProgramType is
 // Attach type (matches `enum bpf_attach_type`)
 // =============================================================================
 
+@derive(Copy, Clone)
 public type AttachType is
     | CgroupInetIngress
     | CgroupInetEgress
@@ -97,71 +110,460 @@ public type AttachType is
     | TraceKprobeMulti;
 
 // =============================================================================
-// Program loader
+// Program loader & Link types
 // =============================================================================
 
-/// ELF-encoded program bytecode (output of llvm / Verum codegen).
-/// `license` must evaluate to "GPL" for programs that call GPL-only
-/// helpers; "dual BSD/GPL" is also accepted.
 public type ProgramBytecode is {
-    program_type: ProgramType,
-    /// Classic-BPF-style `struct bpf_insn` little-endian stream,
-    /// 8 bytes per instruction.
-    insns: List<Byte>,
-    license: Text,
-    kernel_version: UInt32,    // 0 for KERNEL_VERSION-independent
-    name: Text,
+    public program_type: ProgramType,
+    public insns: List<Byte>,
+    public license: Text,
+    public kernel_version: UInt32,
+    public name: Text,
 }
 
 public type ProgramDescriptor is {
-    fd: FileDesc,
-    program_type: ProgramType,
-    name: Text,
+    public fd: FileDesc,
+    public program_type: ProgramType,
+    public name: Text,
 }
+
+public type Link is {
+    public fd: FileDesc,
+    public program_fd: FileDesc,
+    public attach_type: AttachType,
+}
+
+// =============================================================================
+// Linux UAPI constants (<uapi/linux/bpf.h>, <uapi/linux/perf_event.h>)
+// =============================================================================
+
+const BPF_CMD_PROG_LOAD: Int   = 5;
+const BPF_CMD_PROG_ATTACH: Int = 8;
+const BPF_CMD_LINK_CREATE: Int = 28;
+
+const BPF_ATTACH_XDP: UInt32         = 37_u32;
+const BPF_ATTACH_PERF_EVENT: UInt32  = 41_u32;
+const BPF_ATTACH_TCX_INGRESS: UInt32 = 46_u32;
+const BPF_ATTACH_TCX_EGRESS: UInt32  = 47_u32;
+
+const PERF_TYPE_TRACEPOINT: UInt32   = 2_u32;
+const PERF_ATTR_SIZE_VER5: UInt32    = 112_u32;
+const PERF_FLAG_FD_CLOEXEC: Int      = 8;
+const PERF_EVENT_IOC_ENABLE: Int     = 0x2400;
+const PERF_EVENT_IOC_SET_BPF: Int    = 0x40042408;
+
+const BPF_PROG_ATTR_SIZE: Int        = 128;
+const BPF_LOG_BUF_SIZE: Int          = 65536;
+const BPF_PROG_MMAP_RW: Int          = 3;
+const BPF_PROG_MMAP_ANON: Int        = 0x22;
+
+fn bpf_prog_type_u32(pt: &ProgramType) -> UInt32 {
+    match pt {
+        ProgramType.Unspec                => 0_u32,
+        ProgramType.SocketFilter          => 1_u32,
+        ProgramType.Kprobe                => 2_u32,
+        ProgramType.SchedCls              => 3_u32,
+        ProgramType.SchedAct              => 4_u32,
+        ProgramType.Tracepoint            => 5_u32,
+        ProgramType.Xdp                   => 6_u32,
+        ProgramType.PerfEvent             => 7_u32,
+        ProgramType.CgroupSkb             => 8_u32,
+        ProgramType.CgroupSock            => 9_u32,
+        ProgramType.LwtIn                 => 10_u32,
+        ProgramType.LwtOut                => 11_u32,
+        ProgramType.LwtXmit               => 12_u32,
+        ProgramType.SockOps               => 13_u32,
+        ProgramType.SkSkb                 => 14_u32,
+        ProgramType.CgroupDevice          => 15_u32,
+        ProgramType.SkMsg                 => 16_u32,
+        ProgramType.RawTracepoint         => 17_u32,
+        ProgramType.CgroupSockAddr        => 18_u32,
+        ProgramType.LwtSeg6Local          => 19_u32,
+        ProgramType.LircMode2             => 20_u32,
+        ProgramType.SkReuseport           => 21_u32,
+        ProgramType.FlowDissector         => 22_u32,
+        ProgramType.CgroupSysctl          => 23_u32,
+        ProgramType.RawTracepointWritable => 24_u32,
+        ProgramType.CgroupSockopt         => 25_u32,
+        ProgramType.Tracing               => 26_u32,
+        ProgramType.StructOps             => 27_u32,
+        ProgramType.Ext                   => 28_u32,
+        ProgramType.Lsm                   => 29_u32,
+        ProgramType.SkLookup              => 30_u32,
+        ProgramType.Syscall               => 31_u32,
+    }
+}
+
+fn bpf_prog_type_name(pt: &ProgramType) -> Text {
+    match pt {
+        ProgramType.Unspec                => "Unspec".to_text(),
+        ProgramType.SocketFilter          => "SocketFilter".to_text(),
+        ProgramType.Kprobe                => "Kprobe".to_text(),
+        ProgramType.SchedCls              => "SchedCls".to_text(),
+        ProgramType.SchedAct              => "SchedAct".to_text(),
+        ProgramType.Tracepoint            => "Tracepoint".to_text(),
+        ProgramType.Xdp                   => "Xdp".to_text(),
+        ProgramType.PerfEvent             => "PerfEvent".to_text(),
+        ProgramType.CgroupSkb             => "CgroupSkb".to_text(),
+        ProgramType.CgroupSock            => "CgroupSock".to_text(),
+        ProgramType.LwtIn                 => "LwtIn".to_text(),
+        ProgramType.LwtOut                => "LwtOut".to_text(),
+        ProgramType.LwtXmit               => "LwtXmit".to_text(),
+        ProgramType.SockOps               => "SockOps".to_text(),
+        ProgramType.SkSkb                 => "SkSkb".to_text(),
+        ProgramType.CgroupDevice          => "CgroupDevice".to_text(),
+        ProgramType.SkMsg                 => "SkMsg".to_text(),
+        ProgramType.RawTracepoint         => "RawTracepoint".to_text(),
+        ProgramType.CgroupSockAddr        => "CgroupSockAddr".to_text(),
+        ProgramType.LwtSeg6Local          => "LwtSeg6Local".to_text(),
+        ProgramType.LircMode2             => "LircMode2".to_text(),
+        ProgramType.SkReuseport           => "SkReuseport".to_text(),
+        ProgramType.FlowDissector         => "FlowDissector".to_text(),
+        ProgramType.CgroupSysctl          => "CgroupSysctl".to_text(),
+        ProgramType.RawTracepointWritable => "RawTracepointWritable".to_text(),
+        ProgramType.CgroupSockopt         => "CgroupSockopt".to_text(),
+        ProgramType.Tracing               => "Tracing".to_text(),
+        ProgramType.StructOps             => "StructOps".to_text(),
+        ProgramType.Ext                   => "Ext".to_text(),
+        ProgramType.Lsm                   => "Lsm".to_text(),
+        ProgramType.SkLookup              => "SkLookup".to_text(),
+        ProgramType.Syscall               => "Syscall".to_text(),
+    }
+}
+
+fn bpf_attach_type_u32(at: &AttachType) -> UInt32 {
+    match at {
+        AttachType.CgroupInetIngress          => 0_u32,
+        AttachType.CgroupInetEgress           => 1_u32,
+        AttachType.CgroupInetSockCreate       => 2_u32,
+        AttachType.CgroupSockOps              => 3_u32,
+        AttachType.SkSkbStreamParser          => 4_u32,
+        AttachType.SkSkbStreamVerdict         => 5_u32,
+        AttachType.CgroupDeviceA              => 6_u32,
+        AttachType.SkMsgVerdict               => 7_u32,
+        AttachType.CgroupInet4Bind            => 8_u32,
+        AttachType.CgroupInet6Bind            => 9_u32,
+        AttachType.CgroupInet4Connect         => 10_u32,
+        AttachType.CgroupInet6Connect         => 11_u32,
+        AttachType.CgroupInet4PostBind        => 12_u32,
+        AttachType.CgroupInet6PostBind        => 13_u32,
+        AttachType.CgroupUdp4Sendmsg          => 14_u32,
+        AttachType.CgroupUdp6Sendmsg          => 15_u32,
+        AttachType.CgroupSysctl               => 18_u32,
+        AttachType.CgroupUdp4Recvmsg          => 19_u32,
+        AttachType.CgroupUdp6Recvmsg          => 20_u32,
+        AttachType.CgroupGetsockopt           => 21_u32,
+        AttachType.CgroupSetsockopt           => 22_u32,
+        AttachType.TraceRawTp                 => 23_u32,
+        AttachType.TraceFentry                => 24_u32,
+        AttachType.TraceFexit                 => 25_u32,
+        AttachType.ModifyReturn               => 26_u32,
+        AttachType.LsmMac                     => 27_u32,
+        AttachType.TraceIter                  => 28_u32,
+        AttachType.CgroupInet4Getpeername     => 29_u32,
+        AttachType.CgroupInet6Getpeername     => 30_u32,
+        AttachType.CgroupInet4Getsockname     => 31_u32,
+        AttachType.CgroupInet6Getsockname     => 32_u32,
+        AttachType.XdpDevmap                  => 33_u32,
+        AttachType.CgroupInetSockRelease      => 34_u32,
+        AttachType.XdpCpumap                  => 35_u32,
+        AttachType.SkLookup                   => 36_u32,
+        AttachType.XdpDrv                     => 37_u32,
+        AttachType.SkReuseportSelect          => 39_u32,
+        AttachType.SkReuseportSelectOrMigrate => 40_u32,
+        AttachType.PerfEvent                  => 41_u32,
+        AttachType.TraceKprobeMulti           => 42_u32,
+    }
+}
+
+fn bpf_prog_put_u32_le(buf: &mut [Byte], off: Int, val: UInt32) {
+    buf[off]     = (val & 0xFF_u32) as Byte;
+    buf[off + 1] = ((val >> 8_u32) & 0xFF_u32) as Byte;
+    buf[off + 2] = ((val >> 16_u32) & 0xFF_u32) as Byte;
+    buf[off + 3] = ((val >> 24_u32) & 0xFF_u32) as Byte;
+}
+
+fn bpf_prog_put_u64_le(buf: &mut [Byte], off: Int, val: UInt64) {
+    bpf_prog_put_u32_le(buf, off, (val & 0xFFFFFFFF_u64) as UInt32);
+    bpf_prog_put_u32_le(buf, off + 4, ((val >> 32_u64) & 0xFFFFFFFF_u64) as UInt32);
+}
+
+fn bpf_prog_copy_cstr(buf: &mut [Byte], off: Int, max_len: Int, s: &Text) {
+    let raw = s.as_bytes();
+    let cap = if raw.len() < max_len - 1 { raw.len() } else { max_len - 1 };
+    let mut i: Int = 0;
+    while i < cap {
+        buf[off + i] = raw[i];
+        i = i + 1;
+    }
+    buf[off + cap] = 0_u8;
+}
+
+@cfg(target_os = "linux")
+fn bpf_prog_syscall(cmd: Int, attr: &mut [Byte], size: Int) -> Int {
+    unsafe { syscall_raw(SYS_BPF, cmd, attr.as_mut_ptr() as Int, size, 0, 0, 0) }
+}
+
+@cfg(not(target_os = "linux"))
+fn bpf_prog_syscall(_cmd: Int, _attr: &mut [Byte], _size: Int) -> Int { -38 }
+
+@cfg(target_os = "linux")
+fn bpf_prog_alloc_packed(size: Int) -> Result<Int, BpfError> {
+    let len = if size <= 0 { 1 } else { size };
+    let ptr = unsafe {
+        syscall_raw(SYS_MMAP, 0, len, BPF_PROG_MMAP_RW, BPF_PROG_MMAP_ANON, -1, 0)
+    };
+    if ptr < 0 && ptr > -4096 {
+        return Result.Err(BpfError.OsError { errno: -ptr });
+    }
+    Result.Ok(ptr)
+}
+
+@cfg(target_os = "linux")
+fn bpf_prog_free_packed(ptr: Int, size: Int) {
+    let len = if size <= 0 { 1 } else { size };
+    unsafe { let _ = syscall_raw(SYS_MUNMAP, ptr, len, 0, 0, 0, 0); }
+}
+
+@cfg(not(target_os = "linux"))
+fn bpf_prog_alloc_packed(_size: Int) -> Result<Int, BpfError> {
+    Result.Err(BpfError.FeatureNotSupported("eBPF requires Linux"))
+}
+
+@cfg(not(target_os = "linux"))
+fn bpf_prog_free_packed(_ptr: Int, _size: Int) {}
+
+fn bpf_prog_errno(rc: Int) -> BpfError {
+    let err = -rc;
+    if err == 2 { return BpfError.NotFound; }
+    if err == 38 || err == 95 {
+        return BpfError.FeatureNotSupported("kernel does not support this BPF operation");
+    }
+    BpfError.OsError { errno: err }
+}
+
+@cfg(target_os = "linux")
+fn bpf_prog_read_sysfs(path: &Text) -> Result<Text, BpfError> {
+    let mut pbuf: [Byte; 256] = [0_u8; 256];
+    bpf_prog_copy_cstr(&mut pbuf[..], 0, 256, path);
+    let fd = unsafe {
+        syscall_raw(SYS_OPENAT, AT_FDCWD, (&mut pbuf[..]).as_mut_ptr() as Int, O_RDONLY | O_CLOEXEC, 0, 0, 0)
+    };
+    if fd < 0 {
+        return Result.Err(bpf_prog_errno(fd));
+    }
+    let mut rbuf: [Byte; 128] = [0_u8; 128];
+    let n = unsafe {
+        syscall_raw(SYS_READ, fd, (&mut rbuf[..]).as_mut_ptr() as Int, 128, 0, 0, 0)
+    };
+    unsafe { let _ = syscall_raw(SYS_CLOSE, fd, 0, 0, 0, 0, 0); }
+    if n < 0 {
+        return Result.Err(bpf_prog_errno(n));
+    }
+    let mut out: List<Byte> = List.with_capacity(n);
+    let mut i: Int = 0;
+    while i < n { out.push(rbuf[i]); i = i + 1; }
+    Result.Ok(Text.from_utf8_lossy(out.as_slice()))
+}
+
+@cfg(not(target_os = "linux"))
+fn bpf_prog_read_sysfs(_path: &Text) -> Result<Text, BpfError> {
+    Result.Err(BpfError.FeatureNotSupported("eBPF requires Linux"))
+}
+
+@cfg(target_os = "linux")
+fn bpf_prog_attach_perf_fd(
+    program: &ProgramDescriptor,
+    perf_fd: Int,
+    attach_type: AttachType,
+) -> Result<Link, BpfError> {
+    let mut attr: [Byte; 128] = [0_u8; 128];
+    bpf_prog_put_u32_le(&mut attr[..], 0, program.fd.as_raw() as UInt32);
+    bpf_prog_put_u32_le(&mut attr[..], 4, perf_fd as UInt32);
+    bpf_prog_put_u32_le(&mut attr[..], 8, BPF_ATTACH_PERF_EVENT);
+    bpf_prog_put_u32_le(&mut attr[..], 12, 0_u32);
+
+    let link_fd = bpf_prog_syscall(BPF_CMD_LINK_CREATE, &mut attr[..], 64);
+    if link_fd >= 0 {
+        unsafe { let _ = syscall_raw(SYS_CLOSE, perf_fd, 0, 0, 0, 0, 0); }
+        return Result.Ok(Link {
+            fd: FileDesc.from_raw(link_fd),
+            program_fd: program.fd,
+            attach_type: attach_type,
+        });
+    }
+
+    // Legacy fallback: ioctl(PERF_EVENT_IOC_SET_BPF) + ioctl(PERF_EVENT_IOC_ENABLE).
+    let rc1 = unsafe { syscall_raw(SYS_IOCTL, perf_fd, PERF_EVENT_IOC_SET_BPF, program.fd.as_raw(), 0, 0, 0) };
+    if rc1 < 0 {
+        unsafe { let _ = syscall_raw(SYS_CLOSE, perf_fd, 0, 0, 0, 0, 0); }
+        return Result.Err(bpf_prog_errno(rc1));
+    }
+    let rc2 = unsafe { syscall_raw(SYS_IOCTL, perf_fd, PERF_EVENT_IOC_ENABLE, 0, 0, 0, 0) };
+    if rc2 < 0 {
+        unsafe { let _ = syscall_raw(SYS_CLOSE, perf_fd, 0, 0, 0, 0, 0); }
+        return Result.Err(bpf_prog_errno(rc2));
+    }
+    Result.Ok(Link {
+        fd: FileDesc.from_raw(perf_fd),
+        program_fd: program.fd,
+        attach_type: attach_type,
+    })
+}
+
+// =============================================================================
+// Public API
+// =============================================================================
 
 /// Load (and verify) a program into the kernel. On failure the verifier
 /// log is attached to `BpfError.VerifierRejected`.
 public fn load_program(bytecode: &ProgramBytecode)
     -> Result<ProgramDescriptor, BpfError>
 {
-    @intrinsic("verum.bpf.load_program", bytecode)
+    if bytecode.insns.is_empty() || (bytecode.insns.len() % 8) != 0 {
+        return Result.Err(BpfError.SizeMismatch {
+            expected: 8,
+            actual: bytecode.insns.len(),
+        });
+    }
+    @cfg(not(target_os = "linux"))
+    {
+        return Result.Err(BpfError.FeatureNotSupported("eBPF requires Linux"));
+    }
+
+    let insn_bytes = bytecode.insns.len();
+    let insn_cnt = (insn_bytes / 8) as UInt32;
+    let insn_ptr = bpf_prog_alloc_packed(insn_bytes)?;
+    let mut i: Int = 0;
+    while i < insn_bytes {
+        let _ = store_byte(insn_ptr + i, bytecode.insns[i] as Int);
+        i = i + 1;
+    }
+
+    let mut lic_buf: [Byte; 64] = [0_u8; 64];
+    bpf_prog_copy_cstr(&mut lic_buf[..], 0, 64, &bytecode.license);
+
+    let mut attr: [Byte; 128] = [0_u8; 128];
+    bpf_prog_put_u32_le(&mut attr[..], 0, bpf_prog_type_u32(&bytecode.program_type));
+    bpf_prog_put_u32_le(&mut attr[..], 4, insn_cnt);
+    bpf_prog_put_u64_le(&mut attr[..], 8, insn_ptr as UInt64);
+    bpf_prog_put_u64_le(&mut attr[..], 16, ((&mut lic_buf[..]).as_mut_ptr() as Int) as UInt64);
+    bpf_prog_put_u32_le(&mut attr[..], 40, bytecode.kernel_version);
+    bpf_prog_copy_cstr(&mut attr[..], 48, 16, &bytecode.name);
+
+    let fd = bpf_prog_syscall(BPF_CMD_PROG_LOAD, &mut attr[..], BPF_PROG_ATTR_SIZE);
+    if fd >= 0 {
+        bpf_prog_free_packed(insn_ptr, insn_bytes);
+        return Result.Ok(ProgramDescriptor {
+            fd: FileDesc.from_raw(fd),
+            program_type: bytecode.program_type,
+            name: bytecode.name.clone(),
+        });
+    }
+
+    // Retry with verifier log buffer on likely verifier rejection errors.
+    let err_no = -fd;
+    if err_no == 13 || err_no == 22 || err_no == 7 || err_no == 28 {
+        if let Result.Ok(log_ptr) = bpf_prog_alloc_packed(BPF_LOG_BUF_SIZE) {
+            bpf_prog_put_u32_le(&mut attr[..], 24, 1_u32);
+            bpf_prog_put_u32_le(&mut attr[..], 28, BPF_LOG_BUF_SIZE as UInt32);
+            bpf_prog_put_u64_le(&mut attr[..], 32, log_ptr as UInt64);
+            let _ = bpf_prog_syscall(BPF_CMD_PROG_LOAD, &mut attr[..], BPF_PROG_ATTR_SIZE);
+
+            let mut log_bytes: List<Byte> = List.new();
+            let mut k: Int = 0;
+            while k < BPF_LOG_BUF_SIZE {
+                let b = load_byte(log_ptr + k);
+                if b == 0 { break; }
+                log_bytes.push(b as Byte);
+                k = k + 1;
+            }
+            bpf_prog_free_packed(log_ptr, BPF_LOG_BUF_SIZE);
+            if !log_bytes.is_empty() {
+                bpf_prog_free_packed(insn_ptr, insn_bytes);
+                return Result.Err(BpfError.VerifierRejected {
+                    log: Text.from_utf8_lossy(log_bytes.as_slice()),
+                });
+            }
+        }
+    }
+
+    bpf_prog_free_packed(insn_ptr, insn_bytes);
+    Result.Err(bpf_prog_errno(fd))
 }
 
-// =============================================================================
-// Link — a handle representing an attached program. Dropping it
-// detaches the program from the attachment point.
-// =============================================================================
-
-public type Link is {
-    fd: FileDesc,
-    program_fd: FileDesc,
-    attach_type: AttachType,
-}
-
-// =============================================================================
-// Attach helpers (one per attachment-class)
-// =============================================================================
-
-/// XDP — eXpress Data Path. Attaches to a NIC ifindex at either
-/// `XdpDrv` (driver-level hook) or generic mode. Program type must
-/// be `Xdp`.
+/// XDP — eXpress Data Path. Program type must be `Xdp`.
 public fn attach_xdp(
     program: &ProgramDescriptor,
     ifindex: UInt32,
     flags: UInt32,
 ) -> Result<Link, BpfError> {
-    @intrinsic("verum.bpf.attach_xdp", program, ifindex, flags)
+    if !(program.program_type is ProgramType.Xdp) {
+        return Result.Err(BpfError.InvalidAttachType {
+            program: bpf_prog_type_name(&program.program_type),
+            attach: "XdpDrv".to_text(),
+        });
+    }
+    @cfg(not(target_os = "linux"))
+    {
+        return Result.Err(BpfError.FeatureNotSupported("eBPF requires Linux"));
+    }
+
+    let mut attr: [Byte; 128] = [0_u8; 128];
+    bpf_prog_put_u32_le(&mut attr[..], 0, program.fd.as_raw() as UInt32);
+    bpf_prog_put_u32_le(&mut attr[..], 4, ifindex);
+    bpf_prog_put_u32_le(&mut attr[..], 8, BPF_ATTACH_XDP);
+    bpf_prog_put_u32_le(&mut attr[..], 12, flags);
+    let link_fd = bpf_prog_syscall(BPF_CMD_LINK_CREATE, &mut attr[..], 64);
+    if link_fd < 0 {
+        return Result.Err(bpf_prog_errno(link_fd));
+    }
+    Result.Ok(Link {
+        fd: FileDesc.from_raw(link_fd),
+        program_fd: program.fd,
+        attach_type: AttachType.XdpDrv,
+    })
 }
 
-/// TC (traffic-control) classifier / action. `direction` is
-/// 1 = ingress, 2 = egress.
+/// TC (traffic-control) classifier / action via TCX bpf_link (`direction`: 1=ingress, 2=egress).
 public fn attach_tc(
     program: &ProgramDescriptor,
     ifindex: UInt32,
     direction: UInt32,
-    priority: UInt32,
+    _priority: UInt32,
 ) -> Result<Link, BpfError> {
-    @intrinsic("verum.bpf.attach_tc", program, ifindex, direction, priority)
+    let valid_prog = (program.program_type is ProgramType.SchedCls)
+        || (program.program_type is ProgramType.SchedAct);
+    if !valid_prog || (direction != 1_u32 && direction != 2_u32) {
+        return Result.Err(BpfError.InvalidAttachType {
+            program: bpf_prog_type_name(&program.program_type),
+            attach: if direction == 1_u32 { "TcxIngress".to_text() } else { "TcxEgress".to_text() },
+        });
+    }
+    @cfg(not(target_os = "linux"))
+    {
+        return Result.Err(BpfError.FeatureNotSupported("eBPF requires Linux"));
+    }
+
+    let tcx_attach = if direction == 1_u32 { BPF_ATTACH_TCX_INGRESS } else { BPF_ATTACH_TCX_EGRESS };
+    let mut attr: [Byte; 128] = [0_u8; 128];
+    bpf_prog_put_u32_le(&mut attr[..], 0, program.fd.as_raw() as UInt32);
+    bpf_prog_put_u32_le(&mut attr[..], 4, ifindex);
+    bpf_prog_put_u32_le(&mut attr[..], 8, tcx_attach);
+    bpf_prog_put_u32_le(&mut attr[..], 12, 0_u32);
+    let link_fd = bpf_prog_syscall(BPF_CMD_LINK_CREATE, &mut attr[..], 64);
+    if link_fd < 0 {
+        let e = -link_fd;
+        if e == 22 || e == 38 || e == 95 {
+            return Result.Err(BpfError.FeatureNotSupported("TCX bpf_link requires Linux >= 6.6"));
+        }
+        return Result.Err(bpf_prog_errno(link_fd));
+    }
+    Result.Ok(Link {
+        fd: FileDesc.from_raw(link_fd),
+        program_fd: program.fd,
+        attach_type: if direction == 1_u32 { AttachType.CgroupInetIngress } else { AttachType.CgroupInetEgress },
+    })
 }
 
 /// Attach to a cgroup v2 at the given hook.
@@ -170,16 +572,101 @@ public fn attach_cgroup(
     cgroup_fd: FileDesc,
     attach_type: AttachType,
 ) -> Result<Link, BpfError> {
-    @intrinsic("verum.bpf.attach_cgroup", program, cgroup_fd, attach_type)
+    @cfg(not(target_os = "linux"))
+    {
+        return Result.Err(BpfError.FeatureNotSupported("eBPF requires Linux"));
+    }
+
+    let at_u32 = bpf_attach_type_u32(&attach_type);
+    let mut attr: [Byte; 128] = [0_u8; 128];
+    bpf_prog_put_u32_le(&mut attr[..], 0, program.fd.as_raw() as UInt32);
+    bpf_prog_put_u32_le(&mut attr[..], 4, cgroup_fd.as_raw() as UInt32);
+    bpf_prog_put_u32_le(&mut attr[..], 8, at_u32);
+    bpf_prog_put_u32_le(&mut attr[..], 12, 0_u32);
+    let link_fd = bpf_prog_syscall(BPF_CMD_LINK_CREATE, &mut attr[..], 64);
+    if link_fd >= 0 {
+        return Result.Ok(Link {
+            fd: FileDesc.from_raw(link_fd),
+            program_fd: program.fd,
+            attach_type: attach_type,
+        });
+    }
+
+    let err_no = -link_fd;
+    if err_no == 22 || err_no == 38 {
+        // Legacy fallback: BPF_PROG_ATTACH
+        let mut pattr: [Byte; 128] = [0_u8; 128];
+        bpf_prog_put_u32_le(&mut pattr[..], 0, cgroup_fd.as_raw() as UInt32);
+        bpf_prog_put_u32_le(&mut pattr[..], 4, program.fd.as_raw() as UInt32);
+        bpf_prog_put_u32_le(&mut pattr[..], 8, at_u32);
+        bpf_prog_put_u32_le(&mut pattr[..], 12, 0_u32);
+        let rc = bpf_prog_syscall(BPF_CMD_PROG_ATTACH, &mut pattr[..], 32);
+        if rc < 0 {
+            return Result.Err(bpf_prog_errno(rc));
+        }
+        return Result.Ok(Link {
+            fd: cgroup_fd,
+            program_fd: program.fd,
+            attach_type: attach_type,
+        });
+    }
+    Result.Err(bpf_prog_errno(link_fd))
 }
 
-/// Attach to a static kernel tracepoint (e.g. "syscalls:sys_enter_open").
+/// Attach to a static kernel tracepoint (e.g. category="syscalls", name="sys_enter_open").
 public fn attach_tracepoint(
     program: &ProgramDescriptor,
     category: &Text,
     name: &Text,
 ) -> Result<Link, BpfError> {
-    @intrinsic("verum.bpf.attach_tracepoint", program, category, name)
+    if !(program.program_type is ProgramType.Tracepoint) {
+        return Result.Err(BpfError.InvalidAttachType {
+            program: bpf_prog_type_name(&program.program_type),
+            attach: "Tracepoint".to_text(),
+        });
+    }
+    if category.is_empty() || name.is_empty() {
+        return Result.Err(BpfError.InvalidAttachType {
+            program: bpf_prog_type_name(&program.program_type),
+            attach: "Tracepoint".to_text(),
+        });
+    }
+    @cfg(not(target_os = "linux"))
+    {
+        return Result.Err(BpfError.FeatureNotSupported("eBPF requires Linux"));
+    }
+
+    @cfg(target_os = "linux")
+    {
+        let primary = f"/sys/kernel/tracing/events/{category}/{name}/id";
+        let id_text = match bpf_prog_read_sysfs(&primary) {
+            Result.Ok(t) => t,
+            Result.Err(_) => {
+                let fallback = f"/sys/kernel/debug/tracing/events/{category}/{name}/id";
+                bpf_prog_read_sysfs(&fallback)?
+            },
+        };
+        let event_id = id_text.trim().parse_int()
+            .map_err(|_| BpfError.NotFound)?;
+
+        let mut perf_attr: [Byte; 128] = [0_u8; 128];
+        bpf_prog_put_u32_le(&mut perf_attr[..], 0, PERF_TYPE_TRACEPOINT);
+        bpf_prog_put_u32_le(&mut perf_attr[..], 4, PERF_ATTR_SIZE_VER5);
+        bpf_prog_put_u64_le(&mut perf_attr[..], 8, event_id as UInt64);
+        bpf_prog_put_u64_le(&mut perf_attr[..], 16, 1_u64);
+
+        let perf_fd = unsafe {
+            syscall_raw(
+                SYS_PERF_EVENT_OPEN,
+                (&mut perf_attr[..]).as_mut_ptr() as Int,
+                -1, 0, -1, PERF_FLAG_FD_CLOEXEC, 0,
+            )
+        };
+        if perf_fd < 0 {
+            return Result.Err(bpf_prog_errno(perf_fd));
+        }
+        return bpf_prog_attach_perf_fd(program, perf_fd, AttachType.PerfEvent);
+    }
 }
 
 /// Attach to a kprobe / kretprobe.
@@ -188,5 +675,60 @@ public fn attach_kprobe(
     symbol: &Text,
     return_probe: Bool,
 ) -> Result<Link, BpfError> {
-    @intrinsic("verum.bpf.attach_kprobe", program, symbol, return_probe)
+    if !(program.program_type is ProgramType.Kprobe) || symbol.is_empty() {
+        return Result.Err(BpfError.InvalidAttachType {
+            program: bpf_prog_type_name(&program.program_type),
+            attach: if return_probe { "Kretprobe".to_text() } else { "Kprobe".to_text() },
+        });
+    }
+    @cfg(not(target_os = "linux"))
+    {
+        return Result.Err(BpfError.FeatureNotSupported("eBPF requires Linux"));
+    }
+
+    @cfg(target_os = "linux")
+    {
+        let pmu_text = bpf_prog_read_sysfs(&"/sys/bus/event_source/devices/kprobe/type".to_text())?;
+        let pmu_type = pmu_text.trim().parse_int()
+            .map_err(|_| BpfError.FeatureNotSupported("invalid kprobe PMU type"))?;
+
+        let mut config: UInt64 = 0_u64;
+        if return_probe {
+            let mut ret_bit: Int = 0;
+            if let Result.Ok(fmt) = bpf_prog_read_sysfs(&"/sys/bus/event_source/devices/kprobe/format/retprobe".to_text()) {
+                if let Maybe.Some(colon) = fmt.find(&":".to_text()) {
+                    let tail = fmt.slice(colon + 1, fmt.len()).trim().to_text();
+                    if let Result.Ok(bit) = tail.parse_int() {
+                        if bit >= 0 && bit < 64 {
+                            ret_bit = bit;
+                        }
+                    }
+                }
+            }
+            config = 1_u64 << (ret_bit as UInt64);
+        }
+
+        let mut sym_buf: [Byte; 256] = [0_u8; 256];
+        bpf_prog_copy_cstr(&mut sym_buf[..], 0, 256, symbol);
+
+        let mut perf_attr: [Byte; 128] = [0_u8; 128];
+        bpf_prog_put_u32_le(&mut perf_attr[..], 0, pmu_type as UInt32);
+        bpf_prog_put_u32_le(&mut perf_attr[..], 4, PERF_ATTR_SIZE_VER5);
+        bpf_prog_put_u64_le(&mut perf_attr[..], 8, config);
+        bpf_prog_put_u64_le(&mut perf_attr[..], 16, 1_u64);
+        bpf_prog_put_u64_le(&mut perf_attr[..], 56, ((&mut sym_buf[..]).as_mut_ptr() as Int) as UInt64);
+        bpf_prog_put_u64_le(&mut perf_attr[..], 64, 0_u64);
+
+        let perf_fd = unsafe {
+            syscall_raw(
+                SYS_PERF_EVENT_OPEN,
+                (&mut perf_attr[..]).as_mut_ptr() as Int,
+                -1, 0, -1, PERF_FLAG_FD_CLOEXEC, 0,
+            )
+        };
+        if perf_fd < 0 {
+            return Result.Err(bpf_prog_errno(perf_fd));
+        }
+        return bpf_prog_attach_perf_fd(program, perf_fd, AttachType.PerfEvent);
+    }
 }
