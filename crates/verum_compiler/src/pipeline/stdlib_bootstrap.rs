@@ -423,24 +423,6 @@ impl<'s> CompilationPipeline<'s> {
             eprintln!("  Registered {} modules in ModuleRegistry", registry_count);
         }
 
-        // ====================================================================
-        // STEP 3: Global type registration (ALL modules)
-        // ====================================================================
-        if config.verbose {
-            eprintln!("Phase 2: Registering types globally across all modules...");
-        }
-
-        // Create TypeChecker with minimal context for stdlib compilation
-        // (types are registered dynamically as stdlib .vr files are parsed)
-        phase.next("Stdlib type registration");
-        let mut type_checker = verum_types::infer::TypeChecker::with_minimal_context();
-        type_checker.register_primitives();
-
-        // Set module registry on type checker so cross-module imports can be resolved
-        let registry = self.session.module_registry();
-        type_checker.set_module_registry(registry.clone());
-
-        self.register_stdlib_types_globally(&all_parsed_modules, &mut type_checker, &config)?;
         phase.next("Stdlib declaration preparation");
 
         // ====================================================================
@@ -742,10 +724,31 @@ one module and therefore never seeded",
             &all_parsed_modules, &config, &target,
         )?;
 
+        // Pre-build one incremental nominal catalog, one read-only source type
+        // resolver, and one export-resolution memo table across all Step-4
+        // modules. Each module is validated and indexed once instead of
+        // O(M²) across the ~590-module bootstrap loop.
+        let mut nominal_catalog =
+            verum_vbc::codegen::BootstrapNominalCatalog::<Arc<verum_vbc::VbcModule>>::new();
+        for iface in &declaration_interfaces {
+            nominal_catalog
+                .add_module_with_has_bytecode(Arc::new(iface.clone()), !iface.bytecode.is_empty())
+                .map_err(|error| anyhow::anyhow!("indexing declaration interface: {error}"))?;
+        }
+        let source_resolver = verum_types::TypeChecker::new();
+        let export_cache: std::cell::RefCell<
+            std::collections::HashMap<String, Option<Text>>,
+        > = std::cell::RefCell::new(std::collections::HashMap::new());
+
         phase.next("Stdlib body compilation");
         let report_all = std::env::var("VERUM_BAKE_REPORT_ALL")
             .is_ok_and(|value| matches!(value.as_str(), "1" | "true" | "yes"));
         let mut body_failures: Vec<String> = Vec::new();
+        // Move the global function registry into an `Arc` for O(1) COW sharing
+        // across every Step-4 module; `Arc::make_mut` mutates in place once
+        // each module's codegen drops, avoiding 590x 80K clones and drops.
+        let mut shared_fn_registry =
+            Arc::new(std::mem::take(&mut self.global_function_registry));
         for (module_name, ast_modules_with_paths) in &all_parsed_modules {
             let module_start = std::time::Instant::now();
             let mounted_module = StdlibModule {
@@ -767,13 +770,18 @@ one module and therefore never seeded",
             let ast_modules: Vec<_> = ast_modules_with_paths.iter()
                 .map(|file| (file.owner.as_str(), &file.ast)).collect();
 
-            let (vbc_module, funcs, unavailable) = match self.compile_core_module_from_ast(
-                module,
-                ast_modules.as_slice(),
-                &config,
-                &target,
-                &declaration_interfaces,
-            ) {
+            Arc::make_mut(&mut shared_fn_registry).prepare_shared_base();
+            let (vbc_module, funcs, unavailable) =
+                match self.compile_core_module_from_ast_with_catalog(
+                    module,
+                    ast_modules.as_slice(),
+                    &config,
+                    &target,
+                    &nominal_catalog,
+                    &source_resolver,
+                    &export_cache,
+                    &mut shared_fn_registry,
+                ) {
                 Ok(compiled) => compiled,
                 Err(error) if report_all => {
                     let message = format!("{error}");
@@ -781,7 +789,11 @@ one module and therefore never seeded",
                     body_failures.push(message);
                     continue;
                 }
-                Err(error) => return Err(error),
+                Err(error) => {
+                    self.global_function_registry = Arc::try_unwrap(shared_fn_registry)
+                        .unwrap_or_else(|arc| (*arc).clone());
+                    return Err(error);
+                }
             };
             functions_compiled += funcs;
             unavailable_operations.extend(unavailable);
@@ -816,9 +828,24 @@ one module and therefore never seeded",
             let duration = module_start.elapsed();
             module_times.insert(module.name.clone(), duration);
             self.session.record_module_metrics(&module.name, duration, funcs);
+            // Share one `Arc<VbcModule>` between the nominal catalog and
+            // `compiled_stdlib_modules` — zero deep clones of compiled modules.
+            let vbc_arc = Arc::new(vbc_module);
+            nominal_catalog
+                .add_module(Arc::clone(&vbc_arc))
+                .map_err(|error| anyhow::anyhow!("{}: indexing nominal catalog: {error}", module.name))?;
             self.compiled_stdlib_modules
-                .insert(module.name.clone(), vbc_module);
+                .insert(module.name.clone(), vbc_arc);
         }
+        self.global_function_registry = Arc::try_unwrap(shared_fn_registry)
+            .unwrap_or_else(|arc| (*arc).clone());
+        // Release Step-1..4 working structures before archive compaction & write
+        // so peak RSS drops sharply before zstd page compression starts.
+        drop(nominal_catalog);
+        drop(declaration_interfaces);
+        drop(all_parsed_modules);
+        drop(export_cache);
+        drop(source_resolver);
         if !body_failures.is_empty() {
             anyhow::bail!(
                 "stdlib body compilation failed in {} module(s):\n{}",
@@ -1444,31 +1471,44 @@ one module and therefore never seeded",
         Ok(vec![interface])
     }
 
-    fn import_core_nominal_dependencies(
+    fn import_core_nominal_dependencies<M: std::borrow::Borrow<verum_vbc::VbcModule>>(
         &self,
         codegen: &mut VbcCodegen,
         sources: &[(&str, &verum_ast::Module)],
-        available: &[&verum_vbc::VbcModule],
+        catalog: &verum_vbc::codegen::BootstrapNominalCatalog<M>,
+        source_resolver: &verum_types::TypeChecker,
+        export_cache: &std::cell::RefCell<std::collections::HashMap<String, Option<Text>>>,
     ) -> Result<()> {
         // Source exports, including re-export aliases, choose the declaring
         // descriptor. Archive bundle names are not namespace authority.
         let source_registry = self.session.module_registry();
         let source_registry = source_registry.read();
-        let source_resolver = verum_types::TypeChecker::new();
-        codegen.import_owned_bootstrap_nominal_dependencies_with_resolver(
-            sources, available, |written| {
-                let (owner, name) = written.rsplit_once('.')?;
-                let (declaration, declared_owner) = source_resolver.resolve_public_source_type(
-                    owner, name, &source_registry,
-                )?;
-                let source = source_registry.get_by_path_aliased(&declared_owner)?;
-                let owner = VbcCodegen::resolve_full_module_path(&source.ast, &declared_owner)
-                    .unwrap_or_else(|| declared_owner.to_string());
-                Some(Text::from(verum_vbc::module::qualify_module_name(
-                    &owner, declaration.name.name.as_str(),
-                )))
-            },
-        ).map_err(|error| anyhow::anyhow!("importing nominal dependencies: {error}"))?;
+        codegen
+            .import_owned_bootstrap_nominal_dependencies_with_catalog(sources, catalog, |written| {
+                if let Some(cached) = export_cache.borrow().get(written) {
+                    return cached.clone();
+                }
+                let resolved = (|| {
+                    let (owner, name) = written.rsplit_once('.')?;
+                    let (declaration, declared_owner) = source_resolver.resolve_public_source_type(
+                        owner,
+                        name,
+                        &source_registry,
+                    )?;
+                    let source = source_registry.get_by_path_aliased(&declared_owner)?;
+                    let owner = VbcCodegen::resolve_full_module_path(&source.ast, &declared_owner)
+                        .unwrap_or_else(|| declared_owner.to_string());
+                    Some(Text::from(verum_vbc::module::qualify_module_name(
+                        &owner,
+                        declaration.name.name.as_str(),
+                    )))
+                })();
+                export_cache
+                    .borrow_mut()
+                    .insert(written.to_owned(), resolved.clone());
+                resolved
+            })
+            .map_err(|error| anyhow::anyhow!("importing nominal dependencies: {error}"))?;
         Ok(())
     }
 
@@ -1577,327 +1617,6 @@ one module and therefore never seeded",
                 stubs_registered
             );
         }
-        Ok(())
-    }
-
-    fn register_stdlib_types_globally(
-        &mut self,
-        all_modules: &[(String, Vec<OwnedSourceFile>)],
-        type_checker: &mut verum_types::infer::TypeChecker,
-        config: &CoreConfig,
-    ) -> Result<()> {
-        // The SESSION's target config, not the host's.
-        //
-        // `TargetConfig::host()` fills `debug_assertions` from
-        // `cfg!(debug_assertions)` — the build profile of the PRECOMPILER
-        // BINARY, which is built `--release`, so the field is false. The
-        // bake then evaluates `@cfg(debug)` as false and `@cfg(not(debug))`
-        // as true, and ships the empty arm of every debug-assertion pair in
-        // `core/base/panic.vr`. Measured: `debug_assert_eq(1, 2, "D")` is a
-        // no-op in every program, from an archive baked by a compiler whose
-        // own evaluator says `debug_assertions` is true (T0758).
-        //
-        // The platform half of `host()` is correct — it reads
-        // `std::env::consts::OS` — which is why `temp_dir`'s `@cfg(unix)`
-        // arm wins over its `@cfg(target_os = "windows")` arm and the defect
-        // stayed invisible: only the build-profile field is wrong, and only
-        // one family of predicates reads it.
-        //
-        // `Session::build_target_config` resolves the same platform facts
-        // plus the manifest's `debug_assertions` override and
-        // `optimization_level`, so it is right on both halves. It is also
-        // what every user compile already uses — AGENTS.md's rule that a
-        // per-target decision must read the TARGET, never the host, applies
-        // here with an extra edge: this host gate leaks the compiler's own
-        // build profile into the shipped standard library.
-        let target = self.session.cfg_evaluator().config().clone();
-
-        // Pass 0: Process imports with aliases
-        if config.verbose {
-            eprintln!("  Pass 0: Processing import aliases from all modules...");
-        }
-        for (_module_name, ast_modules) in all_modules {
-            for OwnedSourceFile { ast: ast_module, .. } in ast_modules {
-                for item in &ast_module.items {
-                    if let verum_ast::ItemKind::Mount(import_decl) = &item.kind {
-                        type_checker.process_import_aliases(import_decl);
-                    }
-                }
-            }
-        }
-
-        // Pass 0.5: Process full imports using the ModuleRegistry
-        // This resolves `mount .stream.*` and `mount .protocols.*` etc. so that
-        // types from sub-modules are available during type-checking. Each module's
-        // imports are resolved with the correct current_module_path so that relative
-        // imports (leading dot) resolve to the right absolute module paths.
-        if config.verbose {
-            eprintln!("  Pass 0.5: Processing cross-module imports...");
-        }
-        {
-            let registry = self.session.module_registry();
-            for (module_name, ast_modules) in all_modules {
-                // For each file in the module, compute the correct current_module_path
-                for OwnedSourceFile { owner: source_owner, ast: ast_module, .. } in ast_modules {
-                    let current_module_path = source_owner.clone();
-
-                    for item in &ast_module.items {
-                        if let verum_ast::ItemKind::Mount(import_decl) = &item.kind {
-                            // Process the full import (not just aliases) to bring
-                            // cross-module types into scope for this module
-                            // Third sibling of the argument-position guard
-                            // (T0981). `&registry.read()` holds the reader
-                            // for the whole call, and `process_import`'s
-                            // lazy-load branch takes a WRITE lock on the same
-                            // registry — a self-deadlock, not a slow pass.
-                            //
-                            // On THIS path that would read as "the bake is
-                            // just long", which is the costliest possible
-                            // disguise: the bake is expected to take tens of
-                            // minutes, so nobody would sample it.
-                            //
-                            // Cloned per mount, like the two siblings, so a
-                            // module registered by an earlier mount stays
-                            // visible to a later one.
-                            let registry_snapshot = registry.read().clone();
-                            if let Err(e) = type_checker.process_import(
-                                import_decl,
-                                &current_module_path,
-                                &registry_snapshot,
-                            ) {
-                                debug!("Stdlib import warning in {}: {:?}", current_module_path, e);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Pass 1: Register ALL type NAMES
-        if config.verbose {
-            eprintln!("  Pass 1: Registering type names from all modules...");
-        }
-        for (module_name, ast_modules) in all_modules {
-            for OwnedSourceFile { ast: ast_module, .. } in ast_modules {
-                for item in &ast_module.items {
-                    if let verum_ast::ItemKind::Type(type_decl) = &item.kind {
-                        type_checker.register_type_name_only(type_decl);
-                    }
-                }
-            }
-            if config.verbose {
-                eprintln!("    {} type names registered", module_name);
-            }
-        }
-
-        // Pass 2: Register ALL type BODIES
-        if config.verbose {
-            eprintln!("  Pass 2: Registering type bodies from all modules...");
-        }
-        for (module_name, ast_modules) in all_modules {
-            for OwnedSourceFile { owner: source_owner, ast: ast_module, .. } in ast_modules {
-                // Architectural: set the checker's current module so that
-                // `define_type_in_current_module` can publish each type
-                // under its fully-qualified key (`{module}.{name}`). Without
-                // this the qualified-name layer stays empty and same-named
-                // stdlib types (e.g. `RecvError` in broadcast/channel/quic)
-                // silently collide on the flat lookup table.
-                let per_file_module_path = source_owner.clone();
-                type_checker.set_current_module_path(per_file_module_path);
-
-                // ALIAS-VS-MARKER scope (#41): the declaring file's local
-                // visibility gates `type X is Name;` alias-vs-marker.
-                type_checker.set_alias_scope_from_items(&ast_module.items);
-                for item in &ast_module.items {
-                    if let verum_ast::ItemKind::Type(type_decl) = &item.kind {
-                        if let Err(e) = type_checker.register_type_declaration(type_decl) {
-                            let warning = verum_diagnostics::DiagnosticBuilder::warning()
-                                .code("W0910")
-                                .message(format!(
-                                    "Type registration warning in {}: {}",
-                                    module_name, e
-                                ))
-                                .build();
-                            self.stdlib_warnings.push(warning);
-                        }
-                    }
-                }
-            }
-        }
-
-        // Pass 3: Register ALL function signatures
-        if config.verbose {
-            eprintln!("  Pass 3: Registering function signatures from all modules...");
-        }
-        for (module_name, ast_modules) in all_modules {
-            for OwnedSourceFile { owner: source_owner, ast: ast_module, .. } in ast_modules {
-                // Module-scoped resolution: free fn signatures reference types
-                // (`Result<_, RecvError>`) that may collide across modules, so
-                // anchor each file to its qualified module path before
-                // registration.
-                let per_file_module_path = source_owner.clone();
-                type_checker.set_current_module_path(per_file_module_path);
-
-                for item in &ast_module.items {
-                    if let verum_ast::ItemKind::Function(func) = &item.kind {
-                        if let Err(e) = type_checker.register_function_signature(func) {
-                            let warning = verum_diagnostics::DiagnosticBuilder::warning()
-                                .code("W0911")
-                                .message(format!(
-                                    "Function signature warning in {}: {}",
-                                    module_name, e
-                                ))
-                                .build();
-                            self.stdlib_warnings.push(warning);
-                        }
-                    }
-                }
-            }
-        }
-
-        // Pass 4: Register ALL protocols
-        if config.verbose {
-            eprintln!("  Pass 4: Registering protocols from all modules...");
-        }
-        for (module_name, ast_modules) in all_modules {
-            for OwnedSourceFile { owner: source_owner, ast: ast_module, .. } in ast_modules {
-                // Module-scoped resolution for protocol method signatures.
-                let per_file_module_path = source_owner.clone();
-                type_checker.set_current_module_path(per_file_module_path);
-
-                for item in &ast_module.items {
-                    if let verum_ast::ItemKind::Protocol(protocol_decl) = &item.kind {
-                        if let Err(e) = type_checker.register_protocol(protocol_decl) {
-                            let warning = verum_diagnostics::DiagnosticBuilder::warning()
-                                .code("W0912")
-                                .message(format!(
-                                    "Protocol registration warning in {}: {}",
-                                    module_name, e
-                                ))
-                                .build();
-                            self.stdlib_warnings.push(warning);
-                        }
-                    }
-                }
-            }
-        }
-
-        // Pass 5: Register ALL impl blocks
-        if config.verbose {
-            eprintln!("  Pass 5: Registering impl blocks from all modules...");
-        }
-        for (module_name, ast_modules) in all_modules {
-            for OwnedSourceFile { owner: source_owner, ast: ast_module, .. } in ast_modules {
-                // Architectural: set the current module path so that type
-                // references inside impl-block signatures (e.g. `RecvError` in
-                // `Stream for BroadcastReceiver`) resolve against the
-                // qualified-name layer first — avoiding collisions between
-                // same-named types in different stdlib modules.
-                let per_file_module_path = source_owner.clone();
-                type_checker.set_current_module_path(per_file_module_path);
-
-                for item in &ast_module.items {
-                    if let verum_ast::ItemKind::Impl(impl_decl) = &item.kind {
-                        if let Err(e) = type_checker.register_impl_block(impl_decl) {
-                            let warning = verum_diagnostics::DiagnosticBuilder::warning()
-                                .code("W0913")
-                                .message(format!(
-                                    "Impl block registration warning in {}: {}",
-                                    module_name, e
-                                ))
-                                .build();
-                            self.stdlib_warnings.push(warning);
-                        }
-                    }
-                }
-            }
-        }
-
-        // Pass 5.5a: Protocol-based discovery of coercion-friendly types.
-        // Walks loaded AST modules looking for `implement <Coercion> for
-        // X` blocks (where Coercion ∈ {IntCoercible, TensorLike,
-        // Indexable, RangeLike} from core/base/coercion.vr) and registers
-        // each target type with the unifier. Stdlib types that already
-        // declare these implement-blocks are picked up here — zero
-        // architectural violation for those.
-        let mut all_ast_modules: Vec<&verum_ast::Module> = Vec::new();
-        for (_, ast_modules) in all_modules {
-            for OwnedSourceFile { ast: ast_module, .. } in ast_modules {
-                all_ast_modules.push(ast_module);
-            }
-        }
-        // Pass 5.5: stdlib coercion-protocol discovery.
-        // Walks every loaded `.vr` module's AST for
-        // `implement <Marker> for X {}` blocks (six markers in
-        // `core/base/coercion.vr`: IntCoercible / TensorLike /
-        // Indexable / RangeLike / BytewiseFfi / SizedNumeric)
-        // and registers the target type with the unifier's
-        // matching coercion registry.  Sole registration path —
-        // the previous hardcoded-fallback `register_stdlib_coercions`
-        // was deleted at #101 step 4 close-out once every retrofit
-        // landed; the architectural rule in
-        // `verum_types/src/AGENTS.md` ("NEVER hardcode stdlib/core
-        // type knowledge in the compiler") is now structurally
-        // enforced — there is no hardcoded list left to drift.
-        let registered_via_protocol =
-            crate::stdlib_coercion_registry::scan_protocol_implementations(
-                type_checker.unifier_mut(),
-                all_ast_modules.iter().copied(),
-            );
-        if registered_via_protocol > 0 {
-            debug!(
-                "[coercion-registry] discovered {} stdlib-coercion impl blocks via protocol scan",
-                registered_via_protocol
-            );
-        }
-
-        // Pass 6: Validate imports
-        // Now that all types, functions, and protocols are registered,
-        // validate that all imports reference items that actually exist.
-        if config.verbose {
-            eprintln!("  Pass 6: Validating imports...");
-        }
-
-        let exports: Vec<_> = all_modules
-            .iter()
-            .flat_map(|(_, files)| {
-                files
-                    .iter()
-                    .map(|file| (file.owner.as_str(), file.path.as_path(), &file.ast))
-            })
-            .collect();
-        let sources: Vec<_> = exports
-            .iter()
-            .map(|(owner, _, ast)| (*owner, *ast))
-            .collect();
-        let export_index = crate::core_compiler::build_owned_export_index(&exports);
-        let import_errors =
-            crate::core_compiler::validate_owned_imports(&sources, &export_index, &target);
-
-        for (module_path, item_name, similar, span) in import_errors {
-            let message = if similar.is_empty() {
-                format!(
-                    "cannot find `{}` in module `{}` (byte {}-{})",
-                    item_name, module_path, span.start, span.end
-                )
-            } else {
-                format!(
-                    "cannot find `{}` in module `{}` (byte {}-{}). Did you mean: {}?",
-                    item_name, module_path, span.start, span.end, similar
-                )
-            };
-
-            let error = verum_diagnostics::DiagnosticBuilder::error()
-                .code("E0401")
-                .message(message)
-                .build();
-            self.stdlib_warnings.push(error);
-        }
-
-        if config.verbose {
-            eprintln!("  Global type registration complete.");
-        }
-
         Ok(())
     }
 
@@ -2043,6 +1762,7 @@ one module and therefore never seeded",
         Ok(())
     }
 
+    #[allow(dead_code)]
     fn compile_core_module_from_ast(
         &mut self,
         module: &StdlibModule,
@@ -2050,6 +1770,51 @@ one module and therefore never seeded",
         config: &CoreConfig,
         target: &verum_ast::cfg::TargetConfig,
         declaration_interfaces: &[verum_vbc::VbcModule],
+    ) -> Result<(verum_vbc::VbcModule, usize, List<UnavailableOperation>)> {
+        let mut owned_catalog =
+            verum_vbc::codegen::BootstrapNominalCatalog::<Arc<verum_vbc::VbcModule>>::new();
+        let mut sorted: Vec<Arc<verum_vbc::VbcModule>> = self
+            .compiled_stdlib_modules
+            .values()
+            .cloned()
+            .collect();
+        sorted.extend(declaration_interfaces.iter().map(|m| Arc::new(m.clone())));
+        sorted.sort_by(|a, b| a.name.cmp(&b.name));
+        for m in sorted {
+            owned_catalog
+                .add_module(m)
+                .map_err(|error| anyhow::anyhow!("{}: {error}", module.name))?;
+        }
+        let source_resolver = verum_types::TypeChecker::new();
+        let export_cache = std::cell::RefCell::new(std::collections::HashMap::new());
+        let mut shared_fn_registry =
+            Arc::new(std::mem::take(&mut self.global_function_registry));
+        Arc::make_mut(&mut shared_fn_registry).prepare_shared_base();
+        let result = self.compile_core_module_from_ast_with_catalog(
+            module,
+            ast_modules,
+            config,
+            target,
+            &owned_catalog,
+            &source_resolver,
+            &export_cache,
+            &mut shared_fn_registry,
+        );
+        self.global_function_registry = Arc::try_unwrap(shared_fn_registry)
+            .unwrap_or_else(|arc| (*arc).clone());
+        result
+    }
+
+    fn compile_core_module_from_ast_with_catalog<M: std::borrow::Borrow<verum_vbc::VbcModule>>(
+        &mut self,
+        module: &StdlibModule,
+        ast_modules: &[(&str, &verum_ast::Module)],
+        config: &CoreConfig,
+        target: &verum_ast::cfg::TargetConfig,
+        nominal_catalog: &verum_vbc::codegen::BootstrapNominalCatalog<M>,
+        source_resolver: &verum_types::TypeChecker,
+        export_cache: &std::cell::RefCell<std::collections::HashMap<String, Option<Text>>>,
+        shared_fn_registry: &mut Arc<verum_vbc::codegen::FunctionRegistry>,
     ) -> Result<(verum_vbc::VbcModule, usize, List<UnavailableOperation>)> {
         use verum_vbc::codegen::CodegenConfig;
 
@@ -2068,8 +1833,9 @@ one module and therefore never seeded",
         codegen.set_foreign_interfaces(self.global_foreign_interfaces.clone());
         codegen.set_source_exports(self.global_source_exports.clone());
 
-        // Import functions and protocols from previously compiled modules
-        codegen.import_functions(&self.global_function_registry);
+        // Share already-indexed functions via O(1) COW base (no 80K clone/drop)
+        // and import protocols from previously compiled modules.
+        codegen.import_shared_function_registry(Arc::clone(shared_fn_registry));
         codegen.import_protocol_declarations(&self.global_protocol_registry);
         // D2b: seed this module's codegen with the field layouts of all
         // record types compiled in earlier (dependency-ordered) modules,
@@ -2120,14 +1886,14 @@ one module and therefore never seeded",
 
         // Pool-owned nominal signatures accompany the existing text/layout
         // registry. Import only this source unit's dependency closure.
-        let mut prior_modules: Vec<_> = self.compiled_stdlib_modules.values().collect();
-        // A declaration archive can contain many source owners, including
-        // dependencies of the unit whose name happens to match the archive.
-        // The importer excludes local declarations by their source identity.
-        prior_modules.extend(declaration_interfaces);
-        prior_modules.sort_by(|a, b| a.name.cmp(&b.name));
-        self.import_core_nominal_dependencies(&mut codegen, ast_modules, &prior_modules)
-            .map_err(|error| anyhow::anyhow!("{}: {error}", module.name))?;
+        self.import_core_nominal_dependencies(
+            &mut codegen,
+            ast_modules,
+            nominal_catalog,
+            source_resolver,
+            export_cache,
+        )
+        .map_err(|error| anyhow::anyhow!("{}: {error}", module.name))?;
 
         // Three-pass compilation within the module (cross-file two-phase collection)
         // ONE collector, the same one a user compile uses (T0692).
@@ -2295,37 +2061,29 @@ one module and therefore never seeded",
         // 1-4); the per-stage `pre_register_*` helpers below assign
         // `id = BASE - <stub_index>` from the same constants.
         let is_in_stub_range = |id: u32| -> bool { verum_vbc::stub_ranges::is_stub_id(id) };
-        // The view has already applied source-owner aliases. Clone metadata
-        // only when this publication accepts it; most imports already exist.
-        let new_functions = codegen.export_function_view();
-        for (name, info) in new_functions {
-            // An importing module may have created local alias entries or
-            // specialized a forward declaration in its own type pool. Only an
-            // actual definition may be published or replace an existing forward;
-            // publishing any stub or synthetic nominal constructor leaks local
-            // type IDs or strips the constructor's nominal return_type before
-            // downstream consumers register their own local constructor.
-            if is_in_stub_range(info.id.0)
-                || info.id == verum_vbc::module::FunctionId(u32::MAX / 2)
-            {
-                continue;
+        // Extract only this module's locally defined/updated functions + canonical
+        // source-owner aliases, omitting unmodified entries inherited from the
+        // shared COW base registry.
+        let pending_function_exports: Vec<(String, verum_vbc::codegen::FunctionInfo)> = {
+            let new_functions = codegen.export_local_function_view();
+            let mut out = Vec::with_capacity(new_functions.len());
+            for (name, info) in new_functions {
+                if is_in_stub_range(info.id.0)
+                    || info.id == verum_vbc::module::FunctionId(u32::MAX / 2)
+                {
+                    continue;
+                }
+                let existing = shared_fn_registry.get(name.as_str());
+                let should_publish = match existing {
+                    None => true,
+                    Some(prev) => is_in_stub_range(prev.id.0),
+                };
+                if should_publish {
+                    out.push((name.into_string(), sanitize_global_function_info(info)));
+                }
             }
-            let is_stub = matches!(
-                self.global_function_registry.get(name.as_str()),
-                Some(existing) if is_in_stub_range(existing.id.0)
-            );
-            // Consumer-pool signatures come from the interface importer, never
-            // this compilation unit's numeric TypeIds. Strip producer-pool
-            // nominal TypeRefs before publishing into the shared registry.
-            if is_stub {
-                self.global_function_registry
-                    .insert(name.into_string(), sanitize_global_function_info(info));
-            } else {
-                self.global_function_registry
-                    .entry(name.into_string())
-                    .or_insert_with(|| sanitize_global_function_info(info));
-            }
-        }
+            out
+        };
 
         let new_protocols = codegen.export_protocols();
         for (name, info) in new_protocols {
@@ -2374,6 +2132,23 @@ one module and therefore never seeded",
         }
 
         let unavailable = std::mem::take(&mut codegen.ctx_mut().unavailable_operations);
+        // Drop `codegen` BEFORE updating `shared_fn_registry` so its `Arc`
+        // refcount drops back to 1 and `Arc::make_mut` mutates in place!
+        drop(codegen);
+        if !pending_function_exports.is_empty() {
+            let global_registry = Arc::make_mut(shared_fn_registry);
+            for (name, info) in pending_function_exports {
+                let is_stub = matches!(
+                    global_registry.get(name.as_str()),
+                    Some(existing) if is_in_stub_range(existing.id.0)
+                );
+                if is_stub {
+                    global_registry.insert(name, info);
+                } else {
+                    global_registry.insert_if_absent(name, || info);
+                }
+            }
+        }
         Ok((merged_vbc, total_func_count, unavailable))
     }
 
@@ -2423,7 +2198,7 @@ one module and therefore never seeded",
                     }).collect::<Result<Vec<_>>>()?
                 };
 
-                builder.add_module(name, module, &deps).map_err(|e| {
+                builder.add_module(name, module.as_ref(), &deps).map_err(|e| {
                     anyhow::anyhow!("Failed to add module {} to archive: {}", name, e)
                 })?;
             }

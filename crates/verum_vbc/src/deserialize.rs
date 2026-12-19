@@ -1033,7 +1033,7 @@ impl<'a> Deserializer<'a> {
      }
      for _ in 0..count {
          let source = self.parse_source_implementation()?;
-         if !matches!(source.declaration().map_err(|error| VbcError::Deserialization(error.to_string()))?.kind, verum_ast::decl::ImplKind::Inherent(_)) {
+         if !matches!(source.declaration_ref().map_err(|error| VbcError::Deserialization(error.to_string()))?.kind, verum_ast::decl::ImplKind::Inherent(_)) {
              return Err(VbcError::Deserialization("inherent carrier contains a protocol implementation".into()));
          }
          source_inherent_implementations.push(source);

@@ -447,6 +447,10 @@ pub struct VbcArchive {
     pub index: Vec<ModuleEntry>,
     /// Serialized module data (in archive order)
     pub module_data: Vec<Vec<u8>>,
+    /// Per-archive cache of verified compact base frames and patch pages.
+    #[cfg(feature = "compression")]
+    #[serde(skip)]
+    compact_cache: compact::PageCache,
 }
 
 impl VbcArchive {
@@ -456,6 +460,8 @@ impl VbcArchive {
             header: ArchiveHeader::new(),
             index: Vec::new(),
             module_data: Vec::new(),
+            #[cfg(feature = "compression")]
+            compact_cache: compact::PageCache::default(),
         }
     }
 
@@ -465,6 +471,8 @@ impl VbcArchive {
             header: ArchiveHeader::stdlib(),
             index: Vec::new(),
             module_data: Vec::new(),
+            #[cfg(feature = "compression")]
+            compact_cache: compact::PageCache::default(),
         }
     }
 
@@ -562,6 +570,7 @@ impl VbcArchive {
         }
         #[cfg(feature = "compression")]
         if let Some(frames) = compact::pack(self)? {
+            self.compact_cache.clear();
             self.module_data = frames.into_iter().map(Into::into).collect();
             self.header.version_minor = ARCHIVE_VERSION_MINOR;
             self.header.flags.insert(ArchiveFlags::SHARED_BASE);
@@ -1134,6 +1143,8 @@ pub fn read_archive<R: Read + Seek>(mut reader: R) -> io::Result<VbcArchive> {
         header,
         index,
         module_data,
+        #[cfg(feature = "compression")]
+        compact_cache: compact::PageCache::default(),
     })
 }
 

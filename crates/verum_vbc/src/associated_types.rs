@@ -17,7 +17,7 @@ pub(crate) trait DeclarationLookup {
     fn implementation<'a>(&'a self, _owner: TypeId, _row: usize, source: &'a AssociatedImplementationSource)
         -> Result<Cow<'a, ImplDecl>, Text>
     {
-        source.declaration().map(Cow::Owned)
+        source.declaration_ref().map(Cow::Borrowed)
     }
     /// A target in the implementation's own source scope. An ambiguous mount stays absent.
     fn closed_nominal(&self, owner: &str, path: &str) -> Option<TypeId>;

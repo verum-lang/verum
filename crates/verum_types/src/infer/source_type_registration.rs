@@ -80,6 +80,73 @@ pub(super) struct DeferredForwardGlueTransfer {
 }
 
 #[derive(Debug, Default)]
+pub(super) struct DeclaringTypeCache {
+    registry_gen: (usize, u64),
+    local_modules: Vec<(Text, Shared<verum_ast::Module>)>,
+    entries: std::collections::HashMap<
+        (Text, Text),
+        Option<(super::source_declarations::SourceTypeDeclaration, Text)>,
+    >,
+}
+
+impl DeclaringTypeCache {
+    pub(super) fn matches_state(
+        &self,
+        registry_gen: (usize, u64),
+        local: &[(Text, Shared<verum_ast::Module>)],
+    ) -> bool {
+        self.registry_gen == registry_gen
+            && self.local_modules.len() == local.len()
+            && self
+                .local_modules
+                .iter()
+                .zip(local.iter())
+                .all(|((o1, m1), (o2, m2))| {
+                    o1 == o2
+                        && std::ptr::eq(&**m1, &**m2)
+                        && m1.items.len() == m2.items.len()
+                })
+    }
+
+    pub(super) fn reset(
+        &mut self,
+        registry_gen: (usize, u64),
+        local: &[(Text, Shared<verum_ast::Module>)],
+    ) {
+        self.entries.clear();
+        self.registry_gen = registry_gen;
+        self.local_modules.clear();
+        self.local_modules.extend(local.iter().cloned());
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+        self.registry_gen = (0, 0);
+        self.local_modules.clear();
+    }
+
+    pub(super) fn get(
+        &self,
+        module: &Text,
+        name: &str,
+    ) -> Option<&Option<(super::source_declarations::SourceTypeDeclaration, Text)>> {
+        // Avoid allocating a second key when looking up via (module, name).
+        // `entries` is small per-module (tens of entries), and exact lookup
+        // only constructs a Text key on miss/insert or via key pair.
+        self.entries.get(&(module.clone(), Text::from(name)))
+    }
+
+    pub(super) fn insert(
+        &mut self,
+        module: Text,
+        name: Text,
+        value: Option<(super::source_declarations::SourceTypeDeclaration, Text)>,
+    ) {
+        self.entries.insert((module, name), value);
+    }
+}
+
+#[derive(Debug, Default)]
 pub(crate) struct SourceTypeRegistration {
     /// Selected unary call sites whose result may still be constrained by context.
     pub(super) pending_scalar_calls: List<verum_ast::Span>,
@@ -207,8 +274,11 @@ pub(crate) struct SourceTypeRegistration {
     pub type_equalities: List<crate::context::TypeEquality>,
     /// Qualified constructor values staged with the declaration transaction.
     pub constructor_values: Map<Text, crate::context::TypeScheme>,
+    /// Memoized lexical source type lookups for the active immutable registry
+    /// snapshot (bypassed whenever read observations or inline modules are active).
+    pub(super) declaring_type_cache: std::cell::RefCell<DeclaringTypeCache>,
     completed: Map<Text, AcceptedSourceType>,
-    pub pending: Map<Text, TypeDecl>,
+    pub(super) pending: Map<Text, super::source_declarations::SourceTypeDeclaration>,
     /// Exact nominal back-edges permitted by the active payload traversal.
     pub(super) forward_payloads: Map<Text, super::source_declarations::SourceTypeDeclaration>,
     /// Completed alias bodies usable by this transaction's own proof queries.
@@ -226,7 +296,7 @@ pub(crate) struct SourceTypeRegistration {
 
 #[derive(Debug)]
 struct AcceptedSourceType {
-    declaration: TypeDecl,
+    declaration: super::source_declarations::SourceTypeDeclaration,
     /// The actual file used when this type was prepared. Its imports remain
     /// available when a later pass checks the item outside the lexical frame.
     lexical_source: Option<Shared<verum_ast::Module>>,
@@ -253,11 +323,23 @@ impl SourceTypeRegistration {
     }
 
     pub(super) fn declaration(&self, key: &Text) -> Option<&TypeDecl> {
-        self.pending.get(key).or_else(|| self.completed_declaration(key))
+        self.pending
+            .get(key)
+            .map(|decl| &**decl)
+            .or_else(|| self.completed_declaration(key))
+    }
+
+    pub(super) fn declaration_matches(&self, key: &Text, declaration: &TypeDecl) -> Option<bool> {
+        if let Some(pending) = self.pending.get(key) {
+            return Some(pending.matches(declaration));
+        }
+        self.completed
+            .get(key)
+            .map(|accepted| accepted.declaration.matches(declaration))
     }
 
     pub(super) fn completed_declaration(&self, key: &Text) -> Option<&TypeDecl> {
-        self.completed.get(key).map(|accepted| &accepted.declaration)
+        self.completed.get(key).map(|accepted| &*accepted.declaration)
     }
 
     pub(super) fn is_completed(&self, key: &Text) -> bool {
@@ -268,7 +350,7 @@ impl SourceTypeRegistration {
         &self, key: &Text, declaration: &TypeDecl,
     ) -> Option<Shared<verum_ast::Module>> {
         let accepted = self.completed.get(key)?;
-        if accepted.declaration != *declaration {
+        if !accepted.declaration.matches(declaration) {
             return None;
         }
         accepted.lexical_source.clone()
@@ -356,25 +438,26 @@ impl super::TypeChecker {
     /// succeeds; a later field or dependency error rolls its namespace back.
     pub(super) fn with_source_type_registration<T>(
         &mut self,
-        declaration: &TypeDecl,
+        declaration: &(impl super::source_declarations::SourceTypeDeclarationRef + ?Sized),
         key: Text,
         register: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
+        let decl_ref = declaration.as_type_decl();
         if self
             .source_type_registration
             .pending
             .get(&key)
-            .is_some_and(|pending| pending != declaration)
+            .is_some_and(|pending| !pending.matches(decl_ref))
         {
             let message: Text =
                 format!("conflicting source declarations while loading {key}").into();
             self.source_type_registration.failure = Some(message.clone());
             return Err(TypeError::SourceRegistration {
                 message,
-                span: declaration.span,
+                span: decl_ref.span,
             });
         }
-        self.require_source_dependencies(&key, declaration.span)?;
+        self.require_source_dependencies(&key, decl_ref.span)?;
         let outermost = self.source_type_registration.depth == 0;
         if outermost {
             self.ctx.begin_type_definition_journal();
@@ -382,17 +465,17 @@ impl super::TypeChecker {
         }
         self.source_type_registration
             .pending
-            .insert(key.clone(), declaration.clone());
+            .insert(key.clone(), declaration.to_source_declaration());
         // Direct registration also publishes a local spelling. Keep the first
         // snapshot when a lazy load re-enters this same declaration.
-        for name in [key.clone(), declaration.name.name.clone()] {
+        for name in [key.clone(), decl_ref.name.name.clone()] {
             self.source_type_registration
                 .aliases
                 .entry(name.clone())
                 .or_insert_with(|| self.unifier.alias_binding(name.as_str()));
         }
         if matches!(
-            declaration.body,
+            decl_ref.body,
             verum_ast::TypeDeclBody::Protocol(_) | verum_ast::TypeDeclBody::Coinductive(_)
         ) {
             self.source_type_registration
@@ -407,10 +490,10 @@ impl super::TypeChecker {
         self.source_type_registration
             .variants
             .arities
-            .entry(declaration.name.name.clone())
+            .entry(decl_ref.name.name.clone())
             .or_insert_with(|| {
                 self.type_generics_count
-                    .get(&declaration.name.name)
+                    .get(&decl_ref.name.name)
                     .copied()
             });
         self.source_type_registration.depth += 1;
@@ -419,7 +502,7 @@ impl super::TypeChecker {
         // before this module reaches its ordinary two-pass registration.
         let register = |checker: &mut Self| {
             let owner = checker.current_module_path.clone();
-            let has_source = key == Self::source_type_declaration_key(&owner, &declaration.name.name)
+            let has_source = key == Self::source_type_declaration_key(&owner, &decl_ref.name.name)
                 && (checker.source_type_registration.local_declarations.iter()
                     .any(|(path, _)| path == &owner)
                     || checker.inline_modules.contains_key(&owner)
@@ -432,7 +515,7 @@ impl super::TypeChecker {
             }
         };
         let (result, dependencies) = if outermost {
-            let (result, reads) = self.observe_source_registration(declaration, &key, register);
+            let (result, reads) = self.observe_source_registration(decl_ref, &key, register);
             (result, Some(reads))
         } else {
             (register(self), None)
@@ -441,8 +524,8 @@ impl super::TypeChecker {
         if let Err(error) = &result {
             self.source_type_registration.failure = Some(error.to_string().into());
         } else if !outermost {
-            let (arity, alias) = self.completed_protocol_type_authority(&key, declaration);
-            self.source_type_registration.staged_heads.insert(key.clone(), (declaration.body.kind(), arity));
+            let (arity, alias) = self.completed_protocol_type_authority(&key, decl_ref);
+            self.source_type_registration.staged_heads.insert(key.clone(), (decl_ref.body.kind(), arity));
             if let Some(alias) = alias {
                 self.source_type_registration.staged_aliases.insert(key.clone(), alias);
             }
@@ -494,7 +577,7 @@ impl super::TypeChecker {
                     Ok(_) => Err(TypeError::SourceRegistration {
                         message: format!("source declaration load for {key} failed: {failure}")
                             .into(),
-                        span: declaration.span,
+                        span: decl_ref.span,
                     }),
                 };
             }

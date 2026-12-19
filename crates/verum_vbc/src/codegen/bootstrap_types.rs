@@ -6,7 +6,10 @@ use super::{
 };
 use crate::module::{FunctionDescriptor, FunctionId, VbcModule};
 use crate::types::{TypeDescriptor, TypeId, TypeKind, TypeRef};
-use std::collections::{BTreeMap, BTreeSet, HashMap, btree_map::Entry};
+use std::borrow::Borrow;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
 use verum_ast::{ItemKind, Visitor};
 use super::source_mounts::{visit_named_mounts, mount_path_parts};
 use verum_common::{Map, Set, Text};
@@ -283,6 +286,410 @@ impl Visitor for SourceNames<'_> {
     }
 }
 
+type TypeRank = (
+    bool,
+    u8,
+    bool,
+    bool,
+    (bool, usize, String),
+    bool,
+    bool,
+);
+
+type FnRank = (bool, bool, (bool, usize, String), bool);
+
+/// Pre-validated, incrementally updatable nominal and callable index over a
+/// set of bootstrap `VbcModule`s.
+///
+/// Building this catalog once before a multi-module bootstrap loop (and calling
+/// [`Self::add_module`] as each module finishes) eliminates repeated per-module
+/// validation, full-catalog ranking, method-owner indexing, `source_keys`
+/// remapping scans, and linear `bootstrap_function` scans — reducing bootstrap
+/// dependency import from quadratic O(M² · T) to linear O(M · T) while keeping
+/// identical descriptor selection and error semantics.
+#[derive(Debug)]
+pub struct BootstrapNominalCatalog<M = Arc<VbcModule>> {
+    modules: Vec<(M, bool)>,
+    authored_fn_ids: Vec<Set<u32>>,
+    owned_method_counts: Vec<Map<TypeId, (usize, bool)>>,
+    catalog: BTreeMap<String, (usize, usize, Option<TypeRank>)>,
+    functions: BTreeMap<String, (usize, usize, Option<FnRank>)>,
+    source_keys: Vec<HashMap<TypeId, String>>,
+    source_ids_by_key: Vec<HashMap<String, Vec<TypeId>>>,
+    bare: HashMap<String, Option<String>>,
+    structural_by_kind: HashMap<TypeKind, BTreeSet<String>>,
+    core_base_keys: BTreeSet<String>,
+    methods_by_owner: Vec<OnceLock<HashMap<String, Vec<usize>>>>,
+    methods_pending_builtin: Vec<AtomicBool>,
+    type_id_to_index: Vec<HashMap<TypeId, usize>>,
+    fn_id_to_index: Vec<HashMap<u32, usize>>,
+    fn_id_to_lookup_name: Vec<HashMap<u32, Option<String>>>,
+}
+
+impl<M> Default for BootstrapNominalCatalog<M> {
+    fn default() -> Self {
+        Self {
+            modules: Vec::new(),
+            authored_fn_ids: Vec::new(),
+            owned_method_counts: Vec::new(),
+            catalog: BTreeMap::new(),
+            functions: BTreeMap::new(),
+            source_keys: Vec::new(),
+            source_ids_by_key: Vec::new(),
+            bare: HashMap::new(),
+            structural_by_kind: HashMap::new(),
+            core_base_keys: BTreeSet::new(),
+            methods_by_owner: Vec::new(),
+            methods_pending_builtin: Vec::new(),
+            type_id_to_index: Vec::new(),
+            fn_id_to_index: Vec::new(),
+            fn_id_to_lookup_name: Vec::new(),
+        }
+    }
+}
+
+impl<M: Borrow<VbcModule>> BootstrapNominalCatalog<M> {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Validate and incrementally index `module` into this catalog.
+    pub fn add_module(&mut self, module: M) -> CodegenResult<()> {
+        let has_bytecode = !module.borrow().bytecode.is_empty();
+        self.add_module_with_has_bytecode(module, has_bytecode)
+    }
+
+    /// Validate and index `module` with an explicit `has_bytecode` flag (allows
+    /// callers to strip raw bytecode buffers from metadata-only copies without
+    /// changing rank tie-breaking).
+    pub fn add_module_with_has_bytecode(
+        &mut self,
+        module: M,
+        has_bytecode: bool,
+    ) -> CodegenResult<()> {
+        {
+            let m = module.borrow();
+            if let Err(message) = crate::declaration_bindings_codec::validate_module(m) {
+                return Err(CodegenError::new(
+                    super::CodegenErrorKind::InvalidSourceSignature(message.into_string()),
+                ));
+            }
+            for ty in &m.types {
+                if identity(m, ty).is_none() {
+                    return Err(CodegenError::internal("bootstrap type has no source name"));
+                }
+            }
+        }
+
+        let mi = self.modules.len();
+        let (fn_ids, methods, fn_id_to_index, fn_id_to_lookup_name) = {
+            let m = module.borrow();
+            let mut fn_ids = Set::with_capacity(m.functions.len());
+            let mut methods = Map::<TypeId, (usize, bool)>::new();
+            let mut id_to_index = HashMap::with_capacity(m.functions.len());
+            let mut id_to_name =
+                HashMap::with_capacity(m.functions.len() + m.external_function_names.len());
+            for &(source, name_id) in &m.external_function_names {
+                id_to_name
+                    .entry(source.0)
+                    .or_insert_with(|| m.strings.get(name_id).map(str::to_owned));
+            }
+            for (fi, function) in m.functions.iter().enumerate() {
+                if function.source_signature.is_some() {
+                    fn_ids.insert(function.id.0);
+                }
+                if let Some(parent) = function.parent_type {
+                    let entry = methods.entry(parent).or_insert((0, false));
+                    entry.0 += 1;
+                    entry.1 |= function.bytecode_length > 0;
+                }
+                id_to_index.entry(function.id.0).or_insert(fi);
+                id_to_name
+                    .entry(function.id.0)
+                    .or_insert_with(|| function_identity(m, function));
+            }
+            (fn_ids, methods, id_to_index, id_to_name)
+        };
+
+        self.modules.push((module, has_bytecode));
+        self.authored_fn_ids.push(fn_ids);
+        self.owned_method_counts.push(methods);
+        self.fn_id_to_index.push(fn_id_to_index);
+        self.fn_id_to_lookup_name.push(fn_id_to_lookup_name);
+        self.methods_by_owner.push(OnceLock::new());
+        self.methods_pending_builtin.push(AtomicBool::new(false));
+
+        let mut mod_source_keys = HashMap::<TypeId, String>::new();
+        let mut catalog_grew = false;
+
+        let type_count = self.modules[mi].0.borrow().types.len();
+        let mut mod_type_id_to_index = HashMap::<TypeId, usize>::with_capacity(type_count);
+        for ti in 0..type_count {
+            let (key, ty_id, is_canonical_scalar, new_structural_kind) = {
+                let m = self.modules[mi].0.borrow();
+                let ty = &m.types[ti];
+                let key = identity(m, ty).expect("validated above");
+                let is_canonical_scalar =
+                    ty.id.is_builtin() && declared_name(m, ty) == ty.id.well_known_name();
+                (key, ty.id, is_canonical_scalar, ty.structural_method_kind())
+            };
+            mod_type_id_to_index.entry(ty_id).or_insert(ti);
+            if !mod_source_keys.contains_key(&ty_id) || is_canonical_scalar {
+                mod_source_keys.insert(ty_id, key.clone());
+            }
+
+            if !self.catalog.contains_key(&key) {
+                catalog_grew = true;
+                let leaf = key.rsplit('.').next().unwrap().to_owned();
+                self.bare
+                    .entry(leaf)
+                    .and_modify(|value| *value = None)
+                    .or_insert(Some(key.clone()));
+                if key.starts_with("core.base.") {
+                    self.core_base_keys.insert(key.clone());
+                }
+                if let Some(kind) = new_structural_kind {
+                    self.structural_by_kind
+                        .entry(kind)
+                        .or_default()
+                        .insert(key.clone());
+                }
+                self.catalog.insert(key, (mi, ti, None));
+            } else {
+                let (old, old_type, cached) = {
+                    let entry = self.catalog.get(&key).unwrap();
+                    (entry.0, entry.1, entry.2.clone())
+                };
+                let best = cached.unwrap_or_else(|| {
+                    let old_mod = self.modules[old].0.borrow();
+                    self.type_rank(old, &old_mod.types[old_type], &key)
+                });
+                let candidate = {
+                    let cur_mod = self.modules[mi].0.borrow();
+                    self.type_rank(mi, &cur_mod.types[ti], &key)
+                };
+                if candidate > best {
+                    let old_structural_kind =
+                        self.modules[old].0.borrow().types[old_type].structural_method_kind();
+                    if old_structural_kind != new_structural_kind {
+                        if let Some(old_kind) = old_structural_kind
+                            && let Some(set) = self.structural_by_kind.get_mut(&old_kind)
+                        {
+                            set.remove(&key);
+                        }
+                        if let Some(new_kind) = new_structural_kind {
+                            self.structural_by_kind
+                                .entry(new_kind)
+                                .or_default()
+                                .insert(key.clone());
+                        }
+                    }
+                    self.catalog.insert(key, (mi, ti, Some(candidate)));
+                } else if let Some(slot) = self.catalog.get_mut(&key)
+                    && slot.2.is_none()
+                {
+                    slot.2 = Some(best);
+                }
+            }
+        }
+
+        let mut mod_ids_by_key = HashMap::<String, Vec<TypeId>>::with_capacity(mod_source_keys.len());
+        for (&ty_id, key) in &mod_source_keys {
+            mod_ids_by_key.entry(key.clone()).or_default().push(ty_id);
+        }
+        self.type_id_to_index.push(mod_type_id_to_index);
+        self.source_keys.push(mod_source_keys);
+        self.source_ids_by_key.push(mod_ids_by_key);
+
+        let fn_count = self.modules[mi].0.borrow().functions.len();
+        for fi in 0..fn_count {
+            let key = {
+                let m = self.modules[mi].0.borrow();
+                let function = &m.functions[fi];
+                if function.parent_type.is_some() {
+                    continue;
+                }
+                match function_identity(m, function) {
+                    Some(k) => k,
+                    None => continue,
+                }
+            };
+            if !self.functions.contains_key(&key) {
+                self.functions.insert(key, (mi, fi, None));
+            } else {
+                let (old, old_fn, cached) = {
+                    let entry = self.functions.get(&key).unwrap();
+                    (entry.0, entry.1, entry.2.clone())
+                };
+                let best = cached.unwrap_or_else(|| {
+                    let old_mod = self.modules[old].0.borrow();
+                    self.fn_rank(old, &old_mod.functions[old_fn], &key)
+                });
+                let candidate = {
+                    let cur_mod = self.modules[mi].0.borrow();
+                    self.fn_rank(mi, &cur_mod.functions[fi], &key)
+                };
+                if candidate > best {
+                    self.functions.insert(key, (mi, fi, Some(candidate)));
+                } else if let Some(slot) = self.functions.get_mut(&key)
+                    && slot.2.is_none()
+                {
+                    slot.2 = Some(best);
+                }
+            }
+        }
+
+        if catalog_grew {
+            for (slot, pending) in self
+                .methods_by_owner
+                .iter_mut()
+                .zip(&self.methods_pending_builtin)
+            {
+                if pending.swap(false, Ordering::Relaxed) {
+                    *slot = OnceLock::new();
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    #[inline]
+    fn module(&self, index: usize) -> &VbcModule {
+        self.modules[index].0.borrow()
+    }
+
+    fn score(&self, index: usize, key: &str) -> (bool, usize, String) {
+        let name = self.modules[index].0.borrow().name.as_str();
+        (
+            key.strip_prefix(name).is_some_and(|tail| tail.starts_with('.')),
+            name.len(),
+            name.to_owned(),
+        )
+    }
+
+    fn type_rank(&self, index: usize, ty: &TypeDescriptor, key: &str) -> TypeRank {
+        let module = self.module(index);
+        let fn_ids = &self.authored_fn_ids[index];
+        let mut total_slots = 0usize;
+        let mut witnessed_slots = 0usize;
+        for id in ty
+            .protocols
+            .iter()
+            .chain(&ty.blanket_implementations)
+            .flat_map(|row| row.methods.iter().copied())
+            .chain(ty.drop_fn)
+            .chain(ty.clone_fn)
+            .filter(|&id| id != u32::MAX)
+        {
+            total_slots += 1;
+            if fn_ids.contains(&id) {
+                witnessed_slots += 1;
+            }
+        }
+        let (owned_methods, has_compiled_methods) = self.owned_method_counts[index]
+            .get(&ty.id)
+            .copied()
+            .unwrap_or((0, false));
+        let all_slots_witnessed = total_slots == witnessed_slots;
+        let has_local_members = owned_methods > 0 || witnessed_slots > 0;
+        (
+            ty.source_declaration.is_some(),
+            declaration_priority(module, ty),
+            all_slots_witnessed,
+            has_local_members,
+            self.score(index, key),
+            has_compiled_methods,
+            self.modules[index].1,
+        )
+    }
+
+    fn fn_rank(&self, index: usize, function: &FunctionDescriptor, key: &str) -> FnRank {
+        (
+            function.source_signature.is_some(),
+            function.has_source_body,
+            self.score(index, key),
+            function.bytecode_length > 0,
+        )
+    }
+
+    fn source_key(&self, module: usize, id: TypeId) -> Option<&String> {
+        if let Some(key) = self.source_keys[module].get(&id) {
+            return Some(key);
+        }
+        if id.is_builtin() {
+            return None;
+        }
+        let name = id.well_known_name()?;
+        let owner = verum_common::well_known_types::WellKnownType::from_name(name)?
+            .canonical_archive_modules()
+            .first()?;
+        self.catalog
+            .get_key_value(&format!("{owner}.{name}"))
+            .map(|(key, _)| key)
+    }
+
+    fn methods_for_module(&self, mi: usize) -> &HashMap<String, Vec<usize>> {
+        self.methods_by_owner[mi].get_or_init(|| {
+            let module = self.module(mi);
+            let mut methods = HashMap::<String, Vec<usize>>::new();
+            for (fi, function) in module.functions.iter().enumerate() {
+                let Some(parent_id) = function.parent_type else {
+                    continue;
+                };
+                let owner_key = if parent_id.is_builtin() {
+                    let fn_owner = function
+                        .origin_module
+                        .and_then(|sid| module.strings.get(sid))
+                        .unwrap_or(&module.name);
+                    let fn_name = module.strings.get(function.name).unwrap_or("");
+                    let rel = fn_name
+                        .strip_prefix(fn_owner)
+                        .and_then(|rest| rest.strip_prefix('.'))
+                        .unwrap_or(fn_name);
+                    let receiver = rel.rsplit_once('.').map(|(recv, _)| recv);
+                    let candidate = receiver.map(|recv| crate::module::qualify_module_name(fn_owner, recv));
+                    if let Some(cand) = candidate {
+                        if self.catalog.contains_key(&cand) {
+                            Some(cand)
+                        } else {
+                            self.methods_pending_builtin[mi].store(true, Ordering::Relaxed);
+                            self.source_key(mi, parent_id).cloned()
+                        }
+                    } else {
+                        self.source_key(mi, parent_id).cloned()
+                    }
+                } else {
+                    self.source_key(mi, parent_id).cloned()
+                };
+                if let Some(owner) = owner_key {
+                    methods.entry(owner).or_default().push(fi);
+                }
+            }
+            methods
+        })
+    }
+
+    #[inline]
+    fn type_by_id(&self, mi: usize, id: TypeId) -> Option<&TypeDescriptor> {
+        let &ti = self.type_id_to_index[mi].get(&id)?;
+        self.module(mi).types.get(ti)
+    }
+
+    #[inline]
+    fn bootstrap_function_name(&self, mi: usize, id: u32) -> Option<&str> {
+        self.fn_id_to_lookup_name[mi]
+            .get(&id)
+            .and_then(Option::as_deref)
+    }
+
+    #[inline]
+    fn function_by_id(&self, mi: usize, id: u32) -> Option<&FunctionDescriptor> {
+        let &fi = self.fn_id_to_index[mi].get(&id)?;
+        self.module(mi).functions.get(fi)
+    }
+}
+
 impl VbcCodegen {
     /// Import the nominal dependency closure of source types, their methods,
     /// and free functions referenced by qualified paths or explicit mounts. Source module identities and source string pools remain the
@@ -321,158 +728,69 @@ impl VbcCodegen {
         available: &[&VbcModule],
         resolve_export: impl Fn(&str) -> Option<Text>,
     ) -> CodegenResult<usize> {
-        // Reserve all local identities before importing any dependency ID.
+        // Reserve local identities first so validation failures preserve the
+        // existing ordering of side effects on `self`.
         for (parent, source) in sources {
             let previous = std::mem::replace(&mut self.config.module_name, (*parent).to_owned());
             let result = self.claim_unit_source_type_identities(&[*source]);
             self.config.module_name = previous;
             result?;
         }
-        let mut catalog = BTreeMap::<String, (usize, usize, _)>::new();
-        let mut functions = BTreeMap::<String, (usize, usize)>::new();
-        let mut source_keys = HashMap::new();
-        let score = |index: usize, key: &str| {
-            let name = available[index].name.as_str();
-            (
-                key.strip_prefix(name).is_some_and(|tail| tail.starts_with('.')),
-                name.len(),
-                name,
-            )
-        };
-        // Pre-index each available module's authored callable IDs and per-type
-        // owned method counts once. A compiled umbrella unit (e.g. `core`) can
-        // carry a transitive copy of a later submodule's type (`core.collections.list.List`)
-        // whose protocol/lifecycle slots only hold remapped external stub IDs;
-        // catalog selection must prefer the module that actually witnesses the
-        // type's declared methods and protocol slots over an imported copy.
-        let mut authored_fn_ids: Vec<Set<u32>> = Vec::with_capacity(available.len());
-        let mut owned_method_counts: Vec<Map<TypeId, (usize, bool)>> = Vec::with_capacity(available.len());
-        for module in available {
-            let mut fn_ids = Set::with_capacity(module.functions.len());
-            let mut methods = Map::<TypeId, (usize, bool)>::new();
-            for function in &module.functions {
-                if function.source_signature.is_some() {
-                    fn_ids.insert(function.id.0);
-                }
-                if let Some(parent) = function.parent_type {
-                    let entry = methods.entry(parent).or_insert((0, false));
-                    entry.0 += 1;
-                    entry.1 |= function.bytecode_length > 0;
-                }
-            }
-            authored_fn_ids.push(fn_ids);
-            owned_method_counts.push(methods);
-        }
-        let type_rank = |index: usize, ty: &TypeDescriptor, key: &str| {
-            let module = available[index];
-            let fn_ids = &authored_fn_ids[index];
-            let mut total_slots = 0usize;
-            let mut witnessed_slots = 0usize;
-            for id in ty.protocols.iter().chain(&ty.blanket_implementations)
-                .flat_map(|row| row.methods.iter().copied())
-                .chain(ty.drop_fn)
-                .chain(ty.clone_fn)
-                .filter(|&id| id != u32::MAX)
-            {
-                total_slots += 1;
-                if fn_ids.contains(&id) {
-                    witnessed_slots += 1;
-                }
-            }
-            let (owned_methods, has_compiled_methods) = owned_method_counts[index]
-                .get(&ty.id)
-                .copied()
-                .unwrap_or((0, false));
-            let all_slots_witnessed = total_slots == witnessed_slots;
-            let has_local_members = owned_methods > 0 || witnessed_slots > 0;
-            (
-                ty.source_declaration.is_some(),
-                declaration_priority(module, ty),
-                all_slots_witnessed,
-                has_local_members,
-                score(index, key),
-                has_compiled_methods,
-                !module.bytecode.is_empty(),
-            )
-        };
-        let fn_rank = |index: usize, function: &FunctionDescriptor, key: &str| {
-            (
-                function.source_signature.is_some(),
-                function.has_source_body,
-                score(index, key),
-                function.bytecode_length > 0,
-            )
-        };
-        for (mi, module) in available.iter().enumerate() {
-            if let Err(message) = crate::declaration_bindings_codec::validate_module(module) {
-                self.reject_source_declaration(message)?;
-            }
-            for (ti, ty) in module.types.iter().enumerate() {
-                let Some(key) = identity(module, ty) else {
-                    return Err(CodegenError::internal("bootstrap type has no source name"));
-                };
-                let is_canonical_scalar = ty.id.is_builtin()
-                    && declared_name(module, ty) == ty.id.well_known_name();
-                if !source_keys.contains_key(&(mi, ty.id)) || is_canonical_scalar {
-                    source_keys.insert((mi, ty.id), key.clone());
-                }
-                // A unique key needs no ranking. After the first collision,
-                // retain the winner's full rank. Available modules and their
-                // witness sets stay fixed throughout this catalog construction.
-                match catalog.entry(key) {
-                    Entry::Vacant(slot) => {
-                        slot.insert((mi, ti, None));
-                    }
-                    Entry::Occupied(mut slot) => {
-                        let &(old, old_type, cached) = slot.get();
-                        let best = cached.unwrap_or_else(|| {
-                            type_rank(old, &available[old].types[old_type], slot.key())
-                        });
-                        let candidate = type_rank(mi, ty, slot.key());
-                        // An exact tie retains the previous descriptor.
-                        if candidate > best {
-                            slot.insert((mi, ti, Some(candidate)));
-                        } else if cached.is_none() {
-                            slot.get_mut().2 = Some(best);
-                        }
-                    }
-                }
-            }
-            for (fi, function) in module.functions.iter().enumerate() {
-                if function.parent_type.is_some() {
-                    continue;
-                }
-                let Some(key) = function_identity(module, function) else {
-                    continue;
-                };
-                if functions.get(&key).is_none_or(|&(old, old_fn)| {
-                    fn_rank(mi, function, &key)
-                        > fn_rank(old, &available[old].functions[old_fn], &key)
-                }) {
-                    functions.insert(key, (mi, fi));
+        let mut catalog = BootstrapNominalCatalog::<&VbcModule>::new();
+        for &module in available {
+            if let Err(err) = catalog.add_module(module) {
+                if let super::CodegenErrorKind::InvalidSourceSignature(message) = err.kind {
+                    self.reject_source_declaration(message.into())?;
+                } else {
+                    return Err(err);
                 }
             }
         }
-        // A forward interface may reference a reserved carrier before its owner
-        // is compiled. Resolve it when the dependency closure reaches that ID.
-        // An explicit descriptor in the source pool always takes precedence.
-        let source_key = |module: usize, id: TypeId| -> Option<&String> {
-            if let Some(key) = source_keys.get(&(module, id)) {
-                return Some(key);
+        self.import_owned_bootstrap_nominal_dependencies_from_catalog(
+            sources,
+            &catalog,
+            resolve_export,
+            true,
+        )
+    }
+
+    /// Import dependencies using a pre-built [`BootstrapNominalCatalog`].
+    /// Avoids re-validating and re-indexing all prior bootstrap modules on
+    /// every consumer module.
+    pub fn import_owned_bootstrap_nominal_dependencies_with_catalog<M: Borrow<VbcModule>>(
+        &mut self,
+        sources: &[(&str, &verum_ast::Module)],
+        catalog: &BootstrapNominalCatalog<M>,
+        resolve_export: impl Fn(&str) -> Option<Text>,
+    ) -> CodegenResult<usize> {
+        self.import_owned_bootstrap_nominal_dependencies_from_catalog(
+            sources,
+            catalog,
+            resolve_export,
+            false,
+        )
+    }
+
+    fn import_owned_bootstrap_nominal_dependencies_from_catalog<M: Borrow<VbcModule>>(
+        &mut self,
+        sources: &[(&str, &verum_ast::Module)],
+        nom_catalog: &BootstrapNominalCatalog<M>,
+        resolve_export: impl Fn(&str) -> Option<Text>,
+        identities_claimed: bool,
+    ) -> CodegenResult<usize> {
+        // Reserve all local identities before importing any dependency ID.
+        if !identities_claimed {
+            for (parent, source) in sources {
+                let previous =
+                    std::mem::replace(&mut self.config.module_name, (*parent).to_owned());
+                let result = self.claim_unit_source_type_identities(&[*source]);
+                self.config.module_name = previous;
+                result?;
             }
-            if id.is_builtin() { return None; }
-            let name = id.well_known_name()?;
-            let owner = verum_common::well_known_types::WellKnownType::from_name(name)?
-                .canonical_archive_modules().first()?;
-            catalog.get_key_value(&format!("{owner}.{name}")).map(|(key, _)| key)
-        };
-        let mut bare = HashMap::<String, Option<String>>::new();
-        for key in catalog.keys() {
-            let leaf = key.rsplit('.').next().unwrap().to_owned();
-            bare.entry(leaf)
-                .and_modify(|value| *value = None)
-                .or_insert(Some(key.clone()));
         }
+        let catalog = &nom_catalog.catalog;
+        let functions = &nom_catalog.functions;
+        let bare = &nom_catalog.bare;
         let mut names = BTreeSet::new();
         let mut scoped_value_names: BTreeSet<(String, String)> = BTreeSet::new();
         let mut local_owners: BTreeSet<String> = BTreeSet::new();
@@ -562,7 +880,7 @@ impl VbcCodegen {
                                 return visibility.is_public();
                             }
                             catalog.get(key).is_some_and(|&(mi, ti, _)| {
-                                matches!(available[mi].types[ti].visibility, crate::types::Visibility::Public)
+                                matches!(nom_catalog.module(mi).types[ti].visibility, crate::types::Visibility::Public)
                             })
                         };
                         if public(declared.as_str()) {
@@ -613,18 +931,18 @@ impl VbcCodegen {
             let key = crate::module::qualify_module_name(&protocol.source_module, &protocol.name);
             if self.type_name_to_id.contains_key(&key)
                 && catalog.get(&key).is_some_and(|&(mi, ti, _)| {
-                    available[mi].types[ti].source_declaration.is_some()
+                    nom_catalog.module(mi).types[ti].source_declaration.is_some()
                 })
             {
                 selected.insert(key);
             }
         }
 
-        for (key, &(mi, ti, _)) in &catalog {
-            if let Some(kind) = available[mi].types[ti].structural_method_kind()
-                && structural_kinds.contains(&kind)
-            {
-                selected.insert(key.clone());
+        for kind in &structural_kinds {
+            if let Some(keys) = nom_catalog.structural_by_kind.get(kind) {
+                for key in keys {
+                    selected.insert(key.clone());
+                }
             }
         }
         // Built-in scalar types (Int, Float, Bool, Char, ...) and their
@@ -638,27 +956,29 @@ impl VbcCodegen {
         for &raw_scalar_id in &scalar_ids {
             let scalar_id = TypeId(raw_scalar_id);
             let mut best_by_spelling: BTreeMap<String, _> = BTreeMap::new();
-            for (key, &(mi, ti, _)) in &catalog {
-                if !key.starts_with("core.base.") {
-                    continue;
-                }
-                let ty = &available[mi].types[ti];
+            for key in &nom_catalog.core_base_keys {
+                let &(mi, ti, ref cached_rank) = &catalog[key];
+                let module = nom_catalog.module(mi);
+                let ty = &module.types[ti];
                 let owner = ty
                     .origin_module
-                    .and_then(|id| available[mi].strings.get(id))
-                    .unwrap_or(&available[mi].name);
+                    .and_then(|id| module.strings.get(id))
+                    .unwrap_or(&module.name);
                 if local_owners.contains(owner) {
                     continue;
                 }
-                let Some(spelling) = declared_name(available[mi], ty) else {
+                let Some(spelling) = declared_name(module, ty) else {
                     continue;
                 };
                 if ty.canonical_scalar_type_id(spelling) != Some(scalar_id) {
                     continue;
                 }
+                let rank = cached_rank
+                    .clone()
+                    .unwrap_or_else(|| nom_catalog.type_rank(mi, ty, key));
                 let score = (
                     key.as_str() == format!("core.base.primitives.{spelling}"),
-                    type_rank(mi, ty, key),
+                    rank,
                 );
                 let replace = best_by_spelling
                     .get(spelling)
@@ -672,7 +992,7 @@ impl VbcCodegen {
             }
         }
         let is_local_free_fn = |mi: usize, fi: usize| -> bool {
-            let module = available[mi];
+            let module = nom_catalog.module(mi);
             let function = &module.functions[fi];
             let owner = function
                 .origin_module
@@ -694,12 +1014,12 @@ impl VbcCodegen {
             if !candidate_name.contains('.') {
                 continue;
             }
-            if let Some(&site) = functions
+            if let Some(&(mi, fi, _)) = functions
                 .get(&candidate_name)
                 .or_else(|| functions.get(&format!("core.{candidate_name}")))
             {
-                if !is_local_free_fn(site.0, site.1) {
-                    function_sites.insert(site);
+                if !is_local_free_fn(mi, fi) {
+                    function_sites.insert((mi, fi));
                 }
                 continue;
             }
@@ -711,14 +1031,14 @@ impl VbcCodegen {
                 );
             }
             for target in targets {
-                if let Some(&site) = functions
+                if let Some(&(mi, fi, _)) = functions
                     .get(&target)
                     .or_else(|| functions.get(&format!("core.{target}")))
                 {
-                    if is_local_free_fn(site.0, site.1) {
+                    if is_local_free_fn(mi, fi) {
                         continue;
                     }
-                    function_sites.insert(site);
+                    function_sites.insert((mi, fi));
                     let canonical = if functions.contains_key(&target) {
                         target
                     } else {
@@ -734,12 +1054,12 @@ impl VbcCodegen {
             // Free-function roots require a written module path or an exact
             // mount binding. An unrelated bare registry alias is not authority.
             if name.contains('.') {
-                if let Some(&site) = functions
+                if let Some(&(mi, fi, _)) = functions
                     .get(&name)
                     .or_else(|| functions.get(&format!("core.{name}")))
                 {
-                    if !is_local_free_fn(site.0, site.1) {
-                        function_sites.insert(site);
+                    if !is_local_free_fn(mi, fi) {
+                        function_sites.insert((mi, fi));
                     }
                 }
             }
@@ -782,26 +1102,29 @@ impl VbcCodegen {
                                 pending: &mut Vec<String>|
          -> CodegenResult<()> {
             for id in ids {
-                if let Some(dependency) = source_key(mi, id) {
-                    if !source_keys.contains_key(&(mi, id)) { referenced.insert((mi, id), dependency); }
+                if let Some(dependency) = nom_catalog.source_key(mi, id) {
+                    if !nom_catalog.source_keys[mi].contains_key(&id) {
+                        referenced.insert((mi, id), dependency);
+                    }
                     if selected.insert(dependency.clone()) {
                         pending.push(dependency.clone());
                     }
                 } else if !id.is_builtin() && id.well_known_name().is_none() {
                     return Err(CodegenError::internal(format!(
                         "bootstrap nominal dependency {key} references unknown source TypeId {} in {}",
-                        id.0, available[mi].name
+                        id.0, nom_catalog.module(mi).name
                     )));
                 }
             }
             Ok(())
         };
         for &(mi, fi) in &function_sites {
-            let function = &available[mi].functions[fi];
-            let key = function_identity(available[mi], function).ok_or_else(|| {
+            let module = nom_catalog.module(mi);
+            let function = &module.functions[fi];
+            let key = function_identity(module, function).ok_or_else(|| {
                 CodegenError::internal(format!(
                     "bootstrap function {} has no source identity in {}",
-                    function.id.0, available[mi].name
+                    function.id.0, module.name
                 ))
             })?;
             add_dependencies(
@@ -812,13 +1135,9 @@ impl VbcCodegen {
                 &mut pending,
             )?;
         }
-        // Build each visited module's method index once. The owner is the
-        // declaration identity, not its module-local carrier ID: cyclic
-        // interfaces can retain several IDs for the same declaration.
-        let mut methods_by_owner = HashMap::<usize, HashMap<String, Vec<usize>>>::new();
         while let Some(key) = pending.pop() {
             let (mi, ti, _) = catalog[&key];
-            let module = available[mi];
+            let module = nom_catalog.module(mi);
             let ty = &module.types[ti];
             // Inherited default bodies and their where-clauses carry source
             // paths beyond the protocol's runtime TypeRefs. Select those
@@ -861,27 +1180,27 @@ impl VbcCodegen {
                     // `Ord.clamp` -> `core.base.panic.assert`). Import their
                     // remapped signature and nominal dependencies.
                     let mut fn_sites_for_name = Vec::new();
-                    if let Some(&site) = functions.get(&local).or_else(|| {
+                    if let Some(&(fmi, ffi, _)) = functions.get(&local).or_else(|| {
                         dependency.as_deref().and_then(|dep| {
                             functions
                                 .get(dep)
                                 .or_else(|| functions.get(&format!("core.{dep}")))
                         })
                     }) {
-                        fn_sites_for_name.push(site);
+                        fn_sites_for_name.push((fmi, ffi));
                     } else if !name.contains('.') {
                         for target in self.bootstrap_scope_value_targets(owner, &name) {
-                            if let Some(&site) = functions
+                            if let Some(&(fmi, ffi, _)) = functions
                                 .get(&target)
                                 .or_else(|| functions.get(&format!("core.{target}")))
                             {
-                                fn_sites_for_name.push(site);
+                                fn_sites_for_name.push((fmi, ffi));
                             }
                         }
                     }
                     for (fmi, ffi) in fn_sites_for_name {
                         if !is_local_free_fn(fmi, ffi) && function_sites.insert((fmi, ffi)) {
-                            let fn_mod = available[fmi];
+                            let fn_mod = nom_catalog.module(fmi);
                             let fn_desc = &fn_mod.functions[ffi];
                             let fn_key = function_identity(fn_mod, fn_desc).ok_or_else(|| {
                                 CodegenError::internal("bootstrap default dependency has no source identity")
@@ -893,36 +1212,7 @@ impl VbcCodegen {
                 self.retain_declaration_type_scope(module, owner)?;
             }
             add_dependencies(mi, &key, descriptor_ids(ty), &mut selected, &mut pending)?;
-            let methods = methods_by_owner.entry(mi).or_insert_with(|| {
-                let mut methods = HashMap::<String, Vec<usize>>::new();
-                for (fi, function) in module.functions.iter().enumerate() {
-                    let Some(parent_id) = function.parent_type else {
-                        continue;
-                    };
-                    let owner_key = if parent_id.is_builtin() {
-                        let fn_owner = function
-                            .origin_module
-                            .and_then(|sid| module.strings.get(sid))
-                            .unwrap_or(&module.name);
-                        let fn_name = module.strings.get(function.name).unwrap_or("");
-                        let rel = fn_name
-                            .strip_prefix(fn_owner)
-                            .and_then(|rest| rest.strip_prefix('.'))
-                            .unwrap_or(fn_name);
-                        let receiver = rel.rsplit_once('.').map(|(recv, _)| recv);
-                        receiver
-                            .map(|recv| crate::module::qualify_module_name(fn_owner, recv))
-                            .filter(|candidate| catalog.contains_key(candidate))
-                            .or_else(|| source_key(mi, parent_id).cloned())
-                    } else {
-                        source_key(mi, parent_id).cloned()
-                    };
-                    if let Some(owner) = owner_key {
-                        methods.entry(owner).or_default().push(fi);
-                    }
-                }
-                methods
-            });
+            let methods = nom_catalog.methods_for_module(mi);
             if let Some(methods) = methods.get(key.as_str()) {
                 for &fi in methods {
                     let function = &module.functions[fi];
@@ -937,12 +1227,13 @@ impl VbcCodegen {
         let mut target_ids = HashMap::new();
         for key in &selected {
             let (mi, ti, _) = catalog[key];
-            let source = &available[mi].types[ti];
-            let leaf = declared_name(available[mi], source).unwrap();
+            let module = nom_catalog.module(mi);
+            let source = &module.types[ti];
+            let leaf = declared_name(module, source).unwrap();
             let id = source.canonical_scalar_type_id(leaf)
                 .or_else(|| source.canonical_record_type_id(
                     leaf,
-                    source.origin_module.and_then(|owner| available[mi].strings.get(owner)),
+                    source.origin_module.and_then(|owner| module.strings.get(owner)),
                 ))
                 .or_else(|| source.canonical_structural_type_id(leaf))
                 .or_else(|| self.type_name_to_id.get(key).copied())
@@ -952,7 +1243,7 @@ impl VbcCodegen {
                         .copied()
                         .filter(|id| {
                             source.permits_reserved_collection_id(*id, leaf,
-                                source.origin_module.and_then(|owner| available[mi].strings.get(owner)))
+                                source.origin_module.and_then(|owner| module.strings.get(owner)))
                                 && id.well_known_name() == Some(leaf)
                                 // This legacy ABI allocation guard is separate
                                 // from export resolution above. Even canonical
@@ -992,35 +1283,64 @@ impl VbcCodegen {
                 }
             }
         }
-        // Source IDs are local to their archive module. Partition the exact
-        // (module, source ID) identities once instead of rescanning the whole
-        // catalogue for every module; equal numeric IDs never share a map.
-        let mut maps = vec![HashMap::<u32, u32>::new(); available.len()];
-        for (&(owner, source), key) in &source_keys {
-            if let Some(target) = target_ids.get(key) {
-                maps[owner].insert(source.0, target.0);
+        // Build source→target remap tables ONLY for modules actually touched by
+        // `selected` or `function_sites`, using each module's pre-inverted
+        // `source_ids_by_key` map instead of scanning every module's full table.
+        let mut touched_modules = BTreeSet::<usize>::new();
+        for key in &selected {
+            touched_modules.insert(catalog[key].0);
+        }
+        for &(mi, _) in &function_sites {
+            touched_modules.insert(mi);
+        }
+        let mut maps = HashMap::<usize, HashMap<u32, u32>>::with_capacity(touched_modules.len());
+        for &mi in &touched_modules {
+            let mut remap = HashMap::<u32, u32>::new();
+            let by_key = &nom_catalog.source_ids_by_key[mi];
+            for (key, &target) in &target_ids {
+                if let Some(source_ids) = by_key.get(key) {
+                    for &source in source_ids {
+                        remap.insert(source.0, target.0);
+                    }
+                }
             }
+            maps.insert(mi, remap);
         }
         for ((owner, source), key) in referenced {
-            maps[owner].insert(source.0, target_ids[key].0);
+            if let Some(remap) = maps.get_mut(&owner) {
+                remap.insert(source.0, target_ids[key].0);
+            }
         }
-        let protocol_maps: Vec<HashMap<TypeId, TypeId>> = maps
+        let protocol_maps: HashMap<usize, HashMap<TypeId, TypeId>> = maps
             .iter()
-            .map(|remap| remap.iter().map(|(&src, &dst)| (TypeId(src), TypeId(dst))).collect())
+            .map(|(&mi, remap)| {
+                (
+                    mi,
+                    remap
+                        .iter()
+                        .map(|(&src, &dst)| (TypeId(src), TypeId(dst)))
+                        .collect(),
+                )
+            })
             .collect();
         for key in &selected {
             let (mi, ti, _) = catalog[key];
-            let module = available[mi];
+            let module = nom_catalog.module(mi);
             self.retain_type_declaration_scopes(module, &module.types[ti])?;
             let mut ty = module.types[ti].clone();
             // Retain this fact from the original descriptor: unresolved glue
             // becomes None below, but that loss cannot authorize absorption.
             let carrier_eligible = declared_name(module, &module.types[ti])
                 .is_some_and(|name| module.types[ti].is_impl_only_scalar_carrier(name));
-            let remap = &maps[mi];
+            let remap = &maps[&mi];
             let tr = |value: &TypeRef| remap_type_ref_archive(value, remap);
             for implementation in ty.protocols.iter_mut().chain(&mut ty.blanket_implementations) {
-                implementation.methods = self.import_protocol_slots(module, &module.types[ti], implementation)?;
+                implementation.methods = self.import_protocol_slots_indexed(
+                    nom_catalog,
+                    mi,
+                    &module.types[ti],
+                    implementation,
+                )?;
                 if let Some(head) = &mut implementation.application {
                     for argument in &mut head.arguments { *argument = tr(argument); }
                 }
@@ -1030,10 +1350,20 @@ impl VbcCodegen {
             }
             ty.drop_fn = ty
                 .drop_fn
-                .and_then(|id| self.bootstrap_function(module, id).map(|info| info.id.0));
+                .and_then(|id| {
+                    nom_catalog
+                        .bootstrap_function_name(mi, id)
+                        .and_then(|name| self.ctx.functions.get(name))
+                        .map(|info| info.id.0)
+                });
             ty.clone_fn = ty
                 .clone_fn
-                .and_then(|id| self.bootstrap_function(module, id).map(|info| info.id.0));
+                .and_then(|id| {
+                    nom_catalog
+                        .bootstrap_function_name(mi, id)
+                        .and_then(|name| self.ctx.functions.get(name))
+                        .map(|info| info.id.0)
+                });
             let owner = ty
                 .origin_module
                 .and_then(|id| module.strings.get(id))
@@ -1046,7 +1376,7 @@ impl VbcCodegen {
             self.import_archive_type_with_carrier_eligibility(
                 &ty,
                 &module.strings,
-                &protocol_maps[mi],
+                &protocol_maps[&mi],
                 Some(remap),
                 Some(owner),
                 Some(carrier_eligible),
@@ -1153,14 +1483,18 @@ impl VbcCodegen {
         let mut spawned = Map::new();
         let mut declarations = super::callable_owner_rosters::ImportedImplementations::default();
         for (mi, fi) in function_sites {
-            let module = available[mi];
+            let module = nom_catalog.module(mi);
             let function = &module.functions[fi];
             if function.source_signature.is_some() {
                 let owner = function.origin_module.and_then(|id| module.strings.get(id))
                     .unwrap_or(&module.name);
                 self.retain_declaration_type_scope(module, owner)?;
             }
-            if let Some(id) = self.bootstrap_function(module, function.id.0).map(|info| info.id) {
+            if let Some(id) = nom_catalog
+                .bootstrap_function_name(mi, function.id.0)
+                .and_then(|name| self.ctx.functions.get(name))
+                .map(|info| info.id)
+            {
                 if function.parent_type.is_none()
                     && let Some(identity) = &function.declaration_identity
                     && identity.lexical_parent.is_none()
@@ -1178,9 +1512,18 @@ impl VbcCodegen {
                         id,
                     ));
                 }
-                let parent = function.declaration_identity.as_ref().and_then(|identity| identity.lexical_parent)
-                    .and_then(|parent| self.bootstrap_function(module, parent.0).map(|info| info.id));
-                let descriptor = self.import_forward_declaration(module, function, id, &maps[mi], parent)?;
+                let parent = function
+                    .declaration_identity
+                    .as_ref()
+                    .and_then(|identity| identity.lexical_parent)
+                    .and_then(|parent| {
+                        nom_catalog
+                            .bootstrap_function_name(mi, parent.0)
+                            .and_then(|name| self.ctx.functions.get(name))
+                            .map(|info| info.id)
+                    });
+                let remap = &maps[&mi];
+                let descriptor = self.import_forward_declaration(module, function, id, remap, parent)?;
                 // The forward descriptor already owns consumer-pool types. Reuse its
                 // projections for the lookup tables rather than walking the producer's
                 // type graph again. Keep ABI slots distinct from semantic parameters.
@@ -1191,7 +1534,7 @@ impl VbcCodegen {
                 let remapped_semantic_return = descriptor.semantic_return.clone();
                 self.retain_declared_callable(descriptor)?;
                 let roster = self.imported_callable_generic_roster(
-                    module, function, &maps[mi], spawned.entry(mi).or_default(), &mut declarations,
+                    module, function, remap, spawned.entry(mi).or_default(), &mut declarations,
                 );
                 self.source_callable_rosters.insert(id, roster);
                 // Forward registrations may have no source signature yet, or
@@ -1199,7 +1542,7 @@ impl VbcCodegen {
                 // pool. The selected module's declaration owns the exact
                 // semantic result and parameters; never remap another pool's
                 // `info.callable_signature` through `maps[mi]`.
-                let callable = super::formal_parameters::remapped_callable(function, &maps[mi]);
+                let callable = super::formal_parameters::remapped_callable(function, remap);
                 // Pattern and overload lookup still consume a type spelling.
                 // Derive it from the remapped source signature (or semantic_return
                 // for contextual `using [...]` callables), so an optional forward
@@ -1223,7 +1566,7 @@ impl VbcCodegen {
                 if let Some(parent_tid) = function.parent_type
                     && let Some(canonical) = function_identity(module, function)
                 {
-                    if let Some(parent) = source_key(mi, parent_tid)
+                    if let Some(parent) = nom_catalog.source_key(mi, parent_tid)
                         && let Some(exports) = method_exports.get(parent)
                         && let Some(member) = canonical.strip_prefix(&format!("{parent}."))
                     {
@@ -1242,7 +1585,8 @@ impl VbcCodegen {
                         let member = prim_parts
                             .map(|(_, member)| member)
                             .or_else(|| {
-                                source_key(mi, parent_tid)
+                                nom_catalog
+                                    .source_key(mi, parent_tid)
                                     .and_then(|p| canonical.strip_prefix(&format!("{p}.")))
                             });
                         if let Some(member) = member {
@@ -1301,7 +1645,7 @@ impl VbcCodegen {
                 });
             }
         }
-        apply_function_signatures(self.ctx.functions.values_mut(), &signatures);
+        apply_function_signatures_indexed(&mut self.ctx.functions, &signatures);
         for (owner, source_name, id) in scoped_free_declarations {
             if let Some(info) = self.ctx.lookup_function_by_id(id).cloned() {
                 self.ctx
@@ -1466,6 +1810,16 @@ impl VbcCodegen {
         member: &crate::types::VariantDescriptor, declaration: &verum_ast::decl::ImplDecl,
         function: &FunctionDescriptor,
     ) -> bool {
+        Self::implementation_declares_slot_with_protocol(
+            module, receiver, row, member, declaration, function, None,
+        )
+    }
+
+    fn implementation_declares_slot_with_protocol(
+        module: &VbcModule, receiver: &TypeDescriptor, row: &crate::types::ProtocolImpl,
+        member: &crate::types::VariantDescriptor, declaration: &verum_ast::decl::ImplDecl,
+        function: &FunctionDescriptor, protocol_desc: Option<&TypeDescriptor>,
+    ) -> bool {
         let Some(signature) = &function.source_signature else { return false };
         let Some(identity) = &function.declaration_identity else { return false };
         let Some(source) = &row.source_implementation else { return false };
@@ -1499,7 +1853,8 @@ impl VbcCodegen {
             return false;
         }
         use verum_ast::decl::{ProtocolItemKind, TypeDeclBody};
-        let Some(protocol) = module.get_type(TypeId(row.protocol.0))
+        let Some(protocol) = protocol_desc
+            .or_else(|| module.get_type(TypeId(row.protocol.0)))
             .filter(|ty| ty.kind == TypeKind::Protocol)
             .and_then(|ty| ty.source_declaration.as_ref()) else { return false };
         let (TypeDeclBody::Protocol(body) | TypeDeclBody::Coinductive(body)) = &protocol.body
@@ -1507,6 +1862,43 @@ impl VbcCodegen {
         body.declared_default_methods.contains(name)
             && body.items.iter().any(|item| matches!(&item.kind,
                 ProtocolItemKind::Function { decl, .. } if decl == signature))
+    }
+
+    fn import_protocol_slots_indexed<M: Borrow<VbcModule>>(
+        &self,
+        nom_catalog: &BootstrapNominalCatalog<M>,
+        mi: usize,
+        receiver: &TypeDescriptor,
+        row: &crate::types::ProtocolImpl,
+    ) -> CodegenResult<Vec<u32>> {
+        let module = nom_catalog.module(mi);
+        let Some(source) = row.source_implementation.as_ref().filter(|_| !row.methods.is_empty()) else {
+            return Ok(Vec::new());
+        };
+        let Some(protocol) = nom_catalog
+            .type_by_id(mi, TypeId(row.protocol.0))
+            .filter(|ty| ty.kind == TypeKind::Protocol)
+        else {
+            return Ok(Vec::new());
+        };
+        let declaration = source.declaration_ref().map_err(|message|
+            CodegenError::new(super::CodegenErrorKind::InvalidSourceSignature(message.to_string())))?;
+        let mut slots = vec![u32::MAX; row.methods.len()];
+        for member in &protocol.variants {
+            let slot = member.tag as usize;
+            let Some(&id) = row.methods.get(slot).filter(|id| **id != u32::MAX) else { continue };
+            let Some(function) = nom_catalog.function_by_id(mi, id) else { continue };
+            if !Self::implementation_declares_slot_with_protocol(
+                module, receiver, row, member, declaration, function, Some(protocol),
+            ) {
+                continue;
+            }
+            if let Some(target) = function_identity(module, function).and_then(|key| self.ctx.functions.get(&key)) {
+                slots[slot] = target.id.0;
+            }
+        }
+        if slots.iter().all(|&slot| slot == u32::MAX) { slots.clear(); }
+        Ok(slots)
     }
 
     /// A source-local function ID is only a hint. Transfer a slot
@@ -1521,7 +1913,7 @@ impl VbcCodegen {
         let Some(protocol) = module.get_type(TypeId(row.protocol.0)).filter(|ty| ty.kind == TypeKind::Protocol) else {
             return Ok(Vec::new());
         };
-        let declaration = source.declaration().map_err(|message|
+        let declaration = source.declaration_ref().map_err(|message|
             CodegenError::new(super::CodegenErrorKind::InvalidSourceSignature(message.to_string())))?;
         let mut slots = vec![u32::MAX; row.methods.len()];
         for member in &protocol.variants {
@@ -1529,8 +1921,8 @@ impl VbcCodegen {
             let Some(&id) = row.methods.get(slot).filter(|id| **id != u32::MAX) else { continue };
             let Some(function) = module.get_function(FunctionId(id)).filter(|f| f.id.0 == id)
                 .or_else(|| module.functions.iter().find(|f| f.id.0 == id)) else { continue };
-            if !Self::implementation_declares_slot(
-                module, receiver, row, member, &declaration, function,
+            if !Self::implementation_declares_slot_with_protocol(
+                module, receiver, row, member, declaration, function, Some(protocol),
             ) {
                 continue;
             }
@@ -1540,26 +1932,6 @@ impl VbcCodegen {
         }
         if slots.iter().all(|&slot| slot == u32::MAX) { slots.clear(); }
         Ok(slots)
-    }
-
-    fn bootstrap_function(&self, module: &VbcModule, id: u32) -> Option<&FunctionInfo> {
-        if let Some((_, name)) = module
-            .external_function_names
-            .iter()
-            .find(|(source, _)| source.0 == id)
-        {
-            return module
-                .strings
-                .get(*name)
-                .and_then(|name| self.ctx.functions.get(name));
-        }
-        let function = module
-            .functions
-            .iter()
-            .find(|function| function.id.0 == id)?;
-        self.ctx
-            .functions
-            .get(&function_identity(module, function)?)
     }
 
     /// Extract block-local `ItemKind::Mount` declarations nested inside
@@ -1716,6 +2088,42 @@ struct ImportedSignature {
     parameter_names: verum_common::List<String>,
 }
 
+fn apply_signature_to_info(info: &mut FunctionInfo, signature: &ImportedSignature) {
+    info.return_type = Some(signature.result.clone());
+    info.yield_type = signature.yielded.clone();
+    // Stage-one placeholders do not establish receiver roles or named
+    // arguments. Restore them from the same source-owned declaration
+    // that supplies structural parameter and result types.
+    info.param_names = signature.parameter_names.as_slice().to_vec();
+    info.param_count = info.param_names.len();
+    // Preserve the source signature, including reference qualifiers,
+    // while translating every nominal identity into the consumer pool.
+    // Reconstructing it from ABI parameters would lose those qualifiers.
+    info.callable_signature = signature.callable.clone();
+    if info.intrinsic_name.is_none()
+        && let Some(name) = &signature.intrinsic_name
+    {
+        info.intrinsic_name = Some(name.clone());
+    }
+    if let Some(name) = &signature.result_name {
+        info.return_type_name = Some(name.clone());
+        info.return_type_inner = None;
+    }
+}
+
+fn apply_function_signatures_indexed(
+    registry: &mut super::FunctionRegistry,
+    signatures: &Map<FunctionId, ImportedSignature>,
+) {
+    if signatures.is_empty() {
+        return;
+    }
+    for (&id, signature) in signatures {
+        registry.update_by_id(id, |info| apply_signature_to_info(info, signature));
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn apply_function_signatures<'a>(
     functions: impl Iterator<Item = &'a mut FunctionInfo>,
     signatures: &Map<FunctionId, ImportedSignature>,
@@ -1725,26 +2133,7 @@ fn apply_function_signatures<'a>(
     }
     for info in functions {
         if let Some(signature) = signatures.get(&info.id) {
-            info.return_type = Some(signature.result.clone());
-            info.yield_type = signature.yielded.clone();
-            // Stage-one placeholders do not establish receiver roles or named
-            // arguments. Restore them from the same source-owned declaration
-            // that supplies structural parameter and result types.
-            info.param_names = signature.parameter_names.as_slice().to_vec();
-            info.param_count = info.param_names.len();
-            // Preserve the source signature, including reference qualifiers,
-            // while translating every nominal identity into the consumer pool.
-            // Reconstructing it from ABI parameters would lose those qualifiers.
-            info.callable_signature = signature.callable.clone();
-            if info.intrinsic_name.is_none()
-                && let Some(name) = &signature.intrinsic_name
-            {
-                info.intrinsic_name = Some(name.clone());
-            }
-            if let Some(name) = &signature.result_name {
-                info.return_type_name = Some(name.clone());
-                info.return_type_inner = None;
-            }
+            apply_signature_to_info(info, signature);
         }
     }
 }

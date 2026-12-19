@@ -3,6 +3,8 @@
 //! omitted from identity. Decoding remains typed and validated before replay.
 use crate::decl::{ImplDecl, ImplItemKind, ImplKind};
 use serde::{Deserialize, Deserializer, Serialize};
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, OnceLock};
 use verum_common::{List, Map, Text};
 
 const MAX_BYTES: usize = 1024 * 1024;
@@ -56,7 +58,7 @@ pub fn product_method_arity(name: &str) -> Option<usize> {
     (arity >= 2).then_some(arity)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[derive(Clone, Serialize)]
 pub struct AssociatedImplementationSource {
     /// The empty path is the explicitly selected anonymous source root. This
     /// required field is distinct from absent declaration ownership on the wire.
@@ -71,6 +73,47 @@ pub struct AssociatedImplementationSource {
     blanket_receiver: Option<(usize, Text)>,
     #[serde(skip)]
     borrowed_receiver: Option<(usize, bool, Text)>,
+    /// Shared parsed AST cache populated lazily (or on construction) so clones
+    /// across modules never re-run `serde_json::from_str` for the same impl.
+    #[serde(skip)]
+    parsed: Arc<OnceLock<Arc<ImplDecl>>>,
+}
+
+impl std::fmt::Debug for AssociatedImplementationSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AssociatedImplementationSource")
+            .field("origin_module", &self.origin_module)
+            .field("declaration", &self.declaration)
+            .field("uniform_head", &self.uniform_head)
+            .field("open_receiver", &self.open_receiver)
+            .field("blanket_receiver", &self.blanket_receiver)
+            .field("borrowed_receiver", &self.borrowed_receiver)
+            .finish()
+    }
+}
+
+impl PartialEq for AssociatedImplementationSource {
+    fn eq(&self, other: &Self) -> bool {
+        self.origin_module == other.origin_module
+            && self.declaration == other.declaration
+            && self.uniform_head == other.uniform_head
+            && self.open_receiver == other.open_receiver
+            && self.blanket_receiver == other.blanket_receiver
+            && self.borrowed_receiver == other.borrowed_receiver
+    }
+}
+
+impl Eq for AssociatedImplementationSource {}
+
+impl Hash for AssociatedImplementationSource {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.origin_module.hash(state);
+        self.declaration.hash(state);
+        self.uniform_head.hash(state);
+        self.open_receiver.hash(state);
+        self.blanket_receiver.hash(state);
+        self.borrowed_receiver.hash(state);
+    }
 }
 
 /// A nominal head covering every receiver argument exactly once. Requirements
@@ -203,25 +246,44 @@ impl AssociatedImplementationSource {
         Self::from_retained(origin_module, &retained)
     }
 
-    fn from_retained(origin_module: Text, declaration: &ImplDecl) -> Result<Self, Text> {
+    fn validate_origin(origin_module: &Text) -> Result<(), Text> {
         if origin_module.len() > MAX_BYTES {
             return Err("associated implementation source owner exceeds its byte budget".into());
         }
-        if verum_common::qualified_name::has_empty_module_segment(&origin_module) {
+        if verum_common::qualified_name::has_empty_module_segment(origin_module) {
             return Err("associated implementation source has a malformed module owner".into());
         }
-        let payload =
-            serde_json::to_string(declaration).map_err(|error| Text::from(error.to_string()))?;
-        // Successful writers must produce payloads accepted by bounded readers.
-        parse(&payload)?;
-        Ok(Self {
+        Ok(())
+    }
+
+    fn from_parts(
+        origin_module: Text,
+        declaration: &ImplDecl,
+        payload: String,
+        cached_ast: Option<ImplDecl>,
+    ) -> Self {
+        let parsed = Arc::new(OnceLock::new());
+        if let Some(ast) = cached_ast {
+            let _ = parsed.set(Arc::new(ast));
+        }
+        Self {
             origin_module,
             declaration: payload.into(),
             uniform_head: Self::uniform_head(declaration),
             open_receiver: unconstrained_receiver(declaration).map(|(index, name)| (index, name.into())),
             blanket_receiver: blanket_receiver(declaration).map(|(index, name)| (index, name.into())),
             borrowed_receiver: borrowed_receiver(declaration),
-        })
+            parsed,
+        }
+    }
+
+    fn from_retained(origin_module: Text, declaration: &ImplDecl) -> Result<Self, Text> {
+        Self::validate_origin(&origin_module)?;
+        let payload =
+            serde_json::to_string(declaration).map_err(|error| Text::from(error.to_string()))?;
+        // Successful writers must produce payloads accepted by bounded readers.
+        let validated = parse(&payload)?;
+        Ok(Self::from_parts(origin_module, declaration, payload, Some(validated)))
     }
 
     /// The receiver's ordinal and name in the implementation's type telescope
@@ -245,8 +307,29 @@ impl AssociatedImplementationSource {
         self.origin_module.as_str()
     }
 
+    /// Borrow the validated `ImplDecl` AST, parsing and caching it at most once
+    /// across all clones of this source authority.
+    pub fn declaration_ref(&self) -> Result<&ImplDecl, Text> {
+        if let Some(cached) = self.parsed.get() {
+            return Ok(cached.as_ref());
+        }
+        let parsed = Arc::new(parse(self.declaration.as_str())?);
+        let _ = self.parsed.set(parsed);
+        Ok(self.parsed.get().expect("initialized above").as_ref())
+    }
+
+    /// Share the validated `ImplDecl` AST via `Arc`, parsing at most once.
+    pub fn declaration_arc(&self) -> Result<Arc<ImplDecl>, Text> {
+        if let Some(cached) = self.parsed.get() {
+            return Ok(Arc::clone(cached));
+        }
+        let parsed = Arc::new(parse(self.declaration.as_str())?);
+        let _ = self.parsed.set(Arc::clone(&parsed));
+        Ok(self.parsed.get().map(Arc::clone).unwrap_or(parsed))
+    }
+
     pub fn declaration(&self) -> Result<ImplDecl, Text> {
-        parse(self.declaration.as_str())
+        self.declaration_ref().map(Clone::clone)
     }
 
     /// The owner-scoped runtime table can use a plain assignment without
@@ -331,9 +414,18 @@ impl<'de> Deserialize<'de> for AssociatedImplementationSource {
             origin_module,
             declaration,
         } = Payload::deserialize(deserializer)?;
+        Self::validate_origin(&origin_module).map_err(serde::de::Error::custom)?;
         let parsed = parse(declaration.as_str()).map_err(serde::de::Error::custom)?;
         // Normalize the encoding, retaining every typed field. Whitespace or key
         // ordering must not manufacture a distinct implementation identity.
-        Self::from_retained(origin_module, &parsed).map_err(serde::de::Error::custom)
+        let payload = serde_json::to_string(&parsed).map_err(serde::de::Error::custom)?;
+        if payload != declaration.as_str() {
+            // Re-validate only when normalization changed the encoded bytes
+            // (e.g. non-canonical whitespace/key order on the wire).
+            parse(&payload).map_err(serde::de::Error::custom)?;
+        }
+        // Leave the AST cache lazy on decode so uninspected archive entries do
+        // not retain AST memory unless queried.
+        Ok(Self::from_parts(origin_module, &parsed, payload, None))
     }
 }

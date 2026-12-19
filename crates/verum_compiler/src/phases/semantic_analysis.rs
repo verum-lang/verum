@@ -318,8 +318,14 @@ impl SemanticAnalysisPhase {
                 let started = tracing::enabled!(tracing::Level::DEBUG).then(std::time::Instant::now);
                 tracing::debug!("checking source declarations");
                 let mut checker = self.configured_checker();
+                // Each worker wraps an O(1) COW snapshot of the frozen graph in
+                // its own uncontended RwLock so parallel workers never bounce a
+                // shared lock cache line during read-heavy type checking.
+                let worker_graph = verum_common::Shared::new(parking_lot::RwLock::new(
+                    graph.read().clone(),
+                ));
                 let diagnostics = crate::owned_source_semantics::check_source_types(
-                    &mut checker, owner, module, graph, &render,
+                    &mut checker, owner, module, &worker_graph, &render,
                 ).err().unwrap_or_default();
                 if !diagnostics.is_empty() {
                     tracing::warn!(module = owner.as_str(), source = path.as_str(), errors = diagnostics.len(), diagnostics = %diagnostic_details(&diagnostics),

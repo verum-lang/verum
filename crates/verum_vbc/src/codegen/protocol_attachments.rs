@@ -481,7 +481,7 @@ impl VbcCodegen {
                     return false;
                 }
                 let Some(source) = &row.source_implementation else { return false; };
-                let Ok(implementation) = source.declaration() else { return false; };
+                let Ok(implementation) = source.declaration_ref() else { return false; };
                 let Some(body) = self.functions.iter().find(|f| f.descriptor.id.0 == id) else {
                     return false;
                 };
@@ -531,7 +531,7 @@ impl VbcCodegen {
             if retained { selected.push((source.clone(), protocol, method)); }
         }
         for (source, protocol, method) in selected {
-            let declaration = source.declaration().map_err(|message| CodegenError::new(
+            let declaration = source.declaration_ref().map_err(|message| CodegenError::new(
                 CodegenErrorKind::InvalidSourceSignature(message.into_string()),
             ))?;
             let same_target = self.with_protocol_source_scope(

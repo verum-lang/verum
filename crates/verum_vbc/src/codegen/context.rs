@@ -3421,9 +3421,8 @@ impl CodegenContext {
                     format!("{}#{}", name, existing.param_count);
                 let existing_clone = existing.clone();
                 self.functions
-                    .entry(existing_alt)
-                    .or_insert(existing_clone);
-                self.functions.entry(alt_key).or_insert(info);
+                    .insert_if_absent(existing_alt, || existing_clone);
+                self.functions.insert_if_absent(alt_key, || info);
             } else {
                 self.functions.insert(alt_key, info);
             }
@@ -3442,7 +3441,7 @@ impl CodegenContext {
         // so extra mirrors are semantically inert.
         if !name.contains('.') && !name.contains("::") {
             let alt_key = format!("{}#{}", name, info.param_count);
-            self.functions.entry(alt_key).or_insert_with(|| info.clone());
+            self.functions.insert_if_absent(alt_key, || info.clone());
         }
         // **#17/#39 scope-aware mirror**: also record under the
         // (current_source_module, name) key so collision-prone lookups
@@ -3527,7 +3526,7 @@ impl CodegenContext {
             }
         }
         if self.prefer_existing_functions {
-            self.functions.entry(name).or_insert(info);
+            self.functions.insert_if_absent(name, || info);
         } else {
             self.functions.insert(name, info);
         }
@@ -3934,9 +3933,7 @@ impl CodegenContext {
     /// stdlib loading when the user has already declared a type of the
     /// same name — see `register_type_constructors`.
     pub fn has_variants_for_type(&self, type_name: &str) -> bool {
-        self.functions.iter().any(|(_, info)| {
-            info.variant_tag.is_some() && info.parent_type_name.as_deref() == Some(type_name)
-        })
+        self.functions.has_variants_for_parent(type_name)
     }
 
     /// Removes every variant constructor whose `parent_type_name` matches
@@ -3949,19 +3946,7 @@ impl CodegenContext {
     ///
     /// Returns the number of entries removed.
     pub fn clear_variants_for_type(&mut self, type_name: &str) -> usize {
-        let keys: Vec<String> = self
-            .functions
-            .iter()
-            .filter(|(_, info)| {
-                info.variant_tag.is_some() && info.parent_type_name.as_deref() == Some(type_name)
-            })
-            .map(|(k, _)| k.clone())
-            .collect();
-        let removed = keys.len();
-        for k in keys {
-            self.functions.remove(&k);
-        }
-        removed
+        self.functions.remove_variants_for_parent(type_name)
     }
 
     /// Record the (id → name) fact of a successful name-keyed lookup —
@@ -4109,7 +4094,7 @@ impl CodegenContext {
             .and_then(|name| self.functions.get(name))
             .filter(|info| info.id == id)
             .or_else(|| self.implicit_protocol_calls.get(&id))
-            .or_else(|| self.functions.values().find(|info| info.id == id))
+            .or_else(|| self.functions.lookup_by_id(id))
     }
 
     /// **Scope-aware arity-disambiguated lookup** (#17/#39).
@@ -4862,15 +4847,14 @@ impl CodegenContext {
         if let Some(first) = parents.next() {
             return parents.all(|parent| parent == first).then(|| first.clone());
         }
-        (arity.is_none() && self.functions.values().any(|info| {
-            info.variant_tag.is_some() && info.parent_type_name.as_deref() == Some(name)
-        })).then(|| name.to_owned())
+        (arity.is_none() && self.functions.has_variants_for_parent(name))
+            .then(|| name.to_owned())
     }
 
     /// Check if any registered function has a name starting with the given prefix.
     /// Used to detect type namespaces (e.g., "IoError." has IoError.WouldBlock, etc.)
     pub fn has_functions_with_prefix(&self, prefix: &str) -> bool {
-        self.functions.keys().any(|name| name.starts_with(prefix))
+        self.functions.has_prefix(prefix)
     }
 
     /// Search for a variant constructor whose name ends with the given suffix
@@ -5075,12 +5059,40 @@ impl CodegenContext {
         }
     }
 
+    /// Imports a pre-indexed `FunctionRegistry` directly without re-reversing
+    /// every key into fresh `BTreeSet`s on every stdlib module.
+    pub fn import_function_registry(&mut self, functions: &FunctionRegistry) {
+        if self.functions.is_empty() && !functions.is_empty() {
+            self.functions = functions.clone();
+            return;
+        }
+        for (name, info) in functions {
+            if !self.functions.contains_key(name) {
+                self.functions.insert(name.clone(), info.clone());
+            }
+        }
+    }
+
+    /// Imports a prepared shared `FunctionRegistry` as an O(1) copy-on-write
+    /// base — zero HashMap/BTreeSet cloning or drop overhead per stdlib module.
+    pub fn import_shared_function_registry(&mut self, functions: std::sync::Arc<FunctionRegistry>) {
+        if self.functions.is_empty() && !functions.is_empty() {
+            self.functions = FunctionRegistry::with_base(functions);
+            return;
+        }
+        for (name, info) in functions.iter() {
+            if !self.functions.contains_key(name) {
+                self.functions.insert(name.clone(), info.clone());
+            }
+        }
+    }
+
     /// Exports all currently registered functions.
     ///
     /// This is used during stdlib compilation to collect functions
     /// registered in this module for use by later modules.
     pub fn export_functions(&self) -> std::collections::HashMap<String, FunctionInfo> {
-        self.functions.as_map().clone()
+        self.functions.to_map()
     }
 
     // ==================== Utilities ====================

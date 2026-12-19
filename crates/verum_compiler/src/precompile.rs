@@ -280,6 +280,93 @@ fn write_symbol_graph_alongside_archive(
 /// the metadata sidecar.  Single point where the typecheck data
 /// lifecycle is materialised; replacing the source-driven path
 /// requires this sidecar to land on disk.
+/// Single-pass parsed snapshot of every `.vr` source file under a stdlib root.
+///
+/// Built once per `build_core_metadata_for_archive` call in deterministic
+/// `rel_path` order using parallel `rayon` parsing, then shared across all
+/// metadata scanners instead of re-walking and re-parsing the source tree
+/// nine separate times.
+pub(super) struct ParsedCoreFile {
+    pub rel_path: String,
+    pub module_path: String,
+    pub content: String,
+    pub module: std::result::Result<verum_ast::Module, String>,
+}
+
+pub(super) struct ParsedCoreTree {
+    pub root: PathBuf,
+    pub files: Vec<ParsedCoreFile>,
+    by_rel_path: std::collections::HashMap<String, usize>,
+}
+
+impl ParsedCoreTree {
+    pub(super) fn load(root: &Path) -> Self {
+        use rayon::prelude::*;
+
+        fn collect(root: &Path, dir: &Path, out: &mut Vec<(PathBuf, String)>) {
+            let entries = match std::fs::read_dir(dir) {
+                Ok(e) => e,
+                Err(_) => return,
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.file_name().and_then(|n| n.to_str()) == Some("target") {
+                    continue;
+                }
+                if path.is_dir() {
+                    collect(root, &path, out);
+                    continue;
+                }
+                if path.extension().and_then(|s| s.to_str()) != Some("vr") {
+                    continue;
+                }
+                if let Ok(rel) = path.strip_prefix(root) {
+                    out.push((path.clone(), rel.to_string_lossy().replace('\\', "/")));
+                }
+            }
+        }
+
+        let mut paths = Vec::new();
+        collect(root, root, &mut paths);
+        // Sort deterministically by relative path so first-wins collision
+        // policies are independent of filesystem directory iteration order.
+        paths.sort_by(|a, b| a.1.cmp(&b.1));
+
+        let files: Vec<ParsedCoreFile> = paths
+            .into_par_iter()
+            .filter_map(|(path, rel_path)| {
+                let content = std::fs::read_to_string(&path).ok()?;
+                let module_path = crate::stdlib_index::file_path_to_module_path(&rel_path);
+                let module = verum_fast_parser::Parser::new(&content)
+                    .parse_module()
+                    .map_err(|error| format!("{error:?}"));
+                Some(ParsedCoreFile {
+                    rel_path,
+                    module_path,
+                    content,
+                    module,
+                })
+            })
+            .collect();
+
+        let by_rel_path = files
+            .iter()
+            .enumerate()
+            .map(|(idx, f)| (f.rel_path.clone(), idx))
+            .collect();
+
+        Self {
+            root: root.to_path_buf(),
+            files,
+            by_rel_path,
+        }
+    }
+
+    pub(super) fn get_by_rel(&self, rel_path: &str) -> Option<&ParsedCoreFile> {
+        self.by_rel_path.get(rel_path).map(|&idx| &self.files[idx])
+    }
+}
+
 pub fn build_core_metadata_for_archive(
     archive: &verum_vbc::archive::VbcArchive,
     root: &Path,
@@ -288,125 +375,49 @@ pub fn build_core_metadata_for_archive(
 ) -> Result<verum_types::core_metadata::CoreMetadata> {
     let mut metadata = crate::archive_metadata::archive_to_core_metadata_raw(archive)
         .map_err(|error| anyhow::anyhow!("{error}"))?;
-        let (names, decl_nodes, declaring_modules) = scan_context_declarations(root);
-        metadata.context_declarations = names;
-        metadata.context_declaring_modules = declaring_modules;
-        metadata.context_decl_nodes = decl_nodes;
+    // Parse every `.vr` under `root` ONCE in deterministic sorted order with
+    // parallel `rayon` workers, then share the ASTs across all metadata passes.
+    let parsed = ParsedCoreTree::load(root);
+    let target = Session::new(CompilerOptions::default()).target_config().clone();
 
-        // A94 — the archive cannot carry a constant's or a type's
-        // visibility (see `scan_private_declarations`), so the bake
-        // reads it off the source it already has in hand.
-        let (private, private_names, public_names) = scan_private_declarations(root);
-        let (priv_fns, priv_types) =
-            mark_private_declarations(&mut metadata, &private, &private_names, &public_names);
-        if verbose {
-            eprintln!(
-                "verum stdlib precompile: {} private declaration(s) in source; \
-                 marked {} function/const and {} type descriptor(s) non-public",
-                private.len(),
-                priv_fns,
-                priv_types,
-            );
-        }
-        if verbose {
-            eprintln!(
-                "verum stdlib precompile: extracted {} context decls ({} with full AST) from {}",
-                metadata.context_declarations.len(),
-                metadata.context_decl_nodes.len(),
-                root.display(),
-            );
-        }
+    let (names, decl_nodes, declaring_modules) = scan_context_declarations_from_parsed(&parsed);
+    metadata.context_declarations = names;
+    metadata.context_declaring_modules = declaring_modules;
+    metadata.context_decl_nodes = decl_nodes;
 
-        // #104 — populate `metadata.content_hash` with the source-tree
-        // blake3 so the SDK lookup path (`SdkLookup::find` keyed on
-        // the hex prefix) can match installs by content.  Convention
-        // mirrors `verum stdlib install`'s
-        // `compute_source_blake3`: path-prefixed, sorted, no
-        // schema-version salt — the SDK is the *source*, not the
-        // archive, so its identity is invariant under compiler
-        // upgrades.
-        metadata.content_hash = *source_hash.as_bytes();
+    // A94 — the archive cannot carry a constant's or a type's
+    // visibility (see `scan_private_declarations`), so the bake
+    // reads it off the source it already has in hand.
+    let (private, private_names, public_names) = scan_private_declarations_from_parsed(&parsed);
+    let (priv_fns, priv_types) =
+        mark_private_declarations(&mut metadata, &private, &private_names, &public_names);
+    if verbose {
+        eprintln!(
+            "verum stdlib precompile: {} private declaration(s) in source; \
+             marked {} function/const and {} type descriptor(s) non-public",
+            private.len(),
+            priv_fns,
+            priv_types,
+        );
+    }
+    if verbose {
+        eprintln!(
+            "verum stdlib precompile: extracted {} context decls ({} with full AST) from {}",
+            metadata.context_declarations.len(),
+            metadata.context_decl_nodes.len(),
+            root.display(),
+        );
+    }
 
-        // Task #20 — populate `module_reexports` from each .vr file's
-        // `public mount X.{...}` declarations so user-compile's
-        // `load_stdlib_from_embedded` can apply them to ExportTables.
-        // Pre-fix, `mount core.base.{replace}` failed `unbound
-        // variable: replace` because metadata.functions only stored
-        // each fn under its DECLARING module (`core.base.memory`),
-        // not the modules that re-export it.  This populates the
-        // chain `core.base ← (replace, core.base.memory)` so the
-        // user-side ExportTable picks it up.
-        scan_module_reexports(&mut metadata, root, verbose)?;
+    metadata.content_hash = *source_hash.as_bytes();
 
-        // Task #23 — populate `implementations[].protocol_args` from
-        // each .vr file's `implement<...> Protocol<Args> for Type { ... }`
-        // declarations.  The VBC archive's `TypeImpl` carries only the
-        // bare `ProtocolId` — protocol type arguments are dropped at
-        // codegen time.  Without this source-walk, every stdlib impl
-        // loads with `protocol_args: List::new()` and
-        // `ProtocolChecker::can_convert_residual`'s
-        // `impl_.protocol_args.first()` probe at protocol.rs:8508
-        // returns `None` for every `FromResidual<...>` impl — so the
-        // `?` operator at a `Result→Maybe` coercion site says
-        // "cannot apply ? to Result inside fn returning Maybe" even
-        // though `implement<T, E> FromResidual<Result<Never, E>> for Maybe<T>`
-        // is declared at `core/base/maybe.vr:606`.
-        scan_implementation_protocol_args(&mut metadata, root, verbose);
+    scan_module_reexports_from_parsed(&mut metadata, &parsed, verbose)?;
+    scan_implementation_protocol_args_from_parsed(&mut metadata, &parsed, verbose);
+    scan_protocol_associated_type_bounds_from_parsed(&mut metadata, &parsed, verbose);
+    blanket_impls::scan_blanket_impls_from_parsed(&mut metadata, &parsed, &target, verbose)?;
+    inject_declared_module_bindings_from_parsed(&mut metadata, &parsed, &target, verbose)?;
+    scan_protocol_supers_from_parsed(&mut metadata, &parsed, verbose);
 
-        // T1074 — populate `protocols[].associated_types` with the
-        // BOUNDS each protocol declares on them.  `archive_metadata.rs`
-        // writes `associated_types: List::new()` for every protocol
-        // (two sites), and there is nothing upstream to copy: the VBC
-        // TypeDescriptor carries an IMPL's associated-type BINDINGS,
-        // never a protocol declaration's BOUNDS.  Without this walk the
-        // bound is unknowable to a user compile, so
-        // `implement Adapter for Junk { type Conn = Junk; }` — where
-        // `core/` declares `type Conn: Connection` — passed the
-        // associated-type bound check that ca2332965 added, while the
-        // identical shape against a locally-declared protocol was
-        // correctly refused.
-        scan_protocol_associated_type_bounds(&mut metadata, root, verbose);
-
-        // T1071 — carry the blanket impls to the USER side.  The bake
-        // harvests them module-by-module into a Vec that dies with the
-        // bootstrap (`import_blanket_impls` has exactly one caller,
-        // stdlib_bootstrap.rs:2243), so a user compile began with an
-        // empty registry and no user type ever received a stdlib
-        // blanket.  Same source-walk remedy as its two neighbours.
-        blanket_impls::scan_blanket_impls(&mut metadata, root, verbose)?;
-
-        // Fully-qualified free-fn keys at FILE-module granularity
-        // (2026-07-09).  `metadata.functions` keys free functions by
-        // bare name (first-wins) plus a `<archive_module>.<name>`
-        // qualified key — but the archive module is the DIRECTORY
-        // ("core.time"), not the file-declared module
-        // ("core.time.duration_parse").  Two consequences: (a) the
-        // typechecker's fully-qualified call resolution
-        // (`core.time.duration_parse.parse(x)`) can never hit, and
-        // (b) same-named free fns in sibling files of one directory
-        // (duration_parse.parse vs rfc3339.parse) COLLIDE and the
-        // loser vanishes from the metadata entirely.  This source
-        // walk re-registers every public top-level free fn under its
-        // file-declared dotted module key, rebuilding the descriptor
-        // from the AST so collision-dropped functions are recovered.
-        let target = Session::new(CompilerOptions::default()).target_config().clone();
-        inject_declared_module_bindings(&mut metadata, root, &target, verbose)?;
-
-        // **Audit-driven fundamental fix (Task #44)** — capture
-        // `extends` clause from every protocol declaration so
-        // `metadata.protocols[X].super_protocols` is populated.
-        // VBC archive serializes `ty.protocols` as the type's
-        // IMPLEMENTS list (per `archive_metadata.rs:384`), which is
-        // empty for a protocol declaration; the canonical source for
-        // protocol-extends is `ProtocolBody.extends` from the AST.
-        // Without this, `Eq extends PartialEq` round-trips with
-        // empty super_protocols and the user-side
-        // `lookup_protocol_method_for_type_with_args`'s
-        // superprotocol-method walk (`find_superprotocol_method`)
-        // returns None — every `v.ne(...)` on a user type that
-        // implements `Eq` fails MethodNotFound despite the default
-        // declaration on PartialEq.
-        scan_protocol_supers(&mut metadata, root, verbose);
     // Re-export expansion, visibility marking, and source signature injection all
     // shape the published metadata surface. Validate both implementation contracts
     // and final module exports on the finished table before encoding.
@@ -529,113 +540,52 @@ pub fn regenerate_stdlib_sidecars(
 /// away.  Returned as `(module_path, name)` pairs because the same name
 /// is public in one module and private in another —
 /// `CLOCK_MONOTONIC` is declared in three.
-fn scan_private_declarations(
-    root: &Path,
+fn scan_private_declarations_from_parsed(
+    parsed: &ParsedCoreTree,
 ) -> (
     std::collections::BTreeSet<(String, String)>,
     std::collections::BTreeSet<String>,
     std::collections::BTreeSet<String>,
 ) {
+    use verum_ast::decl::Visibility;
     let mut private: std::collections::BTreeSet<(String, String)> =
         std::collections::BTreeSet::new();
     let mut private_names: std::collections::BTreeSet<String> =
         std::collections::BTreeSet::new();
     let mut public_names: std::collections::BTreeSet<String> =
         std::collections::BTreeSet::new();
-    fn walk(
-        root: &Path,
-        dir: &Path,
-        out: &mut std::collections::BTreeSet<(String, String)>,
-        priv_names: &mut std::collections::BTreeSet<String>,
-        pub_names: &mut std::collections::BTreeSet<String>,
-    ) {
-        use verum_ast::decl::Visibility;
-        let entries = match std::fs::read_dir(dir) {
-            Ok(e) => e,
-            Err(_) => return,
+    for file in &parsed.files {
+        let Ok(module) = &file.module else {
+            continue;
         };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.file_name().and_then(|n| n.to_str()) == Some("target") {
-                continue;
-            }
-            if path.is_dir() {
-                walk(root, &path, out, priv_names, pub_names);
-                continue;
-            }
-            if path.extension().and_then(|s| s.to_str()) != Some("vr") {
-                continue;
-            }
-            let content = match std::fs::read_to_string(&path) {
-                Ok(c) => c,
-                Err(_) => continue,
-            };
-            let mut parser = verum_fast_parser::Parser::new(&content);
-            let module = match parser.parse_module() {
-                Ok(m) => m,
-                Err(_) => continue,
-            };
-            let module_path = path
-                .strip_prefix(root)
-                .ok()
-                .map(|rel| {
-                    crate::stdlib_index::file_path_to_module_path(
-                        &rel.to_string_lossy().replace('\\', "/"),
-                    )
-                })
-                .unwrap_or_default();
-            for item in &module.items {
-                // An `implement` block PUBLISHES names too, and this walk
-                // could not see them: it matched only top-level `Const` /
-                // `Type` items, while the demotion below asks its question
-                // about a BARE LEAF name.  So one private top-level
-                // `const EMPTY` (core/collections/map.vr) put "EMPTY" into
-                // `priv_names`, nothing could ever put it into
-                // `pub_names`, and `private_only` therefore answered TRUE
-                // for the public `RenderCell.EMPTY` — demoting a declared
-                // constant out of every user program's view while the
-                // stdlib's own bake, which never runs this pass, kept
-                // using it (T1306).
-                //
-                // The invariant: any declaration form that can feed
-                // `priv_names` must be able to feed `pub_names`, or the
-                // leaf question has no true answer.  This arm only ADDS to
-                // `pub_names` — never to `priv_names` or `out` — so it can
-                // un-hide a descriptor and can never hide one that is
-                // visible today.
-                if let verum_ast::ItemKind::Impl(impl_decl) = &item.kind {
-                    for impl_item in impl_decl.items.iter() {
-                        if !matches!(impl_item.visibility, Visibility::Public) {
-                            continue;
-                        }
-                        let assoc_name = match &impl_item.kind {
-                            verum_ast::decl::ImplItemKind::Const { name, .. } => {
-                                name.name.as_str()
-                            }
-                            verum_ast::decl::ImplItemKind::Type { name, .. } => {
-                                name.name.as_str()
-                            }
-                            _ => continue,
-                        };
-                        pub_names.insert(assoc_name.to_string());
+        for item in &module.items {
+            if let verum_ast::ItemKind::Impl(impl_decl) = &item.kind {
+                for impl_item in impl_decl.items.iter() {
+                    if !matches!(impl_item.visibility, Visibility::Public) {
+                        continue;
                     }
-                    continue;
+                    let assoc_name = match &impl_item.kind {
+                        verum_ast::decl::ImplItemKind::Const { name, .. } => name.name.as_str(),
+                        verum_ast::decl::ImplItemKind::Type { name, .. } => name.name.as_str(),
+                        _ => continue,
+                    };
+                    public_names.insert(assoc_name.to_string());
                 }
-                let (vis, name) = match &item.kind {
-                    verum_ast::ItemKind::Const(d) => (&d.visibility, d.name.name.as_str()),
-                    verum_ast::ItemKind::Type(d) => (&d.visibility, d.name.name.as_str()),
-                    _ => continue,
-                };
-                if matches!(vis, Visibility::Public) {
-                    pub_names.insert(name.to_string());
-                } else {
-                    out.insert((module_path.to_string(), name.to_string()));
-                    priv_names.insert(name.to_string());
-                }
+                continue;
+            }
+            let (vis, name) = match &item.kind {
+                verum_ast::ItemKind::Const(d) => (&d.visibility, d.name.name.as_str()),
+                verum_ast::ItemKind::Type(d) => (&d.visibility, d.name.name.as_str()),
+                _ => continue,
+            };
+            if matches!(vis, Visibility::Public) {
+                public_names.insert(name.to_string());
+            } else {
+                private.insert((file.module_path.clone(), name.to_string()));
+                private_names.insert(name.to_string());
             }
         }
     }
-    walk(root, root, &mut private, &mut private_names, &mut public_names);
     (private, private_names, public_names)
 }
 
@@ -730,8 +680,8 @@ fn mark_private_declarations(
     (consts, types)
 }
 
-fn scan_context_declarations(
-    root: &Path,
+fn scan_context_declarations_from_parsed(
+    parsed: &ParsedCoreTree,
 ) -> (
     verum_common::List<verum_common::Text>,
     verum_common::OrderedMap<verum_common::Text, verum_ast::decl::ContextDecl>,
@@ -741,74 +691,24 @@ fn scan_context_declarations(
     use verum_ast::decl::Visibility;
     let mut found_decls: BTreeMap<String, (verum_ast::decl::ContextDecl, String)> =
         BTreeMap::new();
-    fn walk(
-        root: &Path,
-        dir: &Path,
-        found: &mut BTreeMap<String, (verum_ast::decl::ContextDecl, String)>,
-    ) {
-        let entries = match std::fs::read_dir(dir) {
-            Ok(e) => e,
-            Err(_) => return,
+    for file in &parsed.files {
+        if !file.content.contains("public context ") {
+            continue;
+        }
+        let Ok(module) = &file.module else {
+            continue;
         };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            // Skip `target/` trees — see compute_source_blake3's twin
-            // guard (harness residue is not stdlib source).
-            if path.file_name().and_then(|n| n.to_str()) == Some("target") {
-                continue;
-            }
-            if path.is_dir() {
-                walk(root, &path, found);
-                continue;
-            }
-            if path.extension().and_then(|s| s.to_str()) != Some("vr") {
-                continue;
-            }
-            let content = match std::fs::read_to_string(&path) {
-                Ok(c) => c,
-                Err(_) => continue,
-            };
-            // Quick gate: most stdlib files don't declare contexts.
-            if !content.contains("public context ") {
-                continue;
-            }
-            // Full parse — needed to capture method signatures.
-            let mut parser = verum_fast_parser::Parser::new(&content);
-            let module = match parser.parse_module() {
-                Ok(m) => m,
-                Err(_) => continue,
-            };
-            for item in &module.items {
-                if let verum_ast::ItemKind::Context(ctx_decl) = &item.kind {
-                    if matches!(ctx_decl.visibility, Visibility::Public) {
-                        let name = ctx_decl.name.name.as_str().to_string();
-                        // The declaring module, recovered from the file
-                        // path the walk already holds. Without it a
-                        // module's export surface cannot list its own
-                        // contexts (T0974).
-                        let module = path
-                            .strip_prefix(root)
-                            .ok()
-                            .map(|rel| {
-                                crate::stdlib_index::file_path_to_module_path(
-                                    &rel.to_string_lossy().replace('\\', "/"),
-                                )
-                            })
-                            .unwrap_or_default();
-                        // First-wins under name collision so the
-                        // BTreeSet-ordered iteration is reproducible.
-                        // The collision itself is now VISIBLE: two modules
-                        // declaring one name map to different modules here,
-                        // and the loser is silently dropped.
-                        found
-                            .entry(name)
-                            .or_insert_with(|| ((*ctx_decl).clone(), module));
-                    }
+        for item in &module.items {
+            if let verum_ast::ItemKind::Context(ctx_decl) = &item.kind {
+                if matches!(ctx_decl.visibility, Visibility::Public) {
+                    let name = ctx_decl.name.name.as_str().to_string();
+                    found_decls
+                        .entry(name)
+                        .or_insert_with(|| ((*ctx_decl).clone(), file.module_path.clone()));
                 }
             }
         }
     }
-    walk(root, root, &mut found_decls);
     let names: verum_common::List<verum_common::Text> = found_decls
         .keys()
         .map(|k| verum_common::Text::from(k.as_str()))
@@ -890,9 +790,19 @@ fn resolve_reexport_declarations(metadata: &mut verum_types::core_metadata::Core
 
 /// Scan public mounts into `(local name, original name, declaring module)`
 /// exports, resolving relative paths, aliases, globs and inline modules.
+#[cfg_attr(not(test), allow(dead_code))]
 fn scan_module_reexports(
     metadata: &mut verum_types::core_metadata::CoreMetadata,
     root: &Path,
+    verbose: bool,
+) -> Result<()> {
+    let parsed = ParsedCoreTree::load(root);
+    scan_module_reexports_from_parsed(metadata, &parsed, verbose)
+}
+
+fn scan_module_reexports_from_parsed(
+    metadata: &mut verum_types::core_metadata::CoreMetadata,
+    parsed: &ParsedCoreTree,
     verbose: bool,
 ) -> Result<()> {
     use std::collections::BTreeMap;
@@ -1118,137 +1028,44 @@ fn scan_module_reexports(
         }
     }
 
-    // `local_name -> (true_name, source_module)`. `true_name` is the
-    // item's own declared name at `source_module` — same as the key
-    // unless the leaf came from a `mount X as Y` rename (T0244).
-    fn visit_dir(
-        root: &Path,
-        dir: &Path,
-        accum: &mut BTreeMap<String, BTreeMap<String, (String, String)>>,
+    fn collect_from_items(
+        items: &verum_common::List<verum_ast::Item>,
+        reexporting_module: &str,
+        leaves: &mut Vec<ReexportLeaf>,
         glob_pairs: &mut Vec<(String, String)>,
         inline_edges: &mut Vec<(String, String)>,
-        files_visited: &mut usize,
-        files_parsed: &mut usize,
-        files_with_reexports: &mut usize,
     ) {
-        let entries = match std::fs::read_dir(dir) {
-            Ok(e) => e,
-            Err(_) => return,
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            // Skip `target/` trees — see compute_source_blake3's twin
-            // guard (harness residue is not stdlib source).
-            if path.file_name().and_then(|n| n.to_str()) == Some("target") {
-                continue;
-            }
-            if path.is_dir() {
-                visit_dir(root, &path, accum, glob_pairs, inline_edges, files_visited, files_parsed, files_with_reexports);
-                continue;
-            }
-            if path.extension().and_then(|s| s.to_str()) != Some("vr") {
-                continue;
-            }
-            *files_visited += 1;
-            let content = match std::fs::read_to_string(&path) {
-                Ok(c) => c,
-                Err(_) => continue,
-            };
-            // Quick filter — full parse only when at least one
-            // public mount declaration may exist.
-            if !content.contains("public mount ") {
-                continue;
-            }
-            let mut parser = verum_fast_parser::Parser::new(&content);
-            let module = match parser.parse_module() {
-                Ok(m) => m,
-                Err(_) => continue,
-            };
-            *files_parsed += 1;
-
-            let rel_path = match path.strip_prefix(root) {
-                Ok(p) => p,
-                Err(_) => continue,
-            };
-            let rel_str = rel_path.to_string_lossy().replace('\\', "/");
-            let reexporting_module =
-                crate::stdlib_index::file_path_to_module_path(&rel_str);
-
-            let mut leaves: Vec<ReexportLeaf> = Vec::new();
-            // Inline-module nesting: `public module prelude {
-            // public mount super.base.*; ... }` lives in `core/mod.vr`
-            // as `ItemKind::Module(prelude)` and its `mount super.base.*`
-            // re-exports must surface under
-            // `module_reexports["core.prelude"]`, not under
-            // `"core"`.  Walk inline modules and re-issue mounts
-            // with the nested module's dotted path as
-            // `reexporting_module`.
-            fn collect_from_items(
-                items: &verum_common::List<verum_ast::Item>,
-                reexporting_module: &str,
-                leaves: &mut Vec<ReexportLeaf>,
-                glob_pairs: &mut Vec<(String, String)>,
-                inline_edges: &mut Vec<(String, String)>,
-            ) {
-                for item in items.iter() {
-                    if let ItemKind::Mount(mount_decl) = &item.kind
-                        && matches!(mount_decl.visibility, Visibility::Public)
-                    {
-                        walk_tree(
-                            &mount_decl.tree,
-                            "",
-                            reexporting_module,
-                            leaves,
-                            glob_pairs,
-                        );
-                    } else if let ItemKind::Module(mod_decl) = &item.kind
-                        && matches!(mod_decl.visibility, Visibility::Public)
-                        && let verum_common::Maybe::Some(sub_items) = &mod_decl.items
-                    {
-                        let nested_path = format!(
-                            "{}.{}",
-                            reexporting_module,
-                            mod_decl.name.name.as_str()
-                        );
-                        // Record the inline parent → child edge so the
-                        // post-pass can surface the child's re-exports
-                        // onto this parent (the "prelude pattern").
-                        inline_edges
-                            .push((reexporting_module.to_string(), nested_path.clone()));
-                        collect_from_items(
-                            sub_items,
-                            &nested_path,
-                            leaves,
-                            glob_pairs,
-                            inline_edges,
-                        );
-                    }
-                }
-            }
-            collect_from_items(
-                &module.items,
-                &reexporting_module,
-                &mut leaves,
-                glob_pairs,
-                inline_edges,
-            );
-
-            if leaves.is_empty() {
-                continue;
-            }
-            *files_with_reexports += 1;
-            // Key each leaf by ITS OWN reexporting module (the file's
-            // module for top-level mounts, the nested inline-module
-            // path for prelude mounts) — NOT the file's module for
-            // all of them. Pre-fix the flat file-keying dropped every
-            // concrete prelude mount into the `core` bucket.
-            for leaf in leaves {
-                let bucket = accum.entry(leaf.reexporting_module).or_default();
-                // First-wins under name collision so the BTreeMap
-                // iteration order is reproducible across runs.
-                bucket
-                    .entry(leaf.local_name)
-                    .or_insert((leaf.true_name, leaf.source_module));
+        for item in items.iter() {
+            if let ItemKind::Mount(mount_decl) = &item.kind
+                && matches!(mount_decl.visibility, Visibility::Public)
+            {
+                walk_tree(
+                    &mount_decl.tree,
+                    "",
+                    reexporting_module,
+                    leaves,
+                    glob_pairs,
+                );
+            } else if let ItemKind::Module(mod_decl) = &item.kind
+                && matches!(mod_decl.visibility, Visibility::Public)
+                && let verum_common::Maybe::Some(sub_items) = &mod_decl.items
+            {
+                let nested_path = format!(
+                    "{}.{}",
+                    reexporting_module,
+                    mod_decl.name.name.as_str()
+                );
+                // Record the inline parent → child edge so the
+                // post-pass can surface the child's re-exports
+                // onto this parent (the "prelude pattern").
+                inline_edges.push((reexporting_module.to_string(), nested_path.clone()));
+                collect_from_items(
+                    sub_items,
+                    &nested_path,
+                    leaves,
+                    glob_pairs,
+                    inline_edges,
+                );
             }
         }
     }
@@ -1260,16 +1077,34 @@ fn scan_module_reexports(
     let mut files_visited = 0usize;
     let mut files_parsed = 0usize;
     let mut files_with_reexports = 0usize;
-    visit_dir(
-        root,
-        root,
-        &mut accum,
-        &mut glob_pairs,
-        &mut inline_edges,
-        &mut files_visited,
-        &mut files_parsed,
-        &mut files_with_reexports,
-    );
+    for file in &parsed.files {
+        files_visited += 1;
+        if !file.content.contains("public mount ") {
+            continue;
+        }
+        let Ok(module) = &file.module else {
+            continue;
+        };
+        files_parsed += 1;
+        let mut leaves: Vec<ReexportLeaf> = Vec::new();
+        collect_from_items(
+            &module.items,
+            &file.module_path,
+            &mut leaves,
+            &mut glob_pairs,
+            &mut inline_edges,
+        );
+        if leaves.is_empty() {
+            continue;
+        }
+        files_with_reexports += 1;
+        for leaf in leaves {
+            let bucket = accum.entry(leaf.reexporting_module).or_default();
+            bucket
+                .entry(leaf.local_name)
+                .or_insert((leaf.true_name, leaf.source_module));
+        }
+    }
 
     // Named source exports disambiguate imported shells before glob expansion.
     // Bind once against this graph, then build globs from the declared owners;
@@ -1281,7 +1116,7 @@ fn scan_module_reexports(
         }).collect();
         (Text::from(module.as_str()), leaves)
     }).collect();
-    bind_source_declarations(metadata, root, &glob_pairs, verbose);
+    bind_source_declarations_from_parsed(metadata, parsed, &glob_pairs, verbose);
 
     // Reuse the same public declaration projection as the compiler and LSP.
     // A glob imports a module's exact public surface, not names guessed from
@@ -1453,9 +1288,9 @@ fn scan_module_reexports(
 /// for the same reason: the fact exists only in source, so the
 /// source-walk is where it is recovered.  Keyed by protocol simple
 /// name, first-wins, matching that sibling's collision policy.
-fn scan_protocol_associated_type_bounds(
+fn scan_protocol_associated_type_bounds_from_parsed(
     metadata: &mut verum_types::core_metadata::CoreMetadata,
-    root: &Path,
+    parsed: &ParsedCoreTree,
     verbose: bool,
 ) {
     use std::collections::BTreeMap;
@@ -1476,87 +1311,52 @@ fn scan_protocol_associated_type_bounds(
         })
     }
 
-    fn visit_dir(
-        dir: &Path,
-        found: &mut BTreeMap<String, Vec<(String, Vec<String>)>>,
-        files_parsed: &mut usize,
-        bounds_captured: &mut usize,
-    ) {
-        let entries = match std::fs::read_dir(dir) {
-            Ok(e) => e,
-            Err(_) => return,
+    for file in &parsed.files {
+        if !file.content.contains("protocol") {
+            continue;
+        }
+        let Ok(module) = &file.module else {
+            continue;
         };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.file_name().and_then(|n| n.to_str()) == Some("target") {
-                continue;
-            }
-            if path.is_dir() {
-                visit_dir(&path, found, files_parsed, bounds_captured);
-                continue;
-            }
-            if path.extension().and_then(|s| s.to_str()) != Some("vr") {
-                continue;
-            }
-            let content = match std::fs::read_to_string(&path) {
-                Ok(c) => c,
-                Err(_) => continue,
-            };
-            // Same quick filter as the sibling scan: parse only what can
-            // possibly carry the construct.
-            if !content.contains("protocol") {
-                continue;
-            }
-            let mut parser = verum_fast_parser::Parser::new(&content);
-            let module = match parser.parse_module() {
-                Ok(m) => m,
-                Err(_) => continue,
-            };
-            *files_parsed += 1;
+        files_parsed += 1;
 
-            for item in module.items.iter() {
-                let ItemKind::Type(type_decl) = &item.kind else {
+        for item in module.items.iter() {
+            let ItemKind::Type(type_decl) = &item.kind else {
+                continue;
+            };
+            let TypeDeclBody::Protocol(body) = &type_decl.body else {
+                continue;
+            };
+            let proto_name = type_decl.name.name.as_str().to_string();
+            let mut assocs: Vec<(String, Vec<String>)> = Vec::new();
+            for pitem in body.items.iter() {
+                let ProtocolItemKind::Type { name, bounds, .. } = &pitem.kind else {
                     continue;
                 };
-                let TypeDeclBody::Protocol(body) = &type_decl.body else {
+                if bounds.is_empty() {
                     continue;
-                };
-                let proto_name = type_decl.name.name.as_str().to_string();
-                let mut assocs: Vec<(String, Vec<String>)> = Vec::new();
-                for pitem in body.items.iter() {
-                    let ProtocolItemKind::Type { name, bounds, .. } = &pitem.kind else {
-                        continue;
-                    };
-                    // An UNBOUNDED associated type is not a finding —
-                    // recording it as an empty bound list would be
-                    // indistinguishable from "not scanned", which is
-                    // exactly the ambiguity this walk exists to remove.
-                    if bounds.is_empty() {
-                        continue;
-                    }
-                    let names: Vec<String> = bounds.iter().filter_map(|bound| match &bound.kind {
+                }
+                let names: Vec<String> = bounds
+                    .iter()
+                    .filter_map(|bound| match &bound.kind {
                         verum_ast::ty::TypeBoundKind::Protocol(path) => path_simple_name(path),
                         _ => None,
-                    }).collect();
-                    if names.is_empty() {
-                        continue;
-                    }
-                    *bounds_captured += 1;
-                    assocs.push((name.name.as_str().to_string(), names));
-                }
-                if assocs.is_empty() {
+                    })
+                    .collect();
+                if names.is_empty() {
                     continue;
                 }
-                if let std::collections::btree_map::Entry::Vacant(slot) =
-                    found.entry(proto_name)
-                {
-                    slot.insert(assocs);
-                }
+                bounds_captured += 1;
+                assocs.push((name.name.as_str().to_string(), names));
+            }
+            if assocs.is_empty() {
+                continue;
+            }
+            if let std::collections::btree_map::Entry::Vacant(slot) = found.entry(proto_name) {
+                slot.insert(assocs);
             }
         }
     }
-
-    visit_dir(root, &mut found, &mut files_parsed, &mut bounds_captured);
 
     let mut populated = 0usize;
     for (name, proto) in metadata.protocols.iter_mut() {
@@ -1601,9 +1401,9 @@ fn scan_protocol_associated_type_bounds(
     }
 }
 
-fn scan_implementation_protocol_args(
+fn scan_implementation_protocol_args_from_parsed(
     metadata: &mut verum_types::core_metadata::CoreMetadata,
-    root: &Path,
+    parsed: &ParsedCoreTree,
     verbose: bool,
 ) {
     use std::collections::BTreeMap;
@@ -1616,7 +1416,7 @@ fn scan_implementation_protocol_args(
     // Source-side key: (target_type_simple_name, protocol_simple_name) →
     // rendered protocol-arg text list.  Captured BEFORE matching against
     // metadata.implementations so collisions across modules are
-    // deterministically resolved by source-walk order.
+    // deterministically resolved by sorted source order.
     let mut found: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
     let mut files_visited = 0usize;
     let mut files_parsed = 0usize;
@@ -1649,100 +1449,46 @@ fn scan_implementation_protocol_args(
         }
     }
 
-    fn visit_dir(
-        dir: &Path,
-        found: &mut BTreeMap<(String, String), Vec<String>>,
-        files_visited: &mut usize,
-        files_parsed: &mut usize,
-        impls_captured: &mut usize,
-    ) {
-        let entries = match std::fs::read_dir(dir) {
-            Ok(e) => e,
-            Err(_) => return,
+    for file in &parsed.files {
+        files_visited += 1;
+        if !file.content.contains("implement") {
+            continue;
+        }
+        let Ok(module) = &file.module else {
+            continue;
         };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            // Skip `target/` trees — see compute_source_blake3's twin
-            // guard (harness residue is not stdlib source).
-            if path.file_name().and_then(|n| n.to_str()) == Some("target") {
-                continue;
-            }
-            if path.is_dir() {
-                visit_dir(&path, found, files_visited, files_parsed, impls_captured);
-                continue;
-            }
-            if path.extension().and_then(|s| s.to_str()) != Some("vr") {
-                continue;
-            }
-            *files_visited += 1;
-            let content = match std::fs::read_to_string(&path) {
-                Ok(c) => c,
-                Err(_) => continue,
-            };
-            // Quick filter — full parse only when an `implement` keyword
-            // appears.  `verum_fast_parser` is fast but parsing every
-            // .vr is still ~50ms on the full tree; the gate keeps the
-            // scan to the ~hundred files that actually declare impls.
-            if !content.contains("implement") {
-                continue;
-            }
-            let mut parser = verum_fast_parser::Parser::new(&content);
-            let module = match parser.parse_module() {
-                Ok(m) => m,
-                Err(_) => continue,
-            };
-            *files_parsed += 1;
+        files_parsed += 1;
 
-            for item in module.items.iter() {
-                if let ItemKind::Impl(impl_decl) = &item.kind {
-                    if let ImplKind::Protocol {
-                        protocol,
-                        protocol_args,
-                        for_type,
-                    } = &impl_decl.kind
-                    {
-                        let (Some(target), Some(proto_name)) = (
-                            target_simple_name(for_type),
-                            protocol_simple_name(protocol),
-                        ) else {
-                            continue;
-                        };
-                        let args: Vec<String> = protocol_args
-                            .iter()
-                            .filter_map(render_generic_arg)
-                            .collect();
-                        if args.is_empty() {
-                            // Non-generic protocols (no args) — skip,
-                            // empty list is already the default.
-                            continue;
-                        }
-                        // First-wins per (target, protocol) key.  If a
-                        // type implements the same protocol under
-                        // different cfg gates, the source-walk's
-                        // first encounter pins the arg shape; the
-                        // collision is rare and the alternative
-                        // (last-wins, multi-arity) doesn't help the
-                        // FromResidual case any.
-                        let key = (target, proto_name);
-                        if let std::collections::btree_map::Entry::Vacant(slot) =
-                            found.entry(key)
-                        {
-                            slot.insert(args);
-                            *impls_captured += 1;
-                        }
+        for item in module.items.iter() {
+            if let ItemKind::Impl(impl_decl) = &item.kind {
+                if let ImplKind::Protocol {
+                    protocol,
+                    protocol_args,
+                    for_type,
+                } = &impl_decl.kind
+                {
+                    let (Some(target), Some(proto_name)) = (
+                        target_simple_name(for_type),
+                        protocol_simple_name(protocol),
+                    ) else {
+                        continue;
+                    };
+                    let args: Vec<String> = protocol_args
+                        .iter()
+                        .filter_map(render_generic_arg)
+                        .collect();
+                    if args.is_empty() {
+                        continue;
+                    }
+                    let key = (target, proto_name);
+                    if let std::collections::btree_map::Entry::Vacant(slot) = found.entry(key) {
+                        slot.insert(args);
+                        impls_captured += 1;
                     }
                 }
             }
         }
     }
-
-    visit_dir(
-        root,
-        &mut found,
-        &mut files_visited,
-        &mut files_parsed,
-        &mut impls_captured,
-    );
 
     let mut populated: usize = 0;
     for impl_desc in metadata.implementations.iter_mut() {
@@ -1787,9 +1533,9 @@ fn scan_implementation_protocol_args(
 /// every super-protocol relationship (`Eq extends PartialEq`,
 /// `Ord extends Eq + PartialOrd`, …) is lost after archive round-trip,
 /// breaking `find_superprotocol_method`'s default-method walk.
-fn scan_protocol_supers(
+fn scan_protocol_supers_from_parsed(
     metadata: &mut verum_types::core_metadata::CoreMetadata,
-    root: &Path,
+    parsed: &ParsedCoreTree,
     verbose: bool,
 ) {
     use std::collections::BTreeMap;
@@ -1801,52 +1547,6 @@ fn scan_protocol_supers(
     let mut files_visited = 0usize;
     let mut files_parsed = 0usize;
     let mut protos_seen = 0usize;
-
-    fn visit_dir(
-        dir: &Path,
-        captured: &mut BTreeMap<String, Vec<String>>,
-        files_visited: &mut usize,
-        files_parsed: &mut usize,
-        protos_seen: &mut usize,
-    ) {
-        let entries = match std::fs::read_dir(dir) {
-            Ok(e) => e,
-            Err(_) => return,
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            // Skip `target/` trees — see compute_source_blake3's twin
-            // guard (harness residue is not stdlib source).
-            if path.file_name().and_then(|n| n.to_str()) == Some("target") {
-                continue;
-            }
-            if path.is_dir() {
-                visit_dir(&path, captured, files_visited, files_parsed, protos_seen);
-                continue;
-            }
-            if path.extension().and_then(|s| s.to_str()) != Some("vr") {
-                continue;
-            }
-            *files_visited += 1;
-            let content = match std::fs::read_to_string(&path) {
-                Ok(c) => c,
-                Err(_) => continue,
-            };
-            // Quick filter: `is protocol` substring eliminates files
-            // with no protocol decls (most of the stdlib).
-            if !content.contains("is protocol") {
-                continue;
-            }
-            let mut parser = verum_fast_parser::Parser::new(&content);
-            let module = match parser.parse_module() {
-                Ok(m) => m,
-                Err(_) => continue,
-            };
-            *files_parsed += 1;
-
-            collect_supers_from_items(module.items.as_slice(), captured, protos_seen);
-        }
-    }
 
     /// Walk items recursively (also descends into inline `module X { ... }`
     /// blocks where many stdlib protocols live).
@@ -1877,9 +1577,6 @@ fn scan_protocol_supers(
                             })
                             .collect();
                         if !supers.is_empty() {
-                            // first-wins per protocol name (collisions
-                            // across modules are vanishingly rare and
-                            // the source-walk's first encounter pins).
                             captured.entry(proto_name).or_insert(supers);
                         }
                     }
@@ -1894,13 +1591,17 @@ fn scan_protocol_supers(
         }
     }
 
-    visit_dir(
-        root,
-        &mut captured,
-        &mut files_visited,
-        &mut files_parsed,
-        &mut protos_seen,
-    );
+    for file in &parsed.files {
+        files_visited += 1;
+        if !file.content.contains("is protocol") {
+            continue;
+        }
+        let Ok(module) = &file.module else {
+            continue;
+        };
+        files_parsed += 1;
+        collect_supers_from_items(module.items.as_slice(), &mut captured, &mut protos_seen);
+    }
 
     let mut populated = 0usize;
     for (proto_name, supers) in &captured {
@@ -1947,9 +1648,20 @@ fn scan_protocol_supers(
 /// `decl_span: Maybe::None` (the field's `#[serde(default)]` value).
 /// This is graceful degradation — non-fatal — and surfaces in the
 /// `verbose` log line as a populated/total ratio.
+#[cfg_attr(not(test), allow(dead_code))]
 fn bind_source_declarations(
     metadata: &mut verum_types::core_metadata::CoreMetadata,
     root: &Path,
+    glob_sources: &[(String, String)],
+    verbose: bool,
+) {
+    let parsed = ParsedCoreTree::load(root);
+    bind_source_declarations_from_parsed(metadata, &parsed, glob_sources, verbose);
+}
+
+fn bind_source_declarations_from_parsed(
+    metadata: &mut verum_types::core_metadata::CoreMetadata,
+    parsed: &ParsedCoreTree,
     glob_sources: &[(String, String)],
     verbose: bool,
 ) {
@@ -1989,60 +1701,14 @@ fn bind_source_declarations(
     let mut files_visited: usize = 0;
     let mut files_parsed: usize = 0;
 
-    fn visit_dir(
-        root: &Path,
-        dir: &Path,
+    fn index_scope(
+        items: &[verum_ast::Item],
+        owner: &str,
+        file: &str,
+        file_scope: bool,
+        public_scope: bool,
         name_index: &mut HashMap<String, Vec<Candidate>>,
-        files_visited: &mut usize,
-        files_parsed: &mut usize,
     ) {
-        let entries = match std::fs::read_dir(dir) {
-            Ok(e) => e,
-            Err(_) => return,
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            // Skip `target/` trees — see compute_source_blake3's twin
-            // guard (harness residue is not stdlib source).
-            if path.file_name().and_then(|n| n.to_str()) == Some("target") {
-                continue;
-            }
-            if path.is_dir() {
-                visit_dir(root, &path, name_index, files_visited, files_parsed);
-                continue;
-            }
-            if path.extension().and_then(|s| s.to_str()) != Some("vr") {
-                continue;
-            }
-            *files_visited += 1;
-            let content = match std::fs::read_to_string(&path) {
-                Ok(c) => c,
-                Err(_) => continue,
-            };
-            let mut parser = verum_fast_parser::Parser::new(&content);
-            let module = match parser.parse_module() {
-                Ok(m) => m,
-                Err(_) => continue,
-            };
-            *files_parsed += 1;
-
-            let rel_path = match path.strip_prefix(root) {
-                Ok(p) => p,
-                Err(_) => continue,
-            };
-            let rel_str = rel_path.to_string_lossy().replace('\\', "/");
-            let source_module = crate::stdlib_index::file_path_to_module_path(&rel_str);
-            index_scope(&module.items, &source_module, &rel_str, true, true, name_index);
-        }
-
-        fn index_scope(
-            items: &[verum_ast::Item],
-            owner: &str,
-            file: &str,
-            file_scope: bool,
-            public_scope: bool,
-            name_index: &mut HashMap<String, Vec<Candidate>>,
-        ) {
             let public = |visibility: &verum_ast::decl::Visibility| {
                 public_scope && matches!(visibility, verum_ast::decl::Visibility::Public)
             };
@@ -2298,9 +1964,21 @@ fn bind_source_declarations(
                 }
             }
         }
+    for file in &parsed.files {
+        files_visited += 1;
+        let Ok(module) = &file.module else {
+            continue;
+        };
+        files_parsed += 1;
+        index_scope(
+            &module.items,
+            &file.module_path,
+            &file.rel_path,
+            true,
+            true,
+            &mut name_index,
+        );
     }
-
-    visit_dir(root, root, &mut name_index, &mut files_visited, &mut files_parsed);
 
     // Imported shells can retain the archive entry as their owner. Recover
     // provenance only from exact or unambiguous declarations of the same kind.
@@ -2936,9 +2614,20 @@ fn find_workspace_root(start: &Path) -> Result<PathBuf> {
 /// degrade to their head name (same contract as the archive's
 /// `__opaque_type_N` precedent).  First-wins: existing keys are
 /// never overwritten.
+#[cfg_attr(not(test), allow(dead_code))]
 fn inject_declared_module_bindings(
     metadata: &mut verum_types::core_metadata::CoreMetadata,
     root: &Path,
+    target: &verum_ast::cfg::TargetConfig,
+    verbose: bool,
+) -> Result<()> {
+    let parsed = ParsedCoreTree::load(root);
+    inject_declared_module_bindings_from_parsed(metadata, &parsed, target, verbose)
+}
+
+fn inject_declared_module_bindings_from_parsed(
+    metadata: &mut verum_types::core_metadata::CoreMetadata,
+    parsed: &ParsedCoreTree,
     target: &verum_ast::cfg::TargetConfig,
     verbose: bool,
 ) -> Result<()> {
@@ -3069,6 +2758,7 @@ fn inject_declared_module_bindings(
         inherited: crate::module_utils::SourceModuleSelection,
         target: &verum_ast::cfg::TargetConfig,
         runtime_gates: &crate::module_utils::RuntimeGatedModules,
+        parsed: &ParsedCoreTree,
         metadata: &mut verum_types::core_metadata::CoreMetadata,
         injected: &mut usize,
     ) -> Result<()> {
@@ -3079,8 +2769,18 @@ fn inject_declared_module_bindings(
         let owner = if prefix.is_empty() { "core" } else { prefix };
         let header = dir.join("mod.vr");
         let mut selection = if header.is_file() {
-            let header_content = std::fs::read_to_string(&header)
-                .with_context(|| format!("read signature module header {}", header.display()))?;
+            let header_rel = header
+                .strip_prefix(root)
+                .ok()
+                .map(|p| p.to_string_lossy().replace('\\', "/"));
+            let header_content = match header_rel.as_deref().and_then(|r| parsed.get_by_rel(r)) {
+                Some(file) => std::borrow::Cow::Borrowed(file.content.as_str()),
+                None => std::borrow::Cow::Owned(
+                    std::fs::read_to_string(&header).with_context(|| {
+                        format!("read signature module header {}", header.display())
+                    })?,
+                ),
+            };
             crate::module_utils::source_module_selection(&header_content, owner, target)
                 .map_err(|error| anyhow::anyhow!("{error}"))?
         } else {
@@ -3092,10 +2792,12 @@ fn inject_declared_module_bindings(
         }
 
         let cfg_evaluator = verum_ast::cfg::CfgEvaluator::with_config(target.clone());
-        let entries = std::fs::read_dir(dir).with_context(|| format!("read signature source directory {}", dir.display()))?;
-        for entry in entries {
-            let entry = entry?;
-            let path = entry.path();
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
+            .with_context(|| format!("read signature source directory {}", dir.display()))?
+            .map(|e| e.map(|entry| entry.path()))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        entries.sort();
+        for path in entries {
             let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
             if file_name.starts_with('.') || file_name.starts_with('_') || file_name == "target" {
                 continue;
@@ -3121,6 +2823,7 @@ fn inject_declared_module_bindings(
                     child_selection,
                     target,
                     runtime_gates,
+                    parsed,
                     metadata,
                     injected,
                 )?;
@@ -3141,20 +2844,22 @@ fn inject_declared_module_bindings(
             if stem != "mod" && !selection.includes_child(stem) {
                 continue;
             }
-            let content = std::fs::read_to_string(&path).with_context(|| format!("read signature source {}", path.display()))?;
-            let source_module = crate::stdlib_index::file_path_to_module_path(&rel_str);
-            let module = verum_fast_parser::Parser::new(&content)
-                .parse_module()
-                .map_err(|error| anyhow::anyhow!("cannot parse signature source {}: {error:?}", path.display()))?;
+            let file = parsed.get_by_rel(&rel_str).with_context(|| {
+                format!("read signature source {}", path.display())
+            })?;
+            let source_module = file.module_path.as_str();
+            let module = file.module.as_ref().map_err(|error| {
+                anyhow::anyhow!("cannot parse signature source {}: {error}", path.display())
+            })?;
             if stem != "mod"
-                && !cfg_evaluator.source_module_selection(&module, &source_module)
+                && !cfg_evaluator.source_module_selection(module, source_module)
                     .map_err(|span| anyhow::anyhow!("invalid @cfg on module declaration in {source_module} at {span:?}"))?
                     .include
             {
                 continue;
             }
 
-            publish_count_constants(metadata, &module.items, &source_module, &cfg_evaluator)?;
+            publish_count_constants(metadata, &module.items, source_module, &cfg_evaluator)?;
             for item in &module.items {
                 if !cfg_evaluator.should_include_item(item) {
                     continue;
@@ -3185,7 +2890,7 @@ fn inject_declared_module_bindings(
                         metadata.statics.entry(qualified).or_insert_with(|| {
                             verum_types::core_metadata::StaticDescriptor {
                                 name: sd.name.name.clone(),
-                                module_path: Text::from(source_module.as_str()),
+                                module_path: Text::from(source_module),
                                 ty: Text::from(render_type(&sd.ty).as_str()),
                                 is_mut: sd.is_mut,
                             }
@@ -3327,7 +3032,7 @@ fn inject_declared_module_bindings(
                     // at all.
                     is_public: true,
                     name: Text::from(simple),
-                    module_path: Text::from(source_module.as_str()),
+                    module_path: Text::from(source_module),
                     // Source-scan injector: `source_module` is already the
                     // FILE-precise declaring module — the entry-vs-file
                     // collapse this field exists to undo happens only on
@@ -3355,6 +3060,7 @@ fn inject_declared_module_bindings(
         Ok(())
     }
 
+    let root = parsed.root.as_path();
     let mut injected: usize = 0;
     let runtime_gates = crate::module_utils::runtime_gated_modules(root);
     visit_dir(
@@ -3364,6 +3070,7 @@ fn inject_declared_module_bindings(
         crate::module_utils::SourceModuleSelection::unrestricted(),
         target,
         &runtime_gates,
+        parsed,
         metadata,
         &mut injected,
     )?;

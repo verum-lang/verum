@@ -2,6 +2,47 @@
 //! frame is independent. A page may borrow bytes only from a normal frame.
 //! References are never followed recursively.
 use super::{VbcArchive, decompress_data, member_hash};
+use std::collections::HashMap;
+use std::ops::Range;
+use std::sync::{Arc, RwLock};
+
+struct DecodedPage {
+    anchor: usize,
+    rows: Vec<(usize, Range<usize>)>,
+    patches: Vec<u8>,
+}
+
+/// Thread-safe per-archive cache of verified decompressed base frames and
+/// compact patch pages. Eliminates decompressing the same 8 MiB zstd page
+/// once per member (up to 64x per archive walk).
+#[derive(Default)]
+pub(super) struct PageCache {
+    bases: RwLock<HashMap<usize, Arc<List<u8>>>>,
+    pages: RwLock<HashMap<usize, Arc<DecodedPage>>>,
+}
+
+impl std::fmt::Debug for PageCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PageCache").finish_non_exhaustive()
+    }
+}
+
+impl Clone for PageCache {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl PageCache {
+    pub(super) fn clear(&self) {
+        if let Ok(mut bases) = self.bases.write() {
+            bases.clear();
+        }
+        if let Ok(mut pages) = self.pages.write() {
+            pages.clear();
+        }
+    }
+}
 use std::io::{self, ErrorKind};
 use verum_common::List;
 
@@ -194,15 +235,18 @@ struct Group {
     rows: List<(usize, usize)>,
 }
 
-impl Group {
-    fn flush(&mut self, frames: &mut List<List<u8>>, base: usize) -> io::Result<()> {
-        if self.rows.is_empty() {
-            return Ok(());
-        }
-        let id = frames.len();
+struct PendingPage {
+    slot: usize,
+    base: usize,
+    rows: List<(usize, usize)>,
+    bytes: List<u8>,
+}
+
+impl PendingPage {
+    fn compress(self) -> io::Result<(usize, List<u8>)> {
         let mut page = List::new();
         page.push(PAGE);
-        put_field(&mut page, base);
+        put_field(&mut page, self.base);
         put_field(&mut page, self.rows.len());
         for &(size, end) in &self.rows {
             put_field(&mut page, size);
@@ -212,16 +256,35 @@ impl Group {
         page.extend_from_slice(&packed);
         let fingerprint = blake3::hash(&page);
         page.extend_from_slice(fingerprint.as_bytes());
-        frames.push(page);
-        for _ in 1..self.rows.len() {
+        Ok((self.slot, page))
+    }
+}
+
+impl Group {
+    fn flush_deferred(
+        &mut self,
+        frames: &mut List<List<u8>>,
+        pending: &mut Vec<PendingPage>,
+        base: usize,
+    ) {
+        if self.rows.is_empty() {
+            return;
+        }
+        let id = frames.len();
+        let row_count = self.rows.len();
+        frames.push(List::new());
+        for _ in 1..row_count {
             let mut reference = List::new();
             reference.push(FOLLOWER);
             put_field(&mut reference, id);
             frames.push(reference);
         }
-        self.rows.clear();
-        self.bytes.clear();
-        Ok(())
+        pending.push(PendingPage {
+            slot: id,
+            base,
+            rows: std::mem::take(&mut self.rows),
+            bytes: std::mem::take(&mut self.bytes),
+        });
     }
 }
 
@@ -253,9 +316,10 @@ pub(super) fn pack(a: &VbcArchive) -> io::Result<Option<List<List<u8>>>> {
     }
     let mut frames = List::with_capacity(sizes.len());
     let mut group = Group::default();
+    let mut pending = Vec::new();
     for (i, frame) in a.module_data.iter().enumerate() {
         if i == anchor {
-            group.flush(&mut frames, anchor)?;
+            group.flush_deferred(&mut frames, &mut pending, anchor);
             let mut single = List::with_capacity(frame.len() + 1);
             single.push(FRAME);
             single.extend_from_slice(frame);
@@ -265,7 +329,7 @@ pub(super) fn pack(a: &VbcArchive) -> io::Result<Option<List<List<u8>>>> {
         let bytes = checked_frame(a, i, frame)?;
         let patch = encode(&base, &lookup, &bytes);
         if group.bytes.len() + patch.len() > MAX_PAGE || group.rows.len() == MAX_ROWS {
-            group.flush(&mut frames, anchor)?;
+            group.flush_deferred(&mut frames, &mut pending, anchor);
         }
         if patch.len() > MAX_MEMBER {
             let mut single = List::with_capacity(frame.len() + 1);
@@ -277,7 +341,57 @@ pub(super) fn pack(a: &VbcArchive) -> io::Result<Option<List<List<u8>>>> {
         group.bytes.extend_from_slice(&patch);
         group.rows.push((bytes.len(), group.bytes.len()));
     }
-    group.flush(&mut frames, anchor)?;
+    group.flush_deferred(&mut frames, &mut pending, anchor);
+    // Compress independent zstd level-19 pages in parallel while writing each
+    // page back to its deterministic frame slot.
+    let worker_count = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(pending.len())
+        .min(8);
+    if worker_count <= 1 {
+        for page in pending {
+            let (slot, packed) = page.compress()?;
+            frames[slot] = packed;
+        }
+    } else {
+        let queue = std::sync::Mutex::new(pending);
+        let compressed: Vec<io::Result<Vec<(usize, List<u8>)>>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(worker_count);
+            for _ in 0..worker_count {
+                let queue_ref = &queue;
+                handles.push(scope.spawn(move || {
+                    let mut out = Vec::new();
+                    loop {
+                        let next = queue_ref
+                            .lock()
+                            .ok()
+                            .and_then(|mut q| q.pop());
+                        let Some(page) = next else {
+                            break;
+                        };
+                        match page.compress() {
+                            Ok(done) => out.push(done),
+                            Err(err) => return Err(err),
+                        }
+                    }
+                    Ok(out)
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err(bad("archive page compression worker panicked")))
+                })
+                .collect()
+        });
+        for batch in compressed {
+            for (slot, packed) in batch? {
+                frames[slot] = packed;
+            }
+        }
+    }
     let before = a.module_data.iter().map(|d| d.len()).sum::<usize>();
     let after = frames.iter().map(|d| d.len()).sum::<usize>();
     Ok((after < before).then_some(frames))
@@ -314,6 +428,43 @@ pub(super) fn decode(a: &VbcArchive, index: usize) -> io::Result<List<u8>> {
         FOLLOWER => leader(a, index)?,
         _ => return Err(bad("invalid page tag")),
     };
+    if let Some(cached_page) = a
+        .compact_cache
+        .pages
+        .read()
+        .ok()
+        .and_then(|map| map.get(&page).cloned())
+    {
+        let offset = index - page;
+        let (size, range) = cached_page
+            .rows
+            .get(offset)
+            .cloned()
+            .ok_or_else(|| bad("missing cached patch"))?;
+        let base = if let Some(cached_base) = a
+            .compact_cache
+            .bases
+            .read()
+            .ok()
+            .and_then(|map| map.get(&cached_page.anchor).cloned())
+        {
+            cached_base
+        } else {
+            let (FRAME, frame) = entry(a, cached_page.anchor)? else {
+                return Err(bad("invalid archive base"));
+            };
+            if !(MIN_MATCH..=MAX_BASE).contains(&frame_size(frame)?) {
+                return Err(bad("archive base exceeds budget"));
+            }
+            let decoded = Arc::new(checked_frame(a, cached_page.anchor, frame)?);
+            if let Ok(mut bases) = a.compact_cache.bases.write() {
+                bases.insert(cached_page.anchor, Arc::clone(&decoded));
+            }
+            decoded
+        };
+        return apply(&base, &cached_page.patches[range], size, a.header.version_minor);
+    }
+
     let (PAGE, bytes) = entry(a, page)? else {
         return Err(bad("expected page owner"));
     };
@@ -334,7 +485,7 @@ pub(super) fn decode(a: &VbcArchive, index: usize) -> io::Result<List<u8>> {
         return Err(bad("invalid page membership"));
     }
     let mut end = 0;
-    let mut selected = None;
+    let mut rows = Vec::with_capacity(count);
     for i in page..page + count {
         if i > page && leader(a, i)? != page {
             return Err(bad("page membership disagrees with reference"));
@@ -348,22 +499,45 @@ pub(super) fn decode(a: &VbcArchive, index: usize) -> io::Result<List<u8>> {
         {
             return Err(bad("invalid patch bounds"));
         }
-        if i == index {
-            selected = Some((size, end..next));
-        }
+        rows.push((size, end..next));
         end = next;
     }
-    let (FRAME, frame) = entry(a, anchor)? else {
-        return Err(bad("invalid archive base"));
+    let base = if let Some(cached_base) = a
+        .compact_cache
+        .bases
+        .read()
+        .ok()
+        .and_then(|map| map.get(&anchor).cloned())
+    {
+        cached_base
+    } else {
+        let (FRAME, frame) = entry(a, anchor)? else {
+            return Err(bad("invalid archive base"));
+        };
+        if !(MIN_MATCH..=MAX_BASE).contains(&frame_size(frame)?) {
+            return Err(bad("archive base exceeds budget"));
+        }
+        let decoded = Arc::new(checked_frame(a, anchor, frame)?);
+        if let Ok(mut bases) = a.compact_cache.bases.write() {
+            bases.insert(anchor, Arc::clone(&decoded));
+        }
+        decoded
     };
-    if !(MIN_MATCH..=MAX_BASE).contains(&frame_size(frame)?) {
-        return Err(bad("archive base exceeds budget"));
-    }
-    let base = checked_frame(a, anchor, frame)?;
     let patches = zstd::bulk::decompress(payload, end)?;
     if patches.len() != end {
         return Err(bad("invalid page size"));
     }
-    let (size, range) = selected.ok_or_else(|| bad("missing patch"))?;
-    apply(&base, &patches[range], size, a.header.version_minor)
+    let (size, range) = rows
+        .get(index - page)
+        .cloned()
+        .ok_or_else(|| bad("missing patch"))?;
+    let decoded_page = Arc::new(DecodedPage {
+        anchor,
+        rows,
+        patches,
+    });
+    if let Ok(mut pages) = a.compact_cache.pages.write() {
+        pages.insert(page, Arc::clone(&decoded_page));
+    }
+    apply(&base, &decoded_page.patches[range], size, a.header.version_minor)
 }

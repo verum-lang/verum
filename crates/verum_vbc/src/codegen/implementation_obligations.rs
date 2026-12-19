@@ -977,7 +977,7 @@ impl VbcCodegen {
                     .any(|prepared| prepared.header.source == source)
                 {
                     let declaration =
-                        Arc::new(source.declaration().map_err(|error| invalid(error, span))?);
+                        source.declaration_arc().map_err(|error| invalid(error, span))?;
                     imported_headers.push(PreparedHeader::new(ImplementationHeader { source, declaration }));
                 }
             }

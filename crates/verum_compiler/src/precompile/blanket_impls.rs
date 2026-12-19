@@ -1,8 +1,6 @@
 //! Recover implementation templates that have no concrete VBC type owner.
 //! The code generator's base-to-derived index and the checker's full
 //! declaration evidence represent different receiver shapes.
-use std::path::Path;
-
 use anyhow::{Context, Result};
 use verum_ast::decl::{ImplDecl, ImplKind};
 use verum_ast::source_implementation::AssociatedImplementationSource;
@@ -15,41 +13,39 @@ use verum_common::OrderedSet;
 
 use crate::core_compiler::StdlibModuleResolver;
 
-pub(super) fn scan_blanket_impls(
+pub(super) fn scan_blanket_impls_from_parsed(
     metadata: &mut CoreMetadata,
-    root: &Path,
+    parsed: &super::ParsedCoreTree,
+    target: &verum_ast::cfg::TargetConfig,
     verbose: bool,
 ) -> Result<()> {
-    let target = super::Session::new(super::CompilerOptions::default())
-        .target_config()
-        .clone();
+    let root = parsed.root.as_path();
     let mut resolver = StdlibModuleResolver::with_target(root, target.clone());
     resolver
         .discover()
         .map_err(|error| anyhow::anyhow!("select stdlib templates: {error}"))?;
-    let cfg = verum_ast::cfg::CfgEvaluator::with_config(target);
+    let cfg = verum_ast::cfg::CfgEvaluator::with_config(target.clone());
     let mut found = OrderedSet::new();
-    let mut parsed = 0usize;
+    let mut parsed_count = 0usize;
     let before = metadata.implementations.len();
 
     for group in resolver.modules_in_order() {
         for path in &group.source_files {
-            let content = std::fs::read_to_string(path)
-                .with_context(|| format!("read implementation source {}", path.display()))?;
-            if !content.contains("implement") {
-                continue;
-            }
-            let module = verum_fast_parser::Parser::new(&content)
-                .parse_module()
-                .map_err(|error| {
-                    anyhow::anyhow!("parse implementation source {}: {error:?}", path.display())
-                })?;
             let relative = path
                 .strip_prefix(root)?
                 .to_string_lossy()
                 .replace('\\', "/");
-            let owner = Text::from(crate::stdlib_index::file_path_to_module_path(&relative));
-            parsed += 1;
+            let file = parsed.get_by_rel(&relative).with_context(|| {
+                format!("read implementation source {}", path.display())
+            })?;
+            if !file.content.contains("implement") {
+                continue;
+            }
+            let module = file.module.as_ref().map_err(|error| {
+                anyhow::anyhow!("parse implementation source {}: {error}", path.display())
+            })?;
+            let owner = Text::from(file.module_path.as_str());
+            parsed_count += 1;
             for item in &module.items {
                 let verum_ast::ItemKind::Impl(decl) = &item.kind else {
                     continue;
@@ -66,7 +62,7 @@ pub(super) fn scan_blanket_impls(
                     continue;
                 }
                 if let Some((_, _, target_type)) = borrowed_receiver(decl) {
-                    retain_borrowed(metadata, &owner, &module, &cfg, decl, target_type)?;
+                    retain_borrowed(metadata, &owner, module, &cfg, decl, target_type)?;
                     continue;
                 }
 
@@ -104,7 +100,7 @@ pub(super) fn scan_blanket_impls(
     metadata.blanket_impls = found.into_iter().collect();
     if verbose || std::env::var("VERUM_TRACE_BLANKETS").is_ok() {
         eprintln!(
-            "[precompile] blanket impls: {parsed} file(s) parsed, {} base-to-derived pair(s), {} borrowed template(s)",
+            "[precompile] blanket impls: {parsed_count} file(s) parsed, {} base-to-derived pair(s), {} borrowed template(s)",
             metadata.blanket_impls.len(),
             metadata.implementations.len() - before
         );

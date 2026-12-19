@@ -1,4 +1,6 @@
-//! A function registry with mutation-safe indexes of names and function IDs.
+//! A function registry with mutation-safe indexes of names, function IDs,
+//! constants, and variant constructors, plus O(1) copy-on-write sharing of a
+//! read-only base registry across bootstrap/parallel compilation units.
 //!
 //! Only names are indexed. Function identities, overloads, and arities are read
 //! from the live registry by the existing resolution rules.
@@ -6,24 +8,44 @@
 use super::FunctionInfo;
 use crate::module::FunctionId;
 use std::borrow::Borrow;
-use std::collections::{BTreeSet, HashMap, hash_map};
+use std::cmp::Ordering;
+use std::collections::{BTreeSet, HashMap, HashSet, btree_set, hash_map};
 use std::hash::Hash;
-use std::ops::Deref;
+use std::iter::Peekable;
+use std::ops::{Bound, Index};
+use std::sync::Arc;
 use verum_common::{Map, Set};
 
 #[derive(Clone, Debug, Default)]
 pub struct FunctionRegistry {
+    /// Optional immutable shared base registry.
+    /// Invariant: when `Some(base)`, `base.base.is_none()`,
+    /// `base.removed.is_empty()`, `base.identity_index_ready == true`, and
+    /// `base.dirty_identity_names.is_empty()`.
+    base: Option<Arc<FunctionRegistry>>,
+    /// Local entries (new keys or shadowed overrides of keys in `base`).
     entries: HashMap<String, FunctionInfo>,
-    // Reversing makes arbitrary suffixes contiguous without storing one copy
-    // for every dot/colon component. Keys remain private: there is no mutable
-    // HashMap escape that could bypass index maintenance.
+    /// Keys present in `base` that were explicitly removed in this overlay.
+    /// Always disjoint from `entries.keys()`.
+    removed: HashSet<String>,
+    /// Number of keys currently in `entries` that also exist in `base.entries`.
+    shadowed_count: usize,
+    /// Forward sorted index of keys in `self.entries` for O(log F + k) prefix
+    /// lookups and deterministic sorted mount/glob iteration.
+    ordered_names: BTreeSet<String>,
+    /// Reversed sorted index of keys in `self.entries` for suffix matching.
     reversed_names: BTreeSet<String>,
-    // This index stores alias keys only; the entries remain the authority for
-    // signatures and IDs. Point mutations refresh their affected names. Bulk
-    // mutable access invalidates the index until the next identity query.
+    /// Keys in `self.entries` whose `FunctionInfo::is_const` is true.
+    const_names: HashSet<String>,
+    /// Variant keys in `self.entries` grouped by `parent_type_name`.
+    variant_parents: HashMap<String, HashSet<String>>,
+    /// Identity index over `self.entries` only (never duplicates `base`).
     identity_names: Map<FunctionId, Set<String>>,
     dirty_identity_names: Map<String, Option<FunctionId>>,
     identity_index_ready: bool,
+    /// Cached upper bound on non-sentinel (`< u32::MAX / 4`) function IDs in
+    /// `self.entries` (refreshed accurately on `prepare_shared_base`).
+    max_non_sentinel_id: Option<u32>,
 }
 
 fn remove_identity_name(index: &mut Map<FunctionId, Set<String>>, id: FunctionId, name: &String) {
@@ -35,16 +57,302 @@ fn remove_identity_name(index: &mut Map<FunctionId, Set<String>>, id: FunctionId
     }
 }
 
+fn add_variant_parent(
+    variant_parents: &mut HashMap<String, HashSet<String>>,
+    name: &str,
+    info: &FunctionInfo,
+) {
+    if info.variant_tag.is_some()
+        && let Some(parent) = &info.parent_type_name
+    {
+        variant_parents
+            .entry(parent.clone())
+            .or_default()
+            .insert(name.to_owned());
+    }
+}
+
+fn remove_variant_parent(
+    variant_parents: &mut HashMap<String, HashSet<String>>,
+    name: &str,
+    info: &FunctionInfo,
+) {
+    if info.variant_tag.is_some()
+        && let Some(parent) = &info.parent_type_name
+        && let Some(keys) = variant_parents.get_mut(parent.as_str())
+    {
+        keys.remove(name);
+        if keys.is_empty() {
+            variant_parents.remove(parent.as_str());
+        }
+    }
+}
+
 fn reversed(name: &str) -> String {
     name.chars().rev().collect()
 }
 
-impl FunctionRegistry {
-    pub fn new() -> Self {
-        Self::default()
+/// Zero-allocation sorted prefix iterator over local overlay + optional shared base.
+pub struct MergedPrefixIter<'a> {
+    prefix: &'a str,
+    local: Peekable<btree_set::Range<'a, String>>,
+    base: Option<Peekable<btree_set::Range<'a, String>>>,
+    removed: &'a HashSet<String>,
+}
+
+impl<'a> MergedPrefixIter<'a> {
+    fn peek_local(&mut self) -> Option<&'a String> {
+        self.local
+            .peek()
+            .copied()
+            .filter(|name| name.starts_with(self.prefix))
     }
 
-    fn names_ending_in<'a>(&'a self, suffix: &str) -> impl Iterator<Item = String> + use<'a> {
+    fn peek_base(&mut self) -> Option<&'a String> {
+        let base = self.base.as_mut()?;
+        loop {
+            let candidate = base.peek().copied()?;
+            if !candidate.starts_with(self.prefix) {
+                return None;
+            }
+            if self.removed.contains(candidate) {
+                base.next();
+                continue;
+            }
+            return Some(candidate);
+        }
+    }
+}
+
+impl<'a> Iterator for MergedPrefixIter<'a> {
+    type Item = &'a String;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let l = self.peek_local();
+        let b = self.peek_base();
+        match (l, b) {
+            (Some(lv), Some(bv)) => match lv.cmp(bv) {
+                Ordering::Less => self.local.next(),
+                Ordering::Greater => self.base.as_mut().unwrap().next(),
+                Ordering::Equal => {
+                    self.base.as_mut().unwrap().next();
+                    self.local.next()
+                }
+            },
+            (Some(_), None) => self.local.next(),
+            (None, Some(_)) => self.base.as_mut().unwrap().next(),
+            (None, None) => None,
+        }
+    }
+}
+
+/// Iterator over all live `(name, info)` pairs across local overlay + optional base.
+pub struct FunctionRegistryIter<'a> {
+    local: hash_map::Iter<'a, String, FunctionInfo>,
+    base: Option<hash_map::Iter<'a, String, FunctionInfo>>,
+    local_map: &'a HashMap<String, FunctionInfo>,
+    removed: &'a HashSet<String>,
+}
+
+impl<'a> Iterator for FunctionRegistryIter<'a> {
+    type Item = (&'a String, &'a FunctionInfo);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some(item) = self.local.next() {
+            return Some(item);
+        }
+        let base = self.base.as_mut()?;
+        for (k, v) in base.by_ref() {
+            if !self.local_map.contains_key(k) && !self.removed.contains(k) {
+                return Some((k, v));
+            }
+        }
+        None
+    }
+}
+
+impl FunctionRegistry {
+    pub fn new() -> Self {
+        Self {
+            identity_index_ready: true,
+            ..Self::default()
+        }
+    }
+
+    /// Ensure this registry is flat and has an up-to-date identity index so it
+    /// can be shared via `Arc<FunctionRegistry>` as a zero-copy COW base.
+    pub fn prepare_shared_base(&mut self) {
+        if self.base.is_some() {
+            self.flatten_base();
+        }
+        self.refresh_identity_index();
+        if self.max_non_sentinel_id.is_none() && !self.entries.is_empty() {
+            const SENTINEL_THRESHOLD: u32 = u32::MAX / 4;
+            self.max_non_sentinel_id = self
+                .entries
+                .values()
+                .map(|f| f.id.0)
+                .filter(|&id| id < SENTINEL_THRESHOLD)
+                .max();
+        }
+    }
+
+    /// O(1) upper bound of non-sentinel (`< u32::MAX / 4`) function IDs when
+    /// prepared as a shared base, falling back to a scan otherwise.
+    pub fn max_non_sentinel_id(&self) -> Option<u32> {
+        const SENTINEL_THRESHOLD: u32 = u32::MAX / 4;
+        if self.base.is_none() && self.max_non_sentinel_id.is_some() {
+            return self.max_non_sentinel_id;
+        }
+        self.values()
+            .map(|f| f.id.0)
+            .filter(|&id| id < SENTINEL_THRESHOLD)
+            .max()
+    }
+
+    /// True if this registry satisfies all invariants for `with_base`.
+    pub fn is_prepared_shared_base(&self) -> bool {
+        self.base.is_none()
+            && self.removed.is_empty()
+            && self.identity_index_ready
+            && self.dirty_identity_names.is_empty()
+    }
+
+    /// Create an O(1) copy-on-write overlay backed by a prepared shared base.
+    pub fn with_base(base: Arc<FunctionRegistry>) -> Self {
+        assert!(
+            base.is_prepared_shared_base(),
+            "FunctionRegistry::with_base requires prepare_shared_base() first"
+        );
+        Self {
+            base: Some(base),
+            identity_index_ready: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        let base_len = self.base.as_ref().map_or(0, |b| b.entries.len());
+        base_len + self.entries.len() - self.shadowed_count - self.removed.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn get<Q>(&self, name: &Q) -> Option<&FunctionInfo>
+    where
+        String: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        if let Some(info) = self.entries.get(name) {
+            return Some(info);
+        }
+        if let Some(base) = &self.base
+            && !self.removed.contains(name)
+        {
+            return base.entries.get(name);
+        }
+        None
+    }
+
+    pub fn get_key_value<Q>(&self, name: &Q) -> Option<(&String, &FunctionInfo)>
+    where
+        String: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        if let Some(kv) = self.entries.get_key_value(name) {
+            return Some(kv);
+        }
+        if let Some(base) = &self.base
+            && !self.removed.contains(name)
+        {
+            return base.entries.get_key_value(name);
+        }
+        None
+    }
+
+    pub fn contains_key<Q>(&self, name: &Q) -> bool
+    where
+        String: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        self.get(name).is_some()
+    }
+
+    pub fn iter(&self) -> FunctionRegistryIter<'_> {
+        FunctionRegistryIter {
+            local: self.entries.iter(),
+            base: self.base.as_ref().map(|b| b.entries.iter()),
+            local_map: &self.entries,
+            removed: &self.removed,
+        }
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = &String> {
+        self.iter().map(|(k, _)| k)
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &FunctionInfo> {
+        self.iter().map(|(_, v)| v)
+    }
+
+    /// Iterate only the locally added/modified entries (excluding unmodified
+    /// entries inherited from `base`).
+    pub fn local_iter(&self) -> hash_map::Iter<'_, String, FunctionInfo> {
+        self.entries.iter()
+    }
+
+    /// Materialize a standalone `HashMap` snapshot of all live entries.
+    pub fn to_map(&self) -> HashMap<String, FunctionInfo> {
+        if self.base.is_none() {
+            return self.entries.clone();
+        }
+        let mut out = HashMap::with_capacity(self.len());
+        for (k, v) in self.iter() {
+            out.insert(k.clone(), v.clone());
+        }
+        out
+    }
+
+    /// True iff any registered key starts with `prefix` — O(log F).
+    pub fn has_prefix(&self, prefix: &str) -> bool {
+        if self
+            .ordered_names
+            .range::<str, _>((Bound::Included(prefix), Bound::Unbounded))
+            .next()
+            .is_some_and(|name| name.starts_with(prefix))
+        {
+            return true;
+        }
+        if let Some(base) = &self.base {
+            return base
+                .ordered_names
+                .range::<str, _>((Bound::Included(prefix), Bound::Unbounded))
+                .take_while(|name| name.starts_with(prefix))
+                .any(|name| !self.removed.contains(name));
+        }
+        false
+    }
+
+    /// Sorted iterator over every registered key starting with `prefix` — O(log F + k).
+    pub fn names_starting_with<'a>(&'a self, prefix: &'a str) -> MergedPrefixIter<'a> {
+        MergedPrefixIter {
+            prefix,
+            local: self
+                .ordered_names
+                .range::<str, _>((Bound::Included(prefix), Bound::Unbounded))
+                .peekable(),
+            base: self.base.as_ref().map(|b| {
+                b.ordered_names
+                    .range::<str, _>((Bound::Included(prefix), Bound::Unbounded))
+                    .peekable()
+            }),
+            removed: &self.removed,
+        }
+    }
+
+    fn local_names_ending_in<'a>(&'a self, suffix: &str) -> impl Iterator<Item = String> + use<'a> {
         let prefix = reversed(suffix);
         self.reversed_names
             .range(prefix.clone()..)
@@ -52,17 +360,40 @@ impl FunctionRegistry {
             .map(|name| reversed(name))
     }
 
+    fn base_names_ending_in<'a>(&'a self, suffix: &str) -> Vec<String> {
+        let Some(base) = &self.base else {
+            return Vec::new();
+        };
+        let prefix = reversed(suffix);
+        base.reversed_names
+            .range(prefix.clone()..)
+            .take_while(move |name| name.starts_with(&prefix))
+            .map(|name| reversed(name))
+            .filter(|name| !self.entries.contains_key(name) && !self.removed.contains(name))
+            .collect()
+    }
+
     /// Live entries whose complete key ends in the literal suffix. Callers
     /// select the separator and retain their own overload and ranking rules.
-    pub(super) fn entries_ending_in<'a>(
+    pub fn entries_ending_in<'a>(
         &'a self,
         suffix: &str,
     ) -> impl Iterator<Item = (&'a String, &'a FunctionInfo)> + use<'a> {
-        self.names_ending_in(suffix).map(|name| {
+        let local_iter = self.local_names_ending_in(suffix).map(|name| {
             self.entries
                 .get_key_value(&name)
-                .expect("every indexed name has a live function entry")
-        })
+                .expect("every local indexed name has a live function entry")
+        });
+        let base_names = self.base_names_ending_in(suffix);
+        let base_ref = self.base.as_deref();
+        let base_iter = base_names.into_iter().map(move |name| {
+            base_ref
+                .expect("base_names non-empty implies base is Some")
+                .entries
+                .get_key_value(&name)
+                .expect("every base indexed name has a live function entry")
+        });
+        local_iter.chain(base_iter)
     }
 
     /// Exactly the sorted, deduplicated keys ending in `.{suffix}` or
@@ -76,14 +407,207 @@ impl FunctionRegistry {
     pub fn qualified_suffix_candidates_with_forms(&self, dotted: &str, colon: &str) -> Vec<String> {
         let mut candidates = Vec::new();
         for suffix in [format!(".{dotted}"), format!("::{colon}")] {
-            candidates.extend(self.names_ending_in(&suffix));
+            candidates.extend(self.local_names_ending_in(&suffix));
+            candidates.extend(self.base_names_ending_in(&suffix));
         }
         candidates.sort();
         candidates.dedup();
         candidates
     }
 
+    /// O(1) lookup of a live `FunctionInfo` by its `FunctionId`.
+    pub fn lookup_by_id(&self, id: FunctionId) -> Option<&FunctionInfo> {
+        if !self.identity_index_ready {
+            return self.values().find(|info| info.id == id);
+        }
+        for name in self.dirty_identity_names.keys() {
+            if let Some(info) = self.entries.get(name)
+                && info.id == id
+            {
+                return Some(info);
+            }
+        }
+        if let Some(names) = self.identity_names.get(&id) {
+            for name in names {
+                if let Some(info) = self.entries.get(name)
+                    && info.id == id
+                {
+                    return Some(info);
+                }
+            }
+        }
+        if let Some(base) = &self.base
+            && let Some(names) = base.identity_names.get(&id)
+        {
+            for name in names {
+                if !self.entries.contains_key(name)
+                    && !self.removed.contains(name)
+                    && let Some(info) = base.entries.get(name)
+                    && info.id == id
+                {
+                    return Some(info);
+                }
+            }
+        }
+        None
+    }
+
+    /// O(k) lookup of all live `(name, info)` aliases currently bound to `id`.
+    pub fn entries_for_id(&self, id: FunctionId) -> Vec<(&String, &FunctionInfo)> {
+        if !self.identity_index_ready {
+            return self.iter().filter(|(_, info)| info.id == id).collect();
+        }
+        let mut out = Vec::new();
+        if let Some(names) = self.identity_names.get(&id) {
+            for name in names {
+                if !self.dirty_identity_names.contains_key(name)
+                    && let Some((k, info)) = self.entries.get_key_value(name)
+                    && info.id == id
+                {
+                    out.push((k, info));
+                }
+            }
+        }
+        for name in self.dirty_identity_names.keys() {
+            if let Some((k, info)) = self.entries.get_key_value(name)
+                && info.id == id
+            {
+                out.push((k, info));
+            }
+        }
+        if let Some(base) = &self.base
+            && let Some(names) = base.identity_names.get(&id)
+        {
+            for name in names {
+                if !self.entries.contains_key(name)
+                    && !self.removed.contains(name)
+                    && let Some((k, info)) = base.entries.get_key_value(name)
+                    && info.id == id
+                {
+                    out.push((k, info));
+                }
+            }
+        }
+        out
+    }
+
+    /// Iterate all live `is_const == true` entries in O(#consts) instead of O(F).
+    pub fn const_entries(&self) -> Vec<(&String, &FunctionInfo)> {
+        let mut out = Vec::new();
+        for name in &self.const_names {
+            if let Some((k, info)) = self.entries.get_key_value(name)
+                && info.is_const
+            {
+                out.push((k, info));
+            }
+        }
+        if let Some(base) = &self.base {
+            for name in &base.const_names {
+                if !self.entries.contains_key(name)
+                    && !self.removed.contains(name)
+                    && let Some((k, info)) = base.entries.get_key_value(name)
+                    && info.is_const
+                {
+                    out.push((k, info));
+                }
+            }
+        }
+        out
+    }
+
+    /// O(1) check whether any live variant constructor belongs to `parent_type`.
+    pub fn has_variants_for_parent(&self, parent_type: &str) -> bool {
+        if let Some(keys) = self.variant_parents.get(parent_type)
+            && !keys.is_empty()
+        {
+            return true;
+        }
+        if let Some(base) = &self.base
+            && let Some(keys) = base.variant_parents.get(parent_type)
+        {
+            return keys
+                .iter()
+                .any(|k| !self.entries.contains_key(k) && !self.removed.contains(k));
+        }
+        false
+    }
+
+    /// O(#variants of `parent_type`) removal of all variant constructors for a type.
+    pub fn remove_variants_for_parent(&mut self, parent_type: &str) -> usize {
+        let mut keys = Vec::new();
+        if let Some(local_keys) = self.variant_parents.get(parent_type) {
+            keys.extend(local_keys.iter().cloned());
+        }
+        if let Some(base) = &self.base
+            && let Some(base_keys) = base.variant_parents.get(parent_type)
+        {
+            for k in base_keys {
+                if !self.entries.contains_key(k) && !self.removed.contains(k) {
+                    keys.push(k.clone());
+                }
+            }
+        }
+        let mut removed = 0;
+        for k in keys {
+            if self.remove(&k).is_some() {
+                removed += 1;
+            }
+        }
+        removed
+    }
+
+    /// Copy-on-write materialize a single live `base` key into `self.entries`.
+    fn cow_from_base(&mut self, name: &str) -> bool {
+        if self.entries.contains_key(name) || self.removed.contains(name) {
+            return false;
+        }
+        let Some((key, info)) = self
+            .base
+            .as_ref()
+            .and_then(|b| b.entries.get_key_value(name))
+            .map(|(k, v)| (k.clone(), v.clone()))
+        else {
+            return false;
+        };
+        self.ordered_names.insert(key.clone());
+        self.reversed_names.insert(reversed(&key));
+        if info.is_const {
+            self.const_names.insert(key.clone());
+        }
+        add_variant_parent(&mut self.variant_parents, &key, &info);
+        if self.identity_index_ready {
+            self.identity_names
+                .entry(info.id)
+                .or_default()
+                .insert(key.clone());
+        }
+        self.shadowed_count += 1;
+        self.entries.insert(key, info);
+        true
+    }
+
+    /// Insert `info` only if `name` is not already live (avoids COW-cloning an
+    /// existing `base` entry just to discard the returned `&mut FunctionInfo`).
+    pub fn insert_if_absent(
+        &mut self,
+        name: String,
+        default: impl FnOnce() -> FunctionInfo,
+    ) -> bool {
+        if self.contains_key(&name) {
+            return false;
+        }
+        self.insert(name, default());
+        true
+    }
+
     pub fn insert(&mut self, name: String, info: FunctionInfo) -> Option<FunctionInfo> {
+        const SENTINEL_THRESHOLD: u32 = u32::MAX / 4;
+        if info.id.0 < SENTINEL_THRESHOLD {
+            self.max_non_sentinel_id = Some(
+                self.max_non_sentinel_id
+                    .map_or(info.id.0, |cur| cur.max(info.id.0)),
+            );
+        }
         if self.identity_index_ready {
             let old = self
                 .dirty_identity_names
@@ -97,12 +621,43 @@ impl FunctionRegistry {
                 .or_default()
                 .insert(name.clone());
         }
+        let is_const = info.is_const;
         match self.entries.entry(name) {
-            hash_map::Entry::Occupied(mut entry) => Some(entry.insert(info)),
+            hash_map::Entry::Occupied(mut entry) => {
+                let key = entry.key().clone();
+                if is_const {
+                    self.const_names.insert(key.clone());
+                } else {
+                    self.const_names.remove(&key);
+                }
+                let prev = entry.insert(info);
+                remove_variant_parent(&mut self.variant_parents, &key, &prev);
+                if let Some(cur) = self.entries.get(&key) {
+                    add_variant_parent(&mut self.variant_parents, &key, cur);
+                }
+                Some(prev)
+            }
             hash_map::Entry::Vacant(entry) => {
-                self.reversed_names.insert(reversed(entry.key()));
+                let key = entry.key().clone();
+                self.ordered_names.insert(key.clone());
+                self.reversed_names.insert(reversed(&key));
+                if is_const {
+                    self.const_names.insert(key.clone());
+                }
+                add_variant_parent(&mut self.variant_parents, &key, &info);
                 entry.insert(info);
-                None
+                if let Some(base) = &self.base
+                    && let Some(base_info) = base.entries.get(&key)
+                {
+                    self.shadowed_count += 1;
+                    if self.removed.remove(&key) {
+                        None
+                    } else {
+                        Some(base_info.clone())
+                    }
+                } else {
+                    None
+                }
             }
         }
     }
@@ -112,32 +667,72 @@ impl FunctionRegistry {
         String: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        self.entries.remove_entry(name).map(|(name, info)| {
-            self.reversed_names.remove::<str>(&reversed(&name));
+        if let Some((key, info)) = self.entries.remove_entry(name) {
+            self.ordered_names.remove::<str>(key.as_str());
+            self.reversed_names.remove::<str>(&reversed(&key));
+            self.const_names.remove::<str>(key.as_str());
+            remove_variant_parent(&mut self.variant_parents, &key, &info);
             let indexed = self
                 .dirty_identity_names
-                .remove(&name)
+                .remove(&key)
                 .unwrap_or(Some(info.id));
             if let Some(id) = indexed {
-                remove_identity_name(&mut self.identity_names, id, &name);
+                remove_identity_name(&mut self.identity_names, id, &key);
             }
-            info
-        })
+            if self
+                .base
+                .as_ref()
+                .is_some_and(|b| b.entries.contains_key::<str>(key.as_str()))
+            {
+                self.shadowed_count -= 1;
+                self.removed.insert(key);
+            }
+            return Some(info);
+        }
+        if let Some(base) = &self.base
+            && !self.removed.contains(name)
+            && let Some((base_key, base_info)) = base.entries.get_key_value(name)
+        {
+            self.removed.insert(base_key.clone());
+            return Some(base_info.clone());
+        }
+        None
     }
 
     pub fn clear(&mut self) {
+        self.base = None;
         self.entries.clear();
+        self.removed.clear();
+        self.shadowed_count = 0;
+        self.ordered_names.clear();
         self.reversed_names.clear();
+        self.const_names.clear();
+        self.variant_parents.clear();
         self.identity_names.clear();
         self.dirty_identity_names.clear();
         self.identity_index_ready = true;
+        self.max_non_sentinel_id = None;
     }
 
     pub fn entry(&mut self, name: String) -> FunctionRegistryEntry<'_> {
+        if !self.entries.contains_key(&name) {
+            self.cow_from_base(&name);
+        }
         self.note_identity_mutation(&name);
+        let in_base = self
+            .base
+            .as_ref()
+            .is_some_and(|b| b.entries.contains_key(&name));
         FunctionRegistryEntry {
             entry: self.entries.entry(name),
+            ordered_names: &mut self.ordered_names,
             reversed_names: &mut self.reversed_names,
+            const_names: &mut self.const_names,
+            variant_parents: &mut self.variant_parents,
+            removed: &mut self.removed,
+            shadowed_count: &mut self.shadowed_count,
+            max_non_sentinel_id: &mut self.max_non_sentinel_id,
+            in_base,
         }
     }
 
@@ -148,6 +743,13 @@ impl FunctionRegistry {
         String: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
+        if !self.entries.contains_key(name)
+            && let Some(base) = &self.base
+            && !self.removed.contains(name)
+            && let Some(base_key) = base.entries.get_key_value(name).map(|(k, _)| k.clone())
+        {
+            self.cow_from_base(&base_key);
+        }
         if self.identity_index_ready
             && let Some((key, info)) = self.entries.get_key_value(name)
         {
@@ -158,26 +760,65 @@ impl FunctionRegistry {
         self.entries.get_mut(name)
     }
 
+    fn flatten_base(&mut self) {
+        let Some(base) = self.base.take() else {
+            return;
+        };
+        let extra = base
+            .entries
+            .len()
+            .saturating_sub(self.shadowed_count + self.removed.len());
+        self.entries.reserve(extra);
+        for (k, v) in &base.entries {
+            if self.entries.contains_key(k) || self.removed.contains(k) {
+                continue;
+            }
+            self.ordered_names.insert(k.clone());
+            self.reversed_names.insert(reversed(k));
+            if v.is_const {
+                self.const_names.insert(k.clone());
+            }
+            add_variant_parent(&mut self.variant_parents, k, v);
+            if self.identity_index_ready {
+                self.identity_names
+                    .entry(v.id)
+                    .or_default()
+                    .insert(k.clone());
+            }
+            self.entries.insert(k.clone(), v.clone());
+        }
+        self.removed.clear();
+        self.shadowed_count = 0;
+    }
+
     pub fn values_mut(&mut self) -> hash_map::ValuesMut<'_, String, FunctionInfo> {
+        self.flatten_base();
         self.invalidate_identity_index();
         self.entries.values_mut()
     }
 
     pub fn retain(&mut self, mut keep: impl FnMut(&String, &mut FunctionInfo) -> bool) {
+        self.flatten_base();
         self.invalidate_identity_index();
+        let ordered = &mut self.ordered_names;
         let names = &mut self.reversed_names;
+        let consts = &mut self.const_names;
+        let variants = &mut self.variant_parents;
         self.entries.retain(|name, info| {
             if keep(name, info) {
                 true
             } else {
+                ordered.remove(name.as_str());
                 names.remove(&reversed(name));
+                consts.remove(name.as_str());
+                remove_variant_parent(variants, name, info);
                 false
             }
         });
     }
 
-    pub fn as_map(&self) -> &HashMap<String, FunctionInfo> {
-        &self.entries
+    pub fn shrink_to(&mut self, min_capacity: usize) {
+        self.entries.shrink_to(min_capacity);
     }
 
     fn note_identity_mutation(&mut self, name: &str) {
@@ -223,10 +864,27 @@ impl FunctionRegistry {
     /// the ID; point and bulk mutation APIs preserve the same index contract.
     pub fn update_by_id(&mut self, id: FunctionId, mut update: impl FnMut(&mut FunctionInfo)) {
         self.refresh_identity_index();
-        let Some(names) = self.identity_names.get(&id).cloned() else {
+        let mut names: Vec<String> = self
+            .identity_names
+            .get(&id)
+            .map(|set| set.iter().cloned().collect())
+            .unwrap_or_default();
+        if let Some(base) = &self.base
+            && let Some(base_names) = base.identity_names.get(&id)
+        {
+            for name in base_names {
+                if !self.entries.contains_key(name) && !self.removed.contains(name) {
+                    names.push(name.clone());
+                }
+            }
+        }
+        if names.is_empty() {
             return;
-        };
+        }
         for name in names {
+            if !self.entries.contains_key(&name) {
+                self.cow_from_base(&name);
+            }
             self.note_identity_mutation(&name);
             let info = self
                 .entries
@@ -239,21 +897,28 @@ impl FunctionRegistry {
     }
 }
 
-/// Read-only map compatibility, without a `DerefMut` key-mutation bypass.
-impl Deref for FunctionRegistry {
-    type Target = HashMap<String, FunctionInfo>;
+impl Index<&str> for FunctionRegistry {
+    type Output = FunctionInfo;
 
-    fn deref(&self) -> &Self::Target {
-        &self.entries
+    fn index(&self, key: &str) -> &Self::Output {
+        self.get(key).expect("no entry found for key")
+    }
+}
+
+impl Index<&String> for FunctionRegistry {
+    type Output = FunctionInfo;
+
+    fn index(&self, key: &String) -> &Self::Output {
+        self.get(key.as_str()).expect("no entry found for key")
     }
 }
 
 impl<'a> IntoIterator for &'a FunctionRegistry {
     type Item = (&'a String, &'a FunctionInfo);
-    type IntoIter = hash_map::Iter<'a, String, FunctionInfo>;
+    type IntoIter = FunctionRegistryIter<'a>;
 
     fn into_iter(self) -> Self::IntoIter {
-        self.entries.iter()
+        self.iter()
     }
 }
 
@@ -275,10 +940,22 @@ impl FromIterator<(String, FunctionInfo)> for FunctionRegistry {
 
 impl From<HashMap<String, FunctionInfo>> for FunctionRegistry {
     fn from(entries: HashMap<String, FunctionInfo>) -> Self {
+        let ordered_names = entries.keys().cloned().collect();
         let reversed_names = entries.keys().map(|name| reversed(name)).collect();
+        let mut const_names = HashSet::new();
+        let mut variant_parents = HashMap::new();
+        for (name, info) in &entries {
+            if info.is_const {
+                const_names.insert(name.clone());
+            }
+            add_variant_parent(&mut variant_parents, name, info);
+        }
         Self {
             entries,
+            ordered_names,
             reversed_names,
+            const_names,
+            variant_parents,
             ..Self::default()
         }
     }
@@ -288,7 +965,14 @@ impl From<HashMap<String, FunctionInfo>> for FunctionRegistry {
 /// An unused vacant entry or a panicking value factory leaves both unchanged.
 pub struct FunctionRegistryEntry<'a> {
     entry: hash_map::Entry<'a, String, FunctionInfo>,
+    ordered_names: &'a mut BTreeSet<String>,
     reversed_names: &'a mut BTreeSet<String>,
+    const_names: &'a mut HashSet<String>,
+    variant_parents: &'a mut HashMap<String, HashSet<String>>,
+    removed: &'a mut HashSet<String>,
+    shadowed_count: &'a mut usize,
+    max_non_sentinel_id: &'a mut Option<u32>,
+    in_base: bool,
 }
 
 impl<'a> FunctionRegistryEntry<'a> {
@@ -312,7 +996,24 @@ impl<'a> FunctionRegistryEntry<'a> {
             hash_map::Entry::Occupied(entry) => entry.into_mut(),
             hash_map::Entry::Vacant(entry) => {
                 let info = default(entry.key());
-                self.reversed_names.insert(reversed(entry.key()));
+                const SENTINEL_THRESHOLD: u32 = u32::MAX / 4;
+                if info.id.0 < SENTINEL_THRESHOLD {
+                    *self.max_non_sentinel_id = Some(
+                        self.max_non_sentinel_id
+                            .map_or(info.id.0, |cur| cur.max(info.id.0)),
+                    );
+                }
+                let key = entry.key().clone();
+                self.ordered_names.insert(key.clone());
+                self.reversed_names.insert(reversed(&key));
+                if info.is_const {
+                    self.const_names.insert(key.clone());
+                }
+                add_variant_parent(self.variant_parents, &key, &info);
+                if self.in_base {
+                    self.removed.remove(&key);
+                    *self.shadowed_count += 1;
+                }
                 entry.insert(info)
             }
         }

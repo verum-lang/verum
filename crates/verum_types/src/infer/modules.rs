@@ -6799,7 +6799,14 @@ impl TypeChecker {
                 }
                 Work::Body(scope) => {
                     let items = scope.source.items();
-                    let item = self.source_type_item_index(items, &scope.name, true);
+                    let item = match &scope.source {
+                        Source::Registered(module) => {
+                            self.source_type_item_index_in_module(module, &scope.name, true)
+                        }
+                        Source::Borrowed(items) => {
+                            self.source_type_item_index(items, &scope.name, true)
+                        }
+                    };
                     if let Some(item) = item {
                         let declaration = scope.source.select(item);
                         if scope.allow_local_mounts || visible(&declaration.visibility, scope.owner.as_str()) {
@@ -6829,12 +6836,12 @@ impl TypeChecker {
                     let mut targets = List::new();
                     let mut glob_targets = List::new();
                     let mut denied_mount = None;
-                    for item in items {
+                    let mut inspect_mount = |item: &verum_ast::Item| {
                         let ItemKind::Mount(mount) = &item.kind else {
-                            continue;
+                            return;
                         };
                         if !self.cfg_evaluator.should_include(&item.attributes) {
-                            continue;
+                            return;
                         }
                         let accessible = scope.allow_local_mounts
                             || visible(&mount.visibility, scope.owner.as_str());
@@ -6863,6 +6870,30 @@ impl TypeChecker {
                         );
                         if denied_binding && scope.reject_inaccessible && denied_mount.is_none() {
                             denied_mount = Some((Text::from(mount.visibility.source_spelling()), item.span));
+                        }
+                    };
+                    if let Source::Registered(module) = &scope.source
+                        && let Some(index) = module.item_index()
+                    {
+                        // Visit only mounts that bind `scope.name` or carry a glob,
+                        // merging the two sorted index lists in exact source order.
+                        let named = index.named_mount_indices(&scope.name);
+                        let globs = index.glob_mount_indices();
+                        let (mut i, mut j) = (0usize, 0usize);
+                        while i < named.len() || j < globs.len() {
+                            let idx = match (named.get(i), globs.get(j)) {
+                                (Some(&a), Some(&b)) if a < b => { i += 1; a }
+                                (Some(&a), Some(&b)) if b < a => { j += 1; b }
+                                (Some(&a), Some(_)) => { i += 1; j += 1; a }
+                                (Some(&a), None) => { i += 1; a }
+                                (None, Some(&b)) => { j += 1; b }
+                                (None, None) => break,
+                            };
+                            inspect_mount(&items[idx]);
+                        }
+                    } else {
+                        for item in items {
+                            inspect_mount(item);
                         }
                     }
                     // A private lexical mount cannot cancel an accessible named

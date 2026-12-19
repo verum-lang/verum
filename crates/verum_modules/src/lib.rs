@@ -174,6 +174,143 @@ pub use warnings::{
 
 use verum_ast::{FileId, Item, Module as AstModule};
 
+/// Lazily built structural index over a [`ModuleInfo`]'s top-level items.
+///
+/// Maps type names and mount leaf names to source-ordered item indices so
+/// repeated lexical/re-export walks skip unrelated declarations and mounts
+/// in O(1) instead of rescanning the entire AST on every lookup.
+#[derive(Debug)]
+pub struct ModuleItemIndex {
+    items_ptr: usize,
+    items_len: usize,
+    type_items: std::collections::HashMap<Text, Vec<usize>>,
+    named_mounts: std::collections::HashMap<Text, Vec<usize>>,
+    glob_mounts: Vec<usize>,
+}
+
+impl ModuleItemIndex {
+    fn build(items: &[Item]) -> Self {
+        use verum_ast::{
+            ItemKind,
+            decl::MountTreeKind,
+            ty::PathSegment,
+        };
+        let mut type_items: std::collections::HashMap<Text, Vec<usize>> =
+            std::collections::HashMap::new();
+        let mut named_mounts: std::collections::HashMap<Text, Vec<usize>> =
+            std::collections::HashMap::new();
+        let mut glob_mounts: Vec<usize> = Vec::new();
+        let mut stack: Vec<(&verum_ast::decl::MountTree, Option<&verum_ast::Ident>)> = Vec::new();
+
+        for (idx, item) in items.iter().enumerate() {
+            match &item.kind {
+                ItemKind::Type(decl) => {
+                    let entry = type_items.entry(decl.name.name.clone()).or_default();
+                    if entry.last() != Some(&idx) {
+                        entry.push(idx);
+                    }
+                }
+                ItemKind::Mount(mount) => {
+                    let root_alias = match &mount.tree.kind {
+                        MountTreeKind::Path(_) => mount.alias.as_ref(),
+                        _ => {
+                            if let Some(alias) = &mount.alias {
+                                let entry = named_mounts.entry(alias.name.clone()).or_default();
+                                if entry.last() != Some(&idx) {
+                                    entry.push(idx);
+                                }
+                            }
+                            None
+                        }
+                    };
+                    stack.clear();
+                    stack.push((&mount.tree, root_alias));
+                    while let Some((tree, inherited_alias)) = stack.pop() {
+                        if let Some(alias) = tree.alias.as_ref() {
+                            let entry = named_mounts.entry(alias.name.clone()).or_default();
+                            if entry.last() != Some(&idx) {
+                                entry.push(idx);
+                            }
+                        }
+                        match &tree.kind {
+                            MountTreeKind::Path(path) => {
+                                let bound = tree.alias.as_ref().or(inherited_alias).or_else(|| {
+                                    match path.segments.last() {
+                                        Some(PathSegment::Name(ident)) => Some(ident),
+                                        _ => None,
+                                    }
+                                });
+                                if let Some(ident) = bound {
+                                    let entry = named_mounts.entry(ident.name.clone()).or_default();
+                                    if entry.last() != Some(&idx) {
+                                        entry.push(idx);
+                                    }
+                                }
+                            }
+                            MountTreeKind::Glob(_) => {
+                                if glob_mounts.last() != Some(&idx) {
+                                    glob_mounts.push(idx);
+                                }
+                            }
+                            MountTreeKind::Nested { trees, .. } => {
+                                for child in trees.iter().rev() {
+                                    stack.push((child, None));
+                                }
+                            }
+                            MountTreeKind::File { .. } => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        Self {
+            items_ptr: items.as_ptr() as usize,
+            items_len: items.len(),
+            type_items,
+            named_mounts,
+            glob_mounts,
+        }
+    }
+
+    #[inline]
+    pub fn type_item_indices(&self, name: &str) -> &[usize] {
+        self.type_items.get(name).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    #[inline]
+    pub fn named_mount_indices(&self, name: &str) -> &[usize] {
+        self.named_mounts.get(name).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    #[inline]
+    pub fn glob_mount_indices(&self) -> &[usize] {
+        self.glob_mounts.as_slice()
+    }
+}
+
+#[derive(Default)]
+struct CachedModuleItemIndex(std::sync::Arc<std::sync::OnceLock<ModuleItemIndex>>);
+
+impl Clone for CachedModuleItemIndex {
+    fn clone(&self) -> Self {
+        Self(std::sync::Arc::clone(&self.0))
+    }
+}
+
+impl PartialEq for CachedModuleItemIndex {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for CachedModuleItemIndex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CachedModuleItemIndex(..)")
+    }
+}
+
 /// A loaded module with metadata.
 ///
 /// This represents a fully parsed module ready for name resolution.
@@ -214,6 +351,9 @@ pub struct ModuleInfo {
     /// loading by itself.
     #[serde(skip)]
     pub header_warnings: Vec<crate::loader::ModuleHeaderWarning>,
+    /// Lazily populated O(1) index of top-level type declarations and mounts.
+    #[serde(skip)]
+    item_index: CachedModuleItemIndex,
 }
 
 impl ModuleInfo {
@@ -236,7 +376,21 @@ impl ModuleInfo {
             source,
             profile: ModuleProfile::default(),
             header_warnings: Vec::new(),
+            item_index: CachedModuleItemIndex::default(),
         }
+    }
+
+    /// Return the lazily constructed structural index for `self.ast.items`,
+    /// or `None` if `self.ast.items` was mutated after indexing.
+    #[inline]
+    pub fn item_index(&self) -> Option<&ModuleItemIndex> {
+        let index = self
+            .item_index
+            .0
+            .get_or_init(|| ModuleItemIndex::build(&self.ast.items));
+        (index.items_ptr == self.ast.items.as_ptr() as usize
+            && index.items_len == self.ast.items.len())
+        .then_some(index)
     }
 
     /// Create a new module with a specific profile.
@@ -309,6 +463,7 @@ struct RegistryData {
     path_aliases: Map<Text, Text>,
     cog_name: Option<Text>,
     external_cogs: Set<Text>,
+    generation: u64,
 }
 
 impl RegistryData {
@@ -376,6 +531,19 @@ impl ModuleRegistry {
         }
     }
 
+    /// Returns an exact `(data_ptr, generation)` token identifying this
+    /// immutable declaration snapshot. Changes on any mutation via `data_mut`.
+    #[inline]
+    pub fn generation(&self) -> (usize, u64) {
+        (&*self.data as *const RegistryData as usize, self.data.generation)
+    }
+
+    /// True when read observations are currently being recorded.
+    #[inline]
+    pub fn has_observations(&self) -> bool {
+        self.observations.is_some()
+    }
+
     /// The only mutable access to a declaration generation. Invalidation belongs
     /// here so export resolution cannot bypass the same rule as lazy loading.
     fn data_mut(&mut self) -> &mut RegistryData {
@@ -383,7 +551,10 @@ impl ModuleRegistry {
         if Shared::get_mut(&mut self.data).is_none() {
             self.data = Shared::new((*self.data).clone());
         }
-        Shared::get_mut(&mut self.data).expect("detached registry generation is uniquely owned")
+        let data = Shared::get_mut(&mut self.data)
+            .expect("detached registry generation is uniquely owned");
+        data.generation = data.generation.wrapping_add(1);
+        data
     }
 
     /// Register a path-alias: when callers do `get_by_path_aliased(alias)`

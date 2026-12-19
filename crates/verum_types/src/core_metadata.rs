@@ -223,17 +223,17 @@ pub fn validate_source_callable_owners(metadata: &CoreMetadata) -> Result<(), Te
     let mut unmatched_factories = metadata.nullary_record_factories.clone();
     let mut record = |target: &Text, source: &verum_ast::source_implementation::AssociatedImplementationSource| -> Result<(), Text> {
         let origin = Text::from(source.origin_module());
-        let declaration = source.declaration()?;
-        if verum_ast::source_signature::needs_checked_delegated_results(&declaration)
-            && verum_ast::source_signature::checked_delegated_results(&declaration).is_none() {
+        let declaration = source.declaration_ref()?;
+        if verum_ast::source_signature::needs_checked_delegated_results(declaration)
+            && verum_ast::source_signature::checked_delegated_results(declaration).is_none() {
             return Err(format!("selected implementation of {target} lacks its checked delegated results; rebuild the archive").into());
         }
-        if verum_ast::source_signature::needs_checked_implementation_applications(&declaration)
-            && verum_ast::source_signature::checked_implementation_applications(&declaration).is_none() {
+        if verum_ast::source_signature::needs_checked_implementation_applications(declaration)
+            && verum_ast::source_signature::checked_implementation_applications(declaration).is_none() {
             return Err(format!("{} lacks checked consuming implementation receiver applications; rebuild its declaring source", target).into());
         }
         let inherent = matches!(declaration.kind, verum_ast::decl::ImplKind::Inherent(_));
-        for item in declaration.items {
+        for item in &declaration.items {
             if let verum_ast::decl::ImplItemKind::Function(method) = &item.kind {
                 verum_ast::source_signature::check_pure_write_evidence(method, false)?;
                 pure_outputs.check(&origin, method, Some(target.as_str()), false)?;
@@ -254,10 +254,10 @@ pub fn validate_source_callable_owners(metadata: &CoreMetadata) -> Result<(), Te
             {
                 return Err(format!("{} lacks checked static borrowed parameter-result evidence; rebuild its declaring source", method.name.name).into());
             }
-            if let verum_ast::decl::ImplItemKind::Function(method) = item.kind
+            if let verum_ast::decl::ImplItemKind::Function(method) = &item.kind
                 && let Some(signatures) = pending.get_mut(&(target.clone(), origin.clone(), method.span))
             {
-                signatures.retain(|signature| **signature != method);
+                signatures.retain(|signature| *signature != method);
             }
         }
         Ok(())

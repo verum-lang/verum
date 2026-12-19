@@ -380,7 +380,7 @@ impl<'s> CompilationPipeline<'s> {
         // declarations and `mount X.Y as Z` aliases) is visible to
         // the user-side compile_item / compile_call path.
         if !self.global_function_registry.is_empty() {
-            codegen.import_functions(&self.global_function_registry);
+            codegen.import_function_registry(&self.global_function_registry);
         }
         if !self.global_protocol_registry.is_empty() {
             codegen.import_protocols(&self.global_protocol_registry);

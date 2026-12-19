@@ -431,7 +431,7 @@ impl Serializer {
         }
         encode_varint(desc.source_inherent_implementations.len() as u64, &mut self.output);
         for source in &desc.source_inherent_implementations {
-            if !matches!(source.declaration().map_err(|error| VbcError::Serialization(error.to_string()))?.kind, verum_ast::decl::ImplKind::Inherent(_)) {
+            if !matches!(source.declaration_ref().map_err(|error| VbcError::Serialization(error.to_string()))?.kind, verum_ast::decl::ImplKind::Inherent(_)) {
                 return Err(VbcError::Serialization("inherent carrier contains a protocol implementation".into()));
             }
             let bytes = crate::source_signature_codec::encode_implementation(source)?;

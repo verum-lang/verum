@@ -260,7 +260,7 @@ pub(crate) fn decode_type(bytes: &[u8], minor: u16) -> VbcResult<TypeDecl> {
 pub(crate) fn encode_implementation(
     source: &verum_ast::source_implementation::AssociatedImplementationSource,
 ) -> VbcResult<Vec<u8>> {
-    encode_payload(source, |source| source.declaration().map(|_| ()))
+    encode_payload(source, |source| source.declaration_ref().map(|_| ()))
 }
 pub(crate) fn decode_implementation(
     bytes: &[u8],
@@ -269,10 +269,10 @@ pub(crate) fn decode_implementation(
     let source = decode_payload(
         bytes,
         |source: &verum_ast::source_implementation::AssociatedImplementationSource| {
-            source.declaration().map(|_| ())
+            source.declaration_ref().map(|_| ())
         },
     )?;
-    let implementation = source.declaration().map_err(|reason| VbcError::Deserialization(reason.to_string()))?;
+    let implementation = source.declaration_ref().map_err(|reason| VbcError::Deserialization(reason.to_string()))?;
     for item in &implementation.items {
         if let verum_ast::decl::ImplItemKind::Function(function) = &item.kind {
             verum_ast::source_signature::check_pure_write_evidence(function, false)
@@ -281,7 +281,7 @@ pub(crate) fn decode_implementation(
     }
     check_constraint_version(minor, || {
         verum_ast::source_signature::implementation_constraint_features(
-            &implementation,
+            implementation,
         )
     })?;
     Ok(source)

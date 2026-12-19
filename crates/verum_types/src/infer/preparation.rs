@@ -10,6 +10,7 @@ impl TypeChecker {
     pub fn set_cfg_target(&mut self, target: verum_ast::cfg::TargetConfig) {
         self.property_inferrer.set_cfg_target(target.clone());
         self.cfg_evaluator = verum_ast::cfg::CfgEvaluator::with_config(target);
+        self.source_type_registration.declaring_type_cache.borrow_mut().clear();
     }
 
     /// Prepare a source module before checking its bodies with [`Self::check_item`].

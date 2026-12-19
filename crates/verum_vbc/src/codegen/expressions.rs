@@ -2731,10 +2731,7 @@ impl VbcCodegen {
                     let suffix = format!(".{}", name);
                     let mut found: Option<crate::codegen::context::FunctionInfo> = None;
                     let mut ambiguous = false;
-                    for (key, info) in self.ctx.functions.iter() {
-                        if !key.ends_with(&suffix) {
-                            continue;
-                        }
+                    for (_key, info) in self.ctx.functions.entries_ending_in(&suffix) {
                         if info.param_count != 0 {
                             continue;
                         }
@@ -25716,8 +25713,10 @@ impl VbcCodegen {
                 let type_prefix = format!("{}.", type_name);
                 let mut registered_variant_names: Vec<String> = Vec::new();
                 let mut associated_member_names: Vec<String> = Vec::new();
-                for (fn_name, info) in self.ctx.functions.iter() {
-                    if let Some(member) = fn_name.strip_prefix(&type_prefix) {
+                for fn_name in self.ctx.functions.names_starting_with(&type_prefix) {
+                    if let Some(member) = fn_name.strip_prefix(&type_prefix)
+                        && let Some(info) = self.ctx.functions.get(fn_name)
+                    {
                         if member.contains('.') || member.contains(':') {
                             // Deeper-qualified stranger key
                             // (`Type.Sub.x`) — not a direct member.
@@ -30937,9 +30936,8 @@ impl VbcCodegen {
                             // target. Lexicographically-smallest key wins.
                             let suffix = format!(".{}", name);
                             let mut best: Option<(&String, &String)> = None;
-                            for (fn_name, fn_info) in &self.ctx.functions {
-                                if fn_name.ends_with(&suffix)
-                                    && fn_info.variant_tag.is_some()
+                            for (fn_name, fn_info) in self.ctx.functions.entries_ending_in(&suffix) {
+                                if fn_info.variant_tag.is_some()
                                     && fn_info.param_count == args.len()
                                     && let Some(ref parent_type) = fn_info.parent_type_name
                                     && best.map(|(b, _)| fn_name < b).unwrap_or(true)
@@ -30971,9 +30969,8 @@ impl VbcCodegen {
                         let suffix = format!(".{}", name);
                         let mut unique_match: Option<&FunctionInfo> = None;
                         let mut ambiguous = false;
-                        for (fn_name, fn_info) in &self.ctx.functions {
-                            if fn_name.ends_with(&suffix)
-                                && fn_info.param_count == args.len()
+                        for (_fn_name, fn_info) in self.ctx.functions.entries_ending_in(&suffix) {
+                            if fn_info.param_count == args.len()
                                 && fn_info.return_type_name.is_some()
                                 // Ignore variant ctors (uppercase path) and
                                 // method-like entries (parent_type_name set).
@@ -31604,10 +31601,9 @@ impl VbcCodegen {
                             };
                             let mut variant_parent: Option<String> = None;
                             let mut ambiguous = false;
-                            for (key, info) in self.ctx.functions.iter() {
+                            for (_key, info) in self.ctx.functions.entries_ending_in(&dot_suffix) {
                                 if info.variant_tag.is_some()
                                     && info.param_count == 0
-                                    && key.ends_with(&dot_suffix)
                                     && let Some(parent) = info.parent_type_name.as_ref()
                                 {
                                     let p = simple(parent);
@@ -32574,8 +32570,8 @@ impl VbcCodegen {
                                     let suffix = format!(".{}", nm);
                                     let mut found: Option<String> = None;
                                     let mut ambiguous = false;
-                                    for (key, info) in self.ctx.functions.iter() {
-                                        if !key.ends_with(&suffix) || info.param_count != 0 {
+                                    for (_key, info) in self.ctx.functions.entries_ending_in(&suffix) {
+                                        if info.param_count != 0 {
                                             continue;
                                         }
                                         if found.is_some() {
@@ -45975,7 +45971,7 @@ impl VbcCodegen {
             // distinct ids — the emitted static-dispatch func-id operand
             // flipped. Lexicographically-smallest key wins.
             let mut best: Option<(&String, u32)> = None;
-            for (key, info) in self.ctx.functions.iter() {
+            for (key, info) in self.ctx.functions.entries_ending_in(".fmt") {
                 if info.param_count != 2 || info.id.0 == u32::MAX {
                     continue;
                 }
@@ -45983,8 +45979,7 @@ impl VbcCodegen {
                     .parent_type_name
                     .as_deref()
                     .map(|p| p == base.as_str())
-                    .unwrap_or(false)
-                    && key.ends_with(".fmt");
+                    .unwrap_or(false);
                 let matches_key_suffix = key.ends_with(parent_suffix_a.as_str());
                 if (matches_parent || matches_key_suffix)
                     && best.map(|(b, _)| key < b).unwrap_or(true)

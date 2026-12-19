@@ -56,6 +56,7 @@ pub mod registers;
 mod scalar_capture;
 
 mod bootstrap_types;
+pub use bootstrap_types::BootstrapNominalCatalog;
 mod type_queries;
 mod source_mounts;
 mod mount_filesystem;
@@ -119,7 +120,9 @@ mod test_params;
 use associated_types::ConcreteImplType;
 use std::collections::HashMap;
 
-pub use context::{CodegenContext, CodegenStats, ExprId, FunctionInfo, LoopContext, TierContext};
+pub use context::{
+    CodegenContext, CodegenStats, ExprId, FunctionInfo, FunctionRegistry, LoopContext, TierContext,
+};
 
 /// Where `resolve_mounts` spends its time, per compiled file.
 ///
@@ -2831,6 +2834,44 @@ impl VbcCodegen {
         }
     }
 
+    /// Import an already-indexed [`FunctionRegistry`] by cloning its maps and
+    /// sorted name indexes directly — avoids rebuilding the reversed-name and
+    /// prefix BTreeSets on every module during stdlib bootstrap.
+    pub fn import_function_registry(&mut self, functions: &FunctionRegistry) {
+        self.ctx.import_function_registry(functions);
+        if let Some(max_id) = functions.max_non_sentinel_id()
+            && max_id >= self.next_func_id
+        {
+            self.next_func_id = max_id.saturating_add(1);
+        }
+        if std::env::var("VERUM_TRACE_NEXT_FUNC_ID").is_ok() {
+            eprintln!(
+                "[import_function_registry] {} entries, next_func_id={}",
+                functions.len(),
+                self.next_func_id
+            );
+        }
+    }
+
+    /// Import a prepared shared [`FunctionRegistry`] as an O(1) copy-on-write
+    /// base — zero HashMap/BTreeSet cloning or drop cost per module.
+    pub fn import_shared_function_registry(&mut self, functions: std::sync::Arc<FunctionRegistry>) {
+        if let Some(max_id) = functions.max_non_sentinel_id()
+            && max_id >= self.next_func_id
+        {
+            self.next_func_id = max_id.saturating_add(1);
+        }
+        let total = functions.len();
+        self.ctx.import_shared_function_registry(functions);
+        if std::env::var("VERUM_TRACE_NEXT_FUNC_ID").is_ok() {
+            eprintln!(
+                "[import_shared_function_registry] {} entries, next_func_id={}",
+                total,
+                self.next_func_id
+            );
+        }
+    }
+
     /// Seed the mount authority with bindings the TYPE CHECKER already
     /// resolved (MOUNT-BINDING-CARRY-1, T0148).
     ///
@@ -5193,6 +5234,19 @@ impl VbcCodegen {
         functions
     }
 
+    /// Export only locally added/modified function registrations plus this
+    /// module's canonical source-owner aliases. Avoids scanning and converting
+    /// unmodified inherited entries from a shared COW base registry.
+    pub fn export_local_function_view(&self) -> Map<verum_common::Text, &FunctionInfo> {
+        let mut functions: Map<_, _> = self.ctx.functions.local_iter()
+            .map(|(name, info)| (verum_common::Text::from(name.as_str()), info))
+            .collect();
+        self.visit_function_export_aliases(|name, info| {
+            functions.insert(name, info);
+        });
+        functions
+    }
+
     fn visit_function_export_aliases<'a>(
         &'a self,
         mut publish: impl FnMut(verum_common::Text, &'a FunctionInfo),
@@ -5200,9 +5254,6 @@ impl VbcCodegen {
         // Bundled modules retain each body's declaring file. Publish that
         // exact identity for metadata-only edges (Drop/Clone), whose owner
         // cannot be recovered from a possibly colliding bare registry key.
-        let by_id: Map<_, _> = self.ctx.functions.values()
-            .map(|info| (info.id, info))
-            .collect();
         for function in &self.functions {
             let descriptor = &function.descriptor;
             // Synthetic/default bodies emitted before a source file is active
@@ -5217,7 +5268,7 @@ impl VbcCodegen {
             };
             let info = self.ctx.functions.get(name)
                 .filter(|info| info.id == descriptor.id)
-                .or_else(|| by_id.get(&descriptor.id).copied());
+                .or_else(|| self.ctx.functions.lookup_by_id(descriptor.id));
             if let Some(info) = info {
                 publish(
                     verum_common::Text::from(crate::module::qualify_module_name(owner, name)),
@@ -12497,8 +12548,8 @@ impl VbcCodegen {
                     let mut hits: Vec<String> = self
                         .ctx
                         .functions
-                        .keys()
-                        .filter(|k| k.starts_with(&parent_dot) && k.ends_with(&leaf_suffix))
+                        .names_starting_with(&parent_dot)
+                        .filter(|k| k.ends_with(&leaf_suffix))
                         .cloned()
                         .collect();
                     // Also try the `core.`-stripped prefix (covers
@@ -12510,9 +12561,8 @@ impl VbcCodegen {
                     {
                         let stripped_parent_dot =
                             format!("{}.", parent_segs[1..].join("."));
-                        for k in self.ctx.functions.keys() {
-                            if k.starts_with(&stripped_parent_dot)
-                                && k.ends_with(&leaf_suffix)
+                        for k in self.ctx.functions.names_starting_with(&stripped_parent_dot) {
+                            if k.ends_with(&leaf_suffix)
                                 && !hits.iter().any(|h| h == k)
                             {
                                 hits.push(k.clone());
@@ -12609,15 +12659,10 @@ impl VbcCodegen {
                 // Iterate sorted for deterministic registration order (HashMap iter
                 // would otherwise leak per-process random hasher seed into bytecode).
                 let type_prefix = format!("{}.", func_name);
-                let mut sorted_keys: Vec<&String> = self
+                let type_constructors: Vec<(String, FunctionInfo)> = self
                     .ctx
                     .functions
-                    .keys()
-                    .filter(|name| name.starts_with(&type_prefix))
-                    .collect();
-                sorted_keys.sort();
-                let type_constructors: Vec<(String, FunctionInfo)> = sorted_keys
-                    .into_iter()
+                    .names_starting_with(&type_prefix)
                     .map(|name| (name.clone(), self.ctx.functions[name].clone()))
                     .collect();
                 if !type_constructors.is_empty() {
@@ -12663,9 +12708,8 @@ impl VbcCodegen {
                 if full_path.len() >= 2 {
                     let prefix_verum = format!("{}.", full_path.join("."));
                     let prefix_rust = format!("{}::", full_path.join("::"));
-                    let mut module_has_exports = self.ctx.functions.keys().any(|k| {
-                        k.starts_with(&prefix_verum) || k.starts_with(&prefix_rust)
-                    });
+                    let mut module_has_exports = self.ctx.functions.has_prefix(&prefix_verum)
+                        || self.ctx.functions.has_prefix(&prefix_rust);
                     // Try the `core.`-stripped prefix as a secondary
                     // probe — covers the common stdlib case where
                     // `mount core.sys.bitfield;` points at exports
@@ -12677,9 +12721,8 @@ impl VbcCodegen {
                     {
                         let stripped_verum = format!("{}.", full_path[1..].join("."));
                         let stripped_rust = format!("{}::", full_path[1..].join("::"));
-                        module_has_exports = self.ctx.functions.keys().any(|k| {
-                            k.starts_with(&stripped_verum) || k.starts_with(&stripped_rust)
-                        });
+                        module_has_exports = self.ctx.functions.has_prefix(&stripped_verum)
+                            || self.ctx.functions.has_prefix(&stripped_rust);
                     }
                     if module_has_exports {
                         // The declaring owner already retained this mount above.
@@ -12720,12 +12763,8 @@ impl VbcCodegen {
                 // pick is stable across runs (HashMap iteration order
                 // would otherwise leak Rust's per-process random hasher
                 // seed into bytecode-emission order).
-                let mut sorted_names: Vec<&String> = self.ctx.functions.keys()
-                    .filter(|name| name.starts_with(&prefix_dot))
-                    .collect();
-                sorted_names.sort();
                 let mut to_register: Vec<(String, FunctionInfo)> = Vec::new();
-                for name in sorted_names {
+                for name in self.ctx.functions.names_starting_with(&prefix_dot) {
                     // Preserve existing bindings; only selected exports participate
                     // in the deterministic order, regardless of registry size.
                     if let Some(bare) = name.rsplit('.').next()
@@ -23516,33 +23555,22 @@ impl VbcCodegen {
         // stage-3 stub descriptor name, caught by the symbolized
         // strdice backtrace pointing exactly here).
         let mut id_to_entry: std::collections::HashMap<u32, (String, crate::codegen::FunctionInfo)> =
-            std::collections::HashMap::new();
-        for (name, info) in self.ctx.functions.iter() {
-            if !is_name_stub(info.id.0) {
+            std::collections::HashMap::with_capacity(referenced.len());
+        for &stub_id in &referenced {
+            if !is_name_stub(stub_id) {
                 continue;
             }
-            if !referenced.contains(&info.id.0) {
-                continue;
+            for (name, info) in self.ctx.functions.entries_for_id(FunctionId(stub_id)) {
+                id_to_entry
+                    .entry(stub_id)
+                    .and_modify(|(existing_name, existing_info)| {
+                        if Self::canonical_name_better(name, existing_name) {
+                            *existing_name = name.clone();
+                            *existing_info = info.clone();
+                        }
+                    })
+                    .or_insert_with(|| (name.clone(), info.clone()));
             }
-            id_to_entry
-                .entry(info.id.0)
-                .and_modify(|(existing_name, existing_info)| {
-                    if Self::canonical_name_better(name, existing_name) {
-                        // Carry the WHOLE entry, not just the name: the
-                        // old arm swapped the name but kept whichever
-                        // FunctionInfo the HashMap walk met FIRST — its
-                        // param_names could be empty for one spelling
-                        // (`name#arity` mirror) and populated for
-                        // another, so the emitted stub's params flipped
-                        // between real names and `_argN` fallbacks per
-                        // process run (task #52: the ±`_argN` string-
-                        // table dice across bakes).  Canonical name ⇒
-                        // canonical info — one deterministic winner.
-                        *existing_name = name.clone();
-                        *existing_info = info.clone();
-                    }
-                })
-                .or_insert_with(|| (name.clone(), info.clone()));
         }
 
         // 3b. **Stage-3 stub-name preservation fallback** (task #47
@@ -23726,20 +23754,22 @@ impl VbcCodegen {
         // ID has no declaration contract. The spelling never supplies an ABI.
         const SENTINEL_THRESHOLD: u32 = u32::MAX / 4;
         let canonically_better = Self::canonical_name_better;
+        for (_, info) in self.ctx.functions.const_entries() {
+            if info.id.0 < SENTINEL_THRESHOLD {
+                referenced.insert(info.id.0);
+            }
+        }
         let mut diagnostic_names = verum_common::Map::<u32, &str>::new();
-        for (name, info) in self.ctx.functions.iter() {
-            let id = info.id.0;
-            if id >= SENTINEL_THRESHOLD {
+        for &id in &referenced {
+            if id >= SENTINEL_THRESHOLD
+                || emitted.contains(&id)
+                || self.declared_callable_descriptors.contains_key(&FunctionId(id))
+            {
                 continue;
             }
-            if info.is_const {
-                referenced.insert(id);
-            }
-            if referenced.contains(&id)
-                && !emitted.contains(&id)
-                && !self.declared_callable_descriptors.contains_key(&info.id)
-            {
-                diagnostic_names.entry(id)
+            for (name, _) in self.ctx.functions.entries_for_id(FunctionId(id)) {
+                diagnostic_names
+                    .entry(id)
                     .and_modify(|current| {
                         if canonically_better(name, current) {
                             *current = name.as_str();
@@ -24449,19 +24479,18 @@ impl VbcCodegen {
         let ext_id_to_name: std::collections::HashMap<u32, String> = {
             let mut m: std::collections::HashMap<u32, String> =
                 std::collections::HashMap::with_capacity(external_pending.len());
-            for (name, info) in self.ctx.functions.iter() {
-                if !external_seen.contains(&info.id.0) {
-                    continue;
+            for &ext_id in &external_seen {
+                for (name, _) in self.ctx.functions.entries_for_id(FunctionId(ext_id)) {
+                    m.entry(ext_id)
+                        .and_modify(|existing| {
+                            // Canonical ranked choice (see canonical_name_better):
+                            // deterministic across HashMap walk order.
+                            if Self::canonical_name_better(name, existing) {
+                                *existing = name.clone();
+                            }
+                        })
+                        .or_insert_with(|| name.clone());
                 }
-                m.entry(info.id.0)
-                    .and_modify(|existing| {
-                        // Canonical ranked choice (see canonical_name_better):
-                        // deterministic across HashMap walk order.
-                        if Self::canonical_name_better(name, existing) {
-                            *existing = name.clone();
-                        }
-                    })
-                    .or_insert_with(|| name.clone());
             }
             // SERIALIZE-STUB-IDENTITY-1: sentinel spellings recovered from
             // the side table when the real body overwrote the ctx slot.
@@ -26545,13 +26574,13 @@ impl VbcCodegen {
         let signatures: verum_common::Map<_, _> = archive_module.functions.iter()
             .filter_map(|source| func_id_remap.get(&source.id.0).map(|local| (local.0, source)))
             .collect();
-        for info in self.ctx.functions.values_mut() {
-            if let Some(source) = signatures.get(&info.id.0) {
+        for (&local_id, &source) in &signatures {
+            self.ctx.functions.update_by_id(FunctionId(local_id), |info| {
                 info.return_type = Some(remap_type_ref_archive(&source.return_type, &type_id_remap));
                 info.callable_signature = formal_parameters::remapped_callable(source, &type_id_remap);
                 info.yield_type = source.yield_type.as_ref()
                     .map(|ty| remap_type_ref_archive(ty, &type_id_remap));
-            }
+            });
         }
         let spawned = callable_generic_rosters::ImportedSpawnBodies::default();
         let mut declarations = callable_owner_rosters::ImportedImplementations::default();

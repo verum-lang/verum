@@ -88,7 +88,7 @@ fn validate_implementation_method_ids(module: &VbcModule) -> Result<verum_common
             .filter(|(_, entry)| !entry.methods.is_empty())
         {
             let Some(source) = &implementation.source_implementation else { continue };
-            let declaration = source.declaration()?;
+            let declaration = source.declaration_ref()?;
             let members: HashMap<_, _> = declaration.items.iter().filter_map(|item| match &item.kind {
                 ImplItemKind::Function(method) => Some((&method.name.name, method)),
                 _ => None,

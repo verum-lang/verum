@@ -612,8 +612,26 @@ impl CfgEvaluator {
     /// [`Self::should_include_with_failures`] which returns the list
     /// of unparseable predicates alongside the include decision.
     pub fn should_include(&self, attrs: &[crate::attr::Attribute]) -> bool {
-        let (include, _) = self.should_include_with_failures(attrs);
-        include
+        if attrs.is_empty() {
+            return true;
+        }
+        for attr in attrs {
+            if attr.name.as_str() == "cfg" {
+                let parsed = match &attr.args {
+                    Maybe::Some(args) => match args.first() {
+                        Some(first_arg) => parse_cfg_predicate(first_arg),
+                        None => Maybe::None,
+                    },
+                    Maybe::None => Maybe::None,
+                };
+                if let Maybe::Some(predicate) = parsed
+                    && !self.evaluate(&predicate)
+                {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     /// Same as [`should_include`] but additionally returns the list

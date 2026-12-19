@@ -52,6 +52,44 @@ pub(super) enum SourceTypeDeclaration {
     Owned(Shared<verum_ast::TypeDecl>),
 }
 
+impl SourceTypeDeclaration {
+    /// Fast pointer-identity check before falling back to structural AST equality.
+    /// Sound because `Registered` and `Lexical` retain their immutable owner.
+    #[inline]
+    pub(super) fn matches(&self, declaration: &verum_ast::TypeDecl) -> bool {
+        std::ptr::eq(&**self, declaration) || &**self == declaration
+    }
+}
+
+pub(super) trait SourceTypeDeclarationRef {
+    fn as_type_decl(&self) -> &verum_ast::TypeDecl;
+    fn to_source_declaration(&self) -> SourceTypeDeclaration;
+}
+
+impl SourceTypeDeclarationRef for SourceTypeDeclaration {
+    #[inline]
+    fn as_type_decl(&self) -> &verum_ast::TypeDecl {
+        self
+    }
+
+    #[inline]
+    fn to_source_declaration(&self) -> SourceTypeDeclaration {
+        self.clone()
+    }
+}
+
+impl SourceTypeDeclarationRef for verum_ast::TypeDecl {
+    #[inline]
+    fn as_type_decl(&self) -> &verum_ast::TypeDecl {
+        self
+    }
+
+    #[inline]
+    fn to_source_declaration(&self) -> SourceTypeDeclaration {
+        SourceTypeDeclaration::Owned(Shared::new(self.clone()))
+    }
+}
+
 impl std::ops::Deref for SourceTypeDeclaration {
     type Target = verum_ast::TypeDecl;
 
@@ -212,6 +250,38 @@ impl TypeChecker {
                     && (allow_private || declaration.visibility == verum_ast::Visibility::Public))
                 && self.cfg_evaluator.should_include_item(item)
         })
+    }
+
+    pub(super) fn source_type_item_index_in_module(
+        &self, module: &ModuleInfo, name: &str, allow_private: bool,
+    ) -> Option<usize> {
+        if let Some(index) = module.item_index() {
+            for &idx in index.type_item_indices(name) {
+                let item = &module.ast.items[idx];
+                if matches!(&item.kind, verum_ast::ItemKind::Type(declaration)
+                    if declaration.name.name.as_str() == name
+                        && (allow_private || declaration.visibility == verum_ast::Visibility::Public))
+                    && self.cfg_evaluator.should_include_item(item)
+                {
+                    return Some(idx);
+                }
+            }
+            return None;
+        }
+        self.source_type_item_index(&module.ast.items, name, allow_private)
+    }
+
+    fn module_binds_type_name(&self, module: &ModuleInfo, name: &str) -> bool {
+        if let Some(index) = module.item_index() {
+            return index.named_mount_indices(name).iter().any(|&idx| {
+                let item = &module.ast.items[idx];
+                matches!(&item.kind, verum_ast::ItemKind::Mount(mount)
+                    if self.cfg_evaluator.should_include_item(item)
+                        && (mount.alias.as_ref().is_some_and(|alias| alias.name.as_str() == name)
+                            || source_mount_binds_name(&mount.tree, name)))
+            });
+        }
+        self.source_items_bind_type_name(&module.ast.items, name)
     }
 
     /// Inspect the defining syntax in the active declaration frame, inline module,
@@ -664,20 +734,50 @@ impl TypeChecker {
         name: &str,
     ) -> Option<(SourceTypeDeclaration, Text)> {
         let registry = self.module_registry.read();
+        let can_cache = !registry.has_observations() && self.inline_modules.is_empty();
+        let registry_gen = if can_cache {
+            let generation = registry.generation();
+            let mut cache = self.source_type_registration.declaring_type_cache.borrow_mut();
+            if !cache.matches_state(generation, &self.source_type_registration.local_declarations) {
+                cache.reset(generation, &self.source_type_registration.local_declarations);
+            } else if let Some(cached) = cache.get(&self.current_module_path, name) {
+                return cached.clone();
+            }
+            Some(generation)
+        } else {
+            None
+        };
+        let (result, cacheable) = self.declaring_source_type_declaration_uncached(name, &registry);
+        if let Some(generation) = registry_gen
+            && cacheable
+        {
+            let mut cache = self.source_type_registration.declaring_type_cache.borrow_mut();
+            if cache.matches_state(generation, &self.source_type_registration.local_declarations) {
+                cache.insert(self.current_module_path.clone(), Text::from(name), result.clone());
+            }
+        }
+        result
+    }
+
+    fn declaring_source_type_declaration_uncached(
+        &self,
+        name: &str,
+        registry: &verum_modules::ModuleRegistry,
+    ) -> (Option<(SourceTypeDeclaration, Text)>, bool) {
         if let Some((owner, module)) = self.source_type_registration.local_declarations.iter().rev()
             .find(|(owner, _)| owner == &self.current_module_path)
         {
             if let Some(item) = self.local_source_type_declaration_index(module, name) {
-                return Some((SourceTypeDeclaration::Lexical { module: module.clone(), item }, owner.clone()));
+                return (Some((SourceTypeDeclaration::Lexical { module: module.clone(), item }, owner.clone())), true);
             }
             if let Some(selected) = self.find_type_declaration_with_source_module_inner(
-                &module.items, name, owner, &registry, &mut Set::new(), true, true,
+                &module.items, name, owner, registry, &mut Set::new(), true, true,
             ) {
-                return Some(selected);
+                return (Some(selected), true);
             }
             // The current buffer owns even an empty import set. A stale file
             // with this module name cannot reintroduce a removed mount.
-            if self.source_items_bind_type_name(&module.items, name) { return None; }
+            if self.source_items_bind_type_name(&module.items, name) { return (None, true); }
             let consumer = ModulePath::from_str(owner);
             let mut child = module;
             let mut child_owner = owner;
@@ -694,39 +794,43 @@ impl TypeChecker {
                     break;
                 }
                 if let Some((declaration, found)) = self.find_type_declaration_with_source_module_inner(
-                    &parent.items, name, outer, &registry, &mut Set::new(), true, true,
+                    &parent.items, name, outer, registry, &mut Set::new(), true, true,
                 ) {
                     let allowed = declaration.visibility.resolve_declared_scope(found.as_str())
                         .is_ok_and(|scope| VisibilityChecker::new().is_visible(
                             scope, &ModulePath::from_str(found.as_str()), &consumer));
-                    return allowed.then_some((declaration, found));
+                    return (allowed.then_some((declaration, found)), true);
                 }
-                if self.source_items_bind_type_name(&parent.items, name) { return None; }
+                if self.source_items_bind_type_name(&parent.items, name) { return (None, true); }
                 child = parent;
                 child_owner = outer;
             }
-            let prelude = self.source_type_registration.prelude.path(module, || SourceModule::Lexical(module.clone()))?;
-            let prelude = self.get_module_with_path_aliases(prelude, &registry)?;
-            return self.find_type_declaration_with_source_module_inner(
+            let Some(prelude) = self.source_type_registration.prelude.path(module, || SourceModule::Lexical(module.clone())) else {
+                return (None, true);
+            };
+            let Some(prelude) = self.get_module_with_path_aliases(prelude, registry) else {
+                return (None, true);
+            };
+            return (self.find_type_declaration_with_source_module_inner(
                 &prelude.ast.items, name, &Text::from(prelude.path.to_string()),
-                &registry, &mut Set::new(), true, false,
-            );
+                registry, &mut Set::new(), true, false,
+            ), true);
         }
         let mut owner = self.current_module_path.clone();
         let consumer = ModulePath::from_str(&owner);
-        let mut module = self.get_module_with_path_aliases(&owner, &registry);
+        let mut module = self.get_module_with_path_aliases(&owner, registry);
         // A direct checker may register only the containing file. Traverse the
         // actual inline bodies until reaching its registered lexical owner.
         while module.is_none() {
             let Some(inline) = self.inline_modules.get(&owner) else { break; };
-            let items = inline.items.as_deref()?;
+            let Some(items) = inline.items.as_deref() else { return (None, false); };
             if let Some(selected) = self.find_type_declaration_with_source_module_inner(
-                items, name, &owner, &registry, &mut Set::new(), true, true,
+                items, name, &owner, registry, &mut Set::new(), true, true,
             ) {
-                return Some(selected);
+                return (Some(selected), false);
             }
-            if self.source_items_bind_type_name(items, name) { return None; }
-            let (parent, leaf) = owner.rsplit_once('.')?;
+            if self.source_items_bind_type_name(items, name) { return (None, false); }
+            let Some((parent, leaf)) = owner.rsplit_once('.') else { return (None, false); };
             let declaring_parent = self.with_declaring_source_items(parent, |items| {
                 items.iter().any(|item| {
                     matches!(&item.kind, verum_ast::ItemKind::Module(declaration)
@@ -737,38 +841,42 @@ impl TypeChecker {
             }).unwrap_or(false);
             if !declaring_parent { break; }
             owner = parent.into();
-            module = self.get_module_with_path_aliases(&owner, &registry);
+            module = self.get_module_with_path_aliases(&owner, registry);
         }
         let Some(mut scope) = module else {
             // With no registered enclosing file, only the original declaration
             // transaction may supply a nominal name.
             let key = self.declared_type_key(name);
-            return self.source_type_registration.declaration(&key)
-                .map(|declaration| (SourceTypeDeclaration::Owned(Shared::new(declaration.clone())), self.current_module_path.clone()));
+            return (self.source_type_registration.declaration(&key)
+                .map(|declaration| (SourceTypeDeclaration::Owned(Shared::new(declaration.clone())), self.current_module_path.clone())), false);
         };
         loop {
             if let Some((declaration, owner)) = self.find_type_declaration_with_source_module_inner(
-                &scope.ast.items, name, &Text::from(scope.path.to_string()), &registry, &mut Set::new(), true, true,
+                &scope.ast.items, name, &Text::from(scope.path.to_string()), registry, &mut Set::new(), true, true,
             ) {
                 if scope.path == consumer || declaration.visibility.resolve_declared_scope(owner.as_str())
                     .is_ok_and(|visibility| VisibilityChecker::new().is_visible(
                         visibility, &ModulePath::from_str(owner.as_str()), &consumer,
                     ))
                 {
-                    return Some((declaration, owner));
+                    return (Some((declaration, owner)), true);
                 }
-                return None;
+                return (None, true);
             }
-            if self.source_items_bind_type_name(&scope.ast.items, name) { return None; }
+            if self.module_binds_type_name(&scope, name) { return (None, true); }
             let Some(parent) = registry.inline_parent(&scope) else { break; };
             scope = parent;
         }
-        let prelude = self.source_type_registration.prelude.path(&scope.ast, || SourceModule::Registered(scope.clone()))?;
-        let prelude = self.get_module_with_path_aliases(prelude, &registry)?;
-        self.find_type_declaration_with_source_module_inner(
+        let Some(prelude) = self.source_type_registration.prelude.path(&scope.ast, || SourceModule::Registered(scope.clone())) else {
+            return (None, true);
+        };
+        let Some(prelude) = self.get_module_with_path_aliases(prelude, registry) else {
+            return (None, true);
+        };
+        (self.find_type_declaration_with_source_module_inner(
             &prelude.ast.items, name, &Text::from(prelude.path.to_string()),
-            &registry, &mut Set::new(), true, false,
-        )
+            registry, &mut Set::new(), true, false,
+        ), true)
     }
 
     /// An unresolved explicit mount still shadows any enclosing declaration or prelude.
@@ -844,7 +952,7 @@ impl TypeChecker {
                 return Ok(None);
             }
             let owner: Text = module.path.to_string().into();
-            let declaration = if let Some(item) = self.local_source_type_declaration_index(&module.ast, type_name) {
+            let declaration = if let Some(item) = self.source_type_item_index_in_module(&module, type_name, true) {
                 let declaration = SourceTypeDeclaration::Registered { module: module.clone(), item };
                 self.check_qualified_declaration_visibility(&declaration, &owner, span)?;
                 Some((declaration, owner.clone()))
@@ -885,13 +993,14 @@ impl TypeChecker {
 
     pub(super) fn load_source_type_declaration_with_parameter_key(
         &mut self,
-        declaration: &verum_ast::TypeDecl,
+        declaration: &(impl SourceTypeDeclarationRef + ?Sized),
         owner: &Text,
         span: Span,
     ) -> Result<(Type, Text)> {
-        let key = Self::source_type_declaration_key(owner, &declaration.name.name);
+        let decl_ref = declaration.as_type_decl();
+        let key = Self::source_type_declaration_key(owner, &decl_ref.name.name);
         if let Some(forward) = self.source_type_registration.forward_payloads.get(&key)
-            && &**forward == declaration
+            && forward.matches(decl_ref)
             && !self.source_type_registration.staged_heads.contains_key(&key)
             && !self.source_type_registration.is_completed(&key)
         {
@@ -900,9 +1009,9 @@ impl TypeChecker {
         // A nominal entry may only be a placeholder left by failed source
         // elaboration. Completed loads, and recursive loads in this active
         // transaction, are the only authority for a cache hit.
-        if let Some(accepted) = self.source_type_registration.declaration(&key)
+        if let Some(matches) = self.source_type_registration.declaration_matches(&key, decl_ref)
         {
-            if accepted != declaration {
+            if !matches {
                 let message: Text = format!("conflicting source declarations while loading {key}").into();
                 if self.source_type_registration.depth != 0 {
                     self.source_type_registration.failure = Some(message.clone());
@@ -924,8 +1033,8 @@ impl TypeChecker {
                     // nominal type (`Result<ListSerializer<Self>, Self.Error>`).
                     // Transparent aliases still never receive a forward nominal head.
                     (is_pending
-                        && !matches!(declaration.body, verum_ast::TypeDeclBody::Alias(_))
-                        && self.variant_decl_alias_target(declaration).is_none())
+                        && !matches!(decl_ref.body, verum_ast::TypeDeclBody::Alias(_))
+                        && self.variant_decl_alias_target(decl_ref).is_none())
                     .then(|| Type::Named {
                         path: Self::text_to_path(&key),
                         args: Default::default(),
@@ -939,7 +1048,7 @@ impl TypeChecker {
             return result;
         }
         self.with_source_type_registration(declaration, key.clone(), |checker| {
-            checker.register_source_payloads(declaration, owner, &key, span)
+            checker.register_source_payloads(decl_ref, owner, &key, span)
         })
     }
 
@@ -994,7 +1103,7 @@ impl TypeChecker {
         if module.path.to_string() != owner {
             return None;
         }
-        let item = self.local_source_type_declaration_index(&module.ast, name)?;
+        let item = self.source_type_item_index_in_module(&module, name, true)?;
         let declaration = SourceTypeDeclaration::Registered { module: module.clone(), item };
         Some((module, declaration))
     }
