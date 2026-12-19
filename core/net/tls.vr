@@ -74,7 +74,7 @@ mount core.net.tls13.handshake.client_sm.{Tls13ClientConfig, ClientSm};
 mount core.net.tls13.handshake.server_sm.{CertSigner, ServerConfig, ServerSm};
 
 @cfg(not(target_os = "windows"))
-mount core.sys.common.{get_env};
+mount core.base.env.{var_opt};
 @cfg(not(target_os = "windows"))
 mount core.io.file.{read_to_string};
 
@@ -397,7 +397,7 @@ implement SystemCerts {
 
     @cfg(not(target_os = "windows"))
     fn load_from_paths(paths: &[Text]) -> List<Certificate> {
-        if let Maybe.Some(override_path) = get_env(b"SSL_CERT_FILE") {
+        if let Maybe.Some(override_path) = var_opt(&"SSL_CERT_FILE".to_text()) {
             if !override_path.is_empty() {
                 if let Result.Ok(pem) = read_to_string(&override_path) {
                     if let Result.Ok(certs) = Certificate.from_pem_chain(&pem) {
