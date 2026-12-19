@@ -15,6 +15,7 @@ use verum_vbc::{Instruction as I, Reg, VbcModule, array_storage::straight_line_a
 #[derive(Clone, Copy)]
 enum Request {
     Input(Reg),
+    LocalField(usize, Reg),
     Returned,
 }
 
@@ -125,11 +126,10 @@ impl<'ctx> NativeCallAuthority<'ctx> {
             let (target, edge) = (*edges.get(&(caller, source.pc))?)?;
             let body = *by_id.get(&target)?;
             (edge.destination == source.dst.0
-                && edge.arguments.is_empty()
                 && edge.result_view == ResultView::Word
                 && edge.call.get_called_fn_value() == Some(body.function)
                 && edge.result.map(|value| value.as_value_ref()) == Some(edge.call.as_value_ref())
-                && declaration(target)?.params.is_empty())
+                && declaration(target)?.params.len() == edge.arguments.len())
             .then_some(target)
         };
         let mut remaining = 262_144usize;
@@ -473,13 +473,20 @@ impl<'ctx> NativeCallAuthority<'ctx> {
         }
         for (name, root, requirements) in &self.field_copies {
             for &need in requirements {
-                pending.push((
-                    name,
-                    *root,
-                    need,
-                    Request::Input(need.parameter),
-                    need.read + 1,
-                ));
+                let request = if declaration(*root).is_some_and(|f| {
+                    usize::from(need.parameter.0) < f.params.len()
+                        && parameter_fields::parameter(f, need.parameter) == Some(need.owner)
+                }) {
+                    Request::Input(need.parameter)
+                } else {
+                    Request::LocalField(need.read, need.parameter)
+                };
+                let site_pc = if matches!(request, Request::LocalField(_, _)) {
+                    need.read
+                } else {
+                    need.read + 1
+                };
+                pending.push((name, *root, need, request, site_pc));
             }
         }
         for (name, root, need, request, pc) in pending {
@@ -488,7 +495,7 @@ impl<'ctx> NativeCallAuthority<'ctx> {
                 "{name} at VBC instruction {pc} (CloneTyped): incoming record r{} field {} lacks a sealed matching array producer",
                 need.parameter.0,need.field).into())
             };
-            if matches!(request, Request::Input(_))
+            if matches!(request, Request::Input(_) | Request::LocalField(_, _))
                 && (self
                     .bodies
                     .get(name)
@@ -507,6 +514,9 @@ impl<'ctx> NativeCallAuthority<'ctx> {
                 let mut sources = List::new();
                 match request {
                     Request::Returned => sources.push((instance, None)),
+                    Request::LocalField(read_pc, obj) => {
+                        sources.push((instance, Some((read_pc, obj))));
+                    }
                     Request::Input(parameter) => {
                         if parameter_fields::parameter(f, parameter) != Some(need.owner) {
                             return Err(fail());
@@ -589,11 +599,22 @@ impl<'ctx> NativeCallAuthority<'ctx> {
                                     .get_type(need.owner)
                                     .and_then(|t| t.fields.get(need.field as usize))
                                     .ok_or_else(fail)?;
-                                if field.declaration_type.as_ref() != Some(&callee.return_type)
-                                    || callee
-                                        .semantic_return
+                                let norm_callee_ret = crate::llvm::array_storage::normalize_byte_array(
+                                    Some(module),
+                                    &callee.return_type,
+                                );
+                                let norm_field_decl = field.declaration_type.as_ref().map(|d| {
+                                    crate::llvm::array_storage::normalize_byte_array(Some(module), d)
+                                });
+                                if norm_field_decl.as_deref() != Some(norm_callee_ret.as_ref())
+                                    || callee.semantic_return.as_ref().is_some_and(|ty| {
+                                        crate::llvm::array_storage::normalize_byte_array(
+                                            Some(module),
+                                            ty,
+                                        )
                                         .as_ref()
-                                        .is_some_and(|ty| ty != &callee.return_type)
+                                            != norm_callee_ret.as_ref()
+                                    })
                                     || returns.arrays.get(&by_id[&id].function)
                                         != Some(&need.expected)
                                     || straight_line_array_return(instructions)

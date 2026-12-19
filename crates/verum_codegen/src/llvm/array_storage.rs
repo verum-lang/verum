@@ -118,6 +118,83 @@ fn only_stable_slice_operands(body: &[Instruction], parameters: &[verum_vbc::mod
     })
 }
 
+/// Unfold transparent fixed byte-array aliases (`type Alias is [Byte; N]`)
+/// with bounded cycle/node guards. Nominal aliases carrying a `source_declaration`
+/// or affine/linear discipline are never unfolded (T5575).
+pub(in crate::llvm) fn resolve_transparent_byte_array(
+    module: &VbcModule,
+    ty: &TypeRef,
+) -> Option<TypeRef> {
+    use verum_vbc::mono::TypeSubstitution;
+    use verum_vbc::types::{TypeId, TypeKind};
+    let mut current = ty.clone();
+    let mut visited = Set::new();
+    for _ in 0..32 {
+        match current {
+            TypeRef::Array { ref element, length }
+                if **element == TypeRef::Concrete(TypeId::U8) && length > 0 =>
+            {
+                return Some(current);
+            }
+            TypeRef::Concrete(id) => {
+                if !visited.insert(id) {
+                    return None;
+                }
+                let desc = module.get_type(id)?;
+                if desc.id != id
+                    || desc.kind != TypeKind::Alias
+                    || desc.source_declaration.is_some()
+                    || !desc.type_params.is_empty()
+                    || matches!(
+                        desc.resource_discipline,
+                        verum_common::ResourceDiscipline::Affine
+                            | verum_common::ResourceDiscipline::Linear
+                    )
+                {
+                    return None;
+                }
+                current = desc.alias_target.as_ref()?.clone();
+            }
+            TypeRef::Instantiated { base, ref args } => {
+                if !visited.insert(base) {
+                    return None;
+                }
+                let desc = module.get_type(base)?;
+                if desc.id != base
+                    || desc.kind != TypeKind::Alias
+                    || desc.source_declaration.is_some()
+                    || desc.type_params.len() != args.len()
+                    || matches!(
+                        desc.resource_discipline,
+                        verum_common::ResourceDiscipline::Affine
+                            | verum_common::ResourceDiscipline::Linear
+                    )
+                {
+                    return None;
+                }
+                let subst = TypeSubstitution::new(&desc.type_params, args);
+                current = subst.apply(desc.alias_target.as_ref()?).ok()?;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Normalize transparent `[Byte; N]` aliases to their underlying `TypeRef::Array`,
+/// leaving every other type unchanged (T5575).
+pub(in crate::llvm) fn normalize_byte_array<'a>(
+    module: Option<&VbcModule>,
+    ty: &'a TypeRef,
+) -> std::borrow::Cow<'a, TypeRef> {
+    if let Some(m) = module
+        && let Some(resolved) = resolve_transparent_byte_array(m, ty)
+    {
+        return std::borrow::Cow::Owned(resolved);
+    }
+    std::borrow::Cow::Borrowed(ty)
+}
+
 /// The backend's existing function-ID map supplies the actual LLVM target. If
 /// two descriptors share that target, this bounded analysis supplies no proof;
 /// it does not invent another duplicate-body or name-resolution rule.
@@ -162,7 +239,7 @@ pub(super) fn selected_source_returns<'ctx>(
         {
             returns.copies.insert(target, copy);
         }
-        match &descriptor.return_type {
+        match normalize_byte_array(Some(module), &descriptor.return_type).as_ref() {
             TypeRef::Array { .. } => {
                 if let Some(fact) = straight_line_array_return(body) {
                     returns.arrays.insert(target, fact);
@@ -443,10 +520,20 @@ fn linear_array_path(body: &[Instruction], parameter_count: usize) -> bool {
 }
 
 impl ArrayStorage {
+    #[cfg(test)]
     pub(super) fn for_body(body: &[Instruction], parameters: &[verum_vbc::module::ParamDescriptor]) -> Self {
+        Self::for_body_in(None, body, parameters)
+    }
+
+    pub(super) fn for_body_in(
+        module: Option<&VbcModule>,
+        body: &[Instruction],
+        parameters: &[verum_vbc::module::ParamDescriptor],
+    ) -> Self {
         let straight_line = linear_array_path(body, parameters.len());
         let first_packed = body.iter().position(|op| Self::packed_producer(op).is_some());
-        let (byte_reads, read_storage) = byte_borrows::reads(body, parameters).unwrap_or_default();
+        let (byte_reads, read_storage) =
+            byte_borrows::reads(module, body, parameters).unwrap_or_default();
         Self {
             first_packed,
             has_byte_lists: body.iter().any(|op| matches!(op, Instruction::MemExtended { sub_op, .. }
@@ -545,8 +632,17 @@ impl ArrayStorage {
         self.has_generic_access = false;
     }
 
+    #[cfg(test)]
     pub(super) fn check_parameters(
         &self,
+        parameters: &[verum_vbc::module::ParamDescriptor],
+    ) -> Result<()> {
+        self.check_parameters_in(None, parameters)
+    }
+
+    pub(super) fn check_parameters_in(
+        &self,
+        module: Option<&VbcModule>,
         parameters: &[verum_vbc::module::ParamDescriptor],
     ) -> Result<()> {
         let has_unproved_array = parameters.iter().any(|parameter| {
@@ -554,7 +650,10 @@ impl ArrayStorage {
             while let TypeRef::Reference { inner, .. } = ty {
                 ty = inner;
             }
-            matches!(ty, TypeRef::Array { .. })
+            matches!(
+                normalize_byte_array(module, ty).as_ref(),
+                TypeRef::Array { .. }
+            )
         });
         if self.has_generic_access && has_unproved_array {
             return Err(LlvmLoweringError::UnprovenArrayStorage(

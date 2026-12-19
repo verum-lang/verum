@@ -469,13 +469,14 @@ impl<'a> BytecodeSpecializer<'a> {
             .iter()
             .map(|p| {
                 let mut np = p.clone();
-                np.type_ref = self.instantiate_witness(&p.type_ref)?;
+                let inst = self.instantiate_witness(&p.type_ref)?;
+                np.type_ref = self.expand_transparent_byte_array(inst);
                 Ok::<_, SpecializationError>(np)
             })
             .collect::<Result<_, _>>()?;
         // task #39/#35: substitute the return type so the merged descriptor lets
         // the AOT float-mark the call result of a generic fn returning T.
-        let return_type = self.instantiate_witness(&func.return_type)?;
+        let return_type = self.expand_transparent_byte_array(self.instantiate_witness(&func.return_type)?);
 
         Ok(SpecializedFunction {
             bytecode: output,
@@ -506,6 +507,35 @@ impl<'a> BytecodeSpecializer<'a> {
                 .map(|ty| self.instantiate_witness(ty)).transpose()?,
             return_type,
         })
+    }
+
+    fn expand_transparent_byte_array(&self, ty: TypeRef) -> TypeRef {
+        let expanded = ty.clone().expand_aliases_while(
+            |id| self.module.get_type(id),
+            |d| {
+                d.source_declaration.is_none()
+                    && !matches!(
+                        d.resource_discipline,
+                        verum_common::ResourceDiscipline::Affine
+                            | verum_common::ResourceDiscipline::Linear
+                    )
+            },
+        );
+        let is_byte_array = |t: &TypeRef| {
+            let mut inner = t;
+            while let TypeRef::Reference { inner: next, .. } = inner {
+                inner = next;
+            }
+            matches!(
+                inner,
+                TypeRef::Array { element, length }
+                    if **element == TypeRef::Concrete(TypeId::U8) && *length > 0
+            )
+        };
+        match expanded {
+            Some(ref e) if is_byte_array(e) => e.clone(),
+            _ => ty,
+        }
     }
 
     fn instantiate_witness(&self, ty: &TypeRef) -> Result<TypeRef, SpecializationError> {
@@ -674,11 +704,14 @@ impl<'a> BytecodeSpecializer<'a> {
                 *source = self.instantiate_witness(source)?;
                 *target = self.instantiate_witness(target)?;
             }
+            I::CloneTyped { type_ref, .. } => {
+                let inst = self.instantiate_witness(type_ref)?;
+                *type_ref = self.expand_transparent_byte_array(inst);
+            }
             I::CallClosureTyped { type_ref, .. } | I::BindMethodReceiver { type_ref }
             | I::RetainCopy { type_ref, .. }
             | I::BoundedInteger { type_ref, .. }
             | I::Exp10 { type_ref, .. } | I::RemQuo { type_ref, .. }
-            | I::CloneTyped { type_ref, .. }
             | I::PtrWriteRecord { type_ref, .. }
             | I::HeapSlot { type_ref, .. } | I::DropTyped { type_ref, .. }
             | I::TypeResource { type_ref, .. }

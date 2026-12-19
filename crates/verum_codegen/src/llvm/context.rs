@@ -3219,7 +3219,8 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
         body: &[Instruction],
         parameters: &[ParamDescriptor],
     ) -> Result<()> {
-        let mut storage = super::array_storage::ArrayStorage::for_body(body, parameters);
+        let mut storage =
+            super::array_storage::ArrayStorage::for_body_in(self.vbc_module(), body, parameters);
         storage.has_copy_returns = !returns.copies.is_empty();
         storage.classify_inputs(flow, body, parameters, inputs, |id, arity| {
             use super::array_storage::SelectedContainer;
@@ -3286,8 +3287,12 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
         }
         if let Some(module) = self.vbc_module()
             && let Some(descriptor) = self.vbc_function_id.and_then(|id| module.get_function(id))
-            && matches!(descriptor.params.first().map(|p| &p.type_ref),
-                Some(verum_vbc::TypeRef::Array { .. }))
+            && descriptor.params.first().is_some_and(|p| {
+                matches!(
+                    super::array_storage::normalize_byte_array(Some(module), &p.type_ref).as_ref(),
+                    verum_vbc::TypeRef::Array { .. }
+                )
+            })
             && descriptor.instructions.as_deref() == Some(body)
             && let Some(reader) = super::vbc_lowering::instruction_flow::list_loans::reader(
                 flow, descriptor, |id, arity| {
@@ -3304,7 +3309,7 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
         storage.plan_method_reads(flow, body)?;
         self.array_returns = returns;
         self.array_storage = storage;
-        self.array_storage.check_parameters(parameters)
+        self.array_storage.check_parameters_in(self.vbc_module(), parameters)
             .map_err(|error| self.array_storage_error(error, None))?;
         self.array_storage.preflight_allocations(flow, body)
             .map_err(|(pc, error)| self.array_storage_error(error, Some(pc)))

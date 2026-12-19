@@ -4,28 +4,44 @@ use super::{ArrayResultFact as Fact, ArrayStorage, ByteView, ReadStorage, ViewSt
 use verum_common::{Map, Maybe, Set};
 use verum_vbc::{
     instruction::{Instruction as I, Reg},
-    module::ParamDescriptor,
+    module::{ParamDescriptor, VbcModule},
     types::{TypeId, TypeRef},
 };
 
 /// No slot alias, capture, write, drop or return of a candidate is allowed.
 /// Include the entire body so loops cannot change the entry contract.
-pub(super) fn required(body: &[I], parameters: &[ParamDescriptor]) -> Maybe<Map<Reg, u64>> {
+pub(super) fn required(
+    module: Option<&VbcModule>,
+    body: &[I],
+    parameters: &[ParamDescriptor],
+) -> Maybe<Map<Reg, u64>> {
     // Copy validation remains byte-only. A word List never certifies
     // a raw byte copy, even when its elements fit in one byte.
-    let (counts, _) = inspect(body, parameters, false)?;
+    let (counts, _) = inspect(module, body, parameters, false)?;
     Some(counts)
 }
 
-pub(super) fn reads(body: &[I], parameters: &[ParamDescriptor]) -> Maybe<(Map<Reg, u64>, Map<Reg, ReadStorage>)> {
-    inspect(body, parameters, true)
+pub(super) fn reads(
+    module: Option<&VbcModule>,
+    body: &[I],
+    parameters: &[ParamDescriptor],
+) -> Maybe<(Map<Reg, u64>, Map<Reg, ReadStorage>)> {
+    inspect(module, body, parameters, true)
 }
 
-fn inspect(body: &[I], parameters: &[ParamDescriptor], general: bool) -> Maybe<(Map<Reg, u64>, Map<Reg, ReadStorage>)> {
+fn inspect(
+    module: Option<&VbcModule>,
+    body: &[I],
+    parameters: &[ParamDescriptor],
+    general: bool,
+) -> Maybe<(Map<Reg, u64>, Map<Reg, ReadStorage>)> {
     if body.len() > 4096
         || !parameters.iter().any(|p| {
-            matches!(&p.type_ref,
-        TypeRef::Array { element, .. } if matches!(element.as_ref(), TypeRef::Concrete(TypeId::U8 | TypeId::U16)))
+            matches!(
+                super::normalize_byte_array(module, &p.type_ref).as_ref(),
+                TypeRef::Array { element, .. }
+                    if matches!(element.as_ref(), TypeRef::Concrete(TypeId::U8 | TypeId::U16))
+            )
         })
     {
         return None;
@@ -38,7 +54,8 @@ fn inspect(body: &[I], parameters: &[ParamDescriptor], general: bool) -> Maybe<(
         let formal = parameters.get(usize::from(arr.0))?;
         // Lowered shared references may have the same TypeRef as a value.
         // A by-value argument cannot satisfy the independent cell proof.
-        let TypeRef::Array { element, length } = &formal.type_ref else {
+        let normalized = super::normalize_byte_array(module, &formal.type_ref);
+        let TypeRef::Array { element, length } = normalized.as_ref() else {
             return None;
         };
         if formal.is_mut { return None; }
@@ -89,6 +106,7 @@ fn inspect(body: &[I], parameters: &[ParamDescriptor], general: bool) -> Maybe<(
             // both iterator outputs, are disjoint from the borrowed cells.
             // GetE above is the only admitted use of a borrowed input.
             | I::CvtBI { .. }
+            | I::CvtToI { .. }
             | I::New { .. }
             | I::SetF { .. }
             | I::IterNew { .. }

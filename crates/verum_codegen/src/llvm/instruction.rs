@@ -42914,6 +42914,21 @@ fn lower_get_field<'ctx>(
                             if let TypeRef::Instantiated { args, .. } = &field_type {
                                 ctx.set_generic_type_args(dst.0, args.clone());
                             }
+                            // T5574: a `[Byte; N]` (or transparent alias) field stays packed
+                            // and headerless. Mark it as an array value so any unproved
+                            // RefSlice / GetE / SetE / Len fails closed with
+                            // `UnprovenArrayStorage` instead of probing raw bytes as a List.
+                            let norm_field = super::array_storage::normalize_byte_array(
+                                Some(vbc_mod),
+                                &field_type,
+                            );
+                            if matches!(
+                                norm_field.as_ref(),
+                                TypeRef::Array { element, .. }
+                                    if matches!(**element, TypeRef::Concrete(TypeId::U8))
+                            ) {
+                                ctx.mark_array_value(dst);
+                            } else {
                             match &field_type {
                                 TypeRef::Concrete(tid) if *tid == TypeId::BOOL => {
                                     ctx.mark_bool_register(dst.0);
@@ -43197,6 +43212,7 @@ fn lower_get_field<'ctx>(
                                     }
                                 }
                                 _ => {}
+                            }
                             }
                         }
                 }
@@ -44207,17 +44223,44 @@ fn lower_ref<'ctx>(ctx: &mut FunctionContext<'_, 'ctx>, dst: Reg, src: Reg) -> R
 
     let tier = ctx.get_effective_ref_tier(dst.0);
 
-    // The selected List result is an object word. Take its shared
-    // reference directly instead of guessing between a spill and an object
-    // from register hints left by unrelated paths through the function.
+    // The selected array result has a proven physical storage (List header or
+    // packed byte buffer). Materialize its exact shared view directly instead
+    // of guessing between a spill and an object from unrelated register hints.
     if let Some(&(base, view)) = ctx.array_storage.list_borrows.get(&instr_offset)
         && base == src && ctx.addressed_scalar(src).is_none()
     {
-        let object = as_ptr(ctx, ctx.get_register(src.0)?, "fixed_list")?;
-        ctx.set_register(dst.0, object.into());
-        ctx.set_register_tier(dst.0, tier);
-        ctx.array_storage.byte_views.insert(dst, view);
-        return Ok(());
+        match view.storage {
+            super::array_storage::ViewStorage::List { .. } => {
+                let object = as_ptr(ctx, ctx.get_register(src.0)?, "fixed_list")?;
+                ctx.set_register(dst.0, object.into());
+                ctx.set_register_tier(dst.0, tier);
+                ctx.array_storage.byte_views.insert(dst, view);
+                return Ok(());
+            }
+            super::array_storage::ViewStorage::Cell(width) => {
+                let i64_ty = ctx.types().i64_type();
+                let raw = ctx.get_register(src.0)?;
+                let base_int = if raw.is_int_value() {
+                    raw.into_int_value()
+                } else {
+                    ctx.builder()
+                        .build_ptr_to_int(raw.into_pointer_value(), i64_ty, "packed_borrow_base")
+                        .or_llvm_err()?
+                };
+                let fat_ref = emit_slice_fatref_alloc(
+                    ctx,
+                    base_int,
+                    i64_ty.const_int(view.count, false),
+                    i64_ty.const_int(u64::from(width), false),
+                    "fat_ref_packed_borrow",
+                )?;
+                ctx.set_register(dst.0, fat_ref.into());
+                ctx.set_register_tier(dst.0, tier);
+                ctx.mark_slice_register(dst.0);
+                ctx.array_storage.byte_views.insert(dst, view);
+                return Ok(());
+            }
+        }
     }
 
     if let Some(cell) = ctx.addressed_scalar(src) {

@@ -37,7 +37,8 @@ impl<'ctx> Plan<'ctx> {
         body: &[I],
         returns: &mut ArrayReturns<'ctx>,
     ) {
-        let TypeRef::Array { element, length } = &f.return_type else {
+        let norm_return = super::normalize_byte_array(Some(module), &f.return_type);
+        let TypeRef::Array { element, length } = norm_return.as_ref() else {
             return;
         };
         if **element != TypeRef::Concrete(TypeId::U8)
@@ -54,9 +55,9 @@ impl<'ctx> Plan<'ctx> {
             || f.intrinsic_name.is_some()
             || !f.has_definition()
             || f.calling_convention != CallingConvention::C
-            || f.semantic_return
-                .as_ref()
-                .is_some_and(|ty| ty != &f.return_type)
+            || f.semantic_return.as_ref().is_some_and(|ty| {
+                super::normalize_byte_array(Some(module), ty).as_ref() != norm_return.as_ref()
+            })
             || !module
                 .get_function(f.id)
                 .is_some_and(|d| std::ptr::eq(d, f))
@@ -114,7 +115,8 @@ impl<'ctx> Plan<'ctx> {
                     return;
                 };
                 if callee.params.len() != usize::from(args.count)
-                    || f.return_type != callee.return_type
+                    || norm_return.as_ref()
+                        != super::normalize_byte_array(Some(module), &callee.return_type).as_ref()
                 {
                     return;
                 }
@@ -181,6 +183,7 @@ impl ArrayStorage {
         if body.len() > 4096
             || !body.iter().any(|op| match op {
                 I::GetE { .. } => reads,
+                I::Ref { .. } => true,
                 I::CbgrExtended { sub_op, .. } => {
                     CbgrSubOpcode::from_byte(*sub_op) == Some(CbgrSubOpcode::RefSlice)
                 }
@@ -219,6 +222,31 @@ impl ArrayStorage {
             }
             self.projection_calls.insert(site, (*dst, producer.target));
             inputs.insert(pc, (reg, Some(producer.fact)));
+        }
+        if body.iter().any(|op| matches!(op, I::Ref { .. })) {
+            let mut packed_calls = Map::new();
+            for (pc, op) in body.iter().enumerate() {
+                if let I::Call { func_id, args, dst } = op
+                    && let Some(producer) = selected(*func_id, args.count)
+                    && let ArrayResultFact::Packed {
+                        width: 1,
+                        float: false,
+                        count,
+                    } = producer.fact
+                {
+                    packed_calls.insert(pc, (*dst, producer.target, count));
+                }
+            }
+            if !packed_calls.is_empty() {
+                for (ref_pc, (base, view, site, call_dst, target)) in
+                    flow.packed_return_borrows(body, &packed_calls)?
+                {
+                    if !self.list_borrows.contains_key(&ref_pc) {
+                        self.projection_calls.insert(site, (call_dst, target));
+                        self.list_borrows.insert(ref_pc, (base, view));
+                    }
+                }
+            }
         }
         Ok(())
     }

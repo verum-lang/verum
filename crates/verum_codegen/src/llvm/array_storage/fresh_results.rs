@@ -40,9 +40,10 @@ impl<'ctx> Forwarders<'ctx> {
             || f.intrinsic_name.is_some()
             || !f.has_definition()
             || f.calling_convention != CallingConvention::C
-            || f.semantic_return
-                .as_ref()
-                .is_some_and(|ty| ty != &f.return_type)
+            || f.semantic_return.as_ref().is_some_and(|ty| {
+                super::normalize_byte_array(Some(module), ty).as_ref()
+                    != super::normalize_byte_array(Some(module), &f.return_type).as_ref()
+            })
             || !module
                 .get_function(f.id)
                 .is_some_and(|d| std::ptr::eq(d, f))
@@ -78,7 +79,8 @@ impl<'ctx> Forwarders<'ctx> {
             {
                 self.0.entry(native).or_default().push(target);
             }
-        } else if let TypeRef::Array { element, length } = &f.return_type
+        } else if let TypeRef::Array { element, length } =
+            super::normalize_byte_array(Some(module), &f.return_type).as_ref()
             && **element == TypeRef::Concrete(TypeId::U8)
             && *length > 0
             && let [init @ .., I::Ret { value }] = body
@@ -138,7 +140,8 @@ fn direct_target<'a>(
         || name.starts_with("llvm.")
         || name.contains(verum_common::well_known_types::WellKnownType::Channel.as_str())
         || callee.id != id
-        || callee.return_type != caller.return_type
+        || super::normalize_byte_array(Some(module), &callee.return_type).as_ref()
+            != super::normalize_byte_array(Some(module), &caller.return_type).as_ref()
         || !callee.params.is_empty()
     {
         return None;

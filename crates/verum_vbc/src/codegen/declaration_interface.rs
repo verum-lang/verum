@@ -133,6 +133,28 @@ impl VbcCodegen {
         }
     }
 
+    /// Unfold a transparent fixed-byte-array alias (`type Alias is [Byte; N]`)
+    /// so VBC parameter and return descriptors carry `TypeRef::Array { U8, N }`
+    /// for AOT `byte_borrows` and `packed_returns` contracts (T5575).
+    fn expand_transparent_byte_array(&self, ty: TypeRef) -> TypeRef {
+        let expanded = self.expand_declared_alias_while(ty.clone(), |d| {
+            d.source_declaration.is_none()
+                && !matches!(
+                    d.resource_discipline,
+                    verum_common::ResourceDiscipline::Affine
+                        | verum_common::ResourceDiscipline::Linear
+                )
+        });
+        match expanded {
+            Some(ref e @ TypeRef::Array { ref element, length })
+                if **element == TypeRef::Concrete(TypeId::U8) && length > 0 =>
+            {
+                e.clone()
+            }
+            _ => ty,
+        }
+    }
+
     pub(super) fn resolve_descriptor_param_type_ref(
         &self,
         param: &verum_ast::FunctionParam,
@@ -158,6 +180,7 @@ impl VbcCodegen {
                     func,
                     render_generic_param_map,
                 )?;
+                let resolved = self.expand_transparent_byte_array(resolved);
                 let should_wrap_ref =
                     if matches!(&ty.kind, verum_ast::ty::TypeKind::Reference { .. }) {
                         match &resolved {
@@ -249,15 +272,16 @@ impl VbcCodegen {
         semantic_return: Option<&TypeRef>,
         fallback: Option<&TypeRef>,
     ) -> CodegenResult<TypeRef> {
-        if let verum_common::Maybe::Some(ref ret_ty_ast) = func.return_type {
-            self.resolve_callable_result_type(ret_ty_ast, render_generic_param_map, intrinsic_name)
+        let resolved = if let verum_common::Maybe::Some(ref ret_ty_ast) = func.return_type {
+            self.resolve_callable_result_type(ret_ty_ast, render_generic_param_map, intrinsic_name)?
         } else if let Some(result) = semantic_return {
-            Ok(result.clone())
+            result.clone()
         } else if let Some(ret_type) = fallback {
-            Ok(ret_type.clone())
+            ret_type.clone()
         } else {
-            Ok(TypeRef::Concrete(TypeId::UNIT))
-        }
+            TypeRef::Concrete(TypeId::UNIT)
+        };
+        Ok(self.expand_transparent_byte_array(resolved))
     }
 
     pub(super) fn capture_declaration_interface(

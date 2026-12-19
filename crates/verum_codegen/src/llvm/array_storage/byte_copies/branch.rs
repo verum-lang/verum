@@ -123,7 +123,7 @@ pub(super) fn joined(
     };
     let join = jump.checked_add_signed(offset as isize)?;
     let failure = body.get(jump + 1..join)?;
-    super::super::byte_borrows::required(&body[..success], &f.params)?;
+    super::super::byte_borrows::required(Some(module), &body[..success], &f.params)?;
 
     // Prefix loops and local cleanup handlers are disjoint from both arms.
     // A handler after the join must terminate with an unconditional rethrow.

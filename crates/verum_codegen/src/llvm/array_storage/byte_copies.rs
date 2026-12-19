@@ -99,6 +99,11 @@ fn payload_matches(
     if ty == input {
         return Some(());
     }
+    let norm_ty = super::normalize_byte_array(Some(module), ty);
+    let norm_input = super::normalize_byte_array(Some(module), input);
+    if norm_ty.as_ref() == norm_input.as_ref() {
+        return Some(());
+    }
     // An alias used inside the instantiated payload can survive linking
     // while CloneTyped carries the expanded type. Require the actual
     // declaration and a closed target, never a matching display name.
@@ -109,7 +114,10 @@ fn payload_matches(
     (alias.id == *id
         && alias.kind == TypeKind::Alias
         && alias.type_params.is_empty()
-        && alias.alias_target.as_ref() == Some(input))
+        && alias
+            .alias_target
+            .as_ref()
+            .is_some_and(|t| super::normalize_byte_array(Some(module), t).as_ref() == norm_input.as_ref()))
     .then_some(())
 }
 
@@ -135,7 +143,7 @@ fn guard(
     }
     // The same proof as for ordinary immutable byte reads covers the
     // condition, including its final branch operand. No slot escapes.
-    super::byte_borrows::required(&prefix[..=branch], &f.params)?;
+    super::byte_borrows::required(Some(module), &prefix[..=branch], &f.params)?;
     let [
         I::JmpNot { offset, .. } | I::JmpIf { offset, .. },
         I::MakeVariantTyped {
@@ -205,7 +213,10 @@ pub(super) fn selected(module: &VbcModule, f: &FunctionDescriptor, body: &[I]) -
         [input]
             if body.len() <= 128
                 && !input.is_mut
-                && matches!(input.type_ref, TypeRef::Array { .. }) => {}
+                && matches!(
+                    super::normalize_byte_array(Some(module), &input.type_ref).as_ref(),
+                    TypeRef::Array { .. }
+                ) => {}
         _ => return None,
     }
     if !matches!(
@@ -228,9 +239,10 @@ pub(super) fn selected(module: &VbcModule, f: &FunctionDescriptor, body: &[I]) -
         || !f.has_source_body
         || !f.has_definition()
         || f.calling_convention != CallingConvention::C
-        || f.semantic_return
-            .as_ref()
-            .is_some_and(|ty| ty != &f.return_type)
+        || f.semantic_return.as_ref().is_some_and(|ty| {
+            super::normalize_byte_array(Some(module), ty).as_ref()
+                != super::normalize_byte_array(Some(module), &f.return_type).as_ref()
+        })
         || !module
             .get_function(f.id)
             .is_some_and(|selected| std::ptr::eq(selected, f))
@@ -241,7 +253,8 @@ pub(super) fn selected(module: &VbcModule, f: &FunctionDescriptor, body: &[I]) -
         return local::selected(module, f, body);
     }
     let parameter = &f.params[0];
-    let TypeRef::Array { element, length } = &parameter.type_ref else {
+    let norm_param = super::normalize_byte_array(Some(module), &parameter.type_ref);
+    let TypeRef::Array { element, length } = norm_param.as_ref() else {
         return None;
     };
     if !matches!(element.as_ref(), TypeRef::Concrete(TypeId::U8)) || *length == 0 {
@@ -261,10 +274,15 @@ pub(super) fn selected(module: &VbcModule, f: &FunctionDescriptor, body: &[I]) -
             tail @ ..,
         ] if local(*dst) => {
             let owner = TypeId(*type_id);
-            payload_matches(module, &f.return_type, owner, *tag, &parameter.type_ref)?;
+            payload_matches(module, &f.return_type, owner, *tag, norm_param.as_ref())?;
             (Some((*dst, owner, *tag)), tail)
         }
-        _ if checked == 0 && f.return_type == parameter.type_ref => (None, body),
+        _ if checked == 0
+            && super::normalize_byte_array(Some(module), &f.return_type).as_ref()
+                == norm_param.as_ref() =>
+        {
+            (None, body)
+        }
         _ => return None,
     };
     let [
@@ -284,7 +302,7 @@ pub(super) fn selected(module: &VbcModule, f: &FunctionDescriptor, body: &[I]) -
     else {
         return None;
     };
-    if *type_ref != parameter.type_ref
+    if super::normalize_byte_array(Some(module), type_ref).as_ref() != norm_param.as_ref()
         || src != raw
         || raw == output
         || !local(*raw)

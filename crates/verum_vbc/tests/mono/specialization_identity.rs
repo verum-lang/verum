@@ -1,4 +1,5 @@
 use super::*;
+use crate::module::FunctionDescriptor;
 use crate::types::{CbgrTier, ContextRef, Mutability};
 
 fn assert_distinct_specializations(args: &[Vec<TypeRef>]) {

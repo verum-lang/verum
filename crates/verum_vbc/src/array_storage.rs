@@ -282,6 +282,17 @@ impl ArrayResultFacts {
             | I::GetF { dst, .. }
             | I::GetE { dst, .. }
             | I::Len { dst, .. } => self.forget(*dst),
+            // Primitive DropTyped is a compiler no-op with zero user drop glue.
+            I::DropTyped {
+                type_ref: crate::types::TypeRef::Concrete(id),
+                ..
+            } if id.is_numeric()
+                || matches!(
+                    *id,
+                    crate::types::TypeId::BOOL
+                        | crate::types::TypeId::CHAR
+                        | crate::types::TypeId::UNIT
+                ) => {}
             // Dropping can invoke user glue, with the same unknown side effects
             // as a call. It is not merely a register overwrite.
             I::DropRef { .. } => {

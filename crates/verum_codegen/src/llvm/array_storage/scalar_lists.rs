@@ -127,7 +127,8 @@ pub(super) fn selected(
     f: &FunctionDescriptor,
     body: &[I],
 ) -> Maybe<ScalarList> {
-    let TypeRef::Array { element, length } = &f.return_type else {
+    let norm_return = super::normalize_byte_array(Some(module), &f.return_type);
+    let TypeRef::Array { element, length } = norm_return.as_ref() else {
         return None;
     };
     let maximum = match **element {
@@ -151,9 +152,9 @@ pub(super) fn selected(
         || f.intrinsic_name.is_some()
         || !f.has_definition()
         || f.calling_convention != CallingConvention::C
-        || f.semantic_return
-            .as_ref()
-            .is_some_and(|t| t != &f.return_type)
+        || f.semantic_return.as_ref().is_some_and(|t| {
+            super::normalize_byte_array(Some(module), t).as_ref() != norm_return.as_ref()
+        })
         || !module
             .get_function(f.id)
             .is_some_and(|d| std::ptr::eq(d, f))

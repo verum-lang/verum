@@ -5298,6 +5298,28 @@ impl VbcCodegen {
     /// "that case does not arise": this lookup resolves a local binding,
     /// so `self.buf[..]` and `xs[i][..]` have no key and get `None`.
     fn static_array_count(&self, expr: &Expr) -> Option<usize> {
+        if let ExprKind::Field { expr: recv, field } = &expr.kind {
+            let count = self
+                .packed_field_receiver_type(recv)
+                .and_then(|owner| self.field_array_spec(&owner, field.name.as_str()))
+                .and_then(|(_, _, extent)| match extent {
+                    crate::types::ArrayExtent::Known(count) => Some(count),
+                    _ => None,
+                })
+                .or_else(|| {
+                    let mut declared = self.projection_operand_declaration(expr)?;
+                    while let crate::types::TypeRef::Reference { inner, .. } = declared {
+                        declared = *inner;
+                    }
+                    let declared = self.expand_declared_alias(declared)?;
+                    match declared.fixed_array_parts()? {
+                        (_, crate::types::ArrayExtent::Known(count)) => Some(count),
+                        _ => None,
+                    }
+                })?;
+            let count = i64::try_from(count).ok()?;
+            return usize::try_from(count).ok().filter(|&extent| extent > 0);
+        }
         let ExprKind::Path(path) = &expr.kind else {
             return None;
         };

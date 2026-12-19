@@ -132,12 +132,19 @@ pub(super) fn field_requirement(
         return None;
     }
     let declared = declaration.fields.get(field as usize)?;
-    let TypeRef::Array { element, length } = ty else {
+    let norm_ty = crate::llvm::array_storage::normalize_byte_array(Some(module), ty);
+    let TypeRef::Array { element, length } = norm_ty.as_ref() else {
         return None;
     };
     let format = PackedElement::for_element(element)?;
-    if declared.type_ref != *ty
-        || declared.declaration_type.as_ref() != Some(ty)
+    let norm_decl_ref =
+        crate::llvm::array_storage::normalize_byte_array(Some(module), &declared.type_ref);
+    let norm_decl_ty = declared
+        .declaration_type
+        .as_ref()
+        .map(|d| crate::llvm::array_storage::normalize_byte_array(Some(module), d));
+    if norm_decl_ref.as_ref() != norm_ty.as_ref()
+        || norm_decl_ty.as_deref() != Some(norm_ty.as_ref())
         || u64::from(declared.offset) != u64::from(field) * verum_common::layout::VALUE_SLOT_SIZE
         || *length == 0
     {
@@ -171,56 +178,160 @@ pub(in crate::llvm) fn requirements(
     inputs: &mut ContainerInputs,
 ) -> List<Requirement> {
     let mut result = List::new();
+    let has_clone_array = body.iter().any(|op| {
+        matches!(
+            op,
+            I::CloneTyped {
+                type_ref: TypeRef::Array { .. },
+                ..
+            }
+        )
+    });
+    let has_ref_slice = body.iter().any(|op| {
+        matches!(
+            op,
+            I::CbgrExtended { sub_op, .. }
+                if *sub_op == verum_vbc::instruction::CbgrSubOpcode::RefSlice.to_byte()
+        )
+    });
     if body.len() > LIMIT
         || flow.entry_is_target
-        || f.params.is_empty()
-        || !body.iter().any(|op| {
-            matches!(
-                op,
-                I::CloneTyped {
-                    type_ref: TypeRef::Array { .. },
-                    ..
-                }
-            )
-        })
+        || (!has_clone_array && !has_ref_slice)
     {
         return result;
     }
     let local = |r: Reg| usize::from(r.0) >= f.params.len() && r.0 < f.register_count;
+    // Track deterministic record owners for local New/Call/Mov values on the
+    // entry prefix so `let r = make_box(); &r.proof[..]` and `let r = Box { ... }; &r.proof[..]`
+    // can submit a `GetF -> RefSlice` requirement for full interprocedural verification (T5574).
+    let mut record_owners: Map<Reg, TypeId> = Map::new();
+    for i in 0..f.params.len().min(64) {
+        let reg = Reg(i as u16);
+        if let Some(owner) = parameter(f, reg) {
+            record_owners.insert(reg, owner);
+        }
+    }
+    let mut prefix_broken_for_clone = false;
     for pc in path(body) {
         match &body[pc] {
             I::TryBegin { .. } | I::TryEnd | I::Jmp { .. } => {}
-            I::LoadUnit { dst } | I::Mov { dst, .. } if local(*dst) => {}
+            I::LoadUnit { dst } if local(*dst) => {
+                record_owners.remove(dst);
+            }
+            I::Mov { dst, src } if local(*dst) => {
+                let owner = record_owners.get(src).copied();
+                record_owners.remove(dst);
+                if let Some(owner) = owner {
+                    record_owners.insert(*dst, owner);
+                }
+            }
+            I::New { dst, type_id, .. } if has_ref_slice && local(*dst) => {
+                prefix_broken_for_clone = true;
+                record_owners.insert(*dst, TypeId(*type_id));
+            }
+            I::Call { dst, func_id, .. } if has_ref_slice && local(*dst) => {
+                prefix_broken_for_clone = true;
+                record_owners.remove(dst);
+                if let Ok(callee) = crate::llvm::context::FunctionContext::resolve_call_in(
+                    module,
+                    f.func_id_base,
+                    *func_id,
+                ) && let TypeRef::Concrete(owner) = callee.return_type
+                    && !owner.is_builtin()
+                {
+                    record_owners.insert(*dst, owner);
+                }
+            }
             I::GetF {
                 dst,
                 obj,
                 field_idx,
             } if local(*dst) => {
+                record_owners.remove(dst);
                 let copy = pc + 1;
-                let Some(I::CloneTyped {
-                    dst: output,
-                    src,
-                    type_ref,
-                }) = body.get(copy)
-                else {
-                    break;
-                };
-                if *src != *dst
-                    || !local(*output)
-                    || !flow.reachable[copy]
-                    || flow.starts.binary_search(&copy).is_ok()
-                    || inputs.contains_key(&copy)
-                    || result.len() >= 64
+                if !prefix_broken_for_clone
+                    && !f.params.is_empty()
+                    && let Some(I::CloneTyped {
+                        dst: output,
+                        src,
+                        type_ref,
+                    }) = body.get(copy)
                 {
+                    if *src != *dst
+                        || !local(*output)
+                        || !flow.reachable[copy]
+                        || flow.starts.binary_search(&copy).is_ok()
+                        || inputs.contains_key(&copy)
+                        || result.len() >= 64
+                    {
+                        break;
+                    }
+                    let Some(needed) = requirement(module, f, pc, *obj, *field_idx, type_ref) else {
+                        break;
+                    };
+                    inputs.insert(copy, (*src, Some(needed.expected)));
+                    result.push(needed);
+                    continue;
+                }
+                if !has_ref_slice {
                     break;
                 }
-                let Some(needed) = requirement(module, f, pc, *obj, *field_idx, type_ref) else {
-                    break;
-                };
-                inputs.insert(copy, (*src, Some(needed.expected)));
-                result.push(needed);
+                // T5574: direct `GetF` of a packed `[Byte; N]` (or transparent alias) field
+                // whose destination feeds a `RefSlice` in the same body. Only record a
+                // requirement when the destination register is actually consumed by a
+                // reachable `RefSlice`, so unrelated field reads stay untouched.
+                let feeds_ref_slice = body.iter().enumerate().any(|(rpc, rop)| {
+                    flow.reachable[rpc]
+                        && matches!(
+                            rop,
+                            I::CbgrExtended { sub_op, operands }
+                                if *sub_op == verum_vbc::instruction::CbgrSubOpcode::RefSlice.to_byte()
+                                    && verum_vbc::encoding::SliceProjectionLayout::decode(operands, &mut 0)
+                                        .is_ok_and(|([_, source, _, _], _)| source == *dst)
+                        )
+                });
+                if feeds_ref_slice
+                    && !inputs.contains_key(&pc)
+                    && result.len() < 64
+                    && let Some(&owner) = record_owners.get(obj)
+                    && let Some(field_desc) = module
+                        .get_type(owner)
+                        .and_then(|t| t.fields.get(*field_idx as usize))
+                    && let Some(norm) = crate::llvm::array_storage::resolve_transparent_byte_array(
+                        module,
+                        &field_desc.type_ref,
+                    )
+                    && let Some(needed) = field_requirement(module, owner, pc, *obj, *field_idx, &norm)
+                {
+                    inputs.insert(pc, (*dst, Some(needed.expected)));
+                    result.push(needed);
+                }
+                prefix_broken_for_clone = true;
             }
             I::CloneTyped { .. } if result.last().is_some_and(|item| item.read + 1 == pc) => {}
+            I::LoadI { dst, .. }
+            | I::LoadSmallI { dst, .. }
+            | I::LoadTrue { dst }
+            | I::LoadFalse { dst }
+            | I::BinaryI { dst, .. }
+            | I::Bitwise { dst, .. }
+            | I::CmpI { dst, .. }
+            | I::UnaryI { dst, .. }
+            | I::CvtBI { dst, .. }
+                if has_ref_slice && local(*dst) =>
+            {
+                prefix_broken_for_clone = true;
+                record_owners.remove(dst);
+            }
+            I::SetF { .. }
+            | I::MemExtended { .. }
+            | I::CbgrExtended { .. }
+            | I::DropRef { .. }
+            | I::DropTyped { .. }
+                if has_ref_slice =>
+            {
+                prefix_broken_for_clone = true;
+            }
             _ => break,
         }
     }
@@ -229,14 +340,14 @@ pub(in crate::llvm) fn requirements(
 
 #[derive(Clone, Copy)]
 enum Value {
-    Fresh,
+    Fresh(usize),
     Argument(Reg),
     Call(Producer),
 }
 
-/// Resolve a selected argument or a constructor's sole normal return. A second
-/// allocation, writable borrow, opaque operation or structural record copy
-/// ends the proof. No payload address is inferred from the nominal type.
+/// Resolve a selected argument or a constructor's sole normal return. A
+/// writable borrow, opaque operation or structural record copy ends the proof.
+/// No payload address is inferred from the nominal type.
 pub(in crate::llvm) fn source(
     module: &VbcModule,
     f: &FunctionDescriptor,
@@ -247,9 +358,8 @@ pub(in crate::llvm) fn source(
     let field_count = module.get_type(needed.owner)?.fields.len();
     let mut facts = ArrayResultFacts::default();
     let mut values = Map::new();
-    let mut allocated = None;
-    let mut written = Set::new();
-    let mut installed = None;
+    let mut written: Map<usize, Set<u32>> = Map::new();
+    let mut installed: Map<usize, Source> = Map::new();
     if f.params.len() > 64 {
         return None;
     }
@@ -263,6 +373,9 @@ pub(in crate::llvm) fn source(
         let op = &body[pc];
         let observed = match (site, op) {
             (Some((call, reg)), I::Call { .. }) if call == pc => Some(reg),
+            (Some((read_pc, reg)), I::GetF { obj, .. }) if read_pc == pc && *obj == reg => {
+                Some(reg)
+            }
             (None, I::Ret { value })
                 if f.return_type == TypeRef::Concrete(needed.owner)
                     && f.semantic_return.as_ref() == Some(&f.return_type) =>
@@ -273,8 +386,12 @@ pub(in crate::llvm) fn source(
         };
         if let Some(reg) = observed {
             return match *values.get(&reg)? {
-                Value::Fresh if written.len() == field_count => installed,
-                Value::Fresh => None,
+                Value::Fresh(alloc)
+                    if written.get(&alloc).is_some_and(|w| w.len() == field_count) =>
+                {
+                    installed.get(&alloc).copied()
+                }
+                Value::Fresh(_) => None,
                 Value::Call(edge) => Some(Source::Constructor(edge)),
                 Value::Argument(input) => Some(Source::Parameter(input)),
             };
@@ -285,16 +402,21 @@ pub(in crate::llvm) fn source(
                 dst,
                 type_id,
                 field_count: count,
-            } if allocated.is_none()
-                && *type_id == needed.owner.0
-                && *count as usize == field_count =>
-            {
-                allocated = Some(pc);
+            } if *type_id == needed.owner.0 && *count as usize == field_count => {
                 facts.forget(*dst);
-                values.insert(*dst, Value::Fresh);
+                values.insert(*dst, Value::Fresh(pc));
+                written.insert(pc, Set::new());
             }
-            I::Call { dst, args, .. } if args.count == 0 => {
-                // Neither the unescaped allocation nor its fields are passed
+            I::New { dst, .. } => {
+                facts.forget(*dst);
+                values.remove(dst);
+            }
+            I::Call { dst, args, .. }
+                if !args
+                    .iter()
+                    .any(|arg| matches!(values.get(&arg), Some(Value::Fresh(_)))) =>
+            {
+                // Neither an unescaped allocation nor its fields are passed
                 // to this function. Its result requires an exact native edge.
                 facts.forget(*dst);
                 values.insert(*dst, Value::Call(Producer { pc, dst: *dst }));
@@ -310,10 +432,49 @@ pub(in crate::llvm) fn source(
             I::LoadI { dst, .. }
             | I::LoadSmallI { dst, .. }
             | I::LoadUnit { dst }
+            | I::LoadTrue { dst }
+            | I::LoadFalse { dst }
             | I::NewList { dst, .. } => {
                 values.remove(dst);
                 facts.observe(op);
             }
+            I::BinaryI { dst, a, b, .. }
+            | I::Bitwise { dst, a, b, .. }
+            | I::CmpI { dst, a, b, .. }
+                if !matches!(values.get(a), Some(Value::Fresh(_)))
+                    && !matches!(values.get(b), Some(Value::Fresh(_))) =>
+            {
+                values.remove(dst);
+                facts.observe(op);
+            }
+            I::UnaryI { dst, src, .. }
+            | I::CvtBI { dst, src }
+            | I::CvtToI { dst, src }
+                if !matches!(values.get(src), Some(Value::Fresh(_))) =>
+            {
+                values.remove(dst);
+                facts.observe(op);
+            }
+            I::GetF { dst, obj, .. } => {
+                // Reading a field does not mutate the record or expose its interior
+                // storage; only a `SetF` or escape into a `Call` invalidates `Fresh`.
+                let _ = obj;
+                values.remove(dst);
+                facts.forget(*dst);
+            }
+            I::CbgrExtended { sub_op, operands }
+                if *sub_op == verum_vbc::instruction::CbgrSubOpcode::RefSlice.to_byte() =>
+            {
+                let ([dst, src, _, _], _) =
+                    verum_vbc::encoding::SliceProjectionLayout::decode(operands, &mut 0).ok()?;
+                if matches!(values.get(&src), Some(Value::Fresh(_))) {
+                    return None;
+                }
+                values.remove(&dst);
+                facts.forget(dst);
+            }
+            I::DropTyped { src, .. } | I::DropRef { src }
+                if !matches!(values.get(src), Some(Value::Fresh(_))) => {}
             I::ListPush { list, val }
                 if facts.get(*list) == Some(Fact::List)
                     && matches!(facts.get(*val), Some(Fact::Integer(_))) =>
@@ -333,27 +494,41 @@ pub(in crate::llvm) fn source(
                     return None;
                 }
             }
+            I::MemExtended { sub_op, .. } if *sub_op == Mem::ByteArrayStore.to_byte() => {
+                if !facts.observe(op) {
+                    return None;
+                }
+            }
             I::SetF {
                 obj,
                 field_idx,
                 value,
-            } if matches!(values.get(obj), Some(Value::Fresh))
+            } if matches!(values.get(obj), Some(Value::Fresh(_)))
                 && (*field_idx as usize) < field_count =>
             {
+                let Some(Value::Fresh(alloc)) = values.get(obj).copied() else {
+                    return None;
+                };
                 let stored = module
                     .get_type(needed.owner)?
                     .fields
                     .get(*field_idx as usize)?;
-                if !written.insert(*field_idx)
-                    || stored.declaration_type.as_ref() != Some(&stored.type_ref)
-                    || matches!(stored.type_ref,TypeRef::Concrete(id) if id.is_numeric())
+                let norm_stored_ref =
+                    crate::llvm::array_storage::normalize_byte_array(Some(module), &stored.type_ref);
+                let norm_stored_decl = stored
+                    .declaration_type
+                    .as_ref()
+                    .map(|d| crate::llvm::array_storage::normalize_byte_array(Some(module), d));
+                if !written.entry(alloc).or_default().insert(*field_idx)
+                    || norm_stored_decl.as_deref() != Some(norm_stored_ref.as_ref())
+                    || matches!(stored.type_ref, TypeRef::Concrete(id) if id.is_numeric())
                         && !matches!(facts.get(*value), Some(Fact::Integer(_)))
-                    || matches!(values.get(value), Some(Value::Fresh | Value::Argument(_)))
+                    || matches!(values.get(value), Some(Value::Fresh(_) | Value::Argument(_)))
                 {
                     return None;
                 }
                 if *field_idx == needed.field {
-                    if installed.is_some() {
+                    if installed.contains_key(&alloc) {
                         return None;
                     }
                     let array = match values.get(value) {
@@ -361,12 +536,15 @@ pub(in crate::llvm) fn source(
                         None if facts.get(*value) == Some(needed.expected) => None,
                         _ => return None,
                     };
-                    installed = Some(Source::Stored {
-                        allocation: allocated?,
-                        pc,
-                        object: *obj,
-                        array,
-                    });
+                    installed.insert(
+                        alloc,
+                        Source::Stored {
+                            allocation: alloc,
+                            pc,
+                            object: *obj,
+                            array,
+                        },
+                    );
                 }
             }
             _ => return None,

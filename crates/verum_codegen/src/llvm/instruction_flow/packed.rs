@@ -200,6 +200,7 @@ impl InstructionFlow {
             // A declaration, an unrelated register or a List provides no
             // evidence for a packed projection. Return summaries never see
             // this conditional input.
+            let mut getf_field_fact = None;
             if let I::CloneTyped { dst, src, type_ref: verum_vbc::TypeRef::Array { .. } } = op
                 && let Some(&(source, Some(fact @ ArrayResultFact::Packed { .. }))) =
                     field_inputs.and_then(|inputs| inputs.get(&pc))
@@ -207,8 +208,18 @@ impl InstructionFlow {
             {
                 local.record_selected_result(*src, fact);
                 operands.assignment = Assignment::Allocate(*dst);
+            } else if let I::GetF { dst, .. } = op
+                && let Some(&(source, Some(fact @ ArrayResultFact::Packed { .. }))) =
+                    field_inputs.and_then(|inputs| inputs.get(&pc))
+                && source == *dst
+            {
+                operands.assignment = Assignment::Allocate(*dst);
+                getf_field_fact = Some((*dst, fact));
             }
             local.observe(op);
+            if let Some((dst, fact)) = getf_field_fact {
+                local.record_selected_result(dst, fact);
+            }
             if kind == TraceKind::Method {
                 // Spend the bounded origin bits only on method sites. Other
                 // allocations overwrite destinations and cannot justify a read.
@@ -798,6 +809,176 @@ impl InstructionFlow {
                         .fold(0, |mask, origin| mask | origin.possible);
                     // GetE is checked separately. Unlike a read, Len and SetE
                     // are not part of the proven conversion.
+                    if let I::SetE { arr, .. } | I::Len { arr, .. } = body[pc] {
+                        released |= slots.get(&arr).map_or(0, |origin| origin.possible);
+                    }
+                    invalidate(slots, released);
+                    let (dst, value) = match op.assignment {
+                        Assignment::None => continue,
+                        Assignment::OverwriteRange(range) => {
+                            for dst in range.iter() {
+                                slots.remove(&dst);
+                            }
+                            continue;
+                        }
+                        Assignment::OverwritePair(a, b) => {
+                            slots.remove(&a);
+                            slots.remove(&b);
+                            continue;
+                        }
+                        Assignment::Overwrite(dst) | Assignment::Allocate(dst) => {
+                            let bit = sites.get(&pc).copied().unwrap_or(0);
+                            invalidate(slots, bit);
+                            (
+                                dst,
+                                Origins {
+                                    possible: bit,
+                                    exact: bit,
+                                },
+                            )
+                        }
+                        Assignment::Move(dst, src) => {
+                            (dst, slots.get(&src).copied().unwrap_or_default())
+                        }
+                    };
+                    if value.possible == 0 {
+                        slots.remove(&dst);
+                    } else {
+                        slots.insert(dst, value);
+                        if exposed.contains(&dst) {
+                            invalidate(slots, value.possible);
+                        }
+                    }
+                    if slots.len() > 128 {
+                        *state = None;
+                    }
+                }
+            },
+            |previous, incoming| match (previous.as_mut(), incoming) {
+                (Some(prior), Some(next)) => merge(prior, next),
+                (Some(_), None) => {
+                    *previous = None;
+                    true
+                }
+                _ => false,
+            },
+        )?;
+        Ok(inputs)
+    }
+
+    /// A proven packed byte-array return may be borrowed as a whole shared
+    /// view (`&key`) into a `byte_views` callee (T5575). Reuse the exact
+    /// origin lattice and single-use call argument check from `scalar_list_borrows`;
+    /// the caller also registers the producing call site in `projection_calls`
+    /// so `NativeCallAuthority::verify_byte_copies` rechecks the native edge.
+    pub(in crate::llvm) fn packed_return_borrows(
+        &self,
+        body: &[I],
+        calls: &Map<usize, (Reg, verum_vbc::module::FunctionId, u64)>,
+    ) -> Result<
+        Map<
+            usize,
+            (
+                Reg,
+                crate::llvm::array_storage::ByteView,
+                usize,
+                Reg,
+                verum_vbc::module::FunctionId,
+            ),
+        >,
+    > {
+        use crate::llvm::array_storage::{ByteView, ViewStorage};
+        let mut inputs = Map::new();
+        if calls.is_empty()
+            || calls.len() > u16::BITS as usize
+            || body.len() > 4096
+            || !body.iter().any(|op| matches!(op, I::Ref { .. }))
+        {
+            return Ok(inputs);
+        }
+        let cleanups = super::unwind_cleanup_ranges(body);
+        let mut sites = Map::new();
+        let mut shapes = List::new();
+        let mut exposed = Set::new();
+        let mut roles = List::with_capacity(body.len());
+        for (pc, op) in body.iter().enumerate() {
+            if let I::Call { dst, .. } = op
+                && let Some(&(call_dst, target, count)) = calls.get(&pc)
+                && *dst == call_dst
+            {
+                sites.insert(pc, 1u16 << shapes.len());
+                shapes.push((
+                    ByteView {
+                        count,
+                        storage: ViewStorage::Cell(1),
+                        initializer: None,
+                    },
+                    pc,
+                    call_dst,
+                    target,
+                ));
+            }
+            let cleanup_control = match op {
+                I::TryBegin { handler_offset } => pc
+                    .checked_add_signed(*handler_offset as isize)
+                    .is_some_and(|handler| cleanups.contains_key(&handler)),
+                I::TryEnd | I::RethrowException => !cleanups.is_empty(),
+                _ => false,
+            };
+            let operands = if cleanup_control {
+                Some(Operands::default())
+            } else {
+                Operands::decode(op)
+            };
+            if let Some(operands) = &operands
+                && operands.takes_places
+                && !matches!(op, I::Ref { .. } | I::Call { .. })
+            {
+                exposed.extend(operands.escapes.iter().copied());
+            }
+            roles.push(operands);
+        }
+        if shapes.is_empty() {
+            return Ok(inputs);
+        }
+        self.propagate(
+            body,
+            Some(Slots::new()),
+            &None,
+            |block, state| {
+                let end = block.end;
+                for pc in block {
+                    inputs.remove(&pc);
+                    let Some(op) = &roles[pc] else {
+                        *state = None;
+                        continue;
+                    };
+                    let Some(slots) = state.as_mut() else {
+                        continue;
+                    };
+                    if let I::Ref { dst, src } = body[pc]
+                        && src != dst
+                        && let Some(site) = slots
+                            .get(&src)
+                            .and_then(|origin| origin.exact.checked_ilog2())
+                        && sole_list_argument(
+                            &body[pc + 1..end],
+                            slots,
+                            1u16 << site,
+                            dst,
+                            &exposed,
+                        )
+                    {
+                        let (view, call_pc, call_dst, target) = shapes[site as usize];
+                        inputs.insert(pc, (src, view, call_pc, call_dst, target));
+                    }
+                    let mut released = op
+                        .escapes
+                        .iter()
+                        .chain(op.projection.iter())
+                        .chain(op.packed_base.iter())
+                        .filter_map(|reg| slots.get(reg))
+                        .fold(0, |mask, origin| mask | origin.possible);
                     if let I::SetE { arr, .. } | I::Len { arr, .. } = body[pc] {
                         released |= slots.get(&arr).map_or(0, |origin| origin.possible);
                     }
