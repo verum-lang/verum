@@ -77,8 +77,6 @@ verum.h3.server_reset
 verum.h3.server_send_headers
 verum.h3.server_write_body
 verum.h3.server_write_trailers
-verum.mlir.emit
-verum.mlir.emit_typed
 verum.quic.accept
 verum.quic.close
 verum.quic.connect
@@ -96,6 +94,3 @@ verum.quic.stream_read
 verum.quic.stream_reset
 verum.quic.stream_stop_sending
 verum.quic.stream_write
-verum.vbc.emit_arith_extended
-verum.vbc.emit_raw
-verum.vbc.emit_tensor_extended

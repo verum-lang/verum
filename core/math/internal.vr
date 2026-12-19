@@ -65,19 +65,28 @@ mount super.algebra.RealField;
 //  emit_raw_opcode(0x20, &[a, b]) // 0x20 = AddF opcode
 //}
 //```
-@intrinsic("verum.vbc.emit_raw")
-public fn emit_raw_opcode(opcode: U8, operands: &[Value]) -> Value;
+public fn emit_raw_opcode(opcode: U8, operands: &[Value]) -> Value {
+    let _ = opcode;
+    let _ = operands;
+    panic("VBC_EMIT_RAW is not implemented in this runtime")
+}
 
 //Emit a TensorExtended sub-opcode
 //
 
 //TensorExtended (0xFF) uses sub-opcodes for specialized operations.
-@intrinsic("verum.vbc.emit_tensor_extended")
-public fn emit_tensor_extended(sub_opcode: U8, operands: &[Value]) -> Value;
+public fn emit_tensor_extended(sub_opcode: U8, operands: &[Value]) -> Value {
+    let _ = sub_opcode;
+    let _ = operands;
+    panic("VBC_EMIT_TENSOR_EXTENDED is not implemented in this runtime")
+}
 
 //Emit an ArithExtended sub-opcode
-@intrinsic("verum.vbc.emit_arith_extended")
-public fn emit_arith_extended(sub_opcode: U8, operands: &[Value]) -> Value;
+public fn emit_arith_extended(sub_opcode: U8, operands: &[Value]) -> Value {
+    let _ = sub_opcode;
+    let _ = operands;
+    panic("VBC_EMIT_ARITH_EXTENDED is not implemented in this runtime")
+}
 
 // =============================================================================
 // Direct MLIR Dialect Access
@@ -103,17 +112,26 @@ public fn emit_arith_extended(sub_opcode: U8, operands: &[Value]) -> Value;
 //  emit_mlir("linalg", "fill", &[Value.from(tensor), Value.from(value)])
 //}
 //```
-@intrinsic("verum.mlir.emit")
-public fn emit_mlir(dialect: Text, operation: Text, operands: &[Value]) -> Value;
+public fn emit_mlir(dialect: Text, operation: Text, operands: &[Value]) -> Value {
+    let _ = dialect;
+    let _ = operation;
+    let _ = operands;
+    panic("MLIR_EMIT is not implemented in this runtime")
+}
 
 //Emit MLIR with explicit types
-@intrinsic("verum.mlir.emit_typed")
 public fn emit_mlir_typed(
     dialect: Text,
     operation: Text,
     operands: &[Value],
     result_type: &MLIRType,
-) -> Value;
+) -> Value {
+    let _ = dialect;
+    let _ = operation;
+    let _ = operands;
+    let _ = result_type;
+    panic("MLIR_EMIT_TYPED is not implemented in this runtime")
+}
 
 //MLIR type representation
 public type MLIRType is
