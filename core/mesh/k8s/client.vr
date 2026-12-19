@@ -1,9 +1,10 @@
 // =============================================================================
-// mesh/k8s/client.vr — Kubernetes REST client
+// mesh/k8s/client.vr — Kubernetes REST client (pure Verum)
 // =============================================================================
 // Resource-generic list / get / watch / create / patch / delete over
-// the kube-apiserver REST surface. Authenticates per KubeConfig; uses
-// core.net.http + core.net.tls at the runtime level.
+// the kube-apiserver REST surface. Authenticates per KubeConfig; built
+// directly over core.net.http1_client + core.net.tls + core.net.tcp +
+// core.encoding.json.
 // =============================================================================
 
 @arch_module(
@@ -13,13 +14,39 @@
 )
 module core.mesh.k8s.client;
 
+mount core.base.memory.{Shared};
+mount core.collections.list.{List};
+mount core.collections.map.{Map};
+mount core.encoding.json.{JsonValue, parse as json_parse, stringify as json_stringify};
+mount core.io.{Read, Write};
+mount core.io.file.{read_to_string};
+mount core.net.http.{ClientConfig, HttpClient, HttpError, Method, Request, Response};
+mount core.net.http1_client.{Http1Client};
+mount core.net.tcp.{TcpStream, Shutdown};
+mount core.net.tls.{TlsConfig, TlsStream, CertVerifyMode, Certificate, PrivateKey};
+mount core.net.url.{Url};
+mount core.sync.mutex.{Mutex};
 mount core.async.async_iterator.{AsyncIterator};
 mount core.async.stream.{Stream};
 mount core.async.poll.{Poll};
 mount core.async.waker.{Context};
 mount core.async.cancellation.{CancellationToken};
 mount core.time.duration.{Duration};
-mount core.mesh.k8s.config.{KubeConfig};
+mount core.mesh.k8s.config.{KubeConfig, AuthInfo};
+mount core.mesh.k8s.gateway.{
+    Gateway, GatewayClass, K8sListener, ListenerAddress, ListenerTls,
+    ListenerProtocol, TlsMode, SecretObjectReference, AddressType,
+    AllowedRoutes, FromNamespaces, RouteGroupKind, ParametersRef,
+};
+mount core.mesh.k8s.httproute.{
+    HTTPRoute, ParentReference, HttpRouteRule, HttpRouteMatch,
+    HttpPathMatch, PathMatchType, HttpBackendRef,
+};
+mount core.mesh.k8s.tlsroute.{TLSRoute, TlsRouteRule, TlsBackendRef};
+
+const IN_CLUSTER_TOKEN_FILE: &'static Text = "/var/run/secrets/kubernetes.io/serviceaccount/token";
+const IN_CLUSTER_CA_FILE: &'static Text = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt";
+const K8S_WATCH_MAX_LINE_BYTES: Int = 8 * 1024 * 1024;
 
 // =============================================================================
 // Errors
@@ -30,10 +57,10 @@ public type KubeError is
     | Unauthorized(Text)
     | Forbidden(Text)
     | Conflict(Text)
-    | ServerError { status: Int, message: Text }
+    | ServerError { public status: Int, public message: Text }
     | InvalidResource(Text)
     | RequestTimeout
-    | RateLimited { retry_after: Duration }
+    | RateLimited { public retry_after: Duration }
     | BadApiResponse(Text)
     | Cancelled;
 
@@ -98,7 +125,447 @@ implement PartialEq for KubeError {
 implement Eq for KubeError {}
 
 // =============================================================================
-// ListOptions + watch events
+// KubeResource — typed JSON serialization protocol for Kubernetes resources
+// =============================================================================
+
+public type KubeResource is protocol {
+    fn from_kube_json(value: JsonValue) -> Result<Self, KubeError>;
+    fn to_kube_json(&self) -> JsonValue;
+};
+
+implement KubeResource for JsonValue {
+    fn from_kube_json(value: JsonValue) -> Result<JsonValue, KubeError> {
+        Result.Ok(value)
+    }
+    fn to_kube_json(&self) -> JsonValue {
+        self.clone()
+    }
+}
+
+implement KubeResource for Text {
+    fn from_kube_json(value: JsonValue) -> Result<Text, KubeError> {
+        Result.Ok(json_stringify(&value))
+    }
+    fn to_kube_json(&self) -> JsonValue {
+        match json_parse(self) {
+            Result.Ok(v) => v,
+            Result.Err(_) => JsonValue.JsonString(self.clone()),
+        }
+    }
+}
+
+fn j_str(obj: &Map<Text, JsonValue>, key: &Text) -> Text {
+    match obj.get(key) {
+        Maybe.Some(JsonValue.JsonString(s)) => s.clone(),
+        _ => "".to_text(),
+    }
+}
+
+fn j_opt_str(obj: &Map<Text, JsonValue>, key: &Text) -> Maybe<Text> {
+    match obj.get(key) {
+        Maybe.Some(JsonValue.JsonString(s)) if !s.is_empty() => Maybe.Some(s.clone()),
+        _ => Maybe.None,
+    }
+}
+
+fn j_int(obj: &Map<Text, JsonValue>, key: &Text, default_val: Int) -> Int {
+    match obj.get(key) {
+        Maybe.Some(JsonValue.JsonInt(n)) => *n,
+        Maybe.Some(JsonValue.JsonFloat(f)) => *f as Int,
+        _ => default_val,
+    }
+}
+
+fn extract_metadata(obj: &Map<Text, JsonValue>) -> (Text, Text) {
+    match obj.get(&"metadata".to_text()) {
+        Maybe.Some(JsonValue.JsonObject(meta)) => {
+            (j_str(meta, &"name".to_text()), j_str(meta, &"namespace".to_text()))
+        },
+        _ => ("".to_text(), "".to_text()),
+    }
+}
+
+implement KubeResource for GatewayClass {
+    fn from_kube_json(value: JsonValue) -> Result<GatewayClass, KubeError> {
+        let root = match &value {
+            JsonValue.JsonObject(m) => m,
+            _ => return Result.Err(KubeError.BadApiResponse("GatewayClass must be JSON object".to_text())),
+        };
+        let (name, _) = extract_metadata(root);
+        let mut controller_name: Text = "".to_text();
+        let mut parameters_ref: Maybe<ParametersRef> = Maybe.None;
+        if let Maybe.Some(JsonValue.JsonObject(spec)) = root.get(&"spec".to_text()) {
+            controller_name = j_str(spec, &"controllerName".to_text());
+            if let Maybe.Some(JsonValue.JsonObject(pr)) = spec.get(&"parametersRef".to_text()) {
+                parameters_ref = Maybe.Some(ParametersRef {
+                    group: j_str(pr, &"group".to_text()),
+                    kind: j_str(pr, &"kind".to_text()),
+                    name: j_str(pr, &"name".to_text()),
+                });
+            }
+        }
+        Result.Ok(GatewayClass {
+            name: name,
+            controller_name: controller_name,
+            parameters_ref: parameters_ref,
+        })
+    }
+
+    fn to_kube_json(&self) -> JsonValue {
+        let mut meta: Map<Text, JsonValue> = Map.new();
+        meta.insert("name".to_text(), JsonValue.JsonString(self.name.clone()));
+        let mut spec: Map<Text, JsonValue> = Map.new();
+        spec.insert("controllerName".to_text(), JsonValue.JsonString(self.controller_name.clone()));
+        let mut root: Map<Text, JsonValue> = Map.new();
+        root.insert("apiVersion".to_text(), JsonValue.JsonString("gateway.networking.k8s.io/v1".to_text()));
+        root.insert("kind".to_text(), JsonValue.JsonString("GatewayClass".to_text()));
+        root.insert("metadata".to_text(), JsonValue.JsonObject(meta));
+        root.insert("spec".to_text(), JsonValue.JsonObject(spec));
+        JsonValue.JsonObject(root)
+    }
+}
+
+implement KubeResource for Gateway {
+    fn from_kube_json(value: JsonValue) -> Result<Gateway, KubeError> {
+        let root = match &value {
+            JsonValue.JsonObject(m) => m,
+            _ => return Result.Err(KubeError.BadApiResponse("Gateway must be JSON object".to_text())),
+        };
+        let (name, namespace) = extract_metadata(root);
+        let mut gateway_class_name: Text = "".to_text();
+        let mut listeners: List<K8sListener> = List.new();
+        let mut addresses: List<ListenerAddress> = List.new();
+
+        if let Maybe.Some(JsonValue.JsonObject(spec)) = root.get(&"spec".to_text()) {
+            gateway_class_name = j_str(spec, &"gatewayClassName".to_text());
+            if let Maybe.Some(JsonValue.JsonArray(larr)) = spec.get(&"listeners".to_text()) {
+                let mut i: Int = 0;
+                while i < larr.len() {
+                    if let JsonValue.JsonObject(lobj) = &larr[i] {
+                        let proto_str = j_str(lobj, &"protocol".to_text());
+                        let proto = if proto_str == "HTTPS" {
+                            ListenerProtocol.Https
+                        } else if proto_str == "TCP" {
+                            ListenerProtocol.Tcp
+                        } else if proto_str == "TLS" {
+                            ListenerProtocol.Tls
+                        } else if proto_str == "UDP" {
+                            ListenerProtocol.Udp
+                        } else if proto_str == "GRPC" {
+                            ListenerProtocol.Grpc
+                        } else {
+                            ListenerProtocol.Http
+                        };
+                        let mut tls: Maybe<ListenerTls> = Maybe.None;
+                        if let Maybe.Some(JsonValue.JsonObject(tobj)) = lobj.get(&"tls".to_text()) {
+                            let mode: TlsMode = if j_str(tobj, &"mode".to_text()) == "Passthrough" {
+                                TlsMode.Passthrough
+                            } else {
+                                TlsMode.Terminate
+                            };
+                            let mut refs: List<SecretObjectReference> = List.new();
+                            if let Maybe.Some(JsonValue.JsonArray(rarr)) = tobj.get(&"certificateRefs".to_text()) {
+                                let mut r: Int = 0;
+                                while r < rarr.len() {
+                                    if let JsonValue.JsonObject(robj) = &rarr[r] {
+                                        refs.push(SecretObjectReference {
+                                            group: j_str(robj, &"group".to_text()),
+                                            kind: j_str(robj, &"kind".to_text()),
+                                            name: j_str(robj, &"name".to_text()),
+                                            namespace: j_opt_str(robj, &"namespace".to_text()),
+                                        });
+                                    }
+                                    r = r + 1;
+                                }
+                            }
+                            tls = Maybe.Some(ListenerTls { mode: mode, certificate_refs: refs });
+                        }
+                        listeners.push(K8sListener {
+                            name: j_str(lobj, &"name".to_text()),
+                            port: (j_int(lobj, &"port".to_text(), 80) & 0xFFFF) as UInt16,
+                            protocol: proto,
+                            hostname: j_opt_str(lobj, &"hostname".to_text()),
+                            tls: tls,
+                            allowed_routes: AllowedRoutes {
+                                namespaces_from: FromNamespaces.Same,
+                                kinds: List.new(),
+                            },
+                        });
+                    }
+                    i = i + 1;
+                }
+            }
+            if let Maybe.Some(JsonValue.JsonArray(aarr)) = spec.get(&"addresses".to_text()) {
+                let mut i: Int = 0;
+                while i < aarr.len() {
+                    if let JsonValue.JsonObject(aobj) = &aarr[i] {
+                        let ts = j_str(aobj, &"type".to_text());
+                        let at = if ts == "Hostname" {
+                            AddressType.Hostname
+                        } else if ts == "NamedAddress" {
+                            AddressType.NamedAddress
+                        } else {
+                            AddressType.IPAddress
+                        };
+                        addresses.push(ListenerAddress {
+                            type_: at,
+                            value: j_str(aobj, &"value".to_text()),
+                        });
+                    }
+                    i = i + 1;
+                }
+            }
+        }
+
+        Result.Ok(Gateway {
+            name: name,
+            namespace: namespace,
+            gateway_class_name: gateway_class_name,
+            listeners: listeners,
+            addresses: addresses,
+        })
+    }
+
+    fn to_kube_json(&self) -> JsonValue {
+        let mut meta: Map<Text, JsonValue> = Map.new();
+        meta.insert("name".to_text(), JsonValue.JsonString(self.name.clone()));
+        if !self.namespace.is_empty() {
+            meta.insert("namespace".to_text(), JsonValue.JsonString(self.namespace.clone()));
+        }
+        let mut spec: Map<Text, JsonValue> = Map.new();
+        spec.insert("gatewayClassName".to_text(), JsonValue.JsonString(self.gateway_class_name.clone()));
+        let mut root: Map<Text, JsonValue> = Map.new();
+        root.insert("apiVersion".to_text(), JsonValue.JsonString("gateway.networking.k8s.io/v1".to_text()));
+        root.insert("kind".to_text(), JsonValue.JsonString("Gateway".to_text()));
+        root.insert("metadata".to_text(), JsonValue.JsonObject(meta));
+        root.insert("spec".to_text(), JsonValue.JsonObject(spec));
+        JsonValue.JsonObject(root)
+    }
+}
+
+fn parse_parent_refs(spec: &Map<Text, JsonValue>) -> List<ParentReference> {
+    let mut out: List<ParentReference> = List.new();
+    if let Maybe.Some(JsonValue.JsonArray(arr)) = spec.get(&"parentRefs".to_text()) {
+        let mut i: Int = 0;
+        while i < arr.len() {
+            if let JsonValue.JsonObject(obj) = &arr[i] {
+                let port_val = j_int(obj, &"port".to_text(), -1);
+                let port_opt = if port_val >= 0 { Maybe.Some((port_val & 0xFFFF) as UInt16) } else { Maybe.None };
+                out.push(ParentReference {
+                    group: j_str(obj, &"group".to_text()),
+                    kind: j_str(obj, &"kind".to_text()),
+                    namespace: j_opt_str(obj, &"namespace".to_text()),
+                    name: j_str(obj, &"name".to_text()),
+                    section_name: j_opt_str(obj, &"sectionName".to_text()),
+                    port: port_opt,
+                });
+            }
+            i = i + 1;
+        }
+    }
+    out
+}
+
+fn parse_hostnames(spec: &Map<Text, JsonValue>) -> List<Text> {
+    let mut out: List<Text> = List.new();
+    if let Maybe.Some(JsonValue.JsonArray(arr)) = spec.get(&"hostnames".to_text()) {
+        let mut i: Int = 0;
+        while i < arr.len() {
+            if let JsonValue.JsonString(s) = &arr[i] {
+                out.push(s.clone());
+            }
+            i = i + 1;
+        }
+    }
+    out
+}
+
+implement KubeResource for HTTPRoute {
+    fn from_kube_json(value: JsonValue) -> Result<HTTPRoute, KubeError> {
+        let root = match &value {
+            JsonValue.JsonObject(m) => m,
+            _ => return Result.Err(KubeError.BadApiResponse("HTTPRoute must be JSON object".to_text())),
+        };
+        let (name, namespace) = extract_metadata(root);
+        let mut parent_refs: List<ParentReference> = List.new();
+        let mut hostnames: List<Text> = List.new();
+        let mut rules: List<HttpRouteRule> = List.new();
+
+        if let Maybe.Some(JsonValue.JsonObject(spec)) = root.get(&"spec".to_text()) {
+            parent_refs = parse_parent_refs(spec);
+            hostnames = parse_hostnames(spec);
+            if let Maybe.Some(JsonValue.JsonArray(rarr)) = spec.get(&"rules".to_text()) {
+                let mut i: Int = 0;
+                while i < rarr.len() {
+                    if let JsonValue.JsonObject(robj) = &rarr[i] {
+                        let mut matches: List<HttpRouteMatch> = List.new();
+                        if let Maybe.Some(JsonValue.JsonArray(marr)) = robj.get(&"matches".to_text()) {
+                            let mut m: Int = 0;
+                            while m < marr.len() {
+                                if let JsonValue.JsonObject(mobj) = &marr[m] {
+                                    let mut path_opt: Maybe<HttpPathMatch> = Maybe.None;
+                                    if let Maybe.Some(JsonValue.JsonObject(pobj)) = mobj.get(&"path".to_text()) {
+                                        let pt_str = j_str(pobj, &"type".to_text());
+                                        let pt = if pt_str == "Exact" {
+                                            PathMatchType.Exact
+                                        } else if pt_str == "RegularExpression" {
+                                            PathMatchType.RegularExpression
+                                        } else {
+                                            PathMatchType.PathPrefix
+                                        };
+                                        path_opt = Maybe.Some(HttpPathMatch {
+                                            type_: pt,
+                                            value: j_str(pobj, &"value".to_text()),
+                                        });
+                                    }
+                                    matches.push(HttpRouteMatch {
+                                        path: path_opt,
+                                        headers: List.new(),
+                                        query_params: List.new(),
+                                        method: j_opt_str(mobj, &"method".to_text()),
+                                    });
+                                }
+                                m = m + 1;
+                            }
+                        }
+                        let mut backends: List<HttpBackendRef> = List.new();
+                        if let Maybe.Some(JsonValue.JsonArray(barr)) = robj.get(&"backendRefs".to_text()) {
+                            let mut b: Int = 0;
+                            while b < barr.len() {
+                                if let JsonValue.JsonObject(bobj) = &barr[b] {
+                                    let pv = j_int(bobj, &"port".to_text(), -1);
+                                    let popt = if pv >= 0 { Maybe.Some((pv & 0xFFFF) as UInt16) } else { Maybe.None };
+                                    backends.push(HttpBackendRef {
+                                        group: j_str(bobj, &"group".to_text()),
+                                        kind: j_str(bobj, &"kind".to_text()),
+                                        name: j_str(bobj, &"name".to_text()),
+                                        namespace: j_opt_str(bobj, &"namespace".to_text()),
+                                        port: popt,
+                                        weight: j_int(bobj, &"weight".to_text(), 1) as UInt32,
+                                        filters: List.new(),
+                                    });
+                                }
+                                b = b + 1;
+                            }
+                        }
+                        rules.push(HttpRouteRule {
+                            name: j_opt_str(robj, &"name".to_text()),
+                            matches: matches,
+                            filters: List.new(),
+                            backend_refs: backends,
+                            timeouts: Maybe.None,
+                            session_persistence: Maybe.None,
+                        });
+                    }
+                    i = i + 1;
+                }
+            }
+        }
+
+        Result.Ok(HTTPRoute {
+            name: name,
+            namespace: namespace,
+            parent_refs: parent_refs,
+            hostnames: hostnames,
+            rules: rules,
+        })
+    }
+
+    fn to_kube_json(&self) -> JsonValue {
+        let mut meta: Map<Text, JsonValue> = Map.new();
+        meta.insert("name".to_text(), JsonValue.JsonString(self.name.clone()));
+        if !self.namespace.is_empty() {
+            meta.insert("namespace".to_text(), JsonValue.JsonString(self.namespace.clone()));
+        }
+        let mut hosts: List<JsonValue> = List.new();
+        let mut i: Int = 0;
+        while i < self.hostnames.len() {
+            hosts.push(JsonValue.JsonString(self.hostnames[i].clone()));
+            i = i + 1;
+        }
+        let mut spec: Map<Text, JsonValue> = Map.new();
+        spec.insert("hostnames".to_text(), JsonValue.JsonArray(hosts));
+        let mut root: Map<Text, JsonValue> = Map.new();
+        root.insert("apiVersion".to_text(), JsonValue.JsonString("gateway.networking.k8s.io/v1".to_text()));
+        root.insert("kind".to_text(), JsonValue.JsonString("HTTPRoute".to_text()));
+        root.insert("metadata".to_text(), JsonValue.JsonObject(meta));
+        root.insert("spec".to_text(), JsonValue.JsonObject(spec));
+        JsonValue.JsonObject(root)
+    }
+}
+
+implement KubeResource for TLSRoute {
+    fn from_kube_json(value: JsonValue) -> Result<TLSRoute, KubeError> {
+        let root = match &value {
+            JsonValue.JsonObject(m) => m,
+            _ => return Result.Err(KubeError.BadApiResponse("TLSRoute must be JSON object".to_text())),
+        };
+        let (name, namespace) = extract_metadata(root);
+        let mut parent_refs: List<ParentReference> = List.new();
+        let mut hostnames: List<Text> = List.new();
+        let mut rules: List<TlsRouteRule> = List.new();
+
+        if let Maybe.Some(JsonValue.JsonObject(spec)) = root.get(&"spec".to_text()) {
+            parent_refs = parse_parent_refs(spec);
+            hostnames = parse_hostnames(spec);
+            if let Maybe.Some(JsonValue.JsonArray(rarr)) = spec.get(&"rules".to_text()) {
+                let mut i: Int = 0;
+                while i < rarr.len() {
+                    if let JsonValue.JsonObject(robj) = &rarr[i] {
+                        let mut backends: List<TlsBackendRef> = List.new();
+                        if let Maybe.Some(JsonValue.JsonArray(barr)) = robj.get(&"backendRefs".to_text()) {
+                            let mut b: Int = 0;
+                            while b < barr.len() {
+                                if let JsonValue.JsonObject(bobj) = &barr[b] {
+                                    let pv = j_int(bobj, &"port".to_text(), -1);
+                                    let popt = if pv >= 0 { Maybe.Some((pv & 0xFFFF) as UInt16) } else { Maybe.None };
+                                    backends.push(TlsBackendRef {
+                                        group: j_str(bobj, &"group".to_text()),
+                                        kind: j_str(bobj, &"kind".to_text()),
+                                        name: j_str(bobj, &"name".to_text()),
+                                        namespace: j_opt_str(bobj, &"namespace".to_text()),
+                                        port: popt,
+                                        weight: j_int(bobj, &"weight".to_text(), 1) as UInt32,
+                                    });
+                                }
+                                b = b + 1;
+                            }
+                        }
+                        rules.push(TlsRouteRule {
+                            name: j_opt_str(robj, &"name".to_text()),
+                            backend_refs: backends,
+                        });
+                    }
+                    i = i + 1;
+                }
+            }
+        }
+
+        Result.Ok(TLSRoute {
+            name: name,
+            namespace: namespace,
+            parent_refs: parent_refs,
+            hostnames: hostnames,
+            rules: rules,
+        })
+    }
+
+    fn to_kube_json(&self) -> JsonValue {
+        let mut meta: Map<Text, JsonValue> = Map.new();
+        meta.insert("name".to_text(), JsonValue.JsonString(self.name.clone()));
+        if !self.namespace.is_empty() {
+            meta.insert("namespace".to_text(), JsonValue.JsonString(self.namespace.clone()));
+        }
+        let mut root: Map<Text, JsonValue> = Map.new();
+        root.insert("apiVersion".to_text(), JsonValue.JsonString("gateway.networking.k8s.io/v1alpha2".to_text()));
+        root.insert("kind".to_text(), JsonValue.JsonString("TLSRoute".to_text()));
+        root.insert("metadata".to_text(), JsonValue.JsonObject(meta));
+        JsonValue.JsonObject(root)
+    }
+}
+
+// =============================================================================
+// ListOptions + watch events + Patch
 // =============================================================================
 
 public type ListOptions is {
@@ -154,7 +621,7 @@ public type WatchEvent<T> is
     | Deleted(T)
     /// Bookmark — signals the watch is up to date; resource_version
     /// can be persisted for resumption.
-    | Bookmark { resource_version: Text }
+    | Bookmark { public resource_version: Text }
     /// Resource version we requested was too old; caller must re-list.
     | Expired(Text)
     /// Internal stream error, usually network.
@@ -165,61 +632,376 @@ public type Patch is
     | StrategicMerge(Text)      // application/strategic-merge-patch+json
     | JsonMerge(Text)           // application/merge-patch+json
     | JsonPatch(Text)           // application/json-patch+json
-    | Apply { field_manager: Text, body: Text };  // application/apply-patch+yaml
+    | Apply { public field_manager: Text, public body: Text };  // application/apply-patch+yaml
+
+// =============================================================================
+// Internal HTTP & URL helpers
+// =============================================================================
+
+fn url_encode_component(s: &Text) -> Text {
+    let hex_chars: [Byte; 16] = [
+        b'0', b'1', b'2', b'3', b'4', b'5', b'6', b'7',
+        b'8', b'9', b'A', b'B', b'C', b'D', b'E', b'F',
+    ];
+    let bytes = s.as_bytes();
+    let mut out: List<Byte> = List.with_capacity(bytes.len() * 2);
+    let mut i: Int = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let unreserved = (b >= b'A' && b <= b'Z')
+            || (b >= b'a' && b <= b'z')
+            || (b >= b'0' && b <= b'9')
+            || b == b'-' || b == b'_' || b == b'.' || b == b'~';
+        if unreserved {
+            out.push(b);
+        } else {
+            out.push(b'%');
+            out.push(hex_chars[((b as Int) >> 4) & 0x0F]);
+            out.push(hex_chars[(b as Int) & 0x0F]);
+        }
+        i = i + 1;
+    }
+    Text.from_utf8(out.as_slice()).unwrap_or(s.clone())
+}
+
+fn trim_trailing_slash(s: &Text) -> Text {
+    let mut end = s.len();
+    let bytes = s.as_bytes();
+    while end > 0 && bytes[end - 1] == b'/' {
+        end = end - 1;
+    }
+    s.slice(0, end)
+}
+
+fn build_resource_path(
+    api_version: &Text,
+    resource: &Text,
+    namespace: Maybe<&Text>,
+    name: Maybe<&Text>,
+) -> Text {
+    let prefix = if *api_version == "v1" {
+        "/api/v1".to_text()
+    } else {
+        f"/apis/{api_version}"
+    };
+    let mut path = match namespace {
+        Maybe.Some(ns) if !ns.is_empty() => f"{prefix}/namespaces/{ns}/{resource}",
+        _ => f"{prefix}/{resource}",
+    };
+    if let Maybe.Some(n) = name {
+        if !n.is_empty() {
+            path = f"{path}/{n}";
+        }
+    }
+    path
+}
+
+fn build_list_query(options: &ListOptions, watch: Bool) -> Text {
+    let mut parts: List<Text> = List.new();
+    if watch {
+        parts.push("watch=true".to_text());
+        parts.push("allowWatchBookmarks=true".to_text());
+    }
+    if let Maybe.Some(ref ls) = options.label_selector {
+        parts.push(f"labelSelector={url_encode_component(ls)}");
+    }
+    if let Maybe.Some(ref fs) = options.field_selector {
+        parts.push(f"fieldSelector={url_encode_component(fs)}");
+    }
+    if let Maybe.Some(ref rv) = options.resource_version {
+        parts.push(f"resourceVersion={url_encode_component(rv)}");
+    }
+    if let Maybe.Some(lim) = options.limit {
+        parts.push(f"limit={lim}");
+    }
+    if let Maybe.Some(ref cont) = options.continue_token {
+        parts.push(f"continue={url_encode_component(cont)}");
+    }
+    if let Maybe.Some(t) = options.timeout {
+        let secs = t.as_secs();
+        if secs > 0 {
+            parts.push(f"timeoutSeconds={secs}");
+        }
+    }
+    if parts.is_empty() {
+        return "".to_text();
+    }
+    let mut q: Text = "?".to_text();
+    let mut i: Int = 0;
+    while i < parts.len() {
+        if i > 0 {
+            q.push('&');
+        }
+        q.push_str(&parts[i]);
+        i = i + 1;
+    }
+    q
+}
+
+fn parse_retry_after_secs(resp: &Response) -> Duration {
+    match resp.headers().get(&"retry-after") {
+        Maybe.Some(val) => {
+            let bytes = val.as_bytes();
+            let mut acc: Int = 0;
+            let mut i: Int = 0;
+            while i < bytes.len() {
+                if bytes[i] >= b'0' && bytes[i] <= b'9' {
+                    acc = acc * 10 + ((bytes[i] - b'0') as Int);
+                }
+                i = i + 1;
+            }
+            Duration.from_secs(if acc > 0 { acc } else { 1 })
+        },
+        Maybe.None => Duration.from_secs(1),
+    }
+}
+
+fn extract_k8s_status_message(body_str: &Text) -> Text {
+    if let Result.Ok(JsonValue.JsonObject(obj)) = json_parse(body_str) {
+        let msg = j_str(&obj, &"message".to_text());
+        if !msg.is_empty() {
+            return msg;
+        }
+    }
+    body_str.clone()
+}
+
+fn map_http_response_error(resp: &Response) -> KubeError {
+    let code = resp.status_code().code();
+    let body_str = resp.body_text();
+    let msg = extract_k8s_status_message(&body_str);
+    if code == 401 {
+        KubeError.Unauthorized(msg)
+    } else if code == 403 {
+        KubeError.Forbidden(msg)
+    } else if code == 404 {
+        KubeError.NotFound(msg)
+    } else if code == 409 {
+        KubeError.Conflict(msg)
+    } else if code == 429 {
+        KubeError.RateLimited { retry_after: parse_retry_after_secs(resp) }
+    } else if code == 408 || code == 504 {
+        KubeError.RequestTimeout
+    } else if code == 400 || code == 422 {
+        KubeError.InvalidResource(msg)
+    } else {
+        KubeError.ServerError { status: code, message: msg }
+    }
+}
+
+fn map_http_err(e: HttpError) -> KubeError {
+    match e {
+        HttpError.Timeout => KubeError.RequestTimeout,
+        other => KubeError.BadApiResponse(f"HTTP transport error: {other}"),
+    }
+}
 
 // =============================================================================
 // KubeClient — the top-level handle
 // =============================================================================
 
+type KubeState is {
+    server_base: Text,
+    bearer_token: Maybe<Text>,
+    tls_config: TlsConfig,
+    http: Http1Client,
+    closed: Bool,
+};
+
 public type KubeClient is {
-    handle: UInt64,
+    state: Shared<Mutex<KubeState>>,
     namespace: Maybe<Text>,
 }
 
 implement KubeClient {
     pub async fn connect(config: KubeConfig) -> Result<KubeClient, KubeError> {
-        @intrinsic("verum.k8s.connect", &config).await
+        let server_base = trim_trailing_slash(&config.cluster.server);
+        if server_base.is_empty() {
+            return Result.Err(KubeError.InvalidResource("empty Kubernetes server URL".to_text()));
+        }
+
+        let mut tls_cfg = TlsConfig.client().with_alpn(["http/1.1".to_text()]);
+        if config.cluster.insecure_skip_verify {
+            tls_cfg = tls_cfg.with_verify_mode(CertVerifyMode.None);
+        } else if let Maybe.Some(ref ca_pem) = config.cluster.ca_bundle_pem {
+            let roots = match Certificate.from_pem_chain(ca_pem) {
+                Result.Ok(cs) => cs,
+                Result.Err(e) => return Result.Err(KubeError.InvalidResource(f"invalid CA PEM: {e}")),
+            };
+            tls_cfg = tls_cfg.with_system_certs(false).with_root_certs(roots);
+        }
+
+        let mut bearer_token: Maybe<Text> = Maybe.None;
+        match &config.auth {
+            AuthInfo.Token(tok) => {
+                bearer_token = Maybe.Some(tok.clone());
+            },
+            AuthInfo.ClientCertificate { cert_pem, key_pem } => {
+                let cert = match Certificate.from_pem(cert_pem) {
+                    Result.Ok(c) => c,
+                    Result.Err(e) => return Result.Err(KubeError.Unauthorized(f"invalid client cert: {e}")),
+                };
+                let key = match PrivateKey.from_pem(key_pem) {
+                    Result.Ok(k) => k,
+                    Result.Err(e) => return Result.Err(KubeError.Unauthorized(f"invalid client key: {e}")),
+                };
+                tls_cfg = tls_cfg.with_identity(cert, key);
+            },
+            AuthInfo.InCluster => {
+                let tok = match read_to_string(&IN_CLUSTER_TOKEN_FILE.to_text()) {
+                    Result.Ok(s) => s.trim().to_text(),
+                    Result.Err(e) => return Result.Err(KubeError.Unauthorized(f"in-cluster token read: {e}")),
+                };
+                bearer_token = Maybe.Some(tok);
+                if !config.cluster.insecure_skip_verify && config.cluster.ca_bundle_pem.is_none() {
+                    if let Result.Ok(ca_pem) = read_to_string(&IN_CLUSTER_CA_FILE.to_text()) {
+                        if let Result.Ok(roots) = Certificate.from_pem_chain(&ca_pem) {
+                            tls_cfg = tls_cfg.with_system_certs(false).with_root_certs(roots);
+                        }
+                    }
+                }
+            },
+            AuthInfo.ExecPlugin { command, args: _, env_json: _ } => {
+                return Result.Err(KubeError.Unauthorized(
+                    f"exec auth plugin '{command}' requires external token exchange",
+                ));
+            },
+        }
+
+        let http = Http1Client.with_config(ClientConfig.new().with_max_redirects(0))
+            .with_tls_config(tls_cfg.clone());
+        let ns: Maybe<Text> = config.namespace.clone();
+        Result.Ok(KubeClient {
+            state: Shared.new(Mutex.new(KubeState {
+                server_base: server_base,
+                bearer_token: bearer_token,
+                tls_config: tls_cfg,
+                http: http,
+                closed: false,
+            })),
+            namespace: ns,
+        })
     }
 
     public fn namespace(&self) -> &Maybe<Text> { &self.namespace }
 
+    fn build_request_env(&self) -> Result<(Text, Maybe<Text>, Http1Client), KubeError> {
+        let guard = self.state.lock_recover();
+        if guard.closed {
+            return Result.Err(KubeError.Cancelled);
+        }
+        let http = Http1Client.with_config(ClientConfig.new().with_max_redirects(0))
+            .with_tls_config(guard.tls_config.clone());
+        Result.Ok((guard.server_base.clone(), guard.bearer_token.clone(), http))
+    }
+
     /// Resource-generic list. `resource` is the plural form
     /// ("gateways", "pods"). `api_version` is "v1" or "apps/v1".
     /// `namespace` Maybe.None for cluster-scoped resources.
-    pub async fn list<T>(
+    pub async fn list<T: KubeResource>(
         &self,
         api_version: &Text,
         resource: &Text,
         namespace: Maybe<&Text>,
         options: &ListOptions,
     ) -> Result<List<T>, KubeError> {
-        @intrinsic("verum.k8s.list", self.handle,
-            api_version, resource, namespace, options).await
+        let (base, bearer, http) = self.build_request_env()?;
+        let path = build_resource_path(api_version, resource, namespace, Maybe.None);
+        let query = build_list_query(options, false);
+        let url: Text = f"{base}{path}{query}";
+
+        let mut req = Request.get(url)
+            .header(&"Accept".to_text(), &"application/json".to_text());
+        if let Maybe.Some(tok) = bearer {
+            let auth_val: Text = f"Bearer {tok}";
+            req = req.header(&"Authorization".to_text(), &auth_val);
+        }
+
+        let resp = http.send(req).await.map_err(map_http_err)?;
+        let code = resp.status_code().code();
+        if code < 200 || code >= 300 {
+            return Result.Err(map_http_response_error(&resp));
+        }
+        let body_text = resp.body_text();
+        let doc = json_parse(&body_text)
+            .map_err(|e| KubeError.BadApiResponse(f"invalid JSON list response: {e}"))?;
+        let root = match &doc {
+            JsonValue.JsonObject(m) => m,
+            _ => return Result.Err(KubeError.BadApiResponse("list response is not a JSON object".to_text())),
+        };
+        let mut out: List<T> = List.new();
+        if let Maybe.Some(JsonValue.JsonArray(items)) = root.get(&"items".to_text()) {
+            let mut i: Int = 0;
+            while i < items.len() {
+                out.push(T.from_kube_json(items[i].clone())?);
+                i = i + 1;
+            }
+        }
+        Result.Ok(out)
     }
 
-    pub async fn get<T>(
+    pub async fn get<T: KubeResource>(
         &self,
         api_version: &Text,
         resource: &Text,
         namespace: Maybe<&Text>,
         name: &Text,
     ) -> Result<T, KubeError> {
-        @intrinsic("verum.k8s.get", self.handle,
-            api_version, resource, namespace, name).await
+        let (base, bearer, http) = self.build_request_env()?;
+        let path = build_resource_path(api_version, resource, namespace, Maybe.Some(name));
+        let url: Text = f"{base}{path}";
+
+        let mut req = Request.get(url)
+            .header(&"Accept".to_text(), &"application/json".to_text());
+        if let Maybe.Some(tok) = bearer {
+            let auth_val: Text = f"Bearer {tok}";
+            req = req.header(&"Authorization".to_text(), &auth_val);
+        }
+
+        let resp = http.send(req).await.map_err(map_http_err)?;
+        let code = resp.status_code().code();
+        if code < 200 || code >= 300 {
+            return Result.Err(map_http_response_error(&resp));
+        }
+        let body_text = resp.body_text();
+        let doc = json_parse(&body_text)
+            .map_err(|e| KubeError.BadApiResponse(f"invalid JSON object: {e}"))?;
+        T.from_kube_json(doc)
     }
 
-    pub async fn create<T>(
+    pub async fn create<T: KubeResource>(
         &self,
         api_version: &Text,
         resource: &Text,
         namespace: Maybe<&Text>,
         body: &T,
     ) -> Result<T, KubeError> {
-        @intrinsic("verum.k8s.create", self.handle,
-            api_version, resource, namespace, body).await
+        let (base, bearer, http) = self.build_request_env()?;
+        let path = build_resource_path(api_version, resource, namespace, Maybe.None);
+        let url: Text = f"{base}{path}";
+        let json_body = json_stringify(&body.to_kube_json());
+
+        let mut req = Request.post(url)
+            .header(&"Accept".to_text(), &"application/json".to_text())
+            .header(&"Content-Type".to_text(), &"application/json".to_text())
+            .body_text(json_body);
+        if let Maybe.Some(tok) = bearer {
+            let auth_val: Text = f"Bearer {tok}";
+            req = req.header(&"Authorization".to_text(), &auth_val);
+        }
+
+        let resp = http.send(req).await.map_err(map_http_err)?;
+        let code = resp.status_code().code();
+        if code < 200 || code >= 300 {
+            return Result.Err(map_http_response_error(&resp));
+        }
+        let body_text = resp.body_text();
+        let doc = json_parse(&body_text)
+            .map_err(|e| KubeError.BadApiResponse(f"invalid JSON create response: {e}"))?;
+        T.from_kube_json(doc)
     }
 
-    pub async fn patch<T>(
+    pub async fn patch<T: KubeResource>(
         &self,
         api_version: &Text,
         resource: &Text,
@@ -227,8 +1009,49 @@ implement KubeClient {
         name: &Text,
         patch: &Patch,
     ) -> Result<T, KubeError> {
-        @intrinsic("verum.k8s.patch", self.handle,
-            api_version, resource, namespace, name, patch).await
+        let (base, bearer, http) = self.build_request_env()?;
+        let path = build_resource_path(api_version, resource, namespace, Maybe.Some(name));
+        let mut content_type: Text = "application/merge-patch+json".to_text();
+        let mut query: Text = "".to_text();
+        let mut payload: Text = "".to_text();
+        match patch {
+            Patch.StrategicMerge(s) => {
+                content_type = "application/strategic-merge-patch+json".to_text();
+                payload = s.clone();
+            },
+            Patch.JsonMerge(s) => {
+                content_type = "application/merge-patch+json".to_text();
+                payload = s.clone();
+            },
+            Patch.JsonPatch(s) => {
+                content_type = "application/json-patch+json".to_text();
+                payload = s.clone();
+            },
+            Patch.Apply { field_manager, body } => {
+                content_type = "application/apply-patch+yaml".to_text();
+                query = f"?fieldManager={url_encode_component(field_manager)}&force=true";
+                payload = body.clone();
+            },
+        }
+        let url: Text = f"{base}{path}{query}";
+        let mut req = Request.new(Method.Patch, url)
+            .header(&"Accept".to_text(), &"application/json".to_text())
+            .header(&"Content-Type".to_text(), &content_type)
+            .body_text(payload);
+        if let Maybe.Some(tok) = bearer {
+            let auth_val: Text = f"Bearer {tok}";
+            req = req.header(&"Authorization".to_text(), &auth_val);
+        }
+
+        let resp = http.send(req).await.map_err(map_http_err)?;
+        let code = resp.status_code().code();
+        if code < 200 || code >= 300 {
+            return Result.Err(map_http_response_error(&resp));
+        }
+        let body_text = resp.body_text();
+        let doc = json_parse(&body_text)
+            .map_err(|e| KubeError.BadApiResponse(f"invalid JSON patch response: {e}"))?;
+        T.from_kube_json(doc)
     }
 
     pub async fn delete(
@@ -238,12 +1061,27 @@ implement KubeClient {
         namespace: Maybe<&Text>,
         name: &Text,
     ) -> Result<(), KubeError> {
-        @intrinsic("verum.k8s.delete", self.handle,
-            api_version, resource, namespace, name).await
+        let (base, bearer, http) = self.build_request_env()?;
+        let path = build_resource_path(api_version, resource, namespace, Maybe.Some(name));
+        let url: Text = f"{base}{path}";
+
+        let mut req = Request.delete(url)
+            .header(&"Accept".to_text(), &"application/json".to_text());
+        if let Maybe.Some(tok) = bearer {
+            let auth_val: Text = f"Bearer {tok}";
+            req = req.header(&"Authorization".to_text(), &auth_val);
+        }
+
+        let resp = http.send(req).await.map_err(map_http_err)?;
+        let code = resp.status_code().code();
+        if code < 200 || code >= 300 {
+            return Result.Err(map_http_response_error(&resp));
+        }
+        Result.Ok(())
     }
 
     /// Watch stream. Token honoured for cancellation.
-    public fn watch<T>(
+    public fn watch<T: KubeResource>(
         &self,
         api_version: &Text,
         resource: &Text,
@@ -251,35 +1089,520 @@ implement KubeClient {
         options: &ListOptions,
         token: &CancellationToken,
     ) -> WatchStream<T> {
-        @intrinsic("verum.k8s.watch", self.handle,
-            api_version, resource, namespace, options, token)
+        let guard = self.state.lock_recover();
+        let path = build_resource_path(api_version, resource, namespace, Maybe.None);
+        let query = build_list_query(options, true);
+        let full_path: Text = f"{path}{query}";
+        WatchStream {
+            server_base: guard.server_base.clone(),
+            request_target: full_path,
+            bearer_token: guard.bearer_token.clone(),
+            tls_config: guard.tls_config.clone(),
+            token: token.clone(),
+            inner: Shared.new(Mutex.new(WatchConnState {
+                transport: Maybe.None,
+                raw_buf: List.new(),
+                line_buf: List.new(),
+                chunked: false,
+                chunk_remaining: 0,
+                chunk_expect_crlf: false,
+                eof: false,
+                finished: false,
+            })),
+        }
     }
 
     pub async fn close(&self) -> Result<(), KubeError> {
-        @intrinsic("verum.k8s.close", self.handle).await
+        let mut guard = self.state.lock_recover();
+        guard.closed = true;
+        Result.Ok(())
     }
 }
 
 // =============================================================================
-// WatchStream — AsyncIterator<WatchEvent<T>>
+// WatchStream — Streaming NDJSON over HTTP/1.1 (raw or chunked) + TCP / TLS 1.3
 // =============================================================================
+
+type WatchTransport is
+    | Plain(TcpStream)
+    | Tls(TlsStream);
+
+implement WatchTransport {
+    async fn write_all(&mut self, data: &[Byte]) -> Result<(), KubeError> {
+        match self {
+            WatchTransport.Plain(tcp) => {
+                let mut off: Int = 0;
+                while off < data.len() {
+                    match tcp.write(&data[off..data.len()]) {
+                        Result.Ok(n) => {
+                            if n <= 0 {
+                                return Result.Err(KubeError.BadApiResponse("watch socket closed on write".to_text()));
+                            }
+                            off = off + n;
+                        },
+                        Result.Err(e) => return Result.Err(KubeError.BadApiResponse(f"watch write: {e}")),
+                    }
+                }
+                Result.Ok(())
+            },
+            WatchTransport.Tls(tls) => {
+                match tls.write_all(data).await {
+                    Result.Ok(()) => Result.Ok(()),
+                    Result.Err(e) => Result.Err(KubeError.BadApiResponse(f"watch TLS write: {e}")),
+                }
+            },
+        }
+    }
+
+    fn read_some(&mut self, buf: &mut [Byte]) -> Result<Int, KubeError> {
+        match self {
+            WatchTransport.Plain(tcp) => {
+                match tcp.read(buf) {
+                    Result.Ok(n) => Result.Ok(n),
+                    Result.Err(e) => Result.Err(KubeError.BadApiResponse(f"watch read: {e}")),
+                }
+            },
+            WatchTransport.Tls(tls) => {
+                match tls.read_into(buf) {
+                    Result.Ok(n) => Result.Ok(n),
+                    Result.Err(e) => Result.Err(KubeError.BadApiResponse(f"watch TLS read: {e}")),
+                }
+            },
+        }
+    }
+
+    async fn close_conn(&mut self) {
+        match self {
+            WatchTransport.Plain(tcp) => { let _ = tcp.shutdown(Shutdown.Both); },
+            WatchTransport.Tls(tls) => { let _ = tls.shutdown().await; },
+        }
+    }
+}
+
+type WatchConnState is {
+    transport: Maybe<WatchTransport>,
+    raw_buf: List<Byte>,
+    line_buf: List<Byte>,
+    chunked: Bool,
+    chunk_remaining: Int,
+    chunk_expect_crlf: Bool,
+    eof: Bool,
+    finished: Bool,
+};
 
 public type WatchStream<T> is {
-    handle: UInt64,
+    server_base: Text,
+    request_target: Text,
+    bearer_token: Maybe<Text>,
+    tls_config: TlsConfig,
+    token: CancellationToken,
+    inner: Shared<Mutex<WatchConnState>>,
 }
 
-implement<T> Stream for WatchStream<T> {
-    type Item = WatchEvent<T>;
+fn find_subslice(hay: &[Byte], needle: &[Byte]) -> Maybe<Int> {
+    if needle.len() == 0 || hay.len() < needle.len() {
+        return Maybe.None;
+    }
+    let limit = hay.len() - needle.len();
+    let mut i: Int = 0;
+    while i <= limit {
+        let mut ok = true;
+        let mut j: Int = 0;
+        while j < needle.len() {
+            if hay[i + j] != needle[j] {
+                ok = false;
+                break;
+            }
+            j = j + 1;
+        }
+        if ok {
+            return Maybe.Some(i);
+        }
+        i = i + 1;
+    }
+    Maybe.None
+}
 
-    fn poll_next(&mut self, cx: &mut Context) -> Poll<Maybe<Self.Item>> {
-        @intrinsic("verum.k8s.watch_poll", self.handle, cx)
+fn parse_hex_size(line: &[Byte]) -> Result<Int, KubeError> {
+    let mut val: Int = 0;
+    let mut saw = false;
+    let mut i: Int = 0;
+    while i < line.len() {
+        let b = line[i];
+        if b == b';' || b == b' ' || b == b'\r' {
+            break;
+        }
+        let d = if b >= b'0' && b <= b'9' {
+            (b - b'0') as Int
+        } else if b >= b'a' && b <= b'f' {
+            (b - b'a') as Int + 10
+        } else if b >= b'A' && b <= b'F' {
+            (b - b'A') as Int + 10
+        } else {
+            return Result.Err(KubeError.BadApiResponse("invalid chunked transfer hex size".to_text()));
+        };
+        val = (val << 4) | d;
+        saw = true;
+        i = i + 1;
+    }
+    if !saw {
+        return Result.Err(KubeError.BadApiResponse("empty chunked transfer size".to_text()));
+    }
+    Result.Ok(val)
+}
+
+fn drain_prefix(buf: &mut List<Byte>, count: Int) {
+    if count <= 0 {
+        return;
+    }
+    if count >= buf.len() {
+        buf.clear();
+        return;
+    }
+    let rem = buf.len() - count;
+    let mut next: List<Byte> = List.with_capacity(rem);
+    next.extend_from_slice(&buf.as_slice()[count..buf.len()]);
+    *buf = next;
+}
+
+fn consume_raw_into_lines(st: &mut WatchConnState) -> Result<(), KubeError> {
+    if st.eof {
+        return Result.Ok(());
+    }
+    if !st.chunked {
+        if !st.raw_buf.is_empty() {
+            st.line_buf.extend_from_slice(st.raw_buf.as_slice());
+            st.raw_buf.clear();
+        }
+        return Result.Ok(());
+    }
+    loop {
+        if st.chunk_expect_crlf {
+            if st.raw_buf.len() < 2 {
+                return Result.Ok(());
+            }
+            drain_prefix(&mut st.raw_buf, 2);
+            st.chunk_expect_crlf = false;
+        }
+        if st.chunk_remaining > 0 {
+            if st.raw_buf.is_empty() {
+                return Result.Ok(());
+            }
+            let take = if st.raw_buf.len() < st.chunk_remaining {
+                st.raw_buf.len()
+            } else {
+                st.chunk_remaining
+            };
+            st.line_buf.extend_from_slice(&st.raw_buf.as_slice()[0..take]);
+            drain_prefix(&mut st.raw_buf, take);
+            st.chunk_remaining = st.chunk_remaining - take;
+            if st.chunk_remaining == 0 {
+                st.chunk_expect_crlf = true;
+            }
+        } else {
+            let crlf: [Byte; 2] = [b'\r', b'\n'];
+            match find_subslice(st.raw_buf.as_slice(), &crlf[..]) {
+                Maybe.Some(pos) => {
+                    let sz = parse_hex_size(&st.raw_buf.as_slice()[0..pos])?;
+                    drain_prefix(&mut st.raw_buf, pos + 2);
+                    if sz == 0 {
+                        st.eof = true;
+                        st.raw_buf.clear();
+                        return Result.Ok(());
+                    }
+                    st.chunk_remaining = sz;
+                },
+                Maybe.None => return Result.Ok(()),
+            }
+        }
     }
 }
 
-implement<T> AsyncIterator for WatchStream<T> {
+fn pop_complete_line(line_buf: &mut List<Byte>) -> Maybe<Text> {
+    let mut i: Int = 0;
+    while i < line_buf.len() {
+        if line_buf[i] == b'\n' {
+            let mut end = i;
+            if end > 0 && line_buf[end - 1] == b'\r' {
+                end = end - 1;
+            }
+            let line = Text.from_utf8_lossy(&line_buf.as_slice()[0..end]);
+            drain_prefix(line_buf, i + 1);
+            return Maybe.Some(line);
+        }
+        i = i + 1;
+    }
+    Maybe.None
+}
+
+async fn open_watch_connection(
+    server_base: &Text,
+    request_target: &Text,
+    bearer_token: &Maybe<Text>,
+    tls_config: &TlsConfig,
+    st: &mut WatchConnState,
+) -> Result<(), KubeError> {
+    let parsed = match Url.parse(server_base) {
+        Result.Ok(u) => u,
+        Result.Err(e) => return Result.Err(KubeError.InvalidResource(f"invalid server URL: {e}")),
+    };
+    let is_https = *parsed.scheme() == "https";
+    let host: Text = match parsed.host() {
+        Maybe.Some(h) if !h.is_empty() => h.clone(),
+        _ => return Result.Err(KubeError.InvalidResource("Kubernetes server URL missing host".to_text())),
+    };
+    let port: Int = match parsed.port() {
+        Maybe.Some(p) => p,
+        Maybe.None => if is_https { 443 } else { 80 },
+    };
+    let dial: Text = if host.contains(":") { f"[{host}]:{port}" } else { f"{host}:{port}" };
+    let tcp = match TcpStream.connect((&host, port)) {
+        Result.Ok(s) => s,
+        Result.Err(e) => return Result.Err(KubeError.BadApiResponse(f"watch connect {dial}: {e}")),
+    };
+    let mut tr: WatchTransport = if is_https {
+        let tls = TlsStream.connect(tcp, &host, tls_config).await
+            .map_err(|e| KubeError.Unauthorized(f"watch TLS handshake: {e}"))?;
+        WatchTransport.Tls(tls)
+    } else {
+        WatchTransport.Plain(tcp)
+    };
+
+    let mut req_str: Text = f"GET {request_target} HTTP/1.1\r\nHost: {host}:{port}\r\nAccept: application/json\r\nConnection: close\r\n";
+    if let Maybe.Some(ref tok) = bearer_token {
+        req_str = f"{req_str}Authorization: Bearer {tok}\r\n";
+    }
+    req_str = f"{req_str}\r\n";
+    tr.write_all(req_str.as_bytes()).await?;
+
+    // Read response headers up to \r\n\r\n
+    let sep: [Byte; 4] = [b'\r', b'\n', b'\r', b'\n'];
+    let mut hdr_buf: List<Byte> = List.new();
+    let mut tmp: [Byte; 4096] = [0; 4096];
+    let mut hdr_end: Int = -1;
+    while hdr_end < 0 {
+        let n = tr.read_some(&mut tmp[..])?;
+        if n <= 0 {
+            return Result.Err(KubeError.BadApiResponse("EOF while reading watch HTTP headers".to_text()));
+        }
+        hdr_buf.extend_from_slice(&tmp[0..n]);
+        if let Maybe.Some(pos) = find_subslice(hdr_buf.as_slice(), &sep[..]) {
+            hdr_end = pos;
+        }
+        if hdr_buf.len() > 65536 {
+            return Result.Err(KubeError.BadApiResponse("watch response headers exceed 64 KiB".to_text()));
+        }
+    }
+
+    let hdr_text = Text.from_utf8_lossy(&hdr_buf.as_slice()[0..hdr_end]);
+    let lower_hdr = hdr_text.to_lowercase();
+    if lower_hdr.contains("transfer-encoding: chunked") {
+        st.chunked = true;
+    }
+    // Check HTTP status code (e.g. "HTTP/1.1 200 OK")
+    if !hdr_text.contains(" 200") {
+        tr.close_conn().await;
+        if hdr_text.contains(" 401") {
+            return Result.Err(KubeError.Unauthorized("watch unauthorized".to_text()));
+        } else if hdr_text.contains(" 403") {
+            return Result.Err(KubeError.Forbidden("watch forbidden".to_text()));
+        } else if hdr_text.contains(" 404") {
+            return Result.Err(KubeError.NotFound("watch resource not found".to_text()));
+        }
+        return Result.Err(KubeError.BadApiResponse(f"watch HTTP error: {hdr_text}"));
+    }
+
+    let body_start = hdr_end + 4;
+    if body_start < hdr_buf.len() {
+        st.raw_buf.extend_from_slice(&hdr_buf.as_slice()[body_start..hdr_buf.len()]);
+    }
+    st.transport = Maybe.Some(tr);
+    Result.Ok(())
+}
+
+fn parse_watch_event_line<T: KubeResource>(line: Text) -> WatchEvent<T> {
+    let doc = match json_parse(&line) {
+        Result.Ok(v) => v,
+        Result.Err(e) => return WatchEvent.StreamError(KubeError.BadApiResponse(f"watch JSON: {e}")),
+    };
+    let root = match &doc {
+        JsonValue.JsonObject(m) => m,
+        _ => return WatchEvent.StreamError(KubeError.BadApiResponse("watch event is not JSON object".to_text())),
+    };
+    let ev_type = j_str(root, &"type".to_text());
+    let obj_val = match root.get(&"object".to_text()) {
+        Maybe.Some(v) => v,
+        Maybe.None => return WatchEvent.StreamError(KubeError.BadApiResponse("watch event missing 'object'".to_text())),
+    };
+
+    if ev_type == "BOOKMARK" {
+        let mut rv: Text = "".to_text();
+        if let JsonValue.JsonObject(o) = obj_val {
+            if let Maybe.Some(JsonValue.JsonObject(meta)) = o.get(&"metadata".to_text()) {
+                rv = j_str(meta, &"resourceVersion".to_text());
+            }
+        }
+        return WatchEvent.Bookmark { resource_version: rv };
+    }
+    if ev_type == "ERROR" {
+        let mut code: Int = 500;
+        let mut msg: Text = "watch error".to_text();
+        if let JsonValue.JsonObject(o) = obj_val {
+            code = j_int(o, &"code".to_text(), 500);
+            let m = j_str(o, &"message".to_text());
+            if !m.is_empty() {
+                msg = m;
+            }
+        }
+        if code == 410 {
+            return WatchEvent.Expired(msg);
+        }
+        return WatchEvent.StreamError(KubeError.ServerError { status: code, message: msg });
+    }
+    match T.from_kube_json(obj_val.clone()) {
+        Result.Ok(item) => {
+            if ev_type == "ADDED" {
+                WatchEvent.Added(item)
+            } else if ev_type == "MODIFIED" {
+                WatchEvent.Modified(item)
+            } else if ev_type == "DELETED" {
+                WatchEvent.Deleted(item)
+            } else {
+                WatchEvent.StreamError(KubeError.BadApiResponse(f"unknown watch event type '{ev_type}'"))
+            }
+        },
+        Result.Err(e) => WatchEvent.StreamError(e),
+    }
+}
+
+implement<T: KubeResource> WatchStream<T> {
+    async fn next_event(&mut self) -> Maybe<WatchEvent<T>> {
+        let mut guard = self.inner.lock_recover();
+        if guard.finished {
+            return Maybe.None;
+        }
+        if self.token.is_cancelled() {
+            guard.finished = true;
+            if let Maybe.Some(mut tr) = guard.transport.take() {
+                tr.close_conn().await;
+            }
+            return Maybe.Some(WatchEvent.StreamError(KubeError.Cancelled));
+        }
+
+        if guard.transport.is_none() {
+            if let Result.Err(e) = open_watch_connection(
+                &self.server_base,
+                &self.request_target,
+                &self.bearer_token,
+                &self.tls_config,
+                &mut *guard,
+            ).await {
+                guard.finished = true;
+                return Maybe.Some(WatchEvent.StreamError(e));
+            }
+        }
+
+        let mut tmp: [Byte; 4096] = [0; 4096];
+        loop {
+            if let Result.Err(e) = consume_raw_into_lines(&mut *guard) {
+                guard.finished = true;
+                if let Maybe.Some(mut tr) = guard.transport.take() {
+                    tr.close_conn().await;
+                }
+                return Maybe.Some(WatchEvent.StreamError(e));
+            }
+            while let Maybe.Some(line) = pop_complete_line(&mut guard.line_buf) {
+                let trimmed: Text = line.trim().to_text();
+                if !trimmed.is_empty() {
+                    return Maybe.Some(parse_watch_event_line(trimmed));
+                }
+            }
+            if guard.eof {
+                // Flush any trailing JSON line without final newline.
+                if !guard.line_buf.is_empty() {
+                    let rem: Text = Text.from_utf8_lossy(guard.line_buf.as_slice()).trim().to_text();
+                    guard.line_buf.clear();
+                    if !rem.is_empty() {
+                        return Maybe.Some(parse_watch_event_line(rem));
+                    }
+                }
+                guard.finished = true;
+                if let Maybe.Some(mut tr) = guard.transport.take() {
+                    tr.close_conn().await;
+                }
+                return Maybe.None;
+            }
+            if self.token.is_cancelled() {
+                guard.finished = true;
+                if let Maybe.Some(mut tr) = guard.transport.take() {
+                    tr.close_conn().await;
+                }
+                return Maybe.Some(WatchEvent.StreamError(KubeError.Cancelled));
+            }
+            let mut tr = match guard.transport.take() {
+                Maybe.Some(t) => t,
+                Maybe.None => {
+                    guard.finished = true;
+                    return Maybe.None;
+                },
+            };
+            match tr.read_some(&mut tmp[..]) {
+                Result.Ok(n) => {
+                    guard.transport = Maybe.Some(tr);
+                    if n <= 0 {
+                        guard.eof = true;
+                    } else {
+                        guard.raw_buf.extend_from_slice(&tmp[0..n]);
+                        if guard.line_buf.len() + guard.raw_buf.len() > K8S_WATCH_MAX_LINE_BYTES {
+                            guard.finished = true;
+                            if let Maybe.Some(mut t2) = guard.transport.take() {
+                                t2.close_conn().await;
+                            }
+                            return Maybe.Some(WatchEvent.StreamError(
+                                KubeError.BadApiResponse("watch event exceeds 8 MiB cap".to_text()),
+                            ));
+                        }
+                    }
+                },
+                Result.Err(e) => {
+                    tr.close_conn().await;
+                    guard.finished = true;
+                    return Maybe.Some(WatchEvent.StreamError(e));
+                },
+            }
+        }
+    }
+}
+
+implement<T: KubeResource> Stream for WatchStream<T> {
     type Item = WatchEvent<T>;
 
-    async fn next(&mut self) -> Maybe<Self.Item> {
-        @intrinsic("verum.k8s.watch_next", self.handle).await
+    fn poll_next(&mut self, _cx: &mut Context) -> Poll<Maybe<WatchEvent<T>>> {
+        // Non-blocking drain of already-buffered watch lines; for async I/O use AsyncIterator.next().
+        let mut guard = self.inner.lock_recover();
+        if guard.finished {
+            return Poll.Ready(Maybe.None);
+        }
+        if self.token.is_cancelled() {
+            guard.finished = true;
+            return Poll.Ready(Maybe.Some(WatchEvent.StreamError(KubeError.Cancelled)));
+        }
+        if let Result.Ok(()) = consume_raw_into_lines(&mut *guard) {
+            if let Maybe.Some(line) = pop_complete_line(&mut guard.line_buf) {
+                let trimmed: Text = line.trim().to_text();
+                if !trimmed.is_empty() {
+                    return Poll.Ready(Maybe.Some(parse_watch_event_line(trimmed)));
+                }
+            }
+        }
+        Poll.Pending
+    }
+}
+
+implement<T: KubeResource> AsyncIterator for WatchStream<T> {
+    type Item = WatchEvent<T>;
+
+    async fn next(&mut self) -> Maybe<WatchEvent<T>> {
+        self.next_event().await
     }
 }

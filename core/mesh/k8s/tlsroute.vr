@@ -14,23 +14,23 @@ module core.mesh.k8s.tlsroute;
 mount core.mesh.k8s.httproute.{ParentReference};
 
 public type TLSRoute is {
-    name: Text,
-    namespace: Text,
-    parent_refs: List<ParentReference>,
-    hostnames: List<Text>,           // SNI match
-    rules: List<TlsRouteRule>,
+    public name: Text,
+    public namespace: Text,
+    public parent_refs: List<ParentReference>,
+    public hostnames: List<Text>,           // SNI match
+    public rules: List<TlsRouteRule>,
 }
 
 public type TlsRouteRule is {
-    name: Maybe<Text>,
-    backend_refs: List<TlsBackendRef>,
+    public name: Maybe<Text>,
+    public backend_refs: List<TlsBackendRef>,
 }
 
 public type TlsBackendRef is {
-    group: Text,
-    kind: Text,
-    name: Text,
-    namespace: Maybe<Text>,
-    port: Maybe<UInt16>,
-    weight: UInt32,
+    public group: Text,
+    public kind: Text,
+    public name: Text,
+    public namespace: Maybe<Text>,
+    public port: Maybe<UInt16>,
+    public weight: UInt32,
 }

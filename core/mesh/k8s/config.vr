@@ -1,5 +1,5 @@
 // =============================================================================
-// mesh/k8s/config.vr — kubeconfig + in-cluster auth resolution
+// mesh/k8s/config.vr — kubeconfig + in-cluster auth resolution (pure Verum)
 // =============================================================================
 
 @arch_module(
@@ -9,6 +9,16 @@
 )
 module core.mesh.k8s.config;
 
+mount core.base.env.{var_opt};
+mount core.collections.list.{List};
+mount core.collections.map.{Map};
+mount core.encoding.base64.{decode as b64_decode};
+mount core.encoding.json.{JsonValue, parse as json_parse};
+mount core.io.file.{read_to_string};
+
+const IN_CLUSTER_TOKEN_PATH: &'static Text = "/var/run/secrets/kubernetes.io/serviceaccount/token";
+const IN_CLUSTER_CA_PATH: &'static Text = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt";
+const IN_CLUSTER_NS_PATH: &'static Text = "/var/run/secrets/kubernetes.io/serviceaccount/namespace";
 
 public type KubeConfigError is
     | NotFound(Text)
@@ -61,9 +71,9 @@ implement Eq for KubeConfigError {}
 // =============================================================================
 
 public type ClusterEndpoint is {
-    server: Text,                            // https://<addr>:6443
-    ca_bundle_pem: Maybe<Text>,
-    insecure_skip_verify: Bool,
+    public server: Text,                            // https://<addr>:6443
+    public ca_bundle_pem: Maybe<Text>,
+    public insecure_skip_verify: Bool,
 }
 
 // =============================================================================
@@ -74,9 +84,9 @@ public type AuthInfo is
     /// Bearer token (service-account / static).
     | Token(Text)
     /// Client-cert + private key pair.
-    | ClientCertificate { cert_pem: Text, key_pem: Text }
+    | ClientCertificate { public cert_pem: Text, public key_pem: Text }
     /// Exec plugin (kubectl-style).
-    | ExecPlugin { command: Text, args: List<Text>, env_json: Text }
+    | ExecPlugin { public command: Text, public args: List<Text>, public env_json: Text }
     /// In-cluster — read /var/run/secrets/kubernetes.io/serviceaccount.
     | InCluster;
 
@@ -85,9 +95,9 @@ public type AuthInfo is
 // =============================================================================
 
 public type KubeConfig is {
-    cluster: ClusterEndpoint,
-    auth: AuthInfo,
-    namespace: Maybe<Text>,
+    public cluster: ClusterEndpoint,
+    public auth: AuthInfo,
+    public namespace: Maybe<Text>,
 }
 
 implement KubeConfig {
@@ -96,14 +106,41 @@ implement KubeConfig {
     ///  2. ~/.kube/config
     ///  3. /var/run/secrets/kubernetes.io/serviceaccount (in-cluster)
     pub async fn load_default() -> Result<KubeConfig, KubeConfigError> {
-        @intrinsic("verum.k8s.load_default_kubeconfig").await
+        if let Maybe.Some(env_paths) = var_opt(&"KUBECONFIG".to_text()) {
+            let paths = split_kubeconfig_paths(&env_paths);
+            let mut i: Int = 0;
+            while i < paths.len() {
+                let p = &paths[i];
+                if !p.is_empty() {
+                    if let Result.Ok(content) = read_to_string(p) {
+                        return parse_kubeconfig_text(&content, Maybe.None);
+                    }
+                }
+                i = i + 1;
+            }
+        }
+
+        if let Maybe.Some(home) = var_opt(&"HOME".to_text()) {
+            if !home.is_empty() {
+                let default_path: Text = f"{home}/.kube/config";
+                if let Result.Ok(content) = read_to_string(&default_path) {
+                    return parse_kubeconfig_text(&content, Maybe.None);
+                }
+            }
+        }
+
+        load_in_cluster()
     }
 
     /// Load a specific context from an explicit kubeconfig path.
     pub async fn load_context(path: &Text, context: &Text)
         -> Result<KubeConfig, KubeConfigError>
     {
-        @intrinsic("verum.k8s.load_kubeconfig_context", path, context).await
+        let content = match read_to_string(path) {
+            Result.Ok(s) => s,
+            Result.Err(e) => return Result.Err(KubeConfigError.NotFound(f"{path}: {e}")),
+        };
+        parse_kubeconfig_text(&content, Maybe.Some(context))
     }
 
     /// Construct from an explicit endpoint + auth.
@@ -118,4 +155,628 @@ implement KubeConfig {
     public fn cluster(&self) -> &ClusterEndpoint { &self.cluster }
     public fn auth(&self) -> &AuthInfo { &self.auth }
     public fn namespace(&self) -> &Maybe<Text> { &self.namespace }
+}
+
+// =============================================================================
+// In-cluster config loader
+// =============================================================================
+
+fn load_in_cluster() -> Result<KubeConfig, KubeConfigError> {
+    let host: Text = match var_opt(&"KUBERNETES_SERVICE_HOST".to_text()) {
+        Maybe.Some(h) if !h.is_empty() => h,
+        _ => return Result.Err(KubeConfigError.NotFound(
+            "no KUBECONFIG, ~/.kube/config, or KUBERNETES_SERVICE_HOST found".to_text(),
+        )),
+    };
+    let port = match var_opt(&"KUBERNETES_SERVICE_PORT".to_text()) {
+        Maybe.Some(p) if !p.is_empty() => p,
+        _ => "443".to_text(),
+    };
+    let token_raw = match read_to_string(&IN_CLUSTER_TOKEN_PATH.to_text()) {
+        Result.Ok(t) => t,
+        Result.Err(e) => return Result.Err(KubeConfigError.IoFailure(f"serviceaccount token: {e}")),
+    };
+    let token: Text = token_raw.trim().to_text();
+    if token.is_empty() {
+        return Result.Err(KubeConfigError.NoAuth("empty in-cluster serviceaccount token".to_text()));
+    }
+    let ca_pem: Maybe<Text> = match read_to_string(&IN_CLUSTER_CA_PATH.to_text()) {
+        Result.Ok(ca) if !ca.is_empty() => Maybe.Some(ca),
+        _ => Maybe.None,
+    };
+    let ns: Maybe<Text> = match read_to_string(&IN_CLUSTER_NS_PATH.to_text()) {
+        Result.Ok(s) => {
+            let trimmed: Text = s.trim().to_text();
+            if trimmed.is_empty() { Maybe.None } else { Maybe.Some(trimmed) }
+        },
+        Result.Err(_) => Maybe.None,
+    };
+    let server = if host.contains(":") {
+        f"https://[{host}]:{port}"
+    } else {
+        f"https://{host}:{port}"
+    };
+    Result.Ok(KubeConfig {
+        cluster: ClusterEndpoint {
+            server: server,
+            ca_bundle_pem: ca_pem,
+            insecure_skip_verify: false,
+        },
+        auth: AuthInfo.Token(token),
+        namespace: ns,
+    })
+}
+
+fn split_kubeconfig_paths(raw: &Text) -> List<Text> {
+    let mut out: List<Text> = List.new();
+    let bytes = raw.as_bytes();
+    let mut start: Int = 0;
+    let mut i: Int = 0;
+    while i <= bytes.len() {
+        if i == bytes.len() || bytes[i] == b':' {
+            if i > start {
+                out.push(raw.slice(start, i));
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    out
+}
+
+// =============================================================================
+// Kubeconfig YAML + JSON parser
+// =============================================================================
+
+type RawCluster is {
+    name: Text,
+    server: Text,
+    ca_data: Text,
+    ca_file: Text,
+    insecure: Bool,
+};
+
+type RawContext is {
+    name: Text,
+    cluster: Text,
+    user: Text,
+    namespace: Text,
+};
+
+type RawUser is {
+    name: Text,
+    token: Text,
+    token_file: Text,
+    cert_data: Text,
+    cert_file: Text,
+    key_data: Text,
+    key_file: Text,
+    exec_command: Text,
+    exec_args: List<Text>,
+};
+
+fn decode_b64_pem(b64_str: &Text, label: &Text) -> Result<Text, KubeConfigError> {
+    let cleaned = strip_ws(b64_str);
+    let bytes = match b64_decode(&cleaned) {
+        Result.Ok(b) => b,
+        Result.Err(e) => return Result.Err(KubeConfigError.InvalidYaml(f"invalid base64 in {label}: {e}")),
+    };
+    match Text.from_utf8(bytes.as_slice()) {
+        Result.Ok(t) => Result.Ok(t),
+        Result.Err(_) => Result.Err(KubeConfigError.InvalidYaml(f"{label} is not valid UTF-8 PEM")),
+    }
+}
+
+fn strip_ws(s: &Text) -> Text {
+    let bytes = s.as_bytes();
+    let mut out: List<Byte> = List.with_capacity(bytes.len());
+    let mut i: Int = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b != b' ' && b != b'\t' && b != b'\r' && b != b'\n' {
+            out.push(b);
+        }
+        i = i + 1;
+    }
+    Text.from_utf8(out.as_slice()).unwrap_or(s.clone())
+}
+
+fn parse_kubeconfig_text(content: &Text, wanted_context: Maybe<&Text>) -> Result<KubeConfig, KubeConfigError> {
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return Result.Err(KubeConfigError.InvalidYaml("empty kubeconfig".to_text()));
+    }
+    // JSON is valid YAML 1.2: fast path when document starts with '{'.
+    if trimmed.starts_with("{") {
+        let doc = match json_parse(&trimmed.to_text()) {
+            Result.Ok(v) => v,
+            Result.Err(e) => return Result.Err(KubeConfigError.InvalidYaml(f"JSON kubeconfig: {e}")),
+        };
+        return resolve_from_json(&doc, wanted_context);
+    }
+    resolve_from_yaml(content, wanted_context)
+}
+
+fn json_get_str(obj: &Map<Text, JsonValue>, key: &Text) -> Text {
+    match obj.get(key) {
+        Maybe.Some(JsonValue.JsonString(s)) => s.clone(),
+        _ => "".to_text(),
+    }
+}
+
+fn json_get_bool(obj: &Map<Text, JsonValue>, key: &Text) -> Bool {
+    match obj.get(key) {
+        Maybe.Some(JsonValue.JsonBool(b)) => *b,
+        _ => false,
+    }
+}
+
+fn resolve_from_json(doc: &JsonValue, wanted_context: Maybe<&Text>) -> Result<KubeConfig, KubeConfigError> {
+    let root = match doc {
+        JsonValue.JsonObject(m) => m,
+        _ => return Result.Err(KubeConfigError.InvalidYaml("root must be an object".to_text())),
+    };
+    let current_ctx = json_get_str(root, &"current-context".to_text());
+
+    let mut clusters: List<RawCluster> = List.new();
+    if let Maybe.Some(JsonValue.JsonArray(arr)) = root.get(&"clusters".to_text()) {
+        let mut i: Int = 0;
+        while i < arr.len() {
+            if let JsonValue.JsonObject(item) = &arr[i] {
+                let name = json_get_str(item, &"name".to_text());
+                if let Maybe.Some(JsonValue.JsonObject(cobj)) = item.get(&"cluster".to_text()) {
+                    clusters.push(RawCluster {
+                        name: name,
+                        server: json_get_str(cobj, &"server".to_text()),
+                        ca_data: json_get_str(cobj, &"certificate-authority-data".to_text()),
+                        ca_file: json_get_str(cobj, &"certificate-authority".to_text()),
+                        insecure: json_get_bool(cobj, &"insecure-skip-tls-verify".to_text()),
+                    });
+                }
+            }
+            i = i + 1;
+        }
+    }
+
+    let mut contexts: List<RawContext> = List.new();
+    if let Maybe.Some(JsonValue.JsonArray(arr)) = root.get(&"contexts".to_text()) {
+        let mut i: Int = 0;
+        while i < arr.len() {
+            if let JsonValue.JsonObject(item) = &arr[i] {
+                let name = json_get_str(item, &"name".to_text());
+                if let Maybe.Some(JsonValue.JsonObject(xobj)) = item.get(&"context".to_text()) {
+                    contexts.push(RawContext {
+                        name: name,
+                        cluster: json_get_str(xobj, &"cluster".to_text()),
+                        user: json_get_str(xobj, &"user".to_text()),
+                        namespace: json_get_str(xobj, &"namespace".to_text()),
+                    });
+                }
+            }
+            i = i + 1;
+        }
+    }
+
+    let mut users: List<RawUser> = List.new();
+    if let Maybe.Some(JsonValue.JsonArray(arr)) = root.get(&"users".to_text()) {
+        let mut i: Int = 0;
+        while i < arr.len() {
+            if let JsonValue.JsonObject(item) = &arr[i] {
+                let name = json_get_str(item, &"name".to_text());
+                if let Maybe.Some(JsonValue.JsonObject(uobj)) = item.get(&"user".to_text()) {
+                    let mut exec_cmd: Text = "".to_text();
+                    let mut exec_args: List<Text> = List.new();
+                    if let Maybe.Some(JsonValue.JsonObject(eobj)) = uobj.get(&"exec".to_text()) {
+                        exec_cmd = json_get_str(eobj, &"command".to_text());
+                        if let Maybe.Some(JsonValue.JsonArray(ea)) = eobj.get(&"args".to_text()) {
+                            let mut j: Int = 0;
+                            while j < ea.len() {
+                                if let JsonValue.JsonString(s) = &ea[j] {
+                                    exec_args.push(s.clone());
+                                }
+                                j = j + 1;
+                            }
+                        }
+                    }
+                    users.push(RawUser {
+                        name: name,
+                        token: json_get_str(uobj, &"token".to_text()),
+                        token_file: json_get_str(uobj, &"tokenFile".to_text()),
+                        cert_data: json_get_str(uobj, &"client-certificate-data".to_text()),
+                        cert_file: json_get_str(uobj, &"client-certificate".to_text()),
+                        key_data: json_get_str(uobj, &"client-key-data".to_text()),
+                        key_file: json_get_str(uobj, &"client-key".to_text()),
+                        exec_command: exec_cmd,
+                        exec_args: exec_args,
+                    });
+                }
+            }
+            i = i + 1;
+        }
+    }
+
+    finalize_kubeconfig(&current_ctx, &clusters, &contexts, &users, wanted_context)
+}
+
+fn unquote_yaml_scalar(raw: &Text) -> Text {
+    let t: Text = raw.trim().to_text();
+    let bytes = t.as_bytes();
+    if bytes.len() >= 2 {
+        let first = bytes[0];
+        let last = bytes[bytes.len() - 1];
+        if (first == b'"' && last == b'"') || (first == b'\'' && last == b'\'') {
+            return t.slice(1, bytes.len() - 1);
+        }
+    }
+    t
+}
+
+fn strip_yaml_comment(line: &Text) -> Text {
+    let bytes = line.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i: Int = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' && !in_double {
+            in_single = !in_single;
+        } else if b == b'"' && !in_single {
+            in_double = !in_double;
+        } else if b == b'#' && !in_single && !in_double {
+            if i == 0 || bytes[i - 1] == b' ' || bytes[i - 1] == b'\t' {
+                return line.slice(0, i);
+            }
+        }
+        i = i + 1;
+    }
+    line.clone()
+}
+
+fn split_yaml_kv(s: &Text) -> Maybe<(Text, Text)> {
+    let bytes = s.as_bytes();
+    let mut i: Int = 0;
+    while i < bytes.len() {
+        if bytes[i] == b':' {
+            let at_end = (i + 1) == bytes.len();
+            let next_space = !at_end && (bytes[i + 1] == b' ' || bytes[i + 1] == b'\t');
+            if at_end || next_space {
+                let k: Text = s.slice(0, i).trim().to_text();
+                let v: Text = if at_end { "".to_text() } else { unquote_yaml_scalar(&s.slice(i + 1, bytes.len())) };
+                return Maybe.Some((k, v));
+            }
+        }
+        i = i + 1;
+    }
+    Maybe.None
+}
+
+fn count_leading_spaces(s: &Text) -> Int {
+    let bytes = s.as_bytes();
+    let mut n: Int = 0;
+    while n < bytes.len() && bytes[n] == b' ' {
+        n = n + 1;
+    }
+    n
+}
+
+fn split_lines(s: &Text) -> List<Text> {
+    let mut out: List<Text> = List.new();
+    let bytes = s.as_bytes();
+    let mut start: Int = 0;
+    let mut i: Int = 0;
+    while i <= bytes.len() {
+        if i == bytes.len() || bytes[i] == b'\n' {
+            let mut end = i;
+            if end > start && bytes[end - 1] == b'\r' {
+                end = end - 1;
+            }
+            out.push(s.slice(start, end));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    out
+}
+
+fn resolve_from_yaml(content: &Text, wanted_context: Maybe<&Text>) -> Result<KubeConfig, KubeConfigError> {
+    let lines = split_lines(content);
+    let mut current_ctx: Text = "".to_text();
+    let mut clusters: List<RawCluster> = List.new();
+    let mut contexts: List<RawContext> = List.new();
+    let mut users: List<RawUser> = List.new();
+
+    // Section state: 0=root, 1=clusters, 2=contexts, 3=users
+    let mut section: Int = 0;
+    let mut in_exec = false;
+    let mut in_exec_args = false;
+
+    let mut li: Int = 0;
+    while li < lines.len() {
+        let clean = strip_yaml_comment(&lines[li]);
+        let trimmed: Text = clean.trim().to_text();
+        if trimmed.is_empty() || trimmed == "---" || trimmed == "..." {
+            li = li + 1;
+            continue;
+        }
+        let indent = count_leading_spaces(&clean);
+
+        if indent == 0 {
+            in_exec = false;
+            in_exec_args = false;
+            if let Maybe.Some((k, v)) = split_yaml_kv(&trimmed) {
+                if k == "current-context" {
+                    current_ctx = v;
+                    section = 0;
+                } else if k == "clusters" {
+                    section = 1;
+                } else if k == "contexts" {
+                    section = 2;
+                } else if k == "users" {
+                    section = 3;
+                } else {
+                    section = 0;
+                }
+            }
+            li = li + 1;
+            continue;
+        }
+
+        // Handle sequence item start `- ...`
+        let is_seq_item = trimmed.starts_with("- ") || trimmed == "-";
+        let item_body = if trimmed.starts_with("- ") {
+            trimmed.slice(2, trimmed.len()).trim().to_text()
+        } else if trimmed == "-" {
+            "".to_text()
+        } else {
+            trimmed.clone()
+        };
+
+        if section == 1 {
+            if is_seq_item {
+                clusters.push(RawCluster {
+                    name: "".to_text(),
+                    server: "".to_text(),
+                    ca_data: "".to_text(),
+                    ca_file: "".to_text(),
+                    insecure: false,
+                });
+            }
+            if !clusters.is_empty() {
+                let idx = clusters.len() - 1;
+                if let Maybe.Some((k, v)) = split_yaml_kv(&item_body) {
+                    if k == "name" {
+                        clusters[idx].name = v;
+                    } else if k == "server" {
+                        clusters[idx].server = v;
+                    } else if k == "certificate-authority-data" {
+                        clusters[idx].ca_data = v;
+                    } else if k == "certificate-authority" {
+                        clusters[idx].ca_file = v;
+                    } else if k == "insecure-skip-tls-verify" {
+                        clusters[idx].insecure = (v == "true" || v == "True" || v == "TRUE");
+                    }
+                }
+            }
+        } else if section == 2 {
+            if is_seq_item {
+                contexts.push(RawContext {
+                    name: "".to_text(),
+                    cluster: "".to_text(),
+                    user: "".to_text(),
+                    namespace: "".to_text(),
+                });
+            }
+            if !contexts.is_empty() {
+                let idx = contexts.len() - 1;
+                if let Maybe.Some((k, v)) = split_yaml_kv(&item_body) {
+                    if k == "name" {
+                        contexts[idx].name = v;
+                    } else if k == "cluster" {
+                        contexts[idx].cluster = v;
+                    } else if k == "user" {
+                        contexts[idx].user = v;
+                    } else if k == "namespace" {
+                        contexts[idx].namespace = v;
+                    }
+                }
+            }
+        } else if section == 3 {
+            if is_seq_item && !in_exec_args {
+                in_exec = false;
+                in_exec_args = false;
+                users.push(RawUser {
+                    name: "".to_text(),
+                    token: "".to_text(),
+                    token_file: "".to_text(),
+                    cert_data: "".to_text(),
+                    cert_file: "".to_text(),
+                    key_data: "".to_text(),
+                    key_file: "".to_text(),
+                    exec_command: "".to_text(),
+                    exec_args: List.new(),
+                });
+            } else if is_seq_item && in_exec_args && !users.is_empty() {
+                let idx = users.len() - 1;
+                users[idx].exec_args.push(unquote_yaml_scalar(&item_body));
+                li = li + 1;
+                continue;
+            }
+            if !users.is_empty() {
+                let idx = users.len() - 1;
+                if let Maybe.Some((k, v)) = split_yaml_kv(&item_body) {
+                    if k == "exec" {
+                        in_exec = true;
+                        in_exec_args = false;
+                    } else if in_exec && k == "command" {
+                        users[idx].exec_command = v;
+                        in_exec_args = false;
+                    } else if in_exec && k == "args" {
+                        in_exec_args = true;
+                    } else {
+                        if k == "name" && !in_exec {
+                            users[idx].name = v;
+                        } else if k == "token" {
+                            users[idx].token = v;
+                        } else if k == "tokenFile" {
+                            users[idx].token_file = v;
+                        } else if k == "client-certificate-data" {
+                            users[idx].cert_data = v;
+                        } else if k == "client-certificate" {
+                            users[idx].cert_file = v;
+                        } else if k == "client-key-data" {
+                            users[idx].key_data = v;
+                        } else if k == "client-key" {
+                            users[idx].key_file = v;
+                        }
+                        if indent <= 4 {
+                            in_exec = false;
+                            in_exec_args = false;
+                        }
+                    }
+                }
+            }
+        }
+        li = li + 1;
+    }
+
+    finalize_kubeconfig(&current_ctx, &clusters, &contexts, &users, wanted_context)
+}
+
+fn finalize_kubeconfig(
+    current_ctx: &Text,
+    clusters: &List<RawCluster>,
+    contexts: &List<RawContext>,
+    users: &List<RawUser>,
+    wanted_context: Maybe<&Text>,
+) -> Result<KubeConfig, KubeConfigError> {
+    let target_ctx = match wanted_context {
+        Maybe.Some(c) => c.clone(),
+        Maybe.None => {
+            if !current_ctx.is_empty() {
+                current_ctx.clone()
+            } else if !contexts.is_empty() {
+                contexts[0].name.clone()
+            } else {
+                return Result.Err(KubeConfigError.ContextNotFound("no current-context set".to_text()));
+            }
+        },
+    };
+
+    let mut found_ctx: Maybe<Int> = Maybe.None;
+    let mut i: Int = 0;
+    while i < contexts.len() {
+        if contexts[i].name == target_ctx {
+            found_ctx = Maybe.Some(i);
+            break;
+        }
+        i = i + 1;
+    }
+    let ctx_idx = match found_ctx {
+        Maybe.Some(idx) => idx,
+        Maybe.None => return Result.Err(KubeConfigError.ContextNotFound(target_ctx)),
+    };
+    let ctx = &contexts[ctx_idx];
+
+    // Resolve cluster
+    let mut found_cluster: Maybe<Int> = Maybe.None;
+    let mut ci: Int = 0;
+    while ci < clusters.len() {
+        if clusters[ci].name == ctx.cluster {
+            found_cluster = Maybe.Some(ci);
+            break;
+        }
+        ci = ci + 1;
+    }
+    let cl_idx = match found_cluster {
+        Maybe.Some(idx) => idx,
+        Maybe.None => return Result.Err(KubeConfigError.InvalidYaml(f"cluster '{ctx.cluster}' not found")),
+    };
+    let cl = &clusters[cl_idx];
+    if cl.server.is_empty() {
+        return Result.Err(KubeConfigError.InvalidYaml(f"cluster '{cl.name}' missing server URL"));
+    }
+
+    let ca_bundle_pem: Maybe<Text> = if !cl.ca_data.is_empty() {
+        Maybe.Some(decode_b64_pem(&cl.ca_data, &"certificate-authority-data".to_text())?)
+    } else if !cl.ca_file.is_empty() {
+        match read_to_string(&cl.ca_file) {
+            Result.Ok(pem) => Maybe.Some(pem),
+            Result.Err(e) => return Result.Err(KubeConfigError.IoFailure(f"CA file {cl.ca_file}: {e}")),
+        }
+    } else {
+        Maybe.None
+    };
+
+    let endpoint = ClusterEndpoint {
+        server: cl.server.clone(),
+        ca_bundle_pem: ca_bundle_pem,
+        insecure_skip_verify: cl.insecure,
+    };
+
+    // Resolve user auth
+    let mut found_user: Maybe<Int> = Maybe.None;
+    let mut ui: Int = 0;
+    while ui < users.len() {
+        if users[ui].name == ctx.user {
+            found_user = Maybe.Some(ui);
+            break;
+        }
+        ui = ui + 1;
+    }
+    let auth: AuthInfo = match found_user {
+        Maybe.Some(uidx) => {
+            let u = &users[uidx];
+            if !u.token.is_empty() {
+                AuthInfo.Token(u.token.clone())
+            } else if !u.token_file.is_empty() {
+                match read_to_string(&u.token_file) {
+                    Result.Ok(tok) => AuthInfo.Token(tok.trim().to_text()),
+                    Result.Err(e) => return Result.Err(KubeConfigError.IoFailure(f"tokenFile {u.token_file}: {e}")),
+                }
+            } else if !u.cert_data.is_empty() || !u.cert_file.is_empty() {
+                let cert_pem = if !u.cert_data.is_empty() {
+                    decode_b64_pem(&u.cert_data, &"client-certificate-data".to_text())?
+                } else {
+                    match read_to_string(&u.cert_file) {
+                        Result.Ok(s) => s,
+                        Result.Err(e) => return Result.Err(KubeConfigError.IoFailure(f"client-certificate {u.cert_file}: {e}")),
+                    }
+                };
+                let key_pem = if !u.key_data.is_empty() {
+                    decode_b64_pem(&u.key_data, &"client-key-data".to_text())?
+                } else if !u.key_file.is_empty() {
+                    match read_to_string(&u.key_file) {
+                        Result.Ok(s) => s,
+                        Result.Err(e) => return Result.Err(KubeConfigError.IoFailure(f"client-key {u.key_file}: {e}")),
+                    }
+                } else {
+                    return Result.Err(KubeConfigError.NoAuth(f"user '{u.name}' missing client key"));
+                };
+                AuthInfo.ClientCertificate { cert_pem: cert_pem, key_pem: key_pem }
+            } else if !u.exec_command.is_empty() {
+                AuthInfo.ExecPlugin {
+                    command: u.exec_command.clone(),
+                    args: u.exec_args.clone(),
+                    env_json: "{}".to_text(),
+                }
+            } else {
+                return Result.Err(KubeConfigError.NoAuth(f"user '{u.name}' has no credentials"));
+            }
+        },
+        Maybe.None => {
+            return Result.Err(KubeConfigError.NoAuth(f"user '{ctx.user}' not found"));
+        },
+    };
+
+    let ns = if ctx.namespace.is_empty() {
+        Maybe.None
+    } else {
+        Maybe.Some(ctx.namespace.clone())
+    };
+
+    Result.Ok(KubeConfig {
+        cluster: endpoint,
+        auth: auth,
+        namespace: ns,
+    })
 }

@@ -455,4 +455,5 @@ modules = [
     "security.transparency_log",
     "security.secrets",
     "mesh.xds.client",
+    "mesh.k8s",
 ]

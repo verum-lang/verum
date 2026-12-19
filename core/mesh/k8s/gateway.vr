@@ -14,32 +14,32 @@ module core.mesh.k8s.gateway;
 
 
 public type GatewayClass is {
-    name: Text,
-    controller_name: Text,
-    parameters_ref: Maybe<ParametersRef>,
+    public name: Text,
+    public controller_name: Text,
+    public parameters_ref: Maybe<ParametersRef>,
 }
 
 public type ParametersRef is {
-    group: Text,
-    kind: Text,
-    name: Text,
+    public group: Text,
+    public kind: Text,
+    public name: Text,
 }
 
 public type Gateway is {
-    name: Text,
-    namespace: Text,
-    gateway_class_name: Text,
-    listeners: List<K8sListener>,
-    addresses: List<ListenerAddress>,
+    public name: Text,
+    public namespace: Text,
+    public gateway_class_name: Text,
+    public listeners: List<K8sListener>,
+    public addresses: List<ListenerAddress>,
 }
 
 public type K8sListener is {
-    name: Text,
-    port: UInt16,
-    protocol: ListenerProtocol,
-    hostname: Maybe<Text>,
-    tls: Maybe<ListenerTls>,
-    allowed_routes: AllowedRoutes,
+    public name: Text,
+    public port: UInt16,
+    public protocol: ListenerProtocol,
+    public hostname: Maybe<Text>,
+    public tls: Maybe<ListenerTls>,
+    public allowed_routes: AllowedRoutes,
 }
 
 public type ListenerProtocol is
@@ -51,8 +51,8 @@ public type ListenerProtocol is
     | Grpc;
 
 public type ListenerTls is {
-    mode: TlsMode,
-    certificate_refs: List<SecretObjectReference>,
+    public mode: TlsMode,
+    public certificate_refs: List<SecretObjectReference>,
 }
 
 public type TlsMode is
@@ -60,15 +60,15 @@ public type TlsMode is
     | Passthrough;
 
 public type SecretObjectReference is {
-    group: Text,
-    kind: Text,
-    name: Text,
-    namespace: Maybe<Text>,
+    public group: Text,
+    public kind: Text,
+    public name: Text,
+    public namespace: Maybe<Text>,
 }
 
 public type ListenerAddress is {
-    type_: AddressType,
-    value: Text,
+    public type_: AddressType,
+    public value: Text,
 }
 
 public type AddressType is
@@ -77,8 +77,8 @@ public type AddressType is
     | NamedAddress;
 
 public type AllowedRoutes is {
-    namespaces_from: FromNamespaces,
-    kinds: List<RouteGroupKind>,
+    public namespaces_from: FromNamespaces,
+    public kinds: List<RouteGroupKind>,
 }
 
 public type FromNamespaces is
@@ -87,6 +87,6 @@ public type FromNamespaces is
     | Same;
 
 public type RouteGroupKind is {
-    group: Text,
-    kind: Text,
+    public group: Text,
+    public kind: Text,
 }

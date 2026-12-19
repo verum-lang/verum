@@ -37,6 +37,7 @@ public mount .config.KubeConfigError;
 
 public mount .client.KubeClient;
 public mount .client.KubeError;
+public mount .client.KubeResource;
 public mount .client.ListOptions;
 public mount .client.WatchEvent;
 public mount .client.Patch;
