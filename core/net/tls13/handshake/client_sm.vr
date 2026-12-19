@@ -92,6 +92,7 @@ public type Tls13ClientConfig is {
     groups:      List<NamedGroup>,             // offered key-share groups
     suites:      List<CipherSuite>,            // offered cipher suites
     sig_schemes: List<SignatureScheme>,        // signature_algorithms value
+    verify_certificate: Bool,
     verify_hostname: Bool,
     /// 32 random bytes — MUST be CSPRNG-sourced. Handshake SM uses
     /// these as ClientHello.random.
@@ -110,9 +111,39 @@ implement Tls13ClientConfig {
             return Result.Err(TlsError.IllegalParameter);
         }
         Result.Ok(Tls13ClientConfig {
-            server_name, alpn, trust, groups, suites, sig_schemes, verify_hostname: true,
+            server_name, alpn, trust, groups, suites, sig_schemes,
+            verify_certificate: true, verify_hostname: true,
             random, key_shares: [],
         })
+    }
+
+    /// Configure a client with certificate chain verification disabled
+    /// (for CertVerifyMode.None; still verifies CertificateVerify signature
+    /// against the server leaf SPKI per RFC 8446 §4.4.3).
+    public fn new_unverified(server_name: Text, random: [Byte; 32],
+                             groups: List<NamedGroup>, suites: List<CipherSuite>,
+                             sig_schemes: List<SignatureScheme>, alpn: List<List<Byte>>)
+                             -> Result<Tls13ClientConfig, TlsError> {
+        if groups.is_empty() || suites.is_empty() || sig_schemes.is_empty() {
+            return Result.Err(TlsError.IllegalParameter);
+        }
+        Result.Ok(Tls13ClientConfig {
+            server_name, alpn, trust: TrustStore.empty(), groups, suites, sig_schemes,
+            verify_certificate: false, verify_hostname: false,
+            random, key_shares: [],
+        })
+    }
+
+    /// Enable or disable X.509 certificate chain validation.
+    public fn with_verify_certificate(mut self, verify: Bool) -> Tls13ClientConfig {
+        self.verify_certificate = verify;
+        self
+    }
+
+    /// Enable or disable server hostname / IP SAN verification.
+    public fn with_verify_hostname(mut self, verify: Bool) -> Tls13ClientConfig {
+        self.verify_hostname = verify;
+        self
     }
 }
 
@@ -154,11 +185,19 @@ public type WaitEncryptedExtensions is {
     server_hs_traffic: TrafficSecret,
 };
 
-public type WaitCertOrCr is { inner: WaitEncryptedExtensions }
-public type WaitCert is { inner: WaitEncryptedExtensions, cert_request: Maybe<CertificateRequest> }
+public type WaitCertOrCr is {
+    inner: WaitEncryptedExtensions,
+    negotiated_alpn: Maybe<List<Byte>>,
+};
+public type WaitCert is {
+    inner: WaitEncryptedExtensions,
+    negotiated_alpn: Maybe<List<Byte>>,
+    cert_request: Maybe<CertificateRequest>,
+};
 
 public type WaitCertVerify is {
     inner:            WaitEncryptedExtensions,
+    negotiated_alpn:  Maybe<List<Byte>>,
     cert_request:     Maybe<CertificateRequest>,
     peer_certificate: X509Certificate,
     peer_chain_der:   List<List<Byte>>,
@@ -174,6 +213,7 @@ implement WaitCertVerify {
 
 public type WaitFinished is {
     inner:            WaitEncryptedExtensions,
+    negotiated_alpn:  Maybe<List<Byte>>,
     cert_request:     Maybe<CertificateRequest>,
     peer_certificate: X509Certificate,
 };
@@ -186,6 +226,10 @@ implement Clone for Connected {
 
 implement Connected {
     public(in core.net) fn negotiated_suite(&self) -> &CipherSuite { &self.state.get().suite }
+    public(in core.net) fn hash_kind(&self) -> HashKind { self.state.get().hash }
+    public(in core.net) fn exporter_master(&self) -> &[Byte] { self.state.get().exporter_master.as_slice() }
+    public(in core.net) fn peer_certificate(&self) -> &X509Certificate { &self.state.get().peer_certificate }
+    public(in core.net) fn negotiated_alpn(&self) -> Maybe<List<Byte>> { self.state.get().negotiated_alpn.clone() }
     public(in core.net) fn application_traffic(&self) -> (&TrafficSecret, &TrafficSecret) {
         let connection = self.state.get();
         (&connection.client_ap_traffic, &connection.server_ap_traffic)
@@ -202,6 +246,7 @@ type ConnectedData is {
     resumption_master: SecretBytes,
     exporter_master:   SecretBytes,
     peer_certificate:  X509Certificate,
+    negotiated_alpn:   Maybe<List<Byte>>,
 };
 
 // =============================================================================
@@ -479,11 +524,41 @@ fn on_encrypted_extensions(
     match msg {
         HandshakeMessage.EncryptedExtensionsMsg(ee) => {
             we.transcript.append(wire);
-            // Validate: ALPN selection if we offered ALPN (§4.2.7).
-            // We don't enforce here — caller inspects ee.extensions.
-            let _ = ee;
-            Result.Ok((ClientSm.WaitCertOrCrSm(WaitCertOrCr { inner: we }),
-                StepOutput { outbound_handshake: [], connected: Maybe.None }))
+            // Validate ALPN selection per RFC 7301 §3.1 / RFC 8446 §4.2.7.
+            let mut negotiated_alpn: Maybe<List<Byte>> = Maybe.None;
+            let mut i: Int = 0;
+            while i < ee.extensions.len() {
+                match &ee.extensions[i] {
+                    Extension.AlpnExt { protocols } => {
+                        if we.config.alpn.is_empty() {
+                            return Result.Err(TlsError.UnsupportedExtension);
+                        }
+                        if negotiated_alpn.is_some() || protocols.len() != 1 {
+                            return Result.Err(TlsError.IllegalParameter);
+                        }
+                        let selected = &protocols[0];
+                        let mut matched = false;
+                        let mut j: Int = 0;
+                        while j < we.config.alpn.len() {
+                            if bytes_eq_alpn(&we.config.alpn[j], selected) {
+                                matched = true;
+                                break;
+                            }
+                            j = j + 1;
+                        }
+                        if !matched {
+                            return Result.Err(TlsError.IllegalParameter);
+                        }
+                        negotiated_alpn = Maybe.Some(selected.clone());
+                    },
+                    _ => {},
+                }
+                i = i + 1;
+            }
+            Result.Ok((ClientSm.WaitCertOrCrSm(WaitCertOrCr {
+                inner: we,
+                negotiated_alpn: negotiated_alpn,
+            }), StepOutput { outbound_handshake: [], connected: Maybe.None }))
         },
         _ => Result.Err(TlsError.UnexpectedMessage),
     }
@@ -498,13 +573,16 @@ fn on_cert_or_cr(
         HandshakeMessage.CertificateRequestMsg(cr) => {
             let mut inside = inner.inner;
             inside.transcript.append(wire);
-            Result.Ok((ClientSm.WaitCertSm(WaitCert { inner: inside, cert_request: Maybe.Some(cr) }),
-                StepOutput { outbound_handshake: [], connected: Maybe.None }))
+            Result.Ok((ClientSm.WaitCertSm(WaitCert {
+                inner: inside,
+                negotiated_alpn: inner.negotiated_alpn,
+                cert_request: Maybe.Some(cr),
+            }), StepOutput { outbound_handshake: [], connected: Maybe.None }))
         },
         HandshakeMessage.CertificateMsg(cm) => {
             let mut inside = inner.inner;
             inside.transcript.append(wire);
-            on_certificate_inner(inside, cm, Maybe.None)
+            on_certificate_inner(inside, inner.negotiated_alpn, cm, Maybe.None)
         },
         _ => Result.Err(TlsError.UnexpectedMessage),
     }
@@ -519,7 +597,7 @@ fn on_certificate(
         HandshakeMessage.CertificateMsg(cm) => {
             let mut inside = inner.inner;
             inside.transcript.append(wire);
-            on_certificate_inner(inside, cm, inner.cert_request)
+            on_certificate_inner(inside, inner.negotiated_alpn, cm, inner.cert_request)
         },
         _ => Result.Err(TlsError.UnexpectedMessage),
     }
@@ -527,6 +605,7 @@ fn on_certificate(
 
 fn on_certificate_inner(
     inside: WaitEncryptedExtensions,
+    negotiated_alpn: Maybe<List<Byte>>,
     cm: CertificateMessage,
     cert_request: Maybe<CertificateRequest>,
 ) -> Result<(ClientSm, StepOutput), TlsError> {
@@ -545,6 +624,7 @@ fn on_certificate_inner(
 
     Result.Ok((ClientSm.WaitCertVerifySm(WaitCertVerify {
         inner: inside,
+        negotiated_alpn: negotiated_alpn,
         cert_request: cert_request,
         peer_certificate: peer_cert,
         peer_chain_der: chain_der,
@@ -574,19 +654,22 @@ fn on_certificate_verify(
                 return Result.Err(TlsError.IllegalParameter);
             }
             verify_certificate_signature(&inner.peer_certificate, &cv, signed_input.as_slice())?;
-            let parsed_chain = parse_chain(&inner.peer_chain_der)?;
-            let hostname = if inner.inner.config.verify_hostname {
-                Maybe.Some(&inner.inner.config.server_name)
-            } else { Maybe.None };
-            match validate_chain(&parsed_chain, &inner.inner.config.trust, hostname, now_unix_s() as Int64) {
-                Result.Ok(_) => {},
-                Result.Err(e) => return Result.Err(map_chain_error(e)),
+            if inner.inner.config.verify_certificate {
+                let parsed_chain = parse_chain(&inner.peer_chain_der)?;
+                let hostname = if inner.inner.config.verify_hostname {
+                    Maybe.Some(&inner.inner.config.server_name)
+                } else { Maybe.None };
+                match validate_chain(&parsed_chain, &inner.inner.config.trust, hostname, now_unix_s() as Int64) {
+                    Result.Ok(_) => {},
+                    Result.Err(e) => return Result.Err(map_chain_error(e)),
+                }
             }
 
             let mut inside = inner.inner;
             inside.transcript.append(wire);
             Result.Ok((ClientSm.WaitFinishedSm(WaitFinished {
                 inner: inside,
+                negotiated_alpn: inner.negotiated_alpn,
                 cert_request: inner.cert_request,
                 peer_certificate: inner.peer_certificate,
             }), StepOutput { outbound_handshake: [], connected: Maybe.None }))
@@ -644,6 +727,7 @@ fn on_finished(
                 resumption_master: resumption_master,
                 exporter_master:   exporter,
                 peer_certificate:  inner.peer_certificate,
+                negotiated_alpn:   inner.negotiated_alpn,
             }) };
 
             Result.Ok((ClientSm.ConnectedSm(connected.clone()),
@@ -659,10 +743,12 @@ fn on_finished(
 
 fn build_client_hello(config: &Tls13ClientConfig) -> ClientHello {
     let mut exts: List<Extension> = [];
-    // server_name
-    let mut names: List<ServerName> = [];
-    names.push(ServerName { host_name: config.server_name.clone() });
-    exts.push(Extension.ServerNameExt { names: names });
+    // server_name — RFC 6066 §3 forbids IP literals in HostName.
+    if !config.server_name.is_empty() && !is_sni_ip_literal(&config.server_name) {
+        let mut names: List<ServerName> = [];
+        names.push(ServerName { host_name: config.server_name.clone() });
+        exts.push(Extension.ServerNameExt { names: names });
+    }
     // supported_versions
     let mut versions: List<ProtocolVersion> = [];
     versions.push(TLS_1_3);
@@ -671,6 +757,30 @@ fn build_client_hello(config: &Tls13ClientConfig) -> ClientHello {
     exts.push(Extension.SupportedGroupsExt { groups: config.groups.clone() });
     // signature_algorithms
     exts.push(Extension.SignatureAlgorithmsExt { schemes: config.sig_schemes.clone() });
+    // signature_algorithms_cert — permit RSA-PKCS#1-v1.5 on X.509 CA chains (RFC 8446 §4.2.3).
+    let mut cert_schemes: List<SignatureScheme> = config.sig_schemes.clone();
+    let pkcs1_extras: [SignatureScheme; 3] = [
+        SignatureScheme.RsaPkcs1Sha256,
+        SignatureScheme.RsaPkcs1Sha384,
+        SignatureScheme.RsaPkcs1Sha512,
+    ];
+    let mut pe: Int = 0;
+    while pe < pkcs1_extras.len() {
+        let mut has = false;
+        let mut cs_i: Int = 0;
+        while cs_i < cert_schemes.len() {
+            if cert_schemes[cs_i].to_u16() == pkcs1_extras[pe].to_u16() {
+                has = true;
+                break;
+            }
+            cs_i = cs_i + 1;
+        }
+        if !has {
+            cert_schemes.push(pkcs1_extras[pe]);
+        }
+        pe = pe + 1;
+    }
+    exts.push(Extension.SignatureAlgorithmsCertExt { schemes: cert_schemes });
     // key_share
     exts.push(Extension.KeyShareClient { shares: config.key_shares.clone() });
     // ALPN
@@ -686,6 +796,50 @@ fn build_client_hello(config: &Tls13ClientConfig) -> ClientHello {
         legacy_compression_methods: [0_u8],
         extensions:          exts,
     }
+}
+
+fn is_sni_ip_literal(name: &Text) -> Bool {
+    let bytes = name.as_bytes();
+    if bytes.len() == 0 { return false; }
+    // IPv6 literal (with or without brackets) contains ':'.
+    let mut i: Int = 0;
+    while i < bytes.len() {
+        if bytes[i] == (':' as Byte) { return true; }
+        i = i + 1;
+    }
+    // IPv4 literal: exactly 4 non-empty decimal octets in 0..=255 separated by '.'.
+    let mut octets: Int = 0;
+    let mut idx: Int = 0;
+    while idx < bytes.len() {
+        let mut val: Int = 0;
+        let mut digits: Int = 0;
+        while idx < bytes.len() && bytes[idx] != ('.' as Byte) {
+            let b = bytes[idx];
+            if b < ('0' as Byte) || b > ('9' as Byte) { return false; }
+            val = val * 10 + ((b - ('0' as Byte)) as Int);
+            digits = digits + 1;
+            if digits > 3 || val > 255 { return false; }
+            idx = idx + 1;
+        }
+        if digits == 0 { return false; }
+        octets = octets + 1;
+        if idx < bytes.len() {
+            // Skip '.'
+            idx = idx + 1;
+            if idx == bytes.len() { return false; }
+        }
+    }
+    octets == 4
+}
+
+fn bytes_eq_alpn(a: &List<Byte>, b: &List<Byte>) -> Bool {
+    if a.len() != b.len() { return false; }
+    let mut i: Int = 0;
+    while i < a.len() {
+        if a[i] != b[i] { return false; }
+        i = i + 1;
+    }
+    true
 }
 
 fn rebuild_client_hello_for_hrr(

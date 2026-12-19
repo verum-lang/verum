@@ -76,6 +76,10 @@ implement SecretBytes {
     public fn as_slice(&self) -> &[Byte] { self.data.as_slice() }
 }
 
+implement Clone for SecretBytes {
+    fn clone(&self) -> SecretBytes { SecretBytes { data: self.data.clone() } }
+}
+
 public type EarlySecret is { secret: SecretBytes, hash: HashKind }
 public type HandshakeSecret is { secret: SecretBytes, hash: HashKind }
 public type MasterSecret is { secret: SecretBytes, hash: HashKind }
@@ -91,6 +95,25 @@ public type TrafficSecret is {
 
 public type TrafficPhase is EarlyPhase | HandshakePhase | ApplicationPhase;
 public type TrafficDirection is ClientToServer | ServerToClient;
+
+implement Clone for TrafficPhase {
+    fn clone(&self) -> TrafficPhase { *self }
+}
+
+implement Clone for TrafficDirection {
+    fn clone(&self) -> TrafficDirection { *self }
+}
+
+implement Clone for TrafficSecret {
+    fn clone(&self) -> TrafficSecret {
+        TrafficSecret {
+            secret: self.secret.clone(),
+            hash:   self.hash.clone(),
+            phase:  self.phase.clone(),
+            dir:    self.dir.clone(),
+        }
+    }
+}
 
 // =============================================================================
 // Early Secret (§7.1 — first Extract)

@@ -136,6 +136,8 @@ public type WaitClientFinished is {
     /// Traffic-secret for subsequent key derivations once client Fin arrives.
     master_secret_seed: SecretBytes,
     peer_quic_parameters: Maybe<List<Byte>>,
+    negotiated_alpn:   Maybe<List<Byte>>,
+    client_sni:        Maybe<Text>,
 };
 
 /// The state machine and the completed session share one set of negotiated secrets.
@@ -150,6 +152,8 @@ type ServerConnectedData is {
     resumption_master: SecretBytes,
     exporter_master:   SecretBytes,
     peer_quic_parameters: Maybe<List<Byte>>,
+    negotiated_alpn:   Maybe<List<Byte>>,
+    client_sni:        Maybe<Text>,
 };
 
 implement Clone for ServerConnected {
@@ -161,6 +165,10 @@ implement ServerConnected {
         self.state.get().peer_quic_parameters.clone()
     }
     pub(in core.net) fn negotiated_suite(&self) -> &CipherSuite { &self.state.get().suite }
+    pub(in core.net) fn hash_kind(&self) -> HashKind { self.state.get().hash }
+    pub(in core.net) fn exporter_master(&self) -> &[Byte] { self.state.get().exporter_master.as_slice() }
+    pub(in core.net) fn negotiated_alpn(&self) -> Maybe<List<Byte>> { self.state.get().negotiated_alpn.clone() }
+    pub(in core.net) fn client_server_name(&self) -> Maybe<Text> { self.state.get().client_sni.clone() }
     pub(in core.net) fn application_traffic(&self) -> (&TrafficSecret, &TrafficSecret) {
         let connection = self.state.get();
         (&connection.client_ap_traffic, &connection.server_ap_traffic)
@@ -309,9 +317,10 @@ fn on_client_hello(
                 .map_err(|_| TlsError.InternalError(Text.from("s hs")))?;
 
             // Build + absorb EncryptedExtensions.
-            let mut extensions = build_encrypted_extensions(&ch.extensions, &ws.config.get().alpn_prefs);
+            let client_sni = extract_client_sni(&ch.extensions);
+            let (mut extensions, negotiated_alpn) = build_encrypted_extensions(&ch.extensions, &ws.config.get().alpn_prefs)?;
             if let Maybe.Some(params) = ws.quic_parameters {
-                if extensions.is_empty() { return Result.Err(TlsError.NoApplicationProtocol); }
+                if negotiated_alpn.is_none() { return Result.Err(TlsError.NoApplicationProtocol); }
                 extensions.push(Extension.QuicTransportParametersExt { params });
             }
             let ee_msg = HandshakeMessage.EncryptedExtensionsMsg(EncryptedExtensions { extensions });
@@ -377,6 +386,8 @@ fn on_client_hello(
                 server_hs_traffic: server_hs,
                 master_secret_seed: master_input,
                 peer_quic_parameters: peer_parameters,
+                negotiated_alpn: negotiated_alpn,
+                client_sni: client_sni,
             };
             Result.Ok(ServerHandshakeStep.AwaitingClientFinished(next, out_wire))
         },
@@ -442,6 +453,8 @@ fn on_client_finished(
                 resumption_master: resumption,
                 exporter_master:   exporter,
                 peer_quic_parameters: wf.peer_quic_parameters,
+                negotiated_alpn:   wf.negotiated_alpn,
+                client_sni:        wf.client_sni,
             }) };
 
             Result.Ok(ServerHandshakeStep.Established(connected))
@@ -548,17 +561,35 @@ fn peer_quic_parameters(extensions: &List<Extension>, quic: Bool) -> Result<Mayb
     Result.Ok(offered)
 }
 
+fn extract_client_sni(client_exts: &List<Extension>) -> Maybe<Text> {
+    let mut i: Int = 0;
+    while i < client_exts.len() {
+        match &client_exts[i] {
+            Extension.ServerNameExt { names } => {
+                if names.len() > 0 && !names[0].host_name.is_empty() {
+                    return Maybe.Some(names[0].host_name.clone());
+                }
+            },
+            _ => {},
+        }
+        i = i + 1;
+    }
+    Maybe.None
+}
+
 fn build_encrypted_extensions(
     client_exts: &List<Extension>,
     alpn_prefs: &List<List<Byte>>,
-) -> List<Extension> {
+) -> Result<(List<Extension>, Maybe<List<Byte>>), TlsError> {
     let mut out: List<Extension> = [];
-    // ALPN selection — pick first preference intersecting client's offer.
+    // ALPN selection — pick first server preference intersecting client's offer (RFC 7301 §3.2).
+    let mut client_offered_alpn = false;
     let mut picked: Maybe<List<Byte>> = Maybe.None;
     let mut i: Int = 0;
     while i < client_exts.len() {
         match &client_exts[i] {
             Extension.AlpnExt { protocols } => {
+                client_offered_alpn = true;
                 let mut p: Int = 0;
                 while p < alpn_prefs.len() {
                     let mut c: Int = 0;
@@ -577,11 +608,14 @@ fn build_encrypted_extensions(
         }
         i = i + 1;
     }
-    match picked {
-        Maybe.Some(p) => out.push(Extension.AlpnExt { protocols: [p] }),
+    if client_offered_alpn && !alpn_prefs.is_empty() && picked.is_none() {
+        return Result.Err(TlsError.NoApplicationProtocol);
+    }
+    match &picked {
+        Maybe.Some(p) => out.push(Extension.AlpnExt { protocols: [p.clone()] }),
         Maybe.None => {},
     }
-    out
+    Result.Ok((out, picked))
 }
 
 fn build_cert_verify_signed_input(transcript_hash: &[Byte], is_server: Bool) -> List<Byte> {

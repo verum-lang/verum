@@ -16,6 +16,7 @@ fn waiting_for_client_finished() -> Result<WaitClientFinished, HkdfError> {
         transcript: transcript, suite: CipherSuite.TlsAes128GcmSha256, hash: HashKind.Sha256,
         handshake_secret: secret, client_hs_traffic: client, server_hs_traffic: server,
         master_secret_seed: seed, peer_quic_parameters: Maybe.Some([15_u8, 1_u8, 42_u8]),
+        negotiated_alpn: Maybe.None, client_sni: Maybe.None,
     })
 }
 

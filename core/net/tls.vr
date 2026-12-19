@@ -31,16 +31,66 @@
 )
 module core.net.tls;
 
-mount core.base.panic.{catch_unwind_async, PanicInfo};
-mount core.io.IoError;
+mount core.collections.list.{List};
+mount core.base.memory.{Heap};
+mount core.sync.mutex.{Mutex};
+mount core.io.{IoError, IoErrorKind};
 mount core.io.protocols.{Read, Write};
 mount core.async.io_protocols.{AsyncRead, AsyncWrite};
 mount core.async.poll.{Poll};
 mount core.async.waker.{Context};
 mount core.async.future.{Future};
 mount core.async.cancellation.{CancellationToken, CancellationError};
-mount core.net.tcp.{TcpStream, TcpReadLease};
+mount core.net.tcp.{TcpStream, TcpReadLease, Shutdown};
 mount core.net.addr.SocketAddr;
+mount core.random.secure.fill_secure_array;
+mount core.hash.crypto.sha256.{Sha256};
+mount core.hash.crypto.sha384.{Sha384};
+mount core.encoding.der.{DerReader, TagClass, TAG_SEQUENCE, TAG_OCTET_STRING};
+mount core.security.ecc.ed25519.{Ed25519};
+mount core.security.ecc.p256.{P256, P256PrivateKey};
+mount core.security.x509.{TrustStore, parse_certificate};
+mount core.security.x509.algorithm.{PublicKeyAlg, EcNamedCurve, parse_public_key_alg};
+mount core.security.x509.oid.{Oid, ec_curve_p256};
+mount core.net.tls13.alert.{AlertDescription, AlertRecord};
+mount core.net.tls13.cipher_suite.{AeadKind, CipherSuite, HashKind};
+mount core.net.tls13.error.{TlsError};
+mount core.net.tls13.named_group.{NamedGroup};
+mount core.net.tls13.sig_scheme.{SignatureScheme};
+mount core.net.tls13.keyschedule.{TrafficSecret, TrafficDirection};
+mount core.net.tls13.keyschedule.derive_secret.{derive_secret_with_empty_transcript};
+mount core.net.tls13.keyschedule.hkdf_label.{hkdf_expand_label};
+mount core.net.tls13.record.content_type.{ContentType};
+mount core.net.tls13.record.plaintext.{TlsPlaintext, MAX_PLAINTEXT_SIZE, MAX_CIPHERTEXT_SIZE};
+mount core.net.tls13.record.aead.{AeadState, Tls13RecordError};
+mount core.net.tls13.record.fragment.{seal_all, HandshakeReassembler};
+mount core.net.tls13.handshake.codec.{Tls13HandshakeReader};
+mount core.net.tls13.handshake.dhe_pool.{DhePool, LocalDhePool};
+mount core.net.tls13.handshake.messages.{
+    HandshakeMessage, KeyUpdate, KeyUpdateRequest,
+    encode_handshake, decode_handshake, HST_SERVER_HELLO,
+};
+mount core.net.tls13.handshake.client_sm.{Tls13ClientConfig, ClientSm};
+mount core.net.tls13.handshake.server_sm.{CertSigner, ServerConfig, ServerSm};
+
+@cfg(not(target_os = "windows"))
+mount core.sys.common.{get_env};
+@cfg(not(target_os = "windows"))
+mount core.io.file.{read_to_string};
+
+@cfg(target_os = "linux")
+mount core.intrinsics.platform.{target_is_little_endian};
+@cfg(target_os = "linux")
+mount core.sys.linux.syscall.{setsockopt, SOL_TCP, TCP_ULP, SOL_TLS, TLS_TX, TLS_RX};
+
+@cfg(target_os = "windows")
+mount core.sys.windows.kernel32.{
+    GetEnvironmentVariableA, CreateFileA, ReadFile, CloseHandle,
+    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, INVALID_HANDLE_VALUE,
+    SecurityAttributes, Overlapped,
+};
+@cfg(target_os = "windows")
+mount core.sys.windows.ntdll.{Handle, FILE_SHARE_READ};
 
 // =============================================================================
 // TLS Protocol Version
@@ -314,13 +364,15 @@ implement Debug for TlsConfig {
 public type SystemCerts is ();
 
 implement SystemCerts {
-    /// Load all trusted root certificates from the system store.
+    /// Load all trusted root certificates from the operating system store.
     ///
-
-    /// Platform-specific:
-    /// - Linux: reads from /etc/ssl/certs/ or /etc/pki/tls/certs/
-    /// - macOS: reads from System Keychain via Security.framework
-    /// - Windows: reads from the Windows Certificate Store
+    /// Resolution order on every platform:
+    /// 1. `SSL_CERT_FILE` environment variable (if set and readable).
+    /// 2. Platform-specific canonical PEM bundle paths:
+    ///    - macOS: `/etc/ssl/cert.pem`, Homebrew OpenSSL fallbacks.
+    ///    - Linux: Debian/Ubuntu, RHEL/Fedora, SUSE, Alpine/OpenBSD paths.
+    ///    - Windows: `SSL_CERT_FILE` / `CURL_CA_BUNDLE` via `kernel32.dll`.
+    ///    - Other Unix/FreeBSD: `/etc/ssl/cert.pem`, `/usr/local/share/certs/ca-root-nss.crt`.
     public fn load() -> List<Certificate> {
         @cfg(target_os = "linux")
         {
@@ -336,65 +388,221 @@ implement SystemCerts {
         {
             return SystemCerts.load_windows();
         }
+
+        @cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))
+        {
+            return SystemCerts.load_fallback();
+        }
     }
 
-    @cfg(target_os = "linux")
-    fn load_linux() -> List<Certificate> {
-        let cert_paths = [
-            "/etc/ssl/certs/ca-certificates.crt",
-            "/etc/pki/tls/certs/ca-bundle.crt",
-            "/etc/ssl/ca-bundle.pem",
-        ];
-        for path in cert_paths {
-            if let Ok(pem) = core.io.read_text(path) {
-                if let Ok(certs) = Certificate.from_pem_chain(&pem) {
+    @cfg(not(target_os = "windows"))
+    fn load_from_paths(paths: &[Text]) -> List<Certificate> {
+        if let Maybe.Some(override_path) = get_env(b"SSL_CERT_FILE") {
+            if !override_path.is_empty() {
+                if let Result.Ok(pem) = read_to_string(&override_path) {
+                    if let Result.Ok(certs) = Certificate.from_pem_chain(&pem) {
+                        return certs;
+                    }
+                }
+            }
+        }
+        let mut i: Int = 0;
+        while i < paths.len() {
+            if let Result.Ok(pem) = read_to_string(&paths[i]) {
+                if let Result.Ok(certs) = Certificate.from_pem_chain(&pem) {
                     return certs;
                 }
             }
+            i = i + 1;
         }
         List.new()
     }
 
+    @cfg(target_os = "linux")
+    fn load_linux() -> List<Certificate> {
+        let cert_paths: [Text; 6] = [
+            Text.from("/etc/ssl/certs/ca-certificates.crt"),
+            Text.from("/etc/pki/tls/certs/ca-bundle.crt"),
+            Text.from("/etc/ssl/ca-bundle.pem"),
+            Text.from("/etc/pki/tls/cacert.pem"),
+            Text.from("/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem"),
+            Text.from("/etc/ssl/cert.pem"),
+        ];
+        SystemCerts.load_from_paths(&cert_paths[..])
+    }
+
     @cfg(target_os = "macos")
     fn load_macos() -> List<Certificate> {
-        // Delegate to Security.framework via FFI
-        @intrinsic("verum.tls.load_system_certs_macos")
+        let cert_paths: [Text; 4] = [
+            Text.from("/etc/ssl/cert.pem"),
+            Text.from("/opt/homebrew/etc/openssl@3/cert.pem"),
+            Text.from("/usr/local/etc/openssl@3/cert.pem"),
+            Text.from("/usr/local/etc/openssl/cert.pem"),
+        ];
+        SystemCerts.load_from_paths(&cert_paths[..])
     }
 
     @cfg(target_os = "windows")
     fn load_windows() -> List<Certificate> {
-        // Delegate to Windows Certificate Store API
-        @intrinsic("verum.tls.load_system_certs_windows")
+        // Pure kernel32.dll env lookup + file read — zero CRT / libc / crypt32.
+        let names: [Text; 2] = [Text.from("SSL_CERT_FILE"), Text.from("CURL_CA_BUNDLE")];
+        let mut i: Int = 0;
+        while i < names.len() {
+            if let Maybe.Some(path) = win_get_env_text(&names[i]) {
+                if let Result.Ok(pem) = win_read_text_file(&path) {
+                    if let Result.Ok(certs) = Certificate.from_pem_chain(&pem) {
+                        return certs;
+                    }
+                }
+            }
+            i = i + 1;
+        }
+        List.new()
+    }
+
+    @cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))
+    fn load_fallback() -> List<Certificate> {
+        let cert_paths: [Text; 2] = [
+            Text.from("/etc/ssl/cert.pem"),
+            Text.from("/usr/local/share/certs/ca-root-nss.crt"),
+        ];
+        SystemCerts.load_from_paths(&cert_paths[..])
     }
 }
 
+@cfg(target_os = "windows")
+const WIN_GENERIC_READ: UInt32 = 0x80000000;
+
+@cfg(target_os = "windows")
+fn win_get_env_raw(name_nul: &[Byte], buf: &mut [Byte]) -> UInt32 {
+    GetEnvironmentVariableA(
+        name_nul.as_ptr() as &unsafe Byte,
+        buf.as_mut_ptr() as &unsafe Byte,
+        buf.len() as UInt32,
+    )
+}
+
+@cfg(target_os = "windows")
+fn win_get_env_text(name: &Text) -> Maybe<Text> {
+    let raw = name.as_bytes();
+    if raw.len() == 0 || raw.len() >= 255 {
+        return Maybe.None;
+    }
+    let mut name_buf: [Byte; 256] = [0_u8; 256];
+    let mut i: Int = 0;
+    while i < raw.len() {
+        name_buf[i] = raw[i];
+        i = i + 1;
+    }
+    name_buf[raw.len()] = 0_u8;
+    let mut val_buf: [Byte; 4096] = [0_u8; 4096];
+    let n = win_get_env_raw(&name_buf[..raw.len() + 1], &mut val_buf[..]);
+    if n == 0_u32 || (n as Int) >= 4096 {
+        return Maybe.None;
+    }
+    let mut out: List<Byte> = List.with_capacity(n as Int);
+    let mut j: Int = 0;
+    while j < (n as Int) {
+        out.push(val_buf[j]);
+        j = j + 1;
+    }
+    Maybe.Some(Text.from_utf8_lossy(out.as_slice()))
+}
+
+@cfg(target_os = "windows")
+fn win_open_readonly_raw(path_nul: &[Byte]) -> Handle {
+    CreateFileA(
+        &path_nul[0] as &Byte,
+        WIN_GENERIC_READ,
+        FILE_SHARE_READ,
+        0 as &SecurityAttributes,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        0 as Handle,
+    )
+}
+
+@cfg(target_os = "windows")
+fn win_read_chunk_raw(handle: Handle, packed: &mut [Byte], out_read: &mut UInt32) -> Int32 {
+    ReadFile(
+        handle,
+        packed.as_mut_ptr() as &unsafe mut Byte,
+        packed.len() as UInt32,
+        out_read,
+        0 as &unsafe mut Overlapped,
+    )
+}
+
+@cfg(target_os = "windows")
+fn win_read_text_file(path: &Text) -> Result<Text, IoError> {
+    let raw = path.as_bytes();
+    if raw.len() == 0 || raw.len() >= 4095 {
+        return Result.Err(IoError.Other("invalid Windows CA bundle path"));
+    }
+    let mut path_buf: [Byte; 4096] = [0_u8; 4096];
+    let mut i: Int = 0;
+    while i < raw.len() {
+        path_buf[i] = raw[i];
+        i = i + 1;
+    }
+    path_buf[raw.len()] = 0_u8;
+    let handle = win_open_readonly_raw(&path_buf[..raw.len() + 1]);
+    let Handle(raw_handle) = handle;
+    if raw_handle == 0 || (raw_handle as UInt64) == INVALID_HANDLE_VALUE {
+        return Result.Err(IoError.Other("CreateFileA failed for Windows CA bundle"));
+    }
+    let mut all: List<Byte> = List.new();
+    let mut chunk: [Byte; 4096] = [0_u8; 4096];
+    let max_bytes: Int = 16 * 1024 * 1024;
+    loop {
+        let mut got: UInt32 = 0_u32;
+        let ok = win_read_chunk_raw(handle, &mut chunk[..], &mut got);
+        if ok == 0_i32 {
+            let _ = CloseHandle(handle);
+            return Result.Err(IoError.Other("ReadFile failed for Windows CA bundle"));
+        }
+        let n = got as Int;
+        if n <= 0 {
+            break;
+        }
+        if all.len() + n > max_bytes {
+            let _ = CloseHandle(handle);
+            return Result.Err(IoError.Other("Windows CA bundle exceeds 16 MiB limit"));
+        }
+        let mut j: Int = 0;
+        while j < n {
+            all.push(chunk[j]);
+            j = j + 1;
+        }
+    }
+    let _ = CloseHandle(handle);
+    Result.Ok(Text.from_utf8_lossy(all.as_slice()))
+}
+
 // =============================================================================
-// TLS Stream
+// TLS Stream & Pure-Verum TLS 1.3 Session State
 // =============================================================================
 
 /// A TLS-encrypted stream wrapping a TCP connection.
 ///
-
 /// Provides encrypted read/write operations over an underlying TCP stream.
-/// The TLS handshake is performed during `connect()` (client) or
-/// `accept()` (server).
+/// The TLS 1.3 handshake is performed during `connect()` (client) or
+/// `accept()` (server) using the pure-Verum RFC 8446 engine.
 ///
-
 /// # Example
 /// ```verum
 /// let config = TlsConfig.client();
 /// let tcp = TcpStream.connect("example.com:443").await?;
 /// let tls = TlsStream.connect(tcp, "example.com", &config).await?;
 ///
-
 /// tls.write_all("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n".as_bytes()).await?;
 /// let mut buf = List.with_capacity(4096);
 /// let n = tls.read(&mut buf).await?;
 /// ```
 public type TlsStream is {
-    /// The underlying TCP stream.
+    /// The underlying TCP stream (unmutexed for deadlock-free full-duplex RX/TX).
     inner: TcpStream,
-    /// TLS session state (opaque, managed by platform).
+    /// Established pure-Verum TLS 1.3 session state.
     session: TlsSession,
     /// Negotiated ALPN protocol.
     alpn_protocol: Maybe<Text>,
@@ -402,30 +610,1266 @@ public type TlsStream is {
     negotiated_version: Maybe<TlsVersion>,
 };
 
-/// Opaque TLS session state.
-///
-
-/// Managed by platform-specific TLS implementation.
-type TlsSession is {
-    handle: Int,  // Platform-specific handle
+type TlsRxState is {
+    /// Inbound 1-RTT application AEAD state.
+    inbound: Maybe<AeadState>,
+    /// Current inbound 1-RTT traffic secret (used for RFC 8446 §4.6.3 KeyUpdate).
+    inbound_secret: Maybe<TrafficSecret>,
+    /// Unparsed TLS wire record bytes read from TCP.
+    wire_buf: List<Byte>,
+    /// Decrypted plaintext bytes buffered for caller reads.
+    plain_buf: List<Byte>,
+    /// Read cursor inside `plain_buf`.
+    plain_pos: Int,
+    /// Post-handshake Handshake record reassembler (NewSessionTicket / KeyUpdate).
+    post_hs: HandshakeReassembler,
+    /// True once peer's `close_notify` alert has been received.
+    peer_closed: Bool,
+    /// True once Linux KTLS `TLS_RX` offload is active on the socket.
+    ktls_enabled: Bool,
 };
+
+type TlsTxState is {
+    /// Outbound 1-RTT application AEAD state.
+    outbound: Maybe<AeadState>,
+    /// Current outbound 1-RTT traffic secret (used for KeyUpdate response).
+    outbound_secret: Maybe<TrafficSecret>,
+    /// Pending sealed wire bytes awaiting socket write (partial non-blocking writes).
+    wire_buf: List<Byte>,
+    /// Write cursor inside `wire_buf`.
+    wire_pos: Int,
+    /// True once our `close_notify` alert has been queued/sent.
+    write_closed: Bool,
+    /// True once Linux KTLS `TLS_TX` offload is active on the socket.
+    ktls_enabled: Bool,
+};
+
+type TlsSessionState is {
+    /// Read-side state (lock order rule: if both locks are held, ALWAYS lock `rx` before `tx`).
+    rx: Mutex<TlsRxState>,
+    /// Write-side state (TX path NEVER acquires `rx`).
+    tx: Mutex<TlsTxState>,
+    /// Negotiated TLS 1.3 cipher suite.
+    cipher_suite: CipherSuite,
+    /// Negotiated transcript/KDF hash family.
+    hash_kind: HashKind,
+    /// RFC 8446 §7.1 `exporter_master_secret`.
+    exporter_master: List<Byte>,
+    /// Peer leaf DER certificate (client sessions).
+    peer_cert_der: Maybe<List<Byte>>,
+    /// SHA-256 of `peer_cert_der` (RFC 5929 `tls-server-end-point`).
+    peer_cert_hash: Maybe<[Byte; 32]>,
+    /// Client SNI hostname observed on server sessions.
+    peer_sni: Maybe<Text>,
+};
+
+/// Established pure-Verum TLS 1.3 session owner.
+type TlsSession is {
+    state: Maybe<Heap<TlsSessionState>>,
+};
+
+implement TlsSession {
+    fn empty() -> TlsSession {
+        TlsSession { state: Maybe.None }
+    }
+
+    fn require_state(&self) -> Result<&TlsSessionState, LegacyTlsError> {
+        match &self.state {
+            Maybe.Some(boxed) => Result.Ok(boxed.as_ref()),
+            Maybe.None => Result.Err(LegacyTlsError.IoFailure("TLS session is not established")),
+        }
+    }
+}
+
+// =============================================================================
+// PrivateKey -> CertSigner Adapters (Pure-Verum Ed25519 & ECDSA P-256)
+// =============================================================================
+
+type Ed25519CertSigner is {
+    seed: [Byte; 32],
+};
+
+implement CertSigner for Ed25519CertSigner {
+    fn scheme(&self) -> SignatureScheme {
+        SignatureScheme.Ed25519Scheme
+    }
+
+    fn sign(&self, scheme: SignatureScheme, signed_input: &[Byte]) -> Result<List<Byte>, TlsError> {
+        match scheme {
+            SignatureScheme.Ed25519Scheme => {
+                let sig = Ed25519.sign(&self.seed, signed_input);
+                Result.Ok(List.from_slice(&sig[..]))
+            },
+            _ => Result.Err(TlsError.IllegalParameter),
+        }
+    }
+}
+
+type EcdsaP256CertSigner is {
+    key: P256PrivateKey,
+};
+
+implement CertSigner for EcdsaP256CertSigner {
+    fn scheme(&self) -> SignatureScheme {
+        SignatureScheme.EcdsaSecp256r1Sha256
+    }
+
+    fn sign(&self, scheme: SignatureScheme, signed_input: &[Byte]) -> Result<List<Byte>, TlsError> {
+        match scheme {
+            SignatureScheme.EcdsaSecp256r1Sha256 => {
+                let sig = P256.sign(&self.key, signed_input)
+                    .map_err(|_| TlsError.InternalError(Text.from("P-256 CertificateVerify sign failed")))?;
+                // RFC 8446 §4.2.3: ECDSA signatures use ASN.1 DER Ecdsa-Sig-Value.
+                Result.Ok(P256.signature_to_der(&sig))
+            },
+            _ => Result.Err(TlsError.IllegalParameter),
+        }
+    }
+}
+
+fn parse_ed25519_pkcs8_seed(der: &[Byte]) -> Result<[Byte; 32], LegacyTlsError> {
+    let mut reader = DerReader.new(der);
+    let mut seq = reader.read_sequence()
+        .map_err(|e| LegacyTlsError.InvalidKey(f"Ed25519 PKCS#8 sequence: {e}"))?;
+    let version = seq.read_int64()
+        .map_err(|e| LegacyTlsError.InvalidKey(f"Ed25519 PKCS#8 version: {e}"))?;
+    if version != 0_i64 && version != 1_i64 {
+        return Result.Err(LegacyTlsError.InvalidKey("unsupported PKCS#8 version"));
+    }
+    let alg = parse_public_key_alg(&mut seq)
+        .map_err(|e| LegacyTlsError.InvalidKey(f"Ed25519 PKCS#8 algorithm: {e}"))?;
+    match alg {
+        PublicKeyAlg.Ed25519Key => {},
+        _ => return Result.Err(LegacyTlsError.InvalidKey("PKCS#8 key algorithm is not Ed25519")),
+    }
+    let outer_octets = seq.read_octet_string()
+        .map_err(|e| LegacyTlsError.InvalidKey(f"Ed25519 PKCS#8 privateKey: {e}"))?;
+    // RFC 8410 §7 wraps the 32-byte seed inside an inner DER OCTET STRING.
+    let mut inner = DerReader.new(outer_octets.as_slice());
+    let seed_bytes = inner.read_octet_string()
+        .map_err(|e| LegacyTlsError.InvalidKey(f"Ed25519 inner CurvePrivateKey: {e}"))?;
+    inner.expect_end()
+        .map_err(|e| LegacyTlsError.InvalidKey(f"Ed25519 inner CurvePrivateKey trailing: {e}"))?;
+    if seed_bytes.len() != 32 {
+        return Result.Err(LegacyTlsError.InvalidKey("Ed25519 seed must be 32 bytes"));
+    }
+    let mut seed: [Byte; 32] = [0_u8; 32];
+    let mut i: Int = 0;
+    while i < 32 {
+        seed[i] = seed_bytes[i];
+        i = i + 1;
+    }
+    Result.Ok(seed)
+}
+
+fn parse_p256_sec1_scalar(sec1_der: &[Byte], require_curve_p256_if_present: Bool) -> Result<P256PrivateKey, LegacyTlsError> {
+    let mut reader = DerReader.new(sec1_der);
+    let mut seq = reader.read_sequence()
+        .map_err(|e| LegacyTlsError.InvalidKey(f"EC SEC1 sequence: {e}"))?;
+    let version = seq.read_int64()
+        .map_err(|e| LegacyTlsError.InvalidKey(f"EC SEC1 version: {e}"))?;
+    if version != 1_i64 {
+        return Result.Err(LegacyTlsError.InvalidKey("unsupported SEC1 ECPrivateKey version"));
+    }
+    let priv_bytes = seq.read_octet_string()
+        .map_err(|e| LegacyTlsError.InvalidKey(f"EC SEC1 privateKey: {e}"))?;
+    if priv_bytes.len() == 0 || priv_bytes.len() > 32 {
+        return Result.Err(LegacyTlsError.InvalidKey("P-256 private scalar length out of range"));
+    }
+    if require_curve_p256_if_present && seq.peek_is_context(0_u32) {
+        let mut params = seq.read_explicit(0_u32)
+            .map_err(|e| LegacyTlsError.InvalidKey(f"EC SEC1 parameters: {e}"))?;
+        let arcs = params.read_oid()
+            .map_err(|e| LegacyTlsError.InvalidKey(f"EC SEC1 curve OID: {e}"))?;
+        let curve = Oid.from(arcs.as_slice());
+        if !curve.eq(&ec_curve_p256()) {
+            return Result.Err(LegacyTlsError.InvalidKey("EC private key curve is not P-256"));
+        }
+    }
+    let mut scalar: [Byte; 32] = [0_u8; 32];
+    let pad = 32 - priv_bytes.len();
+    let mut i: Int = 0;
+    while i < priv_bytes.len() {
+        scalar[pad + i] = priv_bytes[i];
+        i = i + 1;
+    }
+    P256.private_key_from_bytes(&scalar)
+        .map_err(|e| LegacyTlsError.InvalidKey(f"invalid P-256 private scalar: {e}"))
+}
+
+fn parse_p256_private_key(der: &[Byte]) -> Result<P256PrivateKey, LegacyTlsError> {
+    let mut reader = DerReader.new(der);
+    let mut seq = reader.read_sequence()
+        .map_err(|e| LegacyTlsError.InvalidKey(f"EC key sequence: {e}"))?;
+    let _ver = seq.read_int64()
+        .map_err(|e| LegacyTlsError.InvalidKey(f"EC key version: {e}"))?;
+    let next_tag = seq.peek_tag()
+        .map_err(|e| LegacyTlsError.InvalidKey(f"EC key structure: {e}"))?;
+    let is_pkcs8 = match next_tag.class_ {
+        TagClass.Universal => next_tag.number == TAG_SEQUENCE,
+        _ => false,
+    };
+    if is_pkcs8 {
+        let alg = parse_public_key_alg(&mut seq)
+            .map_err(|e| LegacyTlsError.InvalidKey(f"EC PKCS#8 algorithm: {e}"))?;
+        match alg {
+            PublicKeyAlg.EcPublicKey(EcNamedCurve.P256) => {},
+            _ => return Result.Err(LegacyTlsError.InvalidKey("only ECDSA P-256 is supported for TLS 1.3 server keys")),
+        }
+        let sec1_der = seq.read_octet_string()
+            .map_err(|e| LegacyTlsError.InvalidKey(f"EC PKCS#8 privateKey: {e}"))?;
+        return parse_p256_sec1_scalar(sec1_der.as_slice(), true);
+    }
+    let is_sec1 = match next_tag.class_ {
+        TagClass.Universal => next_tag.number == TAG_OCTET_STRING,
+        _ => false,
+    };
+    if is_sec1 {
+        return parse_p256_sec1_scalar(der, true);
+    }
+    Result.Err(LegacyTlsError.InvalidKey("unrecognized EC private key DER structure"))
+}
+
+fn signer_from_private_key(key: &PrivateKey) -> Result<Heap<dyn CertSigner>, LegacyTlsError> {
+    let der = key.der_bytes();
+    if der.len() == 0 {
+        return Result.Err(LegacyTlsError.InvalidKey("private key DER is empty"));
+    }
+    match key.key_type() {
+        KeyType.Ed25519 => {
+            let seed = parse_ed25519_pkcs8_seed(der)?;
+            Result.Ok(Heap.new(Ed25519CertSigner { seed: seed }) as Heap<dyn CertSigner>)
+        },
+        KeyType.Ec => {
+            let p256_key = parse_p256_private_key(der)?;
+            Result.Ok(Heap.new(EcdsaP256CertSigner { key: p256_key }) as Heap<dyn CertSigner>)
+        },
+        KeyType.Rsa => {
+            Result.Err(LegacyTlsError.InvalidKey(
+                "RSA server signing is not supported by pure-Verum TLS 1.3; use Ed25519 or ECDSA P-256"
+            ))
+        },
+    }
+}
+
+// =============================================================================
+// Handshake Helpers & Record Framing
+// =============================================================================
+
+const MAX_POST_HS_CONTROL_RECORDS: Int = 64;
+
+fn version_rank(v: TlsVersion) -> Int {
+    match v {
+        TlsVersion.Tls10 => 1,
+        TlsVersion.Tls11 => 2,
+        TlsVersion.Tls12 => 3,
+        TlsVersion.Tls13 => 4,
+    }
+}
+
+fn validate_tls13_version_range(config: &TlsConfig) -> Result<(), LegacyTlsError> {
+    let min_r = version_rank(config.min_version);
+    let max_r = version_rank(config.max_version);
+    if min_r > max_r || max_r < 4 {
+        return Result.Err(LegacyTlsError.UnsupportedVersion(config.max_version));
+    }
+    Result.Ok(())
+}
+
+fn convert_alpn_list(protocols: &List<Text>) -> Result<List<List<Byte>>, LegacyTlsError> {
+    let mut out: List<List<Byte>> = List.with_capacity(protocols.len());
+    let mut i: Int = 0;
+    while i < protocols.len() {
+        let raw = protocols[i].as_bytes();
+        if raw.len() == 0 || raw.len() > 255 {
+            return Result.Err(LegacyTlsError.HandshakeFailed("ALPN protocol name must be 1..=255 bytes"));
+        }
+        out.push(List.from_slice(raw));
+        i = i + 1;
+    }
+    Result.Ok(out)
+}
+
+fn default_tls13_groups() -> List<NamedGroup> {
+    [NamedGroup.X25519, NamedGroup.Secp256r1]
+}
+
+fn default_tls13_suites() -> List<CipherSuite> {
+    [
+        CipherSuite.TlsAes128GcmSha256,
+        CipherSuite.TlsChaCha20Poly1305Sha256,
+        CipherSuite.TlsAes256GcmSha384,
+    ]
+}
+
+fn default_tls13_sig_schemes() -> List<SignatureScheme> {
+    [
+        SignatureScheme.Ed25519Scheme,
+        SignatureScheme.EcdsaSecp256r1Sha256,
+        SignatureScheme.RsaPssRsaeSha256,
+        SignatureScheme.RsaPssRsaeSha384,
+        SignatureScheme.RsaPssRsaeSha512,
+    ]
+}
+
+fn alert_description_text(code: Int) -> Text {
+    match code {
+        0 => Text.from("close_notify"),
+        10 => Text.from("unexpected_message"),
+        20 => Text.from("bad_record_mac"),
+        22 => Text.from("record_overflow"),
+        40 => Text.from("handshake_failure"),
+        42 => Text.from("bad_certificate"),
+        43 => Text.from("unsupported_certificate"),
+        44 => Text.from("certificate_revoked"),
+        45 => Text.from("certificate_expired"),
+        46 => Text.from("certificate_unknown"),
+        47 => Text.from("illegal_parameter"),
+        48 => Text.from("unknown_ca"),
+        49 => Text.from("access_denied"),
+        50 => Text.from("decode_error"),
+        51 => Text.from("decrypt_error"),
+        70 => Text.from("protocol_version"),
+        71 => Text.from("insufficient_security"),
+        80 => Text.from("internal_error"),
+        86 => Text.from("inappropriate_fallback"),
+        90 => Text.from("user_canceled"),
+        109 => Text.from("missing_extension"),
+        110 => Text.from("unsupported_extension"),
+        112 => Text.from("unrecognized_name"),
+        113 => Text.from("bad_certificate_status_response"),
+        115 => Text.from("unknown_psk_identity"),
+        116 => Text.from("certificate_required"),
+        120 => Text.from("no_application_protocol"),
+        _ => f"unknown_alert({code})",
+    }
+}
+
+fn map_tls13_error(err: TlsError) -> LegacyTlsError {
+    match err {
+        TlsError.ProtocolVersion => LegacyTlsError.UnsupportedVersion(TlsVersion.Tls12),
+        TlsError.HandshakeFailure => LegacyTlsError.NoCipherSuites,
+        TlsError.CertificateExpired => LegacyTlsError.CertificateExpired,
+        TlsError.BadCertificate => LegacyTlsError.CertificateVerificationFailed(Text.from("bad certificate")),
+        TlsError.UnsupportedCertificate => LegacyTlsError.CertificateVerificationFailed(Text.from("unsupported certificate")),
+        TlsError.CertificateRevoked => LegacyTlsError.CertificateVerificationFailed(Text.from("certificate revoked")),
+        TlsError.CertificateUnknown => LegacyTlsError.CertificateVerificationFailed(Text.from("certificate unknown")),
+        TlsError.UnknownCa => LegacyTlsError.CertificateVerificationFailed(Text.from("unknown CA")),
+        TlsError.BadCertificateStatusResponse => LegacyTlsError.CertificateVerificationFailed(Text.from("bad certificate status response")),
+        TlsError.RemoteAlert(desc) => {
+            let code = desc.to_u8() as Int;
+            LegacyTlsError.AlertReceived(code, alert_description_text(code))
+        },
+        TlsError.IoFailure(msg) => LegacyTlsError.IoFailure(msg),
+        other => LegacyTlsError.HandshakeFailed(f"{other}"),
+    }
+}
+
+fn map_record_error(err: Tls13RecordError) -> LegacyTlsError {
+    match err {
+        Tls13RecordError.SequenceOverflow => LegacyTlsError.IoFailure("TLS record sequence overflow"),
+        Tls13RecordError.AeadFailure => LegacyTlsError.IoFailure("TLS bad record MAC"),
+        Tls13RecordError.PlaintextTooLarge(_) => LegacyTlsError.IoFailure("TLS record plaintext overflow"),
+        Tls13RecordError.CiphertextTooShort => LegacyTlsError.IoFailure("TLS ciphertext record malformed"),
+        Tls13RecordError.BadContentType => LegacyTlsError.IoFailure("TLS unexpected outer record content type"),
+        Tls13RecordError.InnerPlaintextMalformed => LegacyTlsError.IoFailure("TLS inner plaintext malformed"),
+    }
+}
+
+fn send_all_tcp(tcp: &TcpStream, data: &[Byte]) -> Result<(), LegacyTlsError> {
+    let mut off: Int = 0;
+    while off < data.len() {
+        match tcp.send_bytes(&data[off..]) {
+            Result.Ok(n) => {
+                if n <= 0 {
+                    return Result.Err(LegacyTlsError.IoFailure("TCP send returned 0 bytes"));
+                }
+                off = off + n;
+            },
+            Result.Err(e) => {
+                if e.kind() == IoErrorKind.Interrupted {
+                    continue;
+                }
+                return Result.Err(LegacyTlsError.IoFailure(f"TCP send failed: {e}"));
+            },
+        }
+    }
+    Result.Ok(())
+}
+
+fn encode_plaintext_records(content_type: ContentType, data: &[Byte]) -> Result<List<Byte>, LegacyTlsError> {
+    let mut out: List<Byte> = List.new();
+    let mut off: Int = 0;
+    while off < data.len() {
+        let rem = data.len() - off;
+        let take = if rem > MAX_PLAINTEXT_SIZE { MAX_PLAINTEXT_SIZE } else { rem };
+        let rec = TlsPlaintext {
+            content_type: content_type,
+            fragment: List.from_slice(&data[off..off + take]),
+        };
+        rec.encode(&mut out)
+            .map_err(|e| LegacyTlsError.HandshakeFailed(f"record encode failed: {e}"))?;
+        off = off + take;
+    }
+    Result.Ok(out)
+}
+
+fn compact_prefix(buf: &mut List<Byte>, consumed: Int) {
+    if consumed <= 0 {
+        return;
+    }
+    if consumed >= buf.len() {
+        buf.clear();
+        return;
+    }
+    let rem = buf.len() - consumed;
+    let mut next: List<Byte> = List.with_capacity(rem);
+    let mut i: Int = consumed;
+    while i < buf.len() {
+        next.push(buf[i]);
+        i = i + 1;
+    }
+    *buf = next;
+}
+
+fn read_record_blocking(
+    tcp: &TcpStream,
+    wire_buf: &mut List<Byte>,
+    max_payload: Int,
+) -> Result<Maybe<List<Byte>>, LegacyTlsError> {
+    let mut scratch: [Byte; 4096] = [0_u8; 4096];
+    // Read until we have the 5-byte TLS record header.
+    while wire_buf.len() < 5 {
+        match tcp.recv_bytes(&mut scratch[..]) {
+            Result.Ok(0) => {
+                if wire_buf.len() == 0 {
+                    return Result.Ok(Maybe.None);
+                }
+                return Result.Err(LegacyTlsError.IoFailure("unexpected EOF inside TLS record header"));
+            },
+            Result.Ok(n) => {
+                let mut i: Int = 0;
+                while i < n {
+                    wire_buf.push(scratch[i]);
+                    i = i + 1;
+                }
+            },
+            Result.Err(e) => {
+                if e.kind() == IoErrorKind.Interrupted {
+                    continue;
+                }
+                return Result.Err(LegacyTlsError.IoFailure(f"TCP recv failed: {e}"));
+            },
+        }
+    }
+    let rec_len: Int = (((wire_buf[3] as UInt16) << 8) | (wire_buf[4] as UInt16)) as Int;
+    if rec_len > max_payload {
+        return Result.Err(LegacyTlsError.HandshakeFailed("TLS record exceeds maximum length"));
+    }
+    let need = 5 + rec_len;
+    while wire_buf.len() < need {
+        let want = need - wire_buf.len();
+        let cap = if want < 4096 { want } else { 4096 };
+        match tcp.recv_bytes(&mut scratch[..cap]) {
+            Result.Ok(0) => {
+                return Result.Err(LegacyTlsError.IoFailure("unexpected EOF inside TLS record payload"));
+            },
+            Result.Ok(n) => {
+                let mut i: Int = 0;
+                while i < n {
+                    wire_buf.push(scratch[i]);
+                    i = i + 1;
+                }
+            },
+            Result.Err(e) => {
+                if e.kind() == IoErrorKind.Interrupted {
+                    continue;
+                }
+                return Result.Err(LegacyTlsError.IoFailure(f"TCP recv failed: {e}"));
+            },
+        }
+    }
+    let mut record: List<Byte> = List.with_capacity(need);
+    let mut i: Int = 0;
+    while i < need {
+        record.push(wire_buf[i]);
+        i = i + 1;
+    }
+    compact_prefix(wire_buf, need);
+    Result.Ok(Maybe.Some(record))
+}
+
+fn decode_alert_error(payload: &[Byte]) -> LegacyTlsError {
+    if payload.len() != 2 {
+        return LegacyTlsError.HandshakeFailed("malformed TLS alert record");
+    }
+    let code = payload[1] as Int;
+    LegacyTlsError.AlertReceived(code, alert_description_text(code))
+}
+
+type HandshakeRecordIo is {
+    wire_buf: List<Byte>,
+    hs_reassembler: HandshakeReassembler,
+    hs_tx: Maybe<AeadState>,
+    hs_rx: Maybe<AeadState>,
+    seen_ccs_count: Int,
+};
+
+implement HandshakeRecordIo {
+    fn new() -> HandshakeRecordIo {
+        HandshakeRecordIo {
+            wire_buf: List.new(),
+            hs_reassembler: HandshakeReassembler.new(),
+            hs_tx: Maybe.None,
+            hs_rx: Maybe.None,
+            seen_ccs_count: 0,
+        }
+    }
+
+    fn send_fatal_alert_best_effort(&mut self, tcp: &TcpStream, desc: AlertDescription) {
+        let alert = AlertRecord.fatal(desc).encode();
+        match &mut self.hs_tx {
+            Maybe.Some(aead) => {
+                if let Result.Ok(wire) = aead.seal(&alert[..], ContentType.Alert, 0) {
+                    let _ = send_all_tcp(tcp, wire.as_slice());
+                }
+            },
+            Maybe.None => {
+                if let Result.Ok(wire) = encode_plaintext_records(ContentType.Alert, &alert[..]) {
+                    let _ = send_all_tcp(tcp, wire.as_slice());
+                }
+            },
+        }
+    }
+
+    fn read_next_handshake_message(&mut self, tcp: &TcpStream) -> Result<List<Byte>, LegacyTlsError> {
+        loop {
+            if let Maybe.Some(msg) = self.hs_reassembler.take_next() {
+                return Result.Ok(msg);
+            }
+            let max_payload = if self.hs_rx.is_some() { MAX_CIPHERTEXT_SIZE } else { MAX_PLAINTEXT_SIZE };
+            let record = match read_record_blocking(tcp, &mut self.wire_buf, max_payload)? {
+                Maybe.Some(r) => r,
+                Maybe.None => {
+                    return Result.Err(LegacyTlsError.IoFailure("unexpected EOF during TLS handshake"));
+                },
+            };
+            let outer_ct = ContentType.from_u8(record[0]);
+            // RFC 8446 §5: ignore up to two middlebox-compatibility ChangeCipherSpec records.
+            if outer_ct is ContentType.ChangeCipherSpec {
+                let frag_len = record.len() - 5;
+                if frag_len != 1 || record[5] != 1_u8 || self.seen_ccs_count >= 2 {
+                    self.send_fatal_alert_best_effort(tcp, AlertDescription.UnexpectedMessage);
+                    return Result.Err(LegacyTlsError.HandshakeFailed("invalid ChangeCipherSpec record"));
+                }
+                self.seen_ccs_count = self.seen_ccs_count + 1;
+                continue;
+            }
+            if self.hs_rx.is_none() {
+                let frag = &record.as_slice()[5..];
+                match outer_ct {
+                    ContentType.Handshake => {
+                        if frag.len() == 0 {
+                            self.send_fatal_alert_best_effort(tcp, AlertDescription.UnexpectedMessage);
+                            return Result.Err(LegacyTlsError.HandshakeFailed("empty handshake record"));
+                        }
+                        self.hs_reassembler.push(frag);
+                    },
+                    ContentType.Alert => {
+                        return Result.Err(decode_alert_error(frag));
+                    },
+                    _ => {
+                        self.send_fatal_alert_best_effort(tcp, AlertDescription.UnexpectedMessage);
+                        return Result.Err(LegacyTlsError.HandshakeFailed("unexpected plaintext record during handshake"));
+                    },
+                }
+            } else {
+                // RFC 8446 §5 allows unencrypted fatal alerts during handshake.
+                if outer_ct is ContentType.Alert {
+                    return Result.Err(decode_alert_error(&record.as_slice()[5..]));
+                }
+                let open_res = match &mut self.hs_rx {
+                    Maybe.Some(aead) => aead.open(record.as_slice()),
+                    Maybe.None => Result.Err(Tls13RecordError.AeadFailure),
+                };
+                let (inner_ct, payload) = match open_res {
+                    Result.Ok(opened) => opened,
+                    Result.Err(e) => {
+                        self.send_fatal_alert_best_effort(tcp, AlertDescription.BadRecordMac);
+                        return Result.Err(map_record_error(e));
+                    },
+                };
+                match inner_ct {
+                    ContentType.Handshake => {
+                        if payload.len() == 0 {
+                            self.send_fatal_alert_best_effort(tcp, AlertDescription.UnexpectedMessage);
+                            return Result.Err(LegacyTlsError.HandshakeFailed("empty encrypted handshake record"));
+                        }
+                        self.hs_reassembler.push(payload.as_slice());
+                    },
+                    ContentType.Alert => {
+                        return Result.Err(decode_alert_error(payload.as_slice()));
+                    },
+                    _ => {
+                        self.send_fatal_alert_best_effort(tcp, AlertDescription.UnexpectedMessage);
+                        return Result.Err(LegacyTlsError.HandshakeFailed("unexpected encrypted record during handshake"));
+                    },
+                }
+            }
+        }
+    }
+}
+
+fn build_client_trust_store(config: &TlsConfig) -> Result<TrustStore, LegacyTlsError> {
+    let mut trust = TrustStore.empty();
+    let mut i: Int = 0;
+    while i < config.root_certs.len() {
+        let cert = parse_certificate(config.root_certs[i].der_bytes())
+            .map_err(|e| LegacyTlsError.InvalidCertificate(f"invalid root certificate: {e}"))?;
+        trust.add(cert);
+        i = i + 1;
+    }
+    if config.use_system_certs {
+        let sys_certs = SystemCerts.load();
+        let mut j: Int = 0;
+        while j < sys_certs.len() {
+            if let Result.Ok(parsed) = parse_certificate(sys_certs[j].der_bytes()) {
+                trust.add(parsed);
+            }
+            j = j + 1;
+        }
+    }
+    Result.Ok(trust)
+}
+
+fn run_client_handshake(
+    tcp: &TcpStream,
+    server_name: &Text,
+    config: &TlsConfig,
+) -> Result<(TlsSession, Maybe<Text>, Maybe<TlsVersion>), LegacyTlsError> {
+    // 1. Pre-flight validation before writing any wire bytes.
+    validate_tls13_version_range(config)?;
+    if config.verify_mode is CertVerifyMode.Custom {
+        return Result.Err(LegacyTlsError.HandshakeFailed(
+            "CertVerifyMode.Custom callback is not supported; use Full or None"
+        ));
+    }
+    let alpn = convert_alpn_list(&config.alpn_protocols)?;
+    let mut random: [Byte; 32] = [0_u8; 32];
+    fill_secure_array<32>(&mut random);
+    let groups = default_tls13_groups();
+    let suites = default_tls13_suites();
+    let sig_schemes = default_tls13_sig_schemes();
+
+    let tls13_cfg = match config.verify_mode {
+        CertVerifyMode.Full => {
+            let trust = build_client_trust_store(config)?;
+            Tls13ClientConfig.new(server_name.clone(), trust, random, groups, suites, sig_schemes, alpn)
+                .map_err(map_tls13_error)?
+        },
+        CertVerifyMode.None => {
+            Tls13ClientConfig.new_unverified(server_name.clone(), random, groups, suites, sig_schemes, alpn)
+                .map_err(map_tls13_error)?
+        },
+        CertVerifyMode.Custom => {
+            return Result.Err(LegacyTlsError.HandshakeFailed("CertVerifyMode.Custom unsupported"));
+        },
+    };
+
+    // 2. Emit ClientHello in plaintext Handshake record(s).
+    let (mut sm, ch_wire) = ClientSm.new(tls13_cfg).start().map_err(map_tls13_error)?;
+    let ch_records = encode_plaintext_records(ContentType.Handshake, ch_wire.as_slice())?;
+    send_all_tcp(tcp, ch_records.as_slice())?;
+
+    // 3. Drive server flight -> Connected.
+    let mut io = HandshakeRecordIo.new();
+    let mut steps: Int = 0;
+    loop {
+        steps = steps + 1;
+        if steps > 16 {
+            io.send_fatal_alert_best_effort(tcp, AlertDescription.UnexpectedMessage);
+            return Result.Err(LegacyTlsError.HandshakeFailed("TLS handshake exceeded maximum flight steps"));
+        }
+        let msg = io.read_next_handshake_message(tcp)?;
+        let (next_sm, step) = match sm.on_handshake(msg.as_slice()) {
+            Result.Ok(res) => res,
+            Result.Err(err) => {
+                if let Maybe.Some(alert_desc) = err.to_alert() {
+                    io.send_fatal_alert_best_effort(tcp, alert_desc);
+                }
+                return Result.Err(map_tls13_error(err));
+            },
+        };
+        sm = next_sm;
+
+        // Install handshake AEAD keys immediately after ServerHello.
+        if io.hs_rx.is_none() {
+            if let Maybe.Some((suite, c_hs, s_hs)) = sm.handshake_traffic() {
+                if io.hs_reassembler.buffered() != 0 {
+                    io.send_fatal_alert_best_effort(tcp, AlertDescription.UnexpectedMessage);
+                    return Result.Err(LegacyTlsError.HandshakeFailed(
+                        "server coalesced data across handshake key change"
+                    ));
+                }
+                let (tx_aead, rx_aead) = AeadState.traffic_pair(
+                    suite, c_hs, s_hs, TrafficDirection.ClientToServer,
+                ).map_err(map_tls13_error)?;
+                io.hs_tx = Maybe.Some(tx_aead);
+                io.hs_rx = Maybe.Some(rx_aead);
+            }
+        }
+
+        // Transmit outbound handshake bytes (HRR CH2 in plaintext, or Client Finished encrypted under hs_tx).
+        if !step.outbound_handshake.is_empty() {
+            let wire_out = match &mut io.hs_tx {
+                Maybe.None => encode_plaintext_records(ContentType.Handshake, step.outbound_handshake.as_slice())?,
+                Maybe.Some(aead) => seal_all(aead, ContentType.Handshake, step.outbound_handshake.as_slice())
+                    .map_err(map_record_error)?,
+            };
+            send_all_tcp(tcp, wire_out.as_slice())?;
+        }
+
+        // Handshake complete -> install 1-RTT application traffic keys.
+        if let Maybe.Some(conn) = step.connected {
+            if io.hs_reassembler.buffered() != 0 {
+                return Result.Err(LegacyTlsError.HandshakeFailed(
+                    "trailing handshake bytes across application key change"
+                ));
+            }
+            let suite = conn.negotiated_suite().clone();
+            let hash_kind = conn.hash_kind();
+            let (c_ap, s_ap) = conn.application_traffic();
+            let (app_tx, app_rx) = AeadState.traffic_pair(
+                &suite, c_ap, s_ap, TrafficDirection.ClientToServer,
+            ).map_err(map_tls13_error)?;
+            let peer_der = List.from_slice(conn.peer_certificate().der_bytes());
+            let peer_hash = Sha256.digest(peer_der.as_slice());
+            let negotiated_alpn = match conn.negotiated_alpn() {
+                Maybe.Some(bytes) => Maybe.Some(Text.from_utf8_lossy(bytes.as_slice())),
+                Maybe.None => Maybe.None,
+            };
+            let rx_state = TlsRxState {
+                inbound: Maybe.Some(app_rx),
+                inbound_secret: Maybe.Some(s_ap.clone()),
+                wire_buf: io.wire_buf,
+                plain_buf: List.new(),
+                plain_pos: 0,
+                post_hs: HandshakeReassembler.new(),
+                peer_closed: false,
+                ktls_enabled: false,
+            };
+            let tx_state = TlsTxState {
+                outbound: Maybe.Some(app_tx),
+                outbound_secret: Maybe.Some(c_ap.clone()),
+                wire_buf: List.new(),
+                wire_pos: 0,
+                write_closed: false,
+                ktls_enabled: false,
+            };
+            let session_state = TlsSessionState {
+                rx: Mutex.new(rx_state),
+                tx: Mutex.new(tx_state),
+                cipher_suite: suite,
+                hash_kind: hash_kind,
+                exporter_master: List.from_slice(conn.exporter_master()),
+                peer_cert_der: Maybe.Some(peer_der),
+                peer_cert_hash: Maybe.Some(peer_hash),
+                peer_sni: Maybe.None,
+            };
+            return Result.Ok((
+                TlsSession { state: Maybe.Some(Heap.new(session_state)) },
+                negotiated_alpn,
+                Maybe.Some(TlsVersion.Tls13),
+            ));
+        }
+    }
+}
+
+fn split_server_flight(flight: &[Byte]) -> Result<(List<Byte>, List<Byte>), LegacyTlsError> {
+    let mut sh_bytes: List<Byte> = List.new();
+    let mut enc_bytes: List<Byte> = List.new();
+    let mut off: Int = 0;
+    while off < flight.len() {
+        if off + 4 > flight.len() {
+            return Result.Err(LegacyTlsError.HandshakeFailed("truncated server handshake flight header"));
+        }
+        let msg_type = flight[off];
+        let body_len: Int = ((flight[off + 1] as Int) << 16)
+                          | ((flight[off + 2] as Int) << 8)
+                          |  (flight[off + 3] as Int);
+        let msg_end = off + 4 + body_len;
+        if msg_end > flight.len() {
+            return Result.Err(LegacyTlsError.HandshakeFailed("truncated server handshake flight message"));
+        }
+        if msg_type == HST_SERVER_HELLO {
+            sh_bytes.extend_from_slice(&flight[off..msg_end]);
+        } else {
+            enc_bytes.extend_from_slice(&flight[off..msg_end]);
+        }
+        off = msg_end;
+    }
+    Result.Ok((sh_bytes, enc_bytes))
+}
+
+fn run_server_handshake(
+    tcp: &TcpStream,
+    config: &TlsConfig,
+) -> Result<(TlsSession, Maybe<Text>, Maybe<TlsVersion>), LegacyTlsError> {
+    // 1. Pre-flight validation before reading or writing any bytes on tcp.
+    validate_tls13_version_range(config)?;
+    let cert = match &config.identity_cert {
+        Maybe.Some(c) => c,
+        Maybe.None => return Result.Err(LegacyTlsError.HandshakeFailed("server requires identity certificate and key")),
+    };
+    let key = match &config.identity_key {
+        Maybe.Some(k) => k,
+        Maybe.None => return Result.Err(LegacyTlsError.HandshakeFailed("server requires identity certificate and key")),
+    };
+    let _parsed_cert = parse_certificate(cert.der_bytes())
+        .map_err(|e| LegacyTlsError.InvalidCertificate(f"invalid server certificate: {e}"))?;
+    let signer = signer_from_private_key(key)?;
+    let alpn_prefs = convert_alpn_list(&config.alpn_protocols)?;
+    let cert_chain: List<List<Byte>> = [List.from_slice(cert.der_bytes())];
+    let server_cfg = ServerConfig.new(
+        cert_chain,
+        signer,
+        Heap.new(LocalDhePool.new()) as Heap<dyn DhePool>,
+        default_tls13_groups(),
+        alpn_prefs,
+        default_tls13_suites(),
+    );
+    let mut sm = ServerSm.new(server_cfg);
+    let mut io = HandshakeRecordIo.new();
+
+    // 2. Receive ClientHello (plaintext).
+    let ch_msg = io.read_next_handshake_message(tcp)?;
+    let (next_sm, step1) = match sm.on_handshake(ch_msg.as_slice()) {
+        Result.Ok(res) => res,
+        Result.Err(err) => {
+            if let Maybe.Some(alert_desc) = err.to_alert() {
+                io.send_fatal_alert_best_effort(tcp, alert_desc);
+            }
+            return Result.Err(map_tls13_error(err));
+        },
+    };
+    sm = next_sm;
+    let (flight, _done1) = step1.into_output();
+
+    // Install server handshake AEAD keys (note ServerSm.handshake_traffic returns (suite, server_hs, client_hs)).
+    match sm.handshake_traffic() {
+        Maybe.Some((suite, s_hs, c_hs)) => {
+            if io.hs_reassembler.buffered() != 0 {
+                io.send_fatal_alert_best_effort(tcp, AlertDescription.UnexpectedMessage);
+                return Result.Err(LegacyTlsError.HandshakeFailed(
+                    "client coalesced data across handshake key change"
+                ));
+            }
+            let (tx_aead, rx_aead) = AeadState.traffic_pair(
+                suite, c_hs, s_hs, TrafficDirection.ServerToClient,
+            ).map_err(map_tls13_error)?;
+            io.hs_tx = Maybe.Some(tx_aead);
+            io.hs_rx = Maybe.Some(rx_aead);
+        },
+        Maybe.None => {
+            return Result.Err(LegacyTlsError.HandshakeFailed("server failed to derive handshake keys"));
+        },
+    }
+
+    // 3. Split ServerHello (plaintext) from EncryptedExtensions..Finished (encrypted under server_hs_traffic).
+    let (sh_bytes, enc_bytes) = split_server_flight(flight.as_slice())?;
+    let mut wire_out = encode_plaintext_records(ContentType.Handshake, sh_bytes.as_slice())?;
+    if !enc_bytes.is_empty() {
+        match &mut io.hs_tx {
+            Maybe.Some(aead) => {
+                let sealed = seal_all(aead, ContentType.Handshake, enc_bytes.as_slice())
+                    .map_err(map_record_error)?;
+                wire_out.extend_from_slice(sealed.as_slice());
+            },
+            Maybe.None => {
+                return Result.Err(LegacyTlsError.HandshakeFailed("missing server handshake AEAD"));
+            },
+        }
+    }
+    send_all_tcp(tcp, wire_out.as_slice())?;
+
+    // 4. Receive Client Finished (encrypted under client_hs_traffic) -> ServerConnected.
+    let fin_msg = io.read_next_handshake_message(tcp)?;
+    let (_done_sm, step2) = match sm.on_handshake(fin_msg.as_slice()) {
+        Result.Ok(res) => res,
+        Result.Err(err) => {
+            if let Maybe.Some(alert_desc) = err.to_alert() {
+                io.send_fatal_alert_best_effort(tcp, alert_desc);
+            }
+            return Result.Err(map_tls13_error(err));
+        },
+    };
+    let (_flight2, connected_opt) = step2.into_output();
+    let conn = match connected_opt {
+        Maybe.Some(c) => c,
+        Maybe.None => return Result.Err(LegacyTlsError.HandshakeFailed("server handshake did not complete")),
+    };
+    if io.hs_reassembler.buffered() != 0 {
+        return Result.Err(LegacyTlsError.HandshakeFailed(
+            "trailing handshake bytes across application key change"
+        ));
+    }
+
+    let suite = conn.negotiated_suite().clone();
+    let hash_kind = conn.hash_kind();
+    let (c_ap, s_ap) = conn.application_traffic();
+    let (app_tx, app_rx) = AeadState.traffic_pair(
+        &suite, c_ap, s_ap, TrafficDirection.ServerToClient,
+    ).map_err(map_tls13_error)?;
+    let negotiated_alpn = match conn.negotiated_alpn() {
+        Maybe.Some(bytes) => Maybe.Some(Text.from_utf8_lossy(bytes.as_slice())),
+        Maybe.None => Maybe.None,
+    };
+    let rx_state = TlsRxState {
+        inbound: Maybe.Some(app_rx),
+        inbound_secret: Maybe.Some(c_ap.clone()),
+        wire_buf: io.wire_buf,
+        plain_buf: List.new(),
+        plain_pos: 0,
+        post_hs: HandshakeReassembler.new(),
+        peer_closed: false,
+        ktls_enabled: false,
+    };
+    let tx_state = TlsTxState {
+        outbound: Maybe.Some(app_tx),
+        outbound_secret: Maybe.Some(s_ap.clone()),
+        wire_buf: List.new(),
+        wire_pos: 0,
+        write_closed: false,
+        ktls_enabled: false,
+    };
+    let session_state = TlsSessionState {
+        rx: Mutex.new(rx_state),
+        tx: Mutex.new(tx_state),
+        cipher_suite: suite,
+        hash_kind: hash_kind,
+        exporter_master: List.from_slice(conn.exporter_master()),
+        peer_cert_der: Maybe.None,
+        peer_cert_hash: Maybe.None,
+        peer_sni: conn.client_server_name(),
+    };
+    Result.Ok((
+        TlsSession { state: Maybe.Some(Heap.new(session_state)) },
+        negotiated_alpn,
+        Maybe.Some(TlsVersion.Tls13),
+    ))
+}
 
 async fn negotiate(
     tcp: &TcpStream, server_name: Maybe<&Text>, config: &TlsConfig,
 ) -> Result<(TlsSession, Maybe<Text>, Maybe<TlsVersion>), LegacyTlsError> {
-    let attempted: Result<(TlsSession, Maybe<Text>, Maybe<TlsVersion>), PanicInfo> =
-        catch_unwind_async(async || -> (TlsSession, Maybe<Text>, Maybe<TlsVersion>) {
-            let session: TlsSession = match server_name {
-                Maybe.Some(name) => @intrinsic("verum.tls.client_handshake", tcp, name, config),
-                Maybe.None => @intrinsic("verum.tls.server_handshake", tcp, config),
-            };
-            let alpn: Maybe<Text> = @intrinsic("verum.tls.get_alpn", &session);
-            let version: Maybe<TlsVersion> = @intrinsic("verum.tls.get_version", &session);
-            (session, alpn, version)
-        }).await;
-    match attempted {
-        Result.Ok(negotiated) => Result.Ok(negotiated),
-        Result.Err(info) => Result.Err(LegacyTlsError.HandshakeFailed(info.message().clone())),
+    match server_name {
+        Maybe.Some(name) => run_client_handshake(tcp, name, config),
+        Maybe.None => run_server_handshake(tcp, config),
+    }
+}
+
+// =============================================================================
+// Application-Data Record Helpers (Blocking & Non-Blocking + KeyUpdate + KTLS)
+// =============================================================================
+
+fn rotate_aead_from_secret(
+    suite: &CipherSuite,
+    secret_slot: &mut Maybe<TrafficSecret>,
+    aead_slot: &mut Maybe<AeadState>,
+) -> Result<(), LegacyTlsError> {
+    let next_secret = match secret_slot {
+        Maybe.Some(sec) => sec.next_generation()
+            .map_err(|_| LegacyTlsError.HandshakeFailed("TLS KeyUpdate secret derivation failed"))?,
+        Maybe.None => return Result.Err(LegacyTlsError.IoFailure("missing traffic secret for KeyUpdate")),
+    };
+    let kind = suite.aead_kind();
+    let keys = next_secret.derive_keys(kind.key_len(), kind.iv_len())
+        .map_err(|_| LegacyTlsError.HandshakeFailed("TLS KeyUpdate key derivation failed"))?;
+    *aead_slot = Maybe.Some(AeadState.from_traffic_keys(kind, keys));
+    *secret_slot = Maybe.Some(next_secret);
+    Result.Ok(())
+}
+
+fn flush_tx_blocking(tcp: &TcpStream, tx: &mut TlsTxState) -> Result<(), LegacyTlsError> {
+    while tx.wire_pos < tx.wire_buf.len() {
+        let slice = &tx.wire_buf.as_slice()[tx.wire_pos..];
+        match tcp.send_bytes(slice) {
+            Result.Ok(n) => {
+                if n <= 0 {
+                    return Result.Err(LegacyTlsError.IoFailure("TCP send returned 0 bytes"));
+                }
+                tx.wire_pos = tx.wire_pos + n;
+            },
+            Result.Err(e) => {
+                if e.kind() == IoErrorKind.Interrupted {
+                    continue;
+                }
+                return Result.Err(LegacyTlsError.IoFailure(f"TCP send failed: {e}"));
+            },
+        }
+    }
+    tx.wire_buf.clear();
+    tx.wire_pos = 0;
+    Result.Ok(())
+}
+
+fn try_flush_tx_nonblocking(tcp: &TcpStream, tx: &mut TlsTxState) -> Result<Bool, IoError> {
+    while tx.wire_pos < tx.wire_buf.len() {
+        let slice = &tx.wire_buf.as_slice()[tx.wire_pos..];
+        match tcp.try_send_bytes(slice) {
+            Result.Ok(n) => {
+                if n <= 0 {
+                    return Result.Err(IoError.Other("TCP send returned 0 bytes"));
+                }
+                tx.wire_pos = tx.wire_pos + n;
+            },
+            Result.Err(e) => {
+                if e.kind() == IoErrorKind.Interrupted {
+                    continue;
+                }
+                if e.kind() == IoErrorKind.WouldBlock {
+                    return Result.Ok(false);
+                }
+                return Result.Err(e);
+            },
+        }
+    }
+    tx.wire_buf.clear();
+    tx.wire_pos = 0;
+    Result.Ok(true)
+}
+
+fn handle_post_handshake_messages(
+    tcp: &TcpStream,
+    state: &TlsSessionState,
+    rx: &mut TlsRxState,
+    blocking_flush: Bool,
+) -> Result<(), LegacyTlsError> {
+    while let Maybe.Some(msg_bytes) = rx.post_hs.take_next() {
+        let mut reader = Tls13HandshakeReader.new(msg_bytes.as_slice());
+        let msg = decode_handshake(&mut reader)
+            .map_err(|_| LegacyTlsError.HandshakeFailed("malformed post-handshake message"))?;
+        if !reader.is_at_end() {
+            return Result.Err(LegacyTlsError.HandshakeFailed("trailing bytes in post-handshake message"));
+        }
+        match msg {
+            HandshakeMessage.NewSessionTicketMsg(_) => {
+                // RFC 8446 §4.6.1: session tickets are advisory for resumption.
+            },
+            HandshakeMessage.KeyUpdateMsg(ku) => {
+                // RFC 8446 §4.6.3: update our receiving keys immediately.
+                rotate_aead_from_secret(&state.cipher_suite, &mut rx.inbound_secret, &mut rx.inbound)?;
+                if ku.request_update is KeyUpdateRequest.UpdateRequested {
+                    // Lock order invariant: rx is already held; acquire tx second.
+                    let mut tx_guard = state.tx.lock()
+                        .map_err(|_| LegacyTlsError.IoFailure("TLS TX mutex poisoned"))?;
+                    let tx = tx_guard.deref_mut();
+                    if !tx.write_closed && !tx.ktls_enabled {
+                        let reply = HandshakeMessage.KeyUpdateMsg(KeyUpdate {
+                            request_update: KeyUpdateRequest.UpdateNotRequested,
+                        });
+                        let mut reply_hs: List<Byte> = List.new();
+                        encode_handshake(&reply, &mut reply_hs)
+                            .map_err(|_| LegacyTlsError.HandshakeFailed("encode KeyUpdate reply failed"))?;
+                        let sealed = match &mut tx.outbound {
+                            Maybe.Some(aead) => aead.seal(reply_hs.as_slice(), ContentType.Handshake, 0)
+                                .map_err(map_record_error)?,
+                            Maybe.None => {
+                                return Result.Err(LegacyTlsError.IoFailure("missing outbound AEAD for KeyUpdate"));
+                            },
+                        };
+                        tx.wire_buf.extend_from_slice(sealed.as_slice());
+                        // Rotate sending keys AFTER sealing the KeyUpdate response under the old key.
+                        rotate_aead_from_secret(&state.cipher_suite, &mut tx.outbound_secret, &mut tx.outbound)?;
+                        if blocking_flush {
+                            flush_tx_blocking(tcp, tx)?;
+                        } else {
+                            let _ = try_flush_tx_nonblocking(tcp, tx);
+                        }
+                    }
+                }
+            },
+            _ => {
+                return Result.Err(LegacyTlsError.HandshakeFailed("unexpected post-handshake message"));
+            },
+        }
+    }
+    Result.Ok(())
+}
+
+fn process_app_record(
+    tcp: &TcpStream,
+    state: &TlsSessionState,
+    rx: &mut TlsRxState,
+    record: &[Byte],
+    blocking_flush: Bool,
+) -> Result<(), LegacyTlsError> {
+    let outer_ct = ContentType.from_u8(record[0]);
+    if outer_ct is ContentType.Alert {
+        let frag = &record[5..];
+        if frag.len() == 2 && frag[1] == 0_u8 {
+            rx.peer_closed = true;
+            return Result.Ok(());
+        }
+        return Result.Err(decode_alert_error(frag));
+    }
+    let (inner_ct, payload) = match &mut rx.inbound {
+        Maybe.Some(aead) => aead.open(record).map_err(map_record_error)?,
+        Maybe.None => return Result.Err(LegacyTlsError.IoFailure("TLS inbound session closed")),
+    };
+    match inner_ct {
+        ContentType.ApplicationData => {
+            if !payload.is_empty() {
+                rx.plain_buf.extend_from_slice(payload.as_slice());
+            }
+            Result.Ok(())
+        },
+        ContentType.Alert => {
+            if payload.len() == 2 && payload[1] == 0_u8 {
+                rx.peer_closed = true;
+                Result.Ok(())
+            } else {
+                Result.Err(decode_alert_error(payload.as_slice()))
+            }
+        },
+        ContentType.Handshake => {
+            rx.post_hs.push(payload.as_slice());
+            handle_post_handshake_messages(tcp, state, rx, blocking_flush)
+        },
+        _ => Result.Err(LegacyTlsError.HandshakeFailed("unexpected inner content type in TLS record")),
+    }
+}
+
+fn drain_plain_into_slice(rx: &mut TlsRxState, dst: &mut [Byte]) -> Int {
+    let avail = rx.plain_buf.len() - rx.plain_pos;
+    if avail <= 0 || dst.len() == 0 {
+        return 0;
+    }
+    let take = if avail < dst.len() { avail } else { dst.len() };
+    let mut i: Int = 0;
+    while i < take {
+        dst[i] = rx.plain_buf[rx.plain_pos + i];
+        i = i + 1;
+    }
+    rx.plain_pos = rx.plain_pos + take;
+    if rx.plain_pos >= rx.plain_buf.len() {
+        rx.plain_buf.clear();
+        rx.plain_pos = 0;
+    } else if rx.plain_pos > 4096 {
+        compact_prefix(&mut rx.plain_buf, rx.plain_pos);
+        rx.plain_pos = 0;
+    }
+    take
+}
+
+fn drain_plain_append_list(rx: &mut TlsRxState, dst: &mut List<Byte>, max_bytes: Int) -> Int {
+    let avail = rx.plain_buf.len() - rx.plain_pos;
+    if avail <= 0 || max_bytes <= 0 {
+        return 0;
+    }
+    let take = if avail < max_bytes { avail } else { max_bytes };
+    let mut i: Int = 0;
+    while i < take {
+        dst.push(rx.plain_buf[rx.plain_pos + i]);
+        i = i + 1;
+    }
+    rx.plain_pos = rx.plain_pos + take;
+    if rx.plain_pos >= rx.plain_buf.len() {
+        rx.plain_buf.clear();
+        rx.plain_pos = 0;
+    } else if rx.plain_pos > 4096 {
+        compact_prefix(&mut rx.plain_buf, rx.plain_pos);
+        rx.plain_pos = 0;
+    }
+    take
+}
+
+fn tls_err_to_io(err: LegacyTlsError) -> IoError {
+    IoError.Other(f"{err}")
+}
+
+@cfg(target_os = "linux")
+fn put_host_u16(dst: &mut [Byte], offset: Int, val: UInt16) {
+    if target_is_little_endian() {
+        dst[offset] = (val & 0xFF_u16) as Byte;
+        dst[offset + 1] = ((val >> 8) & 0xFF_u16) as Byte;
+    } else {
+        dst[offset] = ((val >> 8) & 0xFF_u16) as Byte;
+        dst[offset + 1] = (val & 0xFF_u16) as Byte;
+    }
+}
+
+@cfg(target_os = "linux")
+fn put_be_u64(dst: &mut [Byte], offset: Int, val: UInt64) {
+    dst[offset] = ((val >> 56) & 0xFF_u64) as Byte;
+    dst[offset + 1] = ((val >> 48) & 0xFF_u64) as Byte;
+    dst[offset + 2] = ((val >> 40) & 0xFF_u64) as Byte;
+    dst[offset + 3] = ((val >> 32) & 0xFF_u64) as Byte;
+    dst[offset + 4] = ((val >> 24) & 0xFF_u64) as Byte;
+    dst[offset + 5] = ((val >> 16) & 0xFF_u64) as Byte;
+    dst[offset + 6] = ((val >> 8) & 0xFF_u64) as Byte;
+    dst[offset + 7] = (val & 0xFF_u64) as Byte;
+}
+
+@cfg(target_os = "linux")
+fn install_linux_ktls_dir(tcp: &TcpStream, optname: Int, aead: &AeadState) -> Result<(), LegacyTlsError> {
+    let key = aead.key_bytes();
+    let iv = aead.iv_bytes();
+    let seq = aead.seq();
+    match aead.aead_kind() {
+        AeadKind.Aes128Gcm => {
+            if key.len() != 16 {
+                return Result.Err(LegacyTlsError.IoFailure("KTLS AES-128-GCM key length mismatch"));
+            }
+            // struct tls12_crypto_info_aes_gcm_128 (40 bytes)
+            let mut info: [Byte; 40] = [0_u8; 40];
+            put_host_u16(&mut info[..], 0, 0x0304_u16); // TLS_1_3_VERSION
+            put_host_u16(&mut info[..], 2, 51_u16);     // TLS_CIPHER_AES_GCM_128
+            let mut i: Int = 0;
+            while i < 8 { info[4 + i] = iv[4 + i]; i = i + 1; }
+            i = 0;
+            while i < 16 { info[12 + i] = key[i]; i = i + 1; }
+            i = 0;
+            while i < 4 { info[28 + i] = iv[i]; i = i + 1; }
+            put_be_u64(&mut info[..], 32, seq);
+            setsockopt(tcp.as_raw_fd(), SOL_TLS, optname, &info[..], 40)
+                .map_err(|e| LegacyTlsError.IoFailure(f"KTLS setsockopt(AES-128-GCM) failed: {e}"))
+        },
+        AeadKind.Aes256Gcm => {
+            if key.len() != 32 {
+                return Result.Err(LegacyTlsError.IoFailure("KTLS AES-256-GCM key length mismatch"));
+            }
+            // struct tls12_crypto_info_aes_gcm_256 (56 bytes)
+            let mut info: [Byte; 56] = [0_u8; 56];
+            put_host_u16(&mut info[..], 0, 0x0304_u16); // TLS_1_3_VERSION
+            put_host_u16(&mut info[..], 2, 52_u16);     // TLS_CIPHER_AES_GCM_256
+            let mut i: Int = 0;
+            while i < 8 { info[4 + i] = iv[4 + i]; i = i + 1; }
+            i = 0;
+            while i < 32 { info[12 + i] = key[i]; i = i + 1; }
+            i = 0;
+            while i < 4 { info[44 + i] = iv[i]; i = i + 1; }
+            put_be_u64(&mut info[..], 48, seq);
+            setsockopt(tcp.as_raw_fd(), SOL_TLS, optname, &info[..], 56)
+                .map_err(|e| LegacyTlsError.IoFailure(f"KTLS setsockopt(AES-256-GCM) failed: {e}"))
+        },
+        AeadKind.ChaCha20Poly1305 => {
+            if key.len() != 32 {
+                return Result.Err(LegacyTlsError.IoFailure("KTLS ChaCha20-Poly1305 key length mismatch"));
+            }
+            // struct tls12_crypto_info_chacha20_poly1305 (56 bytes)
+            let mut info: [Byte; 56] = [0_u8; 56];
+            put_host_u16(&mut info[..], 0, 0x0304_u16); // TLS_1_3_VERSION
+            put_host_u16(&mut info[..], 2, 54_u16);     // TLS_CIPHER_CHACHA20_POLY1305
+            let mut i: Int = 0;
+            while i < 12 { info[4 + i] = iv[i]; i = i + 1; }
+            i = 0;
+            while i < 32 { info[16 + i] = key[i]; i = i + 1; }
+            put_be_u64(&mut info[..], 48, seq);
+            setsockopt(tcp.as_raw_fd(), SOL_TLS, optname, &info[..], 56)
+                .map_err(|e| LegacyTlsError.IoFailure(f"KTLS setsockopt(ChaCha20-Poly1305) failed: {e}"))
+        },
+        _ => Result.Err(LegacyTlsError.IoFailure("KTLS cipher suite unsupported")),
     }
 }
 
@@ -434,9 +1878,8 @@ implement TlsStream {
         lease.attach(&self.inner)
     }
 
-    /// Perform a TLS client handshake over an existing TCP connection.
+    /// Perform a TLS 1.3 client handshake over an existing TCP connection.
     ///
-
     /// The `server_name` is used for SNI (Server Name Indication) and
     /// certificate verification.
     public async fn connect(
@@ -457,7 +1900,7 @@ implement TlsStream {
         })
     }
 
-    /// Accept a TLS server handshake over an existing TCP connection.
+    /// Accept a TLS 1.3 server handshake over an existing TCP connection.
     public async fn accept(
         tcp: TcpStream,
         config: &TlsConfig,
@@ -479,31 +1922,143 @@ implement TlsStream {
         })
     }
 
+    fn pump_plain_blocking(&self, state: &TlsSessionState, rx: &mut TlsRxState) -> Result<(), LegacyTlsError> {
+        let mut control_count: Int = 0;
+        while rx.plain_pos >= rx.plain_buf.len() && !rx.peer_closed {
+            let record = match read_record_blocking(&self.inner, &mut rx.wire_buf, MAX_CIPHERTEXT_SIZE)? {
+                Maybe.Some(r) => r,
+                Maybe.None => {
+                    return Result.Err(LegacyTlsError.IoFailure("unexpected EOF without close_notify"));
+                },
+            };
+            process_app_record(&self.inner, state, rx, record.as_slice(), true)?;
+            if rx.plain_pos >= rx.plain_buf.len() && !rx.peer_closed {
+                control_count = control_count + 1;
+                if control_count > MAX_POST_HS_CONTROL_RECORDS {
+                    return Result.Err(LegacyTlsError.HandshakeFailed("excessive non-data TLS records"));
+                }
+            }
+        }
+        Result.Ok(())
+    }
+
+    fn read_slice_blocking(&self, buf: &mut [Byte]) -> Result<Int, LegacyTlsError> {
+        if buf.len() == 0 {
+            return Result.Ok(0);
+        }
+        let state = self.session.require_state()?;
+        let mut rx_guard = state.rx.lock()
+            .map_err(|_| LegacyTlsError.IoFailure("TLS RX mutex poisoned"))?;
+        let rx = rx_guard.deref_mut();
+        if rx.ktls_enabled {
+            loop {
+                match self.inner.recv_bytes(buf) {
+                    Result.Ok(n) => return Result.Ok(n),
+                    Result.Err(e) => {
+                        if e.kind() == IoErrorKind.Interrupted { continue; }
+                        return Result.Err(LegacyTlsError.IoFailure(f"KTLS read failed: {e}"));
+                    },
+                }
+            }
+        }
+        if rx.plain_pos < rx.plain_buf.len() {
+            return Result.Ok(drain_plain_into_slice(rx, buf));
+        }
+        if rx.peer_closed {
+            return Result.Ok(0);
+        }
+        self.pump_plain_blocking(state, rx)?;
+        if rx.plain_pos < rx.plain_buf.len() {
+            return Result.Ok(drain_plain_into_slice(rx, buf));
+        }
+        Result.Ok(0)
+    }
+
     /// Read decrypted data from the TLS stream.
+    ///
+    /// Preserves both caller conventions:
+    /// - If `buf.len() > 0`, reads into `buf[0..n]` in place.
+    /// - If `buf.len() == 0`, appends up to `buf.capacity()` (or `MAX_PLAINTEXT_SIZE`) decrypted bytes.
     public async fn read(&self, buf: &mut List<Byte>) -> Result<Int, LegacyTlsError> {
-        @intrinsic("verum.tls.read", &self.session, buf)
+        if buf.len() > 0 {
+            return self.read_slice_blocking(buf.as_mut_slice());
+        }
+        let limit = if buf.capacity() > 0 { buf.capacity() } else { MAX_PLAINTEXT_SIZE };
+        let state = self.session.require_state()?;
+        let mut rx_guard = state.rx.lock()
+            .map_err(|_| LegacyTlsError.IoFailure("TLS RX mutex poisoned"))?;
+        let rx = rx_guard.deref_mut();
+        if rx.ktls_enabled {
+            let mut scratch: [Byte; 4096] = [0_u8; 4096];
+            let cap = if limit < 4096 { limit } else { 4096 };
+            loop {
+                match self.inner.recv_bytes(&mut scratch[..cap]) {
+                    Result.Ok(n) => {
+                        let mut i: Int = 0;
+                        while i < n { buf.push(scratch[i]); i = i + 1; }
+                        return Result.Ok(n);
+                    },
+                    Result.Err(e) => {
+                        if e.kind() == IoErrorKind.Interrupted { continue; }
+                        return Result.Err(LegacyTlsError.IoFailure(f"KTLS read failed: {e}"));
+                    },
+                }
+            }
+        }
+        if rx.plain_pos < rx.plain_buf.len() {
+            return Result.Ok(drain_plain_append_list(rx, buf, limit));
+        }
+        if rx.peer_closed {
+            return Result.Ok(0);
+        }
+        self.pump_plain_blocking(state, rx)?;
+        if rx.plain_pos < rx.plain_buf.len() {
+            return Result.Ok(drain_plain_append_list(rx, buf, limit));
+        }
+        Result.Ok(0)
     }
 
     /// Read decrypted bytes into a caller-owned slice.
     public fn read_into(&mut self, buf: &mut [Byte]) -> Result<Int, LegacyTlsError> {
-        if buf.len() == 0 { return Ok(0); }
-        let mut bytes: List<Byte> = List.with_capacity(buf.len());
-        bytes.resize(buf.len(), 0_u8);
-        let n = self.read(&mut bytes)?;
-        if n < 0 || n > buf.len() || n > bytes.len() {
-            return Err(LegacyTlsError.IoFailure("invalid TLS read count"));
-        }
-        let mut i = 0;
-        while i < n {
-            buf[i] = bytes[i];
-            i = i + 1;
-        }
-        Ok(n)
+        self.read_slice_blocking(buf)
     }
 
     /// Write data to the TLS stream (encrypts before sending).
     public async fn write(&self, data: &[Byte]) -> Result<Int, LegacyTlsError> {
-        @intrinsic("verum.tls.write", &self.session, data)
+        if data.len() == 0 {
+            return Result.Ok(0);
+        }
+        let state = self.session.require_state()?;
+        let mut tx_guard = state.tx.lock()
+            .map_err(|_| LegacyTlsError.IoFailure("TLS TX mutex poisoned"))?;
+        let tx = tx_guard.deref_mut();
+        if tx.write_closed {
+            return Result.Err(LegacyTlsError.IoFailure("TLS stream write side is closed"));
+        }
+        if tx.ktls_enabled {
+            loop {
+                match self.inner.send_bytes(data) {
+                    Result.Ok(n) => return Result.Ok(n),
+                    Result.Err(e) => {
+                        if e.kind() == IoErrorKind.Interrupted { continue; }
+                        return Result.Err(LegacyTlsError.IoFailure(f"KTLS write failed: {e}"));
+                    },
+                }
+            }
+        }
+        // Drain any residual partial ciphertext before sealing a new record.
+        if tx.wire_pos < tx.wire_buf.len() {
+            flush_tx_blocking(&self.inner, tx)?;
+        }
+        let take = if data.len() > MAX_PLAINTEXT_SIZE { MAX_PLAINTEXT_SIZE } else { data.len() };
+        let sealed = match &mut tx.outbound {
+            Maybe.Some(aead) => aead.seal(&data[..take], ContentType.ApplicationData, 0)
+                .map_err(map_record_error)?,
+            Maybe.None => return Result.Err(LegacyTlsError.IoFailure("TLS outbound session closed")),
+        };
+        tx.wire_buf.extend_from_slice(sealed.as_slice());
+        flush_tx_blocking(&self.inner, tx)?;
+        Result.Ok(take)
     }
 
     /// Write all data to the TLS stream.
@@ -523,13 +2078,35 @@ implement TlsStream {
         Ok(())
     }
 
-    /// Perform a clean TLS shutdown.
-    ///
-
-    /// Sends a close_notify alert to the peer and waits for their
-    /// close_notify in response.
+    /// Perform a clean TLS shutdown by sending a `close_notify` alert and
+    /// shutting down the TCP write half.
     public async fn shutdown(&self) -> Result<(), LegacyTlsError> {
-        @intrinsic("verum.tls.shutdown", &self.session)
+        let state = self.session.require_state()?;
+        let mut tx_guard = state.tx.lock()
+            .map_err(|_| LegacyTlsError.IoFailure("TLS TX mutex poisoned"))?;
+        let tx = tx_guard.deref_mut();
+        if !tx.write_closed {
+            if !tx.ktls_enabled {
+                if tx.wire_pos < tx.wire_buf.len() {
+                    flush_tx_blocking(&self.inner, tx)?;
+                }
+                let alert = AlertRecord.close_notify().encode();
+                let sealed_alert: Maybe<List<Byte>> = match &mut tx.outbound {
+                    Maybe.Some(aead) => Maybe.Some(
+                        aead.seal(&alert[..], ContentType.Alert, 0)
+                            .map_err(map_record_error)?
+                    ),
+                    Maybe.None => Maybe.None,
+                };
+                if let Maybe.Some(sealed) = sealed_alert {
+                    tx.wire_buf.extend_from_slice(sealed.as_slice());
+                    flush_tx_blocking(&self.inner, tx)?;
+                }
+            }
+            tx.write_closed = true;
+            let _ = self.inner.shutdown(Shutdown.Write);
+        }
+        Result.Ok(())
     }
 
     /// Get the negotiated ALPN protocol, if any.
@@ -552,58 +2129,243 @@ implement TlsStream {
         self.inner.set_read_timeout(timeout_ms)
     }
 
-    /// Get the peer's certificate, if available.
+    /// Get the peer's leaf certificate, if available.
     public fn peer_certificate(&self) -> Maybe<Certificate> {
-        @intrinsic("verum.tls.peer_cert", &self.session)
+        match &self.session.state {
+            Maybe.Some(boxed) => match &boxed.as_ref().peer_cert_der {
+                Maybe.Some(der) => Maybe.Some(Certificate.from_der(der.clone())),
+                Maybe.None => Maybe.None,
+            },
+            Maybe.None => Maybe.None,
+        }
     }
 
     /// Export the `tls-server-end-point` channel-binding data — SHA-256 hash of
     /// the server certificate, as required by SCRAM-SHA-256-PLUS (RFC 5929).
-    /// Returns None if not computable (e.g., DH-only cipher without cert).
     public fn peer_cert_hash_sha256(&self) -> Maybe<[Byte; 32]> {
-        @intrinsic("verum.tls.peer_cert_hash_sha256", &self.session)
+        match &self.session.state {
+            Maybe.Some(boxed) => boxed.as_ref().peer_cert_hash,
+            Maybe.None => Maybe.None,
+        }
     }
 
-    /// RFC 5705 TLS-exporter: derive application-level keys from the
-    /// established session. `label` identifies the usage; `context` is optional
-    /// binding data; `length` is the number of bytes to derive.
+    /// Client SNI hostname observed on a server TLS session, if any.
+    public fn server_name(&self) -> Maybe<&Text> {
+        match &self.session.state {
+            Maybe.Some(boxed) => boxed.as_ref().peer_sni.as_ref(),
+            Maybe.None => Maybe.None,
+        }
+    }
+
+    /// RFC 8446 §7.5 / RFC 5705 TLS-exporter: derive application-level keys
+    /// from the established session's `exporter_master_secret`.
     public fn export_keying_material(
         &self,
         label: &Text,
         context: Maybe<&[Byte]>,
         length: Int,
     ) -> Result<List<Byte>, LegacyTlsError> {
-        @intrinsic("verum.tls.export_keying_material",
-            &self.session, label, context, length)
+        let state = self.session.require_state()?;
+        if length < 0 {
+            return Result.Err(LegacyTlsError.HandshakeFailed("exporter length must be non-negative"));
+        }
+        if label.as_bytes().len() > 249 {
+            return Result.Err(LegacyTlsError.HandshakeFailed("exporter label exceeds 249 bytes"));
+        }
+        if length == 0 {
+            return Result.Ok(List.new());
+        }
+        let hash = state.hash_kind;
+        let max_len = 255 * hash.output_len();
+        if length > max_len {
+            return Result.Err(LegacyTlsError.HandshakeFailed("exporter length exceeds HKDF output limit"));
+        }
+        // RFC 8446 §7.5:
+        //   derived = Derive-Secret(exporter_master_secret, label, "")
+        //   out     = HKDF-Expand-Label(derived, "exporter", Hash(context_value), length)
+        let derived = derive_secret_with_empty_transcript(
+            hash,
+            state.exporter_master.as_slice(),
+            label.as_bytes(),
+        ).map_err(|_| LegacyTlsError.HandshakeFailed("TLS exporter derive_secret failed"))?;
+
+        let empty_ctx: List<Byte> = List.new();
+        let ctx_bytes: &[Byte] = match context {
+            Maybe.Some(c) => c,
+            Maybe.None => empty_ctx.as_slice(),
+        };
+        let exported = match hash {
+            HashKind.Sha256 => {
+                let ctx_hash = Sha256.digest(ctx_bytes);
+                hkdf_expand_label(hash, derived.as_slice(), b"exporter", &ctx_hash[..], length)
+            },
+            HashKind.Sha384 => {
+                let ctx_hash = Sha384.digest(ctx_bytes);
+                hkdf_expand_label(hash, derived.as_slice(), b"exporter", &ctx_hash[..], length)
+            },
+        }.map_err(|_| LegacyTlsError.HandshakeFailed("TLS exporter hkdf_expand_label failed"))?;
+        Result.Ok(exported)
     }
 
-    /// Negotiated ALPN-protocol, if any.
+    /// Negotiated ALPN protocol, if any.
     public fn alpn(&self) -> Maybe<&Text> {
         self.alpn_protocol.as_ref()
     }
 
-    /// Enable Kernel TLS (KTLS) offload on the underlying socket — hands session
-    /// keys to the kernel so `sendfile(2)` zero-copies through NIC crypto
-    /// hardware. Requires Linux ≥ 6.0 + OpenSSL ≥ 3.2 / rustls ktls-feature
-    /// backend. Returns Err(Unsupported) if backend doesn't expose keys.
+    /// Enable Linux Kernel TLS (KTLS) offload on the underlying socket using
+    /// direct `setsockopt` syscalls (`TCP_ULP` + `SOL_TLS` `TLS_TX`/`TLS_RX`).
+    /// Returns an error on non-Linux targets or if buffered userspace bytes remain.
     public fn enable_ktls(&mut self) -> Result<(), LegacyTlsError> {
-        @intrinsic("verum.tls.enable_ktls", &self.session, self.inner.as_raw_fd())
+        @cfg(target_os = "linux")
+        {
+            let state = self.session.require_state()?;
+            // Lock order invariant: acquire rx before tx.
+            let mut rx_guard = state.rx.lock()
+                .map_err(|_| LegacyTlsError.IoFailure("TLS RX mutex poisoned"))?;
+            let mut tx_guard = state.tx.lock()
+                .map_err(|_| LegacyTlsError.IoFailure("TLS TX mutex poisoned"))?;
+            let rx = rx_guard.deref_mut();
+            let tx = tx_guard.deref_mut();
+            if rx.ktls_enabled && tx.ktls_enabled {
+                return Result.Ok(());
+            }
+            if !rx.wire_buf.is_empty() || rx.plain_pos < rx.plain_buf.len() || rx.post_hs.buffered() > 0 {
+                return Result.Err(LegacyTlsError.IoFailure(
+                    "cannot enable KTLS while unread TLS records remain buffered"
+                ));
+            }
+            if tx.wire_pos < tx.wire_buf.len() {
+                flush_tx_blocking(&self.inner, tx)?;
+            }
+            let ulp: [Byte; 4] = [116_u8, 108_u8, 115_u8, 0_u8]; // "tls\0"
+            setsockopt(self.inner.as_raw_fd(), SOL_TCP, TCP_ULP, &ulp[..], 4)
+                .map_err(|e| LegacyTlsError.IoFailure(f"KTLS TCP_ULP failed: {e}"))?;
+            match &tx.outbound {
+                Maybe.Some(aead) => install_linux_ktls_dir(&self.inner, TLS_TX, aead)?,
+                Maybe.None => return Result.Err(LegacyTlsError.IoFailure("missing outbound AEAD for KTLS")),
+            }
+            match &rx.inbound {
+                Maybe.Some(aead) => install_linux_ktls_dir(&self.inner, TLS_RX, aead)?,
+                Maybe.None => return Result.Err(LegacyTlsError.IoFailure("missing inbound AEAD for KTLS")),
+            }
+            tx.ktls_enabled = true;
+            rx.ktls_enabled = true;
+            return Result.Ok(());
+        }
+
+        @cfg(not(target_os = "linux"))
+        {
+            return Result.Err(LegacyTlsError.IoFailure("KTLS offload is only supported on Linux"));
+        }
     }
 }
 
 // =============================================================================
-// AsyncRead / AsyncWrite — non-blocking TLS I/O
+// AsyncRead / AsyncWrite — non-blocking pure-Verum TLS 1.3 I/O
 // =============================================================================
-//
-
-// Readiness waits go through the underlying TcpStream reactor; the @intrinsic
-// layer does the TLS record decode/encode. A real backend (rustls/OpenSSL/HACL*)
-// is wired via `verum.tls.*` symbols in the runtime — see backend abstraction
-// notes in website:docs/stdlib/net.md.
 
 implement AsyncRead for TlsStream {
     fn poll_read(&mut self, cx: &mut Context, buf: &mut List<Byte>) -> Poll<Result<Int, IoError>> {
-        @intrinsic("verum.tls.poll_read", &self.session, cx, buf)
+        let avail_cap = buf.capacity() - buf.len();
+        if avail_cap <= 0 {
+            return Poll.Ready(Result.Ok(0));
+        }
+        let state = match self.session.require_state() {
+            Result.Ok(s) => s,
+            Result.Err(e) => return Poll.Ready(Result.Err(tls_err_to_io(e))),
+        };
+        let mut rx_guard = match state.rx.lock() {
+            Result.Ok(g) => g,
+            Result.Err(_) => return Poll.Ready(Result.Err(IoError.Other("TLS RX mutex poisoned"))),
+        };
+        let rx = rx_guard.deref_mut();
+        if rx.ktls_enabled {
+            let mut scratch: [Byte; 4096] = [0_u8; 4096];
+            let want = if avail_cap < 4096 { avail_cap } else { 4096 };
+            loop {
+                match self.inner.try_recv_bytes(&mut scratch[..want]) {
+                    Result.Ok(n) => {
+                        let mut i: Int = 0;
+                        while i < n { buf.push(scratch[i]); i = i + 1; }
+                        return Poll.Ready(Result.Ok(n));
+                    },
+                    Result.Err(e) => {
+                        if e.kind() == IoErrorKind.Interrupted { continue; }
+                        if e.kind() == IoErrorKind.WouldBlock {
+                            cx.waker().wake_by_ref();
+                            return Poll.Pending;
+                        }
+                        return Poll.Ready(Result.Err(e));
+                    },
+                }
+            }
+        }
+        if rx.plain_pos < rx.plain_buf.len() {
+            return Poll.Ready(Result.Ok(drain_plain_append_list(rx, buf, avail_cap)));
+        }
+        if rx.peer_closed {
+            return Poll.Ready(Result.Ok(0));
+        }
+
+        let mut scratch: [Byte; 4096] = [0_u8; 4096];
+        let mut control_count: Int = 0;
+        loop {
+            // Check whether wire_buf already holds a full record.
+            if rx.wire_buf.len() >= 5 {
+                let rec_len: Int = (((rx.wire_buf[3] as UInt16) << 8) | (rx.wire_buf[4] as UInt16)) as Int;
+                if rec_len > MAX_CIPHERTEXT_SIZE {
+                    return Poll.Ready(Result.Err(IoError.Other("TLS record exceeds maximum length")));
+                }
+                let need = 5 + rec_len;
+                if rx.wire_buf.len() >= need {
+                    let mut record: List<Byte> = List.with_capacity(need);
+                    let mut i: Int = 0;
+                    while i < need {
+                        record.push(rx.wire_buf[i]);
+                        i = i + 1;
+                    }
+                    compact_prefix(&mut rx.wire_buf, need);
+                    if let Result.Err(e) = process_app_record(&self.inner, state, rx, record.as_slice(), false) {
+                        return Poll.Ready(Result.Err(tls_err_to_io(e)));
+                    }
+                    if rx.plain_pos < rx.plain_buf.len() {
+                        return Poll.Ready(Result.Ok(drain_plain_append_list(rx, buf, avail_cap)));
+                    }
+                    if rx.peer_closed {
+                        return Poll.Ready(Result.Ok(0));
+                    }
+                    control_count = control_count + 1;
+                    if control_count > MAX_POST_HS_CONTROL_RECORDS {
+                        return Poll.Ready(Result.Err(IoError.Other("excessive non-data TLS records")));
+                    }
+                    continue;
+                }
+            }
+
+            // Need more ciphertext bytes from the socket without blocking.
+            match self.inner.try_recv_bytes(&mut scratch[..]) {
+                Result.Ok(0) => {
+                    return Poll.Ready(Result.Err(IoError.new(IoErrorKind.UnexpectedEof)));
+                },
+                Result.Ok(n) => {
+                    let mut i: Int = 0;
+                    while i < n {
+                        rx.wire_buf.push(scratch[i]);
+                        i = i + 1;
+                    }
+                },
+                Result.Err(e) => {
+                    if e.kind() == IoErrorKind.Interrupted {
+                        continue;
+                    }
+                    if e.kind() == IoErrorKind.WouldBlock {
+                        cx.waker().wake_by_ref();
+                        return Poll.Pending;
+                    }
+                    return Poll.Ready(Result.Err(e));
+                },
+            }
+        }
     }
 }
 
@@ -613,17 +2375,132 @@ implement AsyncWrite for TlsStream {
     }
 
     fn poll_flush(&mut self, cx: &mut Context) -> Poll<Result<(), IoError>> {
-        @intrinsic("verum.tls.poll_flush", &self.session, cx)
+        let state = match self.session.require_state() {
+            Result.Ok(s) => s,
+            Result.Err(e) => return Poll.Ready(Result.Err(tls_err_to_io(e))),
+        };
+        let mut tx_guard = match state.tx.lock() {
+            Result.Ok(g) => g,
+            Result.Err(_) => return Poll.Ready(Result.Err(IoError.Other("TLS TX mutex poisoned"))),
+        };
+        let tx = tx_guard.deref_mut();
+        match try_flush_tx_nonblocking(&self.inner, tx) {
+            Result.Ok(true) => Poll.Ready(Result.Ok(())),
+            Result.Ok(false) => {
+                cx.waker().wake_by_ref();
+                Poll.Pending
+            },
+            Result.Err(e) => Poll.Ready(Result.Err(e)),
+        }
     }
 
     fn poll_shutdown(&mut self, cx: &mut Context) -> Poll<Result<(), IoError>> {
-        @intrinsic("verum.tls.poll_shutdown", &self.session, cx)
+        let state = match self.session.require_state() {
+            Result.Ok(s) => s,
+            Result.Err(e) => return Poll.Ready(Result.Err(tls_err_to_io(e))),
+        };
+        let mut tx_guard = match state.tx.lock() {
+            Result.Ok(g) => g,
+            Result.Err(_) => return Poll.Ready(Result.Err(IoError.Other("TLS TX mutex poisoned"))),
+        };
+        let tx = tx_guard.deref_mut();
+        if !tx.write_closed {
+            match try_flush_tx_nonblocking(&self.inner, tx) {
+                Result.Ok(true) => {},
+                Result.Ok(false) => {
+                    cx.waker().wake_by_ref();
+                    return Poll.Pending;
+                },
+                Result.Err(e) => return Poll.Ready(Result.Err(e)),
+            }
+            if !tx.ktls_enabled {
+                let alert = AlertRecord.close_notify().encode();
+                let sealed_alert: Result<Maybe<List<Byte>>, Tls13RecordError> = match &mut tx.outbound {
+                    Maybe.Some(aead) => match aead.seal(&alert[..], ContentType.Alert, 0) {
+                        Result.Ok(sealed) => Result.Ok(Maybe.Some(sealed)),
+                        Result.Err(e) => Result.Err(e),
+                    },
+                    Maybe.None => Result.Ok(Maybe.None),
+                };
+                match sealed_alert {
+                    Result.Ok(Maybe.Some(sealed)) => tx.wire_buf.extend_from_slice(sealed.as_slice()),
+                    Result.Ok(Maybe.None) => {},
+                    Result.Err(e) => return Poll.Ready(Result.Err(tls_err_to_io(map_record_error(e)))),
+                }
+            }
+            tx.write_closed = true;
+        }
+        match try_flush_tx_nonblocking(&self.inner, tx) {
+            Result.Ok(true) => {
+                let _ = self.inner.shutdown(Shutdown.Write);
+                Poll.Ready(Result.Ok(()))
+            },
+            Result.Ok(false) => {
+                cx.waker().wake_by_ref();
+                Poll.Pending
+            },
+            Result.Err(e) => Poll.Ready(Result.Err(e)),
+        }
     }
 }
 
 implement TlsStream {
     fn poll_write_buffer(&self, cx: &Context, buf: &List<Byte>) -> Poll<Result<Int, IoError>> {
-        @intrinsic("verum.tls.poll_write", &self.session, cx, buf)
+        if buf.len() == 0 {
+            return Poll.Ready(Result.Ok(0));
+        }
+        let state = match self.session.require_state() {
+            Result.Ok(s) => s,
+            Result.Err(e) => return Poll.Ready(Result.Err(tls_err_to_io(e))),
+        };
+        let mut tx_guard = match state.tx.lock() {
+            Result.Ok(g) => g,
+            Result.Err(_) => return Poll.Ready(Result.Err(IoError.Other("TLS TX mutex poisoned"))),
+        };
+        let tx = tx_guard.deref_mut();
+        if tx.write_closed {
+            return Poll.Ready(Result.Err(IoError.Other("TLS stream write side is closed")));
+        }
+        if tx.ktls_enabled {
+            loop {
+                match self.inner.try_send_bytes(buf.as_slice()) {
+                    Result.Ok(n) => return Poll.Ready(Result.Ok(n)),
+                    Result.Err(e) => {
+                        if e.kind() == IoErrorKind.Interrupted { continue; }
+                        if e.kind() == IoErrorKind.WouldBlock {
+                            cx.waker().wake_by_ref();
+                            return Poll.Pending;
+                        }
+                        return Poll.Ready(Result.Err(e));
+                    },
+                }
+            }
+        }
+        // Drain any prior partially-sent ciphertext BEFORE sealing caller bytes
+        // so returning Poll.Pending leaves 0 caller bytes consumed.
+        match try_flush_tx_nonblocking(&self.inner, tx) {
+            Result.Ok(true) => {},
+            Result.Ok(false) => {
+                cx.waker().wake_by_ref();
+                return Poll.Pending;
+            },
+            Result.Err(e) => return Poll.Ready(Result.Err(e)),
+        }
+        let take = if buf.len() > MAX_PLAINTEXT_SIZE { MAX_PLAINTEXT_SIZE } else { buf.len() };
+        let sealed = match &mut tx.outbound {
+            Maybe.Some(aead) => match aead.seal(&buf.as_slice()[..take], ContentType.ApplicationData, 0) {
+                Result.Ok(wire) => wire,
+                Result.Err(e) => return Poll.Ready(Result.Err(tls_err_to_io(map_record_error(e)))),
+            },
+            Maybe.None => return Poll.Ready(Result.Err(IoError.Other("TLS outbound session closed"))),
+        };
+        tx.wire_buf.extend_from_slice(sealed.as_slice());
+        // Best-effort immediate non-blocking flush; any remainder stays in tx.wire_buf
+        // for the next poll_write / poll_flush / poll_shutdown.
+        match try_flush_tx_nonblocking(&self.inner, tx) {
+            Result.Ok(_) => Poll.Ready(Result.Ok(take)),
+            Result.Err(e) => Poll.Ready(Result.Err(e)),
+        }
     }
 
     /// Cancellable async read.

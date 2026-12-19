@@ -1317,6 +1317,7 @@ public const IPPROTO_UDP: Int = 17;
 public const SOL_SOCKET: Int = 1;
 public const SOL_TCP: Int = 6;
 public const SOL_IP: Int = 0;
+public const SOL_TLS: Int = 282;
 
 /// Socket options.
 public const SO_REUSEADDR: Int = 2;
@@ -1335,6 +1336,11 @@ public const TCP_NODELAY: Int = 1;
 public const TCP_KEEPIDLE: Int = 4;
 public const TCP_KEEPINTVL: Int = 5;
 public const TCP_KEEPCNT: Int = 6;
+public const TCP_ULP: Int = 31;
+
+/// Kernel TLS (KTLS) socket options under SOL_TLS.
+public const TLS_TX: Int = 1;
+public const TLS_RX: Int = 2;
 
 // Linux IPv4 and IPv6 traffic class socket options.
 const IP_TOS: Int = 1;

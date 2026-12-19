@@ -182,7 +182,7 @@ implement NewSessionTicket {
 }
 
 public type KeyUpdate is {
-    request_update: KeyUpdateRequest,
+    public(in core.net) request_update: KeyUpdateRequest,
 };
 
 public type KeyUpdateRequest is UpdateNotRequested | UpdateRequested;

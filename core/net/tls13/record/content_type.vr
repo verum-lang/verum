@@ -18,6 +18,10 @@ public type ContentType is
     | ApplicationData   // 23
     | Unknown(UInt8);
 
+implement Clone for ContentType {
+    fn clone(&self) -> ContentType { *self }
+}
+
 implement ContentType {
     public fn to_u8(&self) -> UInt8 {
         match self {

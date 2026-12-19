@@ -56,6 +56,7 @@ mount core.security.x509.algorithm.{SignatureAlg, RsaPssHash, RsaPssParams};
 mount core.security.x509.spki.{Spki, SubjectPublicKey, SpkiRsaPublicKey, EcPublicKeyBytes, Ed25519PublicKeyBytes};
 mount core.security.x509.ext.{ExtensionSet};
 mount core.security.x509.ext.name_constraints.{NameConstraints};
+mount core.security.x509.server_identity.{verify_server_identity};
 mount core.security.x509.trust_store.{TrustStore};
 
 mount core.hash.crypto.sha256.{Sha256};
@@ -314,7 +315,7 @@ public fn validate_chain(
             }
             match hostname {
                 Maybe.Some(h) => {
-                    if !cert.matches_hostname(h) {
+                    if verify_server_identity(cert, h).is_err() {
                         return Result.Err(ChainError.HostnameMismatch);
                     }
                     // Check every active name constraint

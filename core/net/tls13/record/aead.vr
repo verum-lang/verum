@@ -133,13 +133,13 @@ implement AeadState {
         AeadState { kind: kind, key: key, iv: iv, seq: 0_u64 }
     }
 
-    pub(in core.net.tls13) fn from_traffic_keys(kind: AeadKind, keys: TrafficKeys) -> AeadState {
+    public(in core.net) fn from_traffic_keys(kind: AeadKind, keys: TrafficKeys) -> AeadState {
         let (key, iv) = keys.into_record_material();
         AeadState.new(kind, key, iv)
     }
 
     /// Install independent write and read keys for the local endpoint.
-    pub(in core.net.tls13) fn traffic_pair(
+    public(in core.net) fn traffic_pair(
         suite: &CipherSuite, client: &TrafficSecret, server: &TrafficSecret,
         sending: TrafficDirection,
     ) -> Result<(AeadState, AeadState), TlsError> {
@@ -158,6 +158,11 @@ implement AeadState {
             TrafficDirection.ServerToClient => Result.Ok((server_write, client_write)),
         }
     }
+
+    /// Key/IV/algorithm inspection restricted to `core.net` (used by Linux KTLS offload).
+    public(in core.net) fn aead_kind(&self) -> AeadKind { self.kind }
+    public(in core.net) fn key_bytes(&self) -> &[Byte] { self.key.as_slice() }
+    public(in core.net) fn iv_bytes(&self) -> &[Byte; 12] { &self.iv }
 
     /// V8 theorem helper (spec §9): the sequence counter is strictly
     /// monotonic — every successful `seal` / `open` increments it by

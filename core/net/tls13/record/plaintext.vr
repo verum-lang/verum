@@ -30,8 +30,8 @@ public const MAX_PLAINTEXT_SIZE: Int = 16384;
 public const MAX_CIPHERTEXT_SIZE: Int = 16640;
 
 public type TlsPlaintext is {
-    content_type: ContentType,
-    fragment:     List<Byte>,
+    public(in core.net) content_type: ContentType,
+    public(in core.net) fragment:     List<Byte>,
 };
 
 implement TlsPlaintext {

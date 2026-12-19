@@ -126,6 +126,10 @@ public type AeadKind is
     | Aes128Ccm8
     | Unknown;
 
+implement Clone for AeadKind {
+    fn clone(&self) -> AeadKind { *self }
+}
+
 implement AeadKind {
     /// AEAD key length in bytes.
     public fn key_len(&self) -> Int {

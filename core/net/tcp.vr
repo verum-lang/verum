@@ -731,14 +731,18 @@ implement TcpStream {
     }
 }
 
-fn tcp_read_staged(fd: FileDesc, @noescape buf: &mut [Byte], count: Int) -> Result<Int, IoError> {
+fn tcp_read_staged_flags(fd: FileDesc, @noescape buf: &mut [Byte], count: Int, nonblocking: Bool) -> Result<Int, IoError> {
     // Logical byte slices may use interpreter Value slots. Receive into
     // packed storage and copy back only the bytes initialized by the OS.
     let mut packed: [Byte; 4096] = [0_u8; 4096];
     @cfg(any(target_os = "linux", target_os = "windows"))
-    let result = recv(fd, &mut packed[..count], MSG_NOSIGNAL);
+    let flags = if nonblocking { MSG_NOSIGNAL | MSG_DONTWAIT } else { MSG_NOSIGNAL };
+    @cfg(any(target_os = "linux", target_os = "windows"))
+    let result = recv(fd, &mut packed[..count], flags);
     @cfg(target_os = "macos")
-    let result = sys_recv(fd, &mut packed[..count], 0);
+    let flags = if nonblocking { MSG_DONTWAIT } else { 0 };
+    @cfg(target_os = "macos")
+    let result = sys_recv(fd, &mut packed[..count], flags);
     match result {
         Result.Ok(n) => {
             if n < 0 || n > count { return Result.Err(IoError.Other("invalid socket read count")); }
@@ -750,22 +754,69 @@ fn tcp_read_staged(fd: FileDesc, @noescape buf: &mut [Byte], count: Int) -> Resu
     }
 }
 
-fn tcp_write_staged(fd: FileDesc, @noescape buf: &[Byte], count: Int) -> Result<Int, IoError> {
+fn tcp_write_staged_flags(fd: FileDesc, @noescape buf: &[Byte], count: Int, nonblocking: Bool) -> Result<Int, IoError> {
     // The socket ABI consumes contiguous bytes, independent of the
     // language container's storage. Write permits a bounded short result.
     let mut packed: [Byte; 4096] = [0_u8; 4096];
     let mut index = 0;
     while index < count { packed[index] = buf[index]; index = index + 1; }
     @cfg(any(target_os = "linux", target_os = "windows"))
-    let result = send(fd, &packed[..count], MSG_NOSIGNAL);
+    let flags = if nonblocking { MSG_NOSIGNAL | MSG_DONTWAIT } else { MSG_NOSIGNAL };
+    @cfg(any(target_os = "linux", target_os = "windows"))
+    let result = send(fd, &packed[..count], flags);
     @cfg(target_os = "macos")
-    let result = sys_send(fd, &packed[..count], 0);
+    let flags = if nonblocking { MSG_DONTWAIT } else { 0 };
+    @cfg(target_os = "macos")
+    let result = sys_send(fd, &packed[..count], flags);
     match result {
         Result.Ok(n) => {
             if n < 0 || n > count { return Result.Err(IoError.Other("invalid socket write count")); }
             Result.Ok(n)
         },
         Result.Err(error) => Result.Err(IoError.from_os(error)),
+    }
+}
+
+fn tcp_read_staged(fd: FileDesc, @noescape buf: &mut [Byte], count: Int) -> Result<Int, IoError> {
+    tcp_read_staged_flags(fd, buf, count, false)
+}
+
+fn tcp_write_staged(fd: FileDesc, @noescape buf: &[Byte], count: Int) -> Result<Int, IoError> {
+    tcp_write_staged_flags(fd, buf, count, false)
+}
+
+implement TcpStream {
+    /// Blocking receive over `&self` for layered transports (e.g. TLS) that
+    /// support full-duplex RX/TX without taking `&mut TcpStream`.
+    public(in core.net) fn recv_bytes(&self, @noescape buf: &mut [Byte]) -> Result<Int, IoError> {
+        let len = buf.len();
+        if len == 0 { return Result.Ok(0); }
+        let count = if len < 4096 { len } else { 4096 };
+        tcp_read_staged_flags(self.fd, buf, count, false)
+    }
+
+    /// Blocking send over `&self` for layered transports.
+    public(in core.net) fn send_bytes(&self, @noescape buf: &[Byte]) -> Result<Int, IoError> {
+        let len = buf.len();
+        if len == 0 { return Result.Ok(0); }
+        let count = if len < 4096 { len } else { 4096 };
+        tcp_write_staged_flags(self.fd, buf, count, false)
+    }
+
+    /// Non-blocking receive (`MSG_DONTWAIT`) over `&self` for `AsyncRead`.
+    public(in core.net) fn try_recv_bytes(&self, @noescape buf: &mut [Byte]) -> Result<Int, IoError> {
+        let len = buf.len();
+        if len == 0 { return Result.Ok(0); }
+        let count = if len < 4096 { len } else { 4096 };
+        tcp_read_staged_flags(self.fd, buf, count, true)
+    }
+
+    /// Non-blocking send (`MSG_DONTWAIT`) over `&self` for `AsyncWrite`.
+    public(in core.net) fn try_send_bytes(&self, @noescape buf: &[Byte]) -> Result<Int, IoError> {
+        let len = buf.len();
+        if len == 0 { return Result.Ok(0); }
+        let count = if len < 4096 { len } else { 4096 };
+        tcp_write_staged_flags(self.fd, buf, count, true)
     }
 }
 

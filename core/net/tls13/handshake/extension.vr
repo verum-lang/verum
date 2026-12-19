@@ -390,15 +390,19 @@ public fn decode_extension(r: &mut Tls13HandshakeReader, ctx: ExtensionContext) 
     let mut body = r.sub_u16()?;
     let result = match ext_type {
         0_u16 /* server_name */ => {
+            // RFC 6066 §3 / RFC 8446 §4.2: a server acknowledging SNI in
+            // EncryptedExtensions sends an empty server_name extension body.
             let mut names: List<ServerName> = [];
-            let mut list = body.sub_u16()?;
-            while !list.is_at_end() {
-                let nt = list.take_u8()?;
-                let bytes = list.take_vec_u16()?;
-                if nt == 0_u8 {
-                    names.push(ServerName { host_name: Text.from_utf8_lossy(bytes.as_slice()) });
+            if !body.is_at_end() {
+                let mut list = body.sub_u16()?;
+                while !list.is_at_end() {
+                    let nt = list.take_u8()?;
+                    let bytes = list.take_vec_u16()?;
+                    if nt == 0_u8 {
+                        names.push(ServerName { host_name: Text.from_utf8_lossy(bytes.as_slice()) });
+                    }
+                    // Unknown name_type silently ignored (RFC 6066 §3 last paragraph).
                 }
-                // Unknown name_type silently ignored (RFC 6066 §3 last paragraph).
             }
             Extension.ServerNameExt { names: names }
         },
