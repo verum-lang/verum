@@ -82,11 +82,25 @@ pub fn analyze(module: &VbcModule) -> VbcResult<Reachability> {
     analyze_with_roots(module, &roots)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DiscoveryMode {
+    PostMono,
+    PreMonoDeferConcrete,
+}
+
 /// Compute the conservative reachable set starting from `extra_roots`
 /// plus the implicit roots (ctors, dtors, constant-pool function refs,
 /// mount aliases).
 pub fn analyze_with_roots(module: &VbcModule, extra_roots: &[u32]) -> VbcResult<Reachability> {
-    analyze_body_roots_with_sites(module, extra_roots, std::iter::empty(), None)
+    analyze_body_roots_with_sites(
+        module,
+        extra_roots,
+        std::iter::empty(),
+        None,
+        DiscoveryMode::PostMono,
+        true,
+        None,
+    )
 }
 
 /// Same as [`analyze_with_roots`], reusing pre-collected [`crate::mono::RankedClosureSites`]
@@ -96,17 +110,54 @@ pub fn analyze_with_roots_and_sites(
     extra_roots: &[u32],
     ranked_sites: Option<&crate::mono::RankedClosureSites>,
 ) -> VbcResult<Reachability> {
-    analyze_body_roots_with_sites(module, extra_roots, std::iter::empty(), Some(ranked_sites))
+    analyze_body_roots_with_sites(
+        module,
+        extra_roots,
+        std::iter::empty(),
+        Some(ranked_sites),
+        DiscoveryMode::PostMono,
+        true,
+        None,
+    )
 }
 
-/// A specialized body has already been relocated but has no merged function
-/// ID yet. Trace its implicit and direct edges with the ordinary visitor.
-pub(crate) fn analyze_body_roots<'a>(
+/// Pre-monomorphization program discovery (T5583 / M3B-1B): defers unspecialized
+/// generic bodies behind concrete `CallG`/`NewClosure`/`Spawn` and concrete
+/// witnessed `CallM` sites so `MonomorphizationPhase` specializes them and
+/// `expand_program` traces the concrete specialized bodies without triggering
+/// an unqualified bare-name `CallM` avalanche over generic placeholders.
+pub(crate) fn analyze_for_program_discovery(
     module: &VbcModule,
     extra_roots: &[u32],
-    bodies: impl IntoIterator<Item = &'a [Instruction]>,
 ) -> VbcResult<Reachability> {
-    analyze_body_roots_with_sites(module, extra_roots, bodies, None)
+    analyze_body_roots_with_sites(
+        module,
+        extra_roots,
+        std::iter::empty(),
+        None,
+        DiscoveryMode::PreMonoDeferConcrete,
+        true,
+        None,
+    )
+}
+
+/// Incremental expansion from newly specialized bodies (T5583 / M3B-1B): seeds
+/// only `bodies`, skips re-seeding implicit roots, and ignores bodies already in
+/// `already_seen`.
+pub(crate) fn analyze_body_roots_incremental<'a>(
+    module: &VbcModule,
+    bodies: impl IntoIterator<Item = &'a [Instruction]>,
+    already_seen: &verum_common::Set<u32>,
+) -> VbcResult<Reachability> {
+    analyze_body_roots_with_sites(
+        module,
+        &[],
+        bodies,
+        None,
+        DiscoveryMode::PreMonoDeferConcrete,
+        false,
+        Some(already_seen),
+    )
 }
 
 fn analyze_body_roots_with_sites<'a>(
@@ -114,6 +165,9 @@ fn analyze_body_roots_with_sites<'a>(
     extra_roots: &[u32],
     bodies: impl IntoIterator<Item = &'a [Instruction]>,
     precomputed_sites: Option<Option<&crate::mono::RankedClosureSites>>,
+    mode: DiscoveryMode,
+    include_implicit_roots: bool,
+    already_seen: Option<&verum_common::Set<u32>>,
 ) -> VbcResult<Reachability> {
     // Pre-index: id → descriptor position, name → ids, bare method
     // name (last dotted segment) → ids.
@@ -159,6 +213,9 @@ fn analyze_body_roots_with_sites<'a>(
     let mut queue: VecDeque<u32> = VecDeque::new();
 
     let push = |id: u32, out: &mut Reachability, queue: &mut VecDeque<u32>| {
+        if already_seen.is_some_and(|seen| seen.contains(&id)) {
+            return;
+        }
         if out.reachable_ids.insert(id) {
             queue.push_back(id);
         }
@@ -167,16 +224,18 @@ fn analyze_body_roots_with_sites<'a>(
     for id in extra_roots {
         push(*id, &mut out, &mut queue);
     }
-    for (fid, _prio) in module.global_ctors.iter().chain(module.global_dtors.iter()) {
-        push(fid.0, &mut out, &mut queue);
-    }
-    for c in &module.constants {
-        if let Constant::Function(fid) = c {
+    if include_implicit_roots {
+        for (fid, _prio) in module.global_ctors.iter().chain(module.global_dtors.iter()) {
             push(fid.0, &mut out, &mut queue);
         }
-    }
-    for fid in module.mount_alias_roots() {
-        push(fid.0, &mut out, &mut queue);
+        for c in &module.constants {
+            if let Constant::Function(fid) = c {
+                push(fid.0, &mut out, &mut queue);
+            }
+        }
+        for fid in module.mount_alias_roots() {
+            push(fid.0, &mut out, &mut queue);
+        }
     }
 
     // Resolve a callee id the way the runtime would: direct table hit,
@@ -266,6 +325,11 @@ fn analyze_body_roots_with_sites<'a>(
                 | Instruction::CallG { func_id, .. }
                 | Instruction::GenCreate { func_id, .. }
                 | Instruction::Spawn { func_id, .. } => {
+                    if mode == DiscoveryMode::PreMonoDeferConcrete
+                        && crate::mono::concrete_call(module, instr, function_base).is_some()
+                    {
+                        continue;
+                    }
                     // An imported function can still carry entry-local
                     // operands before specialization rewrites its calls.
                     if let Some(id) = module.resolve_band_id(*func_id) {
@@ -315,7 +379,12 @@ fn analyze_body_roots_with_sites<'a>(
                 }
                 Instruction::CallM { method_id, args, .. } => {
                     let method = crate::types::StringId(*method_id);
-                    if let Some(targets) = crate::mono::closed_method_bodies(module, instrs, index) {
+                    if let Some(targets) = crate::mono::closed_method_bodies_with_defer(
+                        module,
+                        instrs,
+                        index,
+                        mode == DiscoveryMode::PreMonoDeferConcrete,
+                    ) {
                         for id in targets {
                             push(id.0, out, queue);
                         }
@@ -356,9 +425,7 @@ fn analyze_body_roots_with_sites<'a>(
                             operands[cursor + 3],
                         ]);
                         if let Some(rid) = resolve(fn_id) {
-                            if out.reachable_ids.insert(rid) {
-                                queue.push_back(rid);
-                            }
+                            push(rid, out, queue);
                         }
                     }
                 }
@@ -508,7 +575,9 @@ fn analyze_body_roots_with_sites<'a>(
         if let Some(ids) = by_bare_name.get(bare.as_str()) {
             let ac_usize = ac as usize;
             for &id in ids {
-                if out.reachable_ids.contains(&id) {
+                if out.reachable_ids.contains(&id)
+                    || already_seen.is_some_and(|seen| seen.contains(&id))
+                {
                     continue;
                 }
                 let Some(&pos) = by_id.get(&id) else { continue };

@@ -50,6 +50,17 @@ pub struct RankedClosureSites {
 impl RankedClosureSites {
     /// Returns no inventory for modules that contain only ordinary closures.
     pub fn collect(module: &VbcModule, limit: usize) -> Result<Option<Self>, MonoPhaseError> {
+        Self::collect_scoped(module, None, limit)
+    }
+
+    /// Scoped inventory collector (T5583 / M3B-1B): when `reachable` is
+    /// provided, skips unreachable function bodies so dead stdlib closures
+    /// are neither decoded nor recorded into the instantiation graph.
+    pub(crate) fn collect_scoped(
+        module: &VbcModule,
+        reachable: Option<&verum_common::Set<u32>>,
+        limit: usize,
+    ) -> Result<Option<Self>, MonoPhaseError> {
         if !module
             .functions
             .iter()
@@ -59,6 +70,11 @@ impl RankedClosureSites {
         }
         let mut sites = Self::default();
         for f in &module.functions {
+            if let Some(ids) = reachable
+                && !ids.contains(&f.id.0)
+            {
+                continue;
+            }
             let decoded;
             let instructions = if let Some(body) = &f.instructions {
                 body

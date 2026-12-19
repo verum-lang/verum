@@ -22,7 +22,7 @@ use super::cache::MonomorphizationCache;
 use super::graph::{InstantiationGraph, InstantiationRequest};
 use super::merger::{MergeStats, ModuleMerger};
 use super::optimizer::SpecializationOptimizer;
-use super::resolver::{CacheMetadata, MonomorphizationResolver, ResolverStats};
+use super::resolver::{MonomorphizationResolver, ResolverStats};
 use super::specializer::{BytecodeSpecializer, SpecializationError, SpecializedFunction};
 use super::substitution::TypeSubstitution;
 
@@ -31,6 +31,7 @@ use super::substitution::TypeSubstitution;
 // ============================================================================
 
 /// Computes type hash for cache metadata.
+#[allow(dead_code)]
 fn compute_type_hash(type_args: &[TypeRef]) -> u64 {
     use std::collections::hash_map::DefaultHasher;
 
@@ -42,6 +43,7 @@ fn compute_type_hash(type_args: &[TypeRef]) -> u64 {
 }
 
 /// Computes bytecode hash for cache metadata.
+#[allow(dead_code)]
 fn compute_bytecode_hash(bytecode: &[u8]) -> u64 {
     use std::collections::hash_map::DefaultHasher;
 
@@ -305,7 +307,11 @@ impl MonomorphizationPhase {
         // record_instantiation enforces the existing type-depth budget.
         let mut graph = graph.clone();
         let limit = self.config.max_instantiations;
-        let mut ranked = super::RankedClosureSites::collect(&user_module, limit)?;
+        let mut ranked = super::RankedClosureSites::collect_scoped(
+            &user_module,
+            graph.program_bodies.as_ref(),
+            limit,
+        )?;
         let mut ranked_count = (0, 0);
         if let Some(sites) = &ranked {
             sites.record(&user_module, &mut graph, limit, &mut ranked_count)?;
@@ -361,7 +367,12 @@ impl MonomorphizationPhase {
             }
             if !bodies.is_empty() {
                 super::discovery::expand_program(
-                    &user_module, &mut graph, bodies.iter().map(|body| body.as_slice()), limit,
+                    &user_module,
+                    &mut graph,
+                    bodies.iter().map(|body| body.as_slice()),
+                    ranked.as_mut(),
+                    &mut ranked_count,
+                    limit,
                 )?;
             }
             specialized.extend(batch);
@@ -373,24 +384,14 @@ impl MonomorphizationPhase {
             eprintln!("[mono-exec] specialized={}", specialized.len());
         }
 
-        // Step 4: Cache newly specialized functions
-        if let Some(ref mut cache) = self.cache {
-            for (request, spec_fn) in &specialized {
-                if let Err(e) = cache.put(request.hash, spec_fn.bytecode.clone()) {
-                    warnings.push(format!("Failed to cache specialization: {}", e));
-                }
-
-                // Also save metadata
-                let type_hash = compute_type_hash(&request.type_args);
-                let bytecode_hash = compute_bytecode_hash(&spec_fn.bytecode);
-                let metadata = CacheMetadata::new(type_hash, bytecode_hash);
-                let cache_dir = cache.cache_dir().clone();
-                let metadata_path = cache_dir.join(format!("{:016x}.meta", request.hash));
-                if let Err(e) = metadata.save(&metadata_path) {
-                    warnings.push(format!("Failed to save cache metadata: {}", e));
-                }
-            }
-        }
+        // Step 4: Disk cache persistence skipped (T5583 / M3B-1B).
+        // `MonomorphizationResolver` (`resolver.rs:290-304`) disabled the read
+        // side of `MonomorphizationCache` (0 cache hits possible until a
+        // remapping materializer exists), so writing `.vbc`/`.meta` files for
+        // every new specialization was write-only disk I/O (~2N file writes per
+        // compile). Keep `self.cache` and `MonoPhaseConfig::use_cache` intact
+        // for API/test compatibility.
+        let _ = &mut warnings;
 
         // Step 5: Merge into final module
         let resolver_stats = resolver.stats().clone();

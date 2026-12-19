@@ -3589,7 +3589,7 @@ impl<'a> ArchiveCtxCache<'a> {
             registered = decoded.len();
             let mut owners = RequiredArchiveOwners::default();
             let kept = loadcost::timed("keep_set_fixpoint", || {
-                compute_merge_keep_sets(
+                compute_merge_keep_sets_with_graph(
                     &decoded,
                     &registered_ids_by_entry,
                     &reached_qualified,
@@ -3597,6 +3597,7 @@ impl<'a> ArchiveCtxCache<'a> {
                     &mut owners,
                     primary,
                     prune_disabled,
+                    Some(graph),
                 )
             });
             let needed = owners.entries(graph);
@@ -3611,7 +3612,10 @@ impl<'a> ArchiveCtxCache<'a> {
             if std::env::var_os("VERUM_TRACE_DECODE").is_some() {
                 eprintln!("[decode] additional owners={extra:?}");
             }
-            decoded.extend(decode_archive_entries(archive, extra.as_slice())?);
+            let extra_decoded = loadcost::timed("decode_extra_owners", || {
+                decode_archive_entries(archive, extra.as_slice())
+            })?;
+            decoded.extend(extra_decoded);
         };
         // Type side — push every non-protocol descriptor.  MUST happen
         // before body merge so the body's TypeId remap (consults
@@ -3929,14 +3933,16 @@ impl<'a> ArchiveCtxCache<'a> {
                 for (_entry_name, module) in &matched_modules {
                     collect_cross_module_callee_names(module, &mut supplemental_seeds);
                 }
-                let keep2 = compute_merge_keep_sets(
+                let prune_disabled = std::env::var("VERUM_NO_MOUNT_PRUNE").is_ok();
+                let keep2 = compute_merge_keep_sets_with_graph(
                     &decoded,
                     &registered_ids_by_entry,
                     &supplemental_seeds,
                     &wanted,
                     &mut Default::default(),
                     primary,
-                    false,
+                    prune_disabled,
+                    Some(graph),
                 );
                 for (entry_name, total) in &per_archive_remaps {
                     let k1 = keep1.get(entry_name);
@@ -4307,6 +4313,52 @@ impl RequiredArchiveOwners {
 ///
 /// With pruning disabled the entire table is a root. Witnesses in
 /// otherwise unselected bodies still need their declaring groups.
+fn is_local_type_descriptor(
+    entry_name: &str,
+    ty: &verum_vbc::types::TypeDescriptor,
+    name_by_id: &HashMap<StringId, &str>,
+    graph: Option<&SymbolGraph>,
+) -> bool {
+    let Some(origin_id) = ty.origin_module else {
+        return true;
+    };
+    let Some(origin) = name_by_id.get(&origin_id).copied() else {
+        return true;
+    };
+    if origin.is_empty() {
+        return true;
+    }
+    if let Some(g) = graph {
+        let entry_owner = g.baked.entry_index(entry_name);
+        let origin_owner = g
+            .baked
+            .entry_index(origin)
+            .or_else(|| g.baked.home_module_of(origin));
+        return entry_owner.is_some() && origin_owner == entry_owner;
+    }
+    origin == entry_name
+        || (entry_name != "core"
+            && origin
+                .strip_prefix(entry_name)
+                .is_some_and(|rest| rest.starts_with('.')))
+}
+
+fn collect_type_ref_nominal_ids(root: &TypeRef, out: &mut Vec<u32>) {
+    let mut stack: Vec<&TypeRef> = vec![root];
+    let mut budget = verum_vbc::types::MAX_TYPE_REF_NODES;
+    while let Some(ty) = stack.pop() {
+        if budget == 0 {
+            break;
+        }
+        budget -= 1;
+        if let Some(tid) = ty.base_type_id() {
+            out.push(tid.0);
+        }
+        ty.for_each_child(|child| stack.push(child));
+    }
+}
+
+#[allow(dead_code)]
 fn compute_merge_keep_sets(
     decoded: &[(String, VbcModule)],
     registered_by_entry: &HashMap<String, HashSet<u32>>,
@@ -4315,6 +4367,29 @@ fn compute_merge_keep_sets(
     owners: &mut RequiredArchiveOwners,
     primary: usize,
     keep_all: bool,
+) -> HashMap<String, HashSet<u32>> {
+    compute_merge_keep_sets_with_graph(
+        decoded,
+        registered_by_entry,
+        reached_names,
+        wanted,
+        owners,
+        primary,
+        keep_all,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_merge_keep_sets_with_graph(
+    decoded: &[(String, VbcModule)],
+    registered_by_entry: &HashMap<String, HashSet<u32>>,
+    reached_names: &HashSet<String>,
+    wanted: &HashSet<String>,
+    owners: &mut RequiredArchiveOwners,
+    primary: usize,
+    keep_all: bool,
+    graph: Option<&SymbolGraph>,
 ) -> HashMap<String, HashSet<u32>> {
     use verum_vbc::module::FunctionDescriptor;
     use verum_vbc::types::TypeDescriptor;
@@ -4561,6 +4636,41 @@ fn compute_merge_keep_sets(
         };
     }
 
+    // Demand-driven lifecycle glue (T5583 / M3B-1B): for any constructed,
+    // destroyed, retained-copied, or user-visible type (local or foreign, in
+    // primary or auxiliary entries), keep its drop/clone glue and recursively
+    // walk nominal component types via an explicit bounded worklist.
+    let mut seen_lifecycle: HashSet<(usize, u32)> = HashSet::new();
+    macro_rules! keep_type_lifecycle {
+        ($idx:expr, $tid:expr) => {{
+            let mut pending_tids: Vec<u32> = vec![$tid];
+            while let Some(cur_tid) = pending_tids.pop() {
+                if !seen_lifecycle.insert(($idx, cur_tid)) {
+                    continue;
+                }
+                if let Some(ty) = aux[$idx].type_by_id.get(&cur_tid).copied() {
+                    if let Some(dfn) = ty.drop_fn {
+                        keep_glue!($idx, dfn);
+                    }
+                    if let Some(cfn) = ty.clone_fn {
+                        keep_glue!($idx, cfn);
+                    }
+                    for field in &ty.fields {
+                        collect_type_ref_nominal_ids(&field.type_ref, &mut pending_tids);
+                    }
+                    for variant in &ty.variants {
+                        if let Some(payload) = &variant.payload {
+                            collect_type_ref_nominal_ids(payload, &mut pending_tids);
+                        }
+                        for field in &variant.fields {
+                            collect_type_ref_nominal_ids(&field.type_ref, &mut pending_tids);
+                        }
+                    }
+                }
+            }
+        }};
+    }
+
     // Type-surface rule (5): vtable ids + drop/clone glue + name-shape
     // methods of a type that is user-visible or constructed by kept
     // code.  `seen_types` makes the rule idempotent per (entry, tid).
@@ -4637,6 +4747,7 @@ fn compute_merge_keep_sets(
     }
 
     // ---- seeds ----
+    let mut tls_seeded: Vec<bool> = (0..decoded.len()).map(|i| i < primary || keep_all).collect();
     for (idx, (entry_name, _module)) in decoded.iter().enumerate() {
         if let Some(reg) = registered_by_entry.get(entry_name) {
             for fid in reg {
@@ -4648,55 +4759,55 @@ fn compute_merge_keep_sets(
                 push_fn!(idx, *id);
             }
         }
+        let seed_tls = idx < primary || keep_all;
         let named: Vec<u32> = aux[idx]
             .fn_name_by_id
             .iter()
             .filter(|(_fid, n)| {
-                n.starts_with("__tls_init_") || reached_names.contains(**n)
+                (seed_tls && n.starts_with("__tls_init_")) || reached_names.contains(**n)
             })
             .map(|(fid, _)| *fid)
             .collect();
         for fid in named {
             push_fn!(idx, fid);
         }
-        // Witness-only groups retain lifecycle glue and explicit protocol
-        // slots via the scope index above. Their unrelated implementations
-        // are not roots. For groups on the original import surface the
-        // caller imports ALL type descriptors of every decoded entry
-        // (`import_archive_module_types` is unconditional), and each
-        // descriptor carries archive-local `drop_fn` / `clone_fn` /
-        // `ProtocolImpl.methods` FUNCTION ids.  Those references
-        // survive the import regardless of the mount set, and the
-        // runtime invokes them IMPLICITLY (`DropRef` drop glue, clone
-        // dispatch, protocol vtables) for any value of the type that
-        // materialises.  Pruning a referenced glue body leaves the
-        // descriptor's id DANGLING after finalize renumbering — the
-        // live failure during bring-up: `DropRef` on a span-test local
-        // dispatched into `SignalError.fmt_debug` (whatever body owned
-        // the stale slot) and panicked in `Formatter.write_str`.
-        // Glue bodies are small and bounded (one per type at most);
-        // keeping them wholesale restores merge-all's implicit-dispatch
-        // safety at negligible cost.
+        // T5583 / M3B-1B:
+        //  - For primary entries (`idx < primary`), ALWAYS retain local
+        //    protocol/blanket impl method bodies (`desc_by_id.contains_key`)
+        //    even on foreign `TypeDescriptor`s — e.g. `core.net.weft` defines
+        //    `implement WeftTransport for TcpStream` on the foreign `TcpStream`
+        //    descriptor, and its `pi.methods` are local to `core.net.weft`
+        //    (never invoking `owners.require_call`).
+        //  - Only eagerly seed `drop_fn`/`clone_fn` via `keep_glue!` for
+        //    locally-owned `TypeDescriptor`s of primary entries (or when
+        //    `keep_all` is set). Foreign/auxiliary descriptors otherwise pull
+        //    unrelated stdlib modules via `owners.require_call`; any foreign or
+        //    auxiliary type actually constructed, dropped, cloned, or named in
+        //    `wanted` keeps its lifecycle glue via `keep_type_lifecycle!`.
         let glue_tids: Vec<u32> = aux[idx].type_by_id.keys().copied().collect();
         for tid in glue_tids {
             if let Some(ty) = aux[idx].type_by_id.get(&tid).copied() {
-                // The protocol owns open implementation slots. A retained
-                // generic caller can use one without naming its body.
-                for pi in ty.protocols.iter()
-                    .chain(&ty.blanket_implementations)
-                    .filter(|_| idx < primary)
-                {
-                    for raw in pi.methods.iter().copied() {
-                        if aux[idx].desc_by_id.contains_key(&raw) {
-                            push_fn!(idx, raw);
+                if idx < primary {
+                    // The protocol owns open implementation slots. A retained
+                    // generic caller can use one without naming its body.
+                    for pi in ty.protocols.iter().chain(&ty.blanket_implementations) {
+                        for raw in pi.methods.iter().copied() {
+                            if aux[idx].desc_by_id.contains_key(&raw) {
+                                push_fn!(idx, raw);
+                            }
                         }
                     }
                 }
-                if let Some(dfn) = ty.drop_fn {
-                    keep_glue!(idx, dfn);
-                }
-                if let Some(cfn) = ty.clone_fn {
-                    keep_glue!(idx, cfn);
+                if keep_all
+                    || (idx < primary
+                        && is_local_type_descriptor(entry_name, ty, &aux[idx].name_by_id, graph))
+                {
+                    if let Some(dfn) = ty.drop_fn {
+                        keep_glue!(idx, dfn);
+                    }
+                    if let Some(cfn) = ty.clone_fn {
+                        keep_glue!(idx, cfn);
+                    }
                 }
             }
         }
@@ -4717,6 +4828,7 @@ fn compute_merge_keep_sets(
             .collect();
         for tid in wanted_tids {
             keep_type_surface!(idx, tid);
+            keep_type_lifecycle!(idx, tid);
         }
     }
     // STUB-STAGE-INSUITE-1: resolve seed names through the FULL
@@ -4888,7 +5000,24 @@ fn compute_merge_keep_sets(
                 }
             }
         }
-        for ins in instrs {
+        for (pc, ins) in instrs.iter().enumerate() {
+            if let Instruction::DropTyped { type_ref: drop_ty, .. }
+            | Instruction::HeapSlot {
+                action:
+                    verum_vbc::instruction::HeapSlotAction::Init(_)
+                    | verum_vbc::instruction::HeapSlotAction::Drop
+                    | verum_vbc::instruction::HeapSlotAction::SharedInit(_)
+                    | verum_vbc::instruction::HeapSlotAction::SharedDrop,
+                type_ref: drop_ty,
+                ..
+            } = ins
+            {
+                let mut drop_tids = Vec::new();
+                collect_type_ref_nominal_ids(drop_ty, &mut drop_tids);
+                for tid in drop_tids {
+                    keep_type_lifecycle!(idx, tid);
+                }
+            }
             for func_id in ins.direct_callable_operands() {
                 if let Some(needle) = trace_needle.as_deref() {
                     let callee_desc = aux[idx]
@@ -4956,18 +5085,38 @@ fn compute_merge_keep_sets(
                 | Instruction::NewG { type_id, .. }
                 | Instruction::MakeVariantTyped { type_id, .. } => {
                     keep_type_surface!(idx, *type_id);
+                    keep_type_lifecycle!(idx, *type_id);
+                }
+                Instruction::RetainCopy { type_ref, .. }
+                | Instruction::CloneTyped { type_ref, .. } => {
+                    let mut copy_tids = Vec::new();
+                    collect_type_ref_nominal_ids(type_ref, &mut copy_tids);
+                    for tid in copy_tids {
+                        keep_type_lifecycle!(idx, tid);
+                    }
+                }
+                Instruction::TlsGet { .. } | Instruction::TlsSet { .. } => {
+                    if !tls_seeded[idx] {
+                        tls_seeded[idx] = true;
+                        let init_fids: Vec<u32> = aux[idx]
+                            .fn_name_by_id
+                            .iter()
+                            .filter(|(_, n)| n.starts_with("__tls_init_"))
+                            .map(|(fid, _)| *fid)
+                            .collect();
+                        for init_fid in init_fids {
+                            push_fn!(idx, init_fid);
+                        }
+                    }
                 }
                 // CALLM-KEEP-CLOSURE-1: method-dispatch edge.  `method_id`
                 // is a STRING-table id naming the dispatch key — either
                 // qualified (`Text.replace`, rooted spellings) or bare /
                 // protocol-dynamic (`fmt_debug`, `dyn:Debug.fmt_debug`).
-                // The runtime resolves it against the receiver's RUNTIME
-                // type, so the keep set must contain every candidate the
-                // dispatch tiers could pick: exact 2-segment matches for
-                // qualified keys, all same-suffix methods for bare keys.
-                // Presence-only over-keep — dispatch precision is the
-                // runtime's job; ABSENCE is what mis-routed
-                // `f"{n:?}"` onto `Text.fmt_debug`.
+                // T5583 / M3B-1B: honour an adjacent concrete receiver witness
+                // (`BindMethodReceiver`/`BindProtocolReceiver`) to narrow to
+                // the receiver's type surface instead of fanning every
+                // same-named method in the archive.
                 Instruction::CallM { method_id, .. } => {
                     if let Some(raw) =
                         aux[idx].name_by_id.get(&StringId(*method_id)).copied()
@@ -4977,8 +5126,70 @@ fn compute_merge_keep_sets(
                                 push_fn!(entry, id);
                             }
                         }
+                        let concrete_receiver =
+                            match pc.checked_sub(1).map(|prev| &instrs[prev]) {
+                                Some(
+                                    Instruction::BindMethodReceiver { type_ref: receiver }
+                                    | Instruction::BindProtocolReceiver { receiver, .. },
+                                ) if !receiver.is_generic()
+                                    && !matches!(receiver, TypeRef::Dynamic(_)) =>
+                                {
+                                    Some(receiver)
+                                }
+                                _ => None,
+                            };
+                        if let Some(receiver) = concrete_receiver {
+                            if let Some(tid) = receiver.base_type_id() {
+                                keep_type_surface!(idx, tid.0);
+                                keep_type_lifecycle!(idx, tid.0);
+                                // Narrow only bare method calls on concrete, non-wrapper,
+                                // primary-entry receivers whose exact `{Type}.{method}`
+                                // target actually exists in the index. Transparent deref
+                                // wrappers (`Shared`, `Heap`, guards) and protocol/default
+                                // methods (`dyn:`/`static:` or foreign impls) fall through
+                                // to the existing qualified/bare closure so no dispatch
+                                // target is ever dropped.
+                                if !keep_all
+                                    && idx < primary
+                                    && !raw.starts_with("dyn:")
+                                    && !raw.starts_with("static:")
+                                    && !raw.contains('.')
+                                    && let Some(ty) = aux[idx].type_by_id.get(&tid.0).copied()
+                                    && !matches!(
+                                        ty.kind,
+                                        verum_vbc::types::TypeKind::Protocol
+                                            | verum_vbc::types::TypeKind::Alias
+                                    )
+                                    && let Some(tname) = aux[idx].name_by_id.get(&ty.name).copied()
+                                    && !matches!(
+                                        tname,
+                                        "Shared"
+                                            | "Heap"
+                                            | "Weak"
+                                            | "MutexGuard"
+                                            | "RwLockReadGuard"
+                                            | "RwLockWriteGuard"
+                                            | "Ref"
+                                            | "RefMut"
+                                            | "Pin"
+                                    )
+                                {
+                                    let bare = raw.strip_prefix("ctx:").unwrap_or(raw);
+                                    let suffix2 = format!("{tname}.{bare}");
+                                    if let Some(locs) = methods_by_suffix2.get(&suffix2).cloned()
+                                        && !locs.is_empty()
+                                    {
+                                        for (eidx, efid) in locs {
+                                            push_fn!(eidx, efid);
+                                        }
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
                         let name = raw
                             .strip_prefix("dyn:")
+                            .or_else(|| raw.strip_prefix("static:"))
                             .or_else(|| raw.strip_prefix("ctx:"))
                             .unwrap_or(raw);
                         let locs: Option<&Vec<(usize, u32)>> = if name.contains('.') {

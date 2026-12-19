@@ -201,7 +201,7 @@ pub fn program_instantiations(
     if !crate::reachability::scope_program_bodies(entry.is_some()) {
         return module_instantiations(module);
     }
-    let reach = crate::reachability::analyze_with_roots(module, entry.as_slice())
+    let reach = crate::reachability::analyze_for_program_discovery(module, entry.as_slice())
         .map_err(|error| super::SpecializationError::InvalidWitness(
             format!("cannot determine executable roots: {error}"),
         ))?;
@@ -217,7 +217,9 @@ fn collect_instantiations(
     let limit = MonoPhaseConfig::default().max_instantiations;
     discover_bodies(module, &mut graph, live, true, limit)?;
     graph.program_bodies = reach.map(|scope| scope.reachable_ids.iter().copied().collect());
-    if let Some(sites) = super::RankedClosureSites::collect(module, limit)? {
+    if let Some(sites) =
+        super::RankedClosureSites::collect_scoped(module, graph.program_bodies.as_ref(), limit)?
+    {
         sites.record(module, &mut graph, limit, &mut (0, 0))?;
     }
     Ok(graph)
@@ -230,14 +232,40 @@ pub(super) fn expand_program<'a>(
     module: &VbcModule,
     graph: &mut InstantiationGraph,
     bodies: impl IntoIterator<Item = &'a [Instruction]>,
+    ranked: Option<&mut super::RankedClosureSites>,
+    ranked_count: &mut (usize, usize),
     limit: usize,
 ) -> Result<(), MonoPhaseError> {
     let Some(mut seen) = graph.program_bodies.take() else { return Ok(()) };
-    let reach = crate::reachability::analyze_body_roots(module, &[], bodies)
+    let reach = crate::reachability::analyze_body_roots_incremental(module, bodies, &seen)
         .map_err(|error| super::SpecializationError::InvalidWitness(
             format!("cannot determine specialized function roots: {error}"),
         ))?;
     let new_body = |id: FunctionId| reach.reachable_ids.contains(&id.0) && !seen.contains(&id.0);
+    if let Some(sites) = ranked {
+        for function in &module.functions {
+            if !new_body(function.id) {
+                continue;
+            }
+            let decoded;
+            let instrs = if let Some(instructions) = &function.instructions {
+                instructions
+            } else {
+                let start = function.bytecode_offset as usize;
+                let end = start.saturating_add(function.bytecode_length as usize);
+                if end > module.bytecode.len() {
+                    continue;
+                }
+                let Ok(d) = crate::bytecode::decode_instructions(&module.bytecode[start..end]) else {
+                    continue;
+                };
+                decoded = d;
+                &decoded
+            };
+            sites.observe(module, instrs, function.func_id_base, limit)?;
+        }
+        sites.record(module, graph, limit, ranked_count)?;
+    }
     discover_bodies(module, graph, new_body, false, limit)?;
     seen.extend(reach.reachable_ids);
     graph.program_bodies = Some(seen);
@@ -442,8 +470,26 @@ pub(super) fn bound_method_call(
 
 /// Reuse discovery's declaration and sidecar rules for executable edges.
 /// A dispatch through an object remains open even with a single local owner.
+#[allow(dead_code)]
 pub(crate) fn closed_method_bodies(
     module: &VbcModule, instructions: &[Instruction], index: usize,
+) -> Option<smallvec::SmallVec<[FunctionId; 2]>> {
+    closed_method_bodies_with_defer(module, instructions, index, false)
+}
+
+/// Same as [`closed_method_bodies`], with an optional pre-mono deferral mode
+/// (T5583 / M3B-1B): during pre-specialization program discovery, a concrete
+/// witnessed call targeting a generic method (`!arguments.is_empty()`) with a
+/// valid definition and no broken specialization receipt is deferred (returns
+/// `Some(empty)`) rather than falling through to an unqualified bare-name
+/// `CallM` avalanche. `discover_with_limit` schedules `(generic, arguments)`,
+/// `MonomorphizationPhase` specializes it, and `expand_program` traces the
+/// concrete specialized body.
+pub(crate) fn closed_method_bodies_with_defer(
+    module: &VbcModule,
+    instructions: &[Instruction],
+    index: usize,
+    defer_concrete: bool,
 ) -> Option<smallvec::SmallVec<[FunctionId; 2]>> {
     let call @ Instruction::CallM { method_id, args, .. } = instructions.get(index)? else {
         return None;
@@ -479,12 +525,17 @@ pub(crate) fn closed_method_bodies(
         // to visit. The CallM itself still requests its concrete body.
         // A missing or non-unique body for an existing receipt is not
         // evidence for narrowing a runtime dispatch.
+        let can_defer_generic = !arguments.is_empty()
+            && module.get_function(*generic)?.has_definition()
+            && !module.specializations.iter().any(|entry| {
+                entry.generic_fn == *generic && entry.type_args == *arguments
+            });
+        if defer_concrete && can_defer_generic {
+            return Some(smallvec::SmallVec::new());
+        }
         if matches!(witness, Instruction::SetCallWitness { .. })
             && !module.get_string(method)?.starts_with("dyn:")
-            && !arguments.is_empty()
-            && module.get_function(*generic)?.has_definition()
-            && !module.specializations.iter().any(|entry|
-                entry.generic_fn == *generic && entry.type_args == *arguments)
+            && can_defer_generic
         {
             return Some(smallvec::smallvec![*generic]);
         }
@@ -495,7 +546,21 @@ pub(crate) fn closed_method_bodies(
         return Some(smallvec::smallvec![id]);
     }
     let name = module.get_string(target.name)?;
-    (module.source_instance_method(name, args.count) == Some(id)).then(|| smallvec::smallvec![id])
+    if module.source_instance_method(name, args.count) == Some(id) {
+        return Some(smallvec::smallvec![id]);
+    }
+    if defer_concrete
+        && target.has_definition()
+        && target.params.len() == usize::from(args.count) + 1
+        && target
+            .params
+            .first()
+            .and_then(|p| module.get_string(p.name))
+            == Some("self")
+    {
+        return Some(smallvec::smallvec![id]);
+    }
+    None
 }
 
 /// Destruction can call generic user glue even though it has no CallG operand.
@@ -541,7 +606,7 @@ pub fn record_concrete_instantiation(
     Ok(())
 }
 
-pub(super) fn concrete_call(
+pub(crate) fn concrete_call(
     module: &VbcModule,
     instr: &Instruction,
     base: u32,

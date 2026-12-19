@@ -54,7 +54,10 @@ mod specializer;
 mod substitution;
 
 pub use cache::MonomorphizationCache;
-pub(crate) use discovery::{check_callable_signature, closed_signature, closed_storage, closed_method_bodies, concrete as is_concrete_type, witnessed_signature};
+pub(crate) use discovery::{
+    check_callable_signature, closed_method_bodies_with_defer, closed_signature, closed_storage,
+    concrete as is_concrete_type, concrete_call, witnessed_signature,
+};
 pub(crate) use graph::MAX_TYPE_REF_DEPTH;
 pub use discovery::{canonical_type_args, discover_call_instantiations, module_instantiations, program_instantiations, record_concrete_instantiation};
 pub use graph::{

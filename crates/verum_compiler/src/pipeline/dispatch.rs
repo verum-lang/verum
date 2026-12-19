@@ -65,6 +65,7 @@ impl<'s> CompilationPipeline<'s> {
     /// never type-checked. Closing that needs the pre-pass to run
     /// against its OWN session rather than this one, which is the next
     /// step of T1119, not a smaller version of this one.
+    #[allow(dead_code)] // Retained for direct isolation unit tests (external_cog_sources.rs).
     pub(super) fn ensure_project_type_checked(&mut self) -> Result<()> {
         if !self.has_unchecked_project_modules()? {
             return Ok(());

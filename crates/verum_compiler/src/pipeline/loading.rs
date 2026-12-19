@@ -29,7 +29,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context as _, Result};
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
 use verum_ast::{FileId, Module, decl::ItemKind};
 use verum_common::{List, Map, Text};
@@ -502,6 +502,7 @@ impl<'s> CompilationPipeline<'s> {
     /// single-file entry pipeline. Single-file cogs skip the redundant throwaway
     /// `check_project()` probe because `run` / `run_interpreter` immediately
     /// parses and type-checks the sole entry file (T5582 / M3A Win 4).
+    #[allow(dead_code)] // Retained for direct unit tests (external_cog_sources.rs).
     pub(super) fn has_unchecked_project_modules(&self) -> Result<bool> {
         if !self.input_belongs_to_a_cog() {
             return Ok(false);

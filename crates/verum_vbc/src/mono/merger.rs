@@ -22,7 +22,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::module::{FunctionDescriptor, FunctionId, SpecializationEntry, VbcModule};
+use crate::module::{FunctionId, SpecializationEntry, VbcModule};
 use crate::types::{TypeId, TypeRef};
 
 use super::graph::InstantiationRequest;
@@ -316,7 +316,7 @@ impl ModuleMerger {
 
         // Step 4: Rewrite id references on the DECODED instruction
         // streams via the ONE remap authority.
-        self.rewrite_references(&mut output);
+        let modified = self.rewrite_references(&mut output);
         for function in &mut output.functions {
             if let Some(identity) = function.declaration_identity.as_mut() {
                 identity.lexical_parent = identity.lexical_parent.map(|parent| {
@@ -327,10 +327,9 @@ impl ModuleMerger {
             }
         }
 
-        // Step 5: Re-encode the bytecode blob from the final instruction
-        // streams (canonical encoder; instruction-index jump offsets are
-        // converted back to byte form by its fixup pass).
-        Self::reencode_bytecode(&mut output);
+        // Step 5: Re-encode only modified/new functions; copy untouched
+        // function bytes verbatim from the input blob (T5583 / M3B-1B).
+        Self::reencode_bytecode_with_modified(&mut output, &modified);
 
         // The string table is shared. Validate remapped local IDs against
         // the final function table, preserving unresolved cross-entry intent.
@@ -684,7 +683,7 @@ impl ModuleMerger {
     ///
     /// Only the site's exact callee and declared type arguments select a
     /// specialization. Untyped or unresolved calls retain the generic body.
-    fn rewrite_references(&mut self, output: &mut VbcModule) {
+    fn rewrite_references(&mut self, output: &mut VbcModule) -> Vec<bool> {
         use crate::instruction::Instruction;
 
         // Old function id → output id (user compaction).
@@ -708,22 +707,32 @@ impl ModuleMerger {
             map: &'a HashMap<u32, u32>,
             module: &'a VbcModule,
             base: u32,
+            changed: std::cell::Cell<bool>,
         }
         impl crate::bytecode_remap::IdRemap for MonoIdRemap<'_> {
             fn map_function(&self, src: FunctionId) -> FunctionId {
-                let src =
+                let resolved =
                     super::discovery::call_target(self.module, src.0, self.base).unwrap_or(src);
-                FunctionId(*self.map.get(&src.0).unwrap_or(&src.0))
+                let out = FunctionId(*self.map.get(&resolved.0).unwrap_or(&resolved.0));
+                if out != src {
+                    self.changed.set(true);
+                }
+                out
             }
         }
-        for func in output.functions.iter_mut() {
+        let user_fn_count = self.stats.user_functions;
+        let mut modified = vec![false; output.functions.len()];
+        for (idx, func) in output.functions.iter_mut().enumerate() {
+            let mut func_modified = idx >= user_fn_count;
             let Some(instrs) = func.instructions.as_mut() else {
+                modified[idx] = func_modified;
                 continue;
             };
             let remap = MonoIdRemap {
                 map: &id_remap,
                 module: &self.user_module,
                 base: func.func_id_base,
+                changed: std::cell::Cell::new(false),
             };
             for instr in instrs.iter_mut() {
                 if let Instruction::CallG {
@@ -753,6 +762,7 @@ impl ModuleMerger {
                             func_id: spec_id,
                             args: *registers,
                         };
+                        func_modified = true;
                         continue;
                     }
                 }
@@ -772,12 +782,17 @@ impl ModuleMerger {
                     {
                         *func_id = spec_id;
                         lexical_types.clear();
+                        func_modified = true;
                         continue;
                     }
                 }
                 crate::bytecode_remap::rewrite_instruction_ids(instr, &remap);
             }
+            if remap.changed.get() {
+                func_modified = true;
+            }
             func.func_id_base = 0;
+            modified[idx] = func_modified;
         }
 
         // Update specialization entries with the routed generic ids.
@@ -786,25 +801,41 @@ impl ModuleMerger {
                 spec.generic_fn = FunctionId(new_id);
             }
         }
+        modified
     }
 
     /// Rebuilds the bytecode blob from the final (rewritten) instruction
     /// streams via the canonical encoder, updating each descriptor's
-    /// offset/length. Bodiless descriptors that still reference a raw
-    /// byte range (FFI / forward declarations) have their bytes carried
-    /// over verbatim so descriptors and bytes stay coherent for every
-    /// consumer of the merged module.
+    /// offset/length. Untouched functions with valid pre-existing byte ranges
+    /// are copied verbatim from `old_blob` (T5583 / M3B-1B). Bodiless
+    /// descriptors that still reference a raw byte range (FFI / forward
+    /// declarations) have their bytes carried over verbatim so descriptors and
+    /// bytes stay coherent for every consumer of the merged module.
+    #[allow(dead_code)]
     fn reencode_bytecode(output: &mut VbcModule) {
+        Self::reencode_bytecode_with_modified(output, &[]);
+    }
+
+    fn reencode_bytecode_with_modified(output: &mut VbcModule, modified: &[bool]) {
         let old_blob = std::mem::take(&mut output.bytecode);
         let mut blob: Vec<u8> = Vec::with_capacity(old_blob.len());
         // Receipts identify concrete bodies by their exact pre-encoding extent.
         // Routing CallG to Call can change both a body's size and every later
         // offset. Keep the association while those old extents still exist.
         let mut rebased = HashMap::new();
-        for f in output.functions.iter_mut() {
+        for (idx, f) in output.functions.iter_mut().enumerate() {
             let old_extent = (f.bytecode_offset, f.bytecode_length);
             let new_off = blob.len() as u32;
-            if let Some(instrs) = f.instructions.as_deref() {
+            let is_modified = modified.get(idx).copied().unwrap_or(true);
+            let can_copy_raw = !is_modified
+                && f.bytecode_length > 0
+                && (f.bytecode_offset as usize + f.bytecode_length as usize) <= old_blob.len();
+            if can_copy_raw {
+                let s = f.bytecode_offset as usize;
+                let e = s + f.bytecode_length as usize;
+                blob.extend_from_slice(&old_blob[s..e]);
+                f.bytecode_offset = new_off;
+            } else if let Some(instrs) = f.instructions.as_deref() {
                 let n = crate::bytecode::encode_instructions_with_fixup(instrs, &mut blob);
                 f.bytecode_offset = new_off;
                 f.bytecode_length = n as u32;
