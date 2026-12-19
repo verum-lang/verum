@@ -30,6 +30,7 @@
 module core.security.zk.stark.verifier;
 mount core.security.zk.stark.air.{Air, ProofParams};
 mount core.security.zk.stark.prover.{StarkProof};
+mount core.security.zk.stark.engine.{stark_air_digest, stark_verify_impl, stark_verify_batch_impl};
 
 // =============================================================================
 // AirVk — verifier-side digest of an AIR
@@ -40,18 +41,16 @@ mount core.security.zk.stark.prover.{StarkProof};
 /// `vk.digest` as the public statement of "what's being proved";
 /// the proof + public_inputs decide "whether the prover proved it".
 public type AirVk is {
-    digest: [Byte; 32],
+    public digest: [Byte; 32],
     /// Cached AIR object — the verifier needs the structural data
     /// (transition / boundary constraint expressions) to reconstruct
     /// challenges deterministically.
-    air:    Air,
+    public(in core.security.zk.stark) air:    Air,
 };
 
 implement AirVk {
     public fn from_air(air: Air) -> AirVk {
-        let digest: [Byte; 32] = @intrinsic("verum.crypto.stark_air_digest", &air);
-        let mut d: [Byte; 32] = [0; 32];
-        let mut i: Int = 0; while i < 32 { d[i] = digest[i]; i = i + 1; }
+        let d = stark_air_digest(&air);
         AirVk { digest: d, air }
     }
 }
@@ -61,7 +60,7 @@ implement AirVk {
 // =============================================================================
 
 public type VerifierError is
-    | PublicInputArity { expected: Int, got: Int }
+    | PublicInputArity { public expected: Int, public got: Int }
     | MalformedProof(Text)
     | AirVkMismatch
     | VerificationFailed
@@ -96,16 +95,7 @@ public fn verify(
             got: public_inputs.len(),
         });
     }
-    match @intrinsic(
-        "verum.crypto.stark_verify",
-        vk, proof, public_inputs, params
-    ) {
-        VerifyResult.Accepted        => Result.Ok(()),
-        VerifyResult.Rejected        => Result.Err(VerifierError.VerificationFailed),
-        VerifyResult.Malformed(why)  => Result.Err(MalformedProof(why)),
-        VerifyResult.AirMismatch     => Result.Err(AirVkMismatch),
-        VerifyResult.Backend(why)    => Result.Err(BackendError(why)),
-    }
+    stark_verify_impl(vk, proof, public_inputs, params)
 }
 
 /// Batch-verify N proofs sharing a single `vk`. FRI random-linear-
@@ -119,25 +109,5 @@ public fn verify_batch(
     if proofs_with_inputs.is_empty() {
         return Result.Ok(());
     }
-    match @intrinsic(
-        "verum.crypto.stark_verify_batch",
-        vk, proofs_with_inputs, params
-    ) {
-        VerifyResult.Accepted        => Result.Ok(()),
-        VerifyResult.Rejected        => Result.Err(VerifierError.VerificationFailed),
-        VerifyResult.Malformed(why)  => Result.Err(MalformedProof(why)),
-        VerifyResult.AirMismatch     => Result.Err(AirVkMismatch),
-        VerifyResult.Backend(why)    => Result.Err(BackendError(why)),
-    }
+    stark_verify_batch_impl(vk, proofs_with_inputs, params)
 }
-
-// =============================================================================
-// Internal — backend response variants
-// =============================================================================
-
-type VerifyResult is
-    | Accepted
-    | Rejected
-    | Malformed(Text)
-    | AirMismatch
-    | Backend(Text);

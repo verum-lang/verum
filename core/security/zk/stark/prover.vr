@@ -33,6 +33,7 @@
 )
 module core.security.zk.stark.prover;
 mount core.security.zk.stark.air.{Air, ProofParams, AirError};
+mount core.security.zk.stark.engine.{stark_prove_impl};
 
 // =============================================================================
 // StarkProof
@@ -42,7 +43,7 @@ mount core.security.zk.stark.air.{Air, ProofParams, AirError};
 /// typically 50-200 KB for production parameters. Fully self-contained;
 /// no SRS or extra setup data needed at verifier side beyond the AIR.
 public type StarkProof is {
-    bytes: List<Byte>,
+    public bytes: List<Byte>,
 };
 
 // =============================================================================
@@ -50,10 +51,10 @@ public type StarkProof is {
 // =============================================================================
 
 public type ProverError is
-    | TraceShapeMismatch { expected: (Int, Int), got: (Int, Int) }
-    | PartialTraceRow { bytes: Int, row_bytes: Int }
-    | ConstraintFailedAtRow { name: Text, row: Int }
-    | PublicInputArityMismatch { expected: Int, got: Int }
+    | TraceShapeMismatch { public expected: (Int, Int), public got: (Int, Int) }
+    | PartialTraceRow { public bytes: Int, public row_bytes: Int }
+    | ConstraintFailedAtRow { public name: Text, public row: Int }
+    | PublicInputArityMismatch { public expected: Int, public got: Int }
     | FriCommitmentFailed(Text)
     | BackendError(Text);
 
@@ -117,23 +118,5 @@ public fn prove(
             expected: (rows, columns), got: (trace.len() / row_bytes, columns),
         });
     }
-    match @intrinsic(
-        "verum.crypto.stark_prove",
-        air, trace, public_inputs, params
-    ) {
-        ProveResult.Ok(p)                            => Result.Ok(p),
-        ProveResult.ConstraintFailed(name, row)      => Result.Err(ConstraintFailedAtRow { name, row }),
-        ProveResult.FriFailed(why)                   => Result.Err(FriCommitmentFailed(why)),
-        ProveResult.BackendFailed(why)               => Result.Err(BackendError(why)),
-    }
+    stark_prove_impl(air, trace, public_inputs, params)
 }
-
-// =============================================================================
-// Internal — backend response variants
-// =============================================================================
-
-type ProveResult is
-    | Ok(StarkProof)
-    | ConstraintFailed(Text, Int)
-    | FriFailed(Text)
-    | BackendFailed(Text);

@@ -51,7 +51,7 @@ public type FieldChoice is
     | Goldilocks
     | Mersenne31
     | BabyBear
-    | Custom { modulus: List<Byte> };       // big-endian prime modulus
+    | Custom { public modulus: List<Byte> };       // big-endian prime modulus
 
 implement FieldChoice {
     /// Field-element byte width (canonical encoding).
@@ -130,11 +130,11 @@ public type affine TransitionConstraint is {
 
 // A frozen transition stores its expression in prefix order. Operator arity makes
 // the sequence unambiguous and evaluation does not depend on heap addresses.
-private type AirTerm is
+public(in core.security.zk.stark) type AirTerm is
     | Literal(List<Byte>) | Column(Int, Int)
     | Sum | Difference | Product | Power(Int);
 
-private type AirTransition is { name: Text, terms: List<AirTerm> };
+public(in core.security.zk.stark) type AirTransition is { public name: Text, public terms: List<AirTerm> };
 
 implement TransitionConstraint {
     public fn new(name: Text, expr: Expr) -> TransitionConstraint {
@@ -193,10 +193,10 @@ implement TransitionConstraint {
 /// specific public value. Used for inputs (row 0), outputs (last row),
 /// and intermediate "checkpoint" stamps.
 public type BoundaryConstraint is {
-    name:   Text,
-    column: Int,
-    row:    Int,           // absolute row in the trace
-    value:  List<Byte>,    // expected Fp value
+    public name:   Text,
+    public column: Int,
+    public row:    Int,           // absolute row in the trace
+    public value:  List<Byte>,    // expected Fp value
 };
 
 implement BoundaryConstraint {
@@ -227,6 +227,9 @@ implement Air {
     public(in core.security.zk.stark) fn row_bytes(&self) -> Int {
         self.trace.width * self.field.element_size()
     }
+    public(in core.security.zk.stark) fn field_choice(&self) -> &FieldChoice { &self.field }
+    public(in core.security.zk.stark) fn transitions(&self) -> &List<AirTransition> { &self.transitions }
+    public(in core.security.zk.stark) fn boundaries(&self) -> &List<BoundaryConstraint> { &self.boundaries }
 }
 
 /// Builder for `Air` — keeps `Air` itself immutable.
@@ -313,13 +316,13 @@ public type ProofParams is {
     /// Reed-Solomon rate denominator. Trace is extended to
     /// `length × blowup_factor` for the low-degree extension.
     /// Common values: 4 (128-bit), 8 (160-bit conservative).
-    blowup_factor: Int,
+    public blowup_factor: Int,
     /// Number of FRI queries. Soundness ≈ blowup * queries (bits).
-    num_queries:   Int,
+    public num_queries:   Int,
     /// Stop FRI folding when polynomial degree drops below this.
     /// Larger value → fewer FRI rounds → smaller proofs but slightly
     /// weaker soundness.
-    grinding_factor: Int,
+    public grinding_factor: Int,
 }
 
 implement ProofParams {

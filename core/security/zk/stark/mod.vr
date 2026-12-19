@@ -53,6 +53,7 @@
 module core.security.zk.stark;
 
 public module air;
+module engine;
 public module prover;
 public module verifier;
 

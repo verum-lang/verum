@@ -67,10 +67,6 @@ verum.crypto.halo2_synth_copy
 verum.crypto.halo2_synth_enable
 verum.crypto.halo2_verify
 verum.crypto.halo2_verify_batch
-verum.crypto.stark_air_digest
-verum.crypto.stark_prove
-verum.crypto.stark_verify
-verum.crypto.stark_verify_batch
 verum.h3.client_close
 verum.h3.client_connect
 verum.h3.client_request

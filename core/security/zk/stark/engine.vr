@@ -1,0 +1,2000 @@
+// =============================================================================
+// security/zk/stark/engine.vr — Pure-Verum STARK + FRI Engine
+// =============================================================================
+// Implements:
+//  - Finite fields: Goldilocks (p = 2^64 - 2^32 + 1), BabyBear (2^31 - 2^27 + 1),
+//    Mersenne31 quadratic extension F_{p^2} (2-adicity 32), and Custom prime via BigUint
+//  - Iterative radix-2 Cooley-Tukey NTT / INTT and coset low-degree extension
+//  - Iterative prefix-order AirTerm evaluator & degree bounder (zero recursion)
+//  - RFC-6962 domain-separated BLAKE3 Merkle trees & Fiat-Shamir sponge transcript
+//  - DEEP-ALI composition polynomial, FRI folding + PoW grinding + query verification
+// =============================================================================
+
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LFnd,
+    lifecycle: Lifecycle.Conditional([
+        "STARK stdlib parent module conditions hold",
+    ]),
+)
+module core.security.zk.stark.engine;
+
+mount core.collections.list.{List};
+mount core.hash.crypto.blake3.{Blake3, blake3};
+mount core.math.big_uint.{BigUint, add as bu_add, sub_checked as bu_sub_checked, mul as bu_mul, rem as bu_rem, modexp as bu_modexp};
+mount core.subtle.constant_time.{constant_time_eq};
+mount core.security.zk.stark.air.{
+    Air, AirTerm, AirTransition, BoundaryConstraint, FieldChoice, ProofParams,
+};
+mount core.security.zk.stark.prover.{StarkProof, ProverError};
+mount core.security.zk.stark.verifier.{AirVk, VerifierError};
+
+// =============================================================================
+// Constants
+// =============================================================================
+
+const GOLDILOCKS_P: UInt64 = 0xFFFFFFFF00000001_u64;
+const GOLDILOCKS_OMEGA32: UInt64 = 0x185629DCDA58878C_u64;
+const GOLDILOCKS_SHIFT: UInt64 = 7_u64;
+
+const BABYBEAR_P: UInt64 = 0x78000001_u64;
+const BABYBEAR_OMEGA27: UInt64 = 0x1A427A41_u64;
+const BABYBEAR_SHIFT: UInt64 = 31_u64;
+
+const M31_P: UInt64 = 0x7FFFFFFF_u64;
+const M31_OMEGA32_C0: UInt64 = 0x7D795707_u64;
+const M31_OMEGA32_C1: UInt64 = 0x7EBCAB83_u64;
+const M31_SHIFT_C0: UInt64 = 1_u64;
+const M31_SHIFT_C1: UInt64 = 2_u64;
+
+const STARK_MAGIC: &'static Text = "VSTARK01";
+
+// =============================================================================
+// Field Engine Abstraction
+// =============================================================================
+
+public(in core.security.zk.stark) type StarkElem is
+    | U64(UInt64)
+    | M31Ext { c0: UInt64, c1: UInt64 }
+    | Big(BigUint);
+
+fn clone_biguint(b: &BigUint) -> BigUint {
+    let bits = b.bit_len();
+    if bits == 0 { return BigUint.zero(); }
+    let n = (bits + 7) / 8;
+    match b.to_bytes_be(n) {
+        Maybe.Some(bytes) => BigUint.from_bytes_be(bytes.as_slice()),
+        Maybe.None => BigUint.zero(),
+    }
+}
+
+implement Clone for StarkElem {
+    fn clone(&self) -> StarkElem {
+        match self {
+            StarkElem.U64(v) => StarkElem.U64(*v),
+            StarkElem.M31Ext { c0, c1 } => StarkElem.M31Ext { c0: *c0, c1: *c1 },
+            StarkElem.Big(b) => StarkElem.Big(clone_biguint(b)),
+        }
+    }
+}
+
+type FieldCtx is {
+    kind: Int,          // 0=Goldilocks, 1=BabyBear, 2=Mersenne31, 3=Custom
+    elem_wire_bytes: Int,
+    proof_elem_bytes: Int,
+    two_adicity: Int,
+    omega_max: StarkElem,
+    coset_shift: StarkElem,
+    modulus: BigUint,
+};
+
+fn goldilocks_add(a: UInt64, b: UInt64) -> UInt64 {
+    let space = GOLDILOCKS_P - a;
+    if b >= space { b - space } else { a + b }
+}
+
+fn goldilocks_sub(a: UInt64, b: UInt64) -> UInt64 {
+    if a >= b { a - b } else { (GOLDILOCKS_P - b) + a }
+}
+
+fn goldilocks_mul(a: UInt64, b: UInt64) -> UInt64 {
+    let m32: UInt64 = 0xFFFFFFFF_u64;
+    let a0 = a & m32;
+    let a1 = a >> 32_u64;
+    let b0 = b & m32;
+    let b1 = b >> 32_u64;
+
+    let p00 = a0 * b0;
+    let p01 = a0 * b1;
+    let p10 = a1 * b0;
+    let p11 = a1 * b1;
+
+    let w0 = p00 & m32;
+    let t1 = (p00 >> 32_u64) + (p01 & m32) + (p10 & m32);
+    let w1 = t1 & m32;
+    let c1 = t1 >> 32_u64;
+    let t2 = c1 + (p01 >> 32_u64) + (p10 >> 32_u64) + (p11 & m32);
+    let w2 = t2 & m32;
+    let c2 = t2 >> 32_u64;
+    let w3 = c2 + (p11 >> 32_u64);
+
+    let mut lo = (w1 << 32_u64) | w0;
+    if lo >= GOLDILOCKS_P {
+        lo = lo - GOLDILOCKS_P;
+    }
+    let tw2 = (w2 << 32_u64) - w2;
+    goldilocks_sub(goldilocks_add(lo, tw2), w3)
+}
+
+fn goldilocks_pow(base: UInt64, mut exp: UInt64) -> UInt64 {
+    let mut acc: UInt64 = 1_u64;
+    let mut b = base;
+    while exp > 0_u64 {
+        if (exp & 1_u64) != 0_u64 {
+            acc = goldilocks_mul(acc, b);
+        }
+        b = goldilocks_mul(b, b);
+        exp = exp >> 1_u64;
+    }
+    acc
+}
+
+fn babybear_add(a: UInt64, b: UInt64) -> UInt64 {
+    let s = a + b;
+    if s >= BABYBEAR_P { s - BABYBEAR_P } else { s }
+}
+
+fn babybear_sub(a: UInt64, b: UInt64) -> UInt64 {
+    if a >= b { a - b } else { (BABYBEAR_P - b) + a }
+}
+
+fn babybear_mul(a: UInt64, b: UInt64) -> UInt64 {
+    (a * b) % BABYBEAR_P
+}
+
+fn babybear_pow(base: UInt64, mut exp: UInt64) -> UInt64 {
+    let mut acc: UInt64 = 1_u64;
+    let mut b = base;
+    while exp > 0_u64 {
+        if (exp & 1_u64) != 0_u64 {
+            acc = babybear_mul(acc, b);
+        }
+        b = babybear_mul(b, b);
+        exp = exp >> 1_u64;
+    }
+    acc
+}
+
+fn m31_add_base(a: UInt64, b: UInt64) -> UInt64 {
+    let s = a + b;
+    if s >= M31_P { s - M31_P } else { s }
+}
+
+fn m31_sub_base(a: UInt64, b: UInt64) -> UInt64 {
+    if a >= b { a - b } else { (M31_P - b) + a }
+}
+
+fn m31_mul_base(a: UInt64, b: UInt64) -> UInt64 {
+    (a * b) % M31_P
+}
+
+fn m31_pow_base(base: UInt64, mut exp: UInt64) -> UInt64 {
+    let mut acc: UInt64 = 1_u64;
+    let mut b = base;
+    while exp > 0_u64 {
+        if (exp & 1_u64) != 0_u64 {
+            acc = m31_mul_base(acc, b);
+        }
+        b = m31_mul_base(b, b);
+        exp = exp >> 1_u64;
+    }
+    acc
+}
+
+fn m31ext_add(a0: UInt64, a1: UInt64, b0: UInt64, b1: UInt64) -> (UInt64, UInt64) {
+    (m31_add_base(a0, b0), m31_add_base(a1, b1))
+}
+
+fn m31ext_sub(a0: UInt64, a1: UInt64, b0: UInt64, b1: UInt64) -> (UInt64, UInt64) {
+    (m31_sub_base(a0, b0), m31_sub_base(a1, b1))
+}
+
+fn m31ext_mul(a0: UInt64, a1: UInt64, b0: UInt64, b1: UInt64) -> (UInt64, UInt64) {
+    let c0 = m31_sub_base(m31_mul_base(a0, b0), m31_mul_base(a1, b1));
+    let c1 = m31_add_base(m31_mul_base(a0, b1), m31_mul_base(a1, b0));
+    (c0, c1)
+}
+
+fn m31ext_inv(a0: UInt64, a1: UInt64) -> (UInt64, UInt64) {
+    let norm = m31_add_base(m31_mul_base(a0, a0), m31_mul_base(a1, a1));
+    if norm == 0_u64 {
+        return (0_u64, 0_u64);
+    }
+    let inv_n = m31_pow_base(norm, M31_P - 2_u64);
+    let r0 = m31_mul_base(a0, inv_n);
+    let r1 = m31_sub_base(0_u64, m31_mul_base(a1, inv_n));
+    (r0, r1)
+}
+
+fn m31ext_pow(a0: UInt64, a1: UInt64, mut exp: UInt64) -> (UInt64, UInt64) {
+    let mut r0: UInt64 = 1_u64;
+    let mut r1: UInt64 = 0_u64;
+    let mut b0 = a0;
+    let mut b1 = a1;
+    while exp > 0_u64 {
+        if (exp & 1_u64) != 0_u64 {
+            let (nr0, nr1) = m31ext_mul(r0, r1, b0, b1);
+            r0 = nr0;
+            r1 = nr1;
+        }
+        let (nb0, nb1) = m31ext_mul(b0, b1, b0, b1);
+        b0 = nb0;
+        b1 = nb1;
+        exp = exp >> 1_u64;
+    }
+    (r0, r1)
+}
+
+fn big_sub_one(x: &BigUint) -> BigUint {
+    match bu_sub_checked(x, &BigUint.one()) {
+        Maybe.Some(v) => v,
+        Maybe.None => BigUint.zero(),
+    }
+}
+
+fn big_div_2(x: &BigUint) -> BigUint {
+    // Shift BigUint right by 1 bit using its byte representation.
+    let bits = x.bit_len();
+    if bits <= 1 {
+        return BigUint.zero();
+    }
+    let blen = (bits + 7) / 8;
+    let bytes = match x.to_bytes_be(blen) {
+        Maybe.Some(b) => b,
+        Maybe.None => return BigUint.zero(),
+    };
+    let mut out: List<Byte> = List.with_capacity(blen);
+    let mut carry: Int = 0;
+    let mut i = 0;
+    while i < blen {
+        let cur = (carry << 8) | (bytes[i] as Int);
+        out.push(((cur >> 1) & 0xFF) as Byte);
+        carry = cur & 1;
+        i = i + 1;
+    }
+    BigUint.from_bytes_be(out.as_slice())
+}
+
+fn big_is_even(x: &BigUint) -> Bool {
+    if x.is_zero() { return true; }
+    let blen = (x.bit_len() + 7) / 8;
+    match x.to_bytes_be(blen) {
+        Maybe.Some(b) => ((b[blen - 1] as Int) & 1) == 0,
+        Maybe.None => true,
+    }
+}
+
+fn build_field_ctx(choice: &FieldChoice) -> Result<FieldCtx, Text> {
+    match choice {
+        FieldChoice.Goldilocks => Result.Ok(FieldCtx {
+            kind: 0,
+            elem_wire_bytes: 8,
+            proof_elem_bytes: 8,
+            two_adicity: 32,
+            omega_max: StarkElem.U64(GOLDILOCKS_OMEGA32),
+            coset_shift: StarkElem.U64(GOLDILOCKS_SHIFT),
+            modulus: BigUint.zero(),
+        }),
+        FieldChoice.BabyBear => Result.Ok(FieldCtx {
+            kind: 1,
+            elem_wire_bytes: 4,
+            proof_elem_bytes: 4,
+            two_adicity: 27,
+            omega_max: StarkElem.U64(BABYBEAR_OMEGA27),
+            coset_shift: StarkElem.U64(BABYBEAR_SHIFT),
+            modulus: BigUint.zero(),
+        }),
+        FieldChoice.Mersenne31 => Result.Ok(FieldCtx {
+            kind: 2,
+            elem_wire_bytes: 4,
+            proof_elem_bytes: 8,
+            two_adicity: 32,
+            omega_max: StarkElem.M31Ext { c0: M31_OMEGA32_C0, c1: M31_OMEGA32_C1 },
+            coset_shift: StarkElem.M31Ext { c0: M31_SHIFT_C0, c1: M31_SHIFT_C1 },
+            modulus: BigUint.zero(),
+        }),
+        FieldChoice.Custom { modulus } => {
+            if modulus.is_empty() {
+                return Result.Err("empty custom field modulus".to_text());
+            }
+            let p = BigUint.from_bytes_be(modulus.as_slice());
+            let two = BigUint.from_u64(2_u64);
+            if p.cmp(&two) <= 0 {
+                return Result.Err("custom modulus must be an odd prime > 2".to_text());
+            }
+            let pm1 = big_sub_one(&p);
+            let mut m: BigUint = pm1.clone();
+            let mut s: Int = 0;
+            while !m.is_zero() && big_is_even(&m) {
+                m = big_div_2(&m);
+                s = s + 1;
+            }
+            if s < 2 {
+                return Result.Err("custom prime modulus has insufficient 2-adicity (< 2)".to_text());
+            }
+            let half_pm1 = big_div_2(&pm1);
+            let mut g_val: UInt64 = 2_u64;
+            let mut found_g = false;
+            let mut g_bu = BigUint.from_u64(2_u64);
+            while g_val < 1024_u64 {
+                g_bu = BigUint.from_u64(g_val);
+                let leg = bu_modexp(&g_bu, &half_pm1, &p);
+                if leg.cmp(&pm1) == 0 {
+                    found_g = true;
+                    break;
+                }
+                g_val = g_val + 1_u64;
+            }
+            if !found_g {
+                return Result.Err("failed to locate quadratic non-residue for custom modulus".to_text());
+            }
+            let omega = bu_modexp(&g_bu, &m, &p);
+            let mlen = modulus.len();
+            Result.Ok(FieldCtx {
+                kind: 3,
+                elem_wire_bytes: mlen,
+                proof_elem_bytes: mlen,
+                two_adicity: s,
+                omega_max: StarkElem.Big(omega),
+                coset_shift: StarkElem.Big(g_bu),
+                modulus: p,
+            })
+        },
+    }
+}
+
+fn f_zero(ctx: &FieldCtx) -> StarkElem {
+    if ctx.kind == 0 || ctx.kind == 1 { StarkElem.U64(0_u64) }
+    else if ctx.kind == 2 { StarkElem.M31Ext { c0: 0_u64, c1: 0_u64 } }
+    else { StarkElem.Big(BigUint.zero()) }
+}
+
+fn f_one(ctx: &FieldCtx) -> StarkElem {
+    if ctx.kind == 0 || ctx.kind == 1 { StarkElem.U64(1_u64) }
+    else if ctx.kind == 2 { StarkElem.M31Ext { c0: 1_u64, c1: 0_u64 } }
+    else { StarkElem.Big(BigUint.one()) }
+}
+
+fn f_from_u64(ctx: &FieldCtx, v: UInt64) -> StarkElem {
+    if ctx.kind == 0 { StarkElem.U64(v % GOLDILOCKS_P) }
+    else if ctx.kind == 1 { StarkElem.U64(v % BABYBEAR_P) }
+    else if ctx.kind == 2 { StarkElem.M31Ext { c0: v % M31_P, c1: 0_u64 } }
+    else { StarkElem.Big(bu_rem(&BigUint.from_u64(v), &ctx.modulus)) }
+}
+
+fn f_is_zero(a: &StarkElem) -> Bool {
+    match a {
+        StarkElem.U64(v) => *v == 0_u64,
+        StarkElem.M31Ext { c0, c1 } => *c0 == 0_u64 && *c1 == 0_u64,
+        StarkElem.Big(b) => b.is_zero(),
+    }
+}
+
+fn f_eq(a: &StarkElem, b: &StarkElem) -> Bool {
+    match (a, b) {
+        (StarkElem.U64(x), StarkElem.U64(y)) => *x == *y,
+        (StarkElem.M31Ext { c0: a0, c1: a1 }, StarkElem.M31Ext { c0: b0, c1: b1 }) =>
+            *a0 == *b0 && *a1 == *b1,
+        (StarkElem.Big(x), StarkElem.Big(y)) => x.cmp(y) == 0,
+        _ => false,
+    }
+}
+
+fn f_add(ctx: &FieldCtx, a: &StarkElem, b: &StarkElem) -> StarkElem {
+    match (a, b) {
+        (StarkElem.U64(x), StarkElem.U64(y)) => {
+            if ctx.kind == 0 { StarkElem.U64(goldilocks_add(*x, *y)) }
+            else { StarkElem.U64(babybear_add(*x, *y)) }
+        },
+        (StarkElem.M31Ext { c0: a0, c1: a1 }, StarkElem.M31Ext { c0: b0, c1: b1 }) => {
+            let (r0, r1) = m31ext_add(*a0, *a1, *b0, *b1);
+            StarkElem.M31Ext { c0: r0, c1: r1 }
+        },
+        (StarkElem.Big(x), StarkElem.Big(y)) => {
+            let s = bu_add(x, y);
+            StarkElem.Big(bu_rem(&s, &ctx.modulus))
+        },
+        _ => f_zero(ctx),
+    }
+}
+
+fn f_sub(ctx: &FieldCtx, a: &StarkElem, b: &StarkElem) -> StarkElem {
+    match (a, b) {
+        (StarkElem.U64(x), StarkElem.U64(y)) => {
+            if ctx.kind == 0 { StarkElem.U64(goldilocks_sub(*x, *y)) }
+            else { StarkElem.U64(babybear_sub(*x, *y)) }
+        },
+        (StarkElem.M31Ext { c0: a0, c1: a1 }, StarkElem.M31Ext { c0: b0, c1: b1 }) => {
+            let (r0, r1) = m31ext_sub(*a0, *a1, *b0, *b1);
+            StarkElem.M31Ext { c0: r0, c1: r1 }
+        },
+        (StarkElem.Big(x), StarkElem.Big(y)) => {
+            match bu_sub_checked(x, y) {
+                Maybe.Some(d) => StarkElem.Big(d),
+                Maybe.None => {
+                    let s = bu_add(x, &ctx.modulus);
+                    match bu_sub_checked(&s, y) {
+                        Maybe.Some(d2) => StarkElem.Big(bu_rem(&d2, &ctx.modulus)),
+                        Maybe.None => StarkElem.Big(BigUint.zero()),
+                    }
+                },
+            }
+        },
+        _ => f_zero(ctx),
+    }
+}
+
+fn f_neg(ctx: &FieldCtx, a: &StarkElem) -> StarkElem {
+    let z = f_zero(ctx);
+    f_sub(ctx, &z, a)
+}
+
+fn f_mul(ctx: &FieldCtx, a: &StarkElem, b: &StarkElem) -> StarkElem {
+    match (a, b) {
+        (StarkElem.U64(x), StarkElem.U64(y)) => {
+            if ctx.kind == 0 { StarkElem.U64(goldilocks_mul(*x, *y)) }
+            else { StarkElem.U64(babybear_mul(*x, *y)) }
+        },
+        (StarkElem.M31Ext { c0: a0, c1: a1 }, StarkElem.M31Ext { c0: b0, c1: b1 }) => {
+            let (r0, r1) = m31ext_mul(*a0, *a1, *b0, *b1);
+            StarkElem.M31Ext { c0: r0, c1: r1 }
+        },
+        (StarkElem.Big(x), StarkElem.Big(y)) => {
+            let prod = bu_mul(x, y);
+            StarkElem.Big(bu_rem(&prod, &ctx.modulus))
+        },
+        _ => f_zero(ctx),
+    }
+}
+
+fn f_pow_u64(ctx: &FieldCtx, base: &StarkElem, exp: UInt64) -> StarkElem {
+    match base {
+        StarkElem.U64(x) => {
+            if ctx.kind == 0 { StarkElem.U64(goldilocks_pow(*x, exp)) }
+            else { StarkElem.U64(babybear_pow(*x, exp)) }
+        },
+        StarkElem.M31Ext { c0, c1 } => {
+            let (r0, r1) = m31ext_pow(*c0, *c1, exp);
+            StarkElem.M31Ext { c0: r0, c1: r1 }
+        },
+        StarkElem.Big(x) => {
+            let e = BigUint.from_u64(exp);
+            StarkElem.Big(bu_modexp(x, &e, &ctx.modulus))
+        },
+    }
+}
+
+fn f_inv(ctx: &FieldCtx, a: &StarkElem) -> StarkElem {
+    if f_is_zero(a) { return f_zero(ctx); }
+    match a {
+        StarkElem.U64(x) => {
+            if ctx.kind == 0 { StarkElem.U64(goldilocks_pow(*x, GOLDILOCKS_P - 2_u64)) }
+            else { StarkElem.U64(babybear_pow(*x, BABYBEAR_P - 2_u64)) }
+        },
+        StarkElem.M31Ext { c0, c1 } => {
+            let (r0, r1) = m31ext_inv(*c0, *c1);
+            StarkElem.M31Ext { c0: r0, c1: r1 }
+        },
+        StarkElem.Big(x) => {
+            let pm2 = match bu_sub_checked(&ctx.modulus, &BigUint.from_u64(2_u64)) {
+                Maybe.Some(v) => v,
+                Maybe.None => BigUint.one(),
+            };
+            StarkElem.Big(bu_modexp(x, &pm2, &ctx.modulus))
+        },
+    }
+}
+
+fn f_omega_for_size(ctx: &FieldCtx, n: Int) -> StarkElem {
+    let mut k = 0;
+    let mut t = n;
+    while t > 1 { t = t / 2; k = k + 1; }
+    let mut cur: StarkElem = ctx.omega_max.clone();
+    let mut sqs = ctx.two_adicity - k;
+    while sqs > 0 {
+        cur = f_mul(ctx, &cur, &cur);
+        sqs = sqs - 1;
+    }
+    cur
+}
+
+// Wire encoding for trace/AIR inputs vs proof elements
+fn parse_wire_elem(ctx: &FieldCtx, bytes: &[Byte]) -> Result<StarkElem, Text> {
+    if bytes.len() != ctx.elem_wire_bytes {
+        return Result.Err(f"field element byte length mismatch: expected {ctx.elem_wire_bytes}, got {bytes.len()}");
+    }
+    if ctx.kind == 0 {
+        let mut v: UInt64 = 0_u64;
+        let mut i = 0;
+        while i < 8 { v = v | ((bytes[i] as UInt64) << ((i * 8) as UInt64)); i = i + 1; }
+        if v >= GOLDILOCKS_P { return Result.Err("non-canonical Goldilocks element".to_text()); }
+        Result.Ok(StarkElem.U64(v))
+    } else if ctx.kind == 1 {
+        let mut v: UInt64 = 0_u64;
+        let mut i = 0;
+        while i < 4 { v = v | ((bytes[i] as UInt64) << ((i * 8) as UInt64)); i = i + 1; }
+        if v >= BABYBEAR_P { return Result.Err("non-canonical BabyBear element".to_text()); }
+        Result.Ok(StarkElem.U64(v))
+    } else if ctx.kind == 2 {
+        let mut v: UInt64 = 0_u64;
+        let mut i = 0;
+        while i < 4 { v = v | ((bytes[i] as UInt64) << ((i * 8) as UInt64)); i = i + 1; }
+        if v >= M31_P { return Result.Err("non-canonical Mersenne31 element".to_text()); }
+        Result.Ok(StarkElem.M31Ext { c0: v, c1: 0_u64 })
+    } else {
+        let b = BigUint.from_bytes_be(bytes);
+        if b.cmp(&ctx.modulus) >= 0 { return Result.Err("non-canonical custom field element".to_text()); }
+        Result.Ok(StarkElem.Big(b))
+    }
+}
+
+fn write_proof_elem(ctx: &FieldCtx, e: &StarkElem, out: &mut List<Byte>) {
+    match e {
+        StarkElem.U64(v) => {
+            let mut i = 0;
+            while i < ctx.proof_elem_bytes {
+                out.push(((*v >> ((i * 8) as UInt64)) & 0xFF_u64) as Byte);
+                i = i + 1;
+            }
+        },
+        StarkElem.M31Ext { c0, c1 } => {
+            let mut i = 0;
+            while i < 4 { out.push(((*c0 >> ((i * 8) as UInt64)) & 0xFF_u64) as Byte); i = i + 1; }
+            i = 0;
+            while i < 4 { out.push(((*c1 >> ((i * 8) as UInt64)) & 0xFF_u64) as Byte); i = i + 1; }
+        },
+        StarkElem.Big(b) => {
+            match b.to_bytes_be(ctx.proof_elem_bytes) {
+                Maybe.Some(bs) => out.extend_from_slice(bs.as_slice()),
+                Maybe.None => {
+                    let mut i = 0;
+                    while i < ctx.proof_elem_bytes { out.push(0 as Byte); i = i + 1; }
+                },
+            }
+        },
+    }
+}
+
+fn read_proof_elem(ctx: &FieldCtx, data: &[Byte], pos: &mut Int) -> Result<StarkElem, Text> {
+    let need = ctx.proof_elem_bytes;
+    if *pos + need > data.len() {
+        return Result.Err("unexpected EOF reading field element".to_text());
+    }
+    let slice = &data[*pos..(*pos + need)];
+    *pos = *pos + need;
+    if ctx.kind == 0 {
+        let mut v: UInt64 = 0_u64;
+        let mut i = 0;
+        while i < 8 { v = v | ((slice[i] as UInt64) << ((i * 8) as UInt64)); i = i + 1; }
+        if v >= GOLDILOCKS_P { return Result.Err("non-canonical Goldilocks proof element".to_text()); }
+        Result.Ok(StarkElem.U64(v))
+    } else if ctx.kind == 1 {
+        let mut v: UInt64 = 0_u64;
+        let mut i = 0;
+        while i < 4 { v = v | ((slice[i] as UInt64) << ((i * 8) as UInt64)); i = i + 1; }
+        if v >= BABYBEAR_P { return Result.Err("non-canonical BabyBear proof element".to_text()); }
+        Result.Ok(StarkElem.U64(v))
+    } else if ctx.kind == 2 {
+        let mut c0: UInt64 = 0_u64;
+        let mut c1: UInt64 = 0_u64;
+        let mut i = 0;
+        while i < 4 { c0 = c0 | ((slice[i] as UInt64) << ((i * 8) as UInt64)); i = i + 1; }
+        i = 0;
+        while i < 4 { c1 = c1 | ((slice[4 + i] as UInt64) << ((i * 8) as UInt64)); i = i + 1; }
+        if c0 >= M31_P || c1 >= M31_P { return Result.Err("non-canonical M31Ext proof element".to_text()); }
+        Result.Ok(StarkElem.M31Ext { c0: c0, c1: c1 })
+    } else {
+        let b = BigUint.from_bytes_be(slice);
+        if b.cmp(&ctx.modulus) >= 0 { return Result.Err("non-canonical custom proof element".to_text()); }
+        Result.Ok(StarkElem.Big(b))
+    }
+}
+
+fn push_u32_le(out: &mut List<Byte>, v: UInt64) {
+    out.push((v & 0xFF_u64) as Byte);
+    out.push(((v >> 8_u64) & 0xFF_u64) as Byte);
+    out.push(((v >> 16_u64) & 0xFF_u64) as Byte);
+    out.push(((v >> 24_u64) & 0xFF_u64) as Byte);
+}
+
+fn push_u64_le(out: &mut List<Byte>, v: UInt64) {
+    let mut i = 0;
+    while i < 8 {
+        out.push(((v >> ((i * 8) as UInt64)) & 0xFF_u64) as Byte);
+        i = i + 1;
+    }
+}
+
+fn read_u32_le(data: &[Byte], pos: &mut Int) -> Result<Int, Text> {
+    if *pos + 4 > data.len() { return Result.Err("unexpected EOF reading u32".to_text()); }
+    let v = (data[*pos] as Int)
+        | ((data[*pos + 1] as Int) << 8)
+        | ((data[*pos + 2] as Int) << 16)
+        | ((data[*pos + 3] as Int) << 24);
+    *pos = *pos + 4;
+    Result.Ok(v)
+}
+
+fn read_u64_le(data: &[Byte], pos: &mut Int) -> Result<UInt64, Text> {
+    if *pos + 8 > data.len() { return Result.Err("unexpected EOF reading u64".to_text()); }
+    let mut v: UInt64 = 0_u64;
+    let mut i = 0;
+    while i < 8 { v = v | ((data[*pos + i] as UInt64) << ((i * 8) as UInt64)); i = i + 1; }
+    *pos = *pos + 8;
+    Result.Ok(v)
+}
+
+fn read_hash32(data: &[Byte], pos: &mut Int) -> Result<[Byte; 32], Text> {
+    if *pos + 32 > data.len() { return Result.Err("unexpected EOF reading 32-byte digest".to_text()); }
+    let mut out: [Byte; 32] = [0; 32];
+    let mut i = 0;
+    while i < 32 { out[i] = data[*pos + i]; i = i + 1; }
+    *pos = *pos + 32;
+    Result.Ok(out)
+}
+
+// =============================================================================
+// Iterative Radix-2 NTT / INTT & Coset LDE
+// =============================================================================
+
+fn ntt_in_place(ctx: &FieldCtx, a: &mut List<StarkElem>, omega: &StarkElem) {
+    let n = a.len();
+    if n <= 1 { return; }
+    // Bit-reversal permutation
+    let mut j = 0;
+    let mut i = 1;
+    while i < n {
+        let mut bit = n >> 1;
+        while (j & bit) != 0 {
+            j = j ^ bit;
+            bit = bit >> 1;
+        }
+        j = j ^ bit;
+        if i < j {
+            let tmp: StarkElem = a[i].clone();
+            a[i] = a[j].clone();
+            a[j] = tmp;
+        }
+        i = i + 1;
+    }
+
+    // Cooley-Tukey butterfly stages
+    let mut len = 2;
+    while len <= n {
+        let step_exp = (n / len) as UInt64;
+        let w_len = f_pow_u64(ctx, omega, step_exp);
+        let half = len / 2;
+        let mut start = 0;
+        while start < n {
+            let mut w = f_one(ctx);
+            let mut k = 0;
+            while k < half {
+                let u: StarkElem = a[start + k].clone();
+                let v = f_mul(ctx, &a[start + k + half], &w);
+                a[start + k] = f_add(ctx, &u, &v);
+                a[start + k + half] = f_sub(ctx, &u, &v);
+                w = f_mul(ctx, &w, &w_len);
+                k = k + 1;
+            }
+            start = start + len;
+        }
+        len = len * 2;
+    }
+}
+
+fn intt_in_place(ctx: &FieldCtx, a: &mut List<StarkElem>, omega: &StarkElem) {
+    let n = a.len();
+    if n <= 1 { return; }
+    let omega_inv = f_inv(ctx, omega);
+    ntt_in_place(ctx, a, &omega_inv);
+    let n_inv = f_inv(ctx, &f_from_u64(ctx, n as UInt64));
+    let mut i = 0;
+    while i < n {
+        a[i] = f_mul(ctx, &a[i], &n_inv);
+        i = i + 1;
+    }
+}
+
+fn poly_eval(ctx: &FieldCtx, coeffs: &List<StarkElem>, x: &StarkElem) -> StarkElem {
+    let mut acc = f_zero(ctx);
+    let mut i = coeffs.len() - 1;
+    while i >= 0 {
+        acc = f_add(ctx, &f_mul(ctx, &acc, x), &coeffs[i]);
+        i = i - 1;
+    }
+    acc
+}
+
+fn coset_lde(ctx: &FieldCtx, coeffs: &List<StarkElem>, l_size: Int, omega_l: &StarkElem) -> List<StarkElem> {
+    let mut buf: List<StarkElem> = List.with_capacity(l_size);
+    let mut s_pow = f_one(ctx);
+    let mut i = 0;
+    while i < coeffs.len() {
+        buf.push(f_mul(ctx, &coeffs[i], &s_pow));
+        s_pow = f_mul(ctx, &s_pow, &ctx.coset_shift);
+        i = i + 1;
+    }
+    while i < l_size {
+        buf.push(f_zero(ctx));
+        i = i + 1;
+    }
+    ntt_in_place(ctx, &mut buf, omega_l);
+    buf
+}
+
+fn coset_intt(ctx: &FieldCtx, evals: &List<StarkElem>, omega_l: &StarkElem) -> List<StarkElem> {
+    let mut buf: List<StarkElem> = evals.clone();
+    intt_in_place(ctx, &mut buf, omega_l);
+    let shift_inv = f_inv(ctx, &ctx.coset_shift);
+    let mut s_pow = f_one(ctx);
+    let mut i = 0;
+    while i < buf.len() {
+        buf[i] = f_mul(ctx, &buf[i], &s_pow);
+        s_pow = f_mul(ctx, &s_pow, &shift_inv);
+        i = i + 1;
+    }
+    buf
+}
+
+// =============================================================================
+// Iterative Prefix-Order AirTerm Evaluator & Degree Estimator (Zero Recursion)
+// =============================================================================
+
+fn eval_air_transition(
+    ctx: &FieldCtx,
+    trans: &AirTransition,
+    curr: &List<StarkElem>,
+    next: &List<StarkElem>,
+) -> Result<StarkElem, Text> {
+    let mut stack: List<StarkElem> = List.new();
+    let mut i = trans.terms.len() - 1;
+    while i >= 0 {
+        match &trans.terms[i] {
+            AirTerm.Literal(bs) => {
+                let e = parse_wire_elem(ctx, bs.as_slice())?;
+                stack.push(e);
+            },
+            AirTerm.Column(col, off) => {
+                if *off == 0 {
+                    stack.push(curr[*col].clone());
+                } else {
+                    stack.push(next[*col].clone());
+                }
+            },
+            AirTerm.Sum => {
+                let lhs = stack.pop().ok_or("malformed transition stack (Sum lhs)".to_text())?;
+                let rhs = stack.pop().ok_or("malformed transition stack (Sum rhs)".to_text())?;
+                stack.push(f_add(ctx, &lhs, &rhs));
+            },
+            AirTerm.Difference => {
+                let lhs = stack.pop().ok_or("malformed transition stack (Diff lhs)".to_text())?;
+                let rhs = stack.pop().ok_or("malformed transition stack (Diff rhs)".to_text())?;
+                stack.push(f_sub(ctx, &lhs, &rhs));
+            },
+            AirTerm.Product => {
+                let lhs = stack.pop().ok_or("malformed transition stack (Prod lhs)".to_text())?;
+                let rhs = stack.pop().ok_or("malformed transition stack (Prod rhs)".to_text())?;
+                stack.push(f_mul(ctx, &lhs, &rhs));
+            },
+            AirTerm.Power(e) => {
+                let base = stack.pop().ok_or("malformed transition stack (Pow)".to_text())?;
+                stack.push(f_pow_u64(ctx, &base, *e as UInt64));
+            },
+        }
+        i = i - 1;
+    }
+    stack.pop().ok_or("empty transition evaluation stack".to_text())
+}
+
+fn transition_degree(trans: &AirTransition) -> Int {
+    let mut stack: List<Int> = List.new();
+    let mut i = trans.terms.len() - 1;
+    while i >= 0 {
+        match &trans.terms[i] {
+            AirTerm.Literal(_) => stack.push(0),
+            AirTerm.Column(_, _) => stack.push(1),
+            AirTerm.Sum | AirTerm.Difference => {
+                let a = stack.pop().unwrap_or(0);
+                let b = stack.pop().unwrap_or(0);
+                stack.push(if a > b { a } else { b });
+            },
+            AirTerm.Product => {
+                let a = stack.pop().unwrap_or(0);
+                let b = stack.pop().unwrap_or(0);
+                stack.push(a + b);
+            },
+            AirTerm.Power(e) => {
+                let a = stack.pop().unwrap_or(0);
+                let prod = a * (*e);
+                stack.push(if prod > 65536 { 65536 } else { prod });
+            },
+        }
+        i = i - 1;
+    }
+    stack.pop().unwrap_or(1)
+}
+
+fn air_max_comp_chunks(air: &Air) -> Int {
+    let mut max_deg = 1;
+    let transitions = air.transitions();
+    let mut i = 0;
+    while i < transitions.len() {
+        let d = transition_degree(&transitions[i]);
+        if d > max_deg { max_deg = d; }
+        i = i + 1;
+    }
+    if max_deg < 1 { 1 } else { max_deg }
+}
+
+// =============================================================================
+// BLAKE3 Merkle Tree (RFC 6962-style domain separation) & Transcript
+// =============================================================================
+
+type StarkMerkleTree is {
+    num_leaves: Int,
+    nodes: List<[Byte; 32]>,    // 1-indexed heap layout of size 2 * num_leaves
+};
+
+fn merkle_hash_leaf(row_bytes: &[Byte]) -> [Byte; 32] {
+    let mut h = Blake3.new();
+    let tag: [Byte; 1] = [0x00 as Byte];
+    h.update(&tag[..]);
+    h.update(row_bytes);
+    h.finalize()
+}
+
+fn merkle_hash_node(left: &[Byte; 32], right: &[Byte; 32]) -> [Byte; 32] {
+    let mut h = Blake3.new();
+    let tag: [Byte; 1] = [0x01 as Byte];
+    h.update(&tag[..]);
+    h.update(&left[..]);
+    h.update(&right[..]);
+    h.finalize()
+}
+
+fn merkle_build(leaves: &List<List<Byte>>) -> StarkMerkleTree {
+    let n = leaves.len();
+    let zero_h: [Byte; 32] = [0; 32];
+    let mut nodes: List<[Byte; 32]> = List.with_capacity(2 * n);
+    let mut i = 0;
+    while i < 2 * n { nodes.push(zero_h); i = i + 1; }
+    i = 0;
+    while i < n {
+        nodes[n + i] = merkle_hash_leaf(leaves[i].as_slice());
+        i = i + 1;
+    }
+    let mut idx = n - 1;
+    while idx >= 1 {
+        let l = nodes[2 * idx];
+        let r = nodes[2 * idx + 1];
+        nodes[idx] = merkle_hash_node(&l, &r);
+        idx = idx - 1;
+    }
+    StarkMerkleTree { num_leaves: n, nodes: nodes }
+}
+
+fn merkle_root(tree: &StarkMerkleTree) -> [Byte; 32] {
+    tree.nodes[1]
+}
+
+fn merkle_open(tree: &StarkMerkleTree, leaf_idx: Int) -> List<[Byte; 32]> {
+    let mut path: List<[Byte; 32]> = List.new();
+    let mut pos = tree.num_leaves + leaf_idx;
+    while pos > 1 {
+        let sib = pos ^ 1;
+        path.push(tree.nodes[sib]);
+        pos = pos >> 1;
+    }
+    path
+}
+
+fn merkle_verify(root: &[Byte; 32], num_leaves: Int, leaf_idx: Int, leaf_bytes: &[Byte], path: &List<[Byte; 32]>) -> Bool {
+    let mut expected_depth = 0;
+    let mut t = num_leaves;
+    while t > 1 { t = t / 2; expected_depth = expected_depth + 1; }
+    if path.len() != expected_depth || leaf_idx < 0 || leaf_idx >= num_leaves {
+        return false;
+    }
+    let mut cur = merkle_hash_leaf(leaf_bytes);
+    let mut pos = num_leaves + leaf_idx;
+    let mut i = 0;
+    while i < expected_depth {
+        let sib = path[i];
+        if (pos & 1) == 0 {
+            cur = merkle_hash_node(&cur, &sib);
+        } else {
+            cur = merkle_hash_node(&sib, &cur);
+        }
+        pos = pos >> 1;
+        i = i + 1;
+    }
+    constant_time_eq(&cur[..], &root[..])
+}
+
+type StarkTranscript is {
+    state: [Byte; 32],
+    counter: UInt64,
+};
+
+fn transcript_new(domain: Text) -> StarkTranscript {
+    let mut h = Blake3.new();
+    h.update(domain.as_bytes());
+    StarkTranscript { state: h.finalize(), counter: 0_u64 }
+}
+
+fn transcript_absorb(tr: &mut StarkTranscript, label: Text, data: &[Byte]) {
+    let mut h = Blake3.new();
+    let tag: [Byte; 1] = [0x10 as Byte];
+    h.update(&tag[..]);
+    h.update(&tr.state[..]);
+    let mut lbuf: List<Byte> = List.new();
+    push_u32_le(&mut lbuf, label.len() as UInt64);
+    h.update(lbuf.as_slice());
+    h.update(label.as_bytes());
+    let mut dbuf: List<Byte> = List.new();
+    push_u32_le(&mut dbuf, data.len() as UInt64);
+    h.update(dbuf.as_slice());
+    h.update(data);
+    tr.state = h.finalize();
+    tr.counter = 0_u64;
+}
+
+fn transcript_squeeze_32(tr: &mut StarkTranscript) -> [Byte; 32] {
+    let mut h = Blake3.new();
+    let tag: [Byte; 1] = [0x20 as Byte];
+    h.update(&tag[..]);
+    h.update(&tr.state[..]);
+    let mut cbuf: List<Byte> = List.new();
+    push_u64_le(&mut cbuf, tr.counter);
+    h.update(cbuf.as_slice());
+    tr.counter = tr.counter + 1_u64;
+    h.finalize()
+}
+
+fn transcript_squeeze_elem(tr: &mut StarkTranscript, ctx: &FieldCtx) -> StarkElem {
+    let d = transcript_squeeze_32(tr);
+    let mut lo: UInt64 = 0_u64;
+    let mut hi: UInt64 = 0_u64;
+    let mut i = 0;
+    while i < 8 { lo = lo | ((d[i] as UInt64) << ((i * 8) as UInt64)); i = i + 1; }
+    i = 0;
+    while i < 8 { hi = hi | ((d[8 + i] as UInt64) << ((i * 8) as UInt64)); i = i + 1; }
+    if ctx.kind == 0 {
+        StarkElem.U64(lo % GOLDILOCKS_P)
+    } else if ctx.kind == 1 {
+        StarkElem.U64(lo % BABYBEAR_P)
+    } else if ctx.kind == 2 {
+        StarkElem.M31Ext { c0: lo % M31_P, c1: hi % M31_P }
+    } else {
+        let mut wide: List<Byte> = List.with_capacity(64);
+        wide.extend_from_slice(&d[..]);
+        let d2 = transcript_squeeze_32(tr);
+        wide.extend_from_slice(&d2[..]);
+        let b = BigUint.from_bytes_be(wide.as_slice());
+        StarkElem.Big(bu_rem(&b, &ctx.modulus))
+    }
+}
+
+fn transcript_squeeze_index(tr: &mut StarkTranscript, bound: Int) -> Int {
+    let d = transcript_squeeze_32(tr);
+    let mut v: UInt64 = 0_u64;
+    let mut i = 0;
+    while i < 8 { v = v | ((d[i] as UInt64) << ((i * 8) as UInt64)); i = i + 1; }
+    (v % (bound as UInt64)) as Int
+}
+
+fn leading_zero_bits(digest: &[Byte; 32]) -> Int {
+    let mut bits = 0;
+    let mut i = 0;
+    while i < 32 {
+        let b = digest[i] as Int;
+        if b == 0 {
+            bits = bits + 8;
+        } else {
+            let mut mask = 0x80;
+            while mask > 0 && (b & mask) == 0 {
+                bits = bits + 1;
+                mask = mask >> 1;
+            }
+            return bits;
+        }
+        i = i + 1;
+    }
+    bits
+}
+
+fn pow_hash(state: &[Byte; 32], nonce: UInt64) -> [Byte; 32] {
+    let mut h = Blake3.new();
+    let tag: [Byte; 1] = [0x30 as Byte];
+    h.update(&tag[..]);
+    h.update(&state[..]);
+    let mut nbuf: List<Byte> = List.new();
+    push_u64_le(&mut nbuf, nonce);
+    h.update(nbuf.as_slice());
+    h.finalize()
+}
+
+// =============================================================================
+// Canonical AIR Digest (replaces verum.crypto.stark_air_digest)
+// =============================================================================
+
+public(in core.security.zk.stark) fn stark_air_digest(air: &Air) -> [Byte; 32] {
+    let mut buf: List<Byte> = List.new();
+    let domain: Text = "VERUM-STARK-AIR-V1".to_text();
+    buf.extend_from_slice(domain.as_bytes());
+    match air.field_choice() {
+        FieldChoice.Goldilocks => buf.push(1 as Byte),
+        FieldChoice.Mersenne31 => buf.push(2 as Byte),
+        FieldChoice.BabyBear => buf.push(3 as Byte),
+        FieldChoice.Custom { modulus } => {
+            buf.push(4 as Byte);
+            push_u32_le(&mut buf, modulus.len() as UInt64);
+            buf.extend_from_slice(modulus.as_slice());
+        },
+    }
+    let (rows, cols) = air.trace_shape();
+    push_u64_le(&mut buf, rows as UInt64);
+    push_u64_le(&mut buf, cols as UInt64);
+    push_u64_le(&mut buf, air.input_arity() as UInt64);
+
+    let transitions = air.transitions();
+    push_u32_le(&mut buf, transitions.len() as UInt64);
+    let mut i = 0;
+    while i < transitions.len() {
+        let tr = &transitions[i];
+        push_u32_le(&mut buf, tr.name.len() as UInt64);
+        buf.extend_from_slice(tr.name.as_bytes());
+        push_u32_le(&mut buf, tr.terms.len() as UInt64);
+        let mut j = 0;
+        while j < tr.terms.len() {
+            match &tr.terms[j] {
+                AirTerm.Literal(bs) => {
+                    buf.push(1 as Byte);
+                    push_u32_le(&mut buf, bs.len() as UInt64);
+                    buf.extend_from_slice(bs.as_slice());
+                },
+                AirTerm.Column(c, off) => {
+                    buf.push(2 as Byte);
+                    push_u32_le(&mut buf, *c as UInt64);
+                    push_u32_le(&mut buf, *off as UInt64);
+                },
+                AirTerm.Sum => buf.push(3 as Byte),
+                AirTerm.Difference => buf.push(4 as Byte),
+                AirTerm.Product => buf.push(5 as Byte),
+                AirTerm.Power(e) => {
+                    buf.push(6 as Byte);
+                    push_u64_le(&mut buf, *e as UInt64);
+                },
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+
+    let boundaries = air.boundaries();
+    push_u32_le(&mut buf, boundaries.len() as UInt64);
+    i = 0;
+    while i < boundaries.len() {
+        let b = &boundaries[i];
+        push_u32_le(&mut buf, b.name.len() as UInt64);
+        buf.extend_from_slice(b.name.as_bytes());
+        push_u32_le(&mut buf, b.column as UInt64);
+        push_u32_le(&mut buf, b.row as UInt64);
+        push_u32_le(&mut buf, b.value.len() as UInt64);
+        buf.extend_from_slice(b.value.as_slice());
+        i = i + 1;
+    }
+    blake3(buf.as_slice())
+}
+
+// =============================================================================
+// Shared Helper: Composition, DEEP OOD & FRI Parameters
+// =============================================================================
+
+fn next_pow2(mut v: Int) -> Int {
+    if v <= 1 { return 1; }
+    let mut p = 1;
+    while p < v { p = p * 2; }
+    p
+}
+
+fn validate_params(ctx: &FieldCtx, n_rows: Int, params: &ProofParams) -> Result<Int, Text> {
+    if params.blowup_factor < 2 || (params.blowup_factor & (params.blowup_factor - 1)) != 0 {
+        return Result.Err(f"blowup_factor ({params.blowup_factor}) must be power-of-two >= 2");
+    }
+    if params.num_queries <= 0 || params.num_queries > 512 {
+        return Result.Err(f"num_queries ({params.num_queries}) out of [1, 512]");
+    }
+    if params.grinding_factor < 0 || params.grinding_factor > 32 {
+        return Result.Err(f"grinding_factor ({params.grinding_factor}) out of [0, 32]");
+    }
+    let l_size = n_rows * params.blowup_factor;
+    let mut log_l = 0;
+    let mut t = l_size;
+    while t > 1 { t = t / 2; log_l = log_l + 1; }
+    if log_l > ctx.two_adicity {
+        return Result.Err(f"LDE domain size 2^{log_l} exceeds field 2-adicity {ctx.two_adicity}");
+    }
+    Result.Ok(l_size)
+}
+
+fn serialize_row(ctx: &FieldCtx, row: &List<StarkElem>) -> List<Byte> {
+    let mut out: List<Byte> = List.with_capacity(row.len() * ctx.proof_elem_bytes);
+    let mut i = 0;
+    while i < row.len() {
+        write_proof_elem(ctx, &row[i], &mut out);
+        i = i + 1;
+    }
+    out
+}
+
+fn serialize_elem(ctx: &FieldCtx, e: &StarkElem) -> List<Byte> {
+    let mut out: List<Byte> = List.with_capacity(ctx.proof_elem_bytes);
+    write_proof_elem(ctx, e, &mut out);
+    out
+}
+
+fn eval_composition_at_point(
+    ctx: &FieldCtx,
+    air: &Air,
+    x: &StarkElem,
+    curr: &List<StarkElem>,
+    next: &List<StarkElem>,
+    g_n: &StarkElem,
+    g_last: &StarkElem,
+    n_rows: Int,
+    alphas: &List<StarkElem>,
+    betas: &List<StarkElem>,
+    boundary_vals: &List<StarkElem>,
+    boundary_pts: &List<StarkElem>,
+) -> Result<StarkElem, Text> {
+    let x_n = f_pow_u64(ctx, x, n_rows as UInt64);
+    let one = f_one(ctx);
+    let z_h = f_sub(ctx, &x_n, &one);
+    let z_h_inv = f_inv(ctx, &z_h);
+    let x_minus_last = f_sub(ctx, x, g_last);
+    let trans_factor = f_mul(ctx, &x_minus_last, &z_h_inv);
+
+    let mut acc = f_zero(ctx);
+    let transitions = air.transitions();
+    let mut t = 0;
+    while t < transitions.len() {
+        let tv = eval_air_transition(ctx, &transitions[t], curr, next)?;
+        let term = f_mul(ctx, &alphas[t], &f_mul(ctx, &tv, &trans_factor));
+        acc = f_add(ctx, &acc, &term);
+        t = t + 1;
+    }
+
+    let boundaries = air.boundaries();
+    let mut b = 0;
+    while b < boundaries.len() {
+        let col = boundaries[b].column;
+        let num = f_sub(ctx, &curr[col], &boundary_vals[b]);
+        let den = f_sub(ctx, x, &boundary_pts[b]);
+        let term = f_mul(ctx, &betas[b], &f_mul(ctx, &num, &f_inv(ctx, &den)));
+        acc = f_add(ctx, &acc, &term);
+        b = b + 1;
+    }
+    let _ = g_n;
+    Result.Ok(acc)
+}
+
+fn init_transcript_base(
+    air_digest: &[Byte; 32],
+    params: &ProofParams,
+    public_inputs: &[List<Byte>],
+    trace_root: &[Byte; 32],
+) -> StarkTranscript {
+    let mut tr = transcript_new("VERUM-STARK-FRI-V1".to_text());
+    transcript_absorb(&mut tr, "air_digest".to_text(), &air_digest[..]);
+    let mut pbuf: List<Byte> = List.new();
+    push_u32_le(&mut pbuf, params.blowup_factor as UInt64);
+    push_u32_le(&mut pbuf, params.num_queries as UInt64);
+    push_u32_le(&mut pbuf, params.grinding_factor as UInt64);
+    transcript_absorb(&mut tr, "params".to_text(), pbuf.as_slice());
+    let mut i = 0;
+    while i < public_inputs.len() {
+        transcript_absorb(&mut tr, "pub".to_text(), public_inputs[i].as_slice());
+        i = i + 1;
+    }
+    transcript_absorb(&mut tr, "trace_root".to_text(), &trace_root[..]);
+    tr
+}
+
+fn squeeze_ood_point(
+    tr: &mut StarkTranscript,
+    ctx: &FieldCtx,
+    n_rows: Int,
+    l_size: Int,
+) -> StarkElem {
+    let one = f_one(ctx);
+    let shift_l = f_pow_u64(ctx, &ctx.coset_shift, l_size as UInt64);
+    let mut guard = 0;
+    while guard < 128 {
+        let z = transcript_squeeze_elem(tr, ctx);
+        let z_n = f_pow_u64(ctx, &z, n_rows as UInt64);
+        let z_l = f_pow_u64(ctx, &z, l_size as UInt64);
+        if !f_is_zero(&z) && !f_eq(&z_n, &one) && !f_eq(&z_l, &shift_l) {
+            return z;
+        }
+        guard = guard + 1;
+    }
+    f_add(ctx, &ctx.coset_shift, &one)
+}
+
+// =============================================================================
+// STARK Prover (replaces verum.crypto.stark_prove)
+// =============================================================================
+
+public(in core.security.zk.stark) fn stark_prove_impl(
+    air:           &Air,
+    trace:         &[Byte],
+    public_inputs: &[List<Byte>],
+    params:        &ProofParams,
+) -> Result<StarkProof, ProverError> {
+    let ctx = build_field_ctx(air.field_choice()).map_err(ProverError.BackendError)?;
+    let (n_rows, n_cols) = air.trace_shape();
+    let l_size = validate_params(&ctx, n_rows, params).map_err(ProverError.BackendError)?;
+
+    // Validate public inputs as canonical field elements
+    let mut i = 0;
+    while i < public_inputs.len() {
+        match parse_wire_elem(&ctx, public_inputs[i].as_slice()) {
+            Result.Ok(_) => {},
+            Result.Err(e) => return Result.Err(ProverError.BackendError(f"public input #{i}: {e}")),
+        }
+        i = i + 1;
+    }
+
+    // Parse trace into rows[n_rows][n_cols] and cols[n_cols][n_rows]
+    let elem_sz = ctx.elem_wire_bytes;
+    let mut rows_mat: List<List<StarkElem>> = List.with_capacity(n_rows);
+    let mut cols_mat: List<List<StarkElem>> = List.with_capacity(n_cols);
+    let mut c = 0;
+    while c < n_cols {
+        cols_mat.push(List.with_capacity(n_rows));
+        c = c + 1;
+    }
+    let mut r = 0;
+    while r < n_rows {
+        let mut row: List<StarkElem> = List.with_capacity(n_cols);
+        c = 0;
+        while c < n_cols {
+            let off = (r * n_cols + c) * elem_sz;
+            let e = match parse_wire_elem(&ctx, &trace[off..(off + elem_sz)]) {
+                Result.Ok(v) => v,
+                Result.Err(msg) => return Result.Err(ProverError.BackendError(f"trace[{r}][{c}]: {msg}")),
+            };
+            cols_mat[c].push(e.clone());
+            row.push(e);
+            c = c + 1;
+        }
+        rows_mat.push(row);
+        r = r + 1;
+    }
+
+    // Direct witness constraint check on H: boundaries & transitions
+    let boundaries = air.boundaries();
+    let mut boundary_vals: List<StarkElem> = List.with_capacity(boundaries.len());
+    let mut b = 0;
+    while b < boundaries.len() {
+        let bc = &boundaries[b];
+        let expected = match parse_wire_elem(&ctx, bc.value.as_slice()) {
+            Result.Ok(v) => v,
+            Result.Err(msg) => return Result.Err(ProverError.BackendError(f"boundary {bc.name}: {msg}")),
+        };
+        if !f_eq(&rows_mat[bc.row][bc.column], &expected) {
+            return Result.Err(ProverError.ConstraintFailedAtRow {
+                name: bc.name.clone(),
+                row: bc.row,
+            });
+        }
+        boundary_vals.push(expected);
+        b = b + 1;
+    }
+
+    let transitions = air.transitions();
+    r = 0;
+    while r < n_rows - 1 {
+        let mut t = 0;
+        while t < transitions.len() {
+            let v = eval_air_transition(&ctx, &transitions[t], &rows_mat[r], &rows_mat[r + 1])
+                .map_err(ProverError.BackendError)?;
+            if !f_is_zero(&v) {
+                return Result.Err(ProverError.ConstraintFailedAtRow {
+                    name: transitions[t].name.clone(),
+                    row: r,
+                });
+            }
+            t = t + 1;
+        }
+        r = r + 1;
+    }
+
+    // Interpolate trace columns over H = <omega_N> & LDE onto coset D = shift * <omega_L>
+    let omega_n = f_omega_for_size(&ctx, n_rows);
+    let omega_l = f_omega_for_size(&ctx, l_size);
+    let mut col_coeffs: List<List<StarkElem>> = List.with_capacity(n_cols);
+    let mut col_ldes: List<List<StarkElem>> = List.with_capacity(n_cols);
+    c = 0;
+    while c < n_cols {
+        let mut coeffs: List<StarkElem> = cols_mat[c].clone();
+        intt_in_place(&ctx, &mut coeffs, &omega_n);
+        let lde = coset_lde(&ctx, &coeffs, l_size, &omega_l);
+        col_coeffs.push(coeffs);
+        col_ldes.push(lde);
+        c = c + 1;
+    }
+
+    // Build trace Merkle tree over D
+    let mut trace_leaves: List<List<Byte>> = List.with_capacity(l_size);
+    let mut idx = 0;
+    while idx < l_size {
+        let mut row_e: List<StarkElem> = List.with_capacity(n_cols);
+        c = 0;
+        while c < n_cols { row_e.push(col_ldes[c][idx].clone()); c = c + 1; }
+        trace_leaves.push(serialize_row(&ctx, &row_e));
+        idx = idx + 1;
+    }
+    let trace_tree = merkle_build(&trace_leaves);
+    let trace_root = merkle_root(&trace_tree);
+
+    let air_digest = stark_air_digest(air);
+    let mut tr = init_transcript_base(&air_digest, params, public_inputs, &trace_root);
+
+    // Squeeze constraint weights
+    let mut alphas: List<StarkElem> = List.with_capacity(transitions.len());
+    let mut t = 0;
+    while t < transitions.len() { alphas.push(transcript_squeeze_elem(&mut tr, &ctx)); t = t + 1; }
+    let mut betas: List<StarkElem> = List.with_capacity(boundaries.len());
+    b = 0;
+    while b < boundaries.len() { betas.push(transcript_squeeze_elem(&mut tr, &ctx)); b = b + 1; }
+
+    let mut boundary_pts: List<StarkElem> = List.with_capacity(boundaries.len());
+    b = 0;
+    while b < boundaries.len() {
+        boundary_pts.push(f_pow_u64(&ctx, &omega_n, boundaries[b].row as UInt64));
+        b = b + 1;
+    }
+    let g_last = f_pow_u64(&ctx, &omega_n, (n_rows - 1) as UInt64);
+
+    // Evaluate composition polynomial on a working coset D_w of size >= max(l_size, next_pow2(num_chunks) * n_rows)
+    let num_chunks = air_max_comp_chunks(air);
+    let min_eval_blowup = next_pow2(num_chunks);
+    let work_blowup = if params.blowup_factor >= min_eval_blowup { params.blowup_factor } else { min_eval_blowup };
+    let work_size = n_rows * work_blowup;
+    let mut log_w = 0;
+    let mut tw = work_size;
+    while tw > 1 { tw = tw / 2; log_w = log_w + 1; }
+    if log_w > ctx.two_adicity {
+        return Result.Err(ProverError.FriCommitmentFailed("composition degree exceeds field 2-adicity".to_text()));
+    }
+    let omega_w = f_omega_for_size(&ctx, work_size);
+    let mut work_col_ldes: List<List<StarkElem>> = List.with_capacity(n_cols);
+    if work_size == l_size {
+        c = 0;
+        while c < n_cols { work_col_ldes.push(col_ldes[c].clone()); c = c + 1; }
+    } else {
+        c = 0;
+        while c < n_cols {
+            work_col_ldes.push(coset_lde(&ctx, &col_coeffs[c], work_size, &omega_w));
+            c = c + 1;
+        }
+    }
+
+    let mut comp_work: List<StarkElem> = List.with_capacity(work_size);
+    let mut x: StarkElem = ctx.coset_shift.clone();
+    idx = 0;
+    while idx < work_size {
+        let next_idx = (idx + work_blowup) % work_size;
+        let mut cur_row: List<StarkElem> = List.with_capacity(n_cols);
+        let mut nxt_row: List<StarkElem> = List.with_capacity(n_cols);
+        c = 0;
+        while c < n_cols {
+            cur_row.push(work_col_ldes[c][idx].clone());
+            nxt_row.push(work_col_ldes[c][next_idx].clone());
+            c = c + 1;
+        }
+        let cv = eval_composition_at_point(
+            &ctx, air, &x, &cur_row, &nxt_row,
+            &omega_n, &g_last, n_rows, &alphas, &betas, &boundary_vals, &boundary_pts,
+        ).map_err(ProverError.BackendError)?;
+        comp_work.push(cv);
+        x = f_mul(&ctx, &x, &omega_w);
+        idx = idx + 1;
+    }
+
+    // Coset-INTT composition polynomial and split into `num_chunks` degree-<N chunks
+    let comp_coeffs_full = coset_intt(&ctx, &comp_work, &omega_w);
+    let mut chunk_coeffs: List<List<StarkElem>> = List.with_capacity(num_chunks);
+    let mut chunk_ldes: List<List<StarkElem>> = List.with_capacity(num_chunks);
+    let mut ch = 0;
+    while ch < num_chunks {
+        let mut cc: List<StarkElem> = List.with_capacity(n_rows);
+        let mut j = 0;
+        while j < n_rows {
+            let src = ch * n_rows + j;
+            if src < comp_coeffs_full.len() {
+                cc.push(comp_coeffs_full[src].clone());
+            } else {
+                cc.push(f_zero(&ctx));
+            }
+            j = j + 1;
+        }
+        let clde = coset_lde(&ctx, &cc, l_size, &omega_l);
+        chunk_coeffs.push(cc);
+        chunk_ldes.push(clde);
+        ch = ch + 1;
+    }
+
+    let mut comp_leaves: List<List<Byte>> = List.with_capacity(l_size);
+    idx = 0;
+    while idx < l_size {
+        let mut row_c: List<StarkElem> = List.with_capacity(num_chunks);
+        ch = 0;
+        while ch < num_chunks { row_c.push(chunk_ldes[ch][idx].clone()); ch = ch + 1; }
+        comp_leaves.push(serialize_row(&ctx, &row_c));
+        idx = idx + 1;
+    }
+    let comp_tree = merkle_build(&comp_leaves);
+    let comp_root = merkle_root(&comp_tree);
+    transcript_absorb(&mut tr, "comp_root".to_text(), &comp_root[..]);
+
+    // DEEP out-of-domain sampling
+    let z = squeeze_ood_point(&mut tr, &ctx, n_rows, l_size);
+    let gz = f_mul(&ctx, &omega_n, &z);
+    let mut ood_curr: List<StarkElem> = List.with_capacity(n_cols);
+    let mut ood_next: List<StarkElem> = List.with_capacity(n_cols);
+    c = 0;
+    while c < n_cols {
+        let ec = poly_eval(&ctx, &col_coeffs[c], &z);
+        let en = poly_eval(&ctx, &col_coeffs[c], &gz);
+        let _se = serialize_elem(&ctx, &ec); transcript_absorb(&mut tr, "ood_c".to_text(), _se.as_slice());
+        let _se = serialize_elem(&ctx, &en); transcript_absorb(&mut tr, "ood_n".to_text(), _se.as_slice());
+        ood_curr.push(ec);
+        ood_next.push(en);
+        c = c + 1;
+    }
+    let mut ood_comp: List<StarkElem> = List.with_capacity(num_chunks);
+    ch = 0;
+    while ch < num_chunks {
+        let ej = poly_eval(&ctx, &chunk_coeffs[ch], &z);
+        let _se = serialize_elem(&ctx, &ej); transcript_absorb(&mut tr, "ood_comp".to_text(), _se.as_slice());
+        ood_comp.push(ej);
+        ch = ch + 1;
+    }
+
+    // Build degree-<N DEEP polynomial F_0 on D
+    let gamma = transcript_squeeze_elem(&mut tr, &ctx);
+    let mut f0: List<StarkElem> = List.with_capacity(l_size);
+    let mut dx: StarkElem = ctx.coset_shift.clone();
+    idx = 0;
+    while idx < l_size {
+        let inv_xz = f_inv(&ctx, &f_sub(&ctx, &dx, &z));
+        let inv_xgz = f_inv(&ctx, &f_sub(&ctx, &dx, &gz));
+        let mut acc = f_zero(&ctx);
+        let mut gp = f_one(&ctx);
+        c = 0;
+        while c < n_cols {
+            let q1 = f_mul(&ctx, &f_sub(&ctx, &col_ldes[c][idx], &ood_curr[c]), &inv_xz);
+            acc = f_add(&ctx, &acc, &f_mul(&ctx, &gp, &q1));
+            gp = f_mul(&ctx, &gp, &gamma);
+            let q2 = f_mul(&ctx, &f_sub(&ctx, &col_ldes[c][idx], &ood_next[c]), &inv_xgz);
+            acc = f_add(&ctx, &acc, &f_mul(&ctx, &gp, &q2));
+            gp = f_mul(&ctx, &gp, &gamma);
+            c = c + 1;
+        }
+        ch = 0;
+        while ch < num_chunks {
+            let q3 = f_mul(&ctx, &f_sub(&ctx, &chunk_ldes[ch][idx], &ood_comp[ch]), &inv_xz);
+            acc = f_add(&ctx, &acc, &f_mul(&ctx, &gp, &q3));
+            gp = f_mul(&ctx, &gp, &gamma);
+            ch = ch + 1;
+        }
+        f0.push(acc);
+        dx = f_mul(&ctx, &dx, &omega_l);
+        idx = idx + 1;
+    }
+
+    // FRI folding rounds: k = log2(n_rows) rounds down to a constant polynomial
+    let mut fri_rounds = 0;
+    let mut tn = n_rows;
+    while tn > 1 { tn = tn / 2; fri_rounds = fri_rounds + 1; }
+
+    let inv2 = f_inv(&ctx, &f_from_u64(&ctx, 2_u64));
+    let mut fri_evals: List<List<StarkElem>> = List.new();
+    let mut fri_trees: List<StarkMerkleTree> = List.new();
+    let mut fri_roots: List<[Byte; 32]> = List.new();
+    fri_evals.push(f0);
+
+    let mut cur_shift: StarkElem = ctx.coset_shift.clone();
+    let mut cur_omega: StarkElem = omega_l.clone();
+    let mut round = 0;
+    while round < fri_rounds {
+        let zeta = transcript_squeeze_elem(&mut tr, &ctx);
+        let next_layer: List<StarkElem> = {
+            let prev = &fri_evals[round];
+            let prev_len = prev.len();
+            let half = prev_len / 2;
+            let mut layer: List<StarkElem> = List.with_capacity(half);
+            let mut x_cur: StarkElem = cur_shift.clone();
+            let mut j = 0;
+            while j < half {
+                let fx = &prev[j];
+                let f_neg_x = &prev[j + half];
+                let even = f_mul(&ctx, &f_add(&ctx, fx, f_neg_x), &inv2);
+                let odd = f_mul(&ctx, &f_sub(&ctx, fx, f_neg_x), &f_inv(&ctx, &f_add(&ctx, &x_cur, &x_cur)));
+                let folded = f_add(&ctx, &even, &f_mul(&ctx, &zeta, &odd));
+                layer.push(folded);
+                x_cur = f_mul(&ctx, &x_cur, &cur_omega);
+                j = j + 1;
+            }
+            layer
+        };
+        let half = next_layer.len();
+        cur_shift = f_mul(&ctx, &cur_shift, &cur_shift);
+        cur_omega = f_mul(&ctx, &cur_omega, &cur_omega);
+
+        if round + 1 < fri_rounds {
+            let mut leaves: List<List<Byte>> = List.with_capacity(half);
+            let mut k = 0;
+            while k < half {
+                leaves.push(serialize_elem(&ctx, &next_layer[k]));
+                k = k + 1;
+            }
+            let ftree = merkle_build(&leaves);
+            let froot = merkle_root(&ftree);
+            transcript_absorb(&mut tr, "fri_root".to_text(), &froot[..]);
+            fri_roots.push(froot);
+            fri_trees.push(ftree);
+        }
+        fri_evals.push(next_layer);
+        round = round + 1;
+    }
+
+    let fri_final: StarkElem = fri_evals[fri_rounds][0].clone();
+    let _se = serialize_elem(&ctx, &fri_final); transcript_absorb(&mut tr, "fri_final".to_text(), _se.as_slice());
+
+    // PoW grinding
+    let mut pow_nonce: UInt64 = 0_u64;
+    if params.grinding_factor > 0 {
+        while leading_zero_bits(&pow_hash(&tr.state, pow_nonce)) < params.grinding_factor {
+            pow_nonce = pow_nonce + 1_u64;
+        }
+    }
+    let mut pnbuf: List<Byte> = List.new();
+    push_u64_le(&mut pnbuf, pow_nonce);
+    transcript_absorb(&mut tr, "pow".to_text(), pnbuf.as_slice());
+
+    // Serialize proof
+    let mut proof_bytes: List<Byte> = List.new();
+    let _sm: Text = STARK_MAGIC.to_text(); proof_bytes.extend_from_slice(_sm.as_bytes());
+    proof_bytes.extend_from_slice(&air_digest[..]);
+    proof_bytes.extend_from_slice(&trace_root[..]);
+    proof_bytes.extend_from_slice(&comp_root[..]);
+
+    c = 0;
+    while c < n_cols {
+        write_proof_elem(&ctx, &ood_curr[c], &mut proof_bytes);
+        write_proof_elem(&ctx, &ood_next[c], &mut proof_bytes);
+        c = c + 1;
+    }
+    ch = 0;
+    while ch < num_chunks {
+        write_proof_elem(&ctx, &ood_comp[ch], &mut proof_bytes);
+        ch = ch + 1;
+    }
+    i = 0;
+    while i < fri_roots.len() {
+        proof_bytes.extend_from_slice(&fri_roots[i][..]);
+        i = i + 1;
+    }
+    write_proof_elem(&ctx, &fri_final, &mut proof_bytes);
+    push_u64_le(&mut proof_bytes, pow_nonce);
+
+    // Emit query openings
+    let half_l = l_size / 2;
+    let mut q = 0;
+    while q < params.num_queries {
+        let q0 = transcript_squeeze_index(&mut tr, half_l);
+        let q1 = q0 + half_l;
+
+        // Trace openings at q0 & q1
+        proof_bytes.extend_from_slice(trace_leaves[q0].as_slice());
+        let p_t0 = merkle_open(&trace_tree, q0);
+        let mut k = 0;
+        while k < p_t0.len() { proof_bytes.extend_from_slice(&p_t0[k][..]); k = k + 1; }
+
+        proof_bytes.extend_from_slice(trace_leaves[q1].as_slice());
+        let p_t1 = merkle_open(&trace_tree, q1);
+        k = 0;
+        while k < p_t1.len() { proof_bytes.extend_from_slice(&p_t1[k][..]); k = k + 1; }
+
+        // Comp openings at q0 & q1
+        proof_bytes.extend_from_slice(comp_leaves[q0].as_slice());
+        let p_c0 = merkle_open(&comp_tree, q0);
+        k = 0;
+        while k < p_c0.len() { proof_bytes.extend_from_slice(&p_c0[k][..]); k = k + 1; }
+
+        proof_bytes.extend_from_slice(comp_leaves[q1].as_slice());
+        let p_c1 = merkle_open(&comp_tree, q1);
+        k = 0;
+        while k < p_c1.len() { proof_bytes.extend_from_slice(&p_c1[k][..]); k = k + 1; }
+
+        // FRI layer openings for r = 1 .. fri_rounds - 1
+        let mut cur_q = q0;
+        let mut layer = 1;
+        while layer < fri_rounds {
+            let layer_len = fri_evals[layer].len();
+            let layer_half = layer_len / 2;
+            let idx_a = cur_q % layer_half;
+            let idx_b = idx_a + layer_half;
+            let ftree = &fri_trees[layer - 1];
+
+            write_proof_elem(&ctx, &fri_evals[layer][idx_a], &mut proof_bytes);
+            let pa = merkle_open(ftree, idx_a);
+            k = 0;
+            while k < pa.len() { proof_bytes.extend_from_slice(&pa[k][..]); k = k + 1; }
+
+            write_proof_elem(&ctx, &fri_evals[layer][idx_b], &mut proof_bytes);
+            let pb = merkle_open(ftree, idx_b);
+            k = 0;
+            while k < pb.len() { proof_bytes.extend_from_slice(&pb[k][..]); k = k + 1; }
+
+            cur_q = idx_a;
+            layer = layer + 1;
+        }
+        q = q + 1;
+    }
+
+    Result.Ok(StarkProof { bytes: proof_bytes })
+}
+
+// =============================================================================
+// STARK Verifier (replaces verum.crypto.stark_verify & stark_verify_batch)
+// =============================================================================
+
+public(in core.security.zk.stark) fn stark_verify_impl(
+    vk:            &AirVk,
+    proof:         &StarkProof,
+    public_inputs: &List<List<Byte>>,
+    params:        &ProofParams,
+) -> Result<(), VerifierError> {
+    let air = &vk.air;
+    let ctx = build_field_ctx(air.field_choice()).map_err(VerifierError.BackendError)?;
+    let (n_rows, n_cols) = air.trace_shape();
+    let l_size = validate_params(&ctx, n_rows, params).map_err(VerifierError.BackendError)?;
+
+    let mut i = 0;
+    while i < public_inputs.len() {
+        let _ = parse_wire_elem(&ctx, public_inputs[i].as_slice())
+            .map_err(|_| VerifierError.VerificationFailed)?;
+        i = i + 1;
+    }
+
+    let data = proof.bytes.as_slice();
+    let mut pos: Int = 0;
+    let _sm: Text = STARK_MAGIC.to_text(); let magic = _sm.as_bytes();
+    if data.len() < magic.len() + 96 {
+        return Result.Err(VerifierError.MalformedProof("proof truncated before header".to_text()));
+    }
+    i = 0;
+    while i < magic.len() {
+        if data[i] != magic[i] {
+            return Result.Err(VerifierError.MalformedProof("invalid STARK proof magic".to_text()));
+        }
+        i = i + 1;
+    }
+    pos = magic.len();
+
+    let proof_air_digest = read_hash32(data, &mut pos).map_err(VerifierError.MalformedProof)?;
+    if !constant_time_eq(&proof_air_digest[..], &vk.digest[..]) {
+        return Result.Err(VerifierError.AirVkMismatch);
+    }
+
+    let trace_root = read_hash32(data, &mut pos).map_err(VerifierError.MalformedProof)?;
+    let comp_root = read_hash32(data, &mut pos).map_err(VerifierError.MalformedProof)?;
+
+    let num_chunks = air_max_comp_chunks(air);
+    let mut ood_curr: List<StarkElem> = List.with_capacity(n_cols);
+    let mut ood_next: List<StarkElem> = List.with_capacity(n_cols);
+    let mut c = 0;
+    while c < n_cols {
+        ood_curr.push(read_proof_elem(&ctx, data, &mut pos).map_err(VerifierError.MalformedProof)?);
+        ood_next.push(read_proof_elem(&ctx, data, &mut pos).map_err(VerifierError.MalformedProof)?);
+        c = c + 1;
+    }
+    let mut ood_comp: List<StarkElem> = List.with_capacity(num_chunks);
+    let mut ch = 0;
+    while ch < num_chunks {
+        ood_comp.push(read_proof_elem(&ctx, data, &mut pos).map_err(VerifierError.MalformedProof)?);
+        ch = ch + 1;
+    }
+
+    let mut fri_rounds = 0;
+    let mut tn = n_rows;
+    while tn > 1 { tn = tn / 2; fri_rounds = fri_rounds + 1; }
+    let mut fri_roots: List<[Byte; 32]> = List.with_capacity(if fri_rounds > 0 { fri_rounds - 1 } else { 0 });
+    let mut r = 0;
+    while r + 1 < fri_rounds {
+        fri_roots.push(read_hash32(data, &mut pos).map_err(VerifierError.MalformedProof)?);
+        r = r + 1;
+    }
+    let fri_final = read_proof_elem(&ctx, data, &mut pos).map_err(VerifierError.MalformedProof)?;
+    let pow_nonce = read_u64_le(data, &mut pos).map_err(VerifierError.MalformedProof)?;
+
+    // Replay Fiat-Shamir transcript identically to prover
+    let mut tr = init_transcript_base(&vk.digest, params, public_inputs.as_slice(), &trace_root);
+    let transitions = air.transitions();
+    let boundaries = air.boundaries();
+
+    let mut alphas: List<StarkElem> = List.with_capacity(transitions.len());
+    let mut t = 0;
+    while t < transitions.len() { alphas.push(transcript_squeeze_elem(&mut tr, &ctx)); t = t + 1; }
+    let mut betas: List<StarkElem> = List.with_capacity(boundaries.len());
+    let mut b = 0;
+    while b < boundaries.len() { betas.push(transcript_squeeze_elem(&mut tr, &ctx)); b = b + 1; }
+
+    transcript_absorb(&mut tr, "comp_root".to_text(), &comp_root[..]);
+
+    let z = squeeze_ood_point(&mut tr, &ctx, n_rows, l_size);
+    let omega_n = f_omega_for_size(&ctx, n_rows);
+    let omega_l = f_omega_for_size(&ctx, l_size);
+    let gz = f_mul(&ctx, &omega_n, &z);
+
+    c = 0;
+    while c < n_cols {
+        let _se = serialize_elem(&ctx, &ood_curr[c]); transcript_absorb(&mut tr, "ood_c".to_text(), _se.as_slice());
+        let _se = serialize_elem(&ctx, &ood_next[c]); transcript_absorb(&mut tr, "ood_n".to_text(), _se.as_slice());
+        c = c + 1;
+    }
+    ch = 0;
+    while ch < num_chunks {
+        let _se = serialize_elem(&ctx, &ood_comp[ch]); transcript_absorb(&mut tr, "ood_comp".to_text(), _se.as_slice());
+        ch = ch + 1;
+    }
+
+    // Verify OOD algebraic identity: C(z) == sum_j z^{j*N} * C_j(z)
+    let mut boundary_vals: List<StarkElem> = List.with_capacity(boundaries.len());
+    let mut boundary_pts: List<StarkElem> = List.with_capacity(boundaries.len());
+    b = 0;
+    while b < boundaries.len() {
+        let bv = parse_wire_elem(&ctx, boundaries[b].value.as_slice())
+            .map_err(VerifierError.BackendError)?;
+        boundary_vals.push(bv);
+        boundary_pts.push(f_pow_u64(&ctx, &omega_n, boundaries[b].row as UInt64));
+        b = b + 1;
+    }
+    let g_last = f_pow_u64(&ctx, &omega_n, (n_rows - 1) as UInt64);
+    let expected_cz = eval_composition_at_point(
+        &ctx, air, &z, &ood_curr, &ood_next,
+        &omega_n, &g_last, n_rows, &alphas, &betas, &boundary_vals, &boundary_pts,
+    ).map_err(VerifierError.BackendError)?;
+
+    let z_n = f_pow_u64(&ctx, &z, n_rows as UInt64);
+    let mut actual_cz = f_zero(&ctx);
+    let mut z_pow = f_one(&ctx);
+    ch = 0;
+    while ch < num_chunks {
+        actual_cz = f_add(&ctx, &actual_cz, &f_mul(&ctx, &z_pow, &ood_comp[ch]));
+        z_pow = f_mul(&ctx, &z_pow, &z_n);
+        ch = ch + 1;
+    }
+    if !f_eq(&expected_cz, &actual_cz) {
+        return Result.Err(VerifierError.VerificationFailed);
+    }
+
+    let gamma = transcript_squeeze_elem(&mut tr, &ctx);
+
+    let mut zetas: List<StarkElem> = List.with_capacity(fri_rounds);
+    r = 0;
+    while r < fri_rounds {
+        zetas.push(transcript_squeeze_elem(&mut tr, &ctx));
+        if r + 1 < fri_rounds {
+            transcript_absorb(&mut tr, "fri_root".to_text(), &fri_roots[r][..]);
+        }
+        r = r + 1;
+    }
+    let _se = serialize_elem(&ctx, &fri_final); transcript_absorb(&mut tr, "fri_final".to_text(), _se.as_slice());
+
+    // Verify PoW grinding
+    if params.grinding_factor > 0 {
+        if leading_zero_bits(&pow_hash(&tr.state, pow_nonce)) < params.grinding_factor {
+            return Result.Err(VerifierError.VerificationFailed);
+        }
+    }
+    let mut pnbuf: List<Byte> = List.new();
+    push_u64_le(&mut pnbuf, pow_nonce);
+    transcript_absorb(&mut tr, "pow".to_text(), pnbuf.as_slice());
+
+    // Compute tree depth for L
+    let mut depth_l = 0;
+    let mut tl = l_size;
+    while tl > 1 { tl = tl / 2; depth_l = depth_l + 1; }
+    let half_l = l_size / 2;
+    let inv2 = f_inv(&ctx, &f_from_u64(&ctx, 2_u64));
+
+    // Verify all FRI queries
+    let mut q = 0;
+    while q < params.num_queries {
+        let q0 = transcript_squeeze_index(&mut tr, half_l);
+        let q1 = q0 + half_l;
+
+        // Read & verify trace rows at q0, q1
+        let mut tr_row0: List<StarkElem> = List.with_capacity(n_cols);
+        c = 0;
+        while c < n_cols { tr_row0.push(read_proof_elem(&ctx, data, &mut pos).map_err(VerifierError.MalformedProof)?); c = c + 1; }
+        let mut p_t0: List<[Byte; 32]> = List.with_capacity(depth_l);
+        let mut d = 0;
+        while d < depth_l { p_t0.push(read_hash32(data, &mut pos).map_err(VerifierError.MalformedProof)?); d = d + 1; }
+        let _mb = serialize_row(&ctx, &tr_row0);
+        if !merkle_verify(&trace_root, l_size, q0, _mb.as_slice(), &p_t0) {
+            return Result.Err(VerifierError.VerificationFailed);
+        }
+
+        let mut tr_row1: List<StarkElem> = List.with_capacity(n_cols);
+        c = 0;
+        while c < n_cols { tr_row1.push(read_proof_elem(&ctx, data, &mut pos).map_err(VerifierError.MalformedProof)?); c = c + 1; }
+        let mut p_t1: List<[Byte; 32]> = List.with_capacity(depth_l);
+        d = 0;
+        while d < depth_l { p_t1.push(read_hash32(data, &mut pos).map_err(VerifierError.MalformedProof)?); d = d + 1; }
+        let _mb = serialize_row(&ctx, &tr_row1);
+        if !merkle_verify(&trace_root, l_size, q1, _mb.as_slice(), &p_t1) {
+            return Result.Err(VerifierError.VerificationFailed);
+        }
+
+        // Read & verify comp rows at q0, q1
+        let mut cp_row0: List<StarkElem> = List.with_capacity(num_chunks);
+        ch = 0;
+        while ch < num_chunks { cp_row0.push(read_proof_elem(&ctx, data, &mut pos).map_err(VerifierError.MalformedProof)?); ch = ch + 1; }
+        let mut p_c0: List<[Byte; 32]> = List.with_capacity(depth_l);
+        d = 0;
+        while d < depth_l { p_c0.push(read_hash32(data, &mut pos).map_err(VerifierError.MalformedProof)?); d = d + 1; }
+        let _mb = serialize_row(&ctx, &cp_row0);
+        if !merkle_verify(&comp_root, l_size, q0, _mb.as_slice(), &p_c0) {
+            return Result.Err(VerifierError.VerificationFailed);
+        }
+
+        let mut cp_row1: List<StarkElem> = List.with_capacity(num_chunks);
+        ch = 0;
+        while ch < num_chunks { cp_row1.push(read_proof_elem(&ctx, data, &mut pos).map_err(VerifierError.MalformedProof)?); ch = ch + 1; }
+        let mut p_c1: List<[Byte; 32]> = List.with_capacity(depth_l);
+        d = 0;
+        while d < depth_l { p_c1.push(read_hash32(data, &mut pos).map_err(VerifierError.MalformedProof)?); d = d + 1; }
+        let _mb = serialize_row(&ctx, &cp_row1);
+        if !merkle_verify(&comp_root, l_size, q1, _mb.as_slice(), &p_c1) {
+            return Result.Err(VerifierError.VerificationFailed);
+        }
+
+        // Recompute F_0(x_q0) and F_0(-x_q0)
+        let x0 = f_mul(&ctx, &ctx.coset_shift, &f_pow_u64(&ctx, &omega_l, q0 as UInt64));
+        let x1 = f_neg(&ctx, &x0);
+
+        let inv_x0z = f_inv(&ctx, &f_sub(&ctx, &x0, &z));
+        let inv_x0gz = f_inv(&ctx, &f_sub(&ctx, &x0, &gz));
+        let inv_x1z = f_inv(&ctx, &f_sub(&ctx, &x1, &z));
+        let inv_x1gz = f_inv(&ctx, &f_sub(&ctx, &x1, &gz));
+
+        let mut fx = f_zero(&ctx);
+        let mut f_neg_x = f_zero(&ctx);
+        let mut gp = f_one(&ctx);
+        c = 0;
+        while c < n_cols {
+            let q1_0 = f_mul(&ctx, &f_sub(&ctx, &tr_row0[c], &ood_curr[c]), &inv_x0z);
+            let q1_1 = f_mul(&ctx, &f_sub(&ctx, &tr_row1[c], &ood_curr[c]), &inv_x1z);
+            fx = f_add(&ctx, &fx, &f_mul(&ctx, &gp, &q1_0));
+            f_neg_x = f_add(&ctx, &f_neg_x, &f_mul(&ctx, &gp, &q1_1));
+            gp = f_mul(&ctx, &gp, &gamma);
+
+            let q2_0 = f_mul(&ctx, &f_sub(&ctx, &tr_row0[c], &ood_next[c]), &inv_x0gz);
+            let q2_1 = f_mul(&ctx, &f_sub(&ctx, &tr_row1[c], &ood_next[c]), &inv_x1gz);
+            fx = f_add(&ctx, &fx, &f_mul(&ctx, &gp, &q2_0));
+            f_neg_x = f_add(&ctx, &f_neg_x, &f_mul(&ctx, &gp, &q2_1));
+            gp = f_mul(&ctx, &gp, &gamma);
+            c = c + 1;
+        }
+        ch = 0;
+        while ch < num_chunks {
+            let q3_0 = f_mul(&ctx, &f_sub(&ctx, &cp_row0[ch], &ood_comp[ch]), &inv_x0z);
+            let q3_1 = f_mul(&ctx, &f_sub(&ctx, &cp_row1[ch], &ood_comp[ch]), &inv_x1z);
+            fx = f_add(&ctx, &fx, &f_mul(&ctx, &gp, &q3_0));
+            f_neg_x = f_add(&ctx, &f_neg_x, &f_mul(&ctx, &gp, &q3_1));
+            gp = f_mul(&ctx, &gp, &gamma);
+            ch = ch + 1;
+        }
+
+        // Fold round 0
+        let mut cur_x = x0;
+        let mut cur_q = q0;
+        let mut cur_len = l_size;
+        let mut cur_depth = depth_l;
+        let even0 = f_mul(&ctx, &f_add(&ctx, &fx, &f_neg_x), &inv2);
+        let odd0 = f_mul(&ctx, &f_sub(&ctx, &fx, &f_neg_x), &f_inv(&ctx, &f_add(&ctx, &cur_x, &cur_x)));
+        let mut expected_next = f_add(&ctx, &even0, &f_mul(&ctx, &zetas[0], &odd0));
+
+        // Verify FRI layers 1 .. fri_rounds - 1
+        let mut layer = 1;
+        while layer < fri_rounds {
+            cur_len = cur_len / 2;
+            cur_depth = cur_depth - 1;
+            cur_x = f_mul(&ctx, &cur_x, &cur_x);
+            let layer_half = cur_len / 2;
+            let idx_a = cur_q % layer_half;
+            let idx_b = idx_a + layer_half;
+
+            let va = read_proof_elem(&ctx, data, &mut pos).map_err(VerifierError.MalformedProof)?;
+            let mut pa: List<[Byte; 32]> = List.with_capacity(cur_depth);
+            d = 0;
+            while d < cur_depth { pa.push(read_hash32(data, &mut pos).map_err(VerifierError.MalformedProof)?); d = d + 1; }
+            let _mb = serialize_elem(&ctx, &va);
+            if !merkle_verify(&fri_roots[layer - 1], cur_len, idx_a, _mb.as_slice(), &pa) {
+                return Result.Err(VerifierError.VerificationFailed);
+            }
+
+            let vb = read_proof_elem(&ctx, data, &mut pos).map_err(VerifierError.MalformedProof)?;
+            let mut pb: List<[Byte; 32]> = List.with_capacity(cur_depth);
+            d = 0;
+            while d < cur_depth { pb.push(read_hash32(data, &mut pos).map_err(VerifierError.MalformedProof)?); d = d + 1; }
+            let _mb = serialize_elem(&ctx, &vb);
+            if !merkle_verify(&fri_roots[layer - 1], cur_len, idx_b, _mb.as_slice(), &pb) {
+                return Result.Err(VerifierError.VerificationFailed);
+            }
+
+            // Check fold consistency against the half where cur_q landed
+            let actual_val = if cur_q < layer_half { &va } else { &vb };
+            if !f_eq(&expected_next, actual_val) {
+                return Result.Err(VerifierError.VerificationFailed);
+            }
+
+            // Fold to next layer using x_a (note cur_x is x_a if cur_q < layer_half, else -x_a!)
+            let x_a: StarkElem = if cur_q < layer_half { cur_x.clone() } else { f_neg(&ctx, &cur_x) };
+            let even_l = f_mul(&ctx, &f_add(&ctx, &va, &vb), &inv2);
+            let odd_l = f_mul(&ctx, &f_sub(&ctx, &va, &vb), &f_inv(&ctx, &f_add(&ctx, &x_a, &x_a)));
+            expected_next = f_add(&ctx, &even_l, &f_mul(&ctx, &zetas[layer], &odd_l));
+
+            cur_x = x_a;
+            cur_q = idx_a;
+            layer = layer + 1;
+        }
+
+        if !f_eq(&expected_next, &fri_final) {
+            return Result.Err(VerifierError.VerificationFailed);
+        }
+        q = q + 1;
+    }
+
+    if pos != data.len() {
+        return Result.Err(VerifierError.MalformedProof("trailing bytes in STARK proof".to_text()));
+    }
+    Result.Ok(())
+}
+
+public(in core.security.zk.stark) fn stark_verify_batch_impl(
+    vk:                 &AirVk,
+    proofs_with_inputs: &List<(StarkProof, List<List<Byte>>)>,
+    params:             &ProofParams,
+) -> Result<(), VerifierError> {
+    let mut i = 0;
+    while i < proofs_with_inputs.len() {
+        let (proof, inputs) = &proofs_with_inputs[i];
+        if inputs.len() != vk.air.input_arity() {
+            return Result.Err(VerifierError.PublicInputArity {
+                expected: vk.air.input_arity(),
+                got: inputs.len(),
+            });
+        }
+        stark_verify_impl(vk, proof, inputs, params)?;
+        i = i + 1;
+    }
+    Result.Ok(())
+}
