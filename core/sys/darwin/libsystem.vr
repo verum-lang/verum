@@ -1203,10 +1203,10 @@ public fn set_errno(err: Int) {
 }
 
 /// Copy the complete byte string, accepting an optional final NUL.
-fn copy_path_nul(path_buf: &mut [Byte; 4096], path: &[Byte]) -> Result<(), OSError> {
+fn copy_path_nul(path_buf: &mut [Byte], path: &[Byte]) -> Result<(), OSError> {
     let n = path.len();
     let len = if n > 0 && path[n - 1] == 0 { n - 1 } else { n };
-    if len >= 4096 {
+    if len >= path_buf.len() {
         return Result.Err(OSError.new(ENAMETOOLONG, "path exceeds the native buffer"));
     }
     let mut i: Int = 0;
@@ -1220,6 +1220,21 @@ fn copy_path_nul(path_buf: &mut [Byte; 4096], path: &[Byte]) -> Result<(), OSErr
     }
     path_buf[len] = 0 as Byte;
     Result.Ok(())
+}
+
+/// Copy up to `dst.len() - 1` bytes and write a trailing NUL.
+fn copy_truncated_nul(dst: &mut [Byte], src: &[Byte]) {
+    let cap = dst.len();
+    if cap <= 0 {
+        return;
+    }
+    let len = src.len().min(cap - 1);
+    let mut i: Int = 0;
+    while i < len {
+        dst[i] = src[i];
+        i = i + 1;
+    }
+    dst[len] = 0 as Byte;
 }
 
 /// Darwin LP64 termios occupies 72 bytes. Slice pointers cross the OS boundary.
@@ -1672,9 +1687,10 @@ public fn safe_open_raw(path: &Byte, flags: Int, mode: Int) -> Result<FileDesc, 
 /// Open a file using its complete byte path.
 public fn safe_open(path: &[Byte], flags: Int, mode: Int) -> Result<FileDesc, OSError> {
     // Copy path and null-terminate
-    let mut path_buf: [Byte; 4096] = [0; 4096];
-    copy_path_nul(&mut path_buf, path)?;
-    unsafe { safe_open_raw(path_buf[..].as_ptr() as &Byte, flags, mode) }
+    let mut path_buf: [Byte; 4096] = [0 as Byte; 4096];
+    let path_slice = &mut path_buf[..];
+    copy_path_nul(path_slice, path)?;
+    unsafe { safe_open_raw(path_slice.as_ptr() as &Byte, flags, mode) }
 }
 
 /// Seek file (safe wrapper)
@@ -1753,9 +1769,10 @@ public fn safe_dup(fd: FileDesc) -> Result<FileDesc, OSError> {
 /// Get file status by path (follows symlinks)
 public fn safe_stat(path: &[Byte], stat_buf: &mut DarwinStat) -> Result<(), OSError> {
     let mut path_buf: [Byte; 4096] = [0 as Byte; 4096];
-    copy_path_nul(&mut path_buf, path)?;
+    let path_slice = &mut path_buf[..];
+    copy_path_nul(path_slice, path)?;
 
-    let result = unsafe { stat((&path_buf[..]).as_ptr() as &Byte, stat_buf as &unsafe DarwinStat) };
+    let result = unsafe { stat(path_slice.as_ptr() as &Byte, stat_buf as &unsafe DarwinStat) };
     if result < 0 {
         let err = errno();
         Result.Err(OSError.new(err, errno_to_message(err)))
@@ -1767,9 +1784,10 @@ public fn safe_stat(path: &[Byte], stat_buf: &mut DarwinStat) -> Result<(), OSEr
 /// Get file status by path (doesn't follow symlinks)
 public fn safe_lstat(path: &[Byte], stat_buf: &mut DarwinStat) -> Result<(), OSError> {
     let mut path_buf: [Byte; 4096] = [0 as Byte; 4096];
-    copy_path_nul(&mut path_buf, path)?;
+    let path_slice = &mut path_buf[..];
+    copy_path_nul(path_slice, path)?;
 
-    let result = unsafe { lstat((&path_buf[..]).as_ptr() as &Byte, stat_buf as &unsafe DarwinStat) };
+    let result = unsafe { lstat(path_slice.as_ptr() as &Byte, stat_buf as &unsafe DarwinStat) };
     if result < 0 {
         let err = errno();
         Result.Err(OSError.new(err, errno_to_message(err)))
@@ -1792,9 +1810,10 @@ public const R_OK: Int = 4;
 /// `Result.Err(...)` for everything else.
 public fn safe_access(path: &[Byte], mode: Int) -> Result<Bool, OSError> {
     let mut path_buf: [Byte; 4096] = [0 as Byte; 4096];
-    copy_path_nul(&mut path_buf, path)?;
+    let path_slice = &mut path_buf[..];
+    copy_path_nul(path_slice, path)?;
 
-    let result = unsafe { access((&path_buf[..]).as_ptr() as &Byte, mode) };
+    let result = unsafe { access(path_slice.as_ptr() as &Byte, mode) };
     if result == 0 {
         return Result.Ok(true);
     }
@@ -1809,9 +1828,10 @@ public fn safe_access(path: &[Byte], mode: Int) -> Result<Bool, OSError> {
 /// Create a directory
 public fn safe_mkdir(path: &[Byte], mode: Int) -> Result<(), OSError> {
     let mut path_buf: [Byte; 4096] = [0 as Byte; 4096];
-    copy_path_nul(&mut path_buf, path)?;
+    let path_slice = &mut path_buf[..];
+    copy_path_nul(path_slice, path)?;
 
-    let result = unsafe { mkdir((&path_buf[..]).as_ptr() as &Byte, mode) };
+    let result = unsafe { mkdir(path_slice.as_ptr() as &Byte, mode) };
     if result < 0 {
         let err = errno();
         Result.Err(OSError.new(err, errno_to_message(err)))
@@ -1823,9 +1843,10 @@ public fn safe_mkdir(path: &[Byte], mode: Int) -> Result<(), OSError> {
 /// Remove a directory
 public fn safe_rmdir(path: &[Byte]) -> Result<(), OSError> {
     let mut path_buf: [Byte; 4096] = [0 as Byte; 4096];
-    copy_path_nul(&mut path_buf, path)?;
+    let path_slice = &mut path_buf[..];
+    copy_path_nul(path_slice, path)?;
 
-    let result = unsafe { rmdir((&path_buf[..]).as_ptr() as &Byte) };
+    let result = unsafe { rmdir(path_slice.as_ptr() as &Byte) };
     if result < 0 {
         let err = errno();
         Result.Err(OSError.new(err, errno_to_message(err)))
@@ -1837,9 +1858,10 @@ public fn safe_rmdir(path: &[Byte]) -> Result<(), OSError> {
 /// Remove a file
 public fn safe_unlink(path: &[Byte]) -> Result<(), OSError> {
     let mut path_buf: [Byte; 4096] = [0 as Byte; 4096];
-    copy_path_nul(&mut path_buf, path)?;
+    let path_slice = &mut path_buf[..];
+    copy_path_nul(path_slice, path)?;
 
-    let result = unsafe { unlink((&path_buf[..]).as_ptr() as &Byte) };
+    let result = unsafe { unlink(path_slice.as_ptr() as &Byte) };
     if result < 0 {
         let err = errno();
         Result.Err(OSError.new(err, errno_to_message(err)))
@@ -1864,13 +1886,16 @@ public fn safe_unlink_raw(path: &Byte) -> Result<(), OSError> {
 /// Rename a file or directory
 public fn safe_rename(oldpath: &[Byte], newpath: &[Byte]) -> Result<(), OSError> {
     let mut old_buf: [Byte; 4096] = [0 as Byte; 4096];
+    let old_slice = &mut old_buf[..];
+    copy_path_nul(old_slice, oldpath)?;
+
     let mut new_buf: [Byte; 4096] = [0 as Byte; 4096];
-    copy_path_nul(&mut old_buf, oldpath)?;
-    copy_path_nul(&mut new_buf, newpath)?;
+    let new_slice = &mut new_buf[..];
+    copy_path_nul(new_slice, newpath)?;
 
     // Both buffers stay live and NUL-terminated throughout the system call.
     let result = unsafe {
-        rename_ffi((&old_buf[..]).as_ptr() as &Byte, (&new_buf[..]).as_ptr() as &Byte)
+        rename_ffi(old_slice.as_ptr() as &Byte, new_slice.as_ptr() as &Byte)
     };
     if result < 0 {
         let err = errno();
@@ -1884,15 +1909,17 @@ public fn safe_rename(oldpath: &[Byte], newpath: &[Byte]) -> Result<(), OSError>
 public fn safe_symlink(src: &[Byte], dst: &[Byte]) -> Result<(), OSError> {
     // Pass the first bytes of both terminated paths through the same ABI as safe_rename.
     let mut src_buf: [Byte; 4096] = [0 as Byte; 4096];
-    copy_path_nul(&mut src_buf, src)?;
+    let src_slice = &mut src_buf[..];
+    copy_path_nul(src_slice, src)?;
 
     let mut dst_buf: [Byte; 4096] = [0 as Byte; 4096];
-    copy_path_nul(&mut dst_buf, dst)?;
+    let dst_slice = &mut dst_buf[..];
+    copy_path_nul(dst_slice, dst)?;
 
     let result = unsafe {
         symlink_ffi(
-            (&src_buf[..]).as_ptr() as &Byte,
-            (&dst_buf[..]).as_ptr() as &Byte,
+            src_slice.as_ptr() as &Byte,
+            dst_slice.as_ptr() as &Byte,
         )
     };
     if result < 0 {
@@ -1903,12 +1930,12 @@ public fn safe_symlink(src: &[Byte], dst: &[Byte]) -> Result<(), OSError> {
     }
 }
 
-/// Read a symbolic link
-public fn safe_readlink(path: &[Byte], buf: &mut [Byte]) -> Result<Int, OSError> {
+fn safe_readlink_raw(path: &[Byte], buf_ptr: &unsafe Byte, buf_len: Int) -> Result<Int, OSError> {
     let mut path_buf: [Byte; 4096] = [0 as Byte; 4096];
-    copy_path_nul(&mut path_buf, path)?;
+    let path_slice = &mut path_buf[..];
+    copy_path_nul(path_slice, path)?;
 
-    let result = unsafe { readlink((&path_buf[..]).as_ptr() as &Byte, buf.as_mut_ptr() as &unsafe Byte, buf.len()) };
+    let result = unsafe { readlink(path_slice.as_ptr() as &Byte, buf_ptr, buf_len) };
     if result < 0 {
         let err = errno();
         Result.Err(OSError.new(err, errno_to_message(err)))
@@ -1917,15 +1944,22 @@ public fn safe_readlink(path: &[Byte], buf: &mut [Byte]) -> Result<Int, OSError>
     }
 }
 
+/// Read a symbolic link
+public fn safe_readlink(path: &[Byte], buf: &mut [Byte]) -> Result<Int, OSError> {
+    safe_readlink_raw(path, buf.as_mut_ptr() as &unsafe Byte, buf.len())
+}
+
 /// Create a hard link
 public fn safe_link(src: &[Byte], dst: &[Byte]) -> Result<(), OSError> {
     let mut src_buf: [Byte; 4096] = [0 as Byte; 4096];
-    copy_path_nul(&mut src_buf, src)?;
+    let src_slice = &mut src_buf[..];
+    copy_path_nul(src_slice, src)?;
 
     let mut dst_buf: [Byte; 4096] = [0 as Byte; 4096];
-    copy_path_nul(&mut dst_buf, dst)?;
+    let dst_slice = &mut dst_buf[..];
+    copy_path_nul(dst_slice, dst)?;
 
-    let result = unsafe { link((&src_buf[..]).as_ptr() as &Byte, (&dst_buf[..]).as_ptr() as &Byte) };
+    let result = unsafe { link(src_slice.as_ptr() as &Byte, dst_slice.as_ptr() as &Byte) };
     if result < 0 {
         let err = errno();
         Result.Err(OSError.new(err, errno_to_message(err)))
@@ -1937,9 +1971,10 @@ public fn safe_link(src: &[Byte], dst: &[Byte]) -> Result<(), OSError> {
 /// Change file mode
 public fn safe_chmod(path: &[Byte], mode: Int) -> Result<(), OSError> {
     let mut path_buf: [Byte; 4096] = [0 as Byte; 4096];
-    copy_path_nul(&mut path_buf, path)?;
+    let path_slice = &mut path_buf[..];
+    copy_path_nul(path_slice, path)?;
 
-    let result = unsafe { chmod((&path_buf[..]).as_ptr() as &Byte, mode) };
+    let result = unsafe { chmod(path_slice.as_ptr() as &Byte, mode) };
     if result < 0 {
         let err = errno();
         Result.Err(OSError.new(err, errno_to_message(err)))
@@ -1967,9 +2002,10 @@ public fn safe_getcwd(buf: &mut [Byte]) -> Result<Int, OSError> {
 /// Change current working directory
 public fn safe_chdir(path: &[Byte]) -> Result<(), OSError> {
     let mut path_buf: [Byte; 4096] = [0 as Byte; 4096];
-    copy_path_nul(&mut path_buf, path)?;
+    let path_slice = &mut path_buf[..];
+    copy_path_nul(path_slice, path)?;
 
-    let result = unsafe { chdir((&path_buf[..]).as_ptr() as &Byte) };
+    let result = unsafe { chdir(path_slice.as_ptr() as &Byte) };
     if result < 0 {
         let err = errno();
         Result.Err(OSError.new(err, errno_to_message(err)))
@@ -2013,9 +2049,10 @@ fn readdir(dirp: *mut Byte) -> *const Byte { unsafe { readdir_native(dirp) } }
 fn readdir(dirp: *mut Byte) -> *const Byte { unsafe { readdir_inode64(dirp) } }
 
 pub(in core) fn open_directory(path: &[Byte]) -> Result<*mut Byte, OSError> {
-    let mut path_buf: [Byte; 4096] = [0; 4096];
-    copy_path_nul(&mut path_buf, path)?;
-    let dirp = opendir(path_buf[..].as_ptr());
+    let mut path_buf: [Byte; 4096] = [0 as Byte; 4096];
+    let path_slice = &mut path_buf[..];
+    copy_path_nul(path_slice, path)?;
+    let dirp = opendir(path_slice.as_ptr());
     if (dirp as Int) == 0 {
         let status = errno();
         return Result.Err(OSError.new(status, errno_to_message(status)));
@@ -2059,19 +2096,11 @@ public fn process_environment() -> *const *const Byte {
 
 /// Get an environment variable, or Maybe.None when it is not set.
 public fn safe_getenv(name: &[Byte]) -> Maybe<Text> {
-    // Manual byte-copy loop sidesteps the RUNTIME-3-DEEPER
-    // slice-on-array recursion in the Tier-0 interpreter
-    // (see #104; same workaround as `copy_path_nul`).
     let mut name_buf: [Byte; 256] = [0 as Byte; 256];
-    let len = name.len().min(255);
-    let mut i: Int = 0;
-    while i < len {
-        name_buf[i] = name[i];
-        i = i + 1;
-    }
-    name_buf[len] = 0 as Byte;
+    let name_slice = &mut name_buf[..];
+    copy_truncated_nul(name_slice, name);
 
-    let result = unsafe { getenv(name_buf.as_ptr() as &Byte) };
+    let result = unsafe { getenv(name_slice.as_ptr() as &Byte) };
     if result.is_null() {
         Maybe.None
     } else {
@@ -2092,23 +2121,18 @@ public fn safe_getenv(name: &[Byte]) -> Maybe<Text> {
 
 /// If overwrite is true, replaces existing value. If false, does nothing if variable exists.
 public fn safe_setenv(name: &[Byte], value: &[Byte], overwrite: Bool) -> Result<(), OSError> {
-    // Manual byte-copy loops sidestep RUNTIME-3-DEEPER (#104).
     let mut name_buf: [Byte; 256] = [0 as Byte; 256];
-    let name_len = name.len().min(255);
-    let mut i: Int = 0;
-    while i < name_len {
-        name_buf[i] = name[i];
-        i = i + 1;
-    }
-    name_buf[name_len] = 0 as Byte;
+    let name_slice = &mut name_buf[..];
+    copy_truncated_nul(name_slice, name);
 
     let mut value_buf: [Byte; 4096] = [0 as Byte; 4096];
-    copy_path_nul(&mut value_buf, value)?;
+    let value_slice = &mut value_buf[..];
+    copy_path_nul(value_slice, value)?;
 
     let result = unsafe {
         setenv(
-            name_buf.as_ptr() as &Byte,
-            value_buf.as_ptr() as &Byte,
+            name_slice.as_ptr() as &Byte,
+            value_slice.as_ptr() as &Byte,
             if overwrite { 1 } else { 0 }
         )
     };
@@ -2122,17 +2146,11 @@ public fn safe_setenv(name: &[Byte], value: &[Byte], overwrite: Bool) -> Result<
 
 /// Remove environment variable
 public fn safe_unsetenv(name: &[Byte]) -> Result<(), OSError> {
-    // Manual byte-copy loop sidesteps RUNTIME-3-DEEPER (#104).
     let mut name_buf: [Byte; 256] = [0 as Byte; 256];
-    let len = name.len().min(255);
-    let mut i: Int = 0;
-    while i < len {
-        name_buf[i] = name[i];
-        i = i + 1;
-    }
-    name_buf[len] = 0 as Byte;
+    let name_slice = &mut name_buf[..];
+    copy_truncated_nul(name_slice, name);
 
-    let result = unsafe { unsetenv(name_buf.as_ptr() as &Byte) };
+    let result = unsafe { unsetenv(name_slice.as_ptr() as &Byte) };
     if result < 0 {
         let err = errno();
         Result.Err(OSError.new(err, errno_to_message(err)))

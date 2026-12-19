@@ -467,8 +467,23 @@ implement KqueueDriver {
         let timeout = DarwinTimespec { tv_sec: 0, tv_nsec: 0 };
         // Each Verum record is marshalled separately at the OS boundary.
         while self.next_change < self.num_changes {
+            let src = &self.changes[self.next_change];
+            let ident = src.ident;
+            let filter = src.filter;
+            let flags = src.flags;
+            let fflags = src.fflags;
+            let data = src.data;
+            let udata = src.udata;
+            let change = KEvent {
+                ident: ident,
+                filter: filter,
+                flags: flags,
+                fflags: fflags,
+                data: data,
+                udata: udata,
+            };
             let result = unsafe {
-                kevent(self.kq, &self.changes[self.next_change], 1, 0 as &unsafe KEvent, 0, &timeout)
+                kevent(self.kq, &change, 1, 0 as &unsafe KEvent, 0, &timeout)
             };
             if result < 0 {
                 let code = errno();

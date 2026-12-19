@@ -783,13 +783,12 @@ public fn stat_zeroed() -> Stat {
 /// Internally uses openat(AT_FDCWD, ...) which is portable across all
 /// Linux architectures. (aarch64 has no legacy `open` syscall.)
 public fn open(path: &[Byte], flags: Int, mode: Int) -> Result<FileDesc, OSError> {
-    // Ensure null-terminated path (copy_path_nul sidesteps
-    // RUNTIME-3-DEEPER (#104) slice-on-array recursion).
     let mut path_buf: [Byte; 4096] = [0 as Byte; 4096];
-    let len = copy_path_nul(&mut path_buf, path);
+    let path_slice = &mut path_buf[..];
+    let _len = copy_path_nul(path_slice, path);
 
     let result = unsafe {
-        syscall_raw(SYS_OPENAT, AT_FDCWD, path_buf.as_ptr() as Int, flags, mode, 0, 0)
+        syscall_raw(SYS_OPENAT, AT_FDCWD, path_slice.as_ptr() as Int, flags, mode, 0, 0)
     };
 
     if result < 0 {
@@ -799,13 +798,14 @@ public fn open(path: &[Byte], flags: Int, mode: Int) -> Result<FileDesc, OSError
     }
 }
 
-/// Copy a UTF-8 path into a 4096-byte stack buffer and
-/// NUL-terminate. Manual byte loop sidesteps the
-/// RUNTIME-3-DEEPER (#104) slice-on-array recursion in
-/// the Tier-0 interpreter. Mirrors the matching helper
-/// in `core/sys/darwin/libsystem.vr`.
-fn copy_path_nul(path_buf: &mut [Byte; 4096], path: &[Byte]) -> Int {
-    let len = path.len().min(4095);
+/// Copy a UTF-8 path into a slice-backed stack buffer and NUL-terminate.
+/// Mirrors the matching helper in `core/sys/darwin/libsystem.vr`.
+fn copy_path_nul(path_buf: &mut [Byte], path: &[Byte]) -> Int {
+    let cap = path_buf.len();
+    if cap <= 0 {
+        return 0;
+    }
+    let len = path.len().min(cap - 1);
     let mut i: Int = 0;
     while i < len {
         path_buf[i] = path[i];
@@ -834,13 +834,12 @@ public fn open_raw(path: &Byte, flags: Int, mode: Int) -> Result<FileDesc, OSErr
 
 /// Open a file relative to a directory file descriptor.
 public fn openat(dirfd: FileDesc, path: &[Byte], flags: Int, mode: Int) -> Result<FileDesc, OSError> {
-    // Ensure null-terminated path (copy_path_nul sidesteps
-    // RUNTIME-3-DEEPER (#104) slice-on-array recursion).
     let mut path_buf: [Byte; 4096] = [0 as Byte; 4096];
-    let len = copy_path_nul(&mut path_buf, path);
+    let path_slice = &mut path_buf[..];
+    let _len = copy_path_nul(path_slice, path);
 
     let result = unsafe {
-        syscall_raw(SYS_OPENAT, dirfd.as_raw(), path_buf.as_ptr() as Int, flags, mode, 0, 0)
+        syscall_raw(SYS_OPENAT, dirfd.as_raw(), path_slice.as_ptr() as Int, flags, mode, 0, 0)
     };
 
     if result < 0 {
@@ -867,12 +866,13 @@ public fn lseek(fd: FileDesc, offset: Int, whence: Int) -> Result<Int, OSError> 
 public fn fstat(fd: FileDesc, stat: &mut Stat) -> Result<(), OSError> {
     // newfstatat(fd, "", &stat, AT_EMPTY_PATH) is the portable equivalent
     // of legacy fstat() and works on both x86_64 and aarch64.
-    let empty_path: [Byte; 1] = [0];
+    let empty_path: [Byte; 1] = [0 as Byte];
+    let empty_slice = &empty_path[..];
     let result = unsafe {
         syscall_raw(
             SYS_NEWFSTATAT,
             fd.as_raw(),
-            empty_path.as_ptr() as Int,
+            empty_slice.as_ptr() as Int,
             stat as Int,
             AT_EMPTY_PATH,
             0, 0
@@ -891,16 +891,15 @@ public fn fstat(fd: FileDesc, stat: &mut Stat) -> Result<(), OSError> {
 
 /// Uses the portable newfstatat(AT_FDCWD, ...) syscall.
 public fn stat(path: &[Byte], stat_buf: &mut Stat) -> Result<(), OSError> {
-    // Ensure null-terminated path (copy_path_nul sidesteps
-    // RUNTIME-3-DEEPER (#104) slice-on-array recursion).
     let mut path_buf: [Byte; 4096] = [0 as Byte; 4096];
-    let len = copy_path_nul(&mut path_buf, path);
+    let path_slice = &mut path_buf[..];
+    let _len = copy_path_nul(path_slice, path);
 
     let result = unsafe {
         syscall_raw(
             SYS_NEWFSTATAT,
             AT_FDCWD,
-            path_buf.as_ptr() as Int,
+            path_slice.as_ptr() as Int,
             stat_buf as Int,
             0,
             0, 0
@@ -919,16 +918,15 @@ public fn stat(path: &[Byte], stat_buf: &mut Stat) -> Result<(), OSError> {
 
 /// Uses newfstatat(AT_FDCWD, path, AT_SYMLINK_NOFOLLOW) which is portable.
 public fn lstat(path: &[Byte], stat_buf: &mut Stat) -> Result<(), OSError> {
-    // Ensure null-terminated path (copy_path_nul sidesteps
-    // RUNTIME-3-DEEPER (#104) slice-on-array recursion).
     let mut path_buf: [Byte; 4096] = [0 as Byte; 4096];
-    let len = copy_path_nul(&mut path_buf, path);
+    let path_slice = &mut path_buf[..];
+    let _len = copy_path_nul(path_slice, path);
 
     let result = unsafe {
         syscall_raw(
             SYS_NEWFSTATAT,
             AT_FDCWD,
-            path_buf.as_ptr() as Int,
+            path_slice.as_ptr() as Int,
             stat_buf as Int,
             AT_SYMLINK_NOFOLLOW,
             0, 0
@@ -995,13 +993,14 @@ public const R_OK: Int = 4;
 /// `Result.Err(...)` for everything else (EIO, EFAULT, ENAMETOOLONG, ELOOP).
 public fn faccessat(path: &[Byte], mode: Int) -> Result<Bool, OSError> {
     let mut path_buf: [Byte; 4096] = [0 as Byte; 4096];
-    let len = copy_path_nul(&mut path_buf, path);
+    let path_slice = &mut path_buf[..];
+    let _len = copy_path_nul(path_slice, path);
 
     // faccessat(AT_FDCWD, path, mode, 0) — flags=0 means follow symlinks
     // and use real (not effective) UID/GID, matching access(2). Portable
     // across x86_64 and aarch64 (no legacy access syscall on aarch64).
     let result = unsafe {
-        syscall_raw(SYS_FACCESSAT, AT_FDCWD, path_buf.as_ptr() as Int, mode, 0, 0, 0)
+        syscall_raw(SYS_FACCESSAT, AT_FDCWD, path_slice.as_ptr() as Int, mode, 0, 0, 0)
     };
 
     if result == 0 {
@@ -1036,14 +1035,13 @@ public fn dup(oldfd: FileDesc) -> Result<FileDesc, OSError> {
 
 /// Create a directory.
 public fn mkdir(path: &[Byte], mode: Int) -> Result<(), OSError> {
-    // Ensure null-terminated path (copy_path_nul sidesteps
-    // RUNTIME-3-DEEPER (#104) slice-on-array recursion).
     let mut path_buf: [Byte; 4096] = [0 as Byte; 4096];
-    let len = copy_path_nul(&mut path_buf, path);
+    let path_slice = &mut path_buf[..];
+    let _len = copy_path_nul(path_slice, path);
 
     // Portable: mkdirat(AT_FDCWD, path, mode) works on x86_64 and aarch64.
     let result = unsafe {
-        syscall_raw(SYS_MKDIRAT, AT_FDCWD, path_buf.as_ptr() as Int, mode, 0, 0, 0)
+        syscall_raw(SYS_MKDIRAT, AT_FDCWD, path_slice.as_ptr() as Int, mode, 0, 0, 0)
     };
 
     if result < 0 {
@@ -1056,11 +1054,12 @@ public fn mkdir(path: &[Byte], mode: Int) -> Result<(), OSError> {
 /// Remove a directory.
 public fn rmdir(path: &[Byte]) -> Result<(), OSError> {
     let mut path_buf: [Byte; 4096] = [0 as Byte; 4096];
-    let len = copy_path_nul(&mut path_buf, path);
+    let path_slice = &mut path_buf[..];
+    let _len = copy_path_nul(path_slice, path);
 
     // Portable: unlinkat(AT_FDCWD, path, AT_REMOVEDIR).
     let result = unsafe {
-        syscall_raw(SYS_UNLINKAT, AT_FDCWD, path_buf.as_ptr() as Int, AT_REMOVEDIR, 0, 0, 0)
+        syscall_raw(SYS_UNLINKAT, AT_FDCWD, path_slice.as_ptr() as Int, AT_REMOVEDIR, 0, 0, 0)
     };
 
     if result < 0 {
@@ -1073,11 +1072,12 @@ public fn rmdir(path: &[Byte]) -> Result<(), OSError> {
 /// Remove a file.
 public fn unlink(path: &[Byte]) -> Result<(), OSError> {
     let mut path_buf: [Byte; 4096] = [0 as Byte; 4096];
-    let len = copy_path_nul(&mut path_buf, path);
+    let path_slice = &mut path_buf[..];
+    let _len = copy_path_nul(path_slice, path);
 
     // Portable: unlinkat(AT_FDCWD, path, 0).
     let result = unsafe {
-        syscall_raw(SYS_UNLINKAT, AT_FDCWD, path_buf.as_ptr() as Int, 0, 0, 0, 0)
+        syscall_raw(SYS_UNLINKAT, AT_FDCWD, path_slice.as_ptr() as Int, 0, 0, 0, 0)
     };
 
     if result < 0 {
@@ -1103,17 +1103,19 @@ public fn unlink_raw(path: &Byte) -> Result<(), OSError> {
 /// Rename a file or directory.
 public fn rename(oldpath: &[Byte], newpath: &[Byte]) -> Result<(), OSError> {
     let mut old_buf: [Byte; 4096] = [0 as Byte; 4096];
-    let _old_len = copy_path_nul(&mut old_buf, oldpath);
+    let old_slice = &mut old_buf[..];
+    let _old_len = copy_path_nul(old_slice, oldpath);
 
     let mut new_buf: [Byte; 4096] = [0 as Byte; 4096];
-    let _new_len = copy_path_nul(&mut new_buf, newpath);
+    let new_slice = &mut new_buf[..];
+    let _new_len = copy_path_nul(new_slice, newpath);
 
     // Portable: renameat(AT_FDCWD, old, AT_FDCWD, new).
     let result = unsafe {
         syscall_raw(
             SYS_RENAMEAT,
-            AT_FDCWD, old_buf.as_ptr() as Int,
-            AT_FDCWD, new_buf.as_ptr() as Int,
+            AT_FDCWD, old_slice.as_ptr() as Int,
+            AT_FDCWD, new_slice.as_ptr() as Int,
             0, 0
         )
     };
@@ -1141,10 +1143,11 @@ public fn getcwd(buf: &mut [Byte]) -> Result<Int, OSError> {
 /// Change current working directory.
 public fn chdir(path: &[Byte]) -> Result<(), OSError> {
     let mut path_buf: [Byte; 4096] = [0 as Byte; 4096];
-    let len = copy_path_nul(&mut path_buf, path);
+    let path_slice = &mut path_buf[..];
+    let _len = copy_path_nul(path_slice, path);
 
     let result = unsafe {
-        syscall_raw(SYS_CHDIR, path_buf.as_ptr() as Int, 0, 0, 0, 0, 0)
+        syscall_raw(SYS_CHDIR, path_slice.as_ptr() as Int, 0, 0, 0, 0, 0)
     };
 
     if result < 0 {
@@ -1171,18 +1174,20 @@ public fn getdents64(fd: FileDesc, buf: &mut [Byte]) -> Result<Int, OSError> {
 /// Create a symbolic link.
 public fn symlink(target: &[Byte], linkpath: &[Byte]) -> Result<(), OSError> {
     let mut target_buf: [Byte; 4096] = [0 as Byte; 4096];
-    let _target_len = copy_path_nul(&mut target_buf, target);
+    let target_slice = &mut target_buf[..];
+    let _target_len = copy_path_nul(target_slice, target);
 
     let mut link_buf: [Byte; 4096] = [0 as Byte; 4096];
-    let _link_len = copy_path_nul(&mut link_buf, linkpath);
+    let link_slice = &mut link_buf[..];
+    let _link_len = copy_path_nul(link_slice, linkpath);
 
     // Portable: symlinkat(target, AT_FDCWD, linkpath).
     let result = unsafe {
         syscall_raw(
             SYS_SYMLINKAT,
-            target_buf.as_ptr() as Int,
+            target_slice.as_ptr() as Int,
             AT_FDCWD,
-            link_buf.as_ptr() as Int,
+            link_slice.as_ptr() as Int,
             0, 0, 0
         )
     };
@@ -1194,19 +1199,19 @@ public fn symlink(target: &[Byte], linkpath: &[Byte]) -> Result<(), OSError> {
     }
 }
 
-/// Read the target of a symbolic link.
-public fn readlink(path: &[Byte], buf: &mut [Byte]) -> Result<Int, OSError> {
+fn readlink_raw(path: &[Byte], buf_ptr: Int, buf_len: Int) -> Result<Int, OSError> {
     let mut path_buf: [Byte; 4096] = [0 as Byte; 4096];
-    let len = copy_path_nul(&mut path_buf, path);
+    let path_slice = &mut path_buf[..];
+    let _len = copy_path_nul(path_slice, path);
 
     // Portable: readlinkat(AT_FDCWD, path, buf, bufsize).
     let result = unsafe {
         syscall_raw(
             SYS_READLINKAT,
             AT_FDCWD,
-            path_buf.as_ptr() as Int,
-            buf.as_ptr() as Int,
-            buf.len(),
+            path_slice.as_ptr() as Int,
+            buf_ptr,
+            buf_len,
             0, 0
         )
     };
@@ -1218,6 +1223,11 @@ public fn readlink(path: &[Byte], buf: &mut [Byte]) -> Result<Int, OSError> {
     }
 }
 
+/// Read the target of a symbolic link.
+public fn readlink(path: &[Byte], buf: &mut [Byte]) -> Result<Int, OSError> {
+    readlink_raw(path, buf.as_mut_ptr() as Int, buf.len())
+}
+
 /// Create a hard link.
 ///
 
@@ -1225,17 +1235,19 @@ public fn readlink(path: &[Byte], buf: &mut [Byte]) -> Result<Int, OSError> {
 /// x86_64 and aarch64 (aarch64 has no legacy `link` syscall).
 public fn link(oldpath: &[Byte], newpath: &[Byte]) -> Result<(), OSError> {
     let mut old_buf: [Byte; 4096] = [0 as Byte; 4096];
-    let _old_len = copy_path_nul(&mut old_buf, oldpath);
+    let old_slice = &mut old_buf[..];
+    let _old_len = copy_path_nul(old_slice, oldpath);
 
     let mut new_buf: [Byte; 4096] = [0 as Byte; 4096];
-    let _new_len = copy_path_nul(&mut new_buf, newpath);
+    let new_slice = &mut new_buf[..];
+    let _new_len = copy_path_nul(new_slice, newpath);
 
     // Portable: linkat(AT_FDCWD, old, AT_FDCWD, new, 0).
     let result = unsafe {
         syscall_raw(
             SYS_LINKAT,
-            AT_FDCWD, old_buf.as_ptr() as Int,
-            AT_FDCWD, new_buf.as_ptr() as Int,
+            AT_FDCWD, old_slice.as_ptr() as Int,
+            AT_FDCWD, new_slice.as_ptr() as Int,
             0, 0
         )
     };
@@ -1250,11 +1262,12 @@ public fn link(oldpath: &[Byte], newpath: &[Byte]) -> Result<(), OSError> {
 /// Change file permissions.
 public fn chmod(path: &[Byte], mode: Int) -> Result<(), OSError> {
     let mut path_buf: [Byte; 4096] = [0 as Byte; 4096];
-    let len = copy_path_nul(&mut path_buf, path);
+    let path_slice = &mut path_buf[..];
+    let _len = copy_path_nul(path_slice, path);
 
     // Portable: fchmodat(AT_FDCWD, path, mode, 0).
     let result = unsafe {
-        syscall_raw(SYS_FCHMODAT, AT_FDCWD, path_buf.as_ptr() as Int, mode, 0, 0, 0)
+        syscall_raw(SYS_FCHMODAT, AT_FDCWD, path_slice.as_ptr() as Int, mode, 0, 0, 0)
     };
 
     if result < 0 {
