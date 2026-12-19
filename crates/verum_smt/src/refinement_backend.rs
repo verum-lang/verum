@@ -202,6 +202,88 @@ impl SmtBackend for RefinementZ3Backend {
     }
 }
 
+/// Zero-cost lazy wrapper around [`RefinementZ3Backend`] (T5584 / M4A Stage 3).
+///
+/// Modules without refinement verification obligations never construct
+/// `SubsumptionChecker` or allocate solver state/caches. Any `set_timeout_ms`
+/// calls before first verification are buffered and applied on demand.
+pub struct LazyRefinementZ3Backend {
+    inner: Option<RefinementZ3Backend>,
+    timeout_ms: Option<u64>,
+}
+
+impl LazyRefinementZ3Backend {
+    /// Create an uninitialized lazy refinement backend (zero heap allocations).
+    pub const fn new() -> Self {
+        Self {
+            inner: None,
+            timeout_ms: None,
+        }
+    }
+
+    /// Create an uninitialized lazy refinement backend with a preset timeout.
+    pub const fn with_timeout(timeout_ms: u64) -> Self {
+        Self {
+            inner: None,
+            timeout_ms: Some(timeout_ms),
+        }
+    }
+
+    /// Returns `true` once a verification query has materialized the inner backend.
+    pub fn is_initialized(&self) -> bool {
+        self.inner.is_some()
+    }
+
+    /// Returns the buffered or active timeout in milliseconds, if explicitly set.
+    pub fn configured_timeout_ms(&self) -> Option<u64> {
+        self.timeout_ms
+    }
+
+    fn get_or_init(&mut self) -> &mut RefinementZ3Backend {
+        let timeout_ms = self.timeout_ms;
+        self.inner.get_or_insert_with(|| match timeout_ms {
+            Some(ms) => RefinementZ3Backend::with_timeout(ms),
+            None => RefinementZ3Backend::new(),
+        })
+    }
+}
+
+impl Default for LazyRefinementZ3Backend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SmtBackend for LazyRefinementZ3Backend {
+    fn check(&mut self, expr: &Expr) -> Result<SmtResult, RefinementError> {
+        self.get_or_init().check(expr)
+    }
+
+    fn get_model(&mut self) -> Result<Map<Text, Text>, RefinementError> {
+        match self.inner.as_mut() {
+            Some(inner) => inner.get_model(),
+            None => Ok(Map::new()),
+        }
+    }
+
+    fn verify_refinement(
+        &mut self,
+        predicate: &Expr,
+        value: &Expr,
+        assumptions: &[Expr],
+    ) -> Result<VerificationResult, RefinementError> {
+        self.get_or_init()
+            .verify_refinement(predicate, value, assumptions)
+    }
+
+    fn set_timeout_ms(&mut self, ms: u64) {
+        self.timeout_ms = Some(ms);
+        if let Some(inner) = self.inner.as_mut() {
+            inner.set_timeout_ms(ms);
+        }
+    }
+}
+
 /// Helper to check refinement subsumption using SMT
 ///
 /// This is the key function for subtyping: T{φ1} <: T{φ2} iff φ1 => φ2

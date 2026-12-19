@@ -12,7 +12,7 @@
 //! query and `RefinementZ3Backend` propagates the value through
 //! to Z3 via the `timeout` solver parameter.
 
-use verum_smt::refinement_backend::RefinementZ3Backend;
+use verum_smt::refinement_backend::{LazyRefinementZ3Backend, RefinementZ3Backend};
 use verum_smt::subsumption::SubsumptionChecker;
 use verum_types::refinement::SmtBackend;
 
@@ -75,4 +75,33 @@ fn set_smt_timeout_ms_overrides_constructor_default() {
 
     checker.set_smt_timeout_ms(2_500);
     assert_eq!(checker.smt_timeout_ms(), 2_500);
+}
+
+#[test]
+fn lazy_refinement_backend_defers_init_and_forwards_timeout() {
+    let mut backend = LazyRefinementZ3Backend::new();
+    assert!(!backend.is_initialized());
+
+    // Setting timeout and reading model must not trigger eager initialization.
+    backend.set_timeout_ms(250);
+    assert!(!backend.is_initialized());
+    assert_eq!(backend.configured_timeout_ms(), Some(250));
+    assert!(backend.get_model().unwrap().is_empty());
+    assert!(!backend.is_initialized());
+
+    // First real verification query initializes the backend lazily with the
+    // buffered timeout applied.
+    let lit_true = verum_ast::expr::Expr::new(
+        verum_ast::expr::ExprKind::Literal(verum_ast::literal::Literal::new(
+            verum_ast::literal::LiteralKind::Bool(true),
+            verum_ast::span::Span::dummy(),
+        )),
+        verum_ast::span::Span::dummy(),
+    );
+    let _ = backend.check(&lit_true).unwrap();
+    assert!(backend.is_initialized());
+
+    // Updating timeout post-initialization forwards to the live backend.
+    backend.set_timeout_ms(400);
+    assert_eq!(backend.configured_timeout_ms(), Some(400));
 }
