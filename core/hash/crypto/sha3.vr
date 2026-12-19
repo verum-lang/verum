@@ -1,0 +1,613 @@
+// =============================================================================
+// core/hash/crypto/sha3.vr — FIPS 202 SHA-3 & SHAKE (Keccak-f[1600])
+// =============================================================================
+// Layer: 1.5 (byte-primitive; depends only on core + core.collections.list)
+// Reference: FIPS PUB 202 (SHA-3 Standard: Permutation-Based Hash and
+//            Extendable-Output Functions)
+// =============================================================================
+//
+// Pure-Verum Keccak-f[1600] sponge supporting:
+//  - SHA3-256 (rate = 136 bytes, output = 32 bytes, domain = 0x06)
+//  - SHA3-512 (rate =  72 bytes, output = 64 bytes, domain = 0x06)
+//  - SHAKE128 (rate = 168 bytes, arbitrary XOF output, domain = 0x1F)
+//  - SHAKE256 (rate = 136 bytes, arbitrary XOF output, domain = 0x1F)
+//
+// Designed for both Tier-0 interpreter and Tier-1 AOT array-storage proofs:
+//  - Fixed 25-lane state wrapped in nominal `KeccakState` (allocated in a
+//    1-line straight-line helper; never passed as raw `&mut [UInt64; 25]`).
+//  - Direct lane-XOR absorb & squeeze (zero staging buffer).
+//  - All internal/PQ callers use `List<Byte>` (`digest_list`, `squeeze`);
+//    fixed `[Byte; 32]` / `[Byte; 64]` returns convert in loop-free
+//    straight-line edge adapters.
+// =============================================================================
+
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LFnd,
+    lifecycle: Lifecycle.Definition
+)
+module core.hash.crypto.sha3;
+
+mount core.collections.list.{List};
+
+public const SHA3_256_RATE:        Int = 136;
+public const SHA3_256_OUTPUT_SIZE: Int = 32;
+public const SHA3_512_RATE:        Int = 72;
+public const SHA3_512_OUTPUT_SIZE: Int = 64;
+public const SHAKE128_RATE:        Int = 168;
+public const SHAKE256_RATE:        Int = 136;
+
+const KECCAK_DELIM_SHA3:  UInt64 = 0x06_u64;
+const KECCAK_DELIM_SHAKE: UInt64 = 0x1F_u64;
+const KECCAK_ALL_ONES:    UInt64 = 0xFFFFFFFFFFFFFFFF_u64;
+
+// =============================================================================
+// Struct-wrapped Keccak-f[1600] state
+// =============================================================================
+
+/// 25 × 64-bit Keccak-f[1600] state lanes (`lanes[x + 5*y]`, little-endian).
+public(in core) type KeccakState is {
+    public lanes: [UInt64; 25],
+};
+
+/// Straight-line zero initializer (Tier-1 AOT array-storage safe).
+public(in core) fn keccak_state_zero() -> KeccakState {
+    KeccakState { lanes: [0_u64; 25] }
+}
+
+fn keccak_state_clone(src: &KeccakState) -> KeccakState {
+    let mut dst = keccak_state_zero();
+    let mut i: Int = 0;
+    while i < 25 {
+        dst.lanes[i] = src.lanes[i];
+        i = i + 1;
+    }
+    dst
+}
+
+@inline
+fn keccak_rotl64(x: UInt64, n: UInt64) -> UInt64 {
+    (x << n) | (x >> (64_u64 - n))
+}
+
+fn keccak_rc(round: Int) -> UInt64 {
+    match round {
+         0 => 0x0000000000000001_u64,
+         1 => 0x0000000000008082_u64,
+         2 => 0x800000000000808A_u64,
+         3 => 0x8000000080008000_u64,
+         4 => 0x000000000000808B_u64,
+         5 => 0x0000000080000001_u64,
+         6 => 0x8000000080008081_u64,
+         7 => 0x8000000000008009_u64,
+         8 => 0x000000000000008A_u64,
+         9 => 0x0000000000000088_u64,
+        10 => 0x0000000080008009_u64,
+        11 => 0x000000008000000A_u64,
+        12 => 0x000000008000808B_u64,
+        13 => 0x800000000000008B_u64,
+        14 => 0x8000000000008089_u64,
+        15 => 0x8000000000008003_u64,
+        16 => 0x8000000000008002_u64,
+        17 => 0x8000000000000080_u64,
+        18 => 0x000000000000800A_u64,
+        19 => 0x800000008000000A_u64,
+        20 => 0x8000000080008081_u64,
+        21 => 0x8000000000008080_u64,
+        22 => 0x0000000080000001_u64,
+         _ => 0x8000000080008008_u64,
+    }
+}
+
+/// Keccak-f[1600] 24-round permutation (FIPS 202 §3.3).
+public(in core) fn keccak_f1600(st: &mut KeccakState) {
+    let mut round: Int = 0;
+    while round < 24 {
+        // 1. Theta
+        let c0 = st.lanes[0] ^ st.lanes[5] ^ st.lanes[10] ^ st.lanes[15] ^ st.lanes[20];
+        let c1 = st.lanes[1] ^ st.lanes[6] ^ st.lanes[11] ^ st.lanes[16] ^ st.lanes[21];
+        let c2 = st.lanes[2] ^ st.lanes[7] ^ st.lanes[12] ^ st.lanes[17] ^ st.lanes[22];
+        let c3 = st.lanes[3] ^ st.lanes[8] ^ st.lanes[13] ^ st.lanes[18] ^ st.lanes[23];
+        let c4 = st.lanes[4] ^ st.lanes[9] ^ st.lanes[14] ^ st.lanes[19] ^ st.lanes[24];
+
+        let d0 = c4 ^ keccak_rotl64(c1, 1_u64);
+        let d1 = c0 ^ keccak_rotl64(c2, 1_u64);
+        let d2 = c1 ^ keccak_rotl64(c3, 1_u64);
+        let d3 = c2 ^ keccak_rotl64(c4, 1_u64);
+        let d4 = c3 ^ keccak_rotl64(c0, 1_u64);
+
+        let mut row: Int = 0;
+        while row < 25 {
+            st.lanes[row]     = st.lanes[row]     ^ d0;
+            st.lanes[row + 1] = st.lanes[row + 1] ^ d1;
+            st.lanes[row + 2] = st.lanes[row + 2] ^ d2;
+            st.lanes[row + 3] = st.lanes[row + 3] ^ d3;
+            st.lanes[row + 4] = st.lanes[row + 4] ^ d4;
+            row = row + 5;
+        }
+
+        // 2. Rho + Pi (24 unrolled lane moves)
+        let mut cur = st.lanes[1];
+        let mut tmp = st.lanes[10]; st.lanes[10] = keccak_rotl64(cur,  1_u64); cur = tmp;
+        tmp = st.lanes[7];          st.lanes[7]  = keccak_rotl64(cur,  3_u64); cur = tmp;
+        tmp = st.lanes[11];         st.lanes[11] = keccak_rotl64(cur,  6_u64); cur = tmp;
+        tmp = st.lanes[17];         st.lanes[17] = keccak_rotl64(cur, 10_u64); cur = tmp;
+        tmp = st.lanes[18];         st.lanes[18] = keccak_rotl64(cur, 15_u64); cur = tmp;
+        tmp = st.lanes[3];          st.lanes[3]  = keccak_rotl64(cur, 21_u64); cur = tmp;
+        tmp = st.lanes[5];          st.lanes[5]  = keccak_rotl64(cur, 28_u64); cur = tmp;
+        tmp = st.lanes[16];         st.lanes[16] = keccak_rotl64(cur, 36_u64); cur = tmp;
+        tmp = st.lanes[8];          st.lanes[8]  = keccak_rotl64(cur, 45_u64); cur = tmp;
+        tmp = st.lanes[21];         st.lanes[21] = keccak_rotl64(cur, 55_u64); cur = tmp;
+        tmp = st.lanes[24];         st.lanes[24] = keccak_rotl64(cur,  2_u64); cur = tmp;
+        tmp = st.lanes[4];          st.lanes[4]  = keccak_rotl64(cur, 14_u64); cur = tmp;
+        tmp = st.lanes[15];         st.lanes[15] = keccak_rotl64(cur, 27_u64); cur = tmp;
+        tmp = st.lanes[23];         st.lanes[23] = keccak_rotl64(cur, 41_u64); cur = tmp;
+        tmp = st.lanes[19];         st.lanes[19] = keccak_rotl64(cur, 56_u64); cur = tmp;
+        tmp = st.lanes[13];         st.lanes[13] = keccak_rotl64(cur,  8_u64); cur = tmp;
+        tmp = st.lanes[12];         st.lanes[12] = keccak_rotl64(cur, 25_u64); cur = tmp;
+        tmp = st.lanes[2];          st.lanes[2]  = keccak_rotl64(cur, 43_u64); cur = tmp;
+        tmp = st.lanes[20];         st.lanes[20] = keccak_rotl64(cur, 62_u64); cur = tmp;
+        tmp = st.lanes[14];         st.lanes[14] = keccak_rotl64(cur, 18_u64); cur = tmp;
+        tmp = st.lanes[22];         st.lanes[22] = keccak_rotl64(cur, 39_u64); cur = tmp;
+        tmp = st.lanes[9];          st.lanes[9]  = keccak_rotl64(cur, 61_u64); cur = tmp;
+        tmp = st.lanes[6];          st.lanes[6]  = keccak_rotl64(cur, 20_u64); cur = tmp;
+        st.lanes[1] = keccak_rotl64(cur, 44_u64);
+
+        // 3. Chi
+        row = 0;
+        while row < 25 {
+            let t0 = st.lanes[row];
+            let t1 = st.lanes[row + 1];
+            let t2 = st.lanes[row + 2];
+            let t3 = st.lanes[row + 3];
+            let t4 = st.lanes[row + 4];
+            st.lanes[row]     = t0 ^ ((t1 ^ KECCAK_ALL_ONES) & t2);
+            st.lanes[row + 1] = t1 ^ ((t2 ^ KECCAK_ALL_ONES) & t3);
+            st.lanes[row + 2] = t2 ^ ((t3 ^ KECCAK_ALL_ONES) & t4);
+            st.lanes[row + 3] = t3 ^ ((t4 ^ KECCAK_ALL_ONES) & t0);
+            st.lanes[row + 4] = t4 ^ ((t0 ^ KECCAK_ALL_ONES) & t1);
+            row = row + 5;
+        }
+
+        // 4. Iota
+        st.lanes[0] = st.lanes[0] ^ keccak_rc(round);
+        round = round + 1;
+    }
+}
+
+// =============================================================================
+// Direct lane-XOR sponge primitives
+// =============================================================================
+
+fn keccak_absorb_bytes(st: &mut KeccakState, pos: &mut Int, rate: Int, data: &[Byte]) {
+    let n = data.len();
+    let mut i: Int = 0;
+    let mut p = *pos;
+    while i < n {
+        if (p & 7) == 0 && i + 8 <= n {
+            let w: UInt64 = ((data[i] as UInt64))
+                | ((data[i + 1] as UInt64) << 8_u64)
+                | ((data[i + 2] as UInt64) << 16_u64)
+                | ((data[i + 3] as UInt64) << 24_u64)
+                | ((data[i + 4] as UInt64) << 32_u64)
+                | ((data[i + 5] as UInt64) << 40_u64)
+                | ((data[i + 6] as UInt64) << 48_u64)
+                | ((data[i + 7] as UInt64) << 56_u64);
+            let lane = p >> 3;
+            st.lanes[lane] = st.lanes[lane] ^ w;
+            p = p + 8;
+            i = i + 8;
+            if p == rate {
+                keccak_f1600(st);
+                p = 0;
+            }
+        } else {
+            let lane = p >> 3;
+            let sh = ((p & 7) * 8) as UInt64;
+            st.lanes[lane] = st.lanes[lane] ^ ((data[i] as UInt64) << sh);
+            p = p + 1;
+            i = i + 1;
+            if p == rate {
+                keccak_f1600(st);
+                p = 0;
+            }
+        }
+    }
+    *pos = p;
+}
+
+fn keccak_absorb_byte(st: &mut KeccakState, pos: &mut Int, rate: Int, b: Byte) {
+    let mut p = *pos;
+    let lane = p >> 3;
+    let sh = ((p & 7) * 8) as UInt64;
+    st.lanes[lane] = st.lanes[lane] ^ ((b as UInt64) << sh);
+    p = p + 1;
+    if p == rate {
+        keccak_f1600(st);
+        p = 0;
+    }
+    *pos = p;
+}
+
+fn keccak_pad_and_permute(st: &mut KeccakState, pos: Int, rate: Int, delim: UInt64) {
+    let lane = pos >> 3;
+    let sh = ((pos & 7) * 8) as UInt64;
+    st.lanes[lane] = st.lanes[lane] ^ (delim << sh);
+    let last_lane = (rate >> 3) - 1;
+    st.lanes[last_lane] = st.lanes[last_lane] ^ 0x8000000000000000_u64;
+    keccak_f1600(st);
+}
+
+fn keccak_squeeze_into(st: &mut KeccakState, pos: &mut Int, rate: Int, dst: &mut List<Byte>, out_len: Int) {
+    let mut rem = out_len;
+    let mut p = *pos;
+    while rem > 0 {
+        if p == rate {
+            keccak_f1600(st);
+            p = 0;
+        }
+        if (p & 7) == 0 && rem >= 8 && p + 8 <= rate {
+            let w = st.lanes[p >> 3];
+            dst.push((w & 0xFF_u64) as Byte);
+            dst.push(((w >> 8_u64) & 0xFF_u64) as Byte);
+            dst.push(((w >> 16_u64) & 0xFF_u64) as Byte);
+            dst.push(((w >> 24_u64) & 0xFF_u64) as Byte);
+            dst.push(((w >> 32_u64) & 0xFF_u64) as Byte);
+            dst.push(((w >> 40_u64) & 0xFF_u64) as Byte);
+            dst.push(((w >> 48_u64) & 0xFF_u64) as Byte);
+            dst.push(((w >> 56_u64) & 0xFF_u64) as Byte);
+            p = p + 8;
+            rem = rem - 8;
+        } else {
+            let sh = ((p & 7) * 8) as UInt64;
+            dst.push(((st.lanes[p >> 3] >> sh) & 0xFF_u64) as Byte);
+            p = p + 1;
+            rem = rem - 1;
+        }
+    }
+    *pos = p;
+}
+
+fn keccak_squeeze_byte(st: &mut KeccakState, pos: &mut Int, rate: Int) -> Byte {
+    let mut p = *pos;
+    if p == rate {
+        keccak_f1600(st);
+        p = 0;
+    }
+    let sh = ((p & 7) * 8) as UInt64;
+    let b = ((st.lanes[p >> 3] >> sh) & 0xFF_u64) as Byte;
+    *pos = p + 1;
+    b
+}
+
+// =============================================================================
+// Straight-line edge adapters for [Byte; 32] / [Byte; 64] (Tier-1 AOT safe)
+// =============================================================================
+
+fn keccak_lanes_to_bytes32(st: &KeccakState) -> [Byte; 32] {
+    let w0 = st.lanes[0];
+    let w1 = st.lanes[1];
+    let w2 = st.lanes[2];
+    let w3 = st.lanes[3];
+    [
+        (w0 & 0xFF_u64) as Byte,
+        ((w0 >> 8_u64) & 0xFF_u64) as Byte,
+        ((w0 >> 16_u64) & 0xFF_u64) as Byte,
+        ((w0 >> 24_u64) & 0xFF_u64) as Byte,
+        ((w0 >> 32_u64) & 0xFF_u64) as Byte,
+        ((w0 >> 40_u64) & 0xFF_u64) as Byte,
+        ((w0 >> 48_u64) & 0xFF_u64) as Byte,
+        ((w0 >> 56_u64) & 0xFF_u64) as Byte,
+        (w1 & 0xFF_u64) as Byte,
+        ((w1 >> 8_u64) & 0xFF_u64) as Byte,
+        ((w1 >> 16_u64) & 0xFF_u64) as Byte,
+        ((w1 >> 24_u64) & 0xFF_u64) as Byte,
+        ((w1 >> 32_u64) & 0xFF_u64) as Byte,
+        ((w1 >> 40_u64) & 0xFF_u64) as Byte,
+        ((w1 >> 48_u64) & 0xFF_u64) as Byte,
+        ((w1 >> 56_u64) & 0xFF_u64) as Byte,
+        (w2 & 0xFF_u64) as Byte,
+        ((w2 >> 8_u64) & 0xFF_u64) as Byte,
+        ((w2 >> 16_u64) & 0xFF_u64) as Byte,
+        ((w2 >> 24_u64) & 0xFF_u64) as Byte,
+        ((w2 >> 32_u64) & 0xFF_u64) as Byte,
+        ((w2 >> 40_u64) & 0xFF_u64) as Byte,
+        ((w2 >> 48_u64) & 0xFF_u64) as Byte,
+        ((w2 >> 56_u64) & 0xFF_u64) as Byte,
+        (w3 & 0xFF_u64) as Byte,
+        ((w3 >> 8_u64) & 0xFF_u64) as Byte,
+        ((w3 >> 16_u64) & 0xFF_u64) as Byte,
+        ((w3 >> 24_u64) & 0xFF_u64) as Byte,
+        ((w3 >> 32_u64) & 0xFF_u64) as Byte,
+        ((w3 >> 40_u64) & 0xFF_u64) as Byte,
+        ((w3 >> 48_u64) & 0xFF_u64) as Byte,
+        ((w3 >> 56_u64) & 0xFF_u64) as Byte,
+    ]
+}
+
+fn keccak_lanes_to_bytes64(st: &KeccakState) -> [Byte; 64] {
+    let w0 = st.lanes[0];
+    let w1 = st.lanes[1];
+    let w2 = st.lanes[2];
+    let w3 = st.lanes[3];
+    let w4 = st.lanes[4];
+    let w5 = st.lanes[5];
+    let w6 = st.lanes[6];
+    let w7 = st.lanes[7];
+    [
+        (w0 & 0xFF_u64) as Byte, ((w0 >> 8_u64) & 0xFF_u64) as Byte,
+        ((w0 >> 16_u64) & 0xFF_u64) as Byte, ((w0 >> 24_u64) & 0xFF_u64) as Byte,
+        ((w0 >> 32_u64) & 0xFF_u64) as Byte, ((w0 >> 40_u64) & 0xFF_u64) as Byte,
+        ((w0 >> 48_u64) & 0xFF_u64) as Byte, ((w0 >> 56_u64) & 0xFF_u64) as Byte,
+        (w1 & 0xFF_u64) as Byte, ((w1 >> 8_u64) & 0xFF_u64) as Byte,
+        ((w1 >> 16_u64) & 0xFF_u64) as Byte, ((w1 >> 24_u64) & 0xFF_u64) as Byte,
+        ((w1 >> 32_u64) & 0xFF_u64) as Byte, ((w1 >> 40_u64) & 0xFF_u64) as Byte,
+        ((w1 >> 48_u64) & 0xFF_u64) as Byte, ((w1 >> 56_u64) & 0xFF_u64) as Byte,
+        (w2 & 0xFF_u64) as Byte, ((w2 >> 8_u64) & 0xFF_u64) as Byte,
+        ((w2 >> 16_u64) & 0xFF_u64) as Byte, ((w2 >> 24_u64) & 0xFF_u64) as Byte,
+        ((w2 >> 32_u64) & 0xFF_u64) as Byte, ((w2 >> 40_u64) & 0xFF_u64) as Byte,
+        ((w2 >> 48_u64) & 0xFF_u64) as Byte, ((w2 >> 56_u64) & 0xFF_u64) as Byte,
+        (w3 & 0xFF_u64) as Byte, ((w3 >> 8_u64) & 0xFF_u64) as Byte,
+        ((w3 >> 16_u64) & 0xFF_u64) as Byte, ((w3 >> 24_u64) & 0xFF_u64) as Byte,
+        ((w3 >> 32_u64) & 0xFF_u64) as Byte, ((w3 >> 40_u64) & 0xFF_u64) as Byte,
+        ((w3 >> 48_u64) & 0xFF_u64) as Byte, ((w3 >> 56_u64) & 0xFF_u64) as Byte,
+        (w4 & 0xFF_u64) as Byte, ((w4 >> 8_u64) & 0xFF_u64) as Byte,
+        ((w4 >> 16_u64) & 0xFF_u64) as Byte, ((w4 >> 24_u64) & 0xFF_u64) as Byte,
+        ((w4 >> 32_u64) & 0xFF_u64) as Byte, ((w4 >> 40_u64) & 0xFF_u64) as Byte,
+        ((w4 >> 48_u64) & 0xFF_u64) as Byte, ((w4 >> 56_u64) & 0xFF_u64) as Byte,
+        (w5 & 0xFF_u64) as Byte, ((w5 >> 8_u64) & 0xFF_u64) as Byte,
+        ((w5 >> 16_u64) & 0xFF_u64) as Byte, ((w5 >> 24_u64) & 0xFF_u64) as Byte,
+        ((w5 >> 32_u64) & 0xFF_u64) as Byte, ((w5 >> 40_u64) & 0xFF_u64) as Byte,
+        ((w5 >> 48_u64) & 0xFF_u64) as Byte, ((w5 >> 56_u64) & 0xFF_u64) as Byte,
+        (w6 & 0xFF_u64) as Byte, ((w6 >> 8_u64) & 0xFF_u64) as Byte,
+        ((w6 >> 16_u64) & 0xFF_u64) as Byte, ((w6 >> 24_u64) & 0xFF_u64) as Byte,
+        ((w6 >> 32_u64) & 0xFF_u64) as Byte, ((w6 >> 40_u64) & 0xFF_u64) as Byte,
+        ((w6 >> 48_u64) & 0xFF_u64) as Byte, ((w6 >> 56_u64) & 0xFF_u64) as Byte,
+        (w7 & 0xFF_u64) as Byte, ((w7 >> 8_u64) & 0xFF_u64) as Byte,
+        ((w7 >> 16_u64) & 0xFF_u64) as Byte, ((w7 >> 24_u64) & 0xFF_u64) as Byte,
+        ((w7 >> 32_u64) & 0xFF_u64) as Byte, ((w7 >> 40_u64) & 0xFF_u64) as Byte,
+        ((w7 >> 48_u64) & 0xFF_u64) as Byte, ((w7 >> 56_u64) & 0xFF_u64) as Byte,
+    ]
+}
+
+// =============================================================================
+// Public hashers & XOFs
+// =============================================================================
+
+public type Sha3_256 is {
+    state: KeccakState,
+    pos: Int,
+};
+
+implement Sha3_256 {
+    public fn new() -> Sha3_256 {
+        Sha3_256 { state: keccak_state_zero(), pos: 0 }
+    }
+
+    public fn fork(&self) -> Sha3_256 {
+        Sha3_256 { state: keccak_state_clone(&self.state), pos: self.pos }
+    }
+
+    public fn update(&mut self, data: &[Byte]) {
+        keccak_absorb_bytes(&mut self.state, &mut self.pos, SHA3_256_RATE, data);
+    }
+
+    public fn update_byte(&mut self, b: Byte) {
+        keccak_absorb_byte(&mut self.state, &mut self.pos, SHA3_256_RATE, b);
+    }
+
+    public fn finalize_list(&mut self) -> List<Byte> {
+        let mut st = keccak_state_clone(&self.state);
+        keccak_pad_and_permute(&mut st, self.pos, SHA3_256_RATE, KECCAK_DELIM_SHA3);
+        let mut out: List<Byte> = List.with_capacity(32);
+        let mut spos: Int = 0;
+        keccak_squeeze_into(&mut st, &mut spos, SHA3_256_RATE, &mut out, 32);
+        out
+    }
+
+    public fn finalize(mut self) -> [Byte; 32] {
+        keccak_pad_and_permute(&mut self.state, self.pos, SHA3_256_RATE, KECCAK_DELIM_SHA3);
+        keccak_lanes_to_bytes32(&self.state)
+    }
+
+    public fn digest(data: &[Byte]) -> [Byte; 32] {
+        let mut h = Sha3_256.new();
+        h.update(data);
+        h.finalize()
+    }
+
+    public fn digest_list(data: &[Byte]) -> List<Byte> {
+        let mut h = Sha3_256.new();
+        h.update(data);
+        h.finalize_list()
+    }
+}
+
+public type Sha3_512 is {
+    state: KeccakState,
+    pos: Int,
+};
+
+implement Sha3_512 {
+    public fn new() -> Sha3_512 {
+        Sha3_512 { state: keccak_state_zero(), pos: 0 }
+    }
+
+    public fn fork(&self) -> Sha3_512 {
+        Sha3_512 { state: keccak_state_clone(&self.state), pos: self.pos }
+    }
+
+    public fn update(&mut self, data: &[Byte]) {
+        keccak_absorb_bytes(&mut self.state, &mut self.pos, SHA3_512_RATE, data);
+    }
+
+    public fn update_byte(&mut self, b: Byte) {
+        keccak_absorb_byte(&mut self.state, &mut self.pos, SHA3_512_RATE, b);
+    }
+
+    public fn finalize_list(&mut self) -> List<Byte> {
+        let mut st = keccak_state_clone(&self.state);
+        keccak_pad_and_permute(&mut st, self.pos, SHA3_512_RATE, KECCAK_DELIM_SHA3);
+        let mut out: List<Byte> = List.with_capacity(64);
+        let mut spos: Int = 0;
+        keccak_squeeze_into(&mut st, &mut spos, SHA3_512_RATE, &mut out, 64);
+        out
+    }
+
+    public fn finalize(mut self) -> [Byte; 64] {
+        keccak_pad_and_permute(&mut self.state, self.pos, SHA3_512_RATE, KECCAK_DELIM_SHA3);
+        keccak_lanes_to_bytes64(&self.state)
+    }
+
+    public fn digest(data: &[Byte]) -> [Byte; 64] {
+        let mut h = Sha3_512.new();
+        h.update(data);
+        h.finalize()
+    }
+
+    public fn digest_list(data: &[Byte]) -> List<Byte> {
+        let mut h = Sha3_512.new();
+        h.update(data);
+        h.finalize_list()
+    }
+}
+
+public type Shake128 is {
+    state: KeccakState,
+    pos: Int,
+    squeezed: Bool,
+};
+
+implement Shake128 {
+    public fn new() -> Shake128 {
+        Shake128 { state: keccak_state_zero(), pos: 0, squeezed: false }
+    }
+
+    public fn fork(&self) -> Shake128 {
+        Shake128 {
+            state: keccak_state_clone(&self.state),
+            pos: self.pos,
+            squeezed: self.squeezed,
+        }
+    }
+
+    public fn update(&mut self, data: &[Byte]) {
+        if self.squeezed { panic("Shake128.update called after squeeze"); }
+        keccak_absorb_bytes(&mut self.state, &mut self.pos, SHAKE128_RATE, data);
+    }
+
+    public fn update_byte(&mut self, b: Byte) {
+        if self.squeezed { panic("Shake128.update_byte called after squeeze"); }
+        keccak_absorb_byte(&mut self.state, &mut self.pos, SHAKE128_RATE, b);
+    }
+
+    fn ensure_squeezed(&mut self) {
+        if !self.squeezed {
+            keccak_pad_and_permute(&mut self.state, self.pos, SHAKE128_RATE, KECCAK_DELIM_SHAKE);
+            self.pos = 0;
+            self.squeezed = true;
+        }
+    }
+
+    public fn squeeze_into(&mut self, dst: &mut List<Byte>, out_len: Int) {
+        self.ensure_squeezed();
+        keccak_squeeze_into(&mut self.state, &mut self.pos, SHAKE128_RATE, dst, out_len);
+    }
+
+    public fn squeeze(&mut self, out_len: Int) -> List<Byte> {
+        let mut out: List<Byte> = List.with_capacity(if out_len > 0 { out_len } else { 0 });
+        self.squeeze_into(&mut out, out_len);
+        out
+    }
+
+    public fn squeeze_byte(&mut self) -> Byte {
+        self.ensure_squeezed();
+        keccak_squeeze_byte(&mut self.state, &mut self.pos, SHAKE128_RATE)
+    }
+
+    public fn xof(data: &[Byte], out_len: Int) -> List<Byte> {
+        let mut h = Shake128.new();
+        h.update(data);
+        h.squeeze(out_len)
+    }
+}
+
+public type Shake256 is {
+    state: KeccakState,
+    pos: Int,
+    squeezed: Bool,
+};
+
+implement Shake256 {
+    public fn new() -> Shake256 {
+        Shake256 { state: keccak_state_zero(), pos: 0, squeezed: false }
+    }
+
+    public fn fork(&self) -> Shake256 {
+        Shake256 {
+            state: keccak_state_clone(&self.state),
+            pos: self.pos,
+            squeezed: self.squeezed,
+        }
+    }
+
+    public fn update(&mut self, data: &[Byte]) {
+        if self.squeezed { panic("Shake256.update called after squeeze"); }
+        keccak_absorb_bytes(&mut self.state, &mut self.pos, SHAKE256_RATE, data);
+    }
+
+    public fn update_byte(&mut self, b: Byte) {
+        if self.squeezed { panic("Shake256.update_byte called after squeeze"); }
+        keccak_absorb_byte(&mut self.state, &mut self.pos, SHAKE256_RATE, b);
+    }
+
+    fn ensure_squeezed(&mut self) {
+        if !self.squeezed {
+            keccak_pad_and_permute(&mut self.state, self.pos, SHAKE256_RATE, KECCAK_DELIM_SHAKE);
+            self.pos = 0;
+            self.squeezed = true;
+        }
+    }
+
+    public fn squeeze_into(&mut self, dst: &mut List<Byte>, out_len: Int) {
+        self.ensure_squeezed();
+        keccak_squeeze_into(&mut self.state, &mut self.pos, SHAKE256_RATE, dst, out_len);
+    }
+
+    public fn squeeze(&mut self, out_len: Int) -> List<Byte> {
+        let mut out: List<Byte> = List.with_capacity(if out_len > 0 { out_len } else { 0 });
+        self.squeeze_into(&mut out, out_len);
+        out
+    }
+
+    public fn squeeze_byte(&mut self) -> Byte {
+        self.ensure_squeezed();
+        keccak_squeeze_byte(&mut self.state, &mut self.pos, SHAKE256_RATE)
+    }
+
+    public fn xof(data: &[Byte], out_len: Int) -> List<Byte> {
+        let mut h = Shake256.new();
+        h.update(data);
+        h.squeeze(out_len)
+    }
+}
+
+// =============================================================================
+// Module-level shorthands (distinct names — never collides with `digest/1`)
+// =============================================================================
+
+public fn sha3_256(data: &[Byte]) -> [Byte; 32] {
+    Sha3_256.digest(data)
+}
+
+public fn sha3_512(data: &[Byte]) -> [Byte; 64] {
+    Sha3_512.digest(data)
+}
+
+public fn shake128(data: &[Byte], out_len: Int) -> List<Byte> {
+    Shake128.xof(data, out_len)
+}
+
+public fn shake256(data: &[Byte], out_len: Int) -> List<Byte> {
+    Shake256.xof(data, out_len)
+}

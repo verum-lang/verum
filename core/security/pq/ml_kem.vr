@@ -1,20 +1,18 @@
 // =============================================================================
-// security/pq/ml_kem.vr — FIPS 203 ML-KEM (Kyber)
+// security/pq/ml_kem.vr — FIPS 203 ML-KEM (Kyber) — Pure Verum
 // =============================================================================
 // Module-lattice key encapsulation mechanism. Three parameter sets are
 // defined; the stdlib exposes all three and consumers pick based on the
 // security target. ML-KEM-768 is the recommended default (category 3,
 // ~192-bit classical security).
 //
-
 // Wire sizes (FIPS 203 §8):
 //
-
-// | Variant | Public key | Secret key | Ciphertext | Shared secret |
-// |------------|-----------|-----------|-----------|---------------|
-// | ML-KEM-512 | 800 | 1632 | 768 | 32 |
-// | ML-KEM-768 | 1184 | 2400 | 1088 | 32 |
-// | ML-KEM-1024| 1568 | 3168 | 1568 | 32 |
+// | Variant     | Public key | Secret key | Ciphertext | Shared secret |
+// |-------------|------------|------------|------------|---------------|
+// | ML-KEM-512  | 800        | 1632       | 768        | 32            |
+// | ML-KEM-768  | 1184       | 2400       | 1088       | 32            |
+// | ML-KEM-1024 | 1568       | 3168       | 1568       | 32            |
 // =============================================================================
 
 @arch_module(
@@ -24,6 +22,9 @@
 )
 module core.security.pq.ml_kem;
 
+mount core.collections.list.{List};
+mount core.hash.crypto.sha3.{Sha3_256, Sha3_512, Shake128, Shake256};
+mount core.random.secure.{secure_random_bytes};
 
 // =============================================================================
 // Constants
@@ -41,6 +42,9 @@ public const ML_KEM_768_CT_LEN: Int = 1088;
 public const ML_KEM_1024_PK_LEN: Int = 1568;
 public const ML_KEM_1024_SK_LEN: Int = 3168;
 public const ML_KEM_1024_CT_LEN: Int = 1568;
+
+const KEM_Q: Int = 3329;
+const KEM_INV128: Int = 3303;
 
 // =============================================================================
 // Variants
@@ -84,16 +88,11 @@ implement MlKemVariant {
 // =============================================================================
 
 public type PqError is
-    | InvalidKeyLength { expected: Int, actual: Int }
-    | InvalidCiphertextLength { expected: Int, actual: Int }
+    | InvalidKeyLength { public expected: Int, public actual: Int }
+    | InvalidCiphertextLength { public expected: Int, public actual: Int }
     | RngFailed
     | BackendUnavailable
     | DecapsulationFailure;
-
-// Display + Debug + Eq for PqError. DecapsulationFailure
-// Display surfaces no detail — implicit-rejection KEMs
-// (FIPS 203 §6.3) require constant-time, value-blind
-// failure to prevent oracle attacks.
 
 implement Display for PqError {
     fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {
@@ -152,43 +151,714 @@ implement Eq for PqError {}
 // =============================================================================
 
 public type MlKemKeyPair is {
-    variant: MlKemVariant,
-    public_key: List<Byte>,
-    secret_key: List<Byte>,
+    public variant: MlKemVariant,
+    public public_key: List<Byte>,
+    public secret_key: List<Byte>,
 }
 
 public type MlKemEncapsulation is {
-    variant: MlKemVariant,
-    ciphertext: List<Byte>,
-    shared_secret: List<Byte>,
+    public variant: MlKemVariant,
+    public ciphertext: List<Byte>,
+    public shared_secret: List<Byte>,
 }
 
 // =============================================================================
-// API
+// Public API (FIPS 203 Algorithms 16–21)
 // =============================================================================
 
-/// Generate a fresh keypair. Calls the runtime RNG; fails only if
-/// entropy is unavailable (PqError.RngFailed).
+/// Generate a fresh keypair using the runtime CSPRNG.
 public fn ml_kem_keygen(variant: MlKemVariant) -> Result<MlKemKeyPair, PqError> {
-    @intrinsic("verum.pq.ml_kem_keygen", variant)
+    let d = secure_random_bytes(32);
+    let z = secure_random_bytes(32);
+    if d.len() != 32 || z.len() != 32 {
+        return Result.Err(PqError.RngFailed);
+    }
+    ml_kem_keygen_internal(variant, d.as_slice(), z.as_slice())
 }
 
-/// Encapsulate a shared secret to the peer's public key. Returns the
-/// ciphertext to send + the shared secret for local KDF derivation.
+/// Deterministic FIPS 203 Algorithm 16 (`ML-KEM.KeyGen_internal(d, z)`).
+public fn ml_kem_keygen_internal(
+    variant: MlKemVariant,
+    d: &[Byte],
+    z: &[Byte],
+) -> Result<MlKemKeyPair, PqError> {
+    if d.len() != 32 {
+        return Result.Err(PqError.InvalidKeyLength { expected: 32, actual: d.len() });
+    }
+    if z.len() != 32 {
+        return Result.Err(PqError.InvalidKeyLength { expected: 32, actual: z.len() });
+    }
+    let p = kem_params(variant);
+    let (ek_pke, dk_pke) = kem_kpke_keygen(&p, d);
+    let h = Sha3_256.digest_list(ek_pke.as_slice());
+
+    let mut dk: List<Byte> = List.with_capacity(variant.secret_key_len());
+    dk.extend_from_slice(dk_pke.as_slice());
+    dk.extend_from_slice(ek_pke.as_slice());
+    dk.extend_from_slice(h.as_slice());
+    dk.extend_from_slice(z);
+
+    Result.Ok(MlKemKeyPair {
+        variant: variant,
+        public_key: ek_pke,
+        secret_key: dk,
+    })
+}
+
+/// Encapsulate a shared secret to the peer's public key.
 public fn ml_kem_encapsulate(variant: MlKemVariant, public_key: &[Byte])
     -> Result<MlKemEncapsulation, PqError>
 {
-    @intrinsic("verum.pq.ml_kem_encapsulate", variant, public_key)
+    let expected_pk = variant.public_key_len();
+    if public_key.len() != expected_pk {
+        return Result.Err(PqError.InvalidKeyLength {
+            expected: expected_pk,
+            actual: public_key.len(),
+        });
+    }
+    let m = secure_random_bytes(32);
+    if m.len() != 32 {
+        return Result.Err(PqError.RngFailed);
+    }
+    ml_kem_encapsulate_internal(variant, public_key, m.as_slice())
 }
 
-/// Decapsulate — recover the shared secret from a received ciphertext.
-/// Implementation is IND-CCA2 (Fujisaki-Okamoto transform); invalid
-/// ciphertexts produce a deterministic implicit-rejection shared secret
-/// rather than an error, protecting against chosen-ciphertext oracles.
+/// Deterministic FIPS 203 Algorithm 17 (`ML-KEM.Encaps_internal(ek, m)`).
+public fn ml_kem_encapsulate_internal(
+    variant: MlKemVariant,
+    public_key: &[Byte],
+    m: &[Byte],
+) -> Result<MlKemEncapsulation, PqError> {
+    let expected_pk = variant.public_key_len();
+    if public_key.len() != expected_pk {
+        return Result.Err(PqError.InvalidKeyLength {
+            expected: expected_pk,
+            actual: public_key.len(),
+        });
+    }
+    if m.len() != 32 {
+        return Result.Err(PqError.InvalidKeyLength { expected: 32, actual: m.len() });
+    }
+    let p = kem_params(variant);
+    // FIPS 203 §7.2 encapsulation key modulus check.
+    if !kem_validate_ek(&p, public_key) {
+        return Result.Err(PqError.InvalidKeyLength {
+            expected: expected_pk,
+            actual: public_key.len(),
+        });
+    }
+    let h = Sha3_256.digest_list(public_key);
+    let mut g_in: List<Byte> = List.with_capacity(64);
+    g_in.extend_from_slice(m);
+    g_in.extend_from_slice(h.as_slice());
+    let g = Sha3_512.digest_list(g_in.as_slice());
+
+    let mut k_shared: List<Byte> = List.with_capacity(32);
+    let mut r_seed: List<Byte> = List.with_capacity(32);
+    let mut i: Int = 0;
+    while i < 32 {
+        k_shared.push(g[i]);
+        r_seed.push(g[32 + i]);
+        i = i + 1;
+    }
+
+    let ct = kem_kpke_encrypt(&p, public_key, m, r_seed.as_slice());
+    Result.Ok(MlKemEncapsulation {
+        variant: variant,
+        ciphertext: ct,
+        shared_secret: k_shared,
+    })
+}
+
+/// Decapsulate — recover the shared secret from a received ciphertext (FIPS 203 Algorithm 18).
+/// Invalid ciphertexts yield a deterministic implicit-rejection shared secret in constant time.
 public fn ml_kem_decapsulate(
     variant: MlKemVariant,
     secret_key: &[Byte],
     ciphertext: &[Byte],
 ) -> Result<List<Byte>, PqError> {
-    @intrinsic("verum.pq.ml_kem_decapsulate", variant, secret_key, ciphertext)
+    let expected_sk = variant.secret_key_len();
+    if secret_key.len() != expected_sk {
+        return Result.Err(PqError.InvalidKeyLength {
+            expected: expected_sk,
+            actual: secret_key.len(),
+        });
+    }
+    let expected_ct = variant.ciphertext_len();
+    if ciphertext.len() != expected_ct {
+        return Result.Err(PqError.InvalidCiphertextLength {
+            expected: expected_ct,
+            actual: ciphertext.len(),
+        });
+    }
+
+    let p = kem_params(variant);
+    let dk_pke_len = 384 * p.k;
+    let ek_pke_end = 768 * p.k + 32;
+    let h_end = ek_pke_end + 32;
+
+    let dk_pke = &secret_key[0..dk_pke_len];
+    let ek_pke = &secret_key[dk_pke_len..ek_pke_end];
+    let h = &secret_key[ek_pke_end..h_end];
+    let z = &secret_key[h_end..(h_end + 32)];
+
+    // FIPS 203 §7.3 decapsulation key hash check.
+    let ek_hash = Sha3_256.digest_list(ek_pke);
+    if !kem_ct_eq(ek_hash.as_slice(), h) {
+        return Result.Err(PqError.DecapsulationFailure);
+    }
+
+    let m_prime = kem_kpke_decrypt(&p, dk_pke, ciphertext);
+    let mut g_in: List<Byte> = List.with_capacity(64);
+    g_in.extend_from_slice(m_prime.as_slice());
+    g_in.extend_from_slice(h);
+    let g = Sha3_512.digest_list(g_in.as_slice());
+
+    let mut r_prime: List<Byte> = List.with_capacity(32);
+    let mut i: Int = 0;
+    while i < 32 {
+        r_prime.push(g[32 + i]);
+        i = i + 1;
+    }
+
+    let mut j_in: List<Byte> = List.with_capacity(32 + ciphertext.len());
+    j_in.extend_from_slice(z);
+    j_in.extend_from_slice(ciphertext);
+    let k_bar = Shake256.xof(j_in.as_slice(), 32);
+
+    let c_prime = kem_kpke_encrypt(&p, ek_pke, m_prime.as_slice(), r_prime.as_slice());
+
+    // Branchless constant-time select between K' (g[0..32]) and K_bar.
+    let mut diff: Int = 0;
+    i = 0;
+    while i < ciphertext.len() {
+        diff = diff | ((ciphertext[i] ^ c_prime[i]) as Int);
+        i = i + 1;
+    }
+    let nz = (diff | (0 - diff)) >> 63; // -1 if diff != 0, 0 if diff == 0
+    let keep_prime = (!nz) & 0xFF;
+    let keep_bar = nz & 0xFF;
+
+    let mut shared: List<Byte> = List.with_capacity(32);
+    i = 0;
+    while i < 32 {
+        let b = (((g[i] as Int) & keep_prime) | ((k_bar[i] as Int) & keep_bar)) as Byte;
+        shared.push(b);
+        i = i + 1;
+    }
+    Result.Ok(shared)
+}
+
+// =============================================================================
+// Internal FIPS 203 parameters & field/NTT arithmetic
+// =============================================================================
+
+type MlKemParams is {
+    k: Int,
+    eta1: Int,
+    eta2: Int,
+    du: Int,
+    dv: Int,
+};
+
+fn kem_params(variant: MlKemVariant) -> MlKemParams {
+    match variant {
+        MlKemVariant.MlKem512 => MlKemParams { k: 2, eta1: 3, eta2: 2, du: 10, dv: 4 },
+        MlKemVariant.MlKem768 => MlKemParams { k: 3, eta1: 2, eta2: 2, du: 10, dv: 4 },
+        MlKemVariant.MlKem1024 => MlKemParams { k: 4, eta1: 2, eta2: 2, du: 11, dv: 5 },
+    }
+}
+
+fn kem_ct_eq(a: &[Byte], b: &[Byte]) -> Bool {
+    if a.len() != b.len() { return false; }
+    let mut diff: Int = 0;
+    let mut i: Int = 0;
+    while i < a.len() {
+        diff = diff | ((a[i] ^ b[i]) as Int);
+        i = i + 1;
+    }
+    diff == 0
+}
+
+fn kem_zeros(n: Int) -> List<Int> {
+    let mut out: List<Int> = List.with_capacity(n);
+    let mut i: Int = 0;
+    while i < n {
+        out.push(0);
+        i = i + 1;
+    }
+    out
+}
+
+fn kem_pow_mod(base: Int, exp: Int, modulus: Int) -> Int {
+    let mut res: Int = 1;
+    let mut b = base % modulus;
+    let mut e = exp;
+    while e > 0 {
+        if (e & 1) != 0 {
+            res = (res * b) % modulus;
+        }
+        b = (b * b) % modulus;
+        e = e >> 1;
+    }
+    res
+}
+
+fn kem_bitrev7(x: Int) -> Int {
+    let mut r: Int = 0;
+    let mut i: Int = 0;
+    while i < 7 {
+        r = (r << 1) | ((x >> i) & 1);
+        i = i + 1;
+    }
+    r
+}
+
+fn kem_make_zetas() -> List<Int> {
+    let mut zetas: List<Int> = List.with_capacity(128);
+    let mut i: Int = 0;
+    while i < 128 {
+        zetas.push(kem_pow_mod(17, kem_bitrev7(i), KEM_Q));
+        i = i + 1;
+    }
+    zetas
+}
+
+fn kem_make_gammas() -> List<Int> {
+    let mut gammas: List<Int> = List.with_capacity(128);
+    let mut i: Int = 0;
+    while i < 128 {
+        gammas.push(kem_pow_mod(17, 2 * kem_bitrev7(i) + 1, KEM_Q));
+        i = i + 1;
+    }
+    gammas
+}
+
+/// FIPS 203 Algorithm 9: forward NTT on 256 coefficients at `poly[off..off+256]`.
+fn kem_ntt(poly: &mut List<Int>, off: Int, zetas: &List<Int>) {
+    let mut idx: Int = 1;
+    let mut len: Int = 128;
+    while len >= 2 {
+        let mut start: Int = 0;
+        while start < 256 {
+            let zeta = zetas[idx];
+            idx = idx + 1;
+            let mut j = start;
+            let end = start + len;
+            while j < end {
+                let t = (zeta * poly[off + j + len]) % KEM_Q;
+                let a = poly[off + j];
+                let mut sub = a - t;
+                if sub < 0 { sub = sub + KEM_Q; }
+                let mut add = a + t;
+                if add >= KEM_Q { add = add - KEM_Q; }
+                poly[off + j + len] = sub;
+                poly[off + j] = add;
+                j = j + 1;
+            }
+            start = start + 2 * len;
+        }
+        len = len >> 1;
+    }
+}
+
+/// FIPS 203 Algorithm 10: inverse NTT on 256 coefficients at `poly[off..off+256]`.
+fn kem_inv_ntt(poly: &mut List<Int>, off: Int, zetas: &List<Int>) {
+    let mut idx: Int = 127;
+    let mut len: Int = 2;
+    while len <= 128 {
+        let mut start: Int = 0;
+        while start < 256 {
+            let zeta = zetas[idx];
+            idx = idx - 1;
+            let mut j = start;
+            let end = start + len;
+            while j < end {
+                let t = poly[off + j];
+                let u = poly[off + j + len];
+                let mut add = t + u;
+                if add >= KEM_Q { add = add - KEM_Q; }
+                let mut diff = u - t;
+                if diff < 0 { diff = diff + KEM_Q; }
+                poly[off + j] = add;
+                poly[off + j + len] = (zeta * diff) % KEM_Q;
+                j = j + 1;
+            }
+            start = start + 2 * len;
+        }
+        len = len << 1;
+    }
+    let mut i: Int = 0;
+    while i < 256 {
+        poly[off + i] = (poly[off + i] * KEM_INV128) % KEM_Q;
+        i = i + 1;
+    }
+}
+
+/// FIPS 203 Algorithms 11–12: accumulate `a * b` in NTT domain into `dst[doff..doff+256]`.
+fn kem_mul_acc_ntt(
+    dst: &mut List<Int>,
+    doff: Int,
+    a: &List<Int>,
+    aoff: Int,
+    b: &List<Int>,
+    boff: Int,
+    gammas: &List<Int>,
+) {
+    let mut i: Int = 0;
+    while i < 128 {
+        let a0 = a[aoff + 2 * i];
+        let a1 = a[aoff + 2 * i + 1];
+        let b0 = b[boff + 2 * i];
+        let b1 = b[boff + 2 * i + 1];
+        let gamma = gammas[i];
+        let c0 = (a0 * b0 + ((a1 * b1) % KEM_Q) * gamma) % KEM_Q;
+        let c1 = (a0 * b1 + a1 * b0) % KEM_Q;
+        dst[doff + 2 * i] = (dst[doff + 2 * i] + c0) % KEM_Q;
+        dst[doff + 2 * i + 1] = (dst[doff + 2 * i + 1] + c1) % KEM_Q;
+        i = i + 1;
+    }
+}
+
+fn kem_poly_add(dst: &mut List<Int>, doff: Int, src: &List<Int>, soff: Int) {
+    let mut i: Int = 0;
+    while i < 256 {
+        let mut s = dst[doff + i] + src[soff + i];
+        if s >= KEM_Q { s = s - KEM_Q; }
+        dst[doff + i] = s;
+        i = i + 1;
+    }
+}
+
+fn kem_poly_sub(dst: &mut List<Int>, doff: Int, src: &List<Int>, soff: Int) {
+    let mut i: Int = 0;
+    while i < 256 {
+        let mut s = dst[doff + i] - src[soff + i];
+        if s < 0 { s = s + KEM_Q; }
+        dst[doff + i] = s;
+        i = i + 1;
+    }
+}
+
+// =============================================================================
+// Sampling, compression, and byte encoding (FIPS 203 Algorithms 5–8)
+// =============================================================================
+
+/// FIPS 203 Algorithm 7: SampleNTT from `Shake128(rho || b1 || b2)`.
+fn kem_sample_ntt(dst: &mut List<Int>, doff: Int, rho: &[Byte], b1: Byte, b2: Byte) {
+    let mut xof = Shake128.new();
+    xof.update(rho);
+    xof.update_byte(b1);
+    xof.update_byte(b2);
+    let mut j: Int = 0;
+    while j < 256 {
+        let c0 = xof.squeeze_byte() as Int;
+        let c1 = xof.squeeze_byte() as Int;
+        let c2 = xof.squeeze_byte() as Int;
+        let d1 = c0 | ((c1 & 0x0F) << 8);
+        let d2 = (c1 >> 4) | (c2 << 4);
+        if d1 < KEM_Q {
+            dst[doff + j] = d1;
+            j = j + 1;
+        }
+        if d2 < KEM_Q && j < 256 {
+            dst[doff + j] = d2;
+            j = j + 1;
+        }
+    }
+}
+
+/// FIPS 203 Algorithm 8: SamplePolyCBD_eta from `PRF_eta(sigma, nonce)`.
+fn kem_sample_cbd(dst: &mut List<Int>, doff: Int, eta: Int, sigma: &[Byte], nonce: Byte) {
+    let mut xof = Shake256.new();
+    xof.update(sigma);
+    xof.update_byte(nonce);
+    let prf = xof.squeeze(64 * eta);
+
+    let mut i: Int = 0;
+    while i < 256 {
+        let mut x: Int = 0;
+        let mut y: Int = 0;
+        let mut j: Int = 0;
+        while j < eta {
+            let bit_x = 2 * i * eta + j;
+            let bit_y = 2 * i * eta + eta + j;
+            x = x + (((prf[bit_x >> 3] as Int) >> (bit_x & 7)) & 1);
+            y = y + (((prf[bit_y >> 3] as Int) >> (bit_y & 7)) & 1);
+            j = j + 1;
+        }
+        let mut coeff = x - y;
+        if coeff < 0 { coeff = coeff + KEM_Q; }
+        dst[doff + i] = coeff;
+        i = i + 1;
+    }
+}
+
+@inline
+fn kem_compress(x: Int, d: Int) -> Int {
+    let mask = (1 << d) - 1;
+    (((x << d) + 1664) / KEM_Q) & mask
+}
+
+@inline
+fn kem_decompress(y: Int, d: Int) -> Int {
+    (y * KEM_Q + (1 << (d - 1))) >> d
+}
+
+/// FIPS 203 Algorithm 5: `ByteEncode_d` (256 `d`-bit values -> `32*d` bytes, LSB-first).
+fn kem_byte_encode(dst: &mut List<Byte>, poly: &List<Int>, off: Int, d: Int) {
+    let mut acc: Int = 0;
+    let mut bits: Int = 0;
+    let mut i: Int = 0;
+    while i < 256 {
+        acc = acc | (poly[off + i] << bits);
+        bits = bits + d;
+        while bits >= 8 {
+            dst.push((acc & 0xFF) as Byte);
+            acc = acc >> 8;
+            bits = bits - 8;
+        }
+        i = i + 1;
+    }
+}
+
+/// FIPS 203 Algorithm 6: `ByteDecode_d` (`32*d` bytes -> 256 `d`-bit values, LSB-first).
+fn kem_byte_decode(dst: &mut List<Int>, doff: Int, src: &[Byte], soff: Int, d: Int) {
+    let mask = (1 << d) - 1;
+    let mut acc: Int = 0;
+    let mut bits: Int = 0;
+    let mut pos: Int = soff;
+    let mut i: Int = 0;
+    while i < 256 {
+        while bits < d {
+            acc = acc | ((src[pos] as Int) << bits);
+            pos = pos + 1;
+            bits = bits + 8;
+        }
+        let v = acc & mask;
+        acc = acc >> d;
+        bits = bits - d;
+        dst[doff + i] = if d == 12 { v % KEM_Q } else { v };
+        i = i + 1;
+    }
+}
+
+/// FIPS 203 §7.2: verify every 12-bit coefficient in `ek[0..384*k]` is strictly `< 3329`.
+fn kem_validate_ek(p: &MlKemParams, ek: &[Byte]) -> Bool {
+    let n_bytes = 384 * p.k;
+    let mut pos: Int = 0;
+    while pos < n_bytes {
+        let b0 = ek[pos] as Int;
+        let b1 = ek[pos + 1] as Int;
+        let b2 = ek[pos + 2] as Int;
+        let c0 = b0 | ((b1 & 0x0F) << 8);
+        let c1 = (b1 >> 4) | (b2 << 4);
+        if c0 >= KEM_Q || c1 >= KEM_Q {
+            return false;
+        }
+        pos = pos + 3;
+    }
+    true
+}
+
+// =============================================================================
+// K-PKE (FIPS 203 Algorithms 13–15)
+// =============================================================================
+
+/// FIPS 203 Algorithm 13: `K-PKE.KeyGen(d)`.
+fn kem_kpke_keygen(p: &MlKemParams, d: &[Byte]) -> (List<Byte>, List<Byte>) {
+    // Final FIPS 203 domain separation: G(d || k).
+    let mut g_in: List<Byte> = List.with_capacity(33);
+    g_in.extend_from_slice(d);
+    g_in.push(p.k as Byte);
+    let g = Sha3_512.digest_list(g_in.as_slice());
+
+    let rho = &g.as_slice()[0..32];
+    let sigma = &g.as_slice()[32..64];
+    let zetas = kem_make_zetas();
+    let gammas = kem_make_gammas();
+
+    let mut s_vec = kem_zeros(p.k * 256);
+    let mut e_vec = kem_zeros(p.k * 256);
+    let mut nonce: Int = 0;
+    let mut i: Int = 0;
+    while i < p.k {
+        kem_sample_cbd(&mut s_vec, i * 256, p.eta1, sigma, nonce as Byte);
+        kem_ntt(&mut s_vec, i * 256, &zetas);
+        nonce = nonce + 1;
+        i = i + 1;
+    }
+    i = 0;
+    while i < p.k {
+        kem_sample_cbd(&mut e_vec, i * 256, p.eta1, sigma, nonce as Byte);
+        kem_ntt(&mut e_vec, i * 256, &zetas);
+        nonce = nonce + 1;
+        i = i + 1;
+    }
+
+    // t_hat = A_hat * s_hat + e_hat (stream each A_hat[i][j] on the fly).
+    let mut t_vec = kem_zeros(p.k * 256);
+    let mut a_poly = kem_zeros(256);
+    i = 0;
+    while i < p.k {
+        let mut j: Int = 0;
+        while j < p.k {
+            kem_sample_ntt(&mut a_poly, 0, rho, j as Byte, i as Byte);
+            kem_mul_acc_ntt(&mut t_vec, i * 256, &a_poly, 0, &s_vec, j * 256, &gammas);
+            j = j + 1;
+        }
+        kem_poly_add(&mut t_vec, i * 256, &e_vec, i * 256);
+        i = i + 1;
+    }
+
+    let mut ek_pke: List<Byte> = List.with_capacity(384 * p.k + 32);
+    let mut dk_pke: List<Byte> = List.with_capacity(384 * p.k);
+    i = 0;
+    while i < p.k {
+        kem_byte_encode(&mut ek_pke, &t_vec, i * 256, 12);
+        kem_byte_encode(&mut dk_pke, &s_vec, i * 256, 12);
+        i = i + 1;
+    }
+    ek_pke.extend_from_slice(rho);
+    (ek_pke, dk_pke)
+}
+
+/// FIPS 203 Algorithm 14: `K-PKE.Encrypt(ek_pke, m, r)`.
+fn kem_kpke_encrypt(p: &MlKemParams, ek_pke: &[Byte], m: &[Byte], r: &[Byte]) -> List<Byte> {
+    let zetas = kem_make_zetas();
+    let gammas = kem_make_gammas();
+
+    let mut t_vec = kem_zeros(p.k * 256);
+    let mut i: Int = 0;
+    while i < p.k {
+        kem_byte_decode(&mut t_vec, i * 256, ek_pke, i * 384, 12);
+        i = i + 1;
+    }
+    let rho = &ek_pke[(384 * p.k)..(384 * p.k + 32)];
+
+    let mut y_vec = kem_zeros(p.k * 256);
+    let mut e1_vec = kem_zeros(p.k * 256);
+    let mut e2_poly = kem_zeros(256);
+    let mut nonce: Int = 0;
+
+    i = 0;
+    while i < p.k {
+        kem_sample_cbd(&mut y_vec, i * 256, p.eta1, r, nonce as Byte);
+        kem_ntt(&mut y_vec, i * 256, &zetas);
+        nonce = nonce + 1;
+        i = i + 1;
+    }
+    i = 0;
+    while i < p.k {
+        kem_sample_cbd(&mut e1_vec, i * 256, p.eta2, r, nonce as Byte);
+        nonce = nonce + 1;
+        i = i + 1;
+    }
+    kem_sample_cbd(&mut e2_poly, 0, p.eta2, r, nonce as Byte);
+
+    // u = InvNTT(A_hat^T * y_hat) + e1
+    let mut u_vec = kem_zeros(p.k * 256);
+    let mut a_poly = kem_zeros(256);
+    i = 0;
+    while i < p.k {
+        let mut j: Int = 0;
+        while j < p.k {
+            // Transpose: A_hat^T[i][j] = A_hat[j][i] = SampleNTT(rho || i || j).
+            kem_sample_ntt(&mut a_poly, 0, rho, i as Byte, j as Byte);
+            kem_mul_acc_ntt(&mut u_vec, i * 256, &a_poly, 0, &y_vec, j * 256, &gammas);
+            j = j + 1;
+        }
+        kem_inv_ntt(&mut u_vec, i * 256, &zetas);
+        kem_poly_add(&mut u_vec, i * 256, &e1_vec, i * 256);
+        i = i + 1;
+    }
+
+    // mu = Decompress_1(ByteDecode_1(m))
+    let mut mu_poly = kem_zeros(256);
+    kem_byte_decode(&mut mu_poly, 0, m, 0, 1);
+    i = 0;
+    while i < 256 {
+        mu_poly[i] = kem_decompress(mu_poly[i], 1);
+        i = i + 1;
+    }
+
+    // v = InvNTT(t_hat^T * y_hat) + e2 + mu
+    let mut v_poly = kem_zeros(256);
+    i = 0;
+    while i < p.k {
+        kem_mul_acc_ntt(&mut v_poly, 0, &t_vec, i * 256, &y_vec, i * 256, &gammas);
+        i = i + 1;
+    }
+    kem_inv_ntt(&mut v_poly, 0, &zetas);
+    kem_poly_add(&mut v_poly, 0, &e2_poly, 0);
+    kem_poly_add(&mut v_poly, 0, &mu_poly, 0);
+
+    // Compress and pack c1 || c2.
+    let mut ct: List<Byte> = List.with_capacity(32 * (p.du * p.k + p.dv));
+    let mut tmp_poly = kem_zeros(256);
+    i = 0;
+    while i < p.k {
+        let mut j: Int = 0;
+        while j < 256 {
+            tmp_poly[j] = kem_compress(u_vec[i * 256 + j], p.du);
+            j = j + 1;
+        }
+        kem_byte_encode(&mut ct, &tmp_poly, 0, p.du);
+        i = i + 1;
+    }
+    i = 0;
+    while i < 256 {
+        tmp_poly[i] = kem_compress(v_poly[i], p.dv);
+        i = i + 1;
+    }
+    kem_byte_encode(&mut ct, &tmp_poly, 0, p.dv);
+    ct
+}
+
+/// FIPS 203 Algorithm 15: `K-PKE.Decrypt(dk_pke, c)`.
+fn kem_kpke_decrypt(p: &MlKemParams, dk_pke: &[Byte], c: &[Byte]) -> List<Byte> {
+    let zetas = kem_make_zetas();
+    let gammas = kem_make_gammas();
+    let u_bytes = 32 * p.du;
+
+    let mut u_vec = kem_zeros(p.k * 256);
+    let mut s_vec = kem_zeros(p.k * 256);
+    let mut i: Int = 0;
+    while i < p.k {
+        kem_byte_decode(&mut u_vec, i * 256, c, i * u_bytes, p.du);
+        let mut j: Int = 0;
+        while j < 256 {
+            u_vec[i * 256 + j] = kem_decompress(u_vec[i * 256 + j], p.du);
+            j = j + 1;
+        }
+        kem_ntt(&mut u_vec, i * 256, &zetas);
+        kem_byte_decode(&mut s_vec, i * 256, dk_pke, i * 384, 12);
+        i = i + 1;
+    }
+
+    let mut v_poly = kem_zeros(256);
+    kem_byte_decode(&mut v_poly, 0, c, p.k * u_bytes, p.dv);
+    i = 0;
+    while i < 256 {
+        v_poly[i] = kem_decompress(v_poly[i], p.dv);
+        i = i + 1;
+    }
+
+    let mut prod = kem_zeros(256);
+    i = 0;
+    while i < p.k {
+        kem_mul_acc_ntt(&mut prod, 0, &s_vec, i * 256, &u_vec, i * 256, &gammas);
+        i = i + 1;
+    }
+    kem_inv_ntt(&mut prod, 0, &zetas);
+
+    kem_poly_sub(&mut v_poly, 0, &prod, 0);
+    i = 0;
+    while i < 256 {
+        v_poly[i] = kem_compress(v_poly[i], 1);
+        i = i + 1;
+    }
+    let mut m: List<Byte> = List.with_capacity(32);
+    kem_byte_encode(&mut m, &v_poly, 0, 1);
+    m
 }

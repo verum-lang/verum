@@ -1,19 +1,17 @@
 // =============================================================================
-// security/pq/ml_dsa.vr — FIPS 204 ML-DSA (Dilithium)
+// security/pq/ml_dsa.vr — FIPS 204 ML-DSA (Dilithium) — Pure Verum
 // =============================================================================
 // Module-lattice digital-signature scheme. Three parameter sets; the
 // stdlib exposes all three. ML-DSA-65 is the recommended default
 // (NIST category 3).
 //
-
 // Wire sizes (FIPS 204 §3.6):
 //
-
-// | Variant | Public key | Secret key | Signature |
-// |------------|-----------|-----------|-----------|
-// | ML-DSA-44 | 1312 | 2560 | 2420 |
-// | ML-DSA-65 | 1952 | 4032 | 3309 |
-// | ML-DSA-87 | 2592 | 4896 | 4627 |
+// | Variant   | Public key | Secret key | Signature |
+// |-----------|------------|------------|-----------|
+// | ML-DSA-44 | 1312       | 2560       | 2420      |
+// | ML-DSA-65 | 1952       | 4032       | 3309      |
+// | ML-DSA-87 | 2592       | 4896       | 4627      |
 // =============================================================================
 
 @arch_module(
@@ -23,6 +21,9 @@
 )
 module core.security.pq.ml_dsa;
 
+mount core.collections.list.{List};
+mount core.hash.crypto.sha3.{Shake128, Shake256};
+mount core.random.secure.{secure_random_bytes};
 mount core.security.pq.ml_kem.{PqError};
 
 // =============================================================================
@@ -40,6 +41,11 @@ public const ML_DSA_65_SIG_LEN: Int = 3309;
 public const ML_DSA_87_PK_LEN: Int = 2592;
 public const ML_DSA_87_SK_LEN: Int = 4896;
 public const ML_DSA_87_SIG_LEN: Int = 4627;
+
+const DSA_Q: Int = 8380417;
+const DSA_Q_HALF: Int = 4190208;
+const DSA_INV256: Int = 8347681;
+const DSA_ROOT: Int = 1753;
 
 // =============================================================================
 // Variants
@@ -81,42 +87,1064 @@ implement MlDsaVariant {
 // =============================================================================
 
 public type MlDsaKeyPair is {
-    variant: MlDsaVariant,
-    public_key: List<Byte>,
-    secret_key: List<Byte>,
+    public variant: MlDsaVariant,
+    public public_key: List<Byte>,
+    public secret_key: List<Byte>,
 }
 
 public type MlDsaSignature is {
-    variant: MlDsaVariant,
-    bytes: List<Byte>,
+    public variant: MlDsaVariant,
+    public bytes: List<Byte>,
 }
 
 // =============================================================================
-// API
+// Public API (FIPS 204 Algorithms 1–3 & 6–8)
 // =============================================================================
 
 public fn ml_dsa_keygen(variant: MlDsaVariant) -> Result<MlDsaKeyPair, PqError> {
-    @intrinsic("verum.pq.ml_dsa_keygen", variant)
+    let xi = secure_random_bytes(32);
+    if xi.len() != 32 {
+        return Result.Err(PqError.RngFailed);
+    }
+    ml_dsa_keygen_internal(variant, xi.as_slice())
 }
 
-/// Sign `message` with `secret_key`. Fresh per-signature randomness is
-/// sampled from the runtime RNG (FIPS 204 §6 hedged signing).
+/// Deterministic FIPS 204 Algorithm 6 (`ML-DSA.KeyGen_internal(xi)`).
+public fn ml_dsa_keygen_internal(
+    variant: MlDsaVariant,
+    xi: &[Byte],
+) -> Result<MlDsaKeyPair, PqError> {
+    if xi.len() != 32 {
+        return Result.Err(PqError.InvalidKeyLength { expected: 32, actual: xi.len() });
+    }
+    let p = dsa_params(variant);
+    let zetas = dsa_make_zetas();
+
+    // FIPS 204 Alg 6 line 1: H(xi || IntegerToBytes(k, 1) || IntegerToBytes(l, 1), 128).
+    let mut seed_in: List<Byte> = List.with_capacity(34);
+    seed_in.extend_from_slice(xi);
+    seed_in.push(p.k as Byte);
+    seed_in.push(p.l as Byte);
+    let expanded = Shake256.xof(seed_in.as_slice(), 128);
+    let rho = &expanded.as_slice()[0..32];
+    let rho_prime = &expanded.as_slice()[32..96];
+    let key_k = &expanded.as_slice()[96..128];
+
+    let a_hat = dsa_expand_a(&p, rho);
+    let (s1, s2) = dsa_expand_s(&p, rho_prime);
+
+    let mut s1_hat = dsa_clone_ints(&s1);
+    let mut r: Int = 0;
+    while r < p.l {
+        dsa_ntt(&mut s1_hat, r * 256, &zetas);
+        r = r + 1;
+    }
+
+    // t = InvNTT(A_hat * s1_hat) + s2
+    let mut t_vec = dsa_zeros(p.k * 256);
+    let mut i: Int = 0;
+    while i < p.k {
+        let mut j: Int = 0;
+        while j < p.l {
+            dsa_mul_acc_ntt(
+                &mut t_vec, i * 256,
+                &a_hat, (i * p.l + j) * 256,
+                &s1_hat, j * 256,
+            );
+            j = j + 1;
+        }
+        dsa_inv_ntt(&mut t_vec, i * 256, &zetas);
+        dsa_poly_add(&mut t_vec, i * 256, &s2, i * 256);
+        i = i + 1;
+    }
+
+    let mut t1 = dsa_zeros(p.k * 256);
+    let mut t0 = dsa_zeros(p.k * 256);
+    let total_k = p.k * 256;
+    i = 0;
+    while i < total_k {
+        let sp = dsa_power2round(t_vec[i]);
+        t1[i] = sp.hi;
+        t0[i] = sp.lo;
+        i = i + 1;
+    }
+
+    // pk = pkEncode(rho, t1)
+    let mut pk: List<Byte> = List.with_capacity(variant.public_key_len());
+    pk.extend_from_slice(rho);
+    i = 0;
+    while i < p.k {
+        dsa_simple_bit_pack(&mut pk, &t1, i * 256, 10);
+        i = i + 1;
+    }
+
+    let tr = Shake256.xof(pk.as_slice(), 64);
+
+    // sk = skEncode(rho, K, tr, s1, s2, t0)
+    let mut sk: List<Byte> = List.with_capacity(variant.secret_key_len());
+    sk.extend_from_slice(rho);
+    sk.extend_from_slice(key_k);
+    sk.extend_from_slice(tr.as_slice());
+    i = 0;
+    while i < p.l {
+        dsa_bit_pack(&mut sk, &s1, i * 256, p.eta, p.eta_bits);
+        i = i + 1;
+    }
+    i = 0;
+    while i < p.k {
+        dsa_bit_pack(&mut sk, &s2, i * 256, p.eta, p.eta_bits);
+        i = i + 1;
+    }
+    i = 0;
+    while i < p.k {
+        dsa_bit_pack(&mut sk, &t0, i * 256, 4096, 13);
+        i = i + 1;
+    }
+
+    Result.Ok(MlDsaKeyPair {
+        variant: variant,
+        public_key: pk,
+        secret_key: sk,
+    })
+}
+
+/// Sign `message` with `secret_key` (FIPS 204 Algorithm 2, hedged signing, empty context).
 public fn ml_dsa_sign(
     variant: MlDsaVariant,
     secret_key: &[Byte],
     message: &[Byte],
 ) -> Result<MlDsaSignature, PqError> {
-    @intrinsic("verum.pq.ml_dsa_sign", variant, secret_key, message)
+    let empty_ctx: List<Byte> = List.new();
+    ml_dsa_sign_with_context(variant, secret_key, message, empty_ctx.as_slice())
 }
 
-/// Verify `signature` against `message` under `public_key`. Returns
-/// Result.Ok(true) on valid, Result.Ok(false) on clean-reject, or Result.Err(…) on malformed
-/// inputs.
+/// Deterministic FIPS 204 Algorithm 2 signing with empty context and `rnd = 0^32`.
+public fn ml_dsa_sign_deterministic(
+    variant: MlDsaVariant,
+    secret_key: &[Byte],
+    message: &[Byte],
+) -> Result<MlDsaSignature, PqError> {
+    let mut m_prime: List<Byte> = List.with_capacity(2 + message.len());
+    m_prime.push(0_u8);
+    m_prime.push(0_u8);
+    m_prime.extend_from_slice(message);
+    let mut rnd: List<Byte> = List.with_capacity(32);
+    let mut i: Int = 0;
+    while i < 32 { rnd.push(0_u8); i = i + 1; }
+    ml_dsa_sign_internal(variant, secret_key, m_prime.as_slice(), rnd.as_slice())
+}
+
+/// Hedged FIPS 204 Algorithm 2 signing with explicit context string (`ctx.len() <= 255`).
+public fn ml_dsa_sign_with_context(
+    variant: MlDsaVariant,
+    secret_key: &[Byte],
+    message: &[Byte],
+    ctx: &[Byte],
+) -> Result<MlDsaSignature, PqError> {
+    if ctx.len() > 255 {
+        return Result.Err(PqError.InvalidKeyLength { expected: 255, actual: ctx.len() });
+    }
+    if secret_key.len() != variant.secret_key_len() {
+        return Result.Err(PqError.InvalidKeyLength {
+            expected: variant.secret_key_len(),
+            actual: secret_key.len(),
+        });
+    }
+    let rnd = secure_random_bytes(32);
+    if rnd.len() != 32 {
+        return Result.Err(PqError.RngFailed);
+    }
+    let mut m_prime: List<Byte> = List.with_capacity(2 + ctx.len() + message.len());
+    m_prime.push(0_u8);
+    m_prime.push(ctx.len() as Byte);
+    m_prime.extend_from_slice(ctx);
+    m_prime.extend_from_slice(message);
+    ml_dsa_sign_internal(variant, secret_key, m_prime.as_slice(), rnd.as_slice())
+}
+
+/// FIPS 204 Algorithm 7 (`ML-DSA.Sign_internal(sk, M', rnd)`).
+public fn ml_dsa_sign_internal(
+    variant: MlDsaVariant,
+    secret_key: &[Byte],
+    m_prime: &[Byte],
+    rnd: &[Byte],
+) -> Result<MlDsaSignature, PqError> {
+    let expected_sk = variant.secret_key_len();
+    if secret_key.len() != expected_sk {
+        return Result.Err(PqError.InvalidKeyLength {
+            expected: expected_sk,
+            actual: secret_key.len(),
+        });
+    }
+    if rnd.len() != 32 {
+        return Result.Err(PqError.InvalidKeyLength { expected: 32, actual: rnd.len() });
+    }
+    let p = dsa_params(variant);
+    let zetas = dsa_make_zetas();
+
+    let rho = &secret_key[0..32];
+    let key_k = &secret_key[32..64];
+    let tr = &secret_key[64..128];
+
+    let mut off: Int = 128;
+    let s_poly_bytes = 32 * p.eta_bits;
+    let mut s1 = dsa_zeros(p.l * 256);
+    let mut i: Int = 0;
+    while i < p.l {
+        dsa_bit_unpack(&mut s1, i * 256, secret_key, off, p.eta, p.eta_bits);
+        off = off + s_poly_bytes;
+        i = i + 1;
+    }
+    let mut s2 = dsa_zeros(p.k * 256);
+    i = 0;
+    while i < p.k {
+        dsa_bit_unpack(&mut s2, i * 256, secret_key, off, p.eta, p.eta_bits);
+        off = off + s_poly_bytes;
+        i = i + 1;
+    }
+    let mut t0 = dsa_zeros(p.k * 256);
+    i = 0;
+    while i < p.k {
+        dsa_bit_unpack(&mut t0, i * 256, secret_key, off, 4096, 13);
+        off = off + 416;
+        i = i + 1;
+    }
+
+    let a_hat = dsa_expand_a(&p, rho);
+    let mut s1_hat = dsa_clone_ints(&s1);
+    i = 0;
+    while i < p.l { dsa_ntt(&mut s1_hat, i * 256, &zetas); i = i + 1; }
+    let mut s2_hat = dsa_clone_ints(&s2);
+    i = 0;
+    while i < p.k { dsa_ntt(&mut s2_hat, i * 256, &zetas); i = i + 1; }
+    let mut t0_hat = dsa_clone_ints(&t0);
+    i = 0;
+    while i < p.k { dsa_ntt(&mut t0_hat, i * 256, &zetas); i = i + 1; }
+
+    // mu = Shake256(tr || M', 64)
+    let mut mu_xof = Shake256.new();
+    mu_xof.update(tr);
+    mu_xof.update(m_prime);
+    let mu = mu_xof.squeeze(64);
+
+    // rho'' = Shake256(K || rnd || mu, 64)
+    let mut rpp_xof = Shake256.new();
+    rpp_xof.update(key_k);
+    rpp_xof.update(rnd);
+    rpp_xof.update(mu.as_slice());
+    let rho_pp = rpp_xof.squeeze(64);
+
+    let mut kappa: Int = 0;
+    while kappa < 65536 {
+        let y = dsa_expand_mask(&p, rho_pp.as_slice(), kappa);
+        kappa = kappa + p.l;
+
+        let mut y_hat = dsa_clone_ints(&y);
+        i = 0;
+        while i < p.l { dsa_ntt(&mut y_hat, i * 256, &zetas); i = i + 1; }
+
+        let mut w_vec = dsa_zeros(p.k * 256);
+        i = 0;
+        while i < p.k {
+            let mut j: Int = 0;
+            while j < p.l {
+                dsa_mul_acc_ntt(
+                    &mut w_vec, i * 256,
+                    &a_hat, (i * p.l + j) * 256,
+                    &y_hat, j * 256,
+                );
+                j = j + 1;
+            }
+            dsa_inv_ntt(&mut w_vec, i * 256, &zetas);
+            i = i + 1;
+        }
+
+        let mut w1_vec = dsa_zeros(p.k * 256);
+        let mut idx: Int = 0;
+        while idx < p.k * 256 {
+            w1_vec[idx] = dsa_decompose(w_vec[idx], p.gamma2).hi;
+            idx = idx + 1;
+        }
+
+        let mut w1_bytes: List<Byte> = List.with_capacity(p.k * 32 * p.w1_bits);
+        i = 0;
+        while i < p.k {
+            dsa_simple_bit_pack(&mut w1_bytes, &w1_vec, i * 256, p.w1_bits);
+            i = i + 1;
+        }
+
+        let mut c_xof = Shake256.new();
+        c_xof.update(mu.as_slice());
+        c_xof.update(w1_bytes.as_slice());
+        let ctilde = c_xof.squeeze(p.ctilde_len);
+
+        let mut c_hat = dsa_sample_in_ball(p.tau, ctilde.as_slice());
+        dsa_ntt(&mut c_hat, 0, &zetas);
+
+        // cs1 = InvNTT(c_hat * s1_hat); z = y + cs1
+        let mut z_vec = dsa_zeros(p.l * 256);
+        i = 0;
+        while i < p.l {
+            dsa_mul_acc_ntt(&mut z_vec, i * 256, &c_hat, 0, &s1_hat, i * 256);
+            dsa_inv_ntt(&mut z_vec, i * 256, &zetas);
+            dsa_poly_add(&mut z_vec, i * 256, &y, i * 256);
+            i = i + 1;
+        }
+        if dsa_inf_norm_vec(&z_vec, p.l) >= p.gamma1 - p.beta {
+            continue;
+        }
+
+        // cs2 = InvNTT(c_hat * s2_hat); r_vec = w - cs2; check ||LowBits(r_vec)||_inf < gamma2 - beta
+        let mut cs2 = dsa_zeros(p.k * 256);
+        i = 0;
+        while i < p.k {
+            dsa_mul_acc_ntt(&mut cs2, i * 256, &c_hat, 0, &s2_hat, i * 256);
+            dsa_inv_ntt(&mut cs2, i * 256, &zetas);
+            i = i + 1;
+        }
+        let mut r_vec = dsa_clone_ints(&w_vec);
+        i = 0;
+        while i < p.k {
+            dsa_poly_sub(&mut r_vec, i * 256, &cs2, i * 256);
+            i = i + 1;
+        }
+        let mut r0_bad = false;
+        idx = 0;
+        while idx < p.k * 256 {
+            let r0 = dsa_decompose(r_vec[idx], p.gamma2).lo;
+            let abs_r0 = if r0 < 0 { -r0 } else { r0 };
+            if abs_r0 >= p.gamma2 - p.beta {
+                r0_bad = true;
+                break;
+            }
+            idx = idx + 1;
+        }
+        if r0_bad {
+            continue;
+        }
+
+        // ct0 = InvNTT(c_hat * t0_hat)
+        let mut ct0 = dsa_zeros(p.k * 256);
+        i = 0;
+        while i < p.k {
+            dsa_mul_acc_ntt(&mut ct0, i * 256, &c_hat, 0, &t0_hat, i * 256);
+            dsa_inv_ntt(&mut ct0, i * 256, &zetas);
+            i = i + 1;
+        }
+        if dsa_inf_norm_vec(&ct0, p.k) >= p.gamma2 {
+            continue;
+        }
+
+        // h = MakeHint(-ct0, w - cs2 + ct0)
+        let mut h_vec = dsa_zeros(p.k * 256);
+        let mut ones_count: Int = 0;
+        idx = 0;
+        while idx < p.k * 256 {
+            let neg_ct0 = dsa_mod_q(DSA_Q - ct0[idx]);
+            let r_plus = dsa_mod_q(r_vec[idx] + ct0[idx]);
+            let bit = dsa_make_hint(neg_ct0, r_plus, p.gamma2);
+            h_vec[idx] = bit;
+            ones_count = ones_count + bit;
+            idx = idx + 1;
+        }
+        if ones_count > p.omega {
+            continue;
+        }
+
+        // sigEncode(ctilde, z, h)
+        let mut sig_bytes: List<Byte> = List.with_capacity(variant.signature_len());
+        sig_bytes.extend_from_slice(ctilde.as_slice());
+        i = 0;
+        while i < p.l {
+            dsa_bit_pack(&mut sig_bytes, &z_vec, i * 256, p.gamma1, p.gamma1_bits);
+            i = i + 1;
+        }
+        dsa_hint_bit_pack(&mut sig_bytes, &h_vec, p.k, p.omega);
+
+        return Result.Ok(MlDsaSignature {
+            variant: variant,
+            bytes: sig_bytes,
+        });
+    }
+    Result.Err(PqError.RngFailed)
+}
+
+/// Verify `signature` against `message` under `public_key` (FIPS 204 Algorithm 3, empty context).
 public fn ml_dsa_verify(
     variant: MlDsaVariant,
     public_key: &[Byte],
     message: &[Byte],
     signature: &[Byte],
 ) -> Result<Bool, PqError> {
-    @intrinsic("verum.pq.ml_dsa_verify", variant, public_key, message, signature)
+    let empty_ctx: List<Byte> = List.new();
+    ml_dsa_verify_with_context(variant, public_key, message, empty_ctx.as_slice(), signature)
+}
+
+/// FIPS 204 Algorithm 3 verification with explicit context string.
+public fn ml_dsa_verify_with_context(
+    variant: MlDsaVariant,
+    public_key: &[Byte],
+    message: &[Byte],
+    ctx: &[Byte],
+    signature: &[Byte],
+) -> Result<Bool, PqError> {
+    if public_key.len() != variant.public_key_len() {
+        return Result.Err(PqError.InvalidKeyLength {
+            expected: variant.public_key_len(),
+            actual: public_key.len(),
+        });
+    }
+    if ctx.len() > 255 {
+        return Result.Ok(false);
+    }
+    let mut m_prime: List<Byte> = List.with_capacity(2 + ctx.len() + message.len());
+    m_prime.push(0_u8);
+    m_prime.push(ctx.len() as Byte);
+    m_prime.extend_from_slice(ctx);
+    m_prime.extend_from_slice(message);
+    ml_dsa_verify_internal(variant, public_key, m_prime.as_slice(), signature)
+}
+
+/// FIPS 204 Algorithm 8 (`ML-DSA.Verify_internal(pk, M', sigma)`).
+public fn ml_dsa_verify_internal(
+    variant: MlDsaVariant,
+    public_key: &[Byte],
+    m_prime: &[Byte],
+    signature: &[Byte],
+) -> Result<Bool, PqError> {
+    let expected_pk = variant.public_key_len();
+    if public_key.len() != expected_pk {
+        return Result.Err(PqError.InvalidKeyLength {
+            expected: expected_pk,
+            actual: public_key.len(),
+        });
+    }
+    if signature.len() != variant.signature_len() {
+        return Result.Ok(false);
+    }
+    let p = dsa_params(variant);
+    let zetas = dsa_make_zetas();
+
+    let rho = &public_key[0..32];
+    let mut t1 = dsa_zeros(p.k * 256);
+    let mut i: Int = 0;
+    while i < p.k {
+        dsa_simple_bit_unpack(&mut t1, i * 256, public_key, 32 + i * 320, 10);
+        i = i + 1;
+    }
+
+    let ctilde = &signature[0..p.ctilde_len];
+    let mut off = p.ctilde_len;
+    let z_poly_bytes = 32 * p.gamma1_bits;
+    let mut z_vec = dsa_zeros(p.l * 256);
+    i = 0;
+    while i < p.l {
+        dsa_bit_unpack(&mut z_vec, i * 256, signature, off, p.gamma1, p.gamma1_bits);
+        off = off + z_poly_bytes;
+        i = i + 1;
+    }
+    if dsa_inf_norm_vec(&z_vec, p.l) >= p.gamma1 - p.beta {
+        return Result.Ok(false);
+    }
+
+    let h_vec = match dsa_hint_bit_unpack(signature, off, p.k, p.omega) {
+        Maybe.Some(h) => h,
+        Maybe.None => return Result.Ok(false),
+    };
+
+    let a_hat = dsa_expand_a(&p, rho);
+    let tr = Shake256.xof(public_key, 64);
+    let mut mu_xof = Shake256.new();
+    mu_xof.update(tr.as_slice());
+    mu_xof.update(m_prime);
+    let mu = mu_xof.squeeze(64);
+
+    let mut c_hat = dsa_sample_in_ball(p.tau, ctilde);
+    dsa_ntt(&mut c_hat, 0, &zetas);
+
+    let mut z_hat = dsa_clone_ints(&z_vec);
+    i = 0;
+    while i < p.l { dsa_ntt(&mut z_hat, i * 256, &zetas); i = i + 1; }
+
+    // t1_shifted_hat = NTT(t1 * 2^13)
+    let mut t1_hat = dsa_zeros(p.k * 256);
+    let mut idx: Int = 0;
+    while idx < p.k * 256 {
+        t1_hat[idx] = (t1[idx] << 13) % DSA_Q;
+        idx = idx + 1;
+    }
+    i = 0;
+    while i < p.k { dsa_ntt(&mut t1_hat, i * 256, &zetas); i = i + 1; }
+
+    // w'_approx = InvNTT(A_hat * z_hat - c_hat * t1_hat)
+    let mut w_approx = dsa_zeros(p.k * 256);
+    let mut ct1 = dsa_zeros(256);
+    i = 0;
+    while i < p.k {
+        let mut j: Int = 0;
+        while j < p.l {
+            dsa_mul_acc_ntt(
+                &mut w_approx, i * 256,
+                &a_hat, (i * p.l + j) * 256,
+                &z_hat, j * 256,
+            );
+            j = j + 1;
+        }
+        let mut q: Int = 0;
+        while q < 256 { ct1[q] = 0; q = q + 1; }
+        dsa_mul_acc_ntt(&mut ct1, 0, &c_hat, 0, &t1_hat, i * 256);
+        dsa_poly_sub(&mut w_approx, i * 256, &ct1, 0);
+        dsa_inv_ntt(&mut w_approx, i * 256, &zetas);
+        i = i + 1;
+    }
+
+    let mut w1_prime = dsa_zeros(p.k * 256);
+    idx = 0;
+    while idx < p.k * 256 {
+        w1_prime[idx] = dsa_use_hint(h_vec[idx], w_approx[idx], p.gamma2);
+        idx = idx + 1;
+    }
+    let mut w1_bytes: List<Byte> = List.with_capacity(p.k * 32 * p.w1_bits);
+    i = 0;
+    while i < p.k {
+        dsa_simple_bit_pack(&mut w1_bytes, &w1_prime, i * 256, p.w1_bits);
+        i = i + 1;
+    }
+
+    let mut c_xof = Shake256.new();
+    c_xof.update(mu.as_slice());
+    c_xof.update(w1_bytes.as_slice());
+    let ctilde_prime = c_xof.squeeze(p.ctilde_len);
+
+    Result.Ok(dsa_ct_eq(ctilde, ctilde_prime.as_slice()))
+}
+
+// =============================================================================
+// Internal FIPS 204 parameters, NTT, sampling, rounding & packing
+// =============================================================================
+
+type MlDsaParams is {
+    k: Int,
+    l: Int,
+    eta: Int,
+    tau: Int,
+    beta: Int,
+    gamma1: Int,
+    gamma2: Int,
+    omega: Int,
+    ctilde_len: Int,
+    eta_bits: Int,
+    gamma1_bits: Int,
+    w1_bits: Int,
+};
+
+type MlDsaSplit is {
+    hi: Int,
+    lo: Int,
+};
+
+fn dsa_params(variant: MlDsaVariant) -> MlDsaParams {
+    match variant {
+        MlDsaVariant.MlDsa44 => MlDsaParams {
+            k: 4, l: 4, eta: 2, tau: 39, beta: 78,
+            gamma1: 131072, gamma2: 95232, omega: 80,
+            ctilde_len: 32, eta_bits: 3, gamma1_bits: 18, w1_bits: 6,
+        },
+        MlDsaVariant.MlDsa65 => MlDsaParams {
+            k: 6, l: 5, eta: 4, tau: 49, beta: 196,
+            gamma1: 524288, gamma2: 261888, omega: 55,
+            ctilde_len: 48, eta_bits: 4, gamma1_bits: 20, w1_bits: 4,
+        },
+        MlDsaVariant.MlDsa87 => MlDsaParams {
+            k: 8, l: 7, eta: 2, tau: 60, beta: 120,
+            gamma1: 524288, gamma2: 261888, omega: 75,
+            ctilde_len: 64, eta_bits: 3, gamma1_bits: 20, w1_bits: 4,
+        },
+    }
+}
+
+@inline
+fn dsa_mod_q(x: Int) -> Int {
+    let r = x % DSA_Q;
+    if r < 0 { r + DSA_Q } else { r }
+}
+
+@inline
+fn dsa_center(x: Int) -> Int {
+    if x > DSA_Q_HALF { x - DSA_Q } else { x }
+}
+
+fn dsa_ct_eq(a: &[Byte], b: &[Byte]) -> Bool {
+    if a.len() != b.len() { return false; }
+    let mut diff: Int = 0;
+    let mut i: Int = 0;
+    while i < a.len() {
+        diff = diff | ((a[i] ^ b[i]) as Int);
+        i = i + 1;
+    }
+    diff == 0
+}
+
+fn dsa_zeros(n: Int) -> List<Int> {
+    let mut out: List<Int> = List.with_capacity(n);
+    let mut i: Int = 0;
+    while i < n { out.push(0); i = i + 1; }
+    out
+}
+
+fn dsa_clone_ints(src: &List<Int>) -> List<Int> {
+    let mut out: List<Int> = List.with_capacity(src.len());
+    let mut i: Int = 0;
+    while i < src.len() { out.push(src[i]); i = i + 1; }
+    out
+}
+
+fn dsa_pow_mod(base: Int, exp: Int, modulus: Int) -> Int {
+    let mut res: Int = 1;
+    let mut b = base % modulus;
+    let mut e = exp;
+    while e > 0 {
+        if (e & 1) != 0 { res = (res * b) % modulus; }
+        b = (b * b) % modulus;
+        e = e >> 1;
+    }
+    res
+}
+
+fn dsa_bitrev8(x: Int) -> Int {
+    let mut r: Int = 0;
+    let mut i: Int = 0;
+    while i < 8 {
+        r = (r << 1) | ((x >> i) & 1);
+        i = i + 1;
+    }
+    r
+}
+
+fn dsa_make_zetas() -> List<Int> {
+    let mut zetas: List<Int> = List.with_capacity(256);
+    let mut i: Int = 0;
+    while i < 256 {
+        zetas.push(dsa_pow_mod(DSA_ROOT, dsa_bitrev8(i), DSA_Q));
+        i = i + 1;
+    }
+    zetas
+}
+
+/// FIPS 204 Algorithm 41: Forward NTT.
+fn dsa_ntt(poly: &mut List<Int>, off: Int, zetas: &List<Int>) {
+    let mut m: Int = 0;
+    let mut len: Int = 128;
+    while len >= 1 {
+        let mut start: Int = 0;
+        while start < 256 {
+            m = m + 1;
+            let zeta = zetas[m];
+            let mut j = start;
+            let end = start + len;
+            while j < end {
+                let t = (zeta * poly[off + j + len]) % DSA_Q;
+                let a = poly[off + j];
+                let mut sub = a - t;
+                if sub < 0 { sub = sub + DSA_Q; }
+                let mut add = a + t;
+                if add >= DSA_Q { add = add - DSA_Q; }
+                poly[off + j + len] = sub;
+                poly[off + j] = add;
+                j = j + 1;
+            }
+            start = start + 2 * len;
+        }
+        len = len >> 1;
+    }
+}
+
+/// FIPS 204 Algorithm 42: Inverse NTT.
+fn dsa_inv_ntt(poly: &mut List<Int>, off: Int, zetas: &List<Int>) {
+    let mut m: Int = 256;
+    let mut len: Int = 1;
+    while len < 256 {
+        let mut start: Int = 0;
+        while start < 256 {
+            m = m - 1;
+            let zeta = DSA_Q - zetas[m];
+            let mut j = start;
+            let end = start + len;
+            while j < end {
+                let t = poly[off + j];
+                let u = poly[off + j + len];
+                let mut add = t + u;
+                if add >= DSA_Q { add = add - DSA_Q; }
+                let mut diff = t - u;
+                if diff < 0 { diff = diff + DSA_Q; }
+                poly[off + j] = add;
+                poly[off + j + len] = (zeta * diff) % DSA_Q;
+                j = j + 1;
+            }
+            start = start + 2 * len;
+        }
+        len = len << 1;
+    }
+    let mut i: Int = 0;
+    while i < 256 {
+        poly[off + i] = (poly[off + i] * DSA_INV256) % DSA_Q;
+        i = i + 1;
+    }
+}
+
+fn dsa_mul_acc_ntt(
+    dst: &mut List<Int>,
+    doff: Int,
+    a: &List<Int>,
+    aoff: Int,
+    b: &List<Int>,
+    boff: Int,
+) {
+    let mut i: Int = 0;
+    while i < 256 {
+        let prod = (a[aoff + i] * b[boff + i]) % DSA_Q;
+        let mut sum = dst[doff + i] + prod;
+        if sum >= DSA_Q { sum = sum - DSA_Q; }
+        dst[doff + i] = sum;
+        i = i + 1;
+    }
+}
+
+fn dsa_poly_add(dst: &mut List<Int>, doff: Int, src: &List<Int>, soff: Int) {
+    let mut i: Int = 0;
+    while i < 256 {
+        let mut s = dst[doff + i] + src[soff + i];
+        if s >= DSA_Q { s = s - DSA_Q; }
+        dst[doff + i] = s;
+        i = i + 1;
+    }
+}
+
+fn dsa_poly_sub(dst: &mut List<Int>, doff: Int, src: &List<Int>, soff: Int) {
+    let mut i: Int = 0;
+    while i < 256 {
+        let mut s = dst[doff + i] - src[soff + i];
+        if s < 0 { s = s + DSA_Q; }
+        dst[doff + i] = s;
+        i = i + 1;
+    }
+}
+
+fn dsa_inf_norm_vec(v: &List<Int>, count_polys: Int) -> Int {
+    let total = count_polys * 256;
+    let mut best: Int = 0;
+    let mut i: Int = 0;
+    while i < total {
+        let c = dsa_center(v[i]);
+        let a = if c < 0 { -c } else { c };
+        if a > best { best = a; }
+        i = i + 1;
+    }
+    best
+}
+
+// =============================================================================
+// ExpandA, ExpandS, ExpandMask, SampleInBall (FIPS 204 Algorithms 29–34)
+// =============================================================================
+
+fn dsa_expand_a(p: &MlDsaParams, rho: &[Byte]) -> List<Int> {
+    let mut mat = dsa_zeros(p.k * p.l * 256);
+    let mut r: Int = 0;
+    while r < p.k {
+        let mut s: Int = 0;
+        while s < p.l {
+            let mut xof = Shake128.new();
+            xof.update(rho);
+            xof.update_byte(s as Byte);
+            xof.update_byte(r as Byte);
+            let base = (r * p.l + s) * 256;
+            let mut j: Int = 0;
+            while j < 256 {
+                let b0 = xof.squeeze_byte() as Int;
+                let b1 = xof.squeeze_byte() as Int;
+                let b2 = (xof.squeeze_byte() as Int) & 0x7F;
+                let val = b0 | (b1 << 8) | (b2 << 16);
+                if val < DSA_Q {
+                    mat[base + j] = val;
+                    j = j + 1;
+                }
+            }
+            s = s + 1;
+        }
+        r = r + 1;
+    }
+    mat
+}
+
+fn dsa_rej_bounded_poly(dst: &mut List<Int>, doff: Int, eta: Int, rho_prime: &[Byte], idx: Int) {
+    let mut xof = Shake256.new();
+    xof.update(rho_prime);
+    xof.update_byte((idx & 0xFF) as Byte);
+    xof.update_byte(((idx >> 8) & 0xFF) as Byte);
+    let mut j: Int = 0;
+    while j < 256 {
+        let z = xof.squeeze_byte() as Int;
+        let z0 = z & 0x0F;
+        let z1 = z >> 4;
+        if eta == 2 {
+            if z0 < 15 {
+                dst[doff + j] = dsa_mod_q(2 - (z0 % 5));
+                j = j + 1;
+            }
+            if z1 < 15 && j < 256 {
+                dst[doff + j] = dsa_mod_q(2 - (z1 % 5));
+                j = j + 1;
+            }
+        } else {
+            if z0 < 9 {
+                dst[doff + j] = dsa_mod_q(4 - z0);
+                j = j + 1;
+            }
+            if z1 < 9 && j < 256 {
+                dst[doff + j] = dsa_mod_q(4 - z1);
+                j = j + 1;
+            }
+        }
+    }
+}
+
+fn dsa_expand_s(p: &MlDsaParams, rho_prime: &[Byte]) -> (List<Int>, List<Int>) {
+    let mut s1 = dsa_zeros(p.l * 256);
+    let mut s2 = dsa_zeros(p.k * 256);
+    let mut r: Int = 0;
+    while r < p.l {
+        dsa_rej_bounded_poly(&mut s1, r * 256, p.eta, rho_prime, r);
+        r = r + 1;
+    }
+    r = 0;
+    while r < p.k {
+        dsa_rej_bounded_poly(&mut s2, r * 256, p.eta, rho_prime, p.l + r);
+        r = r + 1;
+    }
+    (s1, s2)
+}
+
+fn dsa_expand_mask(p: &MlDsaParams, rho_pp: &[Byte], kappa: Int) -> List<Int> {
+    let mut y = dsa_zeros(p.l * 256);
+    let poly_bytes = 32 * p.gamma1_bits;
+    let mut r: Int = 0;
+    while r < p.l {
+        let idx = kappa + r;
+        let mut xof = Shake256.new();
+        xof.update(rho_pp);
+        xof.update_byte((idx & 0xFF) as Byte);
+        xof.update_byte(((idx >> 8) & 0xFF) as Byte);
+        let buf = xof.squeeze(poly_bytes);
+        dsa_bit_unpack(&mut y, r * 256, buf.as_slice(), 0, p.gamma1, p.gamma1_bits);
+        r = r + 1;
+    }
+    y
+}
+
+/// FIPS 204 Algorithm 29: SampleInBall.
+fn dsa_sample_in_ball(tau: Int, ctilde: &[Byte]) -> List<Int> {
+    let mut c = dsa_zeros(256);
+    let mut xof = Shake256.new();
+    xof.update(ctilde);
+    let mut signs: UInt64 = 0_u64;
+    let mut b_idx: Int = 0;
+    while b_idx < 8 {
+        let b = xof.squeeze_byte() as UInt64;
+        signs = signs | (b << ((b_idx * 8) as UInt64));
+        b_idx = b_idx + 1;
+    }
+    let mut i: Int = 256 - tau;
+    while i < 256 {
+        let mut j: Int = xof.squeeze_byte() as Int;
+        while j > i {
+            j = xof.squeeze_byte() as Int;
+        }
+        c[i] = c[j];
+        let sign_bit = (signs & 1_u64) != 0_u64;
+        signs = signs >> 1_u64;
+        c[j] = if sign_bit { DSA_Q - 1 } else { 1 };
+        i = i + 1;
+    }
+    c
+}
+
+// =============================================================================
+// Rounding & hints (FIPS 204 Algorithms 35–40)
+// =============================================================================
+
+fn dsa_power2round(r: Int) -> MlDsaSplit {
+    let rem = r & 8191;
+    let r0 = if rem > 4096 { rem - 8192 } else { rem };
+    let r1 = (r - r0) >> 13;
+    MlDsaSplit { hi: r1, lo: r0 }
+}
+
+fn dsa_decompose(r: Int, gamma2: Int) -> MlDsaSplit {
+    let two_g2 = 2 * gamma2;
+    let rem = r % two_g2;
+    let r0 = if rem > gamma2 { rem - two_g2 } else { rem };
+    if r - r0 == DSA_Q - 1 {
+        MlDsaSplit { hi: 0, lo: r0 - 1 }
+    } else {
+        MlDsaSplit { hi: (r - r0) / two_g2, lo: r0 }
+    }
+}
+
+fn dsa_make_hint(z: Int, r: Int, gamma2: Int) -> Int {
+    let r1 = dsa_decompose(r, gamma2).hi;
+    let v1 = dsa_decompose(dsa_mod_q(r + z), gamma2).hi;
+    if r1 != v1 { 1 } else { 0 }
+}
+
+fn dsa_use_hint(h: Int, r: Int, gamma2: Int) -> Int {
+    let sp = dsa_decompose(r, gamma2);
+    if h == 0 {
+        return sp.hi;
+    }
+    let m = (DSA_Q - 1) / (2 * gamma2);
+    if sp.lo > 0 {
+        (sp.hi + 1) % m
+    } else {
+        (sp.hi - 1 + m) % m
+    }
+}
+
+// =============================================================================
+// Bit packing & strict hint encoding (FIPS 204 Algorithms 16–21)
+// =============================================================================
+
+fn dsa_simple_bit_pack(dst: &mut List<Byte>, poly: &List<Int>, off: Int, bits: Int) {
+    let mut acc: Int = 0;
+    let mut nbits: Int = 0;
+    let mut i: Int = 0;
+    while i < 256 {
+        acc = acc | (poly[off + i] << nbits);
+        nbits = nbits + bits;
+        while nbits >= 8 {
+            dst.push((acc & 0xFF) as Byte);
+            acc = acc >> 8;
+            nbits = nbits - 8;
+        }
+        i = i + 1;
+    }
+}
+
+fn dsa_simple_bit_unpack(dst: &mut List<Int>, doff: Int, src: &[Byte], soff: Int, bits: Int) {
+    let mask = (1 << bits) - 1;
+    let mut acc: Int = 0;
+    let mut nbits: Int = 0;
+    let mut pos = soff;
+    let mut i: Int = 0;
+    while i < 256 {
+        while nbits < bits {
+            acc = acc | ((src[pos] as Int) << nbits);
+            pos = pos + 1;
+            nbits = nbits + 8;
+        }
+        dst[doff + i] = acc & mask;
+        acc = acc >> bits;
+        nbits = nbits - bits;
+        i = i + 1;
+    }
+}
+
+/// Encode signed polynomial coefficients (stored mod Q in `poly`) via `b_bound - centered(coeff)`.
+fn dsa_bit_pack(dst: &mut List<Byte>, poly: &List<Int>, off: Int, b_bound: Int, bits: Int) {
+    let mut acc: Int = 0;
+    let mut nbits: Int = 0;
+    let mut i: Int = 0;
+    while i < 256 {
+        let centered = dsa_center(poly[off + i]);
+        let enc = b_bound - centered;
+        acc = acc | (enc << nbits);
+        nbits = nbits + bits;
+        while nbits >= 8 {
+            dst.push((acc & 0xFF) as Byte);
+            acc = acc >> 8;
+            nbits = nbits - 8;
+        }
+        i = i + 1;
+    }
+}
+
+/// Decode `b_bound - enc` back into canonical `[0, Q)` representation.
+fn dsa_bit_unpack(
+    dst: &mut List<Int>,
+    doff: Int,
+    src: &[Byte],
+    soff: Int,
+    b_bound: Int,
+    bits: Int,
+) {
+    let mask = (1 << bits) - 1;
+    let mut acc: Int = 0;
+    let mut nbits: Int = 0;
+    let mut pos = soff;
+    let mut i: Int = 0;
+    while i < 256 {
+        while nbits < bits {
+            acc = acc | ((src[pos] as Int) << nbits);
+            pos = pos + 1;
+            nbits = nbits + 8;
+        }
+        let enc = acc & mask;
+        acc = acc >> bits;
+        nbits = nbits - bits;
+        dst[doff + i] = dsa_mod_q(b_bound - enc);
+        i = i + 1;
+    }
+}
+
+fn dsa_hint_bit_pack(dst: &mut List<Byte>, h_vec: &List<Int>, k: Int, omega: Int) {
+    let mut y: List<Byte> = List.with_capacity(omega + k);
+    let mut z: Int = 0;
+    while z < omega + k { y.push(0_u8); z = z + 1; }
+    let mut index: Int = 0;
+    let mut i: Int = 0;
+    while i < k {
+        let mut j: Int = 0;
+        while j < 256 {
+            if h_vec[i * 256 + j] != 0 {
+                y[index] = j as Byte;
+                index = index + 1;
+            }
+            j = j + 1;
+        }
+        y[omega + i] = index as Byte;
+        i = i + 1;
+    }
+    dst.extend_from_slice(y.as_slice());
+}
+
+/// Strict FIPS 204 Algorithm 21 (`HintBitUnpack`) — rejects any malformed encoding.
+fn dsa_hint_bit_unpack(src: &[Byte], soff: Int, k: Int, omega: Int) -> Maybe<List<Int>> {
+    if soff + omega + k > src.len() {
+        return Maybe.None;
+    }
+    let mut h = dsa_zeros(k * 256);
+    let mut index: Int = 0;
+    let mut i: Int = 0;
+    while i < k {
+        let limit = src[soff + omega + i] as Int;
+        if limit < index || limit > omega {
+            return Maybe.None;
+        }
+        let first = index;
+        while index < limit {
+            let pos = src[soff + index] as Int;
+            if index > first && pos <= (src[soff + index - 1] as Int) {
+                return Maybe.None;
+            }
+            h[i * 256 + pos] = 1;
+            index = index + 1;
+        }
+        i = i + 1;
+    }
+    while index < omega {
+        if src[soff + index] != 0_u8 {
+            return Maybe.None;
+        }
+        index = index + 1;
+    }
+    Maybe.Some(h)
 }

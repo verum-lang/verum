@@ -106,15 +106,6 @@ verum.k8s.watch_next
 verum.k8s.watch_poll
 verum.mlir.emit
 verum.mlir.emit_typed
-verum.pq.ml_dsa_keygen
-verum.pq.ml_dsa_sign
-verum.pq.ml_dsa_verify
-verum.pq.ml_kem_decapsulate
-verum.pq.ml_kem_encapsulate
-verum.pq.ml_kem_keygen
-verum.pq.slh_dsa_keygen
-verum.pq.slh_dsa_sign
-verum.pq.slh_dsa_verify
 verum.quic.accept
 verum.quic.close
 verum.quic.connect

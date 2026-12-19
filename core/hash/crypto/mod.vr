@@ -35,3 +35,4 @@ public module sha256;
 public module sha384;
 public module sha512;
 public module blake3;
+public module sha3;

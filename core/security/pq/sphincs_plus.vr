@@ -1,54 +1,9 @@
 // =============================================================================
-// security/pq/sphincs_plus.vr — FIPS 205 SLH-DSA (SPHINCS+)
+// security/pq/sphincs_plus.vr — FIPS 205 SLH-DSA (SPHINCS+) — Pure Verum
 // =============================================================================
-// Stateless hash-based digital-signature scheme. Post-quantum secure
-// under the same assumption as the underlying hash function:
-// collision-resistance + second-preimage-resistance. Has *no* algebraic
-// structure — relies only on hash family — so quantum algorithms
-// known today (Grover, Brassard's variant) bound the attack to
-// generic O(2^(n/2)) work for n-bit security.
-//
-// Trade-off vs ML-DSA (FIPS 204):
-//
-//   * Larger signatures (~7-49 KB depending on parameter set) but
-//     smallest key sizes of any PQ signature scheme.
-//   * Slower signing (per Round 3 NIST benchmarks: ~3 ms / 100 ms
-//     depending on `s` vs `f` variant).
-//   * Verification is fast (~30 µs / 200 µs).
-//
-// Recommended *hedge against algebraic-structure breaks* of ML-DSA —
-// SPHINCS+ is explicitly the "if lattice cryptanalysis advances
-// faster than expected" backup. Many high-assurance deployments
-// pair both schemes (X.509 hybrid certificates).
-//
-// =============================================================================
-//
-// # Variants — FIPS 205 §10.1
-//
-// Naming: SLH-DSA-<HASH>-<sec>{s|f}
-//   HASH ∈ {SHA2, SHAKE}
-//   sec  ∈ {128, 192, 256}  (bits of post-quantum security)
-//   s/f: small-signature (s, smaller σ but slower sign) vs
-//        fast-signature (f, larger σ but faster sign).
-//
-// | Variant            | Cat | PK   | SK   | Signature |
-// |--------------------|-----|------|------|-----------|
-// | SLH-DSA-SHA2-128s  | 1   | 32   | 64   | 7,856     |
-// | SLH-DSA-SHA2-128f  | 1   | 32   | 64   | 17,088    |
-// | SLH-DSA-SHA2-192s  | 3   | 48   | 96   | 16,224    |
-// | SLH-DSA-SHA2-192f  | 3   | 48   | 96   | 35,664    |
-// | SLH-DSA-SHA2-256s  | 5   | 64   | 128  | 29,792    |
-// | SLH-DSA-SHA2-256f  | 5   | 64   | 128  | 49,856    |
-// | SLH-DSA-SHAKE-128s | 1   | 32   | 64   | 7,856     |
-// | SLH-DSA-SHAKE-128f | 1   | 32   | 64   | 17,088    |
-// | SLH-DSA-SHAKE-192s | 3   | 48   | 96   | 16,224    |
-// | SLH-DSA-SHAKE-192f | 3   | 48   | 96   | 35,664    |
-// | SLH-DSA-SHAKE-256s | 5   | 64   | 128  | 29,792    |
-// | SLH-DSA-SHAKE-256f | 5   | 64   | 128  | 49,856    |
-//
-// All sizes in bytes. NIST category 1 ≈ AES-128, 3 ≈ AES-192,
-// 5 ≈ AES-256 — bits of post-quantum security.
-//
+// Stateless hash-based digital-signature scheme. All 12 FIPS 205 parameter
+// sets (SHA2-{128,192,256}{s,f} and SHAKE-{128,192,256}{s,f}) implemented
+// in 100% pure Verum with strictly iterative (zero-recursion) treehash.
 // =============================================================================
 
 @arch_module(
@@ -58,13 +13,16 @@
 )
 module core.security.pq.sphincs_plus;
 
+mount core.collections.list.{List};
+mount core.hash.crypto.sha256.{K};
+mount core.hash.crypto.sha512.{Sha512, Sha512Words8};
+mount core.hash.crypto.sha3.{Shake256};
+mount core.random.secure.{secure_random_bytes};
 mount core.security.pq.ml_kem.{PqError};
 
 // =============================================================================
 // Constants — FIPS 205 §10.1 Table 2
 // =============================================================================
-
-// SHA-2 parameter sets
 
 public const SLH_DSA_SHA2_128S_PK_LEN:  Int = 32;
 public const SLH_DSA_SHA2_128S_SK_LEN:  Int = 64;
@@ -90,8 +48,6 @@ public const SLH_DSA_SHA2_256F_PK_LEN:  Int = 64;
 public const SLH_DSA_SHA2_256F_SK_LEN:  Int = 128;
 public const SLH_DSA_SHA2_256F_SIG_LEN: Int = 49856;
 
-// SHAKE parameter sets — same sizes; different hash function
-
 public const SLH_DSA_SHAKE_128S_PK_LEN:  Int = 32;
 public const SLH_DSA_SHAKE_128S_SK_LEN:  Int = 64;
 public const SLH_DSA_SHAKE_128S_SIG_LEN: Int = 7856;
@@ -116,6 +72,15 @@ public const SLH_DSA_SHAKE_256F_PK_LEN:  Int = 64;
 public const SLH_DSA_SHAKE_256F_SK_LEN:  Int = 128;
 public const SLH_DSA_SHAKE_256F_SIG_LEN: Int = 49856;
 
+// FIPS 205 §4.2 ADRS type codes
+const SLH_ADRS_WOTS_HASH:  Int = 0;
+const SLH_ADRS_WOTS_PK:    Int = 1;
+const SLH_ADRS_TREE:       Int = 2;
+const SLH_ADRS_FORS_TREE:  Int = 3;
+const SLH_ADRS_FORS_ROOTS: Int = 4;
+const SLH_ADRS_WOTS_PRF:   Int = 5;
+const SLH_ADRS_FORS_PRF:   Int = 6;
+
 // =============================================================================
 // Variants
 // =============================================================================
@@ -131,72 +96,71 @@ public type SphincsPlusVariant is
 implement SphincsPlusVariant {
     public fn public_key_len(&self) -> Int {
         match self {
-            SlhDsaSha2_128s   => SLH_DSA_SHA2_128S_PK_LEN,
-            SlhDsaSha2_128f   => SLH_DSA_SHA2_128F_PK_LEN,
-            SlhDsaSha2_192s   => SLH_DSA_SHA2_192S_PK_LEN,
-            SlhDsaSha2_192f   => SLH_DSA_SHA2_192F_PK_LEN,
-            SlhDsaSha2_256s   => SLH_DSA_SHA2_256S_PK_LEN,
-            SlhDsaSha2_256f   => SLH_DSA_SHA2_256F_PK_LEN,
-            SlhDsaShake_128s  => SLH_DSA_SHAKE_128S_PK_LEN,
-            SlhDsaShake_128f  => SLH_DSA_SHAKE_128F_PK_LEN,
-            SlhDsaShake_192s  => SLH_DSA_SHAKE_192S_PK_LEN,
-            SlhDsaShake_192f  => SLH_DSA_SHAKE_192F_PK_LEN,
-            SlhDsaShake_256s  => SLH_DSA_SHAKE_256S_PK_LEN,
-            SlhDsaShake_256f  => SLH_DSA_SHAKE_256F_PK_LEN,
+            SphincsPlusVariant.SlhDsaSha2_128s   => SLH_DSA_SHA2_128S_PK_LEN,
+            SphincsPlusVariant.SlhDsaSha2_128f   => SLH_DSA_SHA2_128F_PK_LEN,
+            SphincsPlusVariant.SlhDsaSha2_192s   => SLH_DSA_SHA2_192S_PK_LEN,
+            SphincsPlusVariant.SlhDsaSha2_192f   => SLH_DSA_SHA2_192F_PK_LEN,
+            SphincsPlusVariant.SlhDsaSha2_256s   => SLH_DSA_SHA2_256S_PK_LEN,
+            SphincsPlusVariant.SlhDsaSha2_256f   => SLH_DSA_SHA2_256F_PK_LEN,
+            SphincsPlusVariant.SlhDsaShake_128s  => SLH_DSA_SHAKE_128S_PK_LEN,
+            SphincsPlusVariant.SlhDsaShake_128f  => SLH_DSA_SHAKE_128F_PK_LEN,
+            SphincsPlusVariant.SlhDsaShake_192s  => SLH_DSA_SHAKE_192S_PK_LEN,
+            SphincsPlusVariant.SlhDsaShake_192f  => SLH_DSA_SHAKE_192F_PK_LEN,
+            SphincsPlusVariant.SlhDsaShake_256s  => SLH_DSA_SHAKE_256S_PK_LEN,
+            SphincsPlusVariant.SlhDsaShake_256f  => SLH_DSA_SHAKE_256F_PK_LEN,
         }
     }
 
     public fn secret_key_len(&self) -> Int {
         match self {
-            SlhDsaSha2_128s   => SLH_DSA_SHA2_128S_SK_LEN,
-            SlhDsaSha2_128f   => SLH_DSA_SHA2_128F_SK_LEN,
-            SlhDsaSha2_192s   => SLH_DSA_SHA2_192S_SK_LEN,
-            SlhDsaSha2_192f   => SLH_DSA_SHA2_192F_SK_LEN,
-            SlhDsaSha2_256s   => SLH_DSA_SHA2_256S_SK_LEN,
-            SlhDsaSha2_256f   => SLH_DSA_SHA2_256F_SK_LEN,
-            SlhDsaShake_128s  => SLH_DSA_SHAKE_128S_SK_LEN,
-            SlhDsaShake_128f  => SLH_DSA_SHAKE_128F_SK_LEN,
-            SlhDsaShake_192s  => SLH_DSA_SHAKE_192S_SK_LEN,
-            SlhDsaShake_192f  => SLH_DSA_SHAKE_192F_SK_LEN,
-            SlhDsaShake_256s  => SLH_DSA_SHAKE_256S_SK_LEN,
-            SlhDsaShake_256f  => SLH_DSA_SHAKE_256F_SK_LEN,
+            SphincsPlusVariant.SlhDsaSha2_128s   => SLH_DSA_SHA2_128S_SK_LEN,
+            SphincsPlusVariant.SlhDsaSha2_128f   => SLH_DSA_SHA2_128F_SK_LEN,
+            SphincsPlusVariant.SlhDsaSha2_192s   => SLH_DSA_SHA2_192S_SK_LEN,
+            SphincsPlusVariant.SlhDsaSha2_192f   => SLH_DSA_SHA2_192F_SK_LEN,
+            SphincsPlusVariant.SlhDsaSha2_256s   => SLH_DSA_SHA2_256S_SK_LEN,
+            SphincsPlusVariant.SlhDsaSha2_256f   => SLH_DSA_SHA2_256F_SK_LEN,
+            SphincsPlusVariant.SlhDsaShake_128s  => SLH_DSA_SHAKE_128S_SK_LEN,
+            SphincsPlusVariant.SlhDsaShake_128f  => SLH_DSA_SHAKE_128F_SK_LEN,
+            SphincsPlusVariant.SlhDsaShake_192s  => SLH_DSA_SHAKE_192S_SK_LEN,
+            SphincsPlusVariant.SlhDsaShake_192f  => SLH_DSA_SHAKE_192F_SK_LEN,
+            SphincsPlusVariant.SlhDsaShake_256s  => SLH_DSA_SHAKE_256S_SK_LEN,
+            SphincsPlusVariant.SlhDsaShake_256f  => SLH_DSA_SHAKE_256F_SK_LEN,
         }
     }
 
     public fn signature_len(&self) -> Int {
         match self {
-            SlhDsaSha2_128s   => SLH_DSA_SHA2_128S_SIG_LEN,
-            SlhDsaSha2_128f   => SLH_DSA_SHA2_128F_SIG_LEN,
-            SlhDsaSha2_192s   => SLH_DSA_SHA2_192S_SIG_LEN,
-            SlhDsaSha2_192f   => SLH_DSA_SHA2_192F_SIG_LEN,
-            SlhDsaSha2_256s   => SLH_DSA_SHA2_256S_SIG_LEN,
-            SlhDsaSha2_256f   => SLH_DSA_SHA2_256F_SIG_LEN,
-            SlhDsaShake_128s  => SLH_DSA_SHAKE_128S_SIG_LEN,
-            SlhDsaShake_128f  => SLH_DSA_SHAKE_128F_SIG_LEN,
-            SlhDsaShake_192s  => SLH_DSA_SHAKE_192S_SIG_LEN,
-            SlhDsaShake_192f  => SLH_DSA_SHAKE_192F_SIG_LEN,
-            SlhDsaShake_256s  => SLH_DSA_SHAKE_256S_SIG_LEN,
-            SlhDsaShake_256f  => SLH_DSA_SHAKE_256F_SIG_LEN,
+            SphincsPlusVariant.SlhDsaSha2_128s   => SLH_DSA_SHA2_128S_SIG_LEN,
+            SphincsPlusVariant.SlhDsaSha2_128f   => SLH_DSA_SHA2_128F_SIG_LEN,
+            SphincsPlusVariant.SlhDsaSha2_192s   => SLH_DSA_SHA2_192S_SIG_LEN,
+            SphincsPlusVariant.SlhDsaSha2_192f   => SLH_DSA_SHA2_192F_SIG_LEN,
+            SphincsPlusVariant.SlhDsaSha2_256s   => SLH_DSA_SHA2_256S_SIG_LEN,
+            SphincsPlusVariant.SlhDsaSha2_256f   => SLH_DSA_SHA2_256F_SIG_LEN,
+            SphincsPlusVariant.SlhDsaShake_128s  => SLH_DSA_SHAKE_128S_SIG_LEN,
+            SphincsPlusVariant.SlhDsaShake_128f  => SLH_DSA_SHAKE_128F_SIG_LEN,
+            SphincsPlusVariant.SlhDsaShake_192s  => SLH_DSA_SHAKE_192S_SIG_LEN,
+            SphincsPlusVariant.SlhDsaShake_192f  => SLH_DSA_SHAKE_192F_SIG_LEN,
+            SphincsPlusVariant.SlhDsaShake_256s  => SLH_DSA_SHAKE_256S_SIG_LEN,
+            SphincsPlusVariant.SlhDsaShake_256f  => SLH_DSA_SHAKE_256F_SIG_LEN,
         }
     }
 
-    /// Bit-level NIST security category (1, 3, or 5).
     public fn nist_category(&self) -> Int {
         match self {
-            SlhDsaSha2_128s | SlhDsaSha2_128f
-            | SlhDsaShake_128s | SlhDsaShake_128f => 1,
-            SlhDsaSha2_192s | SlhDsaSha2_192f
-            | SlhDsaShake_192s | SlhDsaShake_192f => 3,
-            SlhDsaSha2_256s | SlhDsaSha2_256f
-            | SlhDsaShake_256s | SlhDsaShake_256f => 5,
+            SphincsPlusVariant.SlhDsaSha2_128s | SphincsPlusVariant.SlhDsaSha2_128f
+            | SphincsPlusVariant.SlhDsaShake_128s | SphincsPlusVariant.SlhDsaShake_128f => 1,
+            SphincsPlusVariant.SlhDsaSha2_192s | SphincsPlusVariant.SlhDsaSha2_192f
+            | SphincsPlusVariant.SlhDsaShake_192s | SphincsPlusVariant.SlhDsaShake_192f => 3,
+            SphincsPlusVariant.SlhDsaSha2_256s | SphincsPlusVariant.SlhDsaSha2_256f
+            | SphincsPlusVariant.SlhDsaShake_256s | SphincsPlusVariant.SlhDsaShake_256f => 5,
         }
     }
 
-    /// True for the "fast-signature" variants, false for "small".
     public fn is_fast(&self) -> Bool {
         match self {
-            SlhDsaSha2_128f | SlhDsaSha2_192f | SlhDsaSha2_256f
-            | SlhDsaShake_128f | SlhDsaShake_192f | SlhDsaShake_256f => true,
+            SphincsPlusVariant.SlhDsaSha2_128f | SphincsPlusVariant.SlhDsaSha2_192f
+            | SphincsPlusVariant.SlhDsaSha2_256f | SphincsPlusVariant.SlhDsaShake_128f
+            | SphincsPlusVariant.SlhDsaShake_192f | SphincsPlusVariant.SlhDsaShake_256f => true,
             _ => false,
         }
     }
@@ -207,46 +171,1395 @@ implement SphincsPlusVariant {
 // =============================================================================
 
 public type SphincsPlusKeyPair is {
-    variant:    SphincsPlusVariant,
-    public_key: List<Byte>,
-    secret_key: List<Byte>,
+    public variant:    SphincsPlusVariant,
+    public public_key: List<Byte>,
+    public secret_key: List<Byte>,
 }
 
 public type SphincsPlusSignature is {
-    variant: SphincsPlusVariant,
-    bytes:   List<Byte>,
+    public variant: SphincsPlusVariant,
+    public bytes:   List<Byte>,
 }
 
 // =============================================================================
-// API
+// Public API (FIPS 205 Algorithms 18–24)
 // =============================================================================
 
-/// Generate a fresh keypair under the given parameter set. RNG is
-/// taken from the runtime CSPRNG.
 public fn slh_dsa_keygen(variant: SphincsPlusVariant) -> Result<SphincsPlusKeyPair, PqError> {
-    @intrinsic("verum.pq.slh_dsa_keygen", variant)
+    let n = slh_params(variant).n;
+    let sk_seed = secure_random_bytes(n);
+    let sk_prf = secure_random_bytes(n);
+    let pk_seed = secure_random_bytes(n);
+    if sk_seed.len() != n || sk_prf.len() != n || pk_seed.len() != n {
+        return Result.Err(PqError.RngFailed);
+    }
+    slh_dsa_keygen_internal(variant, sk_seed.as_slice(), sk_prf.as_slice(), pk_seed.as_slice())
 }
 
-/// Sign `message`. Hedged signing — fresh per-signature randomness from
-/// the runtime CSPRNG XOR'd with a deterministic nonce derived from the
-/// secret key + message (FIPS 205 §10.2 strict). Failure of the runtime
-/// CSPRNG falls back to deterministic signing.
+/// Deterministic FIPS 205 Algorithm 18 (`slh_keygen_internal`).
+public fn slh_dsa_keygen_internal(
+    variant: SphincsPlusVariant,
+    sk_seed: &[Byte],
+    sk_prf:  &[Byte],
+    pk_seed: &[Byte],
+) -> Result<SphincsPlusKeyPair, PqError> {
+    let p = slh_params(variant);
+    if sk_seed.len() != p.n {
+        return Result.Err(PqError.InvalidKeyLength { expected: p.n, actual: sk_seed.len() });
+    }
+    if sk_prf.len() != p.n {
+        return Result.Err(PqError.InvalidKeyLength { expected: p.n, actual: sk_prf.len() });
+    }
+    if pk_seed.len() != p.n {
+        return Result.Err(PqError.InvalidKeyLength { expected: p.n, actual: pk_seed.len() });
+    }
+
+    let mid = slh_make_midstates(&p, pk_seed);
+    let mut adrs = slh_adrs_zero();
+    slh_adrs_set_layer(&mut adrs, p.d - 1);
+    slh_adrs_set_tree(&mut adrs, 0_u64);
+    let (pk_root, _) = slh_xmss_treehash(&p, &mid, sk_seed, pk_seed, &adrs, -1);
+
+    let mut pk: List<Byte> = List.with_capacity(2 * p.n);
+    pk.extend_from_slice(pk_seed);
+    pk.extend_from_slice(pk_root.as_slice());
+
+    let mut sk: List<Byte> = List.with_capacity(4 * p.n);
+    sk.extend_from_slice(sk_seed);
+    sk.extend_from_slice(sk_prf);
+    sk.extend_from_slice(pk_seed);
+    sk.extend_from_slice(pk_root.as_slice());
+
+    Result.Ok(SphincsPlusKeyPair {
+        variant: variant,
+        public_key: pk,
+        secret_key: sk,
+    })
+}
+
+/// Hedged FIPS 205 Algorithm 22 signing (empty context).
 public fn slh_dsa_sign(
     variant:    SphincsPlusVariant,
     secret_key: &[Byte],
     message:    &[Byte],
 ) -> Result<SphincsPlusSignature, PqError> {
-    @intrinsic("verum.pq.slh_dsa_sign", variant, secret_key, message)
+    let empty_ctx: List<Byte> = List.new();
+    slh_dsa_sign_with_context(variant, secret_key, message, empty_ctx.as_slice())
 }
 
-/// Verify `signature` against `message` under `public_key`. Returns
-/// `Result.Ok(true)` for valid; `Result.Ok(false)` for clean reject (wrong signature
-/// against right key); `Result.Err(...)` for malformed inputs.
+/// Deterministic FIPS 205 §10.2.1 signing (empty context, `addrnd = PK.seed`).
+public fn slh_dsa_sign_deterministic(
+    variant:    SphincsPlusVariant,
+    secret_key: &[Byte],
+    message:    &[Byte],
+) -> Result<SphincsPlusSignature, PqError> {
+    let expected_sk = variant.secret_key_len();
+    if secret_key.len() != expected_sk {
+        return Result.Err(PqError.InvalidKeyLength {
+            expected: expected_sk,
+            actual: secret_key.len(),
+        });
+    }
+    let n = slh_params(variant).n;
+    let pk_seed = &secret_key[(2 * n)..(3 * n)];
+    let mut m_prime: List<Byte> = List.with_capacity(2 + message.len());
+    m_prime.push(0_u8);
+    m_prime.push(0_u8);
+    m_prime.extend_from_slice(message);
+    slh_dsa_sign_internal(variant, m_prime.as_slice(), secret_key, pk_seed)
+}
+
+/// Hedged FIPS 205 Algorithm 22 signing with explicit context (`ctx.len() <= 255`).
+public fn slh_dsa_sign_with_context(
+    variant:    SphincsPlusVariant,
+    secret_key: &[Byte],
+    message:    &[Byte],
+    ctx:        &[Byte],
+) -> Result<SphincsPlusSignature, PqError> {
+    if ctx.len() > 255 {
+        return Result.Err(PqError.InvalidKeyLength { expected: 255, actual: ctx.len() });
+    }
+    let expected_sk = variant.secret_key_len();
+    if secret_key.len() != expected_sk {
+        return Result.Err(PqError.InvalidKeyLength {
+            expected: expected_sk,
+            actual: secret_key.len(),
+        });
+    }
+    let n = slh_params(variant).n;
+    let mut opt_rand: List<Byte> = secure_random_bytes(n);
+    if opt_rand.len() != n {
+        // Fallback to deterministic PK.seed if RNG unavailable (per doc contract).
+        opt_rand = List.with_capacity(n);
+        opt_rand.extend_from_slice(&secret_key[(2 * n)..(3 * n)]);
+    }
+    let mut m_prime: List<Byte> = List.with_capacity(2 + ctx.len() + message.len());
+    m_prime.push(0_u8);
+    m_prime.push(ctx.len() as Byte);
+    m_prime.extend_from_slice(ctx);
+    m_prime.extend_from_slice(message);
+    slh_dsa_sign_internal(variant, m_prime.as_slice(), secret_key, opt_rand.as_slice())
+}
+
+/// FIPS 205 Algorithm 19 (`slh_sign_internal`).
+public fn slh_dsa_sign_internal(
+    variant:    SphincsPlusVariant,
+    m_prime:    &[Byte],
+    secret_key: &[Byte],
+    opt_rand:   &[Byte],
+) -> Result<SphincsPlusSignature, PqError> {
+    let p = slh_params(variant);
+    let expected_sk = variant.secret_key_len();
+    if secret_key.len() != expected_sk {
+        return Result.Err(PqError.InvalidKeyLength {
+            expected: expected_sk,
+            actual: secret_key.len(),
+        });
+    }
+    if opt_rand.len() != p.n {
+        return Result.Err(PqError.InvalidKeyLength { expected: p.n, actual: opt_rand.len() });
+    }
+
+    let sk_seed = &secret_key[0..p.n];
+    let sk_prf  = &secret_key[p.n..(2 * p.n)];
+    let pk_seed = &secret_key[(2 * p.n)..(3 * p.n)];
+    let pk_root = &secret_key[(3 * p.n)..(4 * p.n)];
+
+    let mid = slh_make_midstates(&p, pk_seed);
+
+    let r_bytes = slh_prf_msg(&p, sk_prf, opt_rand, m_prime);
+    let digest = slh_h_msg(&p, r_bytes.as_slice(), pk_seed, pk_root, m_prime);
+
+    let md_len = (p.k * p.a + 7) / 8;
+    let tree_bits = p.h - p.hp;
+    let tree_len = (tree_bits + 7) / 8;
+    let leaf_len = (p.hp + 7) / 8;
+
+    let md = &digest.as_slice()[0..md_len];
+    let raw_tree = slh_bytes_to_u64_be(digest.as_slice(), md_len, tree_len);
+    let idx_tree: UInt64 = if tree_bits >= 64 {
+        raw_tree
+    } else {
+        raw_tree & ((1_u64 << (tree_bits as UInt64)) - 1_u64)
+    };
+    let raw_leaf = slh_bytes_to_u64_be(digest.as_slice(), md_len + tree_len, leaf_len);
+    let idx_leaf: Int = (raw_leaf & ((1_u64 << (p.hp as UInt64)) - 1_u64)) as Int;
+
+    let mut sig: List<Byte> = List.with_capacity(variant.signature_len());
+    sig.extend_from_slice(r_bytes.as_slice());
+
+    // FORS signature + PK
+    let mut adrs = slh_adrs_zero();
+    slh_adrs_set_tree(&mut adrs, idx_tree);
+    slh_adrs_set_type_and_clear(&mut adrs, SLH_ADRS_FORS_TREE);
+    slh_adrs_set_keypair(&mut adrs, idx_leaf);
+    let (fors_sig, pk_fors) = slh_fors_sign_and_pk(&p, &mid, md, sk_seed, pk_seed, &adrs);
+    sig.extend_from_slice(fors_sig.as_slice());
+
+    // Hypertree signature
+    let ht_sig = slh_ht_sign(&p, &mid, pk_fors.as_slice(), sk_seed, pk_seed, idx_tree, idx_leaf);
+    sig.extend_from_slice(ht_sig.as_slice());
+
+    Result.Ok(SphincsPlusSignature {
+        variant: variant,
+        bytes: sig,
+    })
+}
+
+/// FIPS 205 Algorithm 24 verification (empty context).
 public fn slh_dsa_verify(
     variant:    SphincsPlusVariant,
     public_key: &[Byte],
     message:    &[Byte],
     signature:  &[Byte],
 ) -> Result<Bool, PqError> {
-    @intrinsic("verum.pq.slh_dsa_verify", variant, public_key, message, signature)
+    let empty_ctx: List<Byte> = List.new();
+    slh_dsa_verify_with_context(variant, public_key, message, empty_ctx.as_slice(), signature)
+}
+
+/// FIPS 205 Algorithm 24 verification with explicit context.
+public fn slh_dsa_verify_with_context(
+    variant:    SphincsPlusVariant,
+    public_key: &[Byte],
+    message:    &[Byte],
+    ctx:        &[Byte],
+    signature:  &[Byte],
+) -> Result<Bool, PqError> {
+    if public_key.len() != variant.public_key_len() {
+        return Result.Err(PqError.InvalidKeyLength {
+            expected: variant.public_key_len(),
+            actual: public_key.len(),
+        });
+    }
+    if ctx.len() > 255 {
+        return Result.Ok(false);
+    }
+    let mut m_prime: List<Byte> = List.with_capacity(2 + ctx.len() + message.len());
+    m_prime.push(0_u8);
+    m_prime.push(ctx.len() as Byte);
+    m_prime.extend_from_slice(ctx);
+    m_prime.extend_from_slice(message);
+    slh_dsa_verify_internal(variant, m_prime.as_slice(), signature, public_key)
+}
+
+/// FIPS 205 Algorithm 20 (`slh_verify_internal`).
+public fn slh_dsa_verify_internal(
+    variant:    SphincsPlusVariant,
+    m_prime:    &[Byte],
+    signature:  &[Byte],
+    public_key: &[Byte],
+) -> Result<Bool, PqError> {
+    let p = slh_params(variant);
+    let expected_pk = variant.public_key_len();
+    if public_key.len() != expected_pk {
+        return Result.Err(PqError.InvalidKeyLength {
+            expected: expected_pk,
+            actual: public_key.len(),
+        });
+    }
+    if signature.len() != variant.signature_len() {
+        return Result.Ok(false);
+    }
+
+    let pk_seed = &public_key[0..p.n];
+    let pk_root = &public_key[p.n..(2 * p.n)];
+    let mid = slh_make_midstates(&p, pk_seed);
+
+    let r_bytes = &signature[0..p.n];
+    let fors_sig_len = p.k * (1 + p.a) * p.n;
+    let sig_fors = &signature[p.n..(p.n + fors_sig_len)];
+    let sig_ht = &signature[(p.n + fors_sig_len)..signature.len()];
+
+    let digest = slh_h_msg(&p, r_bytes, pk_seed, pk_root, m_prime);
+
+    let md_len = (p.k * p.a + 7) / 8;
+    let tree_bits = p.h - p.hp;
+    let tree_len = (tree_bits + 7) / 8;
+    let leaf_len = (p.hp + 7) / 8;
+
+    let md = &digest.as_slice()[0..md_len];
+    let raw_tree = slh_bytes_to_u64_be(digest.as_slice(), md_len, tree_len);
+    let idx_tree: UInt64 = if tree_bits >= 64 {
+        raw_tree
+    } else {
+        raw_tree & ((1_u64 << (tree_bits as UInt64)) - 1_u64)
+    };
+    let raw_leaf = slh_bytes_to_u64_be(digest.as_slice(), md_len + tree_len, leaf_len);
+    let idx_leaf: Int = (raw_leaf & ((1_u64 << (p.hp as UInt64)) - 1_u64)) as Int;
+
+    let mut adrs = slh_adrs_zero();
+    slh_adrs_set_tree(&mut adrs, idx_tree);
+    slh_adrs_set_type_and_clear(&mut adrs, SLH_ADRS_FORS_TREE);
+    slh_adrs_set_keypair(&mut adrs, idx_leaf);
+
+    let pk_fors = slh_fors_pk_from_sig(&p, &mid, sig_fors, md, pk_seed, &adrs);
+    let ok = slh_ht_verify(&p, &mid, pk_fors.as_slice(), sig_ht, pk_seed, idx_tree, idx_leaf, pk_root);
+    Result.Ok(ok)
+}
+
+// =============================================================================
+// Parameter table (FIPS 205 Table 2)
+// =============================================================================
+
+type SlhParams is {
+    n: Int,
+    h: Int,
+    d: Int,
+    hp: Int,
+    a: Int,
+    k: Int,
+    m: Int,
+    wots_len: Int,
+    is_shake: Bool,
+    use_sha512: Bool,
+};
+
+fn slh_params(variant: SphincsPlusVariant) -> SlhParams {
+    match variant {
+        SphincsPlusVariant.SlhDsaSha2_128s => SlhParams {
+            n: 16, h: 63, d: 7, hp: 9, a: 12, k: 14, m: 30, wots_len: 35,
+            is_shake: false, use_sha512: false,
+        },
+        SphincsPlusVariant.SlhDsaSha2_128f => SlhParams {
+            n: 16, h: 66, d: 22, hp: 3, a: 6, k: 33, m: 34, wots_len: 35,
+            is_shake: false, use_sha512: false,
+        },
+        SphincsPlusVariant.SlhDsaSha2_192s => SlhParams {
+            n: 24, h: 63, d: 7, hp: 9, a: 14, k: 17, m: 39, wots_len: 51,
+            is_shake: false, use_sha512: true,
+        },
+        SphincsPlusVariant.SlhDsaSha2_192f => SlhParams {
+            n: 24, h: 66, d: 22, hp: 3, a: 8, k: 33, m: 42, wots_len: 51,
+            is_shake: false, use_sha512: true,
+        },
+        SphincsPlusVariant.SlhDsaSha2_256s => SlhParams {
+            n: 32, h: 64, d: 8, hp: 8, a: 14, k: 22, m: 47, wots_len: 67,
+            is_shake: false, use_sha512: true,
+        },
+        SphincsPlusVariant.SlhDsaSha2_256f => SlhParams {
+            n: 32, h: 68, d: 17, hp: 4, a: 9, k: 35, m: 49, wots_len: 67,
+            is_shake: false, use_sha512: true,
+        },
+        SphincsPlusVariant.SlhDsaShake_128s => SlhParams {
+            n: 16, h: 63, d: 7, hp: 9, a: 12, k: 14, m: 30, wots_len: 35,
+            is_shake: true, use_sha512: false,
+        },
+        SphincsPlusVariant.SlhDsaShake_128f => SlhParams {
+            n: 16, h: 66, d: 22, hp: 3, a: 6, k: 33, m: 34, wots_len: 35,
+            is_shake: true, use_sha512: false,
+        },
+        SphincsPlusVariant.SlhDsaShake_192s => SlhParams {
+            n: 24, h: 63, d: 7, hp: 9, a: 14, k: 17, m: 39, wots_len: 51,
+            is_shake: true, use_sha512: false,
+        },
+        SphincsPlusVariant.SlhDsaShake_192f => SlhParams {
+            n: 24, h: 66, d: 22, hp: 3, a: 8, k: 33, m: 42, wots_len: 51,
+            is_shake: true, use_sha512: false,
+        },
+        SphincsPlusVariant.SlhDsaShake_256s => SlhParams {
+            n: 32, h: 64, d: 8, hp: 8, a: 14, k: 22, m: 47, wots_len: 67,
+            is_shake: true, use_sha512: false,
+        },
+        SphincsPlusVariant.SlhDsaShake_256f => SlhParams {
+            n: 32, h: 68, d: 17, hp: 4, a: 9, k: 35, m: 49, wots_len: 67,
+            is_shake: true, use_sha512: false,
+        },
+    }
+}
+
+// =============================================================================
+// 32-byte ADRS (FIPS 205 §4.2) & 22-byte compressed ADRSc (§11.2)
+// =============================================================================
+
+type SlhAdrs is {
+    b: [Int; 32],
+};
+
+fn slh_adrs_zero() -> SlhAdrs {
+    SlhAdrs { b: [0; 32] }
+}
+
+fn slh_adrs_copy(src: &SlhAdrs) -> SlhAdrs {
+    let mut dst = slh_adrs_zero();
+    let mut i: Int = 0;
+    while i < 32 { dst.b[i] = src.b[i]; i = i + 1; }
+    dst
+}
+
+fn slh_adrs_put_be32(adrs: &mut SlhAdrs, off: Int, val: Int) {
+    adrs.b[off]     = (val >> 24) & 0xFF;
+    adrs.b[off + 1] = (val >> 16) & 0xFF;
+    adrs.b[off + 2] = (val >> 8) & 0xFF;
+    adrs.b[off + 3] = val & 0xFF;
+}
+
+fn slh_adrs_set_layer(adrs: &mut SlhAdrs, layer: Int) {
+    slh_adrs_put_be32(adrs, 0, layer);
+}
+
+fn slh_adrs_set_tree(adrs: &mut SlhAdrs, tree: UInt64) {
+    adrs.b[4] = 0; adrs.b[5] = 0; adrs.b[6] = 0; adrs.b[7] = 0;
+    adrs.b[8]  = ((tree >> 56_u64) & 0xFF_u64) as Int;
+    adrs.b[9]  = ((tree >> 48_u64) & 0xFF_u64) as Int;
+    adrs.b[10] = ((tree >> 40_u64) & 0xFF_u64) as Int;
+    adrs.b[11] = ((tree >> 32_u64) & 0xFF_u64) as Int;
+    adrs.b[12] = ((tree >> 24_u64) & 0xFF_u64) as Int;
+    adrs.b[13] = ((tree >> 16_u64) & 0xFF_u64) as Int;
+    adrs.b[14] = ((tree >> 8_u64) & 0xFF_u64) as Int;
+    adrs.b[15] = (tree & 0xFF_u64) as Int;
+}
+
+fn slh_adrs_set_type_and_clear(adrs: &mut SlhAdrs, ty: Int) {
+    slh_adrs_put_be32(adrs, 16, ty);
+    let mut i: Int = 20;
+    while i < 32 { adrs.b[i] = 0; i = i + 1; }
+}
+
+fn slh_adrs_set_keypair(adrs: &mut SlhAdrs, kp: Int) {
+    slh_adrs_put_be32(adrs, 20, kp);
+}
+
+fn slh_adrs_set_chain_or_height(adrs: &mut SlhAdrs, val: Int) {
+    slh_adrs_put_be32(adrs, 24, val);
+}
+
+fn slh_adrs_set_hash_or_index(adrs: &mut SlhAdrs, val: Int) {
+    slh_adrs_put_be32(adrs, 28, val);
+}
+
+fn slh_adrs_to_bytes32(adrs: &SlhAdrs) -> List<Byte> {
+    let mut out: List<Byte> = List.with_capacity(32);
+    let mut i: Int = 0;
+    while i < 32 { out.push(adrs.b[i] as Byte); i = i + 1; }
+    out
+}
+
+fn slh_adrs_to_compressed22(adrs: &SlhAdrs) -> List<Byte> {
+    let mut out: List<Byte> = List.with_capacity(22);
+    out.push(adrs.b[3] as Byte);
+    let mut i: Int = 8;
+    while i < 16 { out.push(adrs.b[i] as Byte); i = i + 1; }
+    out.push(adrs.b[19] as Byte);
+    i = 20;
+    while i < 32 { out.push(adrs.b[i] as Byte); i = i + 1; }
+    out
+}
+
+// =============================================================================
+// AOT-safe SHA-256 (struct-wrapped) + SHA-512 + HMAC + MGF1
+// =============================================================================
+
+type SlhSha256H8 is {
+    h: [UInt32; 8],
+};
+
+type SlhSha256Buf64 is {
+    b: [Int; 64],
+};
+
+type SlhSha256W64 is {
+    w: [UInt32; 64],
+};
+
+fn slh_sha256_h8_init() -> SlhSha256H8 {
+    SlhSha256H8 {
+        h: [
+            0x6A09E667_u32, 0xBB67AE85_u32, 0x3C6EF372_u32, 0xA54FF53A_u32,
+            0x510E527F_u32, 0x9B05688C_u32, 0x1F83D9AB_u32, 0x5BE0CD19_u32,
+        ],
+    }
+}
+
+fn slh_sha256_h8_clone(src: &SlhSha256H8) -> SlhSha256H8 {
+    SlhSha256H8 {
+        h: [
+            src.h[0], src.h[1], src.h[2], src.h[3],
+            src.h[4], src.h[5], src.h[6], src.h[7],
+        ],
+    }
+}
+
+fn slh_sha256_buf64_zero() -> SlhSha256Buf64 {
+    SlhSha256Buf64 { b: [0; 64] }
+}
+
+fn slh_sha256_w64_zero() -> SlhSha256W64 {
+    SlhSha256W64 { w: [0_u32; 64] }
+}
+
+@inline
+fn slh_rotr32(x: UInt32, n: UInt32) -> UInt32 {
+    (x >> n) | (x << (32_u32 - n))
+}
+
+fn slh_sha256_compress(st: &mut SlhSha256H8, blk: &SlhSha256Buf64) {
+    let mut sched = slh_sha256_w64_zero();
+    let mut t: Int = 0;
+    while t < 16 {
+        let j = t * 4;
+        let w = ((blk.b[j] as UInt32) << 24_u32)
+            | ((blk.b[j + 1] as UInt32) << 16_u32)
+            | ((blk.b[j + 2] as UInt32) << 8_u32)
+            | (blk.b[j + 3] as UInt32);
+        sched.w[t] = w;
+        t = t + 1;
+    }
+    while t < 64 {
+        let w15 = sched.w[t - 15];
+        let w2 = sched.w[t - 2];
+        let s0 = slh_rotr32(w15, 7_u32) ^ slh_rotr32(w15, 18_u32) ^ (w15 >> 3_u32);
+        let s1 = slh_rotr32(w2, 17_u32) ^ slh_rotr32(w2, 19_u32) ^ (w2 >> 10_u32);
+        let a1 = sched.w[t - 16].wrapping_add(s0);
+        let a2 = a1.wrapping_add(sched.w[t - 7]);
+        sched.w[t] = a2.wrapping_add(s1);
+        t = t + 1;
+    }
+
+    let mut a = st.h[0]; let mut b = st.h[1]; let mut c = st.h[2]; let mut d = st.h[3];
+    let mut e = st.h[4]; let mut f = st.h[5]; let mut g = st.h[6]; let mut hh = st.h[7];
+
+    t = 0;
+    while t < 64 {
+        let big_s1 = slh_rotr32(e, 6_u32) ^ slh_rotr32(e, 11_u32) ^ slh_rotr32(e, 25_u32);
+        let ch = (e & f) ^ ((!e) & g);
+        let m1 = hh.wrapping_add(big_s1);
+        let m2 = m1.wrapping_add(ch);
+        let m3 = m2.wrapping_add(K[t]);
+        let t1 = m3.wrapping_add(sched.w[t]);
+        let big_s0 = slh_rotr32(a, 2_u32) ^ slh_rotr32(a, 13_u32) ^ slh_rotr32(a, 22_u32);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let t2 = big_s0.wrapping_add(maj);
+
+        hh = g; g = f; f = e;
+        e = d.wrapping_add(t1);
+        d = c; c = b; b = a;
+        a = t1.wrapping_add(t2);
+        t = t + 1;
+    }
+
+    st.h[0] = st.h[0].wrapping_add(a);
+    st.h[1] = st.h[1].wrapping_add(b);
+    st.h[2] = st.h[2].wrapping_add(c);
+    st.h[3] = st.h[3].wrapping_add(d);
+    st.h[4] = st.h[4].wrapping_add(e);
+    st.h[5] = st.h[5].wrapping_add(f);
+    st.h[6] = st.h[6].wrapping_add(g);
+    st.h[7] = st.h[7].wrapping_add(hh);
+}
+
+fn slh_sha256_from_mid(
+    init_state: &SlhSha256H8,
+    pre_bytes: Int,
+    part1: &[Byte],
+    part2: &[Byte],
+    out_len: Int,
+) -> List<Byte> {
+    let mut st = slh_sha256_h8_clone(init_state);
+    let mut blk = slh_sha256_buf64_zero();
+    let mut blen: Int = 0;
+
+    let mut i: Int = 0;
+    while i < part1.len() {
+        blk.b[blen] = part1[i] as Int;
+        blen = blen + 1;
+        if blen == 64 {
+            slh_sha256_compress(&mut st, &blk);
+            blen = 0;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < part2.len() {
+        blk.b[blen] = part2[i] as Int;
+        blen = blen + 1;
+        if blen == 64 {
+            slh_sha256_compress(&mut st, &blk);
+            blen = 0;
+        }
+        i = i + 1;
+    }
+
+    let total_bits: UInt64 = ((pre_bytes + part1.len() + part2.len()) as UInt64) << 3_u64;
+    blk.b[blen] = 0x80;
+    blen = blen + 1;
+    if blen > 56 {
+        while blen < 64 { blk.b[blen] = 0; blen = blen + 1; }
+        slh_sha256_compress(&mut st, &blk);
+        blen = 0;
+    }
+    while blen < 56 { blk.b[blen] = 0; blen = blen + 1; }
+    let mut k: Int = 0;
+    while k < 8 {
+        let sh = ((7 - k) * 8) as UInt64;
+        blk.b[56 + k] = ((total_bits >> sh) & 0xFF_u64) as Int;
+        k = k + 1;
+    }
+    slh_sha256_compress(&mut st, &blk);
+
+    let mut out: List<Byte> = List.with_capacity(out_len);
+    let mut bi: Int = 0;
+    while bi < out_len {
+        let word = st.h[bi >> 2];
+        let sh = ((3 - (bi & 3)) * 8) as UInt32;
+        out.push(((word >> sh) & 0xFF_u32) as Byte);
+        bi = bi + 1;
+    }
+    out
+}
+
+fn slh_sha256_list(data: &[Byte]) -> List<Byte> {
+    let init = slh_sha256_h8_init();
+    let empty: List<Byte> = List.new();
+    slh_sha256_from_mid(&init, 0, data, empty.as_slice(), 32)
+}
+
+fn slh_sha512_words_to_list(w: &Sha512Words8, out_len: Int) -> List<Byte> {
+    let mut out: List<Byte> = List.with_capacity(out_len);
+    let mut bi: Int = 0;
+    while bi < out_len {
+        let word = w.h[bi >> 3];
+        let sh = ((7 - (bi & 7)) * 8) as UInt64;
+        out.push(((word >> sh) & 0xFF_u64) as Byte);
+        bi = bi + 1;
+    }
+    out
+}
+
+fn slh_sha512_list(data: &[Byte], out_len: Int) -> List<Byte> {
+    let mut h = Sha512.new();
+    h.update(data);
+    let w = h.finalize_words();
+    slh_sha512_words_to_list(&w, out_len)
+}
+
+fn slh_hmac_sha256(key: &[Byte], msg1: &[Byte], msg2: &[Byte], out_len: Int) -> List<Byte> {
+    let k_norm: List<Byte> = if key.len() > 64 {
+        slh_sha256_list(key)
+    } else {
+        let mut kl: List<Byte> = List.with_capacity(key.len());
+        kl.extend_from_slice(key);
+        kl
+    };
+    let mut ipad: List<Byte> = List.with_capacity(64 + msg1.len() + msg2.len());
+    let mut opad: List<Byte> = List.with_capacity(96);
+    let mut i: Int = 0;
+    while i < 64 {
+        let kb = if i < k_norm.len() { k_norm[i] } else { 0_u8 };
+        ipad.push(kb ^ 0x36_u8);
+        opad.push(kb ^ 0x5C_u8);
+        i = i + 1;
+    }
+    ipad.extend_from_slice(msg1);
+    ipad.extend_from_slice(msg2);
+    let inner = slh_sha256_list(ipad.as_slice());
+    opad.extend_from_slice(inner.as_slice());
+    let init = slh_sha256_h8_init();
+    let empty: List<Byte> = List.new();
+    slh_sha256_from_mid(&init, 0, opad.as_slice(), empty.as_slice(), out_len)
+}
+
+fn slh_hmac_sha512(key: &[Byte], msg1: &[Byte], msg2: &[Byte], out_len: Int) -> List<Byte> {
+    let k_norm: List<Byte> = if key.len() > 128 {
+        slh_sha512_list(key, 64)
+    } else {
+        let mut kl: List<Byte> = List.with_capacity(key.len());
+        kl.extend_from_slice(key);
+        kl
+    };
+    let mut ipad: List<Byte> = List.with_capacity(128);
+    let mut opad: List<Byte> = List.with_capacity(128);
+    let mut i: Int = 0;
+    while i < 128 {
+        let kb = if i < k_norm.len() { k_norm[i] } else { 0_u8 };
+        ipad.push(kb ^ 0x36_u8);
+        opad.push(kb ^ 0x5C_u8);
+        i = i + 1;
+    }
+    let mut hi = Sha512.new();
+    hi.update(ipad.as_slice());
+    hi.update(msg1);
+    hi.update(msg2);
+    let inner_w = hi.finalize_words();
+    let inner = slh_sha512_words_to_list(&inner_w, 64);
+
+    let mut ho = Sha512.new();
+    ho.update(opad.as_slice());
+    ho.update(inner.as_slice());
+    let outer_w = ho.finalize_words();
+    slh_sha512_words_to_list(&outer_w, out_len)
+}
+
+fn slh_mgf1_sha256(seed: &[Byte], out_len: Int) -> List<Byte> {
+    let mut out: List<Byte> = List.with_capacity(out_len);
+    let mut ctr: Int = 0;
+    let mut buf: List<Byte> = List.with_capacity(seed.len() + 4);
+    buf.extend_from_slice(seed);
+    buf.push(0_u8); buf.push(0_u8); buf.push(0_u8); buf.push(0_u8);
+    let slen = seed.len();
+    while out.len() < out_len {
+        buf[slen]     = ((ctr >> 24) & 0xFF) as Byte;
+        buf[slen + 1] = ((ctr >> 16) & 0xFF) as Byte;
+        buf[slen + 2] = ((ctr >> 8) & 0xFF) as Byte;
+        buf[slen + 3] = (ctr & 0xFF) as Byte;
+        let h = slh_sha256_list(buf.as_slice());
+        let rem = out_len - out.len();
+        let take = if rem < 32 { rem } else { 32 };
+        out.extend_from_slice(&h.as_slice()[0..take]);
+        ctr = ctr + 1;
+    }
+    out
+}
+
+fn slh_mgf1_sha512(seed: &[Byte], out_len: Int) -> List<Byte> {
+    let mut out: List<Byte> = List.with_capacity(out_len);
+    let mut ctr: Int = 0;
+    let mut buf: List<Byte> = List.with_capacity(seed.len() + 4);
+    buf.extend_from_slice(seed);
+    buf.push(0_u8); buf.push(0_u8); buf.push(0_u8); buf.push(0_u8);
+    let slen = seed.len();
+    while out.len() < out_len {
+        buf[slen]     = ((ctr >> 24) & 0xFF) as Byte;
+        buf[slen + 1] = ((ctr >> 16) & 0xFF) as Byte;
+        buf[slen + 2] = ((ctr >> 8) & 0xFF) as Byte;
+        buf[slen + 3] = (ctr & 0xFF) as Byte;
+        let h = slh_sha512_list(buf.as_slice(), 64);
+        let rem = out_len - out.len();
+        let take = if rem < 64 { rem } else { 64 };
+        out.extend_from_slice(&h.as_slice()[0..take]);
+        ctr = ctr + 1;
+    }
+    out
+}
+
+// =============================================================================
+// Precomputed midstates & FIPS 205 §11 tweakable hash dispatch
+// =============================================================================
+
+type SlhSha2Midstates is {
+    sha256_mid: SlhSha256H8,
+    sha512_prefix: List<Byte>,
+};
+
+fn slh_make_midstates(p: &SlhParams, pk_seed: &[Byte]) -> SlhSha2Midstates {
+    let mut sha256_mid = slh_sha256_h8_init();
+    let mut sha512_prefix: List<Byte> = List.new();
+    if !p.is_shake {
+        let mut blk = slh_sha256_buf64_zero();
+        let mut i: Int = 0;
+        while i < p.n { blk.b[i] = pk_seed[i] as Int; i = i + 1; }
+        slh_sha256_compress(&mut sha256_mid, &blk);
+        if p.use_sha512 {
+            sha512_prefix = List.with_capacity(128);
+            sha512_prefix.extend_from_slice(pk_seed);
+            while sha512_prefix.len() < 128 { sha512_prefix.push(0_u8); }
+        }
+    }
+    SlhSha2Midstates {
+        sha256_mid: sha256_mid,
+        sha512_prefix: sha512_prefix,
+    }
+}
+
+/// FIPS 205 `PRF(PK.seed, SK.seed, ADRS)` — always SHA-256 for SHA2 family (even 192/256!).
+fn slh_prf(p: &SlhParams, mid: &SlhSha2Midstates, pk_seed: &[Byte], sk_seed: &[Byte], adrs: &SlhAdrs) -> List<Byte> {
+    if p.is_shake {
+        let ab = slh_adrs_to_bytes32(adrs);
+        let mut xof = Shake256.new();
+        xof.update(pk_seed);
+        xof.update(ab.as_slice());
+        xof.update(sk_seed);
+        xof.squeeze(p.n)
+    } else {
+        let ac = slh_adrs_to_compressed22(adrs);
+        slh_sha256_from_mid(&mid.sha256_mid, 64, ac.as_slice(), sk_seed, p.n)
+    }
+}
+
+/// FIPS 205 `F(PK.seed, ADRS, M1)` — always SHA-256 for SHA2 family (even 192/256!).
+fn slh_f(p: &SlhParams, mid: &SlhSha2Midstates, pk_seed: &[Byte], adrs: &SlhAdrs, m1: &[Byte]) -> List<Byte> {
+    if p.is_shake {
+        let ab = slh_adrs_to_bytes32(adrs);
+        let mut xof = Shake256.new();
+        xof.update(pk_seed);
+        xof.update(ab.as_slice());
+        xof.update(m1);
+        xof.squeeze(p.n)
+    } else {
+        let ac = slh_adrs_to_compressed22(adrs);
+        slh_sha256_from_mid(&mid.sha256_mid, 64, ac.as_slice(), m1, p.n)
+    }
+}
+
+/// FIPS 205 `H(PK.seed, ADRS, M1 || M2)` and `T_l(PK.seed, ADRS, M)` — SHA-256 for 128, SHA-512 for 192/256.
+fn slh_tl(p: &SlhParams, mid: &SlhSha2Midstates, pk_seed: &[Byte], adrs: &SlhAdrs, input: &[Byte]) -> List<Byte> {
+    if p.is_shake {
+        let ab = slh_adrs_to_bytes32(adrs);
+        let mut xof = Shake256.new();
+        xof.update(pk_seed);
+        xof.update(ab.as_slice());
+        xof.update(input);
+        xof.squeeze(p.n)
+    } else if !p.use_sha512 {
+        let ac = slh_adrs_to_compressed22(adrs);
+        slh_sha256_from_mid(&mid.sha256_mid, 64, ac.as_slice(), input, p.n)
+    } else {
+        let ac = slh_adrs_to_compressed22(adrs);
+        let mut h = Sha512.new();
+        h.update(mid.sha512_prefix.as_slice());
+        h.update(ac.as_slice());
+        h.update(input);
+        let w = h.finalize_words();
+        slh_sha512_words_to_list(&w, p.n)
+    }
+}
+
+fn slh_h(p: &SlhParams, mid: &SlhSha2Midstates, pk_seed: &[Byte], adrs: &SlhAdrs, left: &[Byte], right: &[Byte]) -> List<Byte> {
+    let mut joined: List<Byte> = List.with_capacity(2 * p.n);
+    joined.extend_from_slice(left);
+    joined.extend_from_slice(right);
+    slh_tl(p, mid, pk_seed, adrs, joined.as_slice())
+}
+
+fn slh_prf_msg(p: &SlhParams, sk_prf: &[Byte], opt_rand: &[Byte], m_prime: &[Byte]) -> List<Byte> {
+    if p.is_shake {
+        let mut xof = Shake256.new();
+        xof.update(sk_prf);
+        xof.update(opt_rand);
+        xof.update(m_prime);
+        xof.squeeze(p.n)
+    } else if !p.use_sha512 {
+        slh_hmac_sha256(sk_prf, opt_rand, m_prime, p.n)
+    } else {
+        slh_hmac_sha512(sk_prf, opt_rand, m_prime, p.n)
+    }
+}
+
+fn slh_h_msg(p: &SlhParams, r_bytes: &[Byte], pk_seed: &[Byte], pk_root: &[Byte], m_prime: &[Byte]) -> List<Byte> {
+    if p.is_shake {
+        let mut xof = Shake256.new();
+        xof.update(r_bytes);
+        xof.update(pk_seed);
+        xof.update(pk_root);
+        xof.update(m_prime);
+        xof.squeeze(p.m)
+    } else if !p.use_sha512 {
+        let mut h_in: List<Byte> = List.with_capacity(r_bytes.len() + pk_seed.len() + pk_root.len() + m_prime.len());
+        h_in.extend_from_slice(r_bytes);
+        h_in.extend_from_slice(pk_seed);
+        h_in.extend_from_slice(pk_root);
+        h_in.extend_from_slice(m_prime);
+        let d = slh_sha256_list(h_in.as_slice());
+        let mut seed: List<Byte> = List.with_capacity(r_bytes.len() + pk_seed.len() + 32);
+        seed.extend_from_slice(r_bytes);
+        seed.extend_from_slice(pk_seed);
+        seed.extend_from_slice(d.as_slice());
+        slh_mgf1_sha256(seed.as_slice(), p.m)
+    } else {
+        let mut h = Sha512.new();
+        h.update(r_bytes);
+        h.update(pk_seed);
+        h.update(pk_root);
+        h.update(m_prime);
+        let w = h.finalize_words();
+        let d = slh_sha512_words_to_list(&w, 64);
+        let mut seed: List<Byte> = List.with_capacity(r_bytes.len() + pk_seed.len() + 64);
+        seed.extend_from_slice(r_bytes);
+        seed.extend_from_slice(pk_seed);
+        seed.extend_from_slice(d.as_slice());
+        slh_mgf1_sha512(seed.as_slice(), p.m)
+    }
+}
+
+// =============================================================================
+// Utilities: base_2b, byte conversion, constant-time compare
+// =============================================================================
+
+fn slh_bytes_to_u64_be(src: &[Byte], off: Int, len: Int) -> UInt64 {
+    let mut acc: UInt64 = 0_u64;
+    let mut i: Int = 0;
+    while i < len {
+        acc = (acc << 8_u64) | (src[off + i] as UInt64);
+        i = i + 1;
+    }
+    acc
+}
+
+fn slh_ct_eq(a: &[Byte], b: &[Byte]) -> Bool {
+    if a.len() != b.len() { return false; }
+    let mut diff: Int = 0;
+    let mut i: Int = 0;
+    while i < a.len() {
+        diff = diff | ((a[i] ^ b[i]) as Int);
+        i = i + 1;
+    }
+    diff == 0
+}
+
+/// FIPS 205 Algorithm 4: `base_2b(X, b, out_len)` (MSB-first).
+fn slh_base_2b(src: &[Byte], b: Int, out_len: Int) -> List<Int> {
+    let mut out: List<Int> = List.with_capacity(out_len);
+    let mask = (1 << b) - 1;
+    let mut in_idx: Int = 0;
+    let mut bits: Int = 0;
+    let mut total: Int = 0;
+    let mut i: Int = 0;
+    while i < out_len {
+        while bits < b {
+            total = (total << 8) | (src[in_idx] as Int);
+            in_idx = in_idx + 1;
+            bits = bits + 8;
+        }
+        bits = bits - b;
+        out.push((total >> bits) & mask);
+        i = i + 1;
+    }
+    out
+}
+
+/// Compute all `wots_len = 2*n + 3` base-16 WOTS+ digits (message + checksum).
+fn slh_wots_msg_digits(msg: &[Byte], n: Int) -> List<Int> {
+    let len1 = 2 * n;
+    let mut digits = slh_base_2b(msg, 4, len1);
+    let mut csum: Int = 0;
+    let mut i: Int = 0;
+    while i < len1 {
+        csum = csum + (15 - digits[i]);
+        i = i + 1;
+    }
+    // len2 == 3 for all 12 FIPS 205 parameter sets: shift left by 4 into 16-bit big-endian.
+    let csum_shifted = csum << 4;
+    digits.push((csum_shifted >> 12) & 0x0F);
+    digits.push((csum_shifted >> 8) & 0x0F);
+    digits.push((csum_shifted >> 4) & 0x0F);
+    digits
+}
+
+// =============================================================================
+// WOTS+ (FIPS 205 Algorithms 5–8)
+// =============================================================================
+
+fn slh_wots_chain(
+    p: &SlhParams,
+    mid: &SlhSha2Midstates,
+    x: &[Byte],
+    start: Int,
+    steps: Int,
+    pk_seed: &[Byte],
+    adrs: &mut SlhAdrs,
+) -> List<Byte> {
+    let mut cur: List<Byte> = List.with_capacity(p.n);
+    cur.extend_from_slice(x);
+    let mut i = start;
+    let end = start + steps;
+    while i < end {
+        slh_adrs_set_hash_or_index(adrs, i);
+        cur = slh_f(p, mid, pk_seed, adrs, cur.as_slice());
+        i = i + 1;
+    }
+    cur
+}
+
+fn slh_wots_pk_gen(
+    p: &SlhParams,
+    mid: &SlhSha2Midstates,
+    sk_seed: &[Byte],
+    pk_seed: &[Byte],
+    base_adrs: &SlhAdrs,
+    leaf_idx: Int,
+) -> List<Byte> {
+    let mut sk_adrs = slh_adrs_copy(base_adrs);
+    slh_adrs_set_type_and_clear(&mut sk_adrs, SLH_ADRS_WOTS_PRF);
+    slh_adrs_set_keypair(&mut sk_adrs, leaf_idx);
+
+    let mut hash_adrs = slh_adrs_copy(base_adrs);
+    slh_adrs_set_type_and_clear(&mut hash_adrs, SLH_ADRS_WOTS_HASH);
+    slh_adrs_set_keypair(&mut hash_adrs, leaf_idx);
+
+    let mut tmp: List<Byte> = List.with_capacity(p.wots_len * p.n);
+    let mut i: Int = 0;
+    while i < p.wots_len {
+        slh_adrs_set_chain_or_height(&mut sk_adrs, i);
+        slh_adrs_set_hash_or_index(&mut sk_adrs, 0);
+        let sk_i = slh_prf(p, mid, pk_seed, sk_seed, &sk_adrs);
+
+        slh_adrs_set_chain_or_height(&mut hash_adrs, i);
+        let end_i = slh_wots_chain(p, mid, sk_i.as_slice(), 0, 15, pk_seed, &mut hash_adrs);
+        tmp.extend_from_slice(end_i.as_slice());
+        i = i + 1;
+    }
+
+    let mut pk_adrs = slh_adrs_copy(base_adrs);
+    slh_adrs_set_type_and_clear(&mut pk_adrs, SLH_ADRS_WOTS_PK);
+    slh_adrs_set_keypair(&mut pk_adrs, leaf_idx);
+    slh_tl(p, mid, pk_seed, &pk_adrs, tmp.as_slice())
+}
+
+fn slh_wots_sign(
+    p: &SlhParams,
+    mid: &SlhSha2Midstates,
+    msg: &[Byte],
+    sk_seed: &[Byte],
+    pk_seed: &[Byte],
+    base_adrs: &SlhAdrs,
+    leaf_idx: Int,
+) -> List<Byte> {
+    let digits = slh_wots_msg_digits(msg, p.n);
+    let mut sk_adrs = slh_adrs_copy(base_adrs);
+    slh_adrs_set_type_and_clear(&mut sk_adrs, SLH_ADRS_WOTS_PRF);
+    slh_adrs_set_keypair(&mut sk_adrs, leaf_idx);
+
+    let mut hash_adrs = slh_adrs_copy(base_adrs);
+    slh_adrs_set_type_and_clear(&mut hash_adrs, SLH_ADRS_WOTS_HASH);
+    slh_adrs_set_keypair(&mut hash_adrs, leaf_idx);
+
+    let mut sig: List<Byte> = List.with_capacity(p.wots_len * p.n);
+    let mut i: Int = 0;
+    while i < p.wots_len {
+        slh_adrs_set_chain_or_height(&mut sk_adrs, i);
+        slh_adrs_set_hash_or_index(&mut sk_adrs, 0);
+        let sk_i = slh_prf(p, mid, pk_seed, sk_seed, &sk_adrs);
+
+        slh_adrs_set_chain_or_height(&mut hash_adrs, i);
+        let sig_i = slh_wots_chain(p, mid, sk_i.as_slice(), 0, digits[i], pk_seed, &mut hash_adrs);
+        sig.extend_from_slice(sig_i.as_slice());
+        i = i + 1;
+    }
+    sig
+}
+
+fn slh_wots_pk_from_sig(
+    p: &SlhParams,
+    mid: &SlhSha2Midstates,
+    sig: &[Byte],
+    sig_off: Int,
+    msg: &[Byte],
+    pk_seed: &[Byte],
+    base_adrs: &SlhAdrs,
+    leaf_idx: Int,
+) -> List<Byte> {
+    let digits = slh_wots_msg_digits(msg, p.n);
+    let mut hash_adrs = slh_adrs_copy(base_adrs);
+    slh_adrs_set_type_and_clear(&mut hash_adrs, SLH_ADRS_WOTS_HASH);
+    slh_adrs_set_keypair(&mut hash_adrs, leaf_idx);
+
+    let mut tmp: List<Byte> = List.with_capacity(p.wots_len * p.n);
+    let mut i: Int = 0;
+    while i < p.wots_len {
+        slh_adrs_set_chain_or_height(&mut hash_adrs, i);
+        let sig_i = &sig[(sig_off + i * p.n)..(sig_off + (i + 1) * p.n)];
+        let end_i = slh_wots_chain(p, mid, sig_i, digits[i], 15 - digits[i], pk_seed, &mut hash_adrs);
+        tmp.extend_from_slice(end_i.as_slice());
+        i = i + 1;
+    }
+
+    let mut pk_adrs = slh_adrs_copy(base_adrs);
+    slh_adrs_set_type_and_clear(&mut pk_adrs, SLH_ADRS_WOTS_PK);
+    slh_adrs_set_keypair(&mut pk_adrs, leaf_idx);
+    slh_tl(p, mid, pk_seed, &pk_adrs, tmp.as_slice())
+}
+
+// =============================================================================
+// Iterative XMSS & Hypertree (FIPS 205 Algorithms 9–13, ZERO recursion)
+// =============================================================================
+
+/// Single-pass iterative XMSS treehash: computes the Merkle root AND, when
+/// `target_leaf >= 0`, captures the exact `hp * n`-byte authentication path.
+fn slh_xmss_treehash(
+    p: &SlhParams,
+    mid: &SlhSha2Midstates,
+    sk_seed: &[Byte],
+    pk_seed: &[Byte],
+    base_adrs: &SlhAdrs,
+    target_leaf: Int,
+) -> (List<Byte>, List<Byte>) {
+    let total_leaves = 1 << p.hp;
+    let mut auth: List<Byte> = List.with_capacity(if target_leaf >= 0 { p.hp * p.n } else { 0 });
+    if target_leaf >= 0 {
+        let mut z: Int = 0;
+        while z < p.hp * p.n { auth.push(0_u8); z = z + 1; }
+    }
+
+    let mut stack_nodes: List<Byte> = List.with_capacity((p.hp + 1) * p.n);
+    let mut stack_heights: List<Int> = List.with_capacity(p.hp + 1);
+
+    let mut tree_adrs = slh_adrs_copy(base_adrs);
+    slh_adrs_set_type_and_clear(&mut tree_adrs, SLH_ADRS_TREE);
+
+    let mut leaf: Int = 0;
+    while leaf < total_leaves {
+        let mut node = slh_wots_pk_gen(p, mid, sk_seed, pk_seed, base_adrs, leaf);
+        let mut cur_h: Int = 0;
+        let mut cur_idx = leaf;
+
+        loop {
+            if target_leaf >= 0 && cur_h < p.hp && cur_idx == ((target_leaf >> cur_h) ^ 1) {
+                let dst_off = cur_h * p.n;
+                let mut bi: Int = 0;
+                while bi < p.n {
+                    auth[dst_off + bi] = node[bi];
+                    bi = bi + 1;
+                }
+            }
+            if stack_heights.len() == 0 || stack_heights[stack_heights.len() - 1] != cur_h {
+                break;
+            }
+            let _ = stack_heights.pop();
+            let left_start = stack_nodes.len() - p.n;
+            let mut left: List<Byte> = List.with_capacity(p.n);
+            let mut k: Int = 0;
+            while k < p.n { left.push(stack_nodes[left_start + k]); k = k + 1; }
+            let mut pop_i: Int = 0;
+            while pop_i < p.n { let _ = stack_nodes.pop(); pop_i = pop_i + 1; }
+
+            cur_h = cur_h + 1;
+            cur_idx = cur_idx >> 1;
+            slh_adrs_set_chain_or_height(&mut tree_adrs, cur_h);
+            slh_adrs_set_hash_or_index(&mut tree_adrs, cur_idx);
+            node = slh_h(p, mid, pk_seed, &tree_adrs, left.as_slice(), node.as_slice());
+        }
+
+        stack_nodes.extend_from_slice(node.as_slice());
+        stack_heights.push(cur_h);
+        leaf = leaf + 1;
+    }
+
+    (stack_nodes, auth)
+}
+
+fn slh_xmss_pk_from_sig(
+    p: &SlhParams,
+    mid: &SlhSha2Midstates,
+    idx: Int,
+    sig_xmss: &[Byte],
+    sig_off: Int,
+    msg: &[Byte],
+    pk_seed: &[Byte],
+    base_adrs: &SlhAdrs,
+) -> List<Byte> {
+    let mut node = slh_wots_pk_from_sig(p, mid, sig_xmss, sig_off, msg, pk_seed, base_adrs, idx);
+    let auth_base = sig_off + p.wots_len * p.n;
+
+    let mut tree_adrs = slh_adrs_copy(base_adrs);
+    slh_adrs_set_type_and_clear(&mut tree_adrs, SLH_ADRS_TREE);
+
+    let mut cur_idx = idx;
+    let mut k: Int = 0;
+    while k < p.hp {
+        let sibling = &sig_xmss[(auth_base + k * p.n)..(auth_base + (k + 1) * p.n)];
+        slh_adrs_set_chain_or_height(&mut tree_adrs, k + 1);
+        slh_adrs_set_hash_or_index(&mut tree_adrs, cur_idx >> 1);
+        if (cur_idx & 1) == 0 {
+            node = slh_h(p, mid, pk_seed, &tree_adrs, node.as_slice(), sibling);
+        } else {
+            node = slh_h(p, mid, pk_seed, &tree_adrs, sibling, node.as_slice());
+        }
+        cur_idx = cur_idx >> 1;
+        k = k + 1;
+    }
+    node
+}
+
+fn slh_ht_sign(
+    p: &SlhParams,
+    mid: &SlhSha2Midstates,
+    msg: &[Byte],
+    sk_seed: &[Byte],
+    pk_seed: &[Byte],
+    idx_tree_init: UInt64,
+    idx_leaf_init: Int,
+) -> List<Byte> {
+    let mut sig_ht: List<Byte> = List.with_capacity(p.d * (p.wots_len + p.hp) * p.n);
+    let mut cur_msg: List<Byte> = List.with_capacity(p.n);
+    cur_msg.extend_from_slice(msg);
+    let mut idx_tree = idx_tree_init;
+    let mut idx_leaf = idx_leaf_init;
+    let leaf_mask: UInt64 = (1_u64 << (p.hp as UInt64)) - 1_u64;
+
+    let mut layer: Int = 0;
+    while layer < p.d {
+        let mut adrs = slh_adrs_zero();
+        slh_adrs_set_layer(&mut adrs, layer);
+        slh_adrs_set_tree(&mut adrs, idx_tree);
+
+        let wots_sig = slh_wots_sign(p, mid, cur_msg.as_slice(), sk_seed, pk_seed, &adrs, idx_leaf);
+        let (root, auth) = slh_xmss_treehash(p, mid, sk_seed, pk_seed, &adrs, idx_leaf);
+        sig_ht.extend_from_slice(wots_sig.as_slice());
+        sig_ht.extend_from_slice(auth.as_slice());
+
+        cur_msg = root;
+        idx_leaf = (idx_tree & leaf_mask) as Int;
+        idx_tree = idx_tree >> (p.hp as UInt64);
+        layer = layer + 1;
+    }
+    sig_ht
+}
+
+fn slh_ht_verify(
+    p: &SlhParams,
+    mid: &SlhSha2Midstates,
+    msg: &[Byte],
+    sig_ht: &[Byte],
+    pk_seed: &[Byte],
+    idx_tree_init: UInt64,
+    idx_leaf_init: Int,
+    pk_root: &[Byte],
+) -> Bool {
+    let xmss_sig_len = (p.wots_len + p.hp) * p.n;
+    let mut node: List<Byte> = List.with_capacity(p.n);
+    node.extend_from_slice(msg);
+    let mut idx_tree = idx_tree_init;
+    let mut idx_leaf = idx_leaf_init;
+    let leaf_mask: UInt64 = (1_u64 << (p.hp as UInt64)) - 1_u64;
+
+    let mut layer: Int = 0;
+    while layer < p.d {
+        let mut adrs = slh_adrs_zero();
+        slh_adrs_set_layer(&mut adrs, layer);
+        slh_adrs_set_tree(&mut adrs, idx_tree);
+
+        node = slh_xmss_pk_from_sig(
+            p, mid, idx_leaf, sig_ht, layer * xmss_sig_len,
+            node.as_slice(), pk_seed, &adrs,
+        );
+        idx_leaf = (idx_tree & leaf_mask) as Int;
+        idx_tree = idx_tree >> (p.hp as UInt64);
+        layer = layer + 1;
+    }
+    slh_ct_eq(node.as_slice(), pk_root)
+}
+
+// =============================================================================
+// Iterative FORS (FIPS 205 Algorithms 14–17, ZERO recursion)
+// =============================================================================
+
+fn slh_fors_sk_gen(
+    p: &SlhParams,
+    mid: &SlhSha2Midstates,
+    sk_seed: &[Byte],
+    pk_seed: &[Byte],
+    base_adrs: &SlhAdrs,
+    idx: Int,
+) -> List<Byte> {
+    let mut sk_adrs = slh_adrs_copy(base_adrs);
+    slh_adrs_set_type_and_clear(&mut sk_adrs, SLH_ADRS_FORS_PRF);
+    slh_adrs_set_keypair(&mut sk_adrs, (base_adrs.b[20] << 24) | (base_adrs.b[21] << 16) | (base_adrs.b[22] << 8) | base_adrs.b[23]);
+    slh_adrs_set_chain_or_height(&mut sk_adrs, 0);
+    slh_adrs_set_hash_or_index(&mut sk_adrs, idx);
+    slh_prf(p, mid, pk_seed, sk_seed, &sk_adrs)
+}
+
+/// Single-pass iterative FORS treehash for tree `tree_idx`: computes
+/// `(root, secret_leaf, auth_path)` for `target_offset` in `[0, 2^a)`.
+fn slh_fors_treehash(
+    p: &SlhParams,
+    mid: &SlhSha2Midstates,
+    sk_seed: &[Byte],
+    pk_seed: &[Byte],
+    base_adrs: &SlhAdrs,
+    tree_idx: Int,
+    target_offset: Int,
+) -> (List<Byte>, List<Byte>, List<Byte>) {
+    let leaves_per_tree = 1 << p.a;
+    let base_leaf = tree_idx * leaves_per_tree;
+
+    let mut auth: List<Byte> = List.with_capacity(p.a * p.n);
+    let mut z: Int = 0;
+    while z < p.a * p.n { auth.push(0_u8); z = z + 1; }
+    let mut secret_val: List<Byte> = List.new();
+
+    let mut stack_nodes: List<Byte> = List.with_capacity((p.a + 1) * p.n);
+    let mut stack_heights: List<Int> = List.with_capacity(p.a + 1);
+    let mut tree_adrs = slh_adrs_copy(base_adrs);
+
+    let mut off: Int = 0;
+    while off < leaves_per_tree {
+        let abs_idx = base_leaf + off;
+        let sk_leaf = slh_fors_sk_gen(p, mid, sk_seed, pk_seed, base_adrs, abs_idx);
+        if off == target_offset {
+            secret_val = List.with_capacity(p.n);
+            secret_val.extend_from_slice(sk_leaf.as_slice());
+        }
+        slh_adrs_set_chain_or_height(&mut tree_adrs, 0);
+        slh_adrs_set_hash_or_index(&mut tree_adrs, abs_idx);
+        let mut node = slh_f(p, mid, pk_seed, &tree_adrs, sk_leaf.as_slice());
+
+        let mut cur_h: Int = 0;
+        let mut cur_local = off;
+        let mut cur_abs = abs_idx;
+
+        loop {
+            if cur_h < p.a && cur_local == ((target_offset >> cur_h) ^ 1) {
+                let dst_off = cur_h * p.n;
+                let mut bi: Int = 0;
+                while bi < p.n {
+                    auth[dst_off + bi] = node[bi];
+                    bi = bi + 1;
+                }
+            }
+            if stack_heights.len() == 0 || stack_heights[stack_heights.len() - 1] != cur_h {
+                break;
+            }
+            let _ = stack_heights.pop();
+            let left_start = stack_nodes.len() - p.n;
+            let mut left: List<Byte> = List.with_capacity(p.n);
+            let mut k: Int = 0;
+            while k < p.n { left.push(stack_nodes[left_start + k]); k = k + 1; }
+            let mut pop_i: Int = 0;
+            while pop_i < p.n { let _ = stack_nodes.pop(); pop_i = pop_i + 1; }
+
+            cur_h = cur_h + 1;
+            cur_local = cur_local >> 1;
+            cur_abs = cur_abs >> 1;
+            slh_adrs_set_chain_or_height(&mut tree_adrs, cur_h);
+            slh_adrs_set_hash_or_index(&mut tree_adrs, cur_abs);
+            node = slh_h(p, mid, pk_seed, &tree_adrs, left.as_slice(), node.as_slice());
+        }
+
+        stack_nodes.extend_from_slice(node.as_slice());
+        stack_heights.push(cur_h);
+        off = off + 1;
+    }
+
+    (stack_nodes, secret_val, auth)
+}
+
+fn slh_fors_sign_and_pk(
+    p: &SlhParams,
+    mid: &SlhSha2Midstates,
+    md: &[Byte],
+    sk_seed: &[Byte],
+    pk_seed: &[Byte],
+    base_adrs: &SlhAdrs,
+) -> (List<Byte>, List<Byte>) {
+    let indices = slh_base_2b(md, p.a, p.k);
+    let mut sig_fors: List<Byte> = List.with_capacity(p.k * (1 + p.a) * p.n);
+    let mut roots: List<Byte> = List.with_capacity(p.k * p.n);
+
+    let mut i: Int = 0;
+    while i < p.k {
+        let (root_i, sk_i, auth_i) = slh_fors_treehash(p, mid, sk_seed, pk_seed, base_adrs, i, indices[i]);
+        sig_fors.extend_from_slice(sk_i.as_slice());
+        sig_fors.extend_from_slice(auth_i.as_slice());
+        roots.extend_from_slice(root_i.as_slice());
+        i = i + 1;
+    }
+
+    let mut pk_adrs = slh_adrs_copy(base_adrs);
+    let kp = (base_adrs.b[20] << 24) | (base_adrs.b[21] << 16) | (base_adrs.b[22] << 8) | base_adrs.b[23];
+    slh_adrs_set_type_and_clear(&mut pk_adrs, SLH_ADRS_FORS_ROOTS);
+    slh_adrs_set_keypair(&mut pk_adrs, kp);
+    let pk_fors = slh_tl(p, mid, pk_seed, &pk_adrs, roots.as_slice());
+    (sig_fors, pk_fors)
+}
+
+fn slh_fors_pk_from_sig(
+    p: &SlhParams,
+    mid: &SlhSha2Midstates,
+    sig_fors: &[Byte],
+    md: &[Byte],
+    pk_seed: &[Byte],
+    base_adrs: &SlhAdrs,
+) -> List<Byte> {
+    let indices = slh_base_2b(md, p.a, p.k);
+    let tree_stride = (1 + p.a) * p.n;
+    let leaves_per_tree = 1 << p.a;
+
+    let mut roots: List<Byte> = List.with_capacity(p.k * p.n);
+    let mut tree_adrs = slh_adrs_copy(base_adrs);
+
+    let mut i: Int = 0;
+    while i < p.k {
+        let base_off = i * tree_stride;
+        let sk_i = &sig_fors[base_off..(base_off + p.n)];
+        let mut cur_abs = i * leaves_per_tree + indices[i];
+        let mut cur_local = indices[i];
+
+        slh_adrs_set_chain_or_height(&mut tree_adrs, 0);
+        slh_adrs_set_hash_or_index(&mut tree_adrs, cur_abs);
+        let mut node = slh_f(p, mid, pk_seed, &tree_adrs, sk_i);
+
+        let mut j: Int = 0;
+        while j < p.a {
+            let sib_off = base_off + (1 + j) * p.n;
+            let sibling = &sig_fors[sib_off..(sib_off + p.n)];
+            cur_abs = cur_abs >> 1;
+            slh_adrs_set_chain_or_height(&mut tree_adrs, j + 1);
+            slh_adrs_set_hash_or_index(&mut tree_adrs, cur_abs);
+            if (cur_local & 1) == 0 {
+                node = slh_h(p, mid, pk_seed, &tree_adrs, node.as_slice(), sibling);
+            } else {
+                node = slh_h(p, mid, pk_seed, &tree_adrs, sibling, node.as_slice());
+            }
+            cur_local = cur_local >> 1;
+            j = j + 1;
+        }
+        roots.extend_from_slice(node.as_slice());
+        i = i + 1;
+    }
+
+    let mut pk_adrs = slh_adrs_copy(base_adrs);
+    let kp = (base_adrs.b[20] << 24) | (base_adrs.b[21] << 16) | (base_adrs.b[22] << 8) | base_adrs.b[23];
+    slh_adrs_set_type_and_clear(&mut pk_adrs, SLH_ADRS_FORS_ROOTS);
+    slh_adrs_set_keypair(&mut pk_adrs, kp);
+    slh_tl(p, mid, pk_seed, &pk_adrs, roots.as_slice())
 }
