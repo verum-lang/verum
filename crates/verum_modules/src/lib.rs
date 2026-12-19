@@ -509,6 +509,7 @@ pub struct ModuleRegistry {
     data: Shared<RegistryData>,
     next_id: Shared<std::sync::atomic::AtomicU32>,
     observations: Option<std::sync::Arc<observations::Recorder>>,
+    frozen: bool,
 }
 
 impl ModuleRegistry {
@@ -528,7 +529,21 @@ impl ModuleRegistry {
             data: Shared::new(RegistryData::default()),
             next_id: Shared::new(std::sync::atomic::AtomicU32::new(0)),
             observations: None,
+            frozen: false,
         }
+    }
+
+    /// Mark this snapshot as immutable for batch read-only analysis (T5591).
+    /// Any subsequent mutation via `data_mut` clears `frozen` and advances
+    /// `data`'s pointer/generation so frozen dependency checks remain exact.
+    pub fn freeze(&mut self) {
+        self.frozen = true;
+    }
+
+    /// True when this registry snapshot is frozen for zero-overhead observation.
+    #[inline]
+    pub fn is_frozen(&self) -> bool {
+        self.frozen
     }
 
     /// Returns an exact `(data_ptr, generation)` token identifying this
@@ -547,6 +562,7 @@ impl ModuleRegistry {
     /// The only mutable access to a declaration generation. Invalidation belongs
     /// here so export resolution cannot bypass the same rule as lazy loading.
     fn data_mut(&mut self) -> &mut RegistryData {
+        self.frozen = false;
         self.observe_mutation();
         if Shared::get_mut(&mut self.data).is_none() {
             self.data = Shared::new((*self.data).clone());
@@ -927,6 +943,7 @@ impl ModuleRegistry {
             data: self.data.clone(),
             next_id: Shared::new(std::sync::atomic::AtomicU32::new(max_id + 1)),
             observations: self.observations.clone(),
+            frozen: false,
         }
     }
 

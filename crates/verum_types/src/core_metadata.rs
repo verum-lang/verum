@@ -53,7 +53,9 @@ mod source_signature_wire;
 // Schema 48 retains private callback aliases that require synchronous capture cleanup.
 // Older descriptors can erase that obligation at an imported installation site.
 // Schema 49 records receiver field projections passed to closed static calls.
-pub const CORE_METADATA_VERSION: u32 = 49;
+// Schema 50 deduplicates repeated type/function descriptors and encodes source
+// signatures as depth-bounded binary payloads in non-human-readable sidecars (M2C-5 / T5591).
+pub const CORE_METADATA_VERSION: u32 = 50;
 #[path = "core_metadata_scalar.rs"]
 mod scalar;
 #[path = "core_metadata_synchronous.rs"]
@@ -427,6 +429,7 @@ pub struct CoreMetadata {
     /// Iteration order from this map is alphabetical and MUST NOT be used for
     /// any operation where source declaration order matters — see
     /// `type_declaration_order` for that.
+    #[serde(with = "dedup_ordered_map")]
     pub types: OrderedMap<Text, TypeDescriptor>,
 
     /// Type names in source declaration order (load order across the archive).
@@ -447,6 +450,7 @@ pub struct CoreMetadata {
     pub protocols: OrderedMap<Text, ProtocolDescriptor>,
 
     /// Function signatures for method resolution
+    #[serde(with = "dedup_ordered_map")]
     pub functions: OrderedMap<Text, FunctionDescriptor>,
 
     /// Protocol implementations (impl Eq for Int, etc.)
@@ -655,8 +659,96 @@ pub struct CoreMetadata {
     pub synchronous_bodies: OrderedMap<(Text, u32, u32, u32), SynchronousBody>,
 }
 
+/// Compact wire deduplication for `OrderedMap<Text, V>` in binary sidecars
+/// (Schema v50 / M2C-5, T5591). Human-readable formats (JSON) emit an ordinary map.
+mod dedup_ordered_map {
+    use super::{FunctionDescriptor, TypeDescriptor};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
+    use verum_common::{List, Map, OrderedMap, Text};
+
+    pub(super) trait DedupBucket: PartialEq + Clone {
+        fn dedup_bucket(&self) -> (&str, &str);
+    }
+
+    impl DedupBucket for TypeDescriptor {
+        #[inline]
+        fn dedup_bucket(&self) -> (&str, &str) {
+            (self.name.as_str(), self.module_path.as_str())
+        }
+    }
+
+    impl DedupBucket for FunctionDescriptor {
+        #[inline]
+        fn dedup_bucket(&self) -> (&str, &str) {
+            (self.name.as_str(), self.module_path.as_str())
+        }
+    }
+
+    pub(super) fn serialize<V: DedupBucket + Serialize + serde::de::DeserializeOwned, S: Serializer>(
+        map: &OrderedMap<Text, V>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        if serializer.is_human_readable() {
+            return map.serialize(serializer);
+        }
+        let mut unique: List<&V> = List::with_capacity(map.len() / 2 + 1);
+        let mut buckets: Map<(&str, &str), List<u32>> = Map::with_capacity(map.len() / 2 + 1);
+        let mut entries: List<(&Text, u32)> = List::with_capacity(map.len());
+        for (key, value) in map {
+            let bucket = buckets.entry(value.dedup_bucket()).or_default();
+            let idx = if let Some(&existing) = bucket.iter().find(|&&i| unique[i as usize] == value) {
+                existing
+            } else {
+                let next = u32::try_from(unique.len())
+                    .map_err(|_| serde::ser::Error::custom("metadata descriptor table overflow"))?;
+                unique.push(value);
+                bucket.push(next);
+                next
+            };
+            entries.push((key, idx));
+        }
+        (unique, entries).serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, V: DedupBucket + Serialize + serde::de::DeserializeOwned, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<OrderedMap<Text, V>, D::Error> {
+        if deserializer.is_human_readable() {
+            return OrderedMap::deserialize(deserializer);
+        }
+        let (unique, entries): (List<V>, List<(Text, u32)>) = Deserialize::deserialize(deserializer)?;
+        let mut remaining_refs: List<u32> = List::with_capacity(unique.len());
+        remaining_refs.resize(unique.len(), 0);
+        for (_, idx) in &entries {
+            let slot = remaining_refs
+                .get_mut(*idx as usize)
+                .ok_or_else(|| D::Error::custom("metadata descriptor index out of bounds"))?;
+            *slot = slot.saturating_add(1);
+        }
+        let mut slots: List<Option<V>> = unique.into_iter().map(Some).collect();
+        let mut map = OrderedMap::new();
+        for (key, idx) in entries {
+            let pos = idx as usize;
+            let count = &mut remaining_refs[pos];
+            *count -= 1;
+            let value = if *count == 0 {
+                slots[pos]
+                    .take()
+                    .ok_or_else(|| D::Error::custom("missing deduplicated metadata descriptor"))?
+            } else {
+                slots[pos]
+                    .as_ref()
+                    .ok_or_else(|| D::Error::custom("missing deduplicated metadata descriptor"))?
+                    .clone()
+            };
+            map.insert(key, value);
+        }
+        Ok(map)
+    }
+}
+
 /// Descriptor for a type definition in stdlib
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TypeDescriptor {
     /// Complete declaration semantics, independent of the erased runtime layout.
     /// Binder names are elaborated in the recorded declaring module.
@@ -761,7 +853,7 @@ pub struct TypeDescriptor {
 /// The file path is rooted at `core/` (no leading `core/` prefix) so
 /// the diagnostic side can compose it with either an embedded source
 /// archive or an on-disk SDK root without re-stripping.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeclSpan {
     /// Relative file path under `core/` (e.g. `"text/sso.vr"`).
     pub file: Text,
@@ -827,7 +919,7 @@ impl TypeDescriptor {
 }
 
 /// Kind of type descriptor
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum TypeDescriptorKind {
     /// Record type (struct)
     Record { fields: List<FieldDescriptor> },
@@ -851,7 +943,7 @@ pub enum TypeDescriptorKind {
 }
 
 /// Field descriptor for record types
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FieldDescriptor {
     pub name: Text,
     pub ty: Text,
@@ -863,14 +955,14 @@ pub struct FieldDescriptor {
 }
 
 /// Variant case descriptor
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VariantCase {
     pub name: Text,
     pub payload: Maybe<VariantPayload>,
 }
 
 /// Variant payload type
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum VariantPayload {
     /// Tuple payload: Some(T)
     Tuple(List<Text>),
@@ -879,7 +971,7 @@ pub enum VariantPayload {
 }
 
 /// Associated type descriptor
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AssociatedTypeDescriptor {
     pub name: Text,
     pub bounds: List<Text>,
@@ -887,7 +979,7 @@ pub struct AssociatedTypeDescriptor {
 }
 
 /// Method signature descriptor
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MethodSignature {
     pub dispatch: MethodDispatch,
     pub name: Text,
@@ -906,7 +998,7 @@ impl MethodSignature {
 pub use verum_ast::method_dispatch::{MethodDispatch, ReceiverKind, ReceiverKindMeta};
 
 /// Parameter descriptor
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParamDescriptor {
     pub name: Text,
     pub ty: Text,
@@ -1013,7 +1105,7 @@ pub struct StaticDescriptor {
 }
 
 /// Function definition descriptor
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FunctionDescriptor {
     /// Function name
     pub name: Text,

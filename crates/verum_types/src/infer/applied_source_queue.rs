@@ -494,7 +494,7 @@ impl TypeChecker {
                     owner: entry.owner.clone(),
                     lexical: lexical.clone(),
                     registry,
-                    checker: verum_common::Heap::new(checker),
+                    checker,
                     checked: List::new(),
                 }
             };

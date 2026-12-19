@@ -2198,6 +2198,56 @@ impl ProtocolChecker {
         checker
     }
 
+    /// Fork an already-populated `ProtocolChecker` with a fresh cache identity
+    /// and independent protocol revision flags (M2C-4 / T5591).
+    ///
+    /// Shares `Arc<ImplDecl>` ASTs in `source_impls` at O(1) cost while keeping
+    /// `IMPL_OPTIMISTIC_CACHE` and protocol revision flags strictly isolated.
+    pub fn clone_fresh_identity(&self) -> Self {
+        let protocol_revisions = self
+            .protocol_revisions
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.clone(),
+                    Arc::new(AtomicBool::new(v.load(std::sync::atomic::Ordering::Relaxed))),
+                )
+            })
+            .collect();
+        Self {
+            protocols: self.protocols.clone(),
+            type_authority: self.type_authority.clone(),
+            protocol_revisions,
+            impls: self.impls.clone(),
+            source_impls: self.source_impls.clone(),
+            receiver_application_owners: self.receiver_application_owners.clone(),
+            source_impl_owners: self.source_impl_owners.clone(),
+            impl_index: self.impl_index.clone(),
+            impls_by_protocol: self.impls_by_protocol.clone(),
+            impls_by_protocol_key: self.impls_by_protocol_key.clone(),
+            impls_by_type_key: self.impls_by_type_key.clone(),
+            #[cfg(test)]
+            registration_overlap_comparisons: 0,
+            derivable: self.derivable.clone(),
+            current_crate: self.current_crate.clone(),
+            type_crates: self.type_crates.clone(),
+            methods_cache: self.methods_cache.clone(),
+            superprotocol_cache: self.superprotocol_cache.clone(),
+            impl_check_cache: self.impl_check_cache.clone(),
+            method_registry: self.method_registry.clone(),
+            variant_type_names: self.variant_type_names.clone(),
+            variant_type_name_candidates: self.variant_type_name_candidates.clone(),
+            method_resolution_cache: self.method_resolution_cache.clone(),
+            checker_id: allocate_checker_id(),
+            resolution_revision: allocate_checker_id(),
+            resolution_strategy: self.resolution_strategy.clone(),
+            blanket_impls: self.blanket_impls,
+            instance_search_enabled: self.instance_search_enabled,
+            coherence_mode: self.coherence_mode,
+            coherence_warnings: Vec::new(),
+        }
+    }
+
     /// Create an empty protocol checker without standard protocols (for testing)
     ///
     /// This is useful for tests that want to register custom protocols

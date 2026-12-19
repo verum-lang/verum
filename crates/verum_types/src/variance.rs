@@ -126,6 +126,7 @@ impl VarianceError {
 }
 
 /// Variance inference engine
+#[derive(Clone)]
 pub struct VarianceChecker {
     /// Cache of inferred variances for type definitions
     /// Key: (type_name, param_index) -> Variance

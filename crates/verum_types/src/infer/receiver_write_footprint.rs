@@ -606,7 +606,7 @@ impl TypeChecker {
                 let checker = self.prepare_callable_evidence(&owner, source.source.module(), &graph)?;
                 PreparedReceiver {
                     source: source.source.clone(),
-                    checker: Heap::new(checker),
+                    checker,
                     last_checked: None,
                     checked_transforms: Map::new(),
                     reusable: true,
@@ -690,7 +690,7 @@ impl PreparedReceiver {
                     let checker = self.checker.prepare_callable_evidence(
                         &selected_owner, selected.source.module(), &self.checker.module_registry,
                     )?;
-                    imported = Some((selected_owner.clone(), Heap::new(checker)));
+                    imported = Some((selected_owner.clone(), checker));
                 }
                 imported.as_mut()?.1.as_mut()
             };

@@ -937,6 +937,21 @@ impl ArchiveExchanges {
         }
     }
 
+    /// Merge a per-module `ArchiveExchanges` produced in parallel, preserving
+    /// exact cross-module repetition invalidation (T5591).
+    pub fn merge(&mut self, other: Self) {
+        for name in other.repeated {
+            self.repeated.insert(name);
+        }
+        for name in other.seen {
+            if !self.seen.insert(name.clone()) {
+                self.repeated.insert(name);
+            }
+        }
+        self.candidates.extend(other.candidates);
+        self.projections.extend(other.projections);
+    }
+
     /// Visit the whole archive first. A field transfer can only use a
     /// direct proof admitted in the first pass. No recursive edges.
     pub fn publish(self, meta: &mut CoreMetadata) {

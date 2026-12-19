@@ -97,12 +97,14 @@ fn replace_carrier(
     original: &verum_ast::FunctionDecl,
     changed: &verum_ast::FunctionDecl,
 ) {
-    let old = serde_json::to_vec(original).unwrap();
-    let new = serde_json::to_vec(changed).unwrap();
+    use bincode::Options;
+    let opts = bincode::DefaultOptions::new().with_fixint_encoding();
+    let old = opts.serialize(original).unwrap();
+    let new = opts.serialize(changed).unwrap();
     let start = bytes
         .windows(old.len())
         .position(|part| part == old)
-        .expect("JSON carrier");
+        .expect("binary signature carrier");
     assert_eq!(&bytes[start - 8..start], &(old.len() as u64).to_le_bytes());
     let replacement = (new.len() as u64).to_le_bytes().into_iter().chain(new);
     bytes.splice(start - 8..start + old.len(), replacement);
@@ -175,4 +177,45 @@ fn archived_implementation_preserves_adjacent_float_values() {
         encodings.push(encoded);
     }
     assert_ne!(encodings[0], encodings[1]);
+}
+
+#[test]
+fn sidecar_deduplicates_repeated_function_descriptors_and_rejects_bad_indices() {
+    let (mut metadata, _) = universe_metadata();
+    let single_encoded = encode_metadata(&metadata).unwrap();
+    let desc = metadata.functions.values().next().unwrap().clone();
+    metadata.functions.insert("retain".into(), desc.clone());
+    metadata.functions.insert("alias.retain".into(), desc.clone());
+    metadata.functions.insert("pkg.alias.retain".into(), desc);
+    let multi_encoded = encode_metadata(&metadata).unwrap();
+    // Adding 3 duplicate keys must only add key+index overhead, NOT 3 copies of the AST.
+    assert!(
+        multi_encoded.len() < single_encoded.len() + 256,
+        "expected deduplicated encoding: single={} multi={}",
+        single_encoded.len(),
+        multi_encoded.len()
+    );
+    let decoded = decode_metadata(&multi_encoded).unwrap();
+    assert_eq!(decoded.functions.len(), 4);
+    assert_eq!(
+        decoded.functions.get(&verum_common::Text::from("test.retain")),
+        decoded.functions.get(&verum_common::Text::from("retain"))
+    );
+    assert_eq!(
+        decoded.functions.get(&verum_common::Text::from("test.retain")),
+        decoded.functions.get(&verum_common::Text::from("pkg.alias.retain"))
+    );
+
+    // Negative control: corrupting a deduplicated descriptor index out of bounds fails closed.
+    let needle = b"pkg.alias.retain";
+    let pos = multi_encoded
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .expect("entry key");
+    let idx_offset = pos + needle.len();
+    assert_eq!(&multi_encoded[idx_offset..idx_offset + 4], &0u32.to_le_bytes());
+    let mut forged = multi_encoded.clone();
+    forged[idx_offset..idx_offset + 4].copy_from_slice(&99u32.to_le_bytes());
+    let err = decode_metadata(&forged).unwrap_err();
+    assert!(err.contains("index out of bounds"), "{err}");
 }

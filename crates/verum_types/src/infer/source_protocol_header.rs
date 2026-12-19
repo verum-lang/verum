@@ -12,7 +12,7 @@ use verum_common::{List, Map, Text};
 
 pub(super) type DynObligations = List<(Span, verum_common::Set<Text>)>;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct MemberProjection {
     receiver: Type,
     name: Text,
@@ -21,7 +21,7 @@ pub(super) struct MemberProjection {
     span: Span,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct SourceProtocolHeader {
     pub identity: Text,
     pub parameters: std::sync::Arc<List<GenericParam>>,

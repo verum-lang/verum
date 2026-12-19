@@ -1505,6 +1505,12 @@ pub struct TypeChecker {
     /// at all for indexing.
     pub(crate) deref_adjustments:
         std::collections::HashMap<verum_ast::span::Span, DerefAdjustment>,
+    /// Optional immutable pre-elaborated `core.prelude.*` snapshot shared across
+    /// workers and nested `prepare_callable_evidence` sub-checkers (M2C-4 / T5591).
+    pub(crate) prelude_seed: Option<std::sync::Arc<core::PreludeSeed>>,
+    /// True when this `TypeChecker` was forked from `prelude_seed` and already
+    /// carries the implicit `mount core.prelude.*;` bindings.
+    pub(crate) prelude_seed_applied: bool,
 }
 
 /// Generator context tracking for yield expressions

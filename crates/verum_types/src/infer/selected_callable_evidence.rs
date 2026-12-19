@@ -7,13 +7,13 @@ use super::*;
 /// preparing it with its implicit prelude can give the same item different
 /// indices. Cache checks in the one snapshot whose declarations are in scope.
 struct PreparedCallableOwner {
-    checker: TypeChecker,
+    checker: Box<TypeChecker>,
     source: CallableSource,
     offsets: Map<usize, (CallableSource, usize)>,
 }
 
 impl PreparedCallableOwner {
-    fn new(checker: TypeChecker, owner: &Text, original: &CallableSource) -> Option<Self> {
+    fn new(checker: Box<TypeChecker>, owner: &Text, original: &CallableSource) -> Option<Self> {
         let source = checker.callable_source_module(owner)?;
         // prepare_callable_evidence clones original and may prepend the
         // implicit mount. All original items remain in their original order.
@@ -2351,7 +2351,7 @@ impl TypeChecker {
             && checker.diagnostic_sources().is_empty()
             && !checker.diagnostics().iter().any(|error| error.is_error()))
         .then(|| CheckedProjection {
-            checker: verum_common::Heap::new(checker), registry, selected, owner: owner.clone(),
+            checker, registry, selected, owner: owner.clone(),
         })
     }
 
@@ -2462,17 +2462,49 @@ impl TypeChecker {
         }
     }
 
+    #[inline(never)]
+    fn new_cold_evidence_checker(
+        &self,
+        active: &EvidenceDeclarations,
+        graph: &Shared<parking_lot::RwLock<verum_modules::ModuleRegistry>>,
+    ) -> Box<TypeChecker> {
+        let mut fresh = Box::new(match &self.core_metadata {
+            Some(metadata) => TypeChecker::new_with_core(metadata.clone()),
+            None => TypeChecker::with_minimal_context(),
+        });
+        fresh.source_type_registration.checking_callable_evidence = true;
+        fresh.source_type_registration.evidence_declarations =
+            Some(verum_common::Heap::new(active.clone()));
+        fresh.set_cfg_target(self.cfg_evaluator.config().clone());
+        fresh.analysis_control = self.analysis_control.clone();
+        fresh.set_cubical_enabled(self.unifier.cubical_enabled());
+        fresh.set_dependent_enabled(self.dependent_enabled);
+        fresh.set_higher_kinded_enabled(self.higher_kinded_enabled);
+        fresh.set_universe_poly_enabled(self.universe_poly_enabled);
+        fresh.set_coinductive_enabled(self.coinductive_enabled);
+        fresh.set_quotient_enabled(self.quotient_enabled);
+        fresh.set_instance_search_enabled(self.instance_search_enabled);
+        fresh.set_coherence_check_depth(self.coherence_check_depth);
+        fresh.set_higher_kinded_protocols_enabled(self.higher_kinded_protocols_enabled());
+        fresh.set_generic_associated_types_enabled(self.generic_associated_types_enabled());
+        {
+            let policy = self.protocol_checker.read();
+            fresh.set_protocol_resolution_strategy(policy.resolution_strategy().clone());
+            fresh.set_protocol_blanket_impls(policy.blanket_impls_allowed());
+            fresh.set_protocol_coherence_mode(policy.coherence_mode());
+        }
+        fresh.register_builtins();
+        fresh.set_prelude_seed(self.prelude_seed.clone());
+        fresh.set_module_registry(graph.clone());
+        fresh
+    }
+
     pub(super) fn prepare_callable_evidence(
         &self,
         owner: &Text,
         source: &verum_ast::Module,
         graph: &Shared<parking_lot::RwLock<verum_modules::ModuleRegistry>>,
-    ) -> Option<TypeChecker> {
-        let mut checker = match &self.core_metadata {
-            Some(metadata) => TypeChecker::new_with_core(metadata.clone()),
-            None => TypeChecker::with_minimal_context(),
-        };
-        checker.source_type_registration.checking_callable_evidence = true;
+    ) -> Option<Box<TypeChecker>> {
         let outer = self.source_type_registration.evidence_declarations.as_deref();
         let registry = graph.read().clone();
         let active = EvidenceDeclarations {
@@ -2486,27 +2518,6 @@ impl TypeChecker {
             preparing: true,
         };
         let prior_count = active.pending.lock().len();
-        checker.source_type_registration.evidence_declarations = Some(verum_common::Heap::new(active.clone()));
-        checker.set_cfg_target(self.cfg_evaluator.config().clone());
-        checker.analysis_control = self.analysis_control.clone();
-        checker.set_cubical_enabled(self.unifier.cubical_enabled());
-        checker.set_dependent_enabled(self.dependent_enabled);
-        checker.set_higher_kinded_enabled(self.higher_kinded_enabled);
-        checker.set_universe_poly_enabled(self.universe_poly_enabled);
-        checker.set_coinductive_enabled(self.coinductive_enabled);
-        checker.set_quotient_enabled(self.quotient_enabled);
-        checker.set_instance_search_enabled(self.instance_search_enabled);
-        checker.set_coherence_check_depth(self.coherence_check_depth);
-        checker.set_higher_kinded_protocols_enabled(self.higher_kinded_protocols_enabled());
-        checker.set_generic_associated_types_enabled(self.generic_associated_types_enabled());
-        {
-            let policy = self.protocol_checker.read();
-            checker.set_protocol_resolution_strategy(policy.resolution_strategy().clone());
-            checker.set_protocol_blanket_impls(policy.blanket_impls_allowed());
-            checker.set_protocol_coherence_mode(policy.coherence_mode());
-        }
-        checker.register_builtins();
-        checker.set_module_registry(graph.clone());
         let mut parents = List::new();
         if let CallableSource::Registered(source) = &active.scope.source {
             let mut cursor = source.clone();
@@ -2515,6 +2526,29 @@ impl TypeChecker {
                 cursor = parent;
             }
         }
+        // M2C-4 (T5591): Fork from the immutable PreludeSeed whenever the callee
+        // is a top-level file in the exact same registry snapshot that uses the
+        // implicit prelude and is not itself a prelude owner.
+        let use_prelude_seed = self.core_metadata.is_none()
+            && parents.is_empty()
+            && self.prelude_seed.as_ref().is_some_and(|seed| {
+                seed.matches_registry(&active.scope.registry)
+                    && !seed.is_prelude_owner(owner.as_str())
+                    && verum_ast::prelude::implicit_prelude_path(source)
+                        == Some(verum_ast::prelude::IMPLICIT_PRELUDE)
+            });
+        let mut checker = if use_prelude_seed {
+            let seed = self.prelude_seed.as_ref().expect("checked above");
+            let mut forked = TypeChecker::fork_from_prelude_seed(seed);
+            forked.source_type_registration.checking_callable_evidence = true;
+            forked.source_type_registration.evidence_declarations =
+                Some(verum_common::Heap::new(active.clone()));
+            forked.analysis_control = self.analysis_control.clone();
+            forked.set_module_registry(graph.clone());
+            forked
+        } else {
+            self.new_cold_evidence_checker(&active, graph)
+        };
         for parent in parents.into_iter().rev() {
             let name = Text::from(parent.path.to_string());
             let scope = EvidenceDeclarations {
@@ -2547,8 +2581,9 @@ impl TypeChecker {
         checker.set_current_module_path(owner.clone());
         checker.register_stdlib_types_for_module(source);
         let mut module = std::borrow::Cow::Borrowed(source);
-        if verum_ast::prelude::implicit_prelude_path(source)
-            .is_some_and(|path| graph.read().get_by_path(path).is_some())
+        if !use_prelude_seed
+            && verum_ast::prelude::implicit_prelude_path(source)
+                .is_some_and(|path| graph.read().get_by_path(path).is_some())
         {
             verum_ast::prelude::inject_implicit_prelude_mount(module.to_mut());
         }

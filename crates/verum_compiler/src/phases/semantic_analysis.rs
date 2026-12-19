@@ -298,6 +298,73 @@ impl SemanticAnalysisPhase {
         anyhow::bail!("semantic checking failed in {} module(s):\n{shared}{}", failures.len(), failures.join("\n"));
     }
 
+    /// Build ONE immutable `PreludeSeed` snapshot before parallel source admission
+    /// by elaborating `mount core.prelude.*;` under a neutral public-only owner
+    /// (`"__prelude_seed"`) while recording the exact set of prelude-declaring
+    /// modules via `observe_snapshot()` (M2C-4 / T5591).
+    fn build_prelude_seed(
+        &self,
+        graph: &crate::owned_source_semantics::SourceRegistry,
+        frozen_graph: &verum_modules::ModuleRegistry,
+    ) -> Option<std::sync::Arc<verum_types::PreludeSeed>> {
+        if self.stdlib_metadata.is_some()
+            || std::env::var_os("VERUM_NO_IMPLICIT_PRELUDE").is_some()
+        {
+            return None;
+        }
+        let has_prelude = graph
+            .read()
+            .get_by_path(verum_ast::prelude::IMPLICIT_PRELUDE)
+            .is_some();
+        if !has_prelude {
+            return None;
+        }
+        let (observed_registry, observations) = graph.read().observe_snapshot();
+        let observed_handle =
+            verum_common::Shared::new(parking_lot::RwLock::new(observed_registry));
+        let mut seed_checker = Box::new(self.configured_checker());
+        let neutral_owner = "__prelude_seed";
+        seed_checker.set_current_module_path(neutral_owner);
+        seed_checker.set_module_registry(observed_handle);
+        let mut synthetic = verum_ast::Module::empty(verum_ast::FileId::dummy());
+        verum_ast::prelude::inject_implicit_prelude_mount(&mut synthetic);
+        let errors = seed_checker.prepare_module_imports(&synthetic, neutral_owner);
+        if !errors.is_empty() {
+            return None;
+        }
+        let deps = observations.finish();
+        let prelude_owners = deps.observed_module_paths(&graph.read());
+        let seed = seed_checker.capture_prelude_seed(frozen_graph, prelude_owners)?;
+        tracing::info!(
+            prelude_owners = seed.prelude_owner_count(),
+            "captured M2C-4 PreludeSeed for parallel source admission"
+        );
+        Some(seed)
+    }
+
+    #[inline(never)]
+    fn checker_for_source(
+        &self,
+        owner: &str,
+        module: &verum_ast::Module,
+        prelude_seed: Option<&std::sync::Arc<verum_types::PreludeSeed>>,
+    ) -> Box<TypeChecker> {
+        if let Some(seed) = prelude_seed
+            && !seed.is_prelude_owner(owner)
+            && verum_ast::prelude::implicit_prelude_path(module)
+                == Some(verum_ast::prelude::IMPLICIT_PRELUDE)
+        {
+            let mut forked = TypeChecker::fork_from_prelude_seed(seed);
+            forked.set_smt_backend(Box::new(
+                verum_smt::refinement_backend::RefinementZ3Backend::new(),
+            ));
+            return forked;
+        }
+        let mut cold = Box::new(self.configured_checker());
+        cold.set_prelude_seed(prelude_seed.cloned());
+        cold
+    }
+
     /// Both production entry points share this runner. The graph is complete
     /// before workers start; each checker and solver stays on its own ordinary
     /// worker stack. Indexed slots preserve source order on success and refusal.
@@ -309,7 +376,19 @@ impl SemanticAnalysisPhase {
         render: impl Fn(&verum_types::TypeError) -> Diagnostic + Sync,
     ) -> anyhow::Result<List<SourceCheckOutcome>> {
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
-        let check = |(owner, path, module): &mut (Text, Text, verum_ast::Module)| {
+        // Freeze one shared immutable snapshot before spawning workers so every
+        // worker skips read-recorder mutex contention and keeps DeclaringTypeCache
+        // active throughout source type registration (T5591).
+        let mut frozen_graph = graph.read().clone();
+        frozen_graph.freeze();
+        // Capture ONE immutable PreludeSeed when bootstrapping stdlib sources
+        // (M2C-4 / T5591), avoiding 2,500+ cold `core.prelude.*` elaborations.
+        let prelude_seed = if selected.len() > 1 {
+            self.build_prelude_seed(graph, &frozen_graph)
+        } else {
+            None
+        };
+        let check_without_commit = |owner: &Text, path: &Text, module: &verum_ast::Module| {
             tracing::dispatcher::with_default(&dispatch, || {
                 let _scope = tracing::debug_span!("source_admission",
                     module = owner.as_str(), source = path.as_str(),
@@ -317,25 +396,26 @@ impl SemanticAnalysisPhase {
                 ).entered();
                 let started = tracing::enabled!(tracing::Level::DEBUG).then(std::time::Instant::now);
                 tracing::debug!("checking source declarations");
-                let mut checker = self.configured_checker();
+                let mut checker = self.checker_for_source(owner.as_str(), module, prelude_seed.as_ref());
                 // Each worker wraps an O(1) COW snapshot of the frozen graph in
                 // its own uncontended RwLock so parallel workers never bounce a
                 // shared lock cache line during read-heavy type checking.
                 let worker_graph = verum_common::Shared::new(parking_lot::RwLock::new(
-                    graph.read().clone(),
+                    frozen_graph.clone(),
                 ));
                 let diagnostics = crate::owned_source_semantics::check_source_types(
                     &mut checker, owner, module, &worker_graph, &render,
                 ).err().unwrap_or_default();
-                if !diagnostics.is_empty() {
+                let commit_state = if !diagnostics.is_empty() {
                     tracing::warn!(module = owner.as_str(), source = path.as_str(), errors = diagnostics.len(), diagnostics = %diagnostic_details(&diagnostics),
                         "source admission failed; checking remaining independent modules");
+                    None
                 } else {
-                    // Keep the selected calls and receiver adjustments on the
-                    // exact source that passed. Lowering must not rediscover a
-                    // different operation after this checker has been dropped.
-                    checker.commit_resolved_call_targets(module);
-                }
+                    // Extract minimal commit state and drop the heavy TypeChecker
+                    // before stamping AST mutations so long-lived AST allocations
+                    // do not pin worker thread allocator magazines (M2C-4 / T5591).
+                    Some(checker.take_commit_state())
+                };
                 if let Some(started) = started {
                     tracing::debug!(
                         elapsed_us = started.elapsed().as_micros(),
@@ -343,7 +423,12 @@ impl SemanticAnalysisPhase {
                         "completed source admission"
                     );
                 }
-                SourceCheckOutcome { checked: Some(module.file_id), diagnostics, metrics: checker.metrics }
+                let outcome = SourceCheckOutcome {
+                    checked: Some(module.file_id),
+                    diagnostics,
+                    metrics: checker.metrics,
+                };
+                (outcome, commit_state)
             })
         };
         let workers = threads.max(1).min(selected.len());
@@ -354,17 +439,61 @@ impl SemanticAnalysisPhase {
                 .thread_name(|index| format!("verum-source-{index}"))
                 .build()?;
             let mut outcomes: List<_> = selected.iter().map(|_| SourceCheckOutcome::default()).collect();
-            // Pull one owner at a time so an expensive source cannot strand
-            // the rest of a worker's partition. Outcomes retain catalogue order.
-            let mut work: List<_> = selected.iter_mut().zip(outcomes.iter_mut()).collect();
-            work.sort_unstable_by_key(|(source, _)| std::cmp::Reverse(source.2.span.len()));
-            pool.install(|| {
-                work.into_iter().par_bridge()
-                    .for_each(|(source, outcome)| *outcome = check(source));
+            // Move modules into LPT-sorted work items; workers drop their
+            // TypeChecker and stream compact commit states to the main thread
+            // over a bounded channel so all persistent AST mutations allocate
+            // in the main thread's magazine (M2C-4 / T5591).
+            let mut work: Vec<(usize, Text, Text, verum_ast::Module)> = selected
+                .iter_mut()
+                .enumerate()
+                .map(|(idx, (owner, path, module))| {
+                    let placeholder = verum_ast::Module::empty(module.file_id);
+                    let owned = std::mem::replace(module, placeholder);
+                    (idx, owner.clone(), path.clone(), owned)
+                })
+                .collect();
+            work.sort_unstable_by_key(|(_, _, _, module)| std::cmp::Reverse(module.span.len()));
+            let (tx, rx) = std::sync::mpsc::sync_channel::<(
+                usize,
+                verum_ast::Module,
+                Option<verum_types::ResolvedCommitState>,
+                SourceCheckOutcome,
+            )>(32);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    pool.install(|| {
+                        work.into_iter().par_bridge().for_each_with(
+                            tx,
+                            |sender, (idx, owner, path, module)| {
+                                let (outcome, commit_state) =
+                                    check_without_commit(&owner, &path, &module);
+                                let _ = sender.send((idx, module, commit_state, outcome));
+                            },
+                        );
+                    });
+                });
+                for (idx, mut module, commit_state, outcome) in rx {
+                    if let Some(commit_state) = commit_state {
+                        commit_state.commit(&mut module);
+                        drop(commit_state);
+                    }
+                    selected[idx].2 = module;
+                    outcomes[idx] = outcome;
+                }
             });
+            drop(pool);
             outcomes
         } else {
-            selected.iter_mut().map(check).collect()
+            selected
+                .iter_mut()
+                .map(|(owner, path, module)| {
+                    let (outcome, commit_state) = check_without_commit(owner, path, module);
+                    if let Some(commit_state) = commit_state {
+                        commit_state.commit(module);
+                    }
+                    outcome
+                })
+                .collect()
         };
         require_complete_roster(selected, &outcomes)?;
         Ok(outcomes)

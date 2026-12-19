@@ -297,6 +297,7 @@ impl Default for TypeCapabilitySet {
 /// 1. Explicit capability annotations (future feature)
 /// 2. Method name heuristics
 /// 3. Context declaration sub-context membership
+#[derive(Clone)]
 pub struct MethodCapabilityMapper {
     /// Custom method-to-capability mappings
     custom_mappings: std::collections::HashMap<(Text, Text), TypeCapabilitySet>,

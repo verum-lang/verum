@@ -1688,7 +1688,9 @@ pub(crate) const PRECOMPILE_SCHEMA_VERSION: &str =
     // v116: VBC 2.147 carries bounded integer operands and preserves
     // runtime forward borrows. A stale bake can lack both contracts.
     // v117: CoreMetadata49 carries archive-bound receiver field projections.
-    "v117-receiver-projections";
+    // v118: CoreMetadata50 deduplicates descriptor tables and encodes source
+    // signatures as depth-bounded binary payloads (M2C-5 / T5591).
+    "v118-compact-metadata-v50";
 
 /// T3: blake3 hash of every `core/**/*.vr` file's content, sorted
 /// by relative path, mixed with [`PRECOMPILE_SCHEMA_VERSION`].

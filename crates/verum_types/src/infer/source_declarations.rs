@@ -208,14 +208,19 @@ impl TypeChecker {
         let mut names: Set<Text> = local.all_exports()
             .filter(|(_, item)| !item.is_reexport())
             .map(|(name, _)| name.clone()).collect();
-        let exports = registry.all_modules().map(|(id, m)| (*id, m.exports.clone())).collect();
-        let paths = registry.all_modules().map(|(id, m)| (*id, m.path.clone())).collect();
-        let mut resolver = ImportResolver::new();
-        for item in &module.ast.items {
-            if let verum_ast::ItemKind::Mount(mount) = &item.kind
-                && let Ok(import) = resolver.resolve_import(mount, module.id, &exports, &paths)
-            {
-                names.extend(import.items.iter().map(|item| item.name.clone()));
+        let has_mounts = module
+            .ast
+            .items
+            .iter()
+            .any(|item| matches!(item.kind, verum_ast::ItemKind::Mount(_)));
+        if has_mounts {
+            let mut resolver = ImportResolver::new();
+            for item in &module.ast.items {
+                if let verum_ast::ItemKind::Mount(mount) = &item.kind
+                    && let Ok(import) = resolver.resolve_import_in_registry(mount, module.id, &registry)
+                {
+                    names.extend(import.items.iter().map(|item| item.name.clone()));
+                }
             }
         }
         Some(names)
@@ -734,7 +739,8 @@ impl TypeChecker {
         name: &str,
     ) -> Option<(SourceTypeDeclaration, Text)> {
         let registry = self.module_registry.read();
-        let can_cache = !registry.has_observations() && self.inline_modules.is_empty();
+        let can_cache = !registry.has_observations()
+            && !self.inline_modules.contains_key(&self.current_module_path);
         let registry_gen = if can_cache {
             let generation = registry.generation();
             let mut cache = self.source_type_registration.declaring_type_cache.borrow_mut();

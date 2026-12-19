@@ -407,6 +407,16 @@ impl ArchiveSynchrony {
         }
     }
 
+    /// Merge a per-module `ArchiveSynchrony` produced in parallel, preserving
+    /// exact duplicate-invalidation semantics (T5591).
+    pub fn merge(&mut self, other: Self) {
+        for (name, value) in other.definitions {
+            if self.definitions.insert(name.clone(), value).is_some() {
+                self.definitions.insert(name, None);
+            }
+        }
+    }
+
     /// Propagate from closed leaves along direct edges in linear worklist
     /// order. No Rust recursion, including on malformed cycles.
     pub fn publish(self, metadata: &mut CoreMetadata) {

@@ -344,6 +344,388 @@ impl TypeChecker {
     pub fn take_resolved_mount_bindings(&mut self) -> Map<Text, Text> {
         std::mem::take(&mut self.resolved_mount_bindings)
     }
+
+    /// Extract the minimal commit state needed to stamp resolved call targets,
+    /// deref adjustments, and inferred local facts onto the AST after dropping
+    /// the heavy `TypeChecker` (M2C-4 / T5591 — prevents worker magazine page-pinning).
+    pub fn take_commit_state(&mut self) -> ResolvedCommitState {
+        ResolvedCommitState {
+            calls: std::mem::take(&mut self.resolved_call_targets),
+            derefs: std::mem::take(&mut self.deref_adjustments),
+            type_registry: std::mem::take(&mut self.type_registry),
+            unifier: std::mem::replace(&mut self.unifier, Unifier::new()),
+        }
+    }
+
+    /// True when this checker was forked from a `PreludeSeed` and already
+    /// carries the implicit `mount core.prelude.*;` bindings.
+    #[inline]
+    pub fn prelude_seed_applied(&self) -> bool {
+        self.prelude_seed_applied
+    }
+
+    /// Attach an immutable `PreludeSeed` so nested `prepare_callable_evidence`
+    /// sub-checkers can fork from it without re-elaborating `core.prelude.*`.
+    pub fn set_prelude_seed(&mut self, seed: Option<std::sync::Arc<PreludeSeed>>) {
+        self.prelude_seed = seed;
+    }
+
+    /// Capture an immutable, thread-safe snapshot of a freshly configured
+    /// `TypeChecker` that has elaborated `mount core.prelude.*;` under a neutral
+    /// non-`core` owner (M2C-4 / T5591). Returns `None` if any diagnostic,
+    /// deferred error, or incomplete transaction state is present.
+    #[inline(never)]
+    pub fn capture_prelude_seed(
+        &self,
+        frozen_registry: &ModuleRegistry,
+        prelude_owners: Set<Text>,
+    ) -> Option<std::sync::Arc<PreludeSeed>> {
+        if !self.diagnostics.is_empty()
+            || !self.deferred_soundness_errors.is_empty()
+            || !self.deferred_refinement_names.is_empty()
+            || !self.diagnostic_sources().is_empty()
+            || self.core_metadata.is_some()
+        {
+            return None;
+        }
+        let (_, obs) = frozen_registry.observe_snapshot();
+        let frozen_deps = Shared::new(obs.finish());
+        let source_type_registration = self.source_type_registration.capture_seed(frozen_deps)?;
+        Some(std::sync::Arc::new(PreludeSeed {
+            registry_generation: frozen_registry.generation(),
+            prelude_owners,
+            ctx: self.ctx.clone(),
+            unifier: self.unifier.clone_seed_state(),
+            protocol_checker: self.protocol_checker.read().clone_fresh_identity(),
+            kind_inferer: self.kind_inferer.clone(),
+            source_type_registration,
+            inherent_methods: self.inherent_methods.read().clone(),
+            inherent_overloaded_methods: self.inherent_overloaded_methods.clone(),
+            protocols_with_known_defaults: self.protocols_with_known_defaults.clone(),
+            glob_import_provenance: self.glob_import_provenance.clone(),
+            current_cog_name: self.current_cog_name.clone(),
+            dependent_enabled: self.dependent_enabled,
+            higher_kinded_enabled: self.higher_kinded_enabled,
+            universe_poly_enabled: self.universe_poly_enabled,
+            coinductive_enabled: self.coinductive_enabled,
+            quotient_enabled: self.quotient_enabled,
+            instance_search_enabled: self.instance_search_enabled,
+            coherence_check_depth: self.coherence_check_depth,
+            higher_kinded_protocols_enabled: self.higher_kinded_protocols_enabled,
+            generic_associated_types_enabled: self.generic_associated_types_enabled,
+            loaded_source_receiver_methods: self.loaded_source_receiver_methods.clone(),
+            source_record_field_visibility: self.source_record_field_visibility.clone(),
+            inline_modules: self.inline_modules.clone(),
+            module_aliases: self.module_aliases.clone(),
+            resolved_mount_bindings: self.resolved_mount_bindings.clone(),
+            meta_builtin_names: self.meta_builtin_names.clone(),
+            registered_protocol_modules: self.registered_protocol_modules.clone(),
+            blanket_impls_registered_modules: self.blanket_impls_registered_modules.clone(),
+            primitive_impls_registered_modules: self.primitive_impls_registered_modules.clone(),
+            context_resolver: self.context_resolver.clone(),
+            context_declarations: self.context_declarations.clone(),
+            context_method_signatures: self.context_method_signatures.clone(),
+            method_capability_mapper: self.method_capability_mapper.clone(),
+            variance_checker: self.variance_checker.clone(),
+            variant_type_names: self.variant_type_names.clone(),
+            variant_collision_log: self.variant_collision_log.clone(),
+            variant_record_fields: self.variant_record_fields.clone(),
+            variant_constructor_parents: self.variant_constructor_parents.clone(),
+            context_checker: self.context_checker.clone(),
+            affine_tracker: self.affine_tracker.clone(),
+            self_by_value_methods: self.self_by_value_methods.clone(),
+            imported_names: self.imported_names.clone(),
+            imported_constant_paths: self.imported_constant_paths.clone(),
+            function_required_params: self.function_required_params.clone(),
+            function_contracts: self.function_contracts.clone(),
+            function_param_names: self.function_param_names.clone(),
+            function_param_classifications: self.function_param_classifications.clone(),
+            type_generics_count: self.type_generics_count.clone(),
+            pattern_declarations: self.pattern_declarations.clone(),
+            hit_path_constructors: self.hit_path_constructors.clone(),
+            meta_param_refinements: self.meta_param_refinements.clone(),
+            builtin_ambient_names: self.builtin_ambient_names.clone(),
+            declared_meta_macros: self.declared_meta_macros.clone(),
+            target_config: self.cfg_evaluator.config().clone(),
+        }))
+    }
+
+    /// Fork an isolated `TypeChecker` directly from an immutable `PreludeSeed`
+    /// with a fresh `ProtocolChecker` cache identity, fresh `Unifier` state, and
+    /// rebound projection resolver (M2C-4 / T5591). Heap-allocated (`Box`) so
+    /// debug call frames stay tiny on ordinary thread stacks.
+    #[inline(never)]
+    pub fn fork_from_prelude_seed(seed: &std::sync::Arc<PreludeSeed>) -> Box<Self> {
+        let mut property_inferrer = crate::computational_properties::PropertyInferrer::new();
+        property_inferrer.set_cfg_target(seed.target_config.clone());
+        let mut checker = Box::new(Self {
+            analysis_control: None,
+            evaluated_value_origins: Map::new(),
+            payload_loops: List::new(),
+            closure_return_scope: Maybe::None,
+            place_operands: List::new(),
+            ctx: seed.ctx.clone(),
+            unifier: seed.unifier.clone_seed_state(),
+            refinement: RefinementChecker::new(Default::default()),
+            subtyping: Subtyping::new(),
+            const_eval: ConstEvaluator::new(),
+            protocol_checker: Shared::new(parking_lot::RwLock::new(
+                seed.protocol_checker.clone_fresh_identity(),
+            )),
+            integer_hierarchy: IntegerHierarchy::new(),
+            kind_inferer: seed.kind_inferer.clone(),
+            metrics: TypeCheckMetrics::new(),
+            generator_context: Maybe::None,
+            declared_meta_macros: seed.declared_meta_macros.clone(),
+            diagnostics: List::new(),
+            diagnostic_sources: Default::default(),
+            deferred_soundness_errors: Vec::new(),
+            metadata_source_owners: Default::default(),
+            source_type_registration: super::source_type_registration::SourceTypeRegistration::from_seed(
+                &seed.source_type_registration,
+            ),
+            deferred_refinement_names: Vec::new(),
+            in_type_declaration: false,
+            pending_ambiguity: Vec::new(),
+            protocols_with_known_defaults: seed.protocols_with_known_defaults.clone(),
+            pending_protocol_static_calls: Vec::new(),
+            pending_method_overloads: Vec::new(),
+            inherent_overloaded_methods: seed.inherent_overloaded_methods.clone(),
+            glob_import_provenance: seed.glob_import_provenance.clone(),
+            current_cog_name: seed.current_cog_name.clone(),
+            dependent_enabled: seed.dependent_enabled,
+            higher_kinded_enabled: seed.higher_kinded_enabled,
+            universe_poly_enabled: seed.universe_poly_enabled,
+            universe_parameters: Default::default(),
+            coinductive_enabled: seed.coinductive_enabled,
+            quotient_enabled: seed.quotient_enabled,
+            instance_search_enabled: seed.instance_search_enabled,
+            coherence_check_depth: seed.coherence_check_depth,
+            higher_kinded_protocols_enabled: seed.higher_kinded_protocols_enabled,
+            generic_associated_types_enabled: seed.generic_associated_types_enabled,
+            classification_map: std::collections::HashMap::new(),
+            module_resolver: NameResolver::new(),
+            module_registry: Shared::new(parking_lot::RwLock::new(ModuleRegistry::new())),
+            current_module_path: verum_common::Text::from("cog"),
+            resolving_source_signature: false,
+            loaded_source_receiver_methods: seed.loaded_source_receiver_methods.clone(),
+            source_record_field_visibility: seed.source_record_field_visibility.clone(),
+            inline_modules: seed.inline_modules.clone(),
+            module_aliases: seed.module_aliases.clone(),
+            resolved_mount_bindings: seed.resolved_mount_bindings.clone(),
+            meta_builtin_names: seed.meta_builtin_names.clone(),
+            registered_protocol_modules: seed.registered_protocol_modules.clone(),
+            blanket_impls_registered_modules: seed.blanket_impls_registered_modules.clone(),
+            primitive_impls_registered_modules: seed.primitive_impls_registered_modules.clone(),
+            module_context: Maybe::None,
+            current_function_return_type: Maybe::None,
+            current_function_name: Maybe::None,
+            current_function_return_span: Maybe::None,
+            current_function_params: Set::new(),
+            type_registry: crate::type_registry::TypeRegistry::new(),
+            context_resolver: seed.context_resolver.clone(),
+            current_self_type: Maybe::None,
+            decl_param_frames: Vec::new(),
+            context_declarations: seed.context_declarations.clone(),
+            context_method_signatures: seed.context_method_signatures.clone(),
+            current_source_contexts: List::new(),
+            method_capability_mapper: seed.method_capability_mapper.clone(),
+            inherent_methods: Shared::new(parking_lot::RwLock::new(seed.inherent_methods.clone())),
+            variance_checker: seed.variance_checker.clone(),
+            variant_type_names: seed.variant_type_names.clone(),
+            variant_collision_log: seed.variant_collision_log.clone(),
+            variant_record_fields: seed.variant_record_fields.clone(),
+            variant_constructor_parents: seed.variant_constructor_parents.clone(),
+            type_var_bounds: Map::new(),
+            hkt_type_var_by_name: Map::new(),
+            type_var_type_bounds: Map::new(),
+            pending_value_obligations: List::new(),
+            value_obligation_scope_depth: 0,
+            deferred_constraints: List::new(),
+            property_inferrer,
+            in_async_context: false,
+            try_recover_depth: 0,
+            residual_loan_target: None,
+            current_function_throws: Maybe::None,
+            context_checker: seed.context_checker.clone(),
+            stage_checker: StageChecker::with_defaults(),
+            current_function_stage: 0,
+            current_function_is_transparent: false,
+            current_function_contexts: Maybe::None,
+            current_function_call_sites: Map::new(),
+            current_function_being_checked: Maybe::None,
+            init_tracker: crate::context::InitTracker::new(),
+            affine_tracker: seed.affine_tracker.clone(),
+            borrow_tracker: crate::aliasing::BorrowTracker::new(),
+            in_call_arg_context: false,
+            self_by_value_methods: seed.self_by_value_methods.clone(),
+            in_unsafe_context: false,
+            in_impl_block: false,
+            in_inherent_impl: false,
+            types_being_registered: std::collections::HashSet::new(),
+            imports_in_progress: std::collections::HashSet::new(),
+            glob_imports_in_progress: std::collections::HashSet::new(),
+            glob_imports_stack: Vec::new(),
+            metadata_own_surface: std::cell::RefCell::new(None),
+            metadata_declaring_modules: std::cell::OnceCell::new(),
+            reexport_resolution_in_progress: std::collections::HashSet::new(),
+            imported_names: seed.imported_names.clone(),
+            constants_being_evaluated: std::collections::HashSet::new(),
+            constant_dependencies: Map::new(),
+            current_constant_path: Maybe::None,
+            imported_constant_paths: seed.imported_constant_paths.clone(),
+            termination_checker: crate::termination::TerminationChecker::new(),
+            function_required_params: seed.function_required_params.clone(),
+            function_contracts: seed.function_contracts.clone(),
+            function_param_names: seed.function_param_names.clone(),
+            function_param_classifications: seed.function_param_classifications.clone(),
+            core_metadata: Maybe::None,
+            metadata_names: std::cell::OnceCell::new(),
+            metadata_impls_by_owner: Maybe::None,
+            metadata_impl_receipts: Map::new(),
+            metadata_inherent_receipts: Set::new(),
+            metadata_inherent_loading: Set::new(),
+            metadata_source_impl_loading: Set::new(),
+            stdlib_tail_registered: Set::new(),
+            lazy_resolver: None,
+            session_registry: None,
+            operator_protocols: OperatorProtocols::standard(),
+            type_generics_count: seed.type_generics_count.clone(),
+            refinement_evidence: crate::refinement_evidence::RefinementEvidence::new(),
+            prototype_mode: false,
+            implicit_context: crate::implicit::ImplicitContext::new(),
+            mutable_bindings: std::collections::HashSet::new(),
+            pattern_declarations: seed.pattern_declarations.clone(),
+            hit_path_constructors: seed.hit_path_constructors.clone(),
+            pending_arity_mismatch: None,
+            deferred_verification_goals: List::new(),
+            user_code_phase: false,
+            explicit_imports: std::collections::HashSet::new(),
+            current_module_declared_types: std::collections::HashSet::new(),
+            meta_param_refinements: seed.meta_param_refinements.clone(),
+            builtin_ambient_names: seed.builtin_ambient_names.clone(),
+            alias_scope: None,
+            in_explicit_import_registration: false,
+            skolem_tracker: crate::existential::SkolemTracker::new(),
+            cfg_evaluator: verum_ast::cfg::CfgEvaluator::with_config(seed.target_config.clone()),
+            inference_depth: Cell::new(0),
+            resolved_call_targets: std::collections::HashMap::new(),
+            deref_adjustments: std::collections::HashMap::new(),
+            prelude_seed: Some(std::sync::Arc::clone(seed)),
+            prelude_seed_applied: true,
+        });
+        checker.install_projection_resolver();
+        checker
+    }
+}
+
+/// Owned commit payload extracted from a `TypeChecker` before dropping it so
+/// AST mutations can be committed on the main thread without pinning worker
+/// allocator magazines (M2C-4 / T5591).
+pub struct ResolvedCommitState {
+    calls: std::collections::HashMap<
+        verum_ast::span::Span,
+        verum_ast::expr::ResolvedCallTarget,
+    >,
+    derefs: std::collections::HashMap<verum_ast::span::Span, super::DerefAdjustment>,
+    type_registry: crate::type_registry::TypeRegistry,
+    unifier: Unifier,
+}
+
+impl ResolvedCommitState {
+    /// Apply the extracted call targets, deref adjustments, and inferred local
+    /// facts to `module`. Idempotent.
+    pub fn commit(&self, module: &mut verum_ast::Module) {
+        let table = CommitTables {
+            calls: &self.calls,
+            derefs: &self.derefs,
+            inferred: Some((&self.type_registry, Some(&self.unifier))),
+        };
+        commit_resolved_in_items(&mut module.items, &table);
+    }
+}
+
+/// Immutable, thread-safe snapshot of a freshly configured `TypeChecker` after
+/// elaborating `mount core.prelude.*;` under a neutral public-only scope
+/// (M2C-4 / T5591).
+pub struct PreludeSeed {
+    registry_generation: (usize, u64),
+    prelude_owners: Set<Text>,
+    ctx: TypeContext,
+    unifier: Unifier,
+    protocol_checker: ProtocolChecker,
+    kind_inferer: crate::kind_inference::KindInferer,
+    source_type_registration: super::source_type_registration::SourceTypeRegistrationSeed,
+    inherent_methods: Map<Text, Map<Text, crate::context::TypeScheme>>,
+    inherent_overloaded_methods: Set<(Text, Text)>,
+    protocols_with_known_defaults: Map<Text, (Set<Text>, Set<Text>)>,
+    glob_import_provenance:
+        std::collections::HashMap<verum_common::Text, crate::import_origin::ImportProvenance>,
+    current_cog_name: verum_common::Text,
+    dependent_enabled: bool,
+    higher_kinded_enabled: bool,
+    universe_poly_enabled: bool,
+    coinductive_enabled: bool,
+    quotient_enabled: bool,
+    instance_search_enabled: bool,
+    coherence_check_depth: u32,
+    higher_kinded_protocols_enabled: bool,
+    generic_associated_types_enabled: bool,
+    loaded_source_receiver_methods: Set<Text>,
+    source_record_field_visibility: Map<(Text, Maybe<Text>), super::field_visibility::RecordVisibility>,
+    inline_modules: Map<Text, verum_ast::decl::ModuleDecl>,
+    module_aliases: Map<Text, Text>,
+    resolved_mount_bindings: Map<Text, Text>,
+    meta_builtin_names: std::collections::HashSet<Text>,
+    registered_protocol_modules: std::collections::HashSet<String>,
+    blanket_impls_registered_modules: std::collections::HashSet<String>,
+    primitive_impls_registered_modules: std::collections::HashSet<String>,
+    context_resolver: crate::context_resolution::ContextResolver,
+    context_declarations: Map<Text, verum_ast::decl::ContextDecl>,
+    context_method_signatures: Map<Text, super::context_methods::ContextMethodSignatures>,
+    method_capability_mapper: crate::capability::MethodCapabilityMapper,
+    variance_checker: crate::variance::VarianceChecker,
+    variant_type_names: Map<Text, Text>,
+    variant_collision_log: List<(Text, Text, Text)>,
+    variant_record_fields: Map<Text, indexmap::IndexMap<Text, Type>>,
+    variant_constructor_parents: Map<Text, List<Text>>,
+    context_checker: ContextChecker,
+    affine_tracker: crate::affine::AffineTracker,
+    self_by_value_methods: std::collections::HashSet<(Text, Text)>,
+    imported_names: Map<Text, List<Text>>,
+    imported_constant_paths: Map<Text, Text>,
+    function_required_params: Map<Text, usize>,
+    function_contracts: Map<Text, FunctionContract>,
+    function_param_names: Map<Text, List<Text>>,
+    function_param_classifications: Map<Text, List<verum_common::mls::MlsLevel>>,
+    type_generics_count: Map<Text, usize>,
+    pattern_declarations: Map<Text, (List<Type>, Type)>,
+    hit_path_constructors: Map<Text, List<crate::ty::PathConstructor>>,
+    meta_param_refinements: std::collections::HashMap<String, Vec<(usize, verum_ast::expr::Expr)>>,
+    builtin_ambient_names: std::collections::HashSet<Text>,
+    declared_meta_macros: std::collections::HashSet<Text>,
+    target_config: verum_ast::cfg::TargetConfig,
+}
+
+impl PreludeSeed {
+    /// True iff `registry` is the exact immutable snapshot this seed was captured against.
+    #[inline]
+    pub fn matches_registry(&self, registry: &ModuleRegistry) -> bool {
+        registry.generation() == self.registry_generation
+    }
+
+    /// True if `owner` is one of the modules read while elaborating `core.prelude.*`
+    /// (such modules must run cold to preserve visibility & self-declaration semantics).
+    #[inline]
+    pub fn is_prelude_owner(&self, owner: &str) -> bool {
+        self.prelude_owners.contains(&Text::from(owner))
+    }
+
+    /// Number of modules observed while building this prelude seed.
+    #[inline]
+    pub fn prelude_owner_count(&self) -> usize {
+        self.prelude_owners.len()
+    }
 }
 
 /// Walk `module` mutably and stamp selected method calls and function paths'
@@ -1423,6 +1805,8 @@ impl TypeChecker {
             inference_depth: Cell::new(0),
             resolved_call_targets: std::collections::HashMap::new(),
             deref_adjustments: std::collections::HashMap::new(),
+            prelude_seed: None,
+            prelude_seed_applied: false,
         };
         checker.install_projection_resolver();
         checker
@@ -5073,6 +5457,8 @@ impl TypeChecker {
             inference_depth: Cell::new(0),
             resolved_call_targets: std::collections::HashMap::new(),
             deref_adjustments: std::collections::HashMap::new(),
+            prelude_seed: None,
+            prelude_seed_applied: false,
         };
         checker.install_projection_resolver();
         checker

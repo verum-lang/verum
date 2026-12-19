@@ -334,6 +334,39 @@ impl Unifier {
         }
     }
 
+    /// Fork static alias/variant/coercion tables from a pre-seeded `Unifier`
+    /// with a completely fresh substitution, depth budget, and unbound
+    /// `projection_resolver` (caller must call `install_projection_resolver`
+    /// for its own `ProtocolChecker`, M2C-4 / T5591).
+    pub(crate) fn clone_seed_state(&self) -> Self {
+        Self {
+            unify_count: 0,
+            comparison_budget: Ok(MAX_UNIFY_COMPARISONS),
+            unify_depth: 0,
+            max_unify_depth: self.max_unify_depth,
+            substitution: Substitution::new(),
+            variant_type_names: self.variant_type_names.clone(),
+            original_variant_types: self.original_variant_types.clone(),
+            protocol_names: self.protocol_names.clone(),
+            variant_parameters: self.variant_parameters.clone(),
+            variant_registration_journal: None,
+            type_aliases: Arc::clone(&self.type_aliases),
+            type_alias_params: self.type_alias_params.clone(),
+            array_coercible_types: self.array_coercible_types.clone(),
+            tensor_family_types: self.tensor_family_types.clone(),
+            int_coercible_named_types: self.int_coercible_named_types.clone(),
+            range_like_types: self.range_like_types.clone(),
+            sized_numeric_types: self.sized_numeric_types.clone(),
+            bytewise_ffi_types: self.bytewise_ffi_types.clone(),
+            self_type: None,
+            context_bindings: IndexMap::new(),
+            cubical_enabled: self.cubical_enabled,
+            projection_resolver: None,
+            nominal_identity_resolver: self.nominal_identity_resolver.clone(),
+            rigid_vars: Map::new(),
+        }
+    }
+
     /// Make `vars` rigid for the duration of a function body, each paired
     /// with the name it was written under.
     ///

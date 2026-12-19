@@ -294,7 +294,7 @@ pub(crate) struct SourceTypeRegistration {
     pub variants: SourceVariantRegistration,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct AcceptedSourceType {
     declaration: super::source_declarations::SourceTypeDeclaration,
     /// The actual file used when this type was prepared. Its imports remain
@@ -304,7 +304,63 @@ struct AcceptedSourceType {
     dependencies: Shared<ModuleDependencies>,
 }
 
+/// Immutable snapshot of `SourceTypeRegistration` tables populated by the
+/// implicit prelude (`core.prelude.*`) for fast per-file forking (M2C-4 / T5591).
+pub(crate) struct SourceTypeRegistrationSeed {
+    completed: Map<Text, AcceptedSourceType>,
+    structural_methods: Map<Text, Vec<super::implementation_sources::ImportedStructuralMethod>>,
+    headers: Vec<super::source_protocol_header::SourceProtocolHeader>,
+    method_publications: Map<(Text, verum_ast::Span), List<(Text, Text)>>,
+    record_constructors: Map<Text, Option<Shared<crate::context::ReturnedValue>>>,
+}
+
 impl SourceTypeRegistration {
+    pub(crate) fn capture_seed(
+        &self,
+        frozen_deps: Shared<ModuleDependencies>,
+    ) -> Option<SourceTypeRegistrationSeed> {
+        if self.depth != 0
+            || !self.pending.is_empty()
+            || !self.aliases.is_empty()
+            || !self.protocols.is_empty()
+            || self.failure.is_some()
+        {
+            return None;
+        }
+        let completed = self
+            .completed
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.clone(),
+                    AcceptedSourceType {
+                        declaration: v.declaration.clone(),
+                        lexical_source: v.lexical_source.clone(),
+                        dependencies: frozen_deps.clone(),
+                    },
+                )
+            })
+            .collect();
+        Some(SourceTypeRegistrationSeed {
+            completed,
+            structural_methods: self.structural_methods.clone(),
+            headers: self.headers.clone(),
+            method_publications: self.method_publications.clone(),
+            record_constructors: self.record_constructors.clone(),
+        })
+    }
+
+    pub(crate) fn from_seed(seed: &SourceTypeRegistrationSeed) -> Self {
+        Self {
+            completed: seed.completed.clone(),
+            structural_methods: seed.structural_methods.clone(),
+            headers: seed.headers.clone(),
+            method_publications: seed.method_publications.clone(),
+            record_constructors: seed.record_constructors.clone(),
+            ..Self::default()
+        }
+    }
+
     pub(super) fn observe_callable_inputs(&mut self, site: verum_ast::Span, inputs: Option<List<Type>>) {
         self.callable_inputs.entry(site).and_modify(|previous| {
             if *previous != inputs { *previous = None; }

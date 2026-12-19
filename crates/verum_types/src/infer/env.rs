@@ -1303,6 +1303,8 @@ impl TypeChecker {
             inference_depth: Cell::new(0),
             resolved_call_targets: std::collections::HashMap::new(),
             deref_adjustments: std::collections::HashMap::new(),
+            prelude_seed: None,
+            prelude_seed_applied: false,
         }
     }
 
@@ -1468,6 +1470,8 @@ impl TypeChecker {
             inference_depth: Cell::new(0),
             resolved_call_targets: std::collections::HashMap::new(),
             deref_adjustments: std::collections::HashMap::new(),
+            prelude_seed: None,
+            prelude_seed_applied: false,
         }
     }
 
@@ -1634,6 +1638,8 @@ impl TypeChecker {
             inference_depth: Cell::new(0),
             resolved_call_targets: std::collections::HashMap::new(),
             deref_adjustments: std::collections::HashMap::new(),
+            prelude_seed: None,
+            prelude_seed_applied: false,
         }
     }
 

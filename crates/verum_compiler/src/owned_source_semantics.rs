@@ -251,8 +251,9 @@ pub(crate) fn check_source_types(
     // A minimal source graph may have no standard library. When it does,
     // use its actual prelude and the shared opt-out/idempotence policy.
     // Written mounts still undergo ordinary resolution, including failures.
-    if verum_ast::prelude::implicit_prelude_path(module)
-        .is_some_and(|path| registry.read().get_by_path(path).is_some())
+    if !checker.prelude_seed_applied()
+        && verum_ast::prelude::implicit_prelude_path(module)
+            .is_some_and(|path| registry.read().get_by_path(path).is_some())
     {
         verum_ast::prelude::inject_implicit_prelude_mount(body.to_mut());
     }

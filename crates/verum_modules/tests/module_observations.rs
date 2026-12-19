@@ -171,3 +171,74 @@ fn sealing_a_mutated_snapshot_never_upgrades_its_evidence() {
     assert!(reason.contains("modified during registration"), "{reason}");
     assert!(!receipt.unchanged(&base));
 }
+
+#[test]
+fn t5591_frozen_snapshot_elides_recorder_and_refuses_replaced_generation() {
+    let mut frozen = registry().deep_clone();
+    frozen.freeze();
+    assert!(frozen.is_frozen());
+    let (snapshot, reads) = frozen.observe_snapshot();
+    assert!(
+        !snapshot.has_observations(),
+        "frozen snapshot observation must keep DeclaringTypeCache enabled"
+    );
+    let dependencies = reads.finish();
+    assert!(dependencies.unchanged(&frozen));
+    assert!(dependencies.reuse_in(&frozen).is_ok());
+
+    // Mutating a clone unfreezes it and replaces the underlying generation,
+    // which the frozen dependency check MUST reject.
+    let mut mutated = frozen.clone();
+    mutated.register(module(9, "added", ""));
+    assert!(!mutated.is_frozen());
+    assert!(!dependencies.unchanged(&mutated));
+    let err = dependencies.check(&mutated).unwrap_err();
+    assert!(err.contains("frozen"), "{err}");
+
+    // Zero-clone registry import resolution matches map-based resolution on
+    // direct, aliased, and glob mounts.
+    let mut with_exports = ModuleRegistry::new();
+    let mut dep = module(7, "dependency", "public fn value() -> Int { 1 }");
+    dep.exports = verum_modules::exports::extract_exports_with_policy(
+        &dep.ast,
+        dep.id,
+        &dep.path,
+        verum_modules::exports::ExportVisibilityPolicy::WholeSurface,
+    )
+    .unwrap();
+    with_exports.register(dep);
+    let caller = with_exports.register(module(8, "consumer", ""));
+    with_exports.freeze();
+    let exports = with_exports
+        .all_modules()
+        .map(|(id, m)| (*id, m.exports.clone()))
+        .collect();
+    let paths = with_exports
+        .all_modules()
+        .map(|(id, m)| (*id, m.path.clone()))
+        .collect();
+    for src in [
+        "mount dependency.value;\n",
+        "mount dependency.value as v;\n",
+        "mount dependency.*;\n",
+    ] {
+        let mut reg_resolver = verum_modules::ImportResolver::new();
+        let mut map_resolver = verum_modules::ImportResolver::new();
+        let parsed = VerumParser::new()
+            .parse_module_str(src, FileId::new(99))
+            .expect("parse mount");
+        let verum_ast::ItemKind::Mount(mount) = &parsed.items[0].kind else {
+            panic!("expected mount");
+        };
+        let via_maps = map_resolver.resolve_import(mount, caller, &exports, &paths).unwrap();
+        let via_reg = reg_resolver
+            .resolve_import_in_registry(mount, caller, &with_exports)
+            .unwrap();
+        assert_eq!(via_reg.items.len(), via_maps.items.len(), "source={src}");
+        assert_eq!(via_reg.items[0].name, via_maps.items[0].name, "source={src}");
+        assert_eq!(
+            via_reg.items[0].original_name, via_maps.items[0].original_name,
+            "source={src}"
+        );
+    }
+}

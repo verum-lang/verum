@@ -27,7 +27,7 @@ pub(crate) struct Reads {
 #[derive(Debug)]
 pub struct ModuleObservations {
     before: Arc<ModuleRegistry>,
-    recorder: Arc<Recorder>,
+    recorder: Option<Arc<Recorder>>,
 }
 
 /// Fixed inputs of an operation performed against one immutable registry snapshot.
@@ -35,6 +35,7 @@ pub struct ModuleObservations {
 pub struct ModuleDependencies {
     before: Shared<RegistryData>,
     reads: Reads,
+    frozen: bool,
 }
 
 impl ModuleRegistry {
@@ -46,6 +47,15 @@ impl ModuleRegistry {
 
     /// Observe a declaration transaction, sharing the session's ID allocator.
     pub fn observe_snapshot(&self) -> (Self, ModuleObservations) {
+        if self.frozen && self.observations.is_none() {
+            return (
+                self.clone(),
+                ModuleObservations {
+                    before: Arc::new(self.clone()),
+                    recorder: None,
+                },
+            );
+        }
         Arc::new(self.clone()).tracked(self.clone())
     }
 
@@ -59,7 +69,7 @@ impl ModuleRegistry {
             registry,
             ModuleObservations {
                 before: self.clone(),
-                recorder,
+                recorder: Some(recorder),
             },
         )
     }
@@ -89,25 +99,48 @@ impl ModuleObservations {
     }
 
     pub fn unchanged(&self, current: &ModuleRegistry) -> bool {
-        let reads = self.recorder.reads.lock();
+        let Some(recorder) = &self.recorder else {
+            return std::ptr::eq(&*self.before.data, &*current.data);
+        };
+        let reads = recorder.reads.lock();
         reads.check(&self.before.data, current).is_ok()
     }
 
     /// Seal this operation's reads. Subsequent uses of retained registry
     /// clones cannot widen the dependencies of an already completed operation.
     pub fn finish(self) -> ModuleDependencies {
-        let reads = match Arc::try_unwrap(self.recorder) {
+        let Some(recorder) = self.recorder else {
+            return ModuleDependencies {
+                before: self.before.data.clone(),
+                reads: Reads::default(),
+                frozen: true,
+            };
+        };
+        let reads = match Arc::try_unwrap(recorder) {
             Ok(recorder) => recorder.reads.into_inner(),
             Err(recorder) => recorder.reads.lock().clone(),
         };
         ModuleDependencies {
             before: self.before.data.clone(),
             reads,
+            frozen: false,
         }
     }
 }
 
 impl ModuleDependencies {
+    /// Return every module path read directly or by ID during the observed
+    /// operation against `registry` (used by M2C-4 PreludeSeed owner discovery).
+    pub fn observed_module_paths(&self, registry: &ModuleRegistry) -> Set<Text> {
+        let mut paths = self.reads.paths.clone();
+        for id in &self.reads.ids {
+            if let Some(info) = registry.get(*id) {
+                paths.insert(Text::from(info.path.to_string()));
+            }
+        }
+        paths
+    }
+
     /// Check the actual inputs. Mutating an observed registry prevents reuse,
     /// even when its parent still has the same immutable starting generation.
     pub fn unchanged(&self, current: &ModuleRegistry) -> bool {
@@ -116,12 +149,24 @@ impl ModuleDependencies {
 
     /// Validate the sealed reads and identify a changed input on refusal.
     pub fn check(&self, current: &ModuleRegistry) -> Result<(), Text> {
+        if self.frozen {
+            if std::ptr::eq(&*self.before, &*current.data) {
+                return Ok(());
+            }
+            return Err("the frozen module registry snapshot was replaced".into());
+        }
         self.reads.check(&self.before, current)
     }
 
     /// Reusing an earlier result must expose its dependencies to the caller,
     /// including the reads of a refusal when the queried inputs have changed.
     pub fn reuse_in(&self, current: &ModuleRegistry) -> Result<(), Text> {
+        if self.frozen {
+            if current.observations.is_some() {
+                current.observe(|reads| reads.all = true);
+            }
+            return self.check(current);
+        }
         current.observe(|reads| reads.include(&self.reads));
         self.check(current)
     }

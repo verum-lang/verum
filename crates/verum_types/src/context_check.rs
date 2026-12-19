@@ -521,6 +521,7 @@ pub struct TransitiveViolationInfo {
 /// 3. Context methods match their signatures
 /// 4. Sub-context access is valid
 /// 5. Negative contexts are not violated transitively (Advanced context patterns (negative contexts, call graph verification, module aliases))
+#[derive(Clone)]
 pub struct ContextChecker {
     /// Current context environment (θ)
     env: ContextEnv,

@@ -596,6 +596,113 @@ pub fn archive_to_core_metadata(archive: &VbcArchive) -> Result<CoreMetadata, Te
     validate_core_metadata_implementations(meta)
 }
 
+struct PreparedArchiveModule<'a> {
+    entry: &'a verum_vbc::archive::ModuleEntry,
+    module: VbcModule,
+    owners: std::collections::BTreeSet<Text>,
+    non_exported_helpers: verum_common::Set<u32>,
+    open_methods: verum_common::Set<u32>,
+    synchrony: verum_types::core_metadata::ArchiveSynchrony,
+    exchanges: verum_types::core_metadata::ArchiveExchanges,
+}
+
+fn prepare_archive_module<'a>(
+    archive: &'a VbcArchive,
+    entry_idx: usize,
+    entry: &'a verum_vbc::archive::ModuleEntry,
+) -> Result<PreparedArchiveModule<'a>, Text> {
+    let module = archive.load_module_by_index(entry_idx)
+        .map_err(|error| Text::from(format!("cannot publish module {}: {error}", entry.name)))?;
+    if module.header.version_minor < 33 {
+        return Err(format!("module {} predates declaration-owned protocol dispatch; rebuild the archive", entry.name).into());
+    }
+    validate_projection_metadata_carriers(&module)
+        .map_err(|error| Text::from(format!("module {}: {error}", entry.name)))?;
+    let descriptors: HashMap<_, _> = module.types.iter().map(|ty| (ty.id, ty)).collect();
+    for ty in &module.types {
+        for implementation in ty.protocols.iter().chain(&ty.blanket_implementations).filter(|entry| !is_superprotocol_edge(ty, entry)) {
+            if implementation.source_implementation.is_none()
+                && verum_vbc::types::protocol_uses_associated_families(implementation.protocol, |id| descriptors.get(&id).copied()) {
+                return Err("associated family implementation lacks its declaration-owned source telescope".into());
+            }
+            if implementation.source_implementation.is_none() {
+                return Err("implementation lacks its declaration-owned source telescope; rebuild the archive".into());
+            }
+        }
+    }
+    // Absence is evidence too: a copy without a declaration environment
+    // cannot borrow one from another archive entry during map merging.
+    let mut owners = std::collections::BTreeSet::new();
+    for ty in &module.types {
+        owners.extend(verum_vbc::module::declaration_type_scope_owners(ty, &module.name, |id| module.strings.get(id))?);
+    }
+    for function in module.functions.iter().filter(|function| function.source_signature.is_some()) {
+        owners.insert(verum_vbc::module::declaration_origin(&module.name, function.origin_module, |id| module.strings.get(id))?.into());
+    }
+    verum_vbc::callable_identity::validate_module(&module)?;
+    let non_exported_helpers = validate_callable_publication_authority(&module)?;
+    let open_methods = validate_implementation_method_ids(&module)?;
+    for function in &module.functions {
+        if let Some(signature) = &function.source_signature {
+            verum_ast::source_signature::validate_published_source_signature(signature, function.parent_type.is_some() || open_methods.contains(&function.id.0))?;
+            let name = module.strings.get(function.name)
+                .ok_or_else(|| Text::from("universe signature descriptor has no name"))?;
+            let owner = match function.origin_module {
+                Some(id) => module.strings.get(id).ok_or_else(||
+                    Text::from("universe signature descriptor has invalid declaring module"))?,
+                None => module.name.as_str(),
+            };
+            let owns_name = if function.declaration_identity.as_ref()
+                .is_some_and(|identity| identity.lexical_parent.is_some()) {
+                // The validated typed parent supplies lexical ownership;
+                // backend linkage names are not source declaration names.
+                true
+            } else if function.parent_type.is_none() && !open_methods.contains(&function.id.0) {
+                free_function_name_matches_declaration(name, owner, signature.name.name.as_str())
+            } else if function.declaration_identity.is_some() {
+                // validate_module checked the actual FunctionDecl name and
+                // arity. Sibling implementations have distinct linkage
+                // names for the same source member. Their signatures are
+                // checked against the receiver's implementation headers.
+                true
+            } else {
+                name.rsplit('.').next() == Some(signature.name.name.as_str())
+            };
+            if !owns_name
+                || signature.params.len() != function.params.len()
+            {
+                return Err(format!("semantic universe signature does not belong to descriptor {name}").into());
+            }
+        }
+    }
+    for t in module.types.iter() {
+        if t.kind == verum_vbc::types::TypeKind::Protocol
+            && t.variants.iter().any(|slot| slot.method_dispatch.is_none())
+        {
+            return Err(format!("module {} lacks a protocol method declaration; rebuild the archive", entry.name).into());
+        }
+        verum_vbc::source_declaration_integrity::validate_type_descriptor(t, &module.strings)?;
+        if let Some(owner) = t.origin_module
+            && module.strings.get(owner).is_none()
+        {
+            return Err(Text::from("type descriptor has invalid declaring module"));
+        }
+    }
+    let mut synchrony = verum_types::core_metadata::ArchiveSynchrony::default();
+    let mut exchanges = verum_types::core_metadata::ArchiveExchanges::default();
+    synchrony.observe(&module);
+    exchanges.observe(&module);
+    Ok(PreparedArchiveModule {
+        entry,
+        module,
+        owners,
+        non_exported_helpers,
+        open_methods,
+        synchrony,
+        exchanges,
+    })
+}
+
 pub(crate) fn archive_to_core_metadata_raw(archive: &VbcArchive) -> Result<CoreMetadata, Text> {
     let mut meta = CoreMetadata {
         types: OrderedMap::new(),
@@ -646,8 +753,8 @@ pub(crate) fn archive_to_core_metadata_raw(archive: &VbcArchive) -> Result<CoreM
     // 42 unmounted-alias tests failed E400 'expected Span found
     // MetaSpan' (bake-dependent, code-independent). Sort the walk for
     // determinism; the collision POLICY lives at the insert.
-    let mut sorted_index: Vec<_> = archive.index.iter().collect();
-    sorted_index.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut sorted_index: Vec<(usize, _)> = archive.index.iter().enumerate().collect();
+    sorted_index.sort_by(|a, b| a.1.name.cmp(&b.1.name));
     // T0525 — ARCHIVE-WIDE TypeId → name index, harvested during the
     // same single decode pass the walk already performs.  `Some(name)`
     // = exactly one type carries that id archive-wide; `None` = the id
@@ -666,155 +773,106 @@ pub(crate) fn archive_to_core_metadata_raw(archive: &VbcArchive) -> Result<CoreM
     let mut semantic_scopes = std::collections::BTreeMap::<String, Option<OrderedMap<Text, Option<Text>>>>::new();
     let mut exchanges = verum_types::core_metadata::ArchiveExchanges::default();
     let mut synchrony = verum_types::core_metadata::ArchiveSynchrony::default();
-    for entry in sorted_index {
-        let module = archive.load_module(&entry.name)
-            .map_err(|error| Text::from(format!("cannot publish module {}: {error}", entry.name)))?;
-        if module.header.version_minor < 33 {
-            return Err(format!("module {} predates declaration-owned protocol dispatch; rebuild the archive", entry.name).into());
-        }
-        validate_projection_metadata_carriers(&module)
-            .map_err(|error| Text::from(format!("module {}: {error}", entry.name)))?;
-        let descriptors: HashMap<_, _> = module.types.iter().map(|ty| (ty.id, ty)).collect();
-        for ty in &module.types {
-            for implementation in ty.protocols.iter().chain(&ty.blanket_implementations).filter(|entry| !is_superprotocol_edge(ty, entry)) {
-                if implementation.source_implementation.is_none()
-                    && verum_vbc::types::protocol_uses_associated_families(implementation.protocol, |id| descriptors.get(&id).copied()) {
-                    return Err("associated family implementation lacks its declaration-owned source telescope".into());
-                }
-                if implementation.source_implementation.is_none() {
-                    return Err("implementation lacks its declaration-owned source telescope; rebuild the archive".into());
-                }
-            }
-        }
-        // Absence is evidence too: a copy without a declaration environment
-        // cannot borrow one from another archive entry during map merging.
-        let mut owners = std::collections::BTreeSet::new();
-        for ty in &module.types {
-            owners.extend(verum_vbc::module::declaration_type_scope_owners(ty, &module.name, |id| module.strings.get(id))?);
-        }
-        for function in module.functions.iter().filter(|function| function.source_signature.is_some()) {
-            owners.insert(verum_vbc::module::declaration_origin(&module.name, function.origin_module, |id| module.strings.get(id))?.into());
-        }
-        for owner in owners {
-            let scope = module.declaration_type_bindings.get(&owner);
-            if let Some(previous) = semantic_scopes.get(owner.as_str()) {
-                if previous.as_ref() != scope {
-                    return Err(format!("conflicting declaration type bindings for {owner}").into());
-                }
-            } else {
-                semantic_scopes.insert(owner.into_string(), scope.cloned());
-            }
-        }
-        for ty in &module.types {
-            if ty.source_inherent_implementations.is_empty() { continue; }
-            let name = module.strings.get(ty.name).ok_or_else(|| Text::from("inherent implementation target has no name"))?;
-            let owner = ty.origin_module.and_then(|id| module.strings.get(id)).unwrap_or(&entry.name);
-            let key: Text = if ty.canonical_scalar_type_id(name).is_some() || is_structural_method_owner(ty, name) { name.into() }
-                else { verum_vbc::module::qualify_module_name(owner, name).into() };
-            let target = meta.inherent_implementations.entry(key).or_default();
-            for source in &ty.source_inherent_implementations {
-                if !target.contains(source) { target.push(source.clone()); }
-            }
-        }
-        for (owner, bindings) in &module.declaration_type_bindings {
-            if let Some(previous) = meta.declaration_type_bindings.get(owner) {
-                if previous != bindings {
-                    return Err(format!("conflicting declaration type bindings for {owner}").into());
-                }
-            } else {
-                meta.declaration_type_bindings.insert(owner.clone(), bindings.clone());
-            }
-        }
-        verum_vbc::callable_identity::validate_module(&module)?;
-        let non_exported_helpers = validate_callable_publication_authority(&module)?;
-        let open_methods = validate_implementation_method_ids(&module)?;
-        for function in &module.functions {
-            if let Some(signature) = &function.source_signature {
-                verum_ast::source_signature::validate_published_source_signature(signature, function.parent_type.is_some() || open_methods.contains(&function.id.0))?;
-                let name = module.strings.get(function.name)
-                    .ok_or_else(|| Text::from("universe signature descriptor has no name"))?;
-                let owner = match function.origin_module {
-                    Some(id) => module.strings.get(id).ok_or_else(||
-                        Text::from("universe signature descriptor has invalid declaring module"))?,
-                    None => module.name.as_str(),
-                };
-                let owns_name = if function.declaration_identity.as_ref()
-                    .is_some_and(|identity| identity.lexical_parent.is_some()) {
-                    // The validated typed parent supplies lexical ownership;
-                    // backend linkage names are not source declaration names.
-                    true
-                } else if function.parent_type.is_none() && !open_methods.contains(&function.id.0) {
-                    free_function_name_matches_declaration(name, owner, signature.name.name.as_str())
-                } else if function.declaration_identity.is_some() {
-                    // validate_module checked the actual FunctionDecl name and
-                    // arity. Sibling implementations have distinct linkage
-                    // names for the same source member. Their signatures are
-                    // checked against the receiver's implementation headers.
-                    true
+    // M2C-3 (T5591): Decode, validate, and observe each archive module in parallel
+    // in bounded 32-module chunks, then merge in exact `sorted_index` order so
+    // output and first-error behavior remain 100% deterministic without retaining
+    // all 587 decoded `VbcModule`s simultaneously in RAM.
+    const METADATA_CHUNK_SIZE: usize = 32;
+    for chunk in sorted_index.chunks(METADATA_CHUNK_SIZE) {
+        use rayon::prelude::*;
+        let prepared: Vec<Result<PreparedArchiveModule<'_>, Text>> = chunk
+            .par_iter()
+            .map(|&(entry_idx, entry)| prepare_archive_module(archive, entry_idx, entry))
+            .collect();
+        for result in prepared {
+            let PreparedArchiveModule {
+                entry,
+                module,
+                owners,
+                non_exported_helpers,
+                open_methods,
+                synchrony: mod_synchrony,
+                exchanges: mod_exchanges,
+            } = result?;
+            for owner in owners {
+                let scope = module.declaration_type_bindings.get(&owner);
+                if let Some(previous) = semantic_scopes.get(owner.as_str()) {
+                    if previous.as_ref() != scope {
+                        return Err(format!("conflicting declaration type bindings for {owner}").into());
+                    }
                 } else {
-                    name.rsplit('.').next() == Some(signature.name.name.as_str())
+                    semantic_scopes.insert(owner.into_string(), scope.cloned());
+                }
+            }
+            for ty in &module.types {
+                if ty.source_inherent_implementations.is_empty() { continue; }
+                let name = module.strings.get(ty.name).ok_or_else(|| Text::from("inherent implementation target has no name"))?;
+                let owner = ty.origin_module.and_then(|id| module.strings.get(id)).unwrap_or(&entry.name);
+                let key: Text = if ty.canonical_scalar_type_id(name).is_some() || is_structural_method_owner(ty, name) { name.into() }
+                    else { verum_vbc::module::qualify_module_name(owner, name).into() };
+                let target = meta.inherent_implementations.entry(key).or_default();
+                for source in &ty.source_inherent_implementations {
+                    if !target.contains(source) { target.push(source.clone()); }
+                }
+            }
+            for (owner, bindings) in &module.declaration_type_bindings {
+                if let Some(previous) = meta.declaration_type_bindings.get(owner) {
+                    if previous != bindings {
+                        return Err(format!("conflicting declaration type bindings for {owner}").into());
+                    }
+                } else {
+                    meta.declaration_type_bindings.insert(owner.clone(), bindings.clone());
+                }
+            }
+            for t in module.types.iter() {
+                let Some(n) = module.strings.get(t.name) else {
+                    continue;
                 };
-                if !owns_name
-                    || signature.params.len() != function.params.len()
-                {
-                    return Err(format!("semantic universe signature does not belong to descriptor {name}").into());
+                let owner = match t.origin_module {
+                    Some(owner) => module.strings.get(owner)
+                        .ok_or_else(|| Text::from("type descriptor has invalid declaring module"))?,
+                    None => entry.name.as_str(),
+                };
+                let key = verum_vbc::module::qualify_module_name(owner, n);
+                if let Some(existing) = semantic_declarations.get(&key) {
+                    match (existing, &t.source_declaration) {
+                        (Some(previous), Some(current)) if previous != current => {
+                            return Err(format!("conflicting semantic type declarations for {key}").into());
+                        }
+                        (Some(_), None) | (None, Some(_)) => {
+                            // The wire format has no trusted import-stub marker.
+                            // An ABI-only claim cannot establish correspondence
+                            // with a universe-bearing source declaration.
+                            return Err(format!("semantic and ABI-only declarations disagree for {key}; rebuild the archive").into());
+                        }
+                        _ => {}
+                    }
+                } else {
+                    semantic_declarations.insert(key, t.source_declaration.clone());
+                }
+                let (known, conflicting) = match archive_type_names.get(&t.id.0) {
+                    None => (false, false),
+                    Some(None) => (true, true),
+                    Some(Some(existing)) => (true, existing.as_str() != n),
+                };
+                if conflicting {
+                    archive_type_names.insert(t.id.0, None);
+                } else if !known {
+                    archive_type_names.insert(t.id.0, Some(n.to_string()));
                 }
             }
+            synchrony.merge(mod_synchrony);
+            exchanges.merge(mod_exchanges);
+            register_module_metadata(
+                &module,
+                &entry.name,
+                &mut meta,
+                &mut declarations,
+                &mut implementations,
+                &open_methods,
+                &non_exported_helpers,
+            );
         }
-        for t in module.types.iter() {
-            if t.kind == verum_vbc::types::TypeKind::Protocol
-                && t.variants.iter().any(|slot| slot.method_dispatch.is_none())
-            {
-                return Err(format!("module {} lacks a protocol method declaration; rebuild the archive", entry.name).into());
-            }
-            verum_vbc::source_declaration_integrity::validate_type_descriptor(t, &module.strings)?;
-            let Some(n) = module.strings.get(t.name) else {
-                continue;
-            };
-            let owner = match t.origin_module {
-                Some(owner) => module.strings.get(owner)
-                    .ok_or_else(|| Text::from("type descriptor has invalid declaring module"))?,
-                None => entry.name.as_str(),
-            };
-            let key = verum_vbc::module::qualify_module_name(owner, n);
-            if let Some(existing) = semantic_declarations.get(&key) {
-                match (existing, &t.source_declaration) {
-                    (Some(previous), Some(current)) if previous != current => {
-                        return Err(format!("conflicting semantic type declarations for {key}").into());
-                    }
-                    (Some(_), None) | (None, Some(_)) => {
-                        // The wire format has no trusted import-stub marker.
-                        // An ABI-only claim cannot establish correspondence
-                        // with a universe-bearing source declaration.
-                        return Err(format!("semantic and ABI-only declarations disagree for {key}; rebuild the archive").into());
-                    }
-                    _ => {}
-                }
-            } else {
-                semantic_declarations.insert(key, t.source_declaration.clone());
-            }
-            let (known, conflicting) = match archive_type_names.get(&t.id.0) {
-                None => (false, false),
-                Some(None) => (true, true),
-                Some(Some(existing)) => (true, existing.as_str() != n),
-            };
-            if conflicting {
-                archive_type_names.insert(t.id.0, None);
-            } else if !known {
-                archive_type_names.insert(t.id.0, Some(n.to_string()));
-            }
-        }
-        synchrony.observe(&module);
-        exchanges.observe(&module);
-        register_module_metadata(
-            &module,
-            &entry.name,
-            &mut meta,
-            &mut declarations,
-            &mut implementations,
-            &open_methods,
-            &non_exported_helpers,
-        );
     }
     reconcile_type_declarations(&mut meta, &declarations);
     resolve_opaque_type_ids_in_alias_targets(&mut meta, &archive_type_names);
@@ -1482,6 +1540,13 @@ fn register_module_metadata(
             Some((ty.id.0, declared))
         }).collect();
     let module_path = Text::from(module_name);
+    // O(1) first-wins function-ID → name table for `collect_type_impls` (T5591).
+    let mut fn_names_by_id: HashMap<u32, &str> = HashMap::with_capacity(module.functions.len());
+    for f in &module.functions {
+        if let Some(name) = module.strings.get(f.name) {
+            fn_names_by_id.entry(f.id.0).or_insert(name);
+        }
+    }
 
     // Pass 1: types + protocol-types.
     for ty in &module.types {
@@ -2166,7 +2231,14 @@ fn register_module_metadata(
             meta.type_declaration_order.push(type_name);
         }
 
-        collect_type_impls(ty, module, module_name, implementations, &type_id_to_name);
+        collect_type_impls(
+            ty,
+            module,
+            module_name,
+            implementations,
+            &type_id_to_name,
+            &fn_names_by_id,
+        );
     }
 
     // Pass 2: functions.
@@ -2222,7 +2294,10 @@ fn register_module_metadata(
     let scalar_id = |ty: &verum_vbc::types::TypeDescriptor|
         module.get_string(ty.name).and_then(|name| ty.canonical_scalar_type_id(name));
     let mut parent_by_id = HashMap::new();
+    let mut first_type_by_id: HashMap<u32, &verum_vbc::types::TypeDescriptor> =
+        HashMap::with_capacity(module.types.len());
     for ty in &module.types {
+        first_type_by_id.entry(ty.id.0).or_insert(ty);
         let slot = parent_by_id.entry(ty.id).or_insert(Some(ty));
         if let Some(previous) = *slot
             && (previous.kind != ty.kind || previous.name != ty.name || previous.origin_module != ty.origin_module)
@@ -2623,7 +2698,7 @@ fn register_module_metadata(
         // see the field's doc in `verum_types::core_metadata`).
         let impl_generic_names: List<Text> = fn_desc
             .parent_type
-            .and_then(|tid| module.types.iter().find(|t| t.id.0 == tid.0))
+            .and_then(|tid| first_type_by_id.get(&tid.0).copied())
             .map(|parent_ty| {
                 parent_ty
                     .type_params
@@ -2750,7 +2825,7 @@ fn register_module_metadata(
                 && meta.matches_nullary_record_factory(declaring_parent, &fn_module_path, source)
                 && parent.source_inherent_implementations.iter().any(|header|
                     header.origin_module() == fn_module_path.as_str()
-                        && header.declaration().is_ok_and(|block| block.items.iter().any(|item|
+                        && header.declaration_ref().is_ok_and(|block| block.items.iter().any(|item|
                             matches!(&item.kind, verum_ast::decl::ImplItemKind::Function(function) if function == source))))
             {
                 meta.nullary_record_factories.insert(declaring_key.clone(), source.span);
@@ -2894,6 +2969,7 @@ fn collect_type_impls(
     module_name: &str,
     impls: &mut IndexSet<CollectedImplementation>,
     type_id_to_name: &ModuleTypeNames<'_>,
+    fn_names_by_id: &HashMap<u32, &str>,
 ) {
     let target_name = match module.strings.get(ty.name) {
         Some(s) => Text::from(s),
@@ -3043,13 +3119,7 @@ fn collect_type_impls(
                 proto_impl
                     .methods
                     .iter()
-                    .filter_map(|fn_id| {
-                        module
-                            .functions
-                            .iter()
-                            .find(|f| f.id.0 == *fn_id)
-                            .and_then(|f| module.strings.get(f.name).map(Text::from))
-                    })
+                    .filter_map(|fn_id| fn_names_by_id.get(fn_id).map(|name| Text::from(*name)))
                     .collect()
             },
             // Per-impl carry (ProtocolImpl.protocol_args_text, VBC

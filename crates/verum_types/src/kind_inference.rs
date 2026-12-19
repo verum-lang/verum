@@ -505,6 +505,7 @@ impl KindError {
 ///
 /// Implements constraint-based kind inference using unification.
 /// Similar to Hindley-Milner type inference, but for kinds.
+#[derive(Clone)]
 pub struct KindInferer {
     /// Next fresh kind variable ID
     next_var: u32,

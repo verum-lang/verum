@@ -624,7 +624,7 @@ struct SubsumptionCache {
 impl SubsumptionCache {
     fn new(max_size: usize) -> Self {
         Self {
-            entries: Map::with_capacity(max_size),
+            entries: Map::new(),
             max_size,
         }
     }

@@ -124,6 +124,42 @@ struct UniformImplementation {
     members: List<Text>,
 }
 
+/// Check in one linear pass that a JSON payload's `{`/`[` nesting depth stays
+/// within `serde_json`'s default recursion limit (`max_depth`, typically 128),
+/// so writers can verify bounded-reader compatibility without reparsing the
+/// just-serialized bytes into a throwaway AST (T5591).
+pub fn json_nesting_depth_within(bytes: &[u8], max_depth: usize) -> bool {
+    let mut depth: usize = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+    for &b in bytes {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' | b'[' => {
+                depth += 1;
+                if depth > max_depth {
+                    return false;
+                }
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
 fn parse(payload: &str) -> Result<ImplDecl, Text> {
     if payload.len() > MAX_BYTES {
         return Err("associated implementation source exceeds its byte budget".into());
@@ -279,11 +315,16 @@ impl AssociatedImplementationSource {
 
     fn from_retained(origin_module: Text, declaration: &ImplDecl) -> Result<Self, Text> {
         Self::validate_origin(&origin_module)?;
+        crate::source_signature::validate_source_associated_implementation(declaration)?;
         let payload =
             serde_json::to_string(declaration).map_err(|error| Text::from(error.to_string()))?;
-        // Successful writers must produce payloads accepted by bounded readers.
-        let validated = parse(&payload)?;
-        Ok(Self::from_parts(origin_module, declaration, payload, Some(validated)))
+        if payload.len() > MAX_BYTES {
+            return Err("associated implementation source exceeds its byte budget".into());
+        }
+        if !json_nesting_depth_within(payload.as_bytes(), 128) {
+            return Err("invalid associated implementation source: recursion limit exceeded".into());
+        }
+        Ok(Self::from_parts(origin_module, declaration, payload, Some(declaration.clone())))
     }
 
     /// The receiver's ordinal and name in the implementation's type telescope

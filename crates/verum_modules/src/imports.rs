@@ -367,9 +367,80 @@ pub struct ImportResolver {
     cache: Map<(ModuleId, Text), ResolvedImport>,
 }
 
+/// Read-only view over module paths and export tables so `ImportResolver` can
+/// resolve against either caller-supplied maps or a `ModuleRegistry` directly
+/// without cloning every `ExportTable` (T5591).
+trait ImportSource {
+    fn module_path(&self, id: ModuleId) -> Option<ModulePath>;
+    fn find_module_by_path(&self, path: &ModulePath) -> ModuleResult<ModuleId>;
+    fn with_exports<R>(&self, id: ModuleId, f: impl FnOnce(&ExportTable) -> R) -> Option<R>;
+}
+
+struct MapImportSource<'a> {
+    exports: &'a Map<ModuleId, ExportTable>,
+    paths: &'a Map<ModuleId, ModulePath>,
+}
+
+impl ImportSource for MapImportSource<'_> {
+    fn module_path(&self, id: ModuleId) -> Option<ModulePath> {
+        self.paths.get(&id).cloned()
+    }
+
+    fn find_module_by_path(&self, path: &ModulePath) -> ModuleResult<ModuleId> {
+        for (id, mod_path) in self.paths.iter() {
+            if mod_path == path {
+                return Ok(*id);
+            }
+        }
+        Err(ModuleError::module_not_found(path.clone(), List::new()))
+    }
+
+    fn with_exports<R>(&self, id: ModuleId, f: impl FnOnce(&ExportTable) -> R) -> Option<R> {
+        self.exports.get(&id).map(f)
+    }
+}
+
+impl ImportSource for &crate::ModuleRegistry {
+    fn module_path(&self, id: ModuleId) -> Option<ModulePath> {
+        self.get(id).map(|m| m.path.clone())
+    }
+
+    fn find_module_by_path(&self, path: &ModulePath) -> ModuleResult<ModuleId> {
+        let key = path.to_string();
+        if let Maybe::Some(info) = self.get_by_path(key.as_str()) {
+            if &info.path == path {
+                return Ok(info.id);
+            }
+        }
+        Err(ModuleError::module_not_found(path.clone(), List::new()))
+    }
+
+    fn with_exports<R>(&self, id: ModuleId, f: impl FnOnce(&ExportTable) -> R) -> Option<R> {
+        self.get(id).map(|m| f(&m.exports))
+    }
+}
+
 impl ImportResolver {
     pub fn new() -> Self {
         Self { cache: Map::new() }
+    }
+
+    /// Resolve an import declaration directly against a `ModuleRegistry`
+    /// without cloning `ExportTable` maps (T5591).
+    pub fn resolve_import_in_registry(
+        &mut self,
+        import: &MountDecl,
+        importing_module: ModuleId,
+        registry: &crate::ModuleRegistry,
+    ) -> ModuleResult<ResolvedImport> {
+        let cache_key = (importing_module, Text::from(format!("{:?}", import)));
+        if let Some(cached) = self.cache.get(&cache_key) {
+            return Ok(cached.clone());
+        }
+        let resolved =
+            self.resolve_import_tree_from(&import.tree, importing_module, &registry, import.span)?;
+        self.cache.insert(cache_key, resolved.clone());
+        Ok(resolved)
     }
 
     /// Resolve an import declaration.
@@ -398,11 +469,14 @@ impl ImportResolver {
             return Ok(cached.clone());
         }
 
-        let resolved = self.resolve_import_tree(
+        let source = MapImportSource {
+            exports: module_exports,
+            paths: module_paths,
+        };
+        let resolved = self.resolve_import_tree_from(
             &import.tree,
             importing_module,
-            module_exports,
-            module_paths,
+            &source,
             import.span,
         )?;
 
@@ -411,7 +485,254 @@ impl ImportResolver {
         Ok(resolved)
     }
 
+    /// Resolve an import tree against any [`ImportSource`].
+    fn resolve_import_tree_from<S: ImportSource>(
+        &self,
+        tree: &MountTree,
+        importing_module: ModuleId,
+        source: &S,
+        span: Span,
+    ) -> ModuleResult<ResolvedImport> {
+        match &tree.kind {
+            MountTreeKind::Path(path) => self.resolve_simple_import_aliased_from(
+                path,
+                match &tree.alias {
+                    Maybe::Some(a) => Some(a),
+                    Maybe::None => None,
+                },
+                importing_module,
+                source,
+                span,
+            ),
+            MountTreeKind::Glob(path) => {
+                self.resolve_glob_import_from(path, importing_module, source, span)
+            }
+            MountTreeKind::Nested { prefix, .. } => {
+                self.resolve_nested_import_from(prefix, tree, importing_module, source, span)
+            }
+            MountTreeKind::File { .. } => Ok(ResolvedImport::new(
+                ModulePath::root(),
+                List::new(),
+                /* is_glob = */ false,
+                importing_module,
+                span,
+            )),
+        }
+    }
+
+    /// Resolve a simple aliased import against any [`ImportSource`].
+    fn resolve_simple_import_aliased_from<S: ImportSource>(
+        &self,
+        path: &Path,
+        alias: Option<&verum_ast::Ident>,
+        importing_module: ModuleId,
+        source: &S,
+        span: Span,
+    ) -> ModuleResult<ResolvedImport> {
+        let importing_path_opt = source.module_path(importing_module);
+        let module_path = path_parent(path)
+            .map(|p| {
+                if let Some(ref importing_path) = importing_path_opt {
+                    let resolved = path_to_module_path_resolved(path, importing_path);
+                    let mut segs = resolved.into_segments();
+                    if !segs.is_empty() {
+                        segs.pop();
+                    }
+                    ModulePath::new(segs.into_iter().collect())
+                } else {
+                    p
+                }
+            })
+            .unwrap_or_else(|| {
+                if let Some(ref importing_path) = importing_path_opt {
+                    path_to_module_path_resolved(path, importing_path)
+                } else {
+                    path_to_module_path(path)
+                }
+            });
+
+        let target_module = source.find_module_by_path(&module_path)?;
+
+        let item_name_segment = path
+            .segments
+            .last()
+            .ok_or_else(|| ModuleError::InvalidPath {
+                path: Text::from(format!("{:?}", path)),
+                reason: Text::from("empty path"),
+                span: Some(span),
+            })?;
+
+        let item_name_text = match item_name_segment {
+            verum_ast::PathSegment::Name(ident) => &ident.name,
+            _ => {
+                return Err(ModuleError::InvalidPath {
+                    path: Text::from(format!("{:?}", path)),
+                    reason: Text::from("expected identifier, got keyword"),
+                    span: Some(span),
+                });
+            }
+        };
+
+        let importing_path = importing_path_opt.unwrap_or_else(|| ModulePath::from_str("unknown"));
+
+        source
+            .with_exports(target_module, |exports| {
+                let exported_item = match exports.get(item_name_text) {
+                    Maybe::Some(item) => item,
+                    Maybe::None => {
+                        let available_items: List<Text> = exports
+                            .all_exports()
+                            .map(|(name, _)| name.clone())
+                            .collect::<List<_>>();
+                        let suggestions = crate::suggestions::find_similar_items(
+                            item_name_text.as_str(),
+                            &available_items,
+                        );
+                        return Err(ModuleError::ItemNotFound {
+                            item_name: item_name_text.clone(),
+                            module_path: module_path.clone(),
+                            available_items,
+                            suggestions,
+                            span: Some(span),
+                        });
+                    }
+                };
+                if !exports.is_visible_from_path(item_name_text, &importing_path) {
+                    return Err(ModuleError::PrivateAccess {
+                        item_name: item_name_text.clone(),
+                        item_module: module_path.clone(),
+                        accessing_module: importing_path.clone(),
+                        span: Some(span),
+                    });
+                }
+                let final_name = match alias {
+                    Some(alias_ident) => alias_ident.name.clone(),
+                    None => item_name_text.clone(),
+                };
+                let imported = if final_name == *item_name_text {
+                    ImportedItem::direct(
+                        final_name,
+                        target_module,
+                        exported_item.kind,
+                        span,
+                    )
+                } else {
+                    ImportedItem::new(
+                        final_name,
+                        item_name_text.clone(),
+                        target_module,
+                        exported_item.kind,
+                        span,
+                    )
+                };
+                Ok(ResolvedImport::single(
+                    module_path.clone(),
+                    imported,
+                    importing_module,
+                    span,
+                ))
+            })
+            .unwrap_or_else(|| {
+                Err(ModuleError::ModuleNotFound {
+                    path: module_path.clone(),
+                    searched_paths: List::new(),
+                    suggestions: List::new(),
+                    span: Some(span),
+                })
+            })
+    }
+
+    /// Resolve a glob import against any [`ImportSource`].
+    fn resolve_glob_import_from<S: ImportSource>(
+        &self,
+        path: &Path,
+        importing_module: ModuleId,
+        source: &S,
+        span: Span,
+    ) -> ModuleResult<ResolvedImport> {
+        let importing_path_opt = source.module_path(importing_module);
+        let module_path = if let Some(ref importing_path) = importing_path_opt {
+            path_to_module_path_resolved(path, importing_path)
+        } else {
+            path_to_module_path(path)
+        };
+        let target_module = source.find_module_by_path(&module_path)?;
+        let importing_path = importing_path_opt.unwrap_or_else(|| ModulePath::from_str("unknown"));
+        source
+            .with_exports(target_module, |exports| {
+                let mut items = List::new();
+                for (name, exported_item) in exports.public_exports().map(|e| (e.name.clone(), e)) {
+                    if exports.is_visible_from_path(&name, &importing_path) {
+                        items.push(ImportedItem::direct(
+                            name,
+                            target_module,
+                            exported_item.kind,
+                            span,
+                        ));
+                    }
+                }
+                Ok(ResolvedImport::glob(
+                    module_path.clone(),
+                    items,
+                    importing_module,
+                    span,
+                ))
+            })
+            .unwrap_or_else(|| {
+                Err(ModuleError::ModuleNotFound {
+                    path: module_path.clone(),
+                    searched_paths: List::new(),
+                    suggestions: List::new(),
+                    span: Some(span),
+                })
+            })
+    }
+
+    /// Resolve grouped imports against any [`ImportSource`].
+    fn resolve_nested_import_from<S: ImportSource>(
+        &self,
+        prefix: &Path,
+        tree: &MountTree,
+        importing_module: ModuleId,
+        source: &S,
+        span: Span,
+    ) -> ModuleResult<ResolvedImport> {
+        use crate::mount_paths::{MountPathKind, mount_paths};
+        let prefix_path = if let Some(importing_path) = source.module_path(importing_module) {
+            path_to_module_path_resolved(prefix, &importing_path)
+        } else {
+            path_to_module_path(prefix)
+        };
+        let mut all_items = List::new();
+        for leaf in mount_paths(tree) {
+            let resolved = match leaf.kind {
+                MountPathKind::Named => self.resolve_simple_import_aliased_from(
+                    &leaf.path,
+                    leaf.alias,
+                    importing_module,
+                    source,
+                    leaf.span,
+                )?,
+                MountPathKind::Glob => self.resolve_glob_import_from(
+                    &leaf.path,
+                    importing_module,
+                    source,
+                    leaf.span,
+                )?,
+            };
+            all_items.extend(resolved.items);
+        }
+        Ok(ResolvedImport::new(
+            prefix_path,
+            all_items,
+            false,
+            importing_module,
+            span,
+        ))
+    }
+
     /// Resolve an import tree (handles nested imports).
+    #[allow(dead_code)]
     fn resolve_import_tree(
         &self,
         tree: &MountTree,

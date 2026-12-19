@@ -70,6 +70,7 @@ use crate::{Result, Type, TypeError};
 /// - Evaluate compile-time conditions for conditional contexts
 ///
 /// Context system: capability-based dependency injection with "context" declarations, "using" requirements, "provide" injection, ~5-30ns runtime overhead via task-local storage — (advanced context patterns: negative contexts, transitive verification)
+#[derive(Clone)]
 pub struct ContextResolver {
     /// Registry of all defined context groups
     registry: ContextGroupRegistry,

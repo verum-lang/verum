@@ -5,7 +5,7 @@ use crate::core_metadata::TypeDescriptor;
 use verum_ast::source_implementation::AssociatedImplementationSource;
 use verum_common::{List, Text};
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct ImportedStructuralMethod {
     provider: Text,
     span: verum_ast::Span,

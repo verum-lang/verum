@@ -827,6 +827,13 @@ impl<'s> CompilationPipeline<'s> {
         let mut unavailable_operations = List::new();
         let BootstrapSources { modules: modules_to_compile, groups: mut all_parsed_modules, mut selected } =
             self.read_bootstrap_sources(&config, origin, &mut phase)?;
+        // `selected` already owns the active ASTs and overwrites `file.ast` right
+        // after source admission; release pre-selection items before peak RAM (T5591).
+        for (_, files) in &mut all_parsed_modules {
+            for file in files {
+                file.ast.items = List::new();
+            }
+        }
         phase.next("Stdlib source admission");
         self.bootstrap_semantics().admit_selected_sources(&mut selected, self.session)?;
         tracing::info!(

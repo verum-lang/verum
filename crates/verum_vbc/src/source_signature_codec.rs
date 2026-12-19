@@ -20,9 +20,11 @@ fn encode_payload<T: Serialize + DeserializeOwned>(
             "source declaration exceeds byte budget".into(),
         ));
     }
-    // Writers must produce a payload the bounded reader can accept.
-    decode_payload::<T>(&bytes, validate)
-        .map_err(|error| VbcError::Serialization(error.to_string()))?;
+    if !verum_ast::source_implementation::json_nesting_depth_within(&bytes, 128) {
+        return Err(VbcError::Serialization(
+            "source declaration exceeds JSON recursion limit".into(),
+        ));
+    }
     Ok(bytes)
 }
 

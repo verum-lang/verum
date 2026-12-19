@@ -6,6 +6,7 @@ use verum_ast::ty::GenericArg;
 use verum_ast::{Expr, ExprKind, Ident, Span};
 use verum_common::{List, Map, Text};
 
+#[derive(Clone)]
 pub(super) struct ContextMethodSignatures {
     source: Text,
     methods: Map<Text, TypeScheme>,

@@ -1114,3 +1114,20 @@ fn applied_consuming_receivers_keep_the_constructor_and_bound_parameter_order() 
     );
     assert!(validate_source_signature(&capped, false).is_err());
 }
+
+#[test]
+fn t5591_json_nesting_depth_guard_enforces_exact_boundary_and_ignores_strings() {
+    use verum_ast::source_implementation::json_nesting_depth_within;
+
+    let ok_128 = format!("{}{}", "[".repeat(128), "]".repeat(128));
+    assert!(json_nesting_depth_within(ok_128.as_bytes(), 128));
+    let fail_129 = format!("{}{}", "[".repeat(129), "]".repeat(129));
+    assert!(!json_nesting_depth_within(fail_129.as_bytes(), 128));
+    // Braces/brackets inside JSON string literals (including escaped quotes) must not count.
+    let string_braces = format!(
+        r#"{{"payload":"{}\"{}"}}"#,
+        "{".repeat(256),
+        "[".repeat(256)
+    );
+    assert!(json_nesting_depth_within(string_braces.as_bytes(), 128));
+}
