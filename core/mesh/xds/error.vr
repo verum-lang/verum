@@ -16,11 +16,11 @@ public type XdsError is
     /// Authentication / channel binding failed.
     | AuthFailed(Text)
     /// Protobuf decode failed or type_url mismatched.
-    | InvalidResource { type_url: Text, reason: Text }
+    | InvalidResource { public type_url: Text, public reason: Text }
     /// NACK from control plane (we sent bad config back).
-    | Nack { message: Text, detail: Text }
+    | Nack { public message: Text, public detail: Text }
     /// Too many resources for one response.
-    | OverLimit { limit: Int }
+    | OverLimit { public limit: Int }
     /// Control plane returned a resource type we don't handle.
     | UnsupportedType(Text)
     /// Stream cancelled by caller.

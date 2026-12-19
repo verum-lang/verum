@@ -72,14 +72,14 @@ implement ResourceName {
 // =============================================================================
 
 public type XdsNode is {
-    id: Text,
-    cluster: Text,
-    locality_region: Maybe<Text>,
-    locality_zone: Maybe<Text>,
-    locality_subzone: Maybe<Text>,
-    user_agent_name: Text,
-    user_agent_version: Text,
-    metadata_json: Text,
+    public id: Text,
+    public cluster: Text,
+    public locality_region: Maybe<Text>,
+    public locality_zone: Maybe<Text>,
+    public locality_subzone: Maybe<Text>,
+    public user_agent_name: Text,
+    public user_agent_version: Text,
+    public metadata_json: Text,
 }
 
 implement XdsNode {
@@ -127,20 +127,20 @@ public type AdsAuth is
     /// Raw gRPC, no auth (test / local).
     | None
     /// mTLS — cert chain + private key. Compatible with SPIFFE SVIDs.
-    | MutualTls { cert_chain_pem: Text, private_key_pem: Text, ca_bundle_pem: Text }
+    | MutualTls { public cert_chain_pem: Text, public private_key_pem: Text, public ca_bundle_pem: Text }
     /// JWT bearer token (Istio JWT-SVIDs, Asset-Credentials).
     | Bearer(Text);
 
 public type AdsConfig is {
-    address: Text,                       // e.g. "istiod.istio-system:15010"
-    node: XdsNode,
-    auth: AdsAuth,
+    public address: Text,                       // e.g. "istiod.istio-system:15010"
+    public node: XdsNode,
+    public auth: AdsAuth,
     /// Use DeltaAggregatedResources stream instead of legacy ADS.
-    use_delta: Bool,
-    initial_reconnect_backoff: Duration,
-    max_reconnect_backoff: Duration,
-    keepalive_interval: Duration,
-    initial_request_timeout: Duration,
+    public use_delta: Bool,
+    public initial_reconnect_backoff: Duration,
+    public max_reconnect_backoff: Duration,
+    public keepalive_interval: Duration,
+    public initial_request_timeout: Duration,
 }
 
 implement AdsConfig {

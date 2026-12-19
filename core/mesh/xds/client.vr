@@ -1,15 +1,15 @@
 // =============================================================================
-// mesh/xds/client.vr — ADS gRPC bi-directional stream client
+// mesh/xds/client.vr — ADS gRPC bi-directional stream client (pure Verum)
 // =============================================================================
 // The AggregatedDiscoveryService multiplexes multiple xDS resource
 // subscriptions (LDS/CDS/RDS/EDS/SDS) over a single bidirectional gRPC
-// stream. We offer two modes:
+// (HTTP/2) stream. Supports both modes:
 //
-
-//  - sotw (State-of-the-World) via StreamAggregatedResources — legacy,
-//  every response contains the full resource set per type.
-//  - delta via DeltaAggregatedResources — only resources that changed.
-//  Preferred (Envoy 1.15+ / Istio 1.8+).
+//  - SotW (State-of-the-World) via StreamAggregatedResources
+//  - Delta via DeltaAggregatedResources (Envoy 1.15+ / Istio 1.8+)
+//
+// Implemented directly in pure Verum over core.net.tcp + core.net.tls +
+// core.net.http2 + core.protobuf.wire.
 // =============================================================================
 
 @arch_module(
@@ -19,22 +19,48 @@
 )
 module core.mesh.xds.client;
 
-mount core.async.stream.{Stream};
-mount core.async.async_iterator.{AsyncIterator};
-mount core.async.cancellation.{CancellationToken};
-mount core.async.poll.{Poll};
-mount core.async.waker.{Context};
+mount core.base.memory.{Shared};
+mount core.collections.list.{List};
+mount core.io.{Read, Write};
+mount core.net.tcp.{TcpStream, Shutdown};
+mount core.net.tls.{TlsConfig, TlsStream, Certificate, PrivateKey};
+mount core.net.http2.{
+    PREFACE, FrameHeader, FrameType, Http2Frame,
+    FRAME_HEADER_SIZE, ErrorCode, HpackEncoder, HpackDecoder, HeaderField,
+};
+mount core.protobuf.wire.{
+    WireType, ProtobufCursor, write_tag, write_varint, write_string, write_bytes,
+};
+mount core.sync.mutex.{Mutex};
+mount core.time.duration.{Duration};
+mount core.time.instant.{Instant};
 mount core.mesh.xds.error.{XdsError};
-mount core.mesh.xds.types.{AdsConfig, TypeUrl, ResourceName};
-mount core.mesh.xds.resources.{XdsResource};
+mount core.mesh.xds.types.{AdsConfig, AdsAuth, XdsNode, TypeUrl, ResourceName};
+mount core.mesh.xds.resources.{
+    XdsResource, ParsedResource,
+    XdsListener, FilterChain, NetworkFilter, DownstreamTlsContext,
+    Cluster, ClusterDiscoveryType, LbPolicy, UpstreamTlsContext, Http2Options,
+    RouteConfiguration, VirtualHost, Route, RouteMatch, RouteAction, WeightedCluster,
+    ClusterLoadAssignment, LocalityLbEndpoints, LbEndpoint, HealthStatus,
+};
+
+const XDS_MAX_FRAME_SIZE: Int = 16 * 1024 * 1024;
+const XDS_MAX_GRPC_MSG_SIZE: Int = 32 * 1024 * 1024;
+const XDS_MAX_RESOURCES_PER_RESPONSE: Int = 65536;
+const XDS_INITIAL_WINDOW_BUMP: UInt32 = 4 * 1024 * 1024;
+
+const XDS_SOTW_PATH: &'static Text =
+    "/envoy.service.discovery.v3.AggregatedDiscoveryService/StreamAggregatedResources";
+const XDS_DELTA_PATH: &'static Text =
+    "/envoy.service.discovery.v3.AggregatedDiscoveryService/DeltaAggregatedResources";
 
 // =============================================================================
 // XdsSubscription — a per-TypeUrl resource-set interest
 // =============================================================================
 
 public type XdsSubscription is {
-    handle: UInt64,
-    type_url: TypeUrl,
+    public handle: UInt64,
+    public type_url: TypeUrl,
 }
 
 // =============================================================================
@@ -42,21 +68,1783 @@ public type XdsSubscription is {
 // =============================================================================
 
 public type DiscoveryResponse is {
-    version: Text,
-    nonce: Text,
-    type_url: TypeUrl,
-    resources: List<XdsResource>,
+    public version: Text,
+    public nonce: Text,
+    public type_url: TypeUrl,
+    public resources: List<XdsResource>,
     /// For state-of-the-world mode: the response is authoritative,
     /// anything missing should be removed from the local cache.
-    is_sotw_full: Bool,
+    public is_sotw_full: Bool,
 }
 
 public type DiscoveryDelta is {
-    nonce: Text,
-    type_url: TypeUrl,
-    resources_added_or_updated: List<XdsResource>,
-    resources_removed: List<ResourceName>,
-    system_version_info: Text,
+    public nonce: Text,
+    public type_url: TypeUrl,
+    public resources_added_or_updated: List<XdsResource>,
+    public resources_removed: List<ResourceName>,
+    public system_version_info: Text,
+}
+
+// =============================================================================
+// DiscoveryEvent — unified stream event
+// =============================================================================
+
+public type DiscoveryEvent is
+    | Sotw(DiscoveryResponse)
+    | Delta(DiscoveryDelta)
+    | Reconnected { public at: Instant }
+    | Disconnected(Text);
+
+// =============================================================================
+// Internal HTTP/2 bidirectional transport over TCP or pure-Verum TLS 1.3
+// =============================================================================
+
+type XdsTransport is
+    | Plain(TcpStream)
+    | Tls(TlsStream);
+
+implement XdsTransport {
+    async fn write_all(&mut self, data: &[Byte]) -> Result<(), XdsError> {
+        match self {
+            XdsTransport.Plain(tcp) => {
+                let mut off: Int = 0;
+                while off < data.len() {
+                    match tcp.write(&data[off..data.len()]) {
+                        Result.Ok(n) => {
+                            if n <= 0 {
+                                return Result.Err(XdsError.Closed);
+                            }
+                            off = off + n;
+                        },
+                        Result.Err(e) => {
+                            return Result.Err(XdsError.ConnectionLost(f"write failed: {e}"));
+                        },
+                    }
+                }
+                Result.Ok(())
+            },
+            XdsTransport.Tls(tls) => {
+                match tls.write_all(data).await {
+                    Result.Ok(()) => Result.Ok(()),
+                    Result.Err(e) => Result.Err(XdsError.ConnectionLost(f"TLS write failed: {e}")),
+                }
+            },
+        }
+    }
+
+    fn read_exact(&mut self, len: Int) -> Result<List<Byte>, XdsError> {
+        let mut out: List<Byte> = List.with_capacity(len);
+        let mut chunk: [Byte; 4096] = [0; 4096];
+        while out.len() < len {
+            let rem = len - out.len();
+            let want = if rem < 4096 { rem } else { 4096 };
+            match self {
+                XdsTransport.Plain(tcp) => {
+                    match tcp.read(&mut chunk[0..want]) {
+                        Result.Ok(n) => {
+                            if n <= 0 {
+                                return Result.Err(XdsError.Closed);
+                            }
+                            let mut i: Int = 0;
+                            while i < n {
+                                out.push(chunk[i]);
+                                i = i + 1;
+                            }
+                        },
+                        Result.Err(e) => {
+                            return Result.Err(XdsError.ConnectionLost(f"read failed: {e}"));
+                        },
+                    }
+                },
+                XdsTransport.Tls(tls) => {
+                    match tls.read_into(&mut chunk[0..want]) {
+                        Result.Ok(n) => {
+                            if n <= 0 {
+                                return Result.Err(XdsError.Closed);
+                            }
+                            let mut i: Int = 0;
+                            while i < n {
+                                out.push(chunk[i]);
+                                i = i + 1;
+                            }
+                        },
+                        Result.Err(e) => {
+                            return Result.Err(XdsError.ConnectionLost(f"TLS read failed: {e}"));
+                        },
+                    }
+                },
+            }
+        }
+        Result.Ok(out)
+    }
+
+    async fn shutdown_transport(&mut self) {
+        match self {
+            XdsTransport.Plain(tcp) => {
+                let _ = tcp.shutdown(Shutdown.Both);
+            },
+            XdsTransport.Tls(tls) => {
+                let _ = tls.shutdown().await;
+            },
+        }
+    }
+}
+
+type WatchEntry is {
+    id: UInt64,
+    type_url: Text,
+    resource_names: List<Text>,
+    last_version: Text,
+    last_nonce: Text,
+};
+
+type AdsSession is {
+    transport: XdsTransport,
+    hpack_enc: HpackEncoder,
+    hpack_dec: HpackDecoder,
+    stream_id: UInt32,
+    use_delta: Bool,
+    node: XdsNode,
+    rx_buf: List<Byte>,
+    end_stream: Bool,
+    grpc_status: Maybe<Int>,
+    grpc_message: Text,
+    next_sub_id: UInt64,
+    watches: List<WatchEntry>,
+    closed: Bool,
+};
+
+fn split_xds_endpoint(raw: &Text) -> (Bool, Text, UInt16, Text) {
+    // Returns (explicit_tls, host_for_sni, dial_port, dial_host_port)
+    let mut use_tls = false;
+    let mut rest: Text = raw.clone();
+    if let Maybe.Some(stripped) = raw.strip_prefix("https://") {
+        use_tls = true;
+        rest = stripped;
+    } else if let Maybe.Some(stripped) = raw.strip_prefix("grpcs://") {
+        use_tls = true;
+        rest = stripped;
+    } else if let Maybe.Some(stripped) = raw.strip_prefix("http://") {
+        rest = stripped;
+    } else if let Maybe.Some(stripped) = raw.strip_prefix("grpc://") {
+        rest = stripped;
+    } else if let Maybe.Some(stripped) = raw.strip_prefix("dns:///") {
+        rest = stripped;
+    }
+
+    // Strip any trailing path if present.
+    let bytes = rest.as_bytes();
+    let mut end_idx: Int = bytes.len();
+    let mut i: Int = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'/' {
+            end_idx = i;
+            break;
+        }
+        i = i + 1;
+    }
+    let host_port = rest.slice(0, end_idx);
+
+    // Extract SNI hostname and port (handle IPv6 [addr]:port or host:port).
+    let hp_bytes = host_port.as_bytes();
+    let mut host: Text = host_port.clone();
+    let mut port: UInt16 = if use_tls { 443_u16 } else { 15010_u16 };
+    if hp_bytes.len() > 0 && hp_bytes[0] == b'[' {
+        let mut close_b: Int = 1;
+        while close_b < hp_bytes.len() && hp_bytes[close_b] != b']' {
+            close_b = close_b + 1;
+        }
+        host = host_port.slice(1, close_b);
+        if close_b + 2 <= hp_bytes.len() && hp_bytes[close_b + 1] == b':' {
+            let p_str = host_port.slice(close_b + 2, hp_bytes.len());
+            let p_num = parse_decimal_int(&p_str);
+            if p_num > 0 && p_num <= 65535 {
+                port = p_num as UInt16;
+            }
+        }
+    } else {
+        let mut colon: Int = -1;
+        let mut j: Int = 0;
+        while j < hp_bytes.len() {
+            if hp_bytes[j] == b':' {
+                colon = j;
+            }
+            j = j + 1;
+        }
+        if colon >= 0 {
+            host = host_port.slice(0, colon);
+            let p_str = host_port.slice(colon + 1, hp_bytes.len());
+            let p_num = parse_decimal_int(&p_str);
+            if p_num > 0 && p_num <= 65535 {
+                port = p_num as UInt16;
+            }
+        }
+    }
+    (use_tls, host, port, host_port)
+}
+
+fn parse_decimal_int(s: &Text) -> Int {
+    let bytes = s.as_bytes();
+    if bytes.len() == 0 {
+        return 0;
+    }
+    let mut neg = false;
+    let mut i: Int = 0;
+    if bytes[0] == b'-' {
+        neg = true;
+        i = 1;
+    }
+    let mut acc: Int = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b >= b'0' && b <= b'9' {
+            acc = acc * 10 + ((b - b'0') as Int);
+        }
+        i = i + 1;
+    }
+    if neg { -acc } else { acc }
+}
+
+fn hex_nibble(b: Byte) -> Int {
+    if b >= b'0' && b <= b'9' {
+        (b - b'0') as Int
+    } else if b >= b'a' && b <= b'f' {
+        (b - b'a') as Int + 10
+    } else if b >= b'A' && b <= b'F' {
+        (b - b'A') as Int + 10
+    } else {
+        -1
+    }
+}
+
+fn percent_decode(s: &Text) -> Text {
+    let bytes = s.as_bytes();
+    let mut out: List<Byte> = List.with_capacity(bytes.len());
+    let mut i: Int = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = hex_nibble(bytes[i + 1]);
+            let lo = hex_nibble(bytes[i + 2]);
+            if hi >= 0 && lo >= 0 {
+                out.push(((hi << 4) | lo) as Byte);
+                i = i + 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i = i + 1;
+    }
+    Text.from_utf8(out.as_slice()).unwrap_or(s.clone())
+}
+
+implement AdsSession {
+    async fn connect(config: &AdsConfig) -> Result<AdsSession, XdsError> {
+        let (explicit_tls, sni_host, dial_port, dial_addr) = split_xds_endpoint(&config.address);
+        if dial_addr.is_empty() {
+            return Result.Err(XdsError.ConnectionLost("empty xDS control-plane address"));
+        }
+
+        let tcp = match TcpStream.connect((&sni_host, dial_port as Int)) {
+            Result.Ok(s) => s,
+            Result.Err(e) => {
+                return Result.Err(XdsError.ConnectionLost(f"TCP connect to {dial_addr} failed: {e}"));
+            },
+        };
+
+        let mut bearer_header: Maybe<Text> = Maybe.None;
+        let mut use_https_scheme = explicit_tls;
+        let mut transport: XdsTransport = match &config.auth {
+            AdsAuth.None => {
+                if explicit_tls {
+                    let tls_cfg = TlsConfig.client().with_alpn(["h2".to_text()]);
+                    match TlsStream.connect(tcp, &sni_host, &tls_cfg).await {
+                        Result.Ok(t) => XdsTransport.Tls(t),
+                        Result.Err(e) => return Result.Err(XdsError.AuthFailed(f"TLS handshake failed: {e}")),
+                    }
+                } else {
+                    XdsTransport.Plain(tcp)
+                }
+            },
+            AdsAuth.Bearer(tok) => {
+                bearer_header = Maybe.Some(f"Bearer {tok}");
+                if explicit_tls {
+                    let tls_cfg = TlsConfig.client().with_alpn(["h2".to_text()]);
+                    match TlsStream.connect(tcp, &sni_host, &tls_cfg).await {
+                        Result.Ok(t) => XdsTransport.Tls(t),
+                        Result.Err(e) => return Result.Err(XdsError.AuthFailed(f"TLS handshake failed: {e}")),
+                    }
+                } else {
+                    XdsTransport.Plain(tcp)
+                }
+            },
+            AdsAuth.MutualTls { cert_chain_pem, private_key_pem, ca_bundle_pem } => {
+                use_https_scheme = true;
+                let leaf = match Certificate.from_pem(cert_chain_pem) {
+                    Result.Ok(c) => c,
+                    Result.Err(e) => return Result.Err(XdsError.AuthFailed(f"invalid client cert PEM: {e}")),
+                };
+                let key = match PrivateKey.from_pem(private_key_pem) {
+                    Result.Ok(k) => k,
+                    Result.Err(e) => return Result.Err(XdsError.AuthFailed(f"invalid client key PEM: {e}")),
+                };
+                let mut tls_cfg = TlsConfig.client()
+                    .with_identity(leaf, key)
+                    .with_alpn(["h2".to_text()]);
+                if !ca_bundle_pem.is_empty() {
+                    let roots = match Certificate.from_pem_chain(ca_bundle_pem) {
+                        Result.Ok(cs) => cs,
+                        Result.Err(e) => return Result.Err(XdsError.AuthFailed(f"invalid CA bundle PEM: {e}")),
+                    };
+                    tls_cfg = tls_cfg.with_system_certs(false).with_root_certs(roots);
+                }
+                match TlsStream.connect(tcp, &sni_host, &tls_cfg).await {
+                    Result.Ok(t) => XdsTransport.Tls(t),
+                    Result.Err(e) => return Result.Err(XdsError.AuthFailed(f"mTLS handshake failed: {e}")),
+                }
+            },
+        };
+
+        // Send HTTP/2 client connection preface + initial SETTINGS + connection WINDOW_UPDATE.
+        let mut init_wire: List<Byte> = List.with_capacity(64);
+        let mut pi: Int = 0;
+        while pi < 24 {
+            init_wire.push(PREFACE[pi]);
+            pi = pi + 1;
+        }
+        let mut csettings: List<(UInt16, UInt32)> = List.new();
+        csettings.push((2_u16, 0_u32));
+        csettings.push((4_u16, XDS_INITIAL_WINDOW_BUMP));
+        let sf = Http2Frame.SettingsFrame { ack: false, params: csettings };
+        if let Result.Err(e) = sf.encode(&mut init_wire) {
+            return Result.Err(XdsError.ConnectionLost(f"HTTP/2 SETTINGS encode: {e}"));
+        }
+        let wu = Http2Frame.WindowUpdateFrame {
+            stream_id: 0_u32,
+            window_size_increment: XDS_INITIAL_WINDOW_BUMP,
+        };
+        if let Result.Err(e) = wu.encode(&mut init_wire) {
+            return Result.Err(XdsError.ConnectionLost(f"HTTP/2 WINDOW_UPDATE encode: {e}"));
+        }
+        transport.write_all(init_wire.as_slice()).await?;
+
+        let mut sess = AdsSession {
+            transport: transport,
+            hpack_enc: HpackEncoder.new(),
+            hpack_dec: HpackDecoder.new(),
+            stream_id: 1_u32,
+            use_delta: config.use_delta,
+            node: clone_node(&config.node),
+            rx_buf: List.new(),
+            end_stream: false,
+            grpc_status: Maybe.None,
+            grpc_message: "".to_text(),
+            next_sub_id: 1_u64,
+            watches: List.new(),
+            closed: false,
+        };
+
+        // Wait for server's initial SETTINGS frame and reply with SETTINGS ACK.
+        let mut got_settings = false;
+        let mut guard_frames: Int = 0;
+        while !got_settings && guard_frames < 32 {
+            guard_frames = guard_frames + 1;
+            let frame = sess.read_frame()?;
+            match frame {
+                Http2Frame.SettingsFrame { ack, params: _ } => {
+                    if !ack {
+                        sess.send_settings_ack().await?;
+                        got_settings = true;
+                    }
+                },
+                Http2Frame.PingFrame { ack, opaque_data } => {
+                    if !ack {
+                        sess.send_ping_ack(opaque_data).await?;
+                    }
+                },
+                Http2Frame.WindowUpdateFrame { stream_id: _, window_size_increment: _ } => {},
+                Http2Frame.GoAwayFrame { last_stream_id: _, error_code, debug_data: _ } => {
+                    return Result.Err(XdsError.ConnectionLost(
+                        f"server sent GOAWAY during HTTP/2 handshake (code {error_code.value()})",
+                    ));
+                },
+                _ => {},
+            }
+        }
+        if !got_settings {
+            return Result.Err(XdsError.ConnectionLost("missing server HTTP/2 SETTINGS"));
+        }
+
+        // Open bidirectional ADS stream (stream 1, END_STREAM = false).
+        let scheme: Text = if use_https_scheme { "https".to_text() } else { "http".to_text() };
+        let path = if config.use_delta {
+            XDS_DELTA_PATH.to_text()
+        } else {
+            XDS_SOTW_PATH.to_text()
+        };
+        let mut headers: List<HeaderField> = List.new();
+        headers.push(HeaderField.new(":method".to_text(), "POST".to_text()));
+        headers.push(HeaderField.new(":scheme".to_text(), scheme));
+        headers.push(HeaderField.new(":path".to_text(), path));
+        headers.push(HeaderField.new(":authority".to_text(), dial_addr));
+        headers.push(HeaderField.new("content-type".to_text(), "application/grpc".to_text()));
+        headers.push(HeaderField.new("te".to_text(), "trailers".to_text()));
+        let mut hdr_block: List<Byte> = List.new();
+        sess.hpack_enc.encode(&headers, &mut hdr_block);
+        if let Maybe.Some(auth_val) = bearer_header {
+            let auth_field = HeaderField.new("authorization".to_text(), auth_val);
+            sess.hpack_enc.encode_never_indexed(&auth_field, &mut hdr_block);
+        }
+
+        let hdr_frame = Http2Frame.HeadersFrame {
+            stream_id: sess.stream_id,
+            block_fragment: hdr_block,
+            pad_length: 0_u8,
+            priority: Maybe.None,
+            end_stream: false,
+            end_headers: true,
+        };
+        sess.send_frame(&hdr_frame).await?;
+        Result.Ok(sess)
+    }
+
+    async fn send_frame(&mut self, frame: &Http2Frame) -> Result<(), XdsError> {
+        let mut wire: List<Byte> = List.new();
+        if let Result.Err(e) = frame.encode(&mut wire) {
+            return Result.Err(XdsError.ConnectionLost(f"HTTP/2 frame encode: {e}"));
+        }
+        self.transport.write_all(wire.as_slice()).await
+    }
+
+    async fn send_settings_ack(&mut self) -> Result<(), XdsError> {
+        let ack = Http2Frame.SettingsFrame { ack: true, params: List.new() };
+        self.send_frame(&ack).await
+    }
+
+    async fn send_ping_ack(&mut self, opaque_data: [UInt8; 8]) -> Result<(), XdsError> {
+        let pong = Http2Frame.PingFrame { ack: true, opaque_data: opaque_data };
+        self.send_frame(&pong).await
+    }
+
+    async fn send_window_update(&mut self, stream_id: UInt32, inc: UInt32) -> Result<(), XdsError> {
+        if inc == 0_u32 {
+            return Result.Ok(());
+        }
+        let wu = Http2Frame.WindowUpdateFrame {
+            stream_id: stream_id,
+            window_size_increment: inc,
+        };
+        self.send_frame(&wu).await
+    }
+
+    fn read_frame(&mut self) -> Result<Http2Frame, XdsError> {
+        let hdr_bytes = self.transport.read_exact(FRAME_HEADER_SIZE)?;
+        let header = match FrameHeader.decode(hdr_bytes.as_slice()) {
+            Result.Ok(h) => h,
+            Result.Err(e) => return Result.Err(XdsError.ConnectionLost(f"invalid HTTP/2 header: {e}")),
+        };
+        let payload_len = header.payload_length();
+        if payload_len > XDS_MAX_FRAME_SIZE {
+            return Result.Err(XdsError.ConnectionLost(
+                f"HTTP/2 frame payload exceeds cap ({payload_len} bytes)",
+            ));
+        }
+        let payload: List<Byte> = if payload_len > 0 {
+            self.transport.read_exact(payload_len)?
+        } else {
+            List.new()
+        };
+        match Http2Frame.decode_payload(&header, payload.as_slice()) {
+            Result.Ok(f) => Result.Ok(f),
+            Result.Err(e) => Result.Err(XdsError.ConnectionLost(f"invalid HTTP/2 frame: {e}")),
+        }
+    }
+
+    async fn send_grpc_message(&mut self, proto: &[Byte]) -> Result<(), XdsError> {
+        if self.closed {
+            return Result.Err(XdsError.Closed);
+        }
+        let mlen = proto.len();
+        let mut grpc_buf: List<Byte> = List.with_capacity(5 + mlen);
+        grpc_buf.push(0_u8);
+        grpc_buf.push(((mlen >> 24) & 0xFF) as Byte);
+        grpc_buf.push(((mlen >> 16) & 0xFF) as Byte);
+        grpc_buf.push(((mlen >> 8) & 0xFF) as Byte);
+        grpc_buf.push((mlen & 0xFF) as Byte);
+        grpc_buf.extend_from_slice(proto);
+
+        let chunk_cap: Int = 16384;
+        let mut sent: Int = 0;
+        while sent < grpc_buf.len() {
+            let rem = grpc_buf.len() - sent;
+            let take = if rem > chunk_cap { chunk_cap } else { rem };
+            let mut slice: List<Byte> = List.with_capacity(take);
+            slice.extend_from_slice(&grpc_buf.as_slice()[sent..sent + take]);
+            let frame = Http2Frame.DataFrame {
+                stream_id: self.stream_id,
+                data: slice,
+                pad_length: 0_u8,
+                end_stream: false,
+            };
+            self.send_frame(&frame).await?;
+            sent = sent + take;
+        }
+        Result.Ok(())
+    }
+
+    fn apply_headers(&mut self, block: &[Byte]) -> Result<(), XdsError> {
+        let decoded = match self.hpack_dec.decode(block) {
+            Result.Ok(h) => h,
+            Result.Err(e) => return Result.Err(XdsError.ConnectionLost(f"HPACK decode: {e}")),
+        };
+        let mut i: Int = 0;
+        while i < decoded.len() {
+            let name = decoded[i].name();
+            let value = decoded[i].value();
+            if *name == ":status" && *value != "200" {
+                if *value == "401" || *value == "403" {
+                    return Result.Err(XdsError.AuthFailed(f"HTTP/2 status {value}"));
+                }
+                return Result.Err(XdsError.ConnectionLost(f"unexpected HTTP/2 status {value}"));
+            }
+            if *name == "grpc-status" {
+                self.grpc_status = Maybe.Some(parse_decimal_int(value));
+            } else if *name == "grpc-message" {
+                self.grpc_message = percent_decode(value);
+            }
+            i = i + 1;
+        }
+        Result.Ok(())
+    }
+
+    async fn next_grpc_message(&mut self) -> Result<List<Byte>, XdsError> {
+        if self.closed {
+            return Result.Err(XdsError.Closed);
+        }
+        loop {
+            if self.rx_buf.len() >= 5 {
+                if self.rx_buf[0] != 0_u8 {
+                    return Result.Err(XdsError.ConnectionLost("compressed xDS gRPC frame unsupported"));
+                }
+                let msg_len: Int =
+                    ((self.rx_buf[1] as Int) << 24)
+                    | ((self.rx_buf[2] as Int) << 16)
+                    | ((self.rx_buf[3] as Int) << 8)
+                    | (self.rx_buf[4] as Int);
+                if msg_len < 0 || msg_len > XDS_MAX_GRPC_MSG_SIZE {
+                    return Result.Err(XdsError.OverLimit { limit: XDS_MAX_GRPC_MSG_SIZE });
+                }
+                if self.rx_buf.len() >= 5 + msg_len {
+                    let mut msg: List<Byte> = List.with_capacity(msg_len);
+                    msg.extend_from_slice(&self.rx_buf.as_slice()[5..5 + msg_len]);
+                    let mut rest: List<Byte> = List.with_capacity(self.rx_buf.len() - (5 + msg_len));
+                    rest.extend_from_slice(&self.rx_buf.as_slice()[5 + msg_len..self.rx_buf.len()]);
+                    self.rx_buf = rest;
+                    return Result.Ok(msg);
+                }
+            }
+
+            if self.end_stream {
+                if let Maybe.Some(code) = self.grpc_status {
+                    if code == 7 || code == 16 {
+                        return Result.Err(XdsError.AuthFailed(self.grpc_message.clone()));
+                    }
+                    if code != 0 {
+                        return Result.Err(XdsError.ConnectionLost(
+                            f"gRPC status {code}: {self.grpc_message}",
+                        ));
+                    }
+                }
+                return Result.Err(XdsError.Closed);
+            }
+
+            let frame = self.read_frame()?;
+            match frame {
+                Http2Frame.SettingsFrame { ack, params: _ } => {
+                    if !ack {
+                        self.send_settings_ack().await?;
+                    }
+                },
+                Http2Frame.PingFrame { ack, opaque_data } => {
+                    if !ack {
+                        self.send_ping_ack(opaque_data).await?;
+                    }
+                },
+                Http2Frame.WindowUpdateFrame { stream_id: _, window_size_increment: _ } => {},
+                Http2Frame.GoAwayFrame { last_stream_id: _, error_code, debug_data: _ } => {
+                    self.closed = true;
+                    if error_code.value() == 0_u32 {
+                        return Result.Err(XdsError.Closed);
+                    }
+                    return Result.Err(XdsError.ConnectionLost(
+                        f"control plane sent GOAWAY (code {error_code.value()})",
+                    ));
+                },
+                Http2Frame.RstStreamFrame { stream_id, error_code } => {
+                    if stream_id == self.stream_id {
+                        self.end_stream = true;
+                        return Result.Err(XdsError.ConnectionLost(
+                            f"ADS stream reset (code {error_code.value()})",
+                        ));
+                    }
+                },
+                Http2Frame.HeadersFrame {
+                    stream_id,
+                    block_fragment,
+                    pad_length: _,
+                    priority: _,
+                    end_stream,
+                    end_headers,
+                } => {
+                    let mut full_block = block_fragment;
+                    let mut done = end_headers;
+                    while !done {
+                        let cont = self.read_frame()?;
+                        match cont {
+                            Http2Frame.ContinuationFrame {
+                                stream_id: csid,
+                                block_fragment: cfrag,
+                                end_headers: cend,
+                            } => {
+                                if csid != stream_id {
+                                    return Result.Err(XdsError.ConnectionLost("CONTINUATION stream mismatch"));
+                                }
+                                full_block.extend_from_slice(cfrag.as_slice());
+                                done = cend;
+                            },
+                            _ => {
+                                return Result.Err(XdsError.ConnectionLost("expected CONTINUATION frame"));
+                            },
+                        }
+                    }
+                    if stream_id == self.stream_id {
+                        self.apply_headers(full_block.as_slice())?;
+                        if end_stream {
+                            self.end_stream = true;
+                        }
+                    } else {
+                        let _ = self.hpack_dec.decode(full_block.as_slice());
+                    }
+                },
+                Http2Frame.DataFrame { stream_id, data, pad_length: _, end_stream } => {
+                    let dlen = data.len();
+                    if dlen > 0 {
+                        let inc = dlen as UInt32;
+                        let _ = self.send_window_update(0_u32, inc).await;
+                        let _ = self.send_window_update(stream_id, inc).await;
+                    }
+                    if stream_id == self.stream_id {
+                        self.rx_buf.extend_from_slice(data.as_slice());
+                        if end_stream {
+                            self.end_stream = true;
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+
+    fn find_watch_by_type(&self, type_url: &Text) -> Maybe<Int> {
+        let mut i: Int = 0;
+        while i < self.watches.len() {
+            if self.watches[i].type_url == *type_url {
+                return Maybe.Some(i);
+            }
+            i = i + 1;
+        }
+        Maybe.None
+    }
+
+    fn find_watch_by_id(&self, sub_id: UInt64) -> Maybe<Int> {
+        let mut i: Int = 0;
+        while i < self.watches.len() {
+            if self.watches[i].id == sub_id {
+                return Maybe.Some(i);
+            }
+            i = i + 1;
+        }
+        Maybe.None
+    }
+
+    fn resource_names_for_type(&self, type_url: &Text) -> List<Text> {
+        let mut out: List<Text> = List.new();
+        let mut i: Int = 0;
+        while i < self.watches.len() {
+            if self.watches[i].type_url == *type_url {
+                let mut j: Int = 0;
+                while j < self.watches[i].resource_names.len() {
+                    out.push(self.watches[i].resource_names[j].clone());
+                    j = j + 1;
+                }
+            }
+            i = i + 1;
+        }
+        out
+    }
+
+    async fn close_session(&mut self) -> Result<(), XdsError> {
+        if self.closed {
+            return Result.Ok(());
+        }
+        self.closed = true;
+        // Half-close our client ADS stream with empty END_STREAM DATA frame, then GOAWAY.
+        let fin = Http2Frame.DataFrame {
+            stream_id: self.stream_id,
+            data: List.new(),
+            pad_length: 0_u8,
+            end_stream: true,
+        };
+        let _ = self.send_frame(&fin).await;
+        let goaway = Http2Frame.GoAwayFrame {
+            last_stream_id: self.stream_id,
+            error_code: ErrorCode.new(ErrorCode.NO_ERROR),
+            debug_data: List.new(),
+        };
+        let _ = self.send_frame(&goaway).await;
+        self.transport.shutdown_transport().await;
+        Result.Ok(())
+    }
+}
+
+fn clone_node(n: &XdsNode) -> XdsNode {
+    let mut c = XdsNode.new(n.id.clone(), n.cluster.clone())
+        .with_user_agent(n.user_agent_name.clone(), n.user_agent_version.clone())
+        .with_metadata_json(n.metadata_json.clone());
+    if let Maybe.Some(ref reg) = n.locality_region {
+        let zone = match &n.locality_zone {
+            Maybe.Some(z) => z.clone(),
+            Maybe.None => "".to_text(),
+        };
+        let sub = match &n.locality_subzone {
+            Maybe.Some(s) => Maybe.Some(s.clone()),
+            Maybe.None => Maybe.None,
+        };
+        c = c.with_locality(reg.clone(), zone, sub);
+    }
+    c
+}
+
+// =============================================================================
+// xDS v3 Proto3 Encoders (Node, Status, DiscoveryRequest, DeltaDiscoveryRequest)
+// =============================================================================
+
+fn encode_node(node: &XdsNode) -> List<Byte> {
+    let mut out: List<Byte> = List.new();
+    if !node.id.is_empty() {
+        write_tag(&mut out, 1_u32, WireType.LengthDelim);
+        write_string(&mut out, &node.id);
+    }
+    if !node.cluster.is_empty() {
+        write_tag(&mut out, 2_u32, WireType.LengthDelim);
+        write_string(&mut out, &node.cluster);
+    }
+    if node.locality_region.is_some() || node.locality_zone.is_some() || node.locality_subzone.is_some() {
+        let mut loc: List<Byte> = List.new();
+        if let Maybe.Some(ref r) = node.locality_region {
+            write_tag(&mut loc, 1_u32, WireType.LengthDelim);
+            write_string(&mut loc, r);
+        }
+        if let Maybe.Some(ref z) = node.locality_zone {
+            write_tag(&mut loc, 2_u32, WireType.LengthDelim);
+            write_string(&mut loc, z);
+        }
+        if let Maybe.Some(ref sz) = node.locality_subzone {
+            write_tag(&mut loc, 3_u32, WireType.LengthDelim);
+            write_string(&mut loc, sz);
+        }
+        write_tag(&mut out, 4_u32, WireType.LengthDelim);
+        write_bytes(&mut out, loc.as_slice());
+    }
+    if !node.user_agent_name.is_empty() {
+        write_tag(&mut out, 6_u32, WireType.LengthDelim);
+        write_string(&mut out, &node.user_agent_name);
+    }
+    if !node.user_agent_version.is_empty() {
+        write_tag(&mut out, 7_u32, WireType.LengthDelim);
+        write_string(&mut out, &node.user_agent_version);
+    }
+    out
+}
+
+fn encode_rpc_status(code: Int, message: &Text) -> List<Byte> {
+    let mut out: List<Byte> = List.new();
+    if code != 0 {
+        write_tag(&mut out, 1_u32, WireType.Varint);
+        write_varint(&mut out, code as UInt64);
+    }
+    if !message.is_empty() {
+        write_tag(&mut out, 2_u32, WireType.LengthDelim);
+        write_string(&mut out, message);
+    }
+    out
+}
+
+fn encode_sotw_request(
+    version_info: &Text,
+    node: &XdsNode,
+    resource_names: &List<Text>,
+    type_url: &Text,
+    response_nonce: &Text,
+    error_reason: Maybe<&Text>,
+) -> List<Byte> {
+    let mut out: List<Byte> = List.new();
+    if !version_info.is_empty() {
+        write_tag(&mut out, 1_u32, WireType.LengthDelim);
+        write_string(&mut out, version_info);
+    }
+    let node_bytes = encode_node(node);
+    write_tag(&mut out, 2_u32, WireType.LengthDelim);
+    write_bytes(&mut out, node_bytes.as_slice());
+    let mut i: Int = 0;
+    while i < resource_names.len() {
+        write_tag(&mut out, 3_u32, WireType.LengthDelim);
+        write_string(&mut out, &resource_names[i]);
+        i = i + 1;
+    }
+    if !type_url.is_empty() {
+        write_tag(&mut out, 4_u32, WireType.LengthDelim);
+        write_string(&mut out, type_url);
+    }
+    if !response_nonce.is_empty() {
+        write_tag(&mut out, 5_u32, WireType.LengthDelim);
+        write_string(&mut out, response_nonce);
+    }
+    if let Maybe.Some(reason) = error_reason {
+        let status_bytes = encode_rpc_status(3, reason); // INVALID_ARGUMENT
+        write_tag(&mut out, 6_u32, WireType.LengthDelim);
+        write_bytes(&mut out, status_bytes.as_slice());
+    }
+    out
+}
+
+fn encode_delta_request(
+    node: &XdsNode,
+    type_url: &Text,
+    subscribe: &List<Text>,
+    unsubscribe: &List<Text>,
+    response_nonce: &Text,
+    error_reason: Maybe<&Text>,
+) -> List<Byte> {
+    let mut out: List<Byte> = List.new();
+    let node_bytes = encode_node(node);
+    write_tag(&mut out, 1_u32, WireType.LengthDelim);
+    write_bytes(&mut out, node_bytes.as_slice());
+    if !type_url.is_empty() {
+        write_tag(&mut out, 2_u32, WireType.LengthDelim);
+        write_string(&mut out, type_url);
+    }
+    let mut i: Int = 0;
+    while i < subscribe.len() {
+        write_tag(&mut out, 3_u32, WireType.LengthDelim);
+        write_string(&mut out, &subscribe[i]);
+        i = i + 1;
+    }
+    let mut j: Int = 0;
+    while j < unsubscribe.len() {
+        write_tag(&mut out, 4_u32, WireType.LengthDelim);
+        write_string(&mut out, &unsubscribe[j]);
+        j = j + 1;
+    }
+    if !response_nonce.is_empty() {
+        write_tag(&mut out, 6_u32, WireType.LengthDelim);
+        write_string(&mut out, response_nonce);
+    }
+    if let Maybe.Some(reason) = error_reason {
+        let status_bytes = encode_rpc_status(3, reason);
+        write_tag(&mut out, 7_u32, WireType.LengthDelim);
+        write_bytes(&mut out, status_bytes.as_slice());
+    }
+    out
+}
+
+// =============================================================================
+// xDS v3 Proto3 Decoders (Any, DiscoveryResponse, DeltaDiscoveryResponse,
+// plus typed LDS / CDS / RDS / EDS decoders)
+// =============================================================================
+
+fn decode_any_msg(bytes: &[Byte]) -> Result<(Text, List<Byte>), XdsError> {
+    let mut cur = ProtobufCursor.new(bytes);
+    let mut type_url: Text = "".to_text();
+    let mut value: List<Byte> = List.new();
+    while !cur.at_end() {
+        let (fnum, wt) = cur.read_tag()
+            .map_err(|e| XdsError.InvalidResource { type_url: "".to_text(), reason: f"Any tag: {e}" })?;
+        if fnum == 1_u32 && wt is WireType.LengthDelim {
+            type_url = cur.read_string()
+                .map_err(|e| XdsError.InvalidResource { type_url: "".to_text(), reason: f"Any.type_url: {e}" })?;
+        } else if fnum == 2_u32 && wt is WireType.LengthDelim {
+            value = match cur.read_bytes() {
+                Result.Ok(b) => b,
+                Result.Err(e) => return Result.Err(XdsError.InvalidResource { type_url: type_url.clone(), reason: f"Any.value: {e}" }),
+            };
+        } else {
+            match cur.skip(wt) {
+                Result.Ok(()) => {},
+                Result.Err(e) => return Result.Err(XdsError.InvalidResource { type_url: type_url.clone(), reason: f"Any skip: {e}" }),
+            }
+        }
+    }
+    Result.Ok((type_url, value))
+}
+
+fn decode_bool_wrapper(bytes: &[Byte]) -> Result<Bool, XdsError> {
+    let mut cur = ProtobufCursor.new(bytes);
+    let mut val = false;
+    while !cur.at_end() {
+        let (fnum, wt) = cur.read_tag()
+            .map_err(|e| XdsError.InvalidResource { type_url: "".to_text(), reason: f"BoolValue: {e}" })?;
+        if fnum == 1_u32 && wt is WireType.Varint {
+            val = cur.read_bool()
+                .map_err(|e| XdsError.InvalidResource { type_url: "".to_text(), reason: f"BoolValue.value: {e}" })?;
+        } else {
+            cur.skip(wt)
+                .map_err(|e| XdsError.InvalidResource { type_url: "".to_text(), reason: f"BoolValue skip: {e}" })?;
+        }
+    }
+    Result.Ok(val)
+}
+
+fn decode_uint32_wrapper(bytes: &[Byte]) -> Result<UInt32, XdsError> {
+    let mut cur = ProtobufCursor.new(bytes);
+    let mut val: UInt32 = 0_u32;
+    while !cur.at_end() {
+        let (fnum, wt) = cur.read_tag()
+            .map_err(|e| XdsError.InvalidResource { type_url: "".to_text(), reason: f"UInt32Value: {e}" })?;
+        if fnum == 1_u32 && wt is WireType.Varint {
+            let v = cur.read_varint()
+                .map_err(|e| XdsError.InvalidResource { type_url: "".to_text(), reason: f"UInt32Value.value: {e}" })?;
+            val = v as UInt32;
+        } else {
+            cur.skip(wt)
+                .map_err(|e| XdsError.InvalidResource { type_url: "".to_text(), reason: f"UInt32Value skip: {e}" })?;
+        }
+    }
+    Result.Ok(val)
+}
+
+fn decode_proto_duration(bytes: &[Byte]) -> Result<Duration, XdsError> {
+    let mut cur = ProtobufCursor.new(bytes);
+    let mut secs: Int = 0;
+    let mut nanos: Int = 0;
+    while !cur.at_end() {
+        let (fnum, wt) = cur.read_tag()
+            .map_err(|e| XdsError.InvalidResource { type_url: "".to_text(), reason: f"Duration: {e}" })?;
+        if fnum == 1_u32 && wt is WireType.Varint {
+            let v = cur.read_varint()
+                .map_err(|e| XdsError.InvalidResource { type_url: "".to_text(), reason: f"Duration.seconds: {e}" })?;
+            secs = v as Int;
+        } else if fnum == 2_u32 && wt is WireType.Varint {
+            let v = cur.read_varint()
+                .map_err(|e| XdsError.InvalidResource { type_url: "".to_text(), reason: f"Duration.nanos: {e}" })?;
+            nanos = v as Int;
+        } else {
+            cur.skip(wt)
+                .map_err(|e| XdsError.InvalidResource { type_url: "".to_text(), reason: f"Duration skip: {e}" })?;
+        }
+    }
+    Result.Ok(Duration.new(secs, nanos))
+}
+
+fn decode_socket_address(bytes: &[Byte]) -> Result<(Text, UInt16), XdsError> {
+    let mut cur = ProtobufCursor.new(bytes);
+    let mut addr: Text = "".to_text();
+    let mut port: UInt16 = 0_u16;
+    while !cur.at_end() {
+        let (fnum, wt) = cur.read_tag()
+            .map_err(|e| XdsError.InvalidResource { type_url: "".to_text(), reason: f"SocketAddress: {e}" })?;
+        if fnum == 2_u32 && wt is WireType.LengthDelim {
+            addr = cur.read_string()
+                .map_err(|e| XdsError.InvalidResource { type_url: "".to_text(), reason: f"SocketAddress.address: {e}" })?;
+        } else if fnum == 3_u32 && wt is WireType.Varint {
+            let v = cur.read_varint()
+                .map_err(|e| XdsError.InvalidResource { type_url: "".to_text(), reason: f"SocketAddress.port: {e}" })?;
+            port = (v & 0xFFFF) as UInt16;
+        } else {
+            cur.skip(wt)
+                .map_err(|e| XdsError.InvalidResource { type_url: "".to_text(), reason: f"SocketAddress skip: {e}" })?;
+        }
+    }
+    Result.Ok((addr, port))
+}
+
+fn decode_envoy_address(bytes: &[Byte]) -> Result<(Text, UInt16), XdsError> {
+    let mut cur = ProtobufCursor.new(bytes);
+    let mut addr: Text = "".to_text();
+    let mut port: UInt16 = 0_u16;
+    while !cur.at_end() {
+        let (fnum, wt) = cur.read_tag()
+            .map_err(|e| XdsError.InvalidResource { type_url: "".to_text(), reason: f"Address: {e}" })?;
+        if fnum == 1_u32 && wt is WireType.LengthDelim {
+            let sa = cur.read_bytes()
+                .map_err(|e| XdsError.InvalidResource { type_url: "".to_text(), reason: f"Address.socket_address: {e}" })?;
+            let (a, p) = decode_socket_address(sa.as_slice())?;
+            addr = a;
+            port = p;
+        } else {
+            cur.skip(wt)
+                .map_err(|e| XdsError.InvalidResource { type_url: "".to_text(), reason: f"Address skip: {e}" })?;
+        }
+    }
+    Result.Ok((addr, port))
+}
+
+fn decode_filter_chain(bytes: &[Byte]) -> Result<FilterChain, XdsError> {
+    let mut cur = ProtobufCursor.new(bytes);
+    let mut name: Text = "".to_text();
+    let mut server_names: List<Text> = List.new();
+    let mut transport_protocol: Maybe<Text> = Maybe.None;
+    let mut filters: List<NetworkFilter> = List.new();
+
+    while !cur.at_end() {
+        let (fnum, wt) = cur.read_tag()
+            .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.LISTENER.to_text(), reason: f"FilterChain: {e}" })?;
+        if fnum == 1_u32 && wt is WireType.LengthDelim {
+            let fcm = cur.read_bytes()
+                .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.LISTENER.to_text(), reason: f"FilterChainMatch: {e}" })?;
+            let mut mcur = ProtobufCursor.new(fcm.as_slice());
+            while !mcur.at_end() {
+                let (mf, mwt) = mcur.read_tag()
+                    .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.LISTENER.to_text(), reason: f"FCM tag: {e}" })?;
+                if mf == 11_u32 && mwt is WireType.LengthDelim {
+                    server_names.push(mcur.read_string()
+                        .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.LISTENER.to_text(), reason: f"FCM.server_names: {e}" })?);
+                } else if mf == 9_u32 && mwt is WireType.LengthDelim {
+                    let tp = mcur.read_string()
+                        .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.LISTENER.to_text(), reason: f"FCM.transport_protocol: {e}" })?;
+                    transport_protocol = Maybe.Some(tp);
+                } else {
+                    mcur.skip(mwt)
+                        .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.LISTENER.to_text(), reason: f"FCM skip: {e}" })?;
+                }
+            }
+        } else if fnum == 3_u32 && wt is WireType.LengthDelim {
+            let fb: List<Byte> = cur.read_bytes()
+                .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.LISTENER.to_text(), reason: f"Filter: {e}" })?;
+            let mut fcur = ProtobufCursor.new(fb.as_slice());
+            let mut fname: Text = "".to_text();
+            let mut ftype: Text = "".to_text();
+            let mut fcfg: List<Byte> = List.new();
+            while !fcur.at_end() {
+                let (ff, fwt) = fcur.read_tag()
+                    .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.LISTENER.to_text(), reason: f"Filter tag: {e}" })?;
+                if ff == 1_u32 && fwt is WireType.LengthDelim {
+                    fname = fcur.read_string()
+                        .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.LISTENER.to_text(), reason: f"Filter.name: {e}" })?;
+                } else if ff == 4_u32 && fwt is WireType.LengthDelim {
+                    let any_b = fcur.read_bytes()
+                        .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.LISTENER.to_text(), reason: f"Filter.typed_config: {e}" })?;
+                    let (t, v) = decode_any_msg(any_b.as_slice())?;
+                    ftype = t;
+                    fcfg = v;
+                } else {
+                    fcur.skip(fwt)
+                        .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.LISTENER.to_text(), reason: f"Filter skip: {e}" })?;
+                }
+            }
+            filters.push(NetworkFilter {
+                name: fname,
+                type_url: ftype,
+                config_bytes: fcfg,
+            });
+        } else if fnum == 9_u32 && wt is WireType.LengthDelim {
+            name = cur.read_string()
+                .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.LISTENER.to_text(), reason: f"FilterChain.name: {e}" })?;
+        } else {
+            cur.skip(wt)
+                .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.LISTENER.to_text(), reason: f"FilterChain skip: {e}" })?;
+        }
+    }
+
+    Result.Ok(FilterChain {
+        name: name,
+        server_names: server_names,
+        transport_protocol: transport_protocol,
+        filters: filters,
+        tls_context: Maybe.None,
+    })
+}
+
+fn decode_listener(bytes: &[Byte]) -> Result<XdsListener, XdsError> {
+    let mut cur = ProtobufCursor.new(bytes);
+    let mut name: Text = "".to_text();
+    let mut address: Text = "".to_text();
+    let mut port: UInt16 = 0_u16;
+    let mut filter_chains: List<FilterChain> = List.new();
+    let mut use_original_dst = false;
+    let mut transparent = false;
+
+    while !cur.at_end() {
+        let (fnum, wt) = cur.read_tag()
+            .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.LISTENER.to_text(), reason: f"Listener: {e}" })?;
+        if fnum == 1_u32 && wt is WireType.LengthDelim {
+            name = cur.read_string()
+                .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.LISTENER.to_text(), reason: f"Listener.name: {e}" })?;
+        } else if fnum == 2_u32 && wt is WireType.LengthDelim {
+            let ab = cur.read_bytes()
+                .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.LISTENER.to_text(), reason: f"Listener.address: {e}" })?;
+            let (a, p) = decode_envoy_address(ab.as_slice())?;
+            address = a;
+            port = p;
+        } else if fnum == 3_u32 && wt is WireType.LengthDelim {
+            let fcb = cur.read_bytes()
+                .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.LISTENER.to_text(), reason: f"Listener.filter_chains: {e}" })?;
+            filter_chains.push(decode_filter_chain(fcb.as_slice())?);
+        } else if fnum == 7_u32 && wt is WireType.LengthDelim {
+            let bb = cur.read_bytes()
+                .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.LISTENER.to_text(), reason: f"Listener.use_original_dst: {e}" })?;
+            use_original_dst = decode_bool_wrapper(bb.as_slice())?;
+        } else if fnum == 10_u32 && wt is WireType.LengthDelim {
+            let bb = cur.read_bytes()
+                .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.LISTENER.to_text(), reason: f"Listener.transparent: {e}" })?;
+            transparent = decode_bool_wrapper(bb.as_slice())?;
+        } else {
+            cur.skip(wt)
+                .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.LISTENER.to_text(), reason: f"Listener skip: {e}" })?;
+        }
+    }
+
+    Result.Ok(XdsListener {
+        name: name,
+        address: address,
+        port: port,
+        filter_chains: filter_chains,
+        use_original_dst: use_original_dst,
+        transparent: transparent,
+    })
+}
+
+fn decode_cluster(bytes: &[Byte]) -> Result<Cluster, XdsError> {
+    let mut cur = ProtobufCursor.new(bytes);
+    let mut name: Text = "".to_text();
+    let mut disc_type: ClusterDiscoveryType = ClusterDiscoveryType.Static;
+    let mut lb_policy: LbPolicy = LbPolicy.RoundRobin;
+    let mut connect_timeout: Duration = Duration.from_secs(5);
+
+    while !cur.at_end() {
+        let (fnum, wt) = cur.read_tag()
+            .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.CLUSTER.to_text(), reason: f"Cluster: {e}" })?;
+        if fnum == 1_u32 && wt is WireType.LengthDelim {
+            name = cur.read_string()
+                .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.CLUSTER.to_text(), reason: f"Cluster.name: {e}" })?;
+        } else if fnum == 2_u32 && wt is WireType.Varint {
+            let v = cur.read_varint()
+                .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.CLUSTER.to_text(), reason: f"Cluster.type: {e}" })?;
+            disc_type = match v {
+                0_u64 => ClusterDiscoveryType.Static,
+                1_u64 => ClusterDiscoveryType.StrictDns,
+                2_u64 => ClusterDiscoveryType.LogicalDns,
+                3_u64 => ClusterDiscoveryType.Eds,
+                4_u64 => ClusterDiscoveryType.OriginalDst,
+                _ => ClusterDiscoveryType.Static,
+            };
+        } else if fnum == 4_u32 && wt is WireType.LengthDelim {
+            let db = cur.read_bytes()
+                .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.CLUSTER.to_text(), reason: f"Cluster.connect_timeout: {e}" })?;
+            connect_timeout = decode_proto_duration(db.as_slice())?;
+        } else if fnum == 6_u32 && wt is WireType.Varint {
+            let v = cur.read_varint()
+                .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.CLUSTER.to_text(), reason: f"Cluster.lb_policy: {e}" })?;
+            lb_policy = match v {
+                0_u64 => LbPolicy.RoundRobin,
+                1_u64 => LbPolicy.LeastRequest,
+                2_u64 => LbPolicy.RingHash,
+                3_u64 => LbPolicy.Random,
+                5_u64 => LbPolicy.Maglev,
+                6_u64 => LbPolicy.ClusterProvided,
+                _ => LbPolicy.RoundRobin,
+            };
+        } else {
+            cur.skip(wt)
+                .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.CLUSTER.to_text(), reason: f"Cluster skip: {e}" })?;
+        }
+    }
+
+    Result.Ok(Cluster {
+        name: name,
+        type_: disc_type,
+        lb_policy: lb_policy,
+        connect_timeout: connect_timeout,
+        tls_context: Maybe.None,
+        http2_options: Maybe.None,
+    })
+}
+
+fn decode_route(bytes: &[Byte]) -> Result<Route, XdsError> {
+    let mut cur = ProtobufCursor.new(bytes);
+    let mut rmatch: RouteMatch = RouteMatch.Prefix("/".to_text());
+    let mut raction: RouteAction = RouteAction.ForwardCluster("".to_text());
+
+    while !cur.at_end() {
+        let (fnum, wt) = cur.read_tag()
+            .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.ROUTE_CONFIGURATION.to_text(), reason: f"Route: {e}" })?;
+        if fnum == 1_u32 && wt is WireType.LengthDelim {
+            let mb = cur.read_bytes()
+                .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.ROUTE_CONFIGURATION.to_text(), reason: f"Route.match: {e}" })?;
+            let mut mcur = ProtobufCursor.new(mb.as_slice());
+            while !mcur.at_end() {
+                let (mf, mwt) = mcur.read_tag()
+                    .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.ROUTE_CONFIGURATION.to_text(), reason: f"RouteMatch: {e}" })?;
+                if mf == 1_u32 && mwt is WireType.LengthDelim {
+                    rmatch = RouteMatch.Prefix(mcur.read_string()
+                        .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.ROUTE_CONFIGURATION.to_text(), reason: f"prefix: {e}" })?);
+                } else if mf == 2_u32 && mwt is WireType.LengthDelim {
+                    rmatch = RouteMatch.Path(mcur.read_string()
+                        .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.ROUTE_CONFIGURATION.to_text(), reason: f"path: {e}" })?);
+                } else if mf == 10_u32 && mwt is WireType.LengthDelim {
+                    let rb = mcur.read_bytes()
+                        .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.ROUTE_CONFIGURATION.to_text(), reason: f"safe_regex: {e}" })?;
+                    let mut rcur = ProtobufCursor.new(rb.as_slice());
+                    while !rcur.at_end() {
+                        let (rf, rwt) = rcur.read_tag()
+                            .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.ROUTE_CONFIGURATION.to_text(), reason: f"RegexMatcher: {e}" })?;
+                        if rf == 2_u32 && rwt is WireType.LengthDelim {
+                            rmatch = RouteMatch.RegexMatch(rcur.read_string()
+                                .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.ROUTE_CONFIGURATION.to_text(), reason: f"regex: {e}" })?);
+                        } else {
+                            rcur.skip(rwt)
+                                .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.ROUTE_CONFIGURATION.to_text(), reason: f"regex skip: {e}" })?;
+                        }
+                    }
+                } else {
+                    mcur.skip(mwt)
+                        .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.ROUTE_CONFIGURATION.to_text(), reason: f"RouteMatch skip: {e}" })?;
+                }
+            }
+        } else if fnum == 2_u32 && wt is WireType.LengthDelim {
+            let ab = cur.read_bytes()
+                .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.ROUTE_CONFIGURATION.to_text(), reason: f"Route.route: {e}" })?;
+            let mut acur = ProtobufCursor.new(ab.as_slice());
+            while !acur.at_end() {
+                let (af, awt) = acur.read_tag()
+                    .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.ROUTE_CONFIGURATION.to_text(), reason: f"RouteAction: {e}" })?;
+                if af == 1_u32 && awt is WireType.LengthDelim {
+                    raction = RouteAction.ForwardCluster(acur.read_string()
+                        .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.ROUTE_CONFIGURATION.to_text(), reason: f"cluster: {e}" })?);
+                } else if af == 3_u32 && awt is WireType.LengthDelim {
+                    let wb = acur.read_bytes()
+                        .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.ROUTE_CONFIGURATION.to_text(), reason: f"weighted_clusters: {e}" })?;
+                    let mut wcur = ProtobufCursor.new(wb.as_slice());
+                    let mut weights: List<WeightedCluster> = List.new();
+                    while !wcur.at_end() {
+                        let (wf, wwt) = wcur.read_tag()
+                            .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.ROUTE_CONFIGURATION.to_text(), reason: f"WeightedCluster: {e}" })?;
+                        if wf == 1_u32 && wwt is WireType.LengthDelim {
+                            let cwb = wcur.read_bytes()
+                                .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.ROUTE_CONFIGURATION.to_text(), reason: f"ClusterWeight: {e}" })?;
+                            let mut cwcur = ProtobufCursor.new(cwb.as_slice());
+                            let mut cname: Text = "".to_text();
+                            let mut cweight: UInt32 = 1_u32;
+                            while !cwcur.at_end() {
+                                let (cwf, cwwt) = cwcur.read_tag()
+                                    .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.ROUTE_CONFIGURATION.to_text(), reason: f"CW tag: {e}" })?;
+                                if cwf == 1_u32 && cwwt is WireType.LengthDelim {
+                                    cname = cwcur.read_string()
+                                        .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.ROUTE_CONFIGURATION.to_text(), reason: f"CW.name: {e}" })?;
+                                } else if cwf == 2_u32 && cwwt is WireType.LengthDelim {
+                                    let u32b = cwcur.read_bytes()
+                                        .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.ROUTE_CONFIGURATION.to_text(), reason: f"CW.weight: {e}" })?;
+                                    cweight = decode_uint32_wrapper(u32b.as_slice())?;
+                                } else {
+                                    cwcur.skip(cwwt)
+                                        .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.ROUTE_CONFIGURATION.to_text(), reason: f"CW skip: {e}" })?;
+                                }
+                            }
+                            weights.push(WeightedCluster { cluster_name: cname, weight: cweight });
+                        } else {
+                            wcur.skip(wwt)
+                                .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.ROUTE_CONFIGURATION.to_text(), reason: f"WC skip: {e}" })?;
+                        }
+                    }
+                    raction = RouteAction.WeightedClusters(weights);
+                } else {
+                    acur.skip(awt)
+                        .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.ROUTE_CONFIGURATION.to_text(), reason: f"RouteAction skip: {e}" })?;
+                }
+            }
+        } else if fnum == 3_u32 && wt is WireType.LengthDelim {
+            let rb = cur.read_bytes()
+                .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.ROUTE_CONFIGURATION.to_text(), reason: f"RedirectAction: {e}" })?;
+            let mut rcur = ProtobufCursor.new(rb.as_slice());
+            let mut target: Text = "".to_text();
+            while !rcur.at_end() {
+                let (rf, rwt) = rcur.read_tag()
+                    .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.ROUTE_CONFIGURATION.to_text(), reason: f"Redirect tag: {e}" })?;
+                if (rf == 1_u32 || rf == 2_u32) && rwt is WireType.LengthDelim {
+                    let part = rcur.read_string()
+                        .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.ROUTE_CONFIGURATION.to_text(), reason: f"Redirect str: {e}" })?;
+                    target.push_str(&part);
+                } else {
+                    rcur.skip(rwt)
+                        .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.ROUTE_CONFIGURATION.to_text(), reason: f"Redirect skip: {e}" })?;
+                }
+            }
+            raction = RouteAction.Redirect(target);
+        } else if fnum == 7_u32 && wt is WireType.LengthDelim {
+            let drb = cur.read_bytes()
+                .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.ROUTE_CONFIGURATION.to_text(), reason: f"DirectResponseAction: {e}" })?;
+            let mut dcur = ProtobufCursor.new(drb.as_slice());
+            let mut status: UInt16 = 200_u16;
+            let mut body: Text = "".to_text();
+            while !dcur.at_end() {
+                let (df, dwt) = dcur.read_tag()
+                    .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.ROUTE_CONFIGURATION.to_text(), reason: f"DR tag: {e}" })?;
+                if df == 1_u32 && dwt is WireType.Varint {
+                    status = (dcur.read_varint()
+                        .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.ROUTE_CONFIGURATION.to_text(), reason: f"DR.status: {e}" })? & 0xFFFF) as UInt16;
+                } else if df == 2_u32 && dwt is WireType.LengthDelim {
+                    let dsb = dcur.read_bytes()
+                        .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.ROUTE_CONFIGURATION.to_text(), reason: f"DR.body: {e}" })?;
+                    let mut dscur = ProtobufCursor.new(dsb.as_slice());
+                    while !dscur.at_end() {
+                        let (dsf, dswt) = dscur.read_tag()
+                            .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.ROUTE_CONFIGURATION.to_text(), reason: f"DS tag: {e}" })?;
+                        if dsf == 3_u32 && dswt is WireType.LengthDelim {
+                            body = dscur.read_string()
+                                .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.ROUTE_CONFIGURATION.to_text(), reason: f"DS.inline_string: {e}" })?;
+                        } else {
+                            dscur.skip(dswt)
+                                .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.ROUTE_CONFIGURATION.to_text(), reason: f"DS skip: {e}" })?;
+                        }
+                    }
+                } else {
+                    dcur.skip(dwt)
+                        .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.ROUTE_CONFIGURATION.to_text(), reason: f"DR skip: {e}" })?;
+                }
+            }
+            raction = RouteAction.DirectResponse { code: status, body: body };
+        } else {
+            cur.skip(wt)
+                .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.ROUTE_CONFIGURATION.to_text(), reason: f"Route skip: {e}" })?;
+        }
+    }
+
+    Result.Ok(Route {
+        match_: rmatch,
+        action: raction,
+        metadata_json: "{}".to_text(),
+    })
+}
+
+fn decode_virtual_host(bytes: &[Byte]) -> Result<VirtualHost, XdsError> {
+    let mut cur = ProtobufCursor.new(bytes);
+    let mut name: Text = "".to_text();
+    let mut domains: List<Text> = List.new();
+    let mut routes: List<Route> = List.new();
+
+    while !cur.at_end() {
+        let (fnum, wt) = cur.read_tag()
+            .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.ROUTE_CONFIGURATION.to_text(), reason: f"VirtualHost: {e}" })?;
+        if fnum == 1_u32 && wt is WireType.LengthDelim {
+            name = cur.read_string()
+                .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.ROUTE_CONFIGURATION.to_text(), reason: f"VH.name: {e}" })?;
+        } else if fnum == 2_u32 && wt is WireType.LengthDelim {
+            domains.push(cur.read_string()
+                .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.ROUTE_CONFIGURATION.to_text(), reason: f"VH.domains: {e}" })?);
+        } else if fnum == 3_u32 && wt is WireType.LengthDelim {
+            let rb = cur.read_bytes()
+                .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.ROUTE_CONFIGURATION.to_text(), reason: f"VH.routes: {e}" })?;
+            routes.push(decode_route(rb.as_slice())?);
+        } else {
+            cur.skip(wt)
+                .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.ROUTE_CONFIGURATION.to_text(), reason: f"VH skip: {e}" })?;
+        }
+    }
+
+    Result.Ok(VirtualHost {
+        name: name,
+        domains: domains,
+        routes: routes,
+        require_tls: Maybe.None,
+    })
+}
+
+fn decode_route_configuration(bytes: &[Byte]) -> Result<RouteConfiguration, XdsError> {
+    let mut cur = ProtobufCursor.new(bytes);
+    let mut name: Text = "".to_text();
+    let mut virtual_hosts: List<VirtualHost> = List.new();
+
+    while !cur.at_end() {
+        let (fnum, wt) = cur.read_tag()
+            .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.ROUTE_CONFIGURATION.to_text(), reason: f"RouteConfiguration: {e}" })?;
+        if fnum == 1_u32 && wt is WireType.LengthDelim {
+            name = cur.read_string()
+                .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.ROUTE_CONFIGURATION.to_text(), reason: f"RC.name: {e}" })?;
+        } else if fnum == 2_u32 && wt is WireType.LengthDelim {
+            let vhb = cur.read_bytes()
+                .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.ROUTE_CONFIGURATION.to_text(), reason: f"RC.virtual_hosts: {e}" })?;
+            virtual_hosts.push(decode_virtual_host(vhb.as_slice())?);
+        } else {
+            cur.skip(wt)
+                .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.ROUTE_CONFIGURATION.to_text(), reason: f"RC skip: {e}" })?;
+        }
+    }
+
+    Result.Ok(RouteConfiguration {
+        name: name,
+        virtual_hosts: virtual_hosts,
+    })
+}
+
+fn decode_lb_endpoint(bytes: &[Byte]) -> Result<LbEndpoint, XdsError> {
+    let mut cur = ProtobufCursor.new(bytes);
+    let mut address: Text = "".to_text();
+    let mut port: UInt16 = 0_u16;
+    let mut weight: UInt32 = 1_u32;
+    let mut health: HealthStatus = HealthStatus.Unknown;
+
+    while !cur.at_end() {
+        let (fnum, wt) = cur.read_tag()
+            .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.CLUSTER_LOAD_ASSIGNMENT.to_text(), reason: f"LbEndpoint: {e}" })?;
+        if fnum == 1_u32 && wt is WireType.LengthDelim {
+            let epb = cur.read_bytes()
+                .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.CLUSTER_LOAD_ASSIGNMENT.to_text(), reason: f"Endpoint: {e}" })?;
+            let mut ecur = ProtobufCursor.new(epb.as_slice());
+            while !ecur.at_end() {
+                let (ef, ewt) = ecur.read_tag()
+                    .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.CLUSTER_LOAD_ASSIGNMENT.to_text(), reason: f"Endpoint tag: {e}" })?;
+                if ef == 1_u32 && ewt is WireType.LengthDelim {
+                    let ab = ecur.read_bytes()
+                        .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.CLUSTER_LOAD_ASSIGNMENT.to_text(), reason: f"Endpoint.address: {e}" })?;
+                    let (a, p) = decode_envoy_address(ab.as_slice())?;
+                    address = a;
+                    port = p;
+                } else {
+                    ecur.skip(ewt)
+                        .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.CLUSTER_LOAD_ASSIGNMENT.to_text(), reason: f"Endpoint skip: {e}" })?;
+                }
+            }
+        } else if fnum == 2_u32 && wt is WireType.Varint {
+            let v = cur.read_varint()
+                .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.CLUSTER_LOAD_ASSIGNMENT.to_text(), reason: f"health_status: {e}" })?;
+            health = match v {
+                1_u64 => HealthStatus.Healthy,
+                2_u64 => HealthStatus.Unhealthy,
+                3_u64 => HealthStatus.Draining,
+                5_u64 => HealthStatus.Degraded,
+                _ => HealthStatus.Unknown,
+            };
+        } else if fnum == 4_u32 && wt is WireType.LengthDelim {
+            let wb = cur.read_bytes()
+                .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.CLUSTER_LOAD_ASSIGNMENT.to_text(), reason: f"load_balancing_weight: {e}" })?;
+            weight = decode_uint32_wrapper(wb.as_slice())?;
+        } else {
+            cur.skip(wt)
+                .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.CLUSTER_LOAD_ASSIGNMENT.to_text(), reason: f"LbEndpoint skip: {e}" })?;
+        }
+    }
+
+    Result.Ok(LbEndpoint {
+        address: address,
+        port: port,
+        weight: weight,
+        health_status: health,
+    })
+}
+
+fn decode_locality_lb_endpoints(bytes: &[Byte]) -> Result<LocalityLbEndpoints, XdsError> {
+    let mut cur = ProtobufCursor.new(bytes);
+    let mut region: Text = "".to_text();
+    let mut zone: Text = "".to_text();
+    let mut sub_zone: Text = "".to_text();
+    let mut priority: UInt32 = 0_u32;
+    let mut lb_weight: UInt32 = 1_u32;
+    let mut endpoints: List<LbEndpoint> = List.new();
+
+    while !cur.at_end() {
+        let (fnum, wt) = cur.read_tag()
+            .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.CLUSTER_LOAD_ASSIGNMENT.to_text(), reason: f"LocalityLbEndpoints: {e}" })?;
+        if fnum == 1_u32 && wt is WireType.LengthDelim {
+            let lb = cur.read_bytes()
+                .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.CLUSTER_LOAD_ASSIGNMENT.to_text(), reason: f"Locality: {e}" })?;
+            let mut lcur = ProtobufCursor.new(lb.as_slice());
+            while !lcur.at_end() {
+                let (lf, lwt) = lcur.read_tag()
+                    .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.CLUSTER_LOAD_ASSIGNMENT.to_text(), reason: f"Locality tag: {e}" })?;
+                if lf == 1_u32 && lwt is WireType.LengthDelim {
+                    region = lcur.read_string()
+                        .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.CLUSTER_LOAD_ASSIGNMENT.to_text(), reason: f"Locality.region: {e}" })?;
+                } else if lf == 2_u32 && lwt is WireType.LengthDelim {
+                    zone = lcur.read_string()
+                        .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.CLUSTER_LOAD_ASSIGNMENT.to_text(), reason: f"Locality.zone: {e}" })?;
+                } else if lf == 3_u32 && lwt is WireType.LengthDelim {
+                    sub_zone = lcur.read_string()
+                        .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.CLUSTER_LOAD_ASSIGNMENT.to_text(), reason: f"Locality.sub_zone: {e}" })?;
+                } else {
+                    lcur.skip(lwt)
+                        .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.CLUSTER_LOAD_ASSIGNMENT.to_text(), reason: f"Locality skip: {e}" })?;
+                }
+            }
+        } else if fnum == 2_u32 && wt is WireType.LengthDelim {
+            let eb = cur.read_bytes()
+                .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.CLUSTER_LOAD_ASSIGNMENT.to_text(), reason: f"lb_endpoints: {e}" })?;
+            endpoints.push(decode_lb_endpoint(eb.as_slice())?);
+        } else if fnum == 3_u32 && wt is WireType.LengthDelim {
+            let wb = cur.read_bytes()
+                .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.CLUSTER_LOAD_ASSIGNMENT.to_text(), reason: f"lb_weight: {e}" })?;
+            lb_weight = decode_uint32_wrapper(wb.as_slice())?;
+        } else if fnum == 5_u32 && wt is WireType.Varint {
+            priority = cur.read_varint()
+                .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.CLUSTER_LOAD_ASSIGNMENT.to_text(), reason: f"priority: {e}" })? as UInt32;
+        } else {
+            cur.skip(wt)
+                .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.CLUSTER_LOAD_ASSIGNMENT.to_text(), reason: f"LocalityLbEndpoints skip: {e}" })?;
+        }
+    }
+
+    Result.Ok(LocalityLbEndpoints {
+        region: region,
+        zone: zone,
+        sub_zone: sub_zone,
+        priority: priority,
+        lb_weight: lb_weight,
+        endpoints: endpoints,
+    })
+}
+
+fn decode_cluster_load_assignment(bytes: &[Byte]) -> Result<ClusterLoadAssignment, XdsError> {
+    let mut cur = ProtobufCursor.new(bytes);
+    let mut cluster_name: Text = "".to_text();
+    let mut endpoints: List<LocalityLbEndpoints> = List.new();
+
+    while !cur.at_end() {
+        let (fnum, wt) = cur.read_tag()
+            .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.CLUSTER_LOAD_ASSIGNMENT.to_text(), reason: f"CLA: {e}" })?;
+        if fnum == 1_u32 && wt is WireType.LengthDelim {
+            cluster_name = cur.read_string()
+                .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.CLUSTER_LOAD_ASSIGNMENT.to_text(), reason: f"CLA.cluster_name: {e}" })?;
+        } else if fnum == 2_u32 && wt is WireType.LengthDelim {
+            let leb = cur.read_bytes()
+                .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.CLUSTER_LOAD_ASSIGNMENT.to_text(), reason: f"CLA.endpoints: {e}" })?;
+            endpoints.push(decode_locality_lb_endpoints(leb.as_slice())?);
+        } else {
+            cur.skip(wt)
+                .map_err(|e| XdsError.InvalidResource { type_url: TypeUrl.CLUSTER_LOAD_ASSIGNMENT.to_text(), reason: f"CLA skip: {e}" })?;
+        }
+    }
+
+    Result.Ok(ClusterLoadAssignment {
+        cluster_name: cluster_name,
+        endpoints: endpoints,
+    })
+}
+
+fn build_xds_resource(
+    type_url: Text,
+    explicit_name: Text,
+    version: Text,
+    raw_bytes: List<Byte>,
+) -> Result<XdsResource, XdsError> {
+    let mut name: Text = explicit_name;
+    let parsed: ParsedResource = if type_url == TypeUrl.LISTENER {
+        let l = decode_listener(raw_bytes.as_slice())?;
+        if name.is_empty() {
+            name = l.name.clone();
+        }
+        ParsedResource.L(l)
+    } else if type_url == TypeUrl.CLUSTER {
+        let c = decode_cluster(raw_bytes.as_slice())?;
+        if name.is_empty() {
+            name = c.name.clone();
+        }
+        ParsedResource.C(c)
+    } else if type_url == TypeUrl.ROUTE_CONFIGURATION {
+        let r = decode_route_configuration(raw_bytes.as_slice())?;
+        if name.is_empty() {
+            name = r.name.clone();
+        }
+        ParsedResource.R(r)
+    } else if type_url == TypeUrl.CLUSTER_LOAD_ASSIGNMENT {
+        let e = decode_cluster_load_assignment(raw_bytes.as_slice())?;
+        if name.is_empty() {
+            name = e.cluster_name.clone();
+        }
+        ParsedResource.E(e)
+    } else {
+        ParsedResource.Opaque
+    };
+
+    Result.Ok(XdsResource {
+        type_url: type_url,
+        name: name,
+        version: version,
+        raw_bytes: raw_bytes,
+        parsed: parsed,
+    })
+}
+
+fn decode_sotw_response(bytes: &[Byte]) -> Result<DiscoveryResponse, XdsError> {
+    let mut cur = ProtobufCursor.new(bytes);
+    let mut version: Text = "".to_text();
+    let mut nonce: Text = "".to_text();
+    let mut type_url: Text = "".to_text();
+    let mut raw_anys: List<(Text, List<Byte>)> = List.new();
+
+    while !cur.at_end() {
+        let (fnum, wt) = match cur.read_tag() {
+            Result.Ok(v) => v,
+            Result.Err(e) => return Result.Err(XdsError.InvalidResource { type_url: type_url.clone(), reason: f"DiscoveryResponse: {e}" }),
+        };
+        if fnum == 1_u32 && wt is WireType.LengthDelim {
+            version = match cur.read_string() {
+                Result.Ok(v) => v,
+                Result.Err(e) => return Result.Err(XdsError.InvalidResource { type_url: type_url.clone(), reason: f"DR.version_info: {e}" }),
+            };
+        } else if fnum == 2_u32 && wt is WireType.LengthDelim {
+            if raw_anys.len() >= XDS_MAX_RESOURCES_PER_RESPONSE {
+                return Result.Err(XdsError.OverLimit { limit: XDS_MAX_RESOURCES_PER_RESPONSE });
+            }
+            let any_bytes = match cur.read_bytes() {
+                Result.Ok(v) => v,
+                Result.Err(e) => return Result.Err(XdsError.InvalidResource { type_url: type_url.clone(), reason: f"DR.resources: {e}" }),
+            };
+            raw_anys.push(decode_any_msg(any_bytes.as_slice())?);
+        } else if fnum == 4_u32 && wt is WireType.LengthDelim {
+            type_url = match cur.read_string() {
+                Result.Ok(v) => v,
+                Result.Err(e) => return Result.Err(XdsError.InvalidResource { type_url: "".to_text(), reason: f"DR.type_url: {e}" }),
+            };
+        } else if fnum == 5_u32 && wt is WireType.LengthDelim {
+            nonce = match cur.read_string() {
+                Result.Ok(v) => v,
+                Result.Err(e) => return Result.Err(XdsError.InvalidResource { type_url: type_url.clone(), reason: f"DR.nonce: {e}" }),
+            };
+        } else {
+            match cur.skip(wt) {
+                Result.Ok(()) => {},
+                Result.Err(e) => return Result.Err(XdsError.InvalidResource { type_url: type_url.clone(), reason: f"DR skip: {e}" }),
+            }
+        }
+    }
+
+    let mut resources: List<XdsResource> = List.with_capacity(raw_anys.len());
+    let mut i: Int = 0;
+    while i < raw_anys.len() {
+        let (item_type, item_val) = raw_anys[i].clone();
+        let eff_type: Text = if item_type.is_empty() { type_url.clone() } else { item_type };
+        resources.push(build_xds_resource(eff_type, "".to_text(), version.clone(), item_val)?);
+        i = i + 1;
+    }
+
+    Result.Ok(DiscoveryResponse {
+        version: version,
+        nonce: nonce,
+        type_url: TypeUrl.new(type_url),
+        resources: resources,
+        is_sotw_full: true,
+    })
+}
+
+fn decode_delta_resource_wrapper(
+    bytes: &[Byte],
+    fallback_type_url: &Text,
+) -> Result<XdsResource, XdsError> {
+    let fb: Text = fallback_type_url.clone();
+    let mut cur = ProtobufCursor.new(bytes);
+    let mut version: Text = "".to_text();
+    let mut name: Text = "".to_text();
+    let mut any_type: Text = "".to_text();
+    let mut any_val: List<Byte> = List.new();
+
+    while !cur.at_end() {
+        let (fnum, wt) = match cur.read_tag() {
+            Result.Ok(v) => v,
+            Result.Err(e) => return Result.Err(XdsError.InvalidResource { type_url: fb.clone(), reason: f"Resource: {e}" }),
+        };
+        if fnum == 1_u32 && wt is WireType.LengthDelim {
+            version = match cur.read_string() {
+                Result.Ok(v) => v,
+                Result.Err(e) => return Result.Err(XdsError.InvalidResource { type_url: fb.clone(), reason: f"Resource.version: {e}" }),
+            };
+        } else if fnum == 2_u32 && wt is WireType.LengthDelim {
+            let ab = match cur.read_bytes() {
+                Result.Ok(v) => v,
+                Result.Err(e) => return Result.Err(XdsError.InvalidResource { type_url: fb.clone(), reason: f"Resource.resource: {e}" }),
+            };
+            let (t, v) = decode_any_msg(ab.as_slice())?;
+            any_type = t;
+            any_val = v;
+        } else if fnum == 3_u32 && wt is WireType.LengthDelim {
+            name = match cur.read_string() {
+                Result.Ok(v) => v,
+                Result.Err(e) => return Result.Err(XdsError.InvalidResource { type_url: fb.clone(), reason: f"Resource.name: {e}" }),
+            };
+        } else {
+            match cur.skip(wt) {
+                Result.Ok(()) => {},
+                Result.Err(e) => return Result.Err(XdsError.InvalidResource { type_url: fb.clone(), reason: f"Resource skip: {e}" }),
+            }
+        }
+    }
+
+    let eff_type: Text = if any_type.is_empty() { fb } else { any_type };
+    build_xds_resource(eff_type, name, version, any_val)
+}
+
+fn decode_delta_response(bytes: &[Byte]) -> Result<DiscoveryDelta, XdsError> {
+    let mut cur = ProtobufCursor.new(bytes);
+    let mut system_version: Text = "".to_text();
+    let mut type_url: Text = "".to_text();
+    let mut nonce: Text = "".to_text();
+    let mut raw_resources: List<List<Byte>> = List.new();
+    let mut removed: List<ResourceName> = List.new();
+
+    while !cur.at_end() {
+        let (fnum, wt) = match cur.read_tag() {
+            Result.Ok(v) => v,
+            Result.Err(e) => return Result.Err(XdsError.InvalidResource { type_url: type_url.clone(), reason: f"DeltaDiscoveryResponse: {e}" }),
+        };
+        if fnum == 1_u32 && wt is WireType.LengthDelim {
+            system_version = match cur.read_string() {
+                Result.Ok(v) => v,
+                Result.Err(e) => return Result.Err(XdsError.InvalidResource { type_url: type_url.clone(), reason: f"DDR.system_version_info: {e}" }),
+            };
+        } else if fnum == 2_u32 && wt is WireType.LengthDelim {
+            if raw_resources.len() >= XDS_MAX_RESOURCES_PER_RESPONSE {
+                return Result.Err(XdsError.OverLimit { limit: XDS_MAX_RESOURCES_PER_RESPONSE });
+            }
+            let rb = match cur.read_bytes() {
+                Result.Ok(v) => v,
+                Result.Err(e) => return Result.Err(XdsError.InvalidResource { type_url: type_url.clone(), reason: f"DDR.resources: {e}" }),
+            };
+            raw_resources.push(rb);
+        } else if fnum == 4_u32 && wt is WireType.LengthDelim {
+            type_url = match cur.read_string() {
+                Result.Ok(v) => v,
+                Result.Err(e) => return Result.Err(XdsError.InvalidResource { type_url: "".to_text(), reason: f"DDR.type_url: {e}" }),
+            };
+        } else if fnum == 5_u32 && wt is WireType.LengthDelim {
+            nonce = match cur.read_string() {
+                Result.Ok(v) => v,
+                Result.Err(e) => return Result.Err(XdsError.InvalidResource { type_url: type_url.clone(), reason: f"DDR.nonce: {e}" }),
+            };
+        } else if fnum == 6_u32 && wt is WireType.LengthDelim {
+            let rname = match cur.read_string() {
+                Result.Ok(v) => v,
+                Result.Err(e) => return Result.Err(XdsError.InvalidResource { type_url: type_url.clone(), reason: f"DDR.removed_resources: {e}" }),
+            };
+            removed.push(ResourceName.new(rname));
+        } else {
+            match cur.skip(wt) {
+                Result.Ok(()) => {},
+                Result.Err(e) => return Result.Err(XdsError.InvalidResource { type_url: type_url.clone(), reason: f"DDR skip: {e}" }),
+            }
+        }
+    }
+
+    let mut parsed: List<XdsResource> = List.with_capacity(raw_resources.len());
+    let mut i: Int = 0;
+    while i < raw_resources.len() {
+        parsed.push(decode_delta_resource_wrapper(raw_resources[i].as_slice(), &type_url)?);
+        i = i + 1;
+    }
+
+    Result.Ok(DiscoveryDelta {
+        nonce: nonce,
+        type_url: TypeUrl.new(type_url),
+        resources_added_or_updated: parsed,
+        resources_removed: removed,
+        system_version_info: system_version,
+    })
 }
 
 // =============================================================================
@@ -64,27 +1852,61 @@ public type DiscoveryDelta is {
 // =============================================================================
 
 public type AdsClient is {
-    handle: UInt64,
+    session: Shared<Mutex<AdsSession>>,
     config: AdsConfig,
 }
 
 implement AdsClient {
-    /// Dial the control plane + send the first DiscoveryRequest per
-    /// `initial_resources`. The stream stays open; callers drive
-    /// resource updates via subscribe / unsubscribe / ack / nack and
-    /// consume responses through .next_response().
+    /// Dial the control plane and open the bidirectional ADS gRPC stream.
+    /// Callers drive resource updates via subscribe / update_watch /
+    /// unsubscribe / ack / nack and consume responses through .next_response().
     pub async fn connect(config: AdsConfig) -> Result<AdsClient, XdsError> {
-        @intrinsic("verum.xds.connect", &config).await
+        let sess = AdsSession.connect(&config).await?;
+        Result.Ok(AdsClient {
+            session: Shared.new(Mutex.new(sess)),
+            config: config,
+        })
     }
 
     /// Subscribe to a resource type. `resource_names` is the initial
-    /// watch set; pass `[]` for "all".
+    /// watch set; pass `[]` for wildcard ("all").
     pub async fn subscribe(
         &self,
         type_url: TypeUrl,
         resource_names: &[ResourceName],
     ) -> Result<XdsSubscription, XdsError> {
-        @intrinsic("verum.xds.subscribe", self.handle, &type_url, resource_names).await
+        let mut guard = self.session.lock_recover();
+        let sub_id = guard.next_sub_id;
+        guard.next_sub_id = guard.next_sub_id + 1_u64;
+
+        let mut names: List<Text> = List.with_capacity(resource_names.len());
+        let mut i: Int = 0;
+        while i < resource_names.len() {
+            names.push(resource_names[i].value().clone());
+            i = i + 1;
+        }
+        let type_str: Text = type_url.value().clone();
+
+        let req_bytes: List<Byte> = if guard.use_delta {
+            let empty_unsub: List<Text> = List.new();
+            encode_delta_request(&guard.node, &type_str, &names, &empty_unsub, &"".to_text(), Maybe.None)
+        } else {
+            encode_sotw_request(&"".to_text(), &guard.node, &names, &type_str, &"".to_text(), Maybe.None)
+        };
+        guard.send_grpc_message(req_bytes.as_slice()).await?;
+
+        guard.watches.push(WatchEntry {
+            id: sub_id,
+            type_url: type_str,
+            resource_names: names,
+            last_version: "".to_text(),
+            last_nonce: "".to_text(),
+        });
+
+        Result.Ok(XdsSubscription {
+            handle: sub_id,
+            type_url: type_url,
+        })
     }
 
     /// Update the watch set for an existing subscription.
@@ -93,30 +1915,152 @@ implement AdsClient {
         subscription: &XdsSubscription,
         resource_names: &[ResourceName],
     ) -> Result<(), XdsError> {
-        @intrinsic("verum.xds.update_watch",
-            self.handle, subscription.handle, resource_names).await
+        let mut guard = self.session.lock_recover();
+        let idx = match guard.find_watch_by_id(subscription.handle) {
+            Maybe.Some(i) => i,
+            Maybe.None => {
+                return Result.Err(XdsError.InvalidResource {
+                    type_url: subscription.type_url.value().clone(),
+                    reason: "unknown subscription handle".to_text(),
+                });
+            },
+        };
+
+        let mut new_names: List<Text> = List.with_capacity(resource_names.len());
+        let mut i: Int = 0;
+        while i < resource_names.len() {
+            new_names.push(resource_names[i].value().clone());
+            i = i + 1;
+        }
+
+        let type_str: Text = guard.watches[idx].type_url.clone();
+        let last_ver: Text = guard.watches[idx].last_version.clone();
+        let last_nonce: Text = guard.watches[idx].last_nonce.clone();
+        let old_names: List<Text> = guard.watches[idx].resource_names.clone();
+
+        let req_bytes: List<Byte> = if guard.use_delta {
+            // Compute added (in new, not in old) and removed (in old, not in new).
+            let mut to_sub: List<Text> = List.new();
+            let mut to_unsub: List<Text> = List.new();
+            let mut a: Int = 0;
+            while a < new_names.len() {
+                if !list_contains_text(&old_names, &new_names[a]) {
+                    to_sub.push(new_names[a].clone());
+                }
+                a = a + 1;
+            }
+            let mut b: Int = 0;
+            while b < old_names.len() {
+                if !list_contains_text(&new_names, &old_names[b]) {
+                    to_unsub.push(old_names[b].clone());
+                }
+                b = b + 1;
+            }
+            encode_delta_request(&guard.node, &type_str, &to_sub, &to_unsub, &last_nonce, Maybe.None)
+        } else {
+            encode_sotw_request(&last_ver, &guard.node, &new_names, &type_str, &last_nonce, Maybe.None)
+        };
+
+        guard.send_grpc_message(req_bytes.as_slice()).await?;
+        guard.watches[idx].resource_names = new_names;
+        Result.Ok(())
     }
 
     pub async fn unsubscribe(&self, subscription: XdsSubscription) -> Result<(), XdsError> {
-        @intrinsic("verum.xds.unsubscribe", self.handle, subscription.handle).await
+        let mut guard = self.session.lock_recover();
+        let idx = match guard.find_watch_by_id(subscription.handle) {
+            Maybe.Some(i) => i,
+            Maybe.None => return Result.Ok(()),
+        };
+        let type_str: Text = guard.watches[idx].type_url.clone();
+        let last_ver: Text = guard.watches[idx].last_version.clone();
+        let last_nonce: Text = guard.watches[idx].last_nonce.clone();
+        let old_names: List<Text> = guard.watches[idx].resource_names.clone();
+
+        let empty_names: List<Text> = List.new();
+        let req_bytes: List<Byte> = if guard.use_delta {
+            encode_delta_request(&guard.node, &type_str, &empty_names, &old_names, &last_nonce, Maybe.None)
+        } else {
+            encode_sotw_request(&last_ver, &guard.node, &empty_names, &type_str, &last_nonce, Maybe.None)
+        };
+        guard.send_grpc_message(req_bytes.as_slice()).await?;
+
+        // Remove the entry from watches.
+        let mut kept: List<WatchEntry> = List.with_capacity(guard.watches.len());
+        let mut i: Int = 0;
+        while i < guard.watches.len() {
+            if i != idx {
+                kept.push(WatchEntry {
+                    id: guard.watches[i].id,
+                    type_url: guard.watches[i].type_url.clone(),
+                    resource_names: guard.watches[i].resource_names.clone(),
+                    last_version: guard.watches[i].last_version.clone(),
+                    last_nonce: guard.watches[i].last_nonce.clone(),
+                });
+            }
+            i = i + 1;
+        }
+        guard.watches = kept;
+        Result.Ok(())
     }
 
     /// Receive the next event on the stream. Yields on every ACK-worthy
-    /// DiscoveryResponse / DiscoveryDelta.
-    pub async fn next_response(&self) -> Result<DiscoveryEvent, XdsError> {
-        @intrinsic("verum.xds.next_response", self.handle).await
+    /// DiscoveryResponse (SotW) or DiscoveryDelta (Delta).
+    public async fn next_response(&self) -> Result<DiscoveryEvent, XdsError> {
+        let mut guard = self.session.lock_recover();
+        let proto = guard.next_grpc_message().await?;
+        if guard.use_delta {
+            let delta = decode_delta_response(proto.as_slice())?;
+            let target_t: Text = delta.type_url.value().clone();
+            let mut i: Int = 0;
+            while i < guard.watches.len() {
+                if guard.watches[i].type_url == target_t {
+                    guard.watches[i].last_nonce = delta.nonce.clone();
+                    if !delta.system_version_info.is_empty() {
+                        guard.watches[i].last_version = delta.system_version_info.clone();
+                    }
+                    break;
+                }
+                i = i + 1;
+            }
+            Result.Ok(DiscoveryEvent.Delta(delta))
+        } else {
+            let resp = decode_sotw_response(proto.as_slice())?;
+            let target_t: Text = resp.type_url.value().clone();
+            let mut i: Int = 0;
+            while i < guard.watches.len() {
+                if guard.watches[i].type_url == target_t {
+                    guard.watches[i].last_nonce = resp.nonce.clone();
+                    guard.watches[i].last_version = resp.version.clone();
+                    break;
+                }
+                i = i + 1;
+            }
+            Result.Ok(DiscoveryEvent.Sotw(resp))
+        }
     }
 
-    /// ACK the given response. The client library typically does this
-    /// automatically; callers invoke it manually only when they want to
-    /// defer ACK (e.g. until config validation passes).
+    /// ACK the given response.
     pub async fn ack(
         &self,
         type_url: TypeUrl,
         version: &Text,
         nonce: &Text,
     ) -> Result<(), XdsError> {
-        @intrinsic("verum.xds.ack", self.handle, &type_url, version, nonce).await
+        let mut guard = self.session.lock_recover();
+        let type_str: Text = type_url.value().clone();
+        let names = guard.resource_names_for_type(&type_str);
+        if let Maybe.Some(idx) = guard.find_watch_by_type(&type_str) {
+            guard.watches[idx].last_version = version.clone();
+            guard.watches[idx].last_nonce = nonce.clone();
+        }
+        let req_bytes: List<Byte> = if guard.use_delta {
+            let empty: List<Text> = List.new();
+            encode_delta_request(&guard.node, &type_str, &empty, &empty, nonce, Maybe.None)
+        } else {
+            encode_sotw_request(version, &guard.node, &names, &type_str, nonce, Maybe.None)
+        };
+        guard.send_grpc_message(req_bytes.as_slice()).await
     }
 
     /// NACK with a human-readable reason (surfaced in the control-
@@ -128,20 +2072,31 @@ implement AdsClient {
         nonce: &Text,
         reason: &Text,
     ) -> Result<(), XdsError> {
-        @intrinsic("verum.xds.nack", self.handle, &type_url, version, nonce, reason).await
+        let mut guard = self.session.lock_recover();
+        let type_str: Text = type_url.value().clone();
+        let names = guard.resource_names_for_type(&type_str);
+        let req_bytes: List<Byte> = if guard.use_delta {
+            let empty: List<Text> = List.new();
+            encode_delta_request(&guard.node, &type_str, &empty, &empty, nonce, Maybe.Some(reason))
+        } else {
+            encode_sotw_request(version, &guard.node, &names, &type_str, nonce, Maybe.Some(reason))
+        };
+        guard.send_grpc_message(req_bytes.as_slice()).await
     }
 
     pub async fn close(&self) -> Result<(), XdsError> {
-        @intrinsic("verum.xds.close", self.handle).await
+        let mut guard = self.session.lock_recover();
+        guard.close_session().await
     }
 }
 
-// =============================================================================
-// DiscoveryEvent — unified stream event
-// =============================================================================
-
-public type DiscoveryEvent is
-    | Sotw(DiscoveryResponse)
-    | Delta(DiscoveryDelta)
-    | Reconnected { at: core.time.instant.Instant }
-    | Disconnected(Text);
+fn list_contains_text(xs: &List<Text>, needle: &Text) -> Bool {
+    let mut i: Int = 0;
+    while i < xs.len() {
+        if xs[i] == *needle {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}

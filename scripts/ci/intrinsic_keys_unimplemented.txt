@@ -126,11 +126,3 @@ verum.spiffe.x509_svid_stream_poll
 verum.vbc.emit_arith_extended
 verum.vbc.emit_raw
 verum.vbc.emit_tensor_extended
-verum.xds.ack
-verum.xds.close
-verum.xds.connect
-verum.xds.nack
-verum.xds.next_response
-verum.xds.subscribe
-verum.xds.unsubscribe
-verum.xds.update_watch
