@@ -956,7 +956,9 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
             let reads_text_object = reads_text_extent
                 || matches!(instruction, I::TextExtended { sub_op, .. }
                     if matches!(TextSubOpcode::from_byte(*sub_op), Some(TextSubOpcode::Copy | TextSubOpcode::AsBytes)))
-                || matches!(instruction, I::CloneTyped { type_ref: TypeRef::Concrete(TypeId::TEXT), .. });
+                || matches!(instruction, I::CloneTyped { type_ref: TypeRef::Concrete(TypeId::TEXT), .. })
+                || matches!(instruction, I::Extended { sub_op, .. }
+                    if *sub_op == verum_vbc::instruction::ExtendedSubOpcode::WriteStderr.to_byte());
             let mut use_input = |reg: Reg, demand: u8, state: &State| {
                 if let Some(origins) = state.parameter_origins.get(&reg.0) {
                     for &origin in origins {
@@ -1345,6 +1347,17 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                     use_input(src, if reads_descriptor { 1 } else { 8 }, &state);
                     if erases_text { may_write = true; }
                     write = Some((dst, R::Value));
+                }
+                I::Extended { sub_op, operands }
+                    if *sub_op == verum_vbc::instruction::ExtendedSubOpcode::WriteStderr.to_byte() =>
+                {
+                    let Ok([src]) = super::instruction::exact_operand_registers(operands) else {
+                        return BodyFacts::unknown(instructions.len());
+                    };
+                    let reads_descriptor = sites.get(&pc)
+                        .is_some_and(|site| site.contains(&ReferenceSiteKind::ValueInput(src.0)));
+                    use_input(src, if reads_descriptor { 1 } else { 8 }, &state);
+                    may_write = true;
                 }
                 I::Assert { cond, .. } => use_input(*cond, 8, &state),
                 I::CloneTyped { dst, src, .. } if reads_text_object && sites.get(&pc)

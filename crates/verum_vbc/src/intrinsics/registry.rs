@@ -5936,6 +5936,18 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
         mlir_op: Some("verum.process.exit"),
         doc: "Terminate the process with the given exit code",
     },
+    Intrinsic {
+        name: "verum.io.write_stderr",
+        category: IntrinsicCategory::Control,
+        hints: &[IntrinsicHint::SideEffect, IntrinsicHint::IoEffect],
+        param_count: 1,  // s: &Text
+        return_count: 0, // Unit
+        strategy: CodegenStrategy::ExtendedSubOp(
+            crate::instruction::ExtendedSubOpcode::WriteStderr,
+        ),
+        mlir_op: Some("verum.io.write_stderr"),
+        doc: "Write a Text string to stderr",
+    },
     // ========================================================================
     // Embedded scripting engine (`core.script`) — Extended sub-ops 0x20-0x2F.
     // All dispatch to `interpreter::dispatch_table::handlers::script_runtime`,

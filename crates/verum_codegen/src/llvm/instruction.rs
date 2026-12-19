@@ -30610,6 +30610,48 @@ fn lower_extended<'ctx>(
                 .or_llvm_err()?;
             Ok(())
         }
+        Some(ExtendedSubOpcode::WriteStderr) => {
+            let [src] = exact_operand_registers(operands)?;
+            let raw = ctx.get_register(src.0)?;
+            let descriptor = ctx.reference_value_view(src.0, raw)?;
+            let text = as_i64(ctx, descriptor, "stderr_text")?;
+            let i64_type = ctx.types().i64_type();
+            let ptr_type = ctx.types().ptr_type();
+            let module = ctx.get_module();
+            let data_fn = super::error::get_or_declare_function(
+                module,
+                "verum_text_get_ptr",
+                ptr_type.fn_type(&[i64_type.into()], false),
+            );
+            let len_fn = super::runtime::define_text_extent(
+                ctx.llvm_context(),
+                module,
+                super::runtime::TextExtent::Length,
+            )?;
+            let write_fn = super::error::get_or_declare_function(
+                module,
+                "write_stderr",
+                ctx.llvm_context()
+                    .void_type()
+                    .fn_type(&[ptr_type.into(), i64_type.into()], false),
+            );
+            let data = ctx
+                .builder()
+                .build_call(data_fn, &[text.into()], "stderr_data")
+                .or_llvm_err()?
+                .basic_value_or("write_stderr Text has no data pointer")?
+                .into_pointer_value();
+            let length = ctx
+                .builder()
+                .build_call(len_fn, &[text.into()], "stderr_len")
+                .or_llvm_err()?
+                .basic_value_or("write_stderr Text has no byte length")?
+                .into_int_value();
+            ctx.builder()
+                .build_call(write_fn, &[data.into(), length.into()], "")
+                .or_llvm_err()?;
+            Ok(())
+        }
         Some(ExtendedSubOpcode::MakeVariantTyped) => {
             // Carrier-shape MakeVariantTyped: emitted when the decoder
             // falls back to `Instruction::Extended { sub_op = 0x01,

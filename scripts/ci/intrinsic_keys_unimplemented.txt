@@ -104,7 +104,6 @@ verum.h3.server_reset
 verum.h3.server_send_headers
 verum.h3.server_write_body
 verum.h3.server_write_trailers
-verum.io.write_stderr
 verum.k8s.close
 verum.k8s.connect
 verum.k8s.create

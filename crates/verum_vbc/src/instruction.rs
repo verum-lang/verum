@@ -10271,6 +10271,8 @@ pub enum ExtendedSubOpcode {    /// Reserved no-op — forward-compat anchor. Al
     RemQuo = 0x68,
     /// Declared checked or saturating arithmetic: op, dst, lhs, rhs, TypeRef.
     BoundedInteger = 0x69,
+    /// Write a Text string to stderr: `[0x1F][0x6a][reg:text]`.
+    WriteStderr = 0x6a,
 
     /// Discard the pending exception according to its issuer and write Unit to dst.
     DiscardException = 0x13,
@@ -10415,6 +10417,7 @@ impl ExtendedSubOpcode {
             0x63 => Some(Self::Assume),
             0x64 => Some(Self::PrefetchRead),
             0x65 => Some(Self::PrefetchWrite),
+            0x6a => Some(Self::WriteStderr),
 
             _ => None,
         }
@@ -10459,6 +10462,7 @@ impl ExtendedSubOpcode {
             Self::GetFieldNamed => "EXT_GET_FIELD_NAMED",
             Self::SetFieldNamed => "EXT_SET_FIELD_NAMED",
             Self::ProcessExit => "EXT_PROCESS_EXIT",
+            Self::WriteStderr => "EXT_WRITE_STDERR",
             Self::Trap => "EXT_TRAP",
             Self::DebugTrap => "EXT_DEBUGTRAP",
             Self::Assume => "EXT_ASSUME",

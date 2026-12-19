@@ -5837,7 +5837,8 @@ pub fn decode_instruction(data: &[u8], offset: &mut usize) -> VbcResult<Instruct
                 | Some(ExtendedSubOpcode::ScriptOutcomeFree)
                 | Some(ExtendedSubOpcode::ScriptWorldNew)
                 | Some(ExtendedSubOpcode::ScriptWorldFree)
-                | Some(ExtendedSubOpcode::ScriptSessionFree) => {
+                | Some(ExtendedSubOpcode::ScriptSessionFree)
+                | Some(ExtendedSubOpcode::WriteStderr) => {
                     let operands = decode_extended_reg_operands(data, offset, 1)?;
                     Ok(Instruction::Extended { sub_op, operands })
                 }

@@ -38962,6 +38962,11 @@ impl VbcCodegen {
                     sub_op: sub_op.to_byte(),
                     operands,
                 });
+                if intrinsic.return_count == 0
+                    && *sub_op != crate::instruction::ExtendedSubOpcode::ProcessExit
+                {
+                    self.ctx.emit(Instruction::LoadUnit { dst: dest });
+                }
             }
         }
 
