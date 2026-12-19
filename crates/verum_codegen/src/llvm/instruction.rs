@@ -5407,7 +5407,15 @@ fn lower_instruction_impl<'ctx>(
             // This is T1194's own lesson arriving from the other side: that
             // row was about a mark written BEFORE a store that erases it;
             // this is a mark READ after one.
+            // **T1206 / T5577 — SNAPSHOT ALL SOURCE METADATA BEFORE THE STORE.**
+            // `set_register(dst)` clears every per-register fact for `dst`, and
+            // `dst == variant` occurs routinely in `?` and nested `match` arms.
             let pre_store_tag = ctx.variant_match_tag_by_value(variant.0);
+            let pre_store_maybe_string = ctx.is_maybe_string_register(variant.0);
+            let pre_store_generic_args = ctx.get_generic_type_args(variant.0).cloned();
+            let pre_store_result_arms = ctx.get_result_arm_types(variant.0).cloned();
+            let pre_store_maybe_inner = ctx.get_maybe_inner_type(variant.0).map(str::to_string);
+            let pre_store_obj_type = ctx.get_obj_register_type(variant.0).map(str::to_string);
             // **T1260** — read BEFORE anything stores into `dst`, which may be
             // the same register as `variant`.
             let payload_is_ref = ctx.is_maybe_ref_payload(variant.0);
@@ -5448,7 +5456,7 @@ fn lower_instruction_impl<'ctx>(
                 }
             }
             // Propagate string register marking from Maybe<Text> variants
-            if ctx.is_maybe_string_register(variant.0) {
+            if pre_store_maybe_string {
                 ctx.mark_string_register(dst.0);
             }
             // Propagate inner type from Maybe<T> to obj_register_type.
@@ -5461,14 +5469,6 @@ fn lower_instruction_impl<'ctx>(
             // see the SECOND field of a tuple variant. Both mistakes were
             // made here in turn.
             if std::env::var_os("VERUM_TRACE_T1206").is_some() {
-                // THE FUNCTION NAME IS PART OF THE READING. Without it this
-                // trace emits ~4000 lines from every function in the stdlib
-                // and register numbers repeat across them, so `from=r0`
-                // matches dozens of unrelated extractions and the case under
-                // test cannot be isolated (T1441). A diagnostic that cannot be
-                // scoped to one function reports the population, not the case
-                // — the same thing the `[deref]` arm's own comment says three
-                // thousand lines up.
                 eprintln!(
                     "[t1206] {} getvd dst=r{} from=r{} field={} obj_type={:?} \
                      arm_types={} maybe_inner={:?} tag={:?}",
@@ -5476,9 +5476,9 @@ fn lower_instruction_impl<'ctx>(
                     dst.0,
                     variant.0,
                     *field,
-                    ctx.get_obj_register_type(variant.0),
-                    ctx.get_result_arm_types(variant.0).is_some(),
-                    ctx.get_maybe_inner_type(variant.0),
+                    pre_store_obj_type.as_deref(),
+                    pre_store_result_arms.is_some(),
+                    pre_store_maybe_inner.as_deref(),
                     pre_store_tag,
                 );
             }
@@ -5490,50 +5490,8 @@ fn lower_instruction_impl<'ctx>(
                 // Propagate generic_type_args from Maybe to the extracted value.
                 // E.g., Maybe<List<List<Int>>> → extracted List gets [Instantiated{LIST,[INT]}]
                 // so that GetE and for-in can track nested element types.
-                if let Some(type_args) = ctx.get_generic_type_args(variant.0).cloned() {
+                if let Some(type_args) = pre_store_generic_args.as_ref() {
                     ctx.set_generic_type_args(dst.0, type_args.clone());
-                    // **T1261** — and for a payload this arm just PEELED, mark
-                    // from them. The args say `Text`, the register now holds a
-                    // real Text handle, and without the mark the f-string
-                    // emitter integer-formats a correct pointer (`alpha` came
-                    // out as 4301226128). Scoped to the peeled case on purpose:
-                    // every other extraction keeps exactly the marks it had.
-                    // **T1192 NESTED-RESULT-ARMS-1** — a payload that is itself
-                    // a `Result` needs its ARM TYPES, not just its name.
-                    //
-                    // Measured on `Maybe<Result<Text, Int>>`, the shape every
-                    // `lines()`-style iterator yields, with `VERUM_TRACE_T1206`:
-                    //
-                    //   getvd dst=r3 from=r0  maybe_inner=Some("Result")  <- name ok
-                    //   getvd dst=r5 from=r4  obj_type=Some("Result")
-                    //                         arm_types=FALSE             <- the gap
-                    //
-                    // The NAME reaches the Result register and the ARGS do not,
-                    // so the second hop has nothing to classify the `Text` from,
-                    // and `ToString` renders a correct Text pointer as an integer
-                    // — by-example chapter 19 printing `[1] 4437442560` where
-                    // Tier 0 prints `[1] line one`. `Len` on the very same
-                    // register answers 4, which is what says the object is fine
-                    // and only this classification was missing.
-                    //
-                    // DELIBERATELY NARROW. The arm below it is scoped to the
-                    // peeled-reference case on purpose ("every other extraction
-                    // keeps exactly the marks it had"), and this does not widen
-                    // that: it fires only when the extracted payload IS a
-                    // `Result` instantiation, where `mark_register_from_return_type`
-                    // does one thing — record the arm types the next
-                    // `GetVariantData` reads.
-                    // THE ARGS ON A `Maybe` REGISTER ARE THE INNER TYPE'S OWN.
-                    // `mark_register_from_return_type`'s Maybe arm stores
-                    // `inner_args` — for `Maybe<Result<Text, Int>>` that is
-                    // `[Text, Int]`, the RESULT's arms, not `[Result<…>]`. A
-                    // first draft of this fix tested `type_args.first()` for a
-                    // `Result` instantiation and therefore never fired: what it
-                    // found there was `Text`. Measured by the trace below, which
-                    // kept printing `arm_types=false` after the change.
-                    //
-                    // So the arms are already in hand and only need recording
-                    // under the key the next `GetVariantData` reads.
                     if peeled_inner_name == Some("Result") && !type_args.is_empty() {
                         ctx.set_result_arm_types(dst.0, type_args.clone());
                     }
@@ -5543,22 +5501,25 @@ fn lower_instruction_impl<'ctx>(
                         }
                     }
                 }
-                // T0241 RESULT-PAYLOAD-CLASSIFY: Maybe<Text> payloads are
-                // classified above, but Result<T,E> had no equivalent — the
-                // extracted Ok/Err payload came out UNMARKED, so a Text error
-                // message built by `ok_or_else(|| f"…")` printed as its raw
-                // pointer under AOT (Tier-0 self-describes via NaN-boxing).
-                // Re-classify from the source Result's per-arm types, choosing
-                // the arm by the tag of the dominating IsVar (Ok = 0 / Err = 1).
-                // The arm MUST be exact: marking an Int Err payload as Text would
-                // treat a scalar as a heap pointer and crash, so a heterogeneous
-                // Result with no recorded tag is deliberately left unclassified.
-                if let Some(arm_types) = ctx.get_result_arm_types(variant.0).cloned() {
+                // T0241 / T5577 RESULT-PAYLOAD-CLASSIFY: re-classify from the source
+                // Result's per-arm types using `pre_store_tag` or CFG-proven tag
+                // (survives dst == variant).
+                if let Some(arm_types) = pre_store_result_arms.as_ref() {
                     if !arm_types.is_empty() {
-                        let arm_idx = match ctx.get_variant_match_tag(variant.0) {
+                        let arm_idx = match pre_store_tag {
                             Some(tag) => Some((tag as usize).min(arm_types.len() - 1)),
-                            None if arm_types.iter().all(|t| *t == arm_types[0]) => Some(0),
-                            None => None,
+                            None => match ctx.proven_variant_tag_at(ctx.current_vbc_instr_idx()) {
+                                Some(super::vbc_lowering::instruction_flow::ProvenVariantTag::Is(tag)) => {
+                                    Some((tag as usize).min(arm_types.len() - 1))
+                                }
+                                Some(super::vbc_lowering::instruction_flow::ProvenVariantTag::IsNot(tag))
+                                    if arm_types.len() == 2 && tag <= 1 =>
+                                {
+                                    Some(1 - tag as usize)
+                                }
+                                _ if arm_types.iter().all(|t| *t == arm_types[0]) => Some(0),
+                                _ => None,
+                            },
                         };
                         if let Some(idx) = arm_idx {
                             mark_register_from_return_type(ctx, dst.0, &arm_types[idx]);
@@ -5602,15 +5563,14 @@ fn lower_instruction_impl<'ctx>(
             // the defect, it is the accidental workaround — the ordinary concrete
             // path is the broken one, so making that heuristic stricter would
             // route the last working case into this bug.
-            if ctx.get_result_arm_types(variant.0).is_none()
-                && ctx.get_maybe_inner_type(variant.0).is_none()
+            if pre_store_result_arms.is_none()
+                && pre_store_maybe_inner.is_none()
             {
                 let idx = *field as usize;
-                let per_variant: Vec<(u32, TypeRef)> = ctx
-                    .get_obj_register_type(variant.0)
-                    .map(|s| s.to_string())
+                let per_variant: Vec<(u32, TypeRef)> = pre_store_obj_type
+                    .as_deref()
                     .and_then(|sum_name| {
-                        ctx.find_type_by_name(&sum_name).map(|td| {
+                        ctx.find_type_by_name(sum_name).map(|td| {
                             td.variants.iter().filter_map(|variant| {
                                 variant.fields.get(idx)
                                     .map(|field| (variant.tag, field.type_ref.clone()))
@@ -5619,30 +5579,12 @@ fn lower_instruction_impl<'ctx>(
                     })
                     .unwrap_or_default();
                 if !per_variant.is_empty() {
-                    // **CACHE THE RESOLVED TAG ON THE SOURCE REGISTER.** A
-                    // TUPLE variant is read field by field, and the sibling
-                    // that CARRIES the tag is overwritten in between:
-                    //
-                    //   32: GetVariantData dst=r5 from=r0 f=0   provenance (r0,0)
-                    //   33: IsVar          value=r5 tag=1       tag lands on r5
-                    //   36: GetVariantData dst=r6 from=r0 f=0   provenance (r0,0)
-                    //   37: GetVariantData dst=r5 from=r6 f=0   finds r5's tag,
-                    //                                           then CLOBBERS r5
-                    //   39: GetVariantData dst=r7 from=r6 f=1   sibling gone
-                    //
-                    // Without this, `Pair(Text, Text)` classifies its first
-                    // field and not its second — `first=alpha second=<address>`,
-                    // which is a worse failure than none because it looks fixed.
-                    // Recording the tag on r6 the first time makes field 1 a
-                    // direct hit.
-                    if let Some(tag) = pre_store_tag {
+                    if dst.0 != variant.0
+                        && let Some(tag) = pre_store_tag
+                    {
                         ctx.set_variant_match_tag(variant.0, tag);
                     }
-                    // The tag is asked of the register, then of its extraction
-                    // PROVENANCE (a sibling read of the same source and field),
-                    // then of LLVM value identity. Failing all three, a sum
-                    // whose variants agree at this position needs no tag.
-                    let chosen = match pre_store_tag.or_else(|| ctx.variant_match_tag_by_value(variant.0)) {
+                    let chosen = match pre_store_tag.or_else(|| (dst.0 != variant.0).then(|| ctx.variant_match_tag_by_value(variant.0)).flatten()) {
                         Some(tag) => per_variant
                             .iter()
                             .find(|(t, _)| *t == tag)
@@ -5659,16 +5601,12 @@ fn lower_instruction_impl<'ctx>(
                             dst.0,
                             variant.0,
                             idx,
-                            ctx.get_obj_register_type(variant.0),
+                            pre_store_obj_type.as_deref(),
                             per_variant.len(),
                             pre_store_tag,
                             chosen.is_some(),
                         );
                     }
-                    // EVERY uncertainty ends in "do nothing", which is what this
-                    // arm did before the rule existed. Marking an Int payload as
-                    // Text would read a scalar as a heap pointer and crash —
-                    // strictly worse than an unformatted value.
                     if let Some(ty) = chosen {
                         mark_register_from_return_type(ctx, dst.0, &ty);
                     }
@@ -5793,7 +5731,13 @@ fn lower_instruction_impl<'ctx>(
         }
 
         Instruction::AsVar { dst, value, tag: _ } => {
+            // Snapshot all source metadata BEFORE `set_register(dst)` clears `dst`
+            // (survives in-place `dst == value` reuse, T5577).
             let payload = ctx.maybe_payload(value.0).cloned();
+            let pre_store_maybe_string = ctx.is_maybe_string_register(value.0);
+            let pre_store_generic_args = ctx.get_generic_type_args(value.0).cloned();
+            let pre_store_result_arms = ctx.get_result_arm_types(value.0).cloned();
+            let proven_tag = ctx.proven_variant_tag_at(ctx.current_vbc_instr_idx());
             // AsVar extracts the first field (field 0) of the variant
             let val = ctx.get_register(value.0)?;
             let val = ctx.reference_value_view(value.0, val)?;
@@ -5817,7 +5761,7 @@ fn lower_instruction_impl<'ctx>(
             });
             ctx.set_register(dst.0, result.into());
             // Propagate string register marking from Maybe<Text> variants
-            if ctx.is_maybe_string_register(value.0) {
+            if pre_store_maybe_string {
                 ctx.mark_string_register(dst.0);
             }
             // NOTE: Do NOT restore text marking from prescan_text here.
@@ -5830,31 +5774,33 @@ fn lower_instruction_impl<'ctx>(
             if let Some(payload) = &payload {
                 mark_maybe_payload(ctx, dst.0, payload);
             }
-            // A `Result` PAYLOAD REACHED THROUGH `?` IS STILL UNNAMED, and
-            // the obvious fix is wrong (T1441). The branch above is the
-            // `Maybe` channel and it is the only one this arm has, so a
-            // `Result` extracted here gets no name — while the same payload
-            // extracted by a `match` IS named, because `GetVariantData`
-            // carries a `result_arm_types` fallback (instruction.rs:5544).
-            //
-            // Selecting the arm by this instruction's `tag` does NOT work.
-            // The field is declared "Variant tag to extract" and every
-            // emission in `compile_try` uses it as a FIELD INDEX — all three
-            // pass `tag: 0`, including the two that extract an `Err`
-            // payload. Arm 0 is the Ok type, so that reading would mark an
-            // Err payload with the Ok arm: exactly the crash
-            // `GetVariantData`'s comment refuses to risk. And
-            // `set_variant_match_tag` cannot separate them either — it
-            // records the tag a dominating `IsVar` TESTED, and all three
-            // extractions hang off the same tested register.
-            //
-            // The channel that can carry this is the VBC-authored type hint
-            // (`sticky_type_hint`, named in `lower_ref`'s comment): the VBC
-            // side emits three different AsVars for three different reasons
-            // and therefore knows which variant each one takes.
             // Propagate generic_type_args for nested types (e.g., Maybe<List<List<Int>>>)
-            if let Some(type_args) = ctx.get_generic_type_args(value.0).cloned() {
-                ctx.set_generic_type_args(dst.0, type_args);
+            if let Some(type_args) = pre_store_generic_args.as_ref() {
+                ctx.set_generic_type_args(dst.0, type_args.clone());
+            }
+            // T5577 / T1441: Classify a Result payload extracted by `AsVar` ONLY when
+            // CFG edge-sensitive `proven_variant_tags` proves which arm this `AsVar`
+            // executes in (`IsVar(v, t)` TRUE edge -> `Is(t)`, FALSE edge -> `IsNot(t)`).
+            // Never read `AsVar.tag` (which is a field index, always 0 in `compile_try`)
+            // and never guess on merged/unproven paths.
+            if let Some(arm_types) = pre_store_result_arms.as_ref() {
+                if !arm_types.is_empty() {
+                    let arm_idx = match proven_tag {
+                        Some(super::vbc_lowering::instruction_flow::ProvenVariantTag::Is(tag)) => {
+                            Some((tag as usize).min(arm_types.len() - 1))
+                        }
+                        Some(super::vbc_lowering::instruction_flow::ProvenVariantTag::IsNot(tag))
+                            if arm_types.len() == 2 && tag <= 1 =>
+                        {
+                            Some(1 - tag as usize)
+                        }
+                        _ if arm_types.iter().all(|t| *t == arm_types[0]) => Some(0),
+                        _ => None,
+                    };
+                    if let Some(idx) = arm_idx {
+                        mark_register_from_return_type(ctx, dst.0, &arm_types[idx]);
+                    }
+                }
             }
             Ok(())
         }
@@ -21383,6 +21329,25 @@ fn lower_selected_method<'ctx>(
                 ctx.set_register(dst.0, unwrapped.into());
             }
         } else {
+            let is_payload_extractor = matches!(
+                bare_method,
+                "unwrap" | "expect" | "unwrap_or" | "unwrap_or_else" | "unwrap_or_default"
+            );
+            // Snapshot receiver payload metadata BEFORE `set_register(dst.0, ...)`
+            // so `dst == receiver` reuse preserves Result/Maybe payload classification.
+            let pre_call_maybe_inner = is_payload_extractor
+                .then(|| ctx.get_maybe_inner_type(receiver.0).map(str::to_string))
+                .flatten();
+            let pre_call_arg0 = is_payload_extractor
+                .then(|| {
+                    ctx.get_result_arm_types(receiver.0)
+                        .and_then(|a| a.first().cloned())
+                        .or_else(|| {
+                            ctx.get_generic_type_args(receiver.0)
+                                .and_then(|a| a.first().cloned())
+                        })
+                })
+                .flatten();
             let raw_normalized = normalized;
             let (normalized, ret_ref_kind) =
                 load_returned_slot_address(ctx, &func_name, dst.0, normalized)?;
@@ -21399,47 +21364,17 @@ fn lower_selected_method<'ctx>(
             )?;
             // After the return-type marks, so it is not overwritten.
             restore_interior_element_mark(ctx, dst.0, ret_ref_kind);
-            // MAYBE-EXTRACT-OBJ-TYPE-1 (#29): a payload extractor
-            // (`Maybe/Result.unwrap` / `expect` …) returns the GENERIC
-            // payload `T`, so `resolved_return_type` is a type variable that
-            // `mark_register_from_return_type` cannot stamp — the result
-            // register is left untyped. When that payload is a RECORD, the
-            // value is a heap pointer, and a later `Ref` of it consults the
-            // heap-type marks to decide passthrough-vs-spill: unmarked → it
-            // SPILLS the pointer into a fresh slot and hands out `&slot`, so
-            // the callee's field read returns the pointer, not the field
-            // (diff_seconds(&parse().unwrap(), …) read a heap address). The
-            // receiver already carries its payload type — `Maybe<T>` via the
-            // MAYBE arm's `maybe_inner_type`, `Result<T,E>` via the generic
-            // Instantiated arm's `generic_type_args[0]` (the Ok type). Take
-            // whichever is present and propagate it to the extracted value,
-            // exactly as the AsVar handler does. Guarded to non-primitive,
-            // non-collection payloads: a `Maybe<Int>.unwrap()` yields an Int
-            // VALUE, and marking it obj would make Ref pass the scalar
-            // through as a pointer.
-            if ctx.get_obj_register_type(dst.0).is_none()
-                && matches!(
-                    bare_method,
-                    "unwrap" | "expect" | "unwrap_or" | "unwrap_or_else" | "unwrap_or_default"
-                )
-            {
-                // Maybe<T>: inner name; Result<T,E>: resolve args[0] to a name.
-                let payload_name = ctx
-                    .get_maybe_inner_type(receiver.0)
-                    .map(|s| s.to_string())
-                    .or_else(|| {
-                        let arg0 = ctx
-                            .get_generic_type_args(receiver.0)
-                            .and_then(|a| a.first().cloned())?;
-                        let base_tid = match arg0 {
-                            TypeRef::Concrete(tid) => Some(tid),
-                            TypeRef::Instantiated { base, .. } => Some(base),
-                            _ => None,
-                        }?;
-                        ctx.vbc_module().and_then(|m| m.get_type_name(base_tid))
-                    });
-                if let Some(inner) = payload_name {
-                    if !is_primitive_type_name(&inner) && WKT::from_name(&inner).is_none() {
+            // MAYBE-EXTRACT-OBJ-TYPE-1 (#29) / T5577: a payload extractor
+            // (`Maybe/Result.unwrap` / `expect` …) returns the GENERIC payload `T`.
+            if is_payload_extractor {
+                if let Some(ref arg0) = pre_call_arg0 {
+                    mark_register_from_return_type(ctx, dst.0, arg0);
+                } else if ctx.get_obj_register_type(dst.0).is_none()
+                    && let Some(inner) = pre_call_maybe_inner
+                {
+                    if let Some(wkt) = WKT::from_name(&inner) {
+                        wkt.mark_register(ctx, dst.0);
+                    } else if !is_primitive_type_name(&inner) {
                         ctx.set_obj_register_type(dst.0, inner);
                     }
                 }
@@ -39306,13 +39241,27 @@ fn mark_maybe_payload(ctx: &mut FunctionContext<'_, '_>, reg: u16, payload: &May
     }
 }
 
+/// Identify canonical standard-library types by either reserved bootstrap
+/// `TypeId` or archive-relocated `(name, origin_module)` declaration authority.
+/// Unrelated user types sharing a bare leaf name never match.
+fn canonical_well_known(ctx: &FunctionContext<'_, '_>, id: TypeId) -> Option<WKT> {
+    if let Some(wkt) = WKT::from_type_id(id) {
+        return Some(wkt);
+    }
+    let module = ctx.vbc_module()?;
+    let td = module.get_type(id)?;
+    let name = module.get_string(td.name)?;
+    let owner = td.origin_module.and_then(|sid| module.get_string(sid))?;
+    WKT::from_declaration(name, owner)
+}
+
 fn mark_register_from_return_type<'ctx>(
     ctx: &mut FunctionContext<'_, 'ctx>,
     reg: u16,
     ret_type: &TypeRef,
 ) {
     match ret_type {
-        TypeRef::Concrete(tid) if *tid == TypeId::TEXT => {
+        TypeRef::Concrete(tid) if canonical_well_known(ctx, *tid) == Some(WKT::Text) => {
             ctx.mark_text_register(reg);
         }
         TypeRef::Concrete(tid) if *tid == TypeId::FLOAT || *tid == TypeId::F32 => {
@@ -39321,31 +39270,19 @@ fn mark_register_from_return_type<'ctx>(
         TypeRef::Concrete(tid) if *tid == TypeId::BOOL => {
             ctx.mark_bool_register(reg);
         }
-        TypeRef::Concrete(tid) if *tid == TypeId::LIST => {
+        TypeRef::Concrete(tid) if canonical_well_known(ctx, *tid) == Some(WKT::List) => {
             ctx.mark_list_register(reg);
         }
-        TypeRef::Instantiated { base, args } if *base == TypeId::LIST => {
+        TypeRef::Instantiated { base, args } if canonical_well_known(ctx, *base) == Some(WKT::List) => {
             // A `List<U8>` / `List<I8>` value is a LIST OBJECT (NewList /
-            // ListPush — i64-strided backing), NOT a byte slice.  Marking it
-            // as a slice sent GetE down the `is_slice` branch (offset-24 ptr +
-            // i8 stride), which mis-reads a returned byte list and SIGSEGVs
-            // when the value flows back from a function call (CONV-AOT-
-            // BYTEARRAY-1 / the to_*_bytes intrinsics, atomic List backings,
-            // every `fn … -> List<U8>`).  True byte slices (`&[U8]` from
-            // `as_bytes` etc.) are a distinct `Pack` representation marked at
-            // their own creation sites, not via this `List<T>` return path —
-            // so every `List<T>`, byte-element or not, is a plain list here.
+            // ListPush — i64-strided backing), NOT a byte slice.
             ctx.mark_list_register(reg);
-            // Store element type args for GetE propagation.
-            // E.g., List<List<Int>> stores [Instantiated{LIST,[INT]}] so GetE
-            // can mark the element as list_register.
             if !args.is_empty() {
                 ctx.set_generic_type_args(reg, args.clone());
             }
-            // Check if this is List<Text> to propagate string tracking through GetE
             if args.len() == 1 {
                 if let TypeRef::Concrete(elem_tid) = &args[0] {
-                    if *elem_tid == TypeId::TEXT {
+                    if canonical_well_known(ctx, *elem_tid) == Some(WKT::Text) {
                         ctx.mark_string_list_register(reg);
                     }
                 }
@@ -39357,59 +39294,55 @@ fn mark_register_from_return_type<'ctx>(
             ctx.mark_array_value(Reg(reg));
             ctx.set_generic_type_args(reg, vec![(**element).clone()]);
             if let TypeRef::Concrete(elem_tid) = element.as_ref() {
-                if *elem_tid == TypeId::TEXT {
+                if canonical_well_known(ctx, *elem_tid) == Some(WKT::Text) {
                     ctx.mark_string_list_register(reg);
                 }
             }
         }
-        TypeRef::Concrete(tid) if *tid == TypeId::CHANNEL => {
+        TypeRef::Concrete(tid) if canonical_well_known(ctx, *tid) == Some(WKT::Channel) => {
             ctx.mark_chan_register(reg);
         }
-        TypeRef::Instantiated { base, .. } if *base == TypeId::CHANNEL => {
+        TypeRef::Instantiated { base, .. } if canonical_well_known(ctx, *base) == Some(WKT::Channel) => {
             ctx.mark_chan_register(reg);
         }
-        TypeRef::Concrete(tid) if *tid == TypeId::MAP => {
+        TypeRef::Concrete(tid) if canonical_well_known(ctx, *tid) == Some(WKT::Map) => {
             ctx.mark_map_register(reg);
         }
-        TypeRef::Instantiated { base, args } if *base == TypeId::MAP => {
+        TypeRef::Instantiated { base, args } if canonical_well_known(ctx, *base) == Some(WKT::Map) => {
             ctx.mark_map_register(reg);
-            // Store Map type args so MapGet can extract the value type and apply
-            // mark_register_from_return_type on the result. This handles all value
-            // types: List, Text, structs, nested generics, etc.
             if !args.is_empty() {
                 ctx.set_generic_type_args(reg, args.clone());
             }
-            // Check value type (args[1]) to propagate map_list_value / map_string_value.
-            // Map<K, V> has args = [K, V]. If V is List<T> or Text, mark accordingly
-            // so that MapGet results get list/text register tracking.
             if args.len() >= 2 {
                 match &args[1] {
-                    TypeRef::Concrete(vid) if *vid == TypeId::LIST => {
+                    TypeRef::Concrete(vid) if canonical_well_known(ctx, *vid) == Some(WKT::List) => {
                         ctx.mark_map_list_value(reg);
                     }
-                    TypeRef::Instantiated { base: vb, .. } if *vb == TypeId::LIST => {
+                    TypeRef::Instantiated { base: vb, .. }
+                        if canonical_well_known(ctx, *vb) == Some(WKT::List) =>
+                    {
                         ctx.mark_map_list_value(reg);
                     }
-                    TypeRef::Concrete(vid) if *vid == TypeId::TEXT => {
+                    TypeRef::Concrete(vid) if canonical_well_known(ctx, *vid) == Some(WKT::Text) => {
                         ctx.mark_map_string_value(reg);
                     }
                     _ => {}
                 }
             }
         }
-        TypeRef::Concrete(tid) if *tid == TypeId::SET => {
+        TypeRef::Concrete(tid) if canonical_well_known(ctx, *tid) == Some(WKT::Set) => {
             ctx.mark_set_register(reg);
         }
-        TypeRef::Instantiated { base, .. } if *base == TypeId::SET => {
+        TypeRef::Instantiated { base, .. } if canonical_well_known(ctx, *base) == Some(WKT::Set) => {
             ctx.mark_set_register(reg);
         }
-        TypeRef::Concrete(tid) if *tid == TypeId::DEQUE => {
+        TypeRef::Concrete(tid) if canonical_well_known(ctx, *tid) == Some(WKT::Deque) => {
             ctx.mark_deque_register(reg);
         }
-        TypeRef::Instantiated { base, .. } if *base == TypeId::DEQUE => {
+        TypeRef::Instantiated { base, .. } if canonical_well_known(ctx, *base) == Some(WKT::Deque) => {
             ctx.mark_deque_register(reg);
         }
-        TypeRef::Instantiated { base, args } if *base == TypeId::MAYBE => {
+        TypeRef::Instantiated { base, args } if canonical_well_known(ctx, *base) == Some(WKT::Maybe) => {
             // Maybe<T> — mark as variant and extract inner type for unwrap/match
             ctx.mark_variant_register(reg);
             if let Some(inner_ref) = args.first() {
@@ -39565,14 +39498,14 @@ fn mark_register_from_return_type<'ctx>(
             // which is what the payload needs, and the alias's fixed Err
             // arm is not something `GetVariantData`'s `field == 0` path
             // reads.
-            let base_is_result = *base == TypeId::RESULT
+            let base_is_result = canonical_well_known(ctx, *base) == Some(WKT::Result)
                 || ctx.vbc_module().is_some_and(|m| {
                     m.types.iter().any(|td| {
                         td.id == *base
                             && matches!(
                                 td.alias_target.as_ref(),
                                 Some(TypeRef::Instantiated { base: ab, .. })
-                                    if *ab == TypeId::RESULT
+                                    if canonical_well_known(ctx, *ab) == Some(WKT::Result)
                             )
                     })
                 });
@@ -41916,6 +41849,9 @@ fn propagate_value_type_facts<'ctx>(
     // while `Len` on the very same register answered 4.
     if let Some(arms) = ctx.get_result_arm_types(src.0).cloned() {
         ctx.set_result_arm_types(dst.0, arms);
+    }
+    if let Some(tag) = ctx.get_variant_match_tag(src.0) {
+        ctx.set_variant_match_tag(dst.0, tag);
     }
     if ctx.is_generic_ptr_register(src.0) {
         ctx.mark_generic_ptr_register(dst.0);

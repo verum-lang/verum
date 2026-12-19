@@ -4677,6 +4677,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
         // Taking the packet into SSA prevents a destructor's own caught panic
         // from reusing the runtime entry which contained the original packet.
         let cleanup_entries = unwind_cleanup_ranges(&vbc_func.instructions);
+        ctx.set_proven_variant_tags(flow.proven_variant_tags(&vbc_func.instructions)?);
         let static_mirror = super::static_scalar::legacy_mirror(&self.module, vbc_func);
         let mut pending_cleanup = None;
         let mut lowered_instructions = 0usize;

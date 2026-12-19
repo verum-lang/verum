@@ -96,8 +96,11 @@ impl crate::llvm::FunctionContext<'_, '_> {
                 .insert((pc, index), register)
                 .is_some()
         {
+            let caller = self.function_name();
+            let callee = module.get_string(target.name).unwrap_or("<unnamed>");
             return Err(LlvmLoweringError::UnprovenArrayStorage(format!(
-                "mutable List slot at VBC instruction {pc} has no unique exclusive parameter {index}"
+                "{caller} -> {callee}: mutable List slot at VBC instruction {pc} has no unique exclusive parameter {index} (reg=r{}, declared={declared:?})",
+                register.0
             ).into()));
         }
         Ok(())

@@ -308,6 +308,250 @@ impl InstructionFlow {
         Ok(())
     }
 
+}
+
+/// CFG-proven variant tag fact for a register at a specific `AsVar` /
+/// `GetVariantData` instruction, derived strictly from dominating `IsVar`
+/// branch edges across all reachable predecessors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::llvm) enum ProvenVariantTag {
+    /// Every reachable path reached this instruction through the TRUE edge of `IsVar(v, tag)`.
+    Is(u32),
+    /// Every reachable path reached this instruction through the FALSE edge of `IsVar(v, tag)`.
+    IsNot(u32),
+}
+
+impl InstructionFlow {
+    /// Compute edge-sensitive proven variant tags for `AsVar` and `GetVariantData`
+    /// instructions using the same reachable block CFG as LLVM lowering.
+    ///
+    /// A join of distinct or unknown incoming facts drops to unknown, so an `Err`
+    /// branch or merged block can never inherit the `Ok` arm's type (T1441 / T5577).
+    pub(in crate::llvm) fn proven_variant_tags(
+        &self,
+        instructions: &[Instruction],
+    ) -> Result<verum_common::Map<usize, ProvenVariantTag>> {
+        use crate::llvm::array_storage::operands::{Assignment, Operands};
+        use verum_common::Map;
+
+        if !instructions
+            .iter()
+            .any(|op| matches!(op, Instruction::AsVar { .. } | Instruction::GetVariantData { .. }))
+        {
+            return Ok(Map::new());
+        }
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum TagFact {
+            Known(ProvenVariantTag),
+            Unknown,
+        }
+
+        #[derive(Clone, Default)]
+        struct TagState {
+            tags: Map<u16, TagFact>,
+            conds: Map<u16, (u16, u32)>,
+        }
+
+        fn kill_reg(state: &mut TagState, reg: u16) {
+            state.tags.remove(&reg);
+            state.conds.retain(|&cond, &mut (variant, _)| cond != reg && variant != reg);
+        }
+
+        fn step_instruction(state: &mut TagState, op: &Instruction) {
+            match op {
+                Instruction::IsVar { dst, value, tag } => {
+                    kill_reg(state, dst.0);
+                    state.conds.insert(dst.0, (value.0, *tag));
+                }
+                Instruction::Mov { dst, src } => {
+                    let carried = state.tags.get(&src.0).copied();
+                    kill_reg(state, dst.0);
+                    if let Some(fact) = carried {
+                        state.tags.insert(dst.0, fact);
+                    }
+                }
+                Instruction::AsVar { dst, .. } => {
+                    kill_reg(state, dst.0);
+                }
+                Instruction::SetVariantData { variant, .. } => {
+                    kill_reg(state, variant.0);
+                }
+                Instruction::Jmp { .. }
+                | Instruction::JmpIf { .. }
+                | Instruction::JmpNot { .. }
+                | Instruction::JmpCmp { .. }
+                | Instruction::Ret { .. }
+                | Instruction::RetV
+                | Instruction::Throw { .. }
+                | Instruction::Nop
+                | Instruction::TryBegin { .. }
+                | Instruction::TryEnd => {}
+                other => match Operands::for_returned_projection(other) {
+                    Some(decoded) => match decoded.assignment {
+                        Assignment::None => {}
+                        Assignment::Overwrite(dst) | Assignment::Allocate(dst) => {
+                            kill_reg(state, dst.0);
+                        }
+                        Assignment::OverwritePair(a, b) => {
+                            kill_reg(state, a.0);
+                            kill_reg(state, b.0);
+                        }
+                        Assignment::OverwriteRange(range) => {
+                            for reg in range.iter() {
+                                kill_reg(state, reg.0);
+                            }
+                        }
+                        Assignment::Move(dst, src) => {
+                            let carried = state.tags.get(&src.0).copied();
+                            kill_reg(state, dst.0);
+                            if let Some(fact) = carried {
+                                state.tags.insert(dst.0, fact);
+                            }
+                        }
+                    },
+                    None => {
+                        // Conservative fallback for instructions whose register
+                        // writes are not decoded by `Operands`.
+                        state.tags.clear();
+                        state.conds.clear();
+                    }
+                },
+            }
+        }
+
+        fn merge_state(previous: &mut TagState, offered: &TagState) -> bool {
+            let mut changed = false;
+            for (reg, fact) in previous.tags.iter_mut() {
+                if *fact == TagFact::Unknown {
+                    continue;
+                }
+                if offered.tags.get(reg) != Some(fact) {
+                    *fact = TagFact::Unknown;
+                    changed = true;
+                }
+            }
+            for (&reg, _) in &offered.tags {
+                if !previous.tags.contains_key(&reg) {
+                    previous.tags.insert(reg, TagFact::Unknown);
+                    changed = true;
+                }
+            }
+            let before_conds = previous.conds.len();
+            previous
+                .conds
+                .retain(|k, v| offered.conds.get(k) == Some(v));
+            if previous.conds.len() != before_conds {
+                changed = true;
+            }
+            changed
+        }
+
+        let mut entries: List<Option<TagState>> = self.starts.iter().map(|_| None).collect();
+        if entries.is_empty() {
+            return Ok(Map::new());
+        }
+        entries[0] = Some(TagState::default());
+        let mut pending = List::from_iter([0usize]);
+        let mut queued = List::from_elem(false, self.starts.len());
+        queued[0] = true;
+
+        while let Some(block) = pending.pop() {
+            queued[block] = false;
+            let mut state = entries[block].clone().expect("reachable incoming edge");
+            let start = self.starts[block];
+            let limit = self.starts.get(block + 1).copied().unwrap_or(instructions.len());
+            let end = (start..limit).find(|&pc| !self.reachable[pc]).unwrap_or(limit);
+            if start == end {
+                continue;
+            }
+            for pc in start..end {
+                step_instruction(&mut state, &instructions[pc]);
+            }
+            let last = end - 1;
+            let handler = match instructions[last] {
+                Instruction::TryBegin { handler_offset } => {
+                    last.checked_add_signed(handler_offset as isize)
+                }
+                _ => None,
+            };
+            let branch_refinement = match instructions[last] {
+                Instruction::JmpIf { cond, offset } => state.conds.get(&cond.0).copied().map(
+                    |(variant, tag)| {
+                        let taken = last.checked_add_signed(offset as isize);
+                        (variant, tag, taken, true)
+                    },
+                ),
+                Instruction::JmpNot { cond, offset } => state.conds.get(&cond.0).copied().map(
+                    |(variant, tag)| {
+                        let taken = last.checked_add_signed(offset as isize);
+                        (variant, tag, taken, false)
+                    },
+                ),
+                _ => None,
+            };
+
+            Edges::of(&instructions[last]).successors(last, instructions.len(), |next| {
+                let Ok(successor) = self.starts.binary_search(&next) else {
+                    return;
+                };
+                let offered = if handler == Some(next) {
+                    TagState::default()
+                } else {
+                    let mut edge_state = state.clone();
+                    if let Some((variant, tag, taken, taken_is_true)) = branch_refinement {
+                        let is_taken = taken == Some(next);
+                        let is_fallthrough = next == last + 1;
+                        if is_taken != is_fallthrough {
+                            let proven = if is_taken == taken_is_true {
+                                ProvenVariantTag::Is(tag)
+                            } else {
+                                ProvenVariantTag::IsNot(tag)
+                            };
+                            edge_state.tags.insert(variant, TagFact::Known(proven));
+                        }
+                    }
+                    edge_state
+                };
+                let changed = if let Some(previous) = &mut entries[successor] {
+                    merge_state(previous, &offered)
+                } else {
+                    entries[successor] = Some(offered);
+                    true
+                };
+                if changed && !queued[successor] {
+                    queued[successor] = true;
+                    pending.push(successor);
+                }
+            })?;
+        }
+
+        let mut out = Map::new();
+        for (block, entry) in entries.into_iter().enumerate() {
+            let Some(mut state) = entry else { continue };
+            let start = self.starts[block];
+            let limit = self.starts.get(block + 1).copied().unwrap_or(instructions.len());
+            let end = (start..limit).find(|&pc| !self.reachable[pc]).unwrap_or(limit);
+            for pc in start..end {
+                match &instructions[pc] {
+                    Instruction::AsVar { value, .. } => {
+                        if let Some(TagFact::Known(proven)) = state.tags.get(&value.0).copied() {
+                            out.insert(pc, proven);
+                        }
+                    }
+                    Instruction::GetVariantData { variant, .. } => {
+                        if let Some(TagFact::Known(proven)) = state.tags.get(&variant.0).copied() {
+                            out.insert(pc, proven);
+                        }
+                    }
+                    _ => {}
+                }
+                step_instruction(&mut state, &instructions[pc]);
+            }
+        }
+        Ok(out)
+    }
+
     pub fn build(module: &VbcModule, instructions: &[Instruction]) -> Result<Self> {
         let mut starts = List::new();
         let mut reachable = List::new();

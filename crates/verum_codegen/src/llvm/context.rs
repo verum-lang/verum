@@ -545,6 +545,9 @@ pub struct FunctionContext<'a, 'ctx> {
     variant_match_tags: HashMap<u16, (u32, u64)>,
     /// Monotone counter for the above.
     variant_match_seq: u64,
+    /// CFG-proven edge-sensitive variant tags for `AsVar` / `GetVariantData`
+    /// instructions (T5577), indexed by VBC instruction PC.
+    proven_variant_tags: verum_common::Map<usize, super::vbc_lowering::instruction_flow::ProvenVariantTag>,
     /// **T1206.** Which `(source register, field index)` a register was
     /// extracted from by `GetVariantData`. Not a fact about the VALUE —
     /// a fact about WHERE IT CAME FROM, which is what lets a nested
@@ -990,6 +993,7 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
             result_arm_types: HashMap::new(),
             variant_match_tags: HashMap::new(),
             variant_match_seq: 0,
+            proven_variant_tags: verum_common::Map::new(),
             variant_extraction: HashMap::new(),
 
             closure_return_types: HashMap::new(),
@@ -1133,6 +1137,7 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
             result_arm_types: HashMap::new(),
             variant_match_tags: HashMap::new(),
             variant_match_seq: 0,
+            proven_variant_tags: verum_common::Map::new(),
             variant_extraction: HashMap::new(),
 
             closure_return_types: HashMap::new(),
@@ -1799,6 +1804,20 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
     /// T0241 — the tag last tested against `reg` by `IsVar`, if any.
     pub fn get_variant_match_tag(&self, reg: u16) -> Option<u32> {
         self.variant_match_tags.get(&reg).map(|(tag, _)| *tag)
+    }
+
+    pub(in crate::llvm) fn set_proven_variant_tags(
+        &mut self,
+        tags: verum_common::Map<usize, super::vbc_lowering::instruction_flow::ProvenVariantTag>,
+    ) {
+        self.proven_variant_tags = tags;
+    }
+
+    pub(in crate::llvm) fn proven_variant_tag_at(
+        &self,
+        pc: usize,
+    ) -> Option<super::vbc_lowering::instruction_flow::ProvenVariantTag> {
+        self.proven_variant_tags.get(&pc).copied()
     }
 
     /// The match tag recorded for `reg`, or for any register that currently
