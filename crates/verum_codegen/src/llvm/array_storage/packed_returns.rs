@@ -41,8 +41,7 @@ impl<'ctx> Plan<'ctx> {
         let TypeRef::Array { element, length } = norm_return.as_ref() else {
             return;
         };
-        if **element != TypeRef::Concrete(TypeId::U8)
-            || *length == 0
+        if *length == 0
             || body.len() > 4096
             || !f.contexts.is_empty()
             || f.closure_capture_count.is_some()
@@ -67,6 +66,31 @@ impl<'ctx> Plan<'ctx> {
                 .get_return_type()
                 .is_some_and(|ty| ty.is_int_type() && ty.into_int_type().get_bit_width() == 64)
         {
+            return;
+        }
+        if **element != TypeRef::Concrete(TypeId::U8) {
+            // Concrete monomorphized `InitMemory` `SlotArray` callees (e.g.
+            // `zeroed<[&unsafe Byte; 4]>`) return a heap `List` of 8-byte slots
+            // and already carry `ArrayResultFact::List` in `returns.arrays`.
+            // Record them in `returns.projections` so callers whose CFG splits
+            // across `TryBegin` drop scopes or branches still prove slot-strided
+            // `RefSlice` projections (`layout.stride == 0`).
+            if returns.arrays.get(&target) == Some(&ArrayResultFact::List)
+                && matches!(
+                    verum_vbc::type_layout::storage_init_layout(module, &f.return_type),
+                    Ok(Some(verum_vbc::type_layout::StorageInitLayout::SlotArray { .. }))
+                )
+            {
+                returns.projections.insert(
+                    target,
+                    ProjectedReturn {
+                        target: f.id,
+                        fact: ArrayResultFact::List,
+                        edge: None,
+                        receiver: None,
+                    },
+                );
+            }
             return;
         }
         let Ok(flow) = InstructionFlow::build(module, body) else {
@@ -208,10 +232,20 @@ impl ArrayStorage {
             let Some(producer) = selected(*func_id, args.count) else {
                 continue;
             };
-            // A List header permits a checked GetE. It cannot stand in
-            // for contiguous bytes in a range projection.
+            // A List header permits a checked GetE and a slot-strided RefSlice
+            // (`layout.stride == 0`), where elements live in 8-byte slots.
+            // It cannot stand in for contiguous packed bytes (`layout.stride != 0`).
             if producer.fact == ArrayResultFact::List && !read {
-                continue;
+                let slot_slice = matches!(
+                    &body[pc],
+                    I::CbgrExtended { sub_op, operands }
+                        if *sub_op == CbgrSubOpcode::RefSlice.to_byte()
+                            && verum_vbc::encoding::SliceProjectionLayout::decode(operands, &mut 0)
+                                .is_ok_and(|(_, layout)| layout.stride == 0)
+                );
+                if !slot_slice {
+                    continue;
+                }
             }
             if let Some(prior) = inputs.get(&pc)
                 && *prior != (reg, Some(producer.fact))

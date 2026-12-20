@@ -1,5 +1,9 @@
 //! Tier-1 LLVM lowering for `Instruction::InitMemory` across packed arrays,
 //! slot arrays, records, tuples, scalars, and unsupported-layout refusal (T5346).
+#[allow(dead_code)]
+#[path = "support/source_image.rs"]
+mod source_image;
+
 use verum_codegen::llvm::{LoweringConfig, VbcToLlvmLowering};
 use verum_fast_parser::Parser;
 use verum_llvm::{context::Context, values::AnyValue};
@@ -164,4 +168,24 @@ fn generic_init_memory_template_lowers_to_runtime_witness_refusal_stub() {
             "{target}/concrete_bytes must still lower concrete packed allocation:\n{concrete_ir}"
         );
     }
+}
+
+#[test]
+fn t5656_monomorphized_slot_array_zeroed_propagates_list_fact_into_ref_slice() {
+    let source = r#"
+        unsafe fn zeroed<T>() -> T { @intrinsic("zeroed") }
+
+        fn main() -> Int {
+            let ptrs: [&unsafe Byte; 4] = unsafe { zeroed<[&unsafe Byte; 4]>() };
+            if ptrs.len() == 4 { 73 } else { 1 }
+        }
+    "#;
+    let wire = source_image::module(source);
+    let image = source_image::specialize(wire.clone());
+    let context = Context::create();
+    let config = LoweringConfig::debug("t5656_slot_array_ref_slice").with_debug_info(false);
+    let mut lowering = VbcToLlvmLowering::new(&context, config);
+    lowering.lower_module(&image).expect("SlotArray zeroed into RefSlice must lower");
+    lowering.module().verify().unwrap();
+    source_image::run_module(wire, |_| {});
 }
