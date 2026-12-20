@@ -11514,13 +11514,18 @@ impl TypeChecker {
 
                     // Code literals
                     // Shell command: sh#"echo hello"
-                    "sh" | "shell" | "bash" => Type::Named {
-                        path: Path::single(verum_ast::ty::Ident::new(
-                            "ShellCommand",
-                            verum_ast::span::Span::dummy(),
-                        )),
-                        args: List::new(),
-                    },
+                    "sh" | "shell" | "bash" => self
+                        .ctx
+                        .lookup_type("ShellCommand")
+                        .or_else(|| self.ctx.lookup_type("core.shell.command.ShellCommand"))
+                        .cloned()
+                        .unwrap_or_else(|| Type::Named {
+                            path: Path::single(verum_ast::ty::Ident::new(
+                                "ShellCommand",
+                                verum_ast::span::Span::dummy(),
+                            )),
+                            args: List::new(),
+                        }),
                     // Lua script: lua#"print('hello')"
                     "lua" => Type::Named {
                         path: Path::single(verum_ast::ty::Ident::new(

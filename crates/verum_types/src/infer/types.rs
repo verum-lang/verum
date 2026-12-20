@@ -2128,10 +2128,21 @@ fn substitute_refinement_binder(
         let outer_try = match resolution {
             Some(resolution) => resolution,
             None => {
-                // #[cfg(debug_assertions)]
-                // eprintln!("[DEBUG try_op] function_return_type does NOT implement Try");
+                // Top-level `?` in script mode (`__verum_script_main`): any
+                // valid `Try` operand (Result, Maybe, IoResult, JsonResult, …)
+                // is accepted without boilerplate error-type ceremony. VBC
+                // codegen lowers the failure arm to a formatted stderr error
+                // and non-zero process exit in both Tier 0 and Tier 1.
+                if self.current_function_name.as_deref() == Some("__verum_script_main") {
+                    self.observe_try_output(inner_expr, &inner_ty, &inner_try.output, try_span);
+                    return Ok(InferResult::new(inner_try.output));
+                }
                 // E0205: Function return type does not implement Try
-                let fn_name_opt = self.current_function_name.as_ref().map(|t| t.to_string());
+                let fn_name_opt = self
+                    .current_function_name
+                    .as_ref()
+                    .filter(|t| t.as_str() != "__verum_script_main")
+                    .map(|t| t.to_string());
                 let return_span_opt = self
                     .current_function_return_span
                     .as_ref()

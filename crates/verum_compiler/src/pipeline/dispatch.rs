@@ -144,8 +144,17 @@ impl<'s> CompilationPipeline<'s> {
     ///
     /// Two guards for one question answered differently is the shape
     /// this repository keeps paying for; they now answer the same.
+    pub(super) fn is_virtual_inline_path(path: &std::path::Path) -> bool {
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with('<') && n.ends_with('>'))
+    }
+
     pub(super) fn input_belongs_to_a_cog(&self) -> bool {
         let input = &self.session.options().input;
+        if Self::is_virtual_inline_path(input) {
+            return false;
+        }
         let dir = if input.is_dir() {
             input.clone()
         } else {

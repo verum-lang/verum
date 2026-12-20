@@ -63,6 +63,76 @@ mod mount_filesystem;
 mod mount_traversal;
 pub use source_mounts::SourceExports;
 mod expressions;
+
+/// Split a `sh#"..."` template string into `(kind, payload)` parts:
+/// - `0`: literal text segment
+/// - `1`: `${expr}` auto-escaped interpolation
+/// - `2`: `$unsafe{expr}` raw (unescaped) interpolation
+///
+/// Shared between `archive_ctx_loader` (for AST dependency harvesting) and
+/// `VbcCodegen::compile_sh_tagged_literal` (for bytecode emission).
+pub fn split_sh_template_parts(content: &str) -> Vec<(u8, String)> {
+    let mut parts: Vec<(u8, String)> = Vec::new();
+    let bytes = content.as_bytes();
+    let mut lit = String::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'$' {
+            let (kind, start_brace) = if content[i..].starts_with("${") {
+                (1u8, i + 2)
+            } else if content[i..].starts_with("$unsafe{") {
+                (2u8, i + 8)
+            } else {
+                lit.push('$');
+                i += 1;
+                continue;
+            };
+            // Scan matching `}` respecting nested `{}` and quotes.
+            let mut depth = 1usize;
+            let mut j = start_brace;
+            let mut in_quote: Option<u8> = None;
+            while j < bytes.len() && depth > 0 {
+                let b = bytes[j];
+                if let Some(q) = in_quote {
+                    if b == b'\\' {
+                        j = (j + 2).min(bytes.len());
+                        continue;
+                    }
+                    if b == q {
+                        in_quote = None;
+                    }
+                } else {
+                    match b {
+                        b'"' | b'\'' => in_quote = Some(b),
+                        b'{' => depth += 1,
+                        b'}' => depth -= 1,
+                        _ => {}
+                    }
+                }
+                j += 1;
+            }
+            if depth == 0 {
+                if !lit.is_empty() {
+                    parts.push((0, std::mem::take(&mut lit)));
+                }
+                let expr_src = &content[start_brace..j - 1];
+                parts.push((kind, expr_src.trim().to_string()));
+                i = j;
+                continue;
+            }
+        }
+        if let Some(ch) = content[i..].chars().next() {
+            lit.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if !lit.is_empty() {
+        parts.push((0, lit));
+    }
+    parts
+}
 mod array_coercions;
 mod slice_arguments;
 mod array_elements;

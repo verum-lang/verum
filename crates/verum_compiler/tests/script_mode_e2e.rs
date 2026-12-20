@@ -301,3 +301,77 @@ fn shebang_script_with_only_fn_main_resolves_entry() {
         .expect("shebang script with explicit fn main() must resolve entry");
     assert!(matches!(cfg, MainConfig::Sync));
 }
+
+// ----------------------------------------------------------------
+// Scenario 10 (T5660): top-level `unsafe { ... }` parses cleanly in
+// script mode, and `.await` inside a lazy `async { ... }` block or
+// nested function does NOT flip `__verum_script_main` to `async`.
+// ----------------------------------------------------------------
+#[test]
+fn script_top_level_unsafe_and_scoped_await_finder() {
+    let src = r#"
+let x = unsafe { 42 };
+let lazy_fut = async {
+    let y = work().await;
+    y
+};
+print(x);
+"#;
+    let module = parse_script_and_tag(src);
+    let wrapper = module
+        .items
+        .iter()
+        .find_map(|item| match &item.kind {
+            ItemKind::Function(f) if f.name.as_str() == "__verum_script_main" => Some(f),
+            _ => None,
+        })
+        .expect("__verum_script_main must be synthesized");
+    assert!(
+        !wrapper.is_async,
+        "`.await` inside a lazy `async {{ ... }}` block must NOT mark __verum_script_main as async"
+    );
+}
+
+// ----------------------------------------------------------------
+// Scenario 11 (T5660): demand-driven script prelude injects ONLY
+// referenced unbound scripting identifiers, adding zero mounts to
+// minimal scripts and respecting user shadowing.
+// ----------------------------------------------------------------
+#[test]
+fn demand_script_prelude_injects_only_referenced_unbound_names() {
+    // Minimal script: only `core.prelude.*` injected, zero extra mounts.
+    let mut minimal = parse_script_and_tag("print(\"hi\");\n");
+    verum_ast::prelude::inject_implicit_prelude_mount(&mut minimal);
+    let mount_count = minimal
+        .items
+        .iter()
+        .filter(|i| matches!(i.kind, ItemKind::Mount(_)))
+        .count();
+    assert_eq!(mount_count, 1, "minimal script must inject only core.prelude.*");
+
+    // Script referencing `args()` and `read_file(...)` with user-shadowed `json`:
+    let mut script = parse_script_and_tag(
+        "fn json() -> Int { 1 }\nlet a = args();\nlet s = read_file(\"x\");\nprint(json());\n",
+    );
+    verum_ast::prelude::inject_implicit_prelude_mount(&mut script);
+    let mounts: Vec<String> = script
+        .items
+        .iter()
+        .filter_map(|i| match &i.kind {
+            ItemKind::Mount(m) => Some(format!("{:?}", m.tree)),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        mounts.iter().any(|m| m.contains("args")),
+        "expected demand mount for args: {mounts:?}"
+    );
+    assert!(
+        mounts.iter().any(|m| m.contains("read_to_string")),
+        "expected demand mount for read_file -> read_to_string: {mounts:?}"
+    );
+    assert!(
+        !mounts.iter().any(|m| m.contains("encoding")),
+        "locally defined `fn json()` must shadow script prelude: {mounts:?}"
+    );
+}

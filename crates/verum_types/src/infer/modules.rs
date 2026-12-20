@@ -25663,10 +25663,20 @@ impl TypeChecker {
     pub(super) fn infer_tagged_literal_type(&self, tag: &str, span: verum_ast::span::Span) -> Type {
         use verum_ast::ty::Ident;
 
-        // Helper to create a named type
-        let named = |name: &str| Type::Named {
-            path: Path::single(Ident::new(name, span)),
-            args: List::new(),
+        // Helper to create a named type, resolving against registered nominal
+        // types in the environment first (so `sh#"..."` resolves to the real
+        // `core.shell.command.ShellCommand` with all its methods, `rx#"..."`
+        // to `Regex`, `json#"..."` to `JsonValue`, `path#"..."` to `PathBuf`,
+        // `dur#"..."` to `Duration`, etc.) while keeping the symbolic fallback
+        // when stdlib is absent (e.g. isolated unit tests).
+        let named = |name: &str| {
+            if let Some(ty) = self.ctx.lookup_type(name) {
+                return ty.clone();
+            }
+            Type::Named {
+                path: Path::single(Ident::new(name, span)),
+                args: List::new(),
+            }
         };
 
         match tag {
@@ -25724,7 +25734,12 @@ impl TypeChecker {
             "tensor" => named("Tensor"),
 
             // Code/Script
-            "sh" => named("ShellCommand"),
+            "sh" => self
+                .ctx
+                .lookup_type("ShellCommand")
+                .or_else(|| self.ctx.lookup_type("core.shell.command.ShellCommand"))
+                .cloned()
+                .unwrap_or_else(|| named("ShellCommand")),
             "css" => named("CssStylesheet"),
             "lua" => named("LuaScript"),
             "asm" => named("Assembly"),

@@ -5907,7 +5907,40 @@ fn harvest_names_in_expr(
     use verum_common::Maybe;
     use verum_ast::expr::ExprKind;
     match &expr.kind {
-        ExprKind::Literal(_) => {}
+        ExprKind::Literal(lit) => {
+            let sh_content = match &lit.kind {
+                verum_ast::literal::LiteralKind::Tagged { tag, content }
+                    if matches!(tag.as_str(), "sh" | "shell" | "bash") =>
+                {
+                    Some(content.as_str())
+                }
+                verum_ast::literal::LiteralKind::Composite(comp)
+                    if matches!(comp.tag.as_str(), "sh" | "shell" | "bash") =>
+                {
+                    Some(comp.content.as_str())
+                }
+                _ => None,
+            };
+            if let Some(content) = sh_content {
+                out.insert("ShellCommand".to_string());
+                out.insert("core.shell.command.ShellCommand".to_string());
+                out.insert("core.shell.command".to_string());
+                out.insert("Escaper".to_string());
+                out.insert("core.shell.escape.Escaper".to_string());
+                out.insert("core.shell.escape".to_string());
+                // Also harvest names referenced inside `${...}` / `$unsafe{...}`
+                // interpolations so functions called inside `sh#"..."` are loaded.
+                let parser = verum_fast_parser::VerumParser::new();
+                for (kind, seg) in verum_vbc::codegen::split_sh_template_parts(content) {
+                    if kind != 0
+                        && let Ok(sub_expr) =
+                            parser.parse_expr_str(&seg, verum_ast::FileId::dummy())
+                    {
+                        harvest_names_in_expr(&sub_expr, out);
+                    }
+                }
+            }
+        }
         ExprKind::Path(path) => harvest_names_in_path(path, out),
         ExprKind::Binary { left, right, .. } => {
             harvest_names_in_expr(left, out);

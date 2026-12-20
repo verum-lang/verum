@@ -2845,15 +2845,83 @@ fn command_may_use_llvm(command: Option<&Commands>) -> bool {
     }
 }
 
+/// Prepare inline `-e <code_or_expr>` source for script execution.
+///
+/// - Single pure expressions (`verum -e '21 * 2'`, `verum -e '"hi".len()'`)
+///   are wrapped in `println(<expr>);` so their value is displayed immediately.
+/// - Statements, multi-statement blocks, declarations, and explicit `print*`
+///   calls (`verum -e 'let x = 21; print(x * 2)'`, `verum -e 'print(42)'`)
+///   execute verbatim without wrapping so both idioms work seamlessly.
+fn prepare_eval_source(code: &str) -> String {
+    let trimmed = code.trim();
+    if trimmed.is_empty() || trimmed.ends_with(';') {
+        return format!("{trimmed}\n");
+    }
+    let parser = verum_fast_parser::VerumParser::new();
+    if let Ok(expr) = parser.parse_expr_str(trimmed, verum_ast::FileId::dummy()) {
+        use verum_ast::expr::ExprKind;
+        let suppress_auto_print = match &expr.kind {
+            ExprKind::Call { func, .. } => {
+                matches!(
+                    &func.kind,
+                    ExprKind::Path(p)
+                        if p.segments.len() == 1
+                            && matches!(
+                                p.segments.first(),
+                                Some(verum_ast::ty::PathSegment::Name(id))
+                                    if matches!(
+                                        id.name.as_str(),
+                                        "print" | "println" | "eprint" | "eprintln" | "exit" | "die" | "panic" | "assert" | "assert_eq"
+                                    )
+                            )
+                )
+            }
+            ExprKind::Return(_)
+            | ExprKind::Break { .. }
+            | ExprKind::Continue { .. }
+            | ExprKind::Loop { .. }
+            | ExprKind::While { .. }
+            | ExprKind::For { .. }
+            | ExprKind::ForAwait { .. } => true,
+            ExprKind::Binary { op, .. } => matches!(
+                op,
+                verum_ast::expr::BinOp::Assign
+                    | verum_ast::expr::BinOp::AddAssign
+                    | verum_ast::expr::BinOp::SubAssign
+                    | verum_ast::expr::BinOp::MulAssign
+                    | verum_ast::expr::BinOp::DivAssign
+                    | verum_ast::expr::BinOp::RemAssign
+            ),
+            _ => false,
+        };
+        if !suppress_auto_print {
+            return format!("println({trimmed});\n");
+        }
+    }
+    format!("{trimmed}\n")
+}
+
 fn main_inner() {
-    // Script-mode dispatch: rewrite `verum path/to/file.vr [args…]` into
-    // `verum run path/to/file.vr [args…]` BEFORE clap sees the argv.
+    // Derive known subcommand names dynamically from clap's `Cli` definition
+    // so new subcommands can never drift from pre-clap script dispatch.
+    let clap_cmd = <Cli as clap::CommandFactory>::command();
+    let subcommand_names: Vec<String> = clap_cmd
+        .get_subcommands()
+        .map(|s| s.get_name().to_string())
+        .collect();
+    let subcommand_refs: Vec<&str> = subcommand_names.iter().map(String::as_str).collect();
+
+    // Script-mode dispatch: rewrite `verum path/to/file.vr [args…]`,
+    // `verum -e <code_or_expr>`, and `verum -` into `verum run ...` BEFORE
+    // clap sees the argv.
     let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
-    if let Some(msg) = script::missing_shebang_advisory(&argv) {
+    if let Some(msg) =
+        script::missing_shebang_advisory_with_subcommands(&argv, &subcommand_refs)
+    {
         eprintln!("error: {}", msg);
         process::exit(2);
     }
-    let argv = script::rewrite_argv_for_script_mode(argv);
+    let argv = script::rewrite_argv_for_script_mode_with_subcommands(argv, &subcommand_refs);
     let cli = Cli::parse_from(argv);
 
     if cli.vva_version {
@@ -3254,13 +3322,26 @@ fn run_command(cli: Cli) -> Result<()> {
                 ));
             }
 
- // Inline-eval and stdin sources synthesise a temporary
- // script file with a shebang prefix so they flow through
- // the same script-mode pipeline as on-disk scripts —
- // identical parser, identical permission model, identical
- // exit-code semantics. The temp file is removed on drop.
+            // Inline `-e` and stdin `-`: execute purely in-memory on Tier 0
+            // (exact 1-based line numbers, clean `<eval>` / `<stdin>` diagnostic
+            // labels, zero temp files, zero script-cache pollution). Explicit
+            // `--aot` still materializes an ephemeral temp `.vr` file for LLVM.
             if let Some(expr) = eval {
-                let source = format!("print({});\n", expr);
+                let source = prepare_eval_source(&expr);
+                if tier_num != Some(1) {
+                    let report = runtime_report.request(source.as_bytes(), false)?;
+                    if ui::is_verbose() {
+                        ui::status("Running", &format!("-e ({})", tier_label));
+                    }
+                    return commands::file::run_inline_script(
+                        "eval",
+                        source,
+                        args_list,
+                        timings,
+                        permission_flags.clone(),
+                        report,
+                    );
+                }
                 let report = runtime_report.request(source.as_bytes(), true)?;
                 let tmp = commands::file::synthesize_script_temp(&source, "eval")
                     .map_err(|e| CliError::Custom(format!("synthesize -e: {e}")))?;
@@ -3290,6 +3371,20 @@ fn run_command(cli: Cli) -> Result<()> {
                     return commands::file::run_stdin_at(
                         path, buf, args_list, timings, permission_flags, report,
                         stdin_mode.unwrap_or(verum_common::source_mode::SourceMode::Script),
+                    );
+                }
+                if tier_num != Some(1) {
+                    let report = runtime_report.request(buf.as_bytes(), false)?;
+                    if ui::is_verbose() {
+                        ui::status("Running", &format!("- ({})", tier_label));
+                    }
+                    return commands::file::run_inline_script(
+                        "stdin",
+                        buf,
+                        args_list,
+                        timings,
+                        permission_flags.clone(),
+                        report,
                     );
                 }
                 let report = runtime_report.request(buf.as_bytes(), true)?;

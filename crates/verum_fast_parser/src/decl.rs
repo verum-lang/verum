@@ -49,7 +49,22 @@ impl Visitor for AwaitFinder {
             self.found = true;
             return;
         }
+        // Do NOT descend into inner async blocks or closures: an `.await`
+        // inside a lazy `async { work().await }` or async closure belongs to
+        // that inner future, not to the enclosing `__verum_script_main`.
+        if matches!(expr.kind, ExprKind::Async(_) | ExprKind::Closure { .. }) {
+            return;
+        }
         walk_expr(self, expr);
+    }
+
+    fn visit_item(&mut self, item: &Item) {
+        // Nested function definitions inside top-level blocks carry their own
+        // async-ness and must not flip `__verum_script_main` to `async fn`.
+        if matches!(item.kind, ItemKind::Function(_)) {
+            return;
+        }
+        verum_ast::visitor::walk_item(self, item);
     }
 }
 
@@ -226,13 +241,22 @@ impl<'a> RecursiveParser<'a> {
     /// statements, attribute-prefixed items / stmts) falls through
     /// to the `parse_item` → fallback `parse_stmt` ladder.
     fn is_script_stmt_starter(&self) -> bool {
-        matches!(
-            self.stream.peek_kind(),
+        match self.stream.peek_kind() {
             Some(TokenKind::Let)
-                | Some(TokenKind::Defer)
-                | Some(TokenKind::Errdefer)
-                | Some(TokenKind::Provide)
-        )
+            | Some(TokenKind::Defer)
+            | Some(TokenKind::Errdefer)
+            | Some(TokenKind::Provide) => true,
+            // Top-level `unsafe { ... }` expression block in script mode.
+            // `unsafe fn` / `unsafe implement` / `unsafe type` keep flowing
+            // through `parse_item`.
+            Some(TokenKind::Unsafe) => {
+                matches!(
+                    self.stream.peek_nth(1).map(|t| &t.kind),
+                    Some(TokenKind::LBrace)
+                )
+            }
+            _ => false,
+        }
     }
 
     /// Synthesise the `__verum_script_main` wrapper that holds every

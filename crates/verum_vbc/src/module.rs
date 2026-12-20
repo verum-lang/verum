@@ -1115,7 +1115,8 @@ impl VbcModule {
                 proto.source_implementation = None;
             }
             let keep_source_decl = ty.is_transparent_wrapper
-                || (ty.kind == TypeKind::Alias && ty.alias_target.is_none());
+                || (ty.kind == TypeKind::Alias && ty.alias_target.is_none())
+                || Self::type_descriptor_has_record_field_projection(ty);
             if !keep_source_decl {
                 ty.source_declaration = None;
             }
@@ -1135,9 +1136,81 @@ impl VbcModule {
         }
         self.theorems.clear();
         self.discharge_receipts.clear();
-        if preserve_fns.is_empty() {
-            self.declaration_type_bindings.clear();
+        self.declaration_type_bindings.clear();
+    }
+
+    fn type_descriptor_has_record_field_projection(descriptor: &TypeDescriptor) -> bool {
+        let mut pending: Vec<&crate::types::TypeRef> = Vec::new();
+        for field in &descriptor.fields {
+            pending.push(&field.type_ref);
+            if let Some(ty) = &field.declaration_type {
+                pending.push(ty);
+            }
         }
+        for parameter in &descriptor.type_params {
+            if let Some(ty) = &parameter.default {
+                pending.push(ty);
+            }
+            pending.extend(parameter.type_bounds.iter());
+        }
+        if let Some(ty) = &descriptor.alias_target {
+            pending.push(ty);
+        }
+        for implementation in &descriptor.protocols {
+            pending.extend(implementation.associated_types.iter().map(|(_, ty)| ty));
+        }
+        for variant in &descriptor.variants {
+            if let Some(ty) = &variant.payload {
+                pending.push(ty);
+            }
+            for field in &variant.fields {
+                pending.push(&field.type_ref);
+                if let Some(ty) = &field.declaration_type {
+                    pending.push(ty);
+                }
+            }
+        }
+        while let Some(ty) = pending.pop() {
+            match ty {
+                crate::types::TypeRef::RecordFieldProjection { .. } => return true,
+                crate::types::TypeRef::Dynamic(object) => pending.extend(object.types()),
+                crate::types::TypeRef::Instantiated { args, .. }
+                | crate::types::TypeRef::Tuple(args) => pending.extend(args.iter()),
+                crate::types::TypeRef::Function {
+                    params,
+                    return_type,
+                    ..
+                }
+                | crate::types::TypeRef::Rank2Function {
+                    params,
+                    return_type,
+                    ..
+                } => {
+                    pending.extend(params.iter());
+                    pending.push(return_type.as_ref());
+                }
+                crate::types::TypeRef::Reference { inner, .. }
+                | crate::types::TypeRef::Slice(inner) => pending.push(inner.as_ref()),
+                crate::types::TypeRef::Array { element, .. } => pending.push(element.as_ref()),
+                crate::types::TypeRef::AssociatedProjection {
+                    base,
+                    qualifier,
+                    args,
+                    ..
+                } => {
+                    pending.push(base.as_ref());
+                    pending.extend(args.iter());
+                    if let Some(application) = qualifier {
+                        pending.extend(application.args.iter());
+                    }
+                }
+                crate::types::TypeRef::Concrete(_)
+                | crate::types::TypeRef::Generic(_)
+                | crate::types::TypeRef::ConstValue(_)
+                | crate::types::TypeRef::ConstSequence(_) => {}
+            }
+        }
+        false
     }
 
     /// Gets a string by ID.

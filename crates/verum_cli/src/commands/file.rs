@@ -269,6 +269,36 @@ pub fn run_with_tier_and_flags(
     run_with_observation(file, args, skip_verify, tier, timings, permission_flags, None)
 }
 
+/// Execute an inline script (`verum -e` or `verum -` stdin) purely in-memory
+/// without writing a temporary file to `$TMPDIR` and without prepending a
+/// synthetic `#!` line (preserving exact 1-based line numbers in diagnostics
+/// and avoiding single-use pollution of `~/.verum/script-cache/`).
+pub fn run_inline_script(
+    label: &str,
+    source: String,
+    args: List<Text>,
+    timings: bool,
+    permission_flags: crate::script::permission_flags::PermissionFlags,
+    runtime_report: Option<crate::runtime_diagnostics::ReportRequest>,
+) -> Result<(), CliError> {
+    let virtual_path = PathBuf::from(format!("<{label}>"));
+    let options = CompilerOptions {
+        input: virtual_path.clone(),
+        script_mode: true,
+        language_features: crate::feature_overrides::scratch_features()?,
+        ..Default::default()
+    };
+    run_script_interpreted(
+        &virtual_path,
+        options,
+        args,
+        timings,
+        permission_flags,
+        runtime_report,
+        Some(source),
+    )
+}
+
 /// Execute the supplied buffer at its logical project path. Only sibling
 /// modules and dependencies are read from the filesystem.
 pub fn run_stdin_at(
@@ -897,7 +927,12 @@ fn run_script_interpreted(
     //    skip registry HTTP / git checkout and lockfile writes completely.
     //    Ephemeral `-e` / stdin temp files bypass the on-disk cache so they
     //    never pollute `~/.verum/script-cache/` with single-use entries.
-    let is_temp_script = is_ephemeral_temp_script(input);
+    let is_temp_script = is_ephemeral_temp_script(input)
+        || (in_memory
+            && input
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with('<') && n.ends_with('>')));
     let cache: Option<ScriptCache> = if is_temp_script {
         None
     } else {

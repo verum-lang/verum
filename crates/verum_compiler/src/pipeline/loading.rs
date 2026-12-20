@@ -536,6 +536,9 @@ impl<'s> CompilationPipeline<'s> {
 
     pub(super) fn load_project_modules(&mut self) -> Result<()> {
         let input_path = self.source_entry_path()?;
+        if Self::is_virtual_inline_path(&input_path) {
+            return Ok(());
+        }
         let immediate_dir = match input_path.parent() {
             Some(dir) if dir.as_os_str().is_empty() => std::env::current_dir()?,
             Some(dir) => dir.to_path_buf(),

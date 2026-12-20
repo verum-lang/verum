@@ -2210,6 +2210,15 @@ impl VbcCodegen {
                             const_id: const_id.0,
                         });
                     }
+                    "sh" => {
+                        // Shell command literal (`sh#"echo ${name}"`): lower
+                        // into `ShellCommand.new(<escaped_text>)` so the
+                        // runtime representation matches `verum_types`
+                        // (`ShellCommand`) with automatic POSIX shell escaping
+                        // on `${expr}` interpolations (`$unsafe{expr}` passes
+                        // through unescaped).
+                        self.compile_sh_tagged_literal(content.as_str(), dest, lit.span)?;
+                    }
                     _ => {
                         // Unknown tag: store content as string, emit warning for unrecognized tags
                         let const_id = self.ctx.add_const_string(content.as_str());
@@ -2239,14 +2248,23 @@ impl VbcCodegen {
                 self.ctx.emit(Instruction::LoadTrue { dst: dest });
             }
 
-            // Composite literals: mat#"[[1, 2], [3, 4]]", vec#"<1, 2, 3>"
-            // Store content as string for runtime parsing
+            // Composite literals: `sh#"..."` lowers to `ShellCommand.new(...)`
+            // with auto-escaped `${expr}` interpolations; other composite
+            // literals store content as string for runtime parsing.
             LiteralKind::Composite(composite_lit) => {
-                let const_id = self.ctx.add_const_string(composite_lit.content.as_str());
-                self.ctx.emit(Instruction::LoadK {
-                    dst: dest,
-                    const_id: const_id.0,
-                });
+                if matches!(composite_lit.tag.as_str(), "sh" | "shell" | "bash") {
+                    self.compile_sh_tagged_literal(
+                        composite_lit.content.as_str(),
+                        dest,
+                        lit.span,
+                    )?;
+                } else {
+                    let const_id = self.ctx.add_const_string(composite_lit.content.as_str());
+                    self.ctx.emit(Instruction::LoadK {
+                        dst: dest,
+                        const_id: const_id.0,
+                    });
+                }
             }
 
             // Context-adaptive literals: #FF5733
@@ -2292,6 +2310,157 @@ impl VbcCodegen {
     /// record name, a generic parameter standing in for one — answers
     /// `None`, and the caller falls through to its usual resolution.
     ///
+    /// Lower a `sh#"..."` tagged literal into `ShellCommand.new(<escaped_text>)`.
+    ///
+    /// - Literal segments load directly as `Text` constants.
+    /// - `${expr}` interpolations evaluate `expr`, convert to `Text`, and apply
+    ///   `Escaper.posix(&text)` when available in scope (shell-injection safe).
+    /// - `$unsafe{expr}` interpolations evaluate `expr` and convert to `Text`
+    ///   without shell escaping.
+    /// - Wraps the resulting command text via `ShellCommand.new(text)` so the
+    ///   runtime value matches `verum_types`'s `ShellCommand` type.
+    fn compile_sh_tagged_literal(
+        &mut self,
+        content: &str,
+        dest: Reg,
+        span: verum_ast::Span,
+    ) -> CodegenResult<()> {
+        let parts = super::split_sh_template_parts(content);
+        let parser = verum_fast_parser::VerumParser::new();
+
+        let escaper_fn = self
+            .ctx
+            .lookup_function("core.shell.escape.Escaper.posix")
+            .or_else(|| self.ctx.lookup_function("Escaper.posix"))
+            .map(|f| f.id);
+
+        let mut acc_reg: Option<Reg> = None;
+        for (kind, payload) in parts {
+            let piece_reg = match kind {
+                0 => {
+                    let reg = self.ctx.alloc_temp();
+                    let const_id = self.ctx.add_const_string(&payload);
+                    self.ctx.emit(Instruction::LoadK {
+                        dst: reg,
+                        const_id: const_id.0,
+                    });
+                    reg
+                }
+                1 | 2 => {
+                    let sub_expr = parser
+                        .parse_expr_str(&payload, span.file_id)
+                        .map_err(|errs| {
+                            CodegenError::with_span(
+                                CodegenErrorKind::InvalidSourceSignature(format!(
+                                    "failed to parse interpolation `{payload}` in sh# literal: {errs:?}"
+                                )),
+                                span,
+                            )
+                        })?;
+                    let start = self.ctx.instructions.len();
+                    let val_reg = self
+                        .compile_expr(&sub_expr)?
+                        .or_internal("sh# interpolation has no value")?;
+                    let input_type = self.declared_expression_result(
+                        &sub_expr,
+                        Some(val_reg),
+                        start,
+                        self.ctx.instructions.len(),
+                    );
+                    let converted =
+                        self.emit_value_to_text(&sub_expr, val_reg, input_type.as_ref())?;
+                    let text_reg = converted.register();
+                    let out_reg = if kind == 1
+                        && let Some(esc_id) = escaper_fn
+                    {
+                        let ref_reg = self.ctx.alloc_temp();
+                        self.ctx.emit(Instruction::Ref {
+                            dst: ref_reg,
+                            src: text_reg,
+                        });
+                        let escaped = self.ctx.alloc_temp();
+                        self.ctx.emit(Instruction::Call {
+                            dst: escaped,
+                            func_id: esc_id.0,
+                            args: crate::instruction::RegRange {
+                                start: ref_reg,
+                                count: 1,
+                            },
+                        });
+                        self.ctx.free_temp(ref_reg);
+                        self.retire_text_conversion(converted);
+                        self.retire_observed_operand(&sub_expr, val_reg, input_type.as_ref());
+                        escaped
+                    } else {
+                        let owned = self.ctx.alloc_temp();
+                        self.ctx.emit(Instruction::Mov {
+                            dst: owned,
+                            src: text_reg,
+                        });
+                        self.retire_text_conversion(converted);
+                        self.retire_observed_operand(&sub_expr, val_reg, input_type.as_ref());
+                        owned
+                    };
+                    out_reg
+                }
+                _ => continue,
+            };
+
+            acc_reg = Some(match acc_reg {
+                None => piece_reg,
+                Some(prev) => {
+                    let joined = self.ctx.alloc_temp();
+                    self.ctx.emit(Instruction::Concat {
+                        dst: joined,
+                        a: prev,
+                        b: piece_reg,
+                    });
+                    self.ctx.free_temp(prev);
+                    self.ctx.free_temp(piece_reg);
+                    joined
+                }
+            });
+        }
+
+        let cmd_text = match acc_reg {
+            Some(r) => r,
+            None => {
+                let r = self.ctx.alloc_temp();
+                let cid = self.ctx.add_const_string("");
+                self.ctx.emit(Instruction::LoadK {
+                    dst: r,
+                    const_id: cid.0,
+                });
+                r
+            }
+        };
+
+        let shell_cmd_new = self
+            .ctx
+            .lookup_function("core.shell.command.ShellCommand.new")
+            .or_else(|| self.ctx.lookup_function("ShellCommand.new"))
+            .map(|f| f.id);
+
+        if let Some(new_id) = shell_cmd_new {
+            self.ctx.emit(Instruction::Call {
+                dst: dest,
+                func_id: new_id.0,
+                args: crate::instruction::RegRange {
+                    start: cmd_text,
+                    count: 1,
+                },
+            });
+            self.ctx.free_temp(cmd_text);
+        } else {
+            self.ctx.emit(Instruction::Mov {
+                dst: dest,
+                src: cmd_text,
+            });
+            self.ctx.free_temp(cmd_text);
+        }
+        Ok(())
+    }
+
     /// Nested function types are counted at the TOP level only:
     /// `fn(fn(Int) -> Int) -> Int` takes one parameter, and the inner
     /// comma-free shape must not be mistaken for a second.
@@ -16350,6 +16519,16 @@ impl VbcCodegen {
                     // Byte strings are [Byte] slices
                     method.name.to_string()
                 }
+                LiteralKind::Tagged { tag, .. }
+                    if matches!(tag.as_str(), "sh" | "shell" | "bash") =>
+                {
+                    format!("ShellCommand.{}", method.name)
+                }
+                LiteralKind::Composite(comp)
+                    if matches!(comp.tag.as_str(), "sh" | "shell" | "bash") =>
+                {
+                    format!("ShellCommand.{}", method.name)
+                }
                 LiteralKind::Tagged { .. }
                 | LiteralKind::Contract(_)
                 | LiteralKind::Composite(_)
@@ -28322,6 +28501,42 @@ impl VbcCodegen {
                 error: error_payload,
             });
             self.ctx.free_temp(error_payload);
+        } else if self
+            .ctx
+            .current_function
+            .as_deref()
+            .is_some_and(|name| name == "__verum_script_main" || name.ends_with(".__verum_script_main"))
+            && self.ctx.function_return_declaration.is_none()
+            && self.ctx.function_return_type_name.is_none()
+        {
+            // Top-level `?` in script mode (`__verum_script_main`): surface the
+            // failure payload directly to stderr and terminate non-zero across
+            // both Tier 0 (interpreter) and Tier 1 (AOT), allowing scripts to
+            // chain heterogeneous `Result`/`Maybe` operations with zero ceremony.
+            if is_maybe_type {
+                let message_id = self.intern_string("unwrapped None value via top-level '?'");
+                self.ctx.emit(Instruction::Panic { message_id });
+            } else {
+                let err_payload = self.ctx.alloc_temp();
+                self.ctx.emit(Instruction::AsVar {
+                    dst: err_payload,
+                    value: inner_reg,
+                    tag: 0,
+                });
+                let err_ty = match declared.as_ref() {
+                    Some(crate::types::TypeRef::Instantiated { base, args })
+                        if *base == crate::types::TypeId::RESULT =>
+                    {
+                        args.get(1).cloned()
+                    }
+                    _ => known_failure.clone(),
+                };
+                let converted = self.emit_value_to_text(inner, err_payload, err_ty.as_ref())?;
+                let msg_reg = converted.register();
+                self.ctx.emit(Instruction::PanicValue { message: msg_reg });
+                self.retire_text_conversion(converted);
+                self.ctx.free_temp(err_payload);
+            }
         } else {
             // Direct return path.  Determine whether inner and outer residual types
             // are layout-compatible (same-type propagation) or require a
@@ -31264,6 +31479,16 @@ impl VbcCodegen {
                     LiteralKind::Bool(_) => Some("Bool".to_string()),
                     LiteralKind::Char(_) | LiteralKind::ByteChar(_) | LiteralKind::ByteString(_) => {
                         Self::literal_type_name(lit, false).map(str::to_owned)
+                    }
+                    LiteralKind::Tagged { tag, .. }
+                        if matches!(tag.as_str(), "sh" | "shell" | "bash") =>
+                    {
+                        Some("ShellCommand".to_string())
+                    }
+                    LiteralKind::Composite(comp)
+                        if matches!(comp.tag.as_str(), "sh" | "shell" | "bash") =>
+                    {
+                        Some("ShellCommand".to_string())
                     }
                     _ => None, // Int literals default to Int (already the default)
                 }

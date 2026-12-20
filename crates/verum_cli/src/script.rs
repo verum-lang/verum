@@ -52,24 +52,38 @@ use std::path::Path;
 const KNOWN_SUBCOMMANDS: &[&str] = &[
     "add",
     "analyze",
+    "arch",
     "audit",
     "bench",
+    "benchmark",
     "build",
     "cache",
+    "cache-closure",
+    "cert-replay",
     "check",
     "clean",
+    "cog",
+    "cog-registry",
+    "completions",
     "config",
+    "cubical",
     "dap",
     "deps",
     "diagnose",
     "doc",
+    "doc-render",
     "doctor",
     "explain",
     "export",
+    "export-proofs",
+    "extract",
     "file",
     "fmt",
+    "foreign-import",
     "help",
     "hooks",
+    "import",
+    "info",
     "init",
     "lex_mask",
     "lint",
@@ -77,23 +91,32 @@ const KNOWN_SUBCOMMANDS: &[&str] = &[
     "lint_cache",
     "lint_engine",
     "lint_human",
+    "llm-tactic",
     "lsp",
     "mod",
     "new",
     "owl2",
     "profile",
+    "proof-repair",
+    "proof-repl",
     "property",
     "publish",
     "remove",
     "repl",
     "run",
     "search",
+    "smt-info",
+    "smt-stats",
     "smt_check",
     "smt_info",
     "smt_stats",
+    "stdlib",
+    "studio",
+    "tactic",
     "test",
     "tree",
     "update",
+    "vbc-version",
     "verify",
     "version",
     "watch",
@@ -115,10 +138,52 @@ const KNOWN_SUBCOMMANDS: &[&str] = &[
 /// trailing script arguments. Users who want `verum`-level flags can still
 /// use the explicit `verum run [flags] hello.vr [-- args]` form.
 pub fn rewrite_argv_for_script_mode(argv: Vec<OsString>) -> Vec<OsString> {
+    rewrite_argv_for_script_mode_with_subcommands(argv, KNOWN_SUBCOMMANDS)
+}
+
+/// Same as [`rewrite_argv_for_script_mode`], but accepts a caller-supplied
+/// subcommand list (e.g. derived dynamically from `Cli::command().get_subcommands()`
+/// so subcommand additions can never drift from script dispatch).
+///
+/// Also supports zero-ceremony top-level scripting shorthands matching
+/// `python -c`, `node -e`, `bun -e`, and stdin `-`:
+/// - `verum -e <code_or_expr> [-- args...]` -> `verum run -e <code_or_expr> [-- args...]`
+/// - `verum --eval <code_or_expr> ...` -> `verum run --eval <code_or_expr> ...`
+/// - `verum - [args...]` -> `verum run - [-- args...]`
+pub fn rewrite_argv_for_script_mode_with_subcommands(
+    argv: Vec<OsString>,
+    subcommands: &[&str],
+) -> Vec<OsString> {
     if argv.len() < 2 {
         return argv;
     }
-    if !looks_like_script_invocation(&argv[1]) {
+    if let Some(first) = argv[1].to_str() {
+        // Top-level inline eval: `verum -e <code_or_expr> ...` / `verum --eval ...`
+        if first == "-e" || first == "--eval" || first.starts_with("--eval=") {
+            let mut rewritten = Vec::with_capacity(argv.len() + 1);
+            let mut iter = argv.into_iter();
+            rewritten.push(iter.next().unwrap()); // argv[0]
+            rewritten.push(OsString::from("run"));
+            rewritten.extend(iter);
+            return rewritten;
+        }
+        // Top-level stdin script: `verum - [args...]`
+        if first == "-" {
+            let mut rewritten = Vec::with_capacity(argv.len() + 2);
+            let mut iter = argv.into_iter();
+            rewritten.push(iter.next().unwrap()); // argv[0]
+            rewritten.push(OsString::from("run"));
+            rewritten.push(iter.next().unwrap()); // "-"
+            let rest: Vec<_> = iter.collect();
+            let has_explicit_separator = rest.first().map(|s| s == "--").unwrap_or(false);
+            if !rest.is_empty() && !has_explicit_separator {
+                rewritten.push(OsString::from("--"));
+            }
+            rewritten.extend(rest);
+            return rewritten;
+        }
+    }
+    if !looks_like_script_invocation_with(&argv[1], subcommands) {
         return argv;
     }
     // Build: [argv[0], "run", argv[1], "--", argv[2..]…]
@@ -168,6 +233,10 @@ pub fn rewrite_argv_for_script_mode(argv: Vec<OsString>) -> Vec<OsString> {
 /// non-UTF-8 string can't match an ASCII subcommand anyway, so we skip
 /// that arm when conversion fails.
 fn looks_like_script_invocation(arg: &OsString) -> bool {
+    looks_like_script_invocation_with(arg, KNOWN_SUBCOMMANDS)
+}
+
+fn looks_like_script_invocation_with(arg: &OsString, subcommands: &[&str]) -> bool {
     // Flag check works on every encoding: `-` is a single ASCII byte and
     // its byte representation is identical in WTF-8 / UTF-16 / Linux raw
     // bytes at the start of an OsString.
@@ -178,7 +247,7 @@ fn looks_like_script_invocation(arg: &OsString) -> bool {
     // Subcommand-name match. Only meaningful when the OsString is valid
     // UTF-8; otherwise it cannot collide with an ASCII subcommand name.
     if let Some(s) = arg.to_str() {
-        if KNOWN_SUBCOMMANDS.binary_search(&s).is_ok() {
+        if subcommands.contains(&s) {
             return false;
         }
     }
@@ -247,6 +316,13 @@ pub fn is_script_invocation(argv: &[OsString]) -> bool {
 /// case; every other shape (subcommands, flags, non-existent files, files
 /// with unrelated extensions) returns `None` to stay out of clap's way.
 pub fn missing_shebang_advisory(argv: &[OsString]) -> Option<String> {
+    missing_shebang_advisory_with_subcommands(argv, KNOWN_SUBCOMMANDS)
+}
+
+pub fn missing_shebang_advisory_with_subcommands(
+    argv: &[OsString],
+    subcommands: &[&str],
+) -> Option<String> {
     if argv.len() < 2 {
         return None;
     }
@@ -255,7 +331,7 @@ pub fn missing_shebang_advisory(argv: &[OsString]) -> Option<String> {
         return None;
     }
     if let Some(s) = arg.to_str() {
-        if KNOWN_SUBCOMMANDS.binary_search(&s).is_ok() {
+        if subcommands.contains(&s) {
             return None;
         }
     }
