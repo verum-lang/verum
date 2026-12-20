@@ -973,7 +973,7 @@ fn os_munmap(ptr: &unsafe Byte, size: Int) -> Result<(), AllocError> {
         return Result.Ok(());
     }
     @cfg(target_os = "windows") {
-        if !VirtualFree(ptr, 0, MEM_RELEASE) {
+        if VirtualFree(ptr, 0, MEM_RELEASE) == 0 {
             return Result.Err(AllocError.MunmapFailed { code: sys.windows.kernel32.GetLastError() as Int });
         }
         return Result.Ok(());
