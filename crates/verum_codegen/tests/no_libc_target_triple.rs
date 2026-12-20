@@ -65,6 +65,63 @@ fn linux_platform_ir_avoids_glibc_errno_location_and_bare_memcpy() {
         linux_module.get_function("__errno_location").is_none(),
         "Linux direct-syscall lowering must not reference glibc __errno_location"
     );
+    for forbidden in [
+        "strlen",
+        "getpid",
+        "syscall",
+        "remainder",
+        "setenv",
+        "unsetenv",
+    ] {
+        assert!(
+            linux_module.get_function(forbidden).is_none(),
+            "T5634: Linux AOT module must not declare libc/Darwin symbol `{forbidden}`"
+        );
+    }
+    let linux_ir = linux_module.print_to_string().to_string();
+    for unused_on_linux in ["fcntl", "getsockopt", "kqueue", "kevent"] {
+        let call_needle = format!("@{unused_on_linux}(");
+        let has_call = linux_ir
+            .lines()
+            .any(|line| !line.starts_with("declare ") && line.contains(&call_needle));
+        assert!(
+            !has_call,
+            "T5634: Linux AOT module must never call `{unused_on_linux}`"
+        );
+    }
+    for linux_direct in [
+        "verum_raw_open3",
+        "verum_socket_set_nonblocking",
+        "verum_socket_set_blocking",
+        "verum_socket_get_error",
+        "verum_io_engine_new",
+        "verum_io_submit",
+        "verum_io_poll",
+        "verum_io_remove",
+        "verum_io_submit_both",
+        "verum_setenv_linux",
+        "verum_unsetenv_linux",
+    ] {
+        let func = linux_module
+            .get_function(linux_direct)
+            .unwrap_or_else(|| panic!("expected Linux helper `{linux_direct}`"));
+        assert!(
+            func.count_basic_blocks() > 0 && func.verify(true),
+            "T5634: `{linux_direct}` must have a valid IR body"
+        );
+    }
+    assert!(
+        linux_module
+            .get_function("memcpy")
+            .is_none_or(|f| f.count_basic_blocks() > 0),
+        "T5634: Linux AOT module must never leave an external libc `memcpy` declaration"
+    );
+    assert!(
+        linux_module
+            .get_function("verum_internal_strlen")
+            .is_some_and(|f| f.count_basic_blocks() > 0),
+        "verum_internal_strlen must carry its internal byte-scan body"
+    );
     assert!(
         linux_module.get_function("objc_msgSend").is_none(),
         "Linux lowering must not declare Darwin objc_msgSend"

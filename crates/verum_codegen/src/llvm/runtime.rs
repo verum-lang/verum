@@ -8605,10 +8605,6 @@ impl<'ctx> RuntimeLowering<'ctx> {
         let i32_type = self.context.i32_type();
         let ptr_type = self.context.ptr_type(AddressSpace::default());
 
-        // Declare libc: getpid() -> i32
-        let ft = i32_type.fn_type(&[], false);
-        let getpid_fn = super::error::get_or_declare_function(module, "getpid", ft);
-
         // verum_sys_getpid() -> i64
         //
 
@@ -8631,6 +8627,8 @@ impl<'ctx> RuntimeLowering<'ctx> {
                     let pid = self.emit_linux_syscall(&builder, module, sys_num, &[])?;
                     builder.build_return(Some(&pid)).or_llvm_err()?;
                 } else {
+                    let ft = i32_type.fn_type(&[], false);
+                    let getpid_fn = super::error::get_or_declare_function(module, "getpid", ft);
                     let pid = builder
                         .build_call(getpid_fn, &[], "pid")
                         .or_llvm_err()?
@@ -8722,6 +8720,8 @@ impl<'ctx> RuntimeLowering<'ctx> {
                     // Fallback to getpid() for unsupported platforms —
                     // matches the interpreter's non-macos non-windows
                     // arm semantics.
+                    let ft = i32_type.fn_type(&[], false);
+                    let getpid_fn = super::error::get_or_declare_function(module, "getpid", ft);
                     let pid = builder
                         .build_call(getpid_fn, &[], "tid")
                         .or_llvm_err()?

@@ -82,30 +82,23 @@ pub enum OutputKind {
 }
 
 impl OutputKind {
-    /// Get the appropriate file extension for this output kind
-    pub fn extension(&self) -> &'static str {
+    /// Get the appropriate file extension for this output kind on `target_triple`
+    /// (falling back to host OS only when no explicit target triple is supplied).
+    pub fn extension_for_target(&self, target_triple: Option<&str>) -> &'static str {
+        let is_windows = target_triple
+            .map(|t| t.contains("windows"))
+            .unwrap_or(cfg!(target_os = "windows"));
+        let is_macos = target_triple
+            .map(|t| t.contains("apple") || t.contains("darwin"))
+            .unwrap_or(cfg!(target_os = "macos"));
         match self {
-            OutputKind::Executable => {
-                #[cfg(target_os = "windows")]
-                {
-                    "exe"
-                }
-                #[cfg(not(target_os = "windows"))]
-                {
-                    ""
-                }
-            }
+            OutputKind::Executable => if is_windows { "exe" } else { "" },
             OutputKind::SharedLibrary => {
-                #[cfg(target_os = "macos")]
-                {
+                if is_macos {
                     "dylib"
-                }
-                #[cfg(target_os = "windows")]
-                {
+                } else if is_windows {
                     "dll"
-                }
-                #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
-                {
+                } else {
                     "so"
                 }
             }
@@ -114,21 +107,27 @@ impl OutputKind {
         }
     }
 
-    /// Get the appropriate library prefix for this output kind
-    pub fn library_prefix(&self) -> &'static str {
+    /// Get the appropriate file extension for this output kind on the host OS.
+    pub fn extension(&self) -> &'static str {
+        self.extension_for_target(None)
+    }
+
+    /// Get the appropriate library prefix for this output kind on `target_triple`.
+    pub fn library_prefix_for_target(&self, target_triple: Option<&str>) -> &'static str {
+        let is_windows = target_triple
+            .map(|t| t.contains("windows"))
+            .unwrap_or(cfg!(target_os = "windows"));
         match self {
             OutputKind::SharedLibrary | OutputKind::StaticLibrary => {
-                #[cfg(target_os = "windows")]
-                {
-                    ""
-                }
-                #[cfg(not(target_os = "windows"))]
-                {
-                    "lib"
-                }
+                if is_windows { "" } else { "lib" }
             }
             _ => "",
         }
+    }
+
+    /// Get the appropriate library prefix for this output kind on the host OS.
+    pub fn library_prefix(&self) -> &'static str {
+        self.library_prefix_for_target(None)
     }
 }
 
@@ -1038,22 +1037,25 @@ impl FinalLinker {
             }
         }
 
+        let is_target_macos = self
+            .config
+            .target_triple
+            .as_deref()
+            .map(|t| t.contains("apple") || t.contains("darwin"))
+            .unwrap_or(cfg!(target_os = "macos"));
+
         // Export symbols (version script or export list)
         if !self.config.exported_symbols.is_empty() {
             let exports_file = self.create_exports_file()?;
-            #[cfg(target_os = "macos")]
-            {
+            if is_target_macos {
                 cmd.arg("-exported_symbols_list").arg(&exports_file);
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
+            } else {
                 cmd.arg(format!("-Wl,--version-script={}", exports_file.display()));
             }
         }
 
         // Platform-specific flags for shared libraries
-        #[cfg(target_os = "macos")]
-        {
+        if is_target_macos {
             cmd.arg("-dynamiclib");
         }
 
@@ -1108,16 +1110,18 @@ impl FinalLinker {
         let exports_path = self.get_temp_path("exports.txt");
         let mut content = String::new();
 
-        #[cfg(target_os = "macos")]
-        {
+        let is_target_macos = self
+            .config
+            .target_triple
+            .as_deref()
+            .map(|t| t.contains("apple") || t.contains("darwin"))
+            .unwrap_or(cfg!(target_os = "macos"));
+        if is_target_macos {
             // macOS uses a simple list format
             for sym in &self.config.exported_symbols {
                 content.push_str(&format!("_{}\n", sym.as_str()));
             }
-        }
-
-        #[cfg(not(target_os = "macos"))]
-        {
+        } else {
             // Linux uses version script format
             content.push_str("{\n  global:\n");
             for sym in &self.config.exported_symbols {

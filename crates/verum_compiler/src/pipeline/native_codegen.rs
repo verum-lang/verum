@@ -109,7 +109,14 @@ impl<'s> CompilationPipeline<'s> {
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("main");
-            profile_dir.join(if cfg!(windows) {
+            let target_is_windows = self
+                .session
+                .options()
+                .target_triple
+                .as_deref()
+                .map(|t| t.contains("windows"))
+                .unwrap_or(cfg!(windows));
+            profile_dir.join(if target_is_windows {
                 format!("{}.exe", exe_name)
             } else {
                 exe_name.to_string()

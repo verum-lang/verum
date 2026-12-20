@@ -1052,25 +1052,47 @@ impl<'ctx> FfiLowering<'ctx> {
         module: &Module<'ctx>,
         target: TargetPlatform,
     ) -> Result<FunctionValue<'ctx>> {
-        // Platform-specific errno functions:
-        // - Linux: __errno_location() -> int*
-        // - macOS: __error() -> int*
-        // - Windows: _errno() -> int*
-        // - FreeBSD/OpenBSD: __error() -> int*
-        let name = match target {
-            TargetPlatform::Windows => "_errno",
-            TargetPlatform::MacOS | TargetPlatform::FreeBSD | TargetPlatform::OpenBSD => "__error",
-            TargetPlatform::Linux | TargetPlatform::Unknown => "__errno_location",
-        };
-
-        if let Some(func) = module.get_function(name) {
-            return Ok(func);
-        }
-
+        // Platform-specific errno access:
+        // - macOS: libSystem `__error() -> int*` (documented OS ABI boundary).
+        // - Linux / FreeBSD / OpenBSD / Windows / Unknown: internal thread-local
+        //   slot (`@__verum_thread_errno` via internal `@__verum_errno_location`)
+        //   so AOT programs never depend on glibc `__errno_location` or UCRT `_errno`.
         let ptr_type = self.context.ptr_type(AddressSpace::default());
         let fn_type = ptr_type.fn_type(&[], false);
+        if target == TargetPlatform::MacOS {
+            if let Some(func) = module.get_function("__error") {
+                return Ok(func);
+            }
+            return Ok(module.add_function("__error", fn_type, None));
+        }
 
-        Ok(module.add_function(name, fn_type, None))
+        if let Some(func) = module.get_function("__verum_errno_location")
+            && func.count_basic_blocks() > 0
+        {
+            return Ok(func);
+        }
+        let i32_type = self.context.i32_type();
+        let slot = module.get_global("__verum_thread_errno").unwrap_or_else(|| {
+            let g = module.add_global(i32_type, None, "__verum_thread_errno");
+            g.set_initializer(&i32_type.const_zero());
+            g.set_linkage(verum_llvm::module::Linkage::Internal);
+            g.set_thread_local(true);
+            g
+        });
+        let func = module
+            .get_function("__verum_errno_location")
+            .unwrap_or_else(|| {
+                let f = module.add_function("__verum_errno_location", fn_type, None);
+                f.set_linkage(verum_llvm::module::Linkage::Internal);
+                f
+            });
+        let entry = self.context.append_basic_block(func, "entry");
+        let builder = self.context.create_builder();
+        builder.position_at_end(entry);
+        builder
+            .build_return(Some(&slot.as_pointer_value()))
+            .or_llvm_err()?;
+        Ok(func)
     }
 }
 
@@ -1083,45 +1105,6 @@ pub enum TargetPlatform {
     FreeBSD,
     OpenBSD,
     Unknown,
-}
-
-impl TargetPlatform {
-    /// Detect current platform at compile time.
-    #[cfg(target_os = "linux")]
-    pub fn current() -> Self {
-        TargetPlatform::Linux
-    }
-
-    #[cfg(target_os = "macos")]
-    pub fn current() -> Self {
-        TargetPlatform::MacOS
-    }
-
-    #[cfg(target_os = "windows")]
-    pub fn current() -> Self {
-        TargetPlatform::Windows
-    }
-
-    #[cfg(target_os = "freebsd")]
-    pub fn current() -> Self {
-        TargetPlatform::FreeBSD
-    }
-
-    #[cfg(target_os = "openbsd")]
-    pub fn current() -> Self {
-        TargetPlatform::OpenBSD
-    }
-
-    #[cfg(not(any(
-        target_os = "linux",
-        target_os = "macos",
-        target_os = "windows",
-        target_os = "freebsd",
-        target_os = "openbsd"
-    )))]
-    pub fn current() -> Self {
-        TargetPlatform::Unknown
-    }
 }
 
 /// Map VBC FFI sub-opcode to LLVM calling convention.

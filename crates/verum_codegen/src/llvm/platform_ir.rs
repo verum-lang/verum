@@ -420,6 +420,8 @@ impl<'ctx> PlatformIR<'ctx> {
         // where the platform decision lives.
         if aot_trace_runtime_enabled() { eprintln!("[platform-ir] emit_getenv_linux"); }
         self.emit_getenv_linux(module)?;
+        self.emit_setenv_linux(module)?;
+        self.emit_unsetenv_linux(module)?;
         if aot_trace_runtime_enabled() { eprintln!("[platform-ir] emit_runtime_init"); }
         self.emit_runtime_init(module)?;
         if aot_trace_runtime_enabled() { eprintln!("[platform-ir] emit_stack_frame_stubs"); }
@@ -1001,13 +1003,6 @@ impl<'ctx> PlatformIR<'ctx> {
         let _i32_type = ctx.i32_type();
         let ptr_type = ctx.ptr_type(AddressSpace::default());
 
-        // verum_raw_open3: call syscall(SYS_open, path, flags, mode) to bypass
-        // VBC FFI's 2-arg open() declaration conflict.
-        // macOS arm64: SYS_open = 5 (0x2000005 with Unix flag)
-        // Linux x86_64: SYS_open = 2
-        let ft = i64_type.fn_type(&[i64_type.into()], true);
-        let syscall_fn = super::error::get_or_declare_function(module, "syscall", ft);
-
         let fn_type = i64_type.fn_type(&[ptr_type.into(), i64_type.into(), i64_type.into()], false);
         let func = self.get_or_declare_fn(module, "verum_raw_open3", fn_type);
         if func.count_basic_blocks() > 0 {
@@ -1031,15 +1026,40 @@ impl<'ctx> PlatformIR<'ctx> {
             .or_internal("missing param 2")?
             .into_int_value();
 
-        // SYS_open: macOS arm64 = 0x2000005, Linux x86_64 = 2.
-        // TARGET-triple dispatch — never host `#[cfg]`.
-        let sys_open_num: u64 = if target_is_darwin(module) {
-            0x2000005
-        } else {
-            2 // Linux x86_64; aarch64 Linux uses SYS_openat (257) but
-            // this code path is x86_64-only — see syscall_fn arity.
-        };
-        let sys_open = i64_type.const_int(sys_open_num, false);
+        // TARGET-triple dispatch — direct SYS_openat inline syscall on Linux
+        // (zero libc `syscall` dependency; works on both x86_64 and aarch64),
+        // libSystem `syscall(SYS_open, ...)` on Darwin.
+        if target_is_linux(module) {
+            let sys_openat: u64 = if target_is_aarch64(module) { 56 } else { 257 };
+            let at_fdcwd = i64_type.const_int((-100i64) as u64, false);
+            let path_i64 = builder
+                .build_ptr_to_int(path, i64_type, "path_i64")
+                .or_llvm_err()?;
+            let raw_fd = self.emit_linux_syscall(
+                &builder,
+                module,
+                sys_openat,
+                &[at_fdcwd, path_i64, flags, mode],
+            )?;
+            let is_err = builder
+                .build_int_compare(
+                    IntPredicate::SLT,
+                    raw_fd,
+                    i64_type.const_zero(),
+                    "open_err",
+                )
+                .or_llvm_err()?;
+            let fd = builder
+                .build_select(is_err, i64_type.const_all_ones(), raw_fd, "fd")
+                .or_llvm_err()?
+                .into_int_value();
+            builder.build_return(Some(&fd)).or_llvm_err()?;
+            return Ok(());
+        }
+
+        let ft = i64_type.fn_type(&[i64_type.into()], true);
+        let syscall_fn = super::error::get_or_declare_function(module, "syscall", ft);
+        let sys_open = i64_type.const_int(0x2000005, false);
 
         let fd_i32 = builder
             .build_call(
@@ -2806,11 +2826,14 @@ impl<'ctx> PlatformIR<'ctx> {
             .build_load(ptr_type, envp_global.as_pointer_value(), "envp")
             .or_llvm_err()?
             .into_pointer_value();
+        let envp_null = builder.build_is_null(envp, "envp_null").or_llvm_err()?;
         let idx_slot = builder.build_alloca(i64_type, "idx").or_llvm_err()?;
         builder
             .build_store(idx_slot, i64_type.const_zero())
             .or_llvm_err()?;
-        builder.build_unconditional_branch(outer_head).or_llvm_err()?;
+        builder
+            .build_conditional_branch(envp_null, not_found, outer_head)
+            .or_llvm_err()?;
 
         // outer_head: entry = envp[idx]; if entry == NULL -> not_found
         builder.position_at_end(outer_head);
@@ -2937,6 +2960,336 @@ impl<'ctx> PlatformIR<'ctx> {
         builder
             .build_return(Some(&ptr_type.const_null()))
             .or_llvm_err()?;
+        Ok(())
+    }
+
+    /// T5634 — `verum_setenv_linux(name: ptr, value: ptr, overwrite: i32) -> i32`,
+    /// no-libc companion to `verum_getenv_linux` operating on `@__verum_envp`.
+    pub fn emit_setenv_linux(&self, module: &Module<'ctx>) -> super::error::Result<()> {
+        let ctx = self.context;
+        let i8_type = ctx.i8_type();
+        let i32_type = ctx.i32_type();
+        let i64_type = ctx.i64_type();
+        let ptr_type = ctx.ptr_type(AddressSpace::default());
+
+        let fn_type = i32_type.fn_type(
+            &[ptr_type.into(), ptr_type.into(), i32_type.into()],
+            false,
+        );
+        let func = super::error::get_or_declare_function(module, "verum_setenv_linux", fn_type);
+        if func.count_basic_blocks() > 0 {
+            return Ok(());
+        }
+        let strlen_fn = self.get_or_declare_fn(
+            module,
+            "verum_internal_strlen",
+            i64_type.fn_type(&[ptr_type.into()], false),
+        );
+        let memcpy_fn = self.get_or_declare_fn(
+            module,
+            "verum_internal_memcpy",
+            ptr_type.fn_type(&[ptr_type.into(), ptr_type.into(), i64_type.into()], false),
+        );
+        let alloc_fn = self.get_or_declare_fn(
+            module,
+            "verum_alloc",
+            ptr_type.fn_type(&[i64_type.into()], false),
+        );
+
+        let builder = ctx.create_builder();
+        let entry = ctx.append_basic_block(func, "entry");
+        let count_head = ctx.append_basic_block(func, "count_head");
+        let count_cmp_init = ctx.append_basic_block(func, "count_cmp_init");
+        let count_cmp = ctx.append_basic_block(func, "count_cmp");
+        let count_cmp_step = ctx.append_basic_block(func, "count_cmp_step");
+        let count_match = ctx.append_basic_block(func, "count_match");
+        let count_next = ctx.append_basic_block(func, "count_next");
+        let build_entry = ctx.append_basic_block(func, "build_entry");
+        let copy_head = ctx.append_basic_block(func, "copy_head");
+        let copy_body = ctx.append_basic_block(func, "copy_body");
+        let finish = ctx.append_basic_block(func, "finish");
+        let skip_ret = ctx.append_basic_block(func, "skip_ret");
+
+        builder.position_at_end(entry);
+        let name = func.get_nth_param(0).or_internal("missing param 0")?.into_pointer_value();
+        let value = func.get_nth_param(1).or_internal("missing param 1")?.into_pointer_value();
+        let overwrite = func.get_nth_param(2).or_internal("missing param 2")?.into_int_value();
+        let Some(envp_global) = module.get_global("__verum_envp") else {
+            builder.build_return(Some(&i32_type.const_zero())).or_llvm_err()?;
+            return Ok(());
+        };
+        let envp = builder
+            .build_load(ptr_type, envp_global.as_pointer_value(), "envp")
+            .or_llvm_err()?
+            .into_pointer_value();
+        let envp_null = builder.build_is_null(envp, "envp_null").or_llvm_err()?;
+        let count_slot = builder.build_alloca(i64_type, "count").or_llvm_err()?;
+        let found_slot = builder.build_alloca(i64_type, "found").or_llvm_err()?;
+        let j_slot = builder.build_alloca(i64_type, "j").or_llvm_err()?;
+        builder.build_store(count_slot, i64_type.const_zero()).or_llvm_err()?;
+        builder.build_store(found_slot, i64_type.const_all_ones()).or_llvm_err()?;
+        builder.build_conditional_branch(envp_null, build_entry, count_head).or_llvm_err()?;
+
+        builder.position_at_end(count_head);
+        let idx = builder.build_load(i64_type, count_slot, "idx").or_llvm_err()?.into_int_value();
+        // SAFETY: envp is NULL-terminated; loop exits when entry_ptr is NULL.
+        let slot = unsafe { builder.build_in_bounds_gep(ptr_type, envp, &[idx], "slot").or_llvm_err()? };
+        let entry_ptr = builder.build_load(ptr_type, slot, "ep").or_llvm_err()?.into_pointer_value();
+        let end_hit = builder.build_is_null(entry_ptr, "end_hit").or_llvm_err()?;
+        builder.build_conditional_branch(end_hit, build_entry, count_cmp_init).or_llvm_err()?;
+
+        builder.position_at_end(count_cmp_init);
+        builder.build_store(j_slot, i64_type.const_zero()).or_llvm_err()?;
+        builder.build_unconditional_branch(count_cmp).or_llvm_err()?;
+
+        builder.position_at_end(count_cmp);
+        let j = builder.build_load(i64_type, j_slot, "jv").or_llvm_err()?.into_int_value();
+        // SAFETY: NUL-terminated C strings; loop stops at first NUL or mismatch.
+        let np = unsafe { builder.build_in_bounds_gep(i8_type, name, &[j], "np").or_llvm_err()? };
+        let ep = unsafe { builder.build_in_bounds_gep(i8_type, entry_ptr, &[j], "epc").or_llvm_err()? };
+        let nc = builder.build_load(i8_type, np, "nc").or_llvm_err()?.into_int_value();
+        let ec = builder.build_load(i8_type, ep, "ec").or_llvm_err()?.into_int_value();
+        let name_done = builder.build_int_compare(IntPredicate::EQ, nc, i8_type.const_zero(), "nd").or_llvm_err()?;
+        let is_eq = builder.build_int_compare(IntPredicate::EQ, ec, i8_type.const_int(b'=' as u64, false), "eq").or_llvm_err()?;
+        let hit = builder.build_and(name_done, is_eq, "hit").or_llvm_err()?;
+        let same = builder.build_int_compare(IntPredicate::EQ, nc, ec, "same").or_llvm_err()?;
+        let not_done = builder.build_not(name_done, "notd").or_llvm_err()?;
+        let keep = builder.build_and(same, not_done, "keep").or_llvm_err()?;
+        builder.build_conditional_branch(hit, count_match, count_cmp_step).or_llvm_err()?;
+
+        builder.position_at_end(count_cmp_step);
+        let j_next = builder.build_int_add(j, i64_type.const_int(1, false), "j1").or_llvm_err()?;
+        builder.build_store(j_slot, j_next).or_llvm_err()?;
+        builder.build_conditional_branch(keep, count_cmp, count_next).or_llvm_err()?;
+
+        builder.position_at_end(count_match);
+        builder.build_store(found_slot, idx).or_llvm_err()?;
+        builder.build_unconditional_branch(count_next).or_llvm_err()?;
+
+        builder.position_at_end(count_next);
+        let idx_next = builder.build_int_add(idx, i64_type.const_int(1, false), "i1").or_llvm_err()?;
+        builder.build_store(count_slot, idx_next).or_llvm_err()?;
+        builder.build_unconditional_branch(count_head).or_llvm_err()?;
+
+        builder.position_at_end(build_entry);
+        let found = builder.build_load(i64_type, found_slot, "found_v").or_llvm_err()?.into_int_value();
+        let already_present = builder.build_int_compare(IntPredicate::SGE, found, i64_type.const_zero(), "present").or_llvm_err()?;
+        let no_overwrite = builder.build_int_compare(IntPredicate::EQ, overwrite, i32_type.const_zero(), "no_ow").or_llvm_err()?;
+        let skip = builder.build_and(already_present, no_overwrite, "skip").or_llvm_err()?;
+        let do_alloc = ctx.append_basic_block(func, "do_alloc");
+        builder.build_conditional_branch(skip, skip_ret, do_alloc).or_llvm_err()?;
+
+        builder.position_at_end(skip_ret);
+        builder.build_return(Some(&i32_type.const_zero())).or_llvm_err()?;
+
+        builder.position_at_end(do_alloc);
+        let nlen = builder.build_call(strlen_fn, &[name.into()], "nlen").or_llvm_err()?
+            .basic_value_or("strlen returns i64")?.into_int_value();
+        let vlen = builder.build_call(strlen_fn, &[value.into()], "vlen").or_llvm_err()?
+            .basic_value_or("strlen returns i64")?.into_int_value();
+        let total = builder.build_int_add(
+            builder.build_int_add(nlen, vlen, "nv").or_llvm_err()?,
+            i64_type.const_int(2, false),
+            "total",
+        ).or_llvm_err()?;
+        let kv = builder.build_call(alloc_fn, &[total.into()], "kv").or_llvm_err()?
+            .basic_value_or("verum_alloc returns ptr")?.into_pointer_value();
+        builder.build_call(memcpy_fn, &[kv.into(), name.into(), nlen.into()], "").or_llvm_err()?;
+        // SAFETY: kv has length nlen + vlen + 2.
+        let eq_pos = unsafe { builder.build_in_bounds_gep(i8_type, kv, &[nlen], "eqp").or_llvm_err()? };
+        builder.build_store(eq_pos, i8_type.const_int(b'=' as u64, false)).or_llvm_err()?;
+        let val_off = builder.build_int_add(nlen, i64_type.const_int(1, false), "voff").or_llvm_err()?;
+        // SAFETY: val_off == nlen + 1 < nlen + vlen + 2.
+        let val_pos = unsafe { builder.build_in_bounds_gep(i8_type, kv, &[val_off], "valp").or_llvm_err()? };
+        builder.build_call(memcpy_fn, &[val_pos.into(), value.into(), vlen.into()], "").or_llvm_err()?;
+        let nul_off = builder.build_int_add(val_off, vlen, "noff").or_llvm_err()?;
+        // SAFETY: nul_off == nlen + vlen + 1 < nlen + vlen + 2.
+        let nul_pos = unsafe { builder.build_in_bounds_gep(i8_type, kv, &[nul_off], "nulp").or_llvm_err()? };
+        builder.build_store(nul_pos, i8_type.const_zero()).or_llvm_err()?;
+
+        let count = builder.build_load(i64_type, count_slot, "cnt").or_llvm_err()?.into_int_value();
+        let extra = builder.build_select(
+            already_present,
+            i64_type.const_int(1, false),
+            i64_type.const_int(2, false),
+            "extra",
+        ).or_llvm_err()?.into_int_value();
+        let new_slots = builder.build_int_add(count, extra, "nslots").or_llvm_err()?;
+        let arr_bytes = builder.build_int_mul(new_slots, i64_type.const_int(8, false), "abytes").or_llvm_err()?;
+        let new_envp = builder.build_call(alloc_fn, &[arr_bytes.into()], "new_envp").or_llvm_err()?
+            .basic_value_or("verum_alloc returns ptr")?.into_pointer_value();
+        let ci_slot = builder.build_alloca(i64_type, "ci").or_llvm_err()?;
+        builder.build_store(ci_slot, i64_type.const_zero()).or_llvm_err()?;
+        builder.build_unconditional_branch(copy_head).or_llvm_err()?;
+
+        builder.position_at_end(copy_head);
+        let ci = builder.build_load(i64_type, ci_slot, "civ").or_llvm_err()?.into_int_value();
+        let more = builder.build_int_compare(IntPredicate::ULT, ci, count, "more").or_llvm_err()?;
+        builder.build_conditional_branch(more, copy_body, finish).or_llvm_err()?;
+
+        builder.position_at_end(copy_body);
+        // SAFETY: ci < count <= new_slots.
+        let src_s = unsafe { builder.build_in_bounds_gep(ptr_type, envp, &[ci], "srcs").or_llvm_err()? };
+        let dst_s = unsafe { builder.build_in_bounds_gep(ptr_type, new_envp, &[ci], "dsts").or_llvm_err()? };
+        let old_p = builder.build_load(ptr_type, src_s, "oldp").or_llvm_err()?.into_pointer_value();
+        let replace_here = builder.build_int_compare(IntPredicate::EQ, ci, found, "reph").or_llvm_err()?;
+        let chosen = builder.build_select(replace_here, kv, old_p, "chosen").or_llvm_err()?;
+        builder.build_store(dst_s, chosen).or_llvm_err()?;
+        let ci_next = builder.build_int_add(ci, i64_type.const_int(1, false), "ci1").or_llvm_err()?;
+        builder.build_store(ci_slot, ci_next).or_llvm_err()?;
+        builder.build_unconditional_branch(copy_head).or_llvm_err()?;
+
+        builder.position_at_end(finish);
+        let append_bb = ctx.append_basic_block(func, "append");
+        let term_bb = ctx.append_basic_block(func, "term");
+        builder.build_conditional_branch(already_present, term_bb, append_bb).or_llvm_err()?;
+
+        builder.position_at_end(append_bb);
+        // SAFETY: when not already_present, new_slots == count + 2 so index `count` is in bounds.
+        let app_s = unsafe { builder.build_in_bounds_gep(ptr_type, new_envp, &[count], "apps").or_llvm_err()? };
+        builder.build_store(app_s, kv).or_llvm_err()?;
+        builder.build_unconditional_branch(term_bb).or_llvm_err()?;
+
+        builder.position_at_end(term_bb);
+        let term_idx = builder.build_int_sub(new_slots, i64_type.const_int(1, false), "tidx").or_llvm_err()?;
+        // SAFETY: term_idx == new_slots - 1 is the trailing NULL terminator slot.
+        let term_s = unsafe { builder.build_in_bounds_gep(ptr_type, new_envp, &[term_idx], "terms").or_llvm_err()? };
+        builder.build_store(term_s, ptr_type.const_null()).or_llvm_err()?;
+        builder.build_store(envp_global.as_pointer_value(), new_envp).or_llvm_err()?;
+        builder.build_return(Some(&i32_type.const_zero())).or_llvm_err()?;
+        Ok(())
+    }
+
+    /// T5634 — `verum_unsetenv_linux(name: ptr) -> i32`,
+    /// no-libc companion to `verum_getenv_linux` operating on `@__verum_envp`.
+    pub fn emit_unsetenv_linux(&self, module: &Module<'ctx>) -> super::error::Result<()> {
+        let ctx = self.context;
+        let i8_type = ctx.i8_type();
+        let i32_type = ctx.i32_type();
+        let i64_type = ctx.i64_type();
+        let ptr_type = ctx.ptr_type(AddressSpace::default());
+
+        let fn_type = i32_type.fn_type(&[ptr_type.into()], false);
+        let func = super::error::get_or_declare_function(module, "verum_unsetenv_linux", fn_type);
+        if func.count_basic_blocks() > 0 {
+            return Ok(());
+        }
+        let alloc_fn = self.get_or_declare_fn(
+            module,
+            "verum_alloc",
+            ptr_type.fn_type(&[i64_type.into()], false),
+        );
+
+        let builder = ctx.create_builder();
+        let entry = ctx.append_basic_block(func, "entry");
+        let count_head = ctx.append_basic_block(func, "count_head");
+        let count_step = ctx.append_basic_block(func, "count_step");
+        let alloc_new = ctx.append_basic_block(func, "alloc_new");
+        let copy_head = ctx.append_basic_block(func, "copy_head");
+        let cmp_init = ctx.append_basic_block(func, "cmp_init");
+        let cmp_head = ctx.append_basic_block(func, "cmp_head");
+        let cmp_step = ctx.append_basic_block(func, "cmp_step");
+        let keep_entry = ctx.append_basic_block(func, "keep_entry");
+        let next_src = ctx.append_basic_block(func, "next_src");
+        let finish = ctx.append_basic_block(func, "finish");
+        let empty_ret = ctx.append_basic_block(func, "empty_ret");
+
+        builder.position_at_end(entry);
+        let name = func.get_nth_param(0).or_internal("missing param 0")?.into_pointer_value();
+        let Some(envp_global) = module.get_global("__verum_envp") else {
+            builder.build_return(Some(&i32_type.const_zero())).or_llvm_err()?;
+            return Ok(());
+        };
+        let envp = builder
+            .build_load(ptr_type, envp_global.as_pointer_value(), "envp")
+            .or_llvm_err()?
+            .into_pointer_value();
+        let envp_null = builder.build_is_null(envp, "envp_null").or_llvm_err()?;
+        let count_slot = builder.build_alloca(i64_type, "cnt").or_llvm_err()?;
+        builder.build_store(count_slot, i64_type.const_zero()).or_llvm_err()?;
+        builder.build_conditional_branch(envp_null, empty_ret, count_head).or_llvm_err()?;
+
+        builder.position_at_end(empty_ret);
+        builder.build_return(Some(&i32_type.const_zero())).or_llvm_err()?;
+
+        builder.position_at_end(count_head);
+        let c = builder.build_load(i64_type, count_slot, "cv").or_llvm_err()?.into_int_value();
+        // SAFETY: envp is NULL-terminated; loop exits on NULL.
+        let cs = unsafe { builder.build_in_bounds_gep(ptr_type, envp, &[c], "cs").or_llvm_err()? };
+        let cp = builder.build_load(ptr_type, cs, "cp").or_llvm_err()?.into_pointer_value();
+        let cend = builder.build_is_null(cp, "cend").or_llvm_err()?;
+        builder.build_conditional_branch(cend, alloc_new, count_step).or_llvm_err()?;
+
+        builder.position_at_end(count_step);
+        let c1 = builder.build_int_add(c, i64_type.const_int(1, false), "c1").or_llvm_err()?;
+        builder.build_store(count_slot, c1).or_llvm_err()?;
+        builder.build_unconditional_branch(count_head).or_llvm_err()?;
+
+        builder.position_at_end(alloc_new);
+        let total_cnt = builder.build_load(i64_type, count_slot, "tcnt").or_llvm_err()?.into_int_value();
+        let slots = builder.build_int_add(total_cnt, i64_type.const_int(1, false), "slots").or_llvm_err()?;
+        let bytes = builder.build_int_mul(slots, i64_type.const_int(8, false), "bytes").or_llvm_err()?;
+        let new_envp = builder.build_call(alloc_fn, &[bytes.into()], "new_envp").or_llvm_err()?
+            .basic_value_or("verum_alloc returns ptr")?.into_pointer_value();
+        let r_slot = builder.build_alloca(i64_type, "ri").or_llvm_err()?;
+        let w_slot = builder.build_alloca(i64_type, "wi").or_llvm_err()?;
+        let j_slot = builder.build_alloca(i64_type, "ji").or_llvm_err()?;
+        builder.build_store(r_slot, i64_type.const_zero()).or_llvm_err()?;
+        builder.build_store(w_slot, i64_type.const_zero()).or_llvm_err()?;
+        builder.build_unconditional_branch(copy_head).or_llvm_err()?;
+
+        builder.position_at_end(copy_head);
+        let ri = builder.build_load(i64_type, r_slot, "riv").or_llvm_err()?.into_int_value();
+        let more = builder.build_int_compare(IntPredicate::ULT, ri, total_cnt, "more").or_llvm_err()?;
+        builder.build_conditional_branch(more, cmp_init, finish).or_llvm_err()?;
+
+        builder.position_at_end(cmp_init);
+        // SAFETY: ri < total_cnt.
+        let es = unsafe { builder.build_in_bounds_gep(ptr_type, envp, &[ri], "es").or_llvm_err()? };
+        let entry_ptr = builder.build_load(ptr_type, es, "eptr").or_llvm_err()?.into_pointer_value();
+        builder.build_store(j_slot, i64_type.const_zero()).or_llvm_err()?;
+        builder.build_unconditional_branch(cmp_head).or_llvm_err()?;
+
+        builder.position_at_end(cmp_head);
+        let j = builder.build_load(i64_type, j_slot, "jv").or_llvm_err()?.into_int_value();
+        // SAFETY: both name and entry_ptr are NUL-terminated.
+        let np = unsafe { builder.build_in_bounds_gep(i8_type, name, &[j], "np").or_llvm_err()? };
+        let ep = unsafe { builder.build_in_bounds_gep(i8_type, entry_ptr, &[j], "ep").or_llvm_err()? };
+        let nc = builder.build_load(i8_type, np, "nc").or_llvm_err()?.into_int_value();
+        let ec = builder.build_load(i8_type, ep, "ec").or_llvm_err()?.into_int_value();
+        let nd = builder.build_int_compare(IntPredicate::EQ, nc, i8_type.const_zero(), "nd").or_llvm_err()?;
+        let eq = builder.build_int_compare(IntPredicate::EQ, ec, i8_type.const_int(b'=' as u64, false), "eq").or_llvm_err()?;
+        let hit = builder.build_and(nd, eq, "hit").or_llvm_err()?;
+        let same = builder.build_int_compare(IntPredicate::EQ, nc, ec, "same").or_llvm_err()?;
+        let keep = builder.build_and(same, builder.build_not(nd, "notd").or_llvm_err()?, "keep").or_llvm_err()?;
+        builder.build_conditional_branch(hit, next_src, cmp_step).or_llvm_err()?;
+
+        builder.position_at_end(cmp_step);
+        let j1 = builder.build_int_add(j, i64_type.const_int(1, false), "j1").or_llvm_err()?;
+        builder.build_store(j_slot, j1).or_llvm_err()?;
+        builder.build_conditional_branch(keep, cmp_head, keep_entry).or_llvm_err()?;
+
+        builder.position_at_end(keep_entry);
+        let wi = builder.build_load(i64_type, w_slot, "wiv").or_llvm_err()?.into_int_value();
+        // SAFETY: wi <= ri < total_cnt < slots.
+        let ws = unsafe { builder.build_in_bounds_gep(ptr_type, new_envp, &[wi], "ws").or_llvm_err()? };
+        builder.build_store(ws, entry_ptr).or_llvm_err()?;
+        let w1 = builder.build_int_add(wi, i64_type.const_int(1, false), "w1").or_llvm_err()?;
+        builder.build_store(w_slot, w1).or_llvm_err()?;
+        builder.build_unconditional_branch(next_src).or_llvm_err()?;
+
+        builder.position_at_end(next_src);
+        let r1 = builder.build_int_add(ri, i64_type.const_int(1, false), "r1").or_llvm_err()?;
+        builder.build_store(r_slot, r1).or_llvm_err()?;
+        builder.build_unconditional_branch(copy_head).or_llvm_err()?;
+
+        builder.position_at_end(finish);
+        let wend = builder.build_load(i64_type, w_slot, "wend").or_llvm_err()?.into_int_value();
+        // SAFETY: wend <= total_cnt < slots.
+        let ts = unsafe { builder.build_in_bounds_gep(ptr_type, new_envp, &[wend], "ts").or_llvm_err()? };
+        builder.build_store(ts, ptr_type.const_null()).or_llvm_err()?;
+        builder.build_store(envp_global.as_pointer_value(), new_envp).or_llvm_err()?;
+        builder.build_return(Some(&i32_type.const_zero())).or_llvm_err()?;
         Ok(())
     }
 
@@ -4833,7 +5186,7 @@ impl<'ctx> PlatformIR<'ctx> {
         );
         let strlen_fn = self.get_or_declare_fn(
             module,
-            "strlen",
+            "verum_internal_strlen",
             i64_type.fn_type(&[ptr_type.into()], false),
         );
         let write_fn = module.get_function("verum_internal_write").or_missing_fn("verum_internal_write")?;
@@ -4914,7 +5267,7 @@ impl<'ctx> PlatformIR<'ctx> {
         );
         let strlen_fn = self.get_or_declare_fn(
             module,
-            "strlen",
+            "verum_internal_strlen",
             i64_type.fn_type(&[ptr_type.into()], false),
         );
         let write_fn = module.get_function("verum_internal_write").or_missing_fn("verum_internal_write")?;
@@ -5024,7 +5377,7 @@ impl<'ctx> PlatformIR<'ctx> {
         );
         let strlen_fn = self.get_or_declare_fn(
             module,
-            "strlen",
+            "verum_internal_strlen",
             i64_type.fn_type(&[ptr_type.into()], false),
         );
         let write_fn = module.get_function("verum_internal_write").or_missing_fn("verum_internal_write")?;
@@ -5800,7 +6153,7 @@ impl<'ctx> PlatformIR<'ctx> {
         );
         let strlen_fn = self.get_or_declare_fn(
             module,
-            "strlen",
+            "verum_internal_strlen",
             i64_type.fn_type(&[ptr_type.into()], false),
         );
         let send_fn = module.get_function("send").or_missing_fn("send")?;
@@ -6478,7 +6831,7 @@ impl<'ctx> PlatformIR<'ctx> {
         );
         let strlen_fn = self.get_or_declare_fn(
             module,
-            "strlen",
+            "verum_internal_strlen",
             i64_type.fn_type(&[ptr_type.into()], false),
         );
         let sendto_fn = module.get_function("sendto").or_missing_fn("sendto")?;
@@ -7023,8 +7376,10 @@ impl<'ctx> PlatformIR<'ctx> {
         Ok(())
     }
     fn ensure_socket_option_syscalls(&self, module: &Module<'ctx>) -> super::error::Result<()> {
-        super::syscall_registry::get_or_declare(module, self.context, "fcntl")?;
-        super::syscall_registry::get_or_declare(module, self.context, "getsockopt")?;
+        if !target_is_linux(module) {
+            super::syscall_registry::get_or_declare(module, self.context, "fcntl")?;
+            super::syscall_registry::get_or_declare(module, self.context, "getsockopt")?;
+        }
         Ok(())
     }
     fn emit_socket_set_nonblocking(&self, module: &Module<'ctx>) -> super::error::Result<()> {
@@ -7053,17 +7408,27 @@ impl<'ctx> PlatformIR<'ctx> {
             .get_first_param()
             .or_internal("missing first param")?
             .into_int_value();
-        let fcntl_fn = module.get_function("fcntl").or_missing_fn("fcntl")?;
-        let flags = self.call_native_i64(
-            &builder,
-            fcntl_fn,
-            &[
-                fd.into(),
-                i64_type.const_int(3, false).into(),
-                i64_type.const_zero().into(),
-            ],
-            "flags",
-        )?;
+        let flags = if target_is_linux(module) {
+            let sys_fcntl: u64 = if target_is_aarch64(module) { 25 } else { 72 };
+            self.emit_linux_syscall(
+                &builder,
+                module,
+                sys_fcntl,
+                &[fd, i64_type.const_int(3, false), i64_type.const_zero()],
+            )?
+        } else {
+            let fcntl_fn = module.get_function("fcntl").or_missing_fn("fcntl")?;
+            self.call_native_i64(
+                &builder,
+                fcntl_fn,
+                &[
+                    fd.into(),
+                    i64_type.const_int(3, false).into(),
+                    i64_type.const_zero().into(),
+                ],
+                "flags",
+            )?
+        };
         let ok = builder
             .build_int_compare(IntPredicate::SGE, flags, i64_type.const_zero(), "ok")
             .or_llvm_err()?;
@@ -7078,12 +7443,30 @@ impl<'ctx> PlatformIR<'ctx> {
         let nf = builder
             .build_or(flags, i64_type.const_int(o_nonblock, false), "nf")
             .or_llvm_err()?;
-        let r = self.call_native_i64(
-            &builder,
-            fcntl_fn,
-            &[fd.into(), i64_type.const_int(4, false).into(), nf.into()],
-            "r",
-        )?;
+        let r = if target_is_linux(module) {
+            let sys_fcntl: u64 = if target_is_aarch64(module) { 25 } else { 72 };
+            let raw = self.emit_linux_syscall(
+                &builder,
+                module,
+                sys_fcntl,
+                &[fd, i64_type.const_int(4, false), nf],
+            )?;
+            let is_err = builder
+                .build_int_compare(IntPredicate::SLT, raw, i64_type.const_zero(), "err")
+                .or_llvm_err()?;
+            builder
+                .build_select(is_err, i64_type.const_all_ones(), raw, "r")
+                .or_llvm_err()?
+                .into_int_value()
+        } else {
+            let fcntl_fn = module.get_function("fcntl").or_missing_fn("fcntl")?;
+            self.call_native_i64(
+                &builder,
+                fcntl_fn,
+                &[fd.into(), i64_type.const_int(4, false).into(), nf.into()],
+                "r",
+            )?
+        };
         builder.build_return(Some(&r)).or_llvm_err()?;
         Ok(())
     }
@@ -7113,17 +7496,27 @@ impl<'ctx> PlatformIR<'ctx> {
             .get_first_param()
             .or_internal("missing first param")?
             .into_int_value();
-        let fcntl_fn = module.get_function("fcntl").or_missing_fn("fcntl")?;
-        let flags = self.call_native_i64(
-            &builder,
-            fcntl_fn,
-            &[
-                fd.into(),
-                i64_type.const_int(3, false).into(),
-                i64_type.const_zero().into(),
-            ],
-            "flags",
-        )?;
+        let flags = if target_is_linux(module) {
+            let sys_fcntl: u64 = if target_is_aarch64(module) { 25 } else { 72 };
+            self.emit_linux_syscall(
+                &builder,
+                module,
+                sys_fcntl,
+                &[fd, i64_type.const_int(3, false), i64_type.const_zero()],
+            )?
+        } else {
+            let fcntl_fn = module.get_function("fcntl").or_missing_fn("fcntl")?;
+            self.call_native_i64(
+                &builder,
+                fcntl_fn,
+                &[
+                    fd.into(),
+                    i64_type.const_int(3, false).into(),
+                    i64_type.const_zero().into(),
+                ],
+                "flags",
+            )?
+        };
         let ok = builder
             .build_int_compare(IntPredicate::SGE, flags, i64_type.const_zero(), "ok")
             .or_llvm_err()?;
@@ -7138,12 +7531,30 @@ impl<'ctx> PlatformIR<'ctx> {
         let nf = builder
             .build_and(flags, i64_type.const_int(!o_nonblock, false), "nf")
             .or_llvm_err()?;
-        let r = self.call_native_i64(
-            &builder,
-            fcntl_fn,
-            &[fd.into(), i64_type.const_int(4, false).into(), nf.into()],
-            "r",
-        )?;
+        let r = if target_is_linux(module) {
+            let sys_fcntl: u64 = if target_is_aarch64(module) { 25 } else { 72 };
+            let raw = self.emit_linux_syscall(
+                &builder,
+                module,
+                sys_fcntl,
+                &[fd, i64_type.const_int(4, false), nf],
+            )?;
+            let is_err = builder
+                .build_int_compare(IntPredicate::SLT, raw, i64_type.const_zero(), "err")
+                .or_llvm_err()?;
+            builder
+                .build_select(is_err, i64_type.const_all_ones(), raw, "r")
+                .or_llvm_err()?
+                .into_int_value()
+        } else {
+            let fcntl_fn = module.get_function("fcntl").or_missing_fn("fcntl")?;
+            self.call_native_i64(
+                &builder,
+                fcntl_fn,
+                &[fd.into(), i64_type.const_int(4, false).into(), nf.into()],
+                "r",
+            )?
+        };
         builder.build_return(Some(&r)).or_llvm_err()?;
         Ok(())
     }
@@ -7257,21 +7668,39 @@ impl<'ctx> PlatformIR<'ctx> {
         builder
             .build_store(la, i32_type.const_int(4, false))
             .or_llvm_err()?;
-        let getsockopt_fn = module
-            .get_function("getsockopt")
-            .or_missing_fn("getsockopt")?;
-        let r = self.call_native_i64(
-            &builder,
-            getsockopt_fn,
-            &[
-                fd.into(),
-                i64_type.const_int(sol, false).into(),
-                i64_type.const_int(soe, false).into(),
-                va.into(),
-                la.into(),
-            ],
-            "r",
-        )?;
+        let r = if target_is_linux(module) {
+            let sys_getsockopt: u64 = if target_is_aarch64(module) { 209 } else { 55 };
+            let va_i64 = builder.build_ptr_to_int(va, i64_type, "va_i64").or_llvm_err()?;
+            let la_i64 = builder.build_ptr_to_int(la, i64_type, "la_i64").or_llvm_err()?;
+            self.emit_linux_syscall(
+                &builder,
+                module,
+                sys_getsockopt,
+                &[
+                    fd,
+                    i64_type.const_int(sol, false),
+                    i64_type.const_int(soe, false),
+                    va_i64,
+                    la_i64,
+                ],
+            )?
+        } else {
+            let getsockopt_fn = module
+                .get_function("getsockopt")
+                .or_missing_fn("getsockopt")?;
+            self.call_native_i64(
+                &builder,
+                getsockopt_fn,
+                &[
+                    fd.into(),
+                    i64_type.const_int(sol, false).into(),
+                    i64_type.const_int(soe, false).into(),
+                    va.into(),
+                    la.into(),
+                ],
+                "r",
+            )?
+        };
         let ok = builder
             .build_int_compare(IntPredicate::SGE, r, i64_type.const_zero(), "ok")
             .or_llvm_err()?;
@@ -10153,14 +10582,16 @@ impl<'ctx> PlatformIR<'ctx> {
     /// hand-declares this replaced were one of the two owners in the
     /// kqueue dual-declaration (the other is the libsystem.vr extern).
     fn ensure_kqueue_declared(&self, module: &Module<'ctx>) -> super::error::Result<()> {
-        for name in ["kqueue", "kevent"] {
-            super::syscall_registry::get_or_declare(module, self.context, name)?;
+        if !target_is_linux(module) {
+            for name in ["kqueue", "kevent"] {
+                super::syscall_registry::get_or_declare(module, self.context, name)?;
+            }
         }
         Ok(())
     }
 
     /// verum_io_engine_new(cap: i64) -> i64
-    /// Call kqueue(), alloc 8 bytes, store fd. Return ptr as i64.
+    /// Call epoll_create1 (Linux direct syscall) or kqueue() (Darwin), alloc 8 bytes, store fd.
     fn emit_io_engine_new(&self, module: &Module<'ctx>) -> super::error::Result<()> {
         let ctx = self.context;
         let i64_type = ctx.i64_type();
@@ -10182,14 +10613,23 @@ impl<'ctx> PlatformIR<'ctx> {
             "verum_alloc",
             ptr_type.fn_type(&[i64_type.into()], false),
         );
-        let kqueue_fn = module.get_function("kqueue").or_missing_fn("kqueue")?;
 
         let builder = ctx.create_builder();
         let entry = ctx.append_basic_block(func, "entry");
         builder.position_at_end(entry);
 
-        // Call kqueue()
-        let kq_fd = self.call_native_i64(&builder, kqueue_fn, &[], "kq")?;
+        let kq_fd = if target_is_linux(module) {
+            let sys_epoll_create1: u64 = if target_is_aarch64(module) { 20 } else { 291 };
+            self.emit_linux_syscall(
+                &builder,
+                module,
+                sys_epoll_create1,
+                &[i64_type.const_int(0x80000, false)], // EPOLL_CLOEXEC
+            )?
+        } else {
+            let kqueue_fn = module.get_function("kqueue").or_missing_fn("kqueue")?;
+            self.call_native_i64(&builder, kqueue_fn, &[], "kq")?
+        };
 
         // Alloc 8 bytes for struct
         let eng_ptr = builder
@@ -10281,6 +10721,76 @@ impl<'ctx> PlatformIR<'ctx> {
             i64_type.fn_type(&[i64_type.into(), i64_type.into(), i64_type.into()], false),
         );
         if func.count_basic_blocks() > 0 {
+            return Ok(());
+        }
+
+        if target_is_linux(module) {
+            let i32_type = ctx.i32_type();
+            let builder = ctx.create_builder();
+            let entry = ctx.append_basic_block(func, "entry");
+            let try_mod = ctx.append_basic_block(func, "try_mod");
+            let done = ctx.append_basic_block(func, "done");
+            builder.position_at_end(entry);
+            let engine = func.get_nth_param(0).or_internal("missing param 0")?.into_int_value();
+            let fd = func.get_nth_param(1).or_internal("missing param 1")?.into_int_value();
+            let events = func.get_nth_param(2).or_internal("missing param 2")?.into_int_value();
+            let eng_ptr = builder.build_int_to_ptr(engine, ptr_type, "eng_ptr").or_llvm_err()?;
+            let ep_fd = builder.build_load(i64_type, eng_ptr, "ep_fd").or_llvm_err()?.into_int_value();
+            let is_write = builder.build_int_compare(
+                IntPredicate::NE,
+                builder.build_and(events, i64_type.const_int(2, false), "iw").or_llvm_err()?,
+                i64_type.const_zero(),
+                "wf",
+            ).or_llvm_err()?;
+            let ev_mask = builder.build_select(
+                is_write,
+                i32_type.const_int(4, false), // EPOLLOUT
+                i32_type.const_int(1, false), // EPOLLIN
+                "ev_mask",
+            ).or_llvm_err()?.into_int_value();
+            let ev = builder.build_alloca(i8_type.array_type(16), "ev").or_llvm_err()?;
+            builder.build_memset(ev, 1, i8_type.const_zero(), i64_type.const_int(16, false)).or_llvm_err()?;
+            builder.build_store(ev, ev_mask).or_llvm_err()?;
+            let data_off: u64 = if target_is_aarch64(module) { 8 } else { 4 };
+            // SAFETY: struct epoll_event data field is at offset 4 on x86_64 (packed) and 8 on aarch64.
+            let data_p = unsafe { builder.build_gep(i8_type, ev, &[i64_type.const_int(data_off, false)], "dp").or_llvm_err()? };
+            builder.build_store(data_p, fd).or_llvm_err()?;
+            let ev_i64 = builder.build_ptr_to_int(ev, i64_type, "ev_i64").or_llvm_err()?;
+            let sys_epoll_ctl: u64 = if target_is_aarch64(module) { 21 } else { 233 };
+            let r_add = self.emit_linux_syscall(
+                &builder,
+                module,
+                sys_epoll_ctl,
+                &[ep_fd, i64_type.const_int(1, false), fd, ev_i64], // EPOLL_CTL_ADD = 1
+            )?;
+            let is_eexist = builder.build_int_compare(
+                IntPredicate::EQ,
+                r_add,
+                i64_type.const_int((-17i64) as u64, false),
+                "is_eexist",
+            ).or_llvm_err()?;
+            builder.build_conditional_branch(is_eexist, try_mod, done).or_llvm_err()?;
+
+            builder.position_at_end(try_mod);
+            let r_mod = self.emit_linux_syscall(
+                &builder,
+                module,
+                sys_epoll_ctl,
+                &[ep_fd, i64_type.const_int(3, false), fd, ev_i64], // EPOLL_CTL_MOD = 3
+            )?;
+            builder.build_unconditional_branch(done).or_llvm_err()?;
+
+            builder.position_at_end(done);
+            let phi = builder.build_phi(i64_type, "r_raw").or_llvm_err()?;
+            phi.add_incoming(&[(&r_add, entry), (&r_mod, try_mod)]);
+            let ok = builder.build_int_compare(
+                IntPredicate::SGE,
+                phi.as_basic_value().into_int_value(),
+                i64_type.const_zero(),
+                "ok",
+            ).or_llvm_err()?;
+            let res = builder.build_select(ok, i64_type.const_zero(), i64_type.const_all_ones(), "res").or_llvm_err()?;
+            builder.build_return(Some(&res)).or_llvm_err()?;
             return Ok(());
         }
 
@@ -10471,6 +10981,36 @@ impl<'ctx> PlatformIR<'ctx> {
             return Ok(());
         }
 
+        if target_is_linux(module) {
+            let builder = ctx.create_builder();
+            let entry = ctx.append_basic_block(func, "entry");
+            builder.position_at_end(entry);
+            let engine = func.get_nth_param(0).or_internal("missing param 0")?.into_int_value();
+            let results = func.get_nth_param(1).or_internal("missing param 1")?.into_int_value();
+            let max = func.get_nth_param(2).or_internal("missing param 2")?.into_int_value();
+            let timeout_ns = func.get_nth_param(3).or_internal("missing param 3")?.into_int_value();
+            let eng_ptr = builder.build_int_to_ptr(engine, ptr_type, "eng_ptr").or_llvm_err()?;
+            let ep_fd = builder.build_load(i64_type, eng_ptr, "ep_fd").or_llvm_err()?.into_int_value();
+            let neg = builder.build_int_compare(IntPredicate::SLT, timeout_ns, i64_type.const_zero(), "neg").or_llvm_err()?;
+            let zero = builder.build_int_compare(IntPredicate::EQ, timeout_ns, i64_type.const_zero(), "zero").or_llvm_err()?;
+            let ms_raw = builder.build_int_signed_div(timeout_ns, i64_type.const_int(1_000_000, false), "ms").or_llvm_err()?;
+            let ms_zero = builder.build_int_compare(IntPredicate::EQ, ms_raw, i64_type.const_zero(), "msz").or_llvm_err()?;
+            let ms_pos = builder.build_select(ms_zero, i64_type.const_int(1, false), ms_raw, "msp").or_llvm_err()?.into_int_value();
+            let ms_nonneg = builder.build_select(zero, i64_type.const_zero(), ms_pos, "msnn").or_llvm_err()?.into_int_value();
+            let timeout_ms = builder.build_select(neg, i64_type.const_all_ones(), ms_nonneg, "tms").or_llvm_err()?.into_int_value();
+            let sys_epoll_pwait: u64 = if target_is_aarch64(module) { 22 } else { 281 };
+            let ret = self.emit_linux_syscall(
+                &builder,
+                module,
+                sys_epoll_pwait,
+                &[ep_fd, results, max, timeout_ms, i64_type.const_zero(), i64_type.const_int(8, false)],
+            )?;
+            let is_err = builder.build_int_compare(IntPredicate::SLT, ret, i64_type.const_zero(), "err").or_llvm_err()?;
+            let res = builder.build_select(is_err, i64_type.const_all_ones(), ret, "res").or_llvm_err()?;
+            builder.build_return(Some(&res)).or_llvm_err()?;
+            return Ok(());
+        }
+
         let kevent_fn = module.get_function("kevent").or_missing_fn("kevent")?;
 
         let builder = ctx.create_builder();
@@ -10597,6 +11137,27 @@ impl<'ctx> PlatformIR<'ctx> {
             i64_type.fn_type(&[i64_type.into(), i64_type.into()], false),
         );
         if func.count_basic_blocks() > 0 {
+            return Ok(());
+        }
+
+        if target_is_linux(module) {
+            let builder = ctx.create_builder();
+            let entry = ctx.append_basic_block(func, "entry");
+            builder.position_at_end(entry);
+            let engine = func.get_nth_param(0).or_internal("missing param 0")?.into_int_value();
+            let fd = func.get_nth_param(1).or_internal("missing param 1")?.into_int_value();
+            let eng_ptr = builder.build_int_to_ptr(engine, ptr_type, "eng_ptr").or_llvm_err()?;
+            let ep_fd = builder.build_load(i64_type, eng_ptr, "ep_fd").or_llvm_err()?.into_int_value();
+            let sys_epoll_ctl: u64 = if target_is_aarch64(module) { 21 } else { 233 };
+            let ret = self.emit_linux_syscall(
+                &builder,
+                module,
+                sys_epoll_ctl,
+                &[ep_fd, i64_type.const_int(2, false), fd, i64_type.const_zero()], // EPOLL_CTL_DEL = 2
+            )?;
+            let ok = builder.build_int_compare(IntPredicate::SGE, ret, i64_type.const_zero(), "ok").or_llvm_err()?;
+            let res = builder.build_select(ok, i64_type.const_zero(), i64_type.const_all_ones(), "res").or_llvm_err()?;
+            builder.build_return(Some(&res)).or_llvm_err()?;
             return Ok(());
         }
 
@@ -10833,6 +11394,63 @@ impl<'ctx> PlatformIR<'ctx> {
             i64_type.fn_type(&[i64_type.into(), i64_type.into(), i64_type.into()], false),
         );
         if func.count_basic_blocks() > 0 {
+            return Ok(());
+        }
+
+        if target_is_linux(module) {
+            let i32_type = ctx.i32_type();
+            let builder = ctx.create_builder();
+            let entry = ctx.append_basic_block(func, "entry");
+            let try_mod = ctx.append_basic_block(func, "try_mod");
+            let done = ctx.append_basic_block(func, "done");
+            builder.position_at_end(entry);
+            let engine = func.get_nth_param(0).or_internal("missing param 0")?.into_int_value();
+            let fd = func.get_nth_param(1).or_internal("missing param 1")?.into_int_value();
+            let eng_ptr = builder.build_int_to_ptr(engine, ptr_type, "eng_ptr").or_llvm_err()?;
+            let ep_fd = builder.build_load(i64_type, eng_ptr, "ep_fd").or_llvm_err()?.into_int_value();
+            let ev = builder.build_alloca(i8_type.array_type(16), "ev").or_llvm_err()?;
+            builder.build_memset(ev, 1, i8_type.const_zero(), i64_type.const_int(16, false)).or_llvm_err()?;
+            builder.build_store(ev, i32_type.const_int(5, false)).or_llvm_err()?; // EPOLLIN | EPOLLOUT
+            let data_off: u64 = if target_is_aarch64(module) { 8 } else { 4 };
+            // SAFETY: struct epoll_event data field is at offset 4 on x86_64 (packed) and 8 on aarch64.
+            let data_p = unsafe { builder.build_gep(i8_type, ev, &[i64_type.const_int(data_off, false)], "dp").or_llvm_err()? };
+            builder.build_store(data_p, fd).or_llvm_err()?;
+            let ev_i64 = builder.build_ptr_to_int(ev, i64_type, "ev_i64").or_llvm_err()?;
+            let sys_epoll_ctl: u64 = if target_is_aarch64(module) { 21 } else { 233 };
+            let r_add = self.emit_linux_syscall(
+                &builder,
+                module,
+                sys_epoll_ctl,
+                &[ep_fd, i64_type.const_int(1, false), fd, ev_i64],
+            )?;
+            let is_eexist = builder.build_int_compare(
+                IntPredicate::EQ,
+                r_add,
+                i64_type.const_int((-17i64) as u64, false),
+                "is_eexist",
+            ).or_llvm_err()?;
+            builder.build_conditional_branch(is_eexist, try_mod, done).or_llvm_err()?;
+
+            builder.position_at_end(try_mod);
+            let r_mod = self.emit_linux_syscall(
+                &builder,
+                module,
+                sys_epoll_ctl,
+                &[ep_fd, i64_type.const_int(3, false), fd, ev_i64],
+            )?;
+            builder.build_unconditional_branch(done).or_llvm_err()?;
+
+            builder.position_at_end(done);
+            let phi = builder.build_phi(i64_type, "r_raw").or_llvm_err()?;
+            phi.add_incoming(&[(&r_add, entry), (&r_mod, try_mod)]);
+            let ok = builder.build_int_compare(
+                IntPredicate::SGE,
+                phi.as_basic_value().into_int_value(),
+                i64_type.const_zero(),
+                "ok",
+            ).or_llvm_err()?;
+            let res = builder.build_select(ok, i64_type.const_zero(), i64_type.const_all_ones(), "res").or_llvm_err()?;
+            builder.build_return(Some(&res)).or_llvm_err()?;
             return Ok(());
         }
 
@@ -18476,7 +19094,7 @@ impl<'ctx> PlatformIR<'ctx> {
         };
         let strlen_fn = self.get_or_declare_fn(
             module,
-            "strlen",
+            "verum_internal_strlen",
             i64_type.fn_type(&[ptr_type.into()], false),
         );
 

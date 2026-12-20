@@ -22965,26 +22965,8 @@ fn lower_arith_extended<'ctx>(
             Ok(())
         }
         Some(ArithSubOpcode::Remainder) => {
-            // IEEE remainder(a, b) via C library function
-            if operands.len() < 3 {
-                return Ok(());
-            }
-            let dst = op_reg(operands, 0);
-            let a = as_f64(ctx, ctx.get_register(op_reg(operands, 1))?, "remainder_a")?;
-            let b = as_f64(ctx, ctx.get_register(op_reg(operands, 2))?, "remainder_b")?;
-            let f64_ty = ctx.types().f64_type();
-            let fn_type = f64_ty.fn_type(&[f64_ty.into(), f64_ty.into()], false);
-            let module = ctx.get_module();
-            let func = module
-                .get_function("remainder")
-                .unwrap_or_else(|| module.add_function("remainder", fn_type, None));
-            let result = ctx
-                .builder()
-                .build_call(func, &[a.into(), b.into()], "remainder")
-                .or_llvm_err()?
-                    .basic_value_or("remainder: expected return value")?;
-            ctx.set_register(dst, result);
-            Ok(())
+            // IEEE-754 remainder(a, b) = a - roundeven(a / b) * b via LLVM intrinsic (zero libm).
+            lower_remainder_f64(ctx, operands)
         }
         Some(ArithSubOpcode::Fdim) => {
             // fdim(a, b) = max(a - b, 0.0)
@@ -26831,10 +26813,10 @@ fn lower_cbgr_extended<'ctx>(
                 .build_select(old_lt, old_size, new_size, "re_copy_len")
                 .or_llvm_err()?
                 .into_int_value();
-            let memcpy_fn = module.get_function("memcpy").unwrap_or_else(|| {
+            let memcpy_fn = module.get_function("verum_internal_memcpy").unwrap_or_else(|| {
                 let fn_ty = ptr_ty
                     .fn_type(&[ptr_ty.into(), ptr_ty.into(), i64_ty.into()], false);
-                module.add_function("memcpy", fn_ty, None)
+                module.add_function("verum_internal_memcpy", fn_ty, None)
             });
             builder
                 .build_call(
@@ -33185,8 +33167,13 @@ fn lower_sys_extended<'ctx>(
             let i32_ty = ctx.types().i32_type();
             let setenv_ty = i32_ty.fn_type(&[i8p.into(), i8p.into(), i32_ty.into()], false);
             environment::darwin_lock(ctx, true)?;
+            let setenv_name = if super::target_triple::target_is_linux(&module) {
+                "verum_setenv_linux"
+            } else {
+                "setenv"
+            };
             let setenv_fn =
-                super::error::get_or_declare_function(&module, "setenv", setenv_ty);
+                super::error::get_or_declare_function(&module, setenv_name, setenv_ty);
             ctx.builder()
                 .build_call(
                     setenv_fn,
@@ -33210,8 +33197,13 @@ fn lower_sys_extended<'ctx>(
             let i32_ty = ctx.types().i32_type();
             let unsetenv_ty = i32_ty.fn_type(&[i8p.into()], false);
             environment::darwin_lock(ctx, true)?;
+            let unsetenv_name = if super::target_triple::target_is_linux(&module) {
+                "verum_unsetenv_linux"
+            } else {
+                "unsetenv"
+            };
             let unsetenv_fn =
-                super::error::get_or_declare_function(&module, "unsetenv", unsetenv_ty);
+                super::error::get_or_declare_function(&module, unsetenv_name, unsetenv_ty);
             ctx.builder()
                 .build_call(unsetenv_fn, &[name_c.into()], "")
                 .or_llvm_err()?;
