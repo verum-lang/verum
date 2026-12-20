@@ -232,17 +232,20 @@ impl ArrayStorage {
             let Some(producer) = selected(*func_id, args.count) else {
                 continue;
             };
-            // A List header permits a checked GetE and a slot-strided RefSlice
-            // (`layout.stride == 0`), where elements live in 8-byte slots.
-            // It cannot stand in for contiguous packed bytes (`layout.stride != 0`).
+            // A List header permits a checked GetE and — when the body is not
+            // combining closed GetE reads across control flow (`!reads`) — a
+            // slot-strided RefSlice (`layout.stride == 0`), where elements live
+            // in 8-byte slots. It cannot stand in for contiguous packed bytes
+            // (`layout.stride != 0`).
             if producer.fact == ArrayResultFact::List && !read {
-                let slot_slice = matches!(
-                    &body[pc],
-                    I::CbgrExtended { sub_op, operands }
-                        if *sub_op == CbgrSubOpcode::RefSlice.to_byte()
-                            && verum_vbc::encoding::SliceProjectionLayout::decode(operands, &mut 0)
-                                .is_ok_and(|(_, layout)| layout.stride == 0)
-                );
+                let slot_slice = !reads
+                    && matches!(
+                        &body[pc],
+                        I::CbgrExtended { sub_op, operands }
+                            if *sub_op == CbgrSubOpcode::RefSlice.to_byte()
+                                && verum_vbc::encoding::SliceProjectionLayout::decode(operands, &mut 0)
+                                    .is_ok_and(|(_, layout)| layout.stride == 0)
+                    );
                 if !slot_slice {
                     continue;
                 }
