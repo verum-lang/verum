@@ -554,3 +554,85 @@ fn opaque_future_poll_has_no_native_pending_stub() {
         );
     }
 }
+
+#[test]
+fn t5672_mounted_unused_or_inlined_intrinsic_is_not_forced_reachable_but_captured_or_called_still_refuses() {
+    // Positive: mounting a bodyless inlined intrinsic without calling or taking
+    // it as a function value must not force UnsupportedIntrinsic via mount_aliases.
+    for module in routes(
+        r#"
+            module provider {
+                @intrinsic("atomic_load_u32")
+                public fn atomic_load_u32(ptr: *const UInt32, ordering: UInt8) -> UInt32;
+            }
+            mount provider.atomic_load_u32;
+            fn main() -> Int { 73 }
+        "#,
+    ) {
+        let context = Context::create();
+        let mut lower = VbcToLlvmLowering::new(
+            &context,
+            LoweringConfig::debug("t5672-unused-mounted").with_debug_info(false),
+        );
+        lower
+            .lower_module(&module)
+            .expect("unused mounted bodyless intrinsic must not be forced reachable");
+        lower.module().verify().expect("valid LLVM IR");
+    }
+
+    // Negative 1: taking the same mounted bodyless intrinsic as a first-class
+    // function value MUST still mark it reachable and refuse with UnsupportedIntrinsic.
+    for module in routes(
+        r#"
+            module provider {
+                @intrinsic("atomic_load_u32")
+                public fn atomic_load_u32(ptr: *const UInt32, ordering: UInt8) -> UInt32;
+            }
+            mount provider.atomic_load_u32;
+            fn main() -> Int {
+                let f = atomic_load_u32;
+                let _ = f;
+                73
+            }
+        "#,
+    ) {
+        let context = Context::create();
+        let mut lower = VbcToLlvmLowering::new(
+            &context,
+            LoweringConfig::debug("t5672-captured-mounted").with_debug_info(false),
+        );
+        let err = lower
+            .lower_module(&module)
+            .expect_err("captured mounted bodyless intrinsic must still be refused");
+        assert!(
+            err.to_string().contains("atomic_load_u32"),
+            "expected UnsupportedIntrinsic for atomic_load_u32, got: {err}"
+        );
+    }
+
+    // Negative 2: directly calling a mounted unsupported runtime intrinsic
+    // MUST still be refused with UnsupportedIntrinsic.
+    for module in routes(
+        r#"
+            module provider {
+                @intrinsic("missing_native_operation")
+                public fn bad() -> Int;
+            }
+            mount provider.bad;
+            fn main() -> Int { bad() }
+        "#,
+    ) {
+        let context = Context::create();
+        let mut lower = VbcToLlvmLowering::new(
+            &context,
+            LoweringConfig::debug("t5672-called-unsupported").with_debug_info(false),
+        );
+        let err = lower
+            .lower_module(&module)
+            .expect_err("called mounted unsupported intrinsic must still be refused");
+        assert!(
+            err.to_string().contains("missing_native_operation"),
+            "expected UnsupportedIntrinsic for missing_native_operation, got: {err}"
+        );
+    }
+}

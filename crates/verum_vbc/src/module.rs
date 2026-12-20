@@ -1864,7 +1864,14 @@ impl VbcModule {
             *target = Self::merge_mount_target(*target, self.local_mount_target(hint, key));
         }
         roots.into_values().filter_map(|target| match target {
-            ExternalTarget::Defined(slot) => Some(self.functions[slot as usize].id),
+            ExternalTarget::Defined(slot) => {
+                let function = &self.functions[slot as usize];
+                // Bodyless @intrinsic declarations are lowered only when
+                // actually called or taken as a value; mounting an inlined
+                // intrinsic must not force it into reachability as an implicit
+                // root (T5672).
+                (!function.requires_intrinsic_implementation()).then_some(function.id)
+            }
             _ => None,
         })
     }
