@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import re
 import sys
+import tempfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
@@ -152,31 +153,105 @@ def collect_target_files(repo: Path) -> list[Path]:
     return targets
 
 
+def scan_repo(repo: Path) -> tuple[int, list[tuple[str, int, str]]]:
+    """Scan all user-facing target files under `repo`, returning `(scanned_count, findings)`."""
+    targets = collect_target_files(repo)
+    all_findings: list[tuple[str, int, str]] = []
+    for path in targets:
+        rel = path.relative_to(repo).as_posix()
+        text = path.read_text(encoding="utf-8", errors="replace")
+        all_findings.extend(scan_text(rel, text))
+    return len(targets), all_findings
+
+
+def run_check(repo: Path, *, quiet: bool = False) -> int:
+    scanned, all_findings = scan_repo(repo)
+    if scanned == 0:
+        if not quiet:
+            print(
+                f"FAIL: check_no_solver_leaks scanned {scanned} source(s) under {repo}; refusing empty scan",
+                file=sys.stderr,
+            )
+        return 1
+    if all_findings:
+        if not quiet:
+            print(
+                f"FAIL: {len(all_findings)} solver-vendor leak(s) across {scanned} inspected source(s):",
+                file=sys.stderr,
+            )
+            for rel, line_no, excerpt in all_findings:
+                print(f"  {rel}:{line_no}: {excerpt}", file=sys.stderr)
+        return 1
+    if not quiet:
+        print(
+            f"check_no_solver_leaks: OK ({len(all_findings)} leaks across {scanned} inspected source(s))"
+        )
+    return 0
+
+
 def self_test() -> int:
+    checks = 0
     # Positive controls: solver leaks MUST be caught.
     assert scan_text("crates/verum_diagnostics/src/explanations.rs", 'let s = "verified by Z3";'), \
         "must catch Z3 in diagnostic explanations"
+    checks += 1
     assert scan_text("crates/verum_workbench/ui/src/main.ts", 'const label = "CVC5 timeout";'), \
         "must catch CVC5 in Studio UI"
+    checks += 1
     assert scan_text("crates/verum_lsp/src/hover.rs", 'let h = "dispatches to Z3 or CVC5";'), \
         "must catch Z3/CVC5 in LSP hover"
+    checks += 1
     assert scan_text("crates/verum_cli/src/main.rs", '/// Run Z3 on this goal\n#[clap(long)]'), \
         "must catch Z3 in CLI clap docs"
+    checks += 1
     assert scan_text("grammar/verum.ebnf", "(* formal — portfolio (Z3 + CVC5) *)"), \
         "must catch Z3/CVC5 in grammar"
+    checks += 1
     assert scan_text("core/math/tactics.vr", "// Sent to Z3 for discharge"), \
         "must catch Z3 in core/ docs"
+    checks += 1
 
     # Negative controls: clean text, bit ops, and explicit math allowlist MUST pass.
     assert not scan_text("core/base/primitives.vr", "fn clz32(x: UInt32) -> UInt32 { ctz32(x) }"), \
         "clz32/ctz32 must not false-positive"
+    checks += 1
     assert not scan_text("core/math/examples.vr", "public type Z3 is { value: Int };"), \
         "cyclic group Z3 in core/math/examples.vr must be allowlisted"
+    checks += 1
     assert not scan_text("core/random/deterministic.vr", "let z3 = splitmix64(z1 ^ z2);"), \
         "local hash state z3 in core/random/deterministic.vr must be allowlisted"
+    checks += 1
     assert not scan_text("crates/verum_workbench/ui/src/main.ts", 'const label = "Automated Verification Engine";'), \
         "solver-agnostic label must pass"
-    print("check_no_solver_leaks: self-test OK")
+    checks += 1
+
+    # End-to-end directory scan controls: empty root, leaking root, and clean root.
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        empty_root = root / "empty"
+        empty_root.mkdir()
+        assert run_check(empty_root, quiet=True) == 1, "empty scan must fail closed"
+        checks += 1
+
+        leak_root = root / "leak"
+        ui_dir = leak_root / "crates" / "verum_workbench" / "ui" / "src"
+        ui_dir.mkdir(parents=True)
+        (ui_dir / "panel.ts").write_text('export const msg = "Z3 backend failed";\n', encoding="utf-8")
+        scanned, findings = scan_repo(leak_root)
+        assert scanned == 1 and len(findings) == 1, f"expected 1 finding in 1 file, got {scanned}/{findings}"
+        assert run_check(leak_root, quiet=True) == 1, "leaking repo must fail"
+        checks += 1
+
+        clean_root = root / "clean"
+        clean_ui = clean_root / "crates" / "verum_workbench" / "ui" / "src"
+        clean_ui.mkdir(parents=True)
+        (clean_ui / "panel.ts").write_text('export const msg = "Formal verifier ready";\n', encoding="utf-8")
+        scanned, findings = scan_repo(clean_root)
+        assert scanned == 1 and len(findings) == 0, f"expected 0 findings in 1 file, got {scanned}/{findings}"
+        assert run_check(clean_root, quiet=True) == 0, "clean repo must pass"
+        checks += 1
+
+    print(f"check_no_solver_leaks: self-test OK ({checks} checks passed)")
     return 0
 
 
@@ -189,20 +264,7 @@ def main() -> int:
     if args.self_test:
         return self_test()
 
-    all_findings: list[tuple[str, int, str]] = []
-    for path in collect_target_files(REPO):
-        rel = path.relative_to(REPO).as_posix()
-        text = path.read_text(encoding="utf-8", errors="replace")
-        all_findings.extend(scan_text(rel, text))
-
-    if all_findings:
-        print(f"FAIL: {len(all_findings)} solver-vendor leak(s) in user-facing surfaces:", file=sys.stderr)
-        for rel, line_no, excerpt in all_findings:
-            print(f"  {rel}:{line_no}: {excerpt}", file=sys.stderr)
-        return 1
-
-    print("check_no_solver_leaks: OK (0 user-facing Z3/CVC5 leaks)")
-    return 0
+    return run_check(REPO)
 
 
 if __name__ == "__main__":
