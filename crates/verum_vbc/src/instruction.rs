@@ -2144,7 +2144,7 @@ impl GpuSubOpcode {
 // Tensor Extended Sub-Opcodes
 // ============================================================================
 
-/// Tensor extended sub-opcodes for use with `TensorExtended` (0xFF) prefix.
+/// Tensor extended sub-opcodes for use with `TensorExtended` (0xFC) prefix.
 ///
 /// This provides an extensible tensor instruction set for advanced operations:
 /// - Pooling operations (max, avg, adaptive)
@@ -2157,7 +2157,7 @@ impl GpuSubOpcode {
 /// # Encoding
 ///
 /// ```text
-/// [0xFF] [sub_opcode:u8] [operands...]
+/// [0xFC] [sub_opcode:u8] [operands...]
 /// ```
 ///
 /// # Example
@@ -3239,7 +3239,7 @@ impl TensorExtSubOpcode {
 }
 
 // =========================================================================
-// TensorSubOpcode metadata — single source of truth for the 149 variants.
+// TensorSubOpcode metadata — one row per variant.
 //
 // The legacy implementation maintained four parallel match-arm
 // methods (`mnemonic`, `category`, `has_multiple_outputs`,
@@ -4207,7 +4207,7 @@ pub enum MlSubOpcode {    // ===================================================
 }
 
 // =========================================================================
-// MlSubOpcode metadata — single source of truth for the 62 variants.
+// MlSubOpcode metadata — one row per variant.
 //
 // The legacy implementation maintained four parallel match-arm
 // methods (`mnemonic`, `category`, `is_collective`, `is_p2p`).
@@ -4245,7 +4245,7 @@ pub enum MlCategory {
     PointToPoint,
     /// `BucketGradients` / `GetGrad` / `SetGrad` /
     /// `ModuleBackward` / `ZeroGrad` / `ClipGradNorm` / JVP
-    /// scopes / `GradCustom` / `GradRecompute`.
+    /// scopes / `GradCustom` / `GradRecompute` / Hessian operations.
     GradientOperations,
     /// `MeshSelect` / `ActorNewId` / `MeshCreate` / `MeshShape`.
     ActorMesh,
@@ -4536,48 +4536,20 @@ impl MlSubOpcode {
 
 /// System extended sub-opcodes for use with `FfiExtended` (0xBC) prefix.
 ///
-/// **Architectural note** (2026-05-02 refactor per
-/// `docs/architecture/sub-opcode-refactor-plan.md`):
-/// despite the host-instruction name `FfiExtended` and the
-/// historical enum name `FfiSubOpcode` (kept as a deprecated
-/// type alias for backward bytecode compat), this enum carries
-/// the entire **system layer** — FFI, time, syscalls, Mach kernel,
-/// CBGR allocator, sync primitives.
+/// This gateway covers foreign calls, symbol lookup, marshalling,
+/// error state, memory and callbacks. Other system operations have their
+/// own gateways, including `MemExtended`, `TimeExtended` and `SysExtended`.
+/// The decoder rejects unassigned bytes in this gateway.
 ///
-/// Top-level Opcode space is at 256/256 capacity, so adding new
-/// `Instruction::TimeExtended` / `SysExtended` / etc. is not
-/// possible without reclaiming an existing top-level byte.  The
-/// next-best architectural improvement is to:
-///   1. Rename the enum semantically (FFI → System).
-///   2. Group entries by category with explicit byte ranges.
-///   3. Reserve future-growth space within each category.
-///   4. Document the layout for future sub-opcode reclamation.
-///
-/// The byte layout below is **stable bytecode ABI**:
-///
-/// | Range       | Category               | Live | Reserve |
-/// |-------------|------------------------|------|---------|
-/// | 0x00-0x0F   | FFI symbol management  | 3    | 13      |
-/// | 0x10-0x1F   | FFI calling convs      | 8    | 8       |
-/// | 0x20-0x2F   | FFI marshalling        | 8    | 8       |
-/// | 0x30-0x3F   | FFI errno/error        | 4    | 12      |
-/// | 0x40-0x4F   | C-allocator + bytearr  | 11   | 5       |
-/// | 0x50-0x5F   | FFI callbacks          | 2    | 14      |
-/// | 0x60-0x6F   | Raw pointer ops        | 8    | 8       |
-/// | 0x70-0x7F   | **Time clocks**        | 6    | 10      |
-/// | 0x80-0x8F   | **System (POSIX)**     | 6    | 10      |
-/// | 0x90-0x9F   | **Mach kernel (Apple)**| 9    | 7       |
-/// | 0xA0-0xAF   | **CBGR allocator**     | 4    | 12      |
-/// | 0xB0-0xBF   | **Sync primitives**    | 3    | 13      |
-/// | 0xC0-0xFF   | RESERVED (cross-cat)   | 0    | 64      |
-///
-/// 47 genuine FFI ops live in 0x00-0x6F.  The 30 entries at
-/// 0x70-0xBF are system-layer ops that semantically belong in
-/// dedicated enums (Time / Sys / Mach / CBGR / Sync) but cannot
-/// be moved without reclaiming top-level Opcode space.  When a
-/// future cleanup reclaims an unused top-level byte (or merges
-/// two existing ones), these entries can be re-homed via the
-/// migration plan in `docs/architecture/sub-opcode-refactor-plan.md`.
+/// | Assigned bytes | Category |
+/// |----------------|----------|
+/// | 0x00–0x02 | Symbol resolution |
+/// | 0x10–0x17 | Calling conventions |
+/// | 0x20–0x27 | Marshalling |
+/// | 0x30–0x33 | Error handling |
+/// | 0x40–0x46 | C memory operations |
+/// | 0x4D–0x4F | Foreign record fields |
+/// | 0x50–0x51 | Callbacks |
 ///
 /// # Encoding
 ///
@@ -4593,9 +4565,6 @@ impl MlSubOpcode {
 ///
 /// // Call printf with variadic args
 /// FfiExtended CallFfiVariadic symbol_idx:u32, arg_count:2, ret_reg:r0
-///
-/// // Get monotonic nanos (Time category, 0x70 range)
-/// FfiExtended TimeMonotonicNanos ret_reg:r0
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[repr(u8)]
@@ -5715,7 +5684,7 @@ impl MachSubOpcode {
 //      remaining FfiExtended emit-site for a migrated op.
 
 // =========================================================================
-// SystemSubOpcode metadata — single source of truth for the 77 variants.
+// SystemSubOpcode metadata — one row per variant.
 //
 // The legacy implementation maintained six parallel match-arm methods
 // (`mnemonic`, `category`, `is_call`, `is_marshal`, `allocates`,
@@ -5747,7 +5716,7 @@ pub enum SystemCategory {
     Marshalling,
     /// `GetErrno` / `SetErrno` / `ClearErrno` / `GetLastError`.
     ErrorHandling,
-    /// libc-style memory ops + heap-array constructors + C RNG seeds.
+    /// C memory operations and foreign record field access.
     MemoryOperations,
     /// `CreateCallback` / `FreeCallback`.
     CallbackSupport,
@@ -17237,6 +17206,29 @@ mod tests {
     // tests pin its invariants.
     // ========================================================================
 
+    // Wire assignments are independent of from_byte and meta. A move to a
+    // reserved byte must fail even if the count and round trips still agree.
+    fn assert_wire_layout<T: Copy + std::fmt::Debug>(
+        from: fn(u8) -> Option<T>,
+        to: fn(T) -> u8,
+        assigned: fn(u8) -> bool,
+        expected_count: usize,
+    ) {
+        let family = std::any::type_name::<T>();
+        let mut count = 0;
+        for byte in 0..=u8::MAX {
+            let decoded = from(byte);
+            assert_eq!(decoded.is_some(), assigned(byte), "{family} assignment at {byte:#04x}");
+            if let Some(op) = decoded {
+                assert_eq!(to(op), byte, "{family}::{op:?} byte drift");
+                count += 1;
+            }
+        }
+        assert_eq!(count, expected_count, "{family} variant count drift");
+    }
+
+    const SYSTEM_OPCODE_COUNT: usize = 35;
+
     fn for_every_system_sub_opcode<F: FnMut(SystemSubOpcode)>(mut f: F) {
         for byte in 0u8..=0xFF {
             if let Some(op) = SystemSubOpcode::from_byte(byte) {
@@ -17252,18 +17244,22 @@ mod tests {
     }
 
     #[test]
-    fn system_meta_count_pinned_at_thirty_three() {
-        // T0852 re-homed 86 squatters (Time 7, Sys/Env/Random/Tier 13,
-        // Mach 9, Sync/TLS/WG/AtomicRmw 18, Cbgr 11, Mem: ptr/raw/
-        // arrays/static-mut 28) into their family gateways, leaving the
-        // honest FFI surface here.  Bumping this assertion is the
-        // explicit signal that a new SystemSubOpcode entry has landed
-        // with its meta() arm in place.
-        let mut count = 0;
-        for_every_system_sub_opcode(|_| count += 1);
-        assert_eq!(count, 33,
-            "SystemSubOpcode variant count drift: expected 33, got {}",
-            count);
+    fn system_meta_count_and_wire_bytes_pinned() {
+        assert_wire_layout(
+            SystemSubOpcode::from_byte,
+            SystemSubOpcode::to_byte,
+            |byte| matches!(byte, 0x00..=0x02 | 0x10..=0x17 | 0x20..=0x27 | 0x30..=0x33
+                | 0x40..=0x46 | 0x4D..=0x51),
+            SYSTEM_OPCODE_COUNT,
+        );
+        for (byte, op, mnemonic) in [
+            (0x4D, SystemSubOpcode::StructFieldLoad, "FFI_STRUCT_FIELD_LOAD"),
+            (0x4E, SystemSubOpcode::StructFieldStore, "FFI_STRUCT_FIELD_STORE"),
+            (0x4F, SystemSubOpcode::StructFieldAddr, "FFI_STRUCT_FIELD_ADDR"),
+        ] {
+            assert_eq!(SystemSubOpcode::from_byte(byte), Some(op));
+            assert_eq!(op.mnemonic(), mnemonic);
+        }
     }
 
     #[test]
@@ -17400,16 +17396,12 @@ mod tests {
     fn system_meta_mnemonic_uniqueness() {
         // Every mnemonic must be distinct so debug output stays
         // unambiguous.
-        let mut seen: Vec<&'static str> = Vec::with_capacity(115);
+        let mut seen = verum_common::Set::with_capacity(SYSTEM_OPCODE_COUNT);
         for_every_system_sub_opcode(|op| {
             let m = op.mnemonic();
-            assert!(!seen.contains(&m),
-                "duplicate mnemonic {:?} on variant {:?}", m, op);
-            seen.push(m);
+            assert!(seen.insert(m), "duplicate mnemonic {m:?} on variant {op:?}");
         });
-        // Mirrors the system_meta_count pin (T0852: 33 honest-FFI
-        // variants after the family re-homing).
-        assert_eq!(seen.len(), 33);
+        assert_eq!(seen.len(), SYSTEM_OPCODE_COUNT);
     }
 
     // ========================================================================
@@ -17568,12 +17560,26 @@ mod tests {
         }
     }
 
+    const TENSOR_OPCODE_COUNT: usize = 153;
+
     #[test]
-    fn tensor_meta_count_pinned_at_one_forty_nine() {
-        let mut count = 0;
-        for_every_tensor_sub_opcode(|_| count += 1);
-        assert_eq!(count, 149,
-            "TensorSubOpcode variant count drift: expected 149, got {}", count);
+    fn tensor_meta_count_and_wire_bytes_pinned() {
+        assert_wire_layout(
+            TensorSubOpcode::from_byte,
+            TensorSubOpcode::to_byte,
+            |byte| matches!(byte, 0x00 | 0x0D..=0x1B | 0x20..=0x27 | 0x30..=0x32 | 0x40..=0x45
+                | 0x60..=0x64 | 0x70..=0x96 | 0xA0..=0xA2 | 0xB0..=0xB8 | 0xC0..=0xFF),
+            TENSOR_OPCODE_COUNT,
+        );
+        for (byte, op, mnemonic) in [
+            (0x24, TensorSubOpcode::IndexValue, "TENSOR_INDEX_VALUE"),
+            (0x25, TensorSubOpcode::StorageGeometry, "TENSOR_STORAGE_GEOMETRY"),
+            (0x26, TensorSubOpcode::Complex128FromComponents, "TENSOR_COMPLEX128_FROM_COMPONENTS"),
+            (0x27, TensorSubOpcode::Complex128Components, "TENSOR_COMPLEX128_COMPONENTS"),
+        ] {
+            assert_eq!(TensorSubOpcode::from_byte(byte), Some(op));
+            assert_eq!(op.mnemonic(), mnemonic);
+        }
     }
 
     #[test]
@@ -17617,14 +17623,12 @@ mod tests {
         // Self::Norm (matrix norm @ 0x64) and Self::TensorNorm
         // (general tensor norm @ 0xB4) — Self::Norm is now spelled
         // `"TENSOR_MATRIX_NORM"` to disambiguate.
-        let mut seen: Vec<&'static str> = Vec::with_capacity(149);
+        let mut seen = verum_common::Set::with_capacity(TENSOR_OPCODE_COUNT);
         for_every_tensor_sub_opcode(|op| {
             let m = op.mnemonic();
-            assert!(!seen.contains(&m),
-                "duplicate mnemonic {:?} on variant {:?}", m, op);
-            seen.push(m);
+            assert!(seen.insert(m), "duplicate mnemonic {m:?} on variant {op:?}");
         });
-        assert_eq!(seen.len(), 149);
+        assert_eq!(seen.len(), TENSOR_OPCODE_COUNT);
     }
 
     #[test]
@@ -17920,12 +17924,30 @@ mod tests {
         }
     }
 
+    const ML_OPCODE_COUNT: usize = 70;
+
     #[test]
-    fn ml_meta_count_pinned_at_sixty_two() {
-        let mut count = 0;
-        for_every_ml_sub_opcode(|_| count += 1);
-        assert_eq!(count, 62,
-            "MlSubOpcode variant count drift: expected 62, got {}", count);
+    fn ml_meta_count_and_wire_bytes_pinned() {
+        assert_wire_layout(
+            MlSubOpcode::from_byte,
+            MlSubOpcode::to_byte,
+            |byte| matches!(byte, 0x00..=0x06 | 0x10..=0x15 | 0x20..=0x28 | 0x30..=0x3A
+                | 0x40..=0x44 | 0x50..=0x54 | 0x60..=0x73 | 0x80..=0x83 | 0x90..=0x92),
+            ML_OPCODE_COUNT,
+        );
+        for (byte, op, mnemonic) in [
+            (0x6B, MlSubOpcode::JvpSeed, "ML_JVP_SEED"),
+            (0x6C, MlSubOpcode::JvpFinish, "ML_JVP_FINISH"),
+            (0x6D, MlSubOpcode::GradScopePush, "ML_GRAD_SCOPE_PUSH"),
+            (0x6E, MlSubOpcode::GradScopeInference, "ML_GRAD_SCOPE_INFERENCE"),
+            (0x6F, MlSubOpcode::GradScopePop, "ML_GRAD_SCOPE_POP"),
+            (0x90, MlSubOpcode::HessianBegin, "ML_HESSIAN_BEGIN"),
+            (0x91, MlSubOpcode::HessianFinish, "ML_HESSIAN_FINISH"),
+            (0x92, MlSubOpcode::HessianProduct, "ML_HESSIAN_PRODUCT"),
+        ] {
+            assert_eq!(MlSubOpcode::from_byte(byte), Some(op));
+            assert_eq!(op.mnemonic(), mnemonic);
+        }
     }
 
     #[test]
@@ -17938,7 +17960,8 @@ mod tests {
                 0x30..=0x3F => MlCategory::DistributedCollective,
                 0x40..=0x4F => MlCategory::ProcessGroup,
                 0x50..=0x5F => MlCategory::PointToPoint,
-                0x60..=0x6F => MlCategory::GradientOperations,
+                // The second-order tape occupies a separate three-byte band.
+                0x60..=0x6F | 0x90..=0x92 => MlCategory::GradientOperations,
                 0x70..=0x7F => MlCategory::ActorMesh,
                 0x80..=0x8F => MlCategory::Rdma,
                 _ => unreachable!("undefined byte {:#04x}", op.to_byte()),
@@ -18007,16 +18030,14 @@ mod tests {
         // Every mnemonic must be distinct AND start with `"ML_"`
         // for grep-ability and to match the encoding-class
         // documentation.
-        let mut seen: Vec<&'static str> = Vec::with_capacity(62);
+        let mut seen = verum_common::Set::with_capacity(ML_OPCODE_COUNT);
         for_every_ml_sub_opcode(|op| {
             let m = op.mnemonic();
             assert!(m.starts_with("ML_"),
                 "{:?}: mnemonic {:?} not in `ML_*` namespace", op, m);
-            assert!(!seen.contains(&m),
-                "duplicate mnemonic {:?} on variant {:?}", m, op);
-            seen.push(m);
+            assert!(seen.insert(m), "duplicate mnemonic {m:?} on variant {op:?}");
         });
-        assert_eq!(seen.len(), 62);
+        assert_eq!(seen.len(), ML_OPCODE_COUNT);
     }
 
     // ========================================================================
@@ -18046,28 +18067,17 @@ mod tests {
     // ========================================================================
     #[test]
     fn family_gateway_enums_roundtrip_and_counts_pinned() {
-        fn sweep<T: Copy + std::fmt::Debug + PartialEq>(
-            from: fn(u8) -> Option<T>,
-            to: fn(T) -> u8,
-        ) -> usize {
-            let mut n = 0;
-            for byte in 0..=255u8 {
-                if let Some(op) = from(byte) {
-                    assert_eq!(to(op), byte, "{op:?} byte drift");
-                    n += 1;
-                }
-            }
-            n
-        }
-        assert_eq!(
-            sweep(TimeSubOpcode::from_byte, TimeSubOpcode::to_byte),
+        assert_wire_layout(
+            TimeSubOpcode::from_byte,
+            TimeSubOpcode::to_byte,
+            |byte| matches!(byte, 0x00..=0x06 | 0x20),
             8,
-            "TimeSubOpcode variant count drift"
         );
-        assert_eq!(
-            sweep(SysSubOpcode::from_byte, SysSubOpcode::to_byte),
+        assert_wire_layout(
+            SysSubOpcode::from_byte,
+            SysSubOpcode::to_byte,
+            |byte| matches!(byte, 0x00..=0x08 | 0x20..=0x22 | 0x30..=0x40),
             29,
-            "SysSubOpcode variant count drift"
         );
         for (byte, operation) in [
             (0x22, SysSubOpcode::BacktraceFrames),
@@ -18089,15 +18099,18 @@ mod tests {
             assert_eq!(SysSubOpcode::from_byte(byte), Some(operation));
             assert_eq!(operation.to_byte(), byte);
         }
-        assert_eq!(
-            sweep(MachSubOpcode::from_byte, MachSubOpcode::to_byte),
+        assert_wire_layout(
+            MachSubOpcode::from_byte,
+            MachSubOpcode::to_byte,
+            |byte| matches!(byte, 0x00..=0x02 | 0x10..=0x13 | 0x20..=0x21),
             9,
-            "MachSubOpcode variant count drift"
         );
-        assert_eq!(
-            sweep(SyncSubOpcode::from_byte, SyncSubOpcode::to_byte),
+        assert_wire_layout(
+            SyncSubOpcode::from_byte,
+            SyncSubOpcode::to_byte,
+            |byte| matches!(byte, 0x00..=0x02 | 0x10..=0x13 | 0x20..=0x21
+                | 0x30..=0x35 | 0x40..=0x42 | 0x50..=0x54),
             23,
-            "SyncSubOpcode variant count drift"
         );
         assert_eq!(SyncSubOpcode::from_byte(0x41), Some(SyncSubOpcode::ThreadFence));
         assert_eq!(SyncSubOpcode::from_byte(0x42), Some(SyncSubOpcode::CompilerFence));
@@ -18120,10 +18133,14 @@ mod tests {
         );
         assert_eq!(MemSubOpcode::from_byte(0x55), Some(MemSubOpcode::VolatileCopy));
         assert_eq!(MemSubOpcode::from_byte(0x56), Some(MemSubOpcode::VolatileSet));
-        assert_eq!(
-            sweep(MemSubOpcode::from_byte, MemSubOpcode::to_byte),
-            64, // 0x00..=0x2e, 0x30..=0x37, 0x40..=0x41 and 0x50..=0x56.
-            "MemSubOpcode variant count drift"
+        assert_eq!(MemSubOpcode::from_byte(0x57), Some(MemSubOpcode::SharedSlotInit));
+        assert_eq!(MemSubOpcode::from_byte(0x58), Some(MemSubOpcode::SharedSlotTake));
+        assert_eq!(MemSubOpcode::from_byte(0x59), Some(MemSubOpcode::SharedSlotDrop));
+        assert_wire_layout(
+            MemSubOpcode::from_byte,
+            MemSubOpcode::to_byte,
+            |byte| matches!(byte, 0x00..=0x2E | 0x30..=0x37 | 0x40..=0x41 | 0x50..=0x59),
+            67,
         );
     }
 
