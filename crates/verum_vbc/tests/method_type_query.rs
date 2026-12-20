@@ -188,10 +188,10 @@ type Swapped<X, Y> is Pair<Y, X>;
 "#,
     );
     for (query, expected) in [
-        ("Tiny.new()", "Alloc<1024>"),
-        ("Small.new()", "Alloc<1024>"),
+        ("Tiny.new()", "authority.Alloc<1024>"),
+        ("Small.new()", "authority.Alloc<1024>"),
         ("Tiny.new().capacity()", "Int"),
-        ("Swapped<Bool, Int>.new(1, true)", "Pair<Int, Bool>"),
+        ("Swapped<Bool, Int>.new(1, true)", "authority.Pair<Int, Bool>"),
         ("Swapped<Bool, Int>.new(1, true).second()", "Bool"),
     ] {
         let expression = Parser::new(query).parse_expr().expect("parse alias query");
@@ -206,5 +206,27 @@ type Swapped<X, Y> is Pair<Y, X>;
             .parse_expr()
             .expect("parse absent alias method");
         assert_eq!(codegen.extract_expr_type_name(&expression), None, "{query}");
+    }
+}
+
+#[test]
+fn alias_resolution_retains_the_owner_of_identically_named_types() {
+    let query = Parser::new("Tiny.new()").parse_expr().unwrap();
+    for owner in ["first", "second"] {
+        let source = format!(
+            "module {owner};
+             type Alloc<const SIZE: Int> is {{ top: Int }};
+             implement<const SIZE: Int> Alloc<SIZE> {{
+                 fn new() -> Self {{ Self {{ top: 0 }} }}
+             }}
+             type Tiny is Alloc<1024>;"
+        );
+        let ast = Parser::new(&source).parse_module().unwrap();
+        let mut codegen = VbcCodegen::with_config(CodegenConfig::new(owner));
+        codegen.compile_module(&ast).unwrap();
+        assert_eq!(
+            codegen.extract_expr_type_name(&query),
+            Some(format!("{owner}.Alloc<1024>"))
+        );
     }
 }
