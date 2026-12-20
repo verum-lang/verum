@@ -38,10 +38,10 @@ fn law_worker_id_round_trip_via_synthetic_id() {
     ];
     let mut i: Int = 0;
     while i < workers.len() {
-        let w = workers[i].clone();
+        let w: UInt64 = workers[i];
         let id = build_synthetic_id(0_u64, w, 0_u64);
         let parts = parse(id, DEFAULT_EPOCH_MS);
-        assert_eq(parts.worker_id, w);
+        assert_eq(parts.worker_id(), w);
         i = i + 1;
     }
 }
@@ -53,10 +53,10 @@ fn law_sequence_round_trip_via_synthetic_id() {
     ];
     let mut i: Int = 0;
     while i < seqs.len() {
-        let s = seqs[i].clone();
+        let s: UInt64 = seqs[i];
         let id = build_synthetic_id(0_u64, 0_u64, s);
         let parts = parse(id, DEFAULT_EPOCH_MS);
-        assert_eq(parts.sequence, s);
+        assert_eq(parts.sequence(), s);
         i = i + 1;
     }
 }
@@ -68,10 +68,10 @@ fn law_timestamp_offset_round_trip_via_synthetic_id() {
     ];
     let mut i: Int = 0;
     while i < offsets.len() {
-        let off = offsets[i].clone();
+        let off: UInt64 = offsets[i];
         let id = build_synthetic_id(off, 0_u64, 0_u64);
         let parts = parse(id, DEFAULT_EPOCH_MS);
-        assert_eq(parts.timestamp_ms, DEFAULT_EPOCH_MS + off);
+        assert_eq(parts.timestamp_ms(), DEFAULT_EPOCH_MS + off);
         i = i + 1;
     }
 }
@@ -85,22 +85,22 @@ fn law_timestamp_offset_round_trip_via_synthetic_id() {
 fn law_worker_field_does_not_leak_into_sequence() {
     let id = build_synthetic_id(0_u64, MAX_WORKER, 0_u64);
     let parts = parse(id, DEFAULT_EPOCH_MS);
-    assert_eq(parts.sequence, 0_u64);
+    assert_eq(parts.sequence(), 0_u64);
 }
 
 @test
 fn law_sequence_field_does_not_leak_into_worker() {
     let id = build_synthetic_id(0_u64, 0_u64, MAX_SEQUENCE);
     let parts = parse(id, DEFAULT_EPOCH_MS);
-    assert_eq(parts.worker_id, 0_u64);
+    assert_eq(parts.worker_id(), 0_u64);
 }
 
 @test
 fn law_timestamp_does_not_leak_into_worker_or_sequence() {
     let id = build_synthetic_id(9_999_u64, 0_u64, 0_u64);
     let parts = parse(id, DEFAULT_EPOCH_MS);
-    assert_eq(parts.worker_id, 0_u64);
-    assert_eq(parts.sequence,  0_u64);
+    assert_eq(parts.worker_id(), 0_u64);
+    assert_eq(parts.sequence(),  0_u64);
 }
 
 // =============================================================================

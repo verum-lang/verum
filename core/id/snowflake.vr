@@ -205,6 +205,38 @@ public type SnowflakeParts is {
     sequence:      UInt64,
 };
 
+implement SnowflakeParts {
+    /// Absolute timestamp in milliseconds since the Unix epoch (`epoch_ms + offset`).
+    @inline(always)
+    public fn timestamp_ms(&self) -> UInt64 { self.timestamp_ms }
+
+    /// Worker ID extracted from bits 21..12 (0..=1023).
+    @inline(always)
+    public fn worker_id(&self) -> UInt64 { self.worker_id }
+
+    /// Per-millisecond sequence number extracted from bits 11..0 (0..=4095).
+    @inline(always)
+    public fn sequence(&self) -> UInt64 { self.sequence }
+}
+
+implement PartialEq for SnowflakeParts {
+    fn eq(&self, other: &SnowflakeParts) -> Bool {
+        self.timestamp_ms == other.timestamp_ms
+            && self.worker_id == other.worker_id
+            && self.sequence == other.sequence
+    }
+}
+
+implement Eq for SnowflakeParts {}
+
+implement Debug for SnowflakeParts {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        f.write_str(
+            f"SnowflakeParts {{ timestamp_ms: {self.timestamp_ms}, worker_id: {self.worker_id}, sequence: {self.sequence} }}".as_str(),
+        )
+    }
+}
+
 /// Free-function alias for `Snowflake.using_default_epoch`.
 /// `mount core.id.snowflake.{using_default_epoch}` import-site
 /// convention; equivalent to `Snowflake.using_default_epoch(worker_id)`.

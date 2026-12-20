@@ -74,7 +74,7 @@ fn integration_parse_recovers_worker_across_full_range() {
     while w <= 5_u64 {
         let id = build_synthetic_id(100_u64, w, 0_u64);
         let parts: SnowflakeParts = parse(id, DEFAULT_EPOCH_MS);
-        assert_eq(parts.worker_id, w);
+        assert_eq(parts.worker_id(), w);
         w = w + 1_u64;
     }
 }
@@ -90,7 +90,7 @@ fn integration_parse_recovers_sequence_at_each_boundary() {
         let seq: UInt64 = cases[i].clone();
         let id = build_synthetic_id(0_u64, 0_u64, seq);
         let parts: SnowflakeParts = parse(id, DEFAULT_EPOCH_MS);
-        assert_eq(parts.sequence, seq);
+        assert_eq(parts.sequence(), seq);
         i = i + 1;
     }
 }
@@ -105,7 +105,7 @@ fn integration_parse_recovers_timestamp_across_offsets() {
         let off: UInt64 = offsets[i].clone();
         let id = build_synthetic_id(off, 0_u64, 0_u64);
         let parts: SnowflakeParts = parse(id, DEFAULT_EPOCH_MS);
-        assert_eq(parts.timestamp_ms, DEFAULT_EPOCH_MS + off);
+        assert_eq(parts.timestamp_ms(), DEFAULT_EPOCH_MS + off);
         i = i + 1;
     }
 }
@@ -120,9 +120,9 @@ fn integration_parse_independent_fields_no_cross_contamination() {
     let sequence:  UInt64 = 2_730_u64;     // bit pattern 1010_1010_1010 (alternating)
     let id = build_synthetic_id(ts_offset, worker, sequence);
     let parts: SnowflakeParts = parse(id, DEFAULT_EPOCH_MS);
-    assert_eq(parts.timestamp_ms, DEFAULT_EPOCH_MS + ts_offset);
-    assert_eq(parts.worker_id, worker);
-    assert_eq(parts.sequence, sequence);
+    assert_eq(parts.timestamp_ms(), DEFAULT_EPOCH_MS + ts_offset);
+    assert_eq(parts.worker_id(), worker);
+    assert_eq(parts.sequence(), sequence);
 }
 
 // =============================================================================

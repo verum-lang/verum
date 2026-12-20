@@ -191,7 +191,7 @@ fn test_parse_synthetic_id_recovers_worker_id() {
                    | (worker    << WORKER_SHIFT)
                    | sequence;
     let parts: SnowflakeParts = parse(id, DEFAULT_EPOCH_MS);
-    assert_eq(parts.worker_id, worker);
+    assert_eq(parts.worker_id(), worker);
 }
 
 @test
@@ -203,7 +203,7 @@ fn test_parse_synthetic_id_recovers_sequence() {
                    | (worker    << WORKER_SHIFT)
                    | sequence;
     let parts: SnowflakeParts = parse(id, DEFAULT_EPOCH_MS);
-    assert_eq(parts.sequence, sequence);
+    assert_eq(parts.sequence(), sequence);
 }
 
 @test
@@ -212,39 +212,40 @@ fn test_parse_synthetic_id_recovers_timestamp_via_offset() {
     let ts_offset: UInt64 = 12_345_u64;
     let id: UInt64 = ts_offset << TIMESTAMP_SHIFT;
     let parts: SnowflakeParts = parse(id, DEFAULT_EPOCH_MS);
-    assert_eq(parts.timestamp_ms, DEFAULT_EPOCH_MS + ts_offset);
+    assert_eq(parts.timestamp_ms(), DEFAULT_EPOCH_MS + ts_offset);
 }
 
 @test
 fn test_parse_zero_id() {
     let parts: SnowflakeParts = parse(0_u64, DEFAULT_EPOCH_MS);
-    assert_eq(parts.worker_id, 0_u64);
-    assert_eq(parts.sequence, 0_u64);
-    assert_eq(parts.timestamp_ms, DEFAULT_EPOCH_MS);
+    assert_eq(parts.worker_id(), 0_u64);
+    assert_eq(parts.sequence(), 0_u64);
+    assert_eq(parts.timestamp_ms(), DEFAULT_EPOCH_MS);
 }
 
 @test
 fn test_parse_max_worker_and_sequence_packed_correctly() {
     let id: UInt64 = (MAX_WORKER << WORKER_SHIFT) | MAX_SEQUENCE;
     let parts: SnowflakeParts = parse(id, DEFAULT_EPOCH_MS);
-    assert_eq(parts.worker_id, MAX_WORKER);
-    assert_eq(parts.sequence,  MAX_SEQUENCE);
+    assert_eq(parts.worker_id(), MAX_WORKER);
+    assert_eq(parts.sequence(),  MAX_SEQUENCE);
 }
 
 // =============================================================================
-// Section 5: SnowflakeParts — direct construction
+// Section 5: SnowflakeParts — read-only accessors and equality
 // =============================================================================
 
 @test
-fn test_snowflake_parts_direct_construction() {
-    let p = SnowflakeParts {
-        timestamp_ms: 1_000_u64,
-        worker_id:    5_u64,
-        sequence:     42_u64,
-    };
-    assert_eq(p.timestamp_ms, 1_000_u64);
-    assert_eq(p.worker_id, 5_u64);
-    assert_eq(p.sequence, 42_u64);
+fn test_snowflake_parts_accessors_and_equality() {
+    let id: UInt64 = (1_000_u64 << TIMESTAMP_SHIFT)
+                   | (5_u64     << WORKER_SHIFT)
+                   | 42_u64;
+    let p = parse(id, 0_u64);
+    let q = parse(id, 0_u64);
+    assert_eq(p.timestamp_ms(), 1_000_u64);
+    assert_eq(p.worker_id(), 5_u64);
+    assert_eq(p.sequence(), 42_u64);
+    assert(p == q);
 }
 
 // =============================================================================

@@ -67,9 +67,9 @@ fn regression_parse_pack_unpack_round_trip() {
                    | (worker    << WORKER_SHIFT)
                    | sequence;
     let parts: SnowflakeParts = parse(id, DEFAULT_EPOCH_MS);
-    assert_eq(parts.timestamp_ms, DEFAULT_EPOCH_MS + ts_offset);
-    assert_eq(parts.worker_id, worker);
-    assert_eq(parts.sequence, sequence);
+    assert_eq(parts.timestamp_ms(), DEFAULT_EPOCH_MS + ts_offset);
+    assert_eq(parts.worker_id(), worker);
+    assert_eq(parts.sequence(), sequence);
 }
 
 // =============================================================================
@@ -118,7 +118,7 @@ fn regression_pin_live_id_round_trip_through_parts() {
     let mut sf = Snowflake.using_default_epoch(7_u64).unwrap();
     let id = sf.next_id().unwrap();
     let parts: SnowflakeParts = parse(id, sf.epoch_ms());
-    assert_eq(parts.worker_id, 7_u64);
+    assert_eq(parts.worker_id(), 7_u64);
 }
 
 // =============================================================================
