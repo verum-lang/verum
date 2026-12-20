@@ -60,7 +60,6 @@ fn assert_callm_closure(module: &VbcModule) {
 
 #[test]
 fn conservative_callm_keeps_never_constructed_record_methods() {
-    // Restore the original T0392 oracle through today's analysis entry point.
     // The receiver is unknown to this function-level walk. An absent New is
     // not proof that a record cannot arrive through a parameter or foreign ABI.
     assert_callm_closure(&fixture());
