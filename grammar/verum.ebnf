@@ -2723,8 +2723,8 @@ type_property_expr = type_expr , '.' , type_property_name ;
 (* 2.19.1 Theorem Declaration *)
 (* Example:
    theorem sum_positive(a: Int, b: Int)
-       requires a > 0, b > 0
-       ensures result > 0
+       requires a > 0, b > 0, a < 1000000, b < 1000000
+       ensures a + b > 0
    {
        proof by auto
    }
