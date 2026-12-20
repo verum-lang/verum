@@ -371,9 +371,19 @@ fn actual_stdlib_intrinsic_function_value_binds_its_native_emitter() {
                 .unwrap()
                 .print_to_string()
                 .to_string();
+            let binds_via_static_closure = lower.module().get_globals().any(|global| {
+                let Ok(name) = global.get_name().to_str() else {
+                    return false;
+                };
+                name.starts_with("verum.closure.static")
+                    && main_ir.contains(&format!("@{name}"))
+                    && global
+                        .get_initializer()
+                        .is_some_and(|init| init.print_to_string().to_string().contains(&wrapper_name))
+            });
             assert!(
-                main_ir.contains(&wrapper_name),
-                "entry must use selected declaration: {main_ir}"
+                main_ir.contains(&wrapper_name) || binds_via_static_closure,
+                "entry must use selected declaration (directly or via static closure): {main_ir}"
             );
             assert!(
                 lower
