@@ -34,6 +34,7 @@ import argparse
 import os
 import re
 import sys
+import tempfile
 import unicodedata
 from pathlib import Path
 
@@ -50,9 +51,10 @@ DOCS = Path(os.environ["VERUM_DOCS_DIR"]) if os.environ.get("VERUM_DOCS_DIR") \
 
 HEADING = re.compile(r"^#{1,6}\s+(.*?)\s*$", re.M)
 CUSTOM_ID = re.compile(r"\{#([A-Za-z0-9_-]+)\}\s*$")
+HTML_ANCHOR_ID = re.compile(r"""<a\b[^>]*\bid=(?:"([^"]+)"|'([^']+)')""", re.I)
 # [text](target#anchor) — target may be empty (same-page link).
 LINK = re.compile(r"\]\(([^)\s]*?)#([^)\s]+)\)")
-CODE_FENCE = re.compile(r"^```.*?^```", re.M | re.S)
+CODE_FENCE = re.compile(r"^(`{3,})[^\n]*\n.*?\n\1[ \t]*$", re.M | re.S)
 
 
 def slug(text: str) -> str:
@@ -81,14 +83,39 @@ def slug(text: str) -> str:
 def anchors_of(path: Path) -> set[str]:
     body = CODE_FENCE.sub("", path.read_text(errors="ignore"))
     found: set[str] = set()
+    for m in HTML_ANCHOR_ID.finditer(body):
+        found.add(m.group(1) or m.group(2))
     for m in HEADING.finditer(body):
         title = m.group(1)
         custom = CUSTOM_ID.search(title)
         if custom:
             found.add(custom.group(1))
             title = CUSTOM_ID.sub("", title).strip()
-        found.add(slug(title))
+        title = re.sub(r"<[^>]+>", "", title).strip()
+        if title:
+            found.add(slug(title))
     return found
+
+
+def scan_tree(docs_root: Path) -> tuple[int, list[tuple[str, int, str]]]:
+    cache: dict[Path, set[str]] = {}
+    broken: list[tuple[str, int, str]] = []
+    total = 0
+    for src in sorted(docs_root.rglob("*.md")):
+        text = src.read_text(errors="ignore")
+        body = CODE_FENCE.sub(lambda m: "\n" * m.group(0).count("\n"), text)
+        for m in LINK.finditer(body):
+            target, anchor = m.group(1), m.group(2)
+            dest = resolve(src, target, docs_root)
+            if dest is None:
+                continue          # external, or a link the site resolves elsewhere
+            total += 1
+            if dest not in cache:
+                cache[dest] = anchors_of(dest)
+            if anchor not in cache[dest]:
+                line = body[: m.start()].count("\n") + 1
+                broken.append((str(src.relative_to(docs_root.parent)), line, f"{target}#{anchor}"))
+    return total, broken
 
 
 def resolve(src: Path, target: str, docs_root: Path = DOCS) -> Path | None:
@@ -154,6 +181,35 @@ def main() -> int:
         if slug("The two surface forms of Π") == "the-three-surface-forms-of-π":
             print("self-test FAIL: a renamed heading still matches its old anchor")
             ok = False
+        # Same-page anchor verification (T1265): valid heading, explicit
+        # <a id>, and fenced sample link must pass; a planted missing same-page
+        # fragment must fail.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "docs"
+            root.mkdir()
+            page = root / "page.md"
+            page.write_text(
+                "# Display + Debug + Eq\n\n"
+                "## <a id=\"explicit-anchor\"></a>Anchored section {#custom-id}\n\n"
+                "See [top](#display--debug--eq), [html](#explicit-anchor), "
+                "and [custom](#custom-id).\n\n"
+                "````markdown\n"
+                "[sample](#inside-four-tick-fence)\n"
+                "````\n",
+                encoding="utf-8",
+            )
+            total_ok, broken_ok = scan_tree(root)
+            if total_ok != 3 or broken_ok:
+                print(f"self-test FAIL: valid same-page links broken: total={total_ok} broken={broken_ok}")
+                ok = False
+            page.write_text(
+                page.read_text(encoding="utf-8") + "\n[probe](#definitely-not-a-heading-xyz)\n",
+                encoding="utf-8",
+            )
+            total_bad, broken_bad = scan_tree(root)
+            if total_bad != 4 or len(broken_bad) != 1 or broken_bad[0][2] != "#definitely-not-a-heading-xyz":
+                print(f"self-test FAIL: planted same-page anchor missed: total={total_bad} broken={broken_bad}")
+                ok = False
         print("self-test: ok" if ok else "self-test: FAILED")
         return 0 if ok else 1
 
@@ -181,23 +237,7 @@ def main() -> int:
         )
         return 2
 
-    cache: dict[Path, set[str]] = {}
-    broken: list[tuple[str, int, str]] = []
-    total = 0
-    for src in sorted(docs_root.rglob("*.md")):
-        text = src.read_text(errors="ignore")
-        body = CODE_FENCE.sub(lambda m: "\n" * m.group(0).count("\n"), text)
-        for m in LINK.finditer(body):
-            target, anchor = m.group(1), m.group(2)
-            dest = resolve(src, target, docs_root)
-            if dest is None:
-                continue          # external, or a link the site resolves elsewhere
-            total += 1
-            if dest not in cache:
-                cache[dest] = anchors_of(dest)
-            if anchor not in cache[dest]:
-                line = body[: m.start()].count("\n") + 1
-                broken.append((str(src.relative_to(docs_root.parent)), line, f"{target}#{anchor}"))
+    total, broken = scan_tree(docs_root)
 
     for f, line, link in broken:
         print(f"  {f}:{line}  {link}")
