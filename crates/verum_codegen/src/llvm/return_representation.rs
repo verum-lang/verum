@@ -986,7 +986,9 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                         || (matches!(value, R::ReadOnlyFieldSlot | R::SharedLocalSlot)
                             && (reads_text_object || matches!(instruction, I::Deref { .. } | I::GetF { .. }
                                 | I::GetE { .. } | I::Len { .. } | I::IsVar { .. }
-                                | I::GetVariantData { .. } | I::GetVariantDataRef { .. } | I::AsVar { .. })))
+                                | I::GetVariantData { .. } | I::GetVariantDataRef { .. } | I::AsVar { .. })
+                                || matches!(instruction, I::CbgrExtended { sub_op, .. }
+                                    if *sub_op == verum_vbc::instruction::CbgrSubOpcode::RefField.to_byte())))
                 }) {
                     let indexed = matches!(state.registers.get(&reg.0), Some(R::IndexedSlot));
                     value_inputs.entry(pc).or_default().insert(reg.0, indexed);

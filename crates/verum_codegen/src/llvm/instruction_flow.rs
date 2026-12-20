@@ -138,6 +138,17 @@ pub(in crate::llvm) fn field_borrow_needs_address(
             I::Ret { value } if *value == live => return Ok(true),
             I::Deref { ref_reg, .. } if *ref_reg == live => return Ok(true),
             I::Mov { dst, src } if *src == live => copied_to = Some(*dst),
+            I::CbgrExtended { sub_op, operands }
+                if let Ok(Some([dst, src])) = super::super::instruction::place_alias(*sub_op, operands) =>
+            {
+                if src == live {
+                    if dst != live {
+                        copied_to = Some(dst);
+                    }
+                } else if dst == live {
+                    continue;
+                }
+            }
             I::Mov { dst, .. } | I::Deref { dst, .. } | I::DropTyped { src: dst, .. }
             | I::LoadI { dst, .. } | I::LoadSmallI { dst, .. } | I::LoadUnit { dst }
             | I::CvtIF { dst, .. } | I::CvtFI { dst, .. } | I::CvtIC { dst, .. }
@@ -177,6 +188,141 @@ pub(in crate::llvm) fn field_borrow_needs_address(
         }
     }
     Ok(false)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::llvm) enum SlotAddressFate {
+    Dropped,
+    DerefedHere,
+    StoredThrough,
+    Returned,
+}
+
+/// Follow a call's returned slot-address register along the caller's CFG,
+/// killing overwritten registers only on paths that actually overwrite them.
+/// Any path that dereferences, stores through, or returns the slot address
+/// prevents a caller-side value load; register reuse on the same path does not.
+pub(in crate::llvm) fn caller_slot_address_fate(
+    body: &[Instruction],
+    call_pc: usize,
+    seed: verum_vbc::Reg,
+) -> SlotAddressFate {
+    use verum_vbc::Instruction as I;
+
+    const MAX_ALIAS_STATES: usize = 262_144;
+    let start = (call_pc + 1, seed);
+    let mut pending = List::from_iter([start]);
+    let mut visited = verum_common::Set::from_iter([start]);
+    while let Some((pc, live)) = pending.pop() {
+        let Some(op) = body.get(pc) else { continue };
+        let mut copied_to = None;
+        match op {
+            I::Deref { ref_reg, .. } if *ref_reg == live => return SlotAddressFate::DerefedHere,
+            I::DerefMut { ref_reg, .. } if *ref_reg == live => return SlotAddressFate::StoredThrough,
+            I::MemExtended { sub_op, operands }
+                if *sub_op == verum_vbc::instruction::MemSubOpcode::Replace as u8 =>
+            {
+                let mut pos = 0;
+                let dst = verum_vbc::encoding::decode_reg(operands, &mut pos).ok();
+                let place = verum_vbc::encoding::decode_reg(operands, &mut pos).ok();
+                if place == Some(live) {
+                    return SlotAddressFate::StoredThrough;
+                }
+                if dst == Some(live) {
+                    continue;
+                }
+            }
+            I::MemExtended { sub_op, operands }
+                if *sub_op == verum_vbc::instruction::MemSubOpcode::Swap as u8 =>
+            {
+                let mut pos = 0;
+                let left = verum_vbc::encoding::decode_reg(operands, &mut pos).ok();
+                let right = verum_vbc::encoding::decode_reg(operands, &mut pos).ok();
+                if left == Some(live) || right == Some(live) {
+                    return SlotAddressFate::StoredThrough;
+                }
+            }
+            I::MemExtended { sub_op, operands }
+                if *sub_op == verum_vbc::instruction::MemSubOpcode::DerefMutRaw as u8 =>
+            {
+                if verum_vbc::encoding::decode_reg(operands, &mut 0).ok() == Some(live) {
+                    return SlotAddressFate::StoredThrough;
+                }
+            }
+            I::MemExtended { sub_op, operands }
+                if *sub_op == verum_vbc::instruction::MemSubOpcode::DerefScalarRef as u8 =>
+            {
+                let mut pos = 0;
+                let dst = verum_vbc::encoding::decode_reg(operands, &mut pos).ok();
+                let src = verum_vbc::encoding::decode_reg(operands, &mut pos).ok();
+                if src == Some(live) {
+                    return SlotAddressFate::DerefedHere;
+                }
+                if dst == Some(live) {
+                    continue;
+                }
+            }
+            I::Ret { value } if *value == live => return SlotAddressFate::Returned,
+            I::Mov { dst, src } if *src == live => {
+                if *dst != live {
+                    copied_to = Some(*dst);
+                }
+            }
+            I::CbgrExtended { sub_op, operands }
+                if let Ok(Some([dst, src])) = super::super::instruction::place_alias(*sub_op, operands) =>
+            {
+                if src == live {
+                    if dst != live {
+                        copied_to = Some(dst);
+                    }
+                } else if dst == live {
+                    continue;
+                }
+            }
+            I::Mov { dst, .. } | I::Deref { dst, .. } | I::DropTyped { src: dst, .. }
+            | I::LoadI { dst, .. } | I::LoadSmallI { dst, .. } | I::LoadK { dst, .. }
+            | I::LoadF { dst, .. } | I::LoadTrue { dst } | I::LoadFalse { dst }
+            | I::LoadUnit { dst } | I::LoadNil { dst }
+            | I::CvtIF { dst, .. } | I::CvtFI { dst, .. } | I::CvtIC { dst, .. }
+            | I::CvtCI { dst, .. } | I::CvtBI { dst, .. }
+            | I::CvtToI { dst, .. } | I::CvtToF { dst, .. }
+            | I::GetF { dst, .. } | I::GetE { dst, .. } | I::Len { dst, .. }
+            | I::BinaryI { dst, .. } | I::BinaryF { dst, .. }
+            | I::CmpI { dst, .. } | I::CmpU { dst, .. } | I::CmpF { dst, .. } | I::CmpG { dst, .. }
+            | I::Call { dst, .. } | I::CallM { dst, .. } | I::CallG { dst, .. }
+            | I::CallClosure { dst, .. } | I::CallClosureTyped { dst, .. }
+            | I::CallV { dst, .. } | I::CallC { dst, .. } | I::CallR { dst, .. }
+            | I::New { dst, .. } | I::NewG { dst, .. } | I::NewList { dst, .. }
+            | I::MakeVariant { dst, .. } | I::MakeVariantTyped { dst, .. }
+            | I::GetVariantData { dst, .. } | I::GetVariantDataRef { dst, .. }
+            | I::IsVar { dst, .. } | I::AsVar { dst, .. } | I::IsType { dst, .. }
+                if *dst == live => continue,
+            I::CbgrExtended { sub_op, operands }
+                if *sub_op == verum_vbc::instruction::CbgrSubOpcode::RefField as u8
+                    && verum_vbc::encoding::decode_reg(operands, &mut 0).ok() == Some(live) =>
+            {
+                continue;
+            }
+            _ if op.intrinsic_result_type().is_some_and(|(dst, _)| dst == live) => continue,
+            _ => {}
+        }
+        let mut exhausted = false;
+        let step = Edges::of(op).successors(pc, body.len(), |next| {
+            for reg in std::iter::once(live).chain(copied_to) {
+                if !exhausted && visited.insert((next, reg)) {
+                    if visited.len() > MAX_ALIAS_STATES {
+                        exhausted = true;
+                        break;
+                    }
+                    pending.push((next, reg));
+                }
+            }
+        });
+        if exhausted || step.is_err() {
+            return SlotAddressFate::DerefedHere;
+        }
+    }
+    SlotAddressFate::Dropped
 }
 
 /// Start and exclusive end of the typed drops in each exceptional rethrow

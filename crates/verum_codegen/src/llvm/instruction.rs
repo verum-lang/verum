@@ -10986,10 +10986,14 @@ fn load_returned_slot_address<'ctx>(
                 .and_then(|fd| fd.instructions.as_ref())
         })
         .map(|here| {
-            caller_slot_address_fate(&here[ctx.current_vbc_instr_idx() + 1..], dst)
+            super::vbc_lowering::caller_slot_address_fate(
+                here,
+                ctx.current_vbc_instr_idx(),
+                verum_vbc::Reg(dst),
+            )
         })
-        .unwrap_or(SlotAddressFate::DerefedHere);
-    let load = callee_hands_back_address && wanted_here == SlotAddressFate::Dropped;
+        .unwrap_or(super::vbc_lowering::SlotAddressFate::DerefedHere);
+    let load = callee_hands_back_address && wanted_here == super::vbc_lowering::SlotAddressFate::Dropped;
     if std::env::var("VERUM_TRACE_RETSLOT").is_ok() {
         // BOTH verdicts, always. A trace that printed only the loads
         // answers "how many did I change" and never "how many did I
@@ -11352,7 +11356,7 @@ fn reference_slot_operand<'ctx>(
 /// Place-preserving CBGR operations use the same register edges at
 /// allocation and emission. Raw pointers and width-changing conversions
 /// cannot transfer this evidence. Validate the envelope before using it.
-fn place_alias(sub_op: u8, operands: &[u8]) -> Result<Option<[Reg; 2]>> {
+pub(super) fn place_alias(sub_op: u8, operands: &[u8]) -> Result<Option<[Reg; 2]>> {
     use verum_vbc::instruction::CbgrSubOpcode as Cbgr;
     let registers = match Cbgr::from_byte(sub_op) {
         Some(Cbgr::CapAttenuate) => {
@@ -24481,39 +24485,6 @@ fn emit_slice_elem_load<'ctx>(
     env.elem_width(ctx.builder(), fatref_ptr, "sl")
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SlotAddressFate {
-    Dropped,
-    DerefedHere,
-    StoredThrough,
-    Returned,
-}
-
-/// A call result may still be returned on an earlier branch even when an
-/// unrelated branch reuses the register. Keep every observed copy here:
-/// loading a possibly forwarded mutable reference would sever it from its slot.
-fn caller_slot_address_fate(instructions: &[Instruction], seed: u16) -> SlotAddressFate {
-    let mut aliases = verum_common::Set::from_iter([seed]);
-    for instruction in instructions {
-        match instruction {
-            Instruction::Mov { dst, src } if aliases.contains(&src.0) => {
-                aliases.insert(dst.0);
-            }
-            Instruction::Deref { ref_reg, .. } if aliases.contains(&ref_reg.0) => {
-                return SlotAddressFate::DerefedHere;
-            }
-            Instruction::DerefMut { ref_reg, .. } if aliases.contains(&ref_reg.0) => {
-                return SlotAddressFate::StoredThrough;
-            }
-            Instruction::Ret { value } if aliases.contains(&value.0) => {
-                return SlotAddressFate::Returned;
-            }
-            _ => {}
-        }
-    }
-    SlotAddressFate::Dropped
-}
-
 /// What kind of reference into someone else's storage does this function
 /// hand back, if any?
 ///
@@ -24612,6 +24583,32 @@ fn returned_register_kind(
             verum_vbc::Instruction::Mov { dst, src } if dst.0 == r => r = src.0,
             // A `Mov` into some other register cannot affect `r`.
             verum_vbc::Instruction::Mov { .. } => {}
+            verum_vbc::Instruction::CbgrExtended { sub_op, operands }
+                if *sub_op == verum_vbc::instruction::CbgrSubOpcode::CapAttenuate.to_byte() =>
+            {
+                let Ok(Some([dst, src])) = place_alias(*sub_op, operands) else {
+                    return ReturnedReference::None;
+                };
+                if dst.0 == r {
+                    let Some(mask_bytes) = operands.get(operands.len().saturating_sub(2)..) else {
+                        return ReturnedReference::None;
+                    };
+                    let Ok(bytes) = <[u8; 2]>::try_from(mask_bytes) else {
+                        return ReturnedReference::None;
+                    };
+                    let mask = u16::from_le_bytes(bytes);
+                    // Only read-only attenuation (e.g. `Shared.get` / `Shared.deref`)
+                    // forwards a caller-loadable slot address. Writable `&mut`
+                    // attenuation must keep its mutable slot address intact.
+                    if mask & verum_vbc::value::Capabilities::READ != 0
+                        && mask & verum_vbc::value::Capabilities::WRITE == 0
+                    {
+                        r = src.0;
+                    } else {
+                        return ReturnedReference::None;
+                    }
+                }
+            }
             verum_vbc::Instruction::CbgrExtended { sub_op, operands }
                 if *sub_op == CBGR_SUB_REF_FIELD && operands.len() >= 3 =>
             {

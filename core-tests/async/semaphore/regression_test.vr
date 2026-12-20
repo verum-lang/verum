@@ -110,7 +110,6 @@ fn regression_semaphore_try_acquire_when_saturated_returns_none() {
 }
 
 @test
-@ignore("T5300: native semaphore test terminates with signal 11")
 fn regression_semaphore_add_permits_widens_capacity() {
     let s = AsyncSemaphore.new(1);
     s.add_permits(4);
@@ -125,7 +124,6 @@ fn regression_semaphore_add_permits_zero_is_noop() {
 }
 
 @test
-@ignore("T5300: native semaphore test terminates with signal 11")
 fn regression_semaphore_close_makes_try_acquire_return_none() {
     let s = AsyncSemaphore.new(10);
     s.close();
@@ -136,7 +134,6 @@ fn regression_semaphore_close_makes_try_acquire_return_none() {
 }
 
 @test
-@ignore("T5300: native semaphore test terminates with signal 11")
 fn regression_semaphore_close_is_idempotent() {
     let s = AsyncSemaphore.new(2);
     s.close();

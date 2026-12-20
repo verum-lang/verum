@@ -1288,3 +1288,39 @@ fn captured_closure_maps_borrows_after_captures_and_preserves_plain_values() {
     "#,
     );
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn t5300_readonly_returned_field_loads_object_handle_while_mut_preserves_slot() {
+    check_linked_probe(
+        r#"
+        type Payload is { first: Int, second: Int };
+        type Holder is { item: Payload };
+        type Guard is { holder: &Holder };
+        implement Holder {
+            fn read_item(&self) -> &Payload { &self.item }
+            fn edit_item(&mut self) -> &mut Payload { &mut self.item }
+        }
+        implement Guard {
+            fn data(&self) -> &Payload { &self.holder.item }
+            fn deref_data(&self) -> &Payload { self.data() }
+        }
+        fn read_sum(p: &Payload) -> Int { p.first + p.second }
+        fn main() -> Int {
+            let mut h = Holder { item: Payload { first: 11, second: 22 } };
+            // Positive: read-only returned slot address loads the Payload handle.
+            let before = read_sum(h.read_item());
+            if before != 33 { return 1; }
+            // Negative control: mutable returned slot address must still allow
+            // replacing the field in place through the returned `&mut Payload`.
+            *h.edit_item() = Payload { first: 30, second: 43 };
+            // Wrapper forwarding read-only field slot (`MutexGuard.deref` shape)
+            // followed by field projection (`&inner.second`).
+            let g = Guard { holder: &h };
+            let second_ref = &g.deref_data().second;
+            if *second_ref != 43 { return 2; }
+            read_sum(h.read_item())
+        }
+    "#,
+    );
+}
