@@ -922,6 +922,18 @@ impl TypeChecker {
                 ));
             }
 
+            // Try with current module prefix (inline child modules registered as `<owner>.<child>`)
+            if !has_crate_prefix && !self.current_module_path.is_empty() {
+                let scoped = format!("{}.{}", self.current_module_path, module_part);
+                if self
+                    .inline_modules
+                    .get(&verum_common::Text::from(scoped.as_str()))
+                    .is_some_and(|module| module.items.is_some())
+                {
+                    return Some((scoped, item_part.to_string()));
+                }
+            }
+
             // Try with cog. prefix (nested modules are registered as cog.parent.child)
             if !has_crate_prefix {
                 let cog_prefixed = format!("cog.{}", module_part);

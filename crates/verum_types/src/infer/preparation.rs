@@ -253,6 +253,16 @@ impl TypeChecker {
         {
             return None;
         }
+        if let TypeError::TypeNotFound { name, span } = &error
+            && span.start < span.end
+            && (declarations.iter().any(|previous| matches!(previous,
+                TypeError::TypeNotFound { name: prior, span: at } if prior == name && at == span
+            )) || self.deferred_soundness_errors.iter().any(|previous| matches!(previous,
+                TypeError::TypeNotFound { name: prior, span: at } if prior == name && at == span
+            )))
+        {
+            return None;
+        }
         Some(error)
     }
 

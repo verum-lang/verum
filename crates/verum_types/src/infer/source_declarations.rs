@@ -538,7 +538,7 @@ impl TypeChecker {
 
     /// A retained namespace binding selects a declaration; it does not widen
     /// that declaration's visibility. Its own source may still name private types.
-    fn load_declaring_archive_type(
+    pub(super) fn load_declaring_archive_type(
         &mut self, path: &str, span: Span,
     ) -> Result<Option<(Type, Text)>> {
         let Some((owner, name)) = path.rsplit_once('.') else { return Ok(None) };

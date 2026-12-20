@@ -581,19 +581,18 @@ impl TypeChecker {
         {
             return Ok((ty, Some(key)));
         }
-        // A projected module can have no AST. Its exact declaration must
-        // precede cached leaf types. Legacy sums also carry a nominal owner
-        // and cases, even when only their short-name sibling was preloaded.
-        if let Some((owner, name)) = qualified.as_str().rsplit_once('.')
-            && let Some(descriptor) = self.core_metadata.as_ref().and_then(|metadata|
-                Self::metadata_type_with_declaring_key(metadata, &qualified))
-            && (descriptor.source_declaration.is_some()
-                || matches!(descriptor.kind, crate::core_metadata::TypeDescriptorKind::Variant { .. }))
-        {
-            self.check_archived_type_visibility(descriptor, &owner.into(), &name.into(), span)?;
-            return self.ensure_mounted_type_loaded_with_parameter_key(name, owner)
-                .map(|(ty, key)| (ty, Some(key)))
-                .ok_or_else(|| TypeError::TypeNotFound { name: qualified, span });
+        // Load archived declarations (including re-exports) with visibility
+        // enforcement before falling back to local caches. Also accept legacy
+        // `std.<rest>` aliases pointing to `core.<rest>` while preserving the
+        // user's original spelling in `TypeNotFound` on miss.
+        if let Some((ty, key)) = self.load_declaring_archive_type(&qualified, span)? {
+            return Ok((ty, Some(key)));
+        }
+        if let Some(rest) = qualified.as_str().strip_prefix("std.") {
+            let core_qualified = format!("core.{rest}");
+            if let Some((ty, key)) = self.load_declaring_archive_type(&core_qualified, span)? {
+                return Ok((ty, Some(key)));
+            }
         }
         // Published exact archive identity wins over legacy leaf fallbacks.
         if let Some(ty) = self.ctx.lookup_type(qualified.as_str()) {
@@ -654,29 +653,6 @@ impl TypeChecker {
                     }
                 }
             }
-
-            // For super/crate paths, also try resolving functions in inline modules
-            // This handles cases like `crate.database.connection.Pool.new(...)` where Pool is found
-            // above but the path includes a function call
-            if has_crate_prefix {
-                // Preserve unresolved type paths for the later loading pass;
-                // an unrelated leaf entry is not evidence of this owner.
-                if let Some(last_seg) = path.segments.last() {
-                    if let PathSegment::Name(ident) = last_seg {
-                        let last_name = ident.name.as_str();
-                        if last_name.chars().next().is_some_and(|c| c.is_uppercase()) {
-                            // Create a forward reference for the type
-                            return Ok((
-                                Type::Named {
-                                    path: path.clone(),
-                                    args: List::new(),
-                                },
-                                None,
-                            ));
-                        }
-                    }
-                }
-            }
         }
 
         // Multi-segment path - use path resolution
@@ -718,54 +694,16 @@ impl TypeChecker {
                         None,
                     ))
                 }
-                Err(_module_err) => {
-                    // Path not resolved - try fallback strategies before error
-
-                    // Preserve the entire qualified forward reference. Uppercase
-                    // leaves remain eligible for the existing deferred loading path,
-                    // but do not resolve through an unrelated same-leaf declaration.
-                    if let Some(last_seg) = path.segments.last() {
-                        if let PathSegment::Name(ident) = last_seg {
-                            let last_name = ident.name.as_str();
-                            // Only do this if the last segment looks like a type name (starts uppercase)
-                            if last_name.chars().next().is_some_and(|c| c.is_uppercase()) {
-                                // Create a forward reference with its original owner.
-                                return Ok((
-                                    Type::Named {
-                                        path: path.clone(),
-                                        args: List::new(),
-                                    },
-                                    None,
-                                ));
-                            }
-                        }
-                    }
-                    Err(TypeError::TypeNotFound {
-                        name: self.path_to_string(path),
-                        span,
-                    })
-                }
+                Err(_module_err) => Err(TypeError::TypeNotFound {
+                    name: self.path_to_string(path),
+                    span,
+                }),
             }
         } else {
-            // No module context
-            let path_str = self.path_to_string(path);
-            // Retain the owner on unresolved forward references.
-            if let Some(last_seg) = path.segments.last() {
-                if let PathSegment::Name(ident) = last_seg {
-                    let last_name = ident.name.as_str();
-                    if last_name.chars().next().is_some_and(|c| c.is_uppercase()) {
-                        return Ok((
-                            Type::Named {
-                                path: path.clone(),
-                                args: List::new(),
-                            },
-                            None,
-                        ));
-                    }
-                }
-            }
+            // No module context — an unresolved qualified path must report
+            // E101 rather than fabricating an unverified named type.
             Err(TypeError::TypeNotFound {
-                name: path_str,
+                name: self.path_to_string(path),
                 span,
             })
         }
