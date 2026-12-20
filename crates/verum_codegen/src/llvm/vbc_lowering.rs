@@ -1370,10 +1370,17 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
 
         // Phase 1: Forward declare reachable functions (or all functions in library / whole-module builds)
         self.declare_functions(vbc_module, entry_index, reachable_for_lowering.as_ref())?;
-        self.array_returns = verum_common::Shared::new(
-            super::array_storage::selected_source_returns(vbc_module,
-                |id| self.functions.get(&id).copied()),
+        let mut array_returns = super::array_storage::selected_source_returns(
+            vbc_module,
+            |id| self.functions.get(&id).copied(),
         );
+        array_returns.sealed_record_fields = super::array_storage::sealed_fields::analyze(
+            vbc_module,
+            reachable_for_lowering.as_ref(),
+            &|id| self.functions.get(&id).copied(),
+            &array_returns,
+        );
+        self.array_returns = verum_common::Shared::new(array_returns);
 
         // Backend-introduced ABI data is owned even in library/no-main builds.
         super::windows_abi::emit_float_marker(self.context, &self.module)?;

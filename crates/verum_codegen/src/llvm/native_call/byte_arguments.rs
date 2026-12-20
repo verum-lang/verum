@@ -115,9 +115,20 @@ impl<'ctx> NativeCallAuthority<'ctx> {
                         return Err(fail());
                     }
                     let source = arg.carrier_register().ok_or_else(fail)?;
-                    let view = proven
-                        .get(&(caller, receipt.instruction, source))
-                        .ok_or_else(fail)?;
+                    let view = proven.get(&(caller, receipt.instruction, source));
+                    if view.is_none() && std::env::var_os("VERUM_TRACE_SEALED_FIELDS").is_some() {
+                        let caller_name = self
+                            .bodies
+                            .iter()
+                            .find(|(_, b)| b.instance == caller)
+                            .map(|(n, _)| n.as_str())
+                            .unwrap_or("?");
+                        eprintln!(
+                            "[byte-views] missing WholeByteView: callee={name} param=r{} caller={caller_name} pc={} source_reg=r{}",
+                            param.0, receipt.instruction, source.0
+                        );
+                    }
+                    let view = view.ok_or_else(fail)?;
                     if view.count != *count {
                         return Err(fail());
                     }

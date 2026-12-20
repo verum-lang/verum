@@ -2114,3 +2114,165 @@ fn t5655_private_byte_table_with_generic_list_loop_clones_into_record_and_runs()
     }
     source_image::run_module(program, |_| {});
 }
+
+#[test]
+fn t5673_sealed_record_byte_field_borrows_and_copies_end_to_end_with_negative_controls() {
+    // Positive: closed executable mirrors BLS12-381 pairing / multi_pairing:
+    // G1Point { bytes: [Byte; 8] } constructed across branches/loops, copied by
+    // value via `(*p)` into `List<(G1Point, G2Point)>`, unpacked via `let (a, b) = pairs[i]`,
+    // and borrowed as `&a.bytes` / `&b.bytes` into decompression callees that also
+    // use GetF, SetE on a local array, Ref, MakeVariantTyped, Not, GetTag, and CloneTyped.
+    let positive = image(
+        r#"
+        type G1Point is { bytes: [Byte; 8] };
+        type G2Point is { bytes: [Byte; 16] };
+        type Scratch is { words: [Int; 8] };
+        type Outcome is Err(Int) | Ok(Int);
+
+        fn make_g1(seed: Int, flag: Bool) -> G1Point {
+            let mut out: [Byte; 8] = [0; 8];
+            if flag {
+                out[0] = (seed + 1) as Byte;
+                return G1Point { bytes: out };
+            }
+            let mut i = 0;
+            while i < 8 {
+                out[i] = (seed + i) as Byte;
+                i = i + 1;
+            }
+            G1Point { bytes: out }
+        }
+
+        fn make_g2(seed: Int) -> G2Point {
+            let mut out: [Byte; 16] = [0; 16];
+            let mut i = 0;
+            while i < 16 {
+                out[i] = (seed + i) as Byte;
+                i = i + 1;
+            }
+            G2Point { bytes: out }
+        }
+
+        fn sum_scratch(s: &Scratch) -> Int {
+            s.words[0] + s.words[7]
+        }
+
+        fn decompress_g1(bytes: &[Byte; 8], check: Bool) -> Outcome {
+            let mut sc = Scratch { words: [0, 0, 0, 0, 0, 0, 0, 0] };
+            let mut i = 0;
+            while i < 8 {
+                sc.words[i] = bytes[i] as Int;
+                i = i + 1;
+            }
+            if !check && sc.words[0] == 0 {
+                return Outcome.Err(1);
+            }
+            Outcome.Ok(sum_scratch(&sc))
+        }
+
+        fn decompress_g2(bytes: &[Byte; 16], check: Bool) -> Outcome {
+            if check {
+                return Outcome.Err(2);
+            }
+            Outcome.Ok((bytes[0] as Int) + (bytes[15] as Int))
+        }
+
+        fn pair_like(p: &G1Point, q: &G2Point) -> Int {
+            let mut pairs: List<(G1Point, G2Point)> = List.with_capacity(1);
+            pairs.push((*p, *q));
+            let (p_pt, q_pt) = pairs[0];
+            let a = match decompress_g1(&p_pt.bytes, false) {
+                Outcome.Ok(v) => v,
+                Outcome.Err(_) => 0,
+            };
+            let b = match decompress_g2(&q_pt.bytes, false) {
+                Outcome.Ok(v) => v,
+                Outcome.Err(_) => 0,
+            };
+            a + b
+        }
+
+        fn main() -> Int {
+            let g1 = make_g1(10, false);
+            let g2 = make_g2(20);
+            // g1: 10 + 17 = 27; g2: 20 + 35 = 55; total = 82; 82 - 9 = 73
+            pair_like(&g1, &g2) - 9
+        }
+        "#,
+    );
+    lower(&positive).expect("T5673 closed-world sealed record byte field must lower");
+    source_image::run_module(positive, |_| {});
+
+    // Negative 1: unsealed library build (no `main`) must NOT seal G1Point.bytes.
+    let unsealed = image(
+        r#"
+        type G1Point is { bytes: [Byte; 8] };
+        fn read_g1(bytes: &[Byte; 8]) -> Int { bytes[0] as Int }
+        public fn inspect(p: &G1Point) -> Int { read_g1(&p.bytes) }
+        "#,
+    );
+    let err = lower(&unsealed).expect_err("unsealed library build must fail closed");
+    assert!(
+        matches!(err, LlvmLoweringError::UnprovenArrayStorage(_)),
+        "expected UnprovenArrayStorage for unsealed library, got: {err}"
+    );
+
+    // Negative 2: mutable borrow `&mut b.bytes` disqualifies sealing.
+    let mutated = image(
+        r#"
+        type BoxBytes is { bytes: [Byte; 8] };
+        fn read_bytes(bytes: &[Byte; 8]) -> Int { bytes[0] as Int }
+        fn touch(slot: &mut [Byte; 8]) { let _ = slot; }
+        fn main() -> Int {
+            let mut b = BoxBytes { bytes: [1 as Byte; 8] };
+            touch(&mut b.bytes);
+            read_bytes(&b.bytes)
+        }
+        "#,
+    );
+    let err = lower(&mutated).expect_err("mutably borrowed record field must disqualify sealing");
+    assert!(
+        matches!(err, LlvmLoweringError::UnprovenArrayStorage(_)),
+        "expected UnprovenArrayStorage for mutably borrowed field, got: {err}"
+    );
+
+    // Negative 3: callee writing into `&[Byte; 8]` parameter must still fail closed.
+    let mut_callee = image(
+        r#"
+        type BoxBytes is { bytes: [Byte; 8] };
+        fn bad_write(bytes: &mut [Byte; 8]) -> Int {
+            bytes[0] = 9 as Byte;
+            bytes[0] as Int
+        }
+        fn main() -> Int {
+            let mut b = BoxBytes { bytes: [1 as Byte; 8] };
+            bad_write(&mut b.bytes)
+        }
+        "#,
+    );
+    let err = lower(&mut_callee).expect_err("callee mutating &[Byte; 8] param must fail closed");
+    assert!(
+        matches!(err, LlvmLoweringError::UnprovenArrayStorage(_)),
+        "expected UnprovenArrayStorage for mutating callee, got: {err}"
+    );
+
+    // Negative 4: taking a raw StructFieldAddr of the candidate record itself
+    // must disqualify sealing and fail closed.
+    let sfa_candidate = image(
+        r#"
+        type RawBox is { bytes: [Byte; 8] };
+        fn read_bytes(bytes: &[Byte; 8]) -> Int { bytes[0] as Int }
+        fn main() -> Int {
+            let b = RawBox { bytes: [3 as Byte; 8] };
+            let _raw = &b.bytes as *const Byte;
+            read_bytes(&b.bytes)
+        }
+        "#,
+    );
+    let err = lower(&sfa_candidate)
+        .expect_err("StructFieldAddr on candidate record must disqualify sealing");
+    assert!(
+        matches!(err, LlvmLoweringError::UnprovenArrayStorage(_)),
+        "expected UnprovenArrayStorage for StructFieldAddr on candidate record, got: {err}"
+    );
+}

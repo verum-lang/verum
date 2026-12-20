@@ -2080,6 +2080,31 @@ pub(super) fn lower<'ctx>(
         ))?;
         ctx.array_storage.emitted_transfers.insert(copy_pc);
     }
+    let sealed_fields = &ctx.array_returns().sealed_record_fields;
+    if !sealed_fields.is_empty() {
+        for node in &plan.nodes {
+            if let CopyNode::Record { owner, fields } = node {
+                for (field_idx, field_node) in fields.iter().enumerate() {
+                    if !children.contains_key(&field_node.0)
+                        && let Some(count) = sealed_fields.get(*owner, field_idx as u32)
+                        && let Some(CopyNode::Array {
+                            element,
+                            fixed_length: Some(fixed),
+                            packed:
+                                Some(verum_vbc::array_storage::PackedElement {
+                                    width: 1,
+                                    float: false,
+                                }),
+                        }) = plan.nodes.get(field_node.0)
+                        && *fixed == count
+                        && matches!(plan.nodes.get(element.0), Some(CopyNode::Identity))
+                    {
+                        children.insert(field_node.0, count);
+                    }
+                }
+            }
+        }
+    }
     let site = if matches!(plan.nodes[root.0], CopyNode::List { .. }) {
         CopySite::List { src, dst }
     } else {

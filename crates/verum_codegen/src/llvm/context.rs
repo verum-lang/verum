@@ -3307,12 +3307,37 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
             storage.require_list_reader(reader, inputs);
         }
         storage.plan_method_reads(flow, body)?;
+        if !returns.sealed_record_fields.is_empty()
+            && let Some(module) = self.vbc_module()
+        {
+            let func_desc = self
+                .vbc_function_id
+                .and_then(|id| module.get_function(id));
+            let reg_count = func_desc
+                .map(|fd| usize::from(fd.register_count))
+                .unwrap_or(256);
+            let semantic_params = func_desc.and_then(|fd| fd.semantic_parameter_types());
+            storage.sealed_field_reads =
+                super::array_storage::sealed_fields::plan_readonly_field_reads(
+                    module,
+                    flow,
+                    body,
+                    parameters,
+                    semantic_params,
+                    reg_count,
+                    &returns.sealed_record_fields,
+                );
+        }
         self.array_returns = returns;
         self.array_storage = storage;
         self.array_storage.check_parameters_in(self.vbc_module(), parameters)
             .map_err(|error| self.array_storage_error(error, None))?;
         self.array_storage.preflight_allocations(flow, body)
             .map_err(|(pc, error)| self.array_storage_error(error, Some(pc)))
+    }
+
+    pub(in crate::llvm) fn array_returns(&self) -> &super::array_storage::ArrayReturns<'ctx> {
+        &self.array_returns
     }
 
     /// Snapshot instruction inputs before native helpers overwrite registers.

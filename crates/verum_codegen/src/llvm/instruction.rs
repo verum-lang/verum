@@ -25001,6 +25001,25 @@ fn lower_cbgr_extended<'ctx>(
                 });
                 return Ok(());
             }
+            let ref_field_pc = ctx.current_vbc_instr_idx();
+            if let Some(&count) = ctx.array_storage.sealed_field_reads.get(&ref_field_pc) {
+                let loaded = ctx
+                    .builder()
+                    .build_load(i64_type, field_ptr, "refield_sealed_bytes")
+                    .or_llvm_err()?
+                    .into_int_value();
+                let fat_ref = emit_slice_fatref_alloc(
+                    ctx,
+                    loaded,
+                    i64_type.const_int(count, false),
+                    i64_type.const_int(1, false),
+                    "fat_ref_sealed_field",
+                )?;
+                ctx.set_register(dst, fat_ref.into());
+                ctx.mark_slice_register(dst);
+                ctx.array_storage.observe_sealed_byte_view(Reg(dst), count);
+                return Ok(());
+            }
             let loaded = ctx
                 .builder()
                 .build_load(i64_type, field_ptr, "refield_loaded")
@@ -42927,6 +42946,13 @@ fn lower_get_field<'ctx>(
                                     if matches!(**element, TypeRef::Concrete(TypeId::U8))
                             ) {
                                 ctx.mark_array_value(dst);
+                                if let Some(count) = ctx
+                                    .array_returns()
+                                    .sealed_record_fields
+                                    .get(type_desc.id, field_idx)
+                                {
+                                    ctx.array_storage.record_sealed_packed(dst, count);
+                                }
                             } else {
                             match &field_type {
                                 TypeRef::Concrete(tid) if *tid == TypeId::BOOL => {

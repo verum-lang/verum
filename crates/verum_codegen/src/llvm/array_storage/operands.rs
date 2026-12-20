@@ -192,6 +192,7 @@ impl Operands {
             I::GetF { dst, obj, .. }
             | I::GetFieldNamed { dst, obj, .. }
             | I::GetVariantData { dst, variant: obj, .. }
+            | I::GetTag { dst, variant: obj }
             | I::IsVar { dst, value: obj, .. } => {
                 escapes.push(*obj);
                 Overwrite(*dst)

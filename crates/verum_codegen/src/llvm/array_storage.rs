@@ -6,6 +6,7 @@ pub(in crate::llvm) mod byte_copies;
 mod fresh_results;
 mod packed_returns;
 pub(in crate::llvm) mod scalar_lists;
+pub(in crate::llvm) mod sealed_fields;
 #[path = "array_storage/operands.rs"]
 pub(in crate::llvm) mod operands;
 
@@ -66,6 +67,8 @@ pub(super) struct ArrayReturns<'ctx> {
     /// Result comes from an unescaped allocation on every normal return.
     pub fresh_packed: Set<FunctionValue<'ctx>>,
     pub text: Set<u32>,
+    /// Closed-world concrete record `[Byte; N]` fields proven packed everywhere.
+    pub sealed_record_fields: sealed_fields::SealedRecordFields,
 }
 
 /// Direct Text extent queries read the Text header. In mixed bodies
@@ -415,6 +418,7 @@ pub(crate) struct ByteView {
 pub(super) struct ArrayStorage {
     pub(super) field_transfers: Map<usize, super::vbc_lowering::instruction_flow::field_transfer::Transfer>,
     pub(super) emitted_transfers: Set<usize>,
+    pub(super) sealed_field_reads: Map<usize, u64>,
     pub(super) list_reader: Maybe<super::vbc_lowering::instruction_flow::list_loans::Reader>,
     // Facts describe VBC instruction inputs. Native helper set_register calls
     // do not advance them; finish_instruction performs one atomic transfer.
@@ -547,8 +551,10 @@ impl ArrayStorage {
             private_packed: (body.len() <= 1024 && first_packed.is_some()
                 && super::vbc_lowering::has_linear_fallthrough(body))
                 .then(PrivatePackedArrays::default),
-            has_generic_access: body.iter().any(|i| generic_container(i).is_some())
-                && byte_reads.is_empty() && !only_stable_slice_operands(body, parameters),
+            has_generic_access: body
+                .iter()
+                .any(|i| generic_container(i).is_some_and(|r| !byte_reads.contains_key(&r)))
+                && !only_stable_slice_operands(body, parameters),
             byte_reads,
             read_storage,
             straight_line,
@@ -651,7 +657,10 @@ impl ArrayStorage {
         module: Option<&VbcModule>,
         parameters: &[verum_vbc::module::ParamDescriptor],
     ) -> Result<()> {
-        let has_unproved_array = parameters.iter().any(|parameter| {
+        let has_unproved_array = parameters.iter().enumerate().any(|(index, parameter)| {
+            if self.byte_reads.contains_key(&Reg(index as u16)) {
+                return false;
+            }
             let mut ty = &parameter.type_ref;
             while let TypeRef::Reference { inner, .. } = ty {
                 ty = inner;
@@ -693,6 +702,17 @@ impl ArrayStorage {
 
     pub(super) fn mark_array(&mut self, register: Reg) {
         self.array_values.insert(register);
+    }
+
+    pub(in crate::llvm) fn record_sealed_packed(&mut self, register: Reg, count: u64) {
+        self.pending_result = Some((
+            register,
+            ArrayResultFact::Packed {
+                width: 1,
+                float: false,
+                count,
+            },
+        ));
     }
 
     pub(super) fn begin_instruction(&mut self, instruction: &Instruction) {

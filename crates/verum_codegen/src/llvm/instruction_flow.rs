@@ -42,7 +42,7 @@ pub(in crate::llvm) struct InstructionFlow {
     pub entry_is_target: bool,
 }
 
-enum Edges<'a> {
+pub(in crate::llvm) enum Edges<'a> {
     Next,
     Stop,
     Jump(i32),
@@ -53,7 +53,7 @@ enum Edges<'a> {
     },
 }
 impl<'a> Edges<'a> {
-    fn of(instruction: &'a Instruction) -> Self {
+    pub(in crate::llvm) fn of(instruction: &'a Instruction) -> Self {
         match instruction {
             Instruction::Jmp { offset } => Self::Jump(*offset),
             Instruction::JmpIf { offset, .. }
@@ -88,7 +88,7 @@ impl<'a> Edges<'a> {
             _ => Self::Next,
         }
     }
-    fn successors(&self, pc: usize, count: usize, mut visit: impl FnMut(usize)) -> Result<()> {
+    pub(in crate::llvm) fn successors(&self, pc: usize, count: usize, mut visit: impl FnMut(usize)) -> Result<()> {
         let target = |offset: i32| {
             pc.checked_add_signed(offset as isize)
                 .filter(|target| *target <= count)

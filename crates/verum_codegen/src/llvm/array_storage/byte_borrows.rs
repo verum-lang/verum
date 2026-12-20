@@ -51,11 +51,19 @@ fn inspect(
     let mut storage = Map::new();
     for op in body {
         let I::GetE { arr, .. } = op else { continue };
-        let formal = parameters.get(usize::from(arr.0))?;
+        let Some(formal) = parameters.get(usize::from(arr.0)) else {
+            if general {
+                continue;
+            }
+            return None;
+        };
         // Lowered shared references may have the same TypeRef as a value.
         // A by-value argument cannot satisfy the independent cell proof.
         let normalized = super::normalize_byte_array(module, &formal.type_ref);
         let TypeRef::Array { element, length } = normalized.as_ref() else {
+            if general {
+                continue;
+            }
             return None;
         };
         if formal.is_mut { return None; }
@@ -78,13 +86,52 @@ fn inspect(
         match op {
             // No path is skipped. In particular the cleanup arm gets the
             // same parameter checks as the normal path through a loop.
-            I::Jmp { .. } | I::Nop | I::RetV
+            I::Jmp { .. } | I::Nop | I::RetV | I::Panic { .. }
             | I::TryBegin { .. } | I::TryEnd | I::RethrowException => {}
             I::JmpIf { cond, .. } | I::JmpNot { cond, .. } if !inputs.contains(cond) => {}
+            I::JmpCmp { a, b, .. } if general && !inputs.contains(a) && !inputs.contains(b) => {}
+            I::Deref { dst, ref_reg }
+                if general && !inputs.contains(dst) && !inputs.contains(ref_reg) => {}
+            I::ChkRef { ref_reg } if general && !inputs.contains(ref_reg) => {}
+            I::Len { dst, arr, .. }
+                if general && !inputs.contains(dst) && !inputs.contains(arr) => {}
             I::Ret { value } if !inputs.contains(value) => {}
-            I::Pack { .. } | I::UnaryI { .. } | I::LoadK { .. }
-            | I::RefLocal { .. } | I::SetCallWitness { .. }
-                if general && preserves_inputs(op, &inputs)? => {}
+            I::CloneTyped { type_ref, .. }
+                if general
+                    && allows_general_clone(module, type_ref)
+                    && preserves_inputs(op, &inputs, true)? => {}
+            I::Pack { .. }
+            | I::Unpack { .. }
+            | I::UnaryI { .. }
+            | I::LoadK { .. }
+            | I::LoadNil { .. }
+            | I::Not { .. }
+            | I::NewList { .. }
+            | I::ListPush { .. }
+            | I::InitMemory { .. }
+            | I::LocalStorage { .. }
+            | I::Assert { .. }
+            | I::BoundedInteger { .. }
+            | I::RemQuo { .. }
+            | I::ScalarBitcast { .. }
+            | I::GetF { .. }
+            | I::GetFieldNamed { .. }
+            | I::GetTag { .. }
+            | I::MakeVariant { .. }
+            | I::MakeVariantTyped { .. }
+            | I::SetVariantData { .. }
+            | I::Ref { .. }
+            | I::RefMut { .. }
+            | I::RefLocal { .. }
+            | I::RefObj { .. }
+            | I::RefChecked { .. }
+            | I::RefUnsafe { .. }
+            | I::CallG { .. }
+            | I::BindProtocolReceiver { .. }
+            | I::SetCallWitness { .. }
+                if general && preserves_inputs(op, &inputs, true)? => {}
+            I::SetE { arr, .. }
+                if general && !inputs.contains(arr) && preserves_inputs(op, &inputs, true)? => {}
             I::MemExtended { sub_op, .. }
                 if general && *sub_op == verum_vbc::instruction::MemSubOpcode::NewByteList.to_byte()
                     && Operands::decode(op)?.preserves_slice_parameters(&inputs) => {}
@@ -121,20 +168,54 @@ fn inspect(
             | I::MemExtended { .. }
             | I::CbgrExtended { .. }
             | I::Mov { .. }
-                if preserves_inputs(op, &inputs)? => {}
+                if preserves_inputs(op, &inputs, general)? => {}
             _ => return None,
         }
     }
     Some((counts, storage))
 }
 
-fn preserves_inputs(op: &I, inputs: &Set<Reg>) -> Maybe<bool> {
+fn allows_general_clone(module: Option<&VbcModule>, type_ref: &TypeRef) -> bool {
+    if let TypeRef::Concrete(id) = type_ref
+        && (id.is_numeric() || matches!(*id, TypeId::BOOL | TypeId::CHAR))
+    {
+        return true;
+    }
+    let Some(module) = module else {
+        return false;
+    };
+    let Ok(plan) = verum_vbc::copy_plan::build(module, type_ref) else {
+        return false;
+    };
+    use verum_vbc::copy_plan::CopyNode;
+    !plan.nodes.is_empty()
+        && plan.nodes.iter().all(|node| {
+            matches!(
+                node,
+                CopyNode::Identity
+                    | CopyNode::Alias(_)
+                    | CopyNode::Record { .. }
+                    | CopyNode::Sum { .. }
+                    | CopyNode::Array { .. }
+            )
+        })
+}
+
+fn preserves_inputs(op: &I, inputs: &Set<Reg>, general: bool) -> Maybe<bool> {
     // Some extended instructions describe only their output in the
     // projection analysis. Only use fully decoded operand roles here.
     match op {
-        I::CbgrExtended { sub_op, .. }
-            if *sub_op != verum_vbc::instruction::CbgrSubOpcode::RefSlice.to_byte() =>
-        {
+        I::CbgrExtended { sub_op, .. } => {
+            use verum_vbc::instruction::CbgrSubOpcode as Cbgr;
+            if *sub_op == Cbgr::RefSlice.to_byte() {
+                return Some(Operands::decode(op)?.preserves_slice_parameters(inputs));
+            }
+            if general
+                && (*sub_op == Cbgr::CapAttenuate.to_byte()
+                    || *sub_op == Cbgr::RefField.to_byte())
+            {
+                return Some(Operands::for_packed_result(op)?.preserves_slice_parameters(inputs));
+            }
             return None;
         }
         I::MemExtended { sub_op, .. } => {
@@ -173,6 +254,21 @@ impl ArrayStorage {
             if self.byte_views.len() < 64 {
                 self.byte_views.insert(dst, ByteView { count, initializer, storage: ViewStorage::Cell(width as u8) });
             }
+        }
+    }
+
+    /// Called only by native read-only `RefField` emission on a sealed
+    /// `[Byte; count]` record field after materializing its FatRef cell.
+    pub(in crate::llvm) fn observe_sealed_byte_view(&mut self, dst: Reg, count: u64) {
+        if self.byte_views.len() < 64 {
+            self.byte_views.insert(
+                dst,
+                ByteView {
+                    count,
+                    initializer: None,
+                    storage: ViewStorage::Cell(1),
+                },
+            );
         }
     }
 
@@ -220,8 +316,39 @@ impl ArrayStorage {
                     self.byte_views.insert(*dst, view);
                 }
             }
-            I::LoadI { dst, .. } | I::LoadSmallI { dst, .. } | I::UnaryI { dst, .. } => {
+            I::LoadI { dst, .. }
+            | I::LoadSmallI { dst, .. }
+            | I::UnaryI { dst, .. }
+            | I::LoadTrue { dst }
+            | I::LoadFalse { dst }
+            | I::LoadUnit { dst } => {
                 self.byte_views.remove(dst);
+            }
+            I::CbgrExtended { sub_op, operands }
+                if *sub_op == verum_vbc::instruction::CbgrSubOpcode::CapAttenuate.to_byte() =>
+            {
+                match crate::llvm::instruction::place_alias(*sub_op, operands) {
+                    Ok(Some([dst, src])) => {
+                        let prior = self.byte_views.get(&src).copied();
+                        self.byte_views.remove(&dst);
+                        if let Some(view) = prior
+                            && self.byte_views.len() < 64
+                        {
+                            self.byte_views.insert(dst, view);
+                        }
+                    }
+                    _ => self.byte_views.clear(),
+                }
+            }
+            I::CbgrExtended { sub_op, operands }
+                if *sub_op == verum_vbc::instruction::CbgrSubOpcode::RefField.to_byte() =>
+            {
+                match verum_vbc::encoding::decode_record_field_projection(operands, &mut 0) {
+                    Ok(([dst, _], _)) => {
+                        self.byte_views.remove(&dst);
+                    }
+                    Err(_) => self.byte_views.clear(),
+                }
             }
             I::CbgrExtended { sub_op, operands }
                 if *sub_op == verum_vbc::instruction::CbgrSubOpcode::RefSlice.to_byte() =>
