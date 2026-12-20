@@ -20,9 +20,9 @@ impl Declaration for FunctionDecl {
         // Descriptor admission checks the actual parent after structural validation.
         verum_ast::source_signature::validate_source_signature(
             self,
-            (verum_ast::source_signature::checked_static_borrowed_parameter_results(self).is_some()
+            verum_ast::source_signature::checked_static_borrowed_parameter_results(self).is_some()
                 || verum_ast::source_signature::checked_implementation_parameter_results(self)
-                    .is_some()),
+                    .is_some(),
         )
     }
 }

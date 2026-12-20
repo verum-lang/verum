@@ -1205,7 +1205,7 @@ impl TypeChecker {
                                     self.cfg_evaluator.should_include(&variant.attributes)
                                         && matches!(variant.data, Some(verum_ast::decl::VariantData::Record(_)))
                                 ) {
-                                    let Some(Type::Record(fields)) = cases.remove(&variant.name.name)
+                                    let Some(Type::Record(fields)) = cases.swap_remove(&variant.name.name)
                                     else { return false; };
                                     pending.extend(fields.into_values().map(Step::Inspect));
                                 }

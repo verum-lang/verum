@@ -1601,7 +1601,6 @@ impl TypeChecker {
                     retired.push((ty, parameter.span));
                     continue;
                 }
-                _ => return false,
             };
             let Some(formal) = self.type_registry.lookup_var(parameter.span, name) else {
                 return false;

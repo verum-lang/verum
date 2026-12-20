@@ -9477,7 +9477,7 @@ impl TypeChecker {
                     let fields = indexmap::IndexMap::from_iter([(field_name.clone(), field_ty)]);
                     let resolved_ty = self.instantiate_nominal_record_fields(
                         type_name.as_str(), &fields, Some(args.as_slice()), expr.span,
-                    )?.0.remove(&field_name).expect("selected field");
+                    )?.0.swap_remove(&field_name).expect("selected field");
                     return Ok(InferResult::new(resolved_ty));
                 }
 
@@ -9491,7 +9491,7 @@ impl TypeChecker {
                     let fields = indexmap::IndexMap::from_iter([(field_name.clone(), field_ty)]);
                     let resolved_ty = self.instantiate_nominal_record_fields(
                         type_name.as_str(), &fields, Some(args.as_slice()), expr.span,
-                    )?.0.remove(&field_name).expect("selected field");
+                    )?.0.swap_remove(&field_name).expect("selected field");
                     return Ok(InferResult::new(resolved_ty));
                 }
 

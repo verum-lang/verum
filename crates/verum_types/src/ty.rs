@@ -31,7 +31,7 @@ pub struct ValueId(usize);
 static VALUE_ID_COUNTER: AtomicUsize = AtomicUsize::new(0);
 impl ValueId {
     pub fn fresh() -> Self {
-        Self(VALUE_ID_COUNTER.fetch_update(Ordering::Relaxed, Ordering::Relaxed,
+        Self(VALUE_ID_COUNTER.try_update(Ordering::Relaxed, Ordering::Relaxed,
             |id| id.checked_add(1)).expect("value binder identity space exhausted"))
     }
     pub fn id(self) -> usize { self.0 }

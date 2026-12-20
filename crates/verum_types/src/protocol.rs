@@ -105,7 +105,7 @@ static NEXT_CHECKER_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 
 fn allocate_checker_id() -> u64 {
     NEXT_CHECKER_ID
-        .fetch_update(
+        .try_update(
             std::sync::atomic::Ordering::Relaxed,
             std::sync::atomic::Ordering::Relaxed,
             |current| current.checked_add(1),
