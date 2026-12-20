@@ -12,6 +12,13 @@ enum GuardAccess<'a> {
         address: &'a Expr,
         mutable_address: &'a Expr,
     },
+    IntrinsicField {
+        owner: &'a Text,
+        data: &'a Text,
+        place: &'a Expr,
+        shared_ref: &'a Expr,
+        call: &'a Expr,
+    },
 }
 
 fn unparen(mut expression: &Expr) -> &Expr {
@@ -50,10 +57,52 @@ fn access(declaration: &FunctionDecl) -> Option<GuardAccess<'_>> {
     if !block.stmts.is_empty() {
         return None;
     }
+    let inner = unparen(block.expr.as_deref()?);
+    if let ExprKind::MetaFunction {
+        name,
+        args,
+        parenthesized: true,
+    } = &inner.kind
+    {
+        let [_, shared_ref_arg] = args.as_slice() else {
+            return None;
+        };
+        let op_name = super::callable_properties::intrinsic_operation_name(&name.name, args)?;
+        if !matches!(
+            verum_vbc::intrinsics::lookup_intrinsic(&op_name)?.intrinsic.strategy,
+            verum_vbc::intrinsics::registry::CodegenStrategy::InlineSequence(
+                verum_vbc::intrinsics::registry::InlineSequenceId::ExclusiveMutRef
+            )
+        ) {
+            return None;
+        }
+        let shared_ref = unparen(shared_ref_arg);
+        let ExprKind::Unary {
+            op: UnOp::Ref,
+            expr,
+        } = &shared_ref.kind
+        else {
+            return None;
+        };
+        let place = unparen(expr);
+        let ExprKind::Field { expr, field: data } = &place.kind else {
+            return None;
+        };
+        let ExprKind::Field { expr, field: owner } = &unparen(expr).kind else {
+            return None;
+        };
+        return is_self(expr).then_some(GuardAccess::IntrinsicField {
+            owner: &owner.name,
+            data: &data.name,
+            place,
+            shared_ref,
+            call: inner,
+        });
+    }
     let ExprKind::Unary {
         op: UnOp::RefMut,
         expr,
-    } = &unparen(block.expr.as_deref()?).kind
+    } = &inner.kind
     else {
         return None;
     };
@@ -232,6 +281,51 @@ impl TypeChecker {
                     let source_field = checker.type_registry.lookup_expr(place.span)?;
                     return (checker.types_equivalent(read, write)
                         && checker.types_equivalent(read, source_field))
+                    .then_some(());
+                }
+                GuardAccess::IntrinsicField {
+                    owner,
+                    data,
+                    place,
+                    shared_ref,
+                    call,
+                } => {
+                    let Type::Reference {
+                        mutable: false,
+                        inner,
+                    } = self.lookup_field_type(receiver, owner)?
+                    else {
+                        return None;
+                    };
+                    let field = self.lookup_field_type(&inner, data)?;
+                    if !self.types_equivalent(&field, output) {
+                        return None;
+                    }
+                    let shared_ty = checker
+                        .unifier
+                        .apply(checker.type_registry.lookup_expr(shared_ref.span)?);
+                    let Type::Reference {
+                        mutable: false,
+                        inner: read,
+                    } = shared_ty
+                    else {
+                        return None;
+                    };
+                    let call_ty = checker
+                        .unifier
+                        .apply(checker.type_registry.lookup_expr(call.span)?);
+                    let Type::Reference {
+                        mutable: true,
+                        inner: write,
+                    } = call_ty
+                    else {
+                        return None;
+                    };
+                    let source_field = checker
+                        .unifier
+                        .apply(checker.type_registry.lookup_expr(place.span)?);
+                    return (checker.types_equivalent(&read, &write)
+                        && checker.types_equivalent(&read, &source_field))
                     .then_some(());
                 }
             }

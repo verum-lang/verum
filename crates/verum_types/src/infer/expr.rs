@@ -11815,7 +11815,7 @@ impl TypeChecker {
     /// one (T0742).
     fn intrinsic_arg_pointee(&mut self, args: &[Expr], idx: usize) -> Option<Type> {
         let arg = args.get(idx)?;
-        let synthesized = self.infer_expr(arg, InferMode::Synth).ok()?.ty;
+        let synthesized = self.synth_expr(arg).ok()?.ty;
         match self.unifier.apply(&synthesized) {
             Type::Reference { inner, .. }
             | Type::CheckedReference { inner, .. }
@@ -12445,6 +12445,13 @@ impl TypeChecker {
                                             self.intrinsic_arg_pointee_or_fresh(args, 1),
                                         ),
                                     }),
+                                    mutable: true,
+                                },
+                                // Sanctioned interior-mutability promotion (e.g. MutexGuard.data_mut):
+                                // synthesize &mut T directly from the &T operand so its type and
+                                // place stay recorded for guarded-reference proofs.
+                                "exclusive_mut_ref" => Type::Reference {
+                                    inner: Box::new(self.intrinsic_arg_pointee_or_fresh(args, 1)),
                                     mutable: true,
                                 },
                                 // Output intrinsic (for async)
