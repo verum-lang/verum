@@ -349,6 +349,7 @@ impl<M> Default for BootstrapNominalCatalog<M> {
 }
 
 impl<M: Borrow<VbcModule>> BootstrapNominalCatalog<M> {
+    /// Create an empty catalog ready to index modules with [`Self::add_module`].
     pub fn new() -> Self {
         Self::default()
     }

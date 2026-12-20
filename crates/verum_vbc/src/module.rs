@@ -24,11 +24,16 @@ use crate::types::{
 /// The final publication in a compiler-emitted source static initializer.
 /// Its expression can construct records and assign unrelated statics first.
 pub struct StaticInitializerDestination {
+    /// Slot operand before validation against the module's 16-bit slot range.
     pub slot: i64,
+    /// True for a TLS write and false for a program-wide static write.
     pub thread_local: bool,
+    /// Type ID of the last allocation if its register is the value being published.
     pub allocated_record: Option<u32>,
 }
 
+/// Find the last recognizable static write in the initializer.
+/// A TLS slot must be loaded as an immediate just before the write.
 pub fn static_initializer_destination(body: &[Instruction]) -> Option<StaticInitializerDestination> {
     let (index, slot, result, thread_local) = body.iter().enumerate().rev().find_map(|(index, instruction)| {
         match instruction {
@@ -73,15 +78,21 @@ pub fn declaration_origin<'a>(
 /// A source constructor declares the scope, type and final relocated slot once
 /// for both interpreters of the VBC stream.
 pub struct SourceStaticDeclaration {
+    /// Global constructor that initializes this slot.
     pub constructor: FunctionId,
+    /// Validated index into the module's static storage.
     pub slot: u16,
+    /// Whether each thread receives a separate instance.
     pub thread_local: bool,
+    /// Native scalar storage type after expanding aliases, if applicable.
     pub scalar: Option<TypeId>,
     /// Relative byte offset after a redundant store from an older source producer.
     pub legacy_mirror_end: Option<u32>,
 }
 
 impl VbcModule {
+    /// Recover storage declarations from source initializers in constructor order.
+    /// Reject invalid bytecode, out-of-range slots and conflicting storage layouts.
     pub fn source_static_declarations(&self) -> Result<List<SourceStaticDeclaration>, Text> {
         let mut declarations = List::new();
         let mut slots = Map::new();
@@ -4605,6 +4616,8 @@ impl FunctionDescriptor {
         self.params.len().checked_sub(usize::from(self.closure_capture_count.is_some()))
     }
 
+    /// Require the supplied capture count to match the declared environment.
+    /// A descriptor without capture metadata accepts only an empty environment.
     pub fn validate_closure_environment(&self, captures: usize) -> Result<(), Text> {
         if captures != usize::from(self.closure_capture_count.unwrap_or(0)) {
             return Err("callable capture count differs from its declared environment".into());

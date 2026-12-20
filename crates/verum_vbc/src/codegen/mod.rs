@@ -492,6 +492,7 @@ pub struct BlanketImpl {
     pub explicit_methods: std::collections::HashSet<String>,
     /// Source-owned binder replaced by the actual implementor, never a new slot.
     pub receiver_parameter: String,
+    /// Module in which the blanket implementation was declared, when known.
     pub source_module: Option<String>,
     /// Share the source body across implementors rather than cloning its AST.
     pub declaration: std::sync::Arc<verum_ast::decl::ImplDecl>,

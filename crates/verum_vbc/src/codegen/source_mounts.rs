@@ -379,6 +379,7 @@ struct ExportCandidates {
 }
 
 impl SourceExports {
+    /// Record that an unqualified variant name cannot identify a unique export.
     pub fn mark_ambiguous_variant(&mut self, name: &str) {
         self.ambiguous_variants.insert(name.to_owned());
     }

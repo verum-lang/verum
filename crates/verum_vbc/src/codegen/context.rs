@@ -1017,6 +1017,7 @@ pub struct ClosureCompilationContext {
     pub compiled_closures: Map<verum_ast::Span, FunctionId>,
     /// Pending sibling callbacks retain the enclosing callable's declarations.
     pub closure_param_type_hints: Map<verum_ast::Span, verum_common::List<Option<TypeRef>>>,
+    /// Expected return type keyed by the closure's source span in the enclosing callable.
     pub closure_return_type_hints: Map<verum_ast::Span, ClosureReturnHint>,
     /// Current source call boundary; only its selected producer may publish a
     /// semantic result here. Nested expressions save and restore this scope.
