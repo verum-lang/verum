@@ -40,13 +40,14 @@ produced a false accusation on a page that was right:
 from __future__ import annotations
 
 import collections
+import os
 import re
 import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 CORE = REPO / "core"
-DOCS = REPO / "internal" / "website" / "docs"
+DOCS = Path(os.environ.get("VERUM_DOCS_DIR") or (REPO.parent / "website" / "docs"))
 
 BASELINE = 0
 
@@ -170,6 +171,9 @@ def _scan(s: str, on_sep=None):
                     i += 1
                     break
                 i += 1
+            continue
+        if ch in ("-", "=") and i + 1 < n and s[i + 1] == ">":
+            i += 2
             continue
         if ch in "(<[{":
             depth += 1
@@ -330,6 +334,8 @@ def self_test() -> int:
         ("a string comma does not split", '"a, b", c', (2, 2)),
         ("an unbalanced paren inside a string does not count",
          '" (", x', (2, 2)),
+        ("a function-type arrow does not swallow the next parameter",
+         "func: fn(Int) -> Int, arg: Int", (2, 2)),
     ]
     for label, params, expect in cases:
         got = arity_of(params)

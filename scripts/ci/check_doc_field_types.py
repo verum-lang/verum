@@ -99,11 +99,12 @@ VARIANT = re.compile(r"([A-Z][A-Za-z0-9_]*)\s*(\([^)]*\)|\{[^}]*\})?")
 
 def variants(body: str) -> dict[str, str]:
     """variant name -> its payload, normalised. {} when not a sum."""
+    body = re.sub(r"//[^\n]*", "", body)
     if "|" not in body:
         return {}
     out: dict[str, str] = {}
     for arm in split_fields(body.replace("|", ",")):
-        arm = re.sub(r"//[^\n]*", "", arm).strip()
+        arm = arm.strip()
         m = VARIANT.match(arm)
         if not m:
             continue
@@ -160,8 +161,9 @@ def split_fields(body: str) -> list[str]:
 
 def fields(body: str) -> dict[str, str]:
     out: dict[str, str] = {}
+    body = re.sub(r"//[^\n]*", "", body)
     for piece in split_fields(body):
-        piece = re.sub(r"//[^\n]*", "", piece).strip()
+        piece = piece.strip()
         if ":" not in piece:
             continue
         name, ty = piece.split(":", 1)
@@ -186,6 +188,12 @@ def self_test() -> int:
     got = fields("a: Map<Text, Cert>, b: Int")
     if got != {"a": "Map<Text,Cert>", "b": "Int"}:
         print(f"self-test: a comma inside a generic split a field: {got}",
+              file=sys.stderr)
+        bad += 1
+
+    got = fields("/// front alignment slack (< align + 32).\nbase_offset: UInt16,\nflags: UInt8,")
+    if got != {"base_offset": "UInt16", "flags": "UInt8"}:
+        print(f"self-test: an angle bracket inside a doc comment broke field splitting: {got}",
               file=sys.stderr)
         bad += 1
 

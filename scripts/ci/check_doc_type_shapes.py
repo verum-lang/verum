@@ -183,7 +183,7 @@ def declarations(text: str):
 # Without skipping it the collector saw NO fields there and the gate
 # reported a page listing exactly `path` and `kind` as wrong.
 FIELD = re.compile(
-    r"(?:^|,)\s*(?:public\s+|pub\s+)?([a-z_][a-z0-9_]*)\s*:", re.M)
+    r"(?:^|,)\s*(?:@[a-z_][A-Za-z0-9_]*(?:\([^)]*\))?\s+)*(?:public\s+|pub\s+)?([a-z_][a-z0-9_]*)\s*:", re.M)
 # A variant may carry attributes: `variant = { attribute } , identifier
 # , [ variant_data ] , …` (grammar/verum.ebnf:815, whose own example
 # is `@default Ok | @deprecated Legacy | Error(Text)`). Skipping them
@@ -359,6 +359,9 @@ def self_test() -> int:
     _, cs = shape("\n | BlinkingBlock | SteadyBlock | BlinkingBar;")
     if cs != frozenset({"BlinkingBlock", "SteadyBlock", "BlinkingBar"}):
         bad += 1; print("self-test: CursorShape variants are not read")
+    k, rf = shape("{\n  @clone(copy)\n  db: Int,\n  @clone(copy) pool_size: Int,\n}")
+    if k != "record" or rf != frozenset({"db", "pool_size"}):
+        bad += 1; print(f"self-test: @attributed record fields are dropped — got ({k}, {rf})")
     print("self-test: OK" if not bad else f"self-test: {bad} FAILED")
     return bad
 
