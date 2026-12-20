@@ -550,12 +550,41 @@ fn same_named_source_bodies_use_the_storage_of_the_called_id() {
 }
 
 #[test]
-fn native_loop_over_an_array_call_is_explicitly_pending() {
-    let module = source(
+fn native_loop_over_an_array_call_proves_private_reads_and_refuses_unproven_storage() {
+    // T5218 proves read-only loops over a packed array returned by a private
+    // zero-argument helper; verify the lowered binary executes and sums 7 + 9.
+    let proven = source(
         r#"
 fn selected() -> [Byte; 2] { let bytes: [Byte; 2] = [7, 9]; bytes }
 fn probe() -> Int {
     let bytes = selected();
+    let mut index = 0;
+    let mut total = 0;
+    while index < 2 { total = total + bytes[index] as Int; index = index + 1; }
+    total
+}
+"#,
+    );
+    native(&proven, |engine| {
+        // SAFETY: the compiled probe is a parameterless function returning Int.
+        let actual = unsafe {
+            engine
+                .get_function::<unsafe extern "C" fn() -> i64>("probe")
+                .unwrap()
+                .call()
+        };
+        assert_eq!(actual, 16);
+    });
+
+    // A loop over a call whose storage carrier is genuinely unproven (mixing
+    // packed and list-backed arms across branches) must still be refused.
+    let unproven = source(
+        r#"
+fn mixed(flag: Bool) -> [Byte; 2] {
+    if flag { let bytes: [Byte; 2] = [7, 9]; bytes } else { [7 as Byte, 9 as Byte] }
+}
+fn probe() -> Int {
+    let bytes = mixed(true);
     let mut index = 0;
     let mut total = 0;
     while index < 2 { total = total + bytes[index] as Int; index = index + 1; }
@@ -569,7 +598,7 @@ fn probe() -> Int {
         LoweringConfig::debug("array_loop_refusal").with_debug_info(false),
     );
     assert!(matches!(
-        lowering.lower_module(&module),
+        lowering.lower_module(&unproven),
         Err(verum_codegen::llvm::LlvmLoweringError::UnprovenArrayStorage(_))
     ));
 }
