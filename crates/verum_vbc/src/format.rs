@@ -2,9 +2,12 @@
 //!
 //! This module defines the binary format for VBC files, including:
 //! - Magic number and version
-//! - Header structure (64 bytes)
+//! - Header structure (see [`HEADER_SIZE`])
 //! - Section layout
 //! - Compression support
+//!
+//! Each `*_VERSION` constant gives the minimum minor version for the
+//! corresponding feature of the VBC 2 format.
 
 use bitflags::bitflags;
 use serde::{Deserialize, Serialize};
@@ -45,8 +48,8 @@ pub const VERSION_MAJOR: u16 = 2;
 /// new opcodes.  Emission kill-switch: VERUM_NO_TYPED_REFS=1.
 /// Version 2.6: additive `FunctionDescriptor.return_type_name` — trailing
 /// fixed-size optional u32 StringId carrying the SOURCE-LEVEL rendered
-/// return-type name verbatim ("Ordering", "Maybe<Char>",
-/// "Result<(BigInt, BigInt), E>") — RETNAME-CARRY-1.  The loader-side
+/// return-type name verbatim (`Ordering`, `Maybe<Char>`,
+/// `Result<(BigInt, BigInt), E>`) — RETNAME-CARRY-1.  The loader-side
 /// re-derivation from the lowered TypeRef was lossy (PTR carrier →
 /// "USize" → integer-shaped bindings → `Int.<method>` dispatch on record
 /// receivers; Instantiated → base-only, generic args dropped).  Gated on
@@ -241,32 +244,54 @@ pub const VERSION_MAJOR: u16 = 2;
 /// VBC 2.148 distinguishes a present context word of zero from a cleared raw pointer.
 /// VBC 2.149 carries the declared storage type on zeroed/uninit memory initialization.
 pub const VERSION_MINOR: u16 = 149;
+/// `InitMemory` carries the storage type for both zeroed and uninitialized values.
 pub const TYPED_STORAGE_INIT_VERSION: u16 = 149;
+/// Dynamic context slots distinguish a stored zero word from a cleared pointer.
 pub const CONTEXT_VALUE_SLOT_VERSION: u16 = 148;
+/// Checked and saturating integer instructions carry the declared width and signedness.
 pub const BOUNDED_INTEGER_VERSION: u16 = 147;
+/// `SysExtended` can wait for a file descriptor to become readable or writable.
 pub const IO_READINESS_VERSION: u16 = 146;
+/// `Shared` slot initialization, extraction and destruction retain the payload type.
 pub const SHARED_SLOT_VERSION: u16 = 145;
 /// First minor that can read dictionary-backed declaration type bindings.
 pub const INDEXED_BINDINGS_VERSION: u16 = 144;
+/// Volatile block copies and fills specify the scalar access width.
 pub const VOLATILE_BLOCK_VERSION: u16 = 143;
+/// An owned record transfer can explicitly forgo destination alignment.
 pub const UNALIGNED_RECORD_VERSION: u16 = 142;
+/// `Rdtscp` writes the timestamp and auxiliary value to a single tuple destination.
 pub const RDTSCP_VERSION: u16 = 141;
+/// The `exp10` and `remquo` operations preserve the declared floating-point operand type.
 pub const FLOAT_MATH_VERSION: u16 = 140;
+/// A scalar bitcast records both source and destination types of equal width.
 pub const SCALAR_BITCAST_VERSION: u16 = 139;
+/// Structural method lookup can use a function type as the receiver.
 pub const FUNCTION_RECEIVER_VERSION: u16 = 138;
+/// Atomic read-modify-write operations carry the cell format and support extrema and NAND.
 pub const DECLARED_ATOMIC_RMW_VERSION: u16 = 137;
+/// The instruction stream can encode traps, assumptions and register-based prefetch hints.
 pub const CONTROL_HINTS_VERSION: u16 = 136;
+/// Purity evidence accounts for writes through projections after resolving their targets.
 pub const CHECKED_PURE_WRITES_VERSION: u16 = 135;
+/// A pure callback can impose storage requirements on the value it returns.
 pub const PURE_CALLABLE_RESULTS_VERSION: u16 = 134;
+/// Tuple declarations retain the names of inputs used by dependent element types.
 pub const DEPENDENT_TUPLE_INPUTS_VERSION: u16 = 133;
+/// A method can restrict a borrow of its receiver to the call.
 pub const SCOPED_RECEIVER_VERSION: u16 = 132;
+/// Declarations and overrides retain the scope restrictions on parameter borrows.
 pub const SCOPED_BORROWS_VERSION: u16 = 131;
+/// First-class function types preserve explicit purity requirements.
 pub const PURE_CALLABLES_VERSION: u16 = 130;
+/// A function type can refer to its named inputs in dependent types.
 pub const DEPENDENT_CALLABLE_INPUTS_VERSION: u16 = 129;
 
 /// Closure descriptors can bind a suffix of type parameters at invocation.
 pub const RANKED_CLOSURE_VERSION: u16 = 128;
+/// Callback result checks cover loans from captured values as well as borrowed arguments.
 pub const CAPTURED_CALLBACK_RESULTS_VERSION: u16 = 127;
+/// Checked receiver applications retain built-in types among their generic arguments.
 pub const BUILTIN_RECEIVER_ARGUMENTS_VERSION: u16 = 126;
 /// First version with physically tracked vector Hessian operations.
 pub const VECTOR_HESSIAN_VERSION: u16 = 125;
@@ -280,65 +305,113 @@ pub const COMPLEX128_COMPONENTS_VERSION: u16 = 122;
 pub const NOMINAL_AWAITED_RESULTS_VERSION: u16 = 121;
 /// Authenticated Linux watch transitions to SIG_DFL and SIG_IGN.
 pub const LINUX_SIGNAL_DISPOSITION_VERSION: u16 = 120;
+/// A callback loan can contribute to a result nested in a tuple or nominal type.
 pub const NESTED_CALLBACK_RESULTS_VERSION: u16 = 119;
+/// A delegated consuming call identifies the receiver type parameter and protocol method.
 pub const DELEGATED_RECEIVER_RESULTS_VERSION: u16 = 118;
+/// A consuming default method records receiver borrow checks even for a closed result.
 pub const CONSUMED_RECEIVER_BORROWS_VERSION: u16 = 117;
+/// A method may reborrow a field holding an exclusive reference for a forwarded call.
 pub const REBORROWED_FIELD_CALL_VERSION: u16 = 116;
+/// A shared method distinguishes borrowing the receiver itself from returning stored loans.
 pub const SHARED_RECEIVER_ORIGIN_VERSION: u16 = 115;
+/// A mutable receiver method records whether its writes are bounded by the input loans.
 pub const RECEIVER_WRITES_VERSION: u16 = 114;
+/// `HeapSlotDrop` uses the allocating declaration to destroy the value and vacate its slot.
 pub const HEAP_SLOT_DROP_VERSION: u16 = 113;
 /// Minimum reader for structured nursery cleanup at a dedicated exception entry.
 pub const NURSERY_UNWIND_CLEANUP_VERSION: u16 = 112;
+/// A consuming method identifies the static factory that constructs its result.
 pub const CONSUMED_FACTORY_RESULT_VERSION: u16 = 111;
+/// The signature records input lifetime requirements for callback results kept by the callee.
 pub const RETAINED_CALLBACK_RESULTS_VERSION: u16 = 110;
+/// Awaiting a factory result preserves the poll requirements of the chosen future.
 pub const AWAITED_FACTORY_RESULTS_VERSION: u16 = 109;
 /// Checked consuming calls bound to the chosen nominal protocol implementation.
 pub const IMPLEMENTATION_RECEIVER_APPLICATIONS_VERSION: u16 = 108;
+/// Forward differentiation can request the tangent of a specified primal output.
 pub const FORWARD_TANGENT_VERSION: u16 = 107;
+/// Awaiting an owned parameter records the poll requirements after type substitution.
 pub const AWAITED_PARAMETER_RESULTS_VERSION: u16 = 106;
+/// A forwarded borrowed call identifies the receiver field and its sibling operands.
 pub const FORWARDED_BORROWED_CALL_VERSION: u16 = 105;
+/// The selected protocol implementation retains borrow requirements on its by-value inputs.
 pub const IMPLEMENTATION_PARAMETER_RESULTS_VERSION: u16 = 104;
+/// An inherent static method records borrowed operations on its own type parameters.
 pub const STATIC_BORROWED_PARAMETER_RESULTS_VERSION: u16 = 103;
+/// A consuming method records result requirements on associated members of the receiver.
 pub const SOURCE_CONSUMED_RECEIVER_RESULTS_VERSION: u16 = 102;
+/// An owned type parameter can supply a result through a selected borrowed method.
 pub const SOURCE_BORROWED_PARAMETER_RESULTS_VERSION: u16 = 101;
+/// The X25519 instruction accepts fixed-size scalar and point operands.
 pub const X25519_SCALAR_MULT_VERSION: u16 = 100;
+/// A mapper's borrowed input has a lifetime condition distinct from its environment loans.
 pub const SOURCE_BORROWED_CALLBACK_RESULTS_VERSION: u16 = 99;
+/// An indirect call instantiates the declared callable signature with the caller's type witnesses.
 pub const WITNESSED_CALLABLE_SIGNATURE_VERSION: u16 = 98;
+/// A consuming result requirement preserves the receiver together with its applied type arguments.
 pub const SOURCE_CONSUMED_APPLICATIONS_VERSION: u16 = 97;
+/// A forwarded consuming call retains ordinary arguments alongside its receiver.
 pub const SOURCE_CONSUMED_CALL_ARGUMENTS_VERSION: u16 = 96;
+/// A consuming method can require that its result survive destruction of the receiver.
 pub const SOURCE_CONSUMED_RESULTS_VERSION: u16 = 95;
+/// `HeapSlotTryReleaseCallable` vacates the slot only for a function without captures.
 pub const HEAP_SLOT_CALLABLE_RELEASE_VERSION: u16 = 94;
+/// A returned closure records the storage requirements of a callable it captures.
 pub const SOURCE_CALLABLE_RESULTS_VERSION: u16 = 93;
+/// Loads and stores of foreign record fields use the declared scalar representation.
 pub const FOREIGN_SCALAR_FIELD_VERSION: u16 = 92;
+/// A shared method records whether returned references can outlive the receiver slot.
 pub const SOURCE_RECEIVER_RESULTS_VERSION: u16 = 91;
+/// A field address carries separate offsets for managed and foreign record layouts.
 pub const FOREIGN_FIELD_ADDRESS_VERSION: u16 = 90;
+/// Structural context providers identify the inherent method declarations they install.
 pub const STRUCTURAL_CONTEXT_METHOD_VERSION: u16 = 89;
+/// A reference to static storage remains independent of the current call frame.
 pub const STATIC_SLOT_REFERENCE_VERSION: u16 = 87;
+/// Taking a raw pointer to a register preserves the native scalar storage format.
 pub const RAW_SCALAR_PLACE_VERSION: u16 = 86;
+/// Text erasure uses the storage receipt to clear the initialized bytes of owned text.
 pub const TEXT_ERASURE_VERSION: u16 = 85;
+/// Stack frame capture is selected by the operation's identity.
 pub const BACKTRACE_FRAMES_VERSION: u16 = 83;
+/// Resizing a deque copies the live spans of its ring with the first element at index zero.
 pub const DEQUE_STORAGE_RESIZE_VERSION: u16 = 82;
+/// A handler that rethrows can run a typed cleanup sequence on entry.
 pub const TYPED_UNWIND_CLEANUP_VERSION: u16 = 81;
 /// Open protocol implementations retained on the declaring protocol.
 pub const OPEN_PROTOCOL_IMPLEMENTATIONS_VERSION: u16 = 80;
+/// Fixed-array construction can query the physical representation of packed elements.
 pub const PACKED_ARRAY_FORMAT_VERSION: u16 = 79;
+/// Deferred spawn retains the callee's generic type witnesses until invocation.
 pub const WITNESSED_SPAWN_VERSION: u16 = 78;
 /// The expected signature travels with indirect calls across mutable storage.
 pub const TYPED_CALLABLE_VERSION: u16 = 77;
+/// A typed catch receives the panic's file, line and column with its message.
 pub const PANIC_SITE_VERSION: u16 = 76;
+/// Protocols without type parameters retain the scope of their implementations.
 pub const NULLARY_IMPLEMENTATION_SCOPE_VERSION: u16 = 75;
+/// Checked and unsafe reference creation explicitly records permission to write.
 pub const MUTABLE_REFERENCE_TIER_VERSION: u16 = 74;
+/// An applied protocol implementation retains its type arguments.
 pub const PROTOCOL_IMPLEMENTATION_ARGUMENT_VERSION: u16 = 73;
+/// Dynamic context slots preserve raw pointer identity and access permissions.
 pub const CONTEXT_POINTER_SLOT_VERSION: u16 = 72;
+/// Context slots can be addressed by register and inherited across context frames.
 pub const CONTEXT_SLOT_VERSION: u16 = 71;
+/// An indexed writable place is distinguished from an element view.
 pub const MUTABLE_ELEMENT_PROJECTION_VERSION: u16 = 70;
 /// First wire version with register-ordered thread and compiler fences.
 pub const ORDERED_FENCE_VERSION: u16 = 69;
+/// `PtrWriteRecord` transfers ownership of a complete record into raw storage.
 pub const PTR_WRITE_RECORD_VERSION: u16 = 68;
+/// `ListStorageEmptyLike` creates an empty list with the source owner's element encoding.
 pub const LIST_STORAGE_EMPTY_LIKE_VERSION: u16 = 67;
 /// First wire version that can discard or forward a producer-owned exception.
 pub const EXCEPTION_DISPOSITION_VERSION: u16 = 65;
+/// Closure creation explicitly marks ownership of an immutable capture environment.
 pub const OWNED_CLOSURE_ENVIRONMENT_VERSION: u16 = 63;
+/// Source signatures distinguish a directional callable bound from exact type equality.
 pub const SOURCE_CONSTRAINT_CLASSIFICATION_VERSION: u16 = 64;
 
 /// Minor-version floors for sections whose presence readers gate on.  The
