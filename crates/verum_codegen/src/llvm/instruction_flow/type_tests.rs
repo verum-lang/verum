@@ -82,6 +82,61 @@ fn payload_record(
     nominal
 }
 
+// A declared record parameter has a stable nominal identity on entry when the
+// signature preserves its exact verified declaration type and the record is
+// not a transparent wrapper. Generic records keep their nominal head even when
+// one of their own type arguments is still open.
+fn parameter_records(
+    module: &VbcModule,
+    function: &verum_vbc::module::FunctionDescriptor,
+    reaching: &Set<Reg>,
+) -> Map<Reg, Identity> {
+    use verum_vbc::source_declaration_integrity::transparent_value_type;
+    use verum_vbc::types::{TypeKind, TypeRef};
+
+    let mut initial = Map::new();
+    let Some(params) = function.semantic_params.as_ref() else {
+        return initial;
+    };
+    if function.closure_capture_count.is_some() || params.len() != function.params.len() {
+        return initial;
+    }
+    for (slot, declared) in params.iter().enumerate() {
+        let Ok(reg_idx) = u16::try_from(slot) else {
+            break;
+        };
+        let reg = Reg(reg_idx);
+        if !reaching.contains(&reg) {
+            continue;
+        }
+        let Some(declared) = declared.as_ref() else {
+            continue;
+        };
+        if &function.params[slot].type_ref != declared {
+            continue;
+        }
+        let (target, arguments): (TypeId, &[TypeRef]) = match declared {
+            TypeRef::Concrete(id) => (*id, &[]),
+            TypeRef::Instantiated { base, args } => (*base, args),
+            _ => continue,
+        };
+        let Some(record) = module.get_type(target) else {
+            continue;
+        };
+        if record.kind != TypeKind::Record
+            || arguments.len() != record.type_params.len()
+            || transparent_value_type(record, &module.strings)
+                .ok()
+                .flatten()
+                .is_some()
+        {
+            continue;
+        }
+        initial.insert(reg, Identity::Exact(u64::from(target.0)));
+    }
+    initial
+}
+
 // Register numbers are reused. Intersect the live input positions at each
 // join, and discard them on mutation, opaque operations and recovery edges.
 // Do this before pruning assignments for unrelated tested registers.
@@ -289,9 +344,10 @@ impl<'ctx> TypeTests<'ctx> {
                 *assignment = Assignment::Preserve;
             }
         }
+        let initial = parameter_records(module, function, &reaching_registers);
         flow.propagate(
             body,
-            Map::new(),
+            initial.clone(),
             &Map::new(),
             |block, values| {
                 for pc in block {
@@ -345,8 +401,12 @@ impl<'ctx> TypeTests<'ctx> {
                 .builder()
                 .build_alloca(ctx.types().i64_type(), &format!("r{}_type", reg.0))
                 .or_llvm_err()?;
+            let seed = match initial.get(&reg) {
+                Some(Identity::Exact(id)) => *id,
+                _ => NO_TYPE,
+            };
             ctx.builder()
-                .build_store(slot, ctx.types().i64_type().const_int(NO_TYPE, false))
+                .build_store(slot, ctx.types().i64_type().const_int(seed, false))
                 .or_llvm_err()?;
             plan.slots.insert(reg, slot);
         }

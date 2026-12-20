@@ -387,3 +387,75 @@ fn competing_nominal_payloads_do_not_prove_a_shared_field_identity() {
         );
     }
 }
+
+#[test]
+fn t5633_declared_record_parameter_retains_nominal_identity_and_rejects_unverified_signatures() {
+    let image = compile(
+        r#"
+        type PendingSlot<T> is { value: T, ready: Bool };
+        fn extract(slot: PendingSlot<Int>) -> Int {
+            match slot {
+                PendingSlot { value, ready } => if ready { value } else { 0 },
+            }
+        }
+        fn main() -> Int {
+            let s = PendingSlot { value: 73, ready: true };
+            extract(s)
+        }
+    "#,
+    );
+    run_all(image.clone());
+
+    // Negative controls: stripping semantic_params, mutating closure_capture_count,
+    // or overwriting the parameter register before IsType must fail cleanly (or
+    // not fabricate an identity from the IsType operand).
+    for mutation in 0..3 {
+        let mut mutated = image.clone();
+        let record_id = mutated
+            .types
+            .iter()
+            .find(|ty| mutated.get_string(ty.name).is_some_and(|n| n.contains("PendingSlot")))
+            .unwrap()
+            .id;
+        let id = mutated.find_function_by_name("extract").unwrap();
+        let descriptor = mutated.get_function_mut(id).unwrap();
+        let has_is_type = descriptor
+            .instructions
+            .as_ref()
+            .is_some_and(|body| body.iter().any(|op| matches!(op, I::IsType { .. })));
+        if !has_is_type {
+            // Ensure an explicit IsType exists on parameter r0 for negative verification.
+            let body = descriptor.instructions.as_mut().unwrap();
+            body.insert(
+                0,
+                I::IsType {
+                    dst: Reg(10),
+                    value: Reg(0),
+                    type_id: record_id.0,
+                },
+            );
+            descriptor.register_count = descriptor.register_count.max(11);
+        }
+        match mutation {
+            0 => descriptor.semantic_params = None,
+            1 => descriptor.closure_capture_count = Some(1),
+            _ => {
+                descriptor.params[0].type_ref = verum_vbc::types::TypeRef::Concrete(
+                    verum_vbc::TypeId::INT,
+                );
+            }
+        }
+        let context = Context::create();
+        let mut lowering = VbcToLlvmLowering::new(
+            &context,
+            LoweringConfig::debug("param_record_neg").with_debug_info(false),
+        );
+        let error = lowering
+            .lower_module(&mutated)
+            .expect_err("unverified record parameter must not prove IsType identity");
+        assert!(
+            error.to_string().contains("requires runtime identity"),
+            "mutation {mutation}: {error}"
+        );
+    }
+}
