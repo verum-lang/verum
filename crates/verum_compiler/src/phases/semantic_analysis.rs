@@ -70,6 +70,8 @@ pub struct SemanticAnalysisPhase {
     /// registration time. Routed to TypeChecker.generic_
     /// associated_types_enabled at the start of `execute()`.
     protocol_generic_associated_types: bool,
+    /// Optional directory for persistent per-module `.vadm` source-admission cache (T5639).
+    admission_cache_dir: Option<std::path::PathBuf>,
 }
 
 #[derive(Default)]
@@ -217,6 +219,43 @@ impl SemanticAnalysisPhase {
     pub(crate) fn with_target(mut self, target: verum_ast::cfg::TargetConfig) -> Self {
         self.target = target;
         self
+    }
+
+    /// Enable persistent per-module `.vadm` source-admission caching in `dir` (T5639).
+    pub fn with_admission_cache_dir(mut self, dir: std::path::PathBuf) -> Self {
+        self.admission_cache_dir = Some(dir);
+        self
+    }
+
+    fn effective_admission_cache_dir(&self) -> Option<std::path::PathBuf> {
+        if std::env::var_os("VERUM_NO_ADMISSION_CACHE").is_some()
+            || self.verified_contracts.is_some()
+        {
+            return None;
+        }
+        self.admission_cache_dir
+            .clone()
+            .or_else(|| std::env::var_os("VERUM_ADMISSION_CACHE_DIR").map(std::path::PathBuf::from))
+    }
+
+    fn admission_phase_flags(&self) -> super::admission_cache::AdmissionPhaseFlags {
+        super::admission_cache::AdmissionPhaseFlags {
+            target_triple_or_cfg: format!("{:?}", self.target),
+            has_stdlib_metadata: self.stdlib_metadata.is_some(),
+            cubical_enabled: self.cubical_enabled,
+            dependent_enabled: self.dependent_enabled,
+            higher_kinded_enabled: self.higher_kinded_enabled,
+            universe_poly_enabled: self.universe_poly_enabled,
+            coinductive_enabled: self.coinductive_enabled,
+            quotient_enabled: self.quotient_enabled,
+            instance_search_enabled: self.instance_search_enabled,
+            coherence_check_depth: self.coherence_check_depth,
+            protocol_resolution_strategy: self.protocol_resolution_strategy.to_string(),
+            protocol_blanket_impls: self.protocol_blanket_impls,
+            protocol_coherence_mode: self.protocol_coherence_mode.to_string(),
+            protocol_higher_kinded_protocols: self.protocol_higher_kinded_protocols,
+            protocol_generic_associated_types: self.protocol_generic_associated_types,
+        }
     }
 
     pub(crate) fn with_language_features(mut self, features: &crate::language_features::LanguageFeatures) -> Self {
@@ -381,120 +420,182 @@ impl SemanticAnalysisPhase {
         // active throughout source type registration (T5591).
         let mut frozen_graph = graph.read().clone();
         frozen_graph.freeze();
-        // Capture ONE immutable PreludeSeed when bootstrapping stdlib sources
-        // (M2C-4 / T5591), avoiding 2,500+ cold `core.prelude.*` elaborations.
-        let prelude_seed = if selected.len() > 1 {
-            self.build_prelude_seed(graph, &frozen_graph)
-        } else {
-            None
-        };
-        let check_without_commit = |owner: &Text, path: &Text, module: &verum_ast::Module| {
-            tracing::dispatcher::with_default(&dispatch, || {
-                let _scope = tracing::debug_span!("source_admission",
-                    module = owner.as_str(), source = path.as_str(),
-                    worker = std::thread::current().name().unwrap_or("caller"),
-                ).entered();
-                let started = tracing::enabled!(tracing::Level::DEBUG).then(std::time::Instant::now);
-                tracing::debug!("checking source declarations");
-                let mut checker = self.checker_for_source(owner.as_str(), module, prelude_seed.as_ref());
-                // Each worker wraps an O(1) COW snapshot of the frozen graph in
-                // its own uncontended RwLock so parallel workers never bounce a
-                // shared lock cache line during read-heavy type checking.
-                let worker_graph = verum_common::Shared::new(parking_lot::RwLock::new(
-                    frozen_graph.clone(),
-                ));
-                let diagnostics = crate::owned_source_semantics::check_source_types(
-                    &mut checker, owner, module, &worker_graph, &render,
-                ).err().unwrap_or_default();
-                let commit_state = if !diagnostics.is_empty() {
-                    tracing::warn!(module = owner.as_str(), source = path.as_str(), errors = diagnostics.len(), diagnostics = %diagnostic_details(&diagnostics),
-                        "source admission failed; checking remaining independent modules");
-                    None
+
+        let cache_dir = self.effective_admission_cache_dir();
+        let mut outcomes: List<_> = selected.iter().map(|_| SourceCheckOutcome::default()).collect();
+        let mut misses: Vec<(usize, Option<blake3::Hash>)> = Vec::with_capacity(selected.len());
+        let mut cache_hits = 0usize;
+
+        if let Some(dir) = cache_dir.as_deref() {
+            let graph_digest =
+                super::admission_cache::compute_graph_interface_digest(&frozen_graph);
+            let phase_flags = self.admission_phase_flags();
+            for (idx, (owner, _path, module)) in selected.iter_mut().enumerate() {
+                let key = super::admission_cache::compute_admission_key(
+                    owner.as_str(),
+                    module,
+                    &graph_digest,
+                    &phase_flags,
+                );
+                if let Some(k) = key.as_ref()
+                    && let Some((cached_mod, cached_metrics)) =
+                        super::admission_cache::load_admitted_module(dir, k)
+                    && cached_mod.file_id == module.file_id
+                {
+                    let file_id = module.file_id;
+                    *module = cached_mod;
+                    outcomes[idx] = SourceCheckOutcome {
+                        checked: Some(file_id),
+                        diagnostics: List::new(),
+                        metrics: cached_metrics,
+                    };
+                    cache_hits += 1;
                 } else {
-                    // Extract minimal commit state and drop the heavy TypeChecker
-                    // before stamping AST mutations so long-lived AST allocations
-                    // do not pin worker thread allocator magazines (M2C-4 / T5591).
-                    Some(checker.take_commit_state())
-                };
-                if let Some(started) = started {
-                    tracing::debug!(
-                        elapsed_us = started.elapsed().as_micros(),
-                        errors = diagnostics.len(),
-                        "completed source admission"
-                    );
+                    misses.push((idx, key));
                 }
-                let outcome = SourceCheckOutcome {
-                    checked: Some(module.file_id),
-                    diagnostics,
-                    metrics: checker.metrics,
-                };
-                (outcome, commit_state)
-            })
-        };
-        let workers = threads.max(1).min(selected.len());
-        tracing::info!(workers, sources = selected.len(), "admitting source roster");
-        let outcomes = if workers > 1 {
-            use rayon::prelude::*;
-            let pool = rayon::ThreadPoolBuilder::new().num_threads(workers)
-                .thread_name(|index| format!("verum-source-{index}"))
-                .build()?;
-            let mut outcomes: List<_> = selected.iter().map(|_| SourceCheckOutcome::default()).collect();
-            // Move modules into LPT-sorted work items; workers drop their
-            // TypeChecker and stream compact commit states to the main thread
-            // over a bounded channel so all persistent AST mutations allocate
-            // in the main thread's magazine (M2C-4 / T5591).
-            let mut work: Vec<(usize, Text, Text, verum_ast::Module)> = selected
-                .iter_mut()
-                .enumerate()
-                .map(|(idx, (owner, path, module))| {
-                    let placeholder = verum_ast::Module::empty(module.file_id);
-                    let owned = std::mem::replace(module, placeholder);
-                    (idx, owner.clone(), path.clone(), owned)
-                })
-                .collect();
-            work.sort_unstable_by_key(|(_, _, _, module)| std::cmp::Reverse(module.span.len()));
-            let (tx, rx) = std::sync::mpsc::sync_channel::<(
-                usize,
-                verum_ast::Module,
-                Option<verum_types::ResolvedCommitState>,
-                SourceCheckOutcome,
-            )>(32);
-            std::thread::scope(|scope| {
-                scope.spawn(|| {
-                    pool.install(|| {
-                        work.into_iter().par_bridge().for_each_with(
-                            tx,
-                            |sender, (idx, owner, path, module)| {
-                                let (outcome, commit_state) =
-                                    check_without_commit(&owner, &path, &module);
-                                let _ = sender.send((idx, module, commit_state, outcome));
-                            },
-                        );
-                    });
-                });
-                for (idx, mut module, commit_state, outcome) in rx {
-                    if let Some(commit_state) = commit_state {
-                        commit_state.commit(&mut module);
-                        drop(commit_state);
-                    }
-                    selected[idx].2 = module;
-                    outcomes[idx] = outcome;
-                }
-            });
-            drop(pool);
-            outcomes
+            }
+            tracing::info!(
+                hits = cache_hits,
+                misses = misses.len(),
+                sources = selected.len(),
+                "source admission .vadm cache probe"
+            );
         } else {
-            selected
-                .iter_mut()
-                .map(|(owner, path, module)| {
+            for idx in 0..selected.len() {
+                misses.push((idx, None));
+            }
+        }
+
+        if !misses.is_empty() {
+            // Capture ONE immutable PreludeSeed when bootstrapping multiple
+            // uncached modules (M2C-4 / T5591), avoiding 2,500+ cold
+            // `core.prelude.*` elaborations.
+            let prelude_seed = if misses.len() > 1 {
+                self.build_prelude_seed(graph, &frozen_graph)
+            } else {
+                None
+            };
+            let check_without_commit = |owner: &Text, path: &Text, module: &verum_ast::Module| {
+                tracing::dispatcher::with_default(&dispatch, || {
+                    let _scope = tracing::debug_span!("source_admission",
+                        module = owner.as_str(), source = path.as_str(),
+                        worker = std::thread::current().name().unwrap_or("caller"),
+                    ).entered();
+                    let started = tracing::enabled!(tracing::Level::DEBUG).then(std::time::Instant::now);
+                    tracing::debug!("checking source declarations");
+                    let mut checker = self.checker_for_source(owner.as_str(), module, prelude_seed.as_ref());
+                    // Each worker wraps an O(1) COW snapshot of the frozen graph in
+                    // its own uncontended RwLock so parallel workers never bounce a
+                    // shared lock cache line during read-heavy type checking.
+                    let worker_graph = verum_common::Shared::new(parking_lot::RwLock::new(
+                        frozen_graph.clone(),
+                    ));
+                    let diagnostics = crate::owned_source_semantics::check_source_types(
+                        &mut checker, owner, module, &worker_graph, &render,
+                    ).err().unwrap_or_default();
+                    let commit_state = if !diagnostics.is_empty() {
+                        tracing::warn!(module = owner.as_str(), source = path.as_str(), errors = diagnostics.len(), diagnostics = %diagnostic_details(&diagnostics),
+                            "source admission failed; checking remaining independent modules");
+                        None
+                    } else {
+                        // Extract minimal commit state and drop the heavy TypeChecker
+                        // before stamping AST mutations so long-lived AST allocations
+                        // do not pin worker thread allocator magazines (M2C-4 / T5591).
+                        Some(checker.take_commit_state())
+                    };
+                    if let Some(started) = started {
+                        tracing::debug!(
+                            elapsed_us = started.elapsed().as_micros(),
+                            errors = diagnostics.len(),
+                            "completed source admission"
+                        );
+                    }
+                    let outcome = SourceCheckOutcome {
+                        checked: Some(module.file_id),
+                        diagnostics,
+                        metrics: checker.metrics,
+                    };
+                    (outcome, commit_state)
+                })
+            };
+            let workers = threads.max(1).min(misses.len());
+            tracing::info!(workers, sources = misses.len(), cached = cache_hits, "admitting source roster");
+            if workers > 1 {
+                use rayon::prelude::*;
+                let pool = rayon::ThreadPoolBuilder::new().num_threads(workers)
+                    .thread_name(|index| format!("verum-source-{index}"))
+                    .build()?;
+                // Move uncached modules into LPT-sorted work items; workers drop their
+                // TypeChecker and stream compact commit states to the main thread
+                // over a bounded channel so all persistent AST mutations allocate
+                // in the main thread's magazine (M2C-4 / T5591).
+                let mut work: Vec<(usize, Text, Text, verum_ast::Module, Option<blake3::Hash>)> = misses
+                    .into_iter()
+                    .map(|(idx, key)| {
+                        let (owner, path, module) = &mut selected[idx];
+                        let placeholder = verum_ast::Module::empty(module.file_id);
+                        let owned = std::mem::replace(module, placeholder);
+                        (idx, owner.clone(), path.clone(), owned, key)
+                    })
+                    .collect();
+                work.sort_unstable_by_key(|(_, _, _, module, _)| std::cmp::Reverse(module.span.len()));
+                let (tx, rx) = std::sync::mpsc::sync_channel::<(
+                    usize,
+                    verum_ast::Module,
+                    Option<verum_types::ResolvedCommitState>,
+                    SourceCheckOutcome,
+                    Option<blake3::Hash>,
+                )>(32);
+                std::thread::scope(|scope| {
+                    scope.spawn(|| {
+                        pool.install(|| {
+                            work.into_iter().par_bridge().for_each_with(
+                                tx,
+                                |sender, (idx, owner, path, module, key)| {
+                                    let (outcome, commit_state) =
+                                        check_without_commit(&owner, &path, &module);
+                                    let _ = sender.send((idx, module, commit_state, outcome, key));
+                                },
+                            );
+                        });
+                    });
+                    for (idx, mut module, commit_state, outcome, key) in rx {
+                        if let Some(commit_state) = commit_state {
+                            commit_state.commit(&mut module);
+                            drop(commit_state);
+                            if let (Some(dir), Some(k)) = (cache_dir.as_deref(), key.as_ref()) {
+                                super::admission_cache::save_admitted_module(
+                                    dir,
+                                    k,
+                                    &module,
+                                    &outcome.metrics,
+                                );
+                            }
+                        }
+                        selected[idx].2 = module;
+                        outcomes[idx] = outcome;
+                    }
+                });
+                drop(pool);
+            } else {
+                for (idx, key) in misses {
+                    let (owner, path, module) = &mut selected[idx];
                     let (outcome, commit_state) = check_without_commit(owner, path, module);
                     if let Some(commit_state) = commit_state {
                         commit_state.commit(module);
+                        if let (Some(dir), Some(k)) = (cache_dir.as_deref(), key.as_ref()) {
+                            super::admission_cache::save_admitted_module(
+                                dir,
+                                k,
+                                module,
+                                &outcome.metrics,
+                            );
+                        }
                     }
-                    outcome
-                })
-                .collect()
-        };
+                    outcomes[idx] = outcome;
+                }
+            }
+        }
         require_complete_roster(selected, &outcomes)?;
         Ok(outcomes)
     }
@@ -589,6 +690,7 @@ impl SemanticAnalysisPhase {
             protocol_coherence_mode: verum_common::Text::from("strict"),
             protocol_higher_kinded_protocols: false,
             protocol_generic_associated_types: false,
+            admission_cache_dir: None,
         }
     }
 
@@ -625,6 +727,7 @@ impl SemanticAnalysisPhase {
             protocol_coherence_mode: verum_common::Text::from("strict"),
             protocol_higher_kinded_protocols: false,
             protocol_generic_associated_types: false,
+            admission_cache_dir: None,
         }
     }
 

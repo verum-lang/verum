@@ -53,7 +53,7 @@ pub struct Stmt {
     pub kind: StmtKind,
     pub span: Span,
     /// Attributes attached to this statement (e.g., @unroll, @parallel, @likely)
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub attributes: Vec<crate::decl::Attribute>,
 }
 

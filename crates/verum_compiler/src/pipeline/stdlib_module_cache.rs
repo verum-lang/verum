@@ -40,7 +40,7 @@ use crate::core_compiler::{CoreConfig, StdlibModule};
 use crate::language_features::LanguageFeatures;
 
 const VBCM_MAGIC: &[u8; 6] = b"VBCM\x00\x02";
-const VBCM_DOMAIN: &[u8] = b"verum-vbcm-v2";
+const VBCM_DOMAIN: &[u8] = b"verum-vbcm-v3";
 static TEMP_NONCE: AtomicU64 = AtomicU64::new(0);
 
 /// Compact, archive-ready payload for a compiled stdlib module (~100 KB
@@ -294,12 +294,8 @@ pub(super) fn compute_snapshot_digest(
         hash_str(&mut h, name);
         hash_str(&mut h, &proto.name);
         hash_str(&mut h, &proto.source_module);
-        if let Ok(g_bytes) = bincode::serialize(proto.generics.as_ref()) {
-            hash_bytes(&mut h, &g_bytes);
-        }
-        if let Ok(sp_bytes) = bincode::serialize(proto.super_protocols.as_ref()) {
-            hash_bytes(&mut h, &sp_bytes);
-        }
+        verum_modules::hash_span_insensitive(&mut h, proto.generics.as_ref());
+        verum_modules::hash_span_insensitive(&mut h, proto.super_protocols.as_ref());
         let mut defaults: Vec<(&str, &verum_ast::FunctionDecl)> = proto
             .default_methods
             .iter()
@@ -309,9 +305,7 @@ pub(super) fn compute_snapshot_digest(
         hash_u64(&mut h, defaults.len() as u64);
         for (mname, mdecl) in defaults {
             hash_str(&mut h, mname);
-            if let Ok(m_bytes) = bincode::serialize(mdecl) {
-                hash_bytes(&mut h, &m_bytes);
-            }
+            verum_modules::hash_span_insensitive(&mut h, mdecl);
         }
     }
 
@@ -367,12 +361,8 @@ pub(super) fn compute_snapshot_digest(
         for m in explicit {
             hash_str(&mut h, m);
         }
-        if let Ok(p_bytes) = bincode::serialize(b.prerequisite.as_ref()) {
-            hash_bytes(&mut h, &p_bytes);
-        }
-        if let Ok(d_bytes) = bincode::serialize(b.declaration.as_ref()) {
-            hash_bytes(&mut h, &d_bytes);
-        }
+        verum_modules::hash_span_insensitive(&mut h, b.prerequisite.as_ref());
+        verum_modules::hash_span_insensitive(&mut h, b.declaration.as_ref());
     }
 
     // Frozen ModuleRegistry public export tables (sorted by ModulePath).

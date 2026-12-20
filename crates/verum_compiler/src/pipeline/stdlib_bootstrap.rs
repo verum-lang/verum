@@ -629,9 +629,15 @@ impl<'s> CompilationPipeline<'s> {
     }
 
     fn bootstrap_semantics(&self) -> crate::phases::semantic_analysis::SemanticAnalysisPhase {
-        crate::phases::semantic_analysis::SemanticAnalysisPhase::new()
+        let mut phase = crate::phases::semantic_analysis::SemanticAnalysisPhase::new()
             .with_language_features(self.session.language_features())
-            .with_target(self.session.cfg_evaluator().config().clone())
+            .with_target(self.session.cfg_evaluator().config().clone());
+        if let Ok(config) = self.bootstrap_config()
+            && let Some(cache_dir) = config.module_cache_dir.as_deref()
+        {
+            phase = phase.with_admission_cache_dir(cache_dir.join("admission"));
+        }
+        phase
     }
 
     /// Type-check the requested file owners against the full target-selected

@@ -41,6 +41,7 @@
 //! Contract Verification → Semantic Analysis → HIR → MIR → Optimization → Codegen.
 //! VBC-first execution: Source → VBC → Interpreter (Tier 0) or LLVM AOT (Tier 1).
 
+pub mod admission_cache;
 pub mod autodiff_compilation;
 pub mod bridge_discharge_check;
 pub mod cfg_constructor;
