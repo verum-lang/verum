@@ -203,6 +203,13 @@ def main() -> int:
     except ValueError as error:
         print(f"[FAIL] {error}")
         return 2
+    if not keys:
+        scanned_files = sum(1 for _ in CORE.rglob("*.vr"))
+        if scanned_files == 0:
+            print("[FAIL] no .vr files found under core/ — refusing to judge.")
+            return 2
+        print(f"doc calls that trap: 0 unimplemented keys in roster across {scanned_files} core file(s); 0 page(s) teach one")
+        return 0
     if not mod_fns:
         print("[FAIL] no trapping functions found in core/ at all — the scan "
               "did not run, and an empty scan would pass this gate vacuously.")
