@@ -23,44 +23,23 @@ use verum_ast::{Expr, ExprKind, Span};
 use verum_common::Heap;
 use verum_common::List;
 
-/// Test visitor that counts where clause components
-struct WhereClauseCounter {
-    type_constraints: usize,
-    meta_constraints: usize,
-    value_constraints: usize,
-    postconditions: usize,
+/// Record each visited predicate in order, including checked signature evidence.
+/// The production walker owns the exhaustive classification of predicate kinds.
+#[derive(Default)]
+struct WhereClauseTrace {
+    predicates: List<WherePredicate>,
     expr_count: usize,
 }
 
-impl WhereClauseCounter {
-    fn new() -> Self {
-        Self {
-            type_constraints: 0,
-            meta_constraints: 0,
-            value_constraints: 0,
-            postconditions: 0,
-            expr_count: 0,
-        }
-    }
-}
-
-impl Visitor for WhereClauseCounter {
+impl Visitor for WhereClauseTrace {
     fn visit_where_predicate(&mut self, predicate: &WherePredicate) {
-        match &predicate.kind {
-            WherePredicateKind::Type { .. } => self.type_constraints += 1,
-            WherePredicateKind::Meta { .. } => self.meta_constraints += 1,
-            WherePredicateKind::Value { .. } => self.value_constraints += 1,
-            WherePredicateKind::Ensures { .. } => self.postconditions += 1,
-            WherePredicateKind::ReceiverResults(_) | WherePredicateKind::CallableResults(_) | WherePredicateKind::ConsumedResults(_) => self.type_constraints += 1,
-        }
-
-        // Continue walking to visit expressions
+        self.predicates.push(predicate.clone());
         walk_where_predicate(self, predicate);
     }
 
     fn visit_expr(&mut self, _expr: &Expr) {
+        // Only count expression roots directly exposed by the predicate.
         self.expr_count += 1;
-        // Don't walk expr to avoid infinite recursion in this simple test
     }
 }
 
@@ -86,13 +65,11 @@ fn test_visitor_type_constraint() {
         span: dummy_span,
     };
 
-    let mut visitor = WhereClauseCounter::new();
+    let mut visitor = WhereClauseTrace::default();
     visitor.visit_where_predicate(&predicate);
 
-    assert_eq!(visitor.type_constraints, 1);
-    assert_eq!(visitor.meta_constraints, 0);
-    assert_eq!(visitor.value_constraints, 0);
-    assert_eq!(visitor.postconditions, 0);
+    assert_eq!(visitor.predicates.as_slice(), &[predicate]);
+    assert_eq!(visitor.expr_count, 0);
 }
 
 #[test]
@@ -119,13 +96,10 @@ fn test_visitor_meta_constraint() {
         span: dummy_span,
     };
 
-    let mut visitor = WhereClauseCounter::new();
+    let mut visitor = WhereClauseTrace::default();
     visitor.visit_where_predicate(&predicate);
 
-    assert_eq!(visitor.type_constraints, 0);
-    assert_eq!(visitor.meta_constraints, 1);
-    assert_eq!(visitor.value_constraints, 0);
-    assert_eq!(visitor.postconditions, 0);
+    assert_eq!(visitor.predicates.as_slice(), &[predicate]);
     assert_eq!(visitor.expr_count, 1); // Should visit the constraint expression
 }
 
@@ -155,13 +129,10 @@ fn test_visitor_value_constraint() {
         span: dummy_span,
     };
 
-    let mut visitor = WhereClauseCounter::new();
+    let mut visitor = WhereClauseTrace::default();
     visitor.visit_where_predicate(&predicate);
 
-    assert_eq!(visitor.type_constraints, 0);
-    assert_eq!(visitor.meta_constraints, 0);
-    assert_eq!(visitor.value_constraints, 1);
-    assert_eq!(visitor.postconditions, 0);
+    assert_eq!(visitor.predicates.as_slice(), &[predicate]);
     assert_eq!(visitor.expr_count, 1); // Should visit the predicate expression
 }
 
@@ -189,13 +160,10 @@ fn test_visitor_postcondition() {
         span: dummy_span,
     };
 
-    let mut visitor = WhereClauseCounter::new();
+    let mut visitor = WhereClauseTrace::default();
     visitor.visit_where_predicate(&predicate);
 
-    assert_eq!(visitor.type_constraints, 0);
-    assert_eq!(visitor.meta_constraints, 0);
-    assert_eq!(visitor.value_constraints, 0);
-    assert_eq!(visitor.postconditions, 1);
+    assert_eq!(visitor.predicates.as_slice(), &[predicate]);
     assert_eq!(visitor.expr_count, 1); // Should visit the postcondition expression
 }
 
@@ -288,14 +256,44 @@ fn test_visitor_mixed_where_clause() {
         span: dummy_span,
     };
 
-    let mut visitor = WhereClauseCounter::new();
+    let mut visitor = WhereClauseTrace::default();
     visitor.visit_where_clause(&where_clause);
 
-    assert_eq!(visitor.type_constraints, 1);
-    assert_eq!(visitor.meta_constraints, 1);
-    assert_eq!(visitor.value_constraints, 1);
-    assert_eq!(visitor.postconditions, 1);
+    assert_eq!(visitor.predicates, where_clause.predicates);
     assert_eq!(visitor.expr_count, 3); // Three expression-based predicates
+}
+
+#[test]
+fn checked_signature_evidence_preserves_order_without_adding_expressions() {
+    let span = Span::dummy();
+    let kinds = [
+        WherePredicateKind::ReceiverResults(List::new()),
+        WherePredicateKind::ConsumedApplications(List::new()),
+        WherePredicateKind::Ensures {
+            postcondition: Expr::new(
+                ExprKind::Path(Path::single(Ident::new("result", span))),
+                span,
+            ),
+        },
+        WherePredicateKind::AwaitedParameterResults {
+            parameters: List::new(),
+            applications: List::new(),
+        },
+        WherePredicateKind::CheckedPureOutput,
+    ];
+    let clause = WhereClause {
+        predicates: kinds
+            .into_iter()
+            .map(|kind| WherePredicate { kind, span })
+            .collect(),
+        span,
+    };
+
+    let mut visitor = WhereClauseTrace::default();
+    visitor.visit_where_clause(&clause);
+
+    assert_eq!(visitor.predicates, clause.predicates);
+    assert_eq!(visitor.expr_count, 1);
 }
 
 #[test]
@@ -333,15 +331,28 @@ fn type_predicate_visits_every_constraint_dependency_in_source_order() {
                         type_path: path("Inner"),
                         assoc_name: Ident::new("Target", span),
                         eq_type: ty("Payload"),
-                    })].into(),
+                    })]
+                    .into(),
                 }),
-            ].into(),
+            ]
+            .into(),
         },
     };
     let mut names = Names::default();
     names.visit_where_predicate(&predicate);
-    assert_eq!(names.0, [
-        "Carrier", "Required", "Readable", "Excluded", "Container",
-        "Outer", "Item", "Inner", "Target", "Payload",
-    ]);
+    assert_eq!(
+        names.0,
+        [
+            "Carrier",
+            "Required",
+            "Readable",
+            "Excluded",
+            "Container",
+            "Outer",
+            "Item",
+            "Inner",
+            "Target",
+            "Payload",
+        ]
+    );
 }
