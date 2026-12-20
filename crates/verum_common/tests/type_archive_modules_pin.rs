@@ -42,22 +42,58 @@ fn source_of(module_path: &str) -> Option<(PathBuf, String)> {
     None
 }
 
-/// `[public] type Name` in any declaration form — record, sum, newtype or
-/// alias. Unlike the protocol pin this must NOT require `is protocol`.
+/// Match a whole declaration token, including when the next token is `<`.
+fn strip_word<'a>(text: &'a str, word: &str) -> Option<&'a str> {
+    let rest = text.strip_prefix(word)?;
+    if rest.starts_with(|c: char| c == '_' || c.is_alphanumeric()) {
+        return None;
+    }
+    Some(rest.trim_start())
+}
+
+/// The grammar's `type_def` permits one `linearity_qualifier` before the name.
+/// The declaration can be a record, sum, newtype or alias.
 fn declares(src: &str, name: &str) -> bool {
     src.lines().any(|line| {
-        let t = line.trim_start();
-        let rest = t
-            .strip_prefix("public type ")
-            .or_else(|| t.strip_prefix("type "));
-        rest.is_some_and(|rest| {
-            rest.strip_prefix(name).is_some_and(|after| {
-                // `Name`, `Name<T>`, `Name <T>` — reject `NameOther`.
-                let after = after.trim_start();
-                after.starts_with("is") || after.starts_with('<')
-            })
-        })
+        let line = line.trim_start();
+        let line = strip_word(line, "public").unwrap_or(line);
+        let Some(rest) = strip_word(line, "type") else {
+            return false;
+        };
+        let rest = strip_word(rest, "affine")
+            .or_else(|| strip_word(rest, "linear"))
+            .unwrap_or(rest);
+        strip_word(rest, name)
+            .is_some_and(|after| after.starts_with('<') || strip_word(after, "is").is_some())
     })
+}
+
+#[test]
+fn declaration_names_follow_the_optional_resource_qualifier() {
+    for declaration in [
+        "type Ticket is Int;",
+        "public type Ticket <T> is { value: T };",
+        "public type affine Ticket<T> is { value: T };",
+        "public type affine Ticket is {};",
+        "type linear Ticket is ();",
+    ] {
+        assert!(declares(declaration, "Ticket"), "{declaration}");
+    }
+}
+
+#[test]
+fn similar_names_and_malformed_qualifiers_cannot_satisfy_the_pin() {
+    for declaration in [
+        "public type TicketOptions is {};",
+        "public type affine Ticketis<T> is {};",
+        "type linear Ticket_is is ();",
+        "type affineTicket is ();",
+        "type affine linear Ticket is ();",
+        "type Ticket island;",
+        "public fn ticket() -> Ticket { Ticket.new() }",
+    ] {
+        assert!(!declares(declaration, "Ticket"), "{declaration}");
+    }
 }
 
 /// Every arm of `canonical_archive_modules`, read out of the source rather
