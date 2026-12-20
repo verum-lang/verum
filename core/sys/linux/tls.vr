@@ -152,7 +152,7 @@ public const CONTEXT_STACK_DEPTH: Int = 8;
 /// the canonical short name as the user-facing surface.
 public type RawContextSlots is {
     /// Slot values (indexed by slot ID 0-255)
-    slots: [&unsafe Byte; 256],
+    slots: [*const Byte; 256],
 
     /// Parent context for hierarchical lookup
     parent: Maybe<&RawContextSlots>,
@@ -281,26 +281,30 @@ public fn init_thread_tls_with_size(tls_size: USize) -> Result<(), ThreadLocalEr
     //  ^--- %fs points here
 
     let tls_data_ptr = base;
-    let tcb_ptr = unsafe { base.offset(aligned_tls_size as Int) } as &unsafe ThreadControlBlock;
-    let ctx_ptr = unsafe { base.offset((aligned_tls_size + tcb_size) as Int) } as &unsafe RawContextSlots;
+    let tcb_raw = unsafe { base.offset(aligned_tls_size as Int) } as *mut ThreadControlBlock;
+    let ctx_raw = unsafe { base.offset((aligned_tls_size + tcb_size) as Int) } as *mut RawContextSlots;
+    let tcb_ptr = tcb_raw as &unsafe ThreadControlBlock;
+    let ctx_ptr = ctx_raw as &unsafe RawContextSlots;
 
     // Initialize context slots
     unsafe {
-        (*ctx_ptr).slots = [null_ptr(); 256];
-        (*ctx_ptr).parent = Maybe.None;
-        (*ctx_ptr).active = [0, 0, 0, 0];
+        let ctx = &mut *ctx_raw;
+        ctx.slots = [0 as *const Byte; 256];
+        ctx.parent = Maybe.None;
+        ctx.active = [0, 0, 0, 0];
     }
 
     // Initialize TCB
     unsafe {
-        (*tcb_ptr).self_ptr = tcb_ptr;
-        (*tcb_ptr).stack_guard = STACK_GUARD_MAGIC;
-        (*tcb_ptr).tid = syscall_raw(SYS_GETTID, 0, 0, 0, 0, 0, 0) as Int32;
-        (*tcb_ptr).errno = 0;
-        (*tcb_ptr).tls_size = aligned_tls_size;
-        (*tcb_ptr).tls_data = tls_data_ptr as &unsafe [Byte];
-        (*tcb_ptr).context_slots = ctx_ptr;
-        (*tcb_ptr).user_data = null_ptr();
+        let tcb = &mut *tcb_raw;
+        tcb.self_ptr = tcb_ptr;
+        tcb.stack_guard = STACK_GUARD_MAGIC;
+        tcb.tid = syscall_raw(SYS_GETTID, 0, 0, 0, 0, 0, 0) as Int32;
+        tcb.errno = 0;
+        tcb.tls_size = aligned_tls_size;
+        tcb.tls_data = tls_data_ptr as &unsafe [Byte];
+        tcb.context_slots = ctx_ptr;
+        tcb.user_data = null_ptr();
     }
 
     // Set the thread pointer register so @thread_local variables resolve.
@@ -357,7 +361,7 @@ public fn create_thread_tls(stack_size: USize) -> Result<&unsafe ThreadControlBl
 @inline
 public fn get_current_tcb() -> Result<&unsafe ThreadControlBlock, ThreadLocalError> {
     // Read TCB pointer from fs:[0] using TLS intrinsic
-    let tcb: &unsafe ThreadControlBlock = tls_read_ptr(0);
+    let tcb: &unsafe ThreadControlBlock = unsafe { tls_read_ptr(0) };
     Result.Ok(tcb)
 }
 
@@ -369,7 +373,7 @@ public fn get_current_tcb() -> Result<&unsafe ThreadControlBlock, ThreadLocalErr
 public fn get_context_slots() -> &RawContextSlots {
     // Read context slots pointer from fs:[40] using TLS intrinsic
     // Offset 40 = offsetof(ThreadControlBlock, context_slots)
-    let slots: &RawContextSlots = tls_read_ptr(40);
+    let slots: &RawContextSlots = unsafe { tls_read_ptr(40) };
     slots
 }
 
@@ -378,7 +382,7 @@ public fn get_context_slots() -> &RawContextSlots {
 public fn set_context_slots(slots: &RawContextSlots) {
     // Write context slots pointer to fs:[40] using TLS intrinsic
     // Offset 40 = offsetof(ThreadControlBlock, context_slots)
-    tls_write_ptr(40, slots);
+    unsafe { tls_write_ptr(40, slots); }
 }
 
 /// Get the current thread's errno.
@@ -386,7 +390,7 @@ public fn set_context_slots(slots: &RawContextSlots) {
 public fn get_errno() -> Int {
     // Read errno from fs:[20] using TLS intrinsic
     // Offset 20 = offsetof(ThreadControlBlock, errno)
-    let errno: Int32 = tls_read_i32(20);
+    let errno: Int32 = unsafe { tls_read_i32(20) };
     errno as Int
 }
 
@@ -395,7 +399,7 @@ public fn get_errno() -> Int {
 public fn set_errno(value: Int) {
     // Write errno to fs:[20] using TLS intrinsic
     // Offset 20 = offsetof(ThreadControlBlock, errno)
-    tls_write_i32(20, value as Int32);
+    unsafe { tls_write_i32(20, value as Int32); }
 }
 
 /// Get the current thread ID (cached in TCB for fast access).
@@ -403,7 +407,7 @@ public fn set_errno(value: Int) {
 public fn get_tid_fast() -> Int {
     // Read tid from fs:[16] using TLS intrinsic
     // Offset 16 = offsetof(ThreadControlBlock, tid)
-    let tid: Int32 = tls_read_i32(16);
+    let tid: Int32 = unsafe { tls_read_i32(16) };
     tid as Int
 }
 
@@ -412,7 +416,7 @@ public fn get_tid_fast() -> Int {
 public fn check_stack_guard() -> Bool {
     // Read stack guard from fs:[8] using TLS intrinsic
     // Offset 8 = offsetof(ThreadControlBlock, stack_guard)
-    let guard: USize = tls_read_usize(8);
+    let guard: USize = unsafe { tls_read_usize(8) };
     guard == STACK_GUARD_MAGIC
 }
 
@@ -431,7 +435,7 @@ public fn ctx_get(slot: UInt8) -> Maybe<&unsafe Byte> {
     let bit = slot % 64;
 
     if (slots.active[word] & (1 << bit)) != 0 {
-        Maybe.Some(slots.slots[slot])
+        Maybe.Some(slots.slots[slot] as &unsafe Byte)
     } else if let Maybe.Some(parent) = slots.parent {
         // Walk up the hierarchy
         ctx_get_from(parent, slot)
@@ -445,7 +449,7 @@ fn ctx_get_from(slots: &RawContextSlots, slot: UInt8) -> Maybe<&unsafe Byte> {
     let bit = slot % 64;
 
     if (slots.active[word] & (1 << bit)) != 0 {
-        Maybe.Some(slots.slots[slot])
+        Maybe.Some(slots.slots[slot] as &unsafe Byte)
     } else if let Maybe.Some(parent) = slots.parent {
         ctx_get_from(parent, slot)
     } else {
@@ -466,29 +470,29 @@ public fn ctx_get_mut(slot: UInt8) -> Maybe<&unsafe Byte> {
 /// Set a value in a context slot.
 @inline
 public fn ctx_set(slot: UInt8, value: &unsafe Byte) {
-    let slots = get_context_slots() as &mut RawContextSlots;
+    let slots = unsafe { &mut *(tls_read_ptr(40) as *mut RawContextSlots) };
     let word = slot / 64;
     let bit = slot % 64;
 
-    slots.slots[slot] = value;
+    slots.slots[slot] = value as *const Byte;
     slots.active[word] |= 1 << bit;
 }
 
 /// Clear a context slot.
 @inline
 public fn ctx_clear(slot: UInt8) {
-    let slots = get_context_slots() as &mut RawContextSlots;
+    let slots = unsafe { &mut *(tls_read_ptr(40) as *mut RawContextSlots) };
     let word = slot / 64;
     let bit = slot % 64;
 
-    slots.slots[slot] = null_ptr();
+    slots.slots[slot] = 0 as *const Byte;
     slots.active[word] &= !(1 << bit);
 }
 
 /// Create a child context frame (for provide blocks).
 public fn ctx_push(parent: &RawContextSlots) -> RawContextSlots {
     RawContextSlots {
-        slots: [null_ptr(); 256],
+        slots: [0 as *const Byte; 256],
         parent: Maybe.Some(parent),
         active: [0, 0, 0, 0],
     }
