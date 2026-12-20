@@ -39,12 +39,13 @@ impl TypeChecker {
             return written == RAW_STORAGE_PROTOCOL;
         }
         if let Some(items) = items {
+            let snapshot = self.module_registry.read().clone();
             return self
                 .find_type_declaration_with_source_module_inner(
                     items,
                     written,
                     &owner.into(),
-                    &self.module_registry.read(),
+                    &snapshot,
                     &mut Set::new(),
                     true,
                     true,

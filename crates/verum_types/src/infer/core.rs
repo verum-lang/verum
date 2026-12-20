@@ -3409,16 +3409,16 @@ impl TypeChecker {
         let Some(name) = self.source_operator_name(role) else {
             return Ok(self.protocol_checker.read().resolve_into_iterator_protocol(ty));
         };
-        self.with_source_operator(head, name, span, |checker, protocol, environment| {
-            checker.into_iterator_in(ty, protocol, environment)
+        self.with_source_operator(head, name, span, |registry, protocol, environment| {
+            registry.read().into_iterator_in(ty, protocol, environment)
         })
     }
 
     pub(super) fn declared_iterator_item(&mut self, ty: &Type, span: Span) -> Result<Option<Type>> {
         use verum_common::well_known_types::WellKnownProtocol;
         let Some(name) = self.source_operator_name(WellKnownProtocol::Iterator) else { return Ok(None); };
-        self.with_source_operator(ty, name, span, |checker, protocol, environment| {
-            checker.operator_member_in(ty, protocol, "Item", environment)
+        self.with_source_operator(ty, name, span, |registry, protocol, environment| {
+            registry.read().operator_member_in(ty, protocol, "Item", environment)
         })
     }
 

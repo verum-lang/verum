@@ -300,12 +300,21 @@ impl TypeChecker {
         let ty = Type::Var(var);
         let premise = WhereClause { ty: ty.clone(), bounds: bounds.clone() };
         let integer = ProtocolBound::object(MACHINE_INTEGER_PROTOCOL);
-        let entails = |protocols: &crate::protocol::ProtocolChecker| {
-            protocols.bound_follows_from_assumptions(&ty, &integer,
-                self.source_type_registration.proof_environment(std::slice::from_ref(&premise), &Default::default()))
-                .unwrap_or(false)
+        let callables = Default::default();
+        let environment = self.source_type_registration.proof_environment(
+            std::slice::from_ref(&premise), &callables,
+        );
+        // A loan walk may already hold the protocol read lock. Reuse that view
+        // even when a writer is waiting, and lock only for a standalone query.
+        let guard;
+        let protocols = match active {
+            Some(registry) => registry,
+            None => {
+                guard = self.protocol_checker.read();
+                &*guard
+            }
         };
-        active.map_or_else(|| entails(&self.protocol_checker.read()), entails)
+        protocols.bound_follows_from_assumptions(&ty, &integer, environment).unwrap_or(false)
     }
 
     /// A sum's payload and its positional binders come from the same

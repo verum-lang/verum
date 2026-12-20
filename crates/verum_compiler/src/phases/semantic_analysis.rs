@@ -351,14 +351,11 @@ impl SemanticAnalysisPhase {
         {
             return None;
         }
-        let has_prelude = graph
-            .read()
-            .get_by_path(verum_ast::prelude::IMPLICIT_PRELUDE)
-            .is_some();
-        if !has_prelude {
-            return None;
-        }
-        let (observed_registry, observations) = graph.read().observe_snapshot();
+        // Observe and resolve module IDs in the same generation, without holding
+        // the session lock across prelude preparation.
+        let snapshot = graph.read().clone();
+        snapshot.get_by_path(verum_ast::prelude::IMPLICIT_PRELUDE)?;
+        let (observed_registry, observations) = snapshot.observe_snapshot();
         let observed_handle =
             verum_common::Shared::new(parking_lot::RwLock::new(observed_registry));
         let mut seed_checker = Box::new(self.configured_checker());
@@ -372,7 +369,7 @@ impl SemanticAnalysisPhase {
             return None;
         }
         let deps = observations.finish();
-        let prelude_owners = deps.observed_module_paths(&graph.read());
+        let prelude_owners = deps.observed_module_paths(&snapshot);
         let seed = seed_checker.capture_prelude_seed(frozen_graph, prelude_owners)?;
         tracing::info!(
             prelude_owners = seed.prelude_owner_count(),

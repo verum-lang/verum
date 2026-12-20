@@ -615,7 +615,8 @@ impl TypeChecker {
         };
         let mut caller = CallerReceiver { checker: self, receiver: &inner, span };
         let result = prepared.prove(&owner, &inner, source, element_parameter, operation, &mut caller);
-        if !snapshot.shares_read_context(&self.module_registry.read()) {
+        let current = self.module_registry.read().clone();
+        if !snapshot.shares_read_context(&current) {
             return None;
         }
         if prepared.reusable && let Some(scope) = &mut self.source_type_registration.receiver_proofs {

@@ -90,6 +90,7 @@ impl TypeChecker {
             return self.abstract_operator_output(operand, application, span, |cause| refusal(span, cause)).map(Some);
         }
         self.with_source_operator(operand, name.clone(), span, |registry, protocol, environment| {
+            let registry = registry.read();
             if !registry.has_protocol(&name) { return Ok(None); }
             let application = ProtocolBound::simple(protocol.clone());
             Ok(registry.resolve_owned_associated_family_in(operand, &application, &"Output".into(), &[], environment)?

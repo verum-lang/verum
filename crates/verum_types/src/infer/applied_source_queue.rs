@@ -454,10 +454,13 @@ impl TypeChecker {
             let lexical = self.callable_source_module(&entry.owner).ok_or_else(|| {
                 invalid_at("the declaring source of a consuming function is unavailable")
             })?;
+            // Preparation can load declarations. Each entry must observe the
+            // generation left by the previous one, including its read recorder.
+            let registry = graph.read().clone();
             if !recheck && !entry.static_member && !entry.receiver_member
                 && entry.default_owner.is_none()
                 && let Some(cache) = &self.source_type_registration.module_consumption_proofs
-                && cache.matches(&entry.owner, &lexical, &graph.read())
+                && cache.matches(&entry.owner, &lexical, &registry)
                 && let Some(verified) = cache.verified.get(&entry.source.span)
                 && (std::ptr::eq(&*verified.original, &*entry.source)
                     || matches!(
@@ -477,14 +480,13 @@ impl TypeChecker {
                 .checked_sub(1)
                 .ok_or_else(|| invalid_at("too many pending consuming declarations"))?;
             let mut scope = if let Some(scope) = prepared.take()
-                && scope.accepts(&entry, &lexical, &graph.read())
+                && scope.accepts(&entry, &lexical, &registry)
             {
                 scope
             } else {
                 *budget = budget
                     .checked_sub(lexical.module().items.len().max(1))
                     .ok_or_else(|| invalid_at("too many pending consuming declarations"))?;
-                let registry = graph.read().clone();
                 let checker = self
                     .prepare_callable_evidence(&entry.owner, lexical.module(), graph)
                     .ok_or_else(|| {
@@ -656,7 +658,10 @@ impl TypeChecker {
         if self.source_type_registration.module_consumption_proofs.is_some()
             && let Some(lexical) = self.callable_source_module(owner)
             && let Some(cache) = &mut self.source_type_registration.module_consumption_proofs
-            && cache.matches(owner, &lexical, &graph.read())
+            && {
+                let current = graph.read().clone();
+                cache.matches(owner, &lexical, &current)
+            }
         {
             for ((declaring, span), verified) in known {
                 if cache.verified.len() >= MAX_SOURCE_CALL_STEPS {

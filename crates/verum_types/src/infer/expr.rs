@@ -12317,6 +12317,7 @@ impl TypeChecker {
                         &carrier, "core.math.differentiable.Differentiable".into(), primal.span,
                         |registry, protocol, environment| {
                             let bound = crate::protocol::ProtocolBound::simple(protocol.clone());
+                            let registry = registry.read();
                             registry.check_universal_bounds_in(
                                 &carrier, std::slice::from_ref(&bound), environment,
                             )?;

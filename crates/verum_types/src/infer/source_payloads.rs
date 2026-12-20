@@ -240,7 +240,7 @@ impl TypeChecker {
             return Ok(None);
         };
         let has_source_file = self
-            .get_module_with_path_aliases(&self.current_module_path, &self.module_registry.read())
+            .registered_module_with_path_aliases(&self.current_module_path)
             .is_some_and(|module| !module.ast.items.is_empty());
         if has_source_file {
             return Ok(None);

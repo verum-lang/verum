@@ -208,15 +208,27 @@ impl TypeChecker {
     /// Erasure requires evidence for the selected declaration and its indices.
     /// Unification only knows the types' shapes and cannot supply this proof.
     pub(super) fn check_protocol_coercion(&self, actual: &Type, expected: &Type) -> bool {
-        self.check_protocol_coercion_with(actual, expected, &self.protocol_checker.read())
+        let registry = self.protocol_checker.read();
+        ProtocolCoercion {
+            registry: &registry,
+            bounds: &self.type_var_bounds,
+            receiver: self.current_self_type.as_ref(),
+        }
+        .accepts(actual, expected)
     }
+}
 
-    fn check_protocol_coercion_with(
-        &self,
-        actual: &Type,
-        expected: &Type,
-        registry: &ProtocolChecker,
-    ) -> bool {
+// Nested coercions must see the same declarations. This view has no handle
+// to the shared lock, so a recursive check cannot acquire it a second time.
+struct ProtocolCoercion<'a> {
+    registry: &'a ProtocolChecker,
+    bounds: &'a Map<crate::ty::TypeVar, List<ProtocolBound>>,
+    receiver: Option<&'a Type>,
+}
+
+impl ProtocolCoercion<'_> {
+    fn accepts(&self, actual: &Type, expected: &Type) -> bool {
+        let registry = self.registry;
         if let Some((inner, mutable, kind)) = expected.reference_parts() {
             return actual.reference_parts().is_some_and(|(source, writable, tier)| {
                 tier == kind
@@ -226,7 +238,7 @@ impl TypeChecker {
                         // that payload would change the original owner's type.
                         registry.types_structurally_equal(source, inner)
                     } else {
-                        self.check_protocol_coercion_with(source, inner, registry)
+                        self.accepts(source, inner)
                     }
             });
         }
@@ -239,7 +251,7 @@ impl TypeChecker {
                 return registry.check_bounds(actual, &required).is_ok();
             }
             let declared = match actual {
-                Type::Var(var) => Some(self.get_type_var_bounds(var)),
+                Type::Var(var) => Some(self.bounds.get(var).cloned().unwrap_or_default()),
                 _ => registry.object_protocol_bounds(actual),
             };
             if let Some(declared) = declared {
@@ -277,18 +289,20 @@ impl TypeChecker {
         source_args.iter().zip(target_args).all(|(source, target)| {
             source == target
                 || registry.object_protocol_bounds(target).is_some()
-                    && self.check_protocol_coercion_with(source, target, registry)
+                    && self.accepts(source, target)
         })
     }
 
     fn protocol_carrier_application<'a>(&self, ty: &'a Type) -> Option<(Text, &'a [Type])> {
         match ty {
-            Type::Named { path, args } => Some((self.path_to_string(path), args)),
+            Type::Named { path, args } => Some((TypeChecker::path_to_string_for_receiver(path, self.receiver), args)),
             Type::Generic { name, args } => Some((name.clone(), args)),
             _ => None,
         }
     }
+}
 
+impl TypeChecker {
     pub(super) fn check_pending_protocol_object_safety(
         &self,
         protocol: &Protocol,

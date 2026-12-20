@@ -6526,6 +6526,16 @@ impl TypeChecker {
         Ok(Type::Record(fields))
     }
 
+    /// Perform a single lookup on the current registry generation. The snapshot
+    /// shares the dependency recorder and releases the lock before alias resolution.
+    pub(super) fn registered_module_with_path_aliases(
+        &self,
+        path: &str,
+    ) -> Option<verum_common::Shared<verum_modules::ModuleInfo>> {
+        let snapshot = self.module_registry.read().clone();
+        self.get_module_with_path_aliases(path, &snapshot)
+    }
+
     /// Look up a module in the registry, trying multiple path aliases.
     ///
     /// Stdlib modules are stored with "std." prefix, but imports may use "core.", "std.",

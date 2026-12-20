@@ -306,7 +306,7 @@ impl TypeChecker {
         {
             return Some(inspect(items));
         }
-        let file = self.get_module_with_path_aliases(owner, &self.module_registry.read())?;
+        let file = self.registered_module_with_path_aliases(owner)?;
         Some(inspect(&file.ast.items))
     }
 
@@ -352,7 +352,7 @@ impl TypeChecker {
                 {
                     return Some(from_items(&file.items, candidate));
                 }
-                let registered = self.get_module_with_path_aliases(candidate, &self.module_registry.read());
+                let registered = self.registered_module_with_path_aliases(candidate);
                 if let Some(file) = registered
                     && file.ast.file_id == expr.span.file_id && !file.ast.items.is_empty()
                 {
@@ -1301,8 +1301,8 @@ impl TypeChecker {
             return Ok(Some(crate::protocol::FutureResolution { output: output.as_ref().clone() }));
         }
         let Some(owner) = self.source_operator_name(WellKnownProtocol::Future) else { return Ok(None) };
-        self.with_source_operator(receiver, owner, span, |checker, protocol, environment| {
-            checker.future_output_in(receiver, protocol, environment)
+        self.with_source_operator(receiver, owner, span, |registry, protocol, environment| {
+            registry.read().future_output_in(receiver, protocol, environment)
         })
     }
 
@@ -1455,9 +1455,11 @@ impl TypeChecker {
 
     /// Source loading and projection must agree on both the selected protocol
     /// and the declaration premises available at the operator site.
+    /// Finish loading and release all guards before the resolver runs. Each
+    /// resolver acquires a read view only for its concrete protocol query.
     pub(super) fn with_source_operator<R>(
         &mut self, receiver: &Type, owner: Text, span: Span,
-        resolve: impl FnOnce(&crate::protocol::ProtocolChecker, &verum_ast::Path,
+        resolve: impl FnOnce(&parking_lot::RwLock<crate::protocol::ProtocolChecker>, &verum_ast::Path,
             crate::protocol::ConstraintEnvironment<'_>) -> std::result::Result<R, Text>,
     ) -> Result<R> {
         let bound = crate::protocol::ProtocolBound::simple(Self::text_to_path(&owner));
@@ -1467,7 +1469,7 @@ impl TypeChecker {
             self.load_scoped_bound_implementations(receiver, &bound, Some(structural))?;
         }
         let environment = self.source_type_registration.proof_environment(&protocols, &callables);
-        resolve(&self.protocol_checker.read(), &bound.protocol, environment)
+        resolve(&self.protocol_checker, &bound.protocol, environment)
             .map_err(|msg| TypeError::OtherWithCodeSpanned { code: "E405".into(), msg, span })
     }
 

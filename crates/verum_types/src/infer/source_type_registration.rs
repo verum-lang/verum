@@ -450,9 +450,11 @@ impl super::TypeChecker {
     pub(super) fn require_source_dependencies(
         &mut self, key: &Text, span: verum_ast::Span,
     ) -> Result<()> {
-        if let Some(accepted) = self.source_type_registration.completed.get(key)
-            && let Err(reason) = accepted.dependencies.reuse_in(&self.module_registry.read())
-        {
+        let Some(accepted) = self.source_type_registration.completed.get(key) else {
+            return Ok(());
+        };
+        let current = self.module_registry.read().clone();
+        if let Err(reason) = accepted.dependencies.reuse_in(&current) {
             let message: Text = format!("source dependencies changed while loading {key}: {reason}").into();
             if self.source_type_registration.depth != 0 {
                 self.source_type_registration.failure = Some(message.clone());
@@ -480,7 +482,8 @@ impl super::TypeChecker {
         self.module_registry = live;
         let dependencies = reads.finish();
         let result = result.and_then(|value| {
-            dependencies.check(&self.module_registry.read()).map_err(|reason| TypeError::SourceRegistration {
+            let current = self.module_registry.read().clone();
+            dependencies.check(&current).map_err(|reason| TypeError::SourceRegistration {
                 message: format!("source dependencies changed while loading {key}: {reason}").into(),
                 span: declaration.span,
             })?;
@@ -562,7 +565,7 @@ impl super::TypeChecker {
                 && (checker.source_type_registration.local_declarations.iter()
                     .any(|(path, _)| path == &owner)
                     || checker.inline_modules.contains_key(&owner)
-                    || checker.get_module_with_path_aliases(&owner, &checker.module_registry.read())
+                    || checker.registered_module_with_path_aliases(&owner)
                         .is_some_and(|module| !module.ast.items.is_empty()));
             if has_source {
                 checker.with_source_signature_scope(&owner, register)

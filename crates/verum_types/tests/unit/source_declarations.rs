@@ -335,6 +335,49 @@ fn dependency_checker(registry: verum_modules::ModuleRegistry) -> TypeChecker {
     checker
 }
 
+#[test]
+fn source_operator_resolver_starts_without_a_registry_guard() {
+    let mut checker = TypeChecker::with_minimal_context();
+    let protocols = checker.protocol_checker.clone();
+    let modules = checker.module_registry.clone();
+    checker
+        .with_source_operator(
+            &crate::Type::Bool,
+            "scope.Operation".into(),
+            verum_ast::Span::dummy(),
+            |_, _, _| {
+                // Nonblocking probes make a retained read guard fail immediately.
+                assert!(protocols.try_write().is_some());
+                assert!(modules.try_write().is_some());
+                Ok(())
+            },
+        )
+        .unwrap();
+}
+
+#[test]
+fn source_inspection_keeps_its_items_while_the_next_lookup_sees_a_rebind() {
+    let registry = source_dependency_registry();
+    let left = registry.get_by_path("scope.left").unwrap();
+    let right = registry.get_by_path("scope.right").unwrap();
+    let checker = dependency_checker(registry);
+    checker
+        .with_declaring_source_items("selected", |items| {
+            checker
+                .module_registry
+                .try_write()
+                .expect("inspection must release the module registry")
+                .register_path_alias("selected", "scope.right");
+            assert!(std::ptr::eq(items, left.ast.items.as_slice()));
+        })
+        .unwrap();
+    checker
+        .with_declaring_source_items("selected", |items| {
+            assert!(std::ptr::eq(items, right.ast.items.as_slice()));
+        })
+        .unwrap();
+}
+
 fn load_carrier(checker: &mut TypeChecker) -> crate::Result<(crate::Type, verum_common::Text)> {
     let (declaration, owner) = checker
         .declaring_source_type_declaration("Carrier")

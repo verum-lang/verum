@@ -603,9 +603,7 @@ impl TypeChecker {
             namespace.push_str(".");
             namespace.push_str(name);
         }
-        let Some(module) =
-            self.get_module_with_path_aliases(&namespace, &self.module_registry.read())
-        else {
+        let Some(module) = self.registered_module_with_path_aliases(&namespace) else {
             return Ok(None);
         };
         let key: Text = format!("{}.{}", module.path, member).into();

@@ -9490,6 +9490,11 @@ impl TypeChecker {
 
     /// Convert a Path to a string representation for error messages
     pub(crate) fn path_to_string(&self, path: &verum_ast::Path) -> Text {
+        Self::path_to_string_for_receiver(path, self.current_self_type.as_ref())
+    }
+
+    /// Resolve `Self` from an explicit receiver during read-only protocol queries.
+    pub(super) fn path_to_string_for_receiver(path: &verum_ast::Path, receiver: Option<&Type>) -> Text {
         use verum_ast::ty::PathSegment;
 
         // CRITICAL FIX: Handle Self by resolving to actual type name
@@ -9497,8 +9502,8 @@ impl TypeChecker {
         if path.segments.len() == 1 {
             if let PathSegment::SelfValue = &path.segments[0] {
                 // Resolve Self to the current self type's name
-                if let Maybe::Some(ref self_ty) = self.current_self_type {
-                    return self.type_to_name(self_ty);
+                if let Some(self_ty) = receiver {
+                    return Self::render_type_name(self_ty);
                 }
             }
         }
@@ -9519,6 +9524,10 @@ impl TypeChecker {
 
     /// Get the name of a type (for resolving Self to the actual type name)
     pub(super) fn type_to_name(&self, ty: &Type) -> Text {
+        Self::render_type_name(ty)
+    }
+
+    fn render_type_name(ty: &Type) -> Text {
         match ty {
             Type::Named { path, .. } => {
                 // Get the last segment of the path as the type name
@@ -9530,9 +9539,9 @@ impl TypeChecker {
             Type::Generic { name, .. } => name.clone(),
             Type::Record(_) => "record".into(),
             // CapabilityRestricted: strip annotation and return base type name
-            Type::CapabilityRestricted { base, .. } => self.type_to_name(base),
+            Type::CapabilityRestricted { base, .. } => Self::render_type_name(base),
             // Refined types: unwrap to base type for method lookup
-            Type::Refined { base, .. } => self.type_to_name(base),
+            Type::Refined { base, .. } => Self::render_type_name(base),
             _ => format!("{}", ty).into(),
         }
     }
