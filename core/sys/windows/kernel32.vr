@@ -1010,7 +1010,7 @@ public fn GetQueuedCompletionStatusEx(
 /// Overlapped entry structure (for GetQueuedCompletionStatusEx)
 public type OverlappedEntry is {
     public completion_key: Int,
-    public overlapped: &Overlapped,
+    public overlapped: *const Overlapped,
     public internal: Int,
     public number_of_bytes_transferred: UInt32,
 };
@@ -1018,7 +1018,7 @@ public type OverlappedEntry is {
 implement OverlappedEntry {
     public fn empty() -> OverlappedEntry {
         OverlappedEntry {
-            completion_key: 0, overlapped: 0 as &Overlapped,
+            completion_key: 0, overlapped: 0 as *const Overlapped,
             internal: 0, number_of_bytes_transferred: 0,
         }
     }

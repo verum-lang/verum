@@ -520,8 +520,9 @@ implement IocpDriver {
         let overlapped = entry.overlapped;
         let error = if overlapped as Int != 0 {
             // Check internal error from overlapped
-            if overlapped.internal as UInt32 != 0 {
-                -(overlapped.internal as Int)
+            let internal = unsafe { (*overlapped).internal };
+            if internal as UInt32 != 0 {
+                -(internal as Int)
             } else {
                 entry.number_of_bytes_transferred as Int
             }
@@ -866,9 +867,14 @@ implement IOEngine for IocpDriver {
             let overlapped = entry.overlapped;
 
             // Determine result: positive = bytes, negative = error
-            let result_val = if overlapped as Int != 0 && overlapped.internal as UInt32 != 0 {
-                // Error occurred
-                -(overlapped.internal as Int32)
+            let result_val = if overlapped as Int != 0 {
+                let internal = unsafe { (*overlapped).internal };
+                if internal as UInt32 != 0 {
+                    // Error occurred
+                    -(internal as Int32)
+                } else {
+                    entry.number_of_bytes_transferred as Int32
+                }
             } else {
                 entry.number_of_bytes_transferred as Int32
             };
